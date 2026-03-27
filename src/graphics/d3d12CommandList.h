@@ -1,0 +1,38 @@
+#pragma once
+#include "graphics/commandInterfaces.h"
+#include <d3d12.h>
+#include <wrl.h>
+#include <vector>
+
+namespace graphics {
+    class d3d12CommandList : public iCommandList {
+    private:
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandList;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>> commandAllocators;
+
+    public:
+        bool initialize(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, uint32_t frameCount);
+
+        void reset(uint32_t frameIndex) override;
+        void close() override;
+        
+        void transitionBarrier(gpuResource* resource, D3D12_RESOURCE_STATES stateAfter) override;
+        void clearRenderTarget(const descriptorHandle& rtvHandle, const float color[4]) override;
+
+		// Pipeline setup
+		void setPipelineState(ID3D12PipelineState* pso) override;
+		void setGraphicsRootSignature(ID3D12RootSignature* rootSig) override;
+        void setGraphicsRootConstantBufferView(uint32_t rootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS bufferLocation) override;
+		void setViewport(const D3D12_VIEWPORT& viewport) override;
+		void setScissorRect(const D3D12_RECT& rect) override;
+		void setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology) override;
+
+		// Rendering
+    	void setRenderTarget(const descriptorHandle& rtvHandle) override;
+		void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views) override;
+		void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) override;
+
+        ID3D12CommandList* getNativeList() const override;
+        ID3D12GraphicsCommandList* getGraphicsCommandList() const; // For internal DX12 specific logic
+    };
+}

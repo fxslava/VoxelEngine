@@ -1,0 +1,104 @@
+#include "graphics/d3d12CommandList.h"
+#include "graphics/gpuResource.h"
+
+namespace graphics {
+    bool d3d12CommandList::initialize(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, uint32_t frameCount) {
+        commandAllocators.resize(frameCount);
+        
+        // Create an allocator for each frame in flight
+        for (uint32_t i = 0; i < frameCount; i++) {
+            if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&commandAllocators[i])))) {
+                return false;
+            }
+        }
+
+        // Create the actual command list using the first allocator
+        if (FAILED(device->CreateCommandList(0, type, commandAllocators[0].Get(), nullptr, IID_PPV_ARGS(&commandList)))) {
+            return false;
+        }
+
+        // Command lists are created in the recording state, close it immediately 
+        // because we will call reset() before using it.
+        commandList->Close();
+
+        return true;
+    }
+
+    void d3d12CommandList::reset(uint32_t frameIndex) {
+        // Safe to reset the allocator for the current frame
+        commandAllocators[frameIndex]->Reset();
+        commandList->Reset(commandAllocators[frameIndex].Get(), nullptr);
+    }
+
+    void d3d12CommandList::close() {
+        commandList->Close();
+    }
+
+    void d3d12CommandList::transitionBarrier(gpuResource* resource, D3D12_RESOURCE_STATES stateAfter) {
+        // If it's already in the correct state, do nothing!
+        if (!resource || !resource->isValid() || resource->getState() == stateAfter) {
+            return;
+        }
+
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barrier.Transition.pResource = resource->getNative();
+        barrier.Transition.StateBefore = resource->getState();
+        barrier.Transition.StateAfter = stateAfter;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+        commandList->ResourceBarrier(1, &barrier);
+        
+        // Auto-update the resource's internal state tracking
+        resource->setState(stateAfter); 
+    }
+
+    void d3d12CommandList::clearRenderTarget(const descriptorHandle& rtvHandle, const float color[4]) {
+        commandList->ClearRenderTargetView(rtvHandle.cpuHandle, color, 0, nullptr);
+    }
+
+	void d3d12CommandList::setRenderTarget(const descriptorHandle& rtvHandle) {
+        commandList->OMSetRenderTargets(1, &rtvHandle.cpuHandle, FALSE, nullptr);
+    }
+
+	void d3d12CommandList::setPipelineState(ID3D12PipelineState* pso) {
+	    commandList->SetPipelineState(pso);
+	}
+
+	void d3d12CommandList::setGraphicsRootSignature(ID3D12RootSignature* rootSig) {
+	    commandList->SetGraphicsRootSignature(rootSig);
+	}
+
+    void d3d12CommandList::setGraphicsRootConstantBufferView(uint32_t rootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS bufferLocation) {
+        commandList->SetGraphicsRootConstantBufferView(rootParameterIndex, bufferLocation);
+    }
+
+	void d3d12CommandList::setViewport(const D3D12_VIEWPORT& viewport) {
+	    commandList->RSSetViewports(1, &viewport);
+	}
+
+	void d3d12CommandList::setScissorRect(const D3D12_RECT& rect) {
+	    commandList->RSSetScissorRects(1, &rect);
+	}
+
+	void d3d12CommandList::setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology) {
+	    commandList->IASetPrimitiveTopology(topology);
+	}
+
+	void d3d12CommandList::setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views) {
+	    commandList->IASetVertexBuffers(startSlot, numViews, views);
+	}
+
+	void d3d12CommandList::drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) {
+	    commandList->DrawInstanced(vertexCount, instanceCount, startVertex, startInstance);
+	}
+
+    ID3D12CommandList* d3d12CommandList::getNativeList() const {
+        return commandList.Get();
+    }
+
+    ID3D12GraphicsCommandList* d3d12CommandList::getGraphicsCommandList() const {
+        return commandList.Get();
+    }
+}

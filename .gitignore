@@ -1,0 +1,54 @@
+# =========================================
+# CMake
+# =========================================
+build/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Makefile
+cmake_install.cmake
+install/
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+
+# =========================================
+# Visual Studio
+# =========================================
+.vs/
+*.sln
+*.vcxproj
+*.vcxproj.user
+*.vcxproj.filters
+*.suo
+*.user
+*.opendb
+*.db
+
+# =========================================
+# Visual Studio Code / CLion (Опционально)
+# =========================================
+.vscode/
+.idea/
+cmake-build-*/
+
+# =========================================
+# Compiled Binaries and Build Artifacts
+# =========================================
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.idb
+*.tlog
+*.log
+
+# =========================================
+# OS / Windows Specific
+# =========================================
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/

@@ -1,7 +1,7 @@
 #pragma once
 #include "core/iRenderer.h"
+#include "graphics/graphicsDevice.h" // <--- Our new hardware abstraction
 #include "graphics/poolDescriptorAllocator.h"
-#include "graphics/d3d12CommandQueue.h"
 #include "graphics/d3d12CommandList.h"
 #include "graphics/shaderSystem.h"
 #include "graphics/psoSystem.h"
@@ -11,8 +11,8 @@
 #include "graphics/gpuResource.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
-#include <wrl.h>
 #include <DirectXMath.h>
+#include <vector>
 
 namespace graphics {
     struct vertex {
@@ -22,24 +22,18 @@ namespace graphics {
 
     class dx12Renderer : public core::iRenderer {
     private:
-        static const UINT frameCount = 2;
+        // The engine's core hardware wrapper
+        graphicsDevice device;
         
-        Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
-        Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;
-        Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
-        
-        d3d12CommandQueue mainQueue;
         d3d12CommandList mainList;
         
         poolDescriptorAllocator rtvHeap;
-        descriptorHandle rtvHandles[frameCount];
-        
-        gpuResource renderTargets[frameCount];
+        std::vector<descriptorHandle> rtvHandles;
+        std::vector<gpuResource> renderTargets;
 
         dynamicBufferManager dynamicBuffers;
         float rotationAngle = 0.0f;
         
-        UINT frameIndex = 0;
         D3D12_VIEWPORT viewport;
         D3D12_RECT scissorRect;
 

@@ -18,6 +18,7 @@ namespace graphics {
         
         void transitionBarrier(gpuResource* resource, D3D12_RESOURCE_STATES stateAfter) override;
         void clearRenderTarget(const descriptorHandle& rtvHandle, const float color[4]) override;
+        void clearDepthStencil(const descriptorHandle& dsvHandle, float depth = 1.0f, uint8_t stencil = 0) override;
 
 		// Pipeline setup
 		void setPipelineState(ID3D12PipelineState* pso) override;
@@ -28,7 +29,7 @@ namespace graphics {
 		void setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology) override;
 
 		// Rendering
-    	void setRenderTarget(const descriptorHandle& rtvHandle) override;
+    	void setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle = nullptr) override;
 		void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views) override;
 		void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) override;
 

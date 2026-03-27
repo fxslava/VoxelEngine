@@ -27,6 +27,7 @@ set(SOURCES
     src/graphics/shaderReflector.cpp
     src/graphics/dynamicBufferManager.cpp
     src/graphics/gpuResource.cpp
+    src/graphics/graphicsDevice.cpp
 )
 
 add_executable(${PROJECT_NAME} WIN32 ${SOURCES})

@@ -58,8 +58,16 @@ namespace graphics {
         commandList->ClearRenderTargetView(rtvHandle.cpuHandle, color, 0, nullptr);
     }
 
-	void d3d12CommandList::setRenderTarget(const descriptorHandle& rtvHandle) {
-        commandList->OMSetRenderTargets(1, &rtvHandle.cpuHandle, FALSE, nullptr);
+	void d3d12CommandList::clearDepthStencil(const descriptorHandle& dsvHandle, float depth, uint8_t stencil) {
+        commandList->ClearDepthStencilView(dsvHandle.cpuHandle, D3D12_CLEAR_FLAG_DEPTH, depth, stencil, 0, nullptr);
+    }
+
+    void d3d12CommandList::setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle) {
+        D3D12_CPU_DESCRIPTOR_HANDLE* pDsv = nullptr;
+        if (dsvHandle) {
+            pDsv = const_cast<D3D12_CPU_DESCRIPTOR_HANDLE*>(&dsvHandle->cpuHandle);
+        }
+        commandList->OMSetRenderTargets(1, &rtvHandle.cpuHandle, FALSE, pDsv);
     }
 
 	void d3d12CommandList::setPipelineState(ID3D12PipelineState* pso) {

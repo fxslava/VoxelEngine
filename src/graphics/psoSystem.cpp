@@ -30,7 +30,10 @@ namespace graphics {
         }
 
         desc.DepthStencilState.DepthEnable = FALSE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
         desc.DepthStencilState.StencilEnable = FALSE;
+        
         desc.SampleMask = UINT_MAX;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         desc.NumRenderTargets = 1;
@@ -59,7 +62,7 @@ namespace graphics {
     }
 
     graphicsPsoBuilder& graphicsPsoBuilder::setInputLayout(const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout) {
-        inputLayout = layout; // Copy to ensure memory safety
+        inputLayout = layout; 
         desc.InputLayout.pInputElementDescs = inputLayout.data();
         desc.InputLayout.NumElements = static_cast<UINT>(inputLayout.size());
         return *this;

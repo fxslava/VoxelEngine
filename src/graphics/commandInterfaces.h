@@ -28,6 +28,7 @@ namespace graphics {
         
         // Basic rendering commands
         virtual void clearRenderTarget(const descriptorHandle& rtvHandle, const float color[4]) = 0;
+        virtual void clearDepthStencil(const descriptorHandle& dsvHandle, float depth = 1.0f, uint8_t stencil = 0) = 0;
 
     	// Pipeline setup
 		virtual void setPipelineState(ID3D12PipelineState* pso) = 0;
@@ -38,7 +39,7 @@ namespace graphics {
 		virtual void setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology) = 0;
 
 		// Rendering
-        virtual void setRenderTarget(const descriptorHandle& rtvHandle) = 0;
+        virtual void setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle = nullptr) = 0;
         virtual void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views) = 0;
         virtual void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) = 0;
 

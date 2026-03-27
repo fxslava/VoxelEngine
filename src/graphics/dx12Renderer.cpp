@@ -113,7 +113,31 @@ namespace graphics {
         device.flush();
     }
 
-    void dx12Renderer::render() {
+    void dx12Renderer::resize(int width, int height) {
+        if (width == 0 || height == 0) return;
+
+        device.flush();
+
+        for (uint32_t i = 0; i < renderTargets.size(); i++) {
+            renderTargets[i].attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
+        }
+
+        device.resize(width, height);
+
+        for (uint32_t i = 0; i < renderTargets.size(); i++) {
+            Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
+            device.getSwapChain()->GetBuffer(i, IID_PPV_ARGS(&backBuffer));
+            
+            renderTargets[i].attach(backBuffer, D3D12_RESOURCE_STATE_PRESENT);
+            device.getNativeDevice()->CreateRenderTargetView(
+                renderTargets[i].getNative(), nullptr, rtvHandles[i].cpuHandle);
+        }
+
+        viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
+        scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+    }
+
+    bool dx12Renderer::render() {
         uint32_t frameIndex = device.getFrameIndex();
 
         dynamicBuffers.reset(frameIndex);
@@ -152,7 +176,7 @@ namespace graphics {
         mainList.close();
         device.getMainQueue()->executeCommandList(&mainList);
 
-        device.present();
+        return device.present();
     }
 
     void dx12Renderer::destroy() {

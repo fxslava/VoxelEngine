@@ -81,17 +81,49 @@ namespace graphics {
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
         dxgiFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-        // CREATE DEPTH BUFFER AFTER SWAPCHAIN
         createDepthBuffer();
 
         return true;
     }
 
-    void graphicsDevice::present() {
+    bool graphicsDevice::present() {
         UINT syncInterval = settings.vsync ? 1 : 0;
-        swapChain->Present(syncInterval, 0);
+        HRESULT hr = swapChain->Present(syncInterval, 0);
+
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            return false;
+        }
+
         flush(); 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
+        return true;
+    }
+
+    void graphicsDevice::resize(int width, int height) {
+        if (width == 0 || height == 0) return;
+
+        settings.width = width;
+        settings.height = height;
+
+        depthBuffer.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
+        if (dsvHandle.cpuHandle.ptr != 0) {
+            dsvHeap.free(dsvHandle);
+            dsvHandle = {};
+        }
+
+        DXGI_SWAP_CHAIN_DESC swapChainDesc = {};
+        swapChain->GetDesc(&swapChainDesc);
+        
+        HRESULT hr = swapChain->ResizeBuffers(
+            settings.frameCount, width, height, 
+            swapChainDesc.BufferDesc.Format, swapChainDesc.Flags);
+
+        if (FAILED(hr)) {
+            throw std::runtime_error("Failed to resize SwapChain buffers.");
+        }
+
+        currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
+        createDepthBuffer();
     }
 
     void graphicsDevice::flush() {

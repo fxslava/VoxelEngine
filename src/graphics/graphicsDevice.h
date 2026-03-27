@@ -19,7 +19,6 @@ namespace graphics {
         d3d12CommandQueue directQueue;
         uint32_t currentFrameIndex{ 0 };
 
-        // Depth Stencil Buffer objects
         poolDescriptorAllocator dsvHeap;
         descriptorHandle dsvHandle;
         gpuResource depthBuffer;
@@ -30,8 +29,9 @@ namespace graphics {
         bool initialize(HWND hwnd, const graphicsSettings& initialSettings);
         void destroy();
 
-        void present();
+        bool present();
         void flush();
+        void resize(int width, int height);
         
         ID3D12Device* getNativeDevice() const;
         IDXGISwapChain3* getSwapChain() const;
@@ -39,7 +39,6 @@ namespace graphics {
         uint32_t getFrameIndex() const;
         const graphicsSettings& getSettings() const;
 
-        // Depth Stencil Getters
         const descriptorHandle& getDsvHandle() const;
         DXGI_FORMAT getDepthFormat() const;
     };

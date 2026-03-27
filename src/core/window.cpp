@@ -1,8 +1,19 @@
 #include "core/window.h"
+#include <thread>
+#include <chrono>
 
 namespace core {
     LRESULT CALLBACK window::windowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-        if (uMsg == WM_DESTROY) {
+        window* win = reinterpret_cast<window*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
+
+        if (uMsg == WM_SIZE && win && win->currentRenderer) {
+            win->currentWidth = LOWORD(lParam);
+            win->currentHeight = HIWORD(lParam);
+            if (win->currentWidth > 0 && win->currentHeight > 0) {
+                win->currentRenderer->resize(win->currentWidth, win->currentHeight);
+            }
+        }
+        else if (uMsg == WM_DESTROY) {
             PostQuitMessage(0);
             return 0;
         }
@@ -10,6 +21,9 @@ namespace core {
     }
 
     bool window::initialize(int width, int height, const wchar_t* title, HINSTANCE hInstance) {
+        currentWidth = width;
+        currentHeight = height;
+
         WNDCLASSEXW wc = {};
         wc.cbSize = sizeof(WNDCLASSEXW);
         wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -34,20 +48,36 @@ namespace core {
 
         if (!windowHandle) return false;
 
+        SetWindowLongPtr(windowHandle, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+
         ShowWindow(windowHandle, SW_SHOW);
         return true;
     }
 
     HWND window::getHandle() const { return windowHandle; }
 
+    void window::handleDeviceLost() {
+        if (!currentRenderer) return;
+        
+        currentRenderer->destroy();
+        
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        
+        currentRenderer->initialize(windowHandle, currentWidth, currentHeight);
+    }
+
     void window::run(iRenderer* renderer) {
+        currentRenderer = renderer;
         MSG msg = {};
+        
         while (msg.message != WM_QUIT) {
             if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
             } else {
-                renderer->render();
+                if (!currentRenderer->render()) {
+                    handleDeviceLost();
+                }
             }
         }
     }

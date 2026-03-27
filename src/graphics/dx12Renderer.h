@@ -49,7 +49,8 @@ namespace graphics {
 
     public:
         void initialize(HWND hwnd, int width, int height) override;
-        void render() override;
+        bool render() override;
+        void resize(int width, int height) override;
         void destroy() override;
     };
 }

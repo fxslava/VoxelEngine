@@ -31,6 +31,8 @@ namespace graphics {
 		// Rendering
     	void setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle = nullptr) override;
 		void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views) override;
+        void setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) override;
+        void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) override;
 		void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) override;
 
         ID3D12CommandList* getNativeList() const override;

@@ -41,6 +41,8 @@ namespace graphics {
 		// Rendering
         virtual void setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle = nullptr) = 0;
         virtual void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views) = 0;
+        virtual void setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) = 0;
+        virtual void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) = 0;
         virtual void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) = 0;
 
         // Returns raw underlying API object for execution

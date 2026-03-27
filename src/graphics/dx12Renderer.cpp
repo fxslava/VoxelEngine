@@ -44,25 +44,48 @@ namespace graphics {
     }
 
     void dx12Renderer::createGeometry() {
-        vertex triangleVertices[] = {
-            { { 0.0f, 0.25f, 0.0f }, { 1.0f, 0.0f, 0.0f, 1.0f } },
-            { { 0.25f, -0.25f, 0.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
-            { { -0.25f, -0.25f, 0.0f }, { 0.0f, 0.0f, 1.0f, 1.0f } }
+        vertex cubeVertices[] = {
+            { { -0.5f, -0.5f, -0.5f }, { 1.0f, 0.0f, 0.0f, 1.0f } },
+            { { -0.5f,  0.5f, -0.5f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+            { {  0.5f,  0.5f, -0.5f }, { 0.0f, 0.0f, 1.0f, 1.0f } },
+            { {  0.5f, -0.5f, -0.5f }, { 1.0f, 1.0f, 0.0f, 1.0f } },
+            { { -0.5f, -0.5f,  0.5f }, { 0.0f, 1.0f, 1.0f, 1.0f } },
+            { { -0.5f,  0.5f,  0.5f }, { 1.0f, 0.0f, 1.0f, 1.0f } },
+            { {  0.5f,  0.5f,  0.5f }, { 1.0f, 1.0f, 1.0f, 1.0f } },
+            { {  0.5f, -0.5f,  0.5f }, { 0.0f, 0.0f, 0.0f, 1.0f } } 
         };
 
-        const size_t bufferSize = sizeof(triangleVertices);
+        uint16_t cubeIndices[] = {
+            0, 1, 2, 0, 2, 3,
+            4, 6, 5, 4, 7, 6,
+            4, 5, 1, 4, 1, 0,
+            3, 2, 6, 3, 6, 7,
+            1, 5, 6, 1, 6, 2,
+            4, 0, 3, 4, 3, 7 
+        };
 
-        if (!vertexBuffer.create(device.getNativeDevice(), bufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+        const size_t vBufferSize = sizeof(cubeVertices);
+        const size_t iBufferSize = sizeof(cubeIndices);
+
+        if (!vertexBuffer.create(device.getNativeDevice(), vBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
             throw std::runtime_error("Failed to create vertex buffer.");
         }
-
-        void* mappedData = vertexBuffer.map();
-        memcpy(mappedData, triangleVertices, bufferSize);
+        memcpy(vertexBuffer.map(), cubeVertices, vBufferSize);
         vertexBuffer.unmap();
 
         vertexBufferView.BufferLocation = vertexBuffer.getGpuAddress();
         vertexBufferView.StrideInBytes = sizeof(vertex);
-        vertexBufferView.SizeInBytes = static_cast<UINT>(bufferSize);
+        vertexBufferView.SizeInBytes = static_cast<UINT>(vBufferSize);
+
+        if (!indexBuffer.create(device.getNativeDevice(), iBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+            throw std::runtime_error("Failed to create index buffer.");
+        }
+        memcpy(indexBuffer.map(), cubeIndices, iBufferSize);
+        indexBuffer.unmap();
+
+        indexBufferView.BufferLocation = indexBuffer.getGpuAddress();
+        indexBufferView.Format = DXGI_FORMAT_R16_UINT;
+        indexBufferView.SizeInBytes = static_cast<UINT>(iBufferSize);
     }
 
     void dx12Renderer::initialize(HWND hwnd, int width, int height) {
@@ -139,18 +162,27 @@ namespace graphics {
 
     bool dx12Renderer::render() {
         uint32_t frameIndex = device.getFrameIndex();
-
         dynamicBuffers.reset(frameIndex);
 
         rotationAngle += 0.01f;
-        DirectX::XMMATRIX rotationMatrix = DirectX::XMMatrixRotationZ(rotationAngle);
-        DirectX::XMMATRIX transposedMatrix = DirectX::XMMatrixTranspose(rotationMatrix);
+
+        DirectX::XMMATRIX model = DirectX::XMMatrixRotationY(rotationAngle) * DirectX::XMMatrixRotationX(rotationAngle * 0.5f);
+
+        DirectX::XMVECTOR eyePos = DirectX::XMVectorSet(0.0f, 1.5f, -3.0f, 1.0f);
+        DirectX::XMVECTOR focusPoint = DirectX::XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
+        DirectX::XMVECTOR upDir = DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH(eyePos, focusPoint, upDir);
+
+        float aspectRatio = static_cast<float>(viewport.Width) / static_cast<float>(viewport.Height);
+        DirectX::XMMATRIX proj = DirectX::XMMatrixPerspectiveFovLH(DirectX::XM_PIDIV4, aspectRatio, 0.1f, 100.0f);
+
+        DirectX::XMMATRIX mvp = model * view * proj;
+        DirectX::XMMATRIX transposedMvp = DirectX::XMMatrixTranspose(mvp);
 
         dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(DirectX::XMMATRIX));
-        memcpy(cbvAlloc.cpuAddress, &transposedMatrix, sizeof(DirectX::XMMATRIX));
+        memcpy(cbvAlloc.cpuAddress, &transposedMvp, sizeof(DirectX::XMMATRIX));
 
         mainList.reset(frameIndex);
-
         mainList.setPipelineState(pipelineState.Get());
         mainList.setGraphicsRootSignature(rootSignature.Get());
         mainList.setViewport(viewport);
@@ -166,13 +198,14 @@ namespace graphics {
         mainList.setRenderTarget(rtvHandles[frameIndex], &dsvHandle);
 
         mainList.setGraphicsRootConstantBufferView(0, cbvAlloc.gpuAddress);
-
         mainList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        
         mainList.setVertexBuffers(0, 1, &vertexBufferView);
-        mainList.drawInstanced(3, 1, 0, 0);
+        mainList.setIndexBuffer(&indexBufferView);
+        
+        mainList.drawIndexedInstanced(36, 1, 0, 0, 0);
 
         mainList.transitionBarrier(&renderTargets[frameIndex], D3D12_RESOURCE_STATE_PRESENT);
-
         mainList.close();
         device.getMainQueue()->executeCommandList(&mainList);
 

@@ -44,6 +44,9 @@ namespace graphics {
         gpuBuffer vertexBuffer;
         D3D12_VERTEX_BUFFER_VIEW vertexBufferView;
 
+        gpuBuffer indexBuffer;
+        D3D12_INDEX_BUFFER_VIEW indexBufferView;
+
         void createPipeline();
         void createGeometry();
 

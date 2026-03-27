@@ -98,6 +98,14 @@ namespace graphics {
 	    commandList->IASetVertexBuffers(startSlot, numViews, views);
 	}
 
+    void d3d12CommandList::setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) {
+        commandList->IASetIndexBuffer(view);
+    }
+
+    void d3d12CommandList::drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) {
+        commandList->DrawIndexedInstanced(indexCount, instanceCount, startIndex, baseVertex, startInstance);
+    }
+
 	void d3d12CommandList::drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) {
 	    commandList->DrawInstanced(vertexCount, instanceCount, startVertex, startInstance);
 	}

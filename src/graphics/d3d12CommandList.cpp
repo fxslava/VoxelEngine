@@ -124,6 +124,18 @@ namespace graphics {
         return commandList.Get();
     }
 
+    void d3d12CommandList::setDescriptorHeaps(ID3D12DescriptorHeap* const* ppHeaps, uint32_t count) {
+        commandList->SetDescriptorHeaps(count, ppHeaps);
+    }
+
+    void d3d12CommandList::setGraphicsRoot32BitConstant(uint32_t rootParameterIndex, uint32_t srcData, uint32_t destOffsetIn32BitValues) {
+        commandList->SetGraphicsRoot32BitConstant(rootParameterIndex, srcData, destOffsetIn32BitValues);
+    }
+
+    void d3d12CommandList::setGraphicsRootDescriptorTable(uint32_t rootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor) {
+        commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
+    }
+
     void d3d12CommandList::beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name) {
 #if defined(USE_PROFILING)
         PIXBeginEvent(commandList.Get(), PIX_COLOR(r, g, b), name);

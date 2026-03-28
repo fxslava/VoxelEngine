@@ -3,7 +3,7 @@
 
 namespace graphics {
     Microsoft::WRL::ComPtr<ID3DBlob> shaderCache::compileFromFile(const std::wstring& filename, const std::string& entryPoint, const std::string& target) {
-        UINT compileFlags = 0;
+        UINT compileFlags = D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES;
 #if defined(_DEBUG)
         compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
 #endif

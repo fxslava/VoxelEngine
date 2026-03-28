@@ -4,53 +4,23 @@
 namespace graphics {
 
     void graphicsDevice::createDepthBuffer() {
-        D3D12_CLEAR_VALUE optimizedClearValue = {};
-        optimizedClearValue.Format = DXGI_FORMAT_D32_FLOAT;
-        optimizedClearValue.DepthStencil.Depth = 1.0f;
-        optimizedClearValue.DepthStencil.Stencil = 0;
+         if (!depthBuffer.createDepth(allocator.Get(), settings.width, settings.height, DXGI_FORMAT_D32_FLOAT)) {
+             throw std::runtime_error("Failed to create depth texture.");
+         }
+         depthBuffer.setName(L"Main_DepthStencil_Texture");
 
-        D3D12_RESOURCE_DESC desc = {};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = settings.width;
-        desc.Height = settings.height;
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
-        desc.Format = DXGI_FORMAT_D32_FLOAT;
-        desc.SampleDesc.Count = 1;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+         D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
+         dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+         dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+         dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
 
-        D3D12MA::ALLOCATION_DESC allocDesc = {};
-        allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-
-        Microsoft::WRL::ComPtr<ID3D12Resource> rawDepthBuffer;
-
-        depthAllocation.Reset();
-
-        if (FAILED(allocator->CreateResource(
-            &allocDesc,
-            &desc,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,
-            &optimizedClearValue,
-            &depthAllocation,
-            IID_PPV_ARGS(&rawDepthBuffer)))) {
-            throw std::runtime_error("Failed to create depth buffer using D3D12MA.");
-        }
-
-        depthBuffer.attach(rawDepthBuffer, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-
-        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
-        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
-
-        if (dsvHandle.cpuHandle.ptr != 0) {
-            dsvHeap.free(dsvHandle);
-        }
-
-        dsvHandle = dsvHeap.allocate();
-        d3dDevice->CreateDepthStencilView(depthBuffer.getNative(), &dsvDesc, dsvHandle.cpuHandle);
-    }
+         if (dsvHandle.cpuHandle.ptr != 0) {
+             dsvHeap.free(dsvHandle);
+         }
+    
+         dsvHandle = dsvHeap.allocate();
+         d3dDevice->CreateDepthStencilView(depthBuffer.getNative(), &dsvDesc, dsvHandle.cpuHandle);
+     }
 
     bool graphicsDevice::initialize(HWND hwnd, const graphicsSettings& initialSettings) {
         settings = initialSettings;
@@ -91,6 +61,10 @@ namespace graphics {
 
         if (!dsvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)) {
             throw std::runtime_error("Failed to initialize DSV heap.");
+        }
+
+        if (!srvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 10000, true)) {
+            throw std::runtime_error("Failed to initialize global SRV heap.");
         }
 
         if (!directQueue.initialize(d3dDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT)) return false;

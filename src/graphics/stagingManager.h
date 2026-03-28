@@ -26,6 +26,7 @@ namespace graphics {
         void destroy();
 
         bool uploadBuffer(gpuBuffer* destResource, const void* data, size_t size);
+        bool uploadTexture(gpuTexture* destResource, const void* data, uint32_t width, uint32_t height, uint32_t bytesPerPixel);
 
         void submitAndWait();
     };

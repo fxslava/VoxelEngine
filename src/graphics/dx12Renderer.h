@@ -20,6 +20,7 @@ namespace graphics {
     struct vertex {
         float position[3];
         float color[4];
+        float uv[2];
     };
 
     class dx12Renderer : public core::iRenderer {
@@ -32,6 +33,7 @@ namespace graphics {
         poolDescriptorAllocator rtvHeap;
         std::vector<descriptorHandle> rtvHandles;
         std::vector<gpuResource> renderTargets;
+        gpuTexture checkerTexture;
 
         dynamicBufferManager dynamicBuffers;
         float rotationAngle = 0.0f;

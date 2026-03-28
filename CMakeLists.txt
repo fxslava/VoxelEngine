@@ -32,6 +32,8 @@ set(SOURCE_GRAPHICS_BASE
     src/graphics/graphicsSettings.h
     src/graphics/gpuResource.h
     src/graphics/gpuResource.cpp
+    src/graphics/gpuTexture.h
+    src/graphics/gpuTexture.cpp
     src/graphics/dx12Renderer.h
     src/graphics/dx12Renderer.cpp
 )
@@ -102,6 +104,18 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(D3D12MemoryAllocator)
 
 # =========================================
+# DirectX 12 Agility SDK (Pre-compiled binaries & modern modular headers)
+# =========================================
+FetchContent_Declare(
+    AgilitySDK
+    URL "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.614.0#.zip"
+)
+FetchContent_GetProperties(AgilitySDK)
+if(NOT agilitysdk_POPULATED)
+    FetchContent_Populate(AgilitySDK)
+endif()
+
+# =========================================
 # Profiling Options
 # =========================================
 option(ENABLE_PROFILING "Enable GPU Profiling Markers (PIX/RenderDoc)" ON)
@@ -145,6 +159,7 @@ add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES})
 target_include_directories(${PROJECT_NAME} PRIVATE 
     src
     ${d3d12memoryallocator_SOURCE_DIR}/include
+    ${agilitysdk_SOURCE_DIR}/build/native/include
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE

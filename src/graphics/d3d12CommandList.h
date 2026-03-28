@@ -35,6 +35,10 @@ namespace graphics {
         void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) override;
 		void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) override;
 
+        void setDescriptorHeaps(ID3D12DescriptorHeap* const* ppHeaps, uint32_t count);
+        void setGraphicsRoot32BitConstant(uint32_t rootParameterIndex, uint32_t srcData, uint32_t destOffsetIn32BitValues);
+        void setGraphicsRootDescriptorTable(uint32_t rootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor);
+
         ID3D12CommandList* getNativeList() const override;
         ID3D12GraphicsCommandList* getGraphicsCommandList() const; // For internal DX12 specific logic
 

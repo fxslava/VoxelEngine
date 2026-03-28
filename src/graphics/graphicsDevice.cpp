@@ -13,9 +13,6 @@ namespace graphics {
         optimizedClearValue.DepthStencil.Depth = 1.0f;
         optimizedClearValue.DepthStencil.Stencil = 0;
 
-        D3D12_HEAP_PROPERTIES heapProps = {};
-        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         desc.Width = settings.width;
@@ -27,12 +24,20 @@ namespace graphics {
         desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 
+        D3D12MA::ALLOCATION_DESC allocDesc = {};
+        allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+
         Microsoft::WRL::ComPtr<ID3D12Resource> rawDepthBuffer;
-        if (FAILED(d3dDevice->CreateCommittedResource(
-            &heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE, &optimizedClearValue,
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> depthAllocation;
+
+        if (FAILED(allocator->CreateResource(
+            &allocDesc,
+            &desc,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            &optimizedClearValue,
+            &depthAllocation,
             IID_PPV_ARGS(&rawDepthBuffer)))) {
-            throw std::runtime_error("Failed to create depth buffer in device.");
+            throw std::runtime_error("Failed to create depth buffer using D3D12MA.");
         }
 
         depthBuffer.attach(rawDepthBuffer, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -56,8 +61,32 @@ namespace graphics {
         }
 #endif
 
+#if defined(USE_PROFILING)
+        if (HMODULE mod = GetModuleHandleA("renderdoc.dll")) {
+            pRENDERDOC_GetAPI RENDERDOC_GetAPI = 
+                (pRENDERDOC_GetAPI)GetProcAddress(mod, "RENDERDOC_GetAPI");
+            
+            if (RENDERDOC_GetAPI) {
+                int ret = RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_1_2, (void**)&rdoc_api);
+                if (ret != 1) rdoc_api = nullptr;
+            }
+        }
+#endif
+
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory)))) return false;
-        if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3dDevice)))) return false;
+
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(dxgiFactory->EnumAdapters1(0, &adapter))) return false;
+
+        if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3dDevice)))) return false;
+
+        D3D12MA::ALLOCATOR_DESC allocatorDesc = {};
+        allocatorDesc.pDevice = d3dDevice.Get();
+        allocatorDesc.pAdapter = adapter.Get();
+
+        if (FAILED(D3D12MA::CreateAllocator(&allocatorDesc, &allocator))) {
+            throw std::runtime_error("Failed to initialize D3D12MA.");
+        }
 
         if (!directQueue.initialize(d3dDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT)) return false;
 
@@ -135,6 +164,7 @@ namespace graphics {
         if (dsvHandle.cpuHandle.ptr != 0) {
             dsvHeap.free(dsvHandle);
         }
+        allocator.Reset(); 
     }
 
     ID3D12Device* graphicsDevice::getNativeDevice() const { return d3dDevice.Get(); }
@@ -144,4 +174,22 @@ namespace graphics {
     const graphicsSettings& graphicsDevice::getSettings() const { return settings; }
     const descriptorHandle& graphicsDevice::getDsvHandle() const { return dsvHandle; }
     DXGI_FORMAT graphicsDevice::getDepthFormat() const { return DXGI_FORMAT_D32_FLOAT; }
+    
+    D3D12MA::Allocator* graphicsDevice::getAllocator() const { return allocator.Get(); }
+
+    void graphicsDevice::startCapture() {
+#if defined(USE_PROFILING)
+        if (rdoc_api) {
+            rdoc_api->StartFrameCapture(nullptr, nullptr); 
+        }
+#endif
+    }
+
+    void graphicsDevice::endCapture() {
+#if defined(USE_PROFILING)
+        if (rdoc_api) {
+            rdoc_api->EndFrameCapture(nullptr, nullptr);
+        }
+#endif
+    }
 }

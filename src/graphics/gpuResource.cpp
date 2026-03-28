@@ -4,6 +4,7 @@ namespace graphics {
     // --- gpuResource ---
     void gpuResource::attach(Microsoft::WRL::ComPtr<ID3D12Resource> externalResource, D3D12_RESOURCE_STATES initialState) {
         resource = externalResource;
+        allocation.Reset();
         currentState = initialState;
     }
 
@@ -13,13 +14,19 @@ namespace graphics {
     void gpuResource::setState(D3D12_RESOURCE_STATES newState) { currentState = newState; }
     bool gpuResource::isValid() const { return resource != nullptr; }
 
+    void gpuResource::setName(const std::wstring& name) {
+        if (resource) {
+            resource->SetName(name.c_str());
+        }
+        if (allocation) {
+            allocation->SetName(name.c_str());
+        }
+    }
+
     // --- gpuBuffer ---
-    bool gpuBuffer::create(ID3D12Device* device, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState) {
+    bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState) {
         bufferSize = size;
         
-        D3D12_HEAP_PROPERTIES heapProps = {};
-        heapProps.Type = heapType;
-
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         desc.Width = size;
@@ -31,12 +38,15 @@ namespace graphics {
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-        HRESULT hr = device->CreateCommittedResource(
-            &heapProps,
-            D3D12_HEAP_FLAG_NONE,
+        D3D12MA::ALLOCATION_DESC allocDesc = {};
+        allocDesc.HeapType = heapType;
+
+        HRESULT hr = allocator->CreateResource(
+            &allocDesc,
             &desc,
             initialState,
             nullptr,
+            &allocation,
             IID_PPV_ARGS(&resource)
         );
 

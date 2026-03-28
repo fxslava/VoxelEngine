@@ -1,15 +1,20 @@
 # DX12 Engine API Specification
 
-**Current Version:** `v0.3.0`
+**Current Version:** `v0.4.0`
 **Date:** March 2026
 
 ## Revision History (Changelog)
 
+* **`v0.4.0`** - *Memory Management & Profiling*
+    * **[NEW]** Integrated `D3D12MemoryAllocator` (D3D12MA) replacing manual `CreateCommittedResource` allocations to prevent OS limits and reduce fragmentation.
+    * **[NEW]** Added GPU event markers (`WinPixEventRuntime`) for logical frame grouping in PIX and RenderDoc (`beginEvent`, `endEvent`, `setMarker`).
+    * **[NEW]** Integrated RenderDoc In-App API allowing programmatic frame capture via `startCapture()` and `endCapture()`.
+    * **[NEW]** Added debug naming capabilities for GPU memory blocks (`setName()`) for easier profiling.
 * **`v0.3.0`** - *3D Geometry, Resize & Stability*
-    * **[NEW]** Implemented SwapChain resizing logic (`resize` methods in `graphicsDevice` and `iRenderer`).
-    * **[NEW]** Added Device Lost (TDR) recovery protocol; `present()` and `render()` now return `bool` to signal `DXGI_ERROR_DEVICE_REMOVED`.
-    * **[NEW]** Added Index Buffer support (`setIndexBuffer`, `drawIndexedInstanced`) to the Command Module.
-    * **[NEW]** Upgraded geometry pipeline to support 3D MVP matrix streaming and indexed rendering (3D Cube).
+    * Implemented SwapChain resizing logic (`resize` methods in `graphicsDevice` and `iRenderer`).
+    * Added Device Lost (TDR) recovery protocol; `present()` and `render()` now return `bool` to signal `DXGI_ERROR_DEVICE_REMOVED`.
+    * Added Index Buffer support (`setIndexBuffer`, `drawIndexedInstanced`) to the Command Module.
+    * Upgraded geometry pipeline to support 3D MVP matrix streaming and indexed rendering (3D Cube).
 * **`v0.2.0`** - *Hardware Abstraction & Depth Buffer*
     * Extracted `graphicsDevice` to encapsulate Device, DXGI Factory, SwapChain, and Main Queue.
     * Introduced `graphicsSettings` for window and render configuration (resolution, VSync, double/triple buffering).
@@ -29,13 +34,13 @@
 *(Handles OS interactions and the high-level application loop)*
 
 * **`core::window`**
-    * `initialize(...)`: Creates a Win32 window **[NEW]** and binds the object instance for message routing (`GWLP_USERDATA`).
-    * `run(iRenderer* renderer)`: Message pump and render loop execution **[NEW]** with built-in Device Lost recovery trigger.
+    * `initialize(...)`: Creates a Win32 window and binds the object instance for message routing (`GWLP_USERDATA`).
+    * `run(iRenderer* renderer)`: Message pump and render loop execution with built-in Device Lost recovery trigger.
     * `getHandle()`: Returns `HWND`.
 * **`core::iRenderer`**
     * Abstract interface for graphics backends (`initialize`, `destroy`).
-    * **[NEW]** `bool render()`: Returns `false` if the device is lost.
-    * **[NEW]** `void resize(int width, int height)`: Rebuilds render targets and viewports upon window resize.
+    * `bool render()`: Returns `false` if the device is lost.
+    * `void resize(int width, int height)`: Rebuilds render targets and viewports upon window resize.
 
 ## 2. Device Module
 *(Encapsulates hardware initialization, swapchain, and core rendering surfaces)*
@@ -44,12 +49,14 @@
     * Struct containing engine configuration: `width`, `height`, `vsync`, `fullscreen`, `frameCount`.
 * **`graphics::graphicsDevice`**
     * Core hardware wrapper ensuring Single Responsibility (owns DXGI Factory, ID3D12Device, SwapChain, and Main Queue).
-    * `initialize(HWND, const graphicsSettings&)`: Bootstraps DX12, enables debug layers, creates SwapChain and Depth Buffer.
-    * **[NEW]** `bool present()`: Submits the frame to the screen. Returns `false` on `DXGI_ERROR_DEVICE_REMOVED`.
-    * **[NEW]** `void resize(int width, int height)`: Safely resizes the DXGI SwapChain and rebuilds the Depth Buffer.
+    * `initialize(HWND, const graphicsSettings&)`: Bootstraps DX12, enables debug layers, creates SwapChain and Depth Buffer. **[NEW]** Initializes `D3D12MA` Allocator and hooks RenderDoc API.
+    * `bool present()`: Submits the frame to the screen. Returns `false` on `DXGI_ERROR_DEVICE_REMOVED`.
+    * `void resize(int width, int height)`: Safely resizes the DXGI SwapChain and rebuilds the Depth Buffer.
     * `flush()`: Synchronously flushes the main GPU queue.
+    * **[NEW]** `void startCapture()`, `void endCapture()`: Programmatically triggers frame capture via RenderDoc In-App API.
     * *Getters*: `getNativeDevice()`, `getSwapChain()`, `getMainQueue()`, `getFrameIndex()`.
     * *Depth Getters*: `getDsvHandle()`, `getDepthFormat()` (Exposes Depth-Stencil properties safely to the renderer).
+    * **[NEW]** *Memory Getters*: `getAllocator()` returns the underlying `D3D12MA::Allocator`.
 
 ## 3. Command Module
 *(Abstracts GPU queues, command lists, and fence synchronization)*
@@ -64,17 +71,20 @@
     * `clearRenderTarget(...)`, `clearDepthStencil(...)`.
     * `setRenderTarget(...)`: Binds Render Target and optional Depth Stencil View.
     * `setGraphicsRootConstantBufferView(...)`, `setVertexBuffers(...)`, `drawInstanced(...)`.
-    * **[NEW]** `setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view)`: Binds an index buffer to the Input Assembler.
-    * **[NEW]** `drawIndexedInstanced(...)`: Issues an indexed draw call.
+    * `setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view)`: Binds an index buffer to the Input Assembler.
+    * `drawIndexedInstanced(...)`: Issues an indexed draw call.
+    * **[NEW]** Profiling Events: `beginEvent(r, g, b, name)`, `endEvent()`, `setMarker(r, g, b, name)` abstracting `WinPixEventRuntime`.
 
 ## 4. Resource & Memory Module
 *(Manages GPU memory, states, and data streaming)*
 
 * **`graphics::gpuResource`**
     * Base class tracking `ID3D12Resource` and `D3D12_RESOURCE_STATES`.
+    * **[NEW]** Manages `D3D12MA::Allocation` lifecycle.
     * `attach(...)`: Wraps an external resource (e.g., SwapChain backbuffers).
+    * **[NEW]** `setName(const std::wstring&)`: Assigns debug names to native resource and D3D12MA block.
 * **`graphics::gpuBuffer`** (inherits `gpuResource`)
-    * `create(...)`: Creates committed linear buffers (Vertex/Index).
+    * **[NEW]** `create(...)`: Signature updated to accept `D3D12MA::Allocator*`. Creates optimized buffers via sub-allocation.
     * `map()`, `unmap()`: CPU read/write access.
 * **`graphics::dynamicBufferManager`**
     * Ring buffer allocator for `UPLOAD` memory.

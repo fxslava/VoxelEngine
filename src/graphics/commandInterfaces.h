@@ -47,6 +47,11 @@ namespace graphics {
 
         // Returns raw underlying API object for execution
         virtual ID3D12CommandList* getNativeList() const = 0;
+
+        // Debugging / Profiling
+        virtual void beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name) = 0;
+        virtual void endEvent() = 0;
+        virtual void setMarker(uint8_t r, uint8_t g, uint8_t b, const char* name) = 0;
     };
 
     // =========================================

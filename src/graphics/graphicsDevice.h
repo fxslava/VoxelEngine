@@ -3,9 +3,14 @@
 #include "graphics/d3d12CommandQueue.h"
 #include "graphics/poolDescriptorAllocator.h"
 #include "graphics/gpuResource.h"
+#include <D3D12MemAlloc.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl.h>
+
+#if defined(USE_PROFILING)
+#include "../external/renderdoc/renderdoc_app.h"
+#endif
 
 namespace graphics {
     class graphicsDevice {
@@ -15,6 +20,7 @@ namespace graphics {
         Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
         Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;
         Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
+        Microsoft::WRL::ComPtr<D3D12MA::Allocator> allocator;
         
         d3d12CommandQueue directQueue;
         uint32_t currentFrameIndex{ 0 };
@@ -22,6 +28,10 @@ namespace graphics {
         poolDescriptorAllocator dsvHeap;
         descriptorHandle dsvHandle;
         gpuResource depthBuffer;
+
+#if defined(USE_PROFILING)
+        RENDERDOC_API_1_1_2* rdoc_api = nullptr;
+#endif
 
         void createDepthBuffer();
 
@@ -41,5 +51,10 @@ namespace graphics {
 
         const descriptorHandle& getDsvHandle() const;
         DXGI_FORMAT getDepthFormat() const;
+        
+        D3D12MA::Allocator* getAllocator() const; 
+
+        void startCapture();
+        void endCapture();
     };
 }

@@ -37,5 +37,10 @@ namespace graphics {
 
         ID3D12CommandList* getNativeList() const override;
         ID3D12GraphicsCommandList* getGraphicsCommandList() const; // For internal DX12 specific logic
+
+        // Debugging / Profiling
+        void beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name) override;
+        void endEvent() override;
+        void setMarker(uint8_t r, uint8_t g, uint8_t b, const char* name) override;
     };
 }

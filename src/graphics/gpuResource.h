@@ -1,6 +1,8 @@
 #pragma once
+#include <D3D12MemAlloc.h>
 #include <d3d12.h>
 #include <wrl.h>
+#include <string>
 
 namespace graphics {
     // =========================================
@@ -10,6 +12,7 @@ namespace graphics {
     class gpuResource {
     protected:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;
         D3D12_RESOURCE_STATES currentState;
 
     public:
@@ -26,6 +29,7 @@ namespace graphics {
         void setState(D3D12_RESOURCE_STATES newState);
         
         bool isValid() const;
+        void setName(const std::wstring& name);
     };
 
     // =========================================
@@ -36,8 +40,7 @@ namespace graphics {
         size_t bufferSize = 0;
 
     public:
-        // Encapsulates the messy CreateCommittedResource logic
-        bool create(ID3D12Device* device, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState);
+        bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState);
         
         void* map();
         void unmap();

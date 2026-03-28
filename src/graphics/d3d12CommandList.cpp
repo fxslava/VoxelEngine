@@ -1,6 +1,10 @@
 #include "graphics/d3d12CommandList.h"
 #include "graphics/gpuResource.h"
 
+#if defined(USE_PROFILING)
+    #include <pix3.h>
+#endif
+
 namespace graphics {
     bool d3d12CommandList::initialize(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, uint32_t frameCount) {
         commandAllocators.resize(frameCount);
@@ -116,5 +120,23 @@ namespace graphics {
 
     ID3D12GraphicsCommandList* d3d12CommandList::getGraphicsCommandList() const {
         return commandList.Get();
+    }
+
+    void d3d12CommandList::beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name) {
+#if defined(USE_PROFILING)
+        PIXBeginEvent(commandList.Get(), PIX_COLOR(r, g, b), name);
+#endif
+    }
+
+    void d3d12CommandList::endEvent() {
+#if defined(USE_PROFILING)
+        PIXEndEvent(commandList.Get());
+#endif
+    }
+
+    void d3d12CommandList::setMarker(uint8_t r, uint8_t g, uint8_t b, const char* name) {
+#if defined(USE_PROFILING)
+        PIXSetMarker(commandList.Get(), PIX_COLOR(r, g, b), name);
+#endif
     }
 }

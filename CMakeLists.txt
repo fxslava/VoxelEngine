@@ -87,16 +87,85 @@ source_group("Graphics\\Commands" FILES ${SOURCE_GRAPHICS_COMMANDS})
 source_group("Graphics\\Pipeline" FILES ${SOURCE_GRAPHICS_PIPELINE})
 source_group("Graphics\\Memory" FILES ${SOURCE_GRAPHICS_MEMORY})
 
+# =========================================
+# Package Management (FetchContent)
+# =========================================
+include(FetchContent)
+
+FetchContent_Declare(
+    D3D12MemoryAllocator
+    GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator.git
+    GIT_TAG        v2.0.1
+)
+FetchContent_MakeAvailable(D3D12MemoryAllocator)
+
+# =========================================
+# Profiling Options
+# =========================================
+option(ENABLE_PROFILING "Enable GPU Profiling Markers (PIX/RenderDoc)" ON)
+
+if(ENABLE_PROFILING)
+    message(STATUS "GPU Profiling is ENABLED")
+    
+    FetchContent_Declare(
+        WinPixEventRuntime
+        URL https://www.nuget.org/api/v2/package/WinPixEventRuntime/1.0.240308001
+    )
+    FetchContent_MakeAvailable(WinPixEventRuntime)
+
+    set(RENDERDOC_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/renderdoc")
+    set(RENDERDOC_HEADER "${RENDERDOC_API_DIR}/renderdoc_app.h")
+
+    if(NOT EXISTS "${RENDERDOC_HEADER}")
+        message(STATUS "Downloading renderdoc_app.h from GitHub...")
+        file(MAKE_DIRECTORY "${RENDERDOC_API_DIR}")
+        file(DOWNLOAD 
+            "https://raw.githubusercontent.com/baldurk/renderdoc/v1.x/renderdoc/api/app/renderdoc_app.h" 
+            "${RENDERDOC_HEADER}"
+            SHOW_PROGRESS
+            STATUS DOWNLOAD_STATUS
+        )
+        list(GET DOWNLOAD_STATUS 0 STATUS_CODE)
+        if(NOT STATUS_CODE EQUAL 0)
+            message(FATAL_ERROR "Failed to download renderdoc_app.h")
+        endif()
+    endif()
+
+else()
+    message(STATUS "GPU Profiling is DISABLED")
+endif()
+
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
 add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES})
 
-target_include_directories(${PROJECT_NAME} PRIVATE src)
+target_include_directories(${PROJECT_NAME} PRIVATE 
+    src
+    ${d3d12memoryallocator_SOURCE_DIR}/include
+)
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
     d3d12.lib dxgi.lib d3dcompiler.lib dxguid.lib
+    D3D12MemoryAllocator
 )
+
+if(ENABLE_PROFILING)
+    target_include_directories(${PROJECT_NAME} PRIVATE 
+        ${winpixeventruntime_SOURCE_DIR}/Include/WinPixEventRuntime
+    )
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        ${winpixeventruntime_SOURCE_DIR}/bin/x64/WinPixEventRuntime.lib
+    )
+    target_compile_definitions(${PROJECT_NAME} PRIVATE USE_PROFILING)
+
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${winpixeventruntime_SOURCE_DIR}/bin/x64/WinPixEventRuntime.dll"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/WinPixEventRuntime.dll"
+        COMMENT "Copying WinPixEventRuntime.dll to output directory..."
+    )
+endif()
 
 # ---------------------------------------------------------------------------
 # MSVC Compiler & Linker Settings

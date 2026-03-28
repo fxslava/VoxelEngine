@@ -67,9 +67,10 @@ namespace graphics {
         const size_t vBufferSize = sizeof(cubeVertices);
         const size_t iBufferSize = sizeof(cubeIndices);
 
-        if (!vertexBuffer.create(device.getNativeDevice(), vBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+        if (!vertexBuffer.create(device.getAllocator(), vBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
             throw std::runtime_error("Failed to create vertex buffer.");
         }
+        vertexBuffer.setName(L"Cube_VertexBuffer");
         memcpy(vertexBuffer.map(), cubeVertices, vBufferSize);
         vertexBuffer.unmap();
 
@@ -77,9 +78,10 @@ namespace graphics {
         vertexBufferView.StrideInBytes = sizeof(vertex);
         vertexBufferView.SizeInBytes = static_cast<UINT>(vBufferSize);
 
-        if (!indexBuffer.create(device.getNativeDevice(), iBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+        if (!indexBuffer.create(device.getAllocator(), iBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
             throw std::runtime_error("Failed to create index buffer.");
         }
+        indexBuffer.setName(L"Cube_IndexBuffer");
         memcpy(indexBuffer.map(), cubeIndices, iBufferSize);
         indexBuffer.unmap();
 
@@ -161,6 +163,12 @@ namespace graphics {
     }
 
     bool dx12Renderer::render() {
+        bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        
+        if (isCaptureRequested) {
+            device.startCapture();
+        }
+
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
@@ -183,6 +191,7 @@ namespace graphics {
         memcpy(cbvAlloc.cpuAddress, &transposedMvp, sizeof(DirectX::XMMATRIX));
 
         mainList.reset(frameIndex);
+        
         mainList.setPipelineState(pipelineState.Get());
         mainList.setGraphicsRootSignature(rootSignature.Get());
         mainList.setViewport(viewport);
@@ -190,26 +199,41 @@ namespace graphics {
 
         mainList.transitionBarrier(&renderTargets[frameIndex], D3D12_RESOURCE_STATE_RENDER_TARGET);
 
+        descriptorHandle dsvHandle = device.getDsvHandle();
+
+        mainList.beginEvent(50, 100, 200, "Clear Passes");
+        
         const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
         mainList.clearRenderTarget(rtvHandles[frameIndex], clearColor);
-        
-        descriptorHandle dsvHandle = device.getDsvHandle();
         mainList.clearDepthStencil(dsvHandle, 1.0f, 0);
-        mainList.setRenderTarget(rtvHandles[frameIndex], &dsvHandle);
+        
+        mainList.endEvent();
 
+        mainList.beginEvent(50, 200, 50, "Render Geometry");
+
+        mainList.setRenderTarget(rtvHandles[frameIndex], &dsvHandle);
         mainList.setGraphicsRootConstantBufferView(0, cbvAlloc.gpuAddress);
         mainList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         
         mainList.setVertexBuffers(0, 1, &vertexBufferView);
         mainList.setIndexBuffer(&indexBufferView);
         
+        mainList.setMarker(255, 255, 0, "Draw Cube");
         mainList.drawIndexedInstanced(36, 1, 0, 0, 0);
+
+        mainList.endEvent();
 
         mainList.transitionBarrier(&renderTargets[frameIndex], D3D12_RESOURCE_STATE_PRESENT);
         mainList.close();
         device.getMainQueue()->executeCommandList(&mainList);
 
-        return device.present();
+        bool presentResult = device.present();
+
+        if (isCaptureRequested) {
+            device.endCapture();
+        }
+
+        return presentResult;
     }
 
     void dx12Renderer::destroy() {

@@ -9,18 +9,21 @@ namespace graphics {
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
         heapDesc.NumDescriptors = capacity;
         heapDesc.Type = type;
+        // Flags must be NONE for RTV/DSV heaps
         heapDesc.Flags = isShaderVisible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 
         if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)))) {
             return false;
         }
 
+        // Get hardware-specific increment size for this descriptor type
         descriptorSize = device->GetDescriptorHandleIncrementSize(type);
 
-        // Populate the free list with all available indices
+        // Fill free list linearly for predictable allocations (0, 1, 2...)
+        freeIndices.clear();
         freeIndices.reserve(capacity);
-        for (uint32_t i = capacity; i > 0; --i) {
-            freeIndices.push_back(i - 1);
+        for (int i = capacity - 1; i >= 0; --i) {
+            freeIndices.push_back(i);
         }
 
         return true;
@@ -28,37 +31,37 @@ namespace graphics {
 
     descriptorHandle poolDescriptorAllocator::allocate() {
         if (freeIndices.empty()) {
-            throw std::runtime_error("Pool descriptor heap out of memory!");
+            throw std::runtime_error("Descriptor Pool Overflow!");
         }
 
-        // Pop the last available index (O(1) operation)
-        uint32_t allocatedIndex = freeIndices.back();
+        uint32_t index = freeIndices.back();
         freeIndices.pop_back();
 
         descriptorHandle handle;
-        handle.index = allocatedIndex;
+        handle.index = index;
         
-        handle.cpuHandle = heap->GetCPUDescriptorHandleForHeapStart();
-        handle.cpuHandle.ptr += static_cast<SIZE_T>(allocatedIndex) * descriptorSize;
+        // SECURE CALCULATION: Never modify the handle returned by D3D12 directly
+        // We take the base address and add the offset
+        SIZE_T cpuPtr = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+        handle.cpuHandle.ptr = cpuPtr + (static_cast<SIZE_T>(index) * descriptorSize);
 
         if (isShaderVisible) {
-            handle.gpuHandle = heap->GetGPUDescriptorHandleForHeapStart();
-            handle.gpuHandle.ptr += static_cast<UINT64>(allocatedIndex) * descriptorSize;
+            UINT64 gpuPtr = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+            handle.gpuHandle.ptr = gpuPtr + (static_cast<UINT64>(index) * descriptorSize);
+        } else {
+            handle.gpuHandle.ptr = 0;
         }
 
         return handle;
     }
 
     void poolDescriptorAllocator::free(const descriptorHandle& handle) {
-        if (!handle.isValid() || handle.index >= capacity) {
-            return; // Ignore invalid handles
+        // Prevent double-free or out-of-bounds corruption
+        if (handle.index >= capacity || handle.cpuHandle.ptr == 0) {
+            return;
         }
 
-        // Return the index to the pool
+        // Return index to pool
         freeIndices.push_back(handle.index);
-    }
-
-    ID3D12DescriptorHeap* poolDescriptorAllocator::getHeap() const {
-        return heap.Get();
     }
 }

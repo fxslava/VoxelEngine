@@ -4,10 +4,6 @@
 namespace graphics {
 
     void graphicsDevice::createDepthBuffer() {
-        if (!dsvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)) {
-            throw std::runtime_error("Failed to initialize DSV heap in device.");
-        }
-
         D3D12_CLEAR_VALUE optimizedClearValue = {};
         optimizedClearValue.Format = DXGI_FORMAT_D32_FLOAT;
         optimizedClearValue.DepthStencil.Depth = 1.0f;
@@ -28,7 +24,8 @@ namespace graphics {
         allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
 
         Microsoft::WRL::ComPtr<ID3D12Resource> rawDepthBuffer;
-        Microsoft::WRL::ComPtr<D3D12MA::Allocation> depthAllocation;
+
+        depthAllocation.Reset();
 
         if (FAILED(allocator->CreateResource(
             &allocDesc,
@@ -46,6 +43,10 @@ namespace graphics {
         dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
         dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
+
+        if (dsvHandle.cpuHandle.ptr != 0) {
+            dsvHeap.free(dsvHandle);
+        }
 
         dsvHandle = dsvHeap.allocate();
         d3dDevice->CreateDepthStencilView(depthBuffer.getNative(), &dsvDesc, dsvHandle.cpuHandle);
@@ -86,6 +87,10 @@ namespace graphics {
 
         if (FAILED(D3D12MA::CreateAllocator(&allocatorDesc, &allocator))) {
             throw std::runtime_error("Failed to initialize D3D12MA.");
+        }
+
+        if (!dsvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)) {
+            throw std::runtime_error("Failed to initialize DSV heap.");
         }
 
         if (!directQueue.initialize(d3dDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT)) return false;

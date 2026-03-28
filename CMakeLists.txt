@@ -65,6 +65,8 @@ set(SOURCE_GRAPHICS_MEMORY
     src/graphics/linearDescriptorAllocator.cpp
     src/graphics/dynamicBufferManager.h
     src/graphics/dynamicBufferManager.cpp
+    src/graphics/stagingManager.h
+    src/graphics/stagingManager.cpp
 )
 
 # Combine all sources for the target

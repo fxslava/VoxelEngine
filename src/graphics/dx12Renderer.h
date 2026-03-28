@@ -1,6 +1,6 @@
 #pragma once
 #include "core/iRenderer.h"
-#include "graphics/graphicsDevice.h" // <--- Our new hardware abstraction
+#include "graphics/graphicsDevice.h" 
 #include "graphics/poolDescriptorAllocator.h"
 #include "graphics/d3d12CommandList.h"
 #include "graphics/shaderSystem.h"
@@ -9,6 +9,8 @@
 #include "graphics/shaderReflector.h"
 #include "graphics/dynamicBufferManager.h"
 #include "graphics/gpuResource.h"
+#include "graphics/stagingManager.h" // <--- Include the new Staging Manager
+
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <DirectXMath.h>
@@ -22,8 +24,8 @@ namespace graphics {
 
     class dx12Renderer : public core::iRenderer {
     private:
-        // The engine's core hardware wrapper
         graphicsDevice device;
+        stagingManager stager; // <--- Add the Staging Manager instance
         
         d3d12CommandList mainList;
         

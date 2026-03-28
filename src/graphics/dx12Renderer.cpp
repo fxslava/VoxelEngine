@@ -67,23 +67,31 @@ namespace graphics {
         const size_t vBufferSize = sizeof(cubeVertices);
         const size_t iBufferSize = sizeof(cubeIndices);
 
-        if (!vertexBuffer.create(device.getAllocator(), vBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+        // 1. Create buffers in fast DEFAULT memory (VRAM).
+        // Initial state is COMMON. The GPU will implicitly promote it to COPY_DEST during the staging copy,
+        // and then to VERTEX_AND_CONSTANT_BUFFER during the first draw call.
+        if (!vertexBuffer.create(device.getAllocator(), vBufferSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)) {
             throw std::runtime_error("Failed to create vertex buffer.");
         }
         vertexBuffer.setName(L"Cube_VertexBuffer");
-        memcpy(vertexBuffer.map(), cubeVertices, vBufferSize);
-        vertexBuffer.unmap();
 
-        vertexBufferView.BufferLocation = vertexBuffer.getGpuAddress();
-        vertexBufferView.StrideInBytes = sizeof(vertex);
-        vertexBufferView.SizeInBytes = static_cast<UINT>(vBufferSize);
-
-        if (!indexBuffer.create(device.getAllocator(), iBufferSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+        if (!indexBuffer.create(device.getAllocator(), iBufferSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)) {
             throw std::runtime_error("Failed to create index buffer.");
         }
         indexBuffer.setName(L"Cube_IndexBuffer");
-        memcpy(indexBuffer.map(), cubeIndices, iBufferSize);
-        indexBuffer.unmap();
+
+        // 2. Upload geometry data using the Staging Manager. 
+        // This copies data into a CPU-visible UPLOAD pool and records a GPU copy command.
+        stager.uploadBuffer(&vertexBuffer, cubeVertices, vBufferSize);
+        stager.uploadBuffer(&indexBuffer, cubeIndices, iBufferSize);
+
+        // 3. Submit the copy commands to the GPU and block the CPU until finished.
+        stager.submitAndWait();
+
+        // 4. Setup the views for the pipeline
+        vertexBufferView.BufferLocation = vertexBuffer.getGpuAddress();
+        vertexBufferView.StrideInBytes = sizeof(vertex);
+        vertexBufferView.SizeInBytes = static_cast<UINT>(vBufferSize);
 
         indexBufferView.BufferLocation = indexBuffer.getGpuAddress();
         indexBufferView.Format = DXGI_FORMAT_R16_UINT;
@@ -96,46 +104,39 @@ namespace graphics {
         settings.height = height;
         settings.vsync = true;
         settings.frameCount = 2; 
-        settings.fullscreen = false;
 
-        if (!device.initialize(hwnd, settings)) {
-            throw std::runtime_error("Failed to initialize Graphics Device.");
-        }
+        if (!device.initialize(hwnd, settings)) throw std::runtime_error("Device failed");
+        if (!stager.initialize(&device)) throw std::runtime_error("Stager failed");
 
         ID3D12Device* nativeDevice = device.getNativeDevice();
         uint32_t frameCount = settings.frameCount;
 
+        // UPDATED: Initialize dynamic buffers with the central D3D12MA Allocator
+        if (!dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024)) {
+            throw std::runtime_error("DynamicBuffer failed");
+        }
+
+        // Setup SwapChain resources
         rtvHandles.resize(frameCount);
         renderTargets.resize(frameCount);
-
-        if (!rtvHeap.initialize(nativeDevice, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount, false)) {
-            throw std::runtime_error("Failed to initialize RTV descriptor pool.");
-        }
+        rtvHeap.initialize(nativeDevice, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount, false);
 
         for (uint32_t i = 0; i < frameCount; i++) {
             Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
             device.getSwapChain()->GetBuffer(i, IID_PPV_ARGS(&backBuffer));
-            
             renderTargets[i].attach(backBuffer, D3D12_RESOURCE_STATE_PRESENT);
             rtvHandles[i] = rtvHeap.allocate();
             nativeDevice->CreateRenderTargetView(renderTargets[i].getNative(), nullptr, rtvHandles[i].cpuHandle);
         }
 
-        if (!mainList.initialize(nativeDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, frameCount)) {
-            throw std::runtime_error("Failed to initialize command list.");
-        }
-
-        if (!dynamicBuffers.initialize(nativeDevice, frameCount, 1024 * 1024)) {
-            throw std::runtime_error("Failed to initialize dynamic buffer manager.");
-        }
-
-        viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
-        scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+        mainList.initialize(nativeDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, frameCount);
+        viewport = { 0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f };
+        scissorRect = { 0, 0, (LONG)width, (LONG)height };
 
         createPipeline();
-        createGeometry();
+        createGeometry(); // Internal submitAndWait + flush inside
         
-        device.flush();
+        device.flush(); // Final insurance
     }
 
     void dx12Renderer::resize(int width, int height) {
@@ -238,6 +239,7 @@ namespace graphics {
 
     void dx12Renderer::destroy() {
         device.flush(); 
+        stager.destroy();
         dynamicBuffers.destroy();
         for (size_t i = 0; i < rtvHandles.size(); i++) {
             rtvHeap.free(rtvHandles[i]);

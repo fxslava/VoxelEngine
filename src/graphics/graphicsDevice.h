@@ -21,6 +21,7 @@ namespace graphics {
         Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;
         Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
         Microsoft::WRL::ComPtr<D3D12MA::Allocator> allocator;
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> depthAllocation;
         
         d3d12CommandQueue directQueue;
         uint32_t currentFrameIndex{ 0 };

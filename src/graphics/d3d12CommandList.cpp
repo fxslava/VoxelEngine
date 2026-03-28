@@ -67,11 +67,13 @@ namespace graphics {
     }
 
     void d3d12CommandList::setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle) {
-        D3D12_CPU_DESCRIPTOR_HANDLE* pDsv = nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE dsvHandleRaw = {};
         if (dsvHandle) {
-            pDsv = const_cast<D3D12_CPU_DESCRIPTOR_HANDLE*>(&dsvHandle->cpuHandle);
+            dsvHandleRaw = dsvHandle->cpuHandle;
+            commandList->OMSetRenderTargets(1, &rtvHandle.cpuHandle, FALSE, &dsvHandleRaw);
+        } else {
+            commandList->OMSetRenderTargets(1, &rtvHandle.cpuHandle, FALSE, nullptr);
         }
-        commandList->OMSetRenderTargets(1, &rtvHandle.cpuHandle, FALSE, pDsv);
     }
 
 	void d3d12CommandList::setPipelineState(ID3D12PipelineState* pso) {

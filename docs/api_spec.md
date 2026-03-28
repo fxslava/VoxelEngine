@@ -1,10 +1,15 @@
 # DX12 Engine API Specification
 
-**Current Version:** `v0.2.0`
+**Current Version:** `v0.3.0`
 **Date:** March 2026
 
 ## Revision History (Changelog)
 
+* **`v0.3.0`** - *3D Geometry, Resize & Stability*
+    * **[NEW]** Implemented SwapChain resizing logic (`resize` methods in `graphicsDevice` and `iRenderer`).
+    * **[NEW]** Added Device Lost (TDR) recovery protocol; `present()` and `render()` now return `bool` to signal `DXGI_ERROR_DEVICE_REMOVED`.
+    * **[NEW]** Added Index Buffer support (`setIndexBuffer`, `drawIndexedInstanced`) to the Command Module.
+    * **[NEW]** Upgraded geometry pipeline to support 3D MVP matrix streaming and indexed rendering (3D Cube).
 * **`v0.2.0`** - *Hardware Abstraction & Depth Buffer*
     * Extracted `graphicsDevice` to encapsulate Device, DXGI Factory, SwapChain, and Main Queue.
     * Introduced `graphicsSettings` for window and render configuration (resolution, VSync, double/triple buffering).
@@ -24,11 +29,13 @@
 *(Handles OS interactions and the high-level application loop)*
 
 * **`core::window`**
-    * `initialize(...)`: Creates a Win32 window.
-    * `run(iRenderer* renderer)`: Message pump and render loop execution.
+    * `initialize(...)`: Creates a Win32 window **[NEW]** and binds the object instance for message routing (`GWLP_USERDATA`).
+    * `run(iRenderer* renderer)`: Message pump and render loop execution **[NEW]** with built-in Device Lost recovery trigger.
     * `getHandle()`: Returns `HWND`.
 * **`core::iRenderer`**
-    * Abstract interface for graphics backends (`initialize`, `render`, `destroy`).
+    * Abstract interface for graphics backends (`initialize`, `destroy`).
+    * **[NEW]** `bool render()`: Returns `false` if the device is lost.
+    * **[NEW]** `void resize(int width, int height)`: Rebuilds render targets and viewports upon window resize.
 
 ## 2. Device Module
 *(Encapsulates hardware initialization, swapchain, and core rendering surfaces)*
@@ -38,7 +45,8 @@
 * **`graphics::graphicsDevice`**
     * Core hardware wrapper ensuring Single Responsibility (owns DXGI Factory, ID3D12Device, SwapChain, and Main Queue).
     * `initialize(HWND, const graphicsSettings&)`: Bootstraps DX12, enables debug layers, creates SwapChain and Depth Buffer.
-    * `present()`: Submits the frame to the screen and swaps buffers.
+    * **[NEW]** `bool present()`: Submits the frame to the screen. Returns `false` on `DXGI_ERROR_DEVICE_REMOVED`.
+    * **[NEW]** `void resize(int width, int height)`: Safely resizes the DXGI SwapChain and rebuilds the Depth Buffer.
     * `flush()`: Synchronously flushes the main GPU queue.
     * *Getters*: `getNativeDevice()`, `getSwapChain()`, `getMainQueue()`, `getFrameIndex()`.
     * *Depth Getters*: `getDsvHandle()`, `getDepthFormat()` (Exposes Depth-Stencil properties safely to the renderer).
@@ -52,10 +60,12 @@
     * `flush()`: Blocks CPU until all previous GPU commands are complete.
 * **`graphics::d3d12CommandList`**
     * `reset(uint32_t frameIndex)`, `close()`: Manages recording state.
-    * `transitionBarrier(gpuResource* resource, D3D12_RESOURCE_STATES stateAfter)`: Smart barrier that tracks resource states automatically.
+    * `transitionBarrier(...)`: Smart barrier that tracks resource states automatically.
     * `clearRenderTarget(...)`, `clearDepthStencil(...)`.
-    * `setRenderTarget(const descriptorHandle& rtv, const descriptorHandle* dsv)`: Binds Render Target and optional Depth Stencil View.
+    * `setRenderTarget(...)`: Binds Render Target and optional Depth Stencil View.
     * `setGraphicsRootConstantBufferView(...)`, `setVertexBuffers(...)`, `drawInstanced(...)`.
+    * **[NEW]** `setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view)`: Binds an index buffer to the Input Assembler.
+    * **[NEW]** `drawIndexedInstanced(...)`: Issues an indexed draw call.
 
 ## 4. Resource & Memory Module
 *(Manages GPU memory, states, and data streaming)*

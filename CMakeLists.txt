@@ -47,6 +47,7 @@ set(SOURCE_GRAPHICS_BASE
     src/graphics/renderGraph/renderGraph.h
     src/graphics/renderGraph/renderGraph.cpp
     src/graphics/textureDesc.h
+    src/graphics/bufferDesc.h
     src/graphics/renderTargetManager.h
     src/graphics/renderTargetManager.cpp
     src/graphics/staticMesh.h

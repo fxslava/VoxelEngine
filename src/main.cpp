@@ -1,10 +1,10 @@
 #include <windows.h>
 #include "core/window.h"
-#include "graphics/dx12Renderer.h"
+#include "renderer/dx12Renderer.h"
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     core::window appWindow;
-    graphics::dx12Renderer renderer;
+    renderer::dx12Renderer renderer;
 
     const int width = 1280;
     const int height = 720;

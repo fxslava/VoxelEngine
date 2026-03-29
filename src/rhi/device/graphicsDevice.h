@@ -1,0 +1,65 @@
+#pragma once
+#include "rhi/device/graphicsSettings.h"
+#include "rhi/device/d3d12CommandQueue.h"
+#include "rhi/memory/poolDescriptorAllocator.h"
+#include "rhi/memory/bindlessRegistry.h"
+#include "rhi/resources/gpuResource.h"
+#include "rhi/resources/gpuTexture.h"
+#include <D3D12MemAlloc.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl.h>
+
+#if defined(USE_PROFILING)
+#include "../external/renderdoc/renderdoc_app.h"
+#endif
+
+namespace rhi {
+    class graphicsDevice {
+    private:
+        graphicsSettings settings;
+        
+        Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
+        Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;
+        Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
+        Microsoft::WRL::ComPtr<D3D12MA::Allocator> allocator;
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> depthAllocation;
+        
+        d3d12CommandQueue directQueue;
+        uint32_t currentFrameIndex{ 0 };
+
+        bindlessRegistry globalRegistry;
+        poolDescriptorAllocator dsvHeap;
+        descriptorHandle dsvHandle;
+        gpuTexture depthBuffer;
+
+#if defined(USE_PROFILING)
+        RENDERDOC_API_1_1_2* rdoc_api = nullptr;
+#endif
+
+        void createDepthBuffer();
+
+    public:
+        bool initialize(HWND hwnd, const graphicsSettings& initialSettings);
+        void destroy();
+
+        bool present();
+        void flush();
+        void resize(int width, int height);
+        
+        ID3D12Device* getNativeDevice() const;
+        IDXGISwapChain3* getSwapChain() const;
+        d3d12CommandQueue* getMainQueue();
+        uint32_t getFrameIndex() const;
+        const graphicsSettings& getSettings() const;
+
+        const descriptorHandle& getDsvHandle() const;
+        DXGI_FORMAT getDepthFormat() const;
+        
+        D3D12MA::Allocator* getAllocator() const; 
+        bindlessRegistry* getRegistry() { return &globalRegistry; }
+
+        void startCapture();
+        void endCapture();
+    };
+}

@@ -1,0 +1,33 @@
+#pragma once
+#include "renderer/graph/rgHandle.h"
+#include "rhi/resources/gpuResource.h"
+#include "renderer/memory/textureDesc.h"
+#include "renderer/memory/bufferDesc.h"
+#include <string>
+#include <dxgiformat.h>
+
+namespace renderer {
+    using namespace rhi;
+
+    class rgBuilder {
+    public:
+        virtual ~rgBuilder() = default;
+
+        virtual rgResourceHandle createTexture(const std::string& name, const textureDesc& desc) = 0;
+        virtual rgResourceHandle createBuffer(const std::string& name, const bufferDesc& desc) = 0;
+        virtual rgResourceHandle importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) = 0;
+        virtual rgResourceHandle getTexture(const std::string& name) = 0;
+        virtual rgResourceHandle getBuffer(const std::string& name) = 0;
+
+        virtual void read(rgResourceHandle handle) = 0;
+        virtual void writeRenderTarget(rgResourceHandle handle) = 0;
+        virtual void writeDepthStencil(rgResourceHandle handle) = 0;
+        virtual void writeCopyDest(rgResourceHandle handle) = 0;
+        virtual void readCopySrc(rgResourceHandle handle) = 0;
+        virtual void setPresentState(rgResourceHandle handle) = 0; 
+
+        virtual void readCompute(rgResourceHandle handle) = 0;
+        virtual void writeCompute(rgResourceHandle handle) = 0;
+    };
+
+}

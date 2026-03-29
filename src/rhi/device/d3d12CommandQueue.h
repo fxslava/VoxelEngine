@@ -1,0 +1,26 @@
+#pragma once
+#include "d3d12CommandList.h"
+#include "core/dxHelper.h"
+
+namespace rhi {
+    class d3d12CommandQueue {
+    private:
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        
+        HANDLE fenceEvent{ nullptr };
+        uint64_t currentFenceValue{ 0 };
+
+    public:
+        ~d3d12CommandQueue();
+
+        bool initialize(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type);
+
+        void executeCommandList(d3d12CommandList* commandList);
+        uint64_t signal();
+        void waitForFenceValue(uint64_t fenceValue);
+        void flush();
+
+        ID3D12CommandQueue* getNativeQueue() const;
+    };
+}

@@ -10,7 +10,7 @@ if(CMAKE_CONFIGURATION_TYPES)
 endif()
 
 # ---------------------------------------------------------------------------
-# Source Files Definition (Organized by modules)
+# Source Files Definition (Organized by Architectural Layers)
 # ---------------------------------------------------------------------------
 
 # Main Entry
@@ -18,85 +18,64 @@ set(SOURCE_ROOT
     src/main.cpp
 )
 
-# Core Module (Windowing, Interfaces)
+# --- CORE LAYER ---
 set(SOURCE_CORE
-    src/core/window.h
-    src/core/window.cpp
-    src/core/iRenderer.h
-    src/core/dxHelper.h
-    src/core/debugVariable.h
-    src/core/debugRegistry.h
-    src/core/debugRegistry.cpp
-    src/core/transform.h
-    src/core/camera.h
+    src/core/window.h src/core/window.cpp
+    src/core/iRenderer.h src/core/dxHelper.h
+    src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
+    src/core/transform.h src/core/camera.h
 )
 
-# Graphics Module - Hardware & Core Systems
-set(SOURCE_GRAPHICS_BASE
-    src/graphics/graphicsDevice.h
-    src/graphics/graphicsDevice.cpp
-    src/graphics/graphicsSettings.h
-    src/graphics/gpuResource.h
-    src/graphics/gpuResource.cpp
-    src/graphics/gpuTexture.h
-    src/graphics/gpuTexture.cpp
-    src/graphics/dx12Renderer.h
-    src/graphics/dx12Renderer.cpp
-    src/graphics/renderGraph/rgBuilder.h
-    src/graphics/renderGraph/rgHandle.h
-    src/graphics/renderGraph/renderGraph.h
-    src/graphics/renderGraph/renderGraph.cpp
-    src/graphics/textureDesc.h
-    src/graphics/bufferDesc.h
-    src/graphics/renderTargetManager.h
-    src/graphics/renderTargetManager.cpp
-    src/graphics/staticMesh.h
-    src/graphics/staticMesh.cpp
-    src/graphics/bindlessRegistry.h
-    src/graphics/bindlessRegistry.cpp
+# --- RHI LAYER (Render Hardware Interface) ---
+set(SOURCE_RHI_DEVICE
+    src/rhi/device/graphicsDevice.h src/rhi/device/graphicsDevice.cpp
+    src/rhi/device/graphicsSettings.h
+    src/rhi/device/d3d12CommandQueue.h src/rhi/device/d3d12CommandQueue.cpp
+    src/rhi/device/d3d12CommandList.h src/rhi/device/d3d12CommandList.cpp
 )
 
-# Graphics Module - Command Management
-set(SOURCE_GRAPHICS_COMMANDS
-    src/graphics/commandInterfaces.h
-    src/graphics/d3d12CommandQueue.h
-    src/graphics/d3d12CommandQueue.cpp
-    src/graphics/d3d12CommandList.h
-    src/graphics/d3d12CommandList.cpp
+set(SOURCE_RHI_MEMORY
+    src/rhi/memory/poolDescriptorAllocator.h src/rhi/memory/poolDescriptorAllocator.cpp
+    src/rhi/memory/linearDescriptorAllocator.h src/rhi/memory/linearDescriptorAllocator.cpp
+    src/rhi/memory/dynamicBufferManager.h src/rhi/memory/dynamicBufferManager.cpp
+    src/rhi/memory/stagingManager.h src/rhi/memory/stagingManager.cpp
+    src/rhi/memory/bindlessRegistry.h src/rhi/memory/bindlessRegistry.cpp
 )
 
-# Graphics Module - Pipeline & Shaders
-set(SOURCE_GRAPHICS_PIPELINE
-    src/graphics/shaderSystem.h
-    src/graphics/shaderSystem.cpp
-    src/graphics/psoSystem.h
-    src/graphics/psoSystem.cpp
-    src/graphics/rootSignatureBuilder.h
-    src/graphics/rootSignatureBuilder.cpp
-    src/graphics/shaderReflector.h
-    src/graphics/shaderReflector.cpp
+set(SOURCE_RHI_PIPELINE
+    src/rhi/pipeline/shaderSystem.h src/rhi/pipeline/shaderSystem.cpp
+    src/rhi/pipeline/psoSystem.h src/rhi/pipeline/psoSystem.cpp
+    src/rhi/pipeline/rootSignatureBuilder.h src/rhi/pipeline/rootSignatureBuilder.cpp
+    src/rhi/pipeline/shaderReflector.h src/rhi/pipeline/shaderReflector.cpp
 )
 
-# Graphics Module - Memory & Descriptors
-set(SOURCE_GRAPHICS_MEMORY
-    src/graphics/poolDescriptorAllocator.h
-    src/graphics/poolDescriptorAllocator.cpp
-    src/graphics/linearDescriptorAllocator.h
-    src/graphics/linearDescriptorAllocator.cpp
-    src/graphics/dynamicBufferManager.h
-    src/graphics/dynamicBufferManager.cpp
-    src/graphics/stagingManager.h
-    src/graphics/stagingManager.cpp
+set(SOURCE_RHI_RESOURCES
+    src/rhi/resources/gpuResource.h src/rhi/resources/gpuResource.cpp
+    src/rhi/resources/gpuTexture.h src/rhi/resources/gpuTexture.cpp
+    src/rhi/resources/gpuResource.h src/rhi/resources/gpuResource.cpp
+)
+
+# --- RENDERER LAYER (High-level Pipeline) ---
+set(SOURCE_RENDERER
+    src/renderer/graph/rgBuilder.h
+    src/renderer/graph/rgHandle.h
+    src/renderer/graph/renderGraph.h src/renderer/graph/renderGraph.cpp
+    
+    src/renderer/memory/textureDesc.h
+    src/renderer/memory/bufferDesc.h
+    src/renderer/memory/renderTargetManager.h src/renderer/memory/renderTargetManager.cpp
+    
+    src/renderer/mesh/staticMesh.h src/renderer/mesh/staticMesh.cpp
+    
+    src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
 )
 
 # Combine all sources for the target
 set(ALL_SOURCES 
     ${SOURCE_ROOT}
     ${SOURCE_CORE}
-    ${SOURCE_GRAPHICS_BASE}
-    ${SOURCE_GRAPHICS_COMMANDS}
-    ${SOURCE_GRAPHICS_PIPELINE}
-    ${SOURCE_GRAPHICS_MEMORY}
+    ${SOURCE_RHI_DEVICE} ${SOURCE_RHI_MEMORY} ${SOURCE_RHI_PIPELINE} ${SOURCE_RHI_RESOURCES}
+    ${SOURCE_RENDERER}
 )
 
 # ---------------------------------------------------------------------------
@@ -104,10 +83,11 @@ set(ALL_SOURCES
 # ---------------------------------------------------------------------------
 source_group("Root" FILES ${SOURCE_ROOT})
 source_group("Core" FILES ${SOURCE_CORE})
-source_group("Graphics\\Base" FILES ${SOURCE_GRAPHICS_BASE})
-source_group("Graphics\\Commands" FILES ${SOURCE_GRAPHICS_COMMANDS})
-source_group("Graphics\\Pipeline" FILES ${SOURCE_GRAPHICS_PIPELINE})
-source_group("Graphics\\Memory" FILES ${SOURCE_GRAPHICS_MEMORY})
+source_group("RHI\\Device" FILES ${SOURCE_RHI_DEVICE})
+source_group("RHI\\Memory" FILES ${SOURCE_RHI_MEMORY})
+source_group("RHI\\Pipeline" FILES ${SOURCE_RHI_PIPELINE})
+source_group("RHI\\Resources" FILES ${SOURCE_RHI_RESOURCES})
+source_group("Renderer" FILES ${SOURCE_RENDERER})
 
 # =========================================
 # Package Management (FetchContent)

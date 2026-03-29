@@ -1,4 +1,5 @@
 #include "graphics/gpuResource.h"
+#include "core/dxHelper.h"
 
 namespace graphics {
     // --- gpuResource ---
@@ -14,12 +15,14 @@ namespace graphics {
     void gpuResource::setState(D3D12_RESOURCE_STATES newState) { currentState = newState; }
     bool gpuResource::isValid() const { return resource != nullptr; }
 
-    void gpuResource::setName(const std::wstring& name) {
+    void gpuResource::setName(const std::string& name) {
         if (resource) {
-            resource->SetName(name.c_str());
+            std::wstring wName = core::stringToWstring(name);
+            resource->SetName(wName.c_str());
         }
         if (allocation) {
-            allocation->SetName(name.c_str());
+            std::wstring wName = core::stringToWstring(name);
+            allocation->SetName(wName.c_str());
         }
     }
 

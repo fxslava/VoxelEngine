@@ -8,7 +8,7 @@ namespace graphics {
          if (!depthBuffer.createDepth(allocator.Get(), settings.width, settings.height, DXGI_FORMAT_D32_FLOAT)) {
              throw std::runtime_error("Failed to create depth texture.");
          }
-         depthBuffer.setName(L"Main_DepthStencil_Texture");
+         depthBuffer.setName("Main_DepthStencil_Texture");
 
          D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
          dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;

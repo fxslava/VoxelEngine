@@ -6,17 +6,16 @@ namespace graphics {
 
     renderGraph::renderGraph() : builder(this), context(this) {}
 
-    void renderGraph::initialize(graphicsDevice* dev) {
+    void renderGraph::initialize(graphicsDevice* dev, renderTargetManager* manager) {
         device = dev;
+        rtManager = manager;
     }
 
-    rgResourceHandle renderGraph::BuilderImpl::createTexture(const std::string& name, uint32_t width, uint32_t height, DXGI_FORMAT format) {
+    rgResourceHandle renderGraph::BuilderImpl::createTexture(const std::string& name, const textureDesc& desc) {
         uint32_t id = static_cast<uint32_t>(graph->resources.size());
         VirtualResource res;
         res.name = name;
-        res.width = width;
-        res.height = height;
-        res.format = format;
+        res.desc = desc; // ????????? ??????? ????????
         res.isImported = false;
         graph->resources.push_back(std::move(res));
         return rgResourceHandle(id);
@@ -65,18 +64,12 @@ namespace graphics {
     }
 
     void renderGraph::compile() {
-        if (!device) throw std::runtime_error("RenderGraph not initialized with device");
+        if (!device || !rtManager) throw std::runtime_error("RenderGraph not fully initialized");
 
         for (auto& res : resources) {
-            if (!res.isImported && !res.managedTexture) {
-                res.managedTexture = std::make_unique<gpuTexture>();
-                res.managedTexture->createTexture2D(
-                    device->getAllocator(), res.width, res.height, res.format, 
-                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                );
-                res.managedTexture->setName(std::wstring(res.name.begin(), res.name.end()).c_str());
-                res.physicalResource = res.managedTexture.get();
-                res.currentState = D3D12_RESOURCE_STATE_COMMON;
+            if (!res.isImported && res.physicalResource == nullptr) {
+                res.physicalResource = rtManager->acquire(res.desc, res.name);
+                res.currentState = res.physicalResource->getState();
             }
         }
 
@@ -92,6 +85,7 @@ namespace graphics {
                     b.Transition.StateAfter = requiredState;
                     record.autoBarriers.push_back(b);
                     res.currentState = requiredState;
+                    res.physicalResource->setState(requiredState);
                 }
             };
 
@@ -119,6 +113,13 @@ namespace graphics {
     }
 
     void renderGraph::clear() {
+        for (auto& res : resources) {
+            if (!res.isImported && res.physicalResource) {
+                rtManager->release(static_cast<gpuTexture*>(res.physicalResource));
+            }
+        }
+        
+        resources.clear();
         passes.clear();
         passRecords.clear();
     }

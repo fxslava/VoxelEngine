@@ -29,7 +29,7 @@ namespace graphics {
         void setState(D3D12_RESOURCE_STATES newState);
         
         bool isValid() const;
-        void setName(const std::wstring& name);
+        void setName(const std::string& name);
     };
 
     // =========================================

@@ -3,6 +3,7 @@
 #include "graphics/d3d12CommandList.h"
 #include "graphics/graphicsDevice.h"
 #include "graphics/gpuTexture.h"
+#include "graphics/renderTargetManager.h"
 #include <string>
 #include <vector>
 #include <functional>
@@ -37,18 +38,18 @@ namespace graphics {
     class renderGraph {
     private:
         graphicsDevice* device = nullptr;
+        renderTargetManager* rtManager = nullptr;
+
         std::vector<std::unique_ptr<rgPassBase>> passes;
 
         struct VirtualResource {
             std::string name;
-            uint32_t width = 0, height = 0;
-            DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+            textureDesc desc;
             
             bool isImported = false;
             gpuResource* physicalResource = nullptr;
             D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
             
-            std::unique_ptr<gpuTexture> managedTexture;
             descriptorHandle rtvHandle;
             descriptorHandle srvHandle;
         };
@@ -71,7 +72,7 @@ namespace graphics {
             renderGraph* graph;
         public:
             BuilderImpl(renderGraph* g) : graph(g) {}
-            rgResourceHandle createTexture(const std::string& name, uint32_t width, uint32_t height, DXGI_FORMAT format) override;
+            rgResourceHandle createTexture(const std::string& name, const textureDesc& desc) override;
             rgResourceHandle importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) override;
             rgResourceHandle getTexture(const std::string& name) override;
             void read(rgResourceHandle handle) override;
@@ -93,7 +94,8 @@ namespace graphics {
 
     public:
         renderGraph();
-        void initialize(graphicsDevice* dev);
+        
+        void initialize(graphicsDevice* dev, renderTargetManager* manager);
 
         template<typename PassData, typename SetupLambda, typename ExecuteLambda>
         void addPass(const std::string& name, SetupLambda setupFn, ExecuteLambda executeFn) {

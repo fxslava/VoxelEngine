@@ -13,6 +13,9 @@
 #include "graphics/stagingManager.h" 
 #include "graphics/renderGraph/renderGraph.h"
 
+#include "graphics/renderTargetManager.h" 
+#include "graphics/textureDesc.h"
+
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <DirectXMath.h>
@@ -33,21 +36,23 @@ namespace graphics {
         d3d12CommandList mainList;
         renderGraph frameGraph;
         
+        renderTargetManager rtManager;
+        
         // --- SwapChain (Presentation) ---
         poolDescriptorAllocator rtvHeap;
         std::vector<descriptorHandle> rtvHandles;
         std::vector<gpuResource> renderTargets;
         
         // --- G-Buffer Resources ---
-        gpuTexture gAlbedo;
-        gpuTexture gNormal;
         descriptorHandle gAlbedoRtv;
         descriptorHandle gNormalRtv;
         descriptorHandle gAlbedoSrv;
         descriptorHandle gNormalSrv;
 
-        gpuTexture checkerTexture;
+        gpuResource* cachedAlbedo = nullptr;
+        gpuResource* cachedNormal = nullptr;
 
+        gpuTexture checkerTexture;
         dynamicBufferManager dynamicBuffers;
         float rotationAngle = 0.0f;
         
@@ -67,7 +72,6 @@ namespace graphics {
 
         void createPipeline();
         void createGeometry();
-        void createGBuffer(int width, int height);
         void initImGui(HWND hwnd);
 
     public:

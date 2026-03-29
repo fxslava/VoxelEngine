@@ -164,58 +164,6 @@ namespace graphics {
         indexBufferView.SizeInBytes = static_cast<UINT>(iBufferSize);
     }
 
-    void dx12Renderer::createGBuffer(int width, int height) {
-        if (gAlbedoRtv.isValid()) rtvHeap.free(gAlbedoRtv);
-        if (gNormalRtv.isValid()) rtvHeap.free(gNormalRtv);
-
-        D3D12_CLEAR_VALUE albedoClear = {};
-        albedoClear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        albedoClear.Color[0] = 0.1f;
-        albedoClear.Color[1] = 0.1f;
-        albedoClear.Color[2] = 0.1f;
-        albedoClear.Color[3] = 1.0f;
-
-        gAlbedo.createTexture2D(device.getAllocator(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 
-            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, &albedoClear);
-        gAlbedo.setName(L"GBuffer_Albedo");
-
-        D3D12_CLEAR_VALUE normalClear = {};
-        normalClear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        normalClear.Color[0] = 0.0f;
-        normalClear.Color[1] = 0.0f;
-        normalClear.Color[2] = 0.0f;
-        normalClear.Color[3] = 1.0f;
-
-        gNormal.createTexture2D(device.getAllocator(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 
-            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, &normalClear);
-        gNormal.setName(L"GBuffer_Normal");
-
-        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-
-        rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        gAlbedoRtv = rtvHeap.allocate();
-        device.getNativeDevice()->CreateRenderTargetView(gAlbedo.getNative(), &rtvDesc, gAlbedoRtv.cpuHandle);
-
-        rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        gNormalRtv = rtvHeap.allocate();
-        device.getNativeDevice()->CreateRenderTargetView(gNormal.getNative(), &rtvDesc, gNormalRtv.cpuHandle);
-
-        if (!gAlbedoSrv.isValid()) gAlbedoSrv = device.getSrvHeap()->allocate();
-        if (!gNormalSrv.isValid()) gNormalSrv = device.getSrvHeap()->allocate();
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvDesc.Texture2D.MipLevels = 1;
-
-        srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        device.getNativeDevice()->CreateShaderResourceView(gAlbedo.getNative(), &srvDesc, gAlbedoSrv.cpuHandle);
-
-        srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        device.getNativeDevice()->CreateShaderResourceView(gNormal.getNative(), &srvDesc, gNormalSrv.cpuHandle);
-    }
-
     void dx12Renderer::initImGui(HWND hwnd) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
@@ -283,10 +231,16 @@ namespace graphics {
         
         createPipeline();
         createGeometry(); 
-        createGBuffer(width, height);
+        
+        gAlbedoRtv = rtvHeap.allocate();
+        gNormalRtv = rtvHeap.allocate();
+        gAlbedoSrv = device.getSrvHeap()->allocate();
+        gNormalSrv = device.getSrvHeap()->allocate();
+
         initImGui(hwnd);
 
-        frameGraph.initialize(&device);
+        rtManager.initialize(&device);
+        frameGraph.initialize(&device, &rtManager);
 
         device.flush(); 
     }
@@ -296,8 +250,11 @@ namespace graphics {
 
         device.flush();
 
-        frameGraph = renderGraph();
-        frameGraph.initialize(&device);
+        frameGraph.clear(); 
+        rtManager.garbageCollect(0, 0);
+
+        cachedAlbedo = nullptr;
+        cachedNormal = nullptr;
 
         for (uint32_t i = 0; i < renderTargets.size(); i++) {
             renderTargets[i].attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
@@ -321,29 +278,21 @@ namespace graphics {
 
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
-
-        createGBuffer(width, height);
     }
 
     bool dx12Renderer::render() {
         bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-        if (isCaptureRequested) {
-            device.startCapture();
-        }
+        if (isCaptureRequested) device.startCapture();
 
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        if (g_showImgui.asBool()) {
-            core::DebugRegistry::get().renderImGui();
-        }
+        if (g_showImgui.asBool()) core::DebugRegistry::get().renderImGui();
 
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
-        if (g_enableRotation.asBool()) {
-            rotationAngle += g_rotationSpeed.asFloat();
-        }
+        if (g_enableRotation.asBool()) rotationAngle += g_rotationSpeed.asFloat();
 
         DirectX::XMMATRIX model = DirectX::XMMatrixRotationY(rotationAngle) * DirectX::XMMatrixRotationX(rotationAngle * 0.5f);
         DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH({0, 1.5f, -3}, {0,0,0}, {0,1,0});
@@ -371,21 +320,43 @@ namespace graphics {
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getSrvHeap()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);
 
-        frameGraph.clear();
-
         // ==========================================
         // PASS 1: G-BUFFER GEOMETRY
         // ==========================================
         struct GeomData { rgResourceHandle albedo, normal; };
         frameGraph.addPass<GeomData>("Geometry_Pass",
             [&](rgBuilder& builder, GeomData& data) {
-                data.albedo = builder.importResource("GBuffer_Albedo", &gAlbedo, gAlbedo.getState());
-                data.normal = builder.importResource("GBuffer_Normal", &gNormal, gNormal.getState());
+                textureDesc albedoDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, DXGI_FORMAT_R8G8B8A8_UNORM, 0.1f, 0.1f, 0.1f, 1.0f);
+                textureDesc normalDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
+
+                data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);
+                data.normal = builder.createTexture("GBuffer_Normal", normalDesc);
                 
                 builder.writeRenderTarget(data.albedo);
                 builder.writeRenderTarget(data.normal);
             },
             [=](const GeomData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
+                
+                gpuResource* albedoRes = ctx.getResource(data.albedo);
+                gpuResource* normalRes = ctx.getResource(data.normal);
+
+                if (albedoRes != cachedAlbedo || normalRes != cachedNormal) {
+                    device.getNativeDevice()->CreateRenderTargetView(albedoRes->getNative(), nullptr, gAlbedoRtv.cpuHandle);
+                    device.getNativeDevice()->CreateRenderTargetView(normalRes->getNative(), nullptr, gNormalRtv.cpuHandle);
+                    
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+                    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    srvDesc.Texture2D.MipLevels = 1;
+                    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    
+                    device.getNativeDevice()->CreateShaderResourceView(albedoRes->getNative(), &srvDesc, gAlbedoSrv.cpuHandle);
+                    device.getNativeDevice()->CreateShaderResourceView(normalRes->getNative(), &srvDesc, gNormalSrv.cpuHandle);
+                    
+                    cachedAlbedo = albedoRes;
+                    cachedNormal = normalRes;
+                }
+
                 cmdList.setPipelineState(geometryPSO.Get());
                 cmdList.setGraphicsRootSignature(rootSignature.Get());
                 
@@ -425,9 +396,7 @@ namespace graphics {
                 builder.writeCopyDest(data.dst);
             },
             [=](const CopyData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
-                gpuResource* srcRes = ctx.getResource(data.src);
-                gpuResource* dstRes = ctx.getResource(data.dst);
-                cmdList.getGraphicsCommandList()->CopyResource(dstRes->getNative(), srcRes->getNative());
+                cmdList.getGraphicsCommandList()->CopyResource(ctx.getResource(data.dst)->getNative(), ctx.getResource(data.src)->getNative());
             }
         );
 
@@ -465,14 +434,13 @@ namespace graphics {
         frameGraph.execute(&mainList);
         
         mainList.close();
-        
         device.getMainQueue()->executeCommandList(&mainList);
+        
+        frameGraph.clear();
+        rtManager.garbageCollect(frameIndex);
+
         bool presentResult = device.present();
-
-        if (isCaptureRequested) {
-            device.endCapture();
-        }
-
+        if (isCaptureRequested) device.endCapture();
         return presentResult;
     }
 
@@ -488,6 +456,8 @@ namespace graphics {
         
         stager.destroy();
         dynamicBuffers.destroy();
+        rtManager.destroy();
+        
         for (size_t i = 0; i < rtvHandles.size(); i++) {
             rtvHeap.free(rtvHandles[i]);
         }

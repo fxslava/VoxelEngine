@@ -44,6 +44,9 @@ set(SOURCE_GRAPHICS_BASE
     src/graphics/renderGraph/rgHandle.h
     src/graphics/renderGraph/renderGraph.h
     src/graphics/renderGraph/renderGraph.cpp
+    src/graphics/textureDesc.h
+    src/graphics/renderTargetManager.h
+    src/graphics/renderTargetManager.cpp
 )
 
 # Graphics Module - Command Management

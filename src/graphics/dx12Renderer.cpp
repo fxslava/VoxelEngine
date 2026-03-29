@@ -277,8 +277,9 @@ namespace graphics {
         createPipeline();
         createGeometry(); 
         createGBuffer(width, height);
-        
         initImGui(hwnd);
+
+        frameGraph.initialize(&device);
 
         device.flush(); 
     }
@@ -287,6 +288,9 @@ namespace graphics {
         if (width == 0 || height == 0) return;
 
         device.flush();
+
+        frameGraph = renderGraph();
+        frameGraph.initialize(&device);
 
         for (uint32_t i = 0; i < renderTargets.size(); i++) {
             renderTargets[i].attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
@@ -320,7 +324,6 @@ namespace graphics {
             device.startCapture();
         }
 
-        // --- ImGui ---
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -351,70 +354,104 @@ namespace graphics {
 
         mainList.reset(frameIndex);
         
-        mainList.setPipelineState(geometryPSO.Get());
-        mainList.setGraphicsRootSignature(rootSignature.Get());
         mainList.setViewport(viewport);
         mainList.setScissorRect(scissorRect);
-
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getSrvHeap()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);
 
-        mainList.setGraphicsRootConstantBufferView(0, cbvAlloc.gpuAddress);
-        mainList.getGraphicsCommandList()->SetGraphicsRoot32BitConstant(1, 0, 0);
-        mainList.getGraphicsCommandList()->SetGraphicsRootDescriptorTable(2, device.getSrvHeap()->getHeap()->GetGPUDescriptorHandleForHeapStart());
+        frameGraph.clear();
 
-        // --- Geometry Pass ---
-        mainList.transitionBarrier(&gAlbedo, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        mainList.transitionBarrier(&gNormal, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        // ==========================================
+        // PASS 1: G-BUFFER GEOMETRY
+        // ==========================================
+        struct GeomData { rgResourceHandle albedo, normal; };
+        frameGraph.addPass<GeomData>("Geometry_Pass",
+            [&](rgBuilder& builder, GeomData& data) {
+                data.albedo = builder.importResource("GBuffer_Albedo", &gAlbedo, gAlbedo.getState());
+                data.normal = builder.importResource("GBuffer_Normal", &gNormal, gNormal.getState());
+                
+                builder.writeRenderTarget(data.albedo);
+                builder.writeRenderTarget(data.normal);
+            },
+            [=](const GeomData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
+                cmdList.setPipelineState(geometryPSO.Get());
+                cmdList.setGraphicsRootSignature(rootSignature.Get());
+                
+                cmdList.setGraphicsRootConstantBufferView(0, cbvAlloc.gpuAddress);
+                cmdList.getGraphicsCommandList()->SetGraphicsRoot32BitConstant(1, 0, 0);
+                cmdList.getGraphicsCommandList()->SetGraphicsRootDescriptorTable(2, device.getSrvHeap()->getHeap()->GetGPUDescriptorHandleForHeapStart());
 
-        descriptorHandle dsvHandle = device.getDsvHandle();
-        mainList.beginEvent(50, 100, 200, "Clear G-Buffer Passes");
-        const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
-        const float clearNormal[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { gAlbedoRtv.cpuHandle, gNormalRtv.cpuHandle };
+                descriptorHandle dsvHandle = device.getDsvHandle();
+                cmdList.getGraphicsCommandList()->OMSetRenderTargets(2, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
+
+                const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
+                const float clearNormal[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(gAlbedoRtv.cpuHandle, clearColor, 0, nullptr);
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(gNormalRtv.cpuHandle, clearNormal, 0, nullptr);
+                cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
+
+                cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                cmdList.setVertexBuffers(0, 1, &vertexBufferView);
+                cmdList.setIndexBuffer(&indexBufferView);
+                cmdList.drawIndexedInstanced(36, 1, 0, 0, 0);
+            }
+        );
+
+        // ==========================================
+        // PASS 2: DEBUG COPY 
+        // ==========================================
+        struct CopyData { rgResourceHandle src, dst; };
+        frameGraph.addPass<CopyData>("Debug_Copy_Pass",
+            [&](rgBuilder& builder, CopyData& data) {
+                std::string srcName = (g_viewMode.asEnum() == 1) ? "GBuffer_Normal" : "GBuffer_Albedo";
+                data.src = builder.getTexture(srcName);
+                
+                data.dst = builder.importResource("BackBuffer", &renderTargets[frameIndex], D3D12_RESOURCE_STATE_PRESENT);
+                
+                builder.readCopySrc(data.src);
+                builder.writeCopyDest(data.dst);
+            },
+            [=](const CopyData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
+                gpuResource* srcRes = ctx.getResource(data.src);
+                gpuResource* dstRes = ctx.getResource(data.dst);
+                cmdList.getGraphicsCommandList()->CopyResource(dstRes->getNative(), srcRes->getNative());
+            }
+        );
+
+        // ==========================================
+        // PASS 3: IMGUI UI
+        // ==========================================
+        struct UIData { rgResourceHandle target; };
+        frameGraph.addPass<UIData>("UI_Pass",
+            [&](rgBuilder& builder, UIData& data) {
+                data.target = builder.getTexture("BackBuffer");
+                builder.writeRenderTarget(data.target);
+            },
+            [=](const UIData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHandles[frameIndex].cpuHandle;
+                cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                
+                ImGui::Render();
+                ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cmdList.getGraphicsCommandList());
+            }
+        );
+
+        // ==========================================
+        // PASS 4: PREPARE PRESENT
+        // ==========================================
+        struct PresentData { rgResourceHandle target; };
+        frameGraph.addPass<PresentData>("Present_Pass",
+            [&](rgBuilder& builder, PresentData& data) {
+                data.target = builder.getTexture("BackBuffer");
+                builder.setPresentState(data.target);
+            },
+            [](const PresentData&, rgExecutionContext&, d3d12CommandList&) {}
+        );
+
+        frameGraph.compile();
+        frameGraph.execute(&mainList);
         
-        mainList.getGraphicsCommandList()->ClearRenderTargetView(gAlbedoRtv.cpuHandle, clearColor, 0, nullptr);
-        mainList.getGraphicsCommandList()->ClearRenderTargetView(gNormalRtv.cpuHandle, clearNormal, 0, nullptr);
-        mainList.clearDepthStencil(dsvHandle, 1.0f, 0);
-        mainList.endEvent();
-
-        mainList.beginEvent(50, 200, 50, "Geometry Pass");
-        D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { gAlbedoRtv.cpuHandle, gNormalRtv.cpuHandle };
-        mainList.getGraphicsCommandList()->OMSetRenderTargets(2, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
-
-        mainList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        mainList.setVertexBuffers(0, 1, &vertexBufferView);
-        mainList.setIndexBuffer(&indexBufferView);
-        
-        mainList.setMarker(255, 255, 0, "Draw Cube into G-Buffer");
-        mainList.drawIndexedInstanced(36, 1, 0, 0, 0);
-        mainList.endEvent();
-
-        // --- Debug Output Pass ---
-        mainList.beginEvent(50, 50, 200, "Present / Copy to BackBuffer");
-        
-        gpuTexture* src = nullptr;
-        switch (g_viewMode.asEnum()) {
-            case 0: src = &gAlbedo; break;
-            case 1: src = &gNormal; break;
-            default: src = &gAlbedo; break;
-        }
-
-        mainList.transitionBarrier(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        mainList.transitionBarrier(&renderTargets[frameIndex], D3D12_RESOURCE_STATE_COPY_DEST);
-        
-        mainList.getGraphicsCommandList()->CopyResource(renderTargets[frameIndex].getNative(), src->getNative());
-
-        mainList.transitionBarrier(src, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        mainList.transitionBarrier(&renderTargets[frameIndex], D3D12_RESOURCE_STATE_RENDER_TARGET);
-        
-        mainList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtvHandles[frameIndex].cpuHandle, FALSE, nullptr);
-        
-        ImGui::Render();
-        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), mainList.getGraphicsCommandList());
-
-        mainList.transitionBarrier(&renderTargets[frameIndex], D3D12_RESOURCE_STATE_PRESENT);
-        mainList.endEvent();
-
         mainList.close();
         
         device.getMainQueue()->executeCommandList(&mainList);

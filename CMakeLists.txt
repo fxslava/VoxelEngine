@@ -40,6 +40,10 @@ set(SOURCE_GRAPHICS_BASE
     src/graphics/gpuTexture.cpp
     src/graphics/dx12Renderer.h
     src/graphics/dx12Renderer.cpp
+    src/graphics/renderGraph/rgBuilder.h
+    src/graphics/renderGraph/rgHandle.h
+    src/graphics/renderGraph/renderGraph.h
+    src/graphics/renderGraph/renderGraph.cpp
 )
 
 # Graphics Module - Command Management

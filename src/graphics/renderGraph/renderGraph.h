@@ -1,0 +1,121 @@
+#pragma once
+#include "graphics/renderGraph/rgBuilder.h"
+#include "graphics/d3d12CommandList.h"
+#include "graphics/graphicsDevice.h"
+#include "graphics/gpuTexture.h"
+#include <string>
+#include <vector>
+#include <functional>
+#include <memory>
+
+namespace graphics {
+
+    class rgExecutionContext {
+    public:
+        virtual ~rgExecutionContext() = default;
+        virtual gpuResource* getResource(rgResourceHandle handle) = 0;
+        virtual D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) = 0;
+        virtual D3D12_CPU_DESCRIPTOR_HANDLE getSrv(rgResourceHandle handle) = 0;
+    };
+
+    struct rgPassBase {
+        std::string name;
+        virtual ~rgPassBase() = default;
+        virtual void execute(rgExecutionContext& ctx, d3d12CommandList& cmdList) = 0;
+    };
+
+    template<typename PassData>
+    struct rgPass : public rgPassBase {
+        PassData data;
+        std::function<void(const PassData&, rgExecutionContext&, d3d12CommandList&)> executeFn;
+
+        void execute(rgExecutionContext& ctx, d3d12CommandList& cmdList) override {
+            executeFn(data, ctx, cmdList);
+        }
+    };
+
+    class renderGraph {
+    private:
+        graphicsDevice* device = nullptr;
+        std::vector<std::unique_ptr<rgPassBase>> passes;
+
+        struct VirtualResource {
+            std::string name;
+            uint32_t width = 0, height = 0;
+            DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+            
+            bool isImported = false;
+            gpuResource* physicalResource = nullptr;
+            D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
+            
+            std::unique_ptr<gpuTexture> managedTexture;
+            descriptorHandle rtvHandle;
+            descriptorHandle srvHandle;
+        };
+
+        struct PassRecord {
+            rgPassBase* passPtr = nullptr;
+            std::vector<rgResourceHandle> reads;
+            std::vector<rgResourceHandle> writesRtv;
+            std::vector<rgResourceHandle> writesCopyDst;
+            std::vector<rgResourceHandle> readsCopySrc;
+            std::vector<rgResourceHandle> presents;
+            std::vector<D3D12_RESOURCE_BARRIER> autoBarriers;
+        };
+
+        std::vector<VirtualResource> resources;
+        std::vector<PassRecord> passRecords;
+        PassRecord* currentBuildingPass = nullptr;
+
+        class BuilderImpl : public rgBuilder {
+            renderGraph* graph;
+        public:
+            BuilderImpl(renderGraph* g) : graph(g) {}
+            rgResourceHandle createTexture(const std::string& name, uint32_t width, uint32_t height, DXGI_FORMAT format) override;
+            rgResourceHandle importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) override;
+            rgResourceHandle getTexture(const std::string& name) override;
+            void read(rgResourceHandle handle) override;
+            void writeRenderTarget(rgResourceHandle handle) override;
+            void writeDepthStencil(rgResourceHandle handle) override;
+            void writeCopyDest(rgResourceHandle handle) override;
+            void readCopySrc(rgResourceHandle handle) override;
+            void setPresentState(rgResourceHandle handle) override;
+        } builder;
+
+        class ContextImpl : public rgExecutionContext {
+            renderGraph* graph;
+        public:
+            ContextImpl(renderGraph* g) : graph(g) {}
+            gpuResource* getResource(rgResourceHandle handle) override;
+            D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) override;
+            D3D12_CPU_DESCRIPTOR_HANDLE getSrv(rgResourceHandle handle) override;
+        } context;
+
+    public:
+        renderGraph();
+        void initialize(graphicsDevice* dev);
+
+        template<typename PassData, typename SetupLambda, typename ExecuteLambda>
+        void addPass(const std::string& name, SetupLambda setupFn, ExecuteLambda executeFn) {
+            auto pass = std::make_unique<rgPass<PassData>>();
+            pass->name = name;
+            pass->executeFn = executeFn;
+
+            PassRecord record;
+            record.passPtr = pass.get();
+            passRecords.push_back(record);
+            currentBuildingPass = &passRecords.back();
+
+            setupFn(builder, pass->data);
+
+            currentBuildingPass = nullptr;
+            passes.push_back(std::move(pass));
+        }
+
+        void compile();
+        void execute(d3d12CommandList* cmdList);
+        void clear(); 
+        void dumpGraph();
+    };
+
+}

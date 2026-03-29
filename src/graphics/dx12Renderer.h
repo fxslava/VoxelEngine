@@ -11,6 +11,7 @@
 #include "graphics/gpuResource.h"
 #include "graphics/gpuTexture.h" 
 #include "graphics/stagingManager.h" 
+#include "graphics/renderGraph/renderGraph.h"
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -28,8 +29,8 @@ namespace graphics {
     private:
         graphicsDevice device;
         stagingManager stager; 
-        
         d3d12CommandList mainList;
+        renderGraph frameGraph;
         
         // --- SwapChain (Presentation) ---
         poolDescriptorAllocator rtvHeap;

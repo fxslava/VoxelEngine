@@ -104,19 +104,15 @@ namespace graphics {
         checkerTexture.createTexture2D(device.getAllocator(), texWidth, texHeight, DXGI_FORMAT_R8G8B8A8_UNORM);
         stager.uploadTexture(&checkerTexture, textureData.data(), texWidth, texHeight, 4);
         stager.submitAndWait();
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDesc.Format = checkerTexture.getFormat();
-        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvDesc.Texture2D.MipLevels = 1;
         
-        descriptorHandle checkerSrvHandle = device.getSrvHeap()->allocate();
-        device.getNativeDevice()->CreateShaderResourceView(checkerTexture.getNative(), &srvDesc, checkerSrvHandle.cpuHandle);
+        // [UPDATED] Use Bindless Registry to allocate the SRV
+        bindlessIndex checkerIndex = device.getRegistry()->allocate();
+        device.getRegistry()->createSrvTexture2D(device.getNativeDevice(), checkerTexture.getNative(), checkerTexture.getFormat(), checkerIndex);
+        
+        // TODO: Store 'checkerIndex' in a material instance so the shader knows which texture to sample.
     }
 
     void dx12Renderer::initImGui(HWND hwnd) {
-        // ... (ImGui initialization remains identical) ...
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO(); (void)io;
@@ -125,12 +121,20 @@ namespace graphics {
 
         if (!ImGui_ImplWin32_Init(hwnd)) throw std::runtime_error("ImGui_ImplWin32_Init failed");
 
-        descriptorHandle imguiSrv = device.getSrvHeap()->allocate();
+        // [UPDATED] Allocate ImGui font texture using the Bindless Registry
+        bindlessIndex imguiIndex = device.getRegistry()->allocate();
+
+        // ImGui needs the raw CPU/GPU handles for this specific index
+        D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = device.getRegistry()->getHeap()->GetCPUDescriptorHandleForHeapStart();
+        cpuHandle.ptr += imguiIndex.index * device.getNativeDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        
+        D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
+        gpuHandle.ptr += imguiIndex.index * device.getNativeDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
         if (!ImGui_ImplDX12_Init(
             device.getNativeDevice(), device.getSettings().frameCount, 
-            SWAPCHAIN_FORMAT, device.getSrvHeap()->getHeap(), 
-            imguiSrv.cpuHandle, imguiSrv.gpuHandle
+            SWAPCHAIN_FORMAT, device.getRegistry()->getHeap(), 
+            cpuHandle, gpuHandle
         )) {
             throw std::runtime_error("ImGui_ImplDX12_Init failed");
         }
@@ -182,7 +186,7 @@ namespace graphics {
         initAssets(); 
         initImGui(hwnd);
 
-        rtManager.initialize(&device, &rtvHeap, device.getSrvHeap());
+        rtManager.initialize(&device, &rtvHeap, device.getRegistry());
         frameGraph.initialize(&device, &rtManager);
 
         device.flush(); 
@@ -269,7 +273,7 @@ namespace graphics {
         mainList.setViewport(viewport);
         mainList.setScissorRect(scissorRect);
         
-        ID3D12DescriptorHeap* descriptorHeaps[] = { device.getSrvHeap()->getHeap() };
+        ID3D12DescriptorHeap* descriptorHeaps[] = { device.getRegistry()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);
 
         // ==========================================
@@ -295,7 +299,7 @@ namespace graphics {
                 // Bindless Data
                 cmdList.getGraphicsCommandList()->SetGraphicsRoot32BitConstant(0, 0, 0); 
                 cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
-                cmdList.getGraphicsCommandList()->SetGraphicsRootDescriptorTable(2, device.getSrvHeap()->getHeap()->GetGPUDescriptorHandleForHeapStart());
+                cmdList.getGraphicsCommandList()->SetGraphicsRootDescriptorTable(2, device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart());
 
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = ctx.getRtv(data.albedo);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = ctx.getRtv(data.normal);
@@ -313,7 +317,7 @@ namespace graphics {
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 
-                // [NEW] Draw using the abstract mesh interface
+                // Draw using the abstract mesh interface
                 myCube.draw(&cmdList);
             }
         );

@@ -166,6 +166,6 @@ namespace graphics {
 
     gpuResource* renderGraph::ContextImpl::getResource(rgResourceHandle handle) { return graph->resources[handle.id].physicalResource; }
     D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getRtv(rgResourceHandle handle) { return graph->resources[handle.id].rtvHandle.cpuHandle; }
-    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getSrv(rgResourceHandle handle) { return graph->resources[handle.id].srvHandle.cpuHandle; }
+    bindlessIndex renderGraph::ContextImpl::getSrv(rgResourceHandle handle) { return graph->resources[handle.id].srvHandle; }
 
 }

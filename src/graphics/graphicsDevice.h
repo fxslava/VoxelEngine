@@ -2,6 +2,7 @@
 #include "graphics/graphicsSettings.h"
 #include "graphics/d3d12CommandQueue.h"
 #include "graphics/poolDescriptorAllocator.h"
+#include "graphics/bindlessRegistry.h"
 #include "graphics/gpuResource.h"
 #include "graphics/gpuTexture.h"
 #include <D3D12MemAlloc.h>
@@ -27,7 +28,7 @@ namespace graphics {
         d3d12CommandQueue directQueue;
         uint32_t currentFrameIndex{ 0 };
 
-        poolDescriptorAllocator srvHeap;
+        bindlessRegistry globalRegistry;
         poolDescriptorAllocator dsvHeap;
         descriptorHandle dsvHandle;
         gpuTexture depthBuffer;
@@ -56,7 +57,7 @@ namespace graphics {
         DXGI_FORMAT getDepthFormat() const;
         
         D3D12MA::Allocator* getAllocator() const; 
-        poolDescriptorAllocator* getSrvHeap() { return &srvHeap; }
+        bindlessRegistry* getRegistry() { return &globalRegistry; }
 
         void startCapture();
         void endCapture();

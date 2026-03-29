@@ -12,21 +12,21 @@ namespace graphics {
     struct managedRenderTarget {
         gpuTexture* texture = nullptr;
         descriptorHandle rtv;
-        descriptorHandle srv;
+        bindlessIndex srv;
     };
 
     class renderTargetManager {
     private:
         graphicsDevice* device = nullptr;
         poolDescriptorAllocator* rtvHeap = nullptr;
-        poolDescriptorAllocator* srvHeap = nullptr;
+        bindlessRegistry* registry = nullptr;
 
         struct PooledTexture {
             std::unique_ptr<gpuTexture> texture;
             textureDesc desc;
             
             descriptorHandle rtv;
-            descriptorHandle srv;
+            bindlessIndex srv;
             
             uint64_t lastUsedFrame = 0;
             bool isFree = true;
@@ -35,7 +35,7 @@ namespace graphics {
         std::vector<PooledTexture> pool;
 
     public:
-        void initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, poolDescriptorAllocator* srvAllocator);
+        void initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, bindlessRegistry* bindlessReg);
         void destroy();
 
         managedRenderTarget acquire(const textureDesc& desc, const std::string& name);

@@ -50,6 +50,7 @@ set(SOURCE_GRAPHICS_BASE
     src/graphics/renderTargetManager.h
     src/graphics/renderTargetManager.cpp
     src/graphics/staticMesh.cpp
+    src/graphics/bindlessRegistry.cpp
 )
 
 # Graphics Module - Command Management

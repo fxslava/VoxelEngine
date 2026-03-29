@@ -2,16 +2,16 @@
 
 namespace graphics {
 
-    void renderTargetManager::initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, poolDescriptorAllocator* srvAllocator) {
+    void renderTargetManager::initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, bindlessRegistry* bindlessReg) {
         device = dev;
         rtvHeap = rtvAllocator;
-        srvHeap = srvAllocator;
+        registry = bindlessReg;
     }
 
     void renderTargetManager::destroy() {
         for (auto& pt : pool) {
             if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
-            if (pt.srv.isValid()) srvHeap->free(pt.srv);
+            if (pt.srv.isValid()) registry->free(pt.srv);
         }
         pool.clear(); 
     }
@@ -52,14 +52,9 @@ namespace graphics {
             device->getNativeDevice()->CreateRenderTargetView(newPt.texture->getNative(), &rtvDesc, newPt.rtv.cpuHandle);
         }
 
-        if (srvHeap && !desc.isDepthStencil) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srvDesc.Texture2D.MipLevels = 1;
-            srvDesc.Format = desc.format;
-            newPt.srv = srvHeap->allocate();
-            device->getNativeDevice()->CreateShaderResourceView(newPt.texture->getNative(), &srvDesc, newPt.srv.cpuHandle);
+        if (registry && !desc.isDepthStencil) {
+            newPt.srv = registry->allocate();
+            registry->createSrvTexture2D(device->getNativeDevice(), newPt.texture->getNative(), desc.format, newPt.srv);
         }
         
         managedRenderTarget result = { newPt.texture.get(), newPt.rtv, newPt.srv };
@@ -83,7 +78,7 @@ namespace graphics {
         pool.erase(std::remove_if(pool.begin(), pool.end(), [&](PooledTexture& pt) {
             if (pt.isFree && (currentFrame - pt.lastUsedFrame > maxUnusedFrames)) {
                 if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
-                if (pt.srv.isValid()) srvHeap->free(pt.srv);
+                if (pt.srv.isValid()) registry->free(pt.srv);
                 return true; 
             }
             return false;

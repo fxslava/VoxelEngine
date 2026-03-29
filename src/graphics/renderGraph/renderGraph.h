@@ -16,7 +16,7 @@ namespace graphics {
         virtual ~rgExecutionContext() = default;
         virtual gpuResource* getResource(rgResourceHandle handle) = 0;
         virtual D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) = 0;
-        virtual D3D12_CPU_DESCRIPTOR_HANDLE getSrv(rgResourceHandle handle) = 0;
+        virtual bindlessIndex getSrv(rgResourceHandle handle) = 0;
     };
 
     struct rgPassBase {
@@ -51,7 +51,7 @@ namespace graphics {
             D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
             
             descriptorHandle rtvHandle;
-            descriptorHandle srvHandle;
+            bindlessIndex srvHandle;
         };
 
         struct PassRecord {
@@ -89,7 +89,7 @@ namespace graphics {
             ContextImpl(renderGraph* g) : graph(g) {}
             gpuResource* getResource(rgResourceHandle handle) override;
             D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) override;
-            D3D12_CPU_DESCRIPTOR_HANDLE getSrv(rgResourceHandle handle) override;
+            bindlessIndex getSrv(rgResourceHandle handle) override;
         } context;
 
     public:

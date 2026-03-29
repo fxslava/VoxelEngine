@@ -17,6 +17,7 @@ namespace graphics {
         virtual gpuResource* getResource(rgResourceHandle handle) = 0;
         virtual D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) = 0;
         virtual bindlessIndex getSrv(rgResourceHandle handle) = 0;
+        virtual bindlessIndex getUav(rgResourceHandle handle) = 0;
     };
 
     struct rgPassBase {
@@ -44,7 +45,10 @@ namespace graphics {
 
         struct VirtualResource {
             std::string name;
-            textureDesc desc;
+            bool isBuffer = false;
+
+            textureDesc tDesc;
+            bufferDesc bDesc;
             
             bool isImported = false;
             gpuResource* physicalResource = nullptr;
@@ -52,15 +56,19 @@ namespace graphics {
             
             descriptorHandle rtvHandle;
             bindlessIndex srvHandle;
+            bindlessIndex uavHandle;
         };
 
         struct PassRecord {
             rgPassBase* passPtr = nullptr;
             std::vector<rgResourceHandle> reads;
             std::vector<rgResourceHandle> writesRtv;
+            std::vector<rgResourceHandle> writesDepth;
             std::vector<rgResourceHandle> writesCopyDst;
             std::vector<rgResourceHandle> readsCopySrc;
             std::vector<rgResourceHandle> presents;
+            std::vector<rgResourceHandle> readsCompute; 
+            std::vector<rgResourceHandle> writesCompute;
             std::vector<D3D12_RESOURCE_BARRIER> autoBarriers;
         };
 
@@ -73,14 +81,18 @@ namespace graphics {
         public:
             BuilderImpl(renderGraph* g) : graph(g) {}
             rgResourceHandle createTexture(const std::string& name, const textureDesc& desc) override;
+            rgResourceHandle createBuffer(const std::string& name, const bufferDesc& desc) override;
             rgResourceHandle importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) override;
             rgResourceHandle getTexture(const std::string& name) override;
+            rgResourceHandle getBuffer(const std::string& name) override;
             void read(rgResourceHandle handle) override;
             void writeRenderTarget(rgResourceHandle handle) override;
             void writeDepthStencil(rgResourceHandle handle) override;
             void writeCopyDest(rgResourceHandle handle) override;
             void readCopySrc(rgResourceHandle handle) override;
             void setPresentState(rgResourceHandle handle) override;
+            void readCompute(rgResourceHandle handle) override;
+            void writeCompute(rgResourceHandle handle) override;
         } builder;
 
         class ContextImpl : public rgExecutionContext {
@@ -90,6 +102,7 @@ namespace graphics {
             gpuResource* getResource(rgResourceHandle handle) override;
             D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) override;
             bindlessIndex getSrv(rgResourceHandle handle) override;
+            bindlessIndex getUav(rgResourceHandle handle) override;
         } context;
 
     public:

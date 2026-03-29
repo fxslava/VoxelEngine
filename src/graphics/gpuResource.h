@@ -40,7 +40,7 @@ namespace graphics {
         size_t bufferSize = 0;
 
     public:
-        bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState);
+        bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
         
         void* map();
         void unmap();

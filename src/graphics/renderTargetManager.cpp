@@ -9,15 +9,21 @@ namespace graphics {
     }
 
     void renderTargetManager::destroy() {
-        for (auto& pt : pool) {
+        for (auto& pt : texturePool) {
             if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
             if (pt.srv.isValid()) registry->free(pt.srv);
         }
-        pool.clear(); 
+        texturePool.clear(); 
+
+        for (auto& pb : bufferPool) {
+            if (pb.srv.isValid()) registry->free(pb.srv);
+            if (pb.uav.isValid()) registry->free(pb.uav);
+        }
+        bufferPool.clear();
     }
 
     managedRenderTarget renderTargetManager::acquire(const textureDesc& desc, const std::string& name) {
-        for (auto& pt : pool) {
+        for (auto& pt : texturePool) {
             if (pt.isFree && pt.desc == desc) {
                 pt.isFree = false;
                 pt.texture->setName(name);
@@ -58,14 +64,14 @@ namespace graphics {
         }
         
         managedRenderTarget result = { newPt.texture.get(), newPt.rtv, newPt.srv };
-        pool.push_back(std::move(newPt));
+        texturePool.push_back(std::move(newPt));
         
         return result;
     }
 
     void renderTargetManager::release(gpuTexture* texture) {
         if (!texture) return;
-        for (auto& pt : pool) {
+        for (auto& pt : texturePool) {
             if (pt.texture.get() == texture) {
                 pt.isFree = true;
                 pt.lastUsedFrame = device->getFrameIndex();
@@ -74,14 +80,77 @@ namespace graphics {
         }
     }
 
+    managedBuffer renderTargetManager::acquireBuffer(const bufferDesc& desc, const std::string& name) {
+        for (auto& pb : bufferPool) {
+            if (pb.isFree && pb.desc == desc) {
+                pb.isFree = false;
+                pb.buffer->setName(name);
+                return { pb.buffer.get(), pb.srv, pb.uav }; 
+            }
+        }
+
+        PooledBuffer newPb;
+        newPb.buffer = std::make_unique<gpuBuffer>();
+        newPb.desc = desc;
+        newPb.isFree = false;
+
+        size_t bufferSize = static_cast<size_t>(desc.numElements) * desc.elementStride;
+        
+        D3D12_RESOURCE_FLAGS flags = desc.isUAV ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+
+        newPb.buffer->create(
+            device->getAllocator(), 
+            bufferSize, 
+            D3D12_HEAP_TYPE_DEFAULT, 
+            D3D12_RESOURCE_STATE_COMMON, 
+            flags
+        );
+        newPb.buffer->setName(name);
+
+        if (registry) {
+            newPb.srv = registry->allocate();
+            registry->createSrvBuffer(device->getNativeDevice(), newPb.buffer->getNative(), desc.numElements, desc.elementStride, newPb.srv);
+
+            if (desc.isUAV) {
+                newPb.uav = registry->allocate();
+                registry->createUavBuffer(device->getNativeDevice(), newPb.buffer->getNative(), desc.numElements, desc.elementStride, newPb.uav);
+            }
+        }
+
+        managedBuffer result = { newPb.buffer.get(), newPb.srv, newPb.uav };
+        bufferPool.push_back(std::move(newPb));
+        
+        return result;
+    }
+
+    void renderTargetManager::releaseBuffer(gpuBuffer* buffer) {
+        if (!buffer) return;
+        for (auto& pb : bufferPool) {
+            if (pb.buffer.get() == buffer) {
+                pb.isFree = true;
+                pb.lastUsedFrame = device->getFrameIndex();
+                return;
+            }
+        }
+    }
+
     void renderTargetManager::garbageCollect(uint64_t currentFrame, uint64_t maxUnusedFrames) {
-        pool.erase(std::remove_if(pool.begin(), pool.end(), [&](PooledTexture& pt) {
+        texturePool.erase(std::remove_if(texturePool.begin(), texturePool.end(), [&](PooledTexture& pt) {
             if (pt.isFree && (currentFrame - pt.lastUsedFrame > maxUnusedFrames)) {
                 if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
                 if (pt.srv.isValid()) registry->free(pt.srv);
                 return true; 
             }
             return false;
-        }), pool.end());
+        }), texturePool.end());
+
+        bufferPool.erase(std::remove_if(bufferPool.begin(), bufferPool.end(), [&](PooledBuffer& pb) {
+            if (pb.isFree && (currentFrame - pb.lastUsedFrame > maxUnusedFrames)) {
+                if (pb.srv.isValid()) registry->free(pb.srv);
+                if (pb.uav.isValid()) registry->free(pb.uav);
+                return true; 
+            }
+            return false;
+        }), bufferPool.end());
     }
 }

@@ -27,7 +27,7 @@ namespace graphics {
     }
 
     // --- gpuBuffer ---
-    bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState) {
+    bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags) {
         bufferSize = size;
         
         D3D12_RESOURCE_DESC desc = {};
@@ -39,7 +39,7 @@ namespace graphics {
         desc.Format = DXGI_FORMAT_UNKNOWN;
         desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        desc.Flags = flags;
 
         D3D12MA::ALLOCATION_DESC allocDesc = {};
         allocDesc.HeapType = heapType;

@@ -39,6 +39,13 @@ namespace graphics {
         void setGraphicsRoot32BitConstant(uint32_t rootParameterIndex, uint32_t srcData, uint32_t destOffsetIn32BitValues);
         void setGraphicsRootDescriptorTable(uint32_t rootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor);
 
+        // Compute
+        void setComputeRootSignature(ID3D12RootSignature* rootSig) override;
+        void setComputeRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset) override;
+        void setComputeRootConstantBufferView(UINT rootParam, D3D12_GPU_VIRTUAL_ADDRESS address) override;
+        void setComputeRootDescriptorTable(UINT rootParam, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor) override;
+        void dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ) override;
+
         ID3D12CommandList* getNativeList() const override;
         ID3D12GraphicsCommandList* getGraphicsCommandList() const; // For internal DX12 specific logic
 

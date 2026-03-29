@@ -136,6 +136,26 @@ namespace graphics {
         commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
     }
 
+    void d3d12CommandList::setComputeRootSignature(ID3D12RootSignature* rootSig) {
+        commandList->SetComputeRootSignature(rootSig);
+    }
+
+    void d3d12CommandList::setComputeRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset = 0) {
+        commandList->SetComputeRoot32BitConstants(rootParam, count, data, offset);
+    }
+
+    void d3d12CommandList::setComputeRootConstantBufferView(UINT rootParam, D3D12_GPU_VIRTUAL_ADDRESS address) {
+        commandList->SetComputeRootConstantBufferView(rootParam, address);
+    }
+
+    void d3d12CommandList::setComputeRootDescriptorTable(UINT rootParam, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor) {
+        commandList->SetComputeRootDescriptorTable(rootParam, baseDescriptor);
+    }
+
+    void d3d12CommandList::dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ) {
+        commandList->Dispatch(groupsX, groupsY, groupsZ);
+    }
+
     void d3d12CommandList::beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name) {
 #if defined(USE_PROFILING)
         PIXBeginEvent(commandList.Get(), PIX_COLOR(r, g, b), name);

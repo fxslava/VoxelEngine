@@ -23,6 +23,7 @@ namespace graphics {
         float position[3];
         float color[4];
         float uv[2];
+        float normal[3];
     };
 
     class dx12Renderer : public core::iRenderer {

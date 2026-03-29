@@ -53,7 +53,8 @@ namespace graphics {
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputElementDescs = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
         std::vector<DXGI_FORMAT> geometryRtvFormats = { 
@@ -74,30 +75,36 @@ namespace graphics {
 
     void dx12Renderer::createGeometry() {
         vertex cubeVertices[] = {
-            { { -0.5f, -0.5f, -0.5f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0.0f, 1.0f } },
-            { { -0.5f,  0.5f, -0.5f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0.0f, 0.0f } },
-            { {  0.5f,  0.5f, -0.5f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 1.0f, 0.0f } },
-            { {  0.5f, -0.5f, -0.5f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 1.0f, 1.0f } },
-            { {  0.5f, -0.5f,  0.5f }, { 0.8f, 0.8f, 0.8f, 1.0f }, { 0.0f, 1.0f } },
-            { {  0.5f,  0.5f,  0.5f }, { 0.8f, 0.8f, 0.8f, 1.0f }, { 0.0f, 0.0f } },
-            { { -0.5f,  0.5f,  0.5f }, { 0.8f, 0.8f, 0.8f, 1.0f }, { 1.0f, 0.0f } },
-            { { -0.5f, -0.5f,  0.5f }, { 0.8f, 0.8f, 0.8f, 1.0f }, { 1.0f, 1.0f } },
-            { { -0.5f, -0.5f,  0.5f }, { 0.6f, 0.6f, 0.6f, 1.0f }, { 0.0f, 1.0f } },
-            { { -0.5f,  0.5f,  0.5f }, { 0.6f, 0.6f, 0.6f, 1.0f }, { 0.0f, 0.0f } },
-            { { -0.5f,  0.5f, -0.5f }, { 0.6f, 0.6f, 0.6f, 1.0f }, { 1.0f, 0.0f } },
-            { { -0.5f, -0.5f, -0.5f }, { 0.6f, 0.6f, 0.6f, 1.0f }, { 1.0f, 1.0f } },
-            { {  0.5f, -0.5f, -0.5f }, { 0.5f, 0.5f, 0.5f, 1.0f }, { 0.0f, 1.0f } },
-            { {  0.5f,  0.5f, -0.5f }, { 0.5f, 0.5f, 0.5f, 1.0f }, { 0.0f, 0.0f } },
-            { {  0.5f,  0.5f,  0.5f }, { 0.5f, 0.5f, 0.5f, 1.0f }, { 1.0f, 0.0f } },
-            { {  0.5f, -0.5f,  0.5f }, { 0.5f, 0.5f, 0.5f, 1.0f }, { 1.0f, 1.0f } },
-            { { -0.5f,  0.5f, -0.5f }, { 0.9f, 0.9f, 0.9f, 1.0f }, { 0.0f, 1.0f } },
-            { { -0.5f,  0.5f,  0.5f }, { 0.9f, 0.9f, 0.9f, 1.0f }, { 0.0f, 0.0f } },
-            { {  0.5f,  0.5f,  0.5f }, { 0.9f, 0.9f, 0.9f, 1.0f }, { 1.0f, 0.0f } },
-            { {  0.5f,  0.5f, -0.5f }, { 0.9f, 0.9f, 0.9f, 1.0f }, { 1.0f, 1.0f } },
-            { { -0.5f, -0.5f,  0.5f }, { 0.4f, 0.4f, 0.4f, 1.0f }, { 0.0f, 1.0f } },
-            { { -0.5f, -0.5f, -0.5f }, { 0.4f, 0.4f, 0.4f, 1.0f }, { 0.0f, 0.0f } },
-            { {  0.5f, -0.5f, -0.5f }, { 0.4f, 0.4f, 0.4f, 1.0f }, { 1.0f, 0.0f } },
-            { {  0.5f, -0.5f,  0.5f }, { 0.4f, 0.4f, 0.4f, 1.0f }, { 1.0f, 1.0f } }
+            // Front face (Normal: 0, 0, -1)
+            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,0,-1 } },
+            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,0,-1 } },
+            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,0,-1 } },
+            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,0,-1 } },
+            // Back face (Normal: 0, 0, 1)
+            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,0,1 } },
+            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,0,1 } },
+            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,0,1 } },
+            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,0,1 } },
+            // Left face (Normal: -1, 0, 0)
+            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { -1,0,0 } },
+            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { -1,0,0 } },
+            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { -1,0,0 } },
+            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { -1,0,0 } },
+            // Right face (Normal: 1, 0, 0)
+            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 1,0,0 } },
+            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 1,0,0 } },
+            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 1,0,0 } },
+            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 1,0,0 } },
+            // Top face (Normal: 0, 1, 0)
+            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,1,0 } },
+            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,1,0 } },
+            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,1,0 } },
+            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,1,0 } },
+            // Bottom face (Normal: 0, -1, 0)
+            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,-1,0 } },
+            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,-1,0 } },
+            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,-1,0 } },
+            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,-1,0 } }
         };
 
         uint16_t cubeIndices[] = {
@@ -339,18 +346,23 @@ namespace graphics {
         }
 
         DirectX::XMMATRIX model = DirectX::XMMatrixRotationY(rotationAngle) * DirectX::XMMatrixRotationX(rotationAngle * 0.5f);
-        DirectX::XMVECTOR eyePos = DirectX::XMVectorSet(0.0f, 1.5f, -3.0f, 1.0f);
-        DirectX::XMVECTOR focusPoint = DirectX::XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
-        DirectX::XMVECTOR upDir = DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
-        DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH(eyePos, focusPoint, upDir);
-        float aspectRatio = static_cast<float>(viewport.Width) / static_cast<float>(viewport.Height);
-        DirectX::XMMATRIX proj = DirectX::XMMatrixPerspectiveFovLH(DirectX::XM_PIDIV4, aspectRatio, 0.1f, 100.0f);
+        DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH({0, 1.5f, -3}, {0,0,0}, {0,1,0});
+        DirectX::XMMATRIX proj = DirectX::XMMatrixPerspectiveFovLH(DirectX::XM_PIDIV4, viewport.Width/viewport.Height, 0.1f, 100.0f);
+        
+        struct SceneData {
+            DirectX::XMMATRIX model;
+            DirectX::XMMATRIX view;
+            DirectX::XMMATRIX proj;
+            DirectX::XMMATRIX mvp;
+        } sceneData;
 
-        DirectX::XMMATRIX mvp = model * view * proj;
-        DirectX::XMMATRIX transposedMvp = DirectX::XMMatrixTranspose(mvp);
+        sceneData.model = DirectX::XMMatrixTranspose(model);
+        sceneData.view = DirectX::XMMatrixTranspose(view);
+        sceneData.proj = DirectX::XMMatrixTranspose(proj);
+        sceneData.mvp = DirectX::XMMatrixTranspose(model * view * proj);
 
-        dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(DirectX::XMMATRIX));
-        memcpy(cbvAlloc.cpuAddress, &transposedMvp, sizeof(DirectX::XMMATRIX));
+        dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
+        memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
 
         mainList.reset(frameIndex);
         

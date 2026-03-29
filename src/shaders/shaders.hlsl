@@ -1,7 +1,10 @@
 // ==========================================
 // VERTEX SHADER
 // ==========================================
-cbuffer MVPBuffer : register(b0) {
+cbuffer SceneData : register(b0) {
+    matrix model;
+    matrix view;
+    matrix proj;
     matrix mvp;
 };
 
@@ -9,19 +12,22 @@ struct VSInput {
     float3 position : POSITION;
     float4 color    : COLOR;
     float2 uv       : TEXCOORD;
+    float3 normal   : NORMAL;
 };
 
 struct PSInput {
     float4 position : SV_POSITION;
     float4 color    : COLOR;
     float2 uv       : TEXCOORD;
+    float3 normal   : NORMAL;
 };
 
 PSInput VSMain(VSInput input) {
     PSInput output;
     
-    // Correct Row-Major multiplication: Vector * Matrix
     output.position = mul(float4(input.position, 1.0f), mvp);
+    
+    output.normal = normalize(mul(input.normal, (float3x3)model));
     
     output.color = input.color;
     output.uv = input.uv;
@@ -48,14 +54,13 @@ struct GBufferOutput {
 GBufferOutput PSMain(PSInput input) {
     GBufferOutput output;
     
-    // Sample texture from Bindless array
     float4 texColor = bindlessTextures[textureIndex].Sample(texSampler, input.uv);
     
-    // Target 0: Write Albedo combined with vertex color
     output.Albedo = texColor * input.color;
     
-    // Target 1: Write Normal (Temporary placeholder pointing up Z-axis)
-    output.Normal = float4(0.0f, 0.0f, 1.0f, 1.0f);
+    float3 worldNormal = normalize(input.normal);
+    
+    output.Normal = float4(worldNormal * 0.5f + 0.5f, 1.0f);
     
     return output;
 }

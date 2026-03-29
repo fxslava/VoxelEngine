@@ -1,4 +1,5 @@
 #include "graphics/graphicsDevice.h"
+#include "core/dxHelper.h"
 #include <stdexcept>
 
 namespace graphics {
@@ -32,40 +33,29 @@ namespace graphics {
         }
 #endif
 
-#if defined(USE_PROFILING)
-        if (HMODULE mod = GetModuleHandleA("renderdoc.dll")) {
-            pRENDERDOC_GetAPI RENDERDOC_GetAPI = 
-                (pRENDERDOC_GetAPI)GetProcAddress(mod, "RENDERDOC_GetAPI");
-            
-            if (RENDERDOC_GetAPI) {
-                int ret = RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_1_2, (void**)&rdoc_api);
-                if (ret != 1) rdoc_api = nullptr;
-            }
-        }
-#endif
-
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory)))) return false;
+        DX_CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory)));
 
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (FAILED(dxgiFactory->EnumAdapters1(0, &adapter))) return false;
+        DX_CHECK(dxgiFactory->EnumAdapters1(0, &adapter));
 
-        if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3dDevice)))) return false;
+        DX_CHECK(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3dDevice)));
+
+#if defined(_DEBUG)
+        Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue;
+        if (SUCCEEDED(d3dDevice.As(&infoQueue))) {
+            infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, TRUE);
+            infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, TRUE);
+        }
+#endif
 
         D3D12MA::ALLOCATOR_DESC allocatorDesc = {};
         allocatorDesc.pDevice = d3dDevice.Get();
         allocatorDesc.pAdapter = adapter.Get();
+        DX_CHECK(D3D12MA::CreateAllocator(&allocatorDesc, &allocator));
 
-        if (FAILED(D3D12MA::CreateAllocator(&allocatorDesc, &allocator))) {
-            throw std::runtime_error("Failed to initialize D3D12MA.");
-        }
-
-        if (!dsvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)) {
-            throw std::runtime_error("Failed to initialize DSV heap.");
-        }
-
-        if (!srvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 10000, true)) {
-            throw std::runtime_error("Failed to initialize global SRV heap.");
-        }
+        if (!dsvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)) return false;
+        
+        if (!srvHeap.initialize(d3dDevice.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 10000, true)) return false;
 
         if (!directQueue.initialize(d3dDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT)) return false;
 
@@ -77,20 +67,15 @@ namespace graphics {
         swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.SampleDesc.Count = 1;
-        swapChainDesc.Flags = settings.fullscreen ? DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH : 0;
 
         Microsoft::WRL::ComPtr<IDXGISwapChain1> tempSwapChain;
-        HRESULT hr = dxgiFactory->CreateSwapChainForHwnd(
-            directQueue.getNativeQueue(), hwnd, &swapChainDesc, nullptr, nullptr, &tempSwapChain);
-
-        if (FAILED(hr)) return false;
+        DX_CHECK(dxgiFactory->CreateSwapChainForHwnd(
+            directQueue.getNativeQueue(), hwnd, &swapChainDesc, nullptr, nullptr, &tempSwapChain));
 
         tempSwapChain.As(&swapChain);
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
-        dxgiFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
         createDepthBuffer();
-
         return true;
     }
 
@@ -98,9 +83,7 @@ namespace graphics {
         UINT syncInterval = settings.vsync ? 1 : 0;
         HRESULT hr = swapChain->Present(syncInterval, 0);
 
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-            return false;
-        }
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return false;
 
         flush(); 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
@@ -109,40 +92,23 @@ namespace graphics {
 
     void graphicsDevice::resize(int width, int height) {
         if (width == 0 || height == 0) return;
-
         settings.width = width;
         settings.height = height;
 
         depthBuffer.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
-        if (dsvHandle.cpuHandle.ptr != 0) {
-            dsvHeap.free(dsvHandle);
-            dsvHandle = {};
-        }
+        if (dsvHandle.cpuHandle.ptr != 0) { dsvHeap.free(dsvHandle); dsvHandle = {}; }
 
-        DXGI_SWAP_CHAIN_DESC swapChainDesc = {};
-        swapChain->GetDesc(&swapChainDesc);
-        
-        HRESULT hr = swapChain->ResizeBuffers(
-            settings.frameCount, width, height, 
-            swapChainDesc.BufferDesc.Format, swapChainDesc.Flags);
-
-        if (FAILED(hr)) {
-            throw std::runtime_error("Failed to resize SwapChain buffers.");
-        }
+        DX_CHECK(swapChain->ResizeBuffers(settings.frameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
         createDepthBuffer();
     }
 
-    void graphicsDevice::flush() {
-        directQueue.flush();
-    }
-
+    void graphicsDevice::flush() { directQueue.flush(); }
+    
     void graphicsDevice::destroy() {
         flush();
-        if (dsvHandle.cpuHandle.ptr != 0) {
-            dsvHeap.free(dsvHandle);
-        }
+        if (dsvHandle.cpuHandle.ptr != 0) dsvHeap.free(dsvHandle);
         allocator.Reset(); 
     }
 

@@ -9,7 +9,8 @@
 #include "graphics/shaderReflector.h"
 #include "graphics/dynamicBufferManager.h"
 #include "graphics/gpuResource.h"
-#include "graphics/stagingManager.h" // <--- Include the new Staging Manager
+#include "graphics/gpuTexture.h" 
+#include "graphics/stagingManager.h" 
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -26,13 +27,23 @@ namespace graphics {
     class dx12Renderer : public core::iRenderer {
     private:
         graphicsDevice device;
-        stagingManager stager; // <--- Add the Staging Manager instance
+        stagingManager stager; 
         
         d3d12CommandList mainList;
         
+        // --- SwapChain (Presentation) ---
         poolDescriptorAllocator rtvHeap;
         std::vector<descriptorHandle> rtvHandles;
         std::vector<gpuResource> renderTargets;
+        
+        // --- G-Buffer Resources ---
+        gpuTexture gAlbedo;
+        gpuTexture gNormal;
+        descriptorHandle gAlbedoRtv;
+        descriptorHandle gNormalRtv;
+        descriptorHandle gAlbedoSrv;
+        descriptorHandle gNormalSrv;
+
         gpuTexture checkerTexture;
 
         dynamicBufferManager dynamicBuffers;
@@ -42,8 +53,9 @@ namespace graphics {
         D3D12_RECT scissorRect;
 
         shaderCache shaderManager;
+        
         Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelineState;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> geometryPSO; 
 
         gpuBuffer vertexBuffer;
         D3D12_VERTEX_BUFFER_VIEW vertexBufferView;
@@ -53,6 +65,8 @@ namespace graphics {
 
         void createPipeline();
         void createGeometry();
+        void createGBuffer(int width, int height);
+        void initImGui(HWND hwnd);
 
     public:
         void initialize(HWND hwnd, int width, int height) override;

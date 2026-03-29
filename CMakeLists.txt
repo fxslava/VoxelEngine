@@ -23,6 +23,10 @@ set(SOURCE_CORE
     src/core/window.h
     src/core/window.cpp
     src/core/iRenderer.h
+    src/core/dxHelper.h
+    src/core/debugVariable.h
+    src/core/debugRegistry.h
+    src/core/debugRegistry.cpp
 )
 
 # Graphics Module - Hardware & Core Systems
@@ -151,15 +155,35 @@ else()
     message(STATUS "GPU Profiling is DISABLED")
 endif()
 
+# =========================================
+# IMGUI
+# =========================================
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG        docking
+)
+FetchContent_MakeAvailable(imgui)
+
+set(IMGUI_SOURCES
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+)
+
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
-add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES})
+add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES} ${IMGUI_SOURCES})
 
 target_include_directories(${PROJECT_NAME} PRIVATE 
     src
     ${d3d12memoryallocator_SOURCE_DIR}/include
     ${agilitysdk_SOURCE_DIR}/build/native/include
+    ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
@@ -218,4 +242,15 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/shaders.hlsl"
     "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/shaders.hlsl"
     COMMENT "Organizing assets in output directory..."
+)
+
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/D3D12"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${agilitysdk_SOURCE_DIR}/build/native/bin/x64/D3D12Core.dll"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/D3D12/D3D12Core.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${agilitysdk_SOURCE_DIR}/build/native/bin/x64/d3d12SDKLayers.dll"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/D3D12/d3d12SDKLayers.dll"
+    COMMENT "Deploying DirectX 12 Agility SDK binaries..."
 )

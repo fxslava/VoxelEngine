@@ -12,7 +12,14 @@ namespace graphics {
     public:
         bool createDepth(D3D12MA::Allocator* allocator, uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format);
         
-        bool createTexture2D(D3D12MA::Allocator* allocator, uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format, D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON);
+        bool createTexture2D(
+            D3D12MA::Allocator* allocator, 
+            uint32_t texWidth, uint32_t texHeight, 
+            DXGI_FORMAT format, 
+            D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON, 
+            D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
+            const D3D12_CLEAR_VALUE* clearValue = nullptr
+        );
 
         uint32_t getWidth() const { return width; }
         uint32_t getHeight() const { return height; }

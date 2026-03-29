@@ -1,22 +1,35 @@
 #include "core/window.h"
 #include <thread>
 #include <chrono>
+#include "imgui_impl_win32.h"
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace core {
+    
     LRESULT CALLBACK window::windowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+        if (ImGui_ImplWin32_WndProcHandler(hwnd, uMsg, wParam, lParam)) {
+            return true;
+        }
+
         window* win = reinterpret_cast<window*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
 
-        if (uMsg == WM_SIZE && win && win->currentRenderer) {
-            win->currentWidth = LOWORD(lParam);
-            win->currentHeight = HIWORD(lParam);
-            if (win->currentWidth > 0 && win->currentHeight > 0) {
-                win->currentRenderer->resize(win->currentWidth, win->currentHeight);
-            }
+        switch (uMsg) {
+            case WM_SIZE:
+                if (win && win->currentRenderer && wParam != SIZE_MINIMIZED) {
+                    win->currentWidth = LOWORD(lParam);
+                    win->currentHeight = HIWORD(lParam);
+                    if (win->currentWidth > 0 && win->currentHeight > 0) {
+                        win->currentRenderer->resize(win->currentWidth, win->currentHeight);
+                    }
+                }
+                return 0;
+
+            case WM_DESTROY:
+                PostQuitMessage(0);
+                return 0;
         }
-        else if (uMsg == WM_DESTROY) {
-            PostQuitMessage(0);
-            return 0;
-        }
+
         return DefWindowProc(hwnd, uMsg, wParam, lParam);
     }
 
@@ -54,7 +67,9 @@ namespace core {
         return true;
     }
 
-    HWND window::getHandle() const { return windowHandle; }
+    HWND window::getHandle() const { 
+        return windowHandle; 
+    }
 
     void window::handleDeviceLost() {
         if (!currentRenderer) return;

@@ -41,7 +41,14 @@ namespace graphics {
         return false;
     }
 
-    bool gpuTexture::createTexture2D(D3D12MA::Allocator* allocator, uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format, D3D12_RESOURCE_STATES initialState) {
+    bool gpuTexture::createTexture2D(
+        D3D12MA::Allocator* allocator, 
+        uint32_t texWidth, uint32_t texHeight, 
+        DXGI_FORMAT format, 
+        D3D12_RESOURCE_STATES initialState, 
+        D3D12_RESOURCE_FLAGS flags,
+        const D3D12_CLEAR_VALUE* clearValue
+    ) {
         width = texWidth;
         height = texHeight;
         textureFormat = format;
@@ -54,7 +61,7 @@ namespace graphics {
         desc.MipLevels = 1;
         desc.Format = format;
         desc.SampleDesc.Count = 1;
-        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        desc.Flags = flags;
 
         D3D12MA::ALLOCATION_DESC allocDesc = {};
         allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
@@ -63,7 +70,7 @@ namespace graphics {
             &allocDesc,
             &desc,
             initialState,
-            nullptr,
+            clearValue,
             &allocation,
             IID_PPV_ARGS(&resource)
         );

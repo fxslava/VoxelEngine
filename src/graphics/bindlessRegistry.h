@@ -38,8 +38,6 @@ namespace graphics {
         
         std::mutex registryMutex; 
 
-        D3D12_CPU_DESCRIPTOR_HANDLE getCpuHandle(uint32_t index) const;
-
     public:
         void initialize(ID3D12Device* device, uint32_t maxItems = 100000);
         void destroy();
@@ -52,6 +50,9 @@ namespace graphics {
 
         void createSrvTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index);
         void createUavBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE getCpuHandle(bindlessIndex index) const;
+        D3D12_GPU_DESCRIPTOR_HANDLE getGpuHandle(bindlessIndex index) const;
     };
 
 }

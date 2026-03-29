@@ -49,7 +49,9 @@ set(SOURCE_GRAPHICS_BASE
     src/graphics/textureDesc.h
     src/graphics/renderTargetManager.h
     src/graphics/renderTargetManager.cpp
+    src/graphics/staticMesh.h
     src/graphics/staticMesh.cpp
+    src/graphics/bindlessRegistry.h
     src/graphics/bindlessRegistry.cpp
 )
 

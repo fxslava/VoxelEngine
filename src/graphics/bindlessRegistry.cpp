@@ -25,12 +25,6 @@ namespace graphics {
         globalHeap.Reset();
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE bindlessRegistry::getCpuHandle(uint32_t index) const {
-        D3D12_CPU_DESCRIPTOR_HANDLE handle = globalHeap->GetCPUDescriptorHandleForHeapStart();
-        handle.ptr += static_cast<SIZE_T>(index) * descriptorSize;
-        return handle;
-    }
-
     bindlessIndex bindlessRegistry::allocate() {
         std::lock_guard<std::mutex> lock(registryMutex);
 
@@ -64,7 +58,7 @@ namespace graphics {
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Texture2D.MipLevels = 1;
 
-        device->CreateShaderResourceView(resource, &srvDesc, getCpuHandle(index.index));
+        device->CreateShaderResourceView(resource, &srvDesc, getCpuHandle(index));
     }
 
     void bindlessRegistry::createUavBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index) {
@@ -77,7 +71,22 @@ namespace graphics {
         uavDesc.Buffer.CounterOffsetInBytes = 0;
         uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
 
-        device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, getCpuHandle(index.index));
+        device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, getCpuHandle(index));
     }
 
+    D3D12_CPU_DESCRIPTOR_HANDLE bindlessRegistry::getCpuHandle(bindlessIndex index) const {
+        if (!index.isValid()) throw std::runtime_error("BindlessRegistry: Attempting to get CPU handle for invalid index!");
+        
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = globalHeap->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += static_cast<SIZE_T>(index.index) * descriptorSize;
+        return handle;
+    }
+
+    D3D12_GPU_DESCRIPTOR_HANDLE bindlessRegistry::getGpuHandle(bindlessIndex index) const {
+        if (!index.isValid()) throw std::runtime_error("BindlessRegistry: Attempting to get GPU handle for invalid index!");
+        
+        D3D12_GPU_DESCRIPTOR_HANDLE handle = globalHeap->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += static_cast<UINT64>(index.index) * descriptorSize;
+        return handle;
+    }
 }

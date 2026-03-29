@@ -125,11 +125,8 @@ namespace graphics {
         bindlessIndex imguiIndex = device.getRegistry()->allocate();
 
         // ImGui needs the raw CPU/GPU handles for this specific index
-        D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = device.getRegistry()->getHeap()->GetCPUDescriptorHandleForHeapStart();
-        cpuHandle.ptr += imguiIndex.index * device.getNativeDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        
-        D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
-        gpuHandle.ptr += imguiIndex.index * device.getNativeDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = device.getRegistry()->getCpuHandle(imguiIndex);
+        D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = device.getRegistry()->getGpuHandle(imguiIndex);
 
         if (!ImGui_ImplDX12_Init(
             device.getNativeDevice(), device.getSettings().frameCount, 

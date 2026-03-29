@@ -23,6 +23,7 @@ namespace rhi {
 		// Pipeline setup
 		void setPipelineState(ID3D12PipelineState* pso);
 		void setGraphicsRootSignature(ID3D12RootSignature* rootSig);
+        void setGraphicsRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset);
         void setGraphicsRootConstantBufferView(uint32_t rootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS bufferLocation);
 		void setViewport(const D3D12_VIEWPORT& viewport);
 		void setScissorRect(const D3D12_RECT& rect);

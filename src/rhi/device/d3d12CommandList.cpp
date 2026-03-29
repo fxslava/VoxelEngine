@@ -84,6 +84,10 @@ namespace rhi {
 	    commandList->SetGraphicsRootSignature(rootSig);
 	}
 
+    void d3d12CommandList::setGraphicsRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset = 0) {
+        commandList->SetGraphicsRoot32BitConstants(rootParam, count, data, offset);
+    }
+
     void d3d12CommandList::setGraphicsRootConstantBufferView(uint32_t rootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS bufferLocation) {
         commandList->SetGraphicsRootConstantBufferView(rootParameterIndex, bufferLocation);
     }

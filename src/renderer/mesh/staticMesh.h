@@ -25,20 +25,28 @@ namespace renderer {
         
         uint32_t indexCount = 0;
 
+        // [NEW] Bindless Indices and device reference for cleanup
+        bindlessIndex vSrvIndex;
+        bindlessIndex iSrvIndex;
+        graphicsDevice* ownerDevice = nullptr;
+
     public:
         virtual ~staticMesh() = default;
 
+        // [UPDATED] Changed uint16_t to uint32_t for Compute Shader compatibility
         void create(graphicsDevice* device, stagingManager* stager, 
-                    const std::vector<vertex>& vertices, const std::vector<uint16_t>& indices);
+                    const std::vector<vertex>& vertices, const std::vector<uint32_t>& indices);
         
         void destroy();
-
         void draw(d3d12CommandList* cmdList) const;
+
+        // [NEW] Getters for the Render Graph Pass
+        uint32_t getVertexBufferSrvIndex() const { return vSrvIndex.index; }
+        uint32_t getIndexBufferSrvIndex() const { return iSrvIndex.index; }
     };
 
     class cubeMesh : public staticMesh {
     public:
         void generate(graphicsDevice* device, stagingManager* stager);
     };
-
 }

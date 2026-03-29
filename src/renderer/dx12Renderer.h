@@ -17,7 +17,7 @@
 #include "renderer/memory/renderTargetManager.h" 
 #include "renderer/memory/textureDesc.h"
 
-// [NEW] High-level abstractions
+// High-level abstractions
 #include "core/camera.h"
 #include "core/transform.h"
 #include "renderer/mesh/staticMesh.h"
@@ -69,11 +69,15 @@ namespace renderer {
         shaderCache shaderManager;
         
         Microsoft::WRL::ComPtr<ID3D12RootSignature> globalRootSignature;
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> geometryPSO; 
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> geometryPSO;      // [NEW] Classic IA pipeline
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> bindlessPSO;      // [NEW] Bindless pulling pipeline
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> computeTessPSO; 
+
+        bindlessIndex checkerIndex; // [NEW] Store texture index globally for rendering
 
         void createGlobalRootSignature();
         void createPipeline();
-        void initAssets(); // Renamed from createGeometry to reflect broader scope
+        void initAssets(); 
         void initImGui(HWND hwnd);
 
     public:

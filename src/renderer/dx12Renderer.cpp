@@ -17,6 +17,12 @@ static core::DebugVariable g_rotationSpeed("r_rotSpeed", 0.01f, "Speed of cube r
 static core::DebugVariable g_enableRotation("r_enableRotation", true, "Toggle cube animation");
 static core::DebugVariable g_showImgui("r_showImgui", true, "Toggle ImGui visibility");
 
+// Draw Mode selector for Hybrid pipeline
+static core::DebugVariable g_drawMode("r_drawMode", 
+    core::EnumData{ 0, { "Classic IA Cube", "Compute Tessellated (Bindless)" } }, 
+    "Select which cube to draw"
+);
+
 namespace renderer {
     
     static std::wstring getAssetFullPath(const std::wstring& assetName) {
@@ -30,11 +36,33 @@ namespace renderer {
     void dx12Renderer::createGlobalRootSignature() {
         globalRootSignature = rootSignatureBuilder()
             .setFlags(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
-            .addConstants(16, 0, 0, D3D12_SHADER_VISIBILITY_ALL) // b0: Root Constants
-            .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) // b1: Scene Data
+            
+            // Root Parameter 0: b0
+            .addConstants(16, 0, 0, D3D12_SHADER_VISIBILITY_ALL) 
+            
+            // Root Parameter 1: b1
+            .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) 
+            
+            // Root Parameter 2: t0, space0 (Textures)
             .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0) // t0: Bindless SRVs
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0) 
             .endDescriptorTable()
+            
+            // Root Parameter 3: t0, space1 (Vertex Buffers)
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1) 
+            .endDescriptorTable()
+            
+            // Root Parameter 4: t0, space2 (Index Buffers)
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 2) 
+            .endDescriptorTable()
+            
+            // Root Parameter 5: u0, space0 (UAVs for Compute)
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0) 
+            .endDescriptorTable()
+            
             .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{
                 D3D12_FILTER_MIN_MAG_MIP_LINEAR,
                 D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
@@ -46,15 +74,19 @@ namespace renderer {
 
     void dx12Renderer::createPipeline() {
         std::wstring shaderPath = getAssetFullPath(L"shaders/shaders.hlsl"); 
-        ID3DBlob* vsBlob = shaderManager.getOrCompile("BaseVS", shaderPath, "VSMain", "vs_5_1");
+        
+        // Compile Vertex Shaders
+        ID3DBlob* vsIABlob = shaderManager.getOrCompile("BaseVS_IA", shaderPath, "VSMain_IA", "vs_5_1");
+        ID3DBlob* vsBindlessBlob = shaderManager.getOrCompile("BaseVS_Bindless", shaderPath, "VSMain_Bindless", "vs_5_1");
+        
+        // Compile Pixel Shader
         ID3DBlob* psBlob = shaderManager.getOrCompile("BasePS", shaderPath, "PSMain", "ps_5_1");
 
-        // ------------------------------------------------------------------------
-        // TODO: [TECH DEBT] INPUT LAYOUT ABSTRACTION
-        // Input layout is hardcoded here. It should be queried dynamically from 
-        // the `staticMesh` or shader reflection to support different vertex formats 
-        // (e.g., skinned meshes, terrain patches).
-        // ------------------------------------------------------------------------
+        // Compile Compute Shader for Tessellation
+        std::wstring computePath = getAssetFullPath(L"shaders/compute_tess.hlsl"); 
+        ID3DBlob* csBlob = shaderManager.getOrCompile("TessCS", computePath, "CSMain", "cs_5_1");
+
+        // Input layout only required for the Classic IA Pipeline
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputElementDescs = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -64,27 +96,39 @@ namespace renderer {
 
         std::vector<DXGI_FORMAT> geometryRtvFormats = { GBUFFER_ALBEDO_FORMAT, GBUFFER_NORMAL_FORMAT };
         
+        // 1. Classic Pipeline (With Input Layout)
         geometryPSO = graphicsPsoBuilder()
             .setRootSignature(globalRootSignature.Get())
-            .setVertexShader(vsBlob)
+            .setVertexShader(vsIABlob)
             .setPixelShader(psBlob)
-            .setInputLayout(inputElementDescs)
+            .setInputLayout(inputElementDescs) 
             .setRenderTargetFormats(geometryRtvFormats)
             .setDepthStencilFormat(device.getDepthFormat())
             .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
             .build(device.getNativeDevice()); 
+
+        // 2. Bindless Pipeline (No Input Layout required)
+        bindlessPSO = graphicsPsoBuilder()
+            .setRootSignature(globalRootSignature.Get())
+            .setVertexShader(vsBindlessBlob)
+            .setPixelShader(psBlob)
+            .setInputLayout({}) // Clean empty input layout!
+            .setRenderTargetFormats(geometryRtvFormats)
+            .setDepthStencilFormat(device.getDepthFormat())
+            .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+            .build(device.getNativeDevice());
+
+        // 3. Compute Pipeline
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = globalRootSignature.Get();
+        computeDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+        DX_CHECK(device.getNativeDevice()->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&computeTessPSO)));
     }
 
     void dx12Renderer::initAssets() {
-        // Generate abstract mesh
+        // Generate abstract mesh (Allocates SRVs internally now)
         myCube.generate(&device, &stager);
 
-        // ------------------------------------------------------------------------
-        // TODO: [TECH DEBT] ASSET MANAGEMENT & BINDLESS REGISTRY
-        // Texture generation and SRV allocation shouldn't be here. We need a 
-        // `MaterialSystem` or `TextureLoader` that loads assets, allocates them 
-        // in the global SRV heap, and returns an integer `BindlessIndex`.
-        // ------------------------------------------------------------------------
         const uint32_t texWidth = 256;
         const uint32_t texHeight = 256;
         std::vector<uint8_t> textureData(texWidth * texHeight * 4);
@@ -105,11 +149,9 @@ namespace renderer {
         stager.uploadTexture(&checkerTexture, textureData.data(), texWidth, texHeight, 4);
         stager.submitAndWait();
         
-        // [UPDATED] Use Bindless Registry to allocate the SRV
-        bindlessIndex checkerIndex = device.getRegistry()->allocate();
+        // Allocate texture in Bindless Registry
+        checkerIndex = device.getRegistry()->allocate();
         device.getRegistry()->createSrvTexture2D(device.getNativeDevice(), checkerTexture.getNative(), checkerTexture.getFormat(), checkerIndex);
-        
-        // TODO: Store 'checkerIndex' in a material instance so the shader knows which texture to sample.
     }
 
     void dx12Renderer::initImGui(HWND hwnd) {
@@ -121,10 +163,7 @@ namespace renderer {
 
         if (!ImGui_ImplWin32_Init(hwnd)) throw std::runtime_error("ImGui_ImplWin32_Init failed");
 
-        // [UPDATED] Allocate ImGui font texture using the Bindless Registry
         bindlessIndex imguiIndex = device.getRegistry()->allocate();
-
-        // ImGui needs the raw CPU/GPU handles for this specific index
         D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = device.getRegistry()->getCpuHandle(imguiIndex);
         D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = device.getRegistry()->getGpuHandle(imguiIndex);
 
@@ -172,7 +211,6 @@ namespace renderer {
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
         
-        // Initial Scene Setup
         mainCamera.setPosition(0.0f, 1.5f, -3.0f);
         mainCamera.lookAt(0.0f, 0.0f, 0.0f);
         mainCamera.setPerspective(DirectX::XM_PIDIV4, static_cast<float>(width) / height, 0.1f, 100.0f);
@@ -219,8 +257,6 @@ namespace renderer {
 
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
-
-        // Update Camera aspect ratio to prevent stretching
         mainCamera.setAspectRatio(static_cast<float>(width) / height);
     }
 
@@ -236,17 +272,11 @@ namespace renderer {
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
-        // ------------------------------------------------------------------------
-        // TODO: [TECH DEBT] UPDATE LOOP SEPARATION
-        // Game logic updates (like rotation) should happen in `Engine::Update()`, 
-        // not inside the `Renderer::render()` loop.
-        // ------------------------------------------------------------------------
         if (g_enableRotation.asBool()) {
             cubeTransform.rotation.y += g_rotationSpeed.asFloat();
             cubeTransform.rotation.x += g_rotationSpeed.asFloat() * 0.5f;
         }
 
-        // Prepare matrices using the high-level classes
         DirectX::XMMATRIX model = cubeTransform.getMatrix();
         DirectX::XMMATRIX view = mainCamera.getViewMatrix();
         DirectX::XMMATRIX proj = mainCamera.getProjectionMatrix();
@@ -270,13 +300,58 @@ namespace renderer {
         mainList.setViewport(viewport);
         mainList.setScissorRect(scissorRect);
         
+        // Bind the global Bindless Descriptor Heap
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getRegistry()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);
 
         // ==========================================
-        // PASS 1: G-BUFFER GEOMETRY
+        // PASS 1: COMPUTE TESSELLATION
         // ==========================================
-        struct GeomData { rgResourceHandle albedo, normal; };
+        struct ComputeData { rgResourceHandle tessellatedVerts; };
+        
+        frameGraph.addPass<ComputeData>("Compute_Tessellation",
+            [&](rgBuilder& builder, ComputeData& data) {
+                // 12 triangles * 4 new triangles * 3 vertices = 144 vertices (32 bytes each)
+                data.tessellatedVerts = builder.createBuffer("TessellatedCube", bufferDesc::structured(144, sizeof(vertex)));
+                builder.writeCompute(data.tessellatedVerts); 
+            },
+            [=](const ComputeData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
+                bindlessIndex uavIdx = ctx.getUav(data.tessellatedVerts);
+
+                cmdList.setPipelineState(computeTessPSO.Get());
+                cmdList.setComputeRootSignature(globalRootSignature.Get());
+
+                auto globalHeapStart = device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
+                cmdList.setComputeRootDescriptorTable(2, globalHeapStart); // t0
+                cmdList.setComputeRootDescriptorTable(3, globalHeapStart); // t1
+                cmdList.setComputeRootDescriptorTable(4, globalHeapStart); // t2
+                cmdList.setComputeRootDescriptorTable(5, globalHeapStart); // u0
+
+                struct ComputeParams {
+                    uint32_t vIdx;
+                    uint32_t iIdx;
+                    uint32_t uIdx;
+                    uint32_t pad;
+                } params;
+                
+                params.vIdx = myCube.getVertexBufferSrvIndex();
+                params.iIdx = myCube.getIndexBufferSrvIndex();
+                params.uIdx = uavIdx.index;
+
+                cmdList.setComputeRoot32BitConstants(0, 4, &params, 0);
+                cmdList.dispatch(1, 1, 1); 
+            }
+        );
+
+        // ==========================================
+        // PASS 2: G-BUFFER GEOMETRY
+        // ==========================================
+        struct GeomData { 
+            rgResourceHandle albedo;
+            rgResourceHandle normal;
+            rgResourceHandle tessellatedVerts; 
+        };
+        
         frameGraph.addPass<GeomData>("Geometry_Pass",
             [&](rgBuilder& builder, GeomData& data) {
                 textureDesc albedoDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, GBUFFER_ALBEDO_FORMAT, 0.1f, 0.1f, 0.1f, 1.0f);
@@ -287,16 +362,20 @@ namespace renderer {
                 
                 builder.writeRenderTarget(data.albedo);
                 builder.writeRenderTarget(data.normal);
+                
+                data.tessellatedVerts = builder.getBuffer("TessellatedCube");
+                builder.readCompute(data.tessellatedVerts); 
             },
             [=](const GeomData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
                 
-                cmdList.setPipelineState(geometryPSO.Get());
                 cmdList.setGraphicsRootSignature(globalRootSignature.Get());
-
-                // Bindless Data
-                cmdList.getGraphicsCommandList()->SetGraphicsRoot32BitConstant(0, 0, 0); 
                 cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
-                cmdList.getGraphicsCommandList()->SetGraphicsRootDescriptorTable(2, device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart());
+
+                auto globalHeapStart = device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
+                cmdList.setGraphicsRootDescriptorTable(2, globalHeapStart);
+                cmdList.setGraphicsRootDescriptorTable(3, globalHeapStart);
+                cmdList.setGraphicsRootDescriptorTable(4, globalHeapStart);
+                cmdList.setGraphicsRootDescriptorTable(5, globalHeapStart);
 
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = ctx.getRtv(data.albedo);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = ctx.getRtv(data.normal);
@@ -314,13 +393,44 @@ namespace renderer {
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 
-                // Draw using the abstract mesh interface
-                myCube.draw(&cmdList);
+                struct RootConstants {
+                    uint32_t vbIdx;
+                    uint32_t texIdx;
+                    uint32_t chunkId;
+                    uint32_t materialId;
+                } constants;
+
+                int drawMode = g_drawMode.asEnum();
+
+                if (drawMode == 0) {
+                    // CLASSIC IA CUBE
+                    cmdList.setPipelineState(geometryPSO.Get());
+
+                    constants.vbIdx = 0; 
+                    constants.texIdx = checkerIndex.index; 
+                    constants.chunkId = 0;
+                    constants.materialId = 0;
+                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
+
+                    myCube.draw(&cmdList); 
+                } 
+                else if (drawMode == 1) {
+                    // COMPUTE TESSELLATED CUBE (BINDLESS)
+                    cmdList.setPipelineState(bindlessPSO.Get());
+
+                    constants.vbIdx = ctx.getSrv(data.tessellatedVerts).index; 
+                    constants.texIdx = checkerIndex.index; 
+                    constants.chunkId = 0;
+                    constants.materialId = 0;
+                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
+
+                    cmdList.drawInstanced(144, 1, 0, 0);
+                }
             }
         );
 
         // ==========================================
-        // PASS 2: DEBUG COPY 
+        // PASS 3: DEBUG COPY 
         // ==========================================
         struct CopyData { rgResourceHandle src, dst; };
         frameGraph.addPass<CopyData>("Debug_Copy_Pass",
@@ -338,7 +448,7 @@ namespace renderer {
         );
 
         // ==========================================
-        // PASS 3: IMGUI UI
+        // PASS 4: IMGUI UI
         // ==========================================
         struct UIData { rgResourceHandle target; };
         frameGraph.addPass<UIData>("UI_Pass",
@@ -356,7 +466,7 @@ namespace renderer {
         );
 
         // ==========================================
-        // PASS 4: PREPARE PRESENT
+        // PASS 5: PREPARE PRESENT
         // ==========================================
         struct PresentData { rgResourceHandle target; };
         frameGraph.addPass<PresentData>("Present_Pass",
@@ -384,7 +494,7 @@ namespace renderer {
     void dx12Renderer::destroy() {
         device.flush(); 
         
-        myCube.destroy(); // Clean up static mesh buffers
+        myCube.destroy(); 
         checkerTexture.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
         
         ImGui_ImplDX12_Shutdown();

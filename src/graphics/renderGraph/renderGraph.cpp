@@ -15,7 +15,7 @@ namespace graphics {
         uint32_t id = static_cast<uint32_t>(graph->resources.size());
         VirtualResource res;
         res.name = name;
-        res.desc = desc; // ????????? ??????? ????????
+        res.desc = desc;
         res.isImported = false;
         graph->resources.push_back(std::move(res));
         return rgResourceHandle(id);
@@ -68,8 +68,11 @@ namespace graphics {
 
         for (auto& res : resources) {
             if (!res.isImported && res.physicalResource == nullptr) {
-                res.physicalResource = rtManager->acquire(res.desc, res.name);
-                res.currentState = res.physicalResource->getState();
+               managedRenderTarget target = rtManager->acquire(res.desc, res.name);
+               res.physicalResource = target.texture;
+               res.rtvHandle = target.rtv;
+               res.srvHandle = target.srv; 
+               res.currentState = res.physicalResource->getState();
             }
         }
 

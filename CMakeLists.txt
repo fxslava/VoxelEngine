@@ -27,6 +27,8 @@ set(SOURCE_CORE
     src/core/debugVariable.h
     src/core/debugRegistry.h
     src/core/debugRegistry.cpp
+    src/core/transform.h
+    src/core/camera.h
 )
 
 # Graphics Module - Hardware & Core Systems
@@ -47,6 +49,7 @@ set(SOURCE_GRAPHICS_BASE
     src/graphics/textureDesc.h
     src/graphics/renderTargetManager.h
     src/graphics/renderTargetManager.cpp
+    src/graphics/staticMesh.cpp
 )
 
 # Graphics Module - Command Management

@@ -1,75 +1,80 @@
 # DX12 Engine API Specification
 
-**Current Version:** `v0.6.0`
+**Current Version:** `v0.7.0`
 **Date:** March 2026
 
 ## Revision History (Changelog)
 
+* **`v0.7.0`** - *Frame Graph, Transient Resources & Global Bindless*
+    * **[NEW]** **Render Graph Architecture:** Implemented a Lambda-based `renderGraph` and `rgBuilder` for declarative pass submission. Completely automates `D3D12_RESOURCE_BARRIER` generation and resource state tracking across frames.
+    * **[NEW]** **Render Target Manager:** Created a transient resource pool (Level 1 Aliasing) for `gpuTexture` reuse. Encapsulates memory allocation and RTV/SRV descriptor caching based on lightweight `textureDesc` requests.
+    * **[NEW]** **Global Root Signature:** Replaced PSO-specific root signatures with a single global bindless signature: Slot 0 (Root Constants), Slot 1 (SceneData CBV), Slot 2 (Unbounded SRV Table).
+    * **[NEW]** **High-Level Engine Abstractions:** Decoupled game logic from the renderer. Introduced `core::camera`, `core::transform`, and `graphics::staticMesh` (with `cubeMesh` derived implementation).
+    * **[NEW]** **UTF-8 Everywhere:** Standardized all resource naming across the engine to use `std::string`. Introduced Win32-based `core::stringToWstring` converter to safely bridge with the DX12 API.
 * **`v0.6.0`** - *Deferred Rendering, ImGui & Debug Infrastructure*
     * **[NEW]** Transitioned to **Deferred Rendering** architecture. Implemented G-Buffer generation pass with Multiple Render Targets (MRT) for Albedo and Normal data.
     * **[NEW]** Integrated **Dear ImGui** (Docking branch) for real-time developer UI, fully bound to the DX12 Bindless SRV heap and Win32 message pump.
-    * **[NEW]** Created `DebugRegistry` and `DebugVariable` system using the Self-Registering Objects pattern. Supports dynamic generation of ImGui interfaces for `bool`, `int`, `float`, `std::string`, and untyped enums (`EnumData`).
-    * **[NEW]** Introduced `DX_CHECK` macro (`core::dxHelper`) for robust HRESULT validation, integrated with `ID3D12InfoQueue` to automatically break the debugger on critical API violations.
-    * **[UPDATED]** Upgraded `gpuTexture` creation to support `D3D12_RESOURCE_FLAGS` (e.g., `ALLOW_RENDER_TARGET`) and optimized `D3D12_CLEAR_VALUE` to eliminate DX12 execution warnings.
+    * **[NEW]** Created `DebugRegistry` and `DebugVariable` system using the Self-Registering Objects pattern.
+    * **[NEW]** Introduced `DX_CHECK` macro (`core::dxHelper`) for robust HRESULT validation.
 * **`v0.5.0`** - *Bindless Rendering, Texturing & Agility SDK*
-    * Transitioned to **Bindless Architecture** (Shader Model 5.1). Replaced individual descriptor binding with a global SRV descriptor heap and indexing via Root Constants.
-    * Integrated **DirectX 12 Agility SDK** (v1.614.0) via CMake/NuGet for access to modern DX12 features and isolated modular headers (`d3dx12.h`).
-    * Introduced `gpuTexture` class encapsulating `D3D12MA::Allocation` for Depth-Stencil and 2D textures, preventing memory aliasing and leaks.
-    * Upgraded `stagingManager` with `uploadTexture` using `UpdateSubresources` for correct swizzled texture memory alignment.
-    * Added global SRV Heap management to `graphicsDevice` and updated `d3d12CommandList` to support binding descriptor heaps and descriptor tables.
 * **`v0.4.0`** - *Memory Management & Profiling*
-    * Integrated `D3D12MemoryAllocator` (D3D12MA) replacing manual `CreateCommittedResource` allocations.
-    * Added GPU event markers (`WinPixEventRuntime`) for logical frame grouping.
 * **`v0.3.0`** - *3D Geometry, Resize & Stability*
-    * Implemented SwapChain resizing logic.
 * **`v0.2.0`** - *Hardware Abstraction & Depth Buffer*
 * **`v0.1.0`** - *Initial Architecture Baseline*
 
 ---
 
 ## 1. Core Module
-*(Handles OS interactions, the high-level application loop, and global state)*
+*(Handles OS interactions, high-level math, and global state)*
 
 * **`core::window`**
     * `initialize(...)`: Creates a Win32 window and binds the object instance.
-    * `run(iRenderer* renderer)`: Message pump and render loop. **[UPDATED]** Intercepts inputs for ImGui via `ImGui_ImplWin32_WndProcHandler`.
+    * `run(iRenderer* renderer)`: Message pump and render loop.
 * **`core::iRenderer`**
     * Abstract interface for graphics backends (`initialize`, `destroy`, `render`, `resize`).
-* **[NEW] `core::dxHelper`**
-    * `DX_CHECK(hr)`: Macro that intercepts `HRESULT` errors, resolves human-readable system messages, and dumps file/line details before throwing `std::runtime_error`.
-* **[NEW] `core::DebugRegistry` & `core::DebugVariable`**
+* **`core::dxHelper`**
+    * `DX_CHECK(hr)`: Macro that intercepts `HRESULT` errors, resolves human-readable system messages.
+    * **[NEW]** `stringToWstring(str)`: Safe UTF-8 to UTF-16 conversion for DX12 debug names.
+* **`core::DebugRegistry` & `core::DebugVariable`**
     * Centralized registry for global developer variables using Self-Registration.
-    * Supports `bool`, `int`, `float`, `string`, and `EnumData` (for combo boxes).
-    * `renderImGui()`: Automatically traverses registered variables and generates functional ImGui widgets.
+* **[NEW] `core::camera` & `core::transform`**
+    * Encapsulates 3D spatial math, FOV, Aspect Ratio, and generates `View`, `Projection`, and `Model` (`XMMATRIX`) data for the `SceneData` Constant Buffer.
 
 ## 2. Device Module
 *(Encapsulates hardware initialization, swapchain, and core rendering surfaces)*
 
 * **`graphics::graphicsDevice`**
     * Core hardware wrapper. Owns DXGI Factory, ID3D12Device, SwapChain, Main Queue, and Global Descriptor Heaps.
-    * `initialize(...)`: Bootstraps DX12, initializes `D3D12MA`, creates SwapChain. **[UPDATED]** Now configures `ID3D12InfoQueue` to explicitly break the debugger on `ERROR` and `CORRUPTION` severities.
 
-## 3. Command Module
-*(Abstracts GPU queues, command lists, and fence synchronization)*
+## 3. Command & Pipeline Module
+*(Abstracts GPU queues, command lists, and render graphs)*
 
 * **`graphics::d3d12CommandList`**
     * `transitionBarrier(...)`: Smart barrier that tracks resource states automatically.
-    * `clearRenderTarget(...)`: **[UPDATED]** Now respects optimized clear values provided during resource creation.
-    * `setGraphicsRootDescriptorTable(...)`: Binds unbounded descriptor arrays.
+* **[NEW] `graphics::renderGraph` & `graphics::rgBuilder`**
+    * Lambda-based execution graph. Separates `Setup` (virtual resource declaration) from `Execute` (command recording).
+    * Dynamically calculates `TRANSITION` barriers based on physical resource states tracking.
+* **[NEW] Global Root Signature**
+    * Unified `ID3D12RootSignature` used across all PSOs. Eliminates state-thrashing by mapping Slot 0 to Constants, Slot 1 to CBV, and Slot 2 to an Unbounded SRV Table.
 
 ## 4. Resource & Memory Module
-*(Manages GPU memory, states, and data streaming)*
+*(Manages GPU memory, states, and transient pools)*
 
 * **`graphics::gpuTexture`** (inherits `gpuResource`)
     * Encapsulates 2D Texture and Depth Buffer creation, strictly binding `D3D12MA::Allocation`.
-    * `createTexture2D(...)`: **[UPDATED]** Now accepts `D3D12_RESOURCE_FLAGS` (to allow MRT) and `D3D12_CLEAR_VALUE` for highly optimized render target clearing operations.
+    * **[UPDATED]** Uses `std::string` for naming, converted to `LPCWSTR` internally.
+* **[NEW] `graphics::renderTargetManager`**
+    * Level 1 Object Pool for transient textures.
+    * `acquire(textureDesc)`: Returns a `managedRenderTarget` containing memory, RTV, and SRV handles. Prevents memory leaks and descriptor exhaustion.
+    * `garbageCollect(frame)`: Automatically frees VRAM and descriptors for unused resources.
 * **`graphics::stagingManager`**
     * `uploadTexture(...)`: Uses `UpdateSubresources` from Agility SDK to properly align and swizzle 2D texture data into VRAM.
 
-## 5. Renderer Application (Implementation)
+## 5. High-Level Rendering (Implementation)
 *(The concrete pipeline assembling the frame)*
 
 * **`graphics::dx12Renderer`**
-    * **[NEW]** *G-Buffer Pass*: Records Albedo (`R8G8B8A8_UNORM`) and Normal (`R8G8B8A8_UNORM`) data into distinct Render Targets simultaneously via MRT.
-    * **[NEW]** *Debug View Pass*: Uses `CopyResource` to selectively blit G-Buffer textures directly to the SwapChain BackBuffer based on developer `DebugVariable` selection.
-    * **[NEW]** *UI Pass*: Hosts the `ImGui::Render()` payload over the final composed frame.
+    * Coordinates the `renderGraph` and `renderTargetManager`.
+    * Submits 4 default passes: `Geometry_Pass` (MRT), `Debug_Copy_Pass`, `UI_Pass`, `Present_Pass`.
+* **[NEW] `graphics::staticMesh` & `graphics::cubeMesh`**
+    * Abstracts `gpuBuffer` creation for Vertex and Index arrays. Exposes `draw(cmdList)` to hide internal DX12 API calls from the rendering loop.

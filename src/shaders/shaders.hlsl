@@ -1,13 +1,27 @@
 // ==========================================
-// VERTEX SHADER
+// GLOBAL ROOT SIGNATURE LAYOUT
 // ==========================================
-cbuffer SceneData : register(b0) {
+
+cbuffer RootConstants : register(b0) {
+    uint textureIndex;
+    uint chunkId;      
+    uint materialId;   
+};
+
+cbuffer SceneData : register(b1) {
     matrix model;
     matrix view;
     matrix proj;
     matrix mvp;
 };
 
+Texture2D bindlessTextures[] : register(t0);
+
+SamplerState texSampler : register(s0);
+
+// ==========================================
+// VERTEX SHADER
+// ==========================================
 struct VSInput {
     float3 position : POSITION;
     float4 color    : COLOR;
@@ -24,11 +38,8 @@ struct PSInput {
 
 PSInput VSMain(VSInput input) {
     PSInput output;
-    
     output.position = mul(float4(input.position, 1.0f), mvp);
-    
     output.normal = normalize(mul(input.normal, (float3x3)model));
-    
     output.color = input.color;
     output.uv = input.uv;
     return output;
@@ -37,15 +48,6 @@ PSInput VSMain(VSInput input) {
 // ==========================================
 // PIXEL SHADER (GEOMETRY PASS)
 // ==========================================
-cbuffer MaterialData : register(b1) {
-    uint textureIndex;
-};
-
-// Bindless array of all textures in the global SRV heap
-Texture2D bindlessTextures[] : register(t0);
-SamplerState texSampler : register(s0);
-
-// Multiple Render Targets (MRT) Output Structure
 struct GBufferOutput {
     float4 Albedo : SV_Target0;
     float4 Normal : SV_Target1;
@@ -59,7 +61,6 @@ GBufferOutput PSMain(PSInput input) {
     output.Albedo = texColor * input.color;
     
     float3 worldNormal = normalize(input.normal);
-    
     output.Normal = float4(worldNormal * 0.5f + 0.5f, 1.0f);
     
     return output;

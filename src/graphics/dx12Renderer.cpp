@@ -27,29 +27,34 @@ namespace graphics {
         return exePath.substr(0, lastSlash + 1) + assetName;
     }
 
-    void dx12Renderer::createPipeline() {
-        std::wstring shaderPath = getAssetFullPath(L"shaders/shaders.hlsl"); 
-        ID3DBlob* vsBlob = shaderManager.getOrCompile("BaseVS", shaderPath, "VSMain", "vs_5_1");
-        ID3DBlob* psBlob = shaderManager.getOrCompile("BasePS", shaderPath, "PSMain", "ps_5_1");
-
-        shaderReflector reflector;
-        if (reflector.reflect(vsBlob)) {}
-
-        rootSignature = rootSignatureBuilder()
+    void dx12Renderer::createGlobalRootSignature() {
+        globalRootSignature = rootSignatureBuilder()
             .setFlags(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
-            .addConstantBufferView(0, 0, D3D12_SHADER_VISIBILITY_VERTEX)
-            .addConstants(1, 1, 0, D3D12_SHADER_VISIBILITY_PIXEL)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_PIXEL)
-            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0)
+            .addConstants(16, 0, 0, D3D12_SHADER_VISIBILITY_ALL) // b0: Root Constants
+            .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) // b1: Scene Data
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0) // t0: Bindless SRVs
             .endDescriptorTable()
             .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{
                 D3D12_FILTER_MIN_MAG_MIP_LINEAR,
                 D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                 0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
-                0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL
+                0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL
             })
             .build(device.getNativeDevice());
+    }
 
+    void dx12Renderer::createPipeline() {
+        std::wstring shaderPath = getAssetFullPath(L"shaders/shaders.hlsl"); 
+        ID3DBlob* vsBlob = shaderManager.getOrCompile("BaseVS", shaderPath, "VSMain", "vs_5_1");
+        ID3DBlob* psBlob = shaderManager.getOrCompile("BasePS", shaderPath, "PSMain", "ps_5_1");
+
+        // ------------------------------------------------------------------------
+        // TODO: [TECH DEBT] INPUT LAYOUT ABSTRACTION
+        // Input layout is hardcoded here. It should be queried dynamically from 
+        // the `staticMesh` or shader reflection to support different vertex formats 
+        // (e.g., skinned meshes, terrain patches).
+        // ------------------------------------------------------------------------
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputElementDescs = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -57,13 +62,10 @@ namespace graphics {
             { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
-        std::vector<DXGI_FORMAT> geometryRtvFormats = { 
-            DXGI_FORMAT_R8G8B8A8_UNORM,       
-            DXGI_FORMAT_R8G8B8A8_UNORM    
-        };
+        std::vector<DXGI_FORMAT> geometryRtvFormats = { GBUFFER_ALBEDO_FORMAT, GBUFFER_NORMAL_FORMAT };
         
         geometryPSO = graphicsPsoBuilder()
-            .setRootSignature(rootSignature.Get())
+            .setRootSignature(globalRootSignature.Get())
             .setVertexShader(vsBlob)
             .setPixelShader(psBlob)
             .setInputLayout(inputElementDescs)
@@ -73,58 +75,16 @@ namespace graphics {
             .build(device.getNativeDevice()); 
     }
 
-    void dx12Renderer::createGeometry() {
-        vertex cubeVertices[] = {
-            // Front face (Normal: 0, 0, -1)
-            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,0,-1 } },
-            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,0,-1 } },
-            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,0,-1 } },
-            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,0,-1 } },
-            // Back face (Normal: 0, 0, 1)
-            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,0,1 } },
-            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,0,1 } },
-            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,0,1 } },
-            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,0,1 } },
-            // Left face (Normal: -1, 0, 0)
-            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { -1,0,0 } },
-            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { -1,0,0 } },
-            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { -1,0,0 } },
-            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { -1,0,0 } },
-            // Right face (Normal: 1, 0, 0)
-            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 1,0,0 } },
-            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 1,0,0 } },
-            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 1,0,0 } },
-            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 1,0,0 } },
-            // Top face (Normal: 0, 1, 0)
-            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,1,0 } },
-            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,1,0 } },
-            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,1,0 } },
-            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,1,0 } },
-            // Bottom face (Normal: 0, -1, 0)
-            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,-1,0 } },
-            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,-1,0 } },
-            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,-1,0 } },
-            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,-1,0 } }
-        };
+    void dx12Renderer::initAssets() {
+        // Generate abstract mesh
+        myCube.generate(&device, &stager);
 
-        uint16_t cubeIndices[] = {
-            0, 1, 2, 0, 2, 3,       
-            4, 5, 6, 4, 6, 7,       
-            8, 9, 10, 8, 10, 11,    
-            12, 13, 14, 12, 14, 15, 
-            16, 17, 18, 16, 18, 19, 
-            20, 21, 22, 20, 22, 23  
-        };
-
-        const size_t vBufferSize = sizeof(cubeVertices);
-        const size_t iBufferSize = sizeof(cubeIndices);
-
-        vertexBuffer.create(device.getAllocator(), vBufferSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-        indexBuffer.create(device.getAllocator(), iBufferSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-
-        stager.uploadBuffer(&vertexBuffer, cubeVertices, vBufferSize);
-        stager.uploadBuffer(&indexBuffer, cubeIndices, iBufferSize);
-
+        // ------------------------------------------------------------------------
+        // TODO: [TECH DEBT] ASSET MANAGEMENT & BINDLESS REGISTRY
+        // Texture generation and SRV allocation shouldn't be here. We need a 
+        // `MaterialSystem` or `TextureLoader` that loads assets, allocates them 
+        // in the global SRV heap, and returns an integer `BindlessIndex`.
+        // ------------------------------------------------------------------------
         const uint32_t texWidth = 256;
         const uint32_t texHeight = 256;
         std::vector<uint8_t> textureData(texWidth * texHeight * 4);
@@ -143,7 +103,6 @@ namespace graphics {
 
         checkerTexture.createTexture2D(device.getAllocator(), texWidth, texHeight, DXGI_FORMAT_R8G8B8A8_UNORM);
         stager.uploadTexture(&checkerTexture, textureData.data(), texWidth, texHeight, 4);
-
         stager.submitAndWait();
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
@@ -154,38 +113,24 @@ namespace graphics {
         
         descriptorHandle checkerSrvHandle = device.getSrvHeap()->allocate();
         device.getNativeDevice()->CreateShaderResourceView(checkerTexture.getNative(), &srvDesc, checkerSrvHandle.cpuHandle);
-
-        vertexBufferView.BufferLocation = vertexBuffer.getGpuAddress();
-        vertexBufferView.StrideInBytes = sizeof(vertex);
-        vertexBufferView.SizeInBytes = static_cast<UINT>(vBufferSize);
-
-        indexBufferView.BufferLocation = indexBuffer.getGpuAddress();
-        indexBufferView.Format = DXGI_FORMAT_R16_UINT;
-        indexBufferView.SizeInBytes = static_cast<UINT>(iBufferSize);
     }
 
     void dx12Renderer::initImGui(HWND hwnd) {
+        // ... (ImGui initialization remains identical) ...
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
-        
         ImGuiIO& io = ImGui::GetIO(); (void)io;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-        
         ImGui::StyleColorsDark();
 
-        if (!ImGui_ImplWin32_Init(hwnd)) {
-            throw std::runtime_error("ImGui_ImplWin32_Init failed");
-        }
+        if (!ImGui_ImplWin32_Init(hwnd)) throw std::runtime_error("ImGui_ImplWin32_Init failed");
 
         descriptorHandle imguiSrv = device.getSrvHeap()->allocate();
 
         if (!ImGui_ImplDX12_Init(
-            device.getNativeDevice(), 
-            device.getSettings().frameCount, 
-            DXGI_FORMAT_R8G8B8A8_UNORM, 
-            device.getSrvHeap()->getHeap(), 
-            imguiSrv.cpuHandle, 
-            imguiSrv.gpuHandle
+            device.getNativeDevice(), device.getSettings().frameCount, 
+            SWAPCHAIN_FORMAT, device.getSrvHeap()->getHeap(), 
+            imguiSrv.cpuHandle, imguiSrv.gpuHandle
         )) {
             throw std::runtime_error("ImGui_ImplDX12_Init failed");
         }
@@ -193,10 +138,7 @@ namespace graphics {
         unsigned char* pixels;
         int width, height;
         io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
-
-        if (!ImGui_ImplDX12_CreateDeviceObjects()) {
-            throw std::runtime_error("ImGui failed to create DX12 device objects");
-        }
+        if (!ImGui_ImplDX12_CreateDeviceObjects()) throw std::runtime_error("ImGui failed to create DX12 device objects");
     }
 
     void dx12Renderer::initialize(HWND hwnd, int width, int height) {
@@ -212,7 +154,7 @@ namespace graphics {
         uint32_t frameCount = settings.frameCount;
         DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024) ? S_OK : E_FAIL);
 
-        rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount + 2, false);
+        rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount + 10, false);
         rtvHandles.resize(frameCount);
         renderTargets.resize(frameCount);
 
@@ -229,17 +171,18 @@ namespace graphics {
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
         
-        createPipeline();
-        createGeometry(); 
-        
-        gAlbedoRtv = rtvHeap.allocate();
-        gNormalRtv = rtvHeap.allocate();
-        gAlbedoSrv = device.getSrvHeap()->allocate();
-        gNormalSrv = device.getSrvHeap()->allocate();
+        // Initial Scene Setup
+        mainCamera.setPosition(0.0f, 1.5f, -3.0f);
+        mainCamera.lookAt(0.0f, 0.0f, 0.0f);
+        mainCamera.setPerspective(DirectX::XM_PIDIV4, static_cast<float>(width) / height, 0.1f, 100.0f);
+        cubeTransform.position = {0.0f, 0.0f, 0.0f};
 
+        createGlobalRootSignature();
+        createPipeline();
+        initAssets(); 
         initImGui(hwnd);
 
-        rtManager.initialize(&device);
+        rtManager.initialize(&device, &rtvHeap, device.getSrvHeap());
         frameGraph.initialize(&device, &rtManager);
 
         device.flush(); 
@@ -252,9 +195,6 @@ namespace graphics {
 
         frameGraph.clear(); 
         rtManager.garbageCollect(0, 0);
-
-        cachedAlbedo = nullptr;
-        cachedNormal = nullptr;
 
         for (uint32_t i = 0; i < renderTargets.size(); i++) {
             renderTargets[i].attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
@@ -278,6 +218,9 @@ namespace graphics {
 
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+
+        // Update Camera aspect ratio to prevent stretching
+        mainCamera.setAspectRatio(static_cast<float>(width) / height);
     }
 
     bool dx12Renderer::render() {
@@ -292,11 +235,20 @@ namespace graphics {
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
-        if (g_enableRotation.asBool()) rotationAngle += g_rotationSpeed.asFloat();
+        // ------------------------------------------------------------------------
+        // TODO: [TECH DEBT] UPDATE LOOP SEPARATION
+        // Game logic updates (like rotation) should happen in `Engine::Update()`, 
+        // not inside the `Renderer::render()` loop.
+        // ------------------------------------------------------------------------
+        if (g_enableRotation.asBool()) {
+            cubeTransform.rotation.y += g_rotationSpeed.asFloat();
+            cubeTransform.rotation.x += g_rotationSpeed.asFloat() * 0.5f;
+        }
 
-        DirectX::XMMATRIX model = DirectX::XMMatrixRotationY(rotationAngle) * DirectX::XMMatrixRotationX(rotationAngle * 0.5f);
-        DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH({0, 1.5f, -3}, {0,0,0}, {0,1,0});
-        DirectX::XMMATRIX proj = DirectX::XMMatrixPerspectiveFovLH(DirectX::XM_PIDIV4, viewport.Width/viewport.Height, 0.1f, 100.0f);
+        // Prepare matrices using the high-level classes
+        DirectX::XMMATRIX model = cubeTransform.getMatrix();
+        DirectX::XMMATRIX view = mainCamera.getViewMatrix();
+        DirectX::XMMATRIX proj = mainCamera.getProjectionMatrix();
         
         struct SceneData {
             DirectX::XMMATRIX model;
@@ -306,17 +258,17 @@ namespace graphics {
         } sceneData;
 
         sceneData.model = DirectX::XMMatrixTranspose(model);
-        sceneData.view = DirectX::XMMatrixTranspose(view);
-        sceneData.proj = DirectX::XMMatrixTranspose(proj);
-        sceneData.mvp = DirectX::XMMatrixTranspose(model * view * proj);
+        sceneData.view  = DirectX::XMMatrixTranspose(view);
+        sceneData.proj  = DirectX::XMMatrixTranspose(proj);
+        sceneData.mvp   = DirectX::XMMatrixTranspose(model * view * proj);
 
         dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
         memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
 
         mainList.reset(frameIndex);
-        
         mainList.setViewport(viewport);
         mainList.setScissorRect(scissorRect);
+        
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getSrvHeap()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);
 
@@ -326,8 +278,8 @@ namespace graphics {
         struct GeomData { rgResourceHandle albedo, normal; };
         frameGraph.addPass<GeomData>("Geometry_Pass",
             [&](rgBuilder& builder, GeomData& data) {
-                textureDesc albedoDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, DXGI_FORMAT_R8G8B8A8_UNORM, 0.1f, 0.1f, 0.1f, 1.0f);
-                textureDesc normalDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
+                textureDesc albedoDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, GBUFFER_ALBEDO_FORMAT, 0.1f, 0.1f, 0.1f, 1.0f);
+                textureDesc normalDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, GBUFFER_NORMAL_FORMAT, 0.0f, 0.0f, 0.0f, 1.0f);
 
                 data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);
                 data.normal = builder.createTexture("GBuffer_Normal", normalDesc);
@@ -337,47 +289,32 @@ namespace graphics {
             },
             [=](const GeomData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
                 
-                gpuResource* albedoRes = ctx.getResource(data.albedo);
-                gpuResource* normalRes = ctx.getResource(data.normal);
-
-                if (albedoRes != cachedAlbedo || normalRes != cachedNormal) {
-                    device.getNativeDevice()->CreateRenderTargetView(albedoRes->getNative(), nullptr, gAlbedoRtv.cpuHandle);
-                    device.getNativeDevice()->CreateRenderTargetView(normalRes->getNative(), nullptr, gNormalRtv.cpuHandle);
-                    
-                    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-                    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    srvDesc.Texture2D.MipLevels = 1;
-                    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                    
-                    device.getNativeDevice()->CreateShaderResourceView(albedoRes->getNative(), &srvDesc, gAlbedoSrv.cpuHandle);
-                    device.getNativeDevice()->CreateShaderResourceView(normalRes->getNative(), &srvDesc, gNormalSrv.cpuHandle);
-                    
-                    cachedAlbedo = albedoRes;
-                    cachedNormal = normalRes;
-                }
-
                 cmdList.setPipelineState(geometryPSO.Get());
-                cmdList.setGraphicsRootSignature(rootSignature.Get());
-                
-                cmdList.setGraphicsRootConstantBufferView(0, cbvAlloc.gpuAddress);
-                cmdList.getGraphicsCommandList()->SetGraphicsRoot32BitConstant(1, 0, 0);
+                cmdList.setGraphicsRootSignature(globalRootSignature.Get());
+
+                // Bindless Data
+                cmdList.getGraphicsCommandList()->SetGraphicsRoot32BitConstant(0, 0, 0); 
+                cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
                 cmdList.getGraphicsCommandList()->SetGraphicsRootDescriptorTable(2, device.getSrvHeap()->getHeap()->GetGPUDescriptorHandleForHeapStart());
 
-                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { gAlbedoRtv.cpuHandle, gNormalRtv.cpuHandle };
+                D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = ctx.getRtv(data.albedo);
+                D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = ctx.getRtv(data.normal);
+                
+                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal };
                 descriptorHandle dsvHandle = device.getDsvHandle();
+                
                 cmdList.getGraphicsCommandList()->OMSetRenderTargets(2, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
 
                 const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
                 const float clearNormal[] = { 0.0f, 0.0f, 0.0f, 1.0f };
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(gAlbedoRtv.cpuHandle, clearColor, 0, nullptr);
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(gNormalRtv.cpuHandle, clearNormal, 0, nullptr);
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvAlbedo, clearColor, 0, nullptr);
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvNormal, clearNormal, 0, nullptr);
                 cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                cmdList.setVertexBuffers(0, 1, &vertexBufferView);
-                cmdList.setIndexBuffer(&indexBufferView);
-                cmdList.drawIndexedInstanced(36, 1, 0, 0, 0);
+                
+                // [NEW] Draw using the abstract mesh interface
+                myCube.draw(&cmdList);
             }
         );
 
@@ -389,7 +326,6 @@ namespace graphics {
             [&](rgBuilder& builder, CopyData& data) {
                 std::string srcName = (g_viewMode.asEnum() == 1) ? "GBuffer_Normal" : "GBuffer_Albedo";
                 data.src = builder.getTexture(srcName);
-                
                 data.dst = builder.importResource("BackBuffer", &renderTargets[frameIndex], D3D12_RESOURCE_STATE_PRESENT);
                 
                 builder.readCopySrc(data.src);
@@ -447,15 +383,16 @@ namespace graphics {
     void dx12Renderer::destroy() {
         device.flush(); 
         
+        myCube.destroy(); // Clean up static mesh buffers
+        checkerTexture.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
+        
         ImGui_ImplDX12_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
-
-        if (gAlbedoRtv.isValid()) rtvHeap.free(gAlbedoRtv);
-        if (gNormalRtv.isValid()) rtvHeap.free(gNormalRtv);
         
         stager.destroy();
         dynamicBuffers.destroy();
+        
         rtManager.destroy();
         
         for (size_t i = 0; i < rtvHandles.size(); i++) {

@@ -82,8 +82,12 @@ namespace renderer {
 
     public:
         void initialize(HWND hwnd, int width, int height) override;
-        bool render() override;
-        void resize(int width, int height) override;
         void destroy() override;
+
+        void populateDefaultScene(entt::registry& registry) override;
+        bool render(entt::registry& registry) override;
+        void resize(int width, int height) override;
+
+        bool isDeviceLost() override { return false; }
     };
 }

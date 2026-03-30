@@ -23,7 +23,7 @@ set(SOURCE_CORE
     src/core/window.h src/core/window.cpp
     src/core/iRenderer.h src/core/dxHelper.h
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
-    src/core/transform.h src/core/camera.h
+    src/core/transform.h src/core/camera.h src/core/components.h
 )
 
 # --- RHI LAYER (Render Hardware Interface) ---
@@ -168,6 +168,19 @@ set(IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
 )
 
+# =========================================
+# ENTT
+# =========================================
+include(FetchContent)
+
+FetchContent_Declare(
+    entt
+    GIT_REPOSITORY https://github.com/skypjack/entt.git
+    GIT_TAG        v3.13.1
+)
+
+FetchContent_MakeAvailable(entt)
+
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
@@ -183,6 +196,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 target_link_libraries(${PROJECT_NAME} PRIVATE
     d3d12.lib dxgi.lib d3dcompiler.lib dxguid.lib
     D3D12MemoryAllocator
+    EnTT::EnTT
 )
 
 if(ENABLE_PROFILING)

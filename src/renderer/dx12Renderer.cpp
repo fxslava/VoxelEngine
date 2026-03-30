@@ -1,4 +1,4 @@
-#include "renderer/dx12Renderer.h"
+﻿#include "renderer/dx12Renderer.h"
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -6,6 +6,7 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx12.h"
 #include "core/dxHelper.h"
+#include "core/components.h"
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"
 
@@ -227,6 +228,24 @@ namespace renderer {
         device.flush(); 
     }
 
+    void dx12Renderer::populateDefaultScene(entt::registry& registry) {
+        auto camEntity = registry.create();
+        core::CameraComponent camComp;
+        camComp.cam = mainCamera;
+        camComp.isMain = true;
+        registry.emplace<core::CameraComponent>(camEntity, camComp);
+
+        auto cubeEntity = registry.create();
+        registry.emplace<core::transform>(cubeEntity, cubeTransform);
+        registry.emplace<core::MaterialComponent>(cubeEntity, core::MaterialComponent{checkerIndex.index});
+        registry.emplace<core::MeshComponent>(cubeEntity, core::MeshComponent{
+            myCube.getVertexBufferSrvIndex(),
+            myCube.getIndexBufferSrvIndex(),
+            myCube.getIndexCount(),
+            &myCube
+        });
+    }
+
     void dx12Renderer::resize(int width, int height) {
         if (width == 0 || height == 0) return;
 
@@ -260,7 +279,7 @@ namespace renderer {
         mainCamera.setAspectRatio(static_cast<float>(width) / height);
     }
 
-    bool dx12Renderer::render() {
+    bool dx12Renderer::render(entt::registry& registry) {
         bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (isCaptureRequested) device.startCapture();
 
@@ -272,29 +291,23 @@ namespace renderer {
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
-        if (g_enableRotation.asBool()) {
-            cubeTransform.rotation.y += g_rotationSpeed.asFloat();
-            cubeTransform.rotation.x += g_rotationSpeed.asFloat() * 0.5f;
+        core::camera* activeCam = &mainCamera;
+        auto camView = registry.view<core::CameraComponent>();
+        for (auto entity : camView) {
+            if (camView.get<core::CameraComponent>(entity).isMain) {
+                activeCam = &camView.get<core::CameraComponent>(entity).cam;
+                break;
+            }
         }
 
-        DirectX::XMMATRIX model = cubeTransform.getMatrix();
-        DirectX::XMMATRIX view = mainCamera.getViewMatrix();
-        DirectX::XMMATRIX proj = mainCamera.getProjectionMatrix();
-        
-        struct SceneData {
-            DirectX::XMMATRIX model;
-            DirectX::XMMATRIX view;
-            DirectX::XMMATRIX proj;
-            DirectX::XMMATRIX mvp;
-        } sceneData;
-
-        sceneData.model = DirectX::XMMatrixTranspose(model);
-        sceneData.view  = DirectX::XMMatrixTranspose(view);
-        sceneData.proj  = DirectX::XMMatrixTranspose(proj);
-        sceneData.mvp   = DirectX::XMMatrixTranspose(model * view * proj);
-
-        dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
-        memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
+        if (g_enableRotation.asBool()) {
+            auto tfView = registry.view<core::transform>();
+            for (auto entity : tfView) {
+                auto& tf = tfView.get<core::transform>(entity);
+                tf.rotation.y += g_rotationSpeed.asFloat();
+                tf.rotation.x += g_rotationSpeed.asFloat() * 0.5f;
+            }
+        }
 
         mainList.reset(frameIndex);
         mainList.setViewport(viewport);
@@ -315,7 +328,7 @@ namespace renderer {
                 data.tessellatedVerts = builder.createBuffer("TessellatedCube", bufferDesc::structured(144, sizeof(vertex)));
                 builder.writeCompute(data.tessellatedVerts); 
             },
-            [=](const ComputeData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
+            [=, &registry](const ComputeData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
                 bindlessIndex uavIdx = ctx.getUav(data.tessellatedVerts);
 
                 cmdList.setPipelineState(computeTessPSO.Get());
@@ -328,16 +341,21 @@ namespace renderer {
                 cmdList.setComputeRootDescriptorTable(5, globalHeapStart); // u0
 
                 struct ComputeParams {
-                    uint32_t vIdx;
-                    uint32_t iIdx;
-                    uint32_t uIdx;
-                    uint32_t pad;
+                    uint32_t vIdx = 0;
+                    uint32_t iIdx = 0;
+                    uint32_t uIdx = 0;
+                    uint32_t pad = 0;
                 } params;
-                
-                params.vIdx = myCube.getVertexBufferSrvIndex();
-                params.iIdx = myCube.getIndexBufferSrvIndex();
-                params.uIdx = uavIdx.index;
 
+                auto meshView = registry.view<core::MeshComponent>();
+                for(auto entity : meshView) {
+                    auto& mesh = meshView.get<core::MeshComponent>(entity);
+                    params.vIdx = mesh.vbSrvIndex;
+                    params.iIdx = mesh.ibSrvIndex;
+                    break; 
+                }
+                
+                params.uIdx = uavIdx.index;
                 cmdList.setComputeRoot32BitConstants(0, 4, &params, 0);
                 cmdList.dispatch(1, 1, 1); 
             }
@@ -366,10 +384,9 @@ namespace renderer {
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
                 builder.readCompute(data.tessellatedVerts); 
             },
-            [=](const GeomData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
+            [=, &registry](const GeomData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
                 
                 cmdList.setGraphicsRootSignature(globalRootSignature.Get());
-                cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
 
                 auto globalHeapStart = device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
                 cmdList.setGraphicsRootDescriptorTable(2, globalHeapStart);
@@ -392,39 +409,51 @@ namespace renderer {
                 cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                
-                struct RootConstants {
-                    uint32_t vbIdx;
-                    uint32_t texIdx;
-                    uint32_t chunkId;
-                    uint32_t materialId;
-                } constants;
 
                 int drawMode = g_drawMode.asEnum();
-
                 if (drawMode == 0) {
-                    // CLASSIC IA CUBE
                     cmdList.setPipelineState(geometryPSO.Get());
-
-                    constants.vbIdx = 0; 
-                    constants.texIdx = checkerIndex.index; 
-                    constants.chunkId = 0;
-                    constants.materialId = 0;
-                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
-
-                    myCube.draw(&cmdList); 
-                } 
-                else if (drawMode == 1) {
-                    // COMPUTE TESSELLATED CUBE (BINDLESS)
+                } else {
                     cmdList.setPipelineState(bindlessPSO.Get());
+                }
 
-                    constants.vbIdx = ctx.getSrv(data.tessellatedVerts).index; 
-                    constants.texIdx = checkerIndex.index; 
-                    constants.chunkId = 0;
-                    constants.materialId = 0;
+                auto view = registry.view<core::transform, core::MeshComponent, core::MaterialComponent>();
+                
+                struct RootConstants {
+                    uint32_t vbIdx; uint32_t texIdx; uint32_t chunkId; uint32_t materialId;
+                } constants;
+
+                for (auto entity : view) {
+                    auto& tf = view.get<core::transform>(entity);
+                    auto& mesh = view.get<core::MeshComponent>(entity);
+                    auto& mat = view.get<core::MaterialComponent>(entity);
+
+                    DirectX::XMMATRIX model = tf.getMatrix();
+                    DirectX::XMMATRIX viewMat = activeCam->getViewMatrix();
+                    DirectX::XMMATRIX projMat = activeCam->getProjectionMatrix();
+                    
+                    struct SceneData { DirectX::XMMATRIX model, view, proj, mvp; } sceneData;
+                    sceneData.model = DirectX::XMMatrixTranspose(model);
+                    sceneData.view  = DirectX::XMMatrixTranspose(viewMat);
+                    sceneData.proj  = DirectX::XMMatrixTranspose(projMat);
+                    sceneData.mvp   = DirectX::XMMatrixTranspose(model * viewMat * projMat);
+
+                    // CBV Alloc
+                    dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
+                    memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
+                    cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
+
+                    int drawMode = g_drawMode.asEnum();
+                    constants.vbIdx = (drawMode == 1) ? ctx.getSrv(data.tessellatedVerts).index : 0;
+                    constants.texIdx = mat.textureIndex;
+                    constants.chunkId = 0; constants.materialId = 0;
                     cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
 
-                    cmdList.drawInstanced(144, 1, 0, 0);
+                    if (drawMode == 0) {
+                        ((renderer::cubeMesh*)mesh.meshPtr)->draw(&cmdList);
+                    } else {
+                        cmdList.drawInstanced(144, 1, 0, 0);
+                    }
                 }
             }
         );

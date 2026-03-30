@@ -3,13 +3,13 @@
 #include "renderer/dx12Renderer.h"
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
-    core::window appWindow;
-    renderer::dx12Renderer renderer;
-
     const int width = 1280;
     const int height = 720;
+    
+    core::window appWindow(width, height);
+    renderer::dx12Renderer renderer;
 
-    if (appWindow.initialize(width, height, L"DX12 Engine", hInstance)) {
+    if (appWindow.initialize("DX12 Engine")) {
         renderer.initialize(appWindow.getHandle(), width, height);
         
         appWindow.run(&renderer);

@@ -43,6 +43,7 @@ namespace renderer {
         // [NEW] Getters for the Render Graph Pass
         uint32_t getVertexBufferSrvIndex() const { return vSrvIndex.index; }
         uint32_t getIndexBufferSrvIndex() const { return iSrvIndex.index; }
+        uint32_t getIndexCount() const { return indexCount; }
     };
 
     class cubeMesh : public staticMesh {

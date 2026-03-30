@@ -1,24 +1,31 @@
 #pragma once
 #include <windows.h>
 #include "core/iRenderer.h"
+#include <entt/entt.hpp>
 
-namespace core {
-    class window {
+namespace core
+{
+    class window
+    {
     private:
-        HWND windowHandle = nullptr;
-        const wchar_t* windowClassName = L"DX12WindowClass";
-        
-        iRenderer* currentRenderer = nullptr;
-        int currentWidth = 0;
-        int currentHeight = 0;
+        HWND hwnd;
+        int width;
+        int height;
+        iRenderer* renderer;
 
-        static LRESULT CALLBACK windowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
-        
-        void handleDeviceLost(); 
+        entt::registry sceneRegistry;
+
+        static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
     public:
-        bool initialize(int width, int height, const wchar_t* title, HINSTANCE hInstance);
-        HWND getHandle() const;
-        void run(iRenderer* renderer);
+        window(int w, int h);
+        ~window();
+
+        bool initialize(LPCSTR title);
+        void run(iRenderer* rendererInstance);
+
+        HWND getHandle() const { return hwnd; }
+        int getWidth() const { return width; }
+        int getHeight() const { return height; }
     };
 }

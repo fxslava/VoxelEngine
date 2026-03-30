@@ -1,99 +1,144 @@
 #include "core/window.h"
-#include <thread>
-#include <chrono>
-#include "imgui_impl_win32.h"
+#include <imgui.h>
+#include <iostream>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-namespace core {
-    
-    LRESULT CALLBACK window::windowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-        if (ImGui_ImplWin32_WndProcHandler(hwnd, uMsg, wParam, lParam)) {
-            return true;
-        }
+namespace core
+{
+    static bool isCursorClipped = false;
 
-        window* win = reinterpret_cast<window*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
-
-        switch (uMsg) {
-            case WM_SIZE:
-                if (win && win->currentRenderer && wParam != SIZE_MINIMIZED) {
-                    win->currentWidth = LOWORD(lParam);
-                    win->currentHeight = HIWORD(lParam);
-                    if (win->currentWidth > 0 && win->currentHeight > 0) {
-                        win->currentRenderer->resize(win->currentWidth, win->currentHeight);
-                    }
-                }
-                return 0;
-
-            case WM_DESTROY:
-                PostQuitMessage(0);
-                return 0;
-        }
-
-        return DefWindowProc(hwnd, uMsg, wParam, lParam);
+    void ClipCursorToWindow(HWND hwnd)
+    {
+        RECT rect;
+        GetClientRect(hwnd, &rect);
+        MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&rect), 2);
+        ClipCursor(&rect);
     }
 
-    bool window::initialize(int width, int height, const wchar_t* title, HINSTANCE hInstance) {
-        currentWidth = width;
-        currentHeight = height;
+    window::window(int w, int h) : hwnd(nullptr), width(w), height(h), renderer(nullptr) {}
 
-        WNDCLASSEXW wc = {};
-        wc.cbSize = sizeof(WNDCLASSEXW);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = windowProc;
-        wc.hInstance = hInstance;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.lpszClassName = windowClassName;
+    window::~window() {}
 
-        RegisterClassExW(&wc);
+    bool window::initialize(LPCSTR title)
+    {
+        WNDCLASS wc = {};
+        wc.lpfnWndProc = WindowProc;
+        wc.hInstance = GetModuleHandle(nullptr);
+        wc.lpszClassName = "DX12WindowClass";
 
-        RECT windowRect = { 0, 0, width, height };
-        AdjustWindowRect(&windowRect, WS_OVERLAPPEDWINDOW, FALSE);
+        RegisterClass(&wc);
 
-        windowHandle = CreateWindowExW(
-            0, windowClassName, title,
+        RECT rect = { 0, 0, width, height };
+        AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+
+        hwnd = CreateWindowEx(
+            0,
+            "DX12WindowClass",
+            title,
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT, CW_USEDEFAULT,
-            windowRect.right - windowRect.left,
-            windowRect.bottom - windowRect.top,
-            nullptr, nullptr, hInstance, nullptr
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            nullptr, nullptr, GetModuleHandle(nullptr), this
         );
 
-        if (!windowHandle) return false;
+        if (!hwnd) return false;
 
-        SetWindowLongPtr(windowHandle, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-
-        ShowWindow(windowHandle, SW_SHOW);
+        SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        ShowWindow(hwnd, SW_SHOW);
         return true;
     }
 
-    HWND window::getHandle() const { 
-        return windowHandle; 
-    }
+    void window::run(iRenderer* rendererInstance)
+    {
+        renderer = rendererInstance;
 
-    void window::handleDeviceLost() {
-        if (!currentRenderer) return;
-        
-        currentRenderer->destroy();
-        
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        
-        currentRenderer->initialize(windowHandle, currentWidth, currentHeight);
-    }
+        renderer->populateDefaultScene(sceneRegistry);
 
-    void window::run(iRenderer* renderer) {
-        currentRenderer = renderer;
+        if (isCursorClipped) {
+            ClipCursorToWindow(hwnd);
+        }
+
         MSG msg = {};
-        
-        while (msg.message != WM_QUIT) {
-            if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        bool running = true;
+        while (running)
+        {
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                if (msg.message == WM_QUIT) {
+                    running = false;
+                }
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
-            } else {
-                if (!currentRenderer->render()) {
-                    handleDeviceLost();
+            }
+
+            if (!renderer->render(sceneRegistry))
+            {
+                if (renderer->isDeviceLost())
+                {
+                    std::cout << "Device lost! Attempting to recreate..." << std::endl;
+                    renderer->destroy();
+                    renderer->initialize(hwnd, width, height);
+                    
+                    sceneRegistry.clear();
+                    renderer->populateDefaultScene(sceneRegistry);
+                }
+                else
+                {
+                    running = false;
                 }
             }
         }
+    }
+
+    LRESULT CALLBACK window::WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+    {
+        if (ImGui_ImplWin32_WndProcHandler(hwnd, uMsg, wParam, lParam))
+            return true;
+
+        window* pThis = reinterpret_cast<window*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
+
+        switch (uMsg)
+        {
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                ClipCursor(nullptr);
+            } else {
+                if (isCursorClipped) ClipCursorToWindow(hwnd);
+            }
+            return 0;
+
+        case WM_SIZE:
+            if (pThis && pThis->renderer && wParam != SIZE_MINIMIZED) {
+                int newWidth = LOWORD(lParam);
+                int newHeight = HIWORD(lParam);
+                pThis->width = newWidth;
+                pThis->height = newHeight;
+                pThis->renderer->resize(newWidth, newHeight);
+            }
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                PostQuitMessage(0);
+                return 0;
+            }
+            if (wParam == VK_F2) {
+                isCursorClipped = !isCursorClipped;
+                if (isCursorClipped) {
+                    ClipCursorToWindow(hwnd);
+                } else {
+                    ClipCursor(nullptr);
+                }
+            }
+            break;
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        }
+
+        return DefWindowProc(hwnd, uMsg, wParam, lParam);
     }
 }

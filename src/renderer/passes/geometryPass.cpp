@@ -1,5 +1,5 @@
 #include "renderer/passes/geometryPass.h"
-#include "renderer/mesh/staticMesh.h"
+#include "renderer/vertex.h"
 #include "core/transform.h"
 #include <vector>
 

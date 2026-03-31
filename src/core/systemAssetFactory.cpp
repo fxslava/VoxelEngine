@@ -1,5 +1,5 @@
 ﻿#include "core/systemAssetFactory.h"
-#include "renderer/mesh/staticMesh.h" // Нужен доступ к структуре vertex
+#include "renderer/vertex.h"
 #include <vector>
 
 namespace core {
@@ -31,30 +31,30 @@ namespace core {
         // Данные вершин и индексов берем из старой логики cubeMesh
         std::vector<renderer::vertex> vertices = {
             // Front, Back, Left, Right, Top, Bottom faces...
-            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,0,-1 } },
-            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,0,-1 } },
-            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,0,-1 } },
-            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,0,-1 } },
-            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,0,1 } },
-            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,0,1 } },
-            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,0,1 } },
-            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,0,1 } },
-            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { -1,0,0 } },
-            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { -1,0,0 } },
-            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { -1,0,0 } },
-            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { -1,0,0 } },
-            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 1,0,0 } },
-            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 1,0,0 } },
-            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 1,0,0 } },
-            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 1,0,0 } },
-            { { -0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,1,0 } },
-            { { -0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,1,0 } },
-            { {  0.5f,  0.5f,  0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,1,0 } },
-            { {  0.5f,  0.5f, -0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,1,0 } },
-            { { -0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 0,1 }, { 0,-1,0 } },
-            { { -0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 0,0 }, { 0,-1,0 } },
-            { {  0.5f, -0.5f, -0.5f }, { 1,1,1,1 }, { 1,0 }, { 0,-1,0 } },
-            { {  0.5f, -0.5f,  0.5f }, { 1,1,1,1 }, { 1,1 }, { 0,-1,0 } }
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,1,0 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,1,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,1,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,1,0 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,-1,0 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,-1,0 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,-1,0 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,-1,0 } }
         };
 
         std::vector<uint32_t> indices = {

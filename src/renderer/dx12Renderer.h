@@ -18,7 +18,7 @@
 // High-level abstractions
 #include "core/camera.h"
 #include "core/transform.h"
-#include "renderer/mesh/staticMesh.h"
+#include "renderer/vertex.h"
 #include "renderer/passes/iRenderPipeline.h"
 
 #include <d3d12.h>
@@ -49,7 +49,6 @@ namespace renderer {
         std::vector<gpuResource> renderTargets;
 
         // --- Debug default resources ---
-        cubeMesh myCube;
         gpuTexture checkerTexture;
         bindlessIndex checkerIndex; 
 

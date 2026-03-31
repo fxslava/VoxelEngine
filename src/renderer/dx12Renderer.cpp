@@ -55,7 +55,6 @@ namespace renderer {
     }
 
     void dx12Renderer::initAssets() {
-        myCube.generate(&device, &stager);
 
         const uint32_t texWidth = 256;
         const uint32_t texHeight = 256;
@@ -261,7 +260,6 @@ namespace renderer {
 
         pipelineManager.destroy();
         
-        myCube.destroy(); 
         checkerTexture.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
         
         ImGui_ImplDX12_Shutdown();

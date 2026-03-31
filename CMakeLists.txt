@@ -25,7 +25,7 @@ set(SOURCE_CORE
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
     src/core/transform.h src/core/camera.h src/core/components.h
     src/core/assetManager.h src/core/assetManager.cpp
-    src/core/iScene.h src/core/scene.h src/core/resourceManager.h
+    src/core/iScene.h src/core/scene.h
     src/core/engine.h src/core/engine.cpp
     src/core/systemAssetFactory.h src/core/systemAssetFactory.cpp
     src/core/hash.h
@@ -63,6 +63,7 @@ set(SOURCE_RHI_RESOURCES
 
 # --- RENDERER LAYER (High-level Pipeline) ---
 set(SOURCE_RENDERER
+    src/renderer/vertex.h
     src/renderer/graph/rgBuilder.h
     src/renderer/graph/rgHandle.h
     src/renderer/graph/renderGraph.h src/renderer/graph/renderGraph.cpp
@@ -70,8 +71,6 @@ set(SOURCE_RENDERER
     src/renderer/memory/textureDesc.h
     src/renderer/memory/bufferDesc.h
     src/renderer/memory/renderTargetManager.h src/renderer/memory/renderTargetManager.cpp
-    
-    src/renderer/mesh/staticMesh.h src/renderer/mesh/staticMesh.cpp
     
     src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
 

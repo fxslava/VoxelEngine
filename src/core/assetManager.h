@@ -48,8 +48,14 @@ namespace core {
 
     struct GPUUploadTask {
         std::shared_ptr<AssetHandle> handle;
+        
         std::vector<uint8_t> rawData;
+        std::vector<uint8_t> indexData;
         int width = 0, height = 0, channels = 0;
+        
+        uint32_t vertexStride = 0;
+        uint32_t indexCount = 0;
+        
         bool isTexture = true;
     };
 
@@ -67,6 +73,7 @@ namespace core {
         uint32_t fallbackTextureIndex = 0;
 
         void workerLoadTexture(std::string uri, std::shared_ptr<AssetHandle> handle);
+        void workerLoadGLTF(std::string uri, std::shared_ptr<AssetHandle> handle);
 
     public:
         void initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, uint32_t fallbackTexIdx);
@@ -93,6 +100,6 @@ namespace core {
         std::shared_ptr<AssetHandle> getAsset(const std::string& uri);
 
         std::shared_ptr<AssetHandle> loadTextureAsync(const std::string& uri);
-        // TODO: loadGLTFAsync(const std::string& uri);
+        std::shared_ptr<AssetHandle> loadMeshAsync(const std::string& uri);
     };
 }

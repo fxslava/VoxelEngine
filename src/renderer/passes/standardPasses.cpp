@@ -1,6 +1,6 @@
 #include "renderer/passes/standardPasses.h"
 #include "core/debugVariable.h"
-#include "renderer/mesh/staticMesh.h"
+#include "renderer/vertex.h"
 #include <imgui.h>
 #include "imgui_impl_dx12.h"
 #include "core/dxHelper.h"

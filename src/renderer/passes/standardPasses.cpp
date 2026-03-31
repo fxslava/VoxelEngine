@@ -47,16 +47,23 @@ namespace renderer {
                 struct ComputeParams { uint32_t vIdx=0, iIdx=0, uIdx=0, pad=0; } params;
 
                 auto meshView = ctx.registry->view<core::MeshComponent>();
+
                 for(auto entity : meshView) {
                     auto& mesh = meshView.get<core::MeshComponent>(entity);
+                    
+                    if (mesh.pipeline != core::RenderPipeline::BindlessTessellation) {
+                        continue;
+                    }
+
                     params.vIdx = mesh.vbSrvIndex;
                     params.iIdx = mesh.ibSrvIndex;
+                    params.uIdx = uavIdx.index;
+                    
+                    cmdList.setComputeRoot32BitConstants(0, 4, &params, 0);
+                    
+                    cmdList.dispatch(1, 1, 1); 
                     break; 
                 }
-                
-                params.uIdx = uavIdx.index;
-                cmdList.setComputeRoot32BitConstants(0, 4, &params, 0);
-                cmdList.dispatch(1, 1, 1); 
             }
         );
     }

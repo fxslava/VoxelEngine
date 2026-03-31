@@ -1,7 +1,7 @@
 #pragma once
 #include "core/window.h"
 #include "renderer/dx12Renderer.h"
-#include "core/resourceManager.h"
+#include "core/assetManager.h"
 #include "core/iScene.h"
 
 namespace core {
@@ -9,9 +9,7 @@ namespace core {
     private:
         window mainWindow;
         renderer::dx12Renderer renderer;
-        ResourceManager resourceManager;
-
-
+        AssetManager assetManager;
         std::unique_ptr<iScene> currentScene;
 
     public:

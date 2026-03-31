@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "core/iScene.h"
 #include "core/components.h"
 #include "core/camera.h"
@@ -20,7 +20,7 @@ namespace core {
         entt::entity myCubeEntity;
 
     public:
-        void init(ResourceManager& resMgr) override {
+        void init(AssetManager& resMgr) override {
             mainCamera.setPosition(0.0f, 1.5f, -3.0f);
             mainCamera.lookAt(0.0f, 0.0f, 0.0f);
             mainCamera.setPerspective(3.141592654f / 4.0f, 1280.0f / 720.0f, 0.1f, 100.0f);
@@ -30,10 +30,20 @@ namespace core {
 
             myCubeEntity = registry.create();
             registry.emplace<transform>(myCubeEntity, transform{ {0,0,0}, {0,0,0}, {1,1,1} });
-            registry.emplace<MaterialComponent>(myCubeEntity, MaterialComponent{resMgr.getFallbackTexture()});
             
-            MeshComponent cubeMesh = resMgr.getFallbackMesh();
+            auto texAsset = resMgr.getAsset("sys://textures/fallback");
+            registry.emplace<MaterialComponent>(myCubeEntity, MaterialComponent{texAsset->textureIndex.load()});
+            
+            auto meshAsset = resMgr.getAsset("sys://meshes/cube");
+            
+            MeshComponent cubeMesh{};
+            cubeMesh.vbSrvIndex = meshAsset->vbIndex.load();
+            cubeMesh.ibSrvIndex = meshAsset->ibIndex.load();
+            cubeMesh.indexCount = meshAsset->indexCount;
+            cubeMesh.vbView = meshAsset->vbView;
+            cubeMesh.ibView = meshAsset->ibView;
             cubeMesh.pipeline = RenderPipeline::ClassicIA;
+            
             registry.emplace<MeshComponent>(myCubeEntity, cubeMesh);
         }
 

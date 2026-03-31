@@ -1,6 +1,6 @@
 #pragma once
 #include <entt/entt.hpp>
-#include "core/resourceManager.h"
+#include "core/assetManager.h"
 
 namespace core {
     class iScene {
@@ -10,7 +10,7 @@ namespace core {
     public:
         virtual ~iScene() = default;
 
-        virtual void init(ResourceManager& resMgr) = 0;
+        virtual void init(AssetManager& resMgr) = 0;
         virtual void update(float deltaTime) = 0;
         virtual void unload() { registry.clear(); }
 

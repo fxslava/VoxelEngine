@@ -186,19 +186,6 @@ namespace renderer {
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
     }
 
-    uint32_t dx12Renderer::createDefaultTexture() {
-        return checkerIndex.index;
-    }
-
-    core::MeshComponent dx12Renderer::createDefaultCube() {
-        return core::MeshComponent{
-            myCube.getVertexBufferSrvIndex(),
-            myCube.getIndexBufferSrvIndex(),
-            myCube.getIndexCount(),
-            &myCube
-        };
-    }
-
     bool dx12Renderer::render(entt::registry& registry) {
         bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (isCaptureRequested) device.startCapture();

@@ -68,8 +68,9 @@ namespace renderer {
         void initialize(HWND hwnd, int width, int height) override;
         void destroy() override;
 
-        uint32_t createDefaultTexture() override;
-        core::MeshComponent createDefaultCube() override;
+        rhi::graphicsDevice* getDevice() { return &device; }
+        rhi::stagingManager* getStager() { return &stager; }
+
         bool render(entt::registry& registry) override;
         void resize(int width, int height) override;
 

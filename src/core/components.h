@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <d3d12.h>
 #include "core/camera.h"
 
 namespace core {
@@ -12,8 +13,11 @@ namespace core {
     struct MeshComponent {
         uint32_t vbSrvIndex;
         uint32_t ibSrvIndex;
+
+        D3D12_VERTEX_BUFFER_VIEW vbView{};
+        D3D12_INDEX_BUFFER_VIEW ibView{};
+
         uint32_t indexCount;
-        void* meshPtr;
         RenderPipeline pipeline = RenderPipeline::ClassicIA;
     };
 

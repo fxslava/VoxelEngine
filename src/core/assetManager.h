@@ -1,7 +1,12 @@
 #pragma once
 #include <string>
 #include <vector>
-#include <entt/entt.hpp>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <atomic>
+
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/stagingManager.h"
 #include "rhi/resources/gpuResource.h"
@@ -9,20 +14,85 @@
 
 namespace core {
 
+    enum class AssetState {
+        Unloaded,
+        LoadingCPU,  
+        UploadingGPU,
+        Ready,       
+        Failed       
+    };
+
+    struct AssetHandle {
+        std::string uri; // ("file://textures/rock.png")
+        uint64_t id;
+        std::atomic<AssetState> state{AssetState::Unloaded};
+        
+        std::atomic<uint32_t> textureIndex{0}; 
+        std::atomic<uint32_t> vbIndex{0};
+        std::atomic<uint32_t> ibIndex{0};
+        uint32_t indexCount = 0;
+
+        D3D12_VERTEX_BUFFER_VIEW vbView{};
+        D3D12_INDEX_BUFFER_VIEW ibView{};
+
+        std::unique_ptr<rhi::gpuTexture> texture;
+        std::unique_ptr<rhi::gpuBuffer> vertexBuffer;
+        std::unique_ptr<rhi::gpuBuffer> indexBuffer;
+
+        ~AssetHandle() {
+            if (texture) texture->destroy();
+            if (vertexBuffer) vertexBuffer->destroy();
+            if (indexBuffer) indexBuffer->destroy();
+        }
+    };
+
+    struct GPUUploadTask {
+        std::shared_ptr<AssetHandle> handle;
+        std::vector<uint8_t> rawData;
+        int width = 0, height = 0, channels = 0;
+        bool isTexture = true;
+    };
+
     class AssetManager {
     private:
         rhi::graphicsDevice* device;
         rhi::stagingManager* stager;
-        entt::registry* sceneRegistry;
 
-        std::vector<std::unique_ptr<rhi::gpuBuffer>> buffers;
-        std::vector<std::unique_ptr<rhi::gpuTexture>> textures;
+        std::unordered_map<uint64_t, std::shared_ptr<AssetHandle>> assetCache;
+        std::mutex cacheMutex;
+
+        std::vector<GPUUploadTask> uploadQueue;
+        std::mutex uploadMutex;
+
+        uint32_t fallbackTextureIndex = 0;
+
+        void workerLoadTexture(std::string uri, std::shared_ptr<AssetHandle> handle);
 
     public:
-        void initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, entt::registry* reg);
+        void initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, uint32_t fallbackTexIdx);
         void destroy();
 
-        bool loadGLTF(const std::string& filepath);
-    };
+        void setFallbackTextureIndex(uint32_t index) { 
+            fallbackTextureIndex = index; 
+        }
+        
+        void update(); 
+        void garbageCollect();
 
+        std::shared_ptr<AssetHandle> registerProceduralAsset(
+            const std::string& uri,
+            std::unique_ptr<rhi::gpuTexture> texture,
+            uint32_t texBindlessIndex,
+            std::unique_ptr<rhi::gpuBuffer> vb = nullptr,
+            std::unique_ptr<rhi::gpuBuffer> ib = nullptr,
+            uint32_t vbIndex = 0,
+            uint32_t ibIndex = 0,
+            uint32_t indexCount = 0
+        );
+        
+        std::shared_ptr<AssetHandle> getAsset(const std::string& uri);
+
+        std::shared_ptr<AssetHandle> loadTextureAsync(const std::string& uri);
+        // TODO: loadGLTFAsync(const std::string& uri);
+    };
 }

@@ -114,7 +114,9 @@ namespace renderer {
                     constants.chunkId = 0; constants.materialId = 0;
                     cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
 
-                    ((cubeMesh*)mesh.meshPtr)->draw(&cmdList);
+                    cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &mesh.vbView);
+                    cmdList.getGraphicsCommandList()->IASetIndexBuffer(&mesh.ibView);
+                    cmdList.getGraphicsCommandList()->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
                 }
 
                 // --- BINDLESS TESSELLATION ---

@@ -27,6 +27,7 @@ set(SOURCE_CORE
     src/core/assetManager.h src/core/assetManager.cpp
     src/core/iScene.h src/core/scene.h src/core/resourceManager.h
     src/core/engine.h src/core/engine.cpp
+    src/core/systemAssetFactory.h src/core/systemAssetFactory.cpp
     src/core/hash.h
 )
 

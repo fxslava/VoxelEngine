@@ -14,15 +14,7 @@ static core::DebugVariable g_viewMode("r_viewMode",
     core::EnumData{ 0, { "Albedo", "Normals", "Depth (WIP)", "Final Lighting (WIP)" } }, 
     "Select render target to display"
 );
-static core::DebugVariable g_rotationSpeed("r_rotSpeed", 0.01f, "Speed of cube rotation");
-static core::DebugVariable g_enableRotation("r_enableRotation", true, "Toggle cube animation");
 static core::DebugVariable g_showImgui("r_showImgui", true, "Toggle ImGui visibility");
-
-// Draw Mode selector for Hybrid pipeline
-static core::DebugVariable g_drawMode("r_drawMode", 
-    core::EnumData{ 0, { "Classic IA Cube", "Compute Tessellated (Bindless)" } }, 
-    "Select which cube to draw"
-);
 
 namespace renderer {
     
@@ -211,11 +203,6 @@ namespace renderer {
 
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
-        
-        mainCamera.setPosition(0.0f, 1.5f, -3.0f);
-        mainCamera.lookAt(0.0f, 0.0f, 0.0f);
-        mainCamera.setPerspective(DirectX::XM_PIDIV4, static_cast<float>(width) / height, 0.1f, 100.0f);
-        cubeTransform.position = {0.0f, 0.0f, 0.0f};
 
         createGlobalRootSignature();
         createPipeline();
@@ -226,24 +213,6 @@ namespace renderer {
         frameGraph.initialize(&device, &rtManager);
 
         device.flush(); 
-    }
-
-    void dx12Renderer::populateDefaultScene(entt::registry& registry) {
-        auto camEntity = registry.create();
-        core::CameraComponent camComp;
-        camComp.cam = mainCamera;
-        camComp.isMain = true;
-        registry.emplace<core::CameraComponent>(camEntity, camComp);
-
-        auto cubeEntity = registry.create();
-        registry.emplace<core::transform>(cubeEntity, cubeTransform);
-        registry.emplace<core::MaterialComponent>(cubeEntity, core::MaterialComponent{checkerIndex.index});
-        registry.emplace<core::MeshComponent>(cubeEntity, core::MeshComponent{
-            myCube.getVertexBufferSrvIndex(),
-            myCube.getIndexBufferSrvIndex(),
-            myCube.getIndexCount(),
-            &myCube
-        });
     }
 
     void dx12Renderer::resize(int width, int height) {
@@ -276,7 +245,19 @@ namespace renderer {
 
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
-        mainCamera.setAspectRatio(static_cast<float>(width) / height);
+    }
+
+    uint32_t dx12Renderer::createDefaultTexture() {
+        return checkerIndex.index;
+    }
+
+    core::MeshComponent dx12Renderer::createDefaultCube() {
+        return core::MeshComponent{
+            myCube.getVertexBufferSrvIndex(),
+            myCube.getIndexBufferSrvIndex(),
+            myCube.getIndexCount(),
+            &myCube
+        };
     }
 
     bool dx12Renderer::render(entt::registry& registry) {
@@ -291,21 +272,16 @@ namespace renderer {
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
-        core::camera* activeCam = &mainCamera;
+        DirectX::XMMATRIX viewMat = DirectX::XMMatrixIdentity();
+        DirectX::XMMATRIX projMat = DirectX::XMMatrixIdentity();
+
         auto camView = registry.view<core::CameraComponent>();
         for (auto entity : camView) {
-            if (camView.get<core::CameraComponent>(entity).isMain) {
-                activeCam = &camView.get<core::CameraComponent>(entity).cam;
+            auto& camComp = camView.get<core::CameraComponent>(entity);
+            if (camComp.isMain) {
+                viewMat = camComp.cam.getViewMatrix();
+                projMat = camComp.cam.getProjectionMatrix();
                 break;
-            }
-        }
-
-        if (g_enableRotation.asBool()) {
-            auto tfView = registry.view<core::transform>();
-            for (auto entity : tfView) {
-                auto& tf = tfView.get<core::transform>(entity);
-                tf.rotation.y += g_rotationSpeed.asFloat();
-                tf.rotation.x += g_rotationSpeed.asFloat() * 0.5f;
             }
         }
 
@@ -396,7 +372,6 @@ namespace renderer {
 
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = ctx.getRtv(data.albedo);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = ctx.getRtv(data.normal);
-                
                 D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal };
                 descriptorHandle dsvHandle = device.getDsvHandle();
                 
@@ -410,50 +385,70 @@ namespace renderer {
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                int drawMode = g_drawMode.asEnum();
-                if (drawMode == 0) {
-                    cmdList.setPipelineState(geometryPSO.Get());
-                } else {
-                    cmdList.setPipelineState(bindlessPSO.Get());
-                }
-
                 auto view = registry.view<core::transform, core::MeshComponent, core::MaterialComponent>();
                 
                 struct RootConstants {
                     uint32_t vbIdx; uint32_t texIdx; uint32_t chunkId; uint32_t materialId;
                 } constants;
 
+                // --------------------------------------------------------
+                // CLASSIC IA
+                // --------------------------------------------------------
+                cmdList.setPipelineState(geometryPSO.Get());
                 for (auto entity : view) {
-                    auto& tf = view.get<core::transform>(entity);
                     auto& mesh = view.get<core::MeshComponent>(entity);
+                    if (mesh.pipeline != core::RenderPipeline::ClassicIA) continue; // Фильтруем
+
+                    auto& tf = view.get<core::transform>(entity);
                     auto& mat = view.get<core::MaterialComponent>(entity);
 
                     DirectX::XMMATRIX model = tf.getMatrix();
-                    DirectX::XMMATRIX viewMat = activeCam->getViewMatrix();
-                    DirectX::XMMATRIX projMat = activeCam->getProjectionMatrix();
-                    
                     struct SceneData { DirectX::XMMATRIX model, view, proj, mvp; } sceneData;
                     sceneData.model = DirectX::XMMatrixTranspose(model);
                     sceneData.view  = DirectX::XMMatrixTranspose(viewMat);
                     sceneData.proj  = DirectX::XMMatrixTranspose(projMat);
                     sceneData.mvp   = DirectX::XMMatrixTranspose(model * viewMat * projMat);
 
-                    // CBV Alloc
                     dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
                     memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
                     cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
 
-                    int drawMode = g_drawMode.asEnum();
-                    constants.vbIdx = (drawMode == 1) ? ctx.getSrv(data.tessellatedVerts).index : 0;
+                    constants.vbIdx = 0; 
                     constants.texIdx = mat.textureIndex;
                     constants.chunkId = 0; constants.materialId = 0;
                     cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
 
-                    if (drawMode == 0) {
-                        ((renderer::cubeMesh*)mesh.meshPtr)->draw(&cmdList);
-                    } else {
-                        cmdList.drawInstanced(144, 1, 0, 0);
-                    }
+                    ((renderer::cubeMesh*)mesh.meshPtr)->draw(&cmdList);
+                }
+
+                // --------------------------------------------------------
+                // BINDLESS TESSELLATION
+                // --------------------------------------------------------
+                cmdList.setPipelineState(bindlessPSO.Get());
+                for (auto entity : view) {
+                    auto& mesh = view.get<core::MeshComponent>(entity);
+                    if (mesh.pipeline != core::RenderPipeline::BindlessTessellation) continue; // Фильтруем
+
+                    auto& tf = view.get<core::transform>(entity);
+                    auto& mat = view.get<core::MaterialComponent>(entity);
+
+                    DirectX::XMMATRIX model = tf.getMatrix();
+                    struct SceneData { DirectX::XMMATRIX model, view, proj, mvp; } sceneData;
+                    sceneData.model = DirectX::XMMatrixTranspose(model);
+                    sceneData.view  = DirectX::XMMatrixTranspose(viewMat);
+                    sceneData.proj  = DirectX::XMMatrixTranspose(projMat);
+                    sceneData.mvp   = DirectX::XMMatrixTranspose(model * viewMat * projMat);
+
+                    dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
+                    memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
+                    cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
+
+                    constants.vbIdx = ctx.getSrv(data.tessellatedVerts).index;
+                    constants.texIdx = mat.textureIndex;
+                    constants.chunkId = 0; constants.materialId = 0;
+                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
+
+                    cmdList.drawInstanced(144, 1, 0, 0);
                 }
             }
         );

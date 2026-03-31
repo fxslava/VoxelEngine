@@ -49,18 +49,10 @@ namespace renderer {
         std::vector<descriptorHandle> rtvHandles;
         std::vector<gpuResource> renderTargets;
 
-        // ------------------------------------------------------------------------
-        // TODO: [TECH DEBT] SCENE MANAGEMENT
-        // The Renderer should NOT own game logic objects like Camera, Transforms, 
-        // or specific Meshes. These should be moved to a higher-level `Scene` 
-        // or `World` class. The renderer should only receive a list of abstract 
-        // `DrawCall` or `RenderPacket` objects each frame.
-        // ------------------------------------------------------------------------
-        core::camera mainCamera;
-        core::transform cubeTransform;
-        cubeMesh myCube; 
-
+        // --- Debug default resources
+        cubeMesh myCube;
         gpuTexture checkerTexture;
+
         dynamicBufferManager dynamicBuffers;
         
         D3D12_VIEWPORT viewport;
@@ -84,7 +76,8 @@ namespace renderer {
         void initialize(HWND hwnd, int width, int height) override;
         void destroy() override;
 
-        void populateDefaultScene(entt::registry& registry) override;
+        uint32_t createDefaultTexture() override;
+        core::MeshComponent createDefaultCube() override;
         bool render(entt::registry& registry) override;
         void resize(int width, int height) override;
 

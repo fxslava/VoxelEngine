@@ -50,46 +50,16 @@ namespace core
         return true;
     }
 
-    void window::run(iRenderer* rendererInstance)
+    bool window::processMessages()
     {
-        renderer = rendererInstance;
-
-        renderer->populateDefaultScene(sceneRegistry);
-
-        if (isCursorClipped) {
-            ClipCursorToWindow(hwnd);
-        }
-
         MSG msg = {};
-        bool running = true;
-        while (running)
+        while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
         {
-            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
-            {
-                if (msg.message == WM_QUIT) {
-                    running = false;
-                }
-                TranslateMessage(&msg);
-                DispatchMessage(&msg);
-            }
-
-            if (!renderer->render(sceneRegistry))
-            {
-                if (renderer->isDeviceLost())
-                {
-                    std::cout << "Device lost! Attempting to recreate..." << std::endl;
-                    renderer->destroy();
-                    renderer->initialize(hwnd, width, height);
-                    
-                    sceneRegistry.clear();
-                    renderer->populateDefaultScene(sceneRegistry);
-                }
-                else
-                {
-                    running = false;
-                }
-            }
+            if (msg.message == WM_QUIT) return false;
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
         }
+        return true;
     }
 
     LRESULT CALLBACK window::WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)

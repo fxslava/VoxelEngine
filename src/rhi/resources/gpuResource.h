@@ -19,6 +19,8 @@ namespace rhi {
         gpuResource() : currentState(D3D12_RESOURCE_STATE_COMMON) {}
         virtual ~gpuResource() = default;
 
+        virtual void destroy();
+
         // Used for swapchain buffers which are created by the OS
         void attach(Microsoft::WRL::ComPtr<ID3D12Resource> externalResource, D3D12_RESOURCE_STATES initialState);
 

@@ -24,6 +24,9 @@ set(SOURCE_CORE
     src/core/iRenderer.h src/core/dxHelper.h
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
     src/core/transform.h src/core/camera.h src/core/components.h
+    src/core/assetManager.h src/core/assetManager.cpp
+    src/core/iScene.h src/core/scene.h src/core/resourceManager.h
+    src/core/engine.h src/core/engine.cpp
 )
 
 # --- RHI LAYER (Render Hardware Interface) ---
@@ -181,6 +184,26 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(entt)
 
+# =========================================
+# CGLTF (glTF 2.0 Parser)
+# =========================================
+FetchContent_Declare(
+    cgltf
+    GIT_REPOSITORY https://github.com/jkuhlmann/cgltf.git
+    GIT_TAG        v1.14
+)
+FetchContent_MakeAvailable(cgltf)
+
+# =========================================
+# STB IMAGE (Texture Loader)
+# =========================================
+FetchContent_Declare(
+    stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG        master
+)
+FetchContent_MakeAvailable(stb)
+
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
@@ -191,6 +214,9 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${d3d12memoryallocator_SOURCE_DIR}/include
     ${agilitysdk_SOURCE_DIR}/build/native/include
     ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends
+    ${entt_SOURCE_DIR}/src
+    ${cgltf_SOURCE_DIR}
+    ${stb_SOURCE_DIR}
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE

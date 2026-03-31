@@ -2,7 +2,18 @@
 #include "core/dxHelper.h"
 
 namespace rhi {
+
     // --- gpuResource ---
+    void gpuResource::destroy() {
+        if (allocation) {
+            allocation.Reset();
+        }
+        if (resource) {
+            resource.Reset();
+        }
+        currentState = D3D12_RESOURCE_STATE_COMMON;
+    }
+
     void gpuResource::attach(Microsoft::WRL::ComPtr<ID3D12Resource> externalResource, D3D12_RESOURCE_STATES initialState) {
         resource = externalResource;
         allocation.Reset();

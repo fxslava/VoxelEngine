@@ -22,7 +22,7 @@ namespace core
         ~window();
 
         bool initialize(LPCSTR title);
-        void run(iRenderer* rendererInstance);
+        bool processMessages();
 
         HWND getHandle() const { return hwnd; }
         int getWidth() const { return width; }

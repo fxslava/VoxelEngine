@@ -21,6 +21,7 @@
 #include "core/camera.h"
 #include "core/transform.h"
 #include "renderer/mesh/staticMesh.h"
+#include "renderer/passes/iRenderPipeline.h"
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -43,6 +44,7 @@ namespace renderer {
         // High-level rendering architecture
         renderGraph frameGraph;
         renderTargetManager rtManager; 
+        std::unique_ptr<iRenderPipeline> activePipeline;
         
         // --- SwapChain (Presentation) ---
         poolDescriptorAllocator rtvHeap;
@@ -68,7 +70,6 @@ namespace renderer {
         bindlessIndex checkerIndex; // [NEW] Store texture index globally for rendering
 
         void createGlobalRootSignature();
-        void createPipeline();
         void initAssets(); 
         void initImGui(HWND hwnd);
 

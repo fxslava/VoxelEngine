@@ -9,22 +9,11 @@
 #include "core/components.h"
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"
+#include "renderer/passes/hybridPipeline.h"
 
-static core::DebugVariable g_viewMode("r_viewMode", 
-    core::EnumData{ 0, { "Albedo", "Normals", "Depth (WIP)", "Final Lighting (WIP)" } }, 
-    "Select render target to display"
-);
 static core::DebugVariable g_showImgui("r_showImgui", true, "Toggle ImGui visibility");
 
 namespace renderer {
-    
-    static std::wstring getAssetFullPath(const std::wstring& assetName) {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
-        std::wstring exePath(path);
-        size_t lastSlash = exePath.find_last_of(L"\\/");
-        return exePath.substr(0, lastSlash + 1) + assetName;
-    }
 
     void dx12Renderer::createGlobalRootSignature() {
         globalRootSignature = rootSignatureBuilder()
@@ -63,59 +52,6 @@ namespace renderer {
                 0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL
             })
             .build(device.getNativeDevice());
-    }
-
-    void dx12Renderer::createPipeline() {
-        std::wstring shaderPath = getAssetFullPath(L"shaders/shaders.hlsl"); 
-        
-        // Compile Vertex Shaders
-        ID3DBlob* vsIABlob = shaderManager.getOrCompile("BaseVS_IA", shaderPath, "VSMain_IA", "vs_5_1");
-        ID3DBlob* vsBindlessBlob = shaderManager.getOrCompile("BaseVS_Bindless", shaderPath, "VSMain_Bindless", "vs_5_1");
-        
-        // Compile Pixel Shader
-        ID3DBlob* psBlob = shaderManager.getOrCompile("BasePS", shaderPath, "PSMain", "ps_5_1");
-
-        // Compile Compute Shader for Tessellation
-        std::wstring computePath = getAssetFullPath(L"shaders/compute_tess.hlsl"); 
-        ID3DBlob* csBlob = shaderManager.getOrCompile("TessCS", computePath, "CSMain", "cs_5_1");
-
-        // Input layout only required for the Classic IA Pipeline
-        std::vector<D3D12_INPUT_ELEMENT_DESC> inputElementDescs = {
-            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-            { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
-        };
-
-        std::vector<DXGI_FORMAT> geometryRtvFormats = { GBUFFER_ALBEDO_FORMAT, GBUFFER_NORMAL_FORMAT };
-        
-        // 1. Classic Pipeline (With Input Layout)
-        geometryPSO = graphicsPsoBuilder()
-            .setRootSignature(globalRootSignature.Get())
-            .setVertexShader(vsIABlob)
-            .setPixelShader(psBlob)
-            .setInputLayout(inputElementDescs) 
-            .setRenderTargetFormats(geometryRtvFormats)
-            .setDepthStencilFormat(device.getDepthFormat())
-            .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
-            .build(device.getNativeDevice()); 
-
-        // 2. Bindless Pipeline (No Input Layout required)
-        bindlessPSO = graphicsPsoBuilder()
-            .setRootSignature(globalRootSignature.Get())
-            .setVertexShader(vsBindlessBlob)
-            .setPixelShader(psBlob)
-            .setInputLayout({}) // Clean empty input layout!
-            .setRenderTargetFormats(geometryRtvFormats)
-            .setDepthStencilFormat(device.getDepthFormat())
-            .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
-            .build(device.getNativeDevice());
-
-        // 3. Compute Pipeline
-        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
-        computeDesc.pRootSignature = globalRootSignature.Get();
-        computeDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
-        DX_CHECK(device.getNativeDevice()->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&computeTessPSO)));
     }
 
     void dx12Renderer::initAssets() {
@@ -205,7 +141,6 @@ namespace renderer {
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
 
         createGlobalRootSignature();
-        createPipeline();
         initAssets(); 
         initImGui(hwnd);
 
@@ -213,6 +148,11 @@ namespace renderer {
         frameGraph.initialize(&device, &rtManager);
 
         device.flush(); 
+
+        // Инициализируем пайплайн
+        activePipeline = std::make_unique<HybridPipeline>();
+        activePipeline->buildPipeline();
+        activePipeline->initialize(&device, globalRootSignature.Get(), &shaderManager);
     }
 
     void dx12Renderer::resize(int width, int height) {
@@ -264,17 +204,18 @@ namespace renderer {
         bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (isCaptureRequested) device.startCapture();
 
+        // 1. Начало кадра
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        if (g_showImgui.asBool()) core::DebugRegistry::get().renderImGui();
+        if (g_showImgui.asBool()) core::DebugRegistry::get().renderImGui(); // Убедись, что переменная доступна
 
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
+        // 2. Ищем активную камеру
         DirectX::XMMATRIX viewMat = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX projMat = DirectX::XMMatrixIdentity();
-
         auto camView = registry.view<core::CameraComponent>();
         for (auto entity : camView) {
             auto& camComp = camView.get<core::CameraComponent>(entity);
@@ -285,222 +226,33 @@ namespace renderer {
             }
         }
 
+        // 3. Формируем контекст
+        RenderContext ctx;
+        ctx.device = &device;
+        ctx.dynamicBuffers = &dynamicBuffers;
+        ctx.registry = &registry;
+        ctx.viewMatrix = viewMat;
+        ctx.projMatrix = projMat;
+        ctx.frameIndex = frameIndex;
+        ctx.screenWidth = viewport.Width;
+        ctx.screenHeight = viewport.Height;
+        ctx.currentBackBuffer = &renderTargets[frameIndex];
+        ctx.currentRtv = rtvHandles[frameIndex].cpuHandle;
+
+        // Сбрасываем граф и CommandList
         mainList.reset(frameIndex);
         mainList.setViewport(viewport);
         mainList.setScissorRect(scissorRect);
         
-        // Bind the global Bindless Descriptor Heap
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getRegistry()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);
 
-        // ==========================================
-        // PASS 1: COMPUTE TESSELLATION
-        // ==========================================
-        struct ComputeData { rgResourceHandle tessellatedVerts; };
-        
-        frameGraph.addPass<ComputeData>("Compute_Tessellation",
-            [&](rgBuilder& builder, ComputeData& data) {
-                // 12 triangles * 4 new triangles * 3 vertices = 144 vertices (32 bytes each)
-                data.tessellatedVerts = builder.createBuffer("TessellatedCube", bufferDesc::structured(144, sizeof(vertex)));
-                builder.writeCompute(data.tessellatedVerts); 
-            },
-            [=, &registry](const ComputeData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
-                bindlessIndex uavIdx = ctx.getUav(data.tessellatedVerts);
+        // 4. ПАЙПЛАЙН, СДЕЛАЙ ВСЁ САМ!
+        if (activePipeline) {
+            activePipeline->addToGraph(frameGraph, ctx);
+        }
 
-                cmdList.setPipelineState(computeTessPSO.Get());
-                cmdList.setComputeRootSignature(globalRootSignature.Get());
-
-                auto globalHeapStart = device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
-                cmdList.setComputeRootDescriptorTable(2, globalHeapStart); // t0
-                cmdList.setComputeRootDescriptorTable(3, globalHeapStart); // t1
-                cmdList.setComputeRootDescriptorTable(4, globalHeapStart); // t2
-                cmdList.setComputeRootDescriptorTable(5, globalHeapStart); // u0
-
-                struct ComputeParams {
-                    uint32_t vIdx = 0;
-                    uint32_t iIdx = 0;
-                    uint32_t uIdx = 0;
-                    uint32_t pad = 0;
-                } params;
-
-                auto meshView = registry.view<core::MeshComponent>();
-                for(auto entity : meshView) {
-                    auto& mesh = meshView.get<core::MeshComponent>(entity);
-                    params.vIdx = mesh.vbSrvIndex;
-                    params.iIdx = mesh.ibSrvIndex;
-                    break; 
-                }
-                
-                params.uIdx = uavIdx.index;
-                cmdList.setComputeRoot32BitConstants(0, 4, &params, 0);
-                cmdList.dispatch(1, 1, 1); 
-            }
-        );
-
-        // ==========================================
-        // PASS 2: G-BUFFER GEOMETRY
-        // ==========================================
-        struct GeomData { 
-            rgResourceHandle albedo;
-            rgResourceHandle normal;
-            rgResourceHandle tessellatedVerts; 
-        };
-        
-        frameGraph.addPass<GeomData>("Geometry_Pass",
-            [&](rgBuilder& builder, GeomData& data) {
-                textureDesc albedoDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, GBUFFER_ALBEDO_FORMAT, 0.1f, 0.1f, 0.1f, 1.0f);
-                textureDesc normalDesc = textureDesc::renderTarget(viewport.Width, viewport.Height, GBUFFER_NORMAL_FORMAT, 0.0f, 0.0f, 0.0f, 1.0f);
-
-                data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);
-                data.normal = builder.createTexture("GBuffer_Normal", normalDesc);
-                
-                builder.writeRenderTarget(data.albedo);
-                builder.writeRenderTarget(data.normal);
-                
-                data.tessellatedVerts = builder.getBuffer("TessellatedCube");
-                builder.readCompute(data.tessellatedVerts); 
-            },
-            [=, &registry](const GeomData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
-                
-                cmdList.setGraphicsRootSignature(globalRootSignature.Get());
-
-                auto globalHeapStart = device.getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
-                cmdList.setGraphicsRootDescriptorTable(2, globalHeapStart);
-                cmdList.setGraphicsRootDescriptorTable(3, globalHeapStart);
-                cmdList.setGraphicsRootDescriptorTable(4, globalHeapStart);
-                cmdList.setGraphicsRootDescriptorTable(5, globalHeapStart);
-
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = ctx.getRtv(data.albedo);
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = ctx.getRtv(data.normal);
-                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal };
-                descriptorHandle dsvHandle = device.getDsvHandle();
-                
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(2, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
-
-                const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
-                const float clearNormal[] = { 0.0f, 0.0f, 0.0f, 1.0f };
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvAlbedo, clearColor, 0, nullptr);
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvNormal, clearNormal, 0, nullptr);
-                cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
-
-                cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-                auto view = registry.view<core::transform, core::MeshComponent, core::MaterialComponent>();
-                
-                struct RootConstants {
-                    uint32_t vbIdx; uint32_t texIdx; uint32_t chunkId; uint32_t materialId;
-                } constants;
-
-                // --------------------------------------------------------
-                // CLASSIC IA
-                // --------------------------------------------------------
-                cmdList.setPipelineState(geometryPSO.Get());
-                for (auto entity : view) {
-                    auto& mesh = view.get<core::MeshComponent>(entity);
-                    if (mesh.pipeline != core::RenderPipeline::ClassicIA) continue; // Фильтруем
-
-                    auto& tf = view.get<core::transform>(entity);
-                    auto& mat = view.get<core::MaterialComponent>(entity);
-
-                    DirectX::XMMATRIX model = tf.getMatrix();
-                    struct SceneData { DirectX::XMMATRIX model, view, proj, mvp; } sceneData;
-                    sceneData.model = DirectX::XMMatrixTranspose(model);
-                    sceneData.view  = DirectX::XMMatrixTranspose(viewMat);
-                    sceneData.proj  = DirectX::XMMatrixTranspose(projMat);
-                    sceneData.mvp   = DirectX::XMMatrixTranspose(model * viewMat * projMat);
-
-                    dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
-                    memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
-                    cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
-
-                    constants.vbIdx = 0; 
-                    constants.texIdx = mat.textureIndex;
-                    constants.chunkId = 0; constants.materialId = 0;
-                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
-
-                    ((renderer::cubeMesh*)mesh.meshPtr)->draw(&cmdList);
-                }
-
-                // --------------------------------------------------------
-                // BINDLESS TESSELLATION
-                // --------------------------------------------------------
-                cmdList.setPipelineState(bindlessPSO.Get());
-                for (auto entity : view) {
-                    auto& mesh = view.get<core::MeshComponent>(entity);
-                    if (mesh.pipeline != core::RenderPipeline::BindlessTessellation) continue; // Фильтруем
-
-                    auto& tf = view.get<core::transform>(entity);
-                    auto& mat = view.get<core::MaterialComponent>(entity);
-
-                    DirectX::XMMATRIX model = tf.getMatrix();
-                    struct SceneData { DirectX::XMMATRIX model, view, proj, mvp; } sceneData;
-                    sceneData.model = DirectX::XMMatrixTranspose(model);
-                    sceneData.view  = DirectX::XMMatrixTranspose(viewMat);
-                    sceneData.proj  = DirectX::XMMatrixTranspose(projMat);
-                    sceneData.mvp   = DirectX::XMMatrixTranspose(model * viewMat * projMat);
-
-                    dynamicAllocation cbvAlloc = dynamicBuffers.allocate(frameIndex, sizeof(SceneData));
-                    memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
-                    cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
-
-                    constants.vbIdx = ctx.getSrv(data.tessellatedVerts).index;
-                    constants.texIdx = mat.textureIndex;
-                    constants.chunkId = 0; constants.materialId = 0;
-                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
-
-                    cmdList.drawInstanced(144, 1, 0, 0);
-                }
-            }
-        );
-
-        // ==========================================
-        // PASS 3: DEBUG COPY 
-        // ==========================================
-        struct CopyData { rgResourceHandle src, dst; };
-        frameGraph.addPass<CopyData>("Debug_Copy_Pass",
-            [&](rgBuilder& builder, CopyData& data) {
-                std::string srcName = (g_viewMode.asEnum() == 1) ? "GBuffer_Normal" : "GBuffer_Albedo";
-                data.src = builder.getTexture(srcName);
-                data.dst = builder.importResource("BackBuffer", &renderTargets[frameIndex], D3D12_RESOURCE_STATE_PRESENT);
-                
-                builder.readCopySrc(data.src);
-                builder.writeCopyDest(data.dst);
-            },
-            [=](const CopyData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
-                cmdList.getGraphicsCommandList()->CopyResource(ctx.getResource(data.dst)->getNative(), ctx.getResource(data.src)->getNative());
-            }
-        );
-
-        // ==========================================
-        // PASS 4: IMGUI UI
-        // ==========================================
-        struct UIData { rgResourceHandle target; };
-        frameGraph.addPass<UIData>("UI_Pass",
-            [&](rgBuilder& builder, UIData& data) {
-                data.target = builder.getTexture("BackBuffer");
-                builder.writeRenderTarget(data.target);
-            },
-            [=](const UIData& data, rgExecutionContext& ctx, d3d12CommandList& cmdList) {
-                D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHandles[frameIndex].cpuHandle;
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-                
-                ImGui::Render();
-                ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cmdList.getGraphicsCommandList());
-            }
-        );
-
-        // ==========================================
-        // PASS 5: PREPARE PRESENT
-        // ==========================================
-        struct PresentData { rgResourceHandle target; };
-        frameGraph.addPass<PresentData>("Present_Pass",
-            [&](rgBuilder& builder, PresentData& data) {
-                data.target = builder.getTexture("BackBuffer");
-                builder.setPresentState(data.target);
-            },
-            [](const PresentData&, rgExecutionContext&, d3d12CommandList&) {}
-        );
-
+        // 5. Исполнение Графа
         frameGraph.compile();
         frameGraph.execute(&mainList);
         
@@ -517,6 +269,11 @@ namespace renderer {
 
     void dx12Renderer::destroy() {
         device.flush(); 
+
+        if (activePipeline) {
+            activePipeline->destroy();
+            activePipeline.reset();
+        }
         
         myCube.destroy(); 
         checkerTexture.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);

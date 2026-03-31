@@ -37,6 +37,14 @@ namespace core {
             throw std::runtime_error(fullError);
         }
     }
+
+    inline std::wstring getAssetFullPath(const std::wstring& assetName) {
+        wchar_t path[MAX_PATH];
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        std::wstring exePath(path);
+        size_t lastSlash = exePath.find_last_of(L"\\/");
+        return exePath.substr(0, lastSlash + 1) + assetName;
+    }
 }
 
 #define DX_CHECK(hr) core::throwIfFailed(hr, __FILE__, __LINE__)

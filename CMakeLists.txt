@@ -71,6 +71,12 @@ set(SOURCE_RENDERER
     src/renderer/mesh/staticMesh.h src/renderer/mesh/staticMesh.cpp
     
     src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
+
+    src/renderer/passes/iRenderPass.h src/renderer/passes/iRenderPipeline.h
+    src/renderer/passes/renderContext.h
+    src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
+    src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
+    src/renderer/passes/hybridPipeline.h
 )
 
 # Combine all sources for the target

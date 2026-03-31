@@ -1,0 +1,20 @@
+#pragma once
+#include "renderer/passes/iRenderPass.h"
+#include "rhi/pipeline/psoSystem.h"
+#include "core/components.h"
+
+namespace renderer {
+    class GeometryPass : public iRenderPass {
+    private:
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> classicPSO;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> bindlessPSO;
+        ID3D12RootSignature* rootSignature = nullptr;
+
+    public:
+        GeometryPass() : iRenderPass("GeometryPass") {}
+
+        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, shaderCache* shaders) override;
+        void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
+        void destroy() override;
+    };
+}

@@ -144,13 +144,14 @@ namespace renderer {
 
         rtManager.initialize(&device, &rtvHeap, device.getRegistry());
         frameGraph.initialize(&device, &rtManager);
+        pipelineManager.initialize(device.getNativeDevice(), globalRootSignature.Get());
 
         device.flush(); 
 
         // Инициализируем пайплайн
         activePipeline = std::make_unique<HybridPipeline>();
         activePipeline->buildPipeline();
-        activePipeline->initialize(&device, globalRootSignature.Get(), &shaderManager);
+        activePipeline->initialize(&device, globalRootSignature.Get(), &pipelineManager);
     }
 
     void dx12Renderer::resize(int width, int height) {
@@ -270,6 +271,8 @@ namespace renderer {
             activePipeline->destroy();
             activePipeline.reset();
         }
+
+        pipelineManager.destroy();
         
         myCube.destroy(); 
         checkerTexture.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);

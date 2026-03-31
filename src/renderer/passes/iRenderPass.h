@@ -2,7 +2,7 @@
 #include "rhi/device/graphicsDevice.h"
 #include "renderer/graph/renderGraph.h"
 #include "renderer/passes/renderContext.h"
-#include "rhi/pipeline/shaderSystem.h"
+#include "rhi/pipeline/pipelineManager.h"
 #include <d3d12.h>
 #include <string>
 
@@ -17,7 +17,7 @@ namespace renderer {
 
         const std::string& getName() const { return passName; }
 
-        virtual void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, shaderCache* shaders) = 0;
+        virtual void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) = 0;
         
         virtual void addToGraph(renderGraph& graph, const RenderContext& ctx) = 0;
         

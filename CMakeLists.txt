@@ -27,6 +27,7 @@ set(SOURCE_CORE
     src/core/assetManager.h src/core/assetManager.cpp
     src/core/iScene.h src/core/scene.h src/core/resourceManager.h
     src/core/engine.h src/core/engine.cpp
+    src/core/hash.h
 )
 
 # --- RHI LAYER (Render Hardware Interface) ---
@@ -50,6 +51,7 @@ set(SOURCE_RHI_PIPELINE
     src/rhi/pipeline/psoSystem.h src/rhi/pipeline/psoSystem.cpp
     src/rhi/pipeline/rootSignatureBuilder.h src/rhi/pipeline/rootSignatureBuilder.cpp
     src/rhi/pipeline/shaderReflector.h src/rhi/pipeline/shaderReflector.cpp
+    src/rhi/pipeline/pipelineManager.h src/rhi/pipeline/pipelineManager.cpp
 )
 
 set(SOURCE_RHI_RESOURCES

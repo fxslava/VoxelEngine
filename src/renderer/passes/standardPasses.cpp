@@ -4,6 +4,7 @@
 #include <imgui.h>
 #include "imgui_impl_dx12.h"
 #include "core/dxHelper.h"
+#include "rhi/pipeline/shaderReflector.h"
 
 
 static core::DebugVariable g_viewMode("r_viewMode", 
@@ -14,16 +15,13 @@ static core::DebugVariable g_viewMode("r_viewMode",
 namespace renderer {
 
     // === COMPUTE TESSELLATION ===
-    void ComputeTessellationPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, shaderCache* shaders) {
+    void ComputeTessellationPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
-
         std::wstring computePath = core::getAssetFullPath(L"shaders/compute_tess.hlsl"); 
-        IDxcBlob* csBlob = shaders->getOrCompile("TessCS", computePath, L"CSMain", L"cs_6_2");
 
-        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
-        computeDesc.pRootSignature = globalRS;
-        computeDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
-        device->getNativeDevice()->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&computeTessPSO));
+        computeTessPSO = pManager->getComputePSO("TessellationPSO", 
+            { computePath, L"CSMain", L"cs_6_2", {} }
+        );
     }
 
     void ComputeTessellationPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {

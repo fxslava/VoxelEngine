@@ -5,14 +5,14 @@
 
 namespace renderer {
 
-    void GeometryPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, shaderCache* shaders) {
+    void GeometryPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         rootSignature = globalRS;
 
         std::wstring shaderPath = core::getAssetFullPath(L"shaders/shaders.hlsl"); 
-        
-        IDxcBlob* vsIABlob = shaders->getOrCompile("BaseVS_IA", shaderPath, L"VSMain_IA", L"vs_6_2");
-        IDxcBlob* vsBindlessBlob = shaders->getOrCompile("BaseVS_Bindless", shaderPath, L"VSMain_Bindless", L"vs_6_2");
-        IDxcBlob* psBlob = shaders->getOrCompile("BasePS", shaderPath, L"PSMain", L"ps_6_2");
+
+        rhi::ShaderDesc vsDescIA = { shaderPath, L"VSMain_IA", L"vs_6_2", {} };
+        rhi::ShaderDesc vsDescBindless = { shaderPath, L"VSMain_Bindless", L"vs_6_2", {} };
+        rhi::ShaderDesc psDesc = { shaderPath, L"PSMain", L"ps_6_2", {} };
 
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputElementDescs = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -22,28 +22,24 @@ namespace renderer {
         };
 
         std::vector<DXGI_FORMAT> rtvFormats = { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM }; // Albedo, Normal
-        
-        // 1. Classic IA PSO
-        classicPSO = graphicsPsoBuilder()
-            .setRootSignature(globalRS)
-            .setVertexShader(vsIABlob)
-            .setPixelShader(psBlob)
-            .setInputLayout(inputElementDescs) 
-            .setRenderTargetFormats(rtvFormats)
-            .setDepthStencilFormat(device->getDepthFormat())
-            .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
-            .build(device->getNativeDevice()); 
 
-        // 2. Bindless PSO
-        bindlessPSO = graphicsPsoBuilder()
-            .setRootSignature(globalRS)
-            .setVertexShader(vsBindlessBlob)
-            .setPixelShader(psBlob)
-            .setInputLayout({})
-            .setRenderTargetFormats(rtvFormats)
-            .setDepthStencilFormat(device->getDepthFormat())
-            .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
-            .build(device->getNativeDevice());
+        classicPSO = pManager->getGraphicsPSO(
+            "ClassicGeometryPSO",   
+            vsDescIA,               
+            psDesc,                 
+            inputElementDescs,      
+            rtvFormats,             
+            device->getDepthFormat()
+        );
+
+        bindlessPSO = pManager->getGraphicsPSO(
+            "BindlessGeometryPSO",
+            vsDescBindless,       
+            psDesc,               
+            {},                   
+            rtvFormats,
+            device->getDepthFormat()
+        );
     }
 
     void GeometryPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {

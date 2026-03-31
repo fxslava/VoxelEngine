@@ -1,5 +1,6 @@
 #pragma once
 #include "renderer/passes/iRenderPass.h"
+#include "rhi/pipeline/pipelineManager.h"
 #include "core/components.h"
 
 namespace renderer {
@@ -9,7 +10,7 @@ namespace renderer {
         ID3D12RootSignature* globalRootSignature = nullptr;
     public:
         ComputeTessellationPass() : iRenderPass("ComputeTessellation") {}
-        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, shaderCache* shaders) override;
+        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override { computeTessPSO.Reset(); }
     };
@@ -17,7 +18,7 @@ namespace renderer {
     class OutputPass : public iRenderPass {
     public:
         OutputPass() : iRenderPass("OutputPass") {}
-        void initialize(graphicsDevice*, ID3D12RootSignature*, shaderCache*) override {}
+        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override {}
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override {}
     };

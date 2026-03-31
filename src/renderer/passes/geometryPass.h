@@ -1,6 +1,6 @@
 #pragma once
 #include "renderer/passes/iRenderPass.h"
-#include "rhi/pipeline/psoSystem.h"
+#include "rhi/pipeline/pipelineManager.h"
 #include "core/components.h"
 
 namespace renderer {
@@ -13,7 +13,7 @@ namespace renderer {
     public:
         GeometryPass() : iRenderPass("GeometryPass") {}
 
-        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, shaderCache* shaders) override;
+        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override;
     };

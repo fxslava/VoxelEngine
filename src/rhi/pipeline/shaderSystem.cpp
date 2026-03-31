@@ -16,10 +16,9 @@ namespace rhi {
         dxcUtils->CreateDefaultIncludeHandler(&includeHandler);
     }
 
-    Microsoft::WRL::ComPtr<IDxcBlob> shaderCache::compileFromFile(const std::wstring& filename, const std::wstring& entryPoint, const std::wstring& target) {
-        
+    Microsoft::WRL::ComPtr<IDxcBlob> shaderCache::compileShader(const ShaderDesc& desc) {
         Microsoft::WRL::ComPtr<IDxcBlobEncoding> sourceBlob;
-        if (FAILED(dxcUtils->LoadFile(filename.c_str(), nullptr, &sourceBlob))) {
+        if (FAILED(dxcUtils->LoadFile(desc.path.c_str(), nullptr, &sourceBlob))) {
             throw std::runtime_error("Failed to load shader file.");
         }
 
@@ -29,33 +28,34 @@ namespace rhi {
         sourceBuffer.Encoding = DXC_CP_ACP;
 
         std::vector<LPCWSTR> arguments = {
-            filename.c_str(),         
-            L"-E", entryPoint.c_str(),
-            L"-T", target.c_str(),    
-            L"-Qstrip_reflect",       
-            L"-enable-16bit-types"    
+            desc.path.c_str(),
+            L"-E", desc.entryPoint.c_str(),
+            L"-T", desc.targetProfile.c_str(),
+            L"-Qstrip_reflect",
+            L"-enable-16bit-types"
         };
 
 #if defined(_DEBUG)
-        arguments.push_back(L"-Zi"); // Включаем отладочную информацию
-        arguments.push_back(L"-Od"); // Отключаем оптимизации
-        arguments.push_back(L"-Qembed_debug"); // Встраиваем дебаг прямо в блоб
+        arguments.push_back(L"-Zi");
+        arguments.push_back(L"-Od");
+        arguments.push_back(L"-Qembed_debug");
 #endif
 
+        std::vector<std::wstring> defineStrings;
+        for (const auto& macro : desc.defines) {
+            arguments.push_back(L"-D");
+            defineStrings.push_back(macro.name + L"=" + macro.value);
+            arguments.push_back(defineStrings.back().c_str());
+        }
+
         Microsoft::WRL::ComPtr<IDxcResult> result;
-        dxcCompiler->Compile(
-            &sourceBuffer, 
-            arguments.data(), 
-            static_cast<UINT32>(arguments.size()), 
-            includeHandler.Get(), 
-            IID_PPV_ARGS(&result)
-        );
+        dxcCompiler->Compile(&sourceBuffer, arguments.data(), static_cast<UINT32>(arguments.size()), includeHandler.Get(), IID_PPV_ARGS(&result));
 
         Microsoft::WRL::ComPtr<IDxcBlobUtf8> errors;
         result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr);
         if (errors != nullptr && errors->GetStringLength() > 0) {
             OutputDebugStringA(errors->GetStringPointer());
-            throw std::runtime_error("Shader compilation failed. Check output window.");
+            throw std::runtime_error("Shader compilation failed.");
         }
 
         Microsoft::WRL::ComPtr<IDxcBlob> shaderBlob;
@@ -64,14 +64,15 @@ namespace rhi {
         return shaderBlob;
     }
 
-    IDxcBlob* shaderCache::getOrCompile(const std::string& name, const std::wstring& filename, const std::wstring& entryPoint, const std::wstring& target) {
-        auto it = cache.find(name);
+    IDxcBlob* shaderCache::getOrCompile(const ShaderDesc& desc) {
+        size_t hash = desc.computeHash();
+        auto it = cache.find(hash);
         if (it != cache.end()) {
             return it->second.Get();
         }
 
-        Microsoft::WRL::ComPtr<IDxcBlob> shader = compileFromFile(filename, entryPoint, target);
-        cache[name] = shader;
+        Microsoft::WRL::ComPtr<IDxcBlob> shader = compileShader(desc);
+        cache[hash] = shader;
         return shader.Get();
     }
 

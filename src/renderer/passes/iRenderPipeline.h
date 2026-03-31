@@ -15,9 +15,9 @@ namespace renderer {
 
         virtual void buildPipeline() = 0;
 
-        virtual void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, shaderCache* shaders) {
+        virtual void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
             for (auto& pass : passes) {
-                pass->initialize(device, globalRS, shaders);
+                pass->initialize(device, globalRS, pManager);
             }
         }
 

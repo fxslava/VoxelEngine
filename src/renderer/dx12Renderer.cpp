@@ -55,7 +55,6 @@ namespace renderer {
     }
 
     void dx12Renderer::initAssets() {
-        // Generate abstract mesh (Allocates SRVs internally now)
         myCube.generate(&device, &stager);
 
         const uint32_t texWidth = 256;
@@ -78,7 +77,6 @@ namespace renderer {
         stager.uploadTexture(&checkerTexture, textureData.data(), texWidth, texHeight, 4);
         stager.submitAndWait();
         
-        // Allocate texture in Bindless Registry
         checkerIndex = device.getRegistry()->allocate();
         device.getRegistry()->createSrvTexture2D(device.getNativeDevice(), checkerTexture.getNative(), checkerTexture.getFormat(), checkerIndex);
     }
@@ -208,7 +206,7 @@ namespace renderer {
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        if (g_showImgui.asBool()) core::DebugRegistry::get().renderImGui(); // Убедись, что переменная доступна
+        if (g_showImgui.asBool()) core::DebugRegistry::get().renderImGui();
 
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
@@ -247,12 +245,10 @@ namespace renderer {
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getRegistry()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);
 
-        // 4. ПАЙПЛАЙН, СДЕЛАЙ ВСЁ САМ!
         if (activePipeline) {
             activePipeline->addToGraph(frameGraph, ctx);
         }
 
-        // 5. Исполнение Графа
         frameGraph.compile();
         frameGraph.execute(&mainList);
         

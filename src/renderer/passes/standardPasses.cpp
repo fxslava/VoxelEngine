@@ -18,7 +18,7 @@ namespace renderer {
         globalRootSignature = globalRS;
 
         std::wstring computePath = core::getAssetFullPath(L"shaders/compute_tess.hlsl"); 
-        ID3DBlob* csBlob = shaders->getOrCompile("TessCS", computePath, "CSMain", "cs_5_1");
+        IDxcBlob* csBlob = shaders->getOrCompile("TessCS", computePath, L"CSMain", L"cs_6_2");
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
         computeDesc.pRootSignature = globalRS;

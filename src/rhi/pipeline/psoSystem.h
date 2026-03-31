@@ -4,10 +4,11 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <dxcapi.h>
 
 namespace rhi {
     // =========================================
-    // Builder Pattern: Simplifies D3D12_GRAPHICS_PIPELINE_STATE_DESC creation
+    // Builder Pattern: Graphics Pipeline
     // =========================================
     class graphicsPsoBuilder {
     private:
@@ -15,11 +16,11 @@ namespace rhi {
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputLayout;
 
     public:
-        graphicsPsoBuilder(); // Sets sane defaults
+        graphicsPsoBuilder();
 
         graphicsPsoBuilder& setRootSignature(ID3D12RootSignature* rootSignature);
-        graphicsPsoBuilder& setVertexShader(ID3DBlob* vsBlob);
-        graphicsPsoBuilder& setPixelShader(ID3DBlob* psBlob);
+        graphicsPsoBuilder& setVertexShader(IDxcBlob* vsBlob);
+        graphicsPsoBuilder& setPixelShader(IDxcBlob* psBlob);
         graphicsPsoBuilder& setInputLayout(const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout);
         graphicsPsoBuilder& setRenderTargetFormats(const std::vector<DXGI_FORMAT>& formats);
         graphicsPsoBuilder& setDepthStencilFormat(DXGI_FORMAT format);
@@ -30,7 +31,23 @@ namespace rhi {
     };
 
     // =========================================
-    // Cache: Manages created Pipeline State Objects
+    // [NEW] Builder Pattern: Compute Pipeline
+    // =========================================
+    class computePsoBuilder {
+    private:
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+
+    public:
+        computePsoBuilder();
+
+        computePsoBuilder& setRootSignature(ID3D12RootSignature* rootSignature);
+        computePsoBuilder& setComputeShader(IDxcBlob* csBlob);
+
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> build(ID3D12Device* device);
+    };
+
+    // =========================================
+    // Cache
     // =========================================
     class psoCache {
     private:

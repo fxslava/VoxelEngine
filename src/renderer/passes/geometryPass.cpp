@@ -10,9 +10,9 @@ namespace renderer {
 
         std::wstring shaderPath = core::getAssetFullPath(L"shaders/shaders.hlsl"); 
         
-        ID3DBlob* vsIABlob = shaders->getOrCompile("BaseVS_IA", shaderPath, "VSMain_IA", "vs_5_1");
-        ID3DBlob* vsBindlessBlob = shaders->getOrCompile("BaseVS_Bindless", shaderPath, "VSMain_Bindless", "vs_5_1");
-        ID3DBlob* psBlob = shaders->getOrCompile("BasePS", shaderPath, "PSMain", "ps_5_1");
+        IDxcBlob* vsIABlob = shaders->getOrCompile("BaseVS_IA", shaderPath, L"VSMain_IA", L"vs_6_2");
+        IDxcBlob* vsBindlessBlob = shaders->getOrCompile("BaseVS_Bindless", shaderPath, L"VSMain_Bindless", L"vs_6_2");
+        IDxcBlob* psBlob = shaders->getOrCompile("BasePS", shaderPath, L"PSMain", L"ps_6_2");
 
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputElementDescs = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },

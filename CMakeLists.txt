@@ -297,3 +297,31 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/D3D12/d3d12SDKLayers.dll"
     COMMENT "Deploying DirectX 12 Agility SDK binaries..."
 )
+
+find_program(DXC_EXE NAMES dxc)
+
+if(DXC_EXE)
+    get_filename_component(DXC_DIR "${DXC_EXE}" DIRECTORY)
+    
+    set(DXCOMPILER_DLL "${DXC_DIR}/dxcompiler.dll")
+    set(DXIL_DLL "${DXC_DIR}/dxil.dll")
+    
+    if(EXISTS "${DXCOMPILER_DLL}" AND EXISTS "${DXIL_DLL}")
+        message(STATUS "Found DXC environment at: ${DXC_DIR}")
+        
+        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DXCOMPILER_DLL}"
+            $<TARGET_FILE_DIR:${PROJECT_NAME}>
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DXIL_DLL}"
+            $<TARGET_FILE_DIR:${PROJECT_NAME}>
+            
+            COMMENT "Copying dxcompiler.dll and dxil.dll to output directory..."
+        )
+    else()
+        message(WARNING "DXC DLLs not found next to dxc.exe! Runtime shader compilation will fail.")
+    endif()
+else()
+    message(WARNING "dxc.exe not found in PATH or SDK! Ensure Windows SDK is installed.")
+endif()

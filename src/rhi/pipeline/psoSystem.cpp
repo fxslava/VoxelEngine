@@ -47,14 +47,14 @@ namespace rhi {
         return *this;
     }
 
-    graphicsPsoBuilder& graphicsPsoBuilder::setVertexShader(ID3DBlob* vsBlob) {
+    graphicsPsoBuilder& graphicsPsoBuilder::setVertexShader(IDxcBlob* vsBlob) {
         if (vsBlob) {
             desc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
         }
         return *this;
     }
 
-    graphicsPsoBuilder& graphicsPsoBuilder::setPixelShader(ID3DBlob* psBlob) {
+    graphicsPsoBuilder& graphicsPsoBuilder::setPixelShader(IDxcBlob* psBlob) {
         if (psBlob) {
             desc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
         }
@@ -100,6 +100,36 @@ namespace rhi {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)))) {
             throw std::runtime_error("Failed to create Graphics Pipeline State.");
+        }
+        return pso;
+    }
+
+    // =========================================
+    // [NEW] computePsoBuilder Implementation
+    // =========================================
+    computePsoBuilder::computePsoBuilder() {
+        desc = {};
+    }
+
+    computePsoBuilder& computePsoBuilder::setRootSignature(ID3D12RootSignature* rootSignature) {
+        desc.pRootSignature = rootSignature;
+        return *this;
+    }
+
+    computePsoBuilder& computePsoBuilder::setComputeShader(IDxcBlob* csBlob) {
+        if (csBlob) {
+            desc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+        }
+        return *this;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> computePsoBuilder::build(ID3D12Device* device) {
+        if (!desc.pRootSignature) throw std::runtime_error("Root Signature missing for Compute PSO.");
+        if (!desc.CS.pShaderBytecode) throw std::runtime_error("Compute Shader missing for Compute PSO.");
+
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+        if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)))) {
+            throw std::runtime_error("Failed to create Compute Pipeline State.");
         }
         return pso;
     }

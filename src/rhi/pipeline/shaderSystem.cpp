@@ -1,6 +1,7 @@
 ﻿#include "rhi/pipeline/shaderSystem.h"
 #include <stdexcept>
 #include <vector>
+#include <string>
 
 #pragma comment(lib, "dxcompiler.lib") 
 
@@ -64,16 +65,47 @@ namespace rhi {
         return shaderBlob;
     }
 
-    IDxcBlob* shaderCache::getOrCompile(const ShaderDesc& desc) {
+    void shaderCache::logReflection(const ShaderDesc& desc, const shaderReflector& reflector) {
+        // Конвертируем wstring (entryPoint) в string для вывода
+        std::string entry(desc.entryPoint.begin(), desc.entryPoint.end());
+        std::string path(desc.path.begin(), desc.path.end());
+        
+        // Достаем короткое имя файла из пути (опционально, для красоты)
+        size_t lastSlash = path.find_last_of("/\\");
+        std::string fileName = (lastSlash != std::string::npos) ? path.substr(lastSlash + 1) : path;
+
+        const auto& rDesc = reflector.getDesc();
+        char msg[512];
+        
+        sprintf_s(msg, "[ShaderCache] Compiled & Reflected: %s::%s | Bound resources: %d\n", 
+                  fileName.c_str(), entry.c_str(), rDesc.BoundResources);
+        OutputDebugStringA(msg);
+
+        for (const auto& bind : reflector.getBindings()) {
+            sprintf_s(msg, "    -> %s (Type: %d, Slot: %d, Space: %d)\n", 
+                      bind.name.c_str(), bind.type, bind.bindPoint, bind.space);
+            OutputDebugStringA(msg);
+        }
+    }
+
+    CachedShader* shaderCache::getOrCompile(const ShaderDesc& desc) {
         size_t hash = desc.computeHash();
         auto it = cache.find(hash);
         if (it != cache.end()) {
-            return it->second.Get();
+            return &it->second; // Уже скомпилировано и отражено
         }
 
-        Microsoft::WRL::ComPtr<IDxcBlob> shader = compileShader(desc);
-        cache[hash] = shader;
-        return shader.Get();
+        CachedShader newShader;
+        newShader.blob = compileShader(desc);
+        
+        // [NEW] Сразу делаем рефлексию!
+        if (newShader.blob) {
+            newShader.reflector.reflect(newShader.blob.Get());
+            logReflection(desc, newShader.reflector);
+        }
+
+        cache[hash] = std::move(newShader);
+        return &cache[hash];
     }
 
     void shaderCache::clear() {

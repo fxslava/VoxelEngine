@@ -2,6 +2,7 @@
 #include "rhi/pipeline/shaderSystem.h"
 #include "rhi/pipeline/psoSystem.h"
 #include "rhi/pipeline/rootSignatureBuilder.h"
+#include "rhi/pipeline/shaderReflector.h"
 #include <string>
 #include <vector>
 
@@ -15,13 +16,17 @@ namespace rhi {
         psoCache pCache;
 
         void buildGlobalRootSignature();
-        bool validateShader(IDxcBlob* shaderBlob, const std::string& debugName);
 
     public:
         void initialize(ID3D12Device* device);
         void destroy();
 
         ID3D12RootSignature* getGlobalRootSignature() const { return globalRootSignature.Get(); }
+        
+        const shaderReflector* getShaderReflector(const ShaderDesc& desc) {
+            CachedShader* cached = sCache.getOrCompile(desc);
+            return cached ? &cached->reflector : nullptr;
+        }
 
         ID3D12PipelineState* getComputePSO(
             const std::string& psoName, 

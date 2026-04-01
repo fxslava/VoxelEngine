@@ -13,22 +13,29 @@ namespace core {
     bool Engine::initialize() {
         if (!mainWindow.initialize("DX12 Bindless Engine")) return false;
         
-        // 1. Инициализируем рендерер (железо)
         renderer.initialize(mainWindow.getHandle(), mainWindow.getWidth(), mainWindow.getHeight());
-        
-        // 2. Инициализируем Asset Manager (пока с fallback индексом 0)
         assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
         
-        // 3. Генерируем системные ресурсы и инжектим их в менеджер
         SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
-        
-        // Обновляем Fallback индекс в AssetManager теперь, когда текстура создана
         auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
         assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load()); 
 
-        // 4. Запускаем сцену
+        // [NEW] Заполняем контекст!
+        context.device = renderer.getDevice();
+        context.pipeline = renderer.getPipelineManager();
+        context.assets = &assetManager;
+        context.materials = &materialManager;
+
+        // [NEW] Регистрируем шаблон материала StandardPBR, вытащив рефлексию из PipelineManager
+        rhi::ShaderDesc psDesc = { core::getAssetFullPath(L"shaders/shaders.hlsl"), L"PSMain", L"ps_6_2", {} };
+        const auto* reflector = context.pipeline->getShaderReflector(psDesc);
+        if (reflector) {
+            materialManager.registerTemplate("StandardPBR", reflector->getMaterialProperties(), reflector->getMaterialBufferSize());
+        }
+
+        // Запускаем сцену, передавая ей только контекст
         currentScene = std::make_unique<TestScene>();
-        currentScene->init(assetManager); 
+        currentScene->init(&context); 
         
         return true;
     }
@@ -53,7 +60,7 @@ namespace core {
                     assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load()); 
 
                     currentScene->unload();
-                    currentScene->init(assetManager);
+                    currentScene->init(&context);
                 } else {
                     break;
                 }

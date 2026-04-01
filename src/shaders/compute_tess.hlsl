@@ -9,11 +9,11 @@ StructuredBuffer<Vertex> BindlessVertices[] : register(t0, space1);
 StructuredBuffer<uint>   BindlessIndices[]  : register(t0, space2);
 RWStructuredBuffer<Vertex> BindlessUAV[]    : register(u0, space0);
 
-cbuffer ComputeParams : register(b0) {
+cbuffer PushConstants : register(b0) {
     uint inVertIdx;
     uint inIdxIdx; 
     uint outUavIdx;
-    uint _pad;
+    uint extraData;
 };
 
 

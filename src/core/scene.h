@@ -21,6 +21,11 @@ static core::DebugVariable g_helmetRotSpeed("r_helmetRotSpeed", 0.01f, "Speed of
 static core::DebugVariable g_enableHelmetRotation("r_enableHelmetRot", true, "Toggle helmet animation");
 
 namespace core {
+    constexpr uint32_t PBR_ALBEDO_COLOR = core::hashString("albedoColor");
+    constexpr uint32_t PBR_ALBEDO_TEX   = core::hashString("albedoTexIdx");
+    constexpr uint32_t PBR_ROUGHNESS    = core::hashString("roughness");
+    constexpr uint32_t PBR_METALLIC     = core::hashString("metallic");
+
     class TestScene : public iScene {
     private:
         camera mainCamera;
@@ -30,8 +35,12 @@ namespace core {
         std::shared_ptr<AssetHandle> helmetMeshHandle;
         std::shared_ptr<AssetHandle> helmetTexHandle;
 
+        EngineContext* engine = nullptr;
+
     public:
-        void init(AssetManager& resMgr) override {
+        void init(EngineContext* ctx) override {
+            engine = ctx;
+
             mainCamera.setPosition(0.0f, 1.5f, -3.0f);
             mainCamera.lookAt(0.0f, 0.0f, 0.0f);
             mainCamera.setPerspective(3.141592654f / 4.0f, 1280.0f / 720.0f, 0.1f, 100.0f);
@@ -39,14 +48,24 @@ namespace core {
             auto camEntity = registry.create();
             registry.emplace<CameraComponent>(camEntity, CameraComponent{mainCamera, true});
 
-            // --- КУБ ---
+            auto fallbackTex = engine->assets->getAsset("sys://textures/fallback");
+
+            // ==========================================
+            // КУБ
+            // ==========================================
             myCubeEntity = registry.create();
             registry.emplace<transform>(myCubeEntity, transform{ {-1.5f, 0.0f, 0.0f}, {0,0,0}, {1,1,1} });
             
-            auto fallbackTex = resMgr.getAsset("sys://textures/fallback");
-            registry.emplace<MaterialComponent>(myCubeEntity, MaterialComponent{fallbackTex->textureIndex.load()});
+            // Настраиваем умный материал для кубика!
+            MaterialComponent cubeMat = engine->materials->createMaterial("StandardPBR");
+            float whiteColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            cubeMat.setFloat4(PBR_ALBEDO_COLOR, whiteColor);
+            cubeMat.setTexture(PBR_ALBEDO_TEX, fallbackTex->textureIndex.load());
+            cubeMat.setFloat(PBR_ROUGHNESS, 0.9f); // Матовый куб
+            cubeMat.setFloat(PBR_METALLIC, 0.0f);  // Не металл
+            registry.emplace<MaterialComponent>(myCubeEntity, std::move(cubeMat));
             
-            auto cubeAsset = resMgr.getAsset("sys://meshes/cube");
+            auto cubeAsset = engine->assets->getAsset("sys://meshes/cube");
             MeshComponent cubeMesh{};
             cubeMesh.vbSrvIndex = cubeAsset->vbIndex.load();
             cubeMesh.ibSrvIndex = cubeAsset->ibIndex.load();
@@ -56,20 +75,26 @@ namespace core {
             cubeMesh.pipeline = RenderPipeline::ClassicIA;
             registry.emplace<MeshComponent>(myCubeEntity, cubeMesh);
 
-            // --- ШЛЕМ ---
+            // ==========================================
+            // ШЛЕМ
+            // ==========================================
             helmetEntity = registry.create();
-            // Начальный скейл теперь берем из переменной
             float initialScale = g_helmetScale.asFloat();
             registry.emplace<transform>(helmetEntity, transform{ {1.5f, 0.0f, 0.0f}, {0.0f, 3.14f, 0.0f}, {initialScale, initialScale, initialScale} }); 
 
-            registry.emplace<MaterialComponent>(helmetEntity, MaterialComponent{fallbackTex->textureIndex.load()});
+            MaterialComponent helmetMat = engine->materials->createMaterial("StandardPBR");
+            helmetMat.setFloat4(PBR_ALBEDO_COLOR, whiteColor);
+            helmetMat.setTexture(PBR_ALBEDO_TEX, fallbackTex->textureIndex.load());
+            helmetMat.setFloat(PBR_ROUGHNESS, 0.3f); // Шлем будет более гладким
+            helmetMat.setFloat(PBR_METALLIC, 1.0f);  // И металлическим!
+            registry.emplace<MaterialComponent>(helmetEntity, std::move(helmetMat));
 
             MeshComponent helmetMeshComp{};
             helmetMeshComp.pipeline = RenderPipeline::ClassicIA;
             registry.emplace<MeshComponent>(helmetEntity, helmetMeshComp);
 
-            helmetMeshHandle = resMgr.loadMeshAsync("file://assets/DamagedHelmet.gltf");
-            helmetTexHandle = resMgr.loadTextureAsync("file://assets/Default_albedo.jpg"); 
+            helmetMeshHandle = engine->assets->loadMeshAsync("file://assets/DamagedHelmet.gltf");
+            helmetTexHandle = engine->assets->loadTextureAsync("file://assets/Default_albedo.jpg"); 
         }
 
         void update(float deltaTime) override {
@@ -102,18 +127,22 @@ namespace core {
             // --- АСИНХРОННЫЙ POP-IN ШЛЕМА ---
             if (helmetMeshHandle && helmetMeshHandle->state == AssetState::Ready) {
                 auto& hMesh = registry.get<MeshComponent>(helmetEntity);
-                if (hMesh.indexCount != helmetMeshHandle->indexCount) {
-                    hMesh.vbSrvIndex = helmetMeshHandle->vbIndex.load();
-                    hMesh.ibSrvIndex = helmetMeshHandle->ibIndex.load();
-                    hMesh.vbView = helmetMeshHandle->vbView;
-                    hMesh.ibView = helmetMeshHandle->ibView;
-                    hMesh.indexCount = helmetMeshHandle->indexCount;
-                }
+                hMesh.vbSrvIndex = helmetMeshHandle->vbIndex.load();
+                hMesh.ibSrvIndex = helmetMeshHandle->ibIndex.load();
+                hMesh.vbView = helmetMeshHandle->vbView;
+                hMesh.ibView = helmetMeshHandle->ibView;
+                hMesh.indexCount = helmetMeshHandle->indexCount;
+                
+                // Освобождаем handle, чтобы больше не заходить в этот if
+                helmetMeshHandle.reset();
             }
 
             if (helmetTexHandle && helmetTexHandle->state == AssetState::Ready) {
                 auto& hMat = registry.get<MaterialComponent>(helmetEntity);
-                hMat.textureIndex = helmetTexHandle->textureIndex.load();
+                hMat.setTexture(PBR_ALBEDO_TEX, helmetTexHandle->textureIndex.load());
+                
+                // Освобождаем handle!
+                helmetTexHandle.reset();
             }
         }
     };

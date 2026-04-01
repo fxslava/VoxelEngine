@@ -5,6 +5,22 @@
 
 namespace core {
     
+    constexpr uint32_t hashString(const char* str) {
+        uint32_t hash = 2166136261u;
+        while (*str) {
+            hash ^= static_cast<uint32_t>(*str++);
+            hash *= 16777619u;
+        }
+        return hash;
+    }
+
+    struct ShaderVariableInfo {
+        std::string name;
+        uint32_t nameHash;
+        uint32_t offset;
+        uint32_t size;
+    };
+
     enum class RenderPipeline {
         ClassicIA,
         BindlessTessellation
@@ -22,7 +38,42 @@ namespace core {
     };
 
     struct MaterialComponent {
-        uint32_t textureIndex;
+        std::vector<uint8_t> constantBufferData;
+        const std::unordered_map<uint32_t, ShaderVariableInfo>* propertyLayout = nullptr;
+
+        uint32_t textureIndex = 0; 
+
+        void initialize(const std::unordered_map<uint32_t, ShaderVariableInfo>* layout, uint32_t bufferSize) {
+            propertyLayout = layout;
+            constantBufferData.resize(bufferSize, 0);
+        }
+
+        void setFloat4(uint32_t propertyHash, const float value[4]) {
+            if (!propertyLayout) return;
+            auto it = propertyLayout->find(propertyHash);
+            if (it != propertyLayout->end() && it->second.size == sizeof(float) * 4) {
+                memcpy(&constantBufferData[it->second.offset], value, sizeof(float) * 4);
+            }
+        }
+
+        void setFloat(uint32_t propertyHash, float value) {
+            if (!propertyLayout) return;
+            auto it = propertyLayout->find(propertyHash);
+            if (it != propertyLayout->end() && it->second.size == sizeof(float)) {
+                memcpy(&constantBufferData[it->second.offset], &value, sizeof(float));
+            }
+        }
+
+        void setTexture(uint32_t propertyHash, uint32_t bindlessIndex) {
+            if (!propertyLayout) return;
+            auto it = propertyLayout->find(propertyHash);
+            if (it != propertyLayout->end() && it->second.size == sizeof(uint32_t)) {
+                memcpy(&constantBufferData[it->second.offset], &bindlessIndex, sizeof(uint32_t));
+            }
+        }
+
+        const void* getData() const { return constantBufferData.data(); }
+        size_t getSize() const { return constantBufferData.size(); }
     };
 
     struct CameraComponent {

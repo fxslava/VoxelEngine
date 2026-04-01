@@ -6,6 +6,7 @@
 #include <vector>
 #include <unordered_map>
 #include "core/hash.h"
+#include "rhi/pipeline/shaderReflector.h"
 
 namespace rhi {
 
@@ -30,9 +31,14 @@ namespace rhi {
         }
     };
 
+    struct CachedShader {
+        Microsoft::WRL::ComPtr<IDxcBlob> blob;
+        shaderReflector reflector;
+    };
+
     class shaderCache {
     private:
-        std::unordered_map<size_t, Microsoft::WRL::ComPtr<IDxcBlob>> cache;
+        std::unordered_map<size_t, CachedShader> cache;
 
         Microsoft::WRL::ComPtr<IDxcUtils> dxcUtils;
         Microsoft::WRL::ComPtr<IDxcCompiler3> dxcCompiler;
@@ -40,10 +46,12 @@ namespace rhi {
 
         Microsoft::WRL::ComPtr<IDxcBlob> compileShader(const ShaderDesc& desc);
 
+        void logReflection(const ShaderDesc& desc, const shaderReflector& reflector);
+
     public:
         shaderCache();
 
-        IDxcBlob* getOrCompile(const ShaderDesc& desc);
+        CachedShader* getOrCompile(const ShaderDesc& desc);
         void clear();
     };
 }

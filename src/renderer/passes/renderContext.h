@@ -1,6 +1,7 @@
 #pragma once
 #include <entt/entt.hpp>
 #include <DirectXMath.h>
+#include "core/components.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/dynamicBufferManager.h"
 #include "rhi/resources/gpuResource.h"
@@ -21,5 +22,21 @@ namespace renderer {
 
         gpuResource* currentBackBuffer;
         D3D12_CPU_DESCRIPTOR_HANDLE currentRtv;
+
+        template<typename T>
+        inline void bindSceneData(rhi::d3d12CommandList& cmdList, const T& data) const {
+            rhi::dynamicAllocation alloc = dynamicBuffers->allocate(frameIndex, sizeof(T));
+            memcpy(alloc.cpuAddress, &data, sizeof(T));
+            cmdList.bindGraphicsSceneData(alloc.gpuAddress);
+        }
+
+        inline void bindMaterial(rhi::d3d12CommandList& cmdList, const core::MaterialComponent& material) const {
+            if (material.getSize() > 0) {
+                uint32_t alignedSize = (material.getSize() + 255) & ~255;
+                rhi::dynamicAllocation alloc = dynamicBuffers->allocate(frameIndex, alignedSize);
+                memcpy(alloc.cpuAddress, material.getData(), material.getSize());
+                cmdList.bindGraphicsMaterialData(alloc.gpuAddress);
+            }
+        }
     };
 }

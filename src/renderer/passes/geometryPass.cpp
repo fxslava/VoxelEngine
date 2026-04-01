@@ -1,5 +1,6 @@
-#include "renderer/passes/geometryPass.h"
+﻿#include "renderer/passes/geometryPass.h"
 #include "renderer/vertex.h"
+#include "renderer/renderContracts.h"
 #include "core/transform.h"
 #include <vector>
 
@@ -63,11 +64,8 @@ namespace renderer {
                 
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
 
-                auto globalHeapStart = ctx.device->getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
-                cmdList.setGraphicsRootDescriptorTable(2, globalHeapStart);
-                cmdList.setGraphicsRootDescriptorTable(3, globalHeapStart);
-                cmdList.setGraphicsRootDescriptorTable(4, globalHeapStart);
-                cmdList.setGraphicsRootDescriptorTable(5, globalHeapStart);
+                // [NEW] Один вызов вместо четырех магических таблиц!
+                cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = rgCtx.getRtv(data.albedo);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = rgCtx.getRtv(data.normal);
@@ -86,9 +84,8 @@ namespace renderer {
 
                 auto view = ctx.registry->view<core::transform, core::MeshComponent, core::MaterialComponent>();
                 
-                struct RootConstants {
-                    uint32_t vbIdx; uint32_t texIdx; uint32_t chunkId; uint32_t materialId;
-                } constants;
+                PushConstants constants;
+                constants.chunkId = 0; constants.materialId = 0; constants.extraData = 0;
 
                 // --- CLASSIC IA ---
                 cmdList.setPipelineState(classicPSO.Get());
@@ -99,21 +96,23 @@ namespace renderer {
                     auto& tf = view.get<core::transform>(entity);
                     auto& mat = view.get<core::MaterialComponent>(entity);
 
-                    struct SceneData { DirectX::XMMATRIX model, view, proj, mvp; } sceneData;
+                    // 1. Формируем системные данные (Чистая C++ структура)
+                    SceneData sceneData;
                     sceneData.model = DirectX::XMMatrixTranspose(tf.getMatrix());
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
                     sceneData.proj  = DirectX::XMMatrixTranspose(ctx.projMatrix);
                     sceneData.mvp   = DirectX::XMMatrixTranspose(tf.getMatrix() * ctx.viewMatrix * ctx.projMatrix);
 
-                    dynamicAllocation cbvAlloc = ctx.dynamicBuffers->allocate(ctx.frameIndex, sizeof(SceneData));
-                    memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
-                    cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
+                    // [МАГИЯ ЗДЕСЬ] Делегируем всю низкоуровневую грязь контексту!
+                    ctx.bindSceneData(cmdList, sceneData);
+                    ctx.bindMaterial(cmdList, mat);
 
+                    // 2. Отправляем Push Константы
+                    PushConstants constants = {};
                     constants.vbIdx = 0; 
-                    constants.texIdx = mat.textureIndex;
-                    constants.chunkId = 0; constants.materialId = 0;
-                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
+                    cmdList.pushGraphicsConstants(constants);
 
+                    // 3. Рисуем
                     cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &mesh.vbView);
                     cmdList.getGraphicsCommandList()->IASetIndexBuffer(&mesh.ibView);
                     cmdList.getGraphicsCommandList()->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
@@ -128,20 +127,19 @@ namespace renderer {
                     auto& tf = view.get<core::transform>(entity);
                     auto& mat = view.get<core::MaterialComponent>(entity);
 
-                    struct SceneData { DirectX::XMMATRIX model, view, proj, mvp; } sceneData;
+                    SceneData sceneData;
                     sceneData.model = DirectX::XMMatrixTranspose(tf.getMatrix());
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
                     sceneData.proj  = DirectX::XMMatrixTranspose(ctx.projMatrix);
                     sceneData.mvp   = DirectX::XMMatrixTranspose(tf.getMatrix() * ctx.viewMatrix * ctx.projMatrix);
 
-                    dynamicAllocation cbvAlloc = ctx.dynamicBuffers->allocate(ctx.frameIndex, sizeof(SceneData));
-                    memcpy(cbvAlloc.cpuAddress, &sceneData, sizeof(SceneData));
-                    cmdList.setGraphicsRootConstantBufferView(1, cbvAlloc.gpuAddress);
+                    // [И СНОВА МАГИЯ]
+                    ctx.bindSceneData(cmdList, sceneData);
+                    ctx.bindMaterial(cmdList, mat);
 
+                    PushConstants constants = {};
                     constants.vbIdx = rgCtx.getSrv(data.tessellatedVerts).index;
-                    constants.texIdx = mat.textureIndex;
-                    constants.chunkId = 0; constants.materialId = 0;
-                    cmdList.setGraphicsRoot32BitConstants(0, 4, &constants, 0);
+                    cmdList.pushGraphicsConstants(constants);
 
                     cmdList.drawInstanced(144, 1, 0, 0);
                 }

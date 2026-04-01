@@ -1,6 +1,7 @@
 ﻿#include "renderer/passes/standardPasses.h"
 #include "core/debugVariable.h"
 #include "renderer/vertex.h"
+#include "renderer/renderContracts.h"
 #include <imgui.h>
 #include "imgui_impl_dx12.h"
 #include "core/dxHelper.h"
@@ -38,13 +39,8 @@ namespace renderer {
                 cmdList.setPipelineState(computeTessPSO.Get());
                 cmdList.setComputeRootSignature(globalRootSignature);
                 
-                auto globalHeapStart = ctx.device->getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
-                cmdList.setComputeRootDescriptorTable(2, globalHeapStart); 
-                cmdList.setComputeRootDescriptorTable(3, globalHeapStart); 
-                cmdList.setComputeRootDescriptorTable(4, globalHeapStart); 
-                cmdList.setComputeRootDescriptorTable(5, globalHeapStart); 
-
-                struct ComputeParams { uint32_t vIdx=0, iIdx=0, uIdx=0, pad=0; } params;
+                // Это автоматически забиндит слоты 3, 4, 5, 6!
+                cmdList.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
                 auto meshView = ctx.registry->view<core::MeshComponent>();
 
@@ -55,11 +51,14 @@ namespace renderer {
                         continue;
                     }
 
-                    params.vIdx = mesh.vbSrvIndex;
-                    params.iIdx = mesh.ibSrvIndex;
-                    params.uIdx = uavIdx.index;
+                    // [UPDATED] Используем официальный контракт!
+                    PushConstants constants = {};
+                    constants.vbIdx = mesh.vbSrvIndex;    // Мапится на inVertIdx в шейдере
+                    constants.chunkId = mesh.ibSrvIndex;  // Мапится на inIdxIdx
+                    constants.materialId = uavIdx.index;  // Мапится на outUavIdx
+                    constants.extraData = 0;              
                     
-                    cmdList.setComputeRoot32BitConstants(0, 4, &params, 0);
+                    cmdList.pushComputeConstants(constants);
                     
                     cmdList.dispatch(1, 1, 1); 
                     break; 

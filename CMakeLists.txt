@@ -28,6 +28,7 @@ set(SOURCE_CORE
     src/core/iScene.h src/core/scene.h
     src/core/engine.h src/core/engine.cpp
     src/core/systemAssetFactory.h src/core/systemAssetFactory.cpp
+    src/core/engineContext.h src/core/materialManager.h
     src/core/hash.h
 )
 
@@ -72,6 +73,7 @@ set(SOURCE_RENDERER
     src/renderer/memory/bufferDesc.h
     src/renderer/memory/renderTargetManager.h src/renderer/memory/renderTargetManager.cpp
     
+    src/renderer/renderContracts.h
     src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
 
     src/renderer/passes/iRenderPass.h src/renderer/passes/iRenderPipeline.h

@@ -1,4 +1,4 @@
-#include "rhi/device/d3d12CommandList.h"
+﻿#include "rhi/device/d3d12CommandList.h"
 #include "rhi/resources/gpuResource.h"
 
 #if defined(USE_PROFILING)
@@ -64,6 +64,30 @@ namespace rhi {
 
 	void d3d12CommandList::clearDepthStencil(const descriptorHandle& dsvHandle, float depth, uint8_t stencil) {
         commandList->ClearDepthStencilView(dsvHandle.cpuHandle, D3D12_CLEAR_FLAG_DEPTH, depth, stencil, 0, nullptr);
+    }
+
+    void d3d12CommandList::bindGraphicsBindlessHeaps(ID3D12DescriptorHeap* heap) {
+        auto heapStart = heap->GetGPUDescriptorHandleForHeapStart();
+        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::TexturesSRV, heapStart);
+        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::VerticesSRV, heapStart);
+        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::IndicesSRV, heapStart);
+        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::ComputeUAV, heapStart);
+    }
+
+    void d3d12CommandList::bindComputeBindlessHeaps(ID3D12DescriptorHeap* heap) {
+        auto heapStart = heap->GetGPUDescriptorHandleForHeapStart();
+        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::TexturesSRV, heapStart);
+        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::VerticesSRV, heapStart);
+        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::IndicesSRV, heapStart);
+        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::ComputeUAV, heapStart);
+    }
+
+    void d3d12CommandList::bindGraphicsSceneData(D3D12_GPU_VIRTUAL_ADDRESS cbvAddress) {
+        commandList->SetGraphicsRootConstantBufferView((UINT)GlobalRootSignatureSlot::SceneDataCBV, cbvAddress);
+    }
+
+    void d3d12CommandList::bindGraphicsMaterialData(D3D12_GPU_VIRTUAL_ADDRESS cbvAddress) {
+        commandList->SetGraphicsRootConstantBufferView((UINT)GlobalRootSignatureSlot::MaterialDataCBV, cbvAddress);
     }
 
     void d3d12CommandList::setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle) {

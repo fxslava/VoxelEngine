@@ -1,0 +1,29 @@
+﻿#pragma once
+#include <DirectXMath.h>
+#include <cstdint>
+
+namespace renderer {
+
+    // ==========================================
+    // Register: b0 (Root Constants / Push Constants)
+    // Размер: Строго 16 байт (4 x uint32_t)
+    // ==========================================
+    struct alignas(16) PushConstants {
+        uint32_t vbIdx;       // Индекс вершинного буфера (или inVertIdx для Compute)
+        uint32_t chunkId;     // Индекс сабмеша/чанка (или inIdxIdx для Compute)
+        uint32_t materialId;  // ID материала (или outUavIdx для Compute)
+        uint32_t extraData;   // Свободный слот для паддинга или кастомной логики
+    };
+
+    // ==========================================
+    // Register: b1 (Constant Buffer View)
+    // Размер: Кратный 256 байтам (Требование DX12 для CBV)
+    // ==========================================
+    struct alignas(256) SceneData {
+        DirectX::XMMATRIX model;
+        DirectX::XMMATRIX view;
+        DirectX::XMMATRIX proj;
+        DirectX::XMMATRIX mvp;
+    };
+
+}

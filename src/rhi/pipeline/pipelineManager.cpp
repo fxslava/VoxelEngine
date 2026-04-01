@@ -1,5 +1,4 @@
-#include "rhi/pipeline/pipelineManager.h"
-#include "rhi/pipeline/shaderReflector.h"
+﻿#include "rhi/pipeline/pipelineManager.h"
 #include <stdexcept>
 #include <iostream>
 
@@ -19,28 +18,31 @@ namespace rhi {
         globalRootSignature = rootSignatureBuilder()
             .setFlags(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
             
-            // Root Parameter 0: b0
-            .addConstants(16, 0, 0, D3D12_SHADER_VISIBILITY_ALL) 
+            // Слот 0: b0 (Push Constants)
+            .addConstants(4, 0, 0, D3D12_SHADER_VISIBILITY_ALL) 
             
-            // Root Parameter 1: b1
+            // Слот 1: b1 (SceneData)
             .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) 
+
+            // Слот 2: b2 (MaterialData)
+            .addConstantBufferView(2, 0, D3D12_SHADER_VISIBILITY_ALL)
             
-            // Root Parameter 2: t0, space0 (Textures)
+            // Слот 3: t0, space0 (Textures)
             .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
                 .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0) 
             .endDescriptorTable()
             
-            // Root Parameter 3: t0, space1 (Vertex Buffers)
+            // Слот 4: t0, space1 (Bindless Vertices)
             .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
                 .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1) 
             .endDescriptorTable()
             
-            // Root Parameter 4: t0, space2 (Index Buffers)
+            // Слот 5: t0, space2 (Bindless Indices)
             .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
                 .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 2) 
             .endDescriptorTable()
             
-            // Root Parameter 5: u0, space0 (UAVs for Compute)
+            // Слот 6: u0, space0 (Compute UAVs)
             .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
                 .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0) 
             .endDescriptorTable()
@@ -54,34 +56,14 @@ namespace rhi {
             .build(device);
     }
 
-    bool PipelineManager::validateShader(IDxcBlob* shaderBlob, const std::string& debugName) {
-        shaderReflector reflector;
-        if (!reflector.reflect(shaderBlob)) {
-            OutputDebugStringA(("Failed to reflect shader: " + debugName + "\n").c_str());
-            return false;
-        }
-
-        const auto& desc = reflector.getDesc();
-        char msg[256];
-        sprintf_s(msg, "[PipelineManager] Shader '%s' validated. Bound resources: %d\n", debugName.c_str(), desc.BoundResources);
-        OutputDebugStringA(msg);
-
-        for (const auto& bind : reflector.getBindings()) {
-            sprintf_s(msg, "    -> %s (Type: %d, Slot: %d, Space: %d)\n", bind.name.c_str(), bind.type, bind.bindPoint, bind.space);
-            OutputDebugStringA(msg);
-        }
-        return true;
-    }
-
     ID3D12PipelineState* PipelineManager::getComputePSO(const std::string& psoName, const ShaderDesc& csDesc) {
         if (ID3D12PipelineState* cached = pCache.get(psoName)) return cached;
 
-        IDxcBlob* csBlob = sCache.getOrCompile(csDesc);
-        validateShader(csBlob, psoName + " (Compute)");
+        CachedShader* cs = sCache.getOrCompile(csDesc); // [UPDATED]
 
         auto pso = computePsoBuilder()
             .setRootSignature(globalRootSignature.Get())
-            .setComputeShader(csBlob)
+            .setComputeShader(cs->blob.Get()) // [UPDATED]
             .build(device);
 
         pCache.store(psoName, pso);
@@ -91,16 +73,13 @@ namespace rhi {
     ID3D12PipelineState* PipelineManager::getGraphicsPSO(const std::string& psoName, const ShaderDesc& vsDesc, const ShaderDesc& psDesc, const std::vector<D3D12_INPUT_ELEMENT_DESC>& inputLayout, const std::vector<DXGI_FORMAT>& rtvFormats, DXGI_FORMAT dsvFormat) {
         if (ID3D12PipelineState* cached = pCache.get(psoName)) return cached;
 
-        IDxcBlob* vsBlob = sCache.getOrCompile(vsDesc);
-        IDxcBlob* psBlob = sCache.getOrCompile(psDesc);
-
-        validateShader(vsBlob, psoName + " (Vertex)");
-        validateShader(psBlob, psoName + " (Pixel)");
+        CachedShader* vs = sCache.getOrCompile(vsDesc); // [UPDATED]
+        CachedShader* ps = sCache.getOrCompile(psDesc); // [UPDATED]
 
         auto pso = graphicsPsoBuilder()
             .setRootSignature(globalRootSignature.Get())
-            .setVertexShader(vsBlob)
-            .setPixelShader(psBlob)
+            .setVertexShader(vs->blob.Get()) // [UPDATED]
+            .setPixelShader(ps->blob.Get())  // [UPDATED]
             .setInputLayout(inputLayout)
             .setRenderTargetFormats(rtvFormats)
             .setDepthStencilFormat(dsvFormat)

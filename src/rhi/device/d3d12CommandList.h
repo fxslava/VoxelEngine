@@ -1,10 +1,22 @@
-#pragma once
+﻿#pragma once
 #include "rhi/resources/gpuResource.h"
 #include "rhi/memory/descriptorInterfaces.h"
 #include "core/dxHelper.h"
 #include <vector>
 
 namespace rhi {
+
+    // [NEW] Жесткий контракт нашей Глобальной Root Signature
+    enum class GlobalRootSignatureSlot : UINT {
+        PushConstants   = 0, // b0
+        SceneDataCBV    = 1, // b1
+        MaterialDataCBV = 2, // b2
+        TexturesSRV     = 3, // t0, space0
+        VerticesSRV     = 4, // t0, space1
+        IndicesSRV      = 5, // t0, space2
+        ComputeUAV      = 6  // u0, space0
+    };
+
     class d3d12CommandList {
     private:
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandList;
@@ -20,21 +32,46 @@ namespace rhi {
         void clearRenderTarget(const descriptorHandle& rtvHandle, const float color[4]);
         void clearDepthStencil(const descriptorHandle& dsvHandle, float depth = 1.0f, uint8_t stencil = 0);
 
-		// Pipeline setup
-		void setPipelineState(ID3D12PipelineState* pso);
-		void setGraphicsRootSignature(ID3D12RootSignature* rootSig);
+        // ==========================================
+        // [NEW] СЕМАНТИЧЕСКИЙ BINDING API
+        // ==========================================
+        void bindGraphicsBindlessHeaps(ID3D12DescriptorHeap* heap);
+        void bindComputeBindlessHeaps(ID3D12DescriptorHeap* heap);
+        void bindGraphicsSceneData(D3D12_GPU_VIRTUAL_ADDRESS cbvAddress);
+        void bindGraphicsMaterialData(D3D12_GPU_VIRTUAL_ADDRESS cbvAddress);
+
+        template<typename T>
+        void pushGraphicsConstants(const T& constants) {
+            static_assert(sizeof(T) % 4 == 0, "Constants size must be multiple of 4 bytes");
+            commandList->SetGraphicsRoot32BitConstants(
+                static_cast<UINT>(GlobalRootSignatureSlot::PushConstants), 
+                sizeof(T) / 4, &constants, 0);
+        }
+
+        template<typename T>
+        void pushComputeConstants(const T& constants) {
+            static_assert(sizeof(T) % 4 == 0, "Constants size must be multiple of 4 bytes");
+            commandList->SetComputeRoot32BitConstants(
+                static_cast<UINT>(GlobalRootSignatureSlot::PushConstants), 
+                sizeof(T) / 4, &constants, 0);
+        }
+        // ==========================================
+
+        // Pipeline setup (старые методы оставляем для внутренней работы)
+        void setPipelineState(ID3D12PipelineState* pso);
+        void setGraphicsRootSignature(ID3D12RootSignature* rootSig);
         void setGraphicsRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset);
         void setGraphicsRootConstantBufferView(uint32_t rootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS bufferLocation);
-		void setViewport(const D3D12_VIEWPORT& viewport);
-		void setScissorRect(const D3D12_RECT& rect);
-		void setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology);
+        void setViewport(const D3D12_VIEWPORT& viewport);
+        void setScissorRect(const D3D12_RECT& rect);
+        void setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology);
 
-		// Rendering
-    	void setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle = nullptr);
-		void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views);
+        // Rendering
+        void setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle = nullptr);
+        void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views);
         void setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view);
         void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance);
-		void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance);
+        void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance);
 
         void setDescriptorHeaps(ID3D12DescriptorHeap* const* ppHeaps, uint32_t count);
         void setGraphicsRoot32BitConstant(uint32_t rootParameterIndex, uint32_t srcData, uint32_t destOffsetIn32BitValues);
@@ -48,7 +85,7 @@ namespace rhi {
         void dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ);
 
         ID3D12CommandList* getNativeList() const;
-        ID3D12GraphicsCommandList* getGraphicsCommandList() const; // For internal DX12 specific logic
+        ID3D12GraphicsCommandList* getGraphicsCommandList() const; 
 
         // Debugging / Profiling
         void beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name);

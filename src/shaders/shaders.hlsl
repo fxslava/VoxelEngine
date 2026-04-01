@@ -7,9 +7,9 @@ struct Vertex {
 
 cbuffer RootConstants : register(b0) {
     uint vertexBufferIndex;
-    uint textureIndex;
     uint chunkId;      
     uint materialId;
+    uint _pad;
 };
 
 cbuffer SceneData : register(b1) {
@@ -19,9 +19,15 @@ cbuffer SceneData : register(b1) {
     matrix mvp;
 };
 
+cbuffer MaterialData : register(b2) {
+    float4 albedoColor;
+    float roughness;
+    float metallic;
+    uint albedoTexIdx;
+};
+
 Texture2D bindlessTextures[] : register(t0, space0);
 StructuredBuffer<Vertex> BindlessVertices[] : register(t0, space1);
-
 SamplerState texSampler : register(s0);
 
 struct VSInput {
@@ -38,9 +44,8 @@ struct PSInput {
     float3 normal   : NORMAL;
 };
 
-// ==========================================
-// VERTEX SHADER 1: IA
-// ==========================================
+// --- VERTEX SHADERS ---
+
 PSInput VSMain_IA(VSInput input) {
     PSInput output;
     output.position = mul(float4(input.position, 1.0f), mvp);
@@ -50,12 +55,8 @@ PSInput VSMain_IA(VSInput input) {
     return output;
 }
 
-// ==========================================
-// VERTEX SHADER 2: Bindless Vertex Pulling
-// ==========================================
 PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
     Vertex v = BindlessVertices[vertexBufferIndex][vertexID];
-
     PSInput output;
     output.position = mul(float4(v.position, 1.0f), mvp);
     output.normal = normalize(mul(v.normal, (float3x3)model));
@@ -64,9 +65,7 @@ PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
     return output;
 }
 
-// ==========================================
-// PIXEL SHADER
-// ==========================================
+// --- PIXEL SHADER ---
 struct GBufferOutput {
     float4 Albedo : SV_Target0;
     float4 Normal : SV_Target1;
@@ -75,9 +74,13 @@ struct GBufferOutput {
 GBufferOutput PSMain(PSInput input) {
     GBufferOutput output;
     
-    float4 texColor = bindlessTextures[textureIndex].Sample(texSampler, input.uv);
+    float4 texColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (albedoTexIdx != 0) {
+        texColor = bindlessTextures[albedoTexIdx].Sample(texSampler, input.uv);
+    }
     
-    output.Albedo = texColor * input.color;
+    output.Albedo = texColor * input.color * albedoColor;
+    
     float3 worldNormal = normalize(input.normal);
     output.Normal = float4(worldNormal * 0.5f + 0.5f, 1.0f);
     

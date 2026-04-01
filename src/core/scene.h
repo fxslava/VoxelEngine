@@ -65,7 +65,7 @@ namespace core {
             // КУБ
             // ==========================================
             myCubeEntity = registry.create();
-            registry.emplace<transform>(myCubeEntity, transform{ {-1.5f, 0.0f, 0.0f}, {0,0,0}, {1,1,1} });
+            registry.emplace<transform>(myCubeEntity, transform{ {-1.0f, 0.0f, 0.0f}, {0,0,0}, {1,1,1} });
             
             // Настраиваем умный материал для кубика!
             MaterialComponent cubeMat = engine->materials->createMaterial("StandardPBR");
@@ -91,7 +91,7 @@ namespace core {
             // ==========================================
             helmetEntity = registry.create();
             float initialScale = g_helmetScale.asFloat();
-            registry.emplace<transform>(helmetEntity, transform{ {1.5f, 0.0f, 0.0f}, {0.0f, 3.14f, 0.0f}, {initialScale, initialScale, initialScale} }); 
+            registry.emplace<transform>(helmetEntity, transform{ {1.0f, 0.0f, 0.0f}, {0.0f, 3.14f, 0.0f}, {initialScale, initialScale, initialScale} }); 
 
             MeshComponent emptyHelmetMesh{};
             emptyHelmetMesh.indexCount = 0; // Не рисуем, пока не загрузится
@@ -108,7 +108,7 @@ namespace core {
             helmetMat.setFloat(PBR_ROUGHNESS, 1.0f);
             helmetMat.setFloat(PBR_METALLIC, 1.0f);
             helmetMat.setFloat(PBR_OCCLUSION, 1.0f);
-            helmetMat.setFloat3(PBR_EMISSIVE_COL, black);
+            helmetMat.setFloat3(PBR_EMISSIVE_COL, white);
             helmetMat.setTexture(PBR_AO_TEX, 0);
             helmetMat.setTexture(PBR_EMISSIVE_TEX, 0);
             registry.emplace<MaterialComponent>(helmetEntity, std::move(helmetMat));

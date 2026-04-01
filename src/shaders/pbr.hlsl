@@ -86,6 +86,7 @@ struct GBufferOutput {
     float4 AlbedoMetallic  : SV_Target0; 
     float4 NormalRoughness : SV_Target1; 
     float4 EmissiveAO      : SV_Target2;
+    float4 WorldPos        : SV_Target3;
 };
 
 GBufferOutput PSMain(PSInput input) {
@@ -133,6 +134,7 @@ GBufferOutput PSMain(PSInput input) {
     output.AlbedoMetallic = float4(albedo.rgb * input.color.rgb, m);
     output.NormalRoughness = float4(N * 0.5f + 0.5f, r);
     output.EmissiveAO = float4(emissive, ao);
+    output.WorldPos = float4(input.worldPos, 1.0f);
     
     return output;
 }

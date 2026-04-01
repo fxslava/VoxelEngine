@@ -15,6 +15,17 @@ namespace renderer {
         void destroy() override { computeTessPSO.Reset(); }
     };
 
+    class LightingPass : public iRenderPass {
+    private:
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+        ID3D12RootSignature* globalRootSignature = nullptr;
+    public:
+        LightingPass() : iRenderPass("LightingPass") {}
+        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
+        void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
+        void destroy() override { pso.Reset(); }
+    };
+
     class OutputPass : public iRenderPass {
     public:
         OutputPass() : iRenderPass("OutputPass") {}

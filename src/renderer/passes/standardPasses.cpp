@@ -9,7 +9,7 @@
 
 
 static core::DebugVariable g_viewMode("r_viewMode", 
-    core::EnumData{ 0, { "Albedo", "Normals", "Depth (WIP)", "Final Lighting (WIP)" } }, 
+    core::EnumData{ 0, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting" } }, 
     "Select render target to display"
 );
 
@@ -67,13 +67,100 @@ namespace renderer {
         );
     }
 
+    // === LIGHTING PASS ===
+    void LightingPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+        globalRootSignature = globalRS;
+        std::wstring path = core::getAssetFullPath(L"shaders/lighting.hlsl");
+
+        // Пасс освещения не читает и не пишет в буфер глубины!
+        pso = pManager->getGraphicsPSO("LightingPSO",
+            { path, L"VSMain", L"vs_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", {} },
+            {}, // Нет вершинных буферов (генерируем из SV_VertexID)
+            { DXGI_FORMAT_R8G8B8A8_UNORM }, // Вывод в финальный цвет
+            DXGI_FORMAT_UNKNOWN // Отключаем Depth
+        );
+    }
+
+    void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+        struct LightGraphData {
+            rgResourceHandle albedo, normal, emissive, worldPos;
+            rgResourceHandle finalColor;
+        };
+
+        graph.addPass<LightGraphData>("Lighting_Pass",
+            [&](rgBuilder& builder, LightGraphData& data) {
+                // Забираем G-Buffer
+                data.albedo = builder.getTexture("GBuffer_Albedo");
+                data.normal = builder.getTexture("GBuffer_Normal");
+                data.emissive = builder.getTexture("GBuffer_Emissive");
+                data.worldPos = builder.getTexture("GBuffer_WorldPos");
+
+                // Создаем текстуру для финальной картинки
+                textureDesc finalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0,0,0,1);
+                data.finalColor = builder.createTexture("SceneColor", finalDesc);
+
+                builder.read(data.albedo);
+                builder.read(data.normal);
+                builder.read(data.emissive);
+                builder.read(data.worldPos);
+                
+                builder.writeRenderTarget(data.finalColor);
+            },
+            [this, ctx](const LightGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+                cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
+                cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
+
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv = rgCtx.getRtv(data.finalColor);
+                cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                
+                cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                cmdList.setPipelineState(pso.Get());
+
+                // Настраиваем солнце (позже вынесем это в Scene)
+                LightingData lightData = {};
+                // Достаем позицию камеры из матрицы вида (инвертируя её)
+                DirectX::XMVECTOR det;
+                DirectX::XMMATRIX invView = DirectX::XMMatrixInverse(&det, ctx.viewMatrix);
+                DirectX::XMStoreFloat4(&lightData.cameraPos, invView.r[3]);
+                
+                lightData.lightDir = { 1.0f, 1.0f, -1.0f, 5.0f }; // Интенсивность = 5.0
+                lightData.lightColor = { 1.0f, 0.95f, 0.9f, 1.0f }; // Теплый солнечный свет
+
+                // [МАГИЯ BINDLESS] Запрашиваем индексы текстур G-Buffer'а прямо из графа!
+                lightData.albedoTexIdx = rgCtx.getSrv(data.albedo).index;
+                lightData.normalTexIdx = rgCtx.getSrv(data.normal).index;
+                lightData.emissiveAoTexIdx = rgCtx.getSrv(data.emissive).index;
+                lightData.worldPosTexIdx = rgCtx.getSrv(data.worldPos).index;
+
+                // Биндим и рисуем!
+                ctx.bindSceneData(cmdList, lightData); 
+                cmdList.drawInstanced(3, 1, 0, 0); 
+            }
+        );
+    }
+
     // === OUTPUT PASS (COPY + UI + PRESENT) ===
     void OutputPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         
         struct CopyData { rgResourceHandle src, dst; };
         graph.addPass<CopyData>("Debug_Copy_Pass",
             [&](rgBuilder& builder, CopyData& data) {
-                std::string srcName = (g_viewMode.asEnum() == 1) ? "GBuffer_Normal" : "GBuffer_Albedo";
+                
+                // [UPDATED] Выбираем текстуру на основе нашего Enum
+                std::string srcName;
+                int mode = g_viewMode.asEnum();
+                
+                if (mode == 1) {
+                    srcName = "GBuffer_Normal";
+                } else if (mode == 2) {
+                    srcName = "GBuffer_Emissive";
+                } else if (mode == 4) {
+                    srcName = "SceneColor"; // <--- ВОТ ОНО! Показываем наш новый Lighting Pass
+                } else {
+                    srcName = "GBuffer_Albedo"; // По умолчанию (0)
+                }
+
                 data.src = builder.getTexture(srcName);
                 data.dst = builder.importResource("BackBuffer", ctx.currentBackBuffer, D3D12_RESOURCE_STATE_PRESENT);
                 

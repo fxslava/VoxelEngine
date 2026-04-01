@@ -26,4 +26,16 @@ namespace renderer {
         DirectX::XMMATRIX mvp;
     };
 
+    // ==========================================
+    // Register: b1 (Используем тот же слот CBV, что и для SceneData)
+    // ==========================================
+    struct alignas(256) LightingData {
+        DirectX::XMFLOAT4 cameraPos;
+        DirectX::XMFLOAT4 lightDir;   // xyz = направление, w = интенсивность
+        DirectX::XMFLOAT4 lightColor; // rgb = цвет
+        uint32_t albedoTexIdx;
+        uint32_t normalTexIdx;
+        uint32_t emissiveAoTexIdx;
+        uint32_t worldPosTexIdx;
+    };
 }

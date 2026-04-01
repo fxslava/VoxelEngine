@@ -23,9 +23,10 @@ namespace renderer {
         };
 
         std::vector<DXGI_FORMAT> rtvFormats = { 
-            DXGI_FORMAT_R8G8B8A8_UNORM, // Albedo
-            DXGI_FORMAT_R8G8B8A8_UNORM, // Normal
-            DXGI_FORMAT_R8G8B8A8_UNORM  // Emissive+AO [NEW]
+            DXGI_FORMAT_R8G8B8A8_UNORM,    // Albedo
+            DXGI_FORMAT_R8G8B8A8_UNORM,    // Normal
+            DXGI_FORMAT_R8G8B8A8_UNORM,    // Emissive+AO
+            DXGI_FORMAT_R32G32B32A32_FLOAT // WorldPos
         };
 
         classicPSO = pManager->getGraphicsPSO(
@@ -52,6 +53,7 @@ namespace renderer {
             rgResourceHandle albedo; 
             rgResourceHandle normal; 
             rgResourceHandle emissiveAO;
+            rgResourceHandle worldPos;
             rgResourceHandle tessellatedVerts; 
         };
         
@@ -60,14 +62,17 @@ namespace renderer {
                 textureDesc albedoDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.1f, 0.1f, 0.1f, 1.0f);
                 textureDesc normalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
                 textureDesc emissiveDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
+                textureDesc worldPosDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R32G32B32A32_FLOAT, 0.0f, 0.0f, 0.0f, 1.0f);
 
                 data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);
                 data.normal = builder.createTexture("GBuffer_Normal", normalDesc);
                 data.emissiveAO = builder.createTexture("GBuffer_Emissive", emissiveDesc);
+                data.worldPos = builder.createTexture("GBuffer_WorldPos", worldPosDesc);
                 
                 builder.writeRenderTarget(data.albedo);
                 builder.writeRenderTarget(data.normal);
                 builder.writeRenderTarget(data.emissiveAO);
+                builder.writeRenderTarget(data.worldPos);
                 
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
                 builder.readCompute(data.tessellatedVerts); 
@@ -82,17 +87,19 @@ namespace renderer {
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = rgCtx.getRtv(data.albedo);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = rgCtx.getRtv(data.normal);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvEmissive = rgCtx.getRtv(data.emissiveAO);
+                D3D12_CPU_DESCRIPTOR_HANDLE rtvWorldPos = rgCtx.getRtv(data.worldPos);
 
-                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal, rtvEmissive };
+                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal, rtvEmissive, rtvWorldPos };
                 descriptorHandle dsvHandle = ctx.device->getDsvHandle();
                 
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(3, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
+                cmdList.getGraphicsCommandList()->OMSetRenderTargets(4, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
 
                 const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
                 const float clearZero[] = { 0.0f, 0.0f, 0.0f, 1.0f };
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvAlbedo, clearColor, 0, nullptr);
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvNormal, clearZero, 0, nullptr);
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvEmissive, clearZero, 0, nullptr);
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvWorldPos, clearZero, 0, nullptr);
                 cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

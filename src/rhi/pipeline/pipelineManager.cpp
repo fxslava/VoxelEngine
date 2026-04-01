@@ -5,14 +5,53 @@
 
 namespace rhi {
 
-    void PipelineManager::initialize(ID3D12Device* device, ID3D12RootSignature* rs) {
-        nativeDevice = device;
-        globalRS = rs;
+    void PipelineManager::initialize(ID3D12Device* dev) {
+        device = dev;
+        buildGlobalRootSignature();
     }
 
     void PipelineManager::destroy() {
         pCache.clear();
         sCache.clear();
+    }
+
+    void PipelineManager::buildGlobalRootSignature() {
+        globalRootSignature = rootSignatureBuilder()
+            .setFlags(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
+            
+            // Root Parameter 0: b0
+            .addConstants(16, 0, 0, D3D12_SHADER_VISIBILITY_ALL) 
+            
+            // Root Parameter 1: b1
+            .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) 
+            
+            // Root Parameter 2: t0, space0 (Textures)
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0) 
+            .endDescriptorTable()
+            
+            // Root Parameter 3: t0, space1 (Vertex Buffers)
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1) 
+            .endDescriptorTable()
+            
+            // Root Parameter 4: t0, space2 (Index Buffers)
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 2) 
+            .endDescriptorTable()
+            
+            // Root Parameter 5: u0, space0 (UAVs for Compute)
+            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0) 
+            .endDescriptorTable()
+            
+            .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{
+                D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL
+            })
+            .build(device);
     }
 
     bool PipelineManager::validateShader(IDxcBlob* shaderBlob, const std::string& debugName) {
@@ -41,9 +80,9 @@ namespace rhi {
         validateShader(csBlob, psoName + " (Compute)");
 
         auto pso = computePsoBuilder()
-            .setRootSignature(globalRS)
+            .setRootSignature(globalRootSignature.Get())
             .setComputeShader(csBlob)
-            .build(nativeDevice);
+            .build(device);
 
         pCache.store(psoName, pso);
         return pso.Get();
@@ -59,14 +98,14 @@ namespace rhi {
         validateShader(psBlob, psoName + " (Pixel)");
 
         auto pso = graphicsPsoBuilder()
-            .setRootSignature(globalRS)
+            .setRootSignature(globalRootSignature.Get())
             .setVertexShader(vsBlob)
             .setPixelShader(psBlob)
             .setInputLayout(inputLayout)
             .setRenderTargetFormats(rtvFormats)
             .setDepthStencilFormat(dsvFormat)
             .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
-            .build(nativeDevice);
+            .build(device);
 
         pCache.store(psoName, pso);
         return pso.Get();

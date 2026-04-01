@@ -1,23 +1,27 @@
 #pragma once
 #include "rhi/pipeline/shaderSystem.h"
 #include "rhi/pipeline/psoSystem.h"
+#include "rhi/pipeline/rootSignatureBuilder.h"
 #include <string>
 #include <vector>
 
 namespace rhi {
     class PipelineManager {
     private:
-        ID3D12Device* nativeDevice = nullptr;
-        ID3D12RootSignature* globalRS = nullptr;
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> globalRootSignature;
+        ID3D12Device* device = nullptr;
         
         shaderCache sCache;
         psoCache pCache;
 
+        void buildGlobalRootSignature();
         bool validateShader(IDxcBlob* shaderBlob, const std::string& debugName);
 
     public:
-        void initialize(ID3D12Device* device, ID3D12RootSignature* rs);
+        void initialize(ID3D12Device* device);
         void destroy();
+
+        ID3D12RootSignature* getGlobalRootSignature() const { return globalRootSignature.Get(); }
 
         ID3D12PipelineState* getComputePSO(
             const std::string& psoName, 

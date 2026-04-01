@@ -3,7 +3,6 @@
 #include "rhi/device/graphicsDevice.h" 
 #include "rhi/memory/poolDescriptorAllocator.h"
 #include "rhi/device/d3d12CommandList.h"
-#include "rhi/pipeline/rootSignatureBuilder.h"
 #include "rhi/memory/dynamicBufferManager.h"
 #include "rhi/resources/gpuResource.h"
 #include "rhi/resources/gpuTexture.h" 
@@ -48,19 +47,11 @@ namespace renderer {
         std::vector<descriptorHandle> rtvHandles;
         std::vector<gpuResource> renderTargets;
 
-        // --- Debug default resources ---
-        gpuTexture checkerTexture;
-        bindlessIndex checkerIndex; 
-
         dynamicBufferManager dynamicBuffers;
         
         D3D12_VIEWPORT viewport;
         D3D12_RECT scissorRect;
-        
-        Microsoft::WRL::ComPtr<ID3D12RootSignature> globalRootSignature;
 
-        void createGlobalRootSignature();
-        void initAssets(); 
         void initImGui(HWND hwnd);
 
     public:

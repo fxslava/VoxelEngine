@@ -14,72 +14,6 @@
 static core::DebugVariable g_showImgui("r_showImgui", true, "Toggle ImGui visibility");
 
 namespace renderer {
-
-    void dx12Renderer::createGlobalRootSignature() {
-        globalRootSignature = rootSignatureBuilder()
-            .setFlags(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
-            
-            // Root Parameter 0: b0
-            .addConstants(16, 0, 0, D3D12_SHADER_VISIBILITY_ALL) 
-            
-            // Root Parameter 1: b1
-            .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) 
-            
-            // Root Parameter 2: t0, space0 (Textures)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0) 
-            .endDescriptorTable()
-            
-            // Root Parameter 3: t0, space1 (Vertex Buffers)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1) 
-            .endDescriptorTable()
-            
-            // Root Parameter 4: t0, space2 (Index Buffers)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 2) 
-            .endDescriptorTable()
-            
-            // Root Parameter 5: u0, space0 (UAVs for Compute)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0) 
-            .endDescriptorTable()
-            
-            .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{
-                D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-                0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
-                0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL
-            })
-            .build(device.getNativeDevice());
-    }
-
-    void dx12Renderer::initAssets() {
-
-        const uint32_t texWidth = 256;
-        const uint32_t texHeight = 256;
-        std::vector<uint8_t> textureData(texWidth * texHeight * 4);
-        
-        for (uint32_t y = 0; y < texHeight; y++) {
-            for (uint32_t x = 0; x < texWidth; x++) {
-                bool isWhite = ((x / 32) % 2) == ((y / 32) % 2);
-                uint8_t color = isWhite ? 255 : 50;
-                size_t idx = (y * texWidth + x) * 4;
-                textureData[idx + 0] = color;
-                textureData[idx + 1] = color;
-                textureData[idx + 2] = color;
-                textureData[idx + 3] = 255;  
-            }
-        }
-
-        checkerTexture.createTexture2D(device.getAllocator(), texWidth, texHeight, DXGI_FORMAT_R8G8B8A8_UNORM);
-        stager.uploadTexture(&checkerTexture, textureData.data(), texWidth, texHeight, 4);
-        stager.submitAndWait();
-        
-        checkerIndex = device.getRegistry()->allocate();
-        device.getRegistry()->createSrvTexture2D(device.getNativeDevice(), checkerTexture.getNative(), checkerTexture.getFormat(), checkerIndex);
-    }
-
     void dx12Renderer::initImGui(HWND hwnd) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
@@ -137,20 +71,18 @@ namespace renderer {
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
 
-        createGlobalRootSignature();
-        initAssets(); 
         initImGui(hwnd);
 
         rtManager.initialize(&device, &rtvHeap, device.getRegistry());
         frameGraph.initialize(&device, &rtManager);
-        pipelineManager.initialize(device.getNativeDevice(), globalRootSignature.Get());
+        pipelineManager.initialize(device.getNativeDevice());
 
         device.flush(); 
 
         // Инициализируем пайплайн
         activePipeline = std::make_unique<HybridPipeline>();
         activePipeline->buildPipeline();
-        activePipeline->initialize(&device, globalRootSignature.Get(), &pipelineManager);
+        activePipeline->initialize(&device, pipelineManager.getGlobalRootSignature(), &pipelineManager);
     }
 
     void dx12Renderer::resize(int width, int height) {
@@ -259,8 +191,6 @@ namespace renderer {
         }
 
         pipelineManager.destroy();
-        
-        checkerTexture.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
         
         ImGui_ImplDX12_Shutdown();
         ImGui_ImplWin32_Shutdown();

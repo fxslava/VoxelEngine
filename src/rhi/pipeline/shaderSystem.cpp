@@ -18,14 +18,16 @@ namespace rhi {
     }
 
     Microsoft::WRL::ComPtr<IDxcBlob> shaderCache::compileShader(const ShaderDesc& desc) {
-        Microsoft::WRL::ComPtr<IDxcBlobEncoding> sourceBlob;
-        if (FAILED(dxcUtils->LoadFile(desc.path.c_str(), nullptr, &sourceBlob))) {
-            throw std::runtime_error("Failed to load shader file.");
+        std::vector<uint8_t> sourceData = assets->readRawBytesSync(desc.path);
+        
+        if (sourceData.empty()) {
+            OutputDebugStringA("Failed to load shader source via AssetManager!\n");
+            return nullptr;
         }
 
         DxcBuffer sourceBuffer;
-        sourceBuffer.Ptr = sourceBlob->GetBufferPointer();
-        sourceBuffer.Size = sourceBlob->GetBufferSize();
+        sourceBuffer.Ptr = sourceData.data();
+        sourceBuffer.Size = sourceData.size();
         sourceBuffer.Encoding = DXC_CP_ACP;
 
         std::vector<LPCWSTR> arguments = {
@@ -50,7 +52,13 @@ namespace rhi {
         }
 
         Microsoft::WRL::ComPtr<IDxcResult> result;
-        dxcCompiler->Compile(&sourceBuffer, arguments.data(), static_cast<UINT32>(arguments.size()), includeHandler.Get(), IID_PPV_ARGS(&result));
+        HRESULT hr = dxcCompiler->Compile(
+            &sourceBuffer,                // <--- ВОТ ОНО! Читаем из ОЗУ!
+            arguments.data(),
+            (UINT32)arguments.size(),
+            includeHandler.Get(),         // Оставляем дефолтный include handler для #include
+            IID_PPV_ARGS(&result)
+        );
 
         Microsoft::WRL::ComPtr<IDxcBlobUtf8> errors;
         result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr);

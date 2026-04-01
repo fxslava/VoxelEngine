@@ -16,8 +16,6 @@
 #include "renderer/memory/textureDesc.h"
 
 // High-level abstractions
-#include "core/camera.h"
-#include "core/transform.h"
 #include "renderer/vertex.h"
 #include "renderer/passes/iRenderPipeline.h"
 
@@ -33,6 +31,7 @@ namespace renderer {
 
     class dx12Renderer : public core::iRenderer {
     private:
+
         graphicsDevice device;
         stagingManager stager; 
         d3d12CommandList mainList;
@@ -57,6 +56,7 @@ namespace renderer {
 
     public:
         void initialize(HWND hwnd, int width, int height) override;
+        void initializePipelines(core::AssetManager* assetManager) override;
         void destroy() override;
 
         rhi::graphicsDevice* getDevice() { return &device; }

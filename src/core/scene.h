@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "core/iScene.h"
 #include "core/components.h"
+#include "core/transform.h"
 #include "core/camera.h"
 
 #include "core/debugVariable.h"

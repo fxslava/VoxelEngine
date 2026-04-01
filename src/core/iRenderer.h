@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <entt/entt.hpp>
 #include "core/components.h"
+#include "core/AssetManager.h"
 
 namespace core {
     class iRenderer {
@@ -9,6 +10,7 @@ namespace core {
         virtual ~iRenderer() = default;
 
         virtual void initialize(HWND hwnd, int width, int height) = 0;
+        virtual void initializePipelines(core::AssetManager* assetManager) = 0;
         virtual void destroy() = 0;
 
         virtual bool render(entt::registry& registry) = 0;

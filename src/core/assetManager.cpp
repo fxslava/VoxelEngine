@@ -2,6 +2,7 @@
 #include "core/assetManager.h"
 #include "core/hash.h"
 #include <iostream>
+#include <fstream>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -318,4 +319,19 @@ namespace core {
             }
         }
     }
+
+    std::vector<uint8_t> AssetManager::readRawBytesSync(const std::wstring& path) {
+            std::ifstream file(path, std::ios::ate | std::ios::binary);
+            if (!file.is_open()) {
+                return {}; 
+            }
+            
+            size_t fileSize = (size_t)file.tellg();
+            std::vector<uint8_t> buffer(fileSize);
+            file.seekg(0);
+            file.read(reinterpret_cast<char*>(buffer.data()), fileSize);
+            file.close();
+            
+            return buffer;
+        }
 }

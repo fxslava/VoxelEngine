@@ -101,5 +101,7 @@ namespace core {
 
         std::shared_ptr<AssetHandle> loadTextureAsync(const std::string& uri);
         std::shared_ptr<AssetHandle> loadMeshAsync(const std::string& uri);
+
+        std::vector<uint8_t> readRawBytesSync(const std::wstring& path);
     };
 }

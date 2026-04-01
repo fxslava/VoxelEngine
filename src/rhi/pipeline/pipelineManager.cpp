@@ -4,8 +4,10 @@
 
 namespace rhi {
 
-    void PipelineManager::initialize(ID3D12Device* dev) {
+    void PipelineManager::initialize(ID3D12Device* dev, core::AssetManager* assetManager) {
         device = dev;
+        assets = assetManager;
+        sCache.initialize(assets);
         buildGlobalRootSignature();
     }
 

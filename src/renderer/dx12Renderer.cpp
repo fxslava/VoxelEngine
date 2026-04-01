@@ -75,14 +75,18 @@ namespace renderer {
 
         rtManager.initialize(&device, &rtvHeap, device.getRegistry());
         frameGraph.initialize(&device, &rtManager);
-        pipelineManager.initialize(device.getNativeDevice());
 
-        device.flush(); 
+        device.flush();
+    }
 
-        // Инициализируем пайплайн
+    void dx12Renderer::initializePipelines(core::AssetManager* assetManager) {
+        pipelineManager.initialize(device.getNativeDevice(), assetManager);
+
         activePipeline = std::make_unique<HybridPipeline>();
         activePipeline->buildPipeline();
         activePipeline->initialize(&device, pipelineManager.getGlobalRootSignature(), &pipelineManager);
+
+        device.flush();
     }
 
     void dx12Renderer::resize(int width, int height) {

@@ -22,10 +22,16 @@ static core::DebugVariable g_helmetRotSpeed("r_helmetRotSpeed", 0.01f, "Speed of
 static core::DebugVariable g_enableHelmetRotation("r_enableHelmetRot", true, "Toggle helmet animation");
 
 namespace core {
-    constexpr uint32_t PBR_ALBEDO_COLOR = core::hashString("albedoColor");
-    constexpr uint32_t PBR_ALBEDO_TEX   = core::hashString("albedoTexIdx");
-    constexpr uint32_t PBR_ROUGHNESS    = core::hashString("roughness");
-    constexpr uint32_t PBR_METALLIC     = core::hashString("metallic");
+    constexpr uint32_t PBR_ALBEDO_COLOR   = core::hashString("albedoColor");
+    constexpr uint32_t PBR_ALBEDO_TEX     = core::hashString("albedoTexIdx");
+    constexpr uint32_t PBR_NORMAL_TEX     = core::hashString("normalTexIdx");   
+    constexpr uint32_t PBR_METALROUGH_TEX = core::hashString("metalRoughTexIdx");
+    constexpr uint32_t PBR_ROUGHNESS      = core::hashString("roughness");
+    constexpr uint32_t PBR_METALLIC       = core::hashString("metallic");
+    constexpr uint32_t PBR_AO_TEX         = core::hashString("aoTexIdx");
+    constexpr uint32_t PBR_EMISSIVE_TEX   = core::hashString("emissiveTexIdx");
+    constexpr uint32_t PBR_EMISSIVE_COL   = core::hashString("emissiveColor");
+    constexpr uint32_t PBR_OCCLUSION      = core::hashString("occlusion");
 
     class TestScene : public iScene {
     private:
@@ -35,6 +41,10 @@ namespace core {
         entt::entity helmetEntity;
         std::shared_ptr<AssetHandle> helmetMeshHandle;
         std::shared_ptr<AssetHandle> helmetTexHandle;
+        std::shared_ptr<AssetHandle> helmetNormalHandle;
+        std::shared_ptr<AssetHandle> helmetMRHandle;
+        std::shared_ptr<AssetHandle> helmetAOHandle;
+        std::shared_ptr<AssetHandle> helmetEmissiveHandle;
 
         EngineContext* engine = nullptr;
 
@@ -83,19 +93,33 @@ namespace core {
             float initialScale = g_helmetScale.asFloat();
             registry.emplace<transform>(helmetEntity, transform{ {1.5f, 0.0f, 0.0f}, {0.0f, 3.14f, 0.0f}, {initialScale, initialScale, initialScale} }); 
 
+            MeshComponent emptyHelmetMesh{};
+            emptyHelmetMesh.indexCount = 0; // Не рисуем, пока не загрузится
+            emptyHelmetMesh.pipeline = RenderPipeline::ClassicIA;
+            registry.emplace<MeshComponent>(helmetEntity, emptyHelmetMesh);
+
             MaterialComponent helmetMat = engine->materials->createMaterial("StandardPBR");
-            helmetMat.setFloat4(PBR_ALBEDO_COLOR, whiteColor);
+            float white[4] = {1,1,1,1};
+            float black[3] = {0,0,0};
+            helmetMat.setFloat4(PBR_ALBEDO_COLOR, white);
             helmetMat.setTexture(PBR_ALBEDO_TEX, fallbackTex->textureIndex.load());
-            helmetMat.setFloat(PBR_ROUGHNESS, 0.3f); // Шлем будет более гладким
-            helmetMat.setFloat(PBR_METALLIC, 1.0f);  // И металлическим!
+            helmetMat.setTexture(PBR_NORMAL_TEX, 0); 
+            helmetMat.setTexture(PBR_METALROUGH_TEX, 0); 
+            helmetMat.setFloat(PBR_ROUGHNESS, 1.0f);
+            helmetMat.setFloat(PBR_METALLIC, 1.0f);
+            helmetMat.setFloat(PBR_OCCLUSION, 1.0f);
+            helmetMat.setFloat3(PBR_EMISSIVE_COL, black);
+            helmetMat.setTexture(PBR_AO_TEX, 0);
+            helmetMat.setTexture(PBR_EMISSIVE_TEX, 0);
             registry.emplace<MaterialComponent>(helmetEntity, std::move(helmetMat));
 
-            MeshComponent helmetMeshComp{};
-            helmetMeshComp.pipeline = RenderPipeline::ClassicIA;
-            registry.emplace<MeshComponent>(helmetEntity, helmetMeshComp);
-
+            // Загрузка
             helmetMeshHandle = engine->assets->loadMeshAsync("file://assets/DamagedHelmet.gltf");
             helmetTexHandle = engine->assets->loadTextureAsync("file://assets/Default_albedo.jpg"); 
+            helmetNormalHandle = engine->assets->loadTextureAsync("file://assets/Default_normal.jpg"); 
+            helmetMRHandle = engine->assets->loadTextureAsync("file://assets/Default_metalRoughness.jpg"); 
+            helmetAOHandle = engine->assets->loadTextureAsync("file://assets/Default_AO.jpg");
+            helmetEmissiveHandle = engine->assets->loadTextureAsync("file://assets/Default_emissive.jpg");
         }
 
         void update(float deltaTime) override {
@@ -138,12 +162,31 @@ namespace core {
                 helmetMeshHandle.reset();
             }
 
+            auto& hMat = registry.get<MaterialComponent>(helmetEntity);
+
             if (helmetTexHandle && helmetTexHandle->state == AssetState::Ready) {
-                auto& hMat = registry.get<MaterialComponent>(helmetEntity);
                 hMat.setTexture(PBR_ALBEDO_TEX, helmetTexHandle->textureIndex.load());
-                
-                // Освобождаем handle!
                 helmetTexHandle.reset();
+            }
+
+            if (helmetNormalHandle && helmetNormalHandle->state == AssetState::Ready) {
+                hMat.setTexture(PBR_NORMAL_TEX, helmetNormalHandle->textureIndex.load());
+                helmetNormalHandle.reset();
+            }
+
+            if (helmetMRHandle && helmetMRHandle->state == AssetState::Ready) {
+                hMat.setTexture(PBR_METALROUGH_TEX, helmetMRHandle->textureIndex.load());
+                helmetMRHandle.reset();
+            }
+
+            if (helmetAOHandle && helmetAOHandle->state == AssetState::Ready) {
+                hMat.setTexture(PBR_AO_TEX, helmetAOHandle->textureIndex.load());
+                helmetAOHandle.reset();
+            }
+
+            if (helmetEmissiveHandle && helmetEmissiveHandle->state == AssetState::Ready) {
+                hMat.setTexture(PBR_EMISSIVE_TEX, helmetEmissiveHandle->textureIndex.load());
+                helmetEmissiveHandle.reset();
             }
         }
     };

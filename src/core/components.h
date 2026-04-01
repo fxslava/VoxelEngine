@@ -48,6 +48,14 @@ namespace core {
             constantBufferData.resize(bufferSize, 0);
         }
 
+        void setFloat3(uint32_t propertyHash, const float value[3]) {
+            if (!propertyLayout) return;
+            auto it = propertyLayout->find(propertyHash);
+            if (it != propertyLayout->end() && it->second.size == sizeof(float) * 3) {
+                memcpy(&constantBufferData[it->second.offset], value, sizeof(float) * 3);
+            }
+        }
+
         void setFloat4(uint32_t propertyHash, const float value[4]) {
             if (!propertyLayout) return;
             auto it = propertyLayout->find(propertyHash);

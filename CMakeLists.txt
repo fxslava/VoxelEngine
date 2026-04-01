@@ -283,8 +283,8 @@ endif()
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/shaders.hlsl"
-        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/shaders.hlsl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/pbr.hlsl"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/pbr.hlsl"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/compute_tess.hlsl"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/compute_tess.hlsl"

@@ -34,7 +34,7 @@ namespace core {
         context.materials = &materialManager;
 
         // 6. Регистрируем шаблон материала
-        rhi::ShaderDesc psDesc = { core::getAssetFullPath(L"shaders/shaders.hlsl"), L"PSMain", L"ps_6_2", {} };
+        rhi::ShaderDesc psDesc = { core::getAssetFullPath(L"shaders/pbr.hlsl"), L"PSMain", L"ps_6_2", {} };
         const auto* reflector = context.pipeline->getShaderReflector(psDesc);
         if (reflector) {
             materialManager.registerTemplate("StandardPBR", reflector->getMaterialProperties(), reflector->getMaterialBufferSize());

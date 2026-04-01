@@ -9,7 +9,7 @@ namespace renderer {
     void GeometryPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         rootSignature = globalRS;
 
-        std::wstring shaderPath = core::getAssetFullPath(L"shaders/shaders.hlsl"); 
+        std::wstring shaderPath = core::getAssetFullPath(L"shaders/pbr.hlsl"); 
 
         rhi::ShaderDesc vsDescIA = { shaderPath, L"VSMain_IA", L"vs_6_2", {} };
         rhi::ShaderDesc vsDescBindless = { shaderPath, L"VSMain_Bindless", L"vs_6_2", {} };
@@ -22,7 +22,11 @@ namespace renderer {
             { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
-        std::vector<DXGI_FORMAT> rtvFormats = { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM }; // Albedo, Normal
+        std::vector<DXGI_FORMAT> rtvFormats = { 
+            DXGI_FORMAT_R8G8B8A8_UNORM, // Albedo
+            DXGI_FORMAT_R8G8B8A8_UNORM, // Normal
+            DXGI_FORMAT_R8G8B8A8_UNORM  // Emissive+AO [NEW]
+        };
 
         classicPSO = pManager->getGraphicsPSO(
             "ClassicGeometryPSO",   
@@ -44,18 +48,26 @@ namespace renderer {
     }
 
     void GeometryPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
-        struct GeomData { rgResourceHandle albedo; rgResourceHandle normal; rgResourceHandle tessellatedVerts; };
+        struct GeomData { 
+            rgResourceHandle albedo; 
+            rgResourceHandle normal; 
+            rgResourceHandle emissiveAO;
+            rgResourceHandle tessellatedVerts; 
+        };
         
         graph.addPass<GeomData>("Geometry_Pass",
             [&](rgBuilder& builder, GeomData& data) {
                 textureDesc albedoDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.1f, 0.1f, 0.1f, 1.0f);
                 textureDesc normalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
+                textureDesc emissiveDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
 
                 data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);
                 data.normal = builder.createTexture("GBuffer_Normal", normalDesc);
+                data.emissiveAO = builder.createTexture("GBuffer_Emissive", emissiveDesc);
                 
                 builder.writeRenderTarget(data.albedo);
                 builder.writeRenderTarget(data.normal);
+                builder.writeRenderTarget(data.emissiveAO);
                 
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
                 builder.readCompute(data.tessellatedVerts); 
@@ -69,15 +81,18 @@ namespace renderer {
 
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = rgCtx.getRtv(data.albedo);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = rgCtx.getRtv(data.normal);
-                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal };
+                D3D12_CPU_DESCRIPTOR_HANDLE rtvEmissive = rgCtx.getRtv(data.emissiveAO);
+
+                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal, rtvEmissive };
                 descriptorHandle dsvHandle = ctx.device->getDsvHandle();
                 
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(2, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
+                cmdList.getGraphicsCommandList()->OMSetRenderTargets(3, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
 
                 const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
-                const float clearNormal[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                const float clearZero[] = { 0.0f, 0.0f, 0.0f, 1.0f };
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvAlbedo, clearColor, 0, nullptr);
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvNormal, clearNormal, 0, nullptr);
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvNormal, clearZero, 0, nullptr);
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvEmissive, clearZero, 0, nullptr);
                 cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

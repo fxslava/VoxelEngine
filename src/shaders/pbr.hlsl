@@ -1,0 +1,138 @@
+struct Vertex {
+    float3 position;
+    float4 color;
+    float2 uv;
+    float3 normal;
+};
+
+// b0: Push Constants
+cbuffer PushConstants : register(b0) {
+    uint vertexBufferIndex;
+    uint chunkId;      
+    uint materialId;
+    uint extraData;
+};
+
+// b1: SceneData
+cbuffer SceneData : register(b1) {
+    matrix model;
+    matrix view;
+    matrix proj;
+    matrix mvp;
+};
+
+// b2: PBR Material Data
+cbuffer MaterialData : register(b2) {
+    float4 albedoColor;
+    float3 emissiveColor;
+    float roughness;
+    float metallic;
+    float occlusion;
+    uint albedoTexIdx;
+    uint normalTexIdx;       
+    uint metalRoughTexIdx;   
+    uint aoTexIdx;
+    uint emissiveTexIdx;
+    uint2 _pad;              
+};
+
+Texture2D bindlessTextures[] : register(t0, space0);
+StructuredBuffer<Vertex> BindlessVertices[] : register(t0, space1);
+SamplerState texSampler : register(s0);
+
+struct VSInput {
+    float3 position : POSITION;
+    float4 color    : COLOR;
+    float2 uv       : TEXCOORD;
+    float3 normal   : NORMAL;
+};
+
+struct PSInput {
+    float4 position : SV_POSITION;
+    float3 worldPos : WORLD_POS; 
+    float4 color    : COLOR;
+    float2 uv       : TEXCOORD;
+    float3 normal   : NORMAL;
+};
+
+// ==========================================
+// VERTEX SHADERS
+// ==========================================
+PSInput VSMain_IA(VSInput input) {
+    PSInput output;
+    output.position = mul(float4(input.position, 1.0f), mvp);
+    output.worldPos = mul(float4(input.position, 1.0f), model).xyz; 
+    output.normal = normalize(mul(input.normal, (float3x3)model));
+    output.color = input.color;
+    output.uv = input.uv;
+    return output;
+}
+
+PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
+    Vertex v = BindlessVertices[vertexBufferIndex][vertexID];
+    PSInput output;
+    output.position = mul(float4(v.position, 1.0f), mvp);
+    output.worldPos = mul(float4(v.position, 1.0f), model).xyz;
+    output.normal = normalize(mul(v.normal, (float3x3)model));
+    output.color = v.color;
+    output.uv = v.uv;
+    return output;
+}
+
+// ==========================================
+// PIXEL SHADER (DEFERRED G-BUFFER)
+// ==========================================
+struct GBufferOutput {
+    float4 AlbedoMetallic  : SV_Target0; 
+    float4 NormalRoughness : SV_Target1; 
+    float4 EmissiveAO      : SV_Target2;
+};
+
+GBufferOutput PSMain(PSInput input) {
+    GBufferOutput output;
+    
+    // 1. Albedo
+    float4 albedo = albedoColor;
+    if (albedoTexIdx != 0) {
+        albedo *= bindlessTextures[albedoTexIdx].Sample(texSampler, input.uv);
+    }
+    
+    // 2. Metallic & Roughness
+    float r = roughness;
+    float m = metallic;
+    if (metalRoughTexIdx != 0) {
+        float4 mr = bindlessTextures[metalRoughTexIdx].Sample(texSampler, input.uv);
+        r *= mr.g; 
+        m *= mr.b; 
+    }
+
+    // 3. Normal Mapping
+    float3 N = normalize(input.normal);
+    if (normalTexIdx != 0) {
+        float3 tangentNormal = bindlessTextures[normalTexIdx].Sample(texSampler, input.uv).xyz * 2.0f - 1.0f;
+        
+        float3 dp1 = ddx(input.worldPos);
+        float3 dp2 = ddy(input.worldPos);
+        float2 duv1 = ddx(input.uv);
+        float2 duv2 = ddy(input.uv);
+        
+        float r_det = 1.0f / (duv1.x * duv2.y - duv1.y * duv2.x);
+        float3 T = normalize((dp1 * duv2.y - dp2 * duv1.y) * r_det);
+        float3 B = normalize(cross(N, T));
+        float3x3 TBN = float3x3(T, B, N);
+        
+        N = normalize(mul(tangentNormal, TBN));
+    }
+
+    float3 emissive = emissiveColor;
+    if (emissiveTexIdx != 0) emissive *= bindlessTextures[emissiveTexIdx].Sample(texSampler, input.uv).rgb;
+
+    float ao = occlusion;
+    if (aoTexIdx != 0) ao *= bindlessTextures[aoTexIdx].Sample(texSampler, input.uv).r;
+
+    output.AlbedoMetallic = float4(albedo.rgb * input.color.rgb, m);
+    output.NormalRoughness = float4(N * 0.5f + 0.5f, r);
+    output.EmissiveAO = float4(emissive, ao);
+    
+    return output;
+}

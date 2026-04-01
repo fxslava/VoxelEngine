@@ -1,5 +1,5 @@
 #pragma once
-#include "core/components.h"
+#include "scene/components.h"
 #include <string>
 #include <unordered_map>
 #include <iostream>

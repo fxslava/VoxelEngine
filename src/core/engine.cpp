@@ -1,6 +1,6 @@
 ﻿#include "core/engine.h"
-#include "core/scene.h"
-#include "core/systemAssetFactory.h"
+#include "scene/scene.h"
+#include "assets/systemAssetFactory.h"
 
 namespace core {
     Engine::Engine() : mainWindow(1280, 720) {}

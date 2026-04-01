@@ -1,9 +1,9 @@
 #pragma once
 #include "core/window.h"
 #include "renderer/dx12Renderer.h"
-#include "core/assetManager.h"
-#include "core/materialManager.h"
-#include "core/iScene.h"
+#include "assets/assetManager.h"
+#include "renderer/materials/materialManager.h"
+#include "scene/iScene.h"
 
 namespace core {
     class Engine {

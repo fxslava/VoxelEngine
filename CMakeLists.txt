@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.15)
+﻿cmake_minimum_required(VERSION 3.15)
 project(DX12App LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -13,23 +13,28 @@ endif()
 # Source Files Definition (Organized by Architectural Layers)
 # ---------------------------------------------------------------------------
 
-# Main Entry
-set(SOURCE_ROOT
-    src/main.cpp
-)
+set(SOURCE_ROOT src/main.cpp)
 
-# --- CORE LAYER ---
+# --- CORE LAYER (Foundation, System, Utils) ---
 set(SOURCE_CORE
     src/core/window.h src/core/window.cpp
-    src/core/iRenderer.h src/core/dxHelper.h
-    src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
-    src/core/transform.h src/core/camera.h src/core/components.h
-    src/core/assetManager.h src/core/assetManager.cpp
-    src/core/iScene.h src/core/scene.h
     src/core/engine.h src/core/engine.cpp
-    src/core/systemAssetFactory.h src/core/systemAssetFactory.cpp
-    src/core/engineContext.h src/core/materialManager.h
-    src/core/hash.h
+    src/core/engineContext.h
+    src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
+    src/core/hash.h src/core/dxHelper.h src/core/iRenderer.h
+)
+
+# --- SCENE LAYER (Gameplay, ECS, Math) ---
+set(SOURCE_SCENE
+    src/scene/iScene.h src/scene/scene.h
+    src/scene/camera.h src/scene/transform.h 
+    src/scene/components.h
+)
+
+# --- ASSETS LAYER (I/O, Loaders, Registries) ---
+set(SOURCE_ASSETS
+    src/assets/assetManager.h src/assets/assetManager.cpp
+    src/assets/systemAssetFactory.h src/assets/systemAssetFactory.cpp
 )
 
 # --- RHI LAYER (Render Hardware Interface) ---
@@ -59,36 +64,34 @@ set(SOURCE_RHI_PIPELINE
 set(SOURCE_RHI_RESOURCES
     src/rhi/resources/gpuResource.h src/rhi/resources/gpuResource.cpp
     src/rhi/resources/gpuTexture.h src/rhi/resources/gpuTexture.cpp
-    src/rhi/resources/gpuResource.h src/rhi/resources/gpuResource.cpp
 )
 
 # --- RENDERER LAYER (High-level Pipeline) ---
-set(SOURCE_RENDERER
-    src/renderer/vertex.h
-    src/renderer/graph/rgBuilder.h
-    src/renderer/graph/rgHandle.h
+set(SOURCE_RENDERER_GRAPH
+    src/renderer/graph/rgBuilder.h src/renderer/graph/rgHandle.h
     src/renderer/graph/renderGraph.h src/renderer/graph/renderGraph.cpp
-    
-    src/renderer/memory/textureDesc.h
-    src/renderer/memory/bufferDesc.h
-    src/renderer/memory/renderTargetManager.h src/renderer/memory/renderTargetManager.cpp
-    
-    src/renderer/renderContracts.h
-    src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
-
-    src/renderer/passes/iRenderPass.h src/renderer/passes/iRenderPipeline.h
-    src/renderer/passes/renderContext.h
-    src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
-    src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
-    src/renderer/passes/hybridPipeline.h
 )
 
-# Combine all sources for the target
+set(SOURCE_RENDERER_PASSES
+    src/renderer/passes/iRenderPass.h src/renderer/passes/iRenderPipeline.h
+    src/renderer/passes/renderContext.h src/renderer/passes/hybridPipeline.h
+    src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
+    src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
+)
+
+set(SOURCE_RENDERER_CORE
+    src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
+    src/renderer/vertex.h src/renderer/renderContracts.h
+    src/renderer/memory/textureDesc.h src/renderer/memory/bufferDesc.h
+    src/renderer/memory/renderTargetManager.h src/renderer/memory/renderTargetManager.cpp
+    src/renderer/materials/materialManager.h # Перенесли сюда!
+)
+
+# Combine all sources
 set(ALL_SOURCES 
-    ${SOURCE_ROOT}
-    ${SOURCE_CORE}
+    ${SOURCE_ROOT} ${SOURCE_CORE} ${SOURCE_SCENE} ${SOURCE_ASSETS}
     ${SOURCE_RHI_DEVICE} ${SOURCE_RHI_MEMORY} ${SOURCE_RHI_PIPELINE} ${SOURCE_RHI_RESOURCES}
-    ${SOURCE_RENDERER}
+    ${SOURCE_RENDERER_GRAPH} ${SOURCE_RENDERER_PASSES} ${SOURCE_RENDERER_CORE}
 )
 
 # ---------------------------------------------------------------------------
@@ -96,11 +99,17 @@ set(ALL_SOURCES
 # ---------------------------------------------------------------------------
 source_group("Root" FILES ${SOURCE_ROOT})
 source_group("Core" FILES ${SOURCE_CORE})
+source_group("Scene" FILES ${SOURCE_SCENE})
+source_group("Assets" FILES ${SOURCE_ASSETS})
+
 source_group("RHI\\Device" FILES ${SOURCE_RHI_DEVICE})
 source_group("RHI\\Memory" FILES ${SOURCE_RHI_MEMORY})
 source_group("RHI\\Pipeline" FILES ${SOURCE_RHI_PIPELINE})
 source_group("RHI\\Resources" FILES ${SOURCE_RHI_RESOURCES})
-source_group("Renderer" FILES ${SOURCE_RENDERER})
+
+source_group("Renderer\\Graph" FILES ${SOURCE_RENDERER_GRAPH})
+source_group("Renderer\\Passes" FILES ${SOURCE_RENDERER_PASSES})
+source_group("Renderer\\Core" FILES ${SOURCE_RENDERER_CORE})
 
 # =========================================
 # Package Management (FetchContent)

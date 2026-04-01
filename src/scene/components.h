@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <d3d12.h>
-#include "core/camera.h"
+#include "scene/camera.h"
 
 namespace core {
     

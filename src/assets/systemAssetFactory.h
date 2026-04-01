@@ -1,5 +1,5 @@
 #pragma once
-#include "core/assetManager.h"
+#include "assets/assetManager.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/stagingManager.h"
 

@@ -1,6 +1,6 @@
 #pragma once
 #include "core/iRenderer.h"
-#include "core/components.h"
+#include "scene/components.h"
 #include "rhi/device/graphicsDevice.h" 
 #include "rhi/memory/poolDescriptorAllocator.h"
 #include "rhi/device/d3d12CommandList.h"

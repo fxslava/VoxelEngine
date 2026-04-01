@@ -1,8 +1,8 @@
 ﻿#pragma once
-#include "core/iScene.h"
-#include "core/components.h"
-#include "core/transform.h"
-#include "core/camera.h"
+#include "scene/iScene.h"
+#include "scene/components.h"
+#include "scene/transform.h"
+#include "scene/camera.h"
 
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"

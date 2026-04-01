@@ -6,7 +6,7 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx12.h"
 #include "core/dxHelper.h"
-#include "core/components.h"
+#include "scene/components.h"
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"
 #include "renderer/passes/hybridPipeline.h"

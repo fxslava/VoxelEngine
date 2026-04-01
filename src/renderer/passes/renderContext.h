@@ -1,11 +1,11 @@
 #pragma once
 #include <entt/entt.hpp>
 #include <DirectXMath.h>
-#include "core/components.h"
+#include "scene/camera.h"
+#include "scene/components.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/dynamicBufferManager.h"
 #include "rhi/resources/gpuResource.h"
-#include "core/camera.h"
 
 namespace renderer {
     struct RenderContext {

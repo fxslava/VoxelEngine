@@ -1,5 +1,5 @@
 #pragma once
-#include "core/assetManager.h"
+#include "assets/assetManager.h"
 #include "rhi/pipeline/shaderSystem.h"
 #include "rhi/pipeline/psoSystem.h"
 #include "rhi/pipeline/rootSignatureBuilder.h"

@@ -1,5 +1,5 @@
 ﻿#include "renderer/vertex.h"
-#include "core/assetManager.h"
+#include "assets/assetManager.h"
 #include "core/hash.h"
 #include <iostream>
 #include <fstream>

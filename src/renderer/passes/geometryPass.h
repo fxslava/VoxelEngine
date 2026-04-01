@@ -1,7 +1,7 @@
 #pragma once
 #include "renderer/passes/iRenderPass.h"
 #include "rhi/pipeline/pipelineManager.h"
-#include "core/components.h"
+#include "scene/components.h"
 
 namespace renderer {
     class GeometryPass : public iRenderPass {

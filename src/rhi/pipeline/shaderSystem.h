@@ -6,7 +6,7 @@
 #include <vector>
 #include <unordered_map>
 #include "core/hash.h"
-#include "core/AssetManager.h"
+#include "assets/AssetManager.h"
 #include "rhi/pipeline/shaderReflector.h"
 
 namespace rhi {

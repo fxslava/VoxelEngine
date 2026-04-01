@@ -1,8 +1,8 @@
 #pragma once
 #include <windows.h>
 #include <entt/entt.hpp>
-#include "core/components.h"
-#include "core/AssetManager.h"
+#include "scene/components.h"
+#include "assets/AssetManager.h"
 
 namespace core {
     class iRenderer {

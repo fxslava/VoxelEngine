@@ -32,6 +32,8 @@ namespace core {
     constexpr uint32_t PBR_EMISSIVE_TEX   = core::hashString("emissiveTexIdx");
     constexpr uint32_t PBR_EMISSIVE_COL   = core::hashString("emissiveColor");
     constexpr uint32_t PBR_OCCLUSION      = core::hashString("occlusion");
+    constexpr uint32_t PBR_HEIGHT_TEX     = core::hashString("heightTexIdx");
+    constexpr uint32_t PBR_HEIGHT_SCALE   = core::hashString("heightScale");
 
     class TestScene : public iScene {
     private:
@@ -45,6 +47,10 @@ namespace core {
         std::shared_ptr<AssetHandle> helmetMRHandle;
         std::shared_ptr<AssetHandle> helmetAOHandle;
         std::shared_ptr<AssetHandle> helmetEmissiveHandle;
+
+        entt::entity mountainEntity;
+        std::shared_ptr<AssetHandle> mountainMeshHandle;
+        std::shared_ptr<AssetHandle> mountainHeightmapHandle;
 
         EngineContext* engine = nullptr;
 
@@ -130,6 +136,32 @@ namespace core {
             helmetEmissiveHandle = engine->assets->loadTextureAsync("file://assets/Default_emissive.jpg");
 
             // ==========================================
+            // ГОРА (Displacement Grid)
+            // ==========================================
+            mountainEntity = registry.create();
+            // Опускаем гору вниз, чтобы она не поглотила наш шлем и куб
+            registry.emplace<transform>(mountainEntity, transform{ {0.0f, -50.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f} }); 
+
+            MeshComponent mountainMesh{};
+            mountainMesh.indexCount = 0; // Не рисуем, пока грузится
+            mountainMesh.pipeline = RenderPipeline::ClassicIA;
+            registry.emplace<MeshComponent>(mountainEntity, mountainMesh);
+
+            MaterialComponent mountainMat = engine->materials->createMaterial("StandardPBR");
+            float stoneColor[4] = { 0.4f, 0.4f, 0.4f, 1.0f }; // Серый камень
+            mountainMat.setFloat4(PBR_ALBEDO_COLOR, stoneColor);
+            mountainMat.setFloat(PBR_ROUGHNESS, 0.95f);
+            mountainMat.setFloat(PBR_METALLIC, 0.0f);
+            mountainMat.setFloat(PBR_HEIGHT_SCALE, 300.0f); // Максимальная высота горы = 300 юнитов!
+            registry.emplace<MaterialComponent>(mountainEntity, std::move(mountainMat));
+
+            // Запускаем фоновую загрузку и генерацию
+            // Генерируем 1024x1024 сетку размером 2000x2000 метров
+            mountainMeshHandle = engine->assets->loadGridAsync("sys://meshes/grid_1024", 1024, 1024, 2000.0f, 2000.0f);
+            // Грузим 256MB файл высот (не забудь положить mountain.r32 в папку assets!)
+            mountainHeightmapHandle = engine->assets->loadHeightmapAsync("file://assets/mountain.r32", 8193, 8193);
+
+            // ==========================================
             // ИСТОЧНИКИ СВЕТА (POINT LIGHTS)
             // ==========================================
             
@@ -184,6 +216,23 @@ namespace core {
                 
                 // Освобождаем handle, чтобы больше не заходить в этот if
                 helmetMeshHandle.reset();
+            }
+
+            // --- POP-IN ГОРЫ ---
+            if (mountainMeshHandle && mountainMeshHandle->state == AssetState::Ready) {
+                auto& mMesh = registry.get<MeshComponent>(mountainEntity);
+                mMesh.vbSrvIndex = mountainMeshHandle->vbIndex.load();
+                mMesh.ibSrvIndex = mountainMeshHandle->ibIndex.load();
+                mMesh.vbView = mountainMeshHandle->vbView;
+                mMesh.ibView = mountainMeshHandle->ibView;
+                mMesh.indexCount = mountainMeshHandle->indexCount;
+                mountainMeshHandle.reset();
+            }
+
+            if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Ready) {
+                auto& mMat = registry.get<MaterialComponent>(mountainEntity);
+                mMat.setTexture(PBR_HEIGHT_TEX, mountainHeightmapHandle->textureIndex.load());
+                mountainHeightmapHandle.reset();
             }
 
             auto& hMat = registry.get<MaterialComponent>(helmetEntity);

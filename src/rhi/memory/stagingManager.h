@@ -22,7 +22,7 @@ namespace rhi {
         size_t alignOffset(size_t offset, size_t alignment);
 
     public:
-        bool initialize(graphicsDevice* dev, size_t poolSizeInBytes = 32 * 1024 * 1024);
+        bool initialize(graphicsDevice* dev, size_t poolSizeInBytes = 512 * 1024 * 1024);
         void destroy();
 
         bool uploadBuffer(gpuBuffer* destResource, const void* data, size_t size);

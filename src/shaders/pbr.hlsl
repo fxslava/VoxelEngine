@@ -36,7 +36,8 @@ cbuffer MaterialData : register(b2) {
     uint metalRoughTexIdx;   
     uint aoTexIdx;
     uint emissiveTexIdx;
-    uint2 _pad;              
+    uint heightTexIdx;  
+    float heightScale;              
 };
 
 Texture2D bindlessTextures[] : register(t0, space0);
@@ -67,14 +68,21 @@ struct PSInput {
 // ==========================================
 PSInput VSMain_IA(VSInput input) {
     PSInput output;
-    output.position = mul(float4(input.position, 1.0f), mvp);
-    output.worldPos = mul(float4(input.position, 1.0f), model).xyz; 
+    float3 pos = input.position;
+
+    if (heightTexIdx != 0) {
+        float h = bindlessTextures[heightTexIdx].SampleLevel(texSampler, input.uv, 0).r;
+        pos.y += h * heightScale;
+    }
+
+    output.position = mul(float4(pos, 1.0f), mvp);
+    output.worldPos = mul(float4(pos, 1.0f), model).xyz; 
     output.normal = normalize(mul(input.normal, (float3x3)model));
     output.tangentWS = normalize(mul(input.tangent, (float3x3)model));
     output.color = input.color;
     output.uv = input.uv;
     output.currPos = output.position;
-    output.prevPos = mul(float4(input.position, 1.0f), prevMvp);
+    output.prevPos = mul(float4(pos, 1.0f), prevMvp);
 
     return output;
 }
@@ -82,8 +90,15 @@ PSInput VSMain_IA(VSInput input) {
 PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
     Vertex v = BindlessVertices[vertexBufferIndex][vertexID];
     PSInput output;
-    output.position = mul(float4(v.position, 1.0f), mvp);
-    output.worldPos = mul(float4(v.position, 1.0f), model).xyz;
+    float3 pos = v.position;
+
+    if (heightTexIdx != 0) {
+        float h = bindlessTextures[heightTexIdx].SampleLevel(texSampler, v.uv, 0).r;
+        pos.y += h * heightScale;
+    }
+
+    output.position = mul(float4(pos, 1.0f), mvp);
+    output.worldPos = mul(float4(pos, 1.0f), model).xyz;
     output.normal = normalize(mul(v.normal, (float3x3)model));
     output.tangentWS = normalize(mul(v.tangent, (float3x3)model));
     output.color = v.color;
@@ -124,7 +139,13 @@ GBufferOutput PSMain(PSInput input) {
 
     // 3. Normal Mapping
     float3 N = normalize(input.normal);
-    if (normalTexIdx != 0) {
+
+    if (heightTexIdx != 0 && normalTexIdx == 0) {
+        float3 dp1 = ddx(input.worldPos);
+        float3 dp2 = ddy(input.worldPos);
+
+        N = normalize(cross(dp1, dp2)); 
+    } else if (normalTexIdx != 0) {
         float3 tangentNormal = bindlessTextures[normalTexIdx].Sample(texSampler, input.uv).xyz * 2.0f - 1.0f;
         
         float3 T = normalize(input.tangentWS);

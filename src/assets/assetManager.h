@@ -48,15 +48,20 @@ namespace core {
 
     struct GPUUploadTask {
         std::shared_ptr<AssetHandle> handle;
+        bool isTexture = false;
         
-        std::vector<uint8_t> rawData;
-        std::vector<uint8_t> indexData;
-        int width = 0, height = 0, channels = 0;
+        // for textures
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t channels = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         
+        // for meshes
         uint32_t vertexStride = 0;
         uint32_t indexCount = 0;
         
-        bool isTexture = true;
+        std::vector<uint8_t> rawData;
+        std::vector<uint8_t> indexData;
     };
 
     class AssetManager {
@@ -74,6 +79,8 @@ namespace core {
 
         void workerLoadTexture(std::string uri, std::shared_ptr<AssetHandle> handle);
         void workerLoadGLTF(std::string uri, std::shared_ptr<AssetHandle> handle);
+        void workerLoadHeightmap(std::string uri, std::shared_ptr<AssetHandle> handle, uint32_t width, uint32_t height);
+        void workerCreateGrid(std::string uri, std::shared_ptr<AssetHandle> handle, uint32_t sizeX, uint32_t sizeZ, float width, float depth);
 
     public:
         void initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, uint32_t fallbackTexIdx);
@@ -101,6 +108,8 @@ namespace core {
 
         std::shared_ptr<AssetHandle> loadTextureAsync(const std::string& uri);
         std::shared_ptr<AssetHandle> loadMeshAsync(const std::string& uri);
+        std::shared_ptr<AssetHandle> loadHeightmapAsync(const std::string& uri, uint32_t width, uint32_t height);
+        std::shared_ptr<AssetHandle> loadGridAsync(const std::string& uri, uint32_t sizeX, uint32_t sizeZ, float width, float depth);
 
         std::vector<uint8_t> readRawBytesSync(const std::wstring& path);
     };

@@ -3,6 +3,7 @@ struct Vertex {
     float4 color;
     float2 uv;
     float3 normal;
+    float3 tangent;
 };
 
 // b0: Push Constants
@@ -47,16 +48,18 @@ struct VSInput {
     float4 color    : COLOR;
     float2 uv       : TEXCOORD;
     float3 normal   : NORMAL;
+    float3 tangent  : TANGENT;
 };
 
 struct PSInput {
-    float4 position : SV_POSITION;
-    float3 worldPos : WORLD_POS; 
-    float4 color    : COLOR;
-    float2 uv       : TEXCOORD;
-    float3 normal   : NORMAL;
-    float4 currPos  : CURR_POS; 
-    float4 prevPos  : PREV_POS;
+    float4 position  : SV_POSITION;
+    float3 worldPos  : WORLD_POS; 
+    float4 color     : COLOR;
+    float2 uv        : TEXCOORD;
+    float3 normal    : NORMAL;
+    float3 tangentWS : TANGENT;
+    float4 currPos   : CURR_POS; 
+    float4 prevPos   : PREV_POS;
 };
 
 // ==========================================
@@ -67,6 +70,7 @@ PSInput VSMain_IA(VSInput input) {
     output.position = mul(float4(input.position, 1.0f), mvp);
     output.worldPos = mul(float4(input.position, 1.0f), model).xyz; 
     output.normal = normalize(mul(input.normal, (float3x3)model));
+    output.tangentWS = normalize(mul(input.tangent, (float3x3)model));
     output.color = input.color;
     output.uv = input.uv;
     output.currPos = output.position;
@@ -81,6 +85,7 @@ PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
     output.position = mul(float4(v.position, 1.0f), mvp);
     output.worldPos = mul(float4(v.position, 1.0f), model).xyz;
     output.normal = normalize(mul(v.normal, (float3x3)model));
+    output.tangentWS = normalize(mul(v.tangent, (float3x3)model));
     output.color = v.color;
     output.uv = v.uv;
     output.currPos = output.position;
@@ -122,16 +127,13 @@ GBufferOutput PSMain(PSInput input) {
     if (normalTexIdx != 0) {
         float3 tangentNormal = bindlessTextures[normalTexIdx].Sample(texSampler, input.uv).xyz * 2.0f - 1.0f;
         
-        float3 dp1 = ddx(input.worldPos);
-        float3 dp2 = ddy(input.worldPos);
-        float2 duv1 = ddx(input.uv);
-        float2 duv2 = ddy(input.uv);
+        float3 T = normalize(input.tangentWS);
         
-        float r_det = 1.0f / (duv1.x * duv2.y - duv1.y * duv2.x);
-        float3 T = normalize((dp1 * duv2.y - dp2 * duv1.y) * r_det);
-        float3 B = normalize(cross(N, T));
+        T = normalize(T - dot(T, N) * N);
+        
+        float3 B = cross(N, T);
+        
         float3x3 TBN = float3x3(T, B, N);
-        
         N = normalize(mul(tangentNormal, TBN));
     }
 

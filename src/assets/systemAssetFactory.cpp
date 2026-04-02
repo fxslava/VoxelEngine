@@ -28,33 +28,43 @@ namespace core {
         device->getRegistry()->createSrvTexture2D(device->getNativeDevice(), checkerTex->getNative(), checkerTex->getFormat(), checkerIndex);
 
         // --- 2. СИСТЕМНЫЙ КУБ (Geometry) ---
-        // Данные вершин и индексов берем из старой логики cubeMesh
+        // Добавлен 5-й параметр: DirectX::XMFLOAT3 tangent
         std::vector<renderer::vertex> vertices = {
-            // Front, Back, Left, Right, Top, Bottom faces...
-            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,0,-1 } },
-            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
-            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
-            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,0,-1 } },
-            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,0,1 } },
-            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
-            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
-            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,0,1 } },
-            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
-            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ -1,0,0 } },
-            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ -1,0,0 } },
-            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
-            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 1,0,0 } },
-            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
-            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
-            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 1,0,0 } },
-            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,1,0 } },
-            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,1,0 } },
-            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,1,0 } },
-            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,1,0 } },
-            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,-1,0 } },
-            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,-1,0 } },
-            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,-1,0 } },
-            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,-1,0 } }
+            // Front (Normal: 0, 0, -1) -> Tangent: 1, 0, 0
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,0,-1 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,0,-1 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,0,-1 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,0,-1 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            
+            // Back (Normal: 0, 0, 1) -> Tangent: -1, 0, 0
+            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,0,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,0,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,0,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,0,1 }, DirectX::XMFLOAT3{ -1,0,0 } },
+            
+            // Left (Normal: -1, 0, 0) -> Tangent: 0, 0, 1
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ -1,0,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ -1,0,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ -1,0,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ -1,0,0 }, DirectX::XMFLOAT3{ 0,0,1 } },
+            
+            // Right (Normal: 1, 0, 0) -> Tangent: 0, 0, -1
+            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 1,0,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 1,0,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 1,0,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 1,0,0 }, DirectX::XMFLOAT3{ 0,0,-1 } },
+            
+            // Top (Normal: 0, 1, 0) -> Tangent: 1, 0, 0
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f,  0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            
+            // Bottom (Normal: 0, -1, 0) -> Tangent: 1, 0, 0
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,-1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,0 }, DirectX::XMFLOAT3{ 0,-1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,0 }, DirectX::XMFLOAT3{ 0,-1,0 }, DirectX::XMFLOAT3{ 1,0,0 } },
+            { DirectX::XMFLOAT3{  0.5f, -0.5f,  0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 1,1 }, DirectX::XMFLOAT3{ 0,-1,0 }, DirectX::XMFLOAT3{ 1,0,0 } }
         };
 
         std::vector<uint32_t> indices = {

@@ -4,6 +4,9 @@
 #include "renderer/passes/iRenderPass.h"
 #include "renderer/passes/renderContext.h"
 #include "renderer/graph/renderGraph.h"
+#include "core/debugVariable.h"
+
+extern core::DebugVariable g_taaEnabled;
 
 namespace renderer {
     class iRenderPipeline {
@@ -23,7 +26,9 @@ namespace renderer {
 
         virtual void addToGraph(renderGraph& graph, const RenderContext& ctx) {
             for (auto& pass : passes) {
-                pass->addToGraph(graph, ctx);
+                if (pass->isEnabled()) { 
+                    pass->addToGraph(graph, ctx);
+                }
             }
         }
 

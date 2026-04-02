@@ -2,7 +2,10 @@
 #include "renderer/vertex.h"
 #include "renderer/renderContracts.h"
 #include "scene/transform.h"
+#include "core/debugVariable.h"
 #include <vector>
+
+extern core::DebugVariable g_taaEnabled;
 
 namespace renderer {
 
@@ -116,8 +119,12 @@ namespace renderer {
                 
                 PushConstants constants;
                 constants.chunkId = 0; constants.materialId = 0; constants.extraData = 0;
-                static int frameNum = 0;
-                DirectX::XMFLOAT2 jitter = core::getJitter(ctx.absoluteFrameCount, ctx.screenWidth, ctx.screenHeight);
+
+                DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
+                if (g_taaEnabled.asBool()) {
+                    jitter = core::getJitter(ctx.absoluteFrameCount, ctx.screenWidth, ctx.screenHeight);
+                }
+                
                 DirectX::XMMATRIX jitteredProj = ctx.projMatrix;
                 jitteredProj.r[2].m128_f32[0] += jitter.x; 
                 jitteredProj.r[2].m128_f32[1] += jitter.y;

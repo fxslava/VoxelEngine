@@ -35,6 +35,7 @@ namespace renderer {
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override {}
+        bool isEnabled() const override;
     };
 
     class OutputPass : public iRenderPass {

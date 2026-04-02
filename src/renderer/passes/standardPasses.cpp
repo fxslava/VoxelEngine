@@ -13,6 +13,8 @@ static core::DebugVariable g_viewMode("r_viewMode",
     "Select render target to display"
 );
 
+core::DebugVariable g_taaEnabled("r_taa", true, "Enable Temporal Anti-Aliasing");
+
 namespace renderer {
 
     // === COMPUTE TESSELLATION ===
@@ -210,14 +212,22 @@ namespace renderer {
         );
     }
 
+    bool TAAPass::isEnabled() const {
+        return g_taaEnabled.asBool();
+    }
+
     // === OUTPUT PASS (COPY + UI + PRESENT) ===
     void OutputPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         
         struct CopyData { rgResourceHandle src, dst; };
         graph.addPass<CopyData>("Debug_Copy_Pass",
             [&](rgBuilder& builder, CopyData& data) {
-                std::string finalName = "TAA_History_" + std::to_string(ctx.frameIndex);
-                data.src = builder.getTexture(finalName);
+
+                std::string srcName = g_taaEnabled.asBool() ? 
+                    "TAA_History_" + std::to_string(ctx.frameIndex) : 
+                    "SceneColor";
+
+                data.src = builder.getTexture(srcName);
                 data.dst = builder.importResource("BackBuffer", ctx.currentBackBuffer, D3D12_RESOURCE_STATE_PRESENT);
                 
                 builder.readCopySrc(data.src);

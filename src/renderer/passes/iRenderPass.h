@@ -22,5 +22,7 @@ namespace renderer {
         virtual void addToGraph(renderGraph& graph, const RenderContext& ctx) = 0;
         
         virtual void destroy() = 0;
+
+        virtual bool isEnabled() const { return true; }
     };
 }

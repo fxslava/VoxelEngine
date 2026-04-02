@@ -19,6 +19,7 @@ namespace renderer {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         ID3D12RootSignature* globalRootSignature = nullptr;
+        rhi::bindlessIndex pointLightsSrv;
     public:
         LightingPass() : iRenderPass("LightingPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;

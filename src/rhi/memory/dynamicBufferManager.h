@@ -8,6 +8,8 @@ namespace rhi {
     struct dynamicAllocation {
         void* cpuAddress{ nullptr };
         D3D12_GPU_VIRTUAL_ADDRESS gpuAddress{ 0 };
+        ID3D12Resource* resource{ nullptr }; 
+        size_t offset{ 0 };
     };
 
     class dynamicBufferManager {

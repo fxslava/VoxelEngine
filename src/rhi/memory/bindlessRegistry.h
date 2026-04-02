@@ -50,7 +50,7 @@ namespace rhi {
 
         void createSrvTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index);
         void createUavTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index);
-        void createSrvBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index);
+        void createSrvBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index, uint32_t firstElement = 0);
         void createUavBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index);
 
         D3D12_CPU_DESCRIPTOR_HANDLE getCpuHandle(bindlessIndex index) const;

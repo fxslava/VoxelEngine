@@ -50,6 +50,10 @@ namespace rhi {
         dynamicAllocation allocation;
         allocation.cpuAddress = frame.mappedCpuAddress + frame.currentOffset;
         allocation.gpuAddress = frame.baseGpuAddress + frame.currentOffset;
+
+        allocation.resource = frame.resource.Get(); 
+        allocation.offset = frame.currentOffset;
+
         frame.currentOffset += alignedSize;
         return allocation;
     }

@@ -6,6 +6,7 @@
 #include "imgui_impl_dx12.h"
 #include "core/dxHelper.h"
 #include "rhi/pipeline/shaderReflector.h"
+#include <scene/transform.h>
 
 
 static core::DebugVariable g_viewMode("r_viewMode", 
@@ -82,6 +83,8 @@ namespace renderer {
             { DXGI_FORMAT_R16G16B16A16_FLOAT }, // Вывод в финальный цвет
             DXGI_FORMAT_UNKNOWN // Отключаем Depth
         );
+
+        pointLightsSrv = device->getRegistry()->allocate();
     }
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
@@ -103,7 +106,7 @@ namespace renderer {
                 data.worldPos = builder.getTexture("GBuffer_WorldPos");
                 data.velocity = builder.getTexture("GBuffer_Velocity");
 
-                // Создаем текстуру для финальной картинки
+                // Создаем текстуру для финальной картинки (HDR 16-bit)
                 textureDesc finalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
                 data.finalColor = builder.createTexture("SceneColor", finalDesc);
 
@@ -125,17 +128,58 @@ namespace renderer {
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 cmdList.setPipelineState(pso.Get());
 
-                // Настраиваем солнце (позже вынесем это в Scene)
+                // === 1. СОБИРАЕМ ТОЧЕЧНЫЕ ИСТОЧНИКИ СВЕТА ИЗ ECS ===
+                std::vector<core::PointLightGPU> pointLights;
+                auto lightView = ctx.registry->view<core::transform, core::PointLightComponent>();
+                for (auto entity : lightView) {
+                    auto& tf = lightView.get<core::transform>(entity);
+                    auto& pl = lightView.get<core::PointLightComponent>(entity);
+                    
+                    core::PointLightGPU gpuLight;
+                    gpuLight.position = tf.position; 
+                    gpuLight.radius = pl.radius;
+                    gpuLight.color = pl.color;
+                    gpuLight.intensity = pl.intensity;
+                    pointLights.push_back(gpuLight);
+                }
+
+                // === 2. ЗАЛИВАЕМ В DYNAMIC BUFFER (Upload Heap) ===
+                uint32_t pointLightSrvIndex = 0; // 0 - дефолтный (пустой) индекс
+                if (!pointLights.empty()) {
+                    size_t dataSize = pointLights.size() * sizeof(core::PointLightGPU);
+                    
+                    // 1. Берем кусок памяти на этот кадр (с выравниванием под элементы)
+                    auto allocation = ctx.dynamicBuffers->allocate(ctx.frameIndex, dataSize, sizeof(core::PointLightGPU));
+                    
+                    // 2. Копируем данные
+                    memcpy(allocation.cpuAddress, pointLights.data(), dataSize);
+                    
+                    // 3. Элегантно обновляем SRV-дескриптор, используя новые поля!
+                    uint32_t firstElement = static_cast<uint32_t>(allocation.offset / sizeof(core::PointLightGPU));
+                    
+                    ctx.device->getRegistry()->createSrvBuffer(
+                        ctx.device->getNativeDevice(),
+                        allocation.resource,        // Передаем ID3D12Resource
+                        pointLights.size(),         // Количество ламп
+                        sizeof(core::PointLightGPU),// Stride
+                        pointLightsSrv,             // Наш постоянный индекс
+                        firstElement                // Смещение (в штуках)
+                    );
+                }
+
+                // === 3. НАСТРАИВАЕМ ПАРАМЕТРЫ СВЕТА (LightingData) ===
                 LightingData lightData = {};
-                // Достаем позицию камеры из матрицы вида (инвертируя её)
+                
+                // Достаем позицию камеры из матрицы вида
                 DirectX::XMVECTOR det;
                 DirectX::XMMATRIX invView = DirectX::XMMatrixInverse(&det, ctx.viewMatrix);
                 DirectX::XMStoreFloat4(&lightData.cameraPos, invView.r[3]);
                 
-                lightData.lightDir = { 1.0f, 1.0f, -1.0f, 5.0f }; // Интенсивность = 5.0
-                lightData.lightColor = { 1.0f, 0.95f, 0.9f, 1.0f }; // Теплый солнечный свет
+                // Настройки Directional Light (Солнца)
+                lightData.lightDir = { 1.0f, 1.0f, -1.0f, 5.0f }; 
+                lightData.lightColor = { 1.0f, 0.95f, 0.9f, 1.0f };
 
-                // [МАГИЯ BINDLESS] Запрашиваем индексы текстур G-Buffer'а прямо из графа!
+                // Индексы G-Buffer
                 lightData.albedoTexIdx = rgCtx.getSrv(data.albedo).index;
                 lightData.normalTexIdx = rgCtx.getSrv(data.normal).index;
                 lightData.emissiveAoTexIdx = rgCtx.getSrv(data.emissive).index;
@@ -143,7 +187,11 @@ namespace renderer {
                 lightData.velocityTexIdx = rgCtx.getSrv(data.velocity).index;
                 lightData.viewMode = g_viewMode.asEnum();
 
-                // Биндим и рисуем!
+                // [NEW] Данные массива Point Lights
+                lightData.pointLightsBufferIdx = pointLightSrvIndex;
+                lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
+
+                // Биндим и рисуем полноэкранный треугольник!
                 ctx.bindSceneData(cmdList, lightData); 
                 cmdList.drawInstanced(3, 1, 0, 0); 
             }

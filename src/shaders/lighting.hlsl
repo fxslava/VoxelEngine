@@ -3,6 +3,13 @@
     float2 uv       : TEXCOORD;
 };
 
+struct PointLight {
+    float3 position;
+    float radius;
+    float3 color;
+    float intensity;
+};
+
 // Читаем наш новый контракт!
 cbuffer LightParams : register(b1) {
     float4 cameraPos;
@@ -12,9 +19,14 @@ cbuffer LightParams : register(b1) {
     uint normalTexIdx;
     uint emissiveAoTexIdx;
     uint worldPosTexIdx;
+    uint velocityTexIdx;
+    uint viewMode;
+    uint pointLightsBufferIdx;
+    uint pointLightCount;
 };
 
 Texture2D bindlessTextures[] : register(t0, space0);
+StructuredBuffer<PointLight> bindlessPointLights[] : register(t0, space1);
 SamplerState texSampler      : register(s0);
 
 // Генерируем полноэкранный треугольник из воздуха
@@ -95,9 +107,69 @@ float4 PSMain(VSOutput input) : SV_Target {
         Lo += (kD * albedo / PI + specular) * radiance * NdotL;
     }
 
+    // --- 2. POINT LIGHTS ---
+    for (uint i = 0; i < pointLightCount; ++i) {
+        PointLight light = bindlessPointLights[pointLightsBufferIdx][i];
+
+        // Вектор от пикселя до источника света
+        float3 L_pl = light.position - worldPos.xyz;
+        float distance = length(L_pl);
+        
+        // Ранний выход (оптимизация)
+        if (distance > light.radius) continue;
+
+        L_pl = normalize(L_pl);
+        float3 H_pl = normalize(V + L_pl);
+
+        // Мягкое затухание (Falloff) по закону обратных квадратов
+        float distanceSquare = distance * distance;
+        float radiusSquare = light.radius * light.radius;
+        float window = saturate(1.0 - (distanceSquare * distanceSquare) / (radiusSquare * radiusSquare));
+        float falloff = (window * window) / (distanceSquare + 0.0001); 
+
+        float3 radiance = light.color * light.intensity * falloff;
+
+        // PBR расчет для текущей лампы
+        float NdotL_pl = max(dot(N, L_pl), 0.0);
+        if (NdotL_pl > 0.0) {
+            float NDF = DistributionGGX(N, H_pl, roughness);
+            float G   = GeometrySmith(N, V, L_pl, roughness);      
+            float3 F  = fresnelSchlick(max(dot(H_pl, V), 0.0), F0);
+
+            float3 numerator    = NDF * G * F;
+            float denominator = 4.0 * max(dot(N, V), 0.0) * NdotL_pl + 0.0001;
+            float3 specular = numerator / denominator;
+
+            float3 kD = (float3(1.0, 1.0, 1.0) - F) * (1.0 - metallic);
+            
+            // Плюсуем свет этой лампы в общий аккумулятор (Lo)
+            Lo += (kD * albedo / PI + specular) * radiance * NdotL_pl;
+        }
+    }
+
     // 4. Финализируем пиксель (Ambient + Свет + Свечение)
     float3 ambient = float3(0.03, 0.03, 0.03) * albedo * ao;
     float3 color = ambient + Lo + emissive;
+
+    // === ДЕБАГ РЕЖИМЫ (g_viewMode) ===
+    
+    // Режим 4: Final Lighting (самый частый, ставим первым для производительности)
+    if (viewMode == 4) return float4(color, 1.0);
+
+    // Режим 0: Albedo (Базовый цвет)
+    if (viewMode == 0) return float4(albedo, 1.0);
+
+    // Режим 1: Normals (Сдвигаем из [-1, 1] в [0, 1] для красивой RGB картинки)
+    if (viewMode == 1) return float4(N * 0.5 + 0.5, 1.0);
+
+    // Режим 2: Emissive / AO (Свечение в RGB, AO в Альфе/Яркости)
+    if (viewMode == 2) return float4(emissive + float3(ao, ao, ao) * 0.2, 1.0);
+
+    // Режим 5: Velocity (Увеличиваем векторы, чтобы глазами увидеть движение)
+    if (viewMode == 5) {
+        float2 vel = bindlessTextures[velocityTexIdx].SampleLevel(texSampler, input.uv, 0).rg;
+        return float4(abs(vel.x) * 10.0, abs(vel.y) * 10.0, 0.0, 1.0); 
+    }
 
     return float4(color, 1.0);
 }

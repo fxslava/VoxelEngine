@@ -70,12 +70,14 @@ namespace rhi {
         device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, getCpuHandle(index));
     }
 
-    void bindlessRegistry::createSrvBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index) {
+    void bindlessRegistry::createSrvBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index, uint32_t firstElement /* = 0 */) {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
         srvDesc.Format = DXGI_FORMAT_UNKNOWN;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDesc.Buffer.FirstElement = 0;
+        
+        srvDesc.Buffer.FirstElement = firstElement; 
+        
         srvDesc.Buffer.NumElements = numElements;
         srvDesc.Buffer.StructureByteStride = stride;
         srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;

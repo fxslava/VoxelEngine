@@ -88,4 +88,17 @@ namespace core {
         camera cam;
         bool isMain;
     };
+
+    struct PointLightComponent {
+        DirectX::XMFLOAT3 color = { 1.0f, 1.0f, 1.0f };
+        float intensity = 10.0f;
+        float radius = 10.0f;
+    };
+
+    struct alignas(16) PointLightGPU {
+        DirectX::XMFLOAT3 position;
+        float radius;
+        DirectX::XMFLOAT3 color;
+        float intensity;
+    };
 }

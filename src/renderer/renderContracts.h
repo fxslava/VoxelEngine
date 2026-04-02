@@ -42,6 +42,8 @@ namespace renderer {
         uint32_t worldPosTexIdx;
         uint32_t velocityTexIdx; 
         uint32_t viewMode; // Наш g_viewMode
-        uint32_t _pad[2];  // Добиваем до 16 байт
+        // --- [NEW] ДЛЯ ТОЧЕЧНОГО СВЕТА ---
+        uint32_t pointLightsBufferIdx; // Индекс StructuredBuffer'а в Bindless куче
+        uint32_t pointLightCount;      // Сколько ламп в кадре
     };
 }

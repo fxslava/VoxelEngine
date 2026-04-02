@@ -99,9 +99,5 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 ambient = float3(0.03, 0.03, 0.03) * albedo * ao;
     float3 color = ambient + Lo + emissive;
 
-    // 5. HDR Tonemapping & Gamma Correction
-    color = color / (color + float3(1.0, 1.0, 1.0));
-    color = pow(color, float3(1.0/2.2, 1.0/2.2, 1.0/2.2));
-
     return float4(color, 1.0);
 }

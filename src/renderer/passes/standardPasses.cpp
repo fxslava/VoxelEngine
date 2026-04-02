@@ -79,7 +79,7 @@ namespace renderer {
             { path, L"VSMain", L"vs_6_2", {} },
             { path, L"PSMain", L"ps_6_2", {} },
             {}, // Нет вершинных буферов (генерируем из SV_VertexID)
-            { DXGI_FORMAT_R8G8B8A8_UNORM }, // Вывод в финальный цвет
+            { DXGI_FORMAT_R16G16B16A16_FLOAT }, // Вывод в финальный цвет
             DXGI_FORMAT_UNKNOWN // Отключаем Depth
         );
     }
@@ -104,7 +104,7 @@ namespace renderer {
                 data.velocity = builder.getTexture("GBuffer_Velocity");
 
                 // Создаем текстуру для финальной картинки
-                textureDesc finalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0,0,0,1);
+                textureDesc finalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
                 data.finalColor = builder.createTexture("SceneColor", finalDesc);
 
                 builder.read(data.albedo);
@@ -170,7 +170,7 @@ namespace renderer {
                 std::string readName  = "TAA_History_" + std::to_string(1 - ctx.frameIndex);
                 std::string writeName = "TAA_History_" + std::to_string(ctx.frameIndex);
 
-                textureDesc desc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0,0,0,0);
+                textureDesc desc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,0);
                 desc.allowUAV = true;
 
                 data.historyRead  = builder.createPersistentTexture(readName, desc);
@@ -216,25 +216,57 @@ namespace renderer {
         return g_taaEnabled.asBool();
     }
 
-    // === OUTPUT PASS (COPY + UI + PRESENT) ===
+    // === OUTPUT PASS (TONEMAP + UI + PRESENT) ===
+    void OutputPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+        globalRootSignature = globalRS;
+        std::wstring path = core::getAssetFullPath(L"shaders/postprocess.hlsl");
+
+        // Пишем напрямую в BackBuffer (UNORM)
+        pso = pManager->getGraphicsPSO("TonemapPSO",
+            { path, L"VSMain", L"vs_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", {} },
+            {}, 
+            { DXGI_FORMAT_R8G8B8A8_UNORM }, 
+            DXGI_FORMAT_UNKNOWN
+        );
+    }
+
     void OutputPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         
-        struct CopyData { rgResourceHandle src, dst; };
-        graph.addPass<CopyData>("Debug_Copy_Pass",
-            [&](rgBuilder& builder, CopyData& data) {
-
+        struct TonemapData { rgResourceHandle srcHDR, dstLDR; };
+        
+        // 1. TONEMAPPING PASS
+        graph.addPass<TonemapData>("Tonemap_Pass",
+            [&](rgBuilder& builder, TonemapData& data) {
+                // Если TAA включен — читаем его историю. Иначе — сырой свет.
                 std::string srcName = g_taaEnabled.asBool() ? 
                     "TAA_History_" + std::to_string(ctx.frameIndex) : 
                     "SceneColor";
 
-                data.src = builder.getTexture(srcName);
-                data.dst = builder.importResource("BackBuffer", ctx.currentBackBuffer, D3D12_RESOURCE_STATE_PRESENT);
+                data.srcHDR = builder.getTexture(srcName);
+                // Импортируем BackBuffer как Render Target
+                data.dstLDR = builder.importResource("BackBuffer", ctx.currentBackBuffer, D3D12_RESOURCE_STATE_PRESENT);
                 
-                builder.readCopySrc(data.src);
-                builder.writeCopyDest(data.dst);
+                builder.read(data.srcHDR);
+                builder.writeRenderTarget(data.dstLDR);
             },
-            [=](const CopyData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
-                cmdList.getGraphicsCommandList()->CopyResource(rgCtx.getResource(data.dst)->getNative(), rgCtx.getResource(data.src)->getNative());
+            [this, ctx](const TonemapData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+                cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
+                cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
+
+                // Биндим BackBuffer
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv = ctx.currentRtv;
+                cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                
+                cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                cmdList.setPipelineState(pso.Get());
+
+                PushConstants constants = {};
+                constants.vbIdx = rgCtx.getSrv(data.srcHDR).index;
+                cmdList.pushGraphicsConstants(constants);
+
+                // Рисуем 1 треугольник (3 вершины) на весь экран
+                cmdList.drawInstanced(3, 1, 0, 0);
             }
         );
 

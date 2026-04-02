@@ -11,6 +11,7 @@ namespace renderer {
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
         bool isDepthStencil = false;
+        bool allowUAV = false;
 
         bool operator==(const textureDesc& other) const {
             return width == other.width &&

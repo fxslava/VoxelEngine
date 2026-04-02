@@ -11,6 +11,17 @@ namespace renderer {
         rtManager = manager;
     }
 
+    rgResourceHandle renderGraph::BuilderImpl::createPersistentTexture(const std::string& name, const textureDesc& desc) {
+        managedRenderTarget target = graph->rtManager->getPersistentTarget(desc, name);
+        rgResourceHandle handle = importResource(name, target.texture, target.texture->getState());
+        
+        graph->resources[handle.id].rtvHandle = target.rtv;
+        graph->resources[handle.id].srvHandle = target.srv;
+        graph->resources[handle.id].uavHandle = target.uav;
+
+        return handle;
+    }
+
     rgResourceHandle renderGraph::BuilderImpl::createTexture(const std::string& name, const textureDesc& desc) {
         uint32_t id = static_cast<uint32_t>(graph->resources.size());
         VirtualResource res;

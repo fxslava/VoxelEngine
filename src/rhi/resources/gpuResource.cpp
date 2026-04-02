@@ -27,6 +27,8 @@ namespace rhi {
     bool gpuResource::isValid() const { return resource != nullptr; }
 
     void gpuResource::setName(const std::string& name) {
+        resourceName = name;
+
         if (resource) {
             std::wstring wName = core::stringToWstring(name);
             resource->SetName(wName.c_str());

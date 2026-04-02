@@ -19,6 +19,8 @@ cbuffer SceneData : register(b1) {
     matrix view;
     matrix proj;
     matrix mvp;
+    matrix prevMvp;
+    float2 jitter;
 };
 
 // b2: PBR Material Data
@@ -53,6 +55,8 @@ struct PSInput {
     float4 color    : COLOR;
     float2 uv       : TEXCOORD;
     float3 normal   : NORMAL;
+    float4 currPos  : CURR_POS; 
+    float4 prevPos  : PREV_POS;
 };
 
 // ==========================================
@@ -65,6 +69,9 @@ PSInput VSMain_IA(VSInput input) {
     output.normal = normalize(mul(input.normal, (float3x3)model));
     output.color = input.color;
     output.uv = input.uv;
+    output.currPos = output.position;
+    output.prevPos = mul(float4(input.position, 1.0f), prevMvp);
+
     return output;
 }
 
@@ -76,6 +83,8 @@ PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
     output.normal = normalize(mul(v.normal, (float3x3)model));
     output.color = v.color;
     output.uv = v.uv;
+    output.currPos = output.position;
+    output.prevPos = mul(float4(v.position, 1.0f), prevMvp);
     return output;
 }
 
@@ -87,6 +96,7 @@ struct GBufferOutput {
     float4 NormalRoughness : SV_Target1; 
     float4 EmissiveAO      : SV_Target2;
     float4 WorldPos        : SV_Target3;
+    float2 Velocity        : SV_Target4;
 };
 
 GBufferOutput PSMain(PSInput input) {
@@ -135,6 +145,13 @@ GBufferOutput PSMain(PSInput input) {
     output.NormalRoughness = float4(N * 0.5f + 0.5f, r);
     output.EmissiveAO = float4(emissive, ao);
     output.WorldPos = float4(input.worldPos, 1.0f);
+
+    float2 currNDC = input.currPos.xy / input.currPos.w;
+    float2 prevNDC = input.prevPos.xy / input.prevPos.w;
+    currNDC -= jitter;
+    float2 velocity = (currNDC - prevNDC) * 0.5f;
+    velocity.y = -velocity.y;
+    output.Velocity = velocity;
     
     return output;
 }

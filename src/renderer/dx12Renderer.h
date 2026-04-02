@@ -52,6 +52,10 @@ namespace renderer {
         D3D12_VIEWPORT viewport;
         D3D12_RECT scissorRect;
 
+        DirectX::XMMATRIX prevViewMatrix = DirectX::XMMatrixIdentity();
+        DirectX::XMMATRIX prevProjMatrix = DirectX::XMMatrixIdentity();
+        uint64_t absoluteFrameCount = 0;
+
         void initImGui(HWND hwnd);
 
     public:

@@ -24,6 +24,9 @@ namespace renderer {
         DirectX::XMMATRIX view;
         DirectX::XMMATRIX proj;
         DirectX::XMMATRIX mvp;
+        DirectX::XMMATRIX prevMvp; // Матрица объекта в прошлом кадре
+        DirectX::XMFLOAT2 jitter;  // Сдвиг камеры (в UV координатах: -1..1)
+        DirectX::XMFLOAT2 _pad;    // Выравнивание до 16 байт
     };
 
     // ==========================================
@@ -37,5 +40,8 @@ namespace renderer {
         uint32_t normalTexIdx;
         uint32_t emissiveAoTexIdx;
         uint32_t worldPosTexIdx;
+        uint32_t velocityTexIdx; 
+        uint32_t viewMode; // Наш g_viewMode
+        uint32_t _pad[2];  // Добиваем до 16 байт
     };
 }

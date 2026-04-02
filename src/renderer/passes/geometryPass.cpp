@@ -26,7 +26,8 @@ namespace renderer {
             DXGI_FORMAT_R8G8B8A8_UNORM,    // Albedo
             DXGI_FORMAT_R8G8B8A8_UNORM,    // Normal
             DXGI_FORMAT_R8G8B8A8_UNORM,    // Emissive+AO
-            DXGI_FORMAT_R32G32B32A32_FLOAT // WorldPos
+            DXGI_FORMAT_R32G32B32A32_FLOAT,// WorldPos
+            DXGI_FORMAT_R16G16_FLOAT       // Velocity
         };
 
         classicPSO = pManager->getGraphicsPSO(
@@ -54,6 +55,7 @@ namespace renderer {
             rgResourceHandle normal; 
             rgResourceHandle emissiveAO;
             rgResourceHandle worldPos;
+            rgResourceHandle velocity;
             rgResourceHandle tessellatedVerts; 
         };
         
@@ -63,16 +65,19 @@ namespace renderer {
                 textureDesc normalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
                 textureDesc emissiveDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
                 textureDesc worldPosDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R32G32B32A32_FLOAT, 0.0f, 0.0f, 0.0f, 1.0f);
+                textureDesc velDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R16G16_FLOAT, 0.0f, 0.0f, 0.0f, 0.0f);
 
                 data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);
                 data.normal = builder.createTexture("GBuffer_Normal", normalDesc);
                 data.emissiveAO = builder.createTexture("GBuffer_Emissive", emissiveDesc);
                 data.worldPos = builder.createTexture("GBuffer_WorldPos", worldPosDesc);
+                data.velocity = builder.createTexture("GBuffer_Velocity", velDesc);
                 
                 builder.writeRenderTarget(data.albedo);
                 builder.writeRenderTarget(data.normal);
                 builder.writeRenderTarget(data.emissiveAO);
                 builder.writeRenderTarget(data.worldPos);
+                builder.writeRenderTarget(data.velocity);
                 
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
                 builder.readCompute(data.tessellatedVerts); 
@@ -88,18 +93,21 @@ namespace renderer {
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = rgCtx.getRtv(data.normal);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvEmissive = rgCtx.getRtv(data.emissiveAO);
                 D3D12_CPU_DESCRIPTOR_HANDLE rtvWorldPos = rgCtx.getRtv(data.worldPos);
+                D3D12_CPU_DESCRIPTOR_HANDLE rtvVelocity = rgCtx.getRtv(data.velocity);
 
-                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal, rtvEmissive, rtvWorldPos };
+                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal, rtvEmissive, rtvWorldPos, rtvVelocity };
                 descriptorHandle dsvHandle = ctx.device->getDsvHandle();
                 
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(4, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
+                cmdList.getGraphicsCommandList()->OMSetRenderTargets(5, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
 
                 const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
                 const float clearZero[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                const float clearVelocity[] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvAlbedo, clearColor, 0, nullptr);
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvNormal, clearZero, 0, nullptr);
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvEmissive, clearZero, 0, nullptr);
                 cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvWorldPos, clearZero, 0, nullptr);
+                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvVelocity, clearVelocity, 0, nullptr);
                 cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -108,6 +116,11 @@ namespace renderer {
                 
                 PushConstants constants;
                 constants.chunkId = 0; constants.materialId = 0; constants.extraData = 0;
+                static int frameNum = 0;
+                DirectX::XMFLOAT2 jitter = core::getJitter(ctx.absoluteFrameCount, ctx.screenWidth, ctx.screenHeight);
+                DirectX::XMMATRIX jitteredProj = ctx.projMatrix;
+                jitteredProj.r[2].m128_f32[0] += jitter.x; 
+                jitteredProj.r[2].m128_f32[1] += jitter.y;
 
                 // --- CLASSIC IA ---
                 cmdList.setPipelineState(classicPSO.Get());
@@ -120,10 +133,14 @@ namespace renderer {
 
                     // 1. Формируем системные данные (Чистая C++ структура)
                     SceneData sceneData;
-                    sceneData.model = DirectX::XMMatrixTranspose(tf.getMatrix());
+                    sceneData.model = DirectX::XMMatrixTranspose(tf.currentMatrix);
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
-                    sceneData.proj  = DirectX::XMMatrixTranspose(ctx.projMatrix);
-                    sceneData.mvp   = DirectX::XMMatrixTranspose(tf.getMatrix() * ctx.viewMatrix * ctx.projMatrix);
+                    sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
+                    sceneData.mvp   = DirectX::XMMatrixTranspose(tf.currentMatrix * ctx.viewMatrix * jitteredProj);
+
+                    // [NEW] Считаем матрицу прошлого кадра (БЕЗ Jitter-а прошлого кадра, для стабильности!)
+                    sceneData.prevMvp = DirectX::XMMatrixTranspose(tf.previousMatrix * ctx.prevViewMatrix * ctx.prevProjMatrix);
+                    sceneData.jitter  = jitter;
 
                     // [МАГИЯ ЗДЕСЬ] Делегируем всю низкоуровневую грязь контексту!
                     ctx.bindSceneData(cmdList, sceneData);
@@ -150,10 +167,14 @@ namespace renderer {
                     auto& mat = view.get<core::MaterialComponent>(entity);
 
                     SceneData sceneData;
-                    sceneData.model = DirectX::XMMatrixTranspose(tf.getMatrix());
+                    sceneData.model = DirectX::XMMatrixTranspose(tf.currentMatrix);
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
-                    sceneData.proj  = DirectX::XMMatrixTranspose(ctx.projMatrix);
-                    sceneData.mvp   = DirectX::XMMatrixTranspose(tf.getMatrix() * ctx.viewMatrix * ctx.projMatrix);
+                    sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
+                    sceneData.mvp   = DirectX::XMMatrixTranspose(tf.currentMatrix * ctx.viewMatrix * jitteredProj);
+
+                    // [NEW] Считаем матрицу прошлого кадра (БЕЗ Jitter-а прошлого кадра, для стабильности!)
+                    sceneData.prevMvp = DirectX::XMMatrixTranspose(tf.previousMatrix * ctx.prevViewMatrix * ctx.prevProjMatrix);
+                    sceneData.jitter  = jitter;
 
                     // [И СНОВА МАГИЯ]
                     ctx.bindSceneData(cmdList, sceneData);

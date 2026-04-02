@@ -9,7 +9,7 @@
 
 
 static core::DebugVariable g_viewMode("r_viewMode", 
-    core::EnumData{ 0, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting" } }, 
+    core::EnumData{ 0, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } }, 
     "Select render target to display"
 );
 
@@ -84,7 +84,11 @@ namespace renderer {
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         struct LightGraphData {
-            rgResourceHandle albedo, normal, emissive, worldPos;
+            rgResourceHandle albedo;
+            rgResourceHandle normal;
+            rgResourceHandle emissive;
+            rgResourceHandle worldPos;
+            rgResourceHandle velocity;
             rgResourceHandle finalColor;
         };
 
@@ -95,6 +99,7 @@ namespace renderer {
                 data.normal = builder.getTexture("GBuffer_Normal");
                 data.emissive = builder.getTexture("GBuffer_Emissive");
                 data.worldPos = builder.getTexture("GBuffer_WorldPos");
+                data.velocity = builder.getTexture("GBuffer_Velocity");
 
                 // Создаем текстуру для финальной картинки
                 textureDesc finalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0,0,0,1);
@@ -104,6 +109,7 @@ namespace renderer {
                 builder.read(data.normal);
                 builder.read(data.emissive);
                 builder.read(data.worldPos);
+                builder.read(data.velocity);
                 
                 builder.writeRenderTarget(data.finalColor);
             },
@@ -132,10 +138,74 @@ namespace renderer {
                 lightData.normalTexIdx = rgCtx.getSrv(data.normal).index;
                 lightData.emissiveAoTexIdx = rgCtx.getSrv(data.emissive).index;
                 lightData.worldPosTexIdx = rgCtx.getSrv(data.worldPos).index;
+                lightData.velocityTexIdx = rgCtx.getSrv(data.velocity).index;
+                lightData.viewMode = g_viewMode.asEnum();
 
                 // Биндим и рисуем!
                 ctx.bindSceneData(cmdList, lightData); 
                 cmdList.drawInstanced(3, 1, 0, 0); 
+            }
+        );
+    }
+
+    // === TAA PASS ===
+    void TAAPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+        globalRootSignature = globalRS;
+        std::wstring path = core::getAssetFullPath(L"shaders/taa.hlsl");
+        pso = pManager->getComputePSO("TAAPSO", { path, L"CSMain", L"cs_6_2", {} });
+    }
+
+    void TAAPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+        struct TAAData {
+            rgResourceHandle sceneColor;
+            rgResourceHandle velocity;
+            rgResourceHandle historyRead;
+            rgResourceHandle historyWrite;
+        };
+
+        graph.addPass<TAAData>("TAA_Pass",
+            [&](rgBuilder& builder, TAAData& data) {
+                std::string readName  = "TAA_History_" + std::to_string(1 - ctx.frameIndex);
+                std::string writeName = "TAA_History_" + std::to_string(ctx.frameIndex);
+
+                textureDesc desc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0,0,0,0);
+                desc.allowUAV = true;
+
+                data.historyRead  = builder.createPersistentTexture(readName, desc);
+                data.historyWrite = builder.createPersistentTexture(writeName, desc);
+                
+                data.sceneColor = builder.getTexture("SceneColor");
+                data.velocity = builder.getTexture("GBuffer_Velocity");
+
+                builder.readCompute(data.sceneColor);
+                builder.readCompute(data.velocity);
+                builder.readCompute(data.historyRead);
+                builder.writeCompute(data.historyWrite);
+            },
+            [this, ctx](const TAAData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+                cmdList.setPipelineState(pso.Get());
+                cmdList.setComputeRootSignature(globalRootSignature);
+                cmdList.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
+
+                struct TAAParams {
+                    uint32_t colorIdx;
+                    uint32_t velocityIdx;
+                    uint32_t historyIdx;
+                    uint32_t outputIdx;
+                } params;
+
+                params.colorIdx    = rgCtx.getSrv(data.sceneColor).index;
+                params.velocityIdx = rgCtx.getSrv(data.velocity).index;
+                params.historyIdx  = rgCtx.getSrv(data.historyRead).index;
+                params.outputIdx   = rgCtx.getUav(data.historyWrite).index;
+
+                // Используем Push Constants для передачи индексов в шейдер
+                cmdList.getGraphicsCommandList()->SetComputeRoot32BitConstants(0, sizeof(TAAParams) / 4, &params, 0);
+
+                // Dispatch: делим экран на группы 8x8 пикселей
+                UINT groupsX = (ctx.screenWidth + 7) / 8;
+                UINT groupsY = (ctx.screenHeight + 7) / 8;
+                cmdList.dispatch(groupsX, groupsY, 1);
             }
         );
     }
@@ -146,22 +216,8 @@ namespace renderer {
         struct CopyData { rgResourceHandle src, dst; };
         graph.addPass<CopyData>("Debug_Copy_Pass",
             [&](rgBuilder& builder, CopyData& data) {
-                
-                // [UPDATED] Выбираем текстуру на основе нашего Enum
-                std::string srcName;
-                int mode = g_viewMode.asEnum();
-                
-                if (mode == 1) {
-                    srcName = "GBuffer_Normal";
-                } else if (mode == 2) {
-                    srcName = "GBuffer_Emissive";
-                } else if (mode == 4) {
-                    srcName = "SceneColor"; // <--- ВОТ ОНО! Показываем наш новый Lighting Pass
-                } else {
-                    srcName = "GBuffer_Albedo"; // По умолчанию (0)
-                }
-
-                data.src = builder.getTexture(srcName);
+                std::string finalName = "TAA_History_" + std::to_string(ctx.frameIndex);
+                data.src = builder.getTexture(finalName);
                 data.dst = builder.importResource("BackBuffer", ctx.currentBackBuffer, D3D12_RESOURCE_STATE_PRESENT);
                 
                 builder.readCopySrc(data.src);

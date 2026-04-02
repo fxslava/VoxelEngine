@@ -80,6 +80,7 @@ namespace renderer {
             renderGraph* graph;
         public:
             BuilderImpl(renderGraph* g) : graph(g) {}
+            rgResourceHandle createPersistentTexture(const std::string& name, const textureDesc& desc) override;
             rgResourceHandle createTexture(const std::string& name, const textureDesc& desc) override;
             rgResourceHandle createBuffer(const std::string& name, const bufferDesc& desc) override;
             rgResourceHandle importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) override;

@@ -61,6 +61,15 @@ namespace rhi {
         device->CreateShaderResourceView(resource, &srvDesc, getCpuHandle(index));
     }
 
+    void bindlessRegistry::createUavTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+        uavDesc.Format = format;
+        uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        uavDesc.Texture2D.MipSlice = 0;
+        uavDesc.Texture2D.PlaneSlice = 0;
+        device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, getCpuHandle(index));
+    }
+
     void bindlessRegistry::createSrvBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index) {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
         srvDesc.Format = DXGI_FORMAT_UNKNOWN;

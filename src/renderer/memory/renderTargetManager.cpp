@@ -2,35 +2,7 @@
 
 namespace renderer {
 
-    void renderTargetManager::initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, bindlessRegistry* bindlessReg) {
-        device = dev;
-        rtvHeap = rtvAllocator;
-        registry = bindlessReg;
-    }
-
-    void renderTargetManager::destroy() {
-        for (auto& pt : texturePool) {
-            if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
-            if (pt.srv.isValid()) registry->free(pt.srv);
-        }
-        texturePool.clear(); 
-
-        for (auto& pb : bufferPool) {
-            if (pb.srv.isValid()) registry->free(pb.srv);
-            if (pb.uav.isValid()) registry->free(pb.uav);
-        }
-        bufferPool.clear();
-    }
-
-    managedRenderTarget renderTargetManager::acquire(const textureDesc& desc, const std::string& name) {
-        for (auto& pt : texturePool) {
-            if (pt.isFree && pt.desc == desc) {
-                pt.isFree = false;
-                pt.texture->setName(name);
-                return { pt.texture.get(), pt.rtv, pt.srv }; 
-            }
-        }
-
+    renderTargetManager::PooledTexture renderTargetManager::createTextureInternal(const textureDesc& desc, const std::string& name) {
         PooledTexture newPt;
         newPt.texture = std::make_unique<gpuTexture>();
         newPt.desc = desc;
@@ -39,12 +11,16 @@ namespace renderer {
         D3D12_CLEAR_VALUE clearVal = {};
         clearVal.Format = desc.format;
 
+        D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+        if (!desc.isDepthStencil) flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (desc.allowUAV) flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
         if (!desc.isDepthStencil) {
             std::copy(std::begin(desc.clearColor), std::end(desc.clearColor), clearVal.Color);
             newPt.texture->createTexture2D(
                 device->getAllocator(), desc.width, desc.height, 
                 desc.format, D3D12_RESOURCE_STATE_COMMON, 
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, &clearVal
+                flags, &clearVal
             );
         }
         
@@ -61,12 +37,79 @@ namespace renderer {
         if (registry && !desc.isDepthStencil) {
             newPt.srv = registry->allocate();
             registry->createSrvTexture2D(device->getNativeDevice(), newPt.texture->getNative(), desc.format, newPt.srv);
+            
+            if (desc.allowUAV) {
+                newPt.uav = registry->allocate();
+                registry->createUavTexture2D(device->getNativeDevice(), newPt.texture->getNative(), desc.format, newPt.uav);
+            }
         }
         
-        managedRenderTarget result = { newPt.texture.get(), newPt.rtv, newPt.srv };
+        return newPt;
+    }
+
+    void renderTargetManager::initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, bindlessRegistry* bindlessReg) {
+        device = dev;
+        rtvHeap = rtvAllocator;
+        registry = bindlessReg;
+    }
+
+    void renderTargetManager::destroy() {
+        for (auto& pt : texturePool) {
+            if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
+            if (pt.srv.isValid()) registry->free(pt.srv);
+            if (pt.uav.isValid()) registry->free(pt.uav);
+        }
+        texturePool.clear(); 
+
+        for (auto& pb : bufferPool) {
+            if (pb.srv.isValid()) registry->free(pb.srv);
+            if (pb.uav.isValid()) registry->free(pb.uav);
+        }
+        bufferPool.clear();
+    }
+
+    managedRenderTarget renderTargetManager::acquire(const textureDesc& desc, const std::string& name) {
+        for (auto& pt : texturePool) {
+            if (pt.isFree && !pt.isPersistent && pt.desc == desc) {
+                pt.isFree = false;
+                pt.texture->setName(name);
+                return { pt.texture.get(), pt.rtv, pt.srv, pt.uav }; 
+            }
+        }
+
+        PooledTexture newPt = createTextureInternal(desc, name);
+        managedRenderTarget result = { newPt.texture.get(), newPt.rtv, newPt.srv, newPt.uav };
         texturePool.push_back(std::move(newPt));
         
         return result;
+    }
+
+    managedRenderTarget renderTargetManager::getPersistentTarget(const textureDesc& desc, const std::string& name) {
+        for (auto& pt : texturePool) {
+            if (pt.isPersistent && pt.texture->getName() == name) {
+                return { pt.texture.get(), pt.rtv, pt.srv, pt.uav };
+            }
+        }
+
+        PooledTexture newPt = createTextureInternal(desc, name);
+        newPt.isPersistent = true;
+        
+        managedRenderTarget result = { newPt.texture.get(), newPt.rtv, newPt.srv, newPt.uav };
+        texturePool.push_back(std::move(newPt));
+        
+        return result;
+    }
+
+    void renderTargetManager::clearPersistent() {
+        texturePool.erase(std::remove_if(texturePool.begin(), texturePool.end(), [&](PooledTexture& pt) {
+            if (pt.isPersistent) {
+                if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
+                if (pt.srv.isValid()) registry->free(pt.srv);
+                if (pt.uav.isValid()) registry->free(pt.uav);
+                return true; 
+            }
+            return false;
+        }), texturePool.end());
     }
 
     void renderTargetManager::release(gpuTexture* texture) {
@@ -136,9 +179,10 @@ namespace renderer {
 
     void renderTargetManager::garbageCollect(uint64_t currentFrame, uint64_t maxUnusedFrames) {
         texturePool.erase(std::remove_if(texturePool.begin(), texturePool.end(), [&](PooledTexture& pt) {
-            if (pt.isFree && (currentFrame - pt.lastUsedFrame > maxUnusedFrames)) {
+            if (pt.isFree && !pt.isPersistent && (currentFrame - pt.lastUsedFrame > maxUnusedFrames)) {
                 if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
                 if (pt.srv.isValid()) registry->free(pt.srv);
+                if (pt.uav.isValid()) registry->free(pt.uav);
                 return true; 
             }
             return false;

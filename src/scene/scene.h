@@ -188,6 +188,11 @@ namespace core {
                 hMat.setTexture(PBR_EMISSIVE_TEX, helmetEmissiveHandle->textureIndex.load());
                 helmetEmissiveHandle.reset();
             }
+
+            auto view = registry.view<transform>();
+            for (auto entity : view) {
+                registry.get<transform>(entity).updateHistory();
+            }
         }
     };
 }

@@ -13,6 +13,7 @@ namespace renderer {
     public:
         virtual ~rgBuilder() = default;
 
+        virtual rgResourceHandle createPersistentTexture(const std::string& name, const textureDesc& desc) = 0;
         virtual rgResourceHandle createTexture(const std::string& name, const textureDesc& desc) = 0;
         virtual rgResourceHandle createBuffer(const std::string& name, const bufferDesc& desc) = 0;
         virtual rgResourceHandle importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) = 0;

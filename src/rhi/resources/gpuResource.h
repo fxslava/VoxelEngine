@@ -14,6 +14,7 @@ namespace rhi {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;
         D3D12_RESOURCE_STATES currentState;
+        std::string resourceName;
 
     public:
         gpuResource() : currentState(D3D12_RESOURCE_STATE_COMMON) {}
@@ -32,6 +33,7 @@ namespace rhi {
         
         bool isValid() const;
         void setName(const std::string& name);
+        std::string getName() { return resourceName; }
     };
 
     // =========================================

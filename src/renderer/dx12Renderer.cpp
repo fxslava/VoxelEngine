@@ -152,9 +152,17 @@ namespace renderer {
         ctx.device = &device;
         ctx.dynamicBuffers = &dynamicBuffers;
         ctx.registry = &registry;
+        
+        // Текущие матрицы
         ctx.viewMatrix = viewMat;
         ctx.projMatrix = projMat;
+        
+        // [NEW] Матрицы из прошлого кадра
+        ctx.prevViewMatrix = this->prevViewMatrix;
+        ctx.prevProjMatrix = this->prevProjMatrix;
+        
         ctx.frameIndex = frameIndex;
+        ctx.absoluteFrameCount = this->absoluteFrameCount++; // Используем поле класса
         ctx.screenWidth = viewport.Width;
         ctx.screenHeight = viewport.Height;
         ctx.currentBackBuffer = &renderTargets[frameIndex];
@@ -180,6 +188,9 @@ namespace renderer {
         
         frameGraph.clear();
         rtManager.garbageCollect(frameIndex);
+
+        this->prevViewMatrix = viewMat;
+        this->prevProjMatrix = projMat;
 
         bool presentResult = device.present();
         if (isCaptureRequested) device.endCapture();

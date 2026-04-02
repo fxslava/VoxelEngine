@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl.h>
@@ -44,6 +44,31 @@ namespace core {
         std::wstring exePath(path);
         size_t lastSlash = exePath.find_last_of(L"\\/");
         return exePath.substr(0, lastSlash + 1) + assetName;
+    }
+
+    // Генерация последовательности Халтона
+    inline float halton(uint32_t index, uint32_t base) {
+        float f = 1.0f;
+        float r = 0.0f;
+        while (index > 0) {
+            f /= static_cast<float>(base);
+            r += f * static_cast<float>(index % base);
+            index /= base;
+        }
+        return r;
+    }
+
+    // Получаем Jitter для текущего кадра (обычно используют 16 фаз для TAA)
+    inline DirectX::XMFLOAT2 getJitter(uint64_t frameIndex, uint32_t screenWidth, uint32_t screenHeight) {
+        // Берем индекс от 1 до 16
+        uint32_t index = (frameIndex % 16) + 1; 
+
+        // Халтон (база 2 и 3) дает значения от 0 до 1. 
+        // Смещаем их в -0.5 .. 0.5 и делим на разрешение экрана
+        float jitterX = (halton(index, 2) - 0.5f) / static_cast<float>(screenWidth);
+        float jitterY = (halton(index, 3) - 0.5f) / static_cast<float>(screenHeight);
+
+        return { jitterX * 2.0f, jitterY * 2.0f }; // Умножаем на 2.0, так как NDC пространство от -1 до 1
     }
 }
 

@@ -10,6 +10,7 @@ namespace renderer {
             passes.push_back(std::make_unique<ComputeTessellationPass>());
             passes.push_back(std::make_unique<GeometryPass>());
             passes.push_back(std::make_unique<LightingPass>());
+            passes.push_back(std::make_unique<TAAPass>());
             passes.push_back(std::make_unique<OutputPass>());
         }
     };

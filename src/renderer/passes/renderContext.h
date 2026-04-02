@@ -15,8 +15,12 @@ namespace renderer {
         
         DirectX::XMMATRIX viewMatrix;
         DirectX::XMMATRIX projMatrix;
+
+        DirectX::XMMATRIX prevViewMatrix = DirectX::XMMatrixIdentity();
+        DirectX::XMMATRIX prevProjMatrix = DirectX::XMMatrixIdentity();
         
         uint32_t frameIndex;
+        uint64_t absoluteFrameCount;
         uint32_t screenWidth;
         uint32_t screenHeight;
 

@@ -29,7 +29,8 @@ namespace renderer {
 
         template<typename T>
         inline void bindSceneData(rhi::d3d12CommandList& cmdList, const T& data) const {
-            rhi::dynamicAllocation alloc = dynamicBuffers->allocate(frameIndex, sizeof(T));
+            uint32_t alignedSize = (sizeof(T) + 255) & ~255;
+            rhi::dynamicAllocation alloc = dynamicBuffers->allocate(frameIndex, alignedSize);
             memcpy(alloc.cpuAddress, &data, sizeof(T));
             cmdList.bindGraphicsSceneData(alloc.gpuAddress);
         }

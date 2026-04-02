@@ -144,7 +144,6 @@ namespace renderer {
                 }
 
                 // === 2. ЗАЛИВАЕМ В DYNAMIC BUFFER (Upload Heap) ===
-                uint32_t pointLightSrvIndex = 0; // 0 - дефолтный (пустой) индекс
                 if (!pointLights.empty()) {
                     size_t dataSize = pointLights.size() * sizeof(core::PointLightGPU);
                     
@@ -188,7 +187,7 @@ namespace renderer {
                 lightData.viewMode = g_viewMode.asEnum();
 
                 // [NEW] Данные массива Point Lights
-                lightData.pointLightsBufferIdx = pointLightSrvIndex;
+                lightData.pointLightsBufferIdx = pointLightsSrv.index;
                 lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
 
                 // Биндим и рисуем полноэкранный треугольник!

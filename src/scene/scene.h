@@ -48,6 +48,14 @@ namespace core {
 
         EngineContext* engine = nullptr;
 
+        entt::entity createPointLight(const DirectX::XMFLOAT3& pos, const DirectX::XMFLOAT3& color, float intensity, float radius) {
+            auto entity = registry.create();
+            // Свету тоже нужен transform, чтобы мы могли позже его двигать или анимировать!
+            registry.emplace<transform>(entity, transform{ pos, {0,0,0}, {1,1,1} });
+            registry.emplace<PointLightComponent>(entity, PointLightComponent{ color, intensity, radius });
+            return entity;
+        }
+
     public:
         void init(EngineContext* ctx) override {
             engine = ctx;
@@ -120,6 +128,22 @@ namespace core {
             helmetMRHandle = engine->assets->loadTextureAsync("file://assets/Default_metalRoughness.jpg"); 
             helmetAOHandle = engine->assets->loadTextureAsync("file://assets/Default_AO.jpg");
             helmetEmissiveHandle = engine->assets->loadTextureAsync("file://assets/Default_emissive.jpg");
+
+            // ==========================================
+            // ИСТОЧНИКИ СВЕТА (POINT LIGHTS)
+            // ==========================================
+            
+            // 1. Теплый оранжевый свет (слева, подсвечивает куб)
+            createPointLight({ -1.5f, 0.5f, 0.0f }, { 1.0f, 0.4f, 0.0f }, 15.0f, 5.0f);
+            
+            // 2. Холодный синий/голубой свет (справа, освещает шлем)
+            createPointLight({ 1.5f, 1.0f, -1.0f }, { 0.0f, 0.6f, 1.0f }, 25.0f, 7.0f);
+            
+            // 3. Малиновый "Киберпанк" свет (снизу между объектами)
+            createPointLight({ 0.0f, -1.0f, 0.0f }, { 1.0f, 0.0f, 0.5f }, 20.0f, 6.0f);
+            
+            // 4. Зеленый заполняющий свет (позади объектов)
+            createPointLight({ 0.0f, 1.0f, 2.5f }, { 0.0f, 1.0f, 0.2f }, 30.0f, 10.0f);
         }
 
         void update(float deltaTime) override {

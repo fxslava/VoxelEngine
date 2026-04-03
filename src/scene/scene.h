@@ -3,6 +3,7 @@
 #include "scene/components.h"
 #include "scene/transform.h"
 #include "scene/camera.h"
+#include "scene/cameraController.h"
 
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"
@@ -38,6 +39,9 @@ namespace core {
     class TestScene : public iScene {
     private:
         camera mainCamera;
+
+        std::unique_ptr<core::iCameraController> activeCameraController;
+
         entt::entity myCubeEntity;
         
         entt::entity helmetEntity;
@@ -50,6 +54,8 @@ namespace core {
 
         entt::entity mountainEntity;
         std::shared_ptr<AssetHandle> mountainMeshHandle;
+        std::shared_ptr<AssetHandle> mountainAlbedoHandle;
+        std::shared_ptr<AssetHandle> mountainNormalHandle;
         std::shared_ptr<AssetHandle> mountainHeightmapHandle;
 
         EngineContext* engine = nullptr;
@@ -68,10 +74,17 @@ namespace core {
 
             mainCamera.setPosition(0.0f, 1.5f, -3.0f);
             mainCamera.lookAt(0.0f, 0.0f, 0.0f);
-            mainCamera.setPerspective(3.141592654f / 4.0f, 1280.0f / 720.0f, 0.1f, 100.0f);
+            mainCamera.setPerspective(3.141592654f / 4.0f, 1280.0f / 720.0f, 0.1f, 10000.0f);
+
+            activeCameraController = std::make_unique<core::FreeFlyCameraController>(
+                engine, 
+                DirectX::XMFLOAT3{0.0f, 15.0f, -30.0f} // Позиция старта (подальше от горы)
+            );
+
+            activeCameraController->possess(mainCamera);
 
             auto camEntity = registry.create();
-            registry.emplace<CameraComponent>(camEntity, CameraComponent{mainCamera, true});
+            registry.emplace<CameraComponent>(camEntity, CameraComponent{mainCamera, true, true});
 
             auto fallbackTex = engine->assets->getAsset("sys://textures/fallback");
 
@@ -159,7 +172,11 @@ namespace core {
             // Генерируем 1024x1024 сетку размером 2000x2000 метров
             mountainMeshHandle = engine->assets->loadGridAsync("sys://meshes/grid_1024", 1024, 1024, 2000.0f, 2000.0f);
             // Грузим 256MB файл высот (не забудь положить mountain.r32 в папку assets!)
-            mountainHeightmapHandle = engine->assets->loadHeightmapAsync("file://assets/mountain.r32", 8193, 8193);
+            mountainHeightmapHandle = engine->assets->loadHeightmapAsync("file://assets/Mountain.r32", 8193, 8193);
+
+            mountainAlbedoHandle = engine->assets->loadTextureAsync("file://assets/Mountain_Albedo.png");
+
+            mountainNormalHandle = engine->assets->loadTextureAsync("file://assets/Mountain_Norm.png");
 
             // ==========================================
             // ИСТОЧНИКИ СВЕТА (POINT LIGHTS)
@@ -179,6 +196,21 @@ namespace core {
         }
 
         void update(float deltaTime) override {
+            if (activeCameraController) {
+                // Передаем ему камеру, которой он должен рулить в этот кадр
+                activeCameraController->update(deltaTime, mainCamera);
+                
+                // Если у тебя камера хранится как компонент в ECS (CameraComponent),
+                // то не забудь синхронизировать данные:
+                auto view = registry.view<CameraComponent>();
+                for (auto entity : view) {
+                    auto& camComp = registry.get<CameraComponent>(entity);
+                    if (camComp.isActive) {
+                        camComp.cam = mainCamera;
+                    }
+                }
+            }
+
             // --- АНИМАЦИЯ КУБА ---
             if (g_enableRotation.asBool()) {
                 auto& tf = registry.get<transform>(myCubeEntity);
@@ -229,10 +261,21 @@ namespace core {
                 mountainMeshHandle.reset();
             }
 
+            auto& mMat = registry.get<MaterialComponent>(mountainEntity);
+
             if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Ready) {
-                auto& mMat = registry.get<MaterialComponent>(mountainEntity);
                 mMat.setTexture(PBR_HEIGHT_TEX, mountainHeightmapHandle->textureIndex.load());
                 mountainHeightmapHandle.reset();
+            }
+
+            if (mountainAlbedoHandle && mountainAlbedoHandle->state == AssetState::Ready) {
+                mMat.setTexture(PBR_ALBEDO_TEX, mountainAlbedoHandle->textureIndex.load());
+                mountainAlbedoHandle.reset();
+            }
+
+            if (mountainNormalHandle && mountainNormalHandle->state == AssetState::Ready) {
+                mMat.setTexture(PBR_NORMAL_TEX, mountainNormalHandle->textureIndex.load());
+                mountainNormalHandle.reset();
             }
 
             auto& hMat = registry.get<MaterialComponent>(helmetEntity);

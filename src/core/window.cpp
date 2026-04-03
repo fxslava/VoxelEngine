@@ -1,4 +1,5 @@
 #include "core/window.h"
+#include "input/inputManager.h"
 #include <imgui.h>
 #include <iostream>
 
@@ -68,6 +69,10 @@ namespace core
             return true;
 
         window* pThis = reinterpret_cast<window*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
+
+        if (pThis && pThis->inputMgr) {
+            pThis->inputMgr->processMessage(uMsg, wParam, lParam);
+        }
 
         switch (uMsg)
         {

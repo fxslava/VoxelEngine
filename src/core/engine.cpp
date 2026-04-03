@@ -12,6 +12,9 @@ namespace core {
 
     bool Engine::initialize() {
         if (!mainWindow.initialize("DX12 Bindless Engine")) return false;
+
+        inputManager.initialize();
+        mainWindow.setInputManager(&inputManager);
         
         // 1. Поднимаем "Железо" (Device, Command Lists, SwapChain)
         renderer.initialize(mainWindow.getHandle(), mainWindow.getWidth(), mainWindow.getHeight());
@@ -32,6 +35,7 @@ namespace core {
         context.pipeline = renderer.getPipelineManager();
         context.assets = &assetManager;
         context.materials = &materialManager;
+        context.input = &inputManager;
 
         // 6. Регистрируем шаблон материала
         rhi::ShaderDesc psDesc = { core::getAssetFullPath(L"shaders/pbr.hlsl"), L"PSMain", L"ps_6_2", {} };
@@ -72,6 +76,8 @@ namespace core {
                     break;
                 }
             }
+
+            inputManager.update();
         }
     }
 }

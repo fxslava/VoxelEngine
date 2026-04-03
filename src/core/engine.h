@@ -4,6 +4,7 @@
 #include "assets/assetManager.h"
 #include "renderer/materials/materialManager.h"
 #include "scene/iScene.h"
+#include "input/inputManager.h"
 
 namespace core {
     class Engine {
@@ -11,8 +12,9 @@ namespace core {
         window mainWindow;
         renderer::dx12Renderer renderer;
         AssetManager assetManager;
-        MaterialManager materialManager; // [NEW]
-        EngineContext context;           // [NEW]
+        MaterialManager materialManager;
+        EngineContext context;
+        input::InputManager inputManager;
         std::unique_ptr<iScene> currentScene;
 
     public:

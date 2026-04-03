@@ -3,6 +3,8 @@
 #include "core/iRenderer.h"
 #include <entt/entt.hpp>
 
+namespace input { class InputManager; }
+
 namespace core
 {
     class window
@@ -13,6 +15,8 @@ namespace core
         int height;
         iRenderer* renderer;
 
+        input::InputManager* inputMgr = nullptr;
+
         entt::registry sceneRegistry;
 
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
@@ -20,6 +24,8 @@ namespace core
     public:
         window(int w, int h);
         ~window();
+
+        void setInputManager(input::InputManager* im) { inputMgr = im; }
 
         bool initialize(LPCSTR title);
         bool processMessages();

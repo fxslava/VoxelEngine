@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <DirectXMath.h>
 
 namespace core {
@@ -26,6 +26,28 @@ namespace core {
         }
 
         void setAspectRatio(float aspect) { aspectRatio = aspect; }
+
+        // ==========================================
+        // [NEW] МЕТОДЫ ЧТЕНИЯ ДЛЯ КОНТРОЛЛЕРОВ
+        // ==========================================
+        
+        DirectX::XMFLOAT3 getPosition() const { 
+            return position; 
+        }
+
+        DirectX::XMFLOAT3 getForward() const {
+            DirectX::XMVECTOR posVec = DirectX::XMLoadFloat3(&position);
+            DirectX::XMVECTOR targetVec = DirectX::XMLoadFloat3(&target);
+            
+            // Вычисляем вектор "вперед" (Target - Position) и сразу нормализуем его
+            DirectX::XMVECTOR forwardVec = DirectX::XMVector3Normalize(DirectX::XMVectorSubtract(targetVec, posVec));
+            
+            DirectX::XMFLOAT3 forward;
+            DirectX::XMStoreFloat3(&forward, forwardVec);
+            return forward;
+        }
+
+        // ==========================================
 
         DirectX::XMMATRIX getViewMatrix() const {
             DirectX::XMVECTOR posVec = DirectX::XMLoadFloat3(&position);

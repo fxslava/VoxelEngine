@@ -5,6 +5,10 @@ namespace rhi {
     class PipelineManager;
 }
 
+namespace input {
+    class InputManager;
+}
+
 namespace core {
     class AssetManager;
     class MaterialManager;
@@ -15,5 +19,6 @@ namespace core {
         
         AssetManager* assets = nullptr;
         MaterialManager* materials = nullptr;
+        input::InputManager* input = nullptr;
     };
 }

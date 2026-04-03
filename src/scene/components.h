@@ -87,6 +87,7 @@ namespace core {
     struct CameraComponent {
         camera cam;
         bool isMain;
+        bool isActive = false;
     };
 
     struct PointLightComponent {

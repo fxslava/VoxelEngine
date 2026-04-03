@@ -21,6 +21,8 @@ namespace core {
         DebugUI debugUI;
         rhi::graphicsSettings currentSettings;
 
+        void applyGraphicsSettings(const rhi::graphicsSettings& newSettings);
+
     public:
         Engine();
         ~Engine();

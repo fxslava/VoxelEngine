@@ -38,6 +38,19 @@ namespace rhi {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
         DX_CHECK(dxgiFactory->EnumAdapters1(0, &adapter));
 
+        // ==========================================
+        // [NEW] Валидация графических настроек
+        // ==========================================
+        displayManager.queryDisplayModes(adapter.Get());
+        settings = displayManager.validate(initialSettings); // Теперь settings гарантированно безопасны
+        
+        // Если валидатор изменил разрешение (например, юзер ввел дичь), 
+        // подгоняем размер самого окна Windows под новые правильные настройки
+        if (settings.width != initialSettings.width || settings.height != initialSettings.height) {
+            SetWindowPos(hwnd, nullptr, 0, 0, settings.width, settings.height, SWP_NOMOVE | SWP_NOZORDER);
+        }
+        // ==========================================
+
         DX_CHECK(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3dDevice)));
 
 #if defined(_DEBUG)
@@ -68,9 +81,17 @@ namespace rhi {
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.SampleDesc.Count = 1;
 
+        // [NEW] Дескриптор полноэкранного режима (используем для передачи Refresh Rate)
+        DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
+        fsDesc.Windowed = TRUE; // Мы всегда стартуем в окне (а Fullscreen делаем через Alt+Enter)
+        fsDesc.RefreshRate.Numerator = settings.refreshRateNumerator;
+        fsDesc.RefreshRate.Denominator = settings.refreshRateDenominator;
+        fsDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+        fsDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+
         Microsoft::WRL::ComPtr<IDXGISwapChain1> tempSwapChain;
         DX_CHECK(dxgiFactory->CreateSwapChainForHwnd(
-            directQueue.getNativeQueue(), hwnd, &swapChainDesc, nullptr, nullptr, &tempSwapChain));
+            directQueue.getNativeQueue(), hwnd, &swapChainDesc, &fsDesc, nullptr, &tempSwapChain));
 
         tempSwapChain.As(&swapChain);
 

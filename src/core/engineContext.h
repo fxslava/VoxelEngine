@@ -20,5 +20,23 @@ namespace core {
         AssetManager* assets = nullptr;
         MaterialManager* materials = nullptr;
         input::InputManager* input = nullptr;
+
+        std::vector<std::function<void()>> commandQueue;
+        std::mutex commandMutex;
+
+        void enqueueCommand(std::function<void()> cmd) {
+            std::lock_guard<std::mutex> lock(commandMutex);
+            commandQueue.push_back(std::move(cmd));
+        }
+
+        void executeCommands() {
+            std::lock_guard<std::mutex> lock(commandMutex);
+            for (auto& cmd : commandQueue) {
+                cmd();
+            }
+            commandQueue.clear();
+        }
+
+        std::function<void(const rhi::graphicsSettings&)> cmdApplyGraphics;
     };
 }

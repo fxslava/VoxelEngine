@@ -3,7 +3,7 @@
 #include "assets/systemAssetFactory.h"
 
 namespace core {
-    Engine::Engine() : mainWindow(1280, 720) {}
+    Engine::Engine() : mainWindow(1920, 1080) {}
 
     Engine::~Engine() {
         assetManager.destroy();
@@ -43,6 +43,10 @@ namespace core {
         context.materials = &materialManager;
         context.input = &inputManager;
 
+        context.cmdApplyGraphics = [this](const rhi::graphicsSettings& s) {
+            this->applyGraphicsSettings(s);
+        };
+
         debugUI.initialize(&context);
 
         // 6. Регистрируем шаблон материала
@@ -59,8 +63,37 @@ namespace core {
         return true;
     }
 
+    void Engine::applyGraphicsSettings(const rhi::graphicsSettings& newSettings) {
+        // 1. Применяем VSync напрямую в видеокарту
+        renderer.getDevice()->setVsync(newSettings.vsync);
+
+        // 2. Оконный / Полноэкранный режим
+        if (currentSettings.fullscreen != newSettings.fullscreen) {
+            mainWindow.setFullscreen(newSettings.fullscreen);
+        }
+
+        // 3. Изменение разрешения (если мы не в Fullscreen, так как там оно растягивается на монитор)
+        if (!newSettings.fullscreen && 
+           (currentSettings.width != newSettings.width || currentSettings.height != newSettings.height)) {
+            
+            // Вычисляем реальный размер окна с учетом рамок Windows
+            RECT rect = { 0, 0, newSettings.width, newSettings.height };
+            AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+            
+            SetWindowPos(mainWindow.getHandle(), nullptr, 0, 0, 
+                rect.right - rect.left, rect.bottom - rect.top, 
+                SWP_NOMOVE | SWP_NOZORDER);
+            
+            // Примечание: SetWindowPos вызовет WM_SIZE, который автоматически дернет renderer.resize()
+        }
+
+        currentSettings = newSettings;
+    }
+
     void Engine::run() {
         while (mainWindow.processMessages()) {
+
+            context.executeCommands();
 
             if (mainWindow.getIsMinimized() || mainWindow.getIsResizing()) {
                 Sleep(10); // Отдаем процессорное время ОС

@@ -66,33 +66,23 @@ namespace core
     // ==========================================
     // ЛОГИКА FULLSCREEN (Borderless)
     // ==========================================
-    void window::toggleFullscreen() {
-        isFullscreen = !isFullscreen;
+    void window::setFullscreen(bool state) {
+        if (isFullscreen == state) return; // Ничего не делаем, если состояние то же
+        isFullscreen = state;
 
         if (isFullscreen) {
-            // Запоминаем текущие размеры окна перед расширением
             GetWindowRect(hwnd, &windowedRect);
-
-            // Убираем рамки (WS_OVERLAPPEDWINDOW -> WS_POPUP)
             SetWindowLong(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
-
-            // Получаем размеры монитора, на котором сейчас окно
             HMONITOR hMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO monitorInfo = {};
-            monitorInfo.cbSize = sizeof(MONITORINFO);
+            MONITORINFO monitorInfo = { sizeof(MONITORINFO) };
             GetMonitorInfo(hMonitor, &monitorInfo);
-
-            // Растягиваем на весь экран
             SetWindowPos(hwnd, HWND_TOP,
                 monitorInfo.rcMonitor.left, monitorInfo.rcMonitor.top,
                 monitorInfo.rcMonitor.right - monitorInfo.rcMonitor.left,
                 monitorInfo.rcMonitor.bottom - monitorInfo.rcMonitor.top,
                 SWP_NOZORDER | SWP_FRAMECHANGED);
         } else {
-            // Возвращаем рамки
             SetWindowLong(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
-
-            // Возвращаем старый размер
             SetWindowPos(hwnd, HWND_NOTOPMOST,
                 windowedRect.left, windowedRect.top,
                 windowedRect.right - windowedRect.left,
@@ -155,14 +145,14 @@ namespace core
         // [NEW] Горячая клавиша для Fullscreen (Alt + Enter)
         case WM_SYSKEYDOWN:
             if (wParam == VK_RETURN && (lParam & (1 << 29))) { // (1 << 29) проверяет, зажат ли Alt
-                if (pThis) pThis->toggleFullscreen();
+                if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
             }
             break;
 
         case WM_KEYDOWN:
             if (wParam == VK_F11) { // Альтернатива — по кнопке F11
-                if (pThis) pThis->toggleFullscreen();
+                if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
             }
             if (wParam == VK_ESCAPE) {

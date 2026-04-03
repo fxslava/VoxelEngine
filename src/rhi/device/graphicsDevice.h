@@ -9,6 +9,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl.h>
+#include "rhi/device/displayManager.h"
 
 #if defined(USE_PROFILING)
 #include "../external/renderdoc/renderdoc_app.h"
@@ -37,6 +38,8 @@ namespace rhi {
         RENDERDOC_API_1_1_2* rdoc_api = nullptr;
 #endif
 
+        DisplayManager displayManager;
+
         void createDepthBuffer();
 
     public:
@@ -46,6 +49,8 @@ namespace rhi {
         bool present();
         void flush();
         void resize(int width, int height);
+
+        void setVsync(bool state) { settings.vsync = state; }
         
         ID3D12Device* getNativeDevice() const;
         IDXGISwapChain3* getSwapChain() const;
@@ -58,6 +63,7 @@ namespace rhi {
         
         D3D12MA::Allocator* getAllocator() const; 
         bindlessRegistry* getRegistry() { return &globalRegistry; }
+        const DisplayManager& getDisplayManager() const { return displayManager; }
 
         void startCapture();
         void endCapture();

@@ -39,7 +39,7 @@ namespace core
         int getWidth() const { return width; }
         int getHeight() const { return height; }
 
-        void toggleFullscreen();
+        void setFullscreen(bool state);
         
         bool getIsResizing() const { return isResizing; }
         bool getIsMinimized() const { return isMinimized; }

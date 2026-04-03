@@ -5,6 +5,7 @@
 #include "renderer/materials/materialManager.h"
 #include "scene/iScene.h"
 #include "input/inputManager.h"
+#include "core/debugUI.h"
 
 namespace core {
     class Engine {
@@ -16,6 +17,9 @@ namespace core {
         EngineContext context;
         input::InputManager inputManager;
         std::unique_ptr<iScene> currentScene;
+
+        DebugUI debugUI;
+        rhi::graphicsSettings currentSettings;
 
     public:
         Engine();

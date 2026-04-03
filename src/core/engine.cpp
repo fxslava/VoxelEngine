@@ -15,9 +15,15 @@ namespace core {
 
         inputManager.initialize();
         mainWindow.setInputManager(&inputManager);
+
+        currentSettings.width = mainWindow.getWidth();
+        currentSettings.height = mainWindow.getHeight();
+        currentSettings.vsync = true;
+        currentSettings.frameCount = 2;
+        currentSettings.fullscreen = false;
         
         // 1. Поднимаем "Железо" (Device, Command Lists, SwapChain)
-        renderer.initialize(mainWindow.getHandle(), mainWindow.getWidth(), mainWindow.getHeight());
+        renderer.initialize(mainWindow.getHandle(), currentSettings);
         
         // 2. Поднимаем Asset Manager (он получает готовый Device!)
         assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
@@ -37,6 +43,8 @@ namespace core {
         context.materials = &materialManager;
         context.input = &inputManager;
 
+        debugUI.initialize(&context);
+
         // 6. Регистрируем шаблон материала
         rhi::ShaderDesc psDesc = { core::getAssetFullPath(L"shaders/pbr.hlsl"), L"PSMain", L"ps_6_2", {} };
         const auto* reflector = context.pipeline->getShaderReflector(psDesc);
@@ -53,16 +61,27 @@ namespace core {
 
     void Engine::run() {
         while (mainWindow.processMessages()) {
+
+            if (mainWindow.getIsMinimized() || mainWindow.getIsResizing()) {
+                Sleep(10); // Отдаем процессорное время ОС
+                continue;
+            }
             
             assetManager.update(); 
             currentScene->update(0.016f);
+
+            if (inputManager.isKeyPressed(VK_F5)) debugUI.toggle();
+
+            renderer.beginFrame();
+
+            debugUI.draw();
 
             if (!renderer.render(currentScene->getRegistry())) {
                 if (renderer.isDeviceLost()) {
                     renderer.destroy();
                     assetManager.destroy();
 
-                    renderer.initialize(mainWindow.getHandle(), mainWindow.getWidth(), mainWindow.getHeight());
+                    renderer.initialize(mainWindow.getHandle(), currentSettings);
                     
                     assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
                     SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);

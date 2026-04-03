@@ -17,6 +17,7 @@ set(SOURCE_ROOT src/main.cpp)
 
 # --- CORE LAYER (Foundation, System, Utils) ---
 set(SOURCE_CORE
+    src/core/debugUI.h
     src/core/window.h src/core/window.cpp
     src/core/engine.h src/core/engine.cpp
     src/core/engineContext.h
@@ -39,6 +40,7 @@ set(SOURCE_ASSETS
 
 # --- RHI LAYER (Render Hardware Interface) ---
 set(SOURCE_RHI_DEVICE
+    src/rhi/device/displayManager.h src/rhi/device/displayManager.cpp
     src/rhi/device/graphicsDevice.h src/rhi/device/graphicsDevice.cpp
     src/rhi/device/graphicsSettings.h
     src/rhi/device/d3d12CommandQueue.h src/rhi/device/d3d12CommandQueue.cpp

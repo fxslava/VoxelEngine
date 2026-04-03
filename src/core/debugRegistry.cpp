@@ -17,7 +17,7 @@ namespace core {
     }
 
     void DebugRegistry::renderImGui() {
-        ImGui::Begin("Engine Debug");
+        //ImGui::Begin("Engine Debug");
         
         for (auto& [name, var] : m_variables) {
             std::visit([&](auto&& arg) {
@@ -68,6 +68,6 @@ namespace core {
             }, var->getValue());
         }
         
-        ImGui::End();
+        //ImGui::End();
     }
 }

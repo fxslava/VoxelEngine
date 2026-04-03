@@ -59,13 +59,14 @@ namespace renderer {
         void initImGui(HWND hwnd);
 
     public:
-        void initialize(HWND hwnd, int width, int height) override;
+        void initialize(HWND hwnd, const rhi::graphicsSettings& settings) override;
         void initializePipelines(core::AssetManager* assetManager) override;
         void destroy() override;
 
         rhi::graphicsDevice* getDevice() { return &device; }
         rhi::stagingManager* getStager() { return &stager; }
 
+        void beginFrame() override;
         bool render(entt::registry& registry) override;
         void resize(int width, int height) override;
 

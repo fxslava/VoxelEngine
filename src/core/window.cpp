@@ -1,4 +1,4 @@
-#include "core/window.h"
+﻿#include "core/window.h"
 #include "input/inputManager.h"
 #include <imgui.h>
 #include <iostream>
@@ -63,6 +63,47 @@ namespace core
         return true;
     }
 
+    // ==========================================
+    // ЛОГИКА FULLSCREEN (Borderless)
+    // ==========================================
+    void window::toggleFullscreen() {
+        isFullscreen = !isFullscreen;
+
+        if (isFullscreen) {
+            // Запоминаем текущие размеры окна перед расширением
+            GetWindowRect(hwnd, &windowedRect);
+
+            // Убираем рамки (WS_OVERLAPPEDWINDOW -> WS_POPUP)
+            SetWindowLong(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+
+            // Получаем размеры монитора, на котором сейчас окно
+            HMONITOR hMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO monitorInfo = {};
+            monitorInfo.cbSize = sizeof(MONITORINFO);
+            GetMonitorInfo(hMonitor, &monitorInfo);
+
+            // Растягиваем на весь экран
+            SetWindowPos(hwnd, HWND_TOP,
+                monitorInfo.rcMonitor.left, monitorInfo.rcMonitor.top,
+                monitorInfo.rcMonitor.right - monitorInfo.rcMonitor.left,
+                monitorInfo.rcMonitor.bottom - monitorInfo.rcMonitor.top,
+                SWP_NOZORDER | SWP_FRAMECHANGED);
+        } else {
+            // Возвращаем рамки
+            SetWindowLong(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+
+            // Возвращаем старый размер
+            SetWindowPos(hwnd, HWND_NOTOPMOST,
+                windowedRect.left, windowedRect.top,
+                windowedRect.right - windowedRect.left,
+                windowedRect.bottom - windowedRect.top,
+                SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+    }
+
+    // ==========================================
+    // ОБРАБОТКА СООБЩЕНИЙ
+    // ==========================================
     LRESULT CALLBACK window::WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     {
         if (ImGui_ImplWin32_WndProcHandler(hwnd, uMsg, wParam, lParam))
@@ -76,25 +117,54 @@ namespace core
 
         switch (uMsg)
         {
-        case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE) {
-                ClipCursor(nullptr);
-            } else {
-                if (isCursorClipped) ClipCursorToWindow(hwnd);
+        // [NEW] Пользователь начал тянуть за край окна
+        case WM_ENTERSIZEMOVE:
+            if (pThis) pThis->isResizing = true;
+            return 0;
+
+        // [NEW] Пользователь отпустил край окна — делаем ресайз!
+        case WM_EXITSIZEMOVE:
+            if (pThis) {
+                pThis->isResizing = false;
+                if (pThis->renderer) {
+                    RECT clientRect;
+                    GetClientRect(hwnd, &clientRect);
+                    pThis->width = clientRect.right - clientRect.left;
+                    pThis->height = clientRect.bottom - clientRect.top;
+                    pThis->renderer->resize(pThis->width, pThis->height);
+                }
             }
             return 0;
 
         case WM_SIZE:
-            if (pThis && pThis->renderer && wParam != SIZE_MINIMIZED) {
-                int newWidth = LOWORD(lParam);
-                int newHeight = HIWORD(lParam);
-                pThis->width = newWidth;
-                pThis->height = newHeight;
-                pThis->renderer->resize(newWidth, newHeight);
+            if (pThis) {
+                if (wParam == SIZE_MINIMIZED) {
+                    pThis->isMinimized = true;
+                } else {
+                    pThis->isMinimized = false;
+                    // Вызываем ресайз только если мы НЕ в процессе перетаскивания (например, при Maximize или Fullscreen)
+                    if (!pThis->isResizing && pThis->renderer) {
+                        pThis->width = LOWORD(lParam);
+                        pThis->height = HIWORD(lParam);
+                        pThis->renderer->resize(pThis->width, pThis->height);
+                    }
+                }
             }
             return 0;
 
+        // [NEW] Горячая клавиша для Fullscreen (Alt + Enter)
+        case WM_SYSKEYDOWN:
+            if (wParam == VK_RETURN && (lParam & (1 << 29))) { // (1 << 29) проверяет, зажат ли Alt
+                if (pThis) pThis->toggleFullscreen();
+                return 0;
+            }
+            break;
+
         case WM_KEYDOWN:
+            if (wParam == VK_F11) { // Альтернатива — по кнопке F11
+                if (pThis) pThis->toggleFullscreen();
+                return 0;
+            }
             if (wParam == VK_ESCAPE) {
                 PostQuitMessage(0);
                 return 0;

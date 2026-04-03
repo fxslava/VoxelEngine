@@ -1,4 +1,4 @@
-#include "rhi/device/graphicsDevice.h"
+﻿#include "rhi/device/graphicsDevice.h"
 #include "core/dxHelper.h"
 #include <stdexcept>
 
@@ -73,6 +73,12 @@ namespace rhi {
             directQueue.getNativeQueue(), hwnd, &swapChainDesc, nullptr, nullptr, &tempSwapChain));
 
         tempSwapChain.As(&swapChain);
+
+        // ==========================================
+        // [NEW] Отключаем встроенный Alt+Enter от DXGI
+        // ==========================================
+        DX_CHECK(dxgiFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
+
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
 
         createDepthBuffer();

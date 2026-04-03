@@ -19,6 +19,11 @@ namespace core
 
         entt::registry sceneRegistry;
 
+        bool isFullscreen = false;
+        bool isResizing = false;
+        bool isMinimized = false;
+        RECT windowedRect = {};
+
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
     public:
@@ -33,5 +38,10 @@ namespace core
         HWND getHandle() const { return hwnd; }
         int getWidth() const { return width; }
         int getHeight() const { return height; }
+
+        void toggleFullscreen();
+        
+        bool getIsResizing() const { return isResizing; }
+        bool getIsMinimized() const { return isMinimized; }
     };
 }

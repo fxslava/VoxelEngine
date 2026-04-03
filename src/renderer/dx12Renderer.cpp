@@ -41,13 +41,9 @@ namespace renderer {
         if (!ImGui_ImplDX12_CreateDeviceObjects()) throw std::runtime_error("ImGui failed to create DX12 device objects");
     }
 
-    void dx12Renderer::initialize(HWND hwnd, int width, int height) {
-        graphicsSettings settings;
-        settings.width = width;
-        settings.height = height;
-        settings.vsync = true;
-        settings.frameCount = 2; 
-
+    // 1. Изменяем инициализацию (убираем хардкод settings)
+    void dx12Renderer::initialize(HWND hwnd, const rhi::graphicsSettings& settings) {
+        // Убрали локальную структуру settings, используем переданную снаружи
         DX_CHECK(device.initialize(hwnd, settings) ? S_OK : E_FAIL);
         stager.initialize(&device);
 
@@ -68,8 +64,8 @@ namespace renderer {
 
         mainList.initialize(device.getNativeDevice(), D3D12_COMMAND_LIST_TYPE_DIRECT, frameCount);
 
-        viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
-        scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+        viewport = { 0.0f, 0.0f, static_cast<float>(settings.width), static_cast<float>(settings.height), 0.0f, 1.0f };
+        scissorRect = { 0, 0, static_cast<LONG>(settings.width), static_cast<LONG>(settings.height) };
 
         initImGui(hwnd);
 
@@ -121,15 +117,18 @@ namespace renderer {
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
     }
 
+    void dx12Renderer::beginFrame() {
+        ImGui_ImplDX12_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+    }
+
     bool dx12Renderer::render(entt::registry& registry) {
         bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (isCaptureRequested) device.startCapture();
 
         // 1. Начало кадра
-        ImGui_ImplDX12_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-        if (g_showImgui.asBool()) core::DebugRegistry::get().renderImGui();
+        ImGui::Render();
 
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);

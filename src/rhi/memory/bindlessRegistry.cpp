@@ -53,20 +53,22 @@ namespace rhi {
 
     void bindlessRegistry::createSrvTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index) {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDesc.Format = format;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvDesc.Texture2D.MipLevels = 1;
-
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Texture2D.MostDetailedMip = 0;
+        srvDesc.Texture2D.MipLevels = (UINT)-1; 
+        
         device->CreateShaderResourceView(resource, &srvDesc, getCpuHandle(index));
     }
 
-    void bindlessRegistry::createUavTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index) {
+    void bindlessRegistry::createUavTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index, uint32_t mipSlice/* = 0*/) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
         uavDesc.Format = format;
         uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         uavDesc.Texture2D.MipSlice = 0;
         uavDesc.Texture2D.PlaneSlice = 0;
+        uavDesc.Texture2D.MipSlice = mipSlice;
         device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, getCpuHandle(index));
     }
 

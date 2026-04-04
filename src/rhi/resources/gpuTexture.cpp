@@ -18,6 +18,7 @@ namespace rhi {
         auto desc = externalResource->GetDesc();
         width = static_cast<uint32_t>(desc.Width);
         height = desc.Height;
+        mipLevels = desc.MipLevels;
 
         rtvHeap = rtvAllocator;
         if (rtvHeap && device) {
@@ -33,6 +34,7 @@ namespace rhi {
     bool gpuTexture::createDepth(D3D12MA::Allocator* allocator, uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format) {
         width = texWidth;
         height = texHeight;
+        mipLevels = 1;
         textureFormat = format;
 
         D3D12_CLEAR_VALUE clearValue = {};
@@ -81,6 +83,7 @@ namespace rhi {
         width = texWidth;
         height = texHeight;
         textureFormat = format;
+        this->mipLevels = mipLevels;
 
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -168,8 +171,11 @@ namespace rhi {
             registry->createSrvTexture2D(device, resource.Get(), format, srvIndex);
 
             if (createUAV) {
-                uavIndex = registry->allocate();
-                registry->createUavTexture2D(device, resource.Get(), format, uavIndex);
+               mipUavs.resize(mipLevels);
+                for (uint32_t i = 0; i < mipLevels; ++i) {
+                    mipUavs[i] = registry->allocate();
+                    registry->createUavTexture2D(device, resource.Get(), format, mipUavs[i], i);
+                }
             }
         }
         return true;
@@ -181,13 +187,15 @@ namespace rhi {
         
         if (registry) {
             if (srvIndex.isValid()) registry->free(srvIndex);
-            if (uavIndex.isValid()) registry->free(uavIndex);
+            for (auto& uav : mipUavs) {
+                if (uav.isValid()) registry->free(uav);
+            }
         }
 
         rtvHandle = {};
         dsvHandle = {};
         srvIndex.invalidate();
-        uavIndex.invalidate();
+        mipUavs.clear();
 
         gpuResource::destroy();
     }

@@ -31,14 +31,18 @@ namespace core {
         
         // 2. Поднимаем Asset Manager (он получает готовый Device!)
         assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
-        
-        // 3. Собираем системные ассеты (текстура-заглушка и т.д.)
-        SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
-        auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
-        assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load()); 
 
         // 4. [NEW] Поднимаем шейдеры и пайплайны (они получают готовый Asset Manager!)
         renderer.initializePipelines(&assetManager);
+
+        //renderer.getDevice()->startCapture();
+
+        // 3. Собираем системные ассеты (текстура-заглушка и т.д.)
+        SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
+        auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
+        assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
+
+        //renderer.getDevice()->endCapture();
 
         // 5. Заполняем контекст
         context.device = renderer.getDevice();

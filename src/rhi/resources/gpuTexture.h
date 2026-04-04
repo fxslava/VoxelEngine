@@ -6,12 +6,13 @@ namespace rhi {
     private:
         uint32_t width{ 0 };
         uint32_t height{ 0 };
+        uint16_t mipLevels{ 1 };
         DXGI_FORMAT textureFormat{ DXGI_FORMAT_UNKNOWN };
 
         descriptorHandle rtvHandle{};
         descriptorHandle dsvHandle{};
         bindlessIndex srvIndex{};
-        bindlessIndex uavIndex{};
+        std::vector<bindlessIndex> mipUavs;
 
         poolDescriptorAllocator* rtvHeap = nullptr;
         poolDescriptorAllocator* dsvHeap = nullptr;
@@ -63,11 +64,15 @@ namespace rhi {
 
         uint32_t getWidth() const { return width; }
         uint32_t getHeight() const { return height; }
+        uint16_t getMipLevels() const { return mipLevels; }
         DXGI_FORMAT getFormat() const { return textureFormat; }
         
         descriptorHandle getRtv() const { return rtvHandle; }
         descriptorHandle getDsv() const { return dsvHandle; }
         bindlessIndex getSrv() const { return srvIndex; }
-        bindlessIndex getUav() const { return uavIndex; }
+        bindlessIndex getUav() const { return mipUavs[0]; }
+        bindlessIndex getMipUav(uint32_t mip) const { 
+            return (mip < mipUavs.size()) ? mipUavs[mip] : bindlessIndex{}; 
+        }
     };
 }

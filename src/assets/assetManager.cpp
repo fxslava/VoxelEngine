@@ -325,16 +325,35 @@ namespace core {
 
                 DXGI_FORMAT fmt = (task.format == DXGI_FORMAT_UNKNOWN) ? DXGI_FORMAT_R8G8B8A8_UNORM : task.format;
 
-                task.handle->texture->createTexture2D(device->getAllocator(), task.width, task.height, fmt);
+                uint16_t mipLevels = static_cast<uint16_t>(std::floor(std::log2(std::max(task.width, task.height)))) + 1;
+
+                // [NEW] 2. Используем RAII: текстура сама создаст себе SRV и массив UAV для каждого мипа!
+                task.handle->texture->createTexture2DWithViews(
+                    device->getNativeDevice(),
+                    device->getAllocator(),
+                    device->getRegistry(),
+                    nullptr, // Нам не нужен RTV
+                    task.width, task.height, 
+                    fmt, 
+                    true, // createUAV = true (Обязательно для Compute Shader'а!)
+                    D3D12_RESOURCE_STATE_COMMON, 
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, // Разрешаем запись из Compute Shader
+                    nullptr, 
+                    mipLevels
+                );
                 
+                // 3. Загружаем нулевой мип из оперативной памяти
                 stager->uploadTexture(task.handle->texture.get(), task.rawData.data(), task.width, task.height, task.channels);
+                
+                // [NEW] 4. Генерируем остальные мипы на GPU
+                stager->generateMips(task.handle->texture.get());
+
+                // 5. Ждем завершения (пока синхронно)
                 stager->submitAndWait();
 
-                rhi::bindlessIndex bIndex = device->getRegistry()->allocate();
-                device->getRegistry()->createSrvTexture2D(device->getNativeDevice(), task.handle->texture->getNative(), task.handle->texture->getFormat(), bIndex);
-                
-                task.handle->textureIndex = bIndex.index;
-            }
+                // [ИЗМЕНЕНО] 6. Просто берем готовый индекс из текстуры!
+                // (Старый код ручного создания SRV удален)
+                task.handle->textureIndex = task.handle->texture->getSrv().index;}
             else { // --- ОБРАБОТКА МЕШЕЙ ---
                 auto vb = std::make_unique<rhi::gpuBuffer>();
                 auto ib = std::make_unique<rhi::gpuBuffer>();

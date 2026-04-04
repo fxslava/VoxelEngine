@@ -45,7 +45,6 @@ namespace renderer {
     void dx12Renderer::initialize(HWND hwnd, const rhi::graphicsSettings& settings) {
         // Убрали локальную структуру settings, используем переданную снаружи
         DX_CHECK(device.initialize(hwnd, settings) ? S_OK : E_FAIL);
-        stager.initialize(&device);
 
         uint32_t frameCount = settings.frameCount;
         DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024) ? S_OK : E_FAIL);
@@ -76,6 +75,8 @@ namespace renderer {
 
     void dx12Renderer::initializePipelines(core::AssetManager* assetManager) {
         pipelineManager.initialize(device.getNativeDevice(), assetManager);
+
+        stager.initialize(&device, &pipelineManager);
 
         activePipeline = std::make_unique<HybridPipeline>();
         activePipeline->buildPipeline();

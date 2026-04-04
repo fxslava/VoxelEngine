@@ -17,8 +17,11 @@ namespace rhi {
         bool initialize(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type);
 
         void executeCommandList(d3d12CommandList* commandList);
-        uint64_t signal();
-        void waitForFenceValue(uint64_t fenceValue);
+
+        uint64_t signal(); 
+        bool isFenceComplete(uint64_t fenceValue);
+        void waitForFence(uint64_t fenceValue);
+
         void flush();
 
         ID3D12CommandQueue* getNativeQueue() const;

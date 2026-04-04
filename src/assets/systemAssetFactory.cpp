@@ -21,11 +21,31 @@ namespace core {
         }
 
         auto checkerTex = std::make_unique<rhi::gpuTexture>();
-        checkerTex->createTexture2D(device->getAllocator(), texWidth, texHeight, DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        uint16_t mipLevels = static_cast<uint16_t>(std::floor(std::log2(std::max(texWidth, texHeight)))) + 1;
+
+        checkerTex->createTexture2DWithViews(
+            device->getNativeDevice(),
+            device->getAllocator(),
+            device->getRegistry(),
+            nullptr,
+            texWidth, texHeight, 
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            true, // Нужны UAV для генерации мипов
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            nullptr,
+            mipLevels
+        );
+
         stager->uploadTexture(checkerTex.get(), textureData.data(), texWidth, texHeight, 4);
+
+        // [NEW] Генерируем мипы для заглушки
+        stager->generateMips(checkerTex.get());
+        stager->submitAndWait();
         
-        rhi::bindlessIndex checkerIndex = device->getRegistry()->allocate();
-        device->getRegistry()->createSrvTexture2D(device->getNativeDevice(), checkerTex->getNative(), checkerTex->getFormat(), checkerIndex);
+        // Запоминаем индекс SRV перед тем как переместить unique_ptr
+        uint32_t checkerIndex = checkerTex->getSrv().index;
 
         // --- 2. СИСТЕМНЫЙ КУБ (Geometry) ---
         // Добавлен 5-й параметр: DirectX::XMFLOAT3 tangent
@@ -109,7 +129,7 @@ namespace core {
         // Регистрируем текстуру
         am->registerProceduralAsset(
             "sys://textures/fallback", 
-            std::move(checkerTex), checkerIndex.index
+            std::move(checkerTex), checkerIndex
         );
 
         // Регистрируем меш (без текстуры)

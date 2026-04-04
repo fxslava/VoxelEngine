@@ -43,16 +43,19 @@ namespace rhi {
         return currentFenceValue;
     }
 
-    void d3d12CommandQueue::waitForFenceValue(uint64_t fenceValue) {
-        if (fence->GetCompletedValue() < fenceValue) {
+    bool d3d12CommandQueue::isFenceComplete(uint64_t fenceValue) {
+        return fence->GetCompletedValue() >= fenceValue;
+    }
+
+    void d3d12CommandQueue::waitForFence(uint64_t fenceValue) {
+        if (!isFenceComplete(fenceValue)) {
             fence->SetEventOnCompletion(fenceValue, fenceEvent);
             WaitForSingleObject(fenceEvent, INFINITE);
         }
     }
 
     void d3d12CommandQueue::flush() {
-        uint64_t fenceValueToWaitFor = signal();
-        waitForFenceValue(fenceValueToWaitFor);
+        waitForFence(signal());
     }
 
     ID3D12CommandQueue* d3d12CommandQueue::getNativeQueue() const {

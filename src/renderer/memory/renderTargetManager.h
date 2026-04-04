@@ -35,10 +35,6 @@ namespace renderer {
             std::unique_ptr<gpuTexture> texture;
             textureDesc desc;
             
-            descriptorHandle rtv;
-            bindlessIndex srv;
-            bindlessIndex uav;
-            
             uint64_t lastUsedFrame = 0;
             bool isFree = true;
             bool isPersistent = false;
@@ -47,8 +43,7 @@ namespace renderer {
         struct PooledBuffer {
             std::unique_ptr<gpuBuffer> buffer;
             bufferDesc desc;
-            bindlessIndex srv;
-            bindlessIndex uav;
+            
             uint64_t lastUsedFrame = 0;
             bool isFree = true;
         };
@@ -75,5 +70,4 @@ namespace renderer {
 
         void garbageCollect(uint64_t currentFrame, uint64_t maxUnusedFrames = 10);
     };
-
 }

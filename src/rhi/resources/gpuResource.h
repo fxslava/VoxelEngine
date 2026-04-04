@@ -1,4 +1,6 @@
 #pragma once
+#include "rhi/memory/bindlessRegistry.h"           // [NEW]
+#include "rhi/memory/poolDescriptorAllocator.h"    // [NEW]
 #include <D3D12MemAlloc.h>
 #include <d3d12.h>
 #include <wrl.h>
@@ -16,9 +18,11 @@ namespace rhi {
         D3D12_RESOURCE_STATES currentState;
         std::string resourceName;
 
+        bindlessRegistry* registry = nullptr;
+
     public:
         gpuResource() : currentState(D3D12_RESOURCE_STATE_COMMON) {}
-        virtual ~gpuResource() = default;
+        virtual ~gpuResource() { destroy(); }
 
         virtual void destroy();
 
@@ -33,7 +37,7 @@ namespace rhi {
         
         bool isValid() const;
         void setName(const std::string& name);
-        std::string getName() { return resourceName; }
+        std::string getName() const { return resourceName; }
     };
 
     // =========================================
@@ -42,13 +46,35 @@ namespace rhi {
     class gpuBuffer : public gpuResource {
     private:
         size_t bufferSize = 0;
+        
+        bindlessIndex srvIndex{};
+        bindlessIndex uavIndex{};
 
     public:
+        ~gpuBuffer() override { destroy(); }
+
         bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
         
+        bool createWithViews(
+            ID3D12Device* device,
+            D3D12MA::Allocator* allocator, 
+            bindlessRegistry* bindlessReg,
+            size_t size, 
+            uint32_t elementStride,
+            bool createUAV,
+            D3D12_HEAP_TYPE heapType, 
+            D3D12_RESOURCE_STATES initialState, 
+            D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE
+        );
+
+        void destroy() override;
+
         void* map();
         void unmap();
         
         size_t getSize() const;
+        
+        bindlessIndex getSrv() const { return srvIndex; }
+        bindlessIndex getUav() const { return uavIndex; }
     };
 }

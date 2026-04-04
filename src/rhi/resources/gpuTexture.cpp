@@ -47,7 +47,8 @@ namespace rhi {
         DXGI_FORMAT format, 
         D3D12_RESOURCE_STATES initialState, 
         D3D12_RESOURCE_FLAGS flags,
-        const D3D12_CLEAR_VALUE* clearValue
+        const D3D12_CLEAR_VALUE* clearValue,
+        uint16_t mipLevels /*=1*/
     ) {
         width = texWidth;
         height = texHeight;
@@ -58,7 +59,7 @@ namespace rhi {
         desc.Width = width;
         desc.Height = height;
         desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
+        desc.MipLevels = mipLevels;
         desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.Flags = flags;
@@ -80,5 +81,86 @@ namespace rhi {
             return true;
         }
         return false;
+    }
+
+    bool gpuTexture::createDepthWithViews(
+        ID3D12Device* device,
+        D3D12MA::Allocator* allocator,
+        poolDescriptorAllocator* dsvAllocator,
+        uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format
+    ) {
+        dsvHeap = dsvAllocator;
+
+        if (!createDepth(allocator, texWidth, texHeight, format)) return false;
+
+        if (dsvHeap) {
+            D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
+            dsvDesc.Format = format;
+            dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
+
+            dsvHandle = dsvHeap->allocate();
+            device->CreateDepthStencilView(resource.Get(), &dsvDesc, dsvHandle.cpuHandle);
+        }
+        return true;
+    }
+
+    bool gpuTexture::createTexture2DWithViews(
+        ID3D12Device* device,
+        D3D12MA::Allocator* allocator, 
+        bindlessRegistry* bindlessReg,
+        poolDescriptorAllocator* rtvAllocator,
+        uint32_t texWidth, uint32_t texHeight, 
+        DXGI_FORMAT format, 
+        bool createUAV,
+        D3D12_RESOURCE_STATES initialState, 
+        D3D12_RESOURCE_FLAGS flags,
+        const D3D12_CLEAR_VALUE* clearValue,
+        uint16_t mipLevels /*=1*/
+    ) {
+        registry = bindlessReg;
+        rtvHeap = rtvAllocator;
+
+        D3D12_RESOURCE_FLAGS finalFlags = flags;
+        if (rtvHeap) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (createUAV) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        if (!createTexture2D(allocator, texWidth, texHeight, format, initialState, finalFlags, clearValue, mipLevels)) return false;
+
+        if (rtvHeap) {
+            D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+            rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            rtvDesc.Format = format;
+            rtvHandle = rtvHeap->allocate();
+            device->CreateRenderTargetView(resource.Get(), &rtvDesc, rtvHandle.cpuHandle);
+        }
+
+        if (registry) {
+            srvIndex = registry->allocate();
+            registry->createSrvTexture2D(device, resource.Get(), format, srvIndex);
+
+            if (createUAV) {
+                uavIndex = registry->allocate();
+                registry->createUavTexture2D(device, resource.Get(), format, uavIndex);
+            }
+        }
+        return true;
+    }
+
+    void gpuTexture::destroy() {
+        if (rtvHeap && rtvHandle.isValid()) rtvHeap->free(rtvHandle);
+        if (dsvHeap && dsvHandle.isValid()) dsvHeap->free(dsvHandle);
+        
+        if (registry) {
+            if (srvIndex.isValid()) registry->free(srvIndex);
+            if (uavIndex.isValid()) registry->free(uavIndex);
+        }
+
+        rtvHandle = {};
+        dsvHandle = {};
+        srvIndex.invalidate();
+        uavIndex.invalidate();
+
+        gpuResource::destroy();
     }
 }

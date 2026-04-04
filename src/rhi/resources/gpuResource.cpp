@@ -73,6 +73,48 @@ namespace rhi {
         return false;
     }
 
+    bool gpuBuffer::createWithViews(
+        ID3D12Device* device,
+        D3D12MA::Allocator* allocator, 
+        bindlessRegistry* bindlessReg,
+        size_t size, 
+        uint32_t elementStride,
+        bool createUAV,
+        D3D12_HEAP_TYPE heapType, 
+        D3D12_RESOURCE_STATES initialState, 
+        D3D12_RESOURCE_FLAGS flags
+    ) {
+        registry = bindlessReg;
+        uint32_t numElements = static_cast<uint32_t>(size / elementStride);
+
+        D3D12_RESOURCE_FLAGS finalFlags = flags;
+        if (createUAV) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        if (!create(allocator, size, heapType, initialState, finalFlags)) return false;
+
+        if (registry) {
+            srvIndex = registry->allocate();
+            registry->createSrvBuffer(device, resource.Get(), numElements, elementStride, srvIndex);
+
+            if (createUAV) {
+                uavIndex = registry->allocate();
+                registry->createUavBuffer(device, resource.Get(), numElements, elementStride, uavIndex);
+            }
+        }
+        return true;
+    }
+
+    void gpuBuffer::destroy() {
+        if (registry) {
+            if (srvIndex.isValid()) registry->free(srvIndex);
+            if (uavIndex.isValid()) registry->free(uavIndex);
+        }
+        srvIndex.invalidate();
+        uavIndex.invalidate();
+        
+        gpuResource::destroy();
+    }
+
     void* gpuBuffer::map() {
         if (!resource) return nullptr;
         void* mappedData = nullptr;
@@ -86,6 +128,7 @@ namespace rhi {
             resource->Unmap(0, nullptr);
         }
     }
+
 
     size_t gpuBuffer::getSize() const { return bufferSize; }
 }

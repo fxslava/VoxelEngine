@@ -1,7 +1,9 @@
 #include "rhi/pipeline/shaderReflector.h"
 #include <stdexcept>
 
-#pragma comment(lib, "dxguid.lib") 
+#pragma comment(lib, "dxguid.lib")
+
+#pragma optimize("" off)
 
 namespace rhi {
     bool shaderReflector::reflect(IDxcBlob* shaderBlob) {

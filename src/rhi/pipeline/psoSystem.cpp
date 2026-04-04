@@ -63,6 +63,13 @@ namespace rhi {
         return desc;
     }
 
+    RenderStateDesc RenderStateDesc::NoDepth() {
+        RenderStateDesc desc = Opaque();
+        desc.depthStencil.DepthEnable = FALSE;
+        desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        return desc;
+    }
+
     // === ОБНОВЛЕННЫЙ КОНСТРУКТОР БИЛДЕРА ===
     graphicsPsoBuilder::graphicsPsoBuilder() {
         desc = {};

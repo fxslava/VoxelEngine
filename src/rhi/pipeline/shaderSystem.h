@@ -46,7 +46,7 @@ namespace rhi {
         Microsoft::WRL::ComPtr<IDxcCompiler3> dxcCompiler;
         Microsoft::WRL::ComPtr<IDxcIncludeHandler> includeHandler;
 
-        Microsoft::WRL::ComPtr<IDxcBlob> compileShader(const ShaderDesc& desc);
+        bool compileShader(const ShaderDesc& desc, CachedShader& outShader);
 
         void logReflection(const ShaderDesc& desc, const shaderReflector& reflector);
 

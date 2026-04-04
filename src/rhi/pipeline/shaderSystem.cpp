@@ -17,12 +17,12 @@ namespace rhi {
         dxcUtils->CreateDefaultIncludeHandler(&includeHandler);
     }
 
-    Microsoft::WRL::ComPtr<IDxcBlob> shaderCache::compileShader(const ShaderDesc& desc) {
+    bool shaderCache::compileShader(const ShaderDesc& desc, CachedShader& outShader) {
         std::vector<uint8_t> sourceData = assets->readRawBytesSync(desc.path);
         
         if (sourceData.empty()) {
             OutputDebugStringA("Failed to load shader source via AssetManager!\n");
-            return nullptr;
+            return false;
         }
 
         DxcBuffer sourceBuffer;
@@ -34,7 +34,7 @@ namespace rhi {
             desc.path.c_str(),
             L"-E", desc.entryPoint.c_str(),
             L"-T", desc.targetProfile.c_str(),
-            L"-Qstrip_reflect",
+            L"-Qstrip_reflect", // Оставляем! Это супер-полезно для Release.
             L"-enable-16bit-types"
         };
 
@@ -53,10 +53,10 @@ namespace rhi {
 
         Microsoft::WRL::ComPtr<IDxcResult> result;
         HRESULT hr = dxcCompiler->Compile(
-            &sourceBuffer,                // <--- ВОТ ОНО! Читаем из ОЗУ!
+            &sourceBuffer,
             arguments.data(),
             (UINT32)arguments.size(),
-            includeHandler.Get(),         // Оставляем дефолтный include handler для #include
+            includeHandler.Get(),
             IID_PPV_ARGS(&result)
         );
 
@@ -67,10 +67,39 @@ namespace rhi {
             throw std::runtime_error("Shader compilation failed.");
         }
 
-        Microsoft::WRL::ComPtr<IDxcBlob> shaderBlob;
-        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&shaderBlob), nullptr);
+        // 1. Получаем чистый, обрезанный бинарник для GPU
+        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&outShader.blob), nullptr);
+
+        // 2. [NEW] Достаем отдельный блоб с рефлексией!
+        Microsoft::WRL::ComPtr<IDxcBlob> reflectionBlob;
+        if (SUCCEEDED(result->GetOutput(DXC_OUT_REFLECTION, IID_PPV_ARGS(&reflectionBlob), nullptr)) && reflectionBlob != nullptr) {
+            // Кормим рефлектор полноценными данными со строками
+            outShader.reflector.reflect(reflectionBlob.Get());
+        } else {
+            // Фолбэк на случай, если -Qstrip_reflect уберут
+            outShader.reflector.reflect(outShader.blob.Get());
+        }
         
-        return shaderBlob;
+        return outShader.blob != nullptr;
+    }
+
+    CachedShader* shaderCache::getOrCompile(const ShaderDesc& desc) {
+        size_t hash = desc.computeHash();
+        auto it = cache.find(hash);
+        if (it != cache.end()) {
+            return &it->second; 
+        }
+
+        CachedShader newShader;
+        
+        // Компилируем и рефлексируем за один проход
+        if (compileShader(desc, newShader)) {
+            logReflection(desc, newShader.reflector);
+            cache[hash] = std::move(newShader);
+            return &cache[hash];
+        }
+
+        return nullptr;
     }
 
     void shaderCache::logReflection(const ShaderDesc& desc, const shaderReflector& reflector) {
@@ -94,26 +123,6 @@ namespace rhi {
                       bind.name.c_str(), bind.type, bind.bindPoint, bind.space);
             OutputDebugStringA(msg);
         }
-    }
-
-    CachedShader* shaderCache::getOrCompile(const ShaderDesc& desc) {
-        size_t hash = desc.computeHash();
-        auto it = cache.find(hash);
-        if (it != cache.end()) {
-            return &it->second; // Уже скомпилировано и отражено
-        }
-
-        CachedShader newShader;
-        newShader.blob = compileShader(desc);
-        
-        // [NEW] Сразу делаем рефлексию!
-        if (newShader.blob) {
-            newShader.reflector.reflect(newShader.blob.Get());
-            logReflection(desc, newShader.reflector);
-        }
-
-        cache[hash] = std::move(newShader);
-        return &cache[hash];
     }
 
     void shaderCache::clear() {

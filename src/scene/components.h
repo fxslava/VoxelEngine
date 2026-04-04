@@ -41,8 +41,6 @@ namespace core {
         std::vector<uint8_t> constantBufferData;
         const std::unordered_map<uint32_t, ShaderVariableInfo>* propertyLayout = nullptr;
 
-        uint32_t textureIndex = 0; 
-
         void initialize(const std::unordered_map<uint32_t, ShaderVariableInfo>* layout, uint32_t bufferSize) {
             propertyLayout = layout;
             constantBufferData.resize(bufferSize, 0);

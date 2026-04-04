@@ -21,6 +21,8 @@ namespace rhi {
         static RenderStateDesc AlphaBlendNoDepth();
 
         // 4. Задел на будущее (Твои стенсил-тени)
-        static RenderStateDesc StencilWrite(); 
+        static RenderStateDesc StencilWrite();
+
+        static RenderStateDesc NoDepth();
     };
 }

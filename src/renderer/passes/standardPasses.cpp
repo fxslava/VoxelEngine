@@ -8,6 +8,7 @@
 #include "rhi/pipeline/shaderReflector.h"
 #include <scene/transform.h>
 
+#pragma optimize("", off)
 
 static core::DebugVariable g_viewMode("r_viewMode", 
     core::EnumData{ 0, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } }, 
@@ -76,9 +77,10 @@ namespace renderer {
         pso = pManager->getGraphicsPSO("LightingPSO",
             { path, L"VSMain", L"vs_6_2", {} },
             { path, L"PSMain", L"ps_6_2", {} },
-            {}, // Нет вершинных буферов (генерируем из SV_VertexID)
-            { DXGI_FORMAT_R16G16B16A16_FLOAT }, // Вывод в финальный цвет
-            DXGI_FORMAT_UNKNOWN // Отключаем Depth
+            {}, 
+            { DXGI_FORMAT_R16G16B16A16_FLOAT }, 
+            DXGI_FORMAT_UNKNOWN,
+            rhi::RenderStateDesc::NoDepth() // <--- [NEW] Исправляет Warning!
         );
 
         pointLightsSrv = device->getRegistry()->allocate();
@@ -358,7 +360,8 @@ namespace renderer {
             { path, L"PSMain", L"ps_6_2", {} },
             {}, 
             { DXGI_FORMAT_R8G8B8A8_UNORM }, 
-            DXGI_FORMAT_UNKNOWN
+            DXGI_FORMAT_UNKNOWN,
+            rhi::RenderStateDesc::NoDepth()
         );
     }
 

@@ -32,12 +32,12 @@ namespace rhi {
         }
 #endif
 
-#if defined(_DEBUG)
+//#if defined(_DEBUG)
         Microsoft::WRL::ComPtr<ID3D12Debug> debugController;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)))) {
             debugController->EnableDebugLayer();
         }
-#endif
+//#endif
 
         DX_CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory)));
 

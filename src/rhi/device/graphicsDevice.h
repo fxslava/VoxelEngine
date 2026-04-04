@@ -49,6 +49,7 @@ namespace rhi {
         bool present();
         void flush();
         void resize(int width, int height);
+        void setRenderResolution(int rWidth, int rHeight);
 
         void setVsync(bool state) { settings.vsync = state; }
         

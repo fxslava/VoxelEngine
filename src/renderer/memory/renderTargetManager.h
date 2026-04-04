@@ -62,6 +62,8 @@ namespace renderer {
         void initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, bindlessRegistry* bindlessReg);
         void destroy();
 
+        void clearAll();
+
         managedRenderTarget acquire(const textureDesc& desc, const std::string& name);
         void release(gpuTexture* texture);
 

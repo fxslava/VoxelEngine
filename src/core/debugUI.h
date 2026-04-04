@@ -87,93 +87,125 @@ namespace core {
                         const auto& nativeMode = displayMgr.getNativeMode();
                         const auto& currentSettings = engine->device->getSettings();
 
-                        static int selectedIdx = -1;
+                        // Локальные состояния для ДВУХ списков
+                        static int displaySelectedIdx = -1;
+                        static int renderSelectedIdx = -1;
                         static bool vsync = currentSettings.vsync;
                         static bool fullscreen = currentSettings.fullscreen;
 
-                        if (selectedIdx == -1 && !modes.empty()) {
+                        // Инициализируем индексы при первом открытии
+                        if (displaySelectedIdx == -1 && !modes.empty()) {
                             for (int i = 0; i < modes.size(); ++i) {
                                 if (modes[i].width == currentSettings.width && modes[i].height == currentSettings.height) {
-                                    selectedIdx = i; break;
+                                    displaySelectedIdx = i; break;
                                 }
                             }
-                            if (selectedIdx == -1) selectedIdx = 0;
+                            if (displaySelectedIdx == -1) displaySelectedIdx = 0;
+                        }
+
+                        if (renderSelectedIdx == -1 && !modes.empty()) {
+                            for (int i = 0; i < modes.size(); ++i) {
+                                if (modes[i].width == currentSettings.renderWidth && modes[i].height == currentSettings.renderHeight) {
+                                    renderSelectedIdx = i; break;
+                                }
+                            }
+                            if (renderSelectedIdx == -1) renderSelectedIdx = displaySelectedIdx; // Фолбек на дисплейное
                         }
 
                         if (!modes.empty()) {
-                            // Формируем красивое превью для ComboBox
-                            std::string preview = std::to_string(modes[selectedIdx].width) + "x" + 
-                                                  std::to_string(modes[selectedIdx].height) + " (" + 
-                                                  std::to_string(modes[selectedIdx].refreshRateNum / std::max(1u, modes[selectedIdx].refreshRateDen)) + "Hz) [" + 
-                                                  getAspectRatioStr(modes[selectedIdx].width, modes[selectedIdx].height) + "]";
+                            
+                            // ==========================================
+                            // Лямбда для отрисовки ComboBox'а
+                            // ==========================================
+                            auto drawResCombo = [&](const char* label, int& outIdx) {
+                                std::string preview = std::to_string(modes[outIdx].width) + "x" + 
+                                                      std::to_string(modes[outIdx].height) + " (" + 
+                                                      std::to_string(modes[outIdx].refreshRateNum / std::max(1u, modes[outIdx].refreshRateDen)) + "Hz) [" + 
+                                                      getAspectRatioStr(modes[outIdx].width, modes[outIdx].height) + "]";
 
-                            // Увеличиваем высоту ComboBox, чтобы влезло больше пунктов
-                            if (ImGui::BeginCombo("Resolution", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
-                                
-                                float nativeRatio = (float)nativeMode.width / (float)nativeMode.height;
+                                if (ImGui::BeginCombo(label, preview.c_str(), ImGuiComboFlags_HeightLarge)) {
+                                    float nativeRatio = (float)nativeMode.width / (float)nativeMode.height;
 
-                                // ГРУППА 1: Предпочтительные режимы (соотношение сторон совпадает с Native)
-                                ImGui::Selectable("--- Preferred (Native Aspect Ratio) ---", false, ImGuiSelectableFlags_Disabled);
-                                for (int i = 0; i < modes.size(); ++i) {
-                                    float ratio = (float)modes[i].width / (float)modes[i].height;
-                                    if (std::abs(ratio - nativeRatio) < 0.01f) {
-                                        ImGui::PushID(i); // ИСПРАВЛЕНИЕ ОШИБКИ ИНДЕНТИФИКАТОРОВ IMGUI
-                                        
-                                        bool isSelected = (selectedIdx == i);
-                                        std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) + 
-                                                              " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" + 
-                                                              getAspectRatioStr(modes[i].width, modes[i].height) + "]";
-                                        
-                                        if (ImGui::Selectable(modeStr.c_str(), isSelected)) selectedIdx = i;
-                                        if (isSelected) ImGui::SetItemDefaultFocus();
-                                        
-                                        ImGui::PopID();
+                                    ImGui::Selectable("--- Preferred (Native Aspect Ratio) ---", false, ImGuiSelectableFlags_Disabled);
+                                    for (int i = 0; i < modes.size(); ++i) {
+                                        float ratio = (float)modes[i].width / (float)modes[i].height;
+                                        if (std::abs(ratio - nativeRatio) < 0.01f) {
+                                            ImGui::PushID(i); 
+                                            bool isSelected = (outIdx == i);
+                                            std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) + 
+                                                                  " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" + 
+                                                                  getAspectRatioStr(modes[i].width, modes[i].height) + "]";
+                                            if (ImGui::Selectable(modeStr.c_str(), isSelected)) outIdx = i;
+                                            if (isSelected) ImGui::SetItemDefaultFocus();
+                                            ImGui::PopID();
+                                        }
                                     }
-                                }
 
-                                // ГРУППА 2: Остальные режимы (квадратные, ультраширокие и т.д.)
-                                ImGui::Selectable("--- All Other Modes ---", false, ImGuiSelectableFlags_Disabled);
-                                for (int i = 0; i < modes.size(); ++i) {
-                                    float ratio = (float)modes[i].width / (float)modes[i].height;
-                                    if (std::abs(ratio - nativeRatio) >= 0.01f) {
-                                        ImGui::PushID(i); 
-                                        
-                                        bool isSelected = (selectedIdx == i);
-                                        std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) + 
-                                                              " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" + 
-                                                              getAspectRatioStr(modes[i].width, modes[i].height) + "]";
-                                        
-                                        if (ImGui::Selectable(modeStr.c_str(), isSelected)) selectedIdx = i;
-                                        if (isSelected) ImGui::SetItemDefaultFocus();
-                                        
-                                        ImGui::PopID();
+                                    ImGui::Selectable("--- All Other Modes ---", false, ImGuiSelectableFlags_Disabled);
+                                    for (int i = 0; i < modes.size(); ++i) {
+                                        float ratio = (float)modes[i].width / (float)modes[i].height;
+                                        if (std::abs(ratio - nativeRatio) >= 0.01f) {
+                                            ImGui::PushID(i); 
+                                            bool isSelected = (outIdx == i);
+                                            std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) + 
+                                                                  " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" + 
+                                                                  getAspectRatioStr(modes[i].width, modes[i].height) + "]";
+                                            if (ImGui::Selectable(modeStr.c_str(), isSelected)) outIdx = i;
+                                            if (isSelected) ImGui::SetItemDefaultFocus();
+                                            ImGui::PopID();
+                                        }
                                     }
+                                    ImGui::EndCombo();
                                 }
-                                ImGui::EndCombo();
+                            };
+
+                            // ==========================================
+                            // Отрисовываем UI элементы
+                            // ==========================================
+                            ImGui::Text("Display Settings (Window / SwapChain)");
+                            drawResCombo("##DisplayRes", displaySelectedIdx);
+                            ImGui::Checkbox("Fullscreen (Borderless)", &fullscreen);
+                            ImGui::Checkbox("VSync", &vsync);
+                            
+                            ImGui::Spacing();
+                            ImGui::Separator();
+                            ImGui::Spacing();
+
+                            ImGui::Text("3D Render Settings (Internal Scale)");
+                            drawResCombo("##RenderRes", renderSelectedIdx);
+                            
+                            // Подсчитываем текущий процент скейлинга
+                            float scalePct = ((float)modes[renderSelectedIdx].width / (float)modes[displaySelectedIdx].width) * 100.0f;
+                            if (std::abs(scalePct - 100.0f) < 1.0f) {
+                                ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Render Scale: Native (100%%)");
+                            } else if (scalePct < 100.0f) {
+                                ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.0f, 1.0f), "Render Scale: Downsampled (%.0f%%) - Performance Mode", scalePct);
+                            } else {
+                                ImGui::TextColored(ImVec4(0.0f, 0.8f, 1.0f, 1.0f), "Render Scale: Super-Sampled (%.0f%%) - Quality Mode", scalePct);
                             }
                         }
-
-                        ImGui::Checkbox("VSync", &vsync);
-                        ImGui::Checkbox("Fullscreen (Borderless)", &fullscreen);
                         
-                        // [NEW] Информационный блок о мониторе
                         ImGui::Spacing();
                         ImGui::Separator();
-                        ImGui::TextDisabled("Display Information:");
-                        ImGui::Text("Native Resolution: %dx%d", nativeMode.width, nativeMode.height);
-                        ImGui::Text("Native Refresh Rate: %dHz", nativeMode.refreshRateNum / std::max(1u, nativeMode.refreshRateDen));
-                        ImGui::Text("Native Aspect Ratio: %s", getAspectRatioStr(nativeMode.width, nativeMode.height).c_str());
+                        ImGui::TextDisabled("Native Display: %dx%d (%s)", nativeMode.width, nativeMode.height, getAspectRatioStr(nativeMode.width, nativeMode.height).c_str());
                         ImGui::Separator();
                         ImGui::Spacing();
 
+                        // ==========================================
                         // Кнопка Apply
+                        // ==========================================
                         if (ImGui::Button("Apply Settings", ImVec2(-1, 30))) {
                             rhi::graphicsSettings newSettings = currentSettings;
                             if (!modes.empty()) {
-                                newSettings.width = modes[selectedIdx].width;
-                                newSettings.height = modes[selectedIdx].height;
-                                newSettings.refreshRateNumerator = modes[selectedIdx].refreshRateNum;
-                                newSettings.refreshRateDenominator = modes[selectedIdx].refreshRateDen;
+                                // 1. Настройки окна (SwapChain)
+                                newSettings.width = modes[displaySelectedIdx].width;
+                                newSettings.height = modes[displaySelectedIdx].height;
+                                newSettings.refreshRateNumerator = modes[displaySelectedIdx].refreshRateNum;
+                                newSettings.refreshRateDenominator = modes[displaySelectedIdx].refreshRateDen;
+                                
+                                // 2. Настройки внутреннего 3D Рендера
+                                newSettings.renderWidth = modes[renderSelectedIdx].width;
+                                newSettings.renderHeight = modes[renderSelectedIdx].height;
                             }
                             newSettings.vsync = vsync;
                             newSettings.fullscreen = fullscreen;

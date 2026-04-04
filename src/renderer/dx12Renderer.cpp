@@ -117,6 +117,15 @@ namespace renderer {
         scissorRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
     }
 
+    void dx12Renderer::setRenderResolution(int width, int height) {
+        if (width == 0 || height == 0) return;
+
+        device.flush();
+        device.setRenderResolution(width, height);
+        frameGraph.clear();
+        rtManager.clearAll();
+    }
+
     void dx12Renderer::beginFrame() {
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -162,15 +171,15 @@ namespace renderer {
         
         ctx.frameIndex = frameIndex;
         ctx.absoluteFrameCount = this->absoluteFrameCount++; // Используем поле класса
-        ctx.screenWidth = viewport.Width;
-        ctx.screenHeight = viewport.Height;
+        ctx.renderWidth = device.getSettings().renderWidth;
+        ctx.renderHeight = device.getSettings().renderHeight;
+        ctx.displayWidth = device.getSettings().width;
+        ctx.displayHeight = device.getSettings().height;
         ctx.currentBackBuffer = &renderTargets[frameIndex];
         ctx.currentRtv = rtvHandles[frameIndex].cpuHandle;
 
         // Сбрасываем граф и CommandList
         mainList.reset(frameIndex);
-        mainList.setViewport(viewport);
-        mainList.setScissorRect(scissorRect);
         
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getRegistry()->getHeap() };
         mainList.getGraphicsCommandList()->SetDescriptorHeaps(1, descriptorHeaps);

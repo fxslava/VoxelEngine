@@ -18,12 +18,16 @@ namespace core {
 
         currentSettings.width = mainWindow.getWidth();
         currentSettings.height = mainWindow.getHeight();
+        currentSettings.renderWidth = currentSettings.width;
+        currentSettings.renderHeight = currentSettings.height;
         currentSettings.vsync = true;
         currentSettings.frameCount = 2;
         currentSettings.fullscreen = false;
         
         // 1. Поднимаем "Железо" (Device, Command Lists, SwapChain)
         renderer.initialize(mainWindow.getHandle(), currentSettings);
+
+        mainWindow.setRenderer(&renderer);
         
         // 2. Поднимаем Asset Manager (он получает готовый Device!)
         assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
@@ -64,27 +68,32 @@ namespace core {
     }
 
     void Engine::applyGraphicsSettings(const rhi::graphicsSettings& newSettings) {
-        // 1. Применяем VSync напрямую в видеокарту
+        const auto& actualDeviceSettings = renderer.getDevice()->getSettings();
+
         renderer.getDevice()->setVsync(newSettings.vsync);
+
+        // 1. Если изменилось разрешение рендера — командуем рендереру перестроить конвейер
+        if (currentSettings.renderWidth != newSettings.renderWidth || 
+            currentSettings.renderHeight != newSettings.renderHeight) {
+            
+            renderer.setRenderResolution(newSettings.renderWidth, newSettings.renderHeight);
+        }
 
         // 2. Оконный / Полноэкранный режим
         if (currentSettings.fullscreen != newSettings.fullscreen) {
             mainWindow.setFullscreen(newSettings.fullscreen);
         }
 
-        // 3. Изменение разрешения (если мы не в Fullscreen, так как там оно растягивается на монитор)
+        // 3. Ресайз окна (Только если мы НЕ в Borderless Fullscreen)
         if (!newSettings.fullscreen && 
-           (currentSettings.width != newSettings.width || currentSettings.height != newSettings.height)) {
+           (actualDeviceSettings.width != newSettings.width || actualDeviceSettings.height != newSettings.height)) {
             
-            // Вычисляем реальный размер окна с учетом рамок Windows
             RECT rect = { 0, 0, newSettings.width, newSettings.height };
             AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
             
             SetWindowPos(mainWindow.getHandle(), nullptr, 0, 0, 
                 rect.right - rect.left, rect.bottom - rect.top, 
                 SWP_NOMOVE | SWP_NOZORDER);
-            
-            // Примечание: SetWindowPos вызовет WM_SIZE, который автоматически дернет renderer.resize()
         }
 
         currentSettings = newSettings;

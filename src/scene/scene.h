@@ -74,7 +74,9 @@ namespace core {
 
             mainCamera.setPosition(0.0f, 1.5f, -3.0f);
             mainCamera.lookAt(0.0f, 0.0f, 0.0f);
-            mainCamera.setPerspective(3.141592654f / 4.0f, 1280.0f / 720.0f, 0.1f, 10000.0f);
+            float aspect = (float)engine->device->getSettings().renderWidth / 
+                   (float)engine->device->getSettings().renderHeight;
+            mainCamera.setPerspective(3.141592654f / 4.0f, aspect, 0.1f, 10000.0f);
 
             activeCameraController = std::make_unique<core::FreeFlyCameraController>(
                 engine, 
@@ -196,6 +198,10 @@ namespace core {
         }
 
         void update(float deltaTime) override {
+            float aspect = (float)engine->device->getSettings().renderWidth / 
+                   (float)engine->device->getSettings().renderHeight;
+            mainCamera.setAspectRatio(aspect);
+
             if (activeCameraController) {
                 // Передаем ему камеру, которой он должен рулить в этот кадр
                 activeCameraController->update(deltaTime, mainCamera);

@@ -23,6 +23,8 @@ namespace core
 
     bool window::initialize(LPCSTR title)
     {
+        SetProcessDPIAware();
+
         WNDCLASS wc = {};
         wc.lpfnWndProc = WindowProc;
         wc.hInstance = GetModuleHandle(nullptr);

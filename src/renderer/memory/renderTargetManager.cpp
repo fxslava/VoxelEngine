@@ -54,6 +54,10 @@ namespace renderer {
     }
 
     void renderTargetManager::destroy() {
+        clearAll();
+    }
+
+    void renderTargetManager::clearAll() {
         for (auto& pt : texturePool) {
             if (pt.rtv.isValid()) rtvHeap->free(pt.rtv);
             if (pt.srv.isValid()) registry->free(pt.srv);

@@ -4,8 +4,14 @@
 
 namespace rhi {
     struct graphicsSettings {
-        int width{ 1280 };
-        int height{ 720 };
+        // Display (SwapChain / Window)
+        int width{ 1920 };
+        int height{ 1080 };
+        
+        // [NEW] Internal 3D Render Resolution
+        int renderWidth{ 1920 };
+        int renderHeight{ 1080 };
+        
         bool vsync{ true };
         bool fullscreen{ false };
         uint32_t frameCount{ 2 }; 

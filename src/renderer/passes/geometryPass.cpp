@@ -65,11 +65,11 @@ namespace renderer {
         
         graph.addPass<GeomData>("Geometry_Pass",
             [&](rgBuilder& builder, GeomData& data) {
-                textureDesc albedoDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.1f, 0.1f, 0.1f, 1.0f);
-                textureDesc normalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
-                textureDesc emissiveDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
-                textureDesc worldPosDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R32G32B32A32_FLOAT, 0.0f, 0.0f, 0.0f, 1.0f);
-                textureDesc velDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R16G16_FLOAT, 0.0f, 0.0f, 0.0f, 0.0f);
+                textureDesc albedoDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.1f, 0.1f, 0.1f, 1.0f);
+                textureDesc normalDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
+                textureDesc emissiveDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
+                textureDesc worldPosDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R32G32B32A32_FLOAT, 0.0f, 0.0f, 0.0f, 1.0f);
+                textureDesc velDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16_FLOAT, 0.0f, 0.0f, 0.0f, 0.0f);
 
                 data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);
                 data.normal = builder.createTexture("GBuffer_Normal", normalDesc);
@@ -89,6 +89,11 @@ namespace renderer {
             [this, ctx](const GeomData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
+
+                D3D12_VIEWPORT renderVP = { 0.0f, 0.0f, (float)ctx.renderWidth, (float)ctx.renderHeight, 0.0f, 1.0f };
+                D3D12_RECT renderRect = { 0, 0, (LONG)ctx.renderWidth, (LONG)ctx.renderHeight };
+                cmdList.getGraphicsCommandList()->RSSetViewports(1, &renderVP);
+                cmdList.getGraphicsCommandList()->RSSetScissorRects(1, &renderRect);
 
                 // [NEW] Один вызов вместо четырех магических таблиц!
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
@@ -123,7 +128,7 @@ namespace renderer {
 
                 DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
                 if (g_taaEnabled.asBool()) {
-                    jitter = core::getJitter(ctx.absoluteFrameCount, ctx.screenWidth, ctx.screenHeight);
+                    jitter = core::getJitter(ctx.absoluteFrameCount, ctx.renderWidth, ctx.renderHeight);
                 }
                 
                 DirectX::XMMATRIX jitteredProj = ctx.projMatrix;

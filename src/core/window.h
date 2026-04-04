@@ -31,6 +31,7 @@ namespace core
         ~window();
 
         void setInputManager(input::InputManager* im) { inputMgr = im; }
+        void setRenderer(iRenderer* r) { renderer = r; }
 
         bool initialize(LPCSTR title);
         bool processMessages();

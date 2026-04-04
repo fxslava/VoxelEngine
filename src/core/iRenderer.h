@@ -19,6 +19,7 @@ namespace core {
         virtual bool render(entt::registry& registry) = 0;
         
         virtual void resize(int width, int height) = 0;
+        virtual void setRenderResolution(int width, int height) = 0;
         virtual bool isDeviceLost() = 0;
     };
 }

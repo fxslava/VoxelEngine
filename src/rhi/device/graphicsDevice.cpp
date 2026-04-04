@@ -5,7 +5,7 @@
 namespace rhi {
 
     void graphicsDevice::createDepthBuffer() {
-         if (!depthBuffer.createDepth(allocator.Get(), settings.width, settings.height, DXGI_FORMAT_D32_FLOAT)) {
+         if (!depthBuffer.createDepth(allocator.Get(), settings.renderWidth, settings.renderHeight, DXGI_FORMAT_D32_FLOAT)) {
              throw std::runtime_error("Failed to create depth texture.");
          }
          depthBuffer.setName("Main_DepthStencil_Texture");
@@ -119,15 +119,23 @@ namespace rhi {
 
     void graphicsDevice::resize(int width, int height) {
         if (width == 0 || height == 0) return;
+        
+        // [NEW] Защита от ложных срабатываний
+        if (settings.width == width && settings.height == height) return;
+
         settings.width = width;
         settings.height = height;
 
-        depthBuffer.attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
-        if (dsvHandle.cpuHandle.ptr != 0) { dsvHeap.free(dsvHandle); dsvHandle = {}; }
+        flush();
 
         DX_CHECK(swapChain->ResizeBuffers(settings.frameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
+    }
+
+    void graphicsDevice::setRenderResolution(int rWidth, int rHeight) {
+        settings.renderWidth = rWidth;
+        settings.renderHeight = rHeight;
         createDepthBuffer();
     }
 

@@ -21,8 +21,12 @@ namespace renderer {
         
         uint32_t frameIndex;
         uint64_t absoluteFrameCount;
-        uint32_t screenWidth;
-        uint32_t screenHeight;
+
+        uint32_t renderWidth;
+        uint32_t renderHeight;
+        
+        uint32_t displayWidth;
+        uint32_t displayHeight;
 
         gpuResource* currentBackBuffer;
         D3D12_CPU_DESCRIPTOR_HANDLE currentRtv;

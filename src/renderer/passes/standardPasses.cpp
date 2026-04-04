@@ -107,7 +107,7 @@ namespace renderer {
                 data.velocity = builder.getTexture("GBuffer_Velocity");
 
                 // Создаем текстуру для финальной картинки (HDR 16-bit)
-                textureDesc finalDesc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
+                textureDesc finalDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
                 data.finalColor = builder.createTexture("SceneColor", finalDesc);
 
                 builder.read(data.albedo);
@@ -124,6 +124,11 @@ namespace renderer {
 
                 D3D12_CPU_DESCRIPTOR_HANDLE rtv = rgCtx.getRtv(data.finalColor);
                 cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+                D3D12_VIEWPORT renderVP = { 0.0f, 0.0f, (float)ctx.renderWidth, (float)ctx.renderHeight, 0.0f, 1.0f };
+                D3D12_RECT renderRect = { 0, 0, (LONG)ctx.renderWidth, (LONG)ctx.renderHeight };
+                cmdList.getGraphicsCommandList()->RSSetViewports(1, &renderVP);
+                cmdList.getGraphicsCommandList()->RSSetScissorRects(1, &renderRect);
                 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 cmdList.setPipelineState(pso.Get());
@@ -217,7 +222,7 @@ namespace renderer {
                 std::string readName  = "TAA_History_" + std::to_string(1 - ctx.frameIndex);
                 std::string writeName = "TAA_History_" + std::to_string(ctx.frameIndex);
 
-                textureDesc desc = textureDesc::renderTarget(ctx.screenWidth, ctx.screenHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,0);
+                textureDesc desc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,0);
                 desc.allowUAV = true;
 
                 data.historyRead  = builder.createPersistentTexture(readName, desc);
@@ -252,8 +257,8 @@ namespace renderer {
                 cmdList.getGraphicsCommandList()->SetComputeRoot32BitConstants(0, sizeof(TAAParams) / 4, &params, 0);
 
                 // Dispatch: делим экран на группы 8x8 пикселей
-                UINT groupsX = (ctx.screenWidth + 7) / 8;
-                UINT groupsY = (ctx.screenHeight + 7) / 8;
+                UINT groupsX = (ctx.renderWidth + 7) / 8;
+                UINT groupsY = (ctx.renderHeight + 7) / 8;
                 cmdList.dispatch(groupsX, groupsY, 1);
             }
         );
@@ -300,6 +305,11 @@ namespace renderer {
             [this, ctx](const TonemapData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
+
+                D3D12_VIEWPORT displayVP = { 0.0f, 0.0f, (float)ctx.displayWidth, (float)ctx.displayHeight, 0.0f, 1.0f };
+                D3D12_RECT displayRect = { 0, 0, (LONG)ctx.displayWidth, (LONG)ctx.displayHeight };
+                cmdList.getGraphicsCommandList()->RSSetViewports(1, &displayVP);
+                cmdList.getGraphicsCommandList()->RSSetScissorRects(1, &displayRect);
 
                 // Биндим BackBuffer
                 D3D12_CPU_DESCRIPTOR_HANDLE rtv = ctx.currentRtv;

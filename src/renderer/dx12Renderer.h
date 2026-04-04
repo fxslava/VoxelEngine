@@ -69,6 +69,7 @@ namespace renderer {
         void beginFrame() override;
         bool render(entt::registry& registry) override;
         void resize(int width, int height) override;
+        void setRenderResolution(int width, int height) override;
 
         bool isDeviceLost() override { return false; }
 

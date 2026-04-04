@@ -17,8 +17,6 @@ namespace core {
     }
 
     void DebugRegistry::renderImGui() {
-        //ImGui::Begin("Engine Debug");
-        
         for (auto& [name, var] : m_variables) {
             std::visit([&](auto&& arg) {
                 using T = std::decay_t<decltype(arg)>;
@@ -67,7 +65,5 @@ namespace core {
                 }
             }, var->getValue());
         }
-        
-        //ImGui::End();
     }
 }

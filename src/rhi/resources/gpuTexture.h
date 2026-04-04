@@ -36,7 +36,8 @@ namespace rhi {
             D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON, 
             D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
             const D3D12_CLEAR_VALUE* clearValue = nullptr,
-            uint16_t mipLevels = 1
+            uint16_t mipLevels = 1,
+            bool createShared = false
         );
 
         bool createDepthWithViews(
@@ -57,7 +58,8 @@ namespace rhi {
             D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON, 
             D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
             const D3D12_CLEAR_VALUE* clearValue = nullptr,
-            uint16_t mipLevels = 1
+            uint16_t mipLevels = 1,
+            bool createShared = false
         );
 
         void destroy() override;

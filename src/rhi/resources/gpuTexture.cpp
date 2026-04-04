@@ -78,12 +78,14 @@ namespace rhi {
         D3D12_RESOURCE_STATES initialState, 
         D3D12_RESOURCE_FLAGS flags,
         const D3D12_CLEAR_VALUE* clearValue,
-        uint16_t mipLevels /*=1*/
+        uint16_t mipLevels /*=1*/,
+        bool createShared /*=false*/
     ) {
         width = texWidth;
         height = texHeight;
         textureFormat = format;
         this->mipLevels = mipLevels;
+        this->isShared = createShared;
 
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -98,6 +100,10 @@ namespace rhi {
         D3D12MA::ALLOCATION_DESC allocDesc = {};
         allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
 
+        if (createShared) {
+            allocDesc.ExtraHeapFlags = D3D12_HEAP_FLAG_SHARED;
+        }
+
         HRESULT hr = allocator->CreateResource(
             &allocDesc,
             &desc,
@@ -109,6 +115,21 @@ namespace rhi {
 
         if (SUCCEEDED(hr)) {
             currentState = initialState;
+
+            if (createShared) {
+                Microsoft::WRL::ComPtr<ID3D12Device> device;
+                resource->GetDevice(IID_PPV_ARGS(&device));
+                
+                hr = device->CreateSharedHandle(
+                    resource.Get(), 
+                    nullptr, 
+                    GENERIC_ALL, 
+                    nullptr, 
+                    &sharedHandle
+                );
+                
+                if (FAILED(hr)) return false;
+            }
             return true;
         }
         return false;
@@ -147,7 +168,8 @@ namespace rhi {
         D3D12_RESOURCE_STATES initialState, 
         D3D12_RESOURCE_FLAGS flags,
         const D3D12_CLEAR_VALUE* clearValue,
-        uint16_t mipLevels /*=1*/
+        uint16_t mipLevels /*=1*/,
+        bool createShared /*= false*/
     ) {
         registry = bindlessReg;
         rtvHeap = rtvAllocator;
@@ -156,7 +178,7 @@ namespace rhi {
         if (rtvHeap) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         if (createUAV) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-        if (!createTexture2D(allocator, texWidth, texHeight, format, initialState, finalFlags, clearValue, mipLevels)) return false;
+        if (!createTexture2D(allocator, texWidth, texHeight, format, initialState, finalFlags, clearValue, mipLevels, createShared)) return false;
 
         if (rtvHeap) {
             D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};

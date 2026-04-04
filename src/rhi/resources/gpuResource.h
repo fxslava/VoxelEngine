@@ -20,6 +20,9 @@ namespace rhi {
 
         bindlessRegistry* registry = nullptr;
 
+        HANDLE sharedHandle = nullptr;
+        bool isShared = false;
+
     public:
         gpuResource() : currentState(D3D12_RESOURCE_STATE_COMMON) {}
         virtual ~gpuResource() { destroy(); }
@@ -38,6 +41,9 @@ namespace rhi {
         bool isValid() const;
         void setName(const std::string& name);
         std::string getName() const { return resourceName; }
+
+        HANDLE getSharedHandle() const { return sharedHandle; }
+        bool getIsShared() const { return isShared; }
     };
 
     // =========================================
@@ -53,7 +59,7 @@ namespace rhi {
     public:
         ~gpuBuffer() override { destroy(); }
 
-        bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
+        bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE, bool createShared = false);
         
         bool createWithViews(
             ID3D12Device* device,
@@ -64,7 +70,8 @@ namespace rhi {
             bool createUAV,
             D3D12_HEAP_TYPE heapType, 
             D3D12_RESOURCE_STATES initialState, 
-            D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE
+            D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
+            bool createShared = false
         );
 
         void destroy() override;

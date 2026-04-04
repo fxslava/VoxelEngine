@@ -30,6 +30,7 @@ set(SOURCE_SCENE
     src/scene/iScene.h src/scene/scene.h
     src/scene/camera.h src/scene/transform.h 
     src/scene/components.h
+    src/scene/simComponents.h
 )
 
 # --- ASSETS LAYER (I/O, Loaders, Registries) ---
@@ -89,9 +90,17 @@ set(SOURCE_RENDERER_CORE
     src/renderer/materials/materialManager.h # Перенесли сюда!
 )
 
+# --- COMPUTE LAYER (CUDA & GPGPU) ---
+set(SOURCE_COMPUTE
+    src/compute/cudaManager.h src/compute/cudaManager.cpp
+    src/compute/simulationEngine.h
+    src/compute/graph/simGraph.h
+    src/compute/graph/iSimNode.h
+)
+
 # Combine all sources
 set(ALL_SOURCES 
-    ${SOURCE_ROOT} ${SOURCE_CORE} ${SOURCE_SCENE} ${SOURCE_ASSETS}
+    ${SOURCE_ROOT} ${SOURCE_CORE} ${SOURCE_SCENE} ${SOURCE_ASSETS} ${SOURCE_COMPUTE}
     ${SOURCE_RHI_DEVICE} ${SOURCE_RHI_MEMORY} ${SOURCE_RHI_PIPELINE} ${SOURCE_RHI_RESOURCES}
     ${SOURCE_RENDERER_GRAPH} ${SOURCE_RENDERER_PASSES} ${SOURCE_RENDERER_CORE}
 )
@@ -103,6 +112,7 @@ source_group("Root" FILES ${SOURCE_ROOT})
 source_group("Core" FILES ${SOURCE_CORE})
 source_group("Scene" FILES ${SOURCE_SCENE})
 source_group("Assets" FILES ${SOURCE_ASSETS})
+source_group("Compute" FILES ${SOURCE_COMPUTE})
 
 source_group("RHI\\Device" FILES ${SOURCE_RHI_DEVICE})
 source_group("RHI\\Memory" FILES ${SOURCE_RHI_MEMORY})
@@ -112,6 +122,11 @@ source_group("RHI\\Resources" FILES ${SOURCE_RHI_RESOURCES})
 source_group("Renderer\\Graph" FILES ${SOURCE_RENDERER_GRAPH})
 source_group("Renderer\\Passes" FILES ${SOURCE_RENDERER_PASSES})
 source_group("Renderer\\Core" FILES ${SOURCE_RENDERER_CORE})
+
+# ==========================================
+# CUDA Toolkit
+# ==========================================
+find_package(CUDAToolkit REQUIRED)
 
 # =========================================
 # Package Management (FetchContent)
@@ -238,12 +253,15 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${entt_SOURCE_DIR}/src
     ${cgltf_SOURCE_DIR}
     ${stb_SOURCE_DIR}
+    ${CUDAToolkit_INCLUDE_DIRS}
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
     d3d12.lib dxgi.lib d3dcompiler.lib dxguid.lib
     D3D12MemoryAllocator
     EnTT::EnTT
+    CUDA::cuda_driver
+    delayimp.lib
 )
 
 if(ENABLE_PROFILING)
@@ -286,6 +304,7 @@ if(MSVC)
     target_link_options(${PROJECT_NAME} PRIVATE
         $<$<CONFIG:Retail>:/LTCG> $<$<CONFIG:Retail>:/OPT:REF> $<$<CONFIG:Retail>:/OPT:ICF>
     )
+    target_link_options(${PROJECT_NAME} PRIVATE /DELAYLOAD:nvcuda.dll)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -299,6 +318,9 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/compute_tess.hlsl"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/compute_tess.hlsl"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/generate_mips.hlsl"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/generate_mips.hlsl"
     COMMENT "Organizing assets in output directory..."
 )
 

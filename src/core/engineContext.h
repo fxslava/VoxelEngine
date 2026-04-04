@@ -9,6 +9,8 @@ namespace input {
     class InputManager;
 }
 
+class CudaManager;
+
 namespace core {
     class AssetManager;
     class MaterialManager;
@@ -16,10 +18,10 @@ namespace core {
     struct EngineContext {
         rhi::graphicsDevice* device = nullptr;
         rhi::PipelineManager* pipeline = nullptr;
-        
         AssetManager* assets = nullptr;
         MaterialManager* materials = nullptr;
         input::InputManager* input = nullptr;
+        CudaManager* cuda = nullptr;
 
         std::vector<std::function<void()>> commandQueue;
         std::mutex commandMutex;

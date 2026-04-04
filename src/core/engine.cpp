@@ -6,6 +6,7 @@ namespace core {
     Engine::Engine() : mainWindow(1920, 1080) {}
 
     Engine::~Engine() {
+        cuda.destroy();
         assetManager.destroy();
         renderer.destroy();
     }
@@ -27,6 +28,17 @@ namespace core {
         // 1. Поднимаем "Железо" (Device, Command Lists, SwapChain)
         renderer.initialize(mainWindow.getHandle(), currentSettings);
 
+        // ==========================================
+        // [NEW] 1.5 Поднимаем CUDA с поддержкой Delay Load
+        // ==========================================
+        std::cout << "Attempting to initialize CUDA...\n";
+        if (cuda.initialize()) {
+            std::cout << "CUDA is ready for DX12 Interop!\n";
+        } else {
+            std::cout << "Running in pure DX12 mode (No CUDA physics).\n";
+        }
+        // ==========================================
+
         mainWindow.setRenderer(&renderer);
         
         // 2. Поднимаем Asset Manager (он получает готовый Device!)
@@ -35,14 +47,10 @@ namespace core {
         // 4. [NEW] Поднимаем шейдеры и пайплайны (они получают готовый Asset Manager!)
         renderer.initializePipelines(&assetManager);
 
-        //renderer.getDevice()->startCapture();
-
         // 3. Собираем системные ассеты (текстура-заглушка и т.д.)
         SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
         auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
         assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
-
-        //renderer.getDevice()->endCapture();
 
         // 5. Заполняем контекст
         context.device = renderer.getDevice();
@@ -50,6 +58,7 @@ namespace core {
         context.assets = &assetManager;
         context.materials = &materialManager;
         context.input = &inputManager;
+        context.cuda = &cuda;
 
         context.cmdApplyGraphics = [this](const rhi::graphicsSettings& s) {
             this->applyGraphicsSettings(s);

@@ -5,6 +5,12 @@ namespace rhi {
 
     // --- gpuResource ---
     void gpuResource::destroy() {
+        if (sharedHandle) {
+            CloseHandle(sharedHandle);
+            sharedHandle = nullptr;
+        }
+        isShared = false;
+
         if (allocation) {
             allocation.Reset();
         }
@@ -40,8 +46,11 @@ namespace rhi {
     }
 
     // --- gpuBuffer ---
-    bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags) {
+    bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags, bool createShared) {
         bufferSize = size;
+        this->isShared = createShared;
+
+        D3D12_RESOURCE_FLAGS finalFlags = flags;
         
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -52,10 +61,14 @@ namespace rhi {
         desc.Format = DXGI_FORMAT_UNKNOWN;
         desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        desc.Flags = flags;
+        desc.Flags = finalFlags;
 
         D3D12MA::ALLOCATION_DESC allocDesc = {};
         allocDesc.HeapType = heapType;
+
+        if (createShared) {
+            allocDesc.ExtraHeapFlags = D3D12_HEAP_FLAG_SHARED;
+        }
 
         HRESULT hr = allocator->CreateResource(
             &allocDesc,
@@ -68,6 +81,21 @@ namespace rhi {
 
         if (SUCCEEDED(hr)) {
             currentState = initialState;
+
+            if (createShared) {
+                Microsoft::WRL::ComPtr<ID3D12Device> device;
+                resource->GetDevice(IID_PPV_ARGS(&device));
+                
+                hr = device->CreateSharedHandle(
+                    resource.Get(), 
+                    nullptr, 
+                    GENERIC_ALL, 
+                    nullptr, 
+                    &sharedHandle
+                );
+                
+                if (FAILED(hr)) return false;
+            }
             return true;
         }
         return false;
@@ -82,7 +110,8 @@ namespace rhi {
         bool createUAV,
         D3D12_HEAP_TYPE heapType, 
         D3D12_RESOURCE_STATES initialState, 
-        D3D12_RESOURCE_FLAGS flags
+        D3D12_RESOURCE_FLAGS flags,
+        bool createShared
     ) {
         registry = bindlessReg;
         uint32_t numElements = static_cast<uint32_t>(size / elementStride);
@@ -90,7 +119,7 @@ namespace rhi {
         D3D12_RESOURCE_FLAGS finalFlags = flags;
         if (createUAV) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-        if (!create(allocator, size, heapType, initialState, finalFlags)) return false;
+        if (!create(allocator, size, heapType, initialState, finalFlags, createShared)) return false;
 
         if (registry) {
             srvIndex = registry->allocate();

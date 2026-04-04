@@ -51,15 +51,14 @@ namespace renderer {
         DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024) ? S_OK : E_FAIL);
 
         rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount + 10, false);
-        rtvHandles.resize(frameCount);
         renderTargets.resize(frameCount);
 
         for (uint32_t i = 0; i < frameCount; i++) {
             Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
             DX_CHECK(device.getSwapChain()->GetBuffer(i, IID_PPV_ARGS(&backBuffer)));
-            renderTargets[i].attach(backBuffer, D3D12_RESOURCE_STATE_PRESENT);
-            rtvHandles[i] = rtvHeap.allocate();
-            device.getNativeDevice()->CreateRenderTargetView(renderTargets[i].getNative(), nullptr, rtvHandles[i].cpuHandle);
+
+            renderTargets[i].attachExternalRenderTarget(
+                device.getNativeDevice(), backBuffer, &rtvHeap, SWAPCHAIN_FORMAT);
         }
 
         mainList.initialize(device.getNativeDevice(), D3D12_COMMAND_LIST_TYPE_DIRECT, frameCount);
@@ -94,11 +93,7 @@ namespace renderer {
         rtManager.garbageCollect(0, 0);
 
         for (uint32_t i = 0; i < renderTargets.size(); i++) {
-            renderTargets[i].attach(nullptr, D3D12_RESOURCE_STATE_COMMON);
-            if (rtvHandles[i].isValid()) {
-                rtvHeap.free(rtvHandles[i]);
-                rtvHandles[i] = {};
-            }
+            renderTargets[i].destroy();
         }
 
         device.resize(width, height);
@@ -107,10 +102,8 @@ namespace renderer {
             Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
             DX_CHECK(device.getSwapChain()->GetBuffer(i, IID_PPV_ARGS(&backBuffer)));
             
-            renderTargets[i].attach(backBuffer, D3D12_RESOURCE_STATE_PRESENT);
-            rtvHandles[i] = rtvHeap.allocate();
-            device.getNativeDevice()->CreateRenderTargetView(
-                renderTargets[i].getNative(), nullptr, rtvHandles[i].cpuHandle);
+            renderTargets[i].attachExternalRenderTarget(
+                device.getNativeDevice(), backBuffer, &rtvHeap, SWAPCHAIN_FORMAT);
         }
 
         viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
@@ -176,7 +169,7 @@ namespace renderer {
         ctx.displayWidth = device.getSettings().width;
         ctx.displayHeight = device.getSettings().height;
         ctx.currentBackBuffer = &renderTargets[frameIndex];
-        ctx.currentRtv = rtvHandles[frameIndex].cpuHandle;
+        ctx.currentRtv = renderTargets[frameIndex].getRtv().cpuHandle;
 
         // Сбрасываем граф и CommandList
         mainList.reset(frameIndex);
@@ -223,9 +216,5 @@ namespace renderer {
         dynamicBuffers.destroy();
         
         rtManager.destroy();
-        
-        for (size_t i = 0; i < rtvHandles.size(); i++) {
-            rtvHeap.free(rtvHandles[i]);
-        }
     }
 }

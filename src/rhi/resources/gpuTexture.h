@@ -19,6 +19,13 @@ namespace rhi {
     public:
         ~gpuTexture() override { destroy(); }
 
+        void attachExternalRenderTarget(
+            ID3D12Device* device,
+            Microsoft::WRL::ComPtr<ID3D12Resource> externalResource,
+            poolDescriptorAllocator* rtvAllocator,
+            DXGI_FORMAT format
+        );
+
         bool createDepth(D3D12MA::Allocator* allocator, uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format);
         
         bool createTexture2D(

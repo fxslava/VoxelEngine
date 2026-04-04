@@ -31,7 +31,6 @@ namespace rhi {
 
         bindlessRegistry globalRegistry;
         poolDescriptorAllocator dsvHeap;
-        descriptorHandle dsvHandle;
         gpuTexture depthBuffer;
 
 #if defined(USE_PROFILING)
@@ -59,7 +58,7 @@ namespace rhi {
         uint32_t getFrameIndex() const;
         const graphicsSettings& getSettings() const;
 
-        const descriptorHandle& getDsvHandle() const;
+        gpuTexture* getDepthTexture() { return &depthBuffer; }
         DXGI_FORMAT getDepthFormat() const;
         
         D3D12MA::Allocator* getAllocator() const; 

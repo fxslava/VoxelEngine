@@ -37,8 +37,6 @@ namespace renderer {
                 builder.writeCompute(data.tessellatedVerts); 
             },
             [this, ctx](const ComputeData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
-                bindlessIndex uavIdx = rgCtx.getUav(data.tessellatedVerts);
-
                 cmdList.setPipelineState(computeTessPSO.Get());
                 cmdList.setComputeRootSignature(globalRootSignature);
                 
@@ -54,11 +52,10 @@ namespace renderer {
                         continue;
                     }
 
-                    // [UPDATED] Используем официальный контракт!
                     PushConstants constants = {};
-                    constants.vbIdx = mesh.vbSrvIndex;    // Мапится на inVertIdx в шейдере
-                    constants.chunkId = mesh.ibSrvIndex;  // Мапится на inIdxIdx
-                    constants.materialId = uavIdx.index;  // Мапится на outUavIdx
+                    constants.vbIdx = mesh.vbSrvIndex;
+                    constants.chunkId = mesh.ibSrvIndex;
+                    constants.materialId = rgCtx.getUavIndex(data.tessellatedVerts);
                     constants.extraData = 0;              
                     
                     cmdList.pushComputeConstants(constants);
@@ -122,9 +119,6 @@ namespace renderer {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
-                D3D12_CPU_DESCRIPTOR_HANDLE rtv = rgCtx.getRtv(data.finalColor);
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-
                 D3D12_VIEWPORT renderVP = { 0.0f, 0.0f, (float)ctx.renderWidth, (float)ctx.renderHeight, 0.0f, 1.0f };
                 D3D12_RECT renderRect = { 0, 0, (LONG)ctx.renderWidth, (LONG)ctx.renderHeight };
                 cmdList.getGraphicsCommandList()->RSSetViewports(1, &renderVP);
@@ -184,11 +178,11 @@ namespace renderer {
                 lightData.lightColor = { 1.0f, 0.95f, 0.9f, 1.0f };
 
                 // Индексы G-Buffer
-                lightData.albedoTexIdx = rgCtx.getSrv(data.albedo).index;
-                lightData.normalTexIdx = rgCtx.getSrv(data.normal).index;
-                lightData.emissiveAoTexIdx = rgCtx.getSrv(data.emissive).index;
-                lightData.worldPosTexIdx = rgCtx.getSrv(data.worldPos).index;
-                lightData.velocityTexIdx = rgCtx.getSrv(data.velocity).index;
+                lightData.albedoTexIdx = rgCtx.getSrvIndex(data.albedo);
+                lightData.normalTexIdx = rgCtx.getSrvIndex(data.normal);
+                lightData.emissiveAoTexIdx = rgCtx.getSrvIndex(data.emissive);
+                lightData.worldPosTexIdx = rgCtx.getSrvIndex(data.worldPos);
+                lightData.velocityTexIdx = rgCtx.getSrvIndex(data.velocity);
                 lightData.viewMode = g_viewMode.asEnum();
 
                 // [NEW] Данные массива Point Lights
@@ -248,10 +242,10 @@ namespace renderer {
                     uint32_t outputIdx;
                 } params;
 
-                params.colorIdx    = rgCtx.getSrv(data.sceneColor).index;
-                params.velocityIdx = rgCtx.getSrv(data.velocity).index;
-                params.historyIdx  = rgCtx.getSrv(data.historyRead).index;
-                params.outputIdx   = rgCtx.getUav(data.historyWrite).index;
+                params.colorIdx    = rgCtx.getSrvIndex(data.sceneColor);
+                params.velocityIdx = rgCtx.getSrvIndex(data.velocity);
+                params.historyIdx  = rgCtx.getSrvIndex(data.historyRead);
+                params.outputIdx   = rgCtx.getUavIndex(data.historyWrite);
 
                 // Используем Push Constants для передачи индексов в шейдер
                 cmdList.getGraphicsCommandList()->SetComputeRoot32BitConstants(0, sizeof(TAAParams) / 4, &params, 0);
@@ -310,16 +304,12 @@ namespace renderer {
                 D3D12_RECT displayRect = { 0, 0, (LONG)ctx.displayWidth, (LONG)ctx.displayHeight };
                 cmdList.getGraphicsCommandList()->RSSetViewports(1, &displayVP);
                 cmdList.getGraphicsCommandList()->RSSetScissorRects(1, &displayRect);
-
-                // Биндим BackBuffer
-                D3D12_CPU_DESCRIPTOR_HANDLE rtv = ctx.currentRtv;
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 cmdList.setPipelineState(pso.Get());
 
                 PushConstants constants = {};
-                constants.vbIdx = rgCtx.getSrv(data.srcHDR).index;
+                constants.vbIdx = rgCtx.getSrvIndex(data.srcHDR);
                 cmdList.pushGraphicsConstants(constants);
 
                 // Рисуем 1 треугольник (3 вершины) на весь экран
@@ -331,7 +321,7 @@ namespace renderer {
         graph.addPass<UIData>("UI_Pass",
             [&](rgBuilder& builder, UIData& data) {
                 data.target = builder.getTexture("BackBuffer");
-                builder.writeRenderTarget(data.target);
+                builder.writeRenderTarget(data.target, false);
             },
             [=](const UIData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 D3D12_CPU_DESCRIPTOR_HANDLE rtv = ctx.currentRtv;

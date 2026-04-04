@@ -5,22 +5,18 @@
 namespace rhi {
 
     void graphicsDevice::createDepthBuffer() {
-         if (!depthBuffer.createDepth(allocator.Get(), settings.renderWidth, settings.renderHeight, DXGI_FORMAT_D32_FLOAT)) {
+         depthBuffer.destroy();
+
+         // [NEW] Используем новый метод, который сам создаст и запомнит DSV внутри текстуры
+         if (!depthBuffer.createDepthWithViews(
+             d3dDevice.Get(),
+             allocator.Get(),
+             &dsvHeap, // Передаем кучу, текстура сама возьмет оттуда дескриптор
+             settings.renderWidth, settings.renderHeight, DXGI_FORMAT_D32_FLOAT)) {
+             
              throw std::runtime_error("Failed to create depth texture.");
          }
          depthBuffer.setName("Main_DepthStencil_Texture");
-
-         D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-         dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
-         dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-         dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
-
-         if (dsvHandle.cpuHandle.ptr != 0) {
-             dsvHeap.free(dsvHandle);
-         }
-    
-         dsvHandle = dsvHeap.allocate();
-         d3dDevice->CreateDepthStencilView(depthBuffer.getNative(), &dsvDesc, dsvHandle.cpuHandle);
      }
 
     bool graphicsDevice::initialize(HWND hwnd, const graphicsSettings& initialSettings) {
@@ -143,7 +139,7 @@ namespace rhi {
     
     void graphicsDevice::destroy() {
         flush();
-        if (dsvHandle.cpuHandle.ptr != 0) dsvHeap.free(dsvHandle);
+       
         allocator.Reset(); 
     }
 
@@ -152,7 +148,6 @@ namespace rhi {
     d3d12CommandQueue* graphicsDevice::getMainQueue() { return &directQueue; }
     uint32_t graphicsDevice::getFrameIndex() const { return currentFrameIndex; }
     const graphicsSettings& graphicsDevice::getSettings() const { return settings; }
-    const descriptorHandle& graphicsDevice::getDsvHandle() const { return dsvHandle; }
     DXGI_FORMAT graphicsDevice::getDepthFormat() const { return DXGI_FORMAT_D32_FLOAT; }
     
     D3D12MA::Allocator* graphicsDevice::getAllocator() const { return allocator.Get(); }

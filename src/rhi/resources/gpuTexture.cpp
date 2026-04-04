@@ -2,6 +2,34 @@
 #include <stdexcept>
 
 namespace rhi {
+
+    void gpuTexture::attachExternalRenderTarget(
+        ID3D12Device* device,
+        Microsoft::WRL::ComPtr<ID3D12Resource> externalResource,
+        poolDescriptorAllocator* rtvAllocator,
+        DXGI_FORMAT format
+    ) {
+        destroy();
+
+        gpuResource::attach(externalResource, D3D12_RESOURCE_STATE_PRESENT);
+
+        textureFormat = format;
+        
+        auto desc = externalResource->GetDesc();
+        width = static_cast<uint32_t>(desc.Width);
+        height = desc.Height;
+
+        rtvHeap = rtvAllocator;
+        if (rtvHeap && device) {
+            D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+            rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            rtvDesc.Format = format;
+            
+            rtvHandle = rtvHeap->allocate();
+            device->CreateRenderTargetView(resource.Get(), &rtvDesc, rtvHandle.cpuHandle);
+        }
+    }
+
     bool gpuTexture::createDepth(D3D12MA::Allocator* allocator, uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format) {
         width = texWidth;
         height = texHeight;

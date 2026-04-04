@@ -12,14 +12,8 @@ namespace renderer {
     }
 
     rgResourceHandle renderGraph::BuilderImpl::createPersistentTexture(const std::string& name, const textureDesc& desc) {
-        managedRenderTarget target = graph->rtManager->getPersistentTarget(desc, name);
-        rgResourceHandle handle = importResource(name, target.texture, target.texture->getState());
-        
-        graph->resources[handle.id].rtvHandle = target.rtv;
-        graph->resources[handle.id].srvHandle = target.srv;
-        graph->resources[handle.id].uavHandle = target.uav;
-
-        return handle;
+        gpuTexture* texture = graph->rtManager->getPersistentTarget(desc, name);
+        return importResource(name, texture, texture->getState());
     }
 
     rgResourceHandle renderGraph::BuilderImpl::createTexture(const std::string& name, const textureDesc& desc) {
@@ -78,8 +72,8 @@ namespace renderer {
     void renderGraph::BuilderImpl::read(rgResourceHandle handle) {
         if (graph->currentBuildingPass) graph->currentBuildingPass->reads.push_back(handle);
     }
-    void renderGraph::BuilderImpl::writeRenderTarget(rgResourceHandle handle) {
-        if (graph->currentBuildingPass) graph->currentBuildingPass->writesRtv.push_back(handle);
+    void renderGraph::BuilderImpl::writeRenderTarget(rgResourceHandle handle, bool clear) {
+        if (graph->currentBuildingPass) graph->currentBuildingPass->writesRtv.push_back({handle, clear});
     }
     void renderGraph::BuilderImpl::writeDepthStencil(rgResourceHandle handle) {
         if (graph->currentBuildingPass) graph->currentBuildingPass->writesDepth.push_back(handle);
@@ -103,18 +97,12 @@ namespace renderer {
     void renderGraph::compile() {
         if (!device || !rtManager) throw std::runtime_error("RenderGraph not fully initialized");
 
-        for (auto& res : resources) {
+       for (auto& res : resources) {
             if (!res.isImported && res.physicalResource == nullptr) {
                 if (res.isBuffer) {
-                    managedBuffer mb = rtManager->acquireBuffer(res.bDesc, res.name);
-                    res.physicalResource = mb.buffer;
-                    res.srvHandle = mb.srv;
-                    res.uavHandle = mb.uav;
+                    res.physicalResource = rtManager->acquireBuffer(res.bDesc, res.name);
                 } else {
-                    managedRenderTarget target = rtManager->acquire(res.tDesc, res.name);
-                    res.physicalResource = target.texture;
-                    res.rtvHandle = target.rtv;
-                    res.srvHandle = target.srv; 
+                    res.physicalResource = rtManager->acquire(res.tDesc, res.name);
                 }
                 res.currentState = res.physicalResource->getState();
             }
@@ -147,7 +135,7 @@ namespace renderer {
             };
 
             for (auto handle : record.reads) transition(handle, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            for (auto handle : record.writesRtv) transition(handle, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            for (const auto& writeOp : record.writesRtv) transition(writeOp.first, D3D12_RESOURCE_STATE_RENDER_TARGET);
             for (auto handle : record.writesDepth) transition(handle, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             for (auto handle : record.readsCopySrc) transition(handle, D3D12_RESOURCE_STATE_COPY_SOURCE);
             for (auto handle : record.writesCopyDst) transition(handle, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -163,6 +151,40 @@ namespace renderer {
                 cmdList->getGraphicsCommandList()->ResourceBarrier(
                     static_cast<UINT>(record.autoBarriers.size()), 
                     record.autoBarriers.data()
+                );
+            }
+
+            std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> rtvs;
+            D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
+            bool hasDsv = false;
+
+            for (auto& writeOp : record.writesRtv) {
+                rgResourceHandle handle = writeOp.first;
+                bool shouldClear = writeOp.second;
+                
+                auto* tex = static_cast<gpuTexture*>(resources[handle.id].physicalResource);
+                rtvs.push_back(tex->getRtv().cpuHandle);
+                
+                if (shouldClear) {
+                    cmdList->getGraphicsCommandList()->ClearRenderTargetView(
+                        tex->getRtv().cpuHandle, resources[handle.id].tDesc.clearColor, 0, nullptr);
+                }
+            }
+
+            for (auto handle : record.writesDepth) {
+                auto* tex = static_cast<gpuTexture*>(resources[handle.id].physicalResource);
+                dsv = tex->getDsv().cpuHandle;
+                hasDsv = true;
+                
+                cmdList->clearDepthStencil(tex->getDsv(), 1.0f, 0); 
+            }
+
+            if (!rtvs.empty() || hasDsv) {
+                cmdList->getGraphicsCommandList()->OMSetRenderTargets(
+                    static_cast<UINT>(rtvs.size()), 
+                    rtvs.data(), 
+                    FALSE, 
+                    hasDsv ? &dsv : nullptr
                 );
             }
 
@@ -234,8 +256,27 @@ namespace renderer {
         OutputDebugStringA(log.c_str());
     }
 
-    gpuResource* renderGraph::ContextImpl::getResource(rgResourceHandle handle) { return graph->resources[handle.id].physicalResource; }
-    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getRtv(rgResourceHandle handle) { return graph->resources[handle.id].rtvHandle.cpuHandle; }
-    bindlessIndex renderGraph::ContextImpl::getSrv(rgResourceHandle handle) { return graph->resources[handle.id].srvHandle; }
-    bindlessIndex renderGraph::ContextImpl::getUav(rgResourceHandle handle) { return graph->resources[handle.id].uavHandle; }
+    gpuResource* renderGraph::ContextImpl::getResource(rgResourceHandle handle) { 
+        return graph->resources[handle.id].physicalResource; 
+    }
+    
+    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getRtv(rgResourceHandle handle) { 
+        return static_cast<gpuTexture*>(graph->resources[handle.id].physicalResource)->getRtv().cpuHandle; 
+    }
+    
+    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getDsv(rgResourceHandle handle) { 
+        return static_cast<gpuTexture*>(graph->resources[handle.id].physicalResource)->getDsv().cpuHandle; 
+    }
+    
+    uint32_t renderGraph::ContextImpl::getSrvIndex(rgResourceHandle handle) { 
+        auto& res = graph->resources[handle.id];
+        if (res.isBuffer) return static_cast<gpuBuffer*>(res.physicalResource)->getSrv().index;
+        return static_cast<gpuTexture*>(res.physicalResource)->getSrv().index;
+    }
+    
+    uint32_t renderGraph::ContextImpl::getUavIndex(rgResourceHandle handle) { 
+        auto& res = graph->resources[handle.id];
+        if (res.isBuffer) return static_cast<gpuBuffer*>(res.physicalResource)->getUav().index;
+        return static_cast<gpuTexture*>(res.physicalResource)->getUav().index;
+    }
 }

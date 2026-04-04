@@ -44,8 +44,7 @@ namespace renderer {
         
         // --- SwapChain (Presentation) ---
         poolDescriptorAllocator rtvHeap;
-        std::vector<descriptorHandle> rtvHandles;
-        std::vector<gpuResource> renderTargets;
+        std::vector<gpuTexture> renderTargets;
 
         dynamicBufferManager dynamicBuffers;
         

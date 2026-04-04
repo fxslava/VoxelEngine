@@ -70,35 +70,32 @@ namespace renderer {
     }
     // ==========================================
 
-    managedRenderTarget renderTargetManager::acquire(const textureDesc& desc, const std::string& name) {
+    gpuTexture* renderTargetManager::acquire(const textureDesc& desc, const std::string& name) {
         for (auto& pt : texturePool) {
             if (pt.isFree && !pt.isPersistent && pt.desc == desc) {
                 pt.isFree = false;
                 pt.texture->setName(name);
-                return { pt.texture.get(), pt.texture->getRtv(), pt.texture->getSrv(), pt.texture->getUav() }; 
+                return pt.texture.get(); 
             }
         }
 
         PooledTexture newPt = createTextureInternal(desc, name);
-        managedRenderTarget result = { newPt.texture.get(), newPt.texture->getRtv(), newPt.texture->getSrv(), newPt.texture->getUav() };
+        gpuTexture* result = newPt.texture.get();
         texturePool.push_back(std::move(newPt));
-        
         return result;
     }
 
-    managedRenderTarget renderTargetManager::getPersistentTarget(const textureDesc& desc, const std::string& name) {
+    gpuTexture* renderTargetManager::getPersistentTarget(const textureDesc& desc, const std::string& name) {
         for (auto& pt : texturePool) {
             if (pt.isPersistent && pt.texture->getName() == name) {
-                return { pt.texture.get(), pt.texture->getRtv(), pt.texture->getSrv(), pt.texture->getUav() };
+                return pt.texture.get();
             }
         }
 
         PooledTexture newPt = createTextureInternal(desc, name);
         newPt.isPersistent = true;
-        
-        managedRenderTarget result = { newPt.texture.get(), newPt.texture->getRtv(), newPt.texture->getSrv(), newPt.texture->getUav() };
+        gpuTexture* result = newPt.texture.get();
         texturePool.push_back(std::move(newPt));
-        
         return result;
     }
 
@@ -113,12 +110,12 @@ namespace renderer {
         }
     }
 
-    managedBuffer renderTargetManager::acquireBuffer(const bufferDesc& desc, const std::string& name) {
+    gpuBuffer* renderTargetManager::acquireBuffer(const bufferDesc& desc, const std::string& name) {
         for (auto& pb : bufferPool) {
             if (pb.isFree && pb.desc == desc) {
                 pb.isFree = false;
                 pb.buffer->setName(name);
-                return { pb.buffer.get(), pb.buffer->getSrv(), pb.buffer->getUav() }; 
+                return pb.buffer.get(); 
             }
         }
 
@@ -140,10 +137,9 @@ namespace renderer {
             D3D12_RESOURCE_STATE_COMMON
         );
         newPb.buffer->setName(name);
-
-        managedBuffer result = { newPb.buffer.get(), newPb.buffer->getSrv(), newPb.buffer->getUav() };
-        bufferPool.push_back(std::move(newPb));
         
+        gpuBuffer* result = newPb.buffer.get();
+        bufferPool.push_back(std::move(newPb));
         return result;
     }
 

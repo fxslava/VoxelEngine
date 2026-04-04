@@ -60,6 +60,7 @@ namespace renderer {
             rgResourceHandle emissiveAO;
             rgResourceHandle worldPos;
             rgResourceHandle velocity;
+            rgResourceHandle depth;
             rgResourceHandle tessellatedVerts; 
         };
         
@@ -82,6 +83,9 @@ namespace renderer {
                 builder.writeRenderTarget(data.emissiveAO);
                 builder.writeRenderTarget(data.worldPos);
                 builder.writeRenderTarget(data.velocity);
+
+                data.depth = builder.importResource("MainDepth", ctx.device->getDepthTexture(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                builder.writeDepthStencil(data.depth);
                 
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
                 builder.readCompute(data.tessellatedVerts); 
@@ -97,27 +101,6 @@ namespace renderer {
 
                 // [NEW] Один вызов вместо четырех магических таблиц!
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
-
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvAlbedo = rgCtx.getRtv(data.albedo);
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvNormal = rgCtx.getRtv(data.normal);
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvEmissive = rgCtx.getRtv(data.emissiveAO);
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvWorldPos = rgCtx.getRtv(data.worldPos);
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvVelocity = rgCtx.getRtv(data.velocity);
-
-                D3D12_CPU_DESCRIPTOR_HANDLE nativeRTVs[] = { rtvAlbedo, rtvNormal, rtvEmissive, rtvWorldPos, rtvVelocity };
-                descriptorHandle dsvHandle = ctx.device->getDsvHandle();
-                
-                cmdList.getGraphicsCommandList()->OMSetRenderTargets(5, nativeRTVs, FALSE, &dsvHandle.cpuHandle);
-
-                const float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
-                const float clearZero[] = { 0.0f, 0.0f, 0.0f, 1.0f };
-                const float clearVelocity[] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvAlbedo, clearColor, 0, nullptr);
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvNormal, clearZero, 0, nullptr);
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvEmissive, clearZero, 0, nullptr);
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvWorldPos, clearZero, 0, nullptr);
-                cmdList.getGraphicsCommandList()->ClearRenderTargetView(rtvVelocity, clearVelocity, 0, nullptr);
-                cmdList.clearDepthStencil(dsvHandle, 1.0f, 0);
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
@@ -194,7 +177,7 @@ namespace renderer {
                     ctx.bindMaterial(cmdList, mat);
 
                     PushConstants constants = {};
-                    constants.vbIdx = rgCtx.getSrv(data.tessellatedVerts).index;
+                    constants.vbIdx = rgCtx.getSrvIndex(data.tessellatedVerts);
                     cmdList.pushGraphicsConstants(constants);
 
                     cmdList.drawInstanced(144, 1, 0, 0);

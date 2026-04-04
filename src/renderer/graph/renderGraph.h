@@ -15,9 +15,10 @@ namespace renderer {
     public:
         virtual ~rgExecutionContext() = default;
         virtual gpuResource* getResource(rgResourceHandle handle) = 0;
+        virtual D3D12_CPU_DESCRIPTOR_HANDLE getDsv(rgResourceHandle handle) = 0;
         virtual D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) = 0;
-        virtual bindlessIndex getSrv(rgResourceHandle handle) = 0;
-        virtual bindlessIndex getUav(rgResourceHandle handle) = 0;
+        virtual uint32_t getSrvIndex(rgResourceHandle handle) = 0;
+        virtual uint32_t getUavIndex(rgResourceHandle handle) = 0;
     };
 
     struct rgPassBase {
@@ -53,16 +54,12 @@ namespace renderer {
             bool isImported = false;
             gpuResource* physicalResource = nullptr;
             D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
-            
-            descriptorHandle rtvHandle;
-            bindlessIndex srvHandle;
-            bindlessIndex uavHandle;
         };
 
         struct PassRecord {
             rgPassBase* passPtr = nullptr;
             std::vector<rgResourceHandle> reads;
-            std::vector<rgResourceHandle> writesRtv;
+            std::vector<std::pair<rgResourceHandle, bool>> writesRtv;
             std::vector<rgResourceHandle> writesDepth;
             std::vector<rgResourceHandle> writesCopyDst;
             std::vector<rgResourceHandle> readsCopySrc;
@@ -87,7 +84,7 @@ namespace renderer {
             rgResourceHandle getTexture(const std::string& name) override;
             rgResourceHandle getBuffer(const std::string& name) override;
             void read(rgResourceHandle handle) override;
-            void writeRenderTarget(rgResourceHandle handle) override;
+            void writeRenderTarget(rgResourceHandle handle, bool clear = true) override;
             void writeDepthStencil(rgResourceHandle handle) override;
             void writeCopyDest(rgResourceHandle handle) override;
             void readCopySrc(rgResourceHandle handle) override;
@@ -102,8 +99,9 @@ namespace renderer {
             ContextImpl(renderGraph* g) : graph(g) {}
             gpuResource* getResource(rgResourceHandle handle) override;
             D3D12_CPU_DESCRIPTOR_HANDLE getRtv(rgResourceHandle handle) override;
-            bindlessIndex getSrv(rgResourceHandle handle) override;
-            bindlessIndex getUav(rgResourceHandle handle) override;
+            D3D12_CPU_DESCRIPTOR_HANDLE getDsv(rgResourceHandle handle) override;
+            uint32_t getSrvIndex(rgResourceHandle handle) override;
+            uint32_t getUavIndex(rgResourceHandle handle) override;
         } context;
 
     public:

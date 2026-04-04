@@ -1,6 +1,6 @@
 ﻿#include "rhi/pipeline/pipelineManager.h"
+#include "rhi/pipeline/rootSignatureBuilder.h"
 #include <stdexcept>
-#include <iostream>
 
 namespace rhi {
 
@@ -72,7 +72,7 @@ namespace rhi {
         return pso.Get();
     }
 
-    ID3D12PipelineState* PipelineManager::getGraphicsPSO(const std::string& psoName, const ShaderDesc& vsDesc, const ShaderDesc& psDesc, const std::vector<D3D12_INPUT_ELEMENT_DESC>& inputLayout, const std::vector<DXGI_FORMAT>& rtvFormats, DXGI_FORMAT dsvFormat) {
+    ID3D12PipelineState* PipelineManager::getGraphicsPSO(const std::string& psoName, const ShaderDesc& vsDesc, const ShaderDesc& psDesc, const std::vector<D3D12_INPUT_ELEMENT_DESC>& inputLayout, const std::vector<DXGI_FORMAT>& rtvFormats, DXGI_FORMAT dsvFormat, const RenderStateDesc& renderState) {
         if (ID3D12PipelineState* cached = pCache.get(psoName)) return cached;
 
         CachedShader* vs = sCache.getOrCompile(vsDesc); // [UPDATED]
@@ -86,6 +86,7 @@ namespace rhi {
             .setRenderTargetFormats(rtvFormats)
             .setDepthStencilFormat(dsvFormat)
             .setTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+			.setRenderState(renderState)
             .build(device);
 
         pCache.store(psoName, pso);

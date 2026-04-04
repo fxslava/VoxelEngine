@@ -1,45 +1,87 @@
-#include "rhi/pipeline/psoSystem.h"
+﻿#include "rhi/pipeline/psoSystem.h"
 #include <stdexcept>
 
 namespace rhi {
-    graphicsPsoBuilder::graphicsPsoBuilder() {
-        // Sane defaults for a standard opaque pass
-        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-        desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
-        desc.RasterizerState.FrontCounterClockwise = FALSE;
-        desc.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
-        desc.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
-        desc.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
-        desc.RasterizerState.DepthClipEnable = TRUE;
-        desc.RasterizerState.MultisampleEnable = FALSE;
-        desc.RasterizerState.AntialiasedLineEnable = FALSE;
-        desc.RasterizerState.ForcedSampleCount = 0;
-        desc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    RenderStateDesc RenderStateDesc::Opaque() {
+        RenderStateDesc desc = {};
+        
+        // Rasterizer
+        desc.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.rasterizer.CullMode = D3D12_CULL_MODE_BACK;
+        desc.rasterizer.FrontCounterClockwise = FALSE;
+        desc.rasterizer.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
+        desc.rasterizer.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+        desc.rasterizer.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+        desc.rasterizer.DepthClipEnable = TRUE;
+        desc.rasterizer.MultisampleEnable = FALSE;
+        desc.rasterizer.AntialiasedLineEnable = FALSE;
+        desc.rasterizer.ForcedSampleCount = 0;
+        desc.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
-        desc.BlendState.AlphaToCoverageEnable = FALSE;
-        desc.BlendState.IndependentBlendEnable = FALSE;
-        const D3D12_RENDER_TARGET_BLEND_DESC defaultRenderTargetBlendDesc = {
+        // Blend (Отключен)
+        desc.blend.AlphaToCoverageEnable = FALSE;
+        desc.blend.IndependentBlendEnable = FALSE;
+        const D3D12_RENDER_TARGET_BLEND_DESC defaultRTBlend = {
             FALSE, FALSE,
             D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
             D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
-            D3D12_LOGIC_OP_NOOP,
-            D3D12_COLOR_WRITE_ENABLE_ALL,
+            D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL,
         };
         for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-            desc.BlendState.RenderTarget[i] = defaultRenderTargetBlendDesc;
+            desc.blend.RenderTarget[i] = defaultRTBlend;
         }
 
-        desc.DepthStencilState.DepthEnable = FALSE;
-        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-        desc.DepthStencilState.StencilEnable = FALSE;
-        
+        // Depth Stencil (Читаем и пишем)
+        desc.depthStencil.DepthEnable = TRUE;
+        desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        desc.depthStencil.StencilEnable = FALSE;
+
+        return desc;
+    }
+
+    RenderStateDesc RenderStateDesc::Additive() {
+        RenderStateDesc desc = Opaque(); // Наследуем базу от Opaque
+
+        // Меняем Blend на Аддитивный
+        desc.blend.RenderTarget[0].BlendEnable = TRUE;
+        desc.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA; // Или D3D12_BLEND_ONE
+        desc.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+        desc.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        desc.blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+        desc.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+        desc.blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+
+        // Меняем Depth (Читаем, но НЕ пишем, чтобы частицы не перекрывали друг друга)
+        desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        // LESS_EQUAL помогает избежать z-fighting
+        desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; 
+
+        // Отключаем Culling (частицы обычно двусторонние билборды)
+        desc.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+
+        return desc;
+    }
+
+    // === ОБНОВЛЕННЫЙ КОНСТРУКТОР БИЛДЕРА ===
+    graphicsPsoBuilder::graphicsPsoBuilder() {
+        desc = {};
         desc.SampleMask = UINT_MAX;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         desc.NumRenderTargets = 1;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.SampleDesc.Quality = 0;
+        
+        // По умолчанию ставим Opaque стейт
+        setRenderState(RenderStateDesc::Opaque()); 
+    }
+
+    graphicsPsoBuilder& graphicsPsoBuilder::setRenderState(const RenderStateDesc& state) {
+        desc.RasterizerState = state.rasterizer;
+        desc.BlendState = state.blend;
+        desc.DepthStencilState = state.depthStencil;
+        return *this;
     }
 
     graphicsPsoBuilder& graphicsPsoBuilder::setRootSignature(ID3D12RootSignature* rootSignature) {

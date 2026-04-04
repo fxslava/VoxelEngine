@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <vector>
 #include <dxcapi.h>
+#include "rhi/pipeline/renderState.h"
 
 namespace rhi {
     // =========================================
@@ -17,7 +18,7 @@ namespace rhi {
 
     public:
         graphicsPsoBuilder();
-
+        graphicsPsoBuilder& setRenderState(const RenderStateDesc& state);
         graphicsPsoBuilder& setRootSignature(ID3D12RootSignature* rootSignature);
         graphicsPsoBuilder& setVertexShader(IDxcBlob* vsBlob);
         graphicsPsoBuilder& setPixelShader(IDxcBlob* psBlob);

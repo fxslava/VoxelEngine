@@ -2,7 +2,6 @@
 #include "assets/assetManager.h"
 #include "rhi/pipeline/shaderSystem.h"
 #include "rhi/pipeline/psoSystem.h"
-#include "rhi/pipeline/rootSignatureBuilder.h"
 #include "rhi/pipeline/shaderReflector.h"
 #include <string>
 #include <vector>
@@ -42,7 +41,8 @@ namespace rhi {
             const ShaderDesc& psDesc, 
             const std::vector<D3D12_INPUT_ELEMENT_DESC>& inputLayout,
             const std::vector<DXGI_FORMAT>& rtvFormats,
-            DXGI_FORMAT dsvFormat = DXGI_FORMAT_D32_FLOAT
+            DXGI_FORMAT dsvFormat = DXGI_FORMAT_D32_FLOAT,
+            const RenderStateDesc& renderState = RenderStateDesc::Opaque()
         );
     };
 }

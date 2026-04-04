@@ -196,6 +196,91 @@ namespace renderer {
         );
     }
 
+    // === TRANSPARENT PASS (PARTICLES) ===
+    void TransparentPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+        globalRootSignature = globalRS;
+        
+        std::wstring path = core::getAssetFullPath(L"shaders/particles.hlsl");
+
+        // Создаем PSO для частиц
+        pso = pManager->getGraphicsPSO(
+            "ParticlesAdditivePSO",
+            { path, L"VSMain", L"vs_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", {} },
+            {}, // Пустой Input Layout, так как используем Vertex Pulling из SV_VertexID
+            { DXGI_FORMAT_R16G16B16A16_FLOAT }, // Рисуем в HDR-буфер SceneColor
+            device->getDepthFormat(),           // Формат Z-буфера
+            rhi::RenderStateDesc::Additive()    // [NEW] Наш элегантный аддитивный пресет!
+        );
+    }
+
+    void TransparentPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+        struct TransparentData {
+            rgResourceHandle sceneColor;
+            rgResourceHandle depth;
+        };
+
+        graph.addPass<TransparentData>("Transparent_Pass",
+            [&](rgBuilder& builder, TransparentData& data) {
+                // 1. Берем HDR-текстуру, в которую только что отработал LightingPass
+                data.sceneColor = builder.getTexture("SceneColor");
+                
+                // 2. Берем главный Z-буфер для Depth-Test (чтобы частицы прятались за стенами)
+                data.depth = builder.getTexture("MainDepth");
+
+                // ВАЖНО: false означает "не очищать (LoadOp::Load)", мы пишем ПОВЕРХ существующей картинки
+                builder.writeRenderTarget(data.sceneColor, false);
+                
+                // ВАЖНО: Читаем Depth, так как в стейте Additive отключена запись (DepthWriteMask = ZERO)
+                builder.readDepthStencil(data.depth); 
+            },
+            [this, ctx](const TransparentData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+                cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
+                cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
+
+                D3D12_VIEWPORT renderVP = { 0.0f, 0.0f, (float)ctx.renderWidth, (float)ctx.renderHeight, 0.0f, 1.0f };
+                D3D12_RECT renderRect = { 0, 0, (LONG)ctx.renderWidth, (LONG)ctx.renderHeight };
+                cmdList.getGraphicsCommandList()->RSSetViewports(1, &renderVP);
+                cmdList.getGraphicsCommandList()->RSSetScissorRects(1, &renderRect);
+                
+                cmdList.setPipelineState(pso.Get());
+                
+                // Биллборды будем рисовать обычными треугольниками (2 треугольника = 1 частица)
+                cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+                // TODO: Итерация по компонентам симуляции
+                /*
+                auto view = ctx.registry->view<scene::LagrangianSimulationComponent, core::transform>();
+                for (auto entity : view) {
+                    auto& sim = view.get<scene::LagrangianSimulationComponent>(entity);
+                    auto& tf = view.get<core::transform>(entity);
+                    
+                    if (sim.maxParticles == 0) continue;
+
+                    // Биндим матрицы камеры (для выравнивания биллбордов на камеру)
+                    SceneData sceneData = {};
+                    sceneData.view = DirectX::XMMatrixTranspose(ctx.viewMatrix);
+                    sceneData.proj = DirectX::XMMatrixTranspose(ctx.projMatrix);
+                    sceneData.viewProj = DirectX::XMMatrixTranspose(ctx.viewMatrix * ctx.projMatrix);
+                    ctx.bindSceneData(cmdList, sceneData);
+
+                    // Передаем индекс SRV буфера позиций, который заполнила CUDA!
+                    PushConstants constants = {};
+					constants.vbIdx = sim.positionsBuffer.getSrvIndex(); // Индекс буфера от CUDA
+					// Трюк с кастом: интерпретируем биты float как uint для передачи
+					float myParticleSize = 0.15f; 
+					constants.extraData = *reinterpret_cast<uint32_t*>(&myParticleSize); 
+
+					cmdList.pushGraphicsConstants(constants);
+
+                    // 1 частица = 6 вершин (2 треугольника)
+                    cmdList.drawInstanced(6, sim.maxParticles, 0, 0);
+                }
+                */
+            }
+        );
+    }
+
     // === TAA PASS ===
     void TAAPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;

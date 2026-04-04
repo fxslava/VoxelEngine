@@ -60,6 +60,7 @@ namespace renderer {
             rgPassBase* passPtr = nullptr;
             std::vector<rgResourceHandle> reads;
             std::vector<std::pair<rgResourceHandle, bool>> writesRtv;
+            std::vector<rgResourceHandle> readsDepth;
             std::vector<rgResourceHandle> writesDepth;
             std::vector<rgResourceHandle> writesCopyDst;
             std::vector<rgResourceHandle> readsCopySrc;
@@ -85,6 +86,7 @@ namespace renderer {
             rgResourceHandle getBuffer(const std::string& name) override;
             void read(rgResourceHandle handle) override;
             void writeRenderTarget(rgResourceHandle handle, bool clear = true) override;
+            void readDepthStencil(rgResourceHandle handle) override;
             void writeDepthStencil(rgResourceHandle handle) override;
             void writeCopyDest(rgResourceHandle handle) override;
             void readCopySrc(rgResourceHandle handle) override;

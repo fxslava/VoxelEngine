@@ -75,6 +75,9 @@ namespace renderer {
     void renderGraph::BuilderImpl::writeRenderTarget(rgResourceHandle handle, bool clear) {
         if (graph->currentBuildingPass) graph->currentBuildingPass->writesRtv.push_back({handle, clear});
     }
+    void renderGraph::BuilderImpl::readDepthStencil(rgResourceHandle handle) {
+        if (graph->currentBuildingPass) graph->currentBuildingPass->readsDepth.push_back(handle);
+    }
     void renderGraph::BuilderImpl::writeDepthStencil(rgResourceHandle handle) {
         if (graph->currentBuildingPass) graph->currentBuildingPass->writesDepth.push_back(handle);
     }
@@ -137,6 +140,7 @@ namespace renderer {
             for (auto handle : record.reads) transition(handle, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             for (const auto& writeOp : record.writesRtv) transition(writeOp.first, D3D12_RESOURCE_STATE_RENDER_TARGET);
             for (auto handle : record.writesDepth) transition(handle, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            for (auto handle : record.readsDepth) transition(handle, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             for (auto handle : record.readsCopySrc) transition(handle, D3D12_RESOURCE_STATE_COPY_SOURCE);
             for (auto handle : record.writesCopyDst) transition(handle, D3D12_RESOURCE_STATE_COPY_DEST);
             for (auto handle : record.presents) transition(handle, D3D12_RESOURCE_STATE_PRESENT);
@@ -177,6 +181,12 @@ namespace renderer {
                 hasDsv = true;
                 
                 cmdList->clearDepthStencil(tex->getDsv(), 1.0f, 0); 
+            }
+
+            for (auto handle : record.readsDepth) {
+                auto* tex = static_cast<gpuTexture*>(resources[handle.id].physicalResource);
+                dsv = tex->getDsv().cpuHandle;
+                hasDsv = true;
             }
 
             if (!rtvs.empty() || hasDsv) {

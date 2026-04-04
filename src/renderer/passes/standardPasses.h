@@ -27,6 +27,18 @@ namespace renderer {
         void destroy() override { pso.Reset(); }
     };
 
+    class TransparentPass : public iRenderPass {
+    private:
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+        ID3D12RootSignature* globalRootSignature = nullptr;
+
+    public:
+        TransparentPass() : iRenderPass("TransparentPass") {}
+        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager);
+        void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
+        void destroy() override { pso.Reset(); }
+    };
+
     class TAAPass : public iRenderPass {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;

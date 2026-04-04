@@ -45,9 +45,9 @@ namespace rhi {
             .endDescriptorTable()
             
             // Слот 6: u0, space0 (Compute UAVs)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0) 
-            .endDescriptorTable()
+	        .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0)
+	        .endDescriptorTable()
             
             .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{
                 D3D12_FILTER_MIN_MAG_MIP_LINEAR,

@@ -3,6 +3,7 @@
 #include <unordered_map>
 #include <variant>
 #include <functional>
+#include <nlohmann/json.hpp>
 
 namespace core {
 
@@ -23,12 +24,12 @@ namespace core {
         }
 
         void registerVar(DebugVariable* var);
-
         DebugVariable* find(const std::string& name);
-
         const std::unordered_map<std::string, DebugVariable*>& getAll() const { return m_variables; }
-
         void renderImGui();
+
+        bool loadConfig(const std::string& filepath);
+        bool saveConfig(const std::string& filepath);
 
     private:
         std::unordered_map<std::string, DebugVariable*> m_variables;

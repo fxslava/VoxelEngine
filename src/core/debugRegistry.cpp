@@ -1,6 +1,11 @@
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
 #include "imgui.h"
+#include <fstream>
+
+#include <nlohmann/json.hpp> 
+
+using json = nlohmann::json;
 
 namespace core {
 
@@ -65,5 +70,73 @@ namespace core {
                 }
             }, var->getValue());
         }
+    }
+
+    bool DebugRegistry::saveConfig(const std::string& filepath) {
+        nlohmann::json j;
+
+        for (const auto& [name, var] : m_variables) { //
+            std::visit([&](auto&& arg) {
+                using T = std::decay_t<decltype(arg)>;
+                
+                if constexpr (std::is_same_v<T, EnumData>) { //
+                    j[name] = arg.value; 
+                } else {
+                    j[name] = arg; 
+                }
+            }, var->getValue());
+        }
+
+        std::ofstream file(filepath);
+        if (!file.is_open()) return false;
+
+        file << std::setw(4) << j << std::endl; 
+        return true;
+    }
+
+    bool DebugRegistry::loadConfig(const std::string& filepath) {
+        std::ifstream file(filepath);
+        if (!file.is_open()) return false;
+
+        json j;
+        try {
+            file >> j;
+        } catch (const json::parse_error& e) {
+            return false;
+        }
+
+        for (const auto& [key, value] : j.items()) {
+            DebugVariable* var = find(key); //
+            if (!var) continue;
+
+            std::visit([&](auto&& arg) {
+                using T = std::decay_t<decltype(arg)>;
+
+                try {
+                    if constexpr (std::is_same_v<T, bool>) {
+                        if (value.is_boolean()) var->set(value.get<bool>());
+                    } 
+                    else if constexpr (std::is_same_v<T, float>) {
+                        if (value.is_number()) var->set(value.get<float>());
+                    }
+                    else if constexpr (std::is_same_v<T, int>) {
+                        if (value.is_number_integer()) var->set(value.get<int>());
+                    }
+                    else if constexpr (std::is_same_v<T, std::string>) {
+                        if (value.is_string()) var->set(value.get<std::string>());
+                    }
+                    else if constexpr (std::is_same_v<T, EnumData>) { //
+                        if (value.is_number_integer()) {
+                            EnumData data = arg;
+                            data.value = value.get<int>();
+                            var->set(data);
+                        }
+                    }
+                } catch (...) {
+                }
+            }, var->getValue());
+        }
+
+        return true;
     }
 }

@@ -1,5 +1,5 @@
 ﻿cmake_minimum_required(VERSION 3.15)
-project(DX12App LANGUAGES CXX)
+project(DX12App LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -96,6 +96,13 @@ set(SOURCE_COMPUTE
     src/compute/simulationEngine.h
     src/compute/graph/simGraph.h
     src/compute/graph/iSimNode.h
+    src/compute/graph/nodes/EmitterNode.h
+)
+
+# --- KERNELS (CUDA & GPGPU) ---
+set(CUDA_KERNELS
+    "src/kernels/emitter.cu"
+    # "src/kernels/erosion.cu"
 )
 
 # Combine all sources
@@ -113,6 +120,7 @@ source_group("Core" FILES ${SOURCE_CORE})
 source_group("Scene" FILES ${SOURCE_SCENE})
 source_group("Assets" FILES ${SOURCE_ASSETS})
 source_group("Compute" FILES ${SOURCE_COMPUTE})
+source_group("Kernels" FILES ${CUDA_KERNELS})
 
 source_group("RHI\\Device" FILES ${SOURCE_RHI_DEVICE})
 source_group("RHI\\Memory" FILES ${SOURCE_RHI_MEMORY})
@@ -240,10 +248,24 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(stb)
 
+# =========================================
+# JSON PARSER
+# =========================================
+
+include(FetchContent)
+
+FetchContent_Declare(
+  json
+  GIT_REPOSITORY https://github.com/nlohmann/json.git
+  GIT_TAG v3.11.3
+)
+
+FetchContent_MakeAvailable(json)
+
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
-add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES} ${IMGUI_SOURCES})
+add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES} ${IMGUI_SOURCES} ${SOURCE_COMPUTE_KERNELS})
 
 target_include_directories(${PROJECT_NAME} PRIVATE 
     src
@@ -262,6 +284,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     EnTT::EnTT
     CUDA::cuda_driver
     delayimp.lib
+    nlohmann_json::nlohmann_json
 )
 
 if(ENABLE_PROFILING)
@@ -362,3 +385,40 @@ if(DXC_EXE)
 else()
     message(WARNING "dxc.exe not found in PATH or SDK! Ensure Windows SDK is installed.")
 endif()
+
+
+# ---------------------------------------------------------------------------
+# Post-Build Steps: CUDA Kernels
+# ---------------------------------------------------------------------------
+set(PTX_DEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/bin/ptx")
+file(MAKE_DIRECTORY "${PTX_DEST_DIR}")
+
+foreach(KERNEL_RELATIVE_PATH ${CUDA_KERNELS})
+    get_filename_component(_abs_source "${CMAKE_CURRENT_SOURCE_DIR}/${KERNEL_RELATIVE_PATH}" ABSOLUTE)
+    get_filename_component(_kernel_name ${KERNEL_RELATIVE_PATH} NAME_WE)
+    
+    # Полный путь к выходному файлу
+    set(_ptx_out_path "${PTX_DEST_DIR}/${_kernel_name}.ptx")
+    
+    add_custom_command(
+        OUTPUT "${_ptx_out_path}"
+        # Используем встроенную команду cmake для кроссплатформенного создания папки
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PTX_DEST_DIR}"
+        COMMAND ${CMAKE_CUDA_COMPILER} 
+                -ptx 
+                "${_abs_source}" 
+                -o "${_ptx_out_path}"
+                -arch=sm_75 
+                --std=c++17
+                -I"${CMAKE_CURRENT_SOURCE_DIR}/src"
+                --machine 64
+        DEPENDS "${_abs_source}"
+        VERBATIM
+        COMMENT "Building PTX: ${_kernel_name}.ptx"
+    )
+    list(APPEND KERNEL_PTX_FILES "${_ptx_out_path}")
+endforeach()
+
+add_custom_target(CompileKernels ALL DEPENDS ${KERNEL_PTX_FILES})
+
+add_dependencies(${PROJECT_NAME} CompileKernels)

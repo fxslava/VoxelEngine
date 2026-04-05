@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "compute/graph/iSimNode.h"
 #include <vector>
+#include <vector_types.h> // float3, float4 (CUDA Driver API не включает их автоматически)
 
 namespace compute {
 
@@ -63,7 +64,7 @@ public:
             &frameCounter
         };
 
-        CUgraphKernelNodeDescriptor desc = {};
+        CUDA_KERNEL_NODE_PARAMS desc = {};
         desc.func = m_kernel;
         desc.gridDimX = (spawnCount + 255) / 256;
         desc.gridDimY = 1; desc.gridDimZ = 1;

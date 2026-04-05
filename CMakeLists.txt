@@ -28,9 +28,14 @@ set(SOURCE_CORE
 # --- SCENE LAYER (Gameplay, ECS, Math) ---
 set(SOURCE_SCENE
     src/scene/iScene.h src/scene/scene.h
-    src/scene/camera.h src/scene/transform.h 
+    src/scene/camera.h src/scene/cameraController.h src/scene/transform.h
     src/scene/components.h
     src/scene/simComponents.h
+)
+
+# --- INPUT LAYER ---
+set(SOURCE_INPUT
+    src/input/inputManager.h
 )
 
 # --- ASSETS LAYER (I/O, Loaders, Registries) ---
@@ -106,8 +111,8 @@ set(CUDA_KERNELS
 )
 
 # Combine all sources
-set(ALL_SOURCES 
-    ${SOURCE_ROOT} ${SOURCE_CORE} ${SOURCE_SCENE} ${SOURCE_ASSETS} ${SOURCE_COMPUTE}
+set(ALL_SOURCES
+    ${SOURCE_ROOT} ${SOURCE_CORE} ${SOURCE_SCENE} ${SOURCE_INPUT} ${SOURCE_ASSETS} ${SOURCE_COMPUTE}
     ${SOURCE_RHI_DEVICE} ${SOURCE_RHI_MEMORY} ${SOURCE_RHI_PIPELINE} ${SOURCE_RHI_RESOURCES}
     ${SOURCE_RENDERER_GRAPH} ${SOURCE_RENDERER_PASSES} ${SOURCE_RENDERER_CORE}
 )
@@ -118,6 +123,7 @@ set(ALL_SOURCES
 source_group("Root" FILES ${SOURCE_ROOT})
 source_group("Core" FILES ${SOURCE_CORE})
 source_group("Scene" FILES ${SOURCE_SCENE})
+source_group("Input" FILES ${SOURCE_INPUT})
 source_group("Assets" FILES ${SOURCE_ASSETS})
 source_group("Compute" FILES ${SOURCE_COMPUTE})
 source_group("Kernels" FILES ${CUDA_KERNELS})
@@ -265,7 +271,10 @@ FetchContent_MakeAvailable(json)
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
-add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES} ${IMGUI_SOURCES} ${SOURCE_COMPUTE_KERNELS})
+# .cu файлы компилируются в PTX через кастомный таргет CompileKernels (не линкуются).
+# HEADER_FILE_ONLY позволяет VS2022 показывать их в дереве проекта без попытки компиляции.
+set_source_files_properties(${CUDA_KERNELS} PROPERTIES HEADER_FILE_ONLY TRUE)
+add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES} ${IMGUI_SOURCES} ${CUDA_KERNELS})
 
 target_include_directories(${PROJECT_NAME} PRIVATE 
     src

@@ -66,7 +66,7 @@ namespace renderer {
         rhi::stagingManager* getStager() { return &stager; }
 
         void beginFrame() override;
-        bool render(entt::registry& registry) override;
+        bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
         void resize(int width, int height) override;
         void setRenderResolution(int width, int height) override;
 

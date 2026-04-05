@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <device_functions.h>
 #include <device_launch_parameters.h>
 
 __device__ unsigned int pcg_hash(unsigned int input) {

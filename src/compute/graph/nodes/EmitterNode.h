@@ -1,19 +1,20 @@
 ﻿#pragma once
 #include "compute/graph/iSimNode.h"
+#include <cuda.h> // Строго Driver API
 #include <vector>
-#include <vector_types.h> // float3, float4 (CUDA Driver API не включает их автоматически)
+#include <vector_types.h> 
 
 namespace compute {
 
 class EmitterNode : public iSimNode {
 private:
-    CUmodule m_module = nullptr;
     CUfunction m_kernel = nullptr;
     
     // Параметры эмиттера
     float spawnRate = 1000.0f; // Частиц в секунду
     float fractionalSpawn = 0.0f;
     uint32_t currentSpawnOffset = 0;
+    uint32_t currentSpawnCount = 0;
     uint32_t frameCounter = 0;
 
     // Зона спавна
@@ -24,13 +25,14 @@ private:
 public:
     EmitterNode() : iSimNode("VolumeEmitter") {}
 
-    // Настройка зоны извне
     void setBounds(float3 min, float3 max) { areaMin = min; areaMax = max; }
     void setSpawnRate(float rate) { spawnRate = rate; }
 
     bool initialize(CudaManager* cuda) override {
-        m_module = cuda->loadFatbin("shaders/emitter.ptx");
+        // Мы предполагаем, что CudaManager кеширует модули, поэтому повторная загрузка безопасна
+        CUmodule m_module = cuda->loadFatbin("shaders/emitter.ptx");
         if (!m_module) return false;
+        
         m_kernel = cuda->getKernel(m_module, "emit_particles_kernel");
         return m_kernel != nullptr;
     }
@@ -44,19 +46,17 @@ public:
     {
         frameCounter++;
 
-        // Считаем, сколько частиц нужно заспавнить в этом кадре
+        // Расчет количества частиц с защитой от дробных остатков
         float spawnThisFrameExact = spawnRate * dt + fractionalSpawn;
-        uint32_t spawnCount = static_cast<uint32_t>(spawnThisFrameExact);
-        fractionalSpawn = spawnThisFrameExact - spawnCount; // Сохраняем остаток на следующий кадр
+        currentSpawnCount = static_cast<uint32_t>(spawnThisFrameExact);
+		fractionalSpawn = spawnThisFrameExact - currentSpawnCount;
 
-        if (spawnCount == 0) return nullptr; // Если спавнить нечего, узел не добавляем
-
-        // Подготавливаем аргументы ядра
-        void* args[] = {
+		uint32_t safeGridX = (currentSpawnCount == 0) ? 1 : (currentSpawnCount + 255) / 256;
+    	void* args[] = {
             (void*)&particles.positions,
             (void*)&particles.velocities,
             &currentSpawnOffset,
-            &spawnCount,
+            &currentSpawnCount,
             (void*)&particles.maxParticles,
             &areaMin,
             &areaMax,
@@ -66,19 +66,68 @@ public:
 
         CUDA_KERNEL_NODE_PARAMS desc = {};
         desc.func = m_kernel;
-        desc.gridDimX = (spawnCount + 255) / 256;
-        desc.gridDimY = 1; desc.gridDimZ = 1;
+        desc.gridDimX = safeGridX;
+        desc.gridDimY = 1; 
+        desc.gridDimZ = 1;
         desc.blockDimX = 256;
-        desc.blockDimY = 1; desc.blockDimZ = 1;
+        desc.blockDimY = 1; 
+        desc.blockDimZ = 1;
+        desc.sharedMemBytes = 0;
         desc.kernelParams = args;
+        desc.extra = nullptr;
 
         CUgraphNode node;
         cuGraphAddKernelNode(&node, graph, deps.data(), deps.size(), &desc);
 
-        // Сдвигаем курсор кольцевого буфера для следующего кадра (на CPU стороне)
-        currentSpawnOffset = (currentSpawnOffset + spawnCount) % particles.maxParticles;
+        // Сдвигаем курсор кольцевого буфера
+        currentSpawnOffset = (currentSpawnOffset + currentSpawnCount) % particles.maxParticles;
+
+        m_graphNode = node;
 
         return node;
+    }
+
+    void updateRuntimeParams(CUgraphExec execGraph, const ParticleSoA& particles, const EnvironmentPayload& env, float dt) override 
+    {
+        if (!m_graphNode || !execGraph) return;
+
+        frameCounter++;
+
+        // Пересчитываем спавн с новым dt
+        float spawnThisFrameExact = spawnRate * dt + fractionalSpawn;
+        currentSpawnCount = static_cast<uint32_t>(spawnThisFrameExact);
+        fractionalSpawn = spawnThisFrameExact - currentSpawnCount;
+
+        uint32_t safeGridX = (currentSpawnCount == 0) ? 1 : (currentSpawnCount + 255) / 256;
+
+        // Пересобираем массив аргументов (указатели на члены класса!)
+        void* args[] = {
+            (void*)&particles.positions,
+            (void*)&particles.velocities,
+            &currentSpawnOffset,
+            &currentSpawnCount,
+            (void*)&particles.maxParticles,
+            &areaMin,
+            &areaMax,
+            &baseLife,
+            &frameCounter
+        };
+
+        // Заполняем структуру для обновления
+        CUDA_KERNEL_NODE_PARAMS desc = {};
+        desc.func = m_kernel;
+        desc.gridDimX = safeGridX; // Обновляем размеры сетки на лету!
+        desc.gridDimY = 1; desc.gridDimZ = 1;
+        desc.blockDimX = 256;
+        desc.blockDimY = 1; desc.blockDimZ = 1;
+        desc.sharedMemBytes = 0;
+        desc.kernelParams = args;
+        desc.extra = nullptr;
+
+        // Магия мгновенного обновления параметров без перезапекания
+        cuGraphExecKernelNodeSetParams(execGraph, m_graphNode, &desc);
+
+        currentSpawnOffset = (currentSpawnOffset + currentSpawnCount) % particles.maxParticles;
     }
 };
 

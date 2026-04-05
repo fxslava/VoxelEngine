@@ -10,6 +10,9 @@ namespace compute {
     protected:
         std::string nodeName;
         CUfunction kernel = nullptr;
+        
+        // Храним хэндл узла после его создания, чтобы обновлять его параметры
+        CUgraphNode m_graphNode = nullptr; 
 
     public:
         iSimNode(const std::string& name) : nodeName(name) {}
@@ -17,14 +20,19 @@ namespace compute {
 
         virtual bool initialize(CudaManager* cuda) = 0;
 
-        // Строит узел внутри переданного графа и возвращает его хэндл
         virtual CUgraphNode buildGraphNode(
             CUgraph graph, 
             const std::vector<CUgraphNode>& dependencies, 
             const ParticleSoA& particles, 
             const EnvironmentPayload& env,
-            float deltaTime
-        ) = 0;
+            float deltaTime) = 0;
+
+        // [NEW] Метод горячего обновления параметров
+        virtual void updateRuntimeParams(
+            CUgraphExec execGraph, 
+            const ParticleSoA& particles, 
+            const EnvironmentPayload& env, 
+            float dt) = 0;
 
         const std::string& getName() const { return nodeName; }
     };

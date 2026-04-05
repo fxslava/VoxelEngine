@@ -14,7 +14,6 @@ namespace renderer {
     
     struct managedRenderTarget {
         gpuTexture* texture = nullptr;
-        descriptorHandle rtv;
         bindlessIndex srv;
         bindlessIndex uav;
     };
@@ -46,12 +45,14 @@ namespace renderer {
             
             uint64_t lastUsedFrame = 0;
             bool isFree = true;
+            bool isPersistent = false;
         };
 
         std::vector<PooledTexture> texturePool;
         std::vector<PooledBuffer> bufferPool;
 
         PooledTexture createTextureInternal(const textureDesc& desc, const std::string& name);
+        PooledBuffer createBufferInternal(const bufferDesc& desc, const std::string& name);
 
     public:
         void initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, bindlessRegistry* bindlessReg);
@@ -65,6 +66,7 @@ namespace renderer {
         void clearPersistent();
 
         gpuBuffer* acquireBuffer(const bufferDesc& desc, const std::string& name);
+        gpuBuffer* getPersistentBuffer(const bufferDesc& desc, const std::string& name);
         void releaseBuffer(gpuBuffer* buffer);
 
         void garbageCollect(uint64_t currentFrame, uint64_t maxUnusedFrames = 10);

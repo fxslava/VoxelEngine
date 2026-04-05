@@ -6,6 +6,7 @@ namespace core {
     Engine::Engine() : mainWindow(1920, 1080) {}
 
     Engine::~Engine() {
+        simEngine.destroy();
         cuda.destroy();
         assetManager.destroy();
         renderer.destroy();
@@ -28,16 +29,22 @@ namespace core {
         // 1. Поднимаем "Железо" (Device, Command Lists, SwapChain)
         renderer.initialize(mainWindow.getHandle(), currentSettings);
 
-        // ==========================================
-        // [NEW] 1.5 Поднимаем CUDA с поддержкой Delay Load
-        // ==========================================
+        // 1.5 Поднимаем CUDA
         std::cout << "Attempting to initialize CUDA...\n";
         if (cuda.initialize()) {
             std::cout << "CUDA is ready for DX12 Interop!\n";
+            
+            // [NEW] Поднимаем симуляцию, если CUDA доступна
+            if (simEngine.initialize(&cuda)) {
+                std::cout << "Simulation Engine Initialized!\n";
+                
+                // Передаем Handle от DX12 в CUDA
+                HANDLE fenceHandle = renderer.getDevice()->getSimFenceHandle();
+                simEngine.registerSyncFence(fenceHandle);
+            }
         } else {
             std::cout << "Running in pure DX12 mode (No CUDA physics).\n";
         }
-        // ==========================================
 
         mainWindow.setRenderer(&renderer);
         
@@ -59,6 +66,7 @@ namespace core {
         context.materials = &materialManager;
         context.input = &inputManager;
         context.cuda = &cuda;
+        context.sim = &simEngine;
 
         context.cmdApplyGraphics = [this](const rhi::graphicsSettings& s) {
             this->applyGraphicsSettings(s);
@@ -113,6 +121,8 @@ namespace core {
     }
 
     void Engine::run() {
+        auto lastTime = std::chrono::high_resolution_clock::now();
+
         while (mainWindow.processMessages()) {
 
             context.executeCommands();
@@ -121,17 +131,39 @@ namespace core {
                 Sleep(10); // Отдаем процессорное время ОС
                 continue;
             }
+
+            // [NEW] Вычисляем реальный dt
+            auto currentTime = std::chrono::high_resolution_clock::now();
+            float dt = std::chrono::duration<float, std::chrono::seconds::period>(currentTime - lastTime).count();
+            lastTime = currentTime;
             
             assetManager.update(); 
-            currentScene->update(0.016f);
+            currentScene->update(dt);
 
             if (inputManager.isKeyPressed(VK_F5)) debugUI.toggle();
 
-            renderer.beginFrame();
+            // ==========================================
+            // ЗАПУСК СИМУЛЯЦИИ И РЕНДЕРА (GPU Ping-Pong)
+            // ==========================================
+            
+            // 1. Значения для CUDA
+            uint64_t waitDX12 = currentSimFenceValue;     // Ждем, пока DX12 отрисует прошлый кадр
+            uint64_t signalCUDA = currentSimFenceValue + 1; // Сигналим, что симуляция завершена
 
+            if (cuda.isAvailable()) {
+                simEngine.update(currentScene->getRegistry(), dt, waitDX12, signalCUDA);
+            } else {
+                // Если CUDA нет, просто "прокидываем" сигнал, чтобы рендер не завис
+                signalCUDA = waitDX12; 
+            }
+
+            // 2. Значения для DX12
+            uint64_t signalDX12 = signalCUDA + 1; // Сигналим, что рендер завершен
+
+            renderer.beginFrame();
             debugUI.draw();
 
-            if (!renderer.render(currentScene->getRegistry())) {
+            if (!renderer.render(currentScene->getRegistry(), signalCUDA, signalDX12)) {
                 if (renderer.isDeviceLost()) {
                     renderer.destroy();
                     assetManager.destroy();
@@ -150,6 +182,9 @@ namespace core {
                     break;
                 }
             }
+
+            // Продвигаем глобальный счетчик для следующего кадра
+            currentSimFenceValue = signalDX12;
 
             inputManager.update();
         }

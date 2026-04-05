@@ -32,12 +32,12 @@ namespace rhi {
         }
 #endif
 
-//#if defined(_DEBUG)
+#if defined(_DEBUG)
         Microsoft::WRL::ComPtr<ID3D12Debug> debugController;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)))) {
             debugController->EnableDebugLayer();
         }
-//#endif
+#endif
 
         DX_CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory)));
 
@@ -100,6 +100,17 @@ namespace rhi {
             directQueue.getNativeQueue(), hwnd, &swapChainDesc, &fsDesc, nullptr, &tempSwapChain));
 
         tempSwapChain.As(&swapChain);
+
+        // Создаем фенс для синхронизации с CUDA
+        if (FAILED(d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&simFence)))) {
+            return false;
+        }
+
+        // Получаем NT Handle для передачи в другой API (CUDA)
+        if (FAILED(d3dDevice->CreateSharedHandle(
+            simFence.Get(), nullptr, GENERIC_ALL, nullptr, &simFenceHandle))) {
+            return false;
+        }
 
         // ==========================================
         // [NEW] Отключаем встроенный Alt+Enter от DXGI

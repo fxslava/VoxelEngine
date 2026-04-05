@@ -38,6 +38,28 @@ namespace renderer {
         return newPt;
     }
 
+    renderTargetManager::PooledBuffer renderTargetManager::createBufferInternal(const bufferDesc& desc, const std::string& name) {
+        PooledBuffer newPb;
+        newPb.buffer = std::make_unique<gpuBuffer>();
+        newPb.desc = desc;
+        newPb.isFree = false;
+
+        size_t bufferSize = static_cast<size_t>(desc.numElements) * desc.elementStride;
+        
+        newPb.buffer->createWithViews(
+            device->getNativeDevice(),
+            device->getAllocator(),
+            registry,
+            bufferSize,
+            desc.elementStride,
+            desc.isUAV,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON
+        );
+        newPb.buffer->setName(name);
+        return newPb;
+    }
+
     void renderTargetManager::initialize(graphicsDevice* dev, poolDescriptorAllocator* rtvAllocator, bindlessRegistry* bindlessReg) {
         device = dev;
         rtvHeap = rtvAllocator;
@@ -57,6 +79,10 @@ namespace renderer {
         texturePool.erase(std::remove_if(texturePool.begin(), texturePool.end(), [&](PooledTexture& pt) {
             return pt.isPersistent;
         }), texturePool.end());
+
+        bufferPool.erase(std::remove_if(bufferPool.begin(), bufferPool.end(), [&](PooledBuffer& pb) {
+            return pb.isPersistent;
+        }), bufferPool.end());
     }
 
     void renderTargetManager::garbageCollect(uint64_t currentFrame, uint64_t maxUnusedFrames) {
@@ -65,7 +91,7 @@ namespace renderer {
         }), texturePool.end());
 
         bufferPool.erase(std::remove_if(bufferPool.begin(), bufferPool.end(), [&](PooledBuffer& pb) {
-            return pb.isFree && (currentFrame - pb.lastUsedFrame > maxUnusedFrames);
+            return pb.isFree && !pb.isPersistent && (currentFrame - pb.lastUsedFrame > maxUnusedFrames);
         }), bufferPool.end());
     }
     // ==========================================
@@ -112,32 +138,28 @@ namespace renderer {
 
     gpuBuffer* renderTargetManager::acquireBuffer(const bufferDesc& desc, const std::string& name) {
         for (auto& pb : bufferPool) {
-            if (pb.isFree && pb.desc == desc) {
+            if (pb.isFree && !pb.isPersistent && pb.desc == desc) {
                 pb.isFree = false;
                 pb.buffer->setName(name);
                 return pb.buffer.get(); 
             }
         }
 
-        PooledBuffer newPb;
-        newPb.buffer = std::make_unique<gpuBuffer>();
-        newPb.desc = desc;
-        newPb.isFree = false;
+        PooledBuffer newPb = createBufferInternal(desc, name);
+        gpuBuffer* result = newPb.buffer.get();
+        bufferPool.push_back(std::move(newPb));
+        return result;
+    }
 
-        size_t bufferSize = static_cast<size_t>(desc.numElements) * desc.elementStride;
-        
-        newPb.buffer->createWithViews(
-            device->getNativeDevice(),
-            device->getAllocator(),
-            registry,
-            bufferSize,
-            desc.elementStride,
-            desc.isUAV,
-            D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_RESOURCE_STATE_COMMON
-        );
-        newPb.buffer->setName(name);
-        
+    gpuBuffer* renderTargetManager::getPersistentBuffer(const bufferDesc& desc, const std::string& name) {
+        for (auto& pb : bufferPool) {
+            if (pb.isPersistent && pb.buffer->getName() == name) {
+                return pb.buffer.get();
+            }
+        }
+
+        PooledBuffer newPb = createBufferInternal(desc, name);
+        newPb.isPersistent = true;
         gpuBuffer* result = newPb.buffer.get();
         bufferPool.push_back(std::move(newPb));
         return result;

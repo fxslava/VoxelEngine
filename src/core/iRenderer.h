@@ -16,7 +16,7 @@ namespace core {
 
         virtual void beginFrame() = 0;
 
-        virtual bool render(entt::registry& registry) = 0;
+        virtual bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) = 0;
         
         virtual void resize(int width, int height) = 0;
         virtual void setRenderResolution(int width, int height) = 0;

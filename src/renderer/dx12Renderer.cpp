@@ -126,7 +126,7 @@ namespace renderer {
         ImGui::NewFrame();
     }
 
-    bool dx12Renderer::render(entt::registry& registry) {
+    bool dx12Renderer::render(entt::registry& registry, uint64_t waitSimValue, uint64_t signalSimValue) {
         bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (isCaptureRequested) device.startCapture();
 
@@ -184,9 +184,20 @@ namespace renderer {
 
         frameGraph.compile();
         frameGraph.execute(&mainList);
-        
         mainList.close();
+
+        // [NEW] 1. Заставляем DX12 подождать завершения CUDA-симуляции
+        if (waitSimValue > 0) {
+            device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue);
+        }
+
+        // 2. Отправляем графические команды на GPU
         device.getMainQueue()->executeCommandList(&mainList);
+        
+        // [NEW] 3. Сигнализируем, что DX12 закончил отрисовку кадра
+        if (signalSimValue > 0) {
+            device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue);
+        }
         
         frameGraph.clear();
         rtManager.garbageCollect(frameIndex);

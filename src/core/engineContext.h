@@ -22,6 +22,7 @@ namespace core {
         MaterialManager* materials = nullptr;
         input::InputManager* input = nullptr;
         CudaManager* cuda = nullptr;
+        compute::SimulationEngine* sim = nullptr;
 
         std::vector<std::function<void()>> commandQueue;
         std::mutex commandMutex;

@@ -3,6 +3,7 @@
 #include "renderer/dx12Renderer.h"
 #include "assets/assetManager.h"
 #include "compute/cudaManager.h"
+#include "compute/simulationEngine.h"
 #include "renderer/materials/materialManager.h"
 #include "scene/iScene.h"
 #include "input/inputManager.h"
@@ -14,6 +15,7 @@ namespace core {
         window mainWindow;
         renderer::dx12Renderer renderer;
         CudaManager cuda;
+        compute::SimulationEngine simEngine;
         AssetManager assetManager;
         MaterialManager materialManager;
         EngineContext context;
@@ -22,6 +24,8 @@ namespace core {
 
         DebugUI debugUI;
         rhi::graphicsSettings currentSettings;
+
+        uint64_t currentSimFenceValue = 0;
 
         void applyGraphicsSettings(const rhi::graphicsSettings& newSettings);
 

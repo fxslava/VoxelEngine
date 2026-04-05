@@ -102,11 +102,15 @@ set(SOURCE_COMPUTE
     src/compute/graph/simGraph.h
     src/compute/graph/iSimNode.h
     src/compute/graph/nodes/EmitterNode.h
+    src/compute/graph/nodes/ExtractionNode.h
+    src/compute/graph/nodes/KinematicsNode.h
 )
 
 # --- KERNELS (CUDA & GPGPU) ---
 set(CUDA_KERNELS
     "src/kernels/emitter.cu"
+    "src/kernels/extract.cu"
+    "src/kernels/kinematics.cu"
     # "src/kernels/erosion.cu"
 )
 
@@ -271,9 +275,13 @@ FetchContent_MakeAvailable(json)
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
-# .cu файлы компилируются в PTX через кастомный таргет CompileKernels (не линкуются).
-# HEADER_FILE_ONLY позволяет VS2022 показывать их в дереве проекта без попытки компиляции.
-set_source_files_properties(${CUDA_KERNELS} PROPERTIES HEADER_FILE_ONLY TRUE)
+
+# Строго запрещаем стандартному пайплайну MSBuild/CMake компилировать эти файлы в .obj
+set_source_files_properties(${CUDA_KERNELS} PROPERTIES 
+    HEADER_FILE_ONLY TRUE
+    LANGUAGE ""             # Отключаем языковой маппинг CMake
+    VS_TOOL_OVERRIDE "None" # Выключаем CUDA 13.2.targets в Visual Studio
+)
 add_executable(${PROJECT_NAME} WIN32 ${ALL_SOURCES} ${IMGUI_SOURCES} ${CUDA_KERNELS})
 
 target_include_directories(${PROJECT_NAME} PRIVATE 
@@ -319,6 +327,15 @@ endif()
 if(MSVC)
     target_compile_options(${PROJECT_NAME} PRIVATE /W4)
     target_compile_definitions(${PROJECT_NAME} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+    # --- ИНТЕГРАЦИЯ ДЛЯ INTELLISENSE (.cu файлы) ---
+    # Прописываем пути к CUDA Toolkit в VC++ Directories -> Include Directories
+    set_target_properties(${PROJECT_NAME} PROPERTIES 
+        VS_GLOBAL_IncludePath "${CUDAToolkit_INCLUDE_DIRS};$(IncludePath)"
+    )
+    # Помогаем парсеру Visual Studio распознавать специфичный синтаксис
+    target_compile_definitions(${PROJECT_NAME} PRIVATE __CUDACC__)
+    # -----------------------------------------------
 
     # Debug/Release configs
     target_compile_options(${PROJECT_NAME} PRIVATE

@@ -25,6 +25,8 @@ namespace rhi {
         Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
         Microsoft::WRL::ComPtr<D3D12MA::Allocator> allocator;
         Microsoft::WRL::ComPtr<D3D12MA::Allocation> depthAllocation;
+        Microsoft::WRL::ComPtr<ID3D12Fence> simFence;
+        HANDLE simFenceHandle = nullptr;
         
         d3d12CommandQueue directQueue;
         uint32_t currentFrameIndex{ 0 };
@@ -44,6 +46,9 @@ namespace rhi {
     public:
         bool initialize(HWND hwnd, const graphicsSettings& initialSettings);
         void destroy();
+
+        HANDLE getSimFenceHandle() const { return simFenceHandle; }
+        ID3D12Fence* getSimFence() const { return simFence.Get(); }
 
         bool present();
         void flush();

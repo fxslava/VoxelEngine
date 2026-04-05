@@ -34,7 +34,7 @@ namespace renderer {
 
     public:
         TransparentPass() : iRenderPass("TransparentPass") {}
-        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager);
+        void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override { pso.Reset(); }
     };

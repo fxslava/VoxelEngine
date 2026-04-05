@@ -1,5 +1,6 @@
 #pragma once
 #include "core/window.h"
+#include "core/particleSystemManager.h"
 #include "renderer/dx12Renderer.h"
 #include "assets/assetManager.h"
 #include "compute/cudaManager.h"
@@ -21,6 +22,7 @@ namespace core {
         EngineContext context;
         input::InputManager inputManager;
         std::unique_ptr<iScene> currentScene;
+        ParticleSystemManager particleSystemManager;
 
         DebugUI debugUI;
         rhi::graphicsSettings currentSettings;

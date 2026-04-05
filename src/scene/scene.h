@@ -195,6 +195,9 @@ namespace core {
             
             // 4. Зеленый заполняющий свет (позади объектов)
             createPointLight({ 0.0f, 1.0f, 2.5f }, { 0.0f, 1.0f, 0.2f }, 30.0f, 10.0f);
+
+
+            ctx->particles->spawnBoxEmitter(registry, 100000, {-50.0f, 0.0f, -50.0f}, {50.0f, 100.0f, 50.0f});
         }
 
         void update(float deltaTime) override {

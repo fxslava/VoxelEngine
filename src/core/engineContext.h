@@ -9,20 +9,33 @@ namespace input {
     class InputManager;
 }
 
+namespace renderer
+{
+	class dx12Renderer;
+}
+
+namespace compute
+{
+	class SimulationEngine;
+}
+
 class CudaManager;
 
 namespace core {
     class AssetManager;
     class MaterialManager;
+    class ParticleSystemManager;
 
     struct EngineContext {
         rhi::graphicsDevice* device = nullptr;
+        renderer::dx12Renderer* renderer = nullptr;
         rhi::PipelineManager* pipeline = nullptr;
         AssetManager* assets = nullptr;
         MaterialManager* materials = nullptr;
         input::InputManager* input = nullptr;
         CudaManager* cuda = nullptr;
         compute::SimulationEngine* sim = nullptr;
+        ParticleSystemManager* particles = nullptr;
 
         std::vector<std::function<void()>> commandQueue;
         std::mutex commandMutex;

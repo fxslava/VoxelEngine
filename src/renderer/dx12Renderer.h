@@ -73,5 +73,6 @@ namespace renderer {
         bool isDeviceLost() override { return false; }
 
         rhi::PipelineManager* getPipelineManager() { return &pipelineManager; }
+        renderTargetManager* getRtManager() { return &rtManager; }
     };
 }

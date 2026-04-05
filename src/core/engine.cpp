@@ -61,12 +61,16 @@ namespace core {
 
         // 5. Заполняем контекст
         context.device = renderer.getDevice();
+        context.renderer = &renderer;
         context.pipeline = renderer.getPipelineManager();
         context.assets = &assetManager;
         context.materials = &materialManager;
         context.input = &inputManager;
         context.cuda = &cuda;
         context.sim = &simEngine;
+        context.particles = &particleSystemManager;
+
+        particleSystemManager.initialize(&context);
 
         context.cmdApplyGraphics = [this](const rhi::graphicsSettings& s) {
             this->applyGraphicsSettings(s);
@@ -83,7 +87,7 @@ namespace core {
 
         // 7. Запускаем сцену
         currentScene = std::make_unique<TestScene>();
-        currentScene->init(&context); 
+        currentScene->init(&context);
         
         return true;
     }
@@ -137,8 +141,10 @@ namespace core {
             float dt = std::chrono::duration<float, std::chrono::seconds::period>(currentTime - lastTime).count();
             lastTime = currentTime;
             
-            assetManager.update(); 
+            assetManager.update();
             currentScene->update(dt);
+
+            particleSystemManager.update(currentScene->getRegistry());
 
             if (inputManager.isKeyPressed(VK_F5)) debugUI.toggle();
 

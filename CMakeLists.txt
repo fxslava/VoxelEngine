@@ -23,6 +23,7 @@ set(SOURCE_CORE
     src/core/engineContext.h
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
     src/core/hash.h src/core/dxHelper.h src/core/iRenderer.h
+    src/core/particleSystemManager.h
 )
 
 # --- SCENE LAYER (Gameplay, ECS, Math) ---

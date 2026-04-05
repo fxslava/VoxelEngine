@@ -250,35 +250,27 @@ namespace renderer {
                 // Биллборды будем рисовать обычными треугольниками (2 треугольника = 1 частица)
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                // TODO: Итерация по компонентам симуляции
-                /*
-                auto view = ctx.registry->view<scene::LagrangianSimulationComponent, core::transform>();
-                for (auto entity : view) {
-                    auto& sim = view.get<scene::LagrangianSimulationComponent>(entity);
-                    auto& tf = view.get<core::transform>(entity);
-                    
-                    if (sim.maxParticles == 0) continue;
+                auto view = ctx.registry->view<core::ParticleRenderComponent>();
+				for (auto entity : view) {
+				    auto& emitter = view.get<core::ParticleRenderComponent>(entity);
+				    
+				    // Биндим матрицы для конкретной системы (если она привязана к transform, 
+				    // хотя пока они в мировых координатах)
+				    SceneData sceneData = {}; 
+				    sceneData.view = DirectX::XMMatrixTranspose(ctx.viewMatrix);
+				    sceneData.proj = DirectX::XMMatrixTranspose(ctx.projMatrix);
+				    //sceneData.viewProj = DirectX::XMMatrixTranspose(ctx.viewMatrix * ctx.projMatrix);
+				    ctx.bindSceneData(cmdList, sceneData);
 
-                    // Биндим матрицы камеры (для выравнивания биллбордов на камеру)
-                    SceneData sceneData = {};
-                    sceneData.view = DirectX::XMMatrixTranspose(ctx.viewMatrix);
-                    sceneData.proj = DirectX::XMMatrixTranspose(ctx.projMatrix);
-                    sceneData.viewProj = DirectX::XMMatrixTranspose(ctx.viewMatrix * ctx.projMatrix);
-                    ctx.bindSceneData(cmdList, sceneData);
+				    PushConstants constants = {};
+				    constants.vbIdx = emitter.srvIndex; // У каждой системы свой личный индекс!
+				    constants.extraData = *reinterpret_cast<uint32_t*>(&emitter.particleSize); 
 
-                    // Передаем индекс SRV буфера позиций, который заполнила CUDA!
-                    PushConstants constants = {};
-					constants.vbIdx = sim.positionsBuffer.getSrvIndex(); // Индекс буфера от CUDA
-					// Трюк с кастом: интерпретируем биты float как uint для передачи
-					float myParticleSize = 0.15f; 
-					constants.extraData = *reinterpret_cast<uint32_t*>(&myParticleSize); 
+				    cmdList.pushGraphicsConstants(constants);
 
-					cmdList.pushGraphicsConstants(constants);
-
-                    // 1 частица = 6 вершин (2 треугольника)
-                    cmdList.drawInstanced(6, sim.maxParticles, 0, 0);
-                }
-                */
+				    // Рисуем все слоты (мертвые отсекутся в вершинном шейдере)
+				    cmdList.drawInstanced(6, emitter.maxParticles, 0, 0);
+				}
             }
         );
     }

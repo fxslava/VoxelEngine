@@ -1,7 +1,13 @@
 #pragma once
 #include <cstdint>
 #include <d3d12.h>
+
 #include "scene/camera.h"
+
+namespace rhi
+{
+	class gpuBuffer;
+}
 
 namespace core {
     
@@ -23,7 +29,8 @@ namespace core {
 
     enum class RenderPipeline {
         ClassicIA,
-        BindlessTessellation
+        BindlessTessellation,
+        ParticlesAdditive
     };
 
     struct MeshComponent {
@@ -99,5 +106,24 @@ namespace core {
         float radius;
         DirectX::XMFLOAT3 color;
         float intensity;
+    };
+
+    struct alignas(16) ParticleGPU {
+        DirectX::XMFLOAT3 position;
+        float life;
+    };
+
+    struct ParticleRenderComponent {
+        rhi::gpuBuffer* renderBuffer = nullptr;
+        uint32_t srvIndex = 0;                 
+        uint32_t maxParticles = 0;             
+        float particleSize = 0.1f;
+        RenderPipeline pipeline = RenderPipeline::ParticlesAdditive;
+    };
+
+    struct CPUBoxEmitterComponent {
+        DirectX::XMFLOAT3 boxMin;
+        DirectX::XMFLOAT3 boxMax;
+        bool needsUpdate = true;
     };
 }

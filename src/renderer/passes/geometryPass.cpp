@@ -105,9 +105,6 @@ namespace renderer {
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
                 auto view = ctx.registry->view<core::transform, core::MeshComponent, core::MaterialComponent>();
-                
-                PushConstants constants;
-                constants.chunkId = 0; constants.materialId = 0; constants.extraData = 0;
 
                 DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
                 if (g_taaEnabled.asBool()) {

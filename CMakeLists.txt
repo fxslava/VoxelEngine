@@ -340,22 +340,24 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# CUDA Kernels — PTX Compilation
+# CUDA Kernels — PTX Compilation (Intermediate)
 # ---------------------------------------------------------------------------
-# PTX собирается в промежуточную папку, затем копируется post-build в shaders/.
-# -lineinfo включён всегда — минимальный overhead, но позволяет профилировать
-# и видеть source correlation в Nsight/RenderDoc даже в Release.
-set(PTX_DEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/ptx")
-file(MAKE_DIRECTORY "${PTX_DEST_DIR}")
+
+# Промежуточная папка
+set(PTX_INTERMEDIATE_DIR "${CMAKE_CURRENT_BINARY_DIR}/ptx_intermediate")
 
 foreach(KERNEL_RELATIVE_PATH ${CUDA_KERNELS})
     get_filename_component(_abs_source "${CMAKE_CURRENT_SOURCE_DIR}/${KERNEL_RELATIVE_PATH}" ABSOLUTE)
     get_filename_component(_kernel_name ${KERNEL_RELATIVE_PATH} NAME_WE)
-    set(_ptx_out_path "${PTX_DEST_DIR}/${_kernel_name}.ptx")
+    
+    set(_ptx_out_path "${PTX_INTERMEDIATE_DIR}/${_kernel_name}.ptx")
 
     add_custom_command(
         OUTPUT "${_ptx_out_path}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${PTX_DEST_DIR}"
+        # 1. Готовим промежуточную папку
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PTX_INTERMEDIATE_DIR}"
+        
+        # 2. Компилируем ядро
         COMMAND ${CMAKE_CUDA_COMPILER}
                 -ptx
                 "${_abs_source}"
@@ -365,9 +367,16 @@ foreach(KERNEL_RELATIVE_PATH ${CUDA_KERNELS})
                 -I"${CMAKE_CURRENT_SOURCE_DIR}/src"
                 --machine 64
                 -lineinfo
+        
+        # 3. Разрываем цикл! Используем $<CONFIG> вместо TARGET_FILE_DIR
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different 
+                "${_ptx_out_path}" 
+                "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/shaders/${_kernel_name}.ptx"
+                
         DEPENDS "${_abs_source}"
         VERBATIM
-        COMMENT "Building PTX: ${_kernel_name}.ptx"
+        COMMENT "Compiling and deploying CUDA Kernel: ${_kernel_name}.ptx to $<CONFIG>/shaders"
     )
     list(APPEND KERNEL_PTX_FILES "${_ptx_out_path}")
 endforeach()
@@ -408,13 +417,14 @@ foreach(_shader ${HLSL_SHADER_SOURCES})
     )
 endforeach()
 
-# Копируем скомпилированные PTX ядра в ту же папку
+# Перебираем каждый сгенерированный PTX и копируем индивидуально
 foreach(_ptx ${KERNEL_PTX_FILES})
-    get_filename_component(_ptx_name ${_ptx} NAME)
+    get_filename_component(_ptx_name "${_ptx}" NAME)
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${_ptx}"
             "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/${_ptx_name}"
+        COMMENT "Deploying PTX: ${_ptx_name} -> shaders/"
     )
 endforeach()
 

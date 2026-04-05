@@ -340,22 +340,87 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# Post-Build Steps: Asset Management
+# CUDA Kernels — PTX Compilation
 # ---------------------------------------------------------------------------
-add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/pbr.hlsl"
-        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/pbr.hlsl"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/compute_tess.hlsl"
-        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/compute_tess.hlsl"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/generate_mips.hlsl"
-        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/generate_mips.hlsl"
-    COMMENT "Organizing assets in output directory..."
+# PTX собирается в промежуточную папку, затем копируется post-build в shaders/.
+# -lineinfo включён всегда — минимальный overhead, но позволяет профилировать
+# и видеть source correlation в Nsight/RenderDoc даже в Release.
+set(PTX_DEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/ptx")
+file(MAKE_DIRECTORY "${PTX_DEST_DIR}")
+
+foreach(KERNEL_RELATIVE_PATH ${CUDA_KERNELS})
+    get_filename_component(_abs_source "${CMAKE_CURRENT_SOURCE_DIR}/${KERNEL_RELATIVE_PATH}" ABSOLUTE)
+    get_filename_component(_kernel_name ${KERNEL_RELATIVE_PATH} NAME_WE)
+    set(_ptx_out_path "${PTX_DEST_DIR}/${_kernel_name}.ptx")
+
+    add_custom_command(
+        OUTPUT "${_ptx_out_path}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PTX_DEST_DIR}"
+        COMMAND ${CMAKE_CUDA_COMPILER}
+                -ptx
+                "${_abs_source}"
+                -o "${_ptx_out_path}"
+                -arch=sm_75
+                --std=c++17
+                -I"${CMAKE_CURRENT_SOURCE_DIR}/src"
+                --machine 64
+                -lineinfo
+        DEPENDS "${_abs_source}"
+        VERBATIM
+        COMMENT "Building PTX: ${_kernel_name}.ptx"
+    )
+    list(APPEND KERNEL_PTX_FILES "${_ptx_out_path}")
+endforeach()
+
+add_custom_target(CompileKernels ALL DEPENDS ${KERNEL_PTX_FILES})
+add_dependencies(${PROJECT_NAME} CompileKernels)
+
+# ---------------------------------------------------------------------------
+# Post-Build: Unified shaders/ directory (HLSL + PTX рядом с .exe)
+# ---------------------------------------------------------------------------
+# Все runtime-шейдеры и ядра живут в одной папке shaders/ рядом с бинарём.
+# Каждая конфигурация (Debug/Release/Retail) получает свою копию через
+# $<TARGET_FILE_DIR>, поэтому ничего не перетирается.
+
+set(HLSL_SHADER_SOURCES
+    src/shaders/common.hlsli
+    src/shaders/pbr.hlsl
+    src/shaders/lighting.hlsl
+    src/shaders/taa.hlsl
+    src/shaders/postprocess.hlsl
+    src/shaders/compute_tess.hlsl
+    src/shaders/generate_mips.hlsl
+    src/shaders/particles.hlsl
 )
 
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
+    COMMENT "Creating shaders/ directory..."
+)
+
+# Копируем все HLSL/HLSLI
+foreach(_shader ${HLSL_SHADER_SOURCES})
+    get_filename_component(_shader_name ${_shader} NAME)
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/${_shader}"
+            "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/${_shader_name}"
+    )
+endforeach()
+
+# Копируем скомпилированные PTX ядра в ту же папку
+foreach(_ptx ${KERNEL_PTX_FILES})
+    get_filename_component(_ptx_name ${_ptx} NAME)
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_ptx}"
+            "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders/${_ptx_name}"
+    )
+endforeach()
+
+# ---------------------------------------------------------------------------
+# Post-Build: Agility SDK
+# ---------------------------------------------------------------------------
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/D3D12"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -367,25 +432,21 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMENT "Deploying DirectX 12 Agility SDK binaries..."
 )
 
+# ---------------------------------------------------------------------------
+# Post-Build: DXC Runtime DLLs
+# ---------------------------------------------------------------------------
 find_program(DXC_EXE NAMES dxc)
 
 if(DXC_EXE)
     get_filename_component(DXC_DIR "${DXC_EXE}" DIRECTORY)
-    
     set(DXCOMPILER_DLL "${DXC_DIR}/dxcompiler.dll")
     set(DXIL_DLL "${DXC_DIR}/dxil.dll")
-    
+
     if(EXISTS "${DXCOMPILER_DLL}" AND EXISTS "${DXIL_DLL}")
         message(STATUS "Found DXC environment at: ${DXC_DIR}")
-        
         add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${DXCOMPILER_DLL}"
-            $<TARGET_FILE_DIR:${PROJECT_NAME}>
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${DXIL_DLL}"
-            $<TARGET_FILE_DIR:${PROJECT_NAME}>
-            
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DXCOMPILER_DLL}" $<TARGET_FILE_DIR:${PROJECT_NAME}>
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DXIL_DLL}" $<TARGET_FILE_DIR:${PROJECT_NAME}>
             COMMENT "Copying dxcompiler.dll and dxil.dll to output directory..."
         )
     else()
@@ -394,40 +455,3 @@ if(DXC_EXE)
 else()
     message(WARNING "dxc.exe not found in PATH or SDK! Ensure Windows SDK is installed.")
 endif()
-
-
-# ---------------------------------------------------------------------------
-# Post-Build Steps: CUDA Kernels
-# ---------------------------------------------------------------------------
-set(PTX_DEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/bin/ptx")
-file(MAKE_DIRECTORY "${PTX_DEST_DIR}")
-
-foreach(KERNEL_RELATIVE_PATH ${CUDA_KERNELS})
-    get_filename_component(_abs_source "${CMAKE_CURRENT_SOURCE_DIR}/${KERNEL_RELATIVE_PATH}" ABSOLUTE)
-    get_filename_component(_kernel_name ${KERNEL_RELATIVE_PATH} NAME_WE)
-    
-    # Полный путь к выходному файлу
-    set(_ptx_out_path "${PTX_DEST_DIR}/${_kernel_name}.ptx")
-    
-    add_custom_command(
-        OUTPUT "${_ptx_out_path}"
-        # Используем встроенную команду cmake для кроссплатформенного создания папки
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${PTX_DEST_DIR}"
-        COMMAND ${CMAKE_CUDA_COMPILER} 
-                -ptx 
-                "${_abs_source}" 
-                -o "${_ptx_out_path}"
-                -arch=sm_75 
-                --std=c++17
-                -I"${CMAKE_CURRENT_SOURCE_DIR}/src"
-                --machine 64
-        DEPENDS "${_abs_source}"
-        VERBATIM
-        COMMENT "Building PTX: ${_kernel_name}.ptx"
-    )
-    list(APPEND KERNEL_PTX_FILES "${_ptx_out_path}")
-endforeach()
-
-add_custom_target(CompileKernels ALL DEPENDS ${KERNEL_PTX_FILES})
-
-add_dependencies(${PROJECT_NAME} CompileKernels)

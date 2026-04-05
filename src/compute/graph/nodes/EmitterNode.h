@@ -29,7 +29,7 @@ public:
     void setSpawnRate(float rate) { spawnRate = rate; }
 
     bool initialize(CudaManager* cuda) override {
-        m_module = cuda->loadFatbin("kernels/emitter.ptx");
+        m_module = cuda->loadFatbin("shaders/emitter.ptx");
         if (!m_module) return false;
         m_kernel = cuda->getKernel(m_module, "emit_particles_kernel");
         return m_kernel != nullptr;

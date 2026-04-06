@@ -6,6 +6,7 @@
 
 #include "scene/components.h"
 #include "compute/graph/nodes/KinematicsNode.h"
+#include "compute/graph/nodes/CompactionNode.h"
 #include "compute/graph/nodes/EmitterNode.h"
 #include "compute/graph/nodes/ExtractionNode.h"
 #include "compute/graph/simGraph.h"
@@ -110,9 +111,10 @@ namespace core {
             uint32_t graphId = ctx->sim->createGraph(bundle, name);
             compute::SimGraph* graph = ctx->sim->getGraph(graphId);
 
-            // 6. Собираем конвейер графа: Кинематика -> Эмиттер -> Экстракция
-            auto* kinNode   = graph->addNode<compute::KinematicsNode>();
-            
+            // 6. Собираем конвейер графа: Кинематика -> Компакция -> Эмиттер -> Экстракция
+            auto* kinNode      = graph->addNode<compute::KinematicsNode>();
+            auto* compactNode  = graph->addNode<compute::CompactionNode>();
+
             auto* emitNode  = graph->addNode<compute::EmitterNode>();
             emitNode->setBounds({min.x, min.y, min.z}, {max.x, max.y, max.z});
             

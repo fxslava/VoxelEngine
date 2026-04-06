@@ -104,6 +104,7 @@ set(SOURCE_COMPUTE
     src/compute/simulationEngine.h
     src/compute/graph/simGraph.h
     src/compute/graph/iSimNode.h
+    src/compute/graph/nodes/CompactionNode.h
     src/compute/graph/nodes/EmitterNode.h
     src/compute/graph/nodes/ExtractionNode.h
     src/compute/graph/nodes/KinematicsNode.h
@@ -114,6 +115,7 @@ set(CUDA_KERNELS
     "src/kernels/emitter.cu"
     "src/kernels/extract.cu"
     "src/kernels/kinematics.cu"
+    "src/kernels/compact.cu"
     # "src/kernels/erosion.cu"
 )
 

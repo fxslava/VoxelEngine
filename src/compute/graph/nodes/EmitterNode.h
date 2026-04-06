@@ -9,7 +9,7 @@ private:
     CUfunction m_kernel = nullptr;
 
     // Параметры эмиттера
-    float    spawnRate       = 1000.0f; // Частиц в секунду
+    float    spawnRate       = 100000.0f; // Частиц в секунду
     float    fractionalSpawn = 0.0f;
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;
@@ -105,7 +105,7 @@ public:
         m_positionsBack  = bundle.particles.positions[1 - front];
         m_velocitiesBack = bundle.particles.velocities[1 - front];
 
-        uint32_t safeGridX = (currentSpawnCount == 0) ? 1 : (currentSpawnCount + 255) / 256;
+        uint32_t safeGridX = (m_maxParticles + 255) / 256;
 
         void* args[] = {
             &m_positionsBack,

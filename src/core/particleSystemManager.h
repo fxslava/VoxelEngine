@@ -152,7 +152,8 @@ namespace core {
 
         void update(entt::registry& registry) {
             auto view = registry.view<ParticleRenderComponent, CPUBoxEmitterComponent>();
-            
+
+            bool needUploadWait = false;
             for (auto entity : view) {
                 auto& render = view.get<ParticleRenderComponent>(entity);
                 auto& cpuSim = view.get<CPUBoxEmitterComponent>(entity);
@@ -178,11 +179,14 @@ namespace core {
                     );
                     
                     cpuSim.needsUpdate = false;
+                    needUploadWait = true;
                 }
             }
-            
-            // Если была заливка данных, ждем её завершения
-            ctx->renderer->getStager()->submitAndWait();
+
+            if (needUploadWait) {
+	            // Если была заливка данных, ждем её завершения
+	            ctx->renderer->getStager()->submitAndWait();
+            }
         }
     };
 }

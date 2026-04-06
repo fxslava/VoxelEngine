@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "compute/graph/iSimNode.h"
 #include <cuda.h>
 
@@ -7,52 +7,54 @@ namespace compute {
 class ExtractionNode : public iSimNode {
 private:
     RenderPayload m_renderPayload;
-    
+
     // Храним параметры как члены класса для стабильности указателей в SetParams
-    uint32_t m_maxSimParticles = 0;
-    uint32_t m_maxRenderParticles = 0;
-    uint32_t m_decimation = 1;
+    uint32_t    m_maxSimParticles   = 0;
+    uint32_t    m_maxRenderParticles = 0;
+    uint32_t    m_decimation        = 1;
+    CUdeviceptr m_positionsBack     = 0; // back-буфер: positions[1-frame%2]
 
 public:
     ExtractionNode() : iSimNode("RenderExtraction") {}
 
-    void setRenderPayload(const RenderPayload& payload) { 
-        m_renderPayload = payload; 
+    void setRenderPayload(const RenderPayload& payload) {
+        m_renderPayload      = payload;
         m_maxRenderParticles = payload.maxRenderParticles;
-        m_decimation = payload.decimationFactor;
+        m_decimation         = payload.decimationFactor;
     }
 
     bool initialize(CudaManager* cuda) override {
         CUmodule m_module = cuda->loadFatbin("shaders/extract.ptx");
         if (!m_module) return false;
-        
         kernel = cuda->getKernel(m_module, "extract_for_render_kernel");
         return kernel != nullptr;
     }
 
     CUgraphNode buildGraphNode(
-        CUgraph graph, 
-        const std::vector<CUgraphNode>& deps, 
-        const ParticleSoA& particles, 
-        const EnvironmentPayload& env,
-        float dt) override 
+        CUgraph graph,
+        const std::vector<CUgraphNode>& deps,
+        const SimDataBundle& bundle,
+        float dt) override
     {
-        m_maxSimParticles = particles.maxParticles;
+        m_maxSimParticles = bundle.particles.count;
 
-        // 1. Узел обнуления счетчика (Memset)
+        uint32_t front  = bundle.particles.frame % 2;
+        m_positionsBack = bundle.particles.positions[1 - front];
+
+        // 1. Узел обнуления счётчика (Memset)
         CUDA_MEMSET_NODE_PARAMS memsetParams = {};
-        memsetParams.dst = m_renderPayload.renderCount;
+        memsetParams.dst         = m_renderPayload.renderCount;
         memsetParams.elementSize = sizeof(uint32_t);
-        memsetParams.width = 1;
-        memsetParams.height = 1;
-        memsetParams.value = 0;
+        memsetParams.width       = 1;
+        memsetParams.height      = 1;
+        memsetParams.value       = 0;
 
         CUgraphNode memsetNode;
         cuGraphAddMemsetNode(&memsetNode, graph, deps.data(), deps.size(), &memsetParams);
 
-        // 2. Узел ядра экстракции
+        // 2. Узел ядра экстракции (зависит от memset)
         void* args[] = {
-            (void*)&particles.positions,
+            &m_positionsBack,
             (void*)&m_renderPayload.renderBuffer,
             (void*)&m_renderPayload.renderCount,
             &m_maxSimParticles,
@@ -61,30 +63,29 @@ public:
         };
 
         CUDA_KERNEL_NODE_PARAMS kernelParams = {};
-        kernelParams.func = kernel;
-        kernelParams.gridDimX = (m_maxSimParticles + 255) / 256;
-        kernelParams.gridDimY = 1; kernelParams.gridDimZ = 1;
-        kernelParams.blockDimX = 256;
-        kernelParams.blockDimY = 1; kernelParams.blockDimZ = 1;
+        kernelParams.func         = kernel;
+        kernelParams.gridDimX     = (m_maxSimParticles + 255) / 256;
+        kernelParams.gridDimY     = 1; kernelParams.gridDimZ = 1;
+        kernelParams.blockDimX    = 256;
+        kernelParams.blockDimY    = 1; kernelParams.blockDimZ = 1;
         kernelParams.kernelParams = args;
 
         CUgraphNode extractNode;
-        // Ядро строго зависит от memset
         cuGraphAddKernelNode(&extractNode, graph, &memsetNode, 1, &kernelParams);
-
-        m_graphNode = extractNode; // Сохраняем для апдейтов
+        m_graphNode = extractNode;
         return extractNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const ParticleSoA& particles, const EnvironmentPayload& env, float dt) override 
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override
     {
         if (!m_graphNode || !execGraph) return;
 
-        // Обновляем данные из payload (могли измениться настройки качества)
-        // В реальном движке мы можем прокидывать сюда новые значения из UI/Settings
-        
+        // frame уже инкрементирован — back = 1-frame%2
+        uint32_t front  = bundle.particles.frame % 2;
+        m_positionsBack = bundle.particles.positions[1 - front];
+
         void* args[] = {
-            (void*)&particles.positions,
+            &m_positionsBack,
             (void*)&m_renderPayload.renderBuffer,
             (void*)&m_renderPayload.renderCount,
             &m_maxSimParticles,
@@ -93,17 +94,16 @@ public:
         };
 
         CUDA_KERNEL_NODE_PARAMS updateParams = {};
-        updateParams.func = kernel;
-        updateParams.gridDimX = (m_maxSimParticles + 255) / 256;
-        updateParams.gridDimY = 1; updateParams.gridDimZ = 1;
-        updateParams.blockDimX = 256;
-        updateParams.blockDimY = 1; updateParams.blockDimZ = 1;
+        updateParams.func         = kernel;
+        updateParams.gridDimX     = (m_maxSimParticles + 255) / 256;
+        updateParams.gridDimY     = 1; updateParams.gridDimZ = 1;
+        updateParams.blockDimX    = 256;
+        updateParams.blockDimY    = 1; updateParams.blockDimZ = 1;
         updateParams.kernelParams = args;
 
-        // Горячая замена параметров в запеченном графе
         cuGraphExecKernelNodeSetParams(execGraph, m_graphNode, &updateParams);
     }
-    
+
     // Метод для динамического изменения качества отрисовки
     void setDecimation(uint32_t value) { m_decimation = (value > 0) ? value : 1; }
 };

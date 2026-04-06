@@ -50,5 +50,8 @@ cmake-build-*/
 # OS / Windows Specific
 # =========================================
 Thumbs.db
+
+
+.claude/
 desktop.ini
 $RECYCLE.BIN/

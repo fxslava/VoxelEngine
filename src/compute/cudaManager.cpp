@@ -1,6 +1,8 @@
 #include "compute/cudaManager.h"
 #include <iostream>
 
+#include "core/dxHelper.h"
+
 static bool SafeCuInit() {
     __try {
         return cuInit(0) == CUDA_SUCCESS;
@@ -58,7 +60,7 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     if (!context) return nullptr;
     
     CUmodule module = nullptr;
-    CUresult res = cuModuleLoad(&module, filepath.c_str());
+    CUresult res = cuModuleLoad(&module, core::getAssetFullPath(filepath).c_str());
     if (res != CUDA_SUCCESS) {
         std::cerr << "[CUDA] Failed to load module: " << filepath << " (Error: " << res << ")\n";
         return nullptr;

@@ -49,8 +49,13 @@ public:
         memsetParams.height      = 1;
         memsetParams.value       = 0;
 
+        // Получаем активный контекст CUDA для текущего потока
+        CUcontext currentCtx = nullptr;
+        cuCtxGetCurrent(&currentCtx);
+
         CUgraphNode memsetNode;
-        cuGraphAddMemsetNode(&memsetNode, graph, deps.data(), deps.size(), &memsetParams);
+        // Передаем currentCtx шестым аргументом!
+        cuGraphAddMemsetNode(&memsetNode, graph, deps.data(), deps.size(), &memsetParams, currentCtx);
 
         // 2. Узел ядра экстракции (зависит от memset)
         void* args[] = {

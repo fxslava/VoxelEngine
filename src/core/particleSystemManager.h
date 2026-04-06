@@ -3,7 +3,14 @@
 #include <string>
 #include <vector>
 #include <random>
+
 #include "scene/components.h"
+#include "compute/graph/nodes/KinematicsNode.h"
+#include "compute/graph/nodes/EmitterNode.h"
+#include "compute/graph/nodes/ExtractionNode.h"
+#include "compute/graph/simGraph.h"
+#include "compute/simulationEngine.h"
+
 #include "core/engineContext.h"
 #include "renderer/memory/bufferDesc.h"
 #include "renderer/dx12Renderer.h"
@@ -59,6 +66,84 @@ namespace core {
             cpu.boxMax = max;
             cpu.needsUpdate = true;
             registry.emplace<CPUBoxEmitterComponent>(entity, cpu);
+
+            return entity;
+        }
+
+        entt::entity spawnCudaEmitter(entt::registry& registry, uint32_t count, 
+                                      DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, 
+                                      float size = 0.05f) {
+            
+            auto entity = registry.create();
+            std::string name = "CudaParticleSystem_" + std::to_string(static_cast<uint32_t>(entity));
+
+            // 1. Shared DX12 буфер (Используем твою новую сигнатуру: uav=true, isShared=true)
+            renderer::bufferDesc rDesc = renderer::bufferDesc::structured(count, sizeof(compute::RenderParticle), true, true);
+            rhi::gpuBuffer* renderBuf = ctx->renderer->getRtManager()->getPersistentBuffer(rDesc, name + "_Render");
+
+            // 2. Импорт памяти в CUDA
+            // ВАЖНО: Убедись, что importDx12Buffer принимает третий аргумент (CUexternalMemory*)
+            CUexternalMemory extMem = nullptr;
+            CUdeviceptr cudaRenderPtr = ctx->cuda->importDx12Buffer(
+                renderBuf->getSharedHandle(),
+                static_cast<size_t>(count) * sizeof(compute::RenderParticle),
+                &extMem
+            );
+
+            // 3. Выделяем счетчик для рендера в "чистой" памяти CUDA
+            CUdeviceptr cudaRenderCount = 0;
+            cuMemAlloc(&cudaRenderCount, sizeof(uint32_t));
+            cuMemsetD32(cudaRenderCount, 0, 1);
+
+            // 4. Формируем Payload для ExtractionNode
+            compute::RenderPayload rp{};
+            rp.renderBuffer       = cudaRenderPtr;
+            rp.renderCount        = cudaRenderCount;
+            rp.maxRenderParticles = count;
+            rp.decimationFactor   = 1;
+
+            // 5. Выделяем слайс памяти пула и создаем граф симуляции
+            compute::ParticleSlice slice = ctx->sim->allocParticleSlice(count);
+            compute::SimDataBundle bundle{};
+            bundle.particles = slice;
+            
+            uint32_t graphId = ctx->sim->createGraph(bundle, name);
+            compute::SimGraph* graph = ctx->sim->getGraph(graphId);
+
+            // 6. Собираем конвейер графа: Кинематика -> Эмиттер -> Экстракция
+            auto* kinNode   = graph->addNode<compute::KinematicsNode>();
+            
+            auto* emitNode  = graph->addNode<compute::EmitterNode>();
+            emitNode->setBounds({min.x, min.y, min.z}, {max.x, max.y, max.z});
+            
+            auto* extractNode = graph->addNode<compute::ExtractionNode>();
+            extractNode->setRenderPayload(rp); // Устанавливаем до сборки графа (bake)!
+
+            // 7. Регистрируем буфер в Bindless-куче для DX12 рендера
+            rhi::bindlessIndex srvIdx = ctx->device->getRegistry()->allocate();
+            ctx->device->getRegistry()->createSrvBuffer(
+                ctx->device->getNativeDevice(),
+                renderBuf->getNative(),
+                count, 
+                sizeof(compute::RenderParticle), 
+                srvIdx
+            );
+
+            // 8. Вешаем компоненты на Entity
+            CudaParticleRenderComponent renderComp{};
+            renderComp.renderBuffer    = renderBuf;
+            renderComp.cudaExtMem      = extMem;
+            renderComp.cudaRenderBuf   = cudaRenderPtr;
+            renderComp.cudaRenderCount = cudaRenderCount;
+            renderComp.srvIndex        = srvIdx.index;
+            renderComp.maxParticles    = count;
+            renderComp.particleSize    = size;
+            registry.emplace<CudaParticleRenderComponent>(entity, renderComp);
+
+            scene::LagrangianSimulationComponent simComp{};
+            simComp.graphId = graphId;
+            simComp.data    = bundle;
+            registry.emplace<scene::LagrangianSimulationComponent>(entity, simComp);
 
             return entity;
         }

@@ -54,7 +54,9 @@ namespace renderer {
             desc.elementStride,
             desc.isUAV,
             D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_RESOURCE_STATE_COMMON
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_NONE,
+            desc.isShared
         );
         newPb.buffer->setName(name);
         return newPb;

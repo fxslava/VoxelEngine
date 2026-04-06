@@ -271,6 +271,29 @@ namespace renderer {
 				    // Рисуем все слоты (мертвые отсекутся в вершинном шейдере)
 				    cmdList.drawInstanced(6, emitter.maxParticles, 0, 0);
 				}
+
+                // [NEW] Отрисовка CUDA-driven частиц
+		        auto cudaView = ctx.registry->view<core::CudaParticleRenderComponent>();
+		        for (auto entity : cudaView) {
+		            auto& emitter = cudaView.get<core::CudaParticleRenderComponent>(entity);
+
+		            // Биндим матрицы
+		            SceneData sceneData{};
+		            sceneData.view = DirectX::XMMatrixTranspose(ctx.viewMatrix);
+		            sceneData.proj = DirectX::XMMatrixTranspose(ctx.projMatrix);
+		            ctx.bindSceneData(cmdList, sceneData);
+
+		            // Передаем Bindless-индекс Shared-буфера и размер частицы
+		            PushConstants constants{};
+		            constants.vbIdx     = emitter.srvIndex;
+		            constants.chunkId   = 0; // Для CUDA-буферов смещение всегда 0, так как у каждой системы свой буфер
+		            constants.extraData = *reinterpret_cast<uint32_t*>(&emitter.particleSize);
+		            
+		            cmdList.pushGraphicsConstants(constants);
+
+		            // Рисуем! Мертвые частицы отбросятся вершинным шейдером
+		            cmdList.drawInstanced(6, emitter.maxParticles, 0, 0);
+		        }
             }
         );
     }

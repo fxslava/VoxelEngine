@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <d3d12.h>
+#include <cuda.h>
 
 #include "scene/camera.h"
 
@@ -125,5 +126,15 @@ namespace core {
         DirectX::XMFLOAT3 boxMin;
         DirectX::XMFLOAT3 boxMax;
         bool needsUpdate = true;
+    };
+
+    struct CudaParticleRenderComponent {
+        rhi::gpuBuffer* renderBuffer  = nullptr;
+        uint32_t           srvIndex      = 0;
+        CUexternalMemory   cudaExtMem    = nullptr;
+        CUdeviceptr        cudaRenderBuf = 0;
+        CUdeviceptr        cudaRenderCount = 0;
+        uint32_t           maxParticles  = 0;
+        float              particleSize  = 0.1f;
     };
 }

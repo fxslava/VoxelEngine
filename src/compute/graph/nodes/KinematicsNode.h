@@ -6,7 +6,7 @@ namespace compute {
 
 class KinematicsNode : public iSimNode {
 private:
-    float3   m_gravity   = {0.0f, -9.81f, 0.0f};
+    DirectX::XMFLOAT3 m_gravity   = {0.0f, -9.81f, 0.0f};
     uint32_t m_count     = 0;
     float    m_currentDt = 0.016f;
 
@@ -18,7 +18,7 @@ private:
 public:
     KinematicsNode() : iSimNode("Kinematics") {}
 
-    void setGravity(float3 g) { m_gravity = g; }
+    void setGravity(DirectX::XMFLOAT3 g) { m_gravity = g; }
 
     bool initialize(CudaManager* cuda) override {
         CUmodule m_module = cuda->loadFatbin("shaders/kinematics.ptx");

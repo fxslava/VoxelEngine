@@ -46,6 +46,22 @@ namespace core {
         return exePath.substr(0, lastSlash + 1) + assetName;
     }
 
+    inline std::string getAssetFullPath(const std::string& assetName) {
+	    char path[MAX_PATH];
+	    // Используем ANSI версию функции (GetModuleFileNameA)
+	    GetModuleFileNameA(nullptr, path, MAX_PATH);
+	    
+	    std::string exePath(path);
+	    size_t lastSlash = exePath.find_last_of("\\/");
+	    
+	    // Если разделитель не найден, возвращаем просто имя ассета
+	    if (lastSlash == std::string::npos) {
+	        return assetName;
+	    }
+	    
+	    return exePath.substr(0, lastSlash + 1) + assetName;
+	}
+
     // Генерация последовательности Халтона
     inline float halton(uint32_t index, uint32_t base) {
         float f = 1.0f;

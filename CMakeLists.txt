@@ -1,6 +1,8 @@
 ﻿cmake_minimum_required(VERSION 3.15)
 project(DX12App LANGUAGES CXX CUDA)
 
+set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} "-gencode arch=compute_75,code=compute_75")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -385,6 +387,7 @@ foreach(KERNEL_RELATIVE_PATH ${CUDA_KERNELS})
                 -I"${CMAKE_CURRENT_SOURCE_DIR}/src"
                 --machine 64
                 -lineinfo
+                $<$<CONFIG:Debug>:-G>
         
         # 3. Разрываем цикл! Используем $<CONFIG> вместо TARGET_FILE_DIR
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/shaders"

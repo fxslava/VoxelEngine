@@ -1,7 +1,6 @@
 #pragma once
 #include "compute/graph/iSimNode.h"
 #include <cuda.h>
-#include <vector_types.h>
 
 namespace compute {
 
@@ -16,8 +15,8 @@ private:
     uint32_t frameCounter    = 0;
 
     // Зона спавна
-    float3 areaMin = {-50.0f, 100.0f, -50.0f};
-    float3 areaMax = { 50.0f, 100.0f,  50.0f};
+    DirectX::XMFLOAT3 areaMin = {-50.0f, 100.0f, -50.0f};
+    DirectX::XMFLOAT3 areaMax = { 50.0f, 100.0f,  50.0f};
     float  baseLife = 5.0f;
 
     // Стабильные члены для cuGraphExecKernelNodeSetParams.
@@ -30,7 +29,7 @@ private:
 public:
     EmitterNode() : iSimNode("VolumeEmitter") {}
 
-    void setBounds(float3 min, float3 max) { areaMin = min; areaMax = max; }
+    void setBounds(DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max) { areaMin = min; areaMax = max; }
     void setSpawnRate(float rate) { spawnRate = rate; }
 
     bool initialize(CudaManager* cuda) override {

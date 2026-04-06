@@ -16,7 +16,7 @@ __device__ float random_float(unsigned int& seed) {
 extern "C" __global__ void emit_particles_kernel(
     float4* positions, 
     float4* velocities, 
-    unsigned int globalSpawnOffset,
+    unsigned int* compactedCount,
     unsigned int spawnCount,       
     unsigned int maxParticles,
     float3 areaMin,                
@@ -27,7 +27,10 @@ extern "C" __global__ void emit_particles_kernel(
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= spawnCount) return;
 
-    unsigned int index = (globalSpawnOffset + tid) % maxParticles;
+    unsigned int startOffset = compactedCount ? *compactedCount : 0; 
+    unsigned int index = startOffset + tid;
+
+    if (index >= maxParticles) return;
 
     unsigned int seed = pcg_hash(tid ^ frameSeed);
 

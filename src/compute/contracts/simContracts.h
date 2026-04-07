@@ -1,8 +1,29 @@
 #pragma once
 #include <cuda.h>
+#include <dxgi.h>
 #include <cstdint>
 
 namespace compute {
+namespace core {
+
+    // Маппинг DXGI_FORMAT → CUarray_format + numChannels для импорта текстур DX12 в CUDA.
+    inline bool getCudaFormatFromDxgi(DXGI_FORMAT format, CUarray_format& outFormat, unsigned int& outChannels) {
+        switch (format) {
+            case DXGI_FORMAT_R32G32B32A32_FLOAT: outFormat = CU_AD_FORMAT_FLOAT;          outChannels = 4; return true;
+            case DXGI_FORMAT_R32G32_FLOAT:       outFormat = CU_AD_FORMAT_FLOAT;          outChannels = 2; return true;
+            case DXGI_FORMAT_R32_FLOAT:          outFormat = CU_AD_FORMAT_FLOAT;          outChannels = 1; return true;
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: outFormat = CU_AD_FORMAT_HALF;           outChannels = 4; return true;
+            case DXGI_FORMAT_R16G16_FLOAT:       outFormat = CU_AD_FORMAT_HALF;           outChannels = 2; return true;
+            case DXGI_FORMAT_R16_FLOAT:          outFormat = CU_AD_FORMAT_HALF;           outChannels = 1; return true;
+            case DXGI_FORMAT_R8G8B8A8_UNORM:     outFormat = CU_AD_FORMAT_UNSIGNED_INT8;  outChannels = 4; return true;
+            case DXGI_FORMAT_R8_UNORM:           outFormat = CU_AD_FORMAT_UNSIGNED_INT8;  outChannels = 1; return true;
+            case DXGI_FORMAT_R16_UNORM:          outFormat = CU_AD_FORMAT_UNSIGNED_INT16; outChannels = 1; return true;
+            case DXGI_FORMAT_R16G16_UNORM:       outFormat = CU_AD_FORMAT_UNSIGNED_INT16; outChannels = 2; return true;
+            default: return false;
+        }
+    }
+
+} // namespace core
 
     // То, что уходит на отрисовку в DirectX 12
     struct RenderParticle {

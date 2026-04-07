@@ -97,6 +97,7 @@ extern "C" __global__ void analyze_expand_diagonal_kernel(
 // ---------------------------------------------------------------------------
 // Вспомогательная структура — зеркало VoxelizeChunkParams из voxelizeContracts.h.
 // Дублируется здесь чтобы не тянуть C++-заголовок в .cu.
+// Должна совпадать с VoxelizeChunkParams побайтово.
 // ---------------------------------------------------------------------------
 struct ChunkParams {
     float    worldMinX, worldMinZ;
@@ -104,7 +105,7 @@ struct ChunkParams {
     float    texScaleX, texScaleZ;
     float    heightmapMaxY;
     float    chunkMinY, chunkSizeY;
-    uint64_t outBitmask;     // CUdeviceptr
+    uint64_t outDensity;     // CUdeviceptr → uint8_t[32768], layout [Y][Z][X]
     int32_t  cx, cy, cz;
     int32_t  _pad;
 };
@@ -151,7 +152,7 @@ extern "C" __global__ void analyze_compact_kernel(
     p.heightmapMaxY = heightmapMaxY;
     p.chunkMinY    = chunkMinY;
     p.chunkSizeY   = chunkSizeY;
-    p.outBitmask   = 0; // заполняется на CPU после allocPage
+    p.outDensity   = 0; // заполняется на CPU после allocPage
     p.cx           = (int32_t)cx;
     p.cy           = (int32_t)chunkY;
     p.cz           = (int32_t)cz;
@@ -163,8 +164,11 @@ extern "C" __global__ void analyze_compact_kernel(
 // ---------------------------------------------------------------------------
 // Kernel 4: voxelize_chunk_kernel
 // Вокселизует один чанк 32×32×32 из карты высот.
-// Один блок 32×32 = 1024 потока. threadIdx.x = X-колонка, threadIdx.y = Z-колонка.
-// Solid fill (0..h) предотвращает диагональные просветы внутри страницы.
+// Один блок 32×32 = 1024 потоков. threadIdx.x = X-колонка, threadIdx.y = Z-колонка.
+// Для каждой (lx, lz) колонки пишет 32 байта плотности по оси Y.
+// Layout [Y][Z][X]: addr = y * 1024 + lz * 32 + lx — полностью coalesced.
+// Solid fill (0..localTopY) предотвращает диагональные просветы внутри страницы.
+// Граничный воксель получает частичную плотность пропорционально доле перекрытия.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void voxelize_chunk_kernel(
     CUtexObject  heightmap,
@@ -177,7 +181,7 @@ extern "C" __global__ void voxelize_chunk_kernel(
     float        heightmapMaxY,
     float        chunkMinY,
     float        chunkSizeY,
-    uint32_t*    outBitmask      // [1024], Y-биткарта страницы
+    uint8_t*     outDensity      // [32768] = PageHandle::gpuData, layout [Y][Z][X]
 )
 {
     uint32_t lx = threadIdx.x; // 0..31
@@ -192,18 +196,28 @@ extern "C" __global__ void voxelize_chunk_kernel(
 
     float h = tex2D<float>(heightmap, u, v) * heightmapMaxY;
 
-    // Локальный Y-воксель: сколько ячеек заполнено снизу
-    int localTopY = (chunkSizeY > 0.0f)
-        ? (int)((h - chunkMinY) / chunkSizeY * 32.0f)
-        : -1;
+    // Высота в локальных вокселях [0..32]: 0.0 = chunkMinY, 32.0 = chunkMinY+chunkSizeY
+    float localH = (chunkSizeY > 0.0f)
+        ? ((h - chunkMinY) / chunkSizeY * 32.0f)
+        : -1.0f;
 
-    if (localTopY > 31) localTopY = 31;
+    if (localH < 0.0f) localH = 0.0f;
+    if (localH > 32.0f) localH = 32.0f;
 
-    // Solid fill: бит i = 1 означает что воксель i заполнен
-    uint32_t mask = 0u;
-    if (localTopY >= 0) {
-        mask = (localTopY == 31) ? 0xFFFFFFFFu : ((1u << (localTopY + 1)) - 1u);
+    int   solidTop  = (int)localH;        // последний полностью заполненный воксель (exclusive)
+    float frac      = localH - (float)solidTop; // доля граничного вокселя [0..1)
+
+    // Запись 32 байт для этой (lx, lz) колонки: layout [Y][Z][X]
+    // Все потоки в warpe пишут соседние адреса → coalesced writes
+    for (uint32_t y = 0; y < 32u; ++y) {
+        uint8_t density;
+        if ((int)y < solidTop) {
+            density = 255u;
+        } else if ((int)y == solidTop && frac > 0.0f) {
+            density = (uint8_t)(frac * 255.0f + 0.5f);
+        } else {
+            density = 0u;
+        }
+        outDensity[y * 1024u + lz * 32u + lx] = density;
     }
-
-    outBitmask[lz * 32u + lx] = mask;
 }

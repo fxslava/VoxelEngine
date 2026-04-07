@@ -21,7 +21,7 @@ public:
     }
 
     // Основной entry point: добавляет ноду ядра вокселизации в уже созданный CUgraph.
-    // params.outBitmask должен быть заполнен (PageHandle::gpuData) до вызова.
+    // params.outDensity должен быть заполнен (PageHandle::gpuData) до вызова.
     CUgraphNode buildStandaloneNode(
         CUgraph                         graph,
         const std::vector<CUgraphNode>& deps,
@@ -42,7 +42,7 @@ public:
             &m_params.heightmapMaxY,
             &m_params.chunkMinY,
             &m_params.chunkSizeY,
-            &m_params.outBitmask
+            &m_params.outDensity
         };
 
         CUDA_KERNEL_NODE_PARAMS nodeParams = {};

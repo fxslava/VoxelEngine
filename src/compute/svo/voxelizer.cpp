@@ -166,7 +166,7 @@ void Voxelizer::voxelizeHeightmapSync(
                  chunkCount * sizeof(VoxelizeChunkParams));
 
     // -----------------------------------------------------------------------
-    // 3. Выделяем PageHandle для каждого чанка и заполняем outBitmask
+    // 3. Выделяем PageHandle для каждого чанка и заполняем outDensity
     // -----------------------------------------------------------------------
     for (auto& p : chunks) {
         PageHandle* page = m_svo->getPage(p.cx, p.cy, p.cz);
@@ -174,9 +174,9 @@ void Voxelizer::voxelizeHeightmapSync(
             page = m_svo->allocPage(p.cx, p.cy, p.cz);
 
         if (page)
-            p.outBitmask = page->gpuData;
+            p.outDensity = page->gpuData;
         else
-            p.outBitmask = 0; // OOM — пропускаем, ядро запишет в nullptr (безопасно пропустить)
+            p.outDensity = 0; // OOM — пропускаем, ядро запишет в nullptr (безопасно пропустить)
     }
 
     // -----------------------------------------------------------------------
@@ -213,7 +213,7 @@ void Voxelizer::buildAndLaunchGraph(
     // Передаём kernel напрямую через VoxelizationNode::setKernelDirect
     for (size_t i = 0; i < chunks.size(); ++i) {
         auto& chunk = chunks[i];
-        if (!chunk.outBitmask) continue; // OOM — пропускаем
+        if (!chunk.outDensity) continue; // OOM — пропускаем
 
         nodes[i].setKernelDirect(m_voxelizeKernel);
         nodes[i].setHeightmapTexture(tex);

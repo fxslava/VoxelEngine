@@ -68,6 +68,9 @@ namespace rhi {
         uint32_t getHeight() const { return height; }
         uint16_t getMipLevels() const { return mipLevels; }
         DXGI_FORMAT getFormat() const { return textureFormat; }
+        size_t getAllocationSize() const {
+            return allocation ? allocation->GetSize() : 0;
+        }
         
         descriptorHandle getRtv() const { return rtvHandle; }
         descriptorHandle getDsv() const { return dsvHandle; }

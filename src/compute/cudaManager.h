@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <cuda.h>
+#include <dxgi.h>
 #include <windows.h>
 
 
@@ -13,7 +14,7 @@ private:
 public:
     bool initialize();
     void destroy();
-    
+
     bool isAvailable() const { return context != nullptr; }
 
     CUmodule loadFatbin(const std::string& filepath);
@@ -23,5 +24,6 @@ public:
     CUstream getMainStream() const { return mainStream; }
 
     CUdeviceptr importDx12Buffer(HANDLE sharedHandle, size_t size, CUexternalMemory* outExtMem);
+    CUtexObject importDx12Texture(HANDLE sharedHandle, size_t allocSize, uint32_t width, uint32_t height, uint16_t mipLevels, DXGI_FORMAT format, CUexternalMemory* outExtMem, CUmipmappedArray* outMipArray);
     CUexternalSemaphore importDx12Fence(HANDLE sharedHandle);
 };

@@ -1,11 +1,16 @@
 #pragma once
 #include "compute/cudaManager.h"
+#include "compute/svo/mcContracts.h"
 #include <cuda.h>
 #include <cstdint>
 #include <unordered_map>
 #include <mutex>
+#include <memory>
 
 namespace compute::svo {
+
+// Forward declaration — полный include в svoManager.cpp
+class MeshBuilder;
 
 static constexpr uint32_t SVO_PAGE_DIM   = 32;
 static constexpr uint32_t SVO_PAGE_VOXELS = SVO_PAGE_DIM * SVO_PAGE_DIM * SVO_PAGE_DIM; // 32768
@@ -57,6 +62,37 @@ public:
         std::lock_guard<std::mutex> lk(m_mutex);
         return static_cast<uint32_t>(m_pages.size());
     }
+
+    // -----------------------------------------------------------------------
+    // Marching Cubes pipeline
+    // -----------------------------------------------------------------------
+
+    // Инициализирует MeshBuilder. Вызывается один раз после initialize().
+    // maxChunks         — максимум dirty-страниц за один generateMesh()
+    // maxVertsPerChunk  — бюджет вершин на чанк
+    bool initializeMeshBuilder(
+        CudaManager* cuda,
+        uint32_t     maxChunks         = 256,
+        uint32_t     maxVertsPerChunk  = 98304,
+        uint32_t     maxIndicesPerChunk = 98304
+    );
+
+    // Собирает все dirty-страницы, запускает MC pipeline, сбрасывает isDirty.
+    // voxelSize — мировые единицы на воксель.
+    // Возвращает false если нет dirty-страниц или pipeline завершился с ошибкой.
+    // Предназначен для периодического вызова из update().
+    bool generateMesh(float voxelSize);
+
+    // Повторный запуск последнего построенного графа генерации меша.
+    // Нет-оп если граф ещё не построен.
+    void relaunched();
+
+    // Результат последнего generateMesh() — GPU-буферы вершин и индексов.
+    const MeshResult& getMeshResult() const { return m_lastMeshResult; }
+
+private:
+    std::unique_ptr<MeshBuilder> m_meshBuilder;
+    MeshResult                   m_lastMeshResult{};
 };
 
 } // namespace compute::svo

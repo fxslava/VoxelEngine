@@ -110,8 +110,12 @@ set(SOURCE_COMPUTE
     src/compute/graph/nodes/KinematicsNode.h
     src/compute/graph/nodes/CollisionNode.h
     src/compute/graph/nodes/VoxelizationNode.h
+    src/compute/graph/nodes/MarchingCubesNode.h
     src/compute/svo/svoManager.h src/compute/svo/svoManager.cpp
     src/compute/svo/voxelizer.h src/compute/svo/voxelizer.cpp
+    src/compute/svo/voxelizeContracts.h
+    src/compute/svo/mcContracts.h
+    src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
 )
 
 # --- KERNELS (CUDA & GPGPU) ---
@@ -122,6 +126,7 @@ set(CUDA_KERNELS
     "src/kernels/compact.cu"
     "src/kernels/collision.cu"
     "src/kernels/voxelize.cu"
+    "src/kernels/mc.cu"
     # "src/kernels/erosion.cu"
 )
 
@@ -146,7 +151,11 @@ source_group("Kernels" FILES ${CUDA_KERNELS})
 source_group("Compute\\SVO" FILES
     src/compute/svo/svoManager.h src/compute/svo/svoManager.cpp
     src/compute/svo/voxelizer.h src/compute/svo/voxelizer.cpp
+    src/compute/svo/voxelizeContracts.h
+    src/compute/svo/mcContracts.h
+    src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
     src/compute/graph/nodes/VoxelizationNode.h
+    src/compute/graph/nodes/MarchingCubesNode.h
 )
 
 source_group("RHI\\Device" FILES ${SOURCE_RHI_DEVICE})

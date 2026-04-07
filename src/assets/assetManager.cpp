@@ -413,6 +413,27 @@ namespace core {
             task.handle->state = AssetState::Ready;
             std::cout << "[AssetManager] Asset Ready: " << task.handle->uri << std::endl;
         }
+
+        // [NEW] Проверяем, не загрузились ли ресурсы, ожидающие вокселизацию
+        {
+            std::lock_guard<std::mutex> lk(m_voxelPendingMutex);
+            for (auto it = m_voxelPending.begin(); it != m_voxelPending.end(); ) {
+                auto& req = it->second;
+                
+                if (req.handle->state.load() == AssetState::Ready) {
+                    // Текстура готова! Запускаем асинхронную вокселизацию на GPU
+                    req.voxelizer->voxelizeHeightmap(req.heightmapTex, req.opts);
+                    it = m_voxelPending.erase(it);
+                } 
+                else if (req.handle->state.load() == AssetState::Failed) {
+                    // Если загрузка сломалась, удаляем заявку, чтобы не висела вечно
+                    it = m_voxelPending.erase(it);
+                } 
+                else { 
+                    ++it; // Все еще грузится, ждем следующего кадра
+                }
+            }
+        }
     }
 
     void AssetManager::garbageCollect() {
@@ -605,5 +626,17 @@ namespace core {
             std::lock_guard<std::mutex> lock(uploadMutex);
             uploadQueue.push_back(std::move(task));
         }
+    }
+
+    void AssetManager::requestVoxelization(
+        std::shared_ptr<AssetHandle>  handle,
+        compute::svo::Voxelizer* voxelizer,
+        CUtexObject                   heightmapTex,
+        compute::svo::VoxelizeOptions opts) 
+    {
+        if (!handle || !voxelizer) return;
+        
+        std::lock_guard<std::mutex> lk(m_voxelPendingMutex);
+        m_voxelPending[handle->id] = {handle, voxelizer, opts, heightmapTex};
     }
 }

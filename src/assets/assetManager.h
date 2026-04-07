@@ -12,6 +12,8 @@
 #include "rhi/resources/gpuResource.h"
 #include "rhi/resources/gpuTexture.h"
 
+#include "compute/svo/voxelizer.h"
+
 namespace core {
 
     enum class AssetState {
@@ -49,6 +51,13 @@ namespace core {
         }
     };
 
+    struct VoxelizationRequest {
+        std::shared_ptr<AssetHandle>  handle;
+        compute::svo::Voxelizer* voxelizer;
+        compute::svo::VoxelizeOptions opts;
+        CUtexObject                   heightmapTex;
+    };
+
     struct GPUUploadTask {
         std::shared_ptr<AssetHandle> handle;
         bool isTexture = false;
@@ -75,6 +84,9 @@ namespace core {
 
         std::unordered_map<uint64_t, std::shared_ptr<AssetHandle>> assetCache;
         std::mutex cacheMutex;
+
+        std::unordered_map<uint64_t, VoxelizationRequest> m_voxelPending;
+        std::mutex m_voxelPendingMutex;
 
         std::vector<GPUUploadTask> uploadQueue;
         std::mutex uploadMutex;
@@ -116,5 +128,12 @@ namespace core {
         std::shared_ptr<AssetHandle> loadGridAsync(const std::string& uri, uint32_t sizeX, uint32_t sizeZ, float width, float depth);
 
         std::vector<uint8_t> readRawBytesSync(const std::wstring& path);
+
+        void requestVoxelization(
+            std::shared_ptr<AssetHandle>  handle,
+            compute::svo::Voxelizer* voxelizer,
+            CUtexObject                   heightmapTex,
+            compute::svo::VoxelizeOptions opts
+        );
     };
 }

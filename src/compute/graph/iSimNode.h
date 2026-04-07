@@ -34,6 +34,8 @@ namespace compute {
             float dt) = 0;
 
         const std::string& getName() const { return nodeName; }
+
+        void setKernelDirect(CUfunction k) { kernel = k; }
     };
 
 }

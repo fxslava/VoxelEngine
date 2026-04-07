@@ -43,6 +43,11 @@ namespace core {
 
         uint32_t indexCount;
         RenderPipeline pipeline = RenderPipeline::ClassicIA;
+
+        DirectX::XMFLOAT3 aabbMin = {0.0f, 0.0f, 0.0f};
+        DirectX::XMFLOAT3 aabbMax = {0.0f, 0.0f, 0.0f};
+
+        uint32_t heightmapTexIdx = 0;
     };
 
     struct MaterialComponent {

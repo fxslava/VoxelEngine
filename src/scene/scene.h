@@ -60,6 +60,9 @@ namespace core {
 
         EngineContext* engine = nullptr;
 
+        bool m_particlesSpawned = false;
+        rhi::gpuTexture* m_heightmapTex = nullptr;
+
         entt::entity createPointLight(const DirectX::XMFLOAT3& pos, const DirectX::XMFLOAT3& color, float intensity, float radius) {
             auto entity = registry.create();
             // Свету тоже нужен transform, чтобы мы могли позже его двигать или анимировать!
@@ -195,11 +198,6 @@ namespace core {
             
             // 4. Зеленый заполняющий свет (позади объектов)
             createPointLight({ 0.0f, 1.0f, 2.5f }, { 0.0f, 1.0f, 0.2f }, 30.0f, 10.0f);
-
-
-            //engine->particles->spawnBoxEmitter(registry, 100000, {-50.0f, 0.0f, -50.0f}, {50.0f, 100.0f, 50.0f});
-
-            engine->particles->spawnCudaEmitter(registry, 100000, {-50.f, 100.f, -50.f}, {50.f, 100.f, 50.f}, 0.05f);
         }
 
         void update(float deltaTime) override {
@@ -261,7 +259,7 @@ namespace core {
                 helmetMeshHandle.reset();
             }
 
-            // --- POP-IN ГОРЫ ---
+            // --- POP-IN ГОРЫ (Геометрия) ---
             if (mountainMeshHandle && mountainMeshHandle->state == AssetState::Ready) {
                 auto& mMesh = registry.get<MeshComponent>(mountainEntity);
                 mMesh.vbSrvIndex = mountainMeshHandle->vbIndex.load();
@@ -269,14 +267,79 @@ namespace core {
                 mMesh.vbView = mountainMeshHandle->vbView;
                 mMesh.ibView = mountainMeshHandle->ibView;
                 mMesh.indexCount = mountainMeshHandle->indexCount;
+
+                mMesh.aabbMin.x = mountainMeshHandle->aabbMin.x;
+                mMesh.aabbMin.z = mountainMeshHandle->aabbMin.z;
+                mMesh.aabbMax.x = mountainMeshHandle->aabbMax.x;
+                mMesh.aabbMax.z = mountainMeshHandle->aabbMax.z;
+                
                 mountainMeshHandle.reset();
             }
 
+            // --- POP-IN КАРТЫ ВЫСОТ ---
             auto& mMat = registry.get<MaterialComponent>(mountainEntity);
-
             if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Ready) {
+                auto& mMesh = registry.get<MeshComponent>(mountainEntity);
+
                 mMat.setTexture(PBR_HEIGHT_TEX, mountainHeightmapHandle->textureIndex.load());
+                mMesh.heightmapTexIdx = mountainHeightmapHandle->textureIndex.load();
+
+                // 1. Извлекаем нормализованные данные [0.0 ... 1.0]
+                float minH_norm = mountainHeightmapHandle->aabbMin.y;
+                float maxH_norm = mountainHeightmapHandle->aabbMax.y;
+
+                // 2. [FIX] Задаем реальную высоту горы в метрах (ту, что была в Gaea)
+                float TARGET_MOUNTAIN_HEIGHT_METERS = 300.0f; // Или 2600.0f, если масштаб реальный
+
+                // 3. Масштабируем нормализованные границы до реальных метров
+                mMesh.aabbMin.y = minH_norm * TARGET_MOUNTAIN_HEIGHT_METERS;
+                mMesh.aabbMax.y = maxH_norm * TARGET_MOUNTAIN_HEIGHT_METERS;
+
+                // 4. Передаем в DX12 шейдер наш таргетный скейл
+                mMat.setFloat(PBR_HEIGHT_SCALE, TARGET_MOUNTAIN_HEIGHT_METERS);
+                
+                m_heightmapTex = mountainHeightmapHandle->texture.get();
                 mountainHeightmapHandle.reset();
+            }
+
+            // --- СПАВН ЧАСТИЦ (Когда ВСЁ загружено) ---
+            auto& mMesh = registry.get<MeshComponent>(mountainEntity);
+            if (!m_particlesSpawned && m_heightmapTex && mMesh.indexCount > 0 && mMesh.aabbMax.y > mMesh.aabbMin.y) {
+                auto& mountainTf = registry.get<transform>(mountainEntity);
+                
+                // Скейл для физики теперь тоже берется из отмасштабированных границ!
+                float terrainScale = mMesh.aabbMax.y - mMesh.aabbMin.y; 
+                
+                DirectX::XMFLOAT3 terrainAabbMin = {
+                    mountainTf.position.x + mMesh.aabbMin.x,
+                    mountainTf.position.y + mMesh.aabbMin.y, // Учитываем минимальную высоту
+                    mountainTf.position.z + mMesh.aabbMin.z
+                };
+                DirectX::XMFLOAT3 terrainAabbMax = {
+                    mountainTf.position.x + mMesh.aabbMax.x,
+                    mountainTf.position.y + mMesh.aabbMax.y, // Учитываем максимальную высоту
+                    mountainTf.position.z + mMesh.aabbMax.z
+                };
+
+                DirectX::XMFLOAT3 spawnMin = {
+                    terrainAabbMin.x,
+                    terrainAabbMax.y + 10.0f, 
+                    terrainAabbMin.z
+                };
+                DirectX::XMFLOAT3 spawnMax = {
+                    terrainAabbMax.x,
+                    terrainAabbMax.y + 150.0f, 
+                    terrainAabbMax.z
+                };
+
+                engine->particles->spawnCudaEmitter(
+                    registry, 
+                    100000, 
+                    spawnMin, spawnMax, 0.05f,
+                    m_heightmapTex, terrainAabbMin, terrainAabbMax, terrainScale
+                );
+
+                m_particlesSpawned = true;
             }
 
             if (mountainAlbedoHandle && mountainAlbedoHandle->state == AssetState::Ready) {

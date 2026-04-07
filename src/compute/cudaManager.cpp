@@ -1,5 +1,4 @@
 #include "compute/cudaManager.h"
-#include "compute/contracts/simContracts.h"
 #include <iostream>
 
 #include "core/dxHelper.h"
@@ -25,13 +24,13 @@ bool CudaManager::initialize() {
         return false;
     }
 
-    cuDeviceGet(&currentDevice, 0); 
+    cuDeviceGet(&currentDevice, 0);
 
 #if CUDA_VERSION >= 13000
     CUctxCreateParams ctxParams = {};
     ctxParams.execAffinityParams = nullptr;
     ctxParams.numExecAffinityParams = 0;
-    
+
     if (cuCtxCreate(&context, &ctxParams, 0, currentDevice) != CUDA_SUCCESS) {
 #else
     if (cuCtxCreate(&context, 0, currentDevice) != CUDA_SUCCESS) {
@@ -59,7 +58,7 @@ void CudaManager::destroy() {
 
 CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     if (!context) return nullptr;
-    
+
     CUmodule module = nullptr;
     CUresult res = cuModuleLoad(&module, core::getAssetFullPath(filepath).c_str());
     if (res != CUDA_SUCCESS) {
@@ -88,7 +87,7 @@ CUdeviceptr CudaManager::importDx12Buffer(HANDLE sharedHandle, size_t size, CUex
     extMemHandleDesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
     extMemHandleDesc.handle.win32.handle = sharedHandle;
     extMemHandleDesc.size = size;
-    extMemHandleDesc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED; 
+    extMemHandleDesc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
 
     if (cuImportExternalMemory(outExtMem, &extMemHandleDesc) != CUDA_SUCCESS) {
         std::cerr << "[CUDA] Failed to import DX12 shared handle.\n";
@@ -116,7 +115,7 @@ CUtexObject CudaManager::importDx12Texture(HANDLE sharedHandle, size_t allocSize
 
     CUarray_format cuFormat;
     unsigned int numChannels;
-    if (!compute::core::getCudaFormatFromDxgi(format, cuFormat, numChannels)) {
+    if (!core::getCudaFormatFromDxgi(format, cuFormat, numChannels)) {
         std::cerr << "[CUDA] Unsupported DXGI_FORMAT for texture import.\n";
         return 0;
     }

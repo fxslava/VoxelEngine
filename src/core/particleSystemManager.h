@@ -9,6 +9,7 @@
 #include "compute/graph/nodes/CompactionNode.h"
 #include "compute/graph/nodes/EmitterNode.h"
 #include "compute/graph/nodes/ExtractionNode.h"
+#include "compute/graph/nodes/CollisionNode.h"
 #include "compute/graph/simGraph.h"
 #include "compute/simulationEngine.h"
 
@@ -71,9 +72,15 @@ namespace core {
             return entity;
         }
 
+        // [ИЗМЕНЕНО] Добавили параметры ландшафта в конец
         entt::entity spawnCudaEmitter(entt::registry& registry, uint32_t count, 
                                       DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, 
-                                      float size = 0.05f) {
+                                      float size,
+                                      rhi::gpuTexture* heightmapTex,         // [NEW]
+                                      DirectX::XMFLOAT3 terrainMin,          // [NEW]
+                                      DirectX::XMFLOAT3 terrainMax,          // [NEW]
+                                      float terrainScale)                    // [NEW]
+        {
             
             auto entity = registry.create();
             std::string name = "CudaParticleSystem_" + std::to_string(static_cast<uint32_t>(entity));
@@ -111,17 +118,32 @@ namespace core {
             uint32_t graphId = ctx->sim->createGraph(bundle, name);
             compute::SimGraph* graph = ctx->sim->getGraph(graphId);
 
-            // 6. Собираем конвейер графа: Кинематика -> Компакция -> Эмиттер -> Экстракция
+            // 6. Собираем ноды графа
             auto* kinNode      = graph->addNode<compute::KinematicsNode>();
+
+            auto* collisionNode = graph->addNode<compute::CollisionNode>();
+            if (heightmapTex) {
+                collisionNode->setHeightmap(heightmapTex);
+            }
+            collisionNode->setTerrainParams(terrainMin, terrainMax, terrainScale);
+
             auto* compactNode  = graph->addNode<compute::CompactionNode>();
 
             auto* emitNode  = graph->addNode<compute::EmitterNode>();
             emitNode->setBounds({min.x, min.y, min.z}, {max.x, max.y, max.z});
-            
-            auto* extractNode = graph->addNode<compute::ExtractionNode>();
-            extractNode->setRenderPayload(rp); // Устанавливаем до сборки графа (bake)!
 
-            // 7. Регистрируем буфер в Bindless-куче для DX12 рендера
+            auto* extractNode = graph->addNode<compute::ExtractionNode>();
+            extractNode->setRenderPayload(rp);
+
+            // 7. Устанавливаем зависимости между нодами
+            // Kinematics → Collision → Compaction → Emitter
+            //                                     → Extraction
+            graph->addDependency(kinNode,     collisionNode);
+            graph->addDependency(collisionNode, compactNode);
+            graph->addDependency(compactNode, emitNode);
+            graph->addDependency(compactNode, extractNode);
+
+            // 8. Регистрируем буфер в Bindless-куче для DX12 рендера
             rhi::bindlessIndex srvIdx = ctx->device->getRegistry()->allocate();
             ctx->device->getRegistry()->createSrvBuffer(
                 ctx->device->getNativeDevice(),
@@ -131,7 +153,7 @@ namespace core {
                 srvIdx
             );
 
-            // 8. Вешаем компоненты на Entity
+            // 9. Вешаем компоненты на Entity
             CudaParticleRenderComponent renderComp{};
             renderComp.renderBuffer    = renderBuf;
             renderComp.cudaExtMem      = extMem;

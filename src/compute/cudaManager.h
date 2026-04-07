@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 #include <cuda.h>
-#include <dxgi.h>
+#include <dxgiformat.h>
 #include <windows.h>
 
 

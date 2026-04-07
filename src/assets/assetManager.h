@@ -26,6 +26,9 @@ namespace core {
         std::string uri; // ("file://textures/rock.png")
         uint64_t id;
         std::atomic<AssetState> state{AssetState::Unloaded};
+
+        DirectX::XMFLOAT3 aabbMin = { 3.402823466e+38F,  3.402823466e+38F,  3.402823466e+38F}; // FLT_MAX
+        DirectX::XMFLOAT3 aabbMax = {-3.402823466e+38F, -3.402823466e+38F, -3.402823466e+38F}; // -FLT_MAX
         
         std::atomic<uint32_t> textureIndex{0}; 
         std::atomic<uint32_t> vbIndex{0};
@@ -49,6 +52,7 @@ namespace core {
     struct GPUUploadTask {
         std::shared_ptr<AssetHandle> handle;
         bool isTexture = false;
+        bool isShared = false;
         
         // for textures
         uint32_t width = 0;

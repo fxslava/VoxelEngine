@@ -17,7 +17,7 @@ private:
     // Зона спавна
     DirectX::XMFLOAT3 areaMin = {-50.0f, 100.0f, -50.0f};
     DirectX::XMFLOAT3 areaMax = { 50.0f, 100.0f,  50.0f};
-    float  baseLife = 5.0f;
+    float  baseLife = 10.0f;
 
     // Стабильные члены для cuGraphExecKernelNodeSetParams.
     // Эмиттер пишет в back начиная с *compactedCount — без atomicAdd, без ring buffer.

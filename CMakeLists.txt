@@ -108,6 +108,7 @@ set(SOURCE_COMPUTE
     src/compute/graph/nodes/EmitterNode.h
     src/compute/graph/nodes/ExtractionNode.h
     src/compute/graph/nodes/KinematicsNode.h
+    src/compute/graph/nodes/CollisionNode.h
 )
 
 # --- KERNELS (CUDA & GPGPU) ---
@@ -116,6 +117,7 @@ set(CUDA_KERNELS
     "src/kernels/extract.cu"
     "src/kernels/kinematics.cu"
     "src/kernels/compact.cu"
+    "src/kernels/collision.cu"
     # "src/kernels/erosion.cu"
 )
 

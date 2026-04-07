@@ -199,8 +199,20 @@ namespace core {
         // 3. Собираем Fat Vertex
         if (posAcc) {
             vertices.resize(posAcc->count);
+
+            float minX = 3.402823466e+38F, minY = 3.402823466e+38F, minZ = 3.402823466e+38F;
+            float maxX = -3.402823466e+38F, maxY = -3.402823466e+38F, maxZ = -3.402823466e+38F;
+
             for (size_t i = 0; i < posAcc->count; ++i) {
                 cgltf_accessor_read_float(posAcc, i, &vertices[i].position.x, 3);
+
+                float vx = vertices[i].position.x;
+                float vy = vertices[i].position.y;
+                float vz = vertices[i].position.z;
+                
+                if (vx < minX) minX = vx; if (vy < minY) minY = vy; if (vz < minZ) minZ = vz;
+                if (vx > maxX) maxX = vx; if (vy > maxY) maxY = vy; if (vz > maxZ) maxZ = vz;
+
                 vertices[i].color = {1.0f, 1.0f, 1.0f, 1.0f}; // Белый цвет по дефолту
                 
                 if (uvAcc) cgltf_accessor_read_float(uvAcc, i, &vertices[i].uv.x, 2);
@@ -214,6 +226,9 @@ namespace core {
                     vertices[i].tangent = { 1.0f, 0.0f, 0.0f }; 
                 }
             }
+
+            handle->aabbMin = { minX, minY, minZ };
+            handle->aabbMax = { maxX, maxY, maxZ };
         }
 
         // 4. [NEW] ВЫЧИСЛЯЕМ ТАНГЕНСЫ, если их не было в файле
@@ -339,7 +354,8 @@ namespace core {
                     D3D12_RESOURCE_STATE_COMMON, 
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, // Разрешаем запись из Compute Shader
                     nullptr, 
-                    mipLevels
+                    mipLevels,
+                    task.isShared
                 );
                 
                 // 3. Загружаем нулевой мип из оперативной памяти
@@ -485,9 +501,13 @@ namespace core {
             h = (h - minH) / (maxH - minH);
         }
 
+        handle->aabbMin = { 0.0f, minH, 0.0f };
+        handle->aabbMax = { 0.0f, maxH, 0.0f };
+
         GPUUploadTask task;
         task.handle = handle;
         task.isTexture = true;
+        task.isShared = true;
         task.width = width;
         task.height = height;
         task.channels = 4; // float = 4 байта
@@ -561,6 +581,9 @@ namespace core {
                 indices.push_back((i + 1) * sizeX + j + 1);
             }
         }
+
+        handle->aabbMin = { -halfW, 0.0f, -halfD };
+        handle->aabbMax = {  halfW, 0.0f,  halfD };
 
         GPUUploadTask task;
         task.handle = handle;

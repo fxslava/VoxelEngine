@@ -20,8 +20,6 @@ private:
 
     // CUDA ресурсы для текстуры
     CUtexObject      m_texObject = 0;
-    CUexternalMemory m_extMem    = nullptr;
-    CUmipmappedArray m_mipArray  = nullptr;
 
     CUdeviceptr m_positions = 0;
     CUdeviceptr m_velocities = 0;
@@ -29,11 +27,7 @@ private:
 public:
     CollisionNode() : iSimNode("HeightmapCollision") {}
 
-    ~CollisionNode() {
-        if (m_texObject) cuTexObjectDestroy(m_texObject);
-        if (m_mipArray) cuMipmappedArrayDestroy(m_mipArray);
-        if (m_extMem) cuDestroyExternalMemory(m_extMem);
-    }
+    ~CollisionNode() { }
 
     bool initialize(CudaManager* cuda) override {
         m_cuda = cuda;
@@ -44,20 +38,8 @@ public:
     }
 
     // Вызывается снаружи перед сборкой графа!
-    bool setHeightmap(rhi::gpuTexture* texture) {
-        if (!m_cuda || !texture || !texture->getSharedHandle()) return false;
-
-        m_texObject = m_cuda->importDx12Texture(
-            texture->getSharedHandle(),
-            texture->getAllocationSize(),
-            texture->getWidth(),
-            texture->getHeight(),
-            texture->getMipLevels(),
-            texture->getFormat(),
-            &m_extMem,
-            &m_mipArray
-        );
-        return m_texObject != 0;
+    void setHeightmap(CUtexObject texObject) {
+        m_texObject = texObject;
     }
 
     void setTerrainParams(DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, float scale) {

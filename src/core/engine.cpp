@@ -6,6 +6,7 @@ namespace core {
     Engine::Engine() : mainWindow(1920, 1080) {}
 
     Engine::~Engine() {
+        currentScene->unload();
         voxelizer.destroy();
         svoManager.destroy();
         simEngine.destroy();

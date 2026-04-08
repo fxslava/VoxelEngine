@@ -63,6 +63,11 @@ namespace core {
         bool m_particlesSpawned = false;
         rhi::gpuTexture* m_heightmapTex = nullptr;
 
+        // Владение CUDA-ресурсами:
+	    CUexternalMemory m_cudaExtMem = nullptr;
+	    CUmipmappedArray m_cudaMipArray = nullptr;
+	    CUtexObject      m_cudaTexObject = 0;
+
         entt::entity createPointLight(const DirectX::XMFLOAT3& pos, const DirectX::XMFLOAT3& color, float intensity, float radius) {
             auto entity = registry.create();
             // Свету тоже нужен transform, чтобы мы могли позже его двигать или анимировать!
@@ -72,6 +77,15 @@ namespace core {
         }
 
     public:
+
+        void unload() override
+        {
+	        iScene::unload();
+            if (m_cudaTexObject) cuTexObjectDestroy(m_cudaTexObject);
+		    if (m_cudaMipArray) cuMipmappedArrayDestroy(m_cudaMipArray);
+		    if (m_cudaExtMem) cuDestroyExternalMemory(m_cudaExtMem);
+        }
+
         void init(EngineContext* ctx) override {
             engine = ctx;
 
@@ -299,6 +313,49 @@ namespace core {
                 mMat.setFloat(PBR_HEIGHT_SCALE, TARGET_MOUNTAIN_HEIGHT_METERS);
                 
                 m_heightmapTex = mountainHeightmapHandle->texture.get();
+
+                m_heightmapTex = mountainHeightmapHandle->texture.get();
+    
+			    // 1. ИМПОРТИРУЕМ В CUDA ОДИН РАЗ ЗДЕСЬ!
+			    m_cudaTexObject = engine->cuda->importDx12Texture(
+			        m_heightmapTex->getSharedHandle(),
+			        m_heightmapTex->getAllocationSize(),
+			        m_heightmapTex->getWidth(),
+			        m_heightmapTex->getHeight(),
+			        m_heightmapTex->getMipLevels(),
+			        m_heightmapTex->getFormat(),
+			        &m_cudaExtMem,
+			        &m_cudaMipArray
+			    );
+
+                compute::svo::VoxelizeOptions opts{};
+    
+			    auto& mountainTf = registry.get<transform>(mountainEntity);
+			    opts.worldMinX = mountainTf.position.x + mMesh.aabbMin.x;
+			    opts.worldMaxX = mountainTf.position.x + mMesh.aabbMax.x;
+			    
+			    opts.worldMinY = mountainTf.position.y + mMesh.aabbMin.y;
+			    opts.worldMaxY = mountainTf.position.y + mMesh.aabbMax.y;
+			    
+			    opts.worldMinZ = mountainTf.position.z + mMesh.aabbMin.z;
+			    opts.worldMaxZ = mountainTf.position.z + mMesh.aabbMax.z;
+
+			    // Сетка разбиения (например, вокселизируем гору в сетку 512x512)
+			    opts.gridX = 512; 
+			    opts.gridZ = 512;
+			    opts.chunkY = 0; // Начинаем с нулевого (нижнего) слоя
+
+			    // 3. Запускаем асинхронную вокселизацию
+			    if (m_cudaTexObject) {
+			        std::cout << "[Scene] Starting async heightmap voxelization...\n";
+			        
+			        engine->voxelizer->voxelizeHeightmap(m_cudaTexObject, opts, [this]() {
+			            std::cout << "[Scene] Voxelization complete! Generating Mesh...\n";
+			            // По завершении вокселизации можно сразу сгенерировать меш (Marching Cubes)
+			            engine->svoManager->generateMesh(1.0f); // 1.0f - размер вокселя
+			        });
+			    }
+
                 mountainHeightmapHandle.reset();
             }
 
@@ -336,7 +393,8 @@ namespace core {
                     registry, 
                     100000, 
                     spawnMin, spawnMax, 0.05f,
-                    m_heightmapTex, terrainAabbMin, terrainAabbMax, terrainScale
+                    m_cudaTexObject, 
+                    terrainAabbMin, terrainAabbMax, terrainScale
                 );
 
                 m_particlesSpawned = true;

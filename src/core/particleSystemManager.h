@@ -74,12 +74,12 @@ namespace core {
 
         // [ИЗМЕНЕНО] Добавили параметры ландшафта в конец
         entt::entity spawnCudaEmitter(entt::registry& registry, uint32_t count, 
-                                      DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, 
-                                      float size,
-                                      rhi::gpuTexture* heightmapTex,         // [NEW]
-                                      DirectX::XMFLOAT3 terrainMin,          // [NEW]
-                                      DirectX::XMFLOAT3 terrainMax,          // [NEW]
-                                      float terrainScale)                    // [NEW]
+		                              DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, 
+		                              float size,
+		                              CUtexObject heightmapCudaTex,          // <-- НОВОЕ
+		                              DirectX::XMFLOAT3 terrainMin,          
+		                              DirectX::XMFLOAT3 terrainMax,          
+		                              float terrainScale)
         {
             
             auto entity = registry.create();
@@ -122,9 +122,9 @@ namespace core {
             auto* kinNode      = graph->addNode<compute::KinematicsNode>();
 
             auto* collisionNode = graph->addNode<compute::CollisionNode>();
-            if (heightmapTex) {
-                collisionNode->setHeightmap(heightmapTex);
-            }
+            if (heightmapCudaTex) {
+		        collisionNode->setHeightmap(heightmapCudaTex); // <-- Передаем напрямую
+		    }
             collisionNode->setTerrainParams(terrainMin, terrainMax, terrainScale);
 
             auto* compactNode  = graph->addNode<compute::CompactionNode>();

@@ -17,7 +17,7 @@ struct McChunkParams {
     int32_t  cx, cy, cz;
     uint32_t vertexOffset;  // слот в глобальном vertex-буфере (из CPU prefix scan)
     uint32_t indexOffset;   // слот в глобальном index-буфере
-    uint32_t _pad[2];
+    uint32_t _pad;
 };
 
 // Зеркало renderer::vertex (60 байт): position(12) color(16) uv(8) normal(12) tangent(12)

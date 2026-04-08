@@ -292,8 +292,8 @@ namespace core {
                 float TARGET_MOUNTAIN_HEIGHT_METERS = 300.0f; // Или 2600.0f, если масштаб реальный
 
                 // 3. Масштабируем нормализованные границы до реальных метров
-                mMesh.aabbMin.y = minH_norm * TARGET_MOUNTAIN_HEIGHT_METERS;
-                mMesh.aabbMax.y = maxH_norm * TARGET_MOUNTAIN_HEIGHT_METERS;
+                mMesh.aabbMin.y = 0.0f; 
+				mMesh.aabbMax.y = TARGET_MOUNTAIN_HEIGHT_METERS;    
 
                 // 4. Передаем в DX12 шейдер наш таргетный скейл
                 mMat.setFloat(PBR_HEIGHT_SCALE, TARGET_MOUNTAIN_HEIGHT_METERS);

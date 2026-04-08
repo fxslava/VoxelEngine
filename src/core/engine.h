@@ -24,6 +24,9 @@ namespace core {
         std::unique_ptr<iScene> currentScene;
         ParticleSystemManager particleSystemManager;
 
+        compute::svo::SvoManager svoManager;
+        compute::svo::Voxelizer voxelizer;
+
         DebugUI debugUI;
         rhi::graphicsSettings currentSettings;
 

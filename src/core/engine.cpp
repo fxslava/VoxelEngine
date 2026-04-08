@@ -6,6 +6,8 @@ namespace core {
     Engine::Engine() : mainWindow(1920, 1080) {}
 
     Engine::~Engine() {
+        voxelizer.destroy();
+        svoManager.destroy();
         simEngine.destroy();
         cuda.destroy();
         assetManager.destroy();
@@ -59,6 +61,11 @@ namespace core {
         auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
         assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
 
+        // Вызываем где-то в TestScene::init или внутри инициализации движка
+        svoManager.initialize(&cuda, 10000); // 10000 страниц под SVO
+        svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
+        voxelizer.initialize(&cuda, &svoManager, 1000);
+
         // 5. Заполняем контекст
         context.device = renderer.getDevice();
         context.renderer = &renderer;
@@ -69,6 +76,8 @@ namespace core {
         context.cuda = &cuda;
         context.sim = &simEngine;
         context.particles = &particleSystemManager;
+        context.svoManager = &svoManager;
+        context.voxelizer = &voxelizer;
 
         particleSystemManager.initialize(&context);
 

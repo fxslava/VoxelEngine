@@ -154,6 +154,9 @@ source_group("Compute\\SVO" FILES
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
+    src/compute/svo/voxelCompressorContracts.h
+    src/compute/svo/voxelBlockCompressor.h src/compute/svo/voxelBlockCompressor.cpp
+    src/compute/svo/lossless8BitCodec.h src/compute/svo/lossless8BitCodec.cpp
     src/compute/graph/nodes/VoxelizationNode.h
     src/compute/graph/nodes/MarchingCubesNode.h
 )

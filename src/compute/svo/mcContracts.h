@@ -20,7 +20,7 @@ struct McChunkParams {
     int32_t  cx, cy, cz;     // координаты чанка (для отладки)
     uint32_t vertexOffset;    // смещение в глобальном vertex-буфере (штук)
     uint32_t indexOffset;     // смещение в глобальном index-буфере (штук)
-    uint32_t _pad[2];
+    uint32_t _pad;
 };
 static_assert(sizeof(McChunkParams) == 64, "McChunkParams must be 64 bytes");
 

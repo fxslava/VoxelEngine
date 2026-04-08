@@ -9,7 +9,7 @@ private:
     CUfunction m_kernel = nullptr;
 
     // Параметры эмиттера
-    float    spawnRate       = 100000.0f; // Частиц в секунду
+    float    spawnRate       = 1000000.0f; // Частиц в секунду
     float    fractionalSpawn = 0.0f;
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;

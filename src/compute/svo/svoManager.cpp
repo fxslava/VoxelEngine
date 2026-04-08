@@ -4,116 +4,119 @@
 
 namespace compute::svo {
 
-bool SvoManager::initialize(CudaManager* /*cuda*/, uint32_t maxPages) {
-    m_capacity = (size_t)maxPages * SVO_PAGE_BYTES;
+    SvoManager::SvoManager() = default;  // <--- ДОБАВИТЬ ЭТО
+	SvoManager::~SvoManager() = default; // <--- ДОБАВИТЬ ЭТО
 
-    CUresult res = cuMemAlloc(&m_pool, m_capacity);
-    if (res != CUDA_SUCCESS) {
-        std::cerr << "[SvoManager] cuMemAlloc failed (" << m_capacity << " bytes)\n";
-        return false;
-    }
+	bool SvoManager::initialize(CudaManager* /*cuda*/, uint32_t maxPages) {
+	    m_capacity = (size_t)maxPages * SVO_PAGE_BYTES;
 
-    cuMemsetD8(m_pool, 0, m_capacity);
-    m_head = 0;
-    return true;
-}
+	    CUresult res = cuMemAlloc(&m_pool, m_capacity);
+	    if (res != CUDA_SUCCESS) {
+	        std::cerr << "[SvoManager] cuMemAlloc failed (" << m_capacity << " bytes)\n";
+	        return false;
+	    }
 
-void SvoManager::destroy() {
-    if (m_pool) {
-        cuMemFree(m_pool);
-        m_pool = 0;
-    }
-    m_head = 0;
-    m_pages.clear();
-}
+	    cuMemsetD8(m_pool, 0, m_capacity);
+	    m_head = 0;
+	    return true;
+	}
 
-PageHandle* SvoManager::allocPage(int32_t cx, int32_t cy, int32_t cz) {
-    std::lock_guard<std::mutex> lk(m_mutex);
+	void SvoManager::destroy() {
+	    if (m_pool) {
+	        cuMemFree(m_pool);
+	        m_pool = 0;
+	    }
+	    m_head = 0;
+	    m_pages.clear();
+	}
 
-    uint64_t key = encodeKey(cx, cy, cz);
+	PageHandle* SvoManager::allocPage(int32_t cx, int32_t cy, int32_t cz) {
+	    std::lock_guard<std::mutex> lk(m_mutex);
 
-    auto it = m_pages.find(key);
-    if (it != m_pages.end())
-        return &it->second; // страница уже есть
+	    uint64_t key = encodeKey(cx, cy, cz);
 
-    if (m_head + SVO_PAGE_BYTES > m_capacity) {
-        std::cerr << "[SvoManager] Out of pool memory at chunk ("
-                  << cx << "," << cy << "," << cz << ")\n";
-        return nullptr;
-    }
+	    auto it = m_pages.find(key);
+	    if (it != m_pages.end())
+	        return &it->second; // страница уже есть
 
-    CUdeviceptr ptr = m_pool + m_head;
-    m_head += SVO_PAGE_BYTES; // 4096 кратно 256 — padding не нужен
+	    if (m_head + SVO_PAGE_BYTES > m_capacity) {
+	        std::cerr << "[SvoManager] Out of pool memory at chunk ("
+	                  << cx << "," << cy << "," << cz << ")\n";
+	        return nullptr;
+	    }
 
-    cuMemsetD8(ptr, 0, SVO_PAGE_BYTES);
+	    CUdeviceptr ptr = m_pool + m_head;
+	    m_head += SVO_PAGE_BYTES; // 4096 кратно 256 — padding не нужен
 
-    PageHandle page{};
-    page.gpuData = ptr;
-    page.cx = cx; page.cy = cy; page.cz = cz;
-    page.isDirty = false;
+	    cuMemsetD8(ptr, 0, SVO_PAGE_BYTES);
 
-    auto [ins, ok] = m_pages.emplace(key, page);
-    return &ins->second;
-}
+	    PageHandle page{};
+	    page.gpuData = ptr;
+	    page.cx = cx; page.cy = cy; page.cz = cz;
+	    page.isDirty = false;
 
-PageHandle* SvoManager::getPage(int32_t cx, int32_t cy, int32_t cz) {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    auto it = m_pages.find(encodeKey(cx, cy, cz));
-    return (it != m_pages.end()) ? &it->second : nullptr;
-}
+	    auto [ins, ok] = m_pages.emplace(key, page);
+	    return &ins->second;
+	}
 
-bool SvoManager::pageExists(int32_t cx, int32_t cy, int32_t cz) const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_pages.count(encodeKey(cx, cy, cz)) != 0;
-}
+	PageHandle* SvoManager::getPage(int32_t cx, int32_t cy, int32_t cz) {
+	    std::lock_guard<std::mutex> lk(m_mutex);
+	    auto it = m_pages.find(encodeKey(cx, cy, cz));
+	    return (it != m_pages.end()) ? &it->second : nullptr;
+	}
+
+	bool SvoManager::pageExists(int32_t cx, int32_t cy, int32_t cz) const {
+	    std::lock_guard<std::mutex> lk(m_mutex);
+	    return m_pages.count(encodeKey(cx, cy, cz)) != 0;
+	}
 
 
-// ---------------------------------------------------------------------------
-// Marching Cubes pipeline
-// ---------------------------------------------------------------------------
+	// ---------------------------------------------------------------------------
+	// Marching Cubes pipeline
+	// ---------------------------------------------------------------------------
 
-bool SvoManager::initializeMeshBuilder(
-    CudaManager* cuda,
-    uint32_t     maxChunks,
-    uint32_t     maxVertsPerChunk,
-    uint32_t     maxIndicesPerChunk)
-{
-    m_meshBuilder = std::make_unique<MeshBuilder>();
-    return m_meshBuilder->initialize(cuda, maxChunks, maxVertsPerChunk, maxIndicesPerChunk);
-}
+	bool SvoManager::initializeMeshBuilder(
+	    CudaManager* cuda,
+	    uint32_t     maxChunks,
+	    uint32_t     maxVertsPerChunk,
+	    uint32_t     maxIndicesPerChunk)
+	{
+	    m_meshBuilder = std::make_unique<MeshBuilder>();
+	    return m_meshBuilder->initialize(cuda, maxChunks, maxVertsPerChunk, maxIndicesPerChunk);
+	}
 
-bool SvoManager::generateMesh(float voxelSize) {
-    if (!m_meshBuilder) {
-        std::cerr << "[SvoManager] generateMesh called before initializeMeshBuilder\n";
-        return false;
-    }
+	bool SvoManager::generateMesh(float voxelSize) {
+	    if (!m_meshBuilder) {
+	        std::cerr << "[SvoManager] generateMesh called before initializeMeshBuilder\n";
+	        return false;
+	    }
 
-    // Собираем dirty-страницы под локом
-    std::vector<PageHandle*> dirtyPages;
-    {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        dirtyPages.reserve(m_pages.size());
-        for (auto& [key, page] : m_pages)
-            if (page.isDirty) dirtyPages.push_back(&page);
-    }
+	    // Собираем dirty-страницы под локом
+	    std::vector<PageHandle*> dirtyPages;
+	    {
+	        std::lock_guard<std::mutex> lk(m_mutex);
+	        dirtyPages.reserve(m_pages.size());
+	        for (auto& [key, page] : m_pages)
+	            if (page.isDirty) dirtyPages.push_back(&page);
+	    }
 
-    if (dirtyPages.empty()) return false;
+	    if (dirtyPages.empty()) return false;
 
-    bool ok = m_meshBuilder->generateMesh(dirtyPages, voxelSize);
+	    bool ok = m_meshBuilder->generateMesh(dirtyPages, voxelSize);
 
-    if (ok) {
-        // Сбрасываем dirty-флаги
-        std::lock_guard<std::mutex> lk(m_mutex);
-        for (PageHandle* p : dirtyPages)
-            p->isDirty = false;
-        m_lastMeshResult = m_meshBuilder->getMeshResult();
-    }
+	    if (ok) {
+	        // Сбрасываем dirty-флаги
+	        std::lock_guard<std::mutex> lk(m_mutex);
+	        for (PageHandle* p : dirtyPages)
+	            p->isDirty = false;
+	        m_lastMeshResult = m_meshBuilder->getMeshResult();
+	    }
 
-    return ok;
-}
+	    return ok;
+	}
 
-void SvoManager::relaunched() {
-    if (m_meshBuilder) m_meshBuilder->relaunch();
-}
+	void SvoManager::relaunched() {
+	    if (m_meshBuilder) m_meshBuilder->relaunch();
+	}
 
 } // namespace compute::svo

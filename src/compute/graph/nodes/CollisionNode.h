@@ -14,7 +14,7 @@ private:
     DirectX::XMFLOAT3 m_aabbMin = {0,0,0};
     DirectX::XMFLOAT3 m_aabbMax = {0,0,0};
     float m_heightScale = 300.0f;
-    float m_bounce = 0.4f;
+    float m_bounce = 0.0f;
     float m_friction = 0.8f;
     uint32_t m_count = 0;
 
@@ -72,10 +72,11 @@ public:
     {
         m_count = bundle.particles.count;
 
-        // Коллизии обрабатываются In-Place в буфере FRONT (после кинематики)
-        uint32_t front = bundle.particles.frame % 2;
-        m_positions = bundle.particles.positions[front];
-        m_velocities = bundle.particles.velocities[front];
+        // НОВОЕ: Коллизии обрабатываются In-Place в буфере BACK (результат кинематики)
+		uint32_t front = bundle.particles.frame % 2;
+		uint32_t back = 1 - front; 
+		m_positions = bundle.particles.positions[front];
+		m_velocities = bundle.particles.velocities[front];
 
         void* args[] = {
             &m_positions,
@@ -107,9 +108,11 @@ public:
     {
         if (!m_graphNode || !execGraph) return;
 
-        uint32_t front = bundle.particles.frame % 2;
-        m_positions = bundle.particles.positions[front];
-        m_velocities = bundle.particles.velocities[front];
+        // НОВОЕ: Коллизии обрабатываются In-Place в буфере BACK (результат кинематики)
+		uint32_t front = bundle.particles.frame % 2;
+		uint32_t back = 1 - front; 
+		m_positions = bundle.particles.positions[front];
+		m_velocities = bundle.particles.velocities[front];
 
         void* args[] = {
             &m_positions,

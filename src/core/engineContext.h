@@ -36,6 +36,8 @@ namespace core {
         CudaManager* cuda = nullptr;
         compute::SimulationEngine* sim = nullptr;
         ParticleSystemManager* particles = nullptr;
+        compute::svo::SvoManager* svoManager = nullptr;
+        compute::svo::Voxelizer* voxelizer = nullptr;
 
         std::vector<std::function<void()>> commandQueue;
         std::mutex commandMutex;

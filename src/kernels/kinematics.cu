@@ -32,13 +32,6 @@ extern "C" __global__ void integrate_kinematics_kernel(
     // 3. Уменьшаем время жизни (хранится в pos.w)
     pos.w -= dt;
 
-    // 4. Простейшая коллизия с землей (y = 0)
-    if (pos.y < 0.0f) {
-        pos.y = 0.0f;
-        vel.x = 0.0f; vel.y = 0.0f; vel.z = 0.0f; // Остановка
-        // Или убиваем частицу сразу: pos.w = 0.0f;
-    }
-
     // Записываем обратно
     positions[tid] = pos;
     velocities[tid] = vel;

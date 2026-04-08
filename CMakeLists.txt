@@ -116,6 +116,10 @@ set(SOURCE_COMPUTE
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
+    src/compute/svo/voxelCompressContracts.h
+    src/compute/svo/iVoxelPayloadCodec.h
+    src/compute/svo/lossless8BitCodec.h src/compute/svo/lossless8BitCodec.cpp
+    src/compute/svo/voxelCompressor.h src/compute/svo/voxelCompressor.cpp
 )
 
 # --- KERNELS (CUDA & GPGPU) ---
@@ -127,6 +131,8 @@ set(CUDA_KERNELS
     "src/kernels/collision.cu"
     "src/kernels/voxelize.cu"
     "src/kernels/mc.cu"
+    "src/kernels/voxelCompressor.cu"
+    "src/kernels/voxelPayloadLossless.cu"
     # "src/kernels/erosion.cu"
 )
 
@@ -154,6 +160,10 @@ source_group("Compute\\SVO" FILES
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
+    src/compute/svo/voxelCompressContracts.h
+    src/compute/svo/iVoxelPayloadCodec.h
+    src/compute/svo/lossless8BitCodec.h src/compute/svo/lossless8BitCodec.cpp
+    src/compute/svo/voxelCompressor.h src/compute/svo/voxelCompressor.cpp
     src/compute/graph/nodes/VoxelizationNode.h
     src/compute/graph/nodes/MarchingCubesNode.h
 )

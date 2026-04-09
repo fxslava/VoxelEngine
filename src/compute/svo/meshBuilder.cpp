@@ -103,7 +103,7 @@ bool MeshBuilder::generateMesh(const std::vector<PageHandle*>& dirtyPages, float
         p.cz           = page->cz;
         p.vertexOffset = 0;
         p.indexOffset  = 0;
-        p._pad[0] = 0; p._pad[1] = 0;
+        p._pad         = 0;
     }
 
     // Фаза 1: count-pass

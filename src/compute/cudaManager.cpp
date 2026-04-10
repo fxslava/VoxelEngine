@@ -40,12 +40,17 @@ bool CudaManager::initialize() {
     }
 
     cuStreamCreate(&mainStream, CU_STREAM_NON_BLOCKING);
+    cuStreamCreate(&asyncStream, CU_STREAM_NON_BLOCKING);
 
     std::cout << "[CUDA] Driver API fully loaded via Official Toolkit (Delay Load)!\n";
     return true;
 }
 
 void CudaManager::destroy() {
+    if (asyncStream) {
+        cuStreamDestroy(asyncStream);
+        asyncStream = nullptr;
+    }
     if (mainStream) {
         cuStreamDestroy(mainStream);
         mainStream = nullptr;

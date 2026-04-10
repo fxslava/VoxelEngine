@@ -130,7 +130,7 @@ bool MeshBuilder::runCountPass(
     const std::vector<McChunkParams>& cpuParams,
     uint32_t                          chunkCount)
 {
-    CUstream stream = m_cuda->getMainStream();
+    CUstream stream = m_cuda->getAsyncStream();
 
     // Обнуляем McChunkCount[N] одним cuMemsetD32
     // sizeof(McChunkCount) = 8 = 2 × uint32_t, обнуляем как пары uint32_t
@@ -199,7 +199,7 @@ bool MeshBuilder::buildAndLaunchGraph(
     uint32_t                          totalVerts,
     uint32_t                          totalIndices)
 {
-    CUstream stream = m_cuda->getMainStream();
+    CUstream stream = m_cuda->getAsyncStream();
 
     // Уничтожаем предыдущий граф (если был)
     destroyGraph();
@@ -268,7 +268,7 @@ bool MeshBuilder::buildAndLaunchGraph(
 // ---------------------------------------------------------------------------
 void MeshBuilder::relaunch() {
     if (!m_execGraph) return;
-    cuGraphLaunch(m_execGraph, m_cuda->getMainStream());
+    cuGraphLaunch(m_execGraph, m_cuda->getAsyncStream());
 }
 
 } // namespace compute::svo

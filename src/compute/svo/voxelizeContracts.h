@@ -9,6 +9,7 @@ namespace compute::svo {
 // затем используется для формирования динамического CUgraph.
 struct VoxelizeChunkParams {
     float       worldMinX;      // мировые координаты AABB чанка по XZ
+    float       worldMinY;
     float       worldMinZ;
     float       worldSizeX;     // размер чанка в мировых единицах по X
     float       worldSizeZ;
@@ -19,7 +20,7 @@ struct VoxelizeChunkParams {
     float       chunkSizeY;     // Y-размер чанка в мировых единицах
     CUdeviceptr outDensity;     // PageHandle::gpuData (uint8_t[32768]), заполняется CPU перед launch
     int32_t     cx, cy, cz;     // координаты страницы для SvoManager
-    int32_t     _pad;           // выравнивание до 64 байт
+    uint32_t    pad_;
 };
 
 static_assert(sizeof(VoxelizeChunkParams) == 64, "VoxelizeChunkParams must be 64 bytes");

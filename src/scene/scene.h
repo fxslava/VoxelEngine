@@ -333,20 +333,17 @@ namespace core {
 			    auto& mountainTf = registry.get<transform>(mountainEntity);
 			    opts.worldMinX = mountainTf.position.x + mMesh.aabbMin.x;
 			    opts.worldMaxX = mountainTf.position.x + mMesh.aabbMax.x;
-			    
 			    opts.worldMinY = mountainTf.position.y + mMesh.aabbMin.y;
 			    opts.worldMaxY = mountainTf.position.y + mMesh.aabbMax.y;
-			    
 			    opts.worldMinZ = mountainTf.position.z + mMesh.aabbMin.z;
 			    opts.worldMaxZ = mountainTf.position.z + mMesh.aabbMax.z;
 
 			    // Сетка разбиения (например, вокселизируем гору в сетку 512x512)
-			    opts.gridX = 512; 
-			    opts.gridZ = 512;
-			    opts.chunkY = 0; // Начинаем с нулевого (нижнего) слоя
+			    opts.heightmapWidth  = m_heightmapTex->getWidth();
+			    opts.heightmapHeight = m_heightmapTex->getHeight();
 
 			    // 3. Запускаем асинхронную вокселизацию
-			    if (m_cudaTexObject) {
+			    /*if (m_cudaTexObject) {
 			        std::cout << "[Scene] Starting async heightmap voxelization...\n";
 			        
 			        engine->voxelizer->voxelizeHeightmap(m_cudaTexObject, opts, [this]() {
@@ -354,7 +351,7 @@ namespace core {
 			            // По завершении вокселизации можно сразу сгенерировать меш (Marching Cubes)
 			            engine->svoManager->generateMesh(1.0f); // 1.0f - размер вокселя
 			        });
-			    }
+			    }*/
 
                 mountainHeightmapHandle.reset();
             }

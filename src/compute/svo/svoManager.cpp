@@ -8,6 +8,7 @@ namespace compute::svo {
 	SvoManager::~SvoManager() = default; // <--- ДОБАВИТЬ ЭТО
 
 	bool SvoManager::initialize(CudaManager* /*cuda*/, uint32_t maxPages) {
+		m_maxPages = maxPages;
 	    m_capacity = (size_t)maxPages * SVO_PAGE_BYTES;
 
 	    CUresult res = cuMemAlloc(&m_pool, m_capacity);

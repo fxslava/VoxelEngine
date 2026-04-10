@@ -1,46 +1,51 @@
+#include <cfloat>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <device_functions.h> // Для спокойствия IntelliSense
 
 // ---------------------------------------------------------------------------
-// Kernel 1: analyze_mark_kernel
-// Определяет, какие чанки (cx, cz) пересекаются с картой высот в Y-диапазоне.
-// Один поток на чанк (cx, cz).
+// Kernel 1: analyze_mark_kernel (UPDATED)
+// Определяет, какие чанки (cx, cy, cz) пересекаются с картой высот.
+// Использует консервативную мипмапу для гарантированного обнаружения всей геометрии.
+// Один поток на чанк (cx, cy, cz).
 // ---------------------------------------------------------------------------
 extern "C" __global__ void analyze_mark_kernel(
-    CUtexObject heightmap,
-    float       worldMinX,
-    float       worldMinZ,
-    float       worldTotalX,    // полный X-размер мира
-    float       worldTotalZ,
-    float       heightmapMaxY,
-    uint32_t    gridX,
-    uint32_t    gridZ,
-    float       chunkMinY,
-    float       chunkSizeY,
-    uint8_t*    isActive         // [gridX * gridZ], выходной scratch
+    CUsurfObject  minMaxSurf,
+    float         worldMinY, float worldMaxY,
+    float         chunkWorldSize,
+    uint32_t      width, uint32_t height,
+    int32_t       gridX, int32_t gridY, int32_t gridZ,
+    int32_t       cx_min, int32_t cy_min, int32_t cz_min,
+    int32_t       cx_max, int32_t cy_max, int32_t cz_max,
+    uint8_t* isActive
 )
 {
     uint32_t cx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t cz = blockIdx.y * blockDim.y + threadIdx.y;
-    if (cx >= gridX || cz >= gridZ) return;
+    uint32_t cy = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t cz = blockIdx.z * blockDim.z + threadIdx.z;
+    
+    if (cx >= gridX || cy >= gridY || cz >= gridZ) return;
 
-    float chunkSizeX = worldTotalX / (float)gridX;
-    float chunkSizeZ = worldTotalZ / (float)gridZ;
+    // 1. Идеальный маппинг UV: Индекс чанка * 32 текселя + 16 (смещение в центр)
+    if (cx >= width || cz >= height) return;
 
-    // Сэмплируем центр чанка
-    float worldX = worldMinX + ((float)cx + 0.5f) * chunkSizeX;
-    float worldZ = worldMinZ + ((float)cz + 0.5f) * chunkSizeZ;
+    // 2. Сэмплим мипмапу (уже гарантированно нужного уровня)
+    float2 result = surf2Dread<float2>(minMaxSurf, cx * sizeof(float2), cz);
+    
+    // 3. Переводим нормализованную высоту [0..1] в мировые метры
+    float hmin = result.x * (worldMaxY - worldMinY); 
+    float hmax = result.y * (worldMaxY - worldMinY);
 
-    float u = worldX / worldTotalX;
-    float v = worldZ / worldTotalZ;
+    // 4. Границы текущего чанка по высоте (Y)
+    float chunkMinY = cy * chunkWorldSize;
+    float chunkMaxY = chunkMinY + chunkWorldSize;
 
-    float h = tex2D<float>(heightmap, u, v) * heightmapMaxY;
-
-    // Чанк активен если высота рельефа попадает в его Y-диапазон
-    uint8_t active = (h >= chunkMinY && h < chunkMinY + chunkSizeY) ? 1u : 0u;
-    isActive[cz * gridX + cx] = active;
+    // 5. Записываем результат (1 если есть пересечение, 0 если нет)
+    uint8_t active = (hmax >= chunkMinY && hmin <= chunkMaxY) ? 1u : 0u;
+    
+    uint32_t idx = (cy * gridX * gridZ) + (cz * gridX) + cx;
+    isActive[idx] = active;
 }
 
 // ---------------------------------------------------------------------------
@@ -51,45 +56,54 @@ extern "C" __global__ void analyze_mark_kernel(
 // Один поток на чанк (cx, cz). Читает isActive из kernel 1.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void analyze_expand_diagonal_kernel(
-    uint32_t gridX,
-    uint32_t gridZ,
-    uint8_t* isActive            // [gridX * gridZ], read+write
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ,
+    uint8_t* isActive // [gridX * gridY * gridZ]
 )
 {
     uint32_t cx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t cz = blockIdx.y * blockDim.y + threadIdx.y;
-    if (cx >= gridX || cz >= gridZ) return;
+    uint32_t cy = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t cz = blockIdx.z * blockDim.z + threadIdx.z;
+    
+    if (cx >= gridX || cy >= gridY || cz >= gridZ) return;
 
-    uint8_t self = isActive[cz * gridX + cx];
-    if (!self) return;
+    uint32_t myIdx = (cy * gridX * gridZ) + (cz * gridX) + cx;
+    if (!isActive[myIdx]) return;
 
-    // Проверяем 4 диагонали. Для каждой: если диагональный активен,
-    // но ни один из двух аксиальных — выставляем оба аксиальных.
-    // dx/dz — направления диагонали
-    const int dx[4] = { 1,  1, -1, -1};
-    const int dz[4] = { 1, -1,  1, -1};
+    // Смещения для проверки 3-х плоскостей: XZ, XY, YZ
+    // (Игнорируем угловые диагонали 3D куба, так как устранение плоских диагоналей уже закроет дыры)
+    const int dx[12] = { 1,  1, -1, -1,   1,  1, -1, -1,   0,  0,  0,  0 };
+    const int dy[12] = { 0,  0,  0,  0,   1, -1,  1, -1,   1,  1, -1, -1 };
+    const int dz[12] = { 1, -1,  1, -1,   0,  0,  0,  0,   1, -1,  1, -1 };
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 12; ++i) {
         int ax = (int)cx + dx[i];
+        int ay = (int)cy + dy[i];
         int az = (int)cz + dz[i];
-        if (ax < 0 || ax >= (int)gridX || az < 0 || az >= (int)gridZ) continue;
 
-        uint8_t diag = isActive[az * gridX + ax];
-        if (!diag) continue;
+        // Проверка границ 3D сетки
+        if (ax < 0 || ax >= (int)gridX || 
+            ay < 0 || ay >= (int)gridY || 
+            az < 0 || az >= (int)gridZ) continue;
 
-        // Аксиальные соседи между (cx,cz) и (ax,az)
-        int nx1 = ax, nz1 = (int)cz; // сосед по X
-        int nx2 = (int)cx, nz2 = az; // сосед по Z
+        uint32_t diagIdx = (ay * gridX * gridZ) + (az * gridX) + ax;
+        if (!isActive[diagIdx]) continue;
 
-        uint8_t a1 = (nx1 >= 0 && nx1 < (int)gridX) ? isActive[nz1 * gridX + nx1] : 1u;
-        uint8_t a2 = (nz2 >= 0 && nz2 < (int)gridZ) ? isActive[nz2 * gridX + nx2] : 1u;
+        // Определяем общие аксиальные соседние чанки
+        int nx1 = (int)cx, ny1 = (int)cy, nz1 = (int)cz;
+        int nx2 = ax, ny2 = ay, nz2 = az;
 
-        if (!a1 && !a2) {
-            // Оба аксиальных пусты — заполняем оба (atomicOr защищает от race)
-            atomicOr((uint32_t*)&isActive[(nz1 * gridX + nx1) & ~3u],
-                     (uint32_t)1u << (((nz1 * gridX + nx1) & 3u) * 8u));
-            atomicOr((uint32_t*)&isActive[(nz2 * gridX + nx2) & ~3u],
-                     (uint32_t)1u << (((nz2 * gridX + nx2) & 3u) * 8u));
+        // Распределяем координаты в зависимости от текущей плоскости
+        if (dy[i] == 0) { nx1 = ax; nz2 = az; } // Плоскость XZ
+        else if (dz[i] == 0) { nx1 = ax; ny2 = ay; } // Плоскость XY
+        else if (dx[i] == 0) { ny1 = ay; nz2 = az; } // Плоскость YZ
+
+        uint32_t idx1 = (ny1 * gridX * gridZ) + (nz1 * gridX) + nx1;
+        uint32_t idx2 = (ny2 * gridX * gridZ) + (nz2 * gridX) + nx2;
+
+        if (!isActive[idx1] && !isActive[idx2]) {
+            // Заполняем оба аксиальных соседа для создания "мостика"
+            isActive[idx1] = 1;
+            isActive[idx2] = 1;
         }
     }
 }
@@ -100,63 +114,79 @@ extern "C" __global__ void analyze_expand_diagonal_kernel(
 // Должна совпадать с VoxelizeChunkParams побайтово.
 // ---------------------------------------------------------------------------
 struct ChunkParams {
-    float    worldMinX, worldMinZ;
-    float    worldSizeX, worldSizeZ;
-    float    texScaleX, texScaleZ;
+    float    worldMinX;
+    float    worldMinY;
+    float    worldMinZ;
+    float    worldSizeX;
+    float    worldSizeZ;
+    float    texScaleX;
+    float    texScaleZ;
     float    heightmapMaxY;
-    float    chunkMinY, chunkSizeY;
-    uint64_t outDensity;     // CUdeviceptr → uint8_t[32768], layout [Y][Z][X]
+    float    chunkMinY;
+    float    chunkSizeY;
+    uint64_t outDensity;
     int32_t  cx, cy, cz;
     int32_t  _pad;
 };
 
 // ---------------------------------------------------------------------------
-// Kernel 3: analyze_compact_kernel
+// Kernel 3: analyze_compact_kernel (UPDATED for 3D grid)
 // Собирает список активных чанков в chunkList (prefix через atomicAdd).
-// Один поток на чанк (cx, cz).
+// Один поток на чанк (cx, cy, cz).
 // ---------------------------------------------------------------------------
 extern "C" __global__ void analyze_compact_kernel(
-    uint32_t     gridX,
-    uint32_t     gridZ,
-    float        worldMinX,
-    float        worldMinZ,
-    float        worldTotalX,
-    float        worldTotalZ,
-    float        heightmapMaxY,
-    float        chunkMinY,
-    float        chunkSizeY,
-    uint32_t     chunkY,
-    const uint8_t* isActive,     // [gridX * gridZ], read-only
-    uint32_t*    chunkCount,     // атомик-счётчик
-    ChunkParams* chunkList       // выходной список
+    uint32_t        gridX, uint32_t gridY, uint32_t gridZ,
+    float           worldMinX, float worldMinY, float worldMinZ,
+    float           chunkWorldSize,
+    float           heightmapMaxY,
+    uint32_t        heightmapWidth, uint32_t heightmapHeight,
+    int32_t         cx_min, int32_t cy_min, int32_t cz_min,
+    const uint8_t*  isActive,     // [gridX * gridY * gridZ], read-only
+    uint32_t*       chunkCount,   // атомик-счётчик
+    ChunkParams*    chunkList,    // выходной список
+    uint32_t        maxChunks
 )
 {
-    uint32_t cx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t cz = blockIdx.y * blockDim.y + threadIdx.y;
-    if (cx >= gridX || cz >= gridZ) return;
+    int32_t cx = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t cy = blockIdx.y * blockDim.y + threadIdx.y;
+    int32_t cz = blockIdx.z * blockDim.z + threadIdx.z;
+    if (cx >= gridX || cy >= gridY || cz >= gridZ) return;
 
-    if (!isActive[cz * gridX + cx]) return;
+    // Проверяем активность в 3D индексе
+    uint32_t idx = (cy * gridX * gridZ) + (cz * gridX) + cx;
+    if (!isActive[idx]) return;
 
     uint32_t slot = atomicAdd(chunkCount, 1u);
 
-    float chunkSzX = worldTotalX / (float)gridX;
-    float chunkSzZ = worldTotalZ / (float)gridZ;
+    // [ИСПРАВЛЕНИЕ] Возвращена обязательная защита от переполнения памяти!
+    if (slot >= maxChunks) return;
 
+    // Мировые координаты чанка
+    float absWorldMinX = worldMinX + (cx_min + cx) * chunkWorldSize;
+    float absWorldMinY = worldMinY + (cy_min + cy) * chunkWorldSize;
+    float absWorldMinZ = worldMinZ + (cz_min + cz) * chunkWorldSize;
+
+    // Вычисляем масштабы текстуры (нормированные координаты)
+    float texScaleX = 1.0f / (float)heightmapWidth;
+    float texScaleZ = 1.0f / (float)heightmapHeight;
+
+    // Полное и точное заполнение структуры
     ChunkParams p;
-    p.worldMinX    = worldMinX + (float)cx * chunkSzX;
-    p.worldMinZ    = worldMinZ + (float)cz * chunkSzZ;
-    p.worldSizeX   = chunkSzX;
-    p.worldSizeZ   = chunkSzZ;
-    p.texScaleX    = 1.0f / worldTotalX;
-    p.texScaleZ    = 1.0f / worldTotalZ;
+    p.worldMinX     = absWorldMinX;
+    p.worldMinY     = worldMinY;      // Глобальный worldMinY (базовая высота горы для voxelize_chunk_kernel)
+    p.worldMinZ     = absWorldMinZ;
+    p.worldSizeX    = chunkWorldSize;
+    p.worldSizeZ    = chunkWorldSize;
+    p.texScaleX     = texScaleX;
+    p.texScaleZ     = texScaleZ;
     p.heightmapMaxY = heightmapMaxY;
-    p.chunkMinY    = chunkMinY;
-    p.chunkSizeY   = chunkSizeY;
-    p.outDensity   = 0; // заполняется на CPU после allocPage
-    p.cx           = (int32_t)cx;
-    p.cy           = (int32_t)chunkY;
-    p.cz           = (int32_t)cz;
-    p._pad         = 0;
+    p.chunkMinY     = absWorldMinY;   // Локальный Y-старт самого чанка
+    p.chunkSizeY    = chunkWorldSize;
+    p.outDensity    = 0;              // Заполняется на CPU после allocPage
+    p.cx            = (int32_t)(cx_min + cx);
+    p.cy            = (int32_t)(cy_min + cy);
+    p.cz            = (int32_t)(cz_min + cz);
+    p._pad          = 0;
 
     chunkList[slot] = p;
 }
@@ -173,6 +203,7 @@ extern "C" __global__ void analyze_compact_kernel(
 extern "C" __global__ void voxelize_chunk_kernel(
     CUtexObject  heightmap,
     float        worldMinX,
+    float        worldMinY,
     float        worldMinZ,
     float        worldSizeX,     // размер чанка по X в мировых единицах
     float        worldSizeZ,
@@ -194,7 +225,8 @@ extern "C" __global__ void voxelize_chunk_kernel(
     float u = worldX * texScaleX;
     float v = worldZ * texScaleZ;
 
-    float h = tex2D<float>(heightmap, u, v) * heightmapMaxY;
+    float rawH = tex2DLod<float>(heightmap, u, v, 0.0f);
+    float h = worldMinY + (rawH * (heightmapMaxY - worldMinY));
 
     // Высота в локальных вокселях [0..32]: 0.0 = chunkMinY, 32.0 = chunkMinY+chunkSizeY
     float localH = (chunkSizeY > 0.0f)

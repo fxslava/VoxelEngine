@@ -11,9 +11,8 @@ namespace compute::svo {
 struct VoxelizeOptions {
     float    worldMinX, worldMinY, worldMinZ;
     float    worldMaxX, worldMaxY, worldMaxZ;
-    uint32_t gridX;         // чанков по X
-    uint32_t gridZ;         // чанков по Z
-    uint32_t chunkY = 0;    // Y-слой (для будущего расширения на несколько слоёв)
+    uint32_t heightmapWidth = 1024;          // размер текстуры высотной карты (NEW)
+    uint32_t heightmapHeight = 1024;         // размер текстуры высотной карты (NEW)
 };
 
 // Фабрика-вокселизатор: строит SVO-страницы из карты высот.
@@ -51,7 +50,8 @@ private:
 
     CudaManager* m_cuda = nullptr;
     SvoManager*  m_svo  = nullptr;
-    CUmodule     m_module = nullptr;
+    CUmodule     m_module = nullptr;        // voxelize.ptx
+    CUmodule     m_minmaxModule = nullptr;  // minmax.ptx
 
     CUfunction m_analyzeMarkKernel    = nullptr;
     CUfunction m_analyzeExpandKernel  = nullptr;

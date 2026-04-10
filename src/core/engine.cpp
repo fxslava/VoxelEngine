@@ -63,9 +63,9 @@ namespace core {
         assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
 
         // Вызываем где-то в TestScene::init или внутри инициализации движка
-        svoManager.initialize(&cuda, 10000); // 10000 страниц под SVO
+        svoManager.initialize(&cuda, 256 * 256 * 128); // 10000 страниц под SVO
         svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
-        voxelizer.initialize(&cuda, &svoManager, 1000);
+        voxelizer.initialize(&cuda, &svoManager, svoManager.getMaxPages());
 
         // 5. Заполняем контекст
         context.device = renderer.getDevice();

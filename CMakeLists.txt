@@ -116,6 +116,10 @@ set(SOURCE_COMPUTE
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
+    src/compute/cuda/minmaxBuilder.h src/compute/cuda/minmaxBuilder.cpp
+
+    src/compute/debug/dumpIntermediateBuffers.h
+    src/compute/debug/dumpIntermediateBuffers.cpp
 )
 
 # --- KERNELS (CUDA & GPGPU) ---
@@ -127,6 +131,7 @@ set(CUDA_KERNELS
     "src/kernels/collision.cu"
     "src/kernels/voxelize.cu"
     "src/kernels/mc.cu"
+    "src/kernels/minmax.cu"
     # "src/kernels/erosion.cu"
 )
 

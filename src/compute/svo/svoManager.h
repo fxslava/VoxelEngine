@@ -34,6 +34,7 @@ namespace compute::svo {
 	    CUdeviceptr m_pool     = 0;
 	    size_t      m_head     = 0;
 	    size_t      m_capacity = 0;
+		uint32_t    m_maxPages = 128 * 128;
 
 	    std::unordered_map<uint64_t, PageHandle> m_pages;
 	    mutable std::mutex m_mutex;
@@ -58,6 +59,8 @@ namespace compute::svo {
 
 	    // Возвращает существующую страницу или nullptr.
 	    PageHandle* getPage(int32_t cx, int32_t cy, int32_t cz);
+
+		uint32_t getMaxPages() const { return m_maxPages; }
 
 	    bool pageExists(int32_t cx, int32_t cy, int32_t cz) const;
 

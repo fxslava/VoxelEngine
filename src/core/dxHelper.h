@@ -11,6 +11,8 @@
 #include <cuda.h>
 #include <iostream>
 
+#include "logger.h"
+
 namespace core {
 
     inline std::wstring stringToWstring(const std::string& str) {
@@ -29,13 +31,14 @@ namespace core {
             _com_error err(hr);
             std::string message = std::system_category().message(hr);
             
-            std::string fullError = "DirectX 12 Critical Error!\n"
-                                    "Message: " + message + "\n"
-                                    "HRESULT: " + std::to_string(hr) + "\n"
-                                    "File: " + std::string(file) + "\n"
-                                    "Line: " + std::to_string(line);
+            // Пишем красивую ошибку во все синки (консоль, файл, VS Output)
+            LOG_CRITICAL("DirectX 12 Critical Error! Message: {}, HRESULT: {:#010x}, File: {}, Line: {}", 
+                         message, (uint32_t)hr, file, line);
             
-            OutputDebugStringA(fullError.c_str());
+            // Собираем минимальную строку для совместимости с try/catch блоками
+            std::string fullError = "DirectX 12 Critical Error!\nMessage: " + message + 
+                                    "\nHRESULT: " + std::to_string(hr);
+            
             throw std::runtime_error(fullError);
         }
     }

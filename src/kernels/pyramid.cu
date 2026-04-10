@@ -88,6 +88,46 @@ struct DualMaxCurvatureReducer {
     }
 };
 
+struct CombinedReducer {
+    static __device__ float4 from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float scale) { 
+        float u = (x + 0.5f) / (float)w;
+        float v = (y + 0.5f) / (float)h;
+        
+        float du = 1.0f / (float)w;
+        float dv = 1.0f / (float)h;
+
+        // Одно чтение креста для всех метрик!
+        float h_c     = tex2D<float>(tex, u, v);
+        float h_left  = tex2D<float>(tex, u - du, v);
+        float h_right = tex2D<float>(tex, u + du, v);
+        float h_down  = tex2D<float>(tex, u, v - dv);
+        float h_up    = tex2D<float>(tex, u, v + dv);
+
+        // 1. Вычисляем кривизну
+        float laplacian = (h_left + h_right + h_down + h_up) - 4.0f * h_c;
+        float scaled_laplacian = laplacian * scale;
+
+        float dent = fmaxf(scaled_laplacian, 0.0f);
+        float peak = fmaxf(-scaled_laplacian, 0.0f);
+
+        // Возвращаем float4:
+        // x (R) = min height (на 0-м мипе это просто высота)
+        // y (G) = max height (на 0-м мипе это просто высота)
+        // z (B) = pos curvature (вмятина)
+        // w (A) = neg curvature (выпуклость)
+        return make_float4(h_c, h_c, dent, peak);
+    }
+
+    static __device__ float4 reduce(float4 a, float4 b, float4 c, float4 d) {
+        return make_float4(
+            fminf(fminf(a.x, b.x), fminf(c.x, d.x)), // R: Min height
+            fmaxf(fmaxf(a.y, b.y), fmaxf(c.y, d.y)), // G: Max height
+            fmaxf(fmaxf(a.z, b.z), fmaxf(c.z, d.z)), // B: Max pos curvature (dent)
+            fmaxf(fmaxf(a.w, b.w), fmaxf(c.w, d.w))  // A: Max neg curvature (peak)
+        );
+    }
+};
+
 // --- Templated kernel implementation ---
 
 // Added float customParam = 1.0f
@@ -144,4 +184,11 @@ extern "C" __global__ void fillLevel0_Curvature(cudaTextureObject_t t, uint32_t 
 }
 extern "C" __global__ void buildMip_Curvature(CUsurfObject s1, uint32_t w1, uint32_t h1, CUsurfObject s2, uint32_t w2, uint32_t h2) {
     buildMipLevelImpl<float2, DualMaxCurvatureReducer>(s1, w1, h1, s2, w2, h2);
+}
+
+extern "C" __global__ void fillLevel0_Combined(cudaTextureObject_t t, uint32_t w, uint32_t h, CUsurfObject s, float param) {
+    fillLevel0Impl<float4, CombinedReducer>(t, w, h, s, param);
+}
+extern "C" __global__ void buildMip_Combined(CUsurfObject s1, uint32_t w1, uint32_t h1, CUsurfObject s2, uint32_t w2, uint32_t h2) {
+    buildMipLevelImpl<float4, CombinedReducer>(s1, w1, h1, s2, w2, h2);
 }

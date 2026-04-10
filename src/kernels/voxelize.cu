@@ -31,7 +31,7 @@ extern "C" __global__ void analyze_mark_kernel(
     if (cx >= width || cz >= height) return;
 
     // 2. Сэмплим мипмапу (уже гарантированно нужного уровня)
-    float2 result = surf2Dread<float2>(minMaxSurf, cx * sizeof(float2), cz);
+    float4 result = surf2Dread<float4>(minMaxSurf, cx * sizeof(float4), cz);
     
     // 3. Переводим нормализованную высоту [0..1] в мировые метры
     float hmin = result.x * (worldMaxY - worldMinY); 
@@ -42,7 +42,7 @@ extern "C" __global__ void analyze_mark_kernel(
     float chunkMaxY = chunkMinY + chunkWorldSize;
 
     // 5. Записываем результат (1 если есть пересечение, 0 если нет)
-    uint8_t active = (hmax >= chunkMinY && hmin <= chunkMaxY) ? 1u : 0u;
+    uint8_t active = ((hmax >= chunkMinY && hmin <= chunkMaxY) && (result.z > 0.5f || result.w > 0.5f)) ? 1u : 0u;
     
     uint32_t idx = (cy * gridX * gridZ) + (cz * gridX) + cx;
     isActive[idx] = active;

@@ -19,6 +19,8 @@ set(SOURCE_ROOT src/main.cpp)
 
 # --- CORE LAYER (Foundation, System, Utils) ---
 set(SOURCE_CORE
+    src/core/logger.h
+    src/core/logger.cpp
     src/core/debugUI.h
     src/core/window.h src/core/window.cpp
     src/core/engine.h src/core/engine.cpp
@@ -100,6 +102,7 @@ set(SOURCE_RENDERER_CORE
 
 # --- COMPUTE LAYER (CUDA & GPGPU) ---
 set(SOURCE_COMPUTE
+    src/compute/cudaHelper.h
     src/compute/cudaManager.h src/compute/cudaManager.cpp
     src/compute/simulationEngine.h
     src/compute/graph/simGraph.h
@@ -306,6 +309,20 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(json)
 
+# =========================================
+# SPDLOG (Fast C++ Logging)
+# =========================================
+
+set(SPDLOG_BUILD_TESTS OFF CACHE INTERNAL "")
+set(SPDLOG_BUILD_EXAMPLE OFF CACHE INTERNAL "")
+
+FetchContent_Declare(
+    spdlog
+    GIT_REPOSITORY https://github.com/gabime/spdlog.git
+    GIT_TAG        v1.13.0
+)
+FetchContent_MakeAvailable(spdlog)
+
 # ---------------------------------------------------------------------------
 # Executable and Dependencies
 # ---------------------------------------------------------------------------
@@ -336,6 +353,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     CUDA::cuda_driver
     delayimp.lib
     nlohmann_json::nlohmann_json
+    spdlog::spdlog
 )
 
 if(ENABLE_PROFILING)

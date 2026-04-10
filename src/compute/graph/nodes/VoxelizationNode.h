@@ -34,6 +34,7 @@ public:
         void* args[] = {
             &m_texObj,
             &m_params.worldMinX,
+            &m_params.worldMinY, // [ИСПРАВЛЕНО] Добавлен недостающий параметр
             &m_params.worldMinZ,
             &m_params.worldSizeX,
             &m_params.worldSizeZ,

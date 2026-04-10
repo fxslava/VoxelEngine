@@ -33,7 +33,8 @@ namespace cuda {
 	enum class PyramidType {
 	    MinMaxHeight,
 	    Complexity,
-	    Curvature
+	    Curvature,
+	    CombinedHeightCurvature
 	};
 
 	PyramidResult buildPyramid(

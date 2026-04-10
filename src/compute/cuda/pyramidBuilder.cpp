@@ -30,9 +30,13 @@ namespace cuda {
             fillKernelName = "fillLevel0_Complexity";
             buildKernelName = "buildMip_Complexity";
         } else if (type == PyramidType::Curvature) {
-            numChannels = 2; // 2 канала: X(R) для вмятин, Y(G) для выпуклостей
+            numChannels = 2;
             fillKernelName = "fillLevel0_Curvature";
             buildKernelName = "buildMip_Curvature";
+        } else if (type == PyramidType::CombinedHeightCurvature) {
+            numChannels = 4; // <--- 4 канала для float4
+            fillKernelName = "fillLevel0_Combined";
+            buildKernelName = "buildMip_Combined";
         }
 
         uint32_t maxDim = (mapWidth > mapHeight) ? mapWidth : mapHeight;

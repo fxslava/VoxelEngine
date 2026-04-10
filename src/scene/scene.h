@@ -343,7 +343,7 @@ namespace core {
 			    opts.heightmapHeight = m_heightmapTex->getHeight();
 
 			    // 3. Запускаем асинхронную вокселизацию
-			    /*if (m_cudaTexObject) {
+			    if (m_cudaTexObject) {
 			        std::cout << "[Scene] Starting async heightmap voxelization...\n";
 			        
 			        engine->voxelizer->voxelizeHeightmap(m_cudaTexObject, opts, [this]() {
@@ -351,7 +351,7 @@ namespace core {
 			            // По завершении вокселизации можно сразу сгенерировать меш (Marching Cubes)
 			            engine->svoManager->generateMesh(1.0f); // 1.0f - размер вокселя
 			        });
-			    }*/
+			    }
 
                 mountainHeightmapHandle.reset();
             }

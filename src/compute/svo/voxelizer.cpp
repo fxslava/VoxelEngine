@@ -1,5 +1,6 @@
 #include "compute/svo/voxelizer.h"
 #include "compute/cuda/minmaxBuilder.h"
+#include "compute/cuda/pyramidBuilder.h"
 #include "compute/graph/nodes/VoxelizationNode.h"
 #include "compute/debug/dumpIntermediateBuffers.h"
 #include "core/dxHelper.h"
@@ -36,6 +37,12 @@ namespace compute::svo {
 	    m_minmaxModule = cuda->loadFatbin("shaders/minmax.ptx");
 	    if (!m_minmaxModule) {
 	        std::cerr << "[Voxelizer] Failed to load minmax.ptx\n";
+	        return false;
+	    }
+
+		m_pyramidModule = cuda->loadFatbin("shaders/pyramid.ptx");
+	    if (!m_pyramidModule) {
+	        std::cerr << "[Voxelizer] Failed to load pyramid.ptx\n";
 	        return false;
 	    }
 
@@ -90,7 +97,12 @@ namespace compute::svo {
 	    // -----------------------------------------------------------------------
 	    // 0. Build conservative min/max mipmap pyramid from heightmap
 	    // -----------------------------------------------------------------------
-	    auto mipmapResult = cuda::buildMinMaxMipmap(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, m_minmaxModule, stream);
+	    //auto mipmapResult = cuda::buildMinMaxMipmap(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, m_minmaxModule, stream);
+		auto mipmapResult = cuda::buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, m_pyramidModule, stream, cuda::PyramidType::MinMaxHeight);
+
+		if (mipmapResult.arrays.size() > 5) {
+	        cuda::dumpMinMaxToBMP(mipmapResult.arrays[5], mipmapResult.widths[5], mipmapResult.heights[5], "mip5_compressed.bmp");
+	    }
 
 	    // -----------------------------------------------------------------------
 	    // 1. Calculate 3D chunk grid based on voxel size
@@ -218,7 +230,7 @@ namespace compute::svo {
 	    }
 	    mipmapResult.cleanup();
 
-	    //cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slice");
+	    cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slice");
 
 	    // -----------------------------------------------------------------------
 	    // 2. CPU читает chunkCount и список чанков

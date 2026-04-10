@@ -116,7 +116,8 @@ set(SOURCE_COMPUTE
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
-    src/compute/cuda/minmaxBuilder.h src/compute/cuda/minmaxBuilder.cpp
+    src/compute/cuda/minmaxBuilder.h src/compute/cuda/minmaxBuilder.cpp # deprecated
+    src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
 
     src/compute/debug/dumpIntermediateBuffers.h
     src/compute/debug/dumpIntermediateBuffers.cpp
@@ -132,6 +133,7 @@ set(CUDA_KERNELS
     "src/kernels/voxelize.cu"
     "src/kernels/mc.cu"
     "src/kernels/minmax.cu"
+    "src/kernels/pyramid.cu"
     # "src/kernels/erosion.cu"
 )
 

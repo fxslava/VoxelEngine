@@ -1,6 +1,5 @@
 #include "compute/cudaManager.h"
-#include <iostream>
-
+#include "core/logger.h"
 #include "core/dxHelper.h"
 
 static bool SafeCuInit() {
@@ -13,18 +12,18 @@ static bool SafeCuInit() {
 
 bool CudaManager::initialize() {
     if (!SafeCuInit()) {
-        std::cerr << "[CUDA] Initialization failed. nvcuda.dll not found or unsupported GPU.\n";
+        LOG_WARN("CUDA Initialization failed. nvcuda.dll not found or unsupported GPU.");
         return false;
     }
 
     int deviceCount = 0;
-    cuDeviceGetCount(&deviceCount);
+    CUDA_CHECK(cuDeviceGetCount(&deviceCount));
     if (deviceCount == 0) {
-        std::cerr << "[CUDA] No CUDA-capable devices found.\n";
+        LOG_ERROR("No CUDA-capable devices found.");
         return false;
     }
 
-    cuDeviceGet(&currentDevice, 0);
+    CUDA_CHECK(cuDeviceGet(&currentDevice, 0));
 
 #if CUDA_VERSION >= 13000
     CUctxCreateParams ctxParams = {};
@@ -35,18 +34,25 @@ bool CudaManager::initialize() {
 #else
     if (cuCtxCreate(&context, 0, currentDevice) != CUDA_SUCCESS) {
 #endif
-        std::cerr << "[CUDA] Failed to create context.\n";
+        LOG_ERROR("Failed to create CUDA context.");
         return false;
     }
 
-    cuStreamCreate(&mainStream, CU_STREAM_NON_BLOCKING);
-    cuStreamCreate(&asyncStream, CU_STREAM_NON_BLOCKING);
+    CUDA_CHECK(cuStreamCreate(&mainStream, CU_STREAM_NON_BLOCKING));
+    CUDA_CHECK(cuStreamCreate(&asyncStream, CU_STREAM_NON_BLOCKING));
 
-    std::cout << "[CUDA] Driver API fully loaded via Official Toolkit (Delay Load)!\n";
+    LOG_INFO("CUDA Driver API fully loaded via Official Toolkit (Delay Load)!");
     return true;
 }
 
 void CudaManager::destroy() {
+    // 1. Выгружаем все закэшированные модули
+    for (auto& [filepath, module] : m_modules) {
+        cuModuleUnload(module);
+    }
+    m_modules.clear();
+
+    // 2. Уничтожаем стримы и контекст
     if (asyncStream) {
         cuStreamDestroy(asyncStream);
         asyncStream = nullptr;
@@ -59,17 +65,32 @@ void CudaManager::destroy() {
         cuCtxDestroy(context);
         context = nullptr;
     }
+    
+    LOG_INFO("CUDA Manager resources destroyed.");
 }
 
 CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     if (!context) return nullptr;
 
+    // Проверяем кэш
+    auto it = m_modules.find(filepath);
+    if (it != m_modules.end()) {
+        return it->second;
+    }
+
     CUmodule module = nullptr;
     CUresult res = cuModuleLoad(&module, core::getAssetFullPath(filepath).c_str());
     if (res != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to load module: " << filepath << " (Error: " << res << ")\n";
+        const char* errName;
+        cuGetErrorName(res, &errName);
+        LOG_ERROR("Failed to load module: {} (Error: {})", filepath, (errName ? errName : "Unknown"));
         return nullptr;
     }
+    
+    // Сохраняем в кэш
+    m_modules[filepath] = module;
+    LOG_INFO("Loaded and cached CUDA module: {}", filepath);
+    
     return module;
 }
 
@@ -79,7 +100,9 @@ CUfunction CudaManager::getKernel(CUmodule module, const std::string& kernelName
     CUfunction kernel = nullptr;
     CUresult res = cuModuleGetFunction(&kernel, module, kernelName.c_str());
     if (res != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to find kernel: " << kernelName << " (Error: " << res << ")\n";
+        const char* errName;
+        cuGetErrorName(res, &errName);
+        LOG_ERROR("Failed to find kernel: {} (Error: {})", kernelName, (errName ? errName : "Unknown"));
         return nullptr;
     }
     return kernel;
@@ -95,7 +118,7 @@ CUdeviceptr CudaManager::importDx12Buffer(HANDLE sharedHandle, size_t size, CUex
     extMemHandleDesc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
 
     if (cuImportExternalMemory(outExtMem, &extMemHandleDesc) != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to import DX12 shared handle.\n";
+        LOG_ERROR("Failed to import DX12 shared handle for buffer.");
         return 0;
     }
 
@@ -105,7 +128,7 @@ CUdeviceptr CudaManager::importDx12Buffer(HANDLE sharedHandle, size_t size, CUex
 
     CUdeviceptr d_ptr = 0;
     if (cuExternalMemoryGetMappedBuffer(&d_ptr, *outExtMem, &bufferDesc) != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to map DX12 buffer.\n";
+        LOG_ERROR("Failed to map DX12 buffer to CUDA memory.");
         cuDestroyExternalMemory(*outExtMem);
         *outExtMem = nullptr;
         return 0;
@@ -121,11 +144,10 @@ CUtexObject CudaManager::importDx12Texture(HANDLE sharedHandle, size_t allocSize
     CUarray_format cuFormat;
     unsigned int numChannels;
     if (!core::getCudaFormatFromDxgi(format, cuFormat, numChannels)) {
-        std::cerr << "[CUDA] Unsupported DXGI_FORMAT for texture import.\n";
+        LOG_ERROR("Unsupported DXGI_FORMAT ({}) for CUDA texture import.", (uint32_t)format);
         return 0;
     }
 
-    // 1. Импорт памяти DX12 с точным размером аллокации
     CUDA_EXTERNAL_MEMORY_HANDLE_DESC extMemHandleDesc = {};
     extMemHandleDesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
     extMemHandleDesc.handle.win32.handle = sharedHandle;
@@ -133,11 +155,10 @@ CUtexObject CudaManager::importDx12Texture(HANDLE sharedHandle, size_t allocSize
     extMemHandleDesc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
 
     if (cuImportExternalMemory(outExtMem, &extMemHandleDesc) != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to import DX12 shared handle for texture.\n";
+        LOG_ERROR("Failed to import DX12 shared handle for texture.");
         return 0;
     }
 
-    // 2. Маппинг CUmipmappedArray с полным мип-чейном
     CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mipDesc = {};
     mipDesc.offset = 0;
     mipDesc.arrayDesc.Width = width;
@@ -149,13 +170,12 @@ CUtexObject CudaManager::importDx12Texture(HANDLE sharedHandle, size_t allocSize
     mipDesc.numLevels = mipLevels;
 
     if (cuExternalMemoryGetMappedMipmappedArray(outMipArray, *outExtMem, &mipDesc) != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to map DX12 texture to CUmipmappedArray.\n";
+        LOG_ERROR("Failed to map DX12 texture to CUmipmappedArray.");
         cuDestroyExternalMemory(*outExtMem);
         *outExtMem = nullptr;
         return 0;
     }
 
-    // 3. Texture Object со всеми мип-уровнями и трилинейной фильтрацией
     CUDA_RESOURCE_DESC resDesc = {};
     resDesc.resType = CU_RESOURCE_TYPE_MIPMAPPED_ARRAY;
     resDesc.res.mipmap.hMipmappedArray = *outMipArray;
@@ -174,7 +194,7 @@ CUtexObject CudaManager::importDx12Texture(HANDLE sharedHandle, size_t allocSize
 
     CUtexObject texObject = 0;
     if (cuTexObjectCreate(&texObject, &resDesc, &texDesc, nullptr) != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to create CUtexObject.\n";
+        LOG_ERROR("Failed to create CUtexObject.");
     }
 
     return texObject;
@@ -190,7 +210,7 @@ CUexternalSemaphore CudaManager::importDx12Fence(HANDLE sharedHandle) {
 
     CUexternalSemaphore extSem = nullptr;
     if (cuImportExternalSemaphore(&extSem, &extSemDesc) != CUDA_SUCCESS) {
-        std::cerr << "[CUDA] Failed to import DX12 Fence.\n";
+        LOG_ERROR("Failed to import DX12 Fence.");
         return nullptr;
     }
 

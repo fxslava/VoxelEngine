@@ -10,80 +10,91 @@
 #include <string>
 
 namespace cuda {
-	void dumpMinMaxToBMP(CUarray array, uint32_t width, uint32_t height, const std::string& filename) {
-	    // В CUarray лежат 2 канала формата FLOAT
-	    size_t pixelSize = 2 * sizeof(float); 
-	    std::vector<float> cpuData(width * height * 2);
+	/**
+     * Дампит CUarray (формат FLOAT) в BMP файл.
+     * @param numChannels От 1 до 4 (для 1 канала выводит градации серого, альфа-канал игнорируется в BMP).
+     */
+    void dumpFloatArrayToBMP(CUarray array, uint32_t width, uint32_t height, int numChannels, const std::string& filename) {
+        if (numChannels < 1 || numChannels > 4) {
+            std::cerr << "[Debug] Invalid number of channels (" << numChannels << "). Supported: 1-4.\n";
+            return;
+        }
 
-	    // 1. Копируем данные из VRAM в RAM
-	    CUDA_MEMCPY2D copyDesc = {};
-	    copyDesc.srcMemoryType = CU_MEMORYTYPE_ARRAY;
-	    copyDesc.srcArray = array;
-	    copyDesc.dstMemoryType = CU_MEMORYTYPE_HOST;
-	    copyDesc.dstHost = cpuData.data();
-	    copyDesc.dstPitch = width * pixelSize;
-	    copyDesc.WidthInBytes = width * pixelSize;
-	    copyDesc.Height = height;
+        size_t pixelSize = numChannels * sizeof(float); 
+        std::vector<float> cpuData(width * height * numChannels);
 
-	    if (cuMemcpy2D(&copyDesc) != CUDA_SUCCESS) {
-	        std::cerr << "[Debug] Failed to copy CUarray to host memory.\n";
-	        return;
-	    }
+        // 1. Копируем данные из VRAM в RAM
+        CUDA_MEMCPY2D copyDesc = {};
+        copyDesc.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+        copyDesc.srcArray = array;
+        copyDesc.dstMemoryType = CU_MEMORYTYPE_HOST;
+        copyDesc.dstHost = cpuData.data();
+        copyDesc.dstPitch = width * pixelSize;
+        copyDesc.WidthInBytes = width * pixelSize;
+        copyDesc.Height = height;
 
-	    // 2. Подготовка BMP файла
-	    // BMP формат требует выравнивания строк по 4 байта
-	    uint32_t rowStride = width * 3; // 3 байта на пиксель (RGB)
-	    uint32_t padding = (4 - (rowStride % 4)) % 4;
-	    uint32_t paddedRowSize = rowStride + padding;
-	    uint32_t dataSize = paddedRowSize * height;
-	    uint32_t fileSize = 54 + dataSize; // 54 байта - размер заголовков
+        if (cuMemcpy2D(&copyDesc) != CUDA_SUCCESS) {
+            std::cerr << "[Debug] Failed to copy CUarray to host memory.\n";
+            return;
+        }
 
-	    std::vector<uint8_t> bmpData(fileSize, 0);
+        // 2. Подготовка BMP файла
+        uint32_t rowStride = width * 3; // В BMP пишем 3 байта на пиксель (RGB/BGR) независимо от входа
+        uint32_t padding = (4 - (rowStride % 4)) % 4;
+        uint32_t paddedRowSize = rowStride + padding;
+        uint32_t dataSize = paddedRowSize * height;
+        uint32_t fileSize = 54 + dataSize; 
 
-	    // --- Заголовок файла (BITMAPFILEHEADER) ---
-	    bmpData[0] = 'B'; bmpData[1] = 'M';
-	    *reinterpret_cast<uint32_t*>(&bmpData[2]) = fileSize;
-	    *reinterpret_cast<uint32_t*>(&bmpData[10]) = 54; // Оффсет до начала пикселей
+        std::vector<uint8_t> bmpData(fileSize, 0);
 
-	    // --- Заголовок информации (BITMAPINFOHEADER) ---
-	    *reinterpret_cast<uint32_t*>(&bmpData[14]) = 40; // Размер второго заголовка
-	    *reinterpret_cast<uint32_t*>(&bmpData[18]) = width;
-	    *reinterpret_cast<uint32_t*>(&bmpData[22]) = height;
-	    *reinterpret_cast<uint16_t*>(&bmpData[26]) = 1;  // Количество слоев
-	    *reinterpret_cast<uint16_t*>(&bmpData[28]) = 24; // Бит на пиксель (RGB)
+        // --- Заголовки (BITMAPFILEHEADER & BITMAPINFOHEADER) ---
+        bmpData[0] = 'B'; bmpData[1] = 'M';
+        *reinterpret_cast<uint32_t*>(&bmpData[2]) = fileSize;
+        *reinterpret_cast<uint32_t*>(&bmpData[10]) = 54; 
+        *reinterpret_cast<uint32_t*>(&bmpData[14]) = 40; 
+        *reinterpret_cast<uint32_t*>(&bmpData[18]) = width;
+        *reinterpret_cast<uint32_t*>(&bmpData[22]) = height;
+        *reinterpret_cast<uint16_t*>(&bmpData[26]) = 1;  
+        *reinterpret_cast<uint16_t*>(&bmpData[28]) = 24; 
 
-	    // 3. Запись пикселей
-	    // ВАЖНО: BMP пишет пиксели снизу вверх (bottom-up), поэтому инвертируем Y
-	    uint8_t* pixelData = &bmpData[54];
-	    for (uint32_t y = 0; y < height; ++y) {
-	        uint32_t bmpY = height - 1 - y;
-	        uint8_t* rowPtr = pixelData + bmpY * paddedRowSize;
-	        
-	        for (uint32_t x = 0; x < width; ++x) {
-	            float minH = cpuData[(y * width + x) * 2];     // Первый float
-	            float maxH = cpuData[(y * width + x) * 2 + 1]; // Второй float
+        // 3. Запись пикселей (bottom-up)
+        uint8_t* pixelData = &bmpData[54];
+        for (uint32_t y = 0; y < height; ++y) {
+            uint32_t bmpY = height - 1 - y;
+            uint8_t* rowPtr = pixelData + bmpY * paddedRowSize;
+            
+            for (uint32_t x = 0; x < width; ++x) {
+                uint32_t baseIdx = (y * width + x) * numChannels;
 
-	            // Переводим float [0.0 - 1.0] в байт [0 - 255]
-	            uint8_t r = static_cast<uint8_t>(std::clamp(minH, 0.0f, 1.0f) * 255.0f);
-	            uint8_t g = static_cast<uint8_t>(std::clamp(maxH, 0.0f, 1.0f) * 255.0f);
-	            uint8_t b = 0; // Оставляем синий пустым
+                uint8_t r = 0, g = 0, b = 0;
 
-	            // ВАЖНО: BMP хранит цвета в формате BGR, а не RGB!
-	            rowPtr[x * 3 + 0] = b;
-	            rowPtr[x * 3 + 1] = g;
-	            rowPtr[x * 3 + 2] = r;
-	        }
-	    }
+                if (numChannels == 1) {
+                    // 1 канал: Градации серого (удобно для карт сложности, высот и т.д.)
+                    uint8_t val = static_cast<uint8_t>(std::clamp(cpuData[baseIdx], 0.0f, 1.0f) * 255.0f);
+                    r = g = b = val;
+                } else {
+                    // 2-4 канала: Маппинг в RGB
+                    r = static_cast<uint8_t>(std::clamp(cpuData[baseIdx], 0.0f, 1.0f) * 255.0f);
+                    if (numChannels >= 2) g = static_cast<uint8_t>(std::clamp(cpuData[baseIdx + 1], 0.0f, 1.0f) * 255.0f);
+                    if (numChannels >= 3) b = static_cast<uint8_t>(std::clamp(cpuData[baseIdx + 2], 0.0f, 1.0f) * 255.0f);
+                }
 
-	    // 4. Сброс на диск
-	    std::ofstream file(filename, std::ios::binary);
-	    if (file) {
-	        file.write(reinterpret_cast<char*>(bmpData.data()), bmpData.size());
-	        std::cout << "[Debug] Saved MinMax map to " << filename << " (" << width << "x" << height << ")\n";
-	    } else {
-	        std::cerr << "[Debug] Failed to create file: " << filename << "\n";
-	    }
-	}
+                // ВАЖНО: BMP хранит цвета в формате BGR
+                rowPtr[x * 3 + 0] = b;
+                rowPtr[x * 3 + 1] = g;
+                rowPtr[x * 3 + 2] = r;
+            }
+        }
+
+        // 4. Сброс на диск
+        std::ofstream file(filename, std::ios::binary);
+        if (file) {
+            file.write(reinterpret_cast<char*>(bmpData.data()), bmpData.size());
+            std::cout << "[Debug] Saved texture to " << filename << " (" << width << "x" << height << ", " << numChannels << "ch)\n";
+        } else {
+            std::cerr << "[Debug] Failed to create file: " << filename << "\n";
+        }
+    }
 
 	void dumpIsActiveToBMPSlices(CUdeviceptr d_buf, uint32_t gridX, uint32_t gridY, uint32_t gridZ, const std::string& prefix) {
         size_t totalChunks = (size_t)gridX * gridY * gridZ;

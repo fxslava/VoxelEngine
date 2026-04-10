@@ -1,14 +1,18 @@
 ﻿#include <cuda.h>
 #include <cuda_runtime.h>
+#include <math_functions.h>
 
 // --- Mathematical functors (strategies) ---
 
 struct MinMaxReducer {
-    // For Level 0
-    static __device__ float2 from_base(float val) { 
+    // The function now reads the texture by coordinates itself
+    static __device__ float2 from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { 
+        float u = (x + 0.5f) / (float)w;
+        float v = (y + 0.5f) / (float)h;
+        float val = tex2D<float>(tex, u, v);
         return make_float2(val, val); 
     }
-    // For Mip Levels
+
     static __device__ float2 reduce(float2 a, float2 b, float2 c, float2 d) {
         return make_float2(
             fminf(fminf(a.x, b.x), fminf(c.x, d.x)),
@@ -18,11 +22,30 @@ struct MinMaxReducer {
 };
 
 struct MaxComplexityReducer {
-    // For Level 0
-    static __device__ float from_base(float val) { 
-        return val; // Simply pass through the complexity value
+    static __device__ float from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { 
+        float u = (x + 0.5f) / (float)w;
+        float v = (y + 0.5f) / (float)h;
+        
+        // Normalized coordinate step for a 1-texel shift
+        float du = 1.0f / (float)w;
+        float dv = 1.0f / (float)h;
+
+        // Central difference.
+        // IMPORTANT: The source heightmap texture must be created with 
+        // the CU_TR_ADDRESS_MODE_CLAMP addressing mode to avoid edge artifacts.
+        float h_left  = tex2D<float>(tex, u - du, v);
+        float h_right = tex2D<float>(tex, u + du, v);
+        float h_down  = tex2D<float>(tex, u, v - dv);
+        float h_up    = tex2D<float>(tex, u, v + dv);
+
+        // Derivatives (gradient) dh/dx and dh/dy (height change per 1 texel)
+        float dzdx = (h_right - h_left) * 0.5f;
+        float dzdy = (h_up - h_down) * 0.5f;
+
+        // The maximum directionless derivative is the magnitude of the gradient vector
+        return sqrtf(dzdx * dzdx + dzdy * dzdy) * 100.0f;
     }
-    // For Mip Levels
+
     static __device__ float reduce(float a, float b, float c, float d) {
         return fmaxf(fmaxf(a, b), fmaxf(c, d));
     }
@@ -36,11 +59,10 @@ __device__ void fillLevel0Impl(cudaTextureObject_t tex, uint32_t w, uint32_t h, 
     uint32_t y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    float u = (x + 0.5f) / (float)w;
-    float v = (y + 0.5f) / (float)h;
-    float val = tex2D<float>(tex, u, v);
+    // The reducer now knows how to extract the required info from the base texture
+    T val = Reducer::from_base(tex, x, y, w, h);
 
-    surf2Dwrite(Reducer::from_base(val), outSurf, x * sizeof(T), y);
+    surf2Dwrite(val, outSurf, x * sizeof(T), y);
 }
 
 template <typename T, typename Reducer>

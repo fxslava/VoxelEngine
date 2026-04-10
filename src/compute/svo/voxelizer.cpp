@@ -89,6 +89,11 @@ namespace compute::svo {
 	    // 0. Build conservative min/max mipmap pyramid from heightmap
 	    // -----------------------------------------------------------------------
 		auto mipmapResult = cuda::buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, m_pyramidModule, stream, cuda::PyramidType::MinMaxHeight);
+		auto complexityResult = cuda::buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, m_pyramidModule, stream, cuda::PyramidType::Complexity);
+
+		cuda::dumpFloatArrayToBMP(complexityResult.arrays[5], complexityResult.widths[5], complexityResult.heights[5], 1, "complexity_5.bmp");
+
+		complexityResult.cleanup();
 
 	    // -----------------------------------------------------------------------
 	    // 1. Calculate 3D chunk grid based on voxel size

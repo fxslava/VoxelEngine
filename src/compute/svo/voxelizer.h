@@ -51,7 +51,6 @@ private:
     CudaManager* m_cuda = nullptr;
     SvoManager*  m_svo  = nullptr;
     CUmodule     m_module = nullptr;        // voxelize.ptx
-    CUmodule     m_minmaxModule = nullptr;  // minmax.ptx
     CUmodule     m_pyramidModule = nullptr; // pyramid.ptx
 
     CUfunction m_analyzeMarkKernel    = nullptr;

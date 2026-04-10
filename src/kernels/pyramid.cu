@@ -5,8 +5,8 @@
 // --- Mathematical functors (strategies) ---
 
 struct MinMaxReducer {
-    // The function now reads the texture by coordinates itself
-    static __device__ float2 from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { 
+    // Ignored the scale parameter to keep signature consistent
+    static __device__ float2 from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float /*scale*/) { 
         float u = (x + 0.5f) / (float)w;
         float v = (y + 0.5f) / (float)h;
         float val = tex2D<float>(tex, u, v);
@@ -22,28 +22,25 @@ struct MinMaxReducer {
 };
 
 struct MaxComplexityReducer {
-    static __device__ float from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { 
+    // Uses the scale parameter
+    static __device__ float from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float scale) { 
         float u = (x + 0.5f) / (float)w;
         float v = (y + 0.5f) / (float)h;
         
-        // Normalized coordinate step for a 1-texel shift
         float du = 1.0f / (float)w;
         float dv = 1.0f / (float)h;
 
-        // Central difference.
-        // IMPORTANT: The source heightmap texture must be created with 
-        // the CU_TR_ADDRESS_MODE_CLAMP addressing mode to avoid edge artifacts.
         float h_left  = tex2D<float>(tex, u - du, v);
         float h_right = tex2D<float>(tex, u + du, v);
         float h_down  = tex2D<float>(tex, u, v - dv);
         float h_up    = tex2D<float>(tex, u, v + dv);
 
-        // Derivatives (gradient) dh/dx and dh/dy (height change per 1 texel)
         float dzdx = (h_right - h_left) * 0.5f;
         float dzdy = (h_up - h_down) * 0.5f;
 
-        // The maximum directionless derivative is the magnitude of the gradient vector
-        return sqrtf(dzdx * dzdx + dzdy * dzdy) * 100.0f;
+        // Euclidean norm is the absolute magnitude of the slope.
+        // Multiply by the user-provided scale to fit the dynamic range.
+        return fminf(sqrtf(dzdx * dzdx + dzdy * dzdy) * scale, 1.0f);
     }
 
     static __device__ float reduce(float a, float b, float c, float d) {
@@ -51,16 +48,57 @@ struct MaxComplexityReducer {
     }
 };
 
+struct DualMaxCurvatureReducer {
+    static __device__ float2 from_base(cudaTextureObject_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float scale) { 
+        float u = (x + 0.5f) / (float)w;
+        float v = (y + 0.5f) / (float)h;
+        
+        float du = 1.0f / (float)w;
+        float dv = 1.0f / (float)h;
+
+        // Read center and 4 neighbors
+        float h_c     = tex2D<float>(tex, u, v);
+        float h_left  = tex2D<float>(tex, u - du, v);
+        float h_right = tex2D<float>(tex, u + du, v);
+        float h_down  = tex2D<float>(tex, u, v - dv);
+        float h_up    = tex2D<float>(tex, u, v + dv);
+
+        // Calculate discrete Laplacian
+        float laplacian = (h_left + h_right + h_down + h_up) - 4.0f * h_c;
+        float scaled_laplacian = laplacian * scale;
+
+        // X channel (R): Positive curvature (dents / valleys)
+        float dent = fmaxf(scaled_laplacian, 0.0f);
+        
+        // Y channel (G): Negative curvature (peaks / ridges), stored as positive
+        float peak = fmaxf(-scaled_laplacian, 0.0f);
+
+        return make_float2(dent, peak);
+    }
+
+    static __device__ float2 reduce(float2 a, float2 b, float2 c, float2 d) {
+        // Since both channels represent positive magnitudes, 
+        // conservative expansion is simply the max for both.
+        // x = max dent in the 2x2 area
+        // y = max peak in the 2x2 area
+        return make_float2(
+            fmaxf(fmaxf(a.x, b.x), fmaxf(c.x, d.x)), 
+            fmaxf(fmaxf(a.y, b.y), fmaxf(c.y, d.y))  
+        );
+    }
+};
+
 // --- Templated kernel implementation ---
 
+// Added float customParam = 1.0f
 template <typename T, typename Reducer>
-__device__ void fillLevel0Impl(cudaTextureObject_t tex, uint32_t w, uint32_t h, CUsurfObject outSurf) {
+__device__ void fillLevel0Impl(cudaTextureObject_t tex, uint32_t w, uint32_t h, CUsurfObject outSurf, float customParam) {
     uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    // The reducer now knows how to extract the required info from the base texture
-    T val = Reducer::from_base(tex, x, y, w, h);
+    // Pass customParam (scale) into the Reducer
+    T val = Reducer::from_base(tex, x, y, w, h, customParam);
 
     surf2Dwrite(val, outSurf, x * sizeof(T), y);
 }
@@ -85,16 +123,25 @@ __device__ void buildMipLevelImpl(CUsurfObject src, uint32_t sw, uint32_t sh, CU
 
 // --- C-compatible wrappers (Entry points for Driver API) ---
 
-extern "C" __global__ void fillLevel0_MinMax(cudaTextureObject_t t, uint32_t w, uint32_t h, CUsurfObject s) {
-    fillLevel0Impl<float2, MinMaxReducer>(t, w, h, s);
+// Added float param to the wrappers
+extern "C" __global__ void fillLevel0_MinMax(cudaTextureObject_t t, uint32_t w, uint32_t h, CUsurfObject s, float param) {
+    fillLevel0Impl<float2, MinMaxReducer>(t, w, h, s, param);
 }
+extern "C" __global__ void fillLevel0_Complexity(cudaTextureObject_t t, uint32_t w, uint32_t h, CUsurfObject s, float param) {
+    fillLevel0Impl<float, MaxComplexityReducer>(t, w, h, s, param);
+}
+
+// Mip kernels remain untouched
 extern "C" __global__ void buildMip_MinMax(CUsurfObject s1, uint32_t w1, uint32_t h1, CUsurfObject s2, uint32_t w2, uint32_t h2) {
     buildMipLevelImpl<float2, MinMaxReducer>(s1, w1, h1, s2, w2, h2);
 }
-
-extern "C" __global__ void fillLevel0_Complexity(cudaTextureObject_t t, uint32_t w, uint32_t h, CUsurfObject s) {
-    fillLevel0Impl<float, MaxComplexityReducer>(t, w, h, s);
-}
 extern "C" __global__ void buildMip_Complexity(CUsurfObject s1, uint32_t w1, uint32_t h1, CUsurfObject s2, uint32_t w2, uint32_t h2) {
     buildMipLevelImpl<float, MaxComplexityReducer>(s1, w1, h1, s2, w2, h2);
+}
+
+extern "C" __global__ void fillLevel0_Curvature(cudaTextureObject_t t, uint32_t w, uint32_t h, CUsurfObject s, float param) {
+    fillLevel0Impl<float2, DualMaxCurvatureReducer>(t, w, h, s, param);
+}
+extern "C" __global__ void buildMip_Curvature(CUsurfObject s1, uint32_t w1, uint32_t h1, CUsurfObject s2, uint32_t w2, uint32_t h2) {
+    buildMipLevelImpl<float2, DualMaxCurvatureReducer>(s1, w1, h1, s2, w2, h2);
 }

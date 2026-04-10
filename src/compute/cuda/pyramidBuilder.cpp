@@ -11,14 +11,29 @@ namespace cuda {
         uint32_t    mapHeight,
         CUmodule    module,
         CUstream    stream,
-        PyramidType type
+        PyramidType type,
+        float       scale
     ) {
         PyramidResult result;
 
         // 1. Настройка параметров в зависимости от типа пирамиды
-        int numChannels = (type == PyramidType::MinMaxHeight) ? 2 : 1;
-        const char* fillKernelName = (type == PyramidType::MinMaxHeight) ? "fillLevel0_MinMax" : "fillLevel0_Complexity";
-        const char* buildKernelName = (type == PyramidType::MinMaxHeight) ? "buildMip_MinMax" : "buildMip_Complexity";
+        int numChannels = 1;
+        const char* fillKernelName = nullptr;
+        const char* buildKernelName = nullptr;
+
+        if (type == PyramidType::MinMaxHeight) {
+            numChannels = 2;
+            fillKernelName = "fillLevel0_MinMax";
+            buildKernelName = "buildMip_MinMax";
+        } else if (type == PyramidType::Complexity) {
+            numChannels = 1;
+            fillKernelName = "fillLevel0_Complexity";
+            buildKernelName = "buildMip_Complexity";
+        } else if (type == PyramidType::Curvature) {
+            numChannels = 2; // 2 канала: X(R) для вмятин, Y(G) для выпуклостей
+            fillKernelName = "fillLevel0_Curvature";
+            buildKernelName = "buildMip_Curvature";
+        }
 
         uint32_t maxDim = (mapWidth > mapHeight) ? mapWidth : mapHeight;
         uint32_t numLevels = (uint32_t)ceil(log2f((float)maxDim)) + 1;
@@ -31,7 +46,7 @@ namespace cuda {
         cuModuleGetFunction(&buildMipKernel, module, buildKernelName);
 
         if (!fillLevel0Kernel || !buildMipKernel) {
-            std::cerr << "[PyramidBuilder] Kernels not found!\n";
+            std::cerr << "[PyramidBuilder] Kernels not found for selected PyramidType!\n";
             return result;
         }
 
@@ -73,7 +88,8 @@ namespace cuda {
             DirectX::XMINT2 blockDim(16, 16);
             DirectX::XMINT2 gridDim((w + 15) / 16, (h + 15) / 16);
 
-            void* args[] = { &sourceMap, &w, &h, &result.surfaces[0] };
+            // Передаем &scale в конец массива аргументов
+            void* args[] = { &sourceMap, &w, &h, &result.surfaces[0], &scale };
             cuLaunchKernel(fillLevel0Kernel, gridDim.x, gridDim.y, 1, blockDim.x, blockDim.y, 1, 0, stream, args, nullptr);
         }
 

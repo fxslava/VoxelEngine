@@ -70,6 +70,55 @@ public:
         ));
     }
 
+    // ====================================================================
+    // Шаблоны для элегантного построения и обновления CUDA-графов
+    // ====================================================================
+    template<typename... Args>
+    CUgraphNode addGraphNode(CUgraph graph, const std::vector<CUgraphNode>& deps,
+                             compute::KernelID id,
+                             uint32_t gridX, uint32_t gridY, uint32_t gridZ,
+                             uint32_t blockX, uint32_t blockY, uint32_t blockZ,
+                             uint32_t sharedMemBytes,
+                             Args... args)
+    {
+        CUfunction kernel = resolveKernel(id);
+        if (!kernel) return nullptr;
+
+        void* kernel_args[] = { (void*)&args... };
+        CUDA_KERNEL_NODE_PARAMS p = {};
+        p.func           = kernel;
+        p.gridDimX       = gridX;  p.gridDimY  = gridY;  p.gridDimZ  = gridZ;
+        p.blockDimX      = blockX; p.blockDimY = blockY; p.blockDimZ = blockZ;
+        p.sharedMemBytes = sharedMemBytes;
+        p.kernelParams   = kernel_args;
+
+        CUgraphNode node = nullptr;
+        CUDA_CHECK(cuGraphAddKernelNode(&node, graph, deps.data(), deps.size(), &p));
+        return node;
+    }
+
+    template<typename... Args>
+    void updateGraphNode(CUgraphExec exec, CUgraphNode node,
+                         compute::KernelID id,
+                         uint32_t gridX, uint32_t gridY, uint32_t gridZ,
+                         uint32_t blockX, uint32_t blockY, uint32_t blockZ,
+                         uint32_t sharedMemBytes,
+                         Args... args)
+    {
+        CUfunction kernel = resolveKernel(id);
+        if (!kernel) return;
+
+        void* kernel_args[] = { (void*)&args... };
+        CUDA_KERNEL_NODE_PARAMS p = {};
+        p.func           = kernel;
+        p.gridDimX       = gridX;  p.gridDimY  = gridY;  p.gridDimZ  = gridZ;
+        p.blockDimX      = blockX; p.blockDimY = blockY; p.blockDimZ = blockZ;
+        p.sharedMemBytes = sharedMemBytes;
+        p.kernelParams   = kernel_args;
+
+        CUDA_CHECK(cuGraphExecKernelNodeSetParams(exec, node, &p));
+    }
+
     CUcontext getContext() const { return context; }
     CUstream getMainStream() const { return mainStream; }
     CUstream getAsyncStream() const { return asyncStream; }

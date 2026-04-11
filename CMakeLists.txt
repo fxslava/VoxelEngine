@@ -101,10 +101,14 @@ set(SOURCE_RENDERER_CORE
 )
 
 # --- COMPUTE LAYER (CUDA & GPGPU) ---
-set(SOURCE_COMPUTE
+
+set(SOURCE_COMPUTE_CORE
     src/compute/cudaHelper.h
     src/compute/cudaManager.h src/compute/cudaManager.cpp
     src/compute/simulationEngine.h
+)
+
+set(SOURCE_COMPUTE_GRAPH
     src/compute/graph/simGraph.h
     src/compute/graph/iSimNode.h
     src/compute/graph/nodes/CompactionNode.h
@@ -113,15 +117,31 @@ set(SOURCE_COMPUTE
     src/compute/graph/nodes/KinematicsNode.h
     src/compute/graph/nodes/CollisionNode.h
     src/compute/graph/nodes/MarchingCubesNode.h
+)
+
+set(SOURCE_COMPUTE_SVO
     src/compute/svo/svoManager.h src/compute/svo/svoManager.cpp
     src/compute/svo/voxelizer.h src/compute/svo/voxelizer.cpp
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
-    src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
+)
 
+set(SOURCE_COMPUTE_CUDA
+    src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
+)
+
+set(SOURCE_COMPUTE_DEBUG
     src/compute/debug/dumpIntermediateBuffers.h
     src/compute/debug/dumpIntermediateBuffers.cpp
+)
+
+set(SOURCE_COMPUTE
+    ${SOURCE_COMPUTE_CORE}
+    ${SOURCE_COMPUTE_GRAPH}
+    ${SOURCE_COMPUTE_SVO}
+    ${SOURCE_COMPUTE_CUDA}
+    ${SOURCE_COMPUTE_DEBUG}
 )
 
 # --- KERNELS (CUDA & GPGPU) ---
@@ -152,8 +172,12 @@ source_group("Core" FILES ${SOURCE_CORE})
 source_group("Scene" FILES ${SOURCE_SCENE})
 source_group("Input" FILES ${SOURCE_INPUT})
 source_group("Assets" FILES ${SOURCE_ASSETS})
-source_group("Compute" FILES ${SOURCE_COMPUTE})
 source_group("Kernels" FILES ${CUDA_KERNELS})
+source_group("Compute\\Core"   FILES ${SOURCE_COMPUTE_CORE})
+source_group("Compute\\Graph"  FILES ${SOURCE_COMPUTE_GRAPH})
+source_group("Compute\\SVO"    FILES ${SOURCE_COMPUTE_SVO})
+source_group("Compute\\CUDA"   FILES ${SOURCE_COMPUTE_CUDA})
+source_group("Compute\\Debug"  FILES ${SOURCE_COMPUTE_DEBUG})
 
 source_group("Compute\\SVO" FILES
     src/compute/svo/svoManager.h src/compute/svo/svoManager.cpp

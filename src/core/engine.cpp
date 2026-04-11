@@ -64,7 +64,7 @@ namespace core {
 
         // Вызываем где-то в TestScene::init или внутри инициализации движка
         svoManager.initialize(&cuda, 16384); // 10000 страниц под SVO
-        svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
+        //svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
         voxelizer.initialize(&cuda, &svoManager, 256 * 256 * 128);
 
         // 5. Заполняем контекст

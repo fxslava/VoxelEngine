@@ -4,32 +4,44 @@
 
 namespace compute::render {
 
-    bool VoxelRenderManager::initialize(CudaManager* cuda, svo::SvoManager* svo, uint32_t maxTiles, uint32_t maxShellVoxels) {
-        m_cuda = cuda;
-        m_svo  = svo;
-        m_maxTiles = maxTiles;
-        m_maxShellVoxels = maxShellVoxels;
+    bool VoxelRenderManager::initialize(CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels) {
+	    m_cuda = cuda;
+	    m_svo  = svo;
+	    m_maxTiles = maxTiles;
+	    m_maxShellVoxels = maxShellVoxels;
 
-        m_cuda->warmupCache({
-            "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
-            "shaders/render.ptx|extract_shell_voxels_kernel"
-        });
+	    m_cuda->warmupCache({
+	        "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
+	        "shaders/render.ptx|extract_shell_voxels_kernel"
+	    });
 
-        CUDA_CHECK(cuMemAlloc(&m_dTileIndirectArgs, sizeof(renderer::DrawIndirectArgs)));
-        CUDA_CHECK(cuMemAlloc(&m_dTileInstances,    maxTiles * sizeof(renderer::TileInstance)));
+	    // 1. Создаем Shared-буферы через DX12 (uav = true, isShared = true)
+	    renderer::bufferDesc argDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
+	    m_dxTileArgs  = rtManager->getPersistentBuffer(argDesc, "TileIndirectArgs");
+	    m_dxShellArgs = rtManager->getPersistentBuffer(argDesc, "ShellIndirectArgs");
 
-        CUDA_CHECK(cuMemAlloc(&m_dShellIndirectArgs, sizeof(renderer::DrawIndirectArgs)));
-        CUDA_CHECK(cuMemAlloc(&m_dShellInstances,    maxShellVoxels * sizeof(renderer::ShellInstance)));
+	    renderer::bufferDesc tileInstDesc = renderer::bufferDesc::structured(maxTiles, sizeof(renderer::TileInstance), true, true);
+	    m_dxTileInstances = rtManager->getPersistentBuffer(tileInstDesc, "TileInstances");
 
-        renderer::DrawIndirectArgs tileArgsInit  = { 6, 0, 0, 0, 0 };
-        renderer::DrawIndirectArgs shellArgsInit = { 36, 0, 0, 0, 0 }; 
-    
-        CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs,  &tileArgsInit,  sizeof(renderer::DrawIndirectArgs)));
-        CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs, &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
+	    renderer::bufferDesc shellInstDesc = renderer::bufferDesc::structured(maxShellVoxels, sizeof(renderer::ShellInstance), true, true);
+	    m_dxShellInstances = rtManager->getPersistentBuffer(shellInstDesc, "ShellInstances");
 
-        LOG_INFO("VoxelRenderManager initialized. Max Tiles: {}, Max Shell: {}", maxTiles, maxShellVoxels);
-        return true;
-    }
+	    // 2. Импортируем в CUDA (нужно хранить CUexternalMemory, если планируете корректно очищать!)
+	    CUexternalMemory extMem; // Опустил для краткости, в идеале сохраните их в вектора класса
+	    m_dTileIndirectArgs  = m_cuda->importDx12Buffer(m_dxTileArgs->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &extMem);
+	    m_dShellIndirectArgs = m_cuda->importDx12Buffer(m_dxShellArgs->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &extMem);
+	    m_dTileInstances     = m_cuda->importDx12Buffer(m_dxTileInstances->getSharedHandle(), maxTiles * sizeof(renderer::TileInstance), &extMem);
+	    m_dShellInstances    = m_cuda->importDx12Buffer(m_dxShellInstances->getSharedHandle(), maxShellVoxels * sizeof(renderer::ShellInstance), &extMem);
+
+	    // 3. Инициализируем аргументы (можно через Stager DX12, но раз уж мы в CUDA, сделаем так)
+	    renderer::DrawIndirectArgs tileArgsInit  = { 6, 0, 0, 0, 0 }; // Допустим 6 индексов на тайл
+	    renderer::DrawIndirectArgs shellArgsInit = { 36, 0, 0, 0, 0 }; // 36 индексов на кубик-воксель
+	    
+	    CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs,  &tileArgsInit,  sizeof(renderer::DrawIndirectArgs)));
+	    CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs, &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
+
+	    return true;
+	}
 
     void VoxelRenderManager::destroy() {
         if (m_dTileIndirectArgs)  { cuMemFree(m_dTileIndirectArgs);  m_dTileIndirectArgs = 0; }

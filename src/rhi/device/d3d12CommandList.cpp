@@ -184,6 +184,21 @@ namespace rhi {
         commandList->Dispatch(groupsX, groupsY, groupsZ);
     }
 
+    void d3d12CommandList::executeIndirect(ID3D12CommandSignature* commandSignature, uint32_t maxCommandCount, gpuResource* argumentBuffer, uint64_t argumentBufferOffset, gpuResource* countBuffer, uint64_t countBufferOffset) {
+	    
+	    ID3D12Resource* argNative = argumentBuffer ? argumentBuffer->getNative() : nullptr;
+	    ID3D12Resource* countNative = countBuffer ? countBuffer->getNative() : nullptr;
+
+	    commandList->ExecuteIndirect(
+	        commandSignature, 
+	        maxCommandCount, 
+	        argNative, 
+	        argumentBufferOffset, 
+	        countNative, 
+	        countBufferOffset
+	    );
+	}
+
     void d3d12CommandList::beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name) {
 #if defined(USE_PROFILING)
         PIXBeginEvent(commandList.Get(), PIX_COLOR(r, g, b), name);

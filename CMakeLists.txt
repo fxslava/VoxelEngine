@@ -70,6 +70,7 @@ set(SOURCE_RHI_PIPELINE
     src/rhi/pipeline/shaderSystem.h src/rhi/pipeline/shaderSystem.cpp
     src/rhi/pipeline/psoSystem.h src/rhi/pipeline/psoSystem.cpp
     src/rhi/pipeline/rootSignatureBuilder.h src/rhi/pipeline/rootSignatureBuilder.cpp
+    src/rhi/pipeline/commandSignatureBuilder.h src/rhi/pipeline/commandSignatureBuilder.cpp
     src/rhi/pipeline/shaderReflector.h src/rhi/pipeline/shaderReflector.cpp
     src/rhi/pipeline/pipelineManager.h src/rhi/pipeline/pipelineManager.cpp
 )

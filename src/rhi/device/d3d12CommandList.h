@@ -84,6 +84,10 @@ namespace rhi {
         void setComputeRootDescriptorTable(UINT rootParam, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor);
         void dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ);
 
+        void executeIndirect(ID3D12CommandSignature* commandSignature, uint32_t maxCommandCount, 
+                     gpuResource* argumentBuffer, uint64_t argumentBufferOffset, 
+                     gpuResource* countBuffer = nullptr, uint64_t countBufferOffset = 0);
+
         ID3D12CommandList* getNativeList() const;
         ID3D12GraphicsCommandList* getGraphicsCommandList() const; 
 

@@ -1,14 +1,15 @@
 ﻿#pragma once
 #include "compute/cudaManager.h"
 #include "compute/svo/svoManager.h"
-#include "renderer/renderContracts.h" 
+#include "renderer/renderContracts.h"
+#include "renderer/memory/renderTargetManager.h"
 #include <cuda.h>
 
 namespace compute::render {
 
     class VoxelRenderManager {
     public:
-        bool initialize(CudaManager* cuda, svo::SvoManager* svo, uint32_t maxTiles, uint32_t maxShellVoxels);
+        bool initialize(CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels);
         void destroy();
 
         // Запускает оценку и сборку инстансов напрямую из SvoManager.
@@ -34,6 +35,11 @@ namespace compute::render {
 
         CUdeviceptr m_dShellIndirectArgs = 0;
         CUdeviceptr m_dShellInstances    = 0;
+
+        rhi::gpuBuffer* m_dxTileArgs = nullptr;
+		rhi::gpuBuffer* m_dxTileInstances = nullptr;
+		rhi::gpuBuffer* m_dxShellArgs = nullptr;
+		rhi::gpuBuffer* m_dxShellInstances = nullptr;
     };
 
 } // namespace compute::render

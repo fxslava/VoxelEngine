@@ -1,4 +1,5 @@
 #include "renderer/graph/renderGraph.h"
+#include "core/logger.h"
 #include <stdexcept>
 #include <windows.h>
 
@@ -96,6 +97,9 @@ namespace renderer {
     void renderGraph::BuilderImpl::writeCompute(rgResourceHandle handle) { 
         if (graph->currentBuildingPass) graph->currentBuildingPass->writesCompute.push_back(handle); 
     }
+    void renderGraph::BuilderImpl::readIndirect(rgResourceHandle handle) {
+	    if (graph->currentBuildingPass) graph->currentBuildingPass->readsIndirect.push_back(handle);
+	}
 
     void renderGraph::compile() {
         if (!device || !rtManager) throw std::runtime_error("RenderGraph not fully initialized");
@@ -146,6 +150,7 @@ namespace renderer {
             for (auto handle : record.presents) transition(handle, D3D12_RESOURCE_STATE_PRESENT);
             for (auto handle : record.readsCompute) transition(handle, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             for (auto handle : record.writesCompute) transition(handle, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            for (auto handle : record.readsIndirect) transition(handle, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         }
     }
 
@@ -226,6 +231,7 @@ namespace renderer {
         if (state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) return "PIXEL_SHADER_RESOURCE";
         if (state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) return "COMPUTE_READ (NON_PIXEL)";
         if (state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) return "UAV_WRITE";
+        if (state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) return "INDIRECT_ARGUMENT";
         if (state == D3D12_RESOURCE_STATE_DEPTH_WRITE) return "DEPTH_WRITE";
         if (state == D3D12_RESOURCE_STATE_DEPTH_READ) return "DEPTH_READ";
         if (state == D3D12_RESOURCE_STATE_COPY_DEST) return "COPY_DEST";
@@ -263,7 +269,7 @@ namespace renderer {
             }
         }
         log += "===================================================\n\n";
-        OutputDebugStringA(log.c_str());
+        LOG_TRACE("Render Graph Plan:\n{}", log);
     }
 
     gpuResource* renderGraph::ContextImpl::getResource(rgResourceHandle handle) { 

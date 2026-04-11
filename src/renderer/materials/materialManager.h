@@ -18,7 +18,7 @@ namespace core {
     public:
         void registerTemplate(const std::string& name, const std::unordered_map<uint32_t, ShaderVariableInfo>& props, uint32_t size) {
             templates[name] = { size, props };
-            std::cout << "[MaterialManager] Registered template: " << name << " (" << size << " bytes)\n";
+            LOG_INFO("Registered material template: {} ({} bytes)", name, size);
         }
 
         MaterialComponent createMaterial(const std::string& templateName) {
@@ -27,7 +27,7 @@ namespace core {
             if (it != templates.end()) {
                 mat.initialize(&it->second.properties, it->second.bufferSize);
             } else {
-                std::cerr << "[MaterialManager] Warning: Template not found: " << templateName << "\n";
+                LOG_WARN("Template not found: {}", templateName);
             }
             return mat;
         }

@@ -67,6 +67,7 @@ namespace renderer {
             std::vector<rgResourceHandle> presents;
             std::vector<rgResourceHandle> readsCompute; 
             std::vector<rgResourceHandle> writesCompute;
+            std::vector<rgResourceHandle> readsIndirect;
             std::vector<D3D12_RESOURCE_BARRIER> autoBarriers;
         };
 
@@ -93,6 +94,7 @@ namespace renderer {
             void setPresentState(rgResourceHandle handle) override;
             void readCompute(rgResourceHandle handle) override;
             void writeCompute(rgResourceHandle handle) override;
+            void readIndirect(rgResourceHandle handle) override;
         } builder;
 
         class ContextImpl : public rgExecutionContext {

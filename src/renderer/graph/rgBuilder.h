@@ -30,6 +30,7 @@ namespace renderer {
 
         virtual void readCompute(rgResourceHandle handle) = 0;
         virtual void writeCompute(rgResourceHandle handle) = 0;
+        virtual void readIndirect(rgResourceHandle handle) = 0;
     };
 
 }

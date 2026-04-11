@@ -1,6 +1,8 @@
 #include "rhi/pipeline/rootSignatureBuilder.h"
 #include <stdexcept>
 
+#include "core/logger.h"
+
 namespace rhi {
     rootSignatureBuilder::rootSignatureBuilder() {
         // Allow input layout to be used by default (crucial for Vertex Shaders)
@@ -108,7 +110,7 @@ namespace rhi {
         HRESULT hr = D3D12SerializeRootSignature(&rootSigDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signatureBlob, &errorBlob);
         if (FAILED(hr)) {
             if (errorBlob) {
-                OutputDebugStringA((char*)errorBlob->GetBufferPointer());
+                LOG_ERROR("Root Signature Serialization Error: {}", (char*)errorBlob->GetBufferPointer());
             }
             throw std::runtime_error("Failed to serialize Root Signature.");
         }

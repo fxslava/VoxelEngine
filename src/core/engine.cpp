@@ -33,20 +33,20 @@ namespace core {
         renderer.initialize(mainWindow.getHandle(), currentSettings);
 
         // 1.5 Поднимаем CUDA
-        std::cout << "Attempting to initialize CUDA...\n";
+        LOG_INFO("Attempting to initialize CUDA...");
         if (cuda.initialize()) {
-            std::cout << "CUDA is ready for DX12 Interop!\n";
+            LOG_INFO("CUDA is ready for DX12 Interop!");
             
             // [NEW] Поднимаем симуляцию, если CUDA доступна
             if (simEngine.initialize(&cuda)) {
-                std::cout << "Simulation Engine Initialized!\n";
+                LOG_WARN("Simulation Engine Initialized!");
                 
                 // Передаем Handle от DX12 в CUDA
                 HANDLE fenceHandle = renderer.getDevice()->getSimFenceHandle();
                 simEngine.registerSyncFence(fenceHandle);
             }
         } else {
-            std::cout << "Running in pure DX12 mode (No CUDA physics).\n";
+            LOG_WARN("Running in pure DX12 mode (No CUDA physics).");
         }
 
         mainWindow.setRenderer(&renderer);

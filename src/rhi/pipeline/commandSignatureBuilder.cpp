@@ -15,7 +15,7 @@ namespace rhi {
         D3D12_INDIRECT_ARGUMENT_DESC desc = {};
         desc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
         arguments.push_back(desc);
-        byteStride += sizeof(D3D12_DRAW_INDEXED_INSTANCED_ARGUMENTS);
+        byteStride += sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
         return *this;
     }
 

@@ -30,7 +30,7 @@ namespace compute {
             capacity = (size_t)maxTotalParticles * 72 + CUB_TEMP_RESERVE * 16;
             CUresult res = cuMemAlloc(&pool, capacity);
             if (res != CUDA_SUCCESS) {
-                std::cerr << "[CudaParticlePool] cuMemAlloc failed (" << capacity << " bytes)\n";
+                LOG_CRITICAL("cuMemAlloc failed ({} bytes)", capacity);
                 return false;
             }
             cuMemsetD8(pool, 0, capacity);
@@ -55,7 +55,7 @@ namespace compute {
             size_t total = pos_sz * 2 + vel_sz * 2 + mask_sz + prefix_sz + cnt_sz + cub_sz;
 
             if (head + total > capacity) {
-                std::cerr << "[CudaParticlePool] Out of pool memory for " << count << " particles\n";
+                LOG_ERROR("Out of pool memory for {} particles", count);
                 return slice; // slice.positions[0] == 0 — признак ошибки
             }
 

@@ -1,12 +1,13 @@
 #pragma once
 #include "compute/graph/iSimNode.h"
+#include "compute/cudaManager.h"
 #include <cuda.h>
 
 namespace compute {
 
 class EmitterNode : public iSimNode {
 private:
-    CUfunction m_kernel = nullptr;
+    CudaManager* m_cuda = nullptr;
 
     // Параметры эмиттера
     float    spawnRate       = 1000000.0f; // Частиц в секунду
@@ -14,17 +15,11 @@ private:
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;
 
-    // Зона спавна
     DirectX::XMFLOAT3 areaMin = {-50.0f, 100.0f, -50.0f};
     DirectX::XMFLOAT3 areaMax = { 50.0f, 100.0f,  50.0f};
     float  baseLife = 10.0f;
 
-    // Стабильные члены для cuGraphExecKernelNodeSetParams.
-    // Эмиттер пишет в back начиная с *compactedCount — без atomicAdd, без ring buffer.
-    CUdeviceptr m_positionsBack  = 0;
-    CUdeviceptr m_velocitiesBack = 0;
-    CUdeviceptr m_compactedCount = 0; // uint32_t* на device
-    uint32_t    m_maxParticles   = 0;
+    uint32_t m_maxParticles = 0;
 
 public:
     EmitterNode() : iSimNode("VolumeEmitter") {}
@@ -33,10 +28,11 @@ public:
     void setSpawnRate(float rate) { spawnRate = rate; }
 
     bool initialize(CudaManager* cuda) override {
-        CUmodule m_module = cuda->loadFatbin("shaders/emitter.ptx");
-        if (!m_module) return false;
-        m_kernel = cuda->getKernel(m_module, "emit_particles_kernel");
-        return m_kernel != nullptr;
+        m_cuda = cuda;
+        m_cuda->warmupCache({
+            "shaders/emitter.ptx|emit_particles_kernel"
+        });
+        return true;
     }
 
     CUgraphNode buildGraphNode(
@@ -47,46 +43,28 @@ public:
     {
         frameCounter++;
 
-        // Расчёт количества частиц с защитой от дробных остатков
         float spawnExact  = spawnRate * dt + fractionalSpawn;
         currentSpawnCount = static_cast<uint32_t>(spawnExact);
         fractionalSpawn   = spawnExact - currentSpawnCount;
 
-        // Эмиттер пишет в back — буфер, куда CompactionNode уже сложил живых
-        uint32_t front   = bundle.particles.frame % 2;
-        m_positionsBack  = bundle.particles.positions[1 - front];
-        m_velocitiesBack = bundle.particles.velocities[1 - front];
-        m_compactedCount = bundle.particles.compactedCount;
-        m_maxParticles   = bundle.particles.count;
+        m_maxParticles = bundle.particles.count;
 
-        uint32_t safeGridX = (currentSpawnCount == 0) ? 1 : (currentSpawnCount + 255) / 256;
+        uint32_t front = bundle.particles.frame % 2;
+        CUdeviceptr positionsBack  = bundle.particles.positions[1 - front];
+        CUdeviceptr velocitiesBack = bundle.particles.velocities[1 - front];
+        CUdeviceptr compactedCount = bundle.particles.compactedCount;
 
-        void* args[] = {
-            &m_positionsBack,
-            &m_velocitiesBack,
-            &m_compactedCount,   // kernel: uint32_t* — читает *compactedCount для стартового слота
-            &currentSpawnCount,
-            &m_maxParticles,
-            &areaMin,
-            &areaMax,
-            &baseLife,
-            &frameCounter
-        };
+        // Фиксируем СТРОГО максимальный размер сетки, чтобы граф не сломался при обновлении
+        uint32_t maxGridX = (m_maxParticles + 255) / 256;
 
-        CUDA_KERNEL_NODE_PARAMS desc = {};
-        desc.func           = m_kernel;
-        desc.gridDimX       = safeGridX;
-        desc.gridDimY       = 1; desc.gridDimZ = 1;
-        desc.blockDimX      = 256;
-        desc.blockDimY      = 1; desc.blockDimZ = 1;
-        desc.sharedMemBytes = 0;
-        desc.kernelParams   = args;
-        desc.extra          = nullptr;
+        m_graphNode = m_cuda->addGraphNode(graph, deps,
+            "shaders/emitter.ptx|emit_particles_kernel",
+            maxGridX, 1, 1,  256, 1, 1,  0,
+            positionsBack, velocitiesBack, compactedCount, 
+            currentSpawnCount, m_maxParticles, 
+            areaMin, areaMax, baseLife, frameCounter);
 
-        CUgraphNode node;
-        cuGraphAddKernelNode(&node, graph, deps.data(), deps.size(), &desc);
-        m_graphNode = node;
-        return node;
+        return m_graphNode;
     }
 
     void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override
@@ -95,42 +73,24 @@ public:
 
         frameCounter++;
 
-        // Пересчитываем спавн с новым dt
         float spawnExact  = spawnRate * dt + fractionalSpawn;
         currentSpawnCount = static_cast<uint32_t>(spawnExact);
         fractionalSpawn   = spawnExact - currentSpawnCount;
 
-        // frame уже инкрементирован SimGraph::updateRuntimeParams — back = 1-frame%2
-        uint32_t front   = bundle.particles.frame % 2;
-        m_positionsBack  = bundle.particles.positions[1 - front];
-        m_velocitiesBack = bundle.particles.velocities[1 - front];
+        uint32_t front = bundle.particles.frame % 2;
+        CUdeviceptr positionsBack  = bundle.particles.positions[1 - front];
+        CUdeviceptr velocitiesBack = bundle.particles.velocities[1 - front];
+        CUdeviceptr compactedCount = bundle.particles.compactedCount;
 
-        uint32_t safeGridX = (m_maxParticles + 255) / 256;
+        // Используем тот же максимальный размер сетки
+        uint32_t maxGridX = (m_maxParticles + 255) / 256;
 
-        void* args[] = {
-            &m_positionsBack,
-            &m_velocitiesBack,
-            &m_compactedCount,
-            &currentSpawnCount,
-            &m_maxParticles,
-            &areaMin,
-            &areaMax,
-            &baseLife,
-            &frameCounter
-        };
-
-        // Обновляем размеры сетки на лету — без перезапекания
-        CUDA_KERNEL_NODE_PARAMS desc = {};
-        desc.func           = m_kernel;
-        desc.gridDimX       = safeGridX;
-        desc.gridDimY       = 1; desc.gridDimZ = 1;
-        desc.blockDimX      = 256;
-        desc.blockDimY      = 1; desc.blockDimZ = 1;
-        desc.sharedMemBytes = 0;
-        desc.kernelParams   = args;
-        desc.extra          = nullptr;
-
-        cuGraphExecKernelNodeSetParams(execGraph, m_graphNode, &desc);
+        m_cuda->updateGraphNode(execGraph, m_graphNode,
+            "shaders/emitter.ptx|emit_particles_kernel",
+            maxGridX, 1, 1,  256, 1, 1,  0,
+            positionsBack, velocitiesBack, compactedCount, 
+            currentSpawnCount, m_maxParticles, 
+            areaMin, areaMax, baseLife, frameCounter);
     }
 };
 

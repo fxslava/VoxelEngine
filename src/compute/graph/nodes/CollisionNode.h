@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "compute/graph/iSimNode.h"
+#include "compute/cudaManager.h"
 #include "rhi/resources/gpuTexture.h"
 #include <cuda.h>
 
@@ -7,7 +8,6 @@ namespace compute {
 
 class CollisionNode : public iSimNode {
 private:
-    CUfunction m_kernel = nullptr;
     CudaManager* m_cuda = nullptr;
 
     // Настройки коллизии
@@ -19,22 +19,18 @@ private:
     uint32_t m_count = 0;
 
     // CUDA ресурсы для текстуры
-    CUtexObject      m_texObject = 0;
-
-    CUdeviceptr m_positions = 0;
-    CUdeviceptr m_velocities = 0;
+    CUtexObject m_texObject = 0;
 
 public:
     CollisionNode() : iSimNode("HeightmapCollision") {}
-
-    ~CollisionNode() { }
+    ~CollisionNode() {}
 
     bool initialize(CudaManager* cuda) override {
         m_cuda = cuda;
-        CUmodule m_module = cuda->loadFatbin("shaders/collision.ptx");
-        if (!m_module) return false;
-        m_kernel = cuda->getKernel(m_module, "collide_heightmap_kernel");
-        return m_kernel != nullptr;
+        m_cuda->warmupCache({
+            "shaders/collision.ptx|collide_heightmap_kernel"
+        });
+        return true;
     }
 
     // Вызывается снаружи перед сборкой графа!
@@ -53,70 +49,38 @@ public:
         float dt) override
     {
         m_count = bundle.particles.count;
+        if (m_count == 0) return nullptr;
 
-        // НОВОЕ: Коллизии обрабатываются In-Place в буфере BACK (результат кинематики)
-		uint32_t front = bundle.particles.frame % 2;
-		uint32_t back = 1 - front; 
-		m_positions = bundle.particles.positions[front];
-		m_velocities = bundle.particles.velocities[front];
+        uint32_t front = bundle.particles.frame % 2;
+        CUdeviceptr positions = bundle.particles.positions[front];
+        CUdeviceptr velocities = bundle.particles.velocities[front];
 
-        void* args[] = {
-            &m_positions,
-            &m_velocities,
-            &m_texObject,
-            &m_count,
-            &m_aabbMin,
-            &m_aabbMax,
-            &m_heightScale,
-            &m_bounce,
-            &m_friction
-        };
+        uint32_t gridX = (m_count + 255) / 256;
 
-        CUDA_KERNEL_NODE_PARAMS params = {};
-        params.func         = m_kernel;
-        params.gridDimX     = (m_count + 255) / 256;
-        params.gridDimY     = 1; params.gridDimZ = 1;
-        params.blockDimX    = 256;
-        params.blockDimY    = 1; params.blockDimZ = 1;
-        params.kernelParams = args;
+        m_graphNode = m_cuda->addGraphNode(graph, deps,
+            "shaders/collision.ptx|collide_heightmap_kernel",
+            gridX, 1, 1,  256, 1, 1,  0,
+            positions, velocities, m_texObject, m_count, 
+            m_aabbMin, m_aabbMax, m_heightScale, m_bounce, m_friction);
 
-        CUgraphNode node;
-        cuGraphAddKernelNode(&node, graph, deps.data(), deps.size(), &params);
-        m_graphNode = node;
-        return node;
+        return m_graphNode;
     }
 
     void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override
     {
-        if (!m_graphNode || !execGraph) return;
+        if (!m_graphNode || !execGraph || m_count == 0) return;
 
-        // НОВОЕ: Коллизии обрабатываются In-Place в буфере BACK (результат кинематики)
-		uint32_t front = bundle.particles.frame % 2;
-		uint32_t back = 1 - front; 
-		m_positions = bundle.particles.positions[front];
-		m_velocities = bundle.particles.velocities[front];
+        uint32_t front = bundle.particles.frame % 2;
+        CUdeviceptr positions = bundle.particles.positions[front];
+        CUdeviceptr velocities = bundle.particles.velocities[front];
 
-        void* args[] = {
-            &m_positions,
-            &m_velocities,
-            &m_texObject,
-            &m_count,
-            &m_aabbMin,
-            &m_aabbMax,
-            &m_heightScale,
-            &m_bounce,
-            &m_friction
-        };
+        uint32_t gridX = (m_count + 255) / 256;
 
-        CUDA_KERNEL_NODE_PARAMS updateParams = {};
-        updateParams.func         = m_kernel;
-        updateParams.gridDimX     = (m_count + 255) / 256;
-        updateParams.gridDimY     = 1; updateParams.gridDimZ = 1;
-        updateParams.blockDimX    = 256;
-        updateParams.blockDimY    = 1; updateParams.blockDimZ = 1;
-        updateParams.kernelParams = args;
-
-        cuGraphExecKernelNodeSetParams(execGraph, m_graphNode, &updateParams);
+        m_cuda->updateGraphNode(execGraph, m_graphNode,
+            "shaders/collision.ptx|collide_heightmap_kernel",
+            gridX, 1, 1,  256, 1, 1,  0,
+            positions, velocities, m_texObject, m_count, 
+            m_aabbMin, m_aabbMax, m_heightScale, m_bounce, m_friction);
     }
 };
 

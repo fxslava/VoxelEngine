@@ -388,7 +388,7 @@ namespace core {
 
                 engine->particles->spawnCudaEmitter(
                     registry, 
-                    10000000, 
+                    1000000, 
                     spawnMin, spawnMax, 0.05f,
                     m_cudaTexObject, 
                     terrainAabbMin, terrainAabbMax, terrainScale

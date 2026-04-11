@@ -129,11 +129,6 @@ namespace compute::svo {
             grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
             selectedMinMaxSurface, gridX, gridY, gridZ, minMaxWidth, minMaxHeight, maxVoxelY, m_isActiveBuf);
         
-        // --- Expand Kernel ---
-        m_cuda->launchKernel("shaders/voxelize.ptx|analyze_expand_diagonal_kernel", 
-            grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
-            gridX, gridY, gridZ, m_isActiveBuf);
-        
         // --- Compact Kernel ---
         m_cuda->launchKernel("shaders/voxelize.ptx|analyze_compact_kernel", 
             grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
@@ -141,10 +136,10 @@ namespace compute::svo {
         
         CUDA_CHECK(cuStreamSynchronize(stream));
 
-        //cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slice");
+        cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slice");
 
         // -----------------------------------------------------------------------
-        // 3. CPU reads chunkCount and the list of chunks
+        // 3. CPU reads active states and chunk list
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 3: Reading extracted chunk list to CPU...");
 
@@ -170,17 +165,33 @@ namespace compute::svo {
         std::vector<VoxelizeChunkParams> chunks(chunkCount);
         CUDA_CHECK(cuMemcpyDtoH(chunks.data(), m_chunkListBuf, chunkCount * sizeof(VoxelizeChunkParams)));
 
+        std::vector<uint8_t> hostIsActive(totalChunks);
+        CUDA_CHECK(cuMemcpyDtoH(hostIsActive.data(), m_isActiveBuf, totalChunks * sizeof(uint8_t)));
+
         // -----------------------------------------------------------------------
-        // 4. Allocate PageHandle for each chunk and fill outDensity on the CPU
+        // 4. Update SVO Manager (Allocate Surface & Mark Solid)
         // -----------------------------------------------------------------------
-        LOG_INFO("Stage 4: Requesting memory pages from SVO Manager...");
+        LOG_INFO("Stage 4: Updating SVO Page Table...");
+        
+        // 4.1. Размечаем монолиты (Тратит 0 байт VRAM!)
+        for (uint32_t cy = 0; cy < gridY; ++cy) {
+            for (uint32_t cz = 0; cz < gridZ; ++cz) {
+                for (uint32_t cx = 0; cx < gridX; ++cx) {
+                    uint32_t idx = (cy * gridX * gridZ) + (cz * gridX) + cx;
+                    if (hostIsActive[idx] == 2) m_svo->markPageSolid(cx, cy, cz);
+					if (hostIsActive[idx] == 3) m_svo->markPageFallback(cx, cy, cz);
+                }
+            }
+        }
+
+        // 4.2. Выделяем реальную память под пограничные чанки
         for (auto& p : chunks) {
             PageHandle* page = m_svo->getPage(p.cx, p.cy, p.cz);
             if (!page) page = m_svo->allocPage(p.cx, p.cy, p.cz);
 
             if (page) {
                 p.outDensity = page->gpuData;
-                page->isDirty = true; // Immediately mark as dirty
+                page->isDirty = true;
             } else {
                 p.outDensity = 0; // OOM
             }
@@ -209,8 +220,8 @@ namespace compute::svo {
 
         CUDA_CHECK(cuStreamSynchronize(stream));
 
-		// Выведет карту мира на высоте 1136 вокселей (верхушки гор)
-    	//cuda::dumpVoxelLayerToBMP(m_svo, 1136, "world_layer_1136.bmp");
+		// Выведет карту мира на высоте 1120 вокселей (верхушки гор)
+    	cuda::dumpVoxelLayerToBMP(m_svo, 1120, "world_layer_1120.bmp");
         
         // Cleanup intermediate resources
         mipmapResult.cleanup();

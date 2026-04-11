@@ -124,6 +124,7 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/voxelizer.h src/compute/svo/voxelizer.cpp
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
+    src/compute/svo/voxelRenderManager.h src/compute/svo/voxelRenderManager.cpp
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
 )
 
@@ -154,6 +155,8 @@ set(CUDA_KERNELS
     "src/kernels/collision.cu"
     "src/kernels/voxelize.cu"
     "src/kernels/mc.cu"
+    "src/kernels/svo.cu"
+    "src/kernels/render.cu"
     "src/kernels/pyramid.cu"
     # "src/kernels/erosion.cu"
 )

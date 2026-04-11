@@ -120,10 +120,22 @@ namespace {
                     uint8_t isActive = h_buf[idx];
 
                     uint32_t outIdx = (z * gridX + x) * 3;
-                    // Сохраняем старый формат цветов (Неоновый зеленый)
-                    rgbData[outIdx + 0] = isActive ? 50  : 0; // R
-                    rgbData[outIdx + 1] = isActive ? 255 : 0; // G
-                    rgbData[outIdx + 2] = isActive ? 50  : 0; // B
+                    
+                    uint8_t r = 0, g = 0, b = 0;
+                    if (isActive == 1) {
+                        // Поверхность (Surface) - Неоновый Зеленый
+                        r = 50; g = 255; b = 50;
+                    } else if (isActive == 2) {
+                        // Монолит (Solid) - Синий
+                        r = 50; g = 50; b = 255;
+                    } else if (isActive == 3) {
+                        // Фолбак на карту высот - Красный
+                        r = 255; g = 50; b = 50;
+                    }
+
+                    rgbData[outIdx + 0] = r;
+                    rgbData[outIdx + 1] = g;
+                    rgbData[outIdx + 2] = b;
                 }
             }
 
@@ -195,6 +207,7 @@ namespace {
         // Буфер для скачивания одного чанка (32 КБ)
         std::vector<uint8_t> tempChunk(32768);
         uint32_t chunksDownloaded = 0;
+        uint32_t solidChunksInferred = 0;
 
         // Проходим по всей XZ плоскости сетки чанков
         for (uint32_t cz = 0; cz < gridZ; ++cz) {
@@ -202,26 +215,56 @@ namespace {
                 uint32_t macroIdx = (cy * gridX * gridZ) + (cz * gridX) + cx;
                 uint32_t pageIndex = hostTable[macroIdx];
 
-                // Если чанк существует (есть геометрия)
-                if (pageIndex != 0xFFFFFFFF) {
+                if (pageIndex == compute::svo::SVO_PAGE_EMPTY) {
+                    // Воздух — оставляем пиксели черными
+                    continue;
+                } 
+                else if (pageIndex == compute::svo::SVO_PAGE_SOLID) {
+                    // Монолит — заливаем весь срез чанка белым цветом (без скачивания с GPU)
+                    solidChunksInferred++;
+                    for (uint32_t lz = 0; lz < 32; ++lz) {
+                        for (uint32_t lx = 0; lx < 32; ++lx) {
+                            uint32_t globalX = cx * 32 + lx;
+                            uint32_t globalZ = cz * 32 + lz;
+                            uint32_t imgIdx = (globalZ * width + globalX) * 3;
+
+                            rgbData[imgIdx + 0] = 255;
+                            rgbData[imgIdx + 1] = 255;
+                            rgbData[imgIdx + 2] = 255;
+                        }
+                    }
+                }
+                else if (pageIndex == compute::svo::SVO_PAGE_FALLBACK) {
+                    // Фолбак на карту высот - заливаем светлозеленым цветом
+                    solidChunksInferred++;
+                    for (uint32_t lz = 0; lz < 32; ++lz) {
+                        for (uint32_t lx = 0; lx < 32; ++lx) {
+                            uint32_t globalX = cx * 32 + lx;
+                            uint32_t globalZ = cz * 32 + lz;
+                            uint32_t imgIdx = (globalZ * width + globalX) * 3;
+
+                            rgbData[imgIdx + 0] = 127;
+                            rgbData[imgIdx + 1] = 255;
+                            rgbData[imgIdx + 2] = 127;
+                        }
+                    }
+                }
+                else {
+                    // Поверхность — скачиваем чанк и читаем конкретную плотность
                     CUdeviceptr chunkPtr = voxelPool + pageIndex * 32768;
                     
-                    // Скачиваем этот чанк в оперативную память
                     if (cuMemcpyDtoH(tempChunk.data(), chunkPtr, 32768) == CUDA_SUCCESS) {
                         chunksDownloaded++;
 
-                        // Копируем слой `ly` из чанка в финальную картинку
                         for (uint32_t lz = 0; lz < 32; ++lz) {
                             for (uint32_t lx = 0; lx < 32; ++lx) {
                                 // Раскладка SVO чанка: [ly][lz][lx]
                                 uint8_t val = tempChunk[(ly * 1024) + (lz * 32) + lx];
                                 
-                                // Глобальные координаты в итоговой картинке
                                 uint32_t globalX = cx * 32 + lx;
                                 uint32_t globalZ = cz * 32 + lz;
                                 uint32_t imgIdx = (globalZ * width + globalX) * 3;
 
-                                // Окрашиваем пиксель (от черного до белого в зависимости от плотности)
                                 rgbData[imgIdx + 0] = val; // R
                                 rgbData[imgIdx + 1] = val; // G
                                 rgbData[imgIdx + 2] = val; // B
@@ -234,7 +277,8 @@ namespace {
 
         saveBMP(filename, width, depth, rgbData);
         std::cout << "[Debug] Saved SVO layer " << voxelY << " to " << filename 
-                  << " (" << width << "x" << depth << "). Chunks processed: " << chunksDownloaded << "\n";
+                  << " (" << width << "x" << depth << "). Surface chunks downloaded: " << chunksDownloaded 
+                  << ", Solid chunks inferred: " << solidChunksInferred << "\n";
     }
 
 } // namespace cuda

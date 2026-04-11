@@ -12,6 +12,10 @@ namespace compute::svo {
 
 	class MeshBuilder;
 
+	static constexpr uint32_t SVO_PAGE_EMPTY    = 0xFFFFFFFF; // Воздух
+    static constexpr uint32_t SVO_PAGE_SOLID    = 0xFFFFFFFE; // Монолит
+    static constexpr uint32_t SVO_PAGE_FALLBACK = 0xFFFFFFFD; // Фолбак на карту высот
+
 	static constexpr uint32_t SVO_PAGE_DIM    = 32;
 	static constexpr uint32_t SVO_PAGE_VOXELS = SVO_PAGE_DIM * SVO_PAGE_DIM * SVO_PAGE_DIM; // 32768
 	static constexpr uint32_t SVO_PAGE_BYTES  = SVO_PAGE_VOXELS * sizeof(uint8_t);          // 32768
@@ -66,6 +70,9 @@ namespace compute::svo {
 
 	    PageHandle* allocPage(int32_t cx, int32_t cy, int32_t cz);
 	    PageHandle* getPage(int32_t cx, int32_t cy, int32_t cz);
+
+		void markPageSolid(int32_t cx, int32_t cy, int32_t cz) const;
+		void markPageFallback(int32_t cx, int32_t cy, int32_t cz) const;
 
         // --- Управление памятью GPU ---
         // Быстрое копирование всей таблицы целиком (идеально для первичной генерации мира)

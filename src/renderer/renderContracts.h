@@ -46,4 +46,28 @@ namespace renderer {
         uint32_t pointLightsBufferIdx; // Индекс StructuredBuffer'а в Bindless куче
         uint32_t pointLightCount;      // Сколько ламп в кадре
     };
+
+    // --- !!! Это новые контракты от CUDA которые нужно учесть в globalRootSignature
+
+    // Строго совпадает с D3D12_DRAW_INDEXED_INSTANCED_ARGUMENTS
+    struct DrawIndirectArgs {
+        uint32_t IndexCountPerInstance;
+        uint32_t InstanceCount;         // <-- Сюда CUDA будет делать atomicAdd
+        uint32_t StartIndexLocation;
+        int32_t  BaseVertexLocation;
+        uint32_t StartInstanceLocation;
+    };
+
+    // 4 байта на инстанс патча карты высот
+    struct alignas(4) TileInstance {
+        uint32_t packedXZ; // [16 бит X] [16 бит Z]
+    };
+
+    // 4 байта на инстанс вокселя-оболочки
+    struct alignas(4) ShellInstance {
+        uint16_t x;
+        uint16_t y;
+        uint16_t z;
+        uint16_t color565; // RGB565 цвет вокселя (пока белый: 0xFFFF)
+    };
 }

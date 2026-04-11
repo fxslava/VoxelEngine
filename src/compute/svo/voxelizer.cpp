@@ -141,6 +141,8 @@ namespace compute::svo {
         
         CUDA_CHECK(cuStreamSynchronize(stream));
 
+        //cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slice");
+
         // -----------------------------------------------------------------------
         // 3. CPU reads chunkCount and the list of chunks
         // -----------------------------------------------------------------------
@@ -187,6 +189,7 @@ namespace compute::svo {
         // -----------------------------------------------------------------------
         // 5. Upload the updated list back to the GPU
         // -----------------------------------------------------------------------
+        m_svo->flushTableToGPU(stream);
         CUDA_CHECK(cuMemcpyHtoDAsync(m_chunkListBuf, chunks.data(), chunkCount * sizeof(VoxelizeChunkParams), stream));
 
         // -----------------------------------------------------------------------
@@ -205,6 +208,9 @@ namespace compute::svo {
         );
 
         CUDA_CHECK(cuStreamSynchronize(stream));
+
+		// Выведет карту мира на высоте 1136 вокселей (верхушки гор)
+    	//cuda::dumpVoxelLayerToBMP(m_svo, 1136, "world_layer_1136.bmp");
         
         // Cleanup intermediate resources
         mipmapResult.cleanup();

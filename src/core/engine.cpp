@@ -63,7 +63,7 @@ namespace core {
         assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
 
         // Вызываем где-то в TestScene::init или внутри инициализации движка
-        svoManager.initialize(&cuda, 16384); // 10000 страниц под SVO
+        svoManager.initialize(&cuda, 16384, 256, 40, 256); // 10000 страниц под SVO
         //svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
         voxelizer.initialize(&cuda, &svoManager, 256 * 256 * 128);
 

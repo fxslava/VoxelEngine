@@ -5,41 +5,51 @@
 #include <cstdint>
 #include <unordered_map>
 #include <mutex>
+#include <vector>
 #include <memory>
 
 namespace compute::svo {
 
-	// Forward declaration — полный include в svoManager.cpp
 	class MeshBuilder;
 
-	static constexpr uint32_t SVO_PAGE_DIM   = 32;
+	static constexpr uint32_t SVO_PAGE_DIM    = 32;
 	static constexpr uint32_t SVO_PAGE_VOXELS = SVO_PAGE_DIM * SVO_PAGE_DIM * SVO_PAGE_DIM; // 32768
-	static constexpr uint32_t SVO_PAGE_BYTES  = SVO_PAGE_VOXELS * sizeof(uint8_t);           // 32768
+	static constexpr uint32_t SVO_PAGE_BYTES  = SVO_PAGE_VOXELS * sizeof(uint8_t);          // 32768
 
-	// Дескриптор одной SVO-страницы 32×32×32.
-	// gpuData указывает на uint8_t[32768] в пуле — плотность (0=пусто, 255=полный воксель).
-	// Раскладка: [Y][Z][X] — горизонтальные слои лежат contiguously (оптимально для GPU).
-	// Адрес вокселя (x, y, z): gpuData + y * 1024 + z * 32 + x.
+    // Команда для точечного обновления таблицы страниц
+    struct PageUpdateCmd {
+        uint32_t macroIdx;
+        uint32_t pageIndex;
+    };
+
 	struct PageHandle {
 	    CUdeviceptr gpuData = 0;
 	    int32_t     cx = 0, cy = 0, cz = 0;
 	    bool        isDirty = false;
 	};
 
-	// Менеджер разреженных SVO-страниц.
-	// Используется bump-аллокатор (как CudaParticlePool) — страницы не освобождаются поштучно.
-	// Поддерживает многопоточный доступ через mutex.
 	class SvoManager {
 	private:
-	    CUdeviceptr m_pool     = 0;
-	    size_t      m_head     = 0;
-	    size_t      m_capacity = 0;
-		uint32_t    m_maxPages = 128 * 128;
+        CudaManager* m_cuda    = nullptr;
+	    CUdeviceptr  m_pool    = 0;
+	    size_t       m_head    = 0;
+	    size_t       m_capacity = 0;
+		uint32_t     m_maxPages = 128 * 128;
+
+        // --- Indirection Table (Гибридный подход) ---
+        uint32_t* m_hostPageTable   = nullptr; // Pinned memory (Shadow copy)
+        CUdeviceptr m_devicePageTable = 0;       // GPU memory
+        uint32_t    m_gridX = 0, m_gridY = 0, m_gridZ = 0;
+        size_t      m_tableSizeBytes  = 0;
+
+        // --- Очередь команд для инкрементальных обновлений ---
+        std::vector<PageUpdateCmd> m_updateQueue;
+        CUdeviceptr m_deviceUpdateQueue = 0;
+        uint32_t    m_maxUpdates = 16384; // Лимит команд за кадр
 
 	    std::unordered_map<uint64_t, PageHandle> m_pages;
 	    mutable std::mutex m_mutex;
 
-	    // 21 бит на ось, знаковые координаты маскируются в uint21
 	    static uint64_t encodeKey(int32_t cx, int32_t cy, int32_t cz) {
 	        return ((uint64_t)(cx & 0x1FFFFF))
 	             | ((uint64_t)(cy & 0x1FFFFF) << 21)
@@ -47,53 +57,42 @@ namespace compute::svo {
 	    }
 
 	public:
-		SvoManager();  // <--- ДОБАВИТЬ ЭТО
-	    ~SvoManager(); // <--- ДОБАВИТЬ ЭТО
+		SvoManager();
+	    ~SvoManager();
 
-	    // Выделяет пул на maxPages страниц и инициализирует все нулями.
-	    bool initialize(CudaManager* cuda, uint32_t maxPages);
+	    // Инициализация пула и таблицы страниц с заданными размерами макро-сетки
+	    bool initialize(CudaManager* cuda, uint32_t maxPages, uint32_t gridX, uint32_t gridY, uint32_t gridZ);
 	    void destroy();
 
-	    // Выделяет новую страницу. Возвращает nullptr если пул переполнен или страница уже есть.
 	    PageHandle* allocPage(int32_t cx, int32_t cy, int32_t cz);
-
-	    // Возвращает существующую страницу или nullptr.
 	    PageHandle* getPage(int32_t cx, int32_t cy, int32_t cz);
 
+        // --- Управление памятью GPU ---
+        // Быстрое копирование всей таблицы целиком (идеально для первичной генерации мира)
+        void flushTableToGPU(CUstream stream);
+        
+        // Точечное применение очереди изменений (идеально для разрушаемости/стриминга)
+        void flushUpdatesToGPU(CUstream stream);
+
+        CUdeviceptr getPageTable() const { return m_devicePageTable; }
+        CUdeviceptr getVoxelPool() const { return m_pool; }
+
 		uint32_t getMaxPages() const { return m_maxPages; }
-
 	    bool pageExists(int32_t cx, int32_t cy, int32_t cz) const;
+	    uint32_t pageCount() const;
 
-	    uint32_t pageCount() const {
-	        std::lock_guard<std::mutex> lk(m_mutex);
-	        return static_cast<uint32_t>(m_pages.size());
-	    }
+		// Геттеры для отладки
+        uint32_t getGridX() const { return m_gridX; }
+        uint32_t getGridY() const { return m_gridY; }
+        uint32_t getGridZ() const { return m_gridZ; }
+        const uint32_t* getHostPageTable() const { return m_hostPageTable; }
 
 	    // -----------------------------------------------------------------------
-	    // Marching Cubes pipeline
+	    // Marching Cubes pipeline (Без изменений)
 	    // -----------------------------------------------------------------------
-
-	    // Инициализирует MeshBuilder. Вызывается один раз после initialize().
-	    // maxChunks         — максимум dirty-страниц за один generateMesh()
-	    // maxVertsPerChunk  — бюджет вершин на чанк
-	    bool initializeMeshBuilder(
-	        CudaManager* cuda,
-	        uint32_t     maxChunks         = 256,
-	        uint32_t     maxVertsPerChunk  = 98304,
-	        uint32_t     maxIndicesPerChunk = 98304
-	    );
-
-	    // Собирает все dirty-страницы, запускает MC pipeline, сбрасывает isDirty.
-	    // voxelSize — мировые единицы на воксель.
-	    // Возвращает false если нет dirty-страниц или pipeline завершился с ошибкой.
-	    // Предназначен для периодического вызова из update().
+	    bool initializeMeshBuilder(CudaManager* cuda, uint32_t maxChunks = 256, uint32_t maxVertsPerChunk = 98304, uint32_t maxIndicesPerChunk = 98304);
 	    bool generateMesh(float voxelSize);
-
-	    // Повторный запуск последнего построенного графа генерации меша.
-	    // Нет-оп если граф ещё не построен.
 	    void relaunched();
-
-	    // Результат последнего generateMesh() — GPU-буферы вершин и индексов.
 	    const MeshResult& getMeshResult() const { return m_lastMeshResult; }
 
 	private:

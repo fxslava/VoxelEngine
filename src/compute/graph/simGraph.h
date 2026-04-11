@@ -1,10 +1,12 @@
 #pragma once
 #include "compute/graph/iSimNode.h"
+#include "compute/cudaHelper.h" // Подключаем наш новый обработчик ошибок
+#include "core/logger.h"        // Подключаем spdlog
 #include <vector>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
-#include <iostream>
+#include <string>
 #include <cuda.h>
 
 namespace compute {
@@ -26,16 +28,6 @@ namespace compute {
 
         // Топологический порядок для updateRuntimeParams (заполняется при bake)
         std::vector<iSimNode*> sortedNodes;
-
-        void logCudaError(CUresult res, const char* contextMsg) {
-            const char* errName = nullptr;
-            const char* errStr  = nullptr;
-            cuGetErrorName(res, &errName);
-            cuGetErrorString(res, &errStr);
-            std::cerr << "[SimGraph Error] " << contextMsg << ": "
-                      << (errName ? errName : "Unknown") << " - "
-                      << (errStr  ? errStr  : "No details") << std::endl;
-        }
 
         // Топологическая сортировка (Kahn's algorithm).
         // Возвращает false при обнаружении цикла.
@@ -92,7 +84,7 @@ namespace compute {
             auto node = std::make_unique<T>(std::forward<Args>(args)...);
 
             if (!node->initialize(cudaManager)) {
-                std::cerr << "[SimGraph] Failed to initialize node: " << node->getName() << "\n";
+                LOG_ERROR("[SimGraph] Failed to initialize node: {}", node->getName());
                 return nullptr;
             }
 
@@ -108,18 +100,14 @@ namespace compute {
         }
 
         bool bake(float dt) {
-            if (executableGraph) { cuGraphExecDestroy(executableGraph); executableGraph = nullptr; }
-            if (currentGraph)    { cuGraphDestroy(currentGraph);        currentGraph    = nullptr; }
+            if (executableGraph) { CUDA_CHECK(cuGraphExecDestroy(executableGraph)); executableGraph = nullptr; }
+            if (currentGraph)    { CUDA_CHECK(cuGraphDestroy(currentGraph));        currentGraph    = nullptr; }
 
-            CUresult res = cuGraphCreate(&currentGraph, 0);
-            if (res != CUDA_SUCCESS) {
-                logCudaError(res, "Failed to create CUgraph");
-                return false;
-            }
+            CUDA_CHECK(cuGraphCreate(&currentGraph, 0));
 
             // Топологическая сортировка для определения порядка построения
             if (!topologicalSort(sortedNodes)) {
-                std::cerr << "[SimGraph] Dependency cycle detected in graph '" << graphName << "'!\n";
+                LOG_ERROR("[SimGraph] Dependency cycle detected in graph '{}'!", graphName);
                 return false;
             }
 
@@ -143,33 +131,36 @@ namespace compute {
                     builtNodes[node] = graphNode;
             }
 
-            res = cuGraphInstantiate(&executableGraph, currentGraph, 0);
-            if (res != CUDA_SUCCESS) {
-                logCudaError(res, "Failed to instantiate executable graph");
-                return false;
-            }
+            // Инстанцируем исполняемый граф
+            CUDA_CHECK(cuGraphInstantiate(&executableGraph, currentGraph, 0));
 
+            LOG_INFO("[SimGraph] Graph '{}' baked successfully with {} nodes.", graphName, sortedNodes.size());
             return true;
         }
 
         void launch(CUstream stream) {
-            if (executableGraph)
-                cuGraphLaunch(executableGraph, stream);
+            if (executableGraph) {
+                CUDA_CHECK(cuGraphLaunch(executableGraph, stream));
+            }
         }
 
         void updateRuntimeParams(float dt) {
             if (!executableGraph) return;
+            
             m_bundle.particles.frame++;
-            for (auto* node : sortedNodes)
+            
+            for (auto* node : sortedNodes) {
                 node->updateRuntimeParams(executableGraph, m_bundle, dt);
+            }
         }
 
         void destroy() {
-            if (executableGraph) { cuGraphExecDestroy(executableGraph); executableGraph = nullptr; }
-            if (currentGraph)    { cuGraphDestroy(currentGraph);        currentGraph    = nullptr; }
+            if (executableGraph) { CUDA_CHECK(cuGraphExecDestroy(executableGraph)); executableGraph = nullptr; }
+            if (currentGraph)    { CUDA_CHECK(cuGraphDestroy(currentGraph));        currentGraph    = nullptr; }
             nodes.clear();
             dependencyMap.clear();
             sortedNodes.clear();
+            LOG_INFO("[SimGraph] Graph '{}' destroyed.", graphName);
         }
     };
 

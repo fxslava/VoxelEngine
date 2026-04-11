@@ -52,21 +52,27 @@ namespace rhi {
         return *this;
     }
 
-    rootSignatureBuilder& rootSignatureBuilder::addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t numDescriptors, uint32_t baseShaderRegister, uint32_t registerSpace) {
-        if (tableParameters.empty()) {
-            throw std::runtime_error("Call beginDescriptorTable() before adding ranges.");
-        }
+    rootSignatureBuilder& rootSignatureBuilder::addDescriptorRange(
+	    D3D12_DESCRIPTOR_RANGE_TYPE type, 
+	    uint32_t numDescriptors, 
+	    uint32_t baseShaderRegister, 
+	    uint32_t registerSpace,
+	    uint32_t offsetInDescriptorsFromTableStart) 
+	{
+	    if (tableParameters.empty()) {
+	        throw std::runtime_error("Call beginDescriptorTable() before adding ranges.");
+	    }
 
-        D3D12_DESCRIPTOR_RANGE range = {};
-        range.RangeType = type;
-        range.NumDescriptors = numDescriptors;
-        range.BaseShaderRegister = baseShaderRegister;
-        range.RegisterSpace = registerSpace;
-        range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+	    D3D12_DESCRIPTOR_RANGE range = {};
+	    range.RangeType = type;
+	    range.NumDescriptors = numDescriptors;
+	    range.BaseShaderRegister = baseShaderRegister;
+	    range.RegisterSpace = registerSpace;
+	    range.OffsetInDescriptorsFromTableStart = offsetInDescriptorsFromTableStart;
 
-        tableParameters.back().ranges.push_back(range);
-        return *this;
-    }
+	    tableParameters.back().ranges.push_back(range);
+	    return *this;
+	}
 
     rootSignatureBuilder& rootSignatureBuilder::endDescriptorTable() {
         // Just syntactic sugar for readability in the fluent API

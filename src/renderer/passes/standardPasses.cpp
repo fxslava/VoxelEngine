@@ -192,8 +192,8 @@ namespace renderer {
                 lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
 
                 // Биндим и рисуем полноэкранный треугольник!
-                ctx.bindSceneData(cmdList, lightData); 
-                cmdList.drawInstanced(3, 1, 0, 0); 
+                ctx.bindLightingData(cmdList, lightData);
+				cmdList.drawInstanced(3, 1, 0, 0);
             }
         );
     }

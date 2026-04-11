@@ -133,11 +133,8 @@ namespace rhi {
 
         D3D12_GPU_DESCRIPTOR_HANDLE heapStart = device->getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
 
-        // Слот 3: t0, space0 (Отсюда шейдер будет читать bindlessSRVs)
-        commandList->SetComputeRootDescriptorTable(3, heapStart);
-        
-        // Слот 6: u0, space0 (Сюда шейдер будет писать bindlessUAVs)
-        commandList->SetComputeRootDescriptorTable(6, heapStart);
+        commandList->SetComputeRootDescriptorTable(4, heapStart);
+        commandList->SetComputeRootDescriptorTable(5, heapStart);
 
         uint32_t srcWidth = texture->getWidth();
         uint32_t srcHeight = texture->getHeight();

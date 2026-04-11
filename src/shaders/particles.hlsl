@@ -3,14 +3,13 @@
 struct VSOutput {
     float4 pos : SV_POSITION;
     float2 uv : TEXCOORD0;
-    float life : TEXCOORD1; 
+    float life : TEXCOORD1;
 };
 
 static const float2 quadOffsets[6] = {
     float2(-1.0, -1.0), float2(-1.0,  1.0), float2( 1.0, -1.0),
     float2( 1.0, -1.0), float2(-1.0,  1.0), float2( 1.0,  1.0)
 };
-
 static const float2 quadUVs[6] = {
     float2(0.0, 1.0), float2(0.0, 0.0), float2(1.0, 1.0),
     float2(1.0, 1.0), float2(0.0, 0.0), float2(1.0, 0.0)
@@ -19,19 +18,19 @@ static const float2 quadUVs[6] = {
 VSOutput VSMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
     VSOutput output;
     
-    // Бинго! Теперь мы используем ID инстанса для смещения по буферу
+    // Bingo! Now we use instance ID for buffer offset
     uint particleID = instanceID + chunkId;
     
-    // А vertexID всегда будет от 0 до 5, так что % 6 больше не нужен
-    uint vertexInQuad = vertexID; 
-
-    // Читаем из сырого буфера по глобальному индексу vbIdx
+    // vertexID will always be 0 to 5, so % 6 is no longer needed
+    uint vertexInQuad = vertexID;
+    
+    // Read from raw buffer using global index vbIdx
     float4 particleData = ParticleBuffers[vbIdx][particleID];
     
     float3 worldPos = particleData.xyz;
     float life = particleData.w; 
 
-    // Коллапсируем мертвые частицы
+    // Collapse dead particles
     if (life <= 0.0) {
         output.pos = float4(0, 0, 0, 0);
         output.uv = float2(0, 0);
@@ -39,20 +38,18 @@ VSOutput VSMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
         return output;
     }
 
-    // Биллбординг (глобальная матрица view)
+    // Billboarding (global view matrix)
     float3 cameraRight = float3(view[0][0], view[1][0], view[2][0]);
     float3 cameraUp    = float3(view[0][1], view[1][1], view[2][1]);
 
-    // Распаковываем размер из extraData
+    // Unpack size from extraData
     float particleSize = asfloat(extraData);
-    
     float2 offset = quadOffsets[vertexInQuad] * particleSize;
     worldPos += cameraRight * offset.x + cameraUp * offset.y;
-
-    // Матрицы view и proj напрямую
+    
+    // Direct view and proj matrices
     float4 viewPos = mul(float4(worldPos, 1.0), view);
     output.pos = mul(viewPos, proj);
-    
     output.uv = quadUVs[vertexInQuad];
     output.life = life;
 

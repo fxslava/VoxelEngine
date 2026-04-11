@@ -32,7 +32,13 @@ namespace rhi {
         // Level 1: Persistent (Descriptor Tables pointing to heaps)
         // Note: Call beginDescriptorTable(), add ranges, then endDescriptorTable()
         rootSignatureBuilder& beginDescriptorTable(D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_ALL);
-        rootSignatureBuilder& addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t numDescriptors, uint32_t baseShaderRegister, uint32_t registerSpace = 0);
+        rootSignatureBuilder& addDescriptorRange(
+		    D3D12_DESCRIPTOR_RANGE_TYPE type, 
+		    uint32_t numDescriptors, 
+		    uint32_t baseShaderRegister, 
+		    uint32_t registerSpace = 0,
+		    uint32_t offsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+		);
         rootSignatureBuilder& endDescriptorTable();
 
         rootSignatureBuilder& addStaticSampler(const D3D12_STATIC_SAMPLER_DESC& samplerDesc);

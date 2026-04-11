@@ -39,6 +39,16 @@ namespace renderer {
             cmdList.bindGraphicsSceneData(alloc.gpuAddress);
         }
 
+        template<typename T>
+		inline void bindLightingData(rhi::d3d12CommandList& cmdList, const T& data) const {
+		    auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);
+		    memcpy(alloc.cpuAddress, &data, sizeof(T));
+		    cmdList.getGraphicsCommandList()->SetGraphicsRootConstantBufferView(
+		        (UINT)rhi::GlobalRootSignatureSlot::LightingDataCBV, 
+		        alloc.resource->GetGPUVirtualAddress() + alloc.offset
+		    );
+		}
+
         inline void bindMaterial(rhi::d3d12CommandList& cmdList, const core::MaterialComponent& material) const {
             if (material.getSize() > 0) {
                 uint32_t alignedSize = (material.getSize() + 255) & ~255;

@@ -16,47 +16,48 @@ namespace rhi {
         sCache.clear();
     }
 
-    void PipelineManager::buildGlobalRootSignature() {
-        globalRootSignature = rootSignatureBuilder()
-            .setFlags(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
-            
-            // Слот 0: b0 (Push Constants)
-            .addConstants(4, 0, 0, D3D12_SHADER_VISIBILITY_ALL) 
-            
-            // Слот 1: b1 (SceneData)
-            .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) 
+	void PipelineManager::buildGlobalRootSignature() {
+	    globalRootSignature = rootSignatureBuilder()
+	        .setFlags(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
+	        
+	        .addConstants(4, 0, 0, D3D12_SHADER_VISIBILITY_ALL)       // b0
+	        .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) // b1
+	        .addConstantBufferView(2, 0, D3D12_SHADER_VISIBILITY_ALL) // b2
+	        .addConstantBufferView(3, 0, D3D12_SHADER_VISIBILITY_ALL) // b3
 
-            // Слот 2: b2 (MaterialData)
-            .addConstantBufferView(2, 0, D3D12_SHADER_VISIBILITY_ALL)
-            
-            // Слот 3: t0, space0 (Textures)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0) 
-            .endDescriptorTable()
-            
-            // Слот 4: t0, space1 (Bindless Vertices)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1) 
-            .endDescriptorTable()
-            
-            // Слот 5: t0, space2 (Bindless Indices)
-            .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-                .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 2) 
-            .endDescriptorTable()
-            
-            // Слот 6: u0, space0 (Compute UAVs)
+	        // СЛОТ 4: ЕДИНАЯ ТАБЛИЦА SRV
+	        // МАГИЯ ЗДЕСЬ: Передаем 0 в качестве 5-го аргумента (offset)!
 	        .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
-	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0)
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0, 0) // space0
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0) // space1
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 2, 0) // space2
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 3, 0) // space3
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 4, 0) // space4
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 5, 0) // space5
 	        .endDescriptorTable()
-            
-            .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{
-                D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-                0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
-                0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL
-            })
-            .build(device);
-    }
+	        
+	        // СЛОТ 5: ЕДИНАЯ ТАБЛИЦА UAV
+	        .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0, 0) // space0
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 1, 0) // space1
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 2, 0) // space2
+	        .endDescriptorTable()
+	        
+	        // --- Static Samplers ---
+	        .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{
+	            D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+	            D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+	            0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+	            0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL
+	        })
+	        .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{ // Ваш texSampler (s1)
+	            D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+	            D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+	            0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+	            0.0f, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_ALL
+	        })
+	        .build(device);
+	}
 
     ID3D12PipelineState* PipelineManager::getComputePSO(const std::string& psoName, const ShaderDesc& csDesc) {
         if (ID3D12PipelineState* cached = pCache.get(psoName)) return cached;

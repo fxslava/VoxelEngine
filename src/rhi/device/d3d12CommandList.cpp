@@ -67,20 +67,16 @@ namespace rhi {
     }
 
     void d3d12CommandList::bindGraphicsBindlessHeaps(ID3D12DescriptorHeap* heap) {
-        auto heapStart = heap->GetGPUDescriptorHandleForHeapStart();
-        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::TexturesSRV, heapStart);
-        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::VerticesSRV, heapStart);
-        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::IndicesSRV, heapStart);
-        commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::ComputeUAV, heapStart);
-    }
+	    auto heapStart = heap->GetGPUDescriptorHandleForHeapStart();
+	    commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::BindlessSRV, heapStart);
+	    commandList->SetGraphicsRootDescriptorTable((UINT)GlobalRootSignatureSlot::BindlessUAV, heapStart);
+	}
 
-    void d3d12CommandList::bindComputeBindlessHeaps(ID3D12DescriptorHeap* heap) {
-        auto heapStart = heap->GetGPUDescriptorHandleForHeapStart();
-        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::TexturesSRV, heapStart);
-        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::VerticesSRV, heapStart);
-        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::IndicesSRV, heapStart);
-        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::ComputeUAV, heapStart);
-    }
+	void d3d12CommandList::bindComputeBindlessHeaps(ID3D12DescriptorHeap* heap) {
+	    auto heapStart = heap->GetGPUDescriptorHandleForHeapStart();
+	    commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::BindlessSRV, heapStart);
+	    commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::BindlessUAV, heapStart);
+	}
 
     void d3d12CommandList::bindGraphicsSceneData(D3D12_GPU_VIRTUAL_ADDRESS cbvAddress) {
         commandList->SetGraphicsRootConstantBufferView((UINT)GlobalRootSignatureSlot::SceneDataCBV, cbvAddress);

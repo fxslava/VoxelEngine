@@ -10,6 +10,45 @@ static bool SafeCuInit() {
     }
 }
 
+CUfunction CudaManager::resolveKernel(compute::KernelID id) {
+    // БЫСТРЫЙ ПУТЬ: Ядро уже загружено (O(1) поиск по числу)
+    auto it = m_kernels.find(id.hash);
+    if (it != m_kernels.end()) {
+        return it->second;
+    }
+
+    // МЕДЛЕННЫЙ ПУТЬ: Промах кэша. Нужно распарсить строку и загрузить.
+    std::string fullPath(id.fullPath);
+    size_t delimiterPos = fullPath.find('|'); // Ищем наш разделитель
+    
+    if (delimiterPos == std::string::npos) {
+        LOG_ERROR("Invalid KernelID format: '{}'. Expected 'module.ptx|kernel_name'", fullPath);
+        return nullptr;
+    }
+
+    std::string modulePath = fullPath.substr(0, delimiterPos);
+    std::string kernelName = fullPath.substr(delimiterPos + 1);
+
+    // Загружаем модуль (этот метод тоже имеет кэш, так что файл дважды не прочитается)
+    CUmodule module = loadFatbin(modulePath);
+    if (!module) return nullptr;
+
+    CUfunction kernel = nullptr;
+    CUresult res = cuModuleGetFunction(&kernel, module, kernelName.c_str());
+    if (res != CUDA_SUCCESS) {
+        const char* errName;
+        cuGetErrorName(res, &errName);
+        LOG_ERROR("Failed to find kernel '{}' in module '{}' (Error: {})", kernelName, modulePath, (errName ? errName : "Unknown"));
+        return nullptr;
+    }
+
+    // Сохраняем в кэш для будущих вызовов
+    m_kernels[id.hash] = kernel;
+    LOG_INFO("Lazy-loaded and cached kernel: {}", fullPath);
+
+    return kernel;
+}
+
 bool CudaManager::initialize() {
     if (!SafeCuInit()) {
         LOG_WARN("CUDA Initialization failed. nvcuda.dll not found or unsupported GPU.");

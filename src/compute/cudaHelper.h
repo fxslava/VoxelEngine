@@ -4,6 +4,19 @@
 
 namespace compute {
 
+    constexpr uint64_t hashString(const char* str, uint64_t hash = 14695981039346656037ull) {
+        return *str ? hashString(str + 1, (hash ^ static_cast<uint64_t>(*str)) * 1099511628211ull) : hash;
+    }
+
+    struct KernelID {
+        uint64_t hash;
+        const char* fullPath;
+
+        template <size_t N>
+        constexpr KernelID(const char (&str)[N]) 
+            : hash(hashString(str)), fullPath(str) {}
+    };
+
     inline void checkCudaError(CUresult err, const char* file, int line, const char* call) {
         if (err != CUDA_SUCCESS) {
             const char* errName = nullptr;

@@ -1,7 +1,7 @@
 #include "compute/svo/voxelizer.h"
 #include "compute/cuda/pyramidBuilder.h"
 #include "compute/debug/dumpIntermediateBuffers.h"
-#include "compute/cudaHelper.h" // <--- Наш новый обработчик ошибок и логгер
+#include "compute/cudaHelper.h" 
 #include "core/dxHelper.h"
 #include <thread>
 #include <vector>
@@ -12,9 +12,9 @@
 
 namespace compute::svo {
     // ---------------------------------------------------------------------------
-    // Внутренняя структура для обмена ChunkParams между GPU и CPU.
-    // Дублирует ChunkParams из voxelize.cu — без зависимости от .cu файла.
-    // Должна совпадать с VoxelizeChunkParams побайтово.
+    // Internal structure to exchange ChunkParams between GPU and CPU.
+    // Duplicates ChunkParams from voxelize.cu — without depending on the .cu file.
+    // Must match VoxelizeChunkParams byte-for-byte.
     // ---------------------------------------------------------------------------
     static_assert(sizeof(VoxelizeChunkParams) == 16,
         "VoxelizeChunkParams layout mismatch — check voxelizeContracts.h");
@@ -26,32 +26,15 @@ namespace compute::svo {
 
         LOG_INFO("Initializing Voxelizer (maxChunks: {})", maxChunks);
 
-        // Load voxelize module
-        m_module = cuda->loadFatbin("shaders/voxelize.ptx");
-        if (!m_module) {
-            LOG_ERROR("Failed to load voxelize.ptx");
-            return false;
-        }
+        // 1. Warm up the kernel cache (loads .ptx files and caches CUfunctions)
+        m_cuda->warmupCache({
+            "shaders/voxelize.ptx|analyze_mark_kernel",
+            "shaders/voxelize.ptx|analyze_expand_diagonal_kernel",
+            "shaders/voxelize.ptx|analyze_compact_kernel",
+            "shaders/voxelize.ptx|voxelize_chunk_kernel"
+        });
 
-        m_pyramidModule = cuda->loadFatbin("shaders/pyramid.ptx");
-        if (!m_pyramidModule) {
-            LOG_ERROR("Failed to load pyramid.ptx");
-            return false;
-        }
-
-        m_analyzeMarkKernel    = cuda->getKernel(m_module, "analyze_mark_kernel");
-        m_analyzeExpandKernel  = cuda->getKernel(m_module, "analyze_expand_diagonal_kernel");
-        m_analyzeCompactKernel = cuda->getKernel(m_module, "analyze_compact_kernel");
-        m_voxelizeKernel       = cuda->getKernel(m_module, "voxelize_chunk_kernel");
-
-        if (!m_analyzeMarkKernel || !m_analyzeExpandKernel ||
-            !m_analyzeCompactKernel || !m_voxelizeKernel)
-        {
-            LOG_ERROR("Failed to find one or more kernels in voxelize.ptx");
-            return false;
-        }
-
-        // Scratch buffers: isActive выровнен до кратного 4 (для atomicOr в expand)
+        // Scratch buffers: isActive aligned to a multiple of 4 (for potential atomic ops)
         size_t isActiveSize = ((size_t)maxChunks + 3u) & ~3u;
         CUDA_CHECK(cuMemAlloc(&m_isActiveBuf,   isActiveSize));
         CUDA_CHECK(cuMemAlloc(&m_chunkCountBuf, sizeof(uint32_t)));
@@ -66,7 +49,6 @@ namespace compute::svo {
         if (m_isActiveBuf)   { CUDA_CHECK(cuMemFree(m_isActiveBuf));   m_isActiveBuf   = 0; }
         if (m_chunkCountBuf) { CUDA_CHECK(cuMemFree(m_chunkCountBuf)); m_chunkCountBuf = 0; }
         if (m_chunkListBuf)  { CUDA_CHECK(cuMemFree(m_chunkListBuf));  m_chunkListBuf  = 0; }
-        m_module = nullptr;
     }
 
     void Voxelizer::voxelizeHeightmap(
@@ -86,7 +68,7 @@ namespace compute::svo {
     {
         LOG_INFO("--- Starting Heightmap Voxelization ---");
 
-        // Worker thread: нужно явно установить CUDA-контекст
+        // Worker thread: must explicitly set the CUDA context
         CUDA_CHECK(cuCtxSetCurrent(m_cuda->getContext()));
         CUstream stream = m_cuda->getAsyncStream();
 
@@ -94,21 +76,23 @@ namespace compute::svo {
         // 0. Build conservative min/max mipmap pyramid from heightmap
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 0: Building combined Height/Curvature pyramid (Scale: 500.0)...");
-        auto mipmapResult = buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, m_pyramidModule, stream, cuda::PyramidType::CombinedHeightCurvature, 500.0f);
+        // Note: pyramidBuilder still expects a CUmodule, so we load it here from cache
+        CUmodule pyramidModule = m_cuda->loadFatbin("shaders/pyramid.ptx");
+        auto mipmapResult = buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, pyramidModule, stream, cuda::PyramidType::CombinedHeightCurvature, 500.0f);
 
         // -----------------------------------------------------------------------
-        // 1. Calculate 3D chunk grid based purely on voxel/texel sizes
+        // 1. Calculate discrete 3D chunk grid
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 1: Calculating discrete 3D chunk grid...");
         
-        // Размер одного вокселя в метрах (по X и Z)
+        // Size of one voxel in meters (along X and Z)
         float voxelSize = (opts.worldMaxX - opts.worldMinX) / (float)opts.heightmapWidth;
         
-        // Сколько всего вокселей поместится в высоту нашего мира
+        // Total number of voxels that fit in the height of our world
         float worldHeight = opts.worldMaxY - opts.worldMinY;
         float maxVoxelY = worldHeight / voxelSize;
 
-        // Размеры сетки в чанках (каждый чанк = 32x32x32 вокселя)
+        // Grid dimensions in chunks (each chunk = 32x32x32 voxels)
         uint32_t gridX = (opts.heightmapWidth + 31) / 32;
         uint32_t gridZ = (opts.heightmapHeight + 31) / 32;
         uint32_t gridY = (uint32_t)ceilf(maxVoxelY / 32.0f);
@@ -129,8 +113,8 @@ namespace compute::svo {
         LOG_INFO("Stage 2: Launching Analyze phase (Mark, Expand, Compact)...");
 
         size_t isActiveSizeBytes = ((size_t)totalChunks + 3u) & ~3u;
-        CUDA_CHECK(cuMemsetD8(m_isActiveBuf, 0, isActiveSizeBytes));
-        CUDA_CHECK(cuMemsetD32(m_chunkCountBuf, 0, 1));
+        CUDA_CHECK(cuMemsetD8Async(m_isActiveBuf, 0, isActiveSizeBytes, stream));
+        CUDA_CHECK(cuMemsetD32Async(m_chunkCountBuf, 0, 1, stream));
 
         DirectX::XMINT3 block3d(8, 8, 8);
         DirectX::XMINT3 grid3d((gridX + 7)/8, (gridY + 7)/8, (gridZ + 7)/8);
@@ -141,30 +125,24 @@ namespace compute::svo {
         uint32_t minMaxHeight = mipmapResult.heights[mipLevel];
 
         // --- Mark Kernel ---
-        m_cuda->launchKernel(m_analyzeMarkKernel, 
+        m_cuda->launchKernel("shaders/voxelize.ptx|analyze_mark_kernel", 
             grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
             selectedMinMaxSurface, gridX, gridY, gridZ, minMaxWidth, minMaxHeight, maxVoxelY, m_isActiveBuf);
         
-        CUDA_CHECK(cuStreamSynchronize(stream));
-
         // --- Expand Kernel ---
-        m_cuda->launchKernel(m_analyzeExpandKernel, 
+        m_cuda->launchKernel("shaders/voxelize.ptx|analyze_expand_diagonal_kernel", 
             grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
             gridX, gridY, gridZ, m_isActiveBuf);
         
-        CUDA_CHECK(cuStreamSynchronize(stream));
-
         // --- Compact Kernel ---
-        m_cuda->launchKernel(m_analyzeCompactKernel, 
+        m_cuda->launchKernel("shaders/voxelize.ptx|analyze_compact_kernel", 
             grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
             gridX, gridY, gridZ, m_isActiveBuf, m_chunkCountBuf, m_chunkListBuf, m_maxChunks);
         
         CUDA_CHECK(cuStreamSynchronize(stream));
 
-        cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slize");
-
         // -----------------------------------------------------------------------
-        // 3. CPU читает chunkCount и список чанков
+        // 3. CPU reads chunkCount and the list of chunks
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 3: Reading extracted chunk list to CPU...");
 
@@ -173,12 +151,14 @@ namespace compute::svo {
 
         if (chunkCount == 0) {
             LOG_INFO("No active geometry found in heightmap. Voxelization aborted gracefully.");
+            mipmapResult.cleanup();
             if (onComplete) onComplete();
             return;
         }
 
         if (chunkCount > m_svo->getMaxPages()) {
             LOG_ERROR("Active chunk count ({}) exceeds maximum SVO pages ({}).", chunkCount, m_svo->getMaxPages());
+            mipmapResult.cleanup();
             if (onComplete) onComplete();
             return;
         }
@@ -189,7 +169,7 @@ namespace compute::svo {
         CUDA_CHECK(cuMemcpyDtoH(chunks.data(), m_chunkListBuf, chunkCount * sizeof(VoxelizeChunkParams)));
 
         // -----------------------------------------------------------------------
-        // 4. Выделяем PageHandle для каждого чанка и заполняем outDensity на CPU
+        // 4. Allocate PageHandle for each chunk and fill outDensity on the CPU
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 4: Requesting memory pages from SVO Manager...");
         for (auto& p : chunks) {
@@ -198,25 +178,25 @@ namespace compute::svo {
 
             if (page) {
                 p.outDensity = page->gpuData;
-                page->isDirty = true; // Сразу помечаем как dirty
+                page->isDirty = true; // Immediately mark as dirty
             } else {
                 p.outDensity = 0; // OOM
             }
         }
 
         // -----------------------------------------------------------------------
-        // 5. Загружаем обновленный список обратно в GPU
+        // 5. Upload the updated list back to the GPU
         // -----------------------------------------------------------------------
         CUDA_CHECK(cuMemcpyHtoDAsync(m_chunkListBuf, chunks.data(), chunkCount * sizeof(VoxelizeChunkParams), stream));
 
         // -----------------------------------------------------------------------
-        // 6. Запускаем вокселизацию ОДНИМ вызовом ядра!
+        // 6. Launch voxelization with a SINGLE kernel call!
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 5: Launching massively parallel voxelization kernel...");
         
-        // gridX = chunkCount (каждый блок берет один чанк)
-        // blockX = 32, blockY = 32 (каждый поток берет одну колонку в чанке)
-        m_cuda->launchKernel(m_voxelizeKernel, 
+        // gridX = chunkCount (each block handles one chunk)
+        // blockX = 32, blockY = 32 (each thread handles one column in the chunk)
+        m_cuda->launchKernel("shaders/voxelize.ptx|voxelize_chunk_kernel", 
             chunkCount, 1, 1,    // Grid
             32, 32, 1,           // Block
             stream,              // Stream
@@ -226,6 +206,9 @@ namespace compute::svo {
 
         CUDA_CHECK(cuStreamSynchronize(stream));
         
+        // Cleanup intermediate resources
+        mipmapResult.cleanup();
+
         LOG_INFO("--- Voxelization successfully completed ---");
         if (onComplete) onComplete();
     }

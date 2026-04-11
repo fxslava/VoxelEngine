@@ -11,25 +11,25 @@ namespace compute::svo {
 struct VoxelizeOptions {
     float    worldMinX, worldMinY, worldMinZ;
     float    worldMaxX, worldMaxY, worldMaxZ;
-    uint32_t heightmapWidth = 1024;          // размер текстуры высотной карты (NEW)
-    uint32_t heightmapHeight = 1024;         // размер текстуры высотной карты (NEW)
+    uint32_t heightmapWidth = 1024;          // Heightmap texture size
+    uint32_t heightmapHeight = 1024;         // Heightmap texture size
 };
 
-// Фабрика-вокселизатор: строит SVO-страницы из карты высот.
+// Voxelizer factory: builds SVO pages from a heightmap.
 //
-// Порядок работы:
-//   1. Аналитические ядра (analyze_mark → analyze_expand_diagonal → analyze_compact)
-//      определяют список активных чанков с учётом diagonal gap prevention.
-//   2. CPU читает chunkCount, выделяет PageHandle через SvoManager.
-//   3. Динамически строится CUgraph: N нод вокселизации (параллельно) + EmptyBarrier.
-//   4. Graph запускается, синхронизируется, callback вызывается из worker thread.
+// Workflow:
+//   1. Analytical kernels (analyze_mark → analyze_expand_diagonal → analyze_compact)
+//      determine the list of active chunks considering diagonal gap prevention.
+//   2. CPU reads chunkCount and allocates PageHandles via SvoManager.
+//   3. Uploads the updated chunk list (with density pointers) back to the GPU.
+//   4. A single, massively parallel kernel is launched to voxelize all chunks at once.
 class Voxelizer {
 public:
     bool initialize(CudaManager* cuda, SvoManager* svo, uint32_t maxChunks);
     void destroy();
 
-    // Асинхронный запуск — std::thread().detach(), как в AssetManager.
-    // onComplete вызывается из worker thread после cuStreamSynchronize.
+    // Asynchronous launch — std::thread().detach(), similar to AssetManager.
+    // onComplete is called from the worker thread after cuStreamSynchronize.
     void voxelizeHeightmap(
         CUtexObject                   heightmapTex,
         const VoxelizeOptions&        opts,
@@ -44,17 +44,10 @@ private:
     );
 
     CudaManager* m_cuda = nullptr;
-    SvoManager*  m_svo  = nullptr;
-    CUmodule     m_module = nullptr;        // voxelize.ptx
-    CUmodule     m_pyramidModule = nullptr; // pyramid.ptx
+    SvoManager* m_svo  = nullptr;
 
-    CUfunction m_analyzeMarkKernel    = nullptr;
-    CUfunction m_analyzeExpandKernel  = nullptr;
-    CUfunction m_analyzeCompactKernel = nullptr;
-    CUfunction m_voxelizeKernel       = nullptr;
-
-    // Scratch-буферы (выделяются один раз в initialize)
-    CUdeviceptr m_isActiveBuf    = 0; // uint8_t[maxChunks], pad до 4-байтовой границы
+    // Scratch buffers (allocated once in initialize)
+    CUdeviceptr m_isActiveBuf    = 0; // uint8_t[maxChunks], padded to 4-byte boundary
     CUdeviceptr m_chunkCountBuf  = 0; // uint32_t
     CUdeviceptr m_chunkListBuf   = 0; // VoxelizeChunkParams[maxChunks]
 

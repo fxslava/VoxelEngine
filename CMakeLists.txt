@@ -112,7 +112,6 @@ set(SOURCE_COMPUTE
     src/compute/graph/nodes/ExtractionNode.h
     src/compute/graph/nodes/KinematicsNode.h
     src/compute/graph/nodes/CollisionNode.h
-    src/compute/graph/nodes/VoxelizationNode.h
     src/compute/graph/nodes/MarchingCubesNode.h
     src/compute/svo/svoManager.h src/compute/svo/svoManager.cpp
     src/compute/svo/voxelizer.h src/compute/svo/voxelizer.cpp

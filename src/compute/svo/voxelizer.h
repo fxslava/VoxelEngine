@@ -43,11 +43,6 @@ private:
         std::function<void()>  onComplete
     );
 
-    void buildAndLaunchGraph(
-        const std::vector<VoxelizeChunkParams>& chunks,
-        CUtexObject                              tex
-    );
-
     CudaManager* m_cuda = nullptr;
     SvoManager*  m_svo  = nullptr;
     CUmodule     m_module = nullptr;        // voxelize.ptx

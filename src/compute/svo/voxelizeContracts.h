@@ -4,25 +4,17 @@
 
 namespace compute::svo {
 
-// Параметры вокселизации одного чанка 32×32×32.
-// Генерируется аналитическим ядром, хранится в GPU-буфере, читается на CPU,
-// затем используется для формирования динамического CUgraph.
-struct VoxelizeChunkParams {
-    float       worldMinX;      // мировые координаты AABB чанка по XZ
-    float       worldMinY;
-    float       worldMinZ;
-    float       worldSizeX;     // размер чанка в мировых единицах по X
-    float       worldSizeZ;
-    float       texScaleX;      // world → UV: u = worldX * texScaleX
-    float       texScaleZ;
-    float       heightmapMaxY;  // масштаб высоты карты
-    float       chunkMinY;      // Y-начало чанка в мировых единицах
-    float       chunkSizeY;     // Y-размер чанка в мировых единицах
-    CUdeviceptr outDensity;     // PageHandle::gpuData (uint8_t[32768]), заполняется CPU перед launch
-    int32_t     cx, cy, cz;     // координаты страницы для SvoManager
-    uint32_t    pad_;
+// Параметры вокселизации одного чанка.
+// Идеальный размер 16 байт (128 бит). Загружается одной нативной инструкцией GPU!
+struct alignas(16) VoxelizeChunkParams {
+    uint16_t cx;         // 2 байта
+    uint16_t cy;         // 2 байта
+    uint16_t cz;         // 2 байта
+    uint16_t _pad;       // 2 байта (добили первую половину до 8 байт)
+    
+    uint64_t outDensity; // 8 байт (указатель)
 };
 
-static_assert(sizeof(VoxelizeChunkParams) == 64, "VoxelizeChunkParams must be 64 bytes");
+static_assert(sizeof(VoxelizeChunkParams) == 16, "VoxelizeChunkParams must be exactly 16 bytes (128-bit)");
 
 } // namespace compute::svo

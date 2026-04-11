@@ -1,6 +1,5 @@
 #include "compute/svo/voxelizer.h"
 #include "compute/cuda/pyramidBuilder.h"
-#include "compute/graph/nodes/VoxelizationNode.h"
 #include "compute/debug/dumpIntermediateBuffers.h"
 #include "compute/cudaHelper.h" // <--- Наш новый обработчик ошибок и логгер
 #include "core/dxHelper.h"
@@ -17,7 +16,7 @@ namespace compute::svo {
     // Дублирует ChunkParams из voxelize.cu — без зависимости от .cu файла.
     // Должна совпадать с VoxelizeChunkParams побайтово.
     // ---------------------------------------------------------------------------
-    static_assert(sizeof(VoxelizeChunkParams) == 64,
+    static_assert(sizeof(VoxelizeChunkParams) == 16,
         "VoxelizeChunkParams layout mismatch — check voxelizeContracts.h");
 
     bool Voxelizer::initialize(CudaManager* cuda, SvoManager* svo, uint32_t maxChunks) {
@@ -98,137 +97,77 @@ namespace compute::svo {
         auto mipmapResult = buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, m_pyramidModule, stream, cuda::PyramidType::CombinedHeightCurvature, 500.0f);
 
         // -----------------------------------------------------------------------
-        // 1. Calculate 3D chunk grid based on voxel size
+        // 1. Calculate 3D chunk grid based purely on voxel/texel sizes
         // -----------------------------------------------------------------------
-        LOG_INFO("Stage 1: Calculating 3D chunk grid boundaries...");
-        float chunkWorldSize = 32.0f * (opts.worldMaxX - opts.worldMinX) / opts.heightmapWidth;
+        LOG_INFO("Stage 1: Calculating discrete 3D chunk grid...");
+        
+        // Размер одного вокселя в метрах (по X и Z)
+        float voxelSize = (opts.worldMaxX - opts.worldMinX) / (float)opts.heightmapWidth;
+        
+        // Сколько всего вокселей поместится в высоту нашего мира
+        float worldHeight = opts.worldMaxY - opts.worldMinY;
+        float maxVoxelY = worldHeight / voxelSize;
 
-        int32_t cx_min = static_cast<int32_t>(floor((opts.worldMinX) / chunkWorldSize));
-        int32_t cy_min = static_cast<int32_t>(floor((opts.worldMinY) / chunkWorldSize));
-        int32_t cz_min = static_cast<int32_t>(floor((opts.worldMinZ) / chunkWorldSize));
-        int32_t cx_max = static_cast<int32_t>(ceil((opts.worldMaxX) / chunkWorldSize));
-        int32_t cy_max = static_cast<int32_t>(ceil((opts.worldMaxY) / chunkWorldSize));
-        int32_t cz_max = static_cast<int32_t>(ceil((opts.worldMaxZ) / chunkWorldSize));
-
-        uint32_t gridX = cx_max - cx_min;
-        uint32_t gridY = cy_max - cy_min;
-        uint32_t gridZ = cz_max - cz_min;
+        // Размеры сетки в чанках (каждый чанк = 32x32x32 вокселя)
+        uint32_t gridX = (opts.heightmapWidth + 31) / 32;
+        uint32_t gridZ = (opts.heightmapHeight + 31) / 32;
+        uint32_t gridY = (uint32_t)ceilf(maxVoxelY / 32.0f);
 
         uint32_t totalChunks = gridX * gridY * gridZ;
-        LOG_INFO("Grid dimensions: {}x{}x{} (Total chunks evaluated: {})", gridX, gridY, gridZ, totalChunks);
+        LOG_INFO("Discrete Grid: {}x{}x{} (Total: {}). MaxVoxelY: {:.1f}", gridX, gridY, gridZ, totalChunks, maxVoxelY);
 
-        // Safety check
         if (totalChunks > m_maxChunks) {
-            LOG_CRITICAL("OOM! totalChunks ({}) exceeds maxChunks ({}). Aborting voxelization.", totalChunks, m_maxChunks);
+            LOG_CRITICAL("OOM! totalChunks ({}) exceeds maxChunks ({}).", totalChunks, m_maxChunks);
             mipmapResult.cleanup();
             if (onComplete) onComplete();
-            return; // ПРЕРЫВАЕМ РАБОТУ, ИНАЧЕ БУДЕТ КРАШ GPU
+            return;
         }
 
         // -----------------------------------------------------------------------
-        // 2. Analyze phase — 3D analyze_mark_kernel
+        // 2. Analyze phase
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 2: Launching Analyze phase (Mark, Expand, Compact)...");
+
         size_t isActiveSizeBytes = ((size_t)totalChunks + 3u) & ~3u;
         CUDA_CHECK(cuMemsetD8(m_isActiveBuf, 0, isActiveSizeBytes));
         CUDA_CHECK(cuMemsetD32(m_chunkCountBuf, 0, 1));
 
-        DirectX::XMINT3 block3d(8, 8, 8);  // 64 threads per block
-        DirectX::XMINT3 grid3d(
-            (gridX + block3d.x - 1) / block3d.x,
-            (gridY + block3d.y - 1) / block3d.y,
-            (gridZ + block3d.z - 1) / block3d.z
-        );
+        DirectX::XMINT3 block3d(8, 8, 8);
+        DirectX::XMINT3 grid3d((gridX + 7)/8, (gridY + 7)/8, (gridZ + 7)/8);
 
-        // --- Вычисляем нужный уровень мипмапы на CPU с проверкой границ ---
-        if (mipmapResult.numLevels == 0) {
-            LOG_ERROR("MinMax mipmap has 0 levels. Aborting voxelization.");
-            if (onComplete) onComplete();
-            return;
-        }
-
-        // Select appropriate mipmap level (clamped to valid range)
         uint32_t mipLevel = std::max(0u, std::min(5u, mipmapResult.numLevels - 1u));
-
-        if (mipLevel >= mipmapResult.surfaces.size()) {
-            LOG_WARN("Requested mipmap level {} is out of range [0, {}). Using level 0.", mipLevel, mipmapResult.surfaces.size());
-            mipLevel = 0;
-        }
-
         CUsurfObject selectedMinMaxSurface = mipmapResult.surfaces[mipLevel];
         uint32_t minMaxWidth = mipmapResult.widths[mipLevel];
         uint32_t minMaxHeight = mipmapResult.heights[mipLevel];
-        LOG_INFO("Selected conservative mipmap level: {} ({}x{})", mipLevel, minMaxWidth, minMaxHeight);
 
-        // --- analyze_mark_kernel with mipmap ---
-        {
-            void* args[] = {
-                &selectedMinMaxSurface, 
-                &opts.worldMinY,
-                &opts.worldMaxY,
-                &chunkWorldSize,
-                &minMaxWidth, &minMaxHeight,
-                &gridX, &gridY, &gridZ,
-                &cx_min, &cy_min, &cz_min,
-                &cx_max, &cy_max, &cz_max,
-                &m_isActiveBuf
-            };
-            CUDA_CHECK(cuLaunchKernel(m_analyzeMarkKernel,
-                grid3d.x, grid3d.y, grid3d.z,
-                block3d.x, block3d.y, block3d.z,
-                0, stream, args, nullptr));
-        }
+        // --- Mark Kernel ---
+        m_cuda->launchKernel(m_analyzeMarkKernel, 
+            grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
+            selectedMinMaxSurface, gridX, gridY, gridZ, minMaxWidth, minMaxHeight, maxVoxelY, m_isActiveBuf);
+        
         CUDA_CHECK(cuStreamSynchronize(stream));
 
-        // --- analyze_expand_diagonal_kernel (3D version) ---
-        {
-            void* args[] = {
-                &gridX, &gridY, &gridZ,
-                &m_isActiveBuf
-            };
-            
-            CUDA_CHECK(cuLaunchKernel(m_analyzeExpandKernel,
-                grid3d.x, grid3d.y, grid3d.z,
-                block3d.x, block3d.y, block3d.z,
-                0, stream, args, nullptr));
-        }
+        // --- Expand Kernel ---
+        m_cuda->launchKernel(m_analyzeExpandKernel, 
+            grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
+            gridX, gridY, gridZ, m_isActiveBuf);
+        
         CUDA_CHECK(cuStreamSynchronize(stream));
 
-        // --- analyze_compact_kernel (3D version) ---
-        {
-            void* args[] = {
-                &gridX, &gridY, &gridZ,
-                &opts.worldMinX, &opts.worldMinY, &opts.worldMinZ,
-                &chunkWorldSize,
-                &opts.worldMaxY,  
-                &opts.heightmapWidth, &opts.heightmapHeight,
-                &cx_min, &cy_min, &cz_min,
-                &m_isActiveBuf,
-                &m_chunkCountBuf,
-                &m_chunkListBuf,
-                &m_maxChunks
-            };
-            CUDA_CHECK(cuLaunchKernel(m_analyzeCompactKernel,
-                grid3d.x, grid3d.y, grid3d.z,
-                block3d.x, block3d.y, block3d.z,
-                0, stream, args, nullptr));
-        }
+        // --- Compact Kernel ---
+        m_cuda->launchKernel(m_analyzeCompactKernel, 
+            grid3d.x, grid3d.y, grid3d.z, block3d.x, block3d.y, block3d.z, stream,
+            gridX, gridY, gridZ, m_isActiveBuf, m_chunkCountBuf, m_chunkListBuf, m_maxChunks);
+        
+        CUDA_CHECK(cuStreamSynchronize(stream));
 
-        // Проверяем статус потока перед тем как идти дальше
-        CUresult res = cuStreamSynchronize(stream);
-        if (res != CUDA_SUCCESS) {
-            CUDA_CHECK(res); // Прогоняем через макрос для красивого лога
-            LOG_CRITICAL("Analyze phase failed during synchronization. Aborting.");
-            mipmapResult.cleanup();
-            if (onComplete) onComplete();
-            return;
-        }
-        mipmapResult.cleanup();
+        cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slize");
 
         // -----------------------------------------------------------------------
         // 3. CPU читает chunkCount и список чанков
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 3: Reading extracted chunk list to CPU...");
+
         uint32_t chunkCount = 0;
         CUDA_CHECK(cuMemcpyDtoH(&chunkCount, m_chunkCountBuf, sizeof(uint32_t)));
 
@@ -250,83 +189,44 @@ namespace compute::svo {
         CUDA_CHECK(cuMemcpyDtoH(chunks.data(), m_chunkListBuf, chunkCount * sizeof(VoxelizeChunkParams)));
 
         // -----------------------------------------------------------------------
-        // 4. Выделяем PageHandle для каждого чанка и заполняем outDensity
+        // 4. Выделяем PageHandle для каждого чанка и заполняем outDensity на CPU
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 4: Requesting memory pages from SVO Manager...");
         for (auto& p : chunks) {
             PageHandle* page = m_svo->getPage(p.cx, p.cy, p.cz);
-            if (!page)
-                page = m_svo->allocPage(p.cx, p.cy, p.cz);
+            if (!page) page = m_svo->allocPage(p.cx, p.cy, p.cz);
 
-            if (page)
+            if (page) {
                 p.outDensity = page->gpuData;
-            else
-                p.outDensity = 0; // OOM — пропускаем
+                page->isDirty = true; // Сразу помечаем как dirty
+            } else {
+                p.outDensity = 0; // OOM
+            }
         }
 
         // -----------------------------------------------------------------------
-        // 5. Динамически строим CUgraph: N нод вокселизации + EmptyBarrier
+        // 5. Загружаем обновленный список обратно в GPU
         // -----------------------------------------------------------------------
-        LOG_INFO("Stage 5: Building and Executing dynamic CUgraph...");
-        buildAndLaunchGraph(chunks, tex);
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_chunkListBuf, chunks.data(), chunkCount * sizeof(VoxelizeChunkParams), stream));
 
         // -----------------------------------------------------------------------
-        // 6. Помечаем страницы как dirty
+        // 6. Запускаем вокселизацию ОДНИМ вызовом ядра!
         // -----------------------------------------------------------------------
-        LOG_INFO("Stage 6: Updating dirty flags in SVO...");
-        for (auto& p : chunks) {
-            PageHandle* page = m_svo->getPage(p.cx, p.cy, p.cz);
-            if (page) page->isDirty = true;
-        }
+        LOG_INFO("Stage 5: Launching massively parallel voxelization kernel...");
+        
+        // gridX = chunkCount (каждый блок берет один чанк)
+        // blockX = 32, blockY = 32 (каждый поток берет одну колонку в чанке)
+        m_cuda->launchKernel(m_voxelizeKernel, 
+            chunkCount, 1, 1,    // Grid
+            32, 32, 1,           // Block
+            stream,              // Stream
+            tex, opts.heightmapWidth, opts.heightmapHeight, maxVoxelY, 
+            m_chunkListBuf, chunkCount
+        );
 
+        CUDA_CHECK(cuStreamSynchronize(stream));
+        
         LOG_INFO("--- Voxelization successfully completed ---");
         if (onComplete) onComplete();
     }
-
-    void Voxelizer::buildAndLaunchGraph(
-        const std::vector<VoxelizeChunkParams>& chunks,
-        CUtexObject                              tex)
-    {
-        CUstream stream = m_cuda->getAsyncStream();
-
-        CUgraph graph = nullptr;
-        CUDA_CHECK(cuGraphCreate(&graph, 0));
-
-        // Создаём по одной ноде на чанк — все параллельны
-        std::vector<CUgraphNode>               allVoxelNodes;
-        std::vector<compute::VoxelizationNode> nodes(chunks.size());
-        allVoxelNodes.reserve(chunks.size());
-
-        for (size_t i = 0; i < chunks.size(); ++i) {
-            auto& chunk = chunks[i];
-            if (!chunk.outDensity) continue; // OOM — пропускаем
-
-            nodes[i].setKernelDirect(m_voxelizeKernel);
-            nodes[i].setHeightmapTexture(tex);
-
-            CUgraphNode node = nodes[i].buildStandaloneNode(graph, {}, chunk);
-            if (node) allVoxelNodes.push_back(node);
-        }
-
-        // EmptyBarrier — точка синхронизации для будущих графов компрессии.
-        CUgraphNode barrierNode = nullptr;
-        if (!allVoxelNodes.empty()) {
-            CUDA_CHECK(cuGraphAddEmptyNode(&barrierNode, graph,
-                allVoxelNodes.data(), allVoxelNodes.size()));
-        }
-
-        CUgraphExec execGraph = nullptr;
-        CUresult res = cuGraphInstantiate(&execGraph, graph, 0);
-        if (res != CUDA_SUCCESS) {
-            CUDA_CHECK(res); // Логируем детали ошибки
-            LOG_ERROR("cuGraphInstantiate failed. Cannot launch voxelization graph.");
-        } else {
-            CUDA_CHECK(cuGraphLaunch(execGraph, stream));
-            CUDA_CHECK(cuStreamSynchronize(stream));
-            CUDA_CHECK(cuGraphExecDestroy(execGraph));
-        }
-
-        CUDA_CHECK(cuGraphDestroy(graph));
-    }
-
 } // namespace compute::svo

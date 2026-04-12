@@ -5,13 +5,18 @@
 #include "assets/AssetManager.h"
 #include "rhi/device/graphicsSettings.h"
 
+namespace compute::render
+{
+	class VoxelRenderManager;
+}
+
 namespace core {
     class iRenderer {
     public:
         virtual ~iRenderer() = default;
 
         virtual void initialize(HWND hwnd, const rhi::graphicsSettings& settings) = 0;
-        virtual void initializePipelines(core::AssetManager* assetManager) = 0;
+        virtual void initializePipelines(core::AssetManager* assetManager, compute::render::VoxelRenderManager* vManager) = 0;
         virtual void destroy() = 0;
 
         virtual void beginFrame() = 0;

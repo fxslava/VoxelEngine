@@ -34,6 +34,7 @@ namespace rhi {
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 3, 0) // space3
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 4, 0) // space4
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 5, 0) // space5
+				.addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 6, 0)
 	        .endDescriptorTable()
 	        
 	        // СЛОТ 5: ЕДИНАЯ ТАБЛИЦА UAV

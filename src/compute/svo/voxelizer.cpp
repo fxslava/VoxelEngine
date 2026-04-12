@@ -136,7 +136,7 @@ namespace compute::svo {
         
         CUDA_CHECK(cuStreamSynchronize(stream));
 
-        cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slice");
+        //cuda::dumpIsActiveToBMPSlices(m_isActiveBuf, gridX, gridY, gridZ, "slice");
 
         // -----------------------------------------------------------------------
         // 3. CPU reads active states and chunk list
@@ -221,7 +221,7 @@ namespace compute::svo {
         CUDA_CHECK(cuStreamSynchronize(stream));
 
 		// Выведет карту мира на высоте 1120 вокселей (верхушки гор)
-    	cuda::dumpVoxelLayerToBMP(m_svo, 1120, "world_layer_1120.bmp");
+    	//cuda::dumpVoxelLayerToBMP(m_svo, 1120, "world_layer_1120.bmp");
         
         // Cleanup intermediate resources
         mipmapResult.cleanup();

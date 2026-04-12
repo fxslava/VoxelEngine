@@ -16,7 +16,7 @@ namespace renderer {
     public:
         virtual ~iRenderPipeline() = default;
 
-        virtual void buildPipeline() = 0;
+        virtual void buildPipeline(compute::render::VoxelRenderManager* vManager) = 0;
 
         virtual void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
             for (auto& pass : passes) {

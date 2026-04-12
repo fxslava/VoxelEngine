@@ -91,6 +91,7 @@ set(SOURCE_RENDERER_PASSES
     src/renderer/passes/renderContext.h src/renderer/passes/hybridPipeline.h
     src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
     src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
+    src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
 )
 
 set(SOURCE_RENDERER_CORE

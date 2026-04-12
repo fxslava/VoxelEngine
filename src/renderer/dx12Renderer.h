@@ -59,7 +59,7 @@ namespace renderer {
 
     public:
         void initialize(HWND hwnd, const rhi::graphicsSettings& settings) override;
-        void initializePipelines(core::AssetManager* assetManager) override;
+        void initializePipelines(core::AssetManager* assetManager, compute::render::VoxelRenderManager* vManager) override;
         void destroy() override;
 
         rhi::graphicsDevice* getDevice() { return &device; }

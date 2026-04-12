@@ -10,6 +10,7 @@
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"
 #include "renderer/passes/hybridPipeline.h"
+#include "compute/svo/voxelRenderManager.h"
 
 static core::DebugVariable g_showImgui("r_showImgui", true, "Toggle ImGui visibility");
 
@@ -73,13 +74,13 @@ namespace renderer {
         device.flush();
     }
 
-    void dx12Renderer::initializePipelines(core::AssetManager* assetManager) {
+    void dx12Renderer::initializePipelines(core::AssetManager* assetManager, compute::render::VoxelRenderManager* vManager) {
         pipelineManager.initialize(device.getNativeDevice(), assetManager);
 
         stager.initialize(&device, &pipelineManager);
 
         activePipeline = std::make_unique<HybridPipeline>();
-        activePipeline->buildPipeline();
+        activePipeline->buildPipeline(vManager);
         activePipeline->initialize(&device, pipelineManager.getGlobalRootSignature(), &pipelineManager);
 
         device.flush();

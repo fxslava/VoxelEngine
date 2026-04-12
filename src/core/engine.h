@@ -5,6 +5,7 @@
 #include "assets/assetManager.h"
 #include "compute/cudaManager.h"
 #include "compute/simulationEngine.h"
+#include "compute/svo/voxelRenderManager.h"
 #include "renderer/materials/materialManager.h"
 #include "scene/iScene.h"
 #include "input/inputManager.h"
@@ -26,6 +27,8 @@ namespace core {
 
         compute::svo::SvoManager svoManager;
         compute::svo::Voxelizer voxelizer;
+        compute::render::VoxelRenderManager voxelRenderer;
+
 
         DebugUI debugUI;
         rhi::graphicsSettings currentSettings;

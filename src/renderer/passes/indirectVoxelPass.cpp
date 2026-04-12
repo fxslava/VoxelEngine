@@ -6,7 +6,12 @@
 
 namespace renderer {
 
-    IndirectVoxelPass::IndirectVoxelPass() : iRenderPass("IndirectVoxelPass") {}
+    IndirectVoxelPass::IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer) : iRenderPass("IndirectVoxelPass"), voxelManager(voxelRenderer) {}
+
+    bool IndirectVoxelPass::isEnabled() const {
+        // Пасс активен ТОЛЬКО если менеджер существует и данные сгенерированы
+        return voxelManager != nullptr && voxelManager->isDataReady();
+    }
 
     void IndirectVoxelPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         rootSignature = globalRS;
@@ -30,8 +35,8 @@ namespace renderer {
 
         // 2. Строим Command Signature, который ожидает D3D12_DRAW_INDEXED_ARGUMENTS
         commandSignature = rhi::commandSignatureBuilder()
-            .addDrawIndexedInstanced() 
-            .build(device->getNativeDevice());
+		    .addDrawInstanced() 
+		    .build(device->getNativeDevice());
 
         LOG_INFO("IndirectVoxelPass initialized successfully.");
     }
@@ -51,8 +56,14 @@ namespace renderer {
         graph.addPass<VoxelData>("Render_Voxel_Shells",
             [&](rgBuilder& builder, VoxelData& data) {
                 // 1. Получаем буферы от VoxelRenderManager
-                data.shellArgs = builder.getBuffer("ShellIndirectArgs");
-                data.shellInstances = builder.getBuffer("ShellInstances");
+                rhi::gpuBuffer* shellArgsBuf = voxelManager->getDxShellArgs();
+	            rhi::gpuBuffer* shellInstBuf = voxelManager->getDxShellInstances();
+
+	            data.shellArgs = builder.importResource(
+	                "ShellIndirectArgs", shellArgsBuf, shellArgsBuf->getState());
+	                
+	            data.shellInstances = builder.importResource(
+	                "ShellInstances", shellInstBuf, shellInstBuf->getState());
 
                 // 2. Получаем G-Buffer
                 data.albedo = builder.getTexture("GBuffer_Albedo");
@@ -90,7 +101,7 @@ namespace renderer {
 
                 // Передаем Bindless-индекс массива ShellInstance через Push Constants
                 PushConstants constants = {};
-                constants.vbIdx = rgCtx.getSrvIndex(data.shellInstances);
+                constants.vbIdx = voxelManager->getShellSrvIndex();
                 constants.chunkId = 0; // Смещение 0
                 cmdList.pushGraphicsConstants(constants);
 

@@ -9,6 +9,8 @@
 #include "core/debugRegistry.h"
 #include <memory>
 
+#include "compute/debug/dumpIntermediateBuffers.h"
+
 // --- ПЕРЕМЕННЫЕ ДЛЯ КУБА ---
 static core::DebugVariable g_rotationSpeed("r_rotSpeed", 0.01f, "Speed of cube rotation");
 static core::DebugVariable g_enableRotation("r_enableRotation", true, "Toggle cube animation");
@@ -349,7 +351,13 @@ namespace core {
 			        engine->voxelizer->voxelizeHeightmap(m_cudaTexObject, opts, [this]() {
 			            std::cout << "[Scene] Voxelization complete! Generating Mesh...\n";
 			            // По завершении вокселизации можно сразу сгенерировать меш (Marching Cubes)
-			            engine->svoManager->generateMesh(1.0f); // 1.0f - размер вокселя
+			            //engine->svoManager->generateMesh(1.0f); // 1.0f - размер вокселя
+                        engine->voxelRenderer->extractRenderData(engine->cuda->getAsyncStream());
+
+                        CUDA_CHECK(cuStreamSynchronize(engine->cuda->getAsyncStream()));
+
+                        // Дамп 500 вокселей, чтобы не засорять файл
+						//cuda::dumpRenderInstancesToCSV(engine->voxelRenderer, "world_dump");
 			        });
 			    }
 

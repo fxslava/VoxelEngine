@@ -1,5 +1,10 @@
 #pragma once
 
+namespace compute::render
+{
+	class VoxelRenderManager;
+}
+
 namespace rhi {
     class graphicsDevice;
     class PipelineManager;
@@ -38,6 +43,7 @@ namespace core {
         ParticleSystemManager* particles = nullptr;
         compute::svo::SvoManager* svoManager = nullptr;
         compute::svo::Voxelizer* voxelizer = nullptr;
+        compute::render::VoxelRenderManager* voxelRenderer = nullptr;
 
         std::vector<std::function<void()>> commandQueue;
         std::mutex commandMutex;

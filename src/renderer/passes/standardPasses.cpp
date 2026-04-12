@@ -11,7 +11,7 @@
 #pragma optimize("", off)
 
 static core::DebugVariable g_viewMode("r_viewMode", 
-    core::EnumData{ 0, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } }, 
+    core::EnumData{ 4, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } }, 
     "Select render target to display"
 );
 

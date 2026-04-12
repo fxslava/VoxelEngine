@@ -7,6 +7,7 @@ namespace core {
 
     Engine::~Engine() {
         currentScene->unload();
+        voxelRenderer.destroy();
         voxelizer.destroy();
         svoManager.destroy();
         simEngine.destroy();
@@ -55,7 +56,7 @@ namespace core {
         assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
 
         // 4. [NEW] Поднимаем шейдеры и пайплайны (они получают готовый Asset Manager!)
-        renderer.initializePipelines(&assetManager);
+        renderer.initializePipelines(&assetManager, &voxelRenderer);
 
         // 3. Собираем системные ассеты (текстура-заглушка и т.д.)
         SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
@@ -66,6 +67,8 @@ namespace core {
         svoManager.initialize(&cuda, 16384, 256, 40, 256); // 10000 страниц под SVO
         //svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
         voxelizer.initialize(&cuda, &svoManager, 256 * 256 * 128);
+
+        voxelRenderer.initialize(renderer.getDevice(), &cuda, &svoManager, renderer.getRtManager(), 256 * 256, 8192 * 8192);
 
         // 5. Заполняем контекст
         context.device = renderer.getDevice();
@@ -79,6 +82,7 @@ namespace core {
         context.particles = &particleSystemManager;
         context.svoManager = &svoManager;
         context.voxelizer = &voxelizer;
+        context.voxelRenderer = &voxelRenderer;
 
         particleSystemManager.initialize(&context);
 

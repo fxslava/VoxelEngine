@@ -1,4 +1,5 @@
 ﻿#include "dumpIntermediateBuffers.h"
+#include "compute/svo/voxelRenderManager.h"
 #include <cuda.h>
 #include <cmath>
 #include <algorithm>
@@ -279,6 +280,92 @@ namespace {
         std::cout << "[Debug] Saved SVO layer " << voxelY << " to " << filename 
                   << " (" << width << "x" << depth << "). Surface chunks downloaded: " << chunksDownloaded 
                   << ", Solid chunks inferred: " << solidChunksInferred << "\n";
+    }
+
+
+    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, const std::string& prefix, uint32_t maxVoxelsToDump) {
+        if (!renderMgr) {
+            std::cerr << "[Debug] VoxelRenderManager is null.\n";
+            return;
+        }
+
+        CUdeviceptr d_tileArgs  = renderMgr->getTileIndirectArgs();
+        CUdeviceptr d_tileInst  = renderMgr->getTileInstanceBuf();
+        CUdeviceptr d_shellArgs = renderMgr->getShellIndirectArgs();
+        CUdeviceptr d_shellInst = renderMgr->getShellInstanceBuf();
+
+        if (!d_tileArgs || !d_shellArgs) {
+            std::cerr << "[Debug] Render buffers are not initialized.\n";
+            return;
+        }
+
+        // Читаем аргументы
+        uint32_t tileArgs[4] = {0};
+        uint32_t shellArgs[4] = {0};
+
+        CUDA_CHECK(cuMemcpyDtoH(tileArgs, d_tileArgs, sizeof(tileArgs)));
+        CUDA_CHECK(cuMemcpyDtoH(shellArgs, d_shellArgs, sizeof(shellArgs)));
+
+        uint32_t tileCount = tileArgs[1];
+        uint32_t shellCount = shellArgs[1];
+
+        // ---------------------------------------------------------
+        // 1. ДАМП ТАЙЛОВ КАРТЫ ВЫСОТ (X, Z)
+        // ---------------------------------------------------------
+        if (tileCount > 0) {
+            std::string tileFilename = prefix + "_tiles.csv";
+            std::ofstream outTiles(tileFilename);
+            
+            if (outTiles) {
+                // Заголовок для Excel
+                outTiles << "X,Z\n"; 
+                
+                std::vector<uint32_t> tiles(tileCount);
+                CUDA_CHECK(cuMemcpyDtoH(tiles.data(), d_tileInst, tileCount * sizeof(uint32_t)));
+
+                for (uint32_t i = 0; i < tileCount; ++i) {
+                    uint32_t packed = tiles[i];
+                    uint32_t tx = packed & 0xFFFF;
+                    uint32_t tz = (packed >> 16) & 0xFFFF;
+                    
+                    // Строгий формат: число,число
+                    outTiles << tx << "," << tz << "\n";
+                }
+                outTiles.close();
+                std::cout << "[Debug] Dumped " << tileCount << " tiles to " << tileFilename << "\n";
+            }
+        }
+
+        // ---------------------------------------------------------
+        // 2. ДАМП СКОРЛУПЫ ВОКСЕЛЕЙ (X, Y, Z, Color)
+        // ---------------------------------------------------------
+        if (shellCount > 0) {
+            std::string voxelFilename = prefix + "_voxels.csv";
+            std::ofstream outVoxels(voxelFilename);
+
+            if (outVoxels) {
+                // Заголовок для Excel
+                outVoxels << "X,Y,Z,Color\n";
+
+                uint32_t dumpCount = std::min(shellCount, maxVoxelsToDump);
+                
+                struct ShellInst { uint16_t x, y, z, c; };
+                std::vector<ShellInst> shells(dumpCount);
+
+                CUDA_CHECK(cuMemcpyDtoH(shells.data(), d_shellInst, dumpCount * sizeof(ShellInst)));
+
+                for (uint32_t i = 0; i < dumpCount; ++i) {
+                    // Строгий формат: число,число,число,число
+                    outVoxels << shells[i].x << "," 
+                              << shells[i].y << "," 
+                              << shells[i].z << "," 
+                              << shells[i].c << "\n";
+                }
+                outVoxels.close();
+                
+                std::cout << "[Debug] Dumped " << dumpCount << " (out of " << shellCount << ") voxels to " << voxelFilename << "\n";
+            }
+        }
     }
 
 } // namespace cuda

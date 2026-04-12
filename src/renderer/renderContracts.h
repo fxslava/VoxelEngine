@@ -51,12 +51,11 @@ namespace renderer {
 
     // Строго совпадает с D3D12_DRAW_INDEXED_INSTANCED_ARGUMENTS
     struct DrawIndirectArgs {
-        uint32_t IndexCountPerInstance;
-        uint32_t InstanceCount;         // <-- Сюда CUDA будет делать atomicAdd
-        uint32_t StartIndexLocation;
-        int32_t  BaseVertexLocation;
-        uint32_t StartInstanceLocation;
-    };
+	    uint32_t VertexCountPerInstance; // Будет 36
+	    uint32_t InstanceCount;          // Сюда CUDA делает atomicAdd
+	    uint32_t StartVertexLocation;    // 0
+	    uint32_t StartInstanceLocation;  // 0
+	};
 
     // 4 байта на инстанс патча карты высот
     struct alignas(4) TileInstance {

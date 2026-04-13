@@ -3,6 +3,7 @@
 #include "compute/svo/mcContracts.h"
 #include <cuda.h>
 #include <cstdint>
+#include <DirectXMath.h>
 #include <unordered_map>
 #include <mutex>
 #include <vector>
@@ -19,6 +20,24 @@ namespace compute::svo {
 	static constexpr uint32_t SVO_PAGE_DIM    = 32;
 	static constexpr uint32_t SVO_PAGE_VOXELS = SVO_PAGE_DIM * SVO_PAGE_DIM * SVO_PAGE_DIM; // 32768
 	static constexpr uint32_t SVO_PAGE_BYTES  = SVO_PAGE_VOXELS * sizeof(uint8_t);          // 32768
+
+	struct SvoWorldConfig {
+        DirectX::XMFLOAT3 worldMin;
+        DirectX::XMFLOAT3 worldMax;
+        uint32_t gridX;
+        uint32_t gridY;
+        uint32_t gridZ;
+
+        // Удобные методы для получения размера
+        float getSizeX() const { return worldMax.x - worldMin.x; }
+        float getSizeY() const { return worldMax.y - worldMin.y; }
+        float getSizeZ() const { return worldMax.z - worldMin.z; }
+        
+        // Физический размер одного вокселя
+        float getVoxelSizeX() const { return getSizeX() / (gridX * SVO_PAGE_DIM); }
+        float getVoxelSizeY() const { return getSizeY() / (gridY * SVO_PAGE_DIM); }
+        float getVoxelSizeZ() const { return getSizeZ() / (gridZ * SVO_PAGE_DIM); }
+    };
 
     // Команда для точечного обновления таблицы страниц
     struct PageUpdateCmd {
@@ -65,7 +84,7 @@ namespace compute::svo {
 	    ~SvoManager();
 
 	    // Инициализация пула и таблицы страниц с заданными размерами макро-сетки
-	    bool initialize(CudaManager* cuda, uint32_t maxPages, uint32_t gridX, uint32_t gridY, uint32_t gridZ);
+	    bool initialize(CudaManager* cuda, uint32_t maxPages, const SvoWorldConfig& config);
 	    void destroy();
 
 	    PageHandle* allocPage(int32_t cx, int32_t cy, int32_t cz);
@@ -87,6 +106,7 @@ namespace compute::svo {
 		uint32_t getMaxPages() const { return m_maxPages; }
 	    bool pageExists(int32_t cx, int32_t cy, int32_t cz) const;
 	    uint32_t pageCount() const;
+		const SvoWorldConfig& getWorldConfig() const { return m_config; }
 
 		// Геттеры для отладки
         uint32_t getGridX() const { return m_gridX; }
@@ -105,6 +125,7 @@ namespace compute::svo {
 	private:
 	    std::unique_ptr<MeshBuilder> m_meshBuilder;
 	    MeshResult                   m_lastMeshResult{};
+		SvoWorldConfig               m_config;
 	};
 
 } // namespace compute::svo

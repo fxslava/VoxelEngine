@@ -63,8 +63,14 @@ namespace core {
         auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
         assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
 
-        // Вызываем где-то в TestScene::init или внутри инициализации движка
-        svoManager.initialize(&cuda, 16384, 256, 40, 256); // 10000 страниц под SVO
+        compute::svo::SvoWorldConfig worldConfig;
+        worldConfig.gridX = 256;
+        worldConfig.gridY = 40;
+        worldConfig.gridZ = 256;
+        worldConfig.worldMin = DirectX::XMFLOAT3(-1000.0f, -50.0f, -1000.0f);
+        worldConfig.worldMax = DirectX::XMFLOAT3(1000.0f, 250.0f, 1000.0f);
+        svoManager.initialize(&cuda, 16384, worldConfig);
+
         //svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
         voxelizer.initialize(&cuda, &svoManager, 256 * 256 * 128);
 

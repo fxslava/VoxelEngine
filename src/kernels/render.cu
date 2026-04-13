@@ -136,7 +136,7 @@ extern "C" __global__ void extract_shell_voxels_kernel(
                     // Пишем координаты напрямую в 16-битные поля
                     outInstances[slot].x = (uint16_t)gx;
                     outInstances[slot].y = (uint16_t)gy;
-                    outInstances[slot].z = (uint16_t)gz;
+                    outInstances[slot].z = gridZ * 32 - (uint16_t)gz;
                     outInstances[slot].color565 = 0xFFFF; // Заглушка (Белый цвет RGB565)
                 }
             }

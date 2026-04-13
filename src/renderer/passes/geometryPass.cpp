@@ -85,7 +85,7 @@ namespace renderer {
                 builder.writeRenderTarget(data.velocity);
 
                 data.depth = builder.importResource("MainDepth", ctx.device->getDepthTexture(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                builder.writeDepthStencil(data.depth);
+                builder.writeDepthStencil(data.depth, true);
                 
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
                 builder.readCompute(data.tessellatedVerts); 

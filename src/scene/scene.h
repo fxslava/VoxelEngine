@@ -355,9 +355,6 @@ namespace core {
                         engine->voxelRenderer->extractRenderData(engine->cuda->getAsyncStream());
 
                         CUDA_CHECK(cuStreamSynchronize(engine->cuda->getAsyncStream()));
-
-                        // Дамп 500 вокселей, чтобы не засорять файл
-						//cuda::dumpRenderInstancesToCSV(engine->voxelRenderer, "world_dump");
 			        });
 			    }
 

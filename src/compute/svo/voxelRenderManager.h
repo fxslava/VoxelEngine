@@ -31,6 +31,8 @@ namespace compute::render {
 
         uint32_t getShellSrvIndex() const { return m_shellSrvIdx.index; }
 
+        DirectX::XMMATRIX getWorldMatrix() const;
+
     private:
         CudaManager* m_cuda = nullptr;
         svo::SvoManager* m_svo  = nullptr;

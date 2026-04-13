@@ -103,4 +103,27 @@ namespace compute::render {
         m_dataReady = true;
     }
 
+	DirectX::XMMATRIX VoxelRenderManager::getWorldMatrix() const {
+        if (!m_svo) return DirectX::XMMatrixIdentity();
+
+        // Предполагается, что вы уже внедрили SvoWorldConfig в SvoManager, как мы обсуждали
+        auto config = m_svo->getWorldConfig();
+
+        // 1. Скейл (масштабируем целочисленную сетку в метры)
+        DirectX::XMMATRIX scaleMat = DirectX::XMMatrixScaling(
+            config.getVoxelSizeX(), 
+            config.getVoxelSizeZ(),//config.getVoxelSizeY(), 
+            config.getVoxelSizeZ()
+        );
+
+        // 2. Трансляция (смещаем сетку в мировые координаты)
+        DirectX::XMMATRIX transMat = DirectX::XMMatrixTranslation(
+            config.worldMin.x, 
+            config.worldMin.y, 
+            config.worldMin.z
+        );
+
+        return scaleMat * transMat;
+    }
+
 } // namespace compute::render

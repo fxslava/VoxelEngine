@@ -61,7 +61,7 @@ namespace renderer {
             std::vector<rgResourceHandle> reads;
             std::vector<std::pair<rgResourceHandle, bool>> writesRtv;
             std::vector<rgResourceHandle> readsDepth;
-            std::vector<rgResourceHandle> writesDepth;
+            std::vector<std::pair<rgResourceHandle, bool>> writesDepth;
             std::vector<rgResourceHandle> writesCopyDst;
             std::vector<rgResourceHandle> readsCopySrc;
             std::vector<rgResourceHandle> presents;
@@ -88,7 +88,7 @@ namespace renderer {
             void read(rgResourceHandle handle) override;
             void writeRenderTarget(rgResourceHandle handle, bool clear = true) override;
             void readDepthStencil(rgResourceHandle handle) override;
-            void writeDepthStencil(rgResourceHandle handle) override;
+            void writeDepthStencil(rgResourceHandle handle, bool clear = true) override;
             void writeCopyDest(rgResourceHandle handle) override;
             void readCopySrc(rgResourceHandle handle) override;
             void setPresentState(rgResourceHandle handle) override;

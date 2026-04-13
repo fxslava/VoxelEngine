@@ -85,7 +85,7 @@ namespace renderer {
                 builder.writeRenderTarget(data.emissive, false);
                 builder.writeRenderTarget(data.worldPos, false);
                 builder.writeRenderTarget(data.velocity, false);
-                builder.writeDepthStencil(data.depth); // Включаем Depth-test
+                builder.writeDepthStencil(data.depth, false); // Включаем Depth-test
             },
             [this, ctx](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 
@@ -107,24 +107,16 @@ namespace renderer {
                 jitteredProj.r[2].m128_f32[0] += jitter.x; 
                 jitteredProj.r[2].m128_f32[1] += jitter.y;
 
-                // 2. Матрица Model (Мировая матрица)
-                // Так как CUDA отдает нам индексы вокселей (x, y, z), нам нужно превратить их 
-                // в мировые координаты. Если сетка SVO уже в мировых метрах, берем Identity.
-                // Иначе сюда нужно будет прокинуть скейл и смещение ландшафта!
-                DirectX::XMMATRIX modelMat = DirectX::XMMatrixIdentity(); 
+                DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(); 
                 
-                // 3. Заполняем ВСЮ структуру
+                // Заполняем ВСЮ структуру
                 SceneData sceneData = {};
                 sceneData.model = DirectX::XMMatrixTranspose(modelMat);
                 sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
                 sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
                 
-                // Считаем MVP
                 sceneData.mvp = DirectX::XMMatrixTranspose(modelMat * ctx.viewMatrix * jitteredProj);
-                
-                // Считаем прошлый MVP (для Velocity / TAA). Если воксели статичны, modelMat не меняется
                 sceneData.prevMvp = DirectX::XMMatrixTranspose(modelMat * ctx.prevViewMatrix * ctx.prevProjMatrix);
-
                 sceneData.jitter = jitter;
 
                 // Биндим!

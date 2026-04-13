@@ -23,7 +23,7 @@ namespace renderer {
         virtual void read(rgResourceHandle handle) = 0;
         virtual void writeRenderTarget(rgResourceHandle handle, bool clear = true) = 0;
         virtual void readDepthStencil(rgResourceHandle handle) = 0;
-        virtual void writeDepthStencil(rgResourceHandle handle) = 0;
+        virtual void writeDepthStencil(rgResourceHandle handle, bool clear = true) = 0;
         virtual void writeCopyDest(rgResourceHandle handle) = 0;
         virtual void readCopySrc(rgResourceHandle handle) = 0;
         virtual void setPresentState(rgResourceHandle handle) = 0; 

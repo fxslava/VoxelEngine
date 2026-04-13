@@ -18,12 +18,12 @@ static const float3 positions[8] = {
 };
 
 static const uint indices[36] = {
-    0, 1, 2,  0, 2, 3, // Front  (Z-)
-    1, 5, 6,  1, 6, 2, // Right  (X+)
-    5, 4, 7,  5, 7, 6, // Back   (Z+)
-    4, 0, 3,  4, 3, 7, // Left   (X-)
-    3, 2, 6,  3, 6, 7, // Top    (Y+)
-    4, 5, 1,  4, 1, 0  // Bottom (Y-)
+    0, 2, 1,  0, 3, 2, // Front  (Z-)
+    1, 6, 5,  1, 2, 6, // Right  (X+)
+    5, 7, 4,  5, 6, 7, // Back   (Z+)
+    4, 3, 0,  4, 7, 3, // Left   (X-)
+    3, 6, 2,  3, 7, 6, // Top    (Y+)
+    4, 1, 5,  4, 0, 1  // Bottom (Y-)
 };
 
 static const float3 normals[6] = {

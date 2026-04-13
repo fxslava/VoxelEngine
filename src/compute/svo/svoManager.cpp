@@ -7,12 +7,13 @@ namespace compute::svo {
     SvoManager::SvoManager() = default;
     SvoManager::~SvoManager() = default;
 
-    bool SvoManager::initialize(CudaManager* cuda, uint32_t maxPages, uint32_t gridX, uint32_t gridY, uint32_t gridZ) {
+    bool SvoManager::initialize(CudaManager* cuda, uint32_t maxPages, const SvoWorldConfig& config) {
         m_cuda = cuda;
+        m_config = config;
         m_maxPages = maxPages;
         m_capacity = (size_t)maxPages * SVO_PAGE_BYTES;
-        m_gridX = gridX; m_gridY = gridY; m_gridZ = gridZ;
-        m_tableSizeBytes = (size_t)gridX * gridY * gridZ * sizeof(uint32_t);
+        m_gridX = config.gridX; m_gridY = config.gridY; m_gridZ = config.gridZ;
+        m_tableSizeBytes = (size_t)m_gridX * m_gridY * m_gridZ * sizeof(uint32_t);
 
         // Прогреваем ядро для инкрементальных обновлений
         m_cuda->warmupCache({ "shaders/svo.ptx|update_page_table_kernel" });
@@ -35,7 +36,7 @@ namespace compute::svo {
 
         m_head = 0;
         LOG_INFO("[SvoManager] Initialized with Grid {}x{}x{} (Table Size: {:.2f} MB)", 
-                 gridX, gridY, gridZ, m_tableSizeBytes / (1024.0 * 1024.0));
+                 m_gridX, m_gridY, m_gridZ, m_tableSizeBytes / (1024.0 * 1024.0));
         return true;
     }
 

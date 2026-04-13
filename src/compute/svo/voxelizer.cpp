@@ -78,7 +78,7 @@ namespace compute::svo {
         LOG_INFO("Stage 0: Building combined Height/Curvature pyramid (Scale: 500.0)...");
         // Note: pyramidBuilder still expects a CUmodule, so we load it here from cache
         CUmodule pyramidModule = m_cuda->loadFatbin("shaders/pyramid.ptx");
-        auto mipmapResult = buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, pyramidModule, stream, cuda::PyramidType::CombinedHeightCurvature, 500.0f);
+        auto mipmapResult = buildPyramid(tex, opts.heightmapWidth - 1, opts.heightmapHeight - 1, pyramidModule, stream, cuda::PyramidType::CombinedHeightCurvature, 1000.0f);
 
         // -----------------------------------------------------------------------
         // 1. Calculate discrete 3D chunk grid

@@ -69,7 +69,7 @@ namespace core {
         worldConfig.gridZ = 256;
         worldConfig.worldMin = DirectX::XMFLOAT3(-1000.0f, -50.0f, -1000.0f);
         worldConfig.worldMax = DirectX::XMFLOAT3(1000.0f, 250.0f, 1000.0f);
-        svoManager.initialize(&cuda, 16384, worldConfig);
+        svoManager.initialize(&cuda, 32768, worldConfig);
 
         //svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
         voxelizer.initialize(&cuda, &svoManager, 256 * 256 * 128);

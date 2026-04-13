@@ -94,7 +94,7 @@ namespace compute::render {
         // 3. Извлекаем воксели-оболочки (3D Grid)
         // Каждый блок 32x32 обрабатывает ровно ОДИН чанк. Сетка блоков покрывает весь мир SVO.
         m_cuda->launchKernel("shaders/render.ptx|extract_shell_voxels_kernel",
-            gridX, gridY, gridZ,  32, 32, 1,  stream,
+            gridX, gridY, gridZ,  16, 16, 1,  stream,
             m_svo->getPageTable(), m_svo->getVoxelPool(),
             gridX, gridY, gridZ,
             m_dShellIndirectArgs, m_dShellInstances, m_maxShellVoxels

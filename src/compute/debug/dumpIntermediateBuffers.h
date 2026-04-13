@@ -14,8 +14,7 @@ namespace cuda {
     
     void dumpChunkToBMPSlices(CUdeviceptr d_chunkDensity, const std::string& prefix);
     
-    // ОБНОВЛЕНО: Печатает срез всего SVO мира по абсолютной высоте Y (в вокселях)
-    void dumpVoxelLayerToBMP(const compute::svo::SvoManager* svo, uint32_t voxelY, const std::string& filename);
+    void dumpVoxelLayerToBMP(const compute::svo::SvoManager* svo, uint32_t voxelY, const std::string& filename, uint32_t lod = 0);
 
     void dumpRenderInstancesToCSV(
         const compute::render::VoxelRenderManager* renderMgr, 

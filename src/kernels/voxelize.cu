@@ -5,7 +5,8 @@
 
 struct alignas(16) ChunkParams {
     uint16_t cx, cy, cz, _pad;
-    uint64_t outDensity;
+    uint32_t pageIndex;
+    uint32_t _pad2; // Добиваем до 16 байт для эффективного чтения в shared memory
 };
 
 // ---------------------------------------------------------------------------
@@ -85,7 +86,7 @@ extern "C" __global__ void analyze_compact_kernel(
             p.cy = (uint16_t)cy; 
             p.cz = (uint16_t)cz; 
             p._pad = 0;
-            p.outDensity = 0; 
+            p.pageIndex = 0; 
             chunkList[slot] = p;
         }
     }
@@ -100,8 +101,9 @@ extern "C" __global__ void voxelize_chunk_kernel(
     uint32_t           heightmapWidth, 
     uint32_t           heightmapHeight,
     float              maxVoxelY,
-    const ChunkParams* chunkList, // Вектор активных чанков
-    uint32_t           chunkCount // Количество активных чанков
+    const ChunkParams* chunkList, 
+    uint32_t           chunkCount,
+    uint8_t* poolLOD0   // ДОБАВЛЕНО: Передаем пул нулевого лода
 )
 {
     uint32_t chunkIdx = blockIdx.x;
@@ -109,20 +111,14 @@ extern "C" __global__ void voxelize_chunk_kernel(
 
     __shared__ ChunkParams s_chunk;
 
-    // Первый поток блока грузит 16 байт. 
-    // Благодаря alignas(16) компилятор сгенерирует ОДНУ инструкцию чтения!
     if (threadIdx.x == 0 && threadIdx.y == 0) {
         s_chunk = chunkList[chunkIdx];
     }
     __syncthreads();
 
-    if (s_chunk.outDensity == 0) return;
-
-    // Дальше все потоки читают cx, cy, cz прямо из s_chunk!
     uint32_t lx = threadIdx.x;
     uint32_t lz = threadIdx.y;
 
-    // Дальше идет твоя идеальная целочисленная логика из предыдущего шага
     uint32_t globalX = s_chunk.cx * 32 + lx;
     uint32_t globalZ = s_chunk.cz * 32 + lz;
 
@@ -140,8 +136,9 @@ extern "C" __global__ void voxelize_chunk_kernel(
     int   solidTop = (int)localH;
     float frac     = localH - (float)solidTop;
 
-    // Восстанавливаем типизированный указатель из uint64_t
-    uint8_t* outDensityPtr = (uint8_t*)s_chunk.outDensity;
+    // ДОБАВЛЕНО: Вычисляем указатель на основе pageIndex
+    // 32768 - это размер чанка LOD0 в байтах (32*32*32)
+    uint8_t* outDensityPtr = poolLOD0 + s_chunk.pageIndex * 32768;
 
     for (uint32_t y = 0; y < 32u; ++y) {
         uint8_t density = 0u;
@@ -151,7 +148,6 @@ extern "C" __global__ void voxelize_chunk_kernel(
             density = (uint8_t)(frac * 255.0f + 0.5f);
         }
         
-        // Пишем через нормальный указатель
         outDensityPtr[y * 1024u + lz * 32u + lx] = density;
     }
 }

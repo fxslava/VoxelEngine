@@ -18,3 +18,46 @@ extern "C" __global__ void update_page_table_kernel(
     
     pageTable[commands[i].macroIdx] = commands[i].pageIndex;
 }
+
+struct alignas(16) ChunkParams {
+    uint16_t cx, cy, cz, _pad;
+    uint32_t pageIndex;
+    uint32_t _pad2;
+};
+
+extern "C" __global__ void generate_brick_mip_kernel(
+    const ChunkParams* chunkList,
+    uint32_t chunkCount,
+    const uint8_t* srcPool,
+    uint8_t* dstPool,      
+    uint32_t dstDim)       
+{
+    uint32_t chunkIdx = blockIdx.x;
+    if (chunkIdx >= chunkCount) return;
+
+    uint32_t pageIndex = chunkList[chunkIdx].pageIndex;
+
+    uint32_t srcDim = dstDim * 2;
+    const uint8_t* srcChunk = srcPool + pageIndex * (srcDim * srcDim * srcDim);
+    uint8_t* dstChunk = dstPool + pageIndex * (dstDim * dstDim * dstDim);
+
+    for (uint32_t ly = threadIdx.y; ly < dstDim; ly += blockDim.y) {
+        for (uint32_t lx = threadIdx.x; lx < dstDim; lx += blockDim.x) {
+            for (uint32_t lz = threadIdx.z; lz < dstDim; lz += blockDim.z) {
+                
+                uint32_t sum = 0;
+                for(int oz = 0; oz < 2; ++oz) {
+                    for(int oy = 0; oy < 2; ++oy) {
+                        for(int ox = 0; ox < 2; ++ox) {
+                            uint32_t sx = lx * 2 + ox;
+                            uint32_t sy = ly * 2 + oy;
+                            uint32_t sz = lz * 2 + oz;
+                            sum += srcChunk[sy * (srcDim * srcDim) + sz * srcDim + sx];
+                        }
+                    }
+                }
+                dstChunk[ly * (dstDim * dstDim) + lz * dstDim + lx] = (uint8_t)(sum / 8);
+            }
+        }
+    }
+}

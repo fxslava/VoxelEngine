@@ -91,7 +91,7 @@ bool MeshBuilder::generateMesh(const std::vector<PageHandle*>& dirtyPages, float
     for (uint32_t i = 0; i < chunkCount; ++i) {
         const PageHandle* page = dirtyPages[i];
         McChunkParams& p = cpuParams[i];
-        p.density      = page->gpuData;
+        p.density      = page->pageIndex;
         p.outVertices  = m_gpuVertices;
         p.outIndices   = m_gpuIndices;
         p.worldOriginX = (float)page->cx * (float)SVO_PAGE_DIM * voxelSize;

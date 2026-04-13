@@ -31,7 +31,8 @@ namespace compute::svo {
             "shaders/voxelize.ptx|analyze_mark_kernel",
             "shaders/voxelize.ptx|analyze_expand_diagonal_kernel",
             "shaders/voxelize.ptx|analyze_compact_kernel",
-            "shaders/voxelize.ptx|voxelize_chunk_kernel"
+            "shaders/voxelize.ptx|voxelize_chunk_kernel",
+            "shaders/svo.ptx|generate_brick_mip_kernel"
         });
 
         // Scratch buffers: isActive aligned to a multiple of 4 (for potential atomic ops)
@@ -173,7 +174,6 @@ namespace compute::svo {
         // -----------------------------------------------------------------------
         LOG_INFO("Stage 4: Updating SVO Page Table...");
         
-        // 4.1. Размечаем монолиты (Тратит 0 байт VRAM!)
         for (uint32_t cy = 0; cy < gridY; ++cy) {
             for (uint32_t cz = 0; cz < gridZ; ++cz) {
                 for (uint32_t cx = 0; cx < gridX; ++cx) {
@@ -184,44 +184,72 @@ namespace compute::svo {
             }
         }
 
-        // 4.2. Выделяем реальную память под пограничные чанки
         for (auto& p : chunks) {
             PageHandle* page = m_svo->getPage(p.cx, p.cy, p.cz);
             if (!page) page = m_svo->allocPage(p.cx, p.cy, p.cz);
 
             if (page) {
-                p.outDensity = page->gpuData;
+                p.pageIndex = page->pageIndex; // ИЗМЕНЕНО: Записываем индекс
                 page->isDirty = true;
             } else {
-                p.outDensity = 0; // OOM
+                p.pageIndex = 0xFFFFFFFF; // Ошибка выделения
             }
         }
 
-        // -----------------------------------------------------------------------
-        // 5. Upload the updated list back to the GPU
-        // -----------------------------------------------------------------------
         m_svo->flushTableToGPU(stream);
         CUDA_CHECK(cuMemcpyHtoDAsync(m_chunkListBuf, chunks.data(), chunkCount * sizeof(VoxelizeChunkParams), stream));
 
         // -----------------------------------------------------------------------
-        // 6. Launch voxelization with a SINGLE kernel call!
+        // 5. Launch voxelization (LOD 0)
         // -----------------------------------------------------------------------
-        LOG_INFO("Stage 5: Launching massively parallel voxelization kernel...");
+        LOG_INFO("Stage 5: Voxelizing LOD 0 (32x32x32)...");
         
-        // gridX = chunkCount (each block handles one chunk)
-        // blockX = 32, blockY = 32 (each thread handles one column in the chunk)
         m_cuda->launchKernel("shaders/voxelize.ptx|voxelize_chunk_kernel", 
-            chunkCount, 1, 1,    // Grid
-            32, 32, 1,           // Block
-            stream,              // Stream
+            chunkCount, 1, 1,    
+            32, 32, 1,           
+            stream,              
             tex, opts.heightmapWidth, opts.heightmapHeight, maxVoxelY, 
-            m_chunkListBuf, chunkCount
+            m_chunkListBuf, chunkCount,
+            m_svo->getVoxelPool(0) // ДОБАВЛЕНО: Передаем пул LOD 0
+        );
+
+        // -----------------------------------------------------------------------
+        // 6. Generate Brick-level MIPs
+        // -----------------------------------------------------------------------
+        LOG_INFO("Stage 6: Generating Brick-level MIPs...");
+        
+        // LOD 0 -> LOD 1 (16x16x16)
+        // Сетка блоков: chunkCount. Размер блока: 16x16x4 = 1024 потоков (максимум для CUDA)
+        // Поскольку 16*16*16 = 4096 потоков не влезет в блок, 
+        // ядро в svo.cu использует 3D размер (16x16x16) - мы запустим его как 16x16x16?
+        // Нет, лимит блока 1024. Запустим блок 16x16x1 и внутри цикла, или запустим блок 8x8x8.
+        // Ядро в svo.cu написано под 3D сетку потоков: lx = threadIdx.x, ly = threadIdx.y, lz = threadIdx.z
+        
+        // Для LOD 1 (целевой размер 16): Запускаем блок 16x8x8 = 1024 потока 
+        m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+            chunkCount, 1, 1,
+            16, 8, 8, // 1024 потока
+            stream,
+            m_chunkListBuf, chunkCount,
+            m_svo->getVoxelPool(0), m_svo->getVoxelPool(1), 16u
+        );
+
+        // LOD 1 -> LOD 2 (8x8x8)
+        // Для LOD 2 (целевой размер 8): Запускаем блок 8x8x8 = 512 потоков
+        m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+            chunkCount, 1, 1,
+            8, 8, 8, // 512 потоков
+            stream,
+            m_chunkListBuf, chunkCount,
+            m_svo->getVoxelPool(1), m_svo->getVoxelPool(2), 8u
         );
 
         CUDA_CHECK(cuStreamSynchronize(stream));
 
 		// Выведет карту мира на высоте 1120 вокселей (верхушки гор)
-    	//cuda::dumpVoxelLayerToBMP(m_svo, 1120, "world_layer_1120.bmp");
+    	//cuda::dumpVoxelLayerToBMP(m_svo, 1120, "world_layer_LOD0.bmp");
+        //cuda::dumpVoxelLayerToBMP(m_svo, 560, "world_layer_LOD1.bmp", 1);
+        //cuda::dumpVoxelLayerToBMP(m_svo, 280, "world_layer_LOD3.bmp", 2);
         
         // Cleanup intermediate resources
         mipmapResult.cleanup();

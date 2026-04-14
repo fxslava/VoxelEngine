@@ -84,7 +84,7 @@ namespace compute::render {
         DirectX::XMFLOAT3 camPos = camera.getPosition();
         float camVoxX = (camPos.x - worldConfig.worldMin.x) / worldConfig.getVoxelSizeX();
         float camVoxY = (camPos.y - worldConfig.worldMin.y) / worldConfig.getVoxelSizeY();
-        float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
+        float camVoxZ = (-camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
 
         // 2. Извлекаем тайлы (Оставляем как есть)
         CUdeviceptr tileCountPtr = m_dTileIndirectArgs + offsetof(renderer::DrawIndirectArgs, InstanceCount);
@@ -98,25 +98,53 @@ namespace compute::render {
         );
 
         // 3. Извлекаем Shell-воксели для КАЖДОГО LOD-а
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < /*svo::SVO_MAX_LODS*/1; ++lod) {
             CUdeviceptr shellCountPtr = m_dShellIndirectArgs[lod] + offsetof(renderer::DrawIndirectArgs, InstanceCount);
             CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
 
             uint32_t lodDim = svo::SVO_LOD_DIM[lod];
+            float maxDist = config.lodMaxDist[lod];
 
-            // ОГРАНИЧИВАЕМ РАЗМЕР БЛОКА! 
-            // Для LOD 0 (32) блок будет 16x16 (256 потоков - безопасно для регистров)
-            // Для LOD 1 (16) блок будет 16x16 (256 потоков)
-            // Для LOD 2 (8) блок будет 8x8 (64 потока)
+            // === [NEW] ЛОКАЛИЗАЦИЯ СЕТКИ (Bounding Box) ===
+            // Чанки всегда имеют размер 32x32x32 в масштабе LOD 0
+            int chunkRadius = static_cast<int>(std::ceil(maxDist / 32.0f));
+
+            int centerCX = static_cast<int>(camVoxX / 32.0f);
+            int centerCY = static_cast<int>(camVoxY / 32.0f);
+            int centerCZ = static_cast<int>(camVoxZ / 32.0f);
+
+            // Безопасно зажимаем границы в пределах глобальной сетки
+            int startX_i = std::max(0, centerCX - chunkRadius);
+            int startY_i = std::max(0, centerCY - chunkRadius);
+            int startZ_i = std::max(0, centerCZ - chunkRadius);
+
+            int endX_i = std::min(static_cast<int>(gridX) - 1, centerCX + chunkRadius);
+            int endY_i = std::min(static_cast<int>(gridY) - 1, centerCY + chunkRadius);
+            int endZ_i = std::min(static_cast<int>(gridZ) - 1, centerCZ + chunkRadius);
+
+            // Если камера так далеко, что зона отрисовки вне сетки — пропускаем
+            if (startX_i > endX_i || startY_i > endY_i || startZ_i > endZ_i) continue;
+
+            uint32_t launchGridX = static_cast<uint32_t>(endX_i - startX_i + 1);
+            uint32_t launchGridY = static_cast<uint32_t>(endY_i - startY_i + 1);
+            uint32_t launchGridZ = static_cast<uint32_t>(endZ_i - startZ_i + 1);
+            
+            uint32_t startX = static_cast<uint32_t>(startX_i);
+            uint32_t startY = static_cast<uint32_t>(startY_i);
+            uint32_t startZ = static_cast<uint32_t>(startZ_i);
+            // ==============================================
+
             uint32_t blockX = (lodDim < 16) ? lodDim : 16;
             uint32_t blockY = (lodDim < 16) ? lodDim : 16;
 
+            // Запускаем ядро ТОЛЬКО на вычисленное окно (launchGridX/Y/Z)
             m_cuda->launchKernel("shaders/render.ptx|extract_shell_voxels_lod_kernel",
-                gridX, gridY, gridZ,  blockX, blockY, 1,  stream, // <-- ИСПОЛЬЗУЕМ БЕЗОПАСНЫЙ РАЗМЕР
+                launchGridX, launchGridY, launchGridZ,  blockX, blockY, 1,  stream, 
                 m_svo->getPageTable(), m_svo->getVoxelPool(lod),
                 gridX, gridY, gridZ, lodDim,
                 camVoxX, camVoxY, camVoxZ,
-                config.lodMinDist[lod], config.lodMaxDist[lod],
+                config.lodMinDist[lod], maxDist,
+                startX, startY, startZ, // <--- [NEW] Передаем смещения в ядро
                 m_dShellIndirectArgs[lod], m_dShellInstances[lod], m_maxShellVoxels
             );
         }

@@ -1,12 +1,9 @@
 ﻿#pragma once
 #include "compute/svo/svoManager.h" // Нужен для доступа к менеджеру
+#include "compute/svo/voxelRenderManager.h"
 #include <cuda.h>
 #include <DirectXMath.h>
 #include <string>
-
-namespace compute::render {
-    class VoxelRenderManager; // Forward declaration
-}
 
 namespace cuda {
     void dumpFloatArrayToBMP(CUarray array, uint32_t width, uint32_t height, int numChannels, const std::string& filename);

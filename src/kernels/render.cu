@@ -80,25 +80,27 @@ __device__ inline uint8_t getVoxelDensityLOD(
 
 // ===========================================================================
 // Kernel 2: extract_shell_voxels_kernel
-// Сетка запуска: 3D Grid (gridX, gridY, gridZ), Block (например, 16, 16, 1).
+// Grid: 3D (launchGridX, launchGridY, launchGridZ)
 // ===========================================================================
 extern "C" __global__ void extract_shell_voxels_lod_kernel(
     const uint32_t* pageTable,
     const uint8_t* lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ,
     int lodDim,
-    float camX, float camY, float camZ, // Позиция камеры в LOD 0 вокселях
-    float minDist, float maxDist,       // Лимиты для текущего LOD-а
+    float camX, float camY, float camZ, 
+    float minDist, float maxDist,       
+    uint32_t startX, uint32_t startY, uint32_t startZ, // <--- [NEW] Offsets
     DrawIndirectArgs* shellArgs,
     ShellInstance* outInstances,
     uint32_t maxShellVoxels)
 {
-    uint32_t cx = blockIdx.x;
-    uint32_t cy = blockIdx.y;
-    uint32_t cz = blockIdx.z;
+    // [NEW] Shift block index by the start offsets to get absolute chunk coordinates
+    uint32_t cx = startX + blockIdx.x;
+    uint32_t cy = startY + blockIdx.y;
+    uint32_t cz = startZ + blockIdx.z;
 
-    // --- Куллинг по дистанции на уровне всего чанка ---
-    // Чанки любого LOD физически занимают размер 32x32x32 вокселей LOD 0
+    // --- Distance Culling at the chunk level ---
+    // Chunks of any LOD occupy a physical volume of 32x32x32 in LOD 0 scale
     float chunkCenterX = cx * 32.0f + 16.0f;
     float chunkCenterY = cy * 32.0f + 16.0f;
     float chunkCenterZ = cz * 32.0f + 16.0f;

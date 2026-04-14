@@ -79,6 +79,10 @@ namespace core {
         }
 
     public:
+        const camera& getMainCamera() const override
+        {
+	        return mainCamera;
+        }
 
         void unload() override
         {
@@ -352,7 +356,7 @@ namespace core {
 			            std::cout << "[Scene] Voxelization complete! Generating Mesh...\n";
 			            // По завершении вокселизации можно сразу сгенерировать меш (Marching Cubes)
 			            //engine->svoManager->generateMesh(1.0f); // 1.0f - размер вокселя
-                        engine->voxelRenderer->extractRenderData(mainCamera, engine->cuda->getAsyncStream());
+                        //engine->voxelRenderer->extractRenderData(mainCamera, engine->cuda->getAsyncStream());
 
                         CUDA_CHECK(cuStreamSynchronize(engine->cuda->getAsyncStream()));
 			        });

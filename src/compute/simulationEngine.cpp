@@ -3,6 +3,7 @@
 #include "compute/svo/voxelizer.h"
 #include "compute/svo/voxelRenderManager.h"
 #include "core/logger.h"
+#include "scene/components.h"
 
 namespace compute {
 
@@ -173,6 +174,17 @@ namespace compute {
                                   uint64_t waitValue, uint64_t signalValue) {
         if (!m_cuda || !m_cuda->isAvailable()) return;
 
+
+        core::CameraComponent mainCamera;
+        auto camView = registry.view<core::CameraComponent>();
+        for (auto entity : camView) {
+            auto& camComp = camView.get<core::CameraComponent>(entity);
+            if (camComp.isMain) {
+                mainCamera = camComp;
+                break;
+            }
+        }
+
         CUstream stream = m_cuda->getMainStream();
 
         // 1. Ждём, пока DX12 освободит буферы (асинхронно на GPU)
@@ -201,6 +213,8 @@ namespace compute {
 
             graph->launch(stream);
         }
+
+        m_voxelRenderer->extractRenderData(mainCamera.cam, m_cuda->getAsyncStream());
 
         // 3. Сигнализируем DX12, что буферы свободны
         if (m_sharedFence && signalValue > 0) {

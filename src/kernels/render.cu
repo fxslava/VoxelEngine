@@ -18,10 +18,8 @@ struct DrawIndirectArgs {
 
 struct alignas(4) TileInstance { uint32_t packedXZ; };
 struct alignas(8) ShellInstance {
-    uint16_t x;
-    uint16_t y;
-    uint16_t z;
-    uint16_t packedNormal; // Упакованная нормаль (X: 5 бит, Y: 6 бит, Z: 5 бит)
+    uint16_t x, y, z;
+    uint16_t packedNormal;
 };
 
 // ===========================================================================
@@ -58,15 +56,16 @@ extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
 }
 
 // Вспомогательная функция для проверки соседей
-__device__ inline uint8_t getVoxelDensity(
+__device__ inline uint8_t getVoxelDensityLOD(
     int gx, int gy, int gz, 
     const uint32_t* pageTable, 
-    const uint8_t* voxelPool, 
-    int gridX, int gridY, int gridZ) 
+    const uint8_t* lodPool, 
+    int gridX, int gridY, int gridZ,
+    int lodDim) 
 {
     if (gx < 0 || gy < 0 || gz < 0) return 0;
     
-    int cx = gx / 32; int cy = gy / 32; int cz = gz / 32;
+    int cx = gx / lodDim; int cy = gy / lodDim; int cz = gz / lodDim;
     if (cx >= gridX || cy >= gridY || cz >= gridZ) return 0;
 
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
@@ -75,18 +74,21 @@ __device__ inline uint8_t getVoxelDensity(
     if (pageState == SVO_PAGE_SOLID) return 255;
     if (pageState == SVO_PAGE_FALLBACK) return 0; 
 
-    int lx = gx % 32; int ly = gy % 32; int lz = gz % 32;
-    return voxelPool[pageState * 32768 + ly * 1024 + lz * 32 + lx];
+    int lx = gx % lodDim; int ly = gy % lodDim; int lz = gz % lodDim;
+    return lodPool[pageState * (lodDim*lodDim*lodDim) + ly * (lodDim*lodDim) + lz * lodDim + lx];
 }
 
 // ===========================================================================
 // Kernel 2: extract_shell_voxels_kernel
 // Сетка запуска: 3D Grid (gridX, gridY, gridZ), Block (например, 16, 16, 1).
 // ===========================================================================
-extern "C" __global__ void extract_shell_voxels_kernel(
+extern "C" __global__ void extract_shell_voxels_lod_kernel(
     const uint32_t* pageTable,
-    const uint8_t* voxelPool,
+    const uint8_t* lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ,
+    int lodDim,
+    float camX, float camY, float camZ, // Позиция камеры в LOD 0 вокселях
+    float minDist, float maxDist,       // Лимиты для текущего LOD-а
     DrawIndirectArgs* shellArgs,
     ShellInstance* outInstances,
     uint32_t maxShellVoxels)
@@ -95,30 +97,43 @@ extern "C" __global__ void extract_shell_voxels_kernel(
     uint32_t cy = blockIdx.y;
     uint32_t cz = blockIdx.z;
 
+    // --- Куллинг по дистанции на уровне всего чанка ---
+    // Чанки любого LOD физически занимают размер 32x32x32 вокселей LOD 0
+    float chunkCenterX = cx * 32.0f + 16.0f;
+    float chunkCenterY = cy * 32.0f + 16.0f;
+    float chunkCenterZ = cz * 32.0f + 16.0f;
+
+    float dx = chunkCenterX - camX;
+    float dy = chunkCenterY - camY;
+    float dz = chunkCenterZ - camZ;
+    float dist = sqrtf(dx*dx + dy*dy + dz*dz);
+
+    if (dist < minDist || dist > maxDist) return;
+    // --------------------------------------------------
+
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
     if (pageState == SVO_PAGE_EMPTY || pageState == SVO_PAGE_SOLID || pageState == SVO_PAGE_FALLBACK) {
         return; 
     }
 
-    // ВАЖНО: Теперь мы итерируемся по осям X и Z с шагом blockDim
-    for (uint32_t lz = threadIdx.y; lz < 32; lz += blockDim.y) {
-        for (uint32_t lx = threadIdx.x; lx < 32; lx += blockDim.x) {
+    // Итерируемся до lodDim (а не жестко до 32)
+    for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
+        for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
             
-            // Ось Y обрабатываем целиком
-            for (int ly = 0; ly < 32; ++ly) {
-                uint8_t myDensity = voxelPool[pageState * 32768 + ly * 1024 + lz * 32 + lx];
+            for (int ly = 0; ly < lodDim; ++ly) {
+                uint8_t myDensity = lodPool[pageState * (lodDim*lodDim*lodDim) + ly * (lodDim*lodDim) + lz * lodDim + lx];
 
                 if (myDensity > 127) { 
-                    int gx = cx * 32 + lx;
-                    int gy = cy * 32 + ly;
-                    int gz = cz * 32 + lz;
+                    int gx = cx * lodDim + lx;
+                    int gy = cy * lodDim + ly;
+                    int gz = cz * lodDim + lz;
 
-                    uint8_t dxp = getVoxelDensity(gx+1, gy, gz, pageTable, voxelPool, gridX, gridY, gridZ);
-                    uint8_t dxm = getVoxelDensity(gx-1, gy, gz, pageTable, voxelPool, gridX, gridY, gridZ);
-                    uint8_t dyp = getVoxelDensity(gx, gy+1, gz, pageTable, voxelPool, gridX, gridY, gridZ);
-                    uint8_t dym = getVoxelDensity(gx, gy-1, gz, pageTable, voxelPool, gridX, gridY, gridZ);
-                    uint8_t dzp = getVoxelDensity(gx, gy, gz+1, pageTable, voxelPool, gridX, gridY, gridZ);
-                    uint8_t dzm = getVoxelDensity(gx, gy, gz-1, pageTable, voxelPool, gridX, gridY, gridZ);
+                    uint8_t dxp = getVoxelDensityLOD(gx+1, gy, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dxm = getVoxelDensityLOD(gx-1, gy, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dyp = getVoxelDensityLOD(gx, gy+1, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dym = getVoxelDensityLOD(gx, gy-1, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dzp = getVoxelDensityLOD(gx, gy, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dzm = getVoxelDensityLOD(gx, gy, gz-1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
 
                     bool isShell = (dxp <= 127) || (dxm <= 127) || (dyp <= 127) || (dym <= 127) || (dzp <= 127) || (dzm <= 127);
 
@@ -126,6 +141,7 @@ extern "C" __global__ void extract_shell_voxels_kernel(
                         uint32_t slot = atomicAdd(&shellArgs->InstanceCount, 1u);
                         if (slot < maxShellVoxels) {
                             
+                            // Упаковка нормали осталась без изменений
                             float nx = (float)dxm - (float)dxp;
                             float ny = (float)dym - (float)dyp;
                             float nz = (float)dzm - (float)dzp;
@@ -137,24 +153,16 @@ extern "C" __global__ void extract_shell_voxels_kernel(
                                 nx = 0.0f; ny = 1.0f; nz = 0.0f; 
                             }
 
-                            nx = nx * 0.5f + 0.5f;
-                            ny = ny * 0.5f + 0.5f;
-                            nz = nz * 0.5f + 0.5f;
+                            nx = nx * 0.5f + 0.5f; ny = ny * 0.5f + 0.5f; nz = nz * 0.5f + 0.5f;
 
-                            uint16_t qx = (uint16_t)(nx * 31.0f + 0.5f); 
-                            uint16_t qy = (uint16_t)(ny * 63.0f + 0.5f); 
-                            uint16_t qz = (uint16_t)(nz * 31.0f + 0.5f); 
-
-                            qx = min(qx, (uint16_t)31);
-                            qy = min(qy, (uint16_t)63);
-                            qz = min(qz, (uint16_t)31);
-
-                            uint16_t packedNormal = (qx << 11) | (qy << 5) | qz;
+                            uint16_t qx = min((uint16_t)(nx * 31.0f + 0.5f), (uint16_t)31); 
+                            uint16_t qy = min((uint16_t)(ny * 63.0f + 0.5f), (uint16_t)63); 
+                            uint16_t qz = min((uint16_t)(nz * 31.0f + 0.5f), (uint16_t)31); 
 
                             outInstances[slot].x = (uint16_t)gx;
                             outInstances[slot].y = (uint16_t)gy;
-                            outInstances[slot].z = gridZ * 32 - (uint16_t)gz;
-                            outInstances[slot].packedNormal = packedNormal; 
+                            outInstances[slot].z = gridZ * lodDim - (uint16_t)gz;
+                            outInstances[slot].packedNormal = (qx << 11) | (qy << 5) | qz; 
                         }
                     }
                 }

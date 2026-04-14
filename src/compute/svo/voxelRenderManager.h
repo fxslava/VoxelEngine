@@ -7,31 +7,39 @@
 #include "renderer/memory/renderTargetManager.h"
 #include <cuda.h>
 
+#include "scene/camera.h"
+
 namespace compute::render {
+
+    // Структура конфигурации дистанций LOD (в воксельном пространстве LOD 0)
+    struct VoxelRenderExtractionConfig {
+        float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f,   512.0f,  1024.0f };
+        float lodMaxDist[svo::SVO_MAX_LODS] = { 1024.0f, 2048.0f, 8192.0f };
+    };
 
     class VoxelRenderManager {
     public:
-        bool initialize(rhi::graphicsDevice* device,CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels);
+        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels);
         void destroy();
 
-        // Запускает оценку и сборку инстансов напрямую из SvoManager.
-        void extractRenderData(CUstream stream);
+        // Обновленная функция экстракции
+        void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
 
-        // Геттеры для передачи в DirectX 12 ExecuteIndirect
         CUdeviceptr getTileIndirectArgs() const { return m_dTileIndirectArgs; }
         CUdeviceptr getTileInstanceBuf()  const { return m_dTileInstances; }
 
-        CUdeviceptr getShellIndirectArgs() const { return m_dShellIndirectArgs; }
-        CUdeviceptr getShellInstanceBuf()  const { return m_dShellInstances; }
+        // Геттеры теперь поддерживают выбор LOD, по умолчанию отдают LOD 0
+        CUdeviceptr getShellIndirectArgs(uint32_t lod = 0) const { return m_dShellIndirectArgs[lod]; }
+        CUdeviceptr getShellInstanceBuf(uint32_t lod = 0)  const { return m_dShellInstances[lod]; }
 
-        rhi::gpuBuffer* getDxShellArgs() const { return m_dxShellArgs; }
-        rhi::gpuBuffer* getDxShellInstances() const { return m_dxShellInstances; }
+        rhi::gpuBuffer* getDxShellArgs(uint32_t lod = 0) const { return m_dxShellArgs[lod]; }
+        rhi::gpuBuffer* getDxShellInstances(uint32_t lod = 0) const { return m_dxShellInstances[lod]; }
 
         bool isDataReady() const { return m_dataReady; }
 
-        uint32_t getShellSrvIndex() const { return m_shellSrvIdx.index; }
+        uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[lod].index; }
 
-        DirectX::XMMATRIX getWorldMatrix() const;
+	    DirectX::XMMATRIX getWorldMatrix(uint32_t lod = 0) const;
 
     private:
         CudaManager* m_cuda = nullptr;
@@ -40,24 +48,22 @@ namespace compute::render {
         uint32_t m_maxTiles = 0;
         uint32_t m_maxShellVoxels = 0;
 
-        // GPU Буферы
+        // 2D Тайлы (Один буфер)
         CUdeviceptr m_dTileIndirectArgs = 0;
         CUdeviceptr m_dTileInstances    = 0;
-
-        CUdeviceptr m_dShellIndirectArgs = 0;
-        CUdeviceptr m_dShellInstances    = 0;
-
         rhi::gpuBuffer* m_dxTileArgs = nullptr;
-		rhi::gpuBuffer* m_dxTileInstances = nullptr;
-		rhi::gpuBuffer* m_dxShellArgs = nullptr;
-		rhi::gpuBuffer* m_dxShellInstances = nullptr;
-
+        rhi::gpuBuffer* m_dxTileInstances = nullptr;
         CUexternalMemory m_extMemTileArgs = nullptr;
         CUexternalMemory m_extMemTileInst = nullptr;
-        CUexternalMemory m_extMemShellArgs = nullptr;
-        CUexternalMemory m_extMemShellInst = nullptr;
 
-        rhi::bindlessIndex m_shellSrvIdx;
+        // Воксели-оболочки (Массивы по одному на LOD)
+        CUdeviceptr m_dShellIndirectArgs[svo::SVO_MAX_LODS] = {0};
+        CUdeviceptr m_dShellInstances[svo::SVO_MAX_LODS]    = {0};
+        rhi::gpuBuffer* m_dxShellArgs[svo::SVO_MAX_LODS] = {nullptr};
+        rhi::gpuBuffer* m_dxShellInstances[svo::SVO_MAX_LODS] = {nullptr};
+        CUexternalMemory m_extMemShellArgs[svo::SVO_MAX_LODS] = {nullptr};
+        CUexternalMemory m_extMemShellInst[svo::SVO_MAX_LODS] = {nullptr};
+        rhi::bindlessIndex m_shellSrvIdx[svo::SVO_MAX_LODS];
 
         bool m_dataReady = false;
     };

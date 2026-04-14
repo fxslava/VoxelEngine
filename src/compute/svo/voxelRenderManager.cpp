@@ -2,125 +2,151 @@
 #include "core/logger.h"
 #include <cstddef> 
 
-#include "compute/debug/dumpIntermediateBuffers.h"
-
 namespace compute::render {
 
-    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device,CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels) {
-	    m_cuda = cuda;
-	    m_svo  = svo;
-	    m_maxTiles = maxTiles;
-	    m_maxShellVoxels = maxShellVoxels;
+    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels) {
+        m_cuda = cuda;
+        m_svo  = svo;
+        m_maxTiles = maxTiles;
+        m_maxShellVoxels = maxShellVoxels;
 
-	    m_cuda->warmupCache({
-	        "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
-	        "shaders/render.ptx|extract_shell_voxels_kernel"
-	    });
+        m_cuda->warmupCache({
+            "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
+            "shaders/render.ptx|extract_shell_voxels_lod_kernel" // Изменили название ядра
+        });
 
-	    // 1. Создаем Shared-буферы через DX12
-	    renderer::bufferDesc argDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
-	    m_dxTileArgs  = rtManager->getPersistentBuffer(argDesc, "TileIndirectArgs");
-	    m_dxShellArgs = rtManager->getPersistentBuffer(argDesc, "ShellIndirectArgs");
+        // 1. Создаем Shared-буферы для тайлов (Без изменений)
+        renderer::bufferDesc argDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
+        m_dxTileArgs = rtManager->getPersistentBuffer(argDesc, "TileIndirectArgs");
+        
+        renderer::bufferDesc tileInstDesc = renderer::bufferDesc::structured(maxTiles, sizeof(renderer::TileInstance), true, true);
+        m_dxTileInstances = rtManager->getPersistentBuffer(tileInstDesc, "TileInstances");
 
-	    renderer::bufferDesc tileInstDesc = renderer::bufferDesc::structured(maxTiles, sizeof(renderer::TileInstance), true, true);
-	    m_dxTileInstances = rtManager->getPersistentBuffer(tileInstDesc, "TileInstances");
+        m_dTileIndirectArgs = m_cuda->importDx12Buffer(m_dxTileArgs->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemTileArgs);
+        m_dTileInstances    = m_cuda->importDx12Buffer(m_dxTileInstances->getSharedHandle(), maxTiles * sizeof(renderer::TileInstance), &m_extMemTileInst);
 
-	    renderer::bufferDesc shellInstDesc = renderer::bufferDesc::structured(maxShellVoxels, sizeof(renderer::ShellInstance), true, true);
-	    m_dxShellInstances = rtManager->getPersistentBuffer(shellInstDesc, "ShellInstances");
+        renderer::DrawIndirectArgs tileArgsInit  = { 6, 0, 0, 0 }; 
+        CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs,  &tileArgsInit,  sizeof(renderer::DrawIndirectArgs)));
 
-		m_shellSrvIdx = device->getRegistry()->allocate();
-	    device->getRegistry()->createSrvBuffer(
-	        device->getNativeDevice(),
-	        m_dxShellInstances->getNative(),
-	        maxShellVoxels,
-	        sizeof(renderer::ShellInstance),
-	        m_shellSrvIdx
-	    );
+        // 2. Создаем буферы для Shell-вокселей для КАЖДОГО LOD-а
+        for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
+            std::string argName = "ShellIndirectArgs_LOD" + std::to_string(i);
+            std::string instName = "ShellInstances_LOD" + std::to_string(i);
 
-	    // 2. Импортируем в CUDA и СОХРАНЯЕМ extMem хэндлы!
-	    m_dTileIndirectArgs  = m_cuda->importDx12Buffer(m_dxTileArgs->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemTileArgs);
-	    m_dShellIndirectArgs = m_cuda->importDx12Buffer(m_dxShellArgs->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemShellArgs);
-	    m_dTileInstances     = m_cuda->importDx12Buffer(m_dxTileInstances->getSharedHandle(), maxTiles * sizeof(renderer::TileInstance), &m_extMemTileInst);
-	    m_dShellInstances    = m_cuda->importDx12Buffer(m_dxShellInstances->getSharedHandle(), maxShellVoxels * sizeof(renderer::ShellInstance), &m_extMemShellInst);
+            m_dxShellArgs[i] = rtManager->getPersistentBuffer(argDesc, argName.c_str());
+            
+            renderer::bufferDesc shellInstDesc = renderer::bufferDesc::structured(maxShellVoxels, sizeof(renderer::ShellInstance), true, true);
+            m_dxShellInstances[i] = rtManager->getPersistentBuffer(shellInstDesc, instName.c_str());
 
-	    // 3. Инициализируем аргументы (4 аргумента вместо 5!)
-	    renderer::DrawIndirectArgs tileArgsInit  = { 6, 0, 0, 0 };  // 6 вершин на тайл
-	    renderer::DrawIndirectArgs shellArgsInit = { 36, 0, 0, 0 }; // 36 вершин на кубик-воксель
-	    
-	    CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs,  &tileArgsInit,  sizeof(renderer::DrawIndirectArgs)));
-	    CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs, &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
+            m_shellSrvIdx[i] = device->getRegistry()->allocate();
+            device->getRegistry()->createSrvBuffer(
+                device->getNativeDevice(),
+                m_dxShellInstances[i]->getNative(),
+                maxShellVoxels,
+                sizeof(renderer::ShellInstance),
+                m_shellSrvIdx[i]
+            );
 
-	    return true;
-	}
+            m_dShellIndirectArgs[i] = m_cuda->importDx12Buffer(m_dxShellArgs[i]->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemShellArgs[i]);
+            m_dShellInstances[i]    = m_cuda->importDx12Buffer(m_dxShellInstances[i]->getSharedHandle(), maxShellVoxels * sizeof(renderer::ShellInstance), &m_extMemShellInst[i]);
 
-	void VoxelRenderManager::destroy() {
-	    // ВАЖНО: Освобождаем объекты импорта, а не саму память!
-	    // Саму память освободит renderTargetManager на стороне DX12.
-	    if (m_extMemTileArgs)  { cuDestroyExternalMemory(m_extMemTileArgs);  m_extMemTileArgs = nullptr; }
-	    if (m_extMemTileInst)  { cuDestroyExternalMemory(m_extMemTileInst);  m_extMemTileInst = nullptr; }
-	    if (m_extMemShellArgs) { cuDestroyExternalMemory(m_extMemShellArgs); m_extMemShellArgs = nullptr; }
-	    if (m_extMemShellInst) { cuDestroyExternalMemory(m_extMemShellInst); m_extMemShellInst = nullptr; }
+            renderer::DrawIndirectArgs shellArgsInit = { 36, 0, 0, 0 };
+            CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs[i], &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
+        }
 
-	    m_dTileIndirectArgs = 0;
-	    m_dTileInstances = 0;
-	    m_dShellIndirectArgs = 0;
-	    m_dShellInstances = 0;
-	}
+        return true;
+    }
 
-    void VoxelRenderManager::extractRenderData(CUstream stream) {
+    void VoxelRenderManager::destroy() {
+        if (m_extMemTileArgs) { cuDestroyExternalMemory(m_extMemTileArgs); m_extMemTileArgs = nullptr; }
+        if (m_extMemTileInst) { cuDestroyExternalMemory(m_extMemTileInst); m_extMemTileInst = nullptr; }
+
+        for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
+            if (m_extMemShellArgs[i]) { cuDestroyExternalMemory(m_extMemShellArgs[i]); m_extMemShellArgs[i] = nullptr; }
+            if (m_extMemShellInst[i]) { cuDestroyExternalMemory(m_extMemShellInst[i]); m_extMemShellInst[i] = nullptr; }
+            m_dShellIndirectArgs[i] = 0;
+            m_dShellInstances[i] = 0;
+        }
+
+        m_dTileIndirectArgs = 0;
+        m_dTileInstances = 0;
+    }
+
+    void VoxelRenderManager::extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config) {
         uint32_t gridX = m_svo->getGridX();
         uint32_t gridY = m_svo->getGridY();
         uint32_t gridZ = m_svo->getGridZ();
 
         if (gridX == 0 || gridY == 0 || gridZ == 0) return;
 
-        // 1. Асинхронно обнуляем счетчики (Offset = 4 байта, так как IndexCountPerInstance занимает 4)
-        CUdeviceptr tileCountPtr  = m_dTileIndirectArgs  + offsetof(renderer::DrawIndirectArgs, InstanceCount);
-        CUdeviceptr shellCountPtr = m_dShellIndirectArgs + offsetof(renderer::DrawIndirectArgs, InstanceCount);
-    
-        CUDA_CHECK(cuMemsetD32Async(tileCountPtr, 0, 1, stream));
-        CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
+        // 1. Вычисляем позицию камеры в воксельном пространстве LOD 0
+        auto worldConfig = m_svo->getWorldConfig();
+        DirectX::XMFLOAT3 camPos = camera.getPosition();
+        float camVoxX = (camPos.x - worldConfig.worldMin.x) / worldConfig.getVoxelSizeX();
+        float camVoxY = (camPos.y - worldConfig.worldMin.y) / worldConfig.getVoxelSizeY();
+        float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
 
-        // 2. Извлекаем 2D-тайлы (2D Grid, 16x16 потоков на блок)
+        // 2. Извлекаем тайлы (Оставляем как есть)
+        CUdeviceptr tileCountPtr = m_dTileIndirectArgs + offsetof(renderer::DrawIndirectArgs, InstanceCount);
+        CUDA_CHECK(cuMemsetD32Async(tileCountPtr, 0, 1, stream));
         uint32_t tileGridX = (gridX + 15) / 16;
         uint32_t tileGridZ = (gridZ + 15) / 16;
-    
         m_cuda->launchKernel("shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
             tileGridX, tileGridZ, 1,  16, 16, 1,  stream,
             gridX, gridY, gridZ,
             m_svo->getPageTable(), m_dTileIndirectArgs, m_dTileInstances, m_maxTiles
         );
 
-        // 3. Извлекаем воксели-оболочки (3D Grid)
-        // Каждый блок 32x32 обрабатывает ровно ОДИН чанк. Сетка блоков покрывает весь мир SVO.
-        m_cuda->launchKernel("shaders/render.ptx|extract_shell_voxels_kernel",
-            gridX, gridY, gridZ,  16, 16, 1,  stream,
-            m_svo->getPageTable(), m_svo->getVoxelPool(),
-            gridX, gridY, gridZ,
-            m_dShellIndirectArgs, m_dShellInstances, m_maxShellVoxels
-        );
+        // 3. Извлекаем Shell-воксели для КАЖДОГО LOD-а
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            CUdeviceptr shellCountPtr = m_dShellIndirectArgs[lod] + offsetof(renderer::DrawIndirectArgs, InstanceCount);
+            CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
+
+            uint32_t lodDim = svo::SVO_LOD_DIM[lod];
+
+            // ОГРАНИЧИВАЕМ РАЗМЕР БЛОКА! 
+            // Для LOD 0 (32) блок будет 16x16 (256 потоков - безопасно для регистров)
+            // Для LOD 1 (16) блок будет 16x16 (256 потоков)
+            // Для LOD 2 (8) блок будет 8x8 (64 потока)
+            uint32_t blockX = (lodDim < 16) ? lodDim : 16;
+            uint32_t blockY = (lodDim < 16) ? lodDim : 16;
+
+            m_cuda->launchKernel("shaders/render.ptx|extract_shell_voxels_lod_kernel",
+                gridX, gridY, gridZ,  blockX, blockY, 1,  stream, // <-- ИСПОЛЬЗУЕМ БЕЗОПАСНЫЙ РАЗМЕР
+                m_svo->getPageTable(), m_svo->getVoxelPool(lod),
+                gridX, gridY, gridZ, lodDim,
+                camVoxX, camVoxY, camVoxZ,
+                config.lodMinDist[lod], config.lodMaxDist[lod],
+                m_dShellIndirectArgs[lod], m_dShellInstances[lod], m_maxShellVoxels
+            );
+        }
 
         m_dataReady = true;
     }
 
-	DirectX::XMMATRIX VoxelRenderManager::getWorldMatrix() const {
+    DirectX::XMMATRIX VoxelRenderManager::getWorldMatrix(uint32_t lod) const {
         if (!m_svo) return DirectX::XMMatrixIdentity();
 
-        // Предполагается, что вы уже внедрили SvoWorldConfig в SvoManager, как мы обсуждали
         auto config = m_svo->getWorldConfig();
 
-        // 1. Скейл (масштабируем целочисленную сетку в метры)
+        // Вычисляем множитель размера вокселя для текущего LOD-а
+        // lod 0: 1<<0 = 1
+        // lod 1: 1<<1 = 2
+        // lod 2: 1<<2 = 4
+        float lodScale = static_cast<float>(1 << lod);
+
+        // 1. Скейл (масштабируем целочисленную сетку в метры с учетом LOD)
         DirectX::XMMATRIX scaleMat = DirectX::XMMatrixScaling(
-            config.getVoxelSizeX(), 
-            config.getVoxelSizeZ(),//config.getVoxelSizeY(), 
-            config.getVoxelSizeZ()
+            config.getVoxelSizeX() * lodScale, 
+            config.getVoxelSizeX() * lodScale, //config.getVoxelSizeY() * lodScale, // Заодно поправили старую опечатку!
+            config.getVoxelSizeZ() * lodScale
         );
 
         // 2. Трансляция (смещаем сетку в мировые координаты)
         DirectX::XMMATRIX transMat = DirectX::XMMatrixTranslation(
-            config.worldMin.x, 
-            config.worldMin.y, 
-            config.worldMin.z
+            config.worldMin.x * lodScale, 
+            config.worldMin.y * lodScale, 
+            config.worldMin.z * lodScale
         );
 
         return scaleMat * transMat;

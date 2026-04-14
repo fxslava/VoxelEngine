@@ -1,0 +1,213 @@
+#include "compute/simulationEngine.h"
+#include "compute/svo/svoManager.h"
+#include "compute/svo/voxelizer.h"
+#include "compute/svo/voxelRenderManager.h"
+#include "core/logger.h"
+
+namespace compute {
+
+    // ── CudaParticlePool ───────────────────────────────────────────────────────
+
+    bool CudaParticlePool::initialize(CudaManager* /*cuda*/, uint32_t maxTotalParticles) {
+        // 72 байт/частицу (4×float4 ping-pong + 2×uint32 scratch) + CUB overhead на слайс
+        m_capacity = (size_t)maxTotalParticles * 72 + CUB_TEMP_RESERVE * 16;
+        CUresult res = cuMemAlloc(&m_pool, m_capacity);
+        if (res != CUDA_SUCCESS) {
+            LOG_CRITICAL("CudaParticlePool: cuMemAlloc failed ({} bytes)", m_capacity);
+            return false;
+        }
+        cuMemsetD8(m_pool, 0, m_capacity);
+        return true;
+    }
+
+    ParticleSlice CudaParticlePool::alloc(uint32_t count) {
+        ParticleSlice slice{};
+        slice.count = count;
+        slice.frame = 0;
+
+        size_t pos_sz    = alignUp((size_t)count * 16); // float4
+        size_t vel_sz    = alignUp((size_t)count * 16);
+        size_t mask_sz   = alignUp((size_t)count *  4); // uint32
+        size_t prefix_sz = alignUp((size_t)count *  4);
+        size_t cnt_sz    = alignUp(4);                  // compactedCount (uint32)
+        size_t cub_sz    = alignUp(CUB_TEMP_RESERVE);
+
+        // 2 ping-pong × (pos + vel) + mask + prefix + compactedCount + cubTemp
+        size_t total = pos_sz * 2 + vel_sz * 2 + mask_sz + prefix_sz + cnt_sz + cub_sz;
+
+        if (m_head + total > m_capacity) {
+            LOG_ERROR("CudaParticlePool: out of memory for {} particles", count);
+            return slice; // slice.positions[0] == 0 — признак ошибки
+        }
+
+        CUdeviceptr base = m_pool + m_head;
+        size_t off = 0;
+
+        slice.positions[0]   = base + off; off += pos_sz;
+        slice.positions[1]   = base + off; off += pos_sz;
+        slice.velocities[0]  = base + off; off += vel_sz;
+        slice.velocities[1]  = base + off; off += vel_sz;
+        slice.aliveMask      = base + off; off += mask_sz;
+        slice.prefixSums     = base + off; off += prefix_sz;
+        slice.compactedCount = base + off; off += cnt_sz;
+        slice.cubTemp        = base + off;
+        slice.cubTempBytes   = CUB_TEMP_RESERVE;
+
+        m_head += total;
+        return slice;
+    }
+
+    void CudaParticlePool::destroy() {
+        if (m_pool) { cuMemFree(m_pool); m_pool = 0; }
+        m_head = 0;
+    }
+
+    // ── SimulationEngine ───────────────────────────────────────────────────────
+
+    bool SimulationEngine::initialize(CudaManager* cudaManager, uint32_t maxTotalParticles) {
+        m_cuda = cudaManager;
+        if (!m_cuda || !m_cuda->isAvailable()) return false;
+        return m_particlePool.initialize(m_cuda, maxTotalParticles);
+    }
+
+    bool SimulationEngine::initializeSvo(const svo::SvoWorldConfig& config,
+                                         uint32_t maxPages,
+                                         uint32_t maxChunks) {
+        if (!m_cuda || !m_cuda->isAvailable()) return false;
+
+        m_svoManager = std::make_unique<svo::SvoManager>();
+        if (!m_svoManager->initialize(m_cuda, maxPages, config)) {
+            m_svoManager.reset();
+            LOG_ERROR("SimulationEngine: SvoManager init failed");
+            return false;
+        }
+
+        m_voxelizer = std::make_unique<svo::Voxelizer>();
+        if (!m_voxelizer->initialize(m_cuda, m_svoManager.get(), maxChunks)) {
+            m_voxelizer.reset();
+            m_svoManager.reset();
+            LOG_ERROR("SimulationEngine: Voxelizer init failed");
+            return false;
+        }
+
+        // Создаём объект заранее, чтобы getVoxelRenderer() вернул валидный указатель
+        // до вызова initializeSvoRenderer() — это позволяет передать его в
+        // renderer.initializePipelines() до фактической инициализации DX12-ресурсов.
+        m_voxelRenderer = std::make_unique<render::VoxelRenderManager>();
+
+        return true;
+    }
+
+    bool SimulationEngine::initializeSvoRenderer(rhi::graphicsDevice*           device,
+                                                  renderer::renderTargetManager* rtManager,
+                                                  uint32_t maxTiles,
+                                                  uint32_t maxShellVoxels) {
+        if (!m_voxelRenderer || !m_svoManager) {
+            LOG_ERROR("SimulationEngine: call initializeSvo() before initializeSvoRenderer()");
+            return false;
+        }
+        if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(),
+                                         rtManager, maxTiles, maxShellVoxels)) {
+            LOG_ERROR("SimulationEngine: VoxelRenderManager init failed");
+            return false;
+        }
+        return true;
+    }
+
+    bool SimulationEngine::registerSyncFence(HANDLE fenceSharedHandle) {
+        if (!m_cuda) return false;
+        m_sharedFence = m_cuda->importDx12Fence(fenceSharedHandle);
+        return m_sharedFence != nullptr;
+    }
+
+    void SimulationEngine::destroy() {
+        if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
+        if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }
+        if (m_svoManager)    { m_svoManager->destroy();    m_svoManager.reset(); }
+
+        if (m_sharedFence) {
+            cuDestroyExternalSemaphore(m_sharedFence);
+            m_sharedFence = nullptr;
+        }
+        m_activeGraphs.clear();
+        m_particlePool.destroy();
+    }
+
+    // ── Particle Graphs ────────────────────────────────────────────────────────
+
+    ParticleSlice SimulationEngine::allocParticleSlice(uint32_t count) {
+        return m_particlePool.alloc(count);
+    }
+
+    uint32_t SimulationEngine::createGraph(SimDataBundle bundle, const std::string& name) {
+        uint32_t id;
+        if (!m_freeGraphIds.empty()) {
+            id = m_freeGraphIds.back();
+            m_freeGraphIds.pop_back();
+            m_activeGraphs[id] = std::make_unique<SimGraph>(name);
+        } else {
+            id = static_cast<uint32_t>(m_activeGraphs.size());
+            m_activeGraphs.push_back(std::make_unique<SimGraph>(name));
+        }
+        m_activeGraphs[id]->initialize(m_cuda, bundle);
+        return id;
+    }
+
+    SimGraph* SimulationEngine::getGraph(uint32_t id) {
+        if (id < m_activeGraphs.size()) return m_activeGraphs[id].get();
+        return nullptr;
+    }
+
+    void SimulationEngine::destroyGraph(uint32_t id) {
+        if (id < m_activeGraphs.size() && m_activeGraphs[id]) {
+            m_activeGraphs[id]->destroy();
+            m_activeGraphs[id].reset();
+            m_freeGraphIds.push_back(id);
+            // Caller возвращает слайс через particlePool.free(simComp.data.particles)
+        }
+    }
+
+    // ── Per-frame ──────────────────────────────────────────────────────────────
+
+    void SimulationEngine::update(entt::registry& registry, float dt,
+                                  uint64_t waitValue, uint64_t signalValue) {
+        if (!m_cuda || !m_cuda->isAvailable()) return;
+
+        CUstream stream = m_cuda->getMainStream();
+
+        // 1. Ждём, пока DX12 освободит буферы (асинхронно на GPU)
+        if (m_sharedFence && waitValue > 0) {
+            CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
+            waitParams.params.fence.value = waitValue;
+            cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, stream);
+        }
+
+        // 2. Итерация по всем системам частиц (ECS)
+        auto view = registry.view<scene::LagrangianSimulationComponent>();
+        for (auto entity : view) {
+            auto& simComp = view.get<scene::LagrangianSimulationComponent>(entity);
+            if (simComp.graphId == 0xFFFFFFFF) continue;
+
+            SimGraph* graph = getGraph(simComp.graphId);
+            if (!graph) continue;
+
+            if (!simComp.isGraphBaked) {
+                graph->bake(dt);
+                simComp.isGraphBaked = true;
+            } else {
+                // Горячее обновление параметров (без перезапекания)
+                graph->updateRuntimeParams(dt);
+            }
+
+            graph->launch(stream);
+        }
+
+        // 3. Сигнализируем DX12, что буферы свободны
+        if (m_sharedFence && signalValue > 0) {
+            CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sigParams = {};
+            sigParams.params.fence.value = signalValue;
+            cuSignalExternalSemaphoresAsync(&m_sharedFence, &sigParams, 1, stream);
+        }
+    }
+
+} // namespace compute

@@ -184,7 +184,7 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
 
                             outInstances[slot].x = (uint16_t)gx;
                             outInstances[slot].y = (uint16_t)gy;
-                            outInstances[slot].z = gridZ * lodDim - (uint16_t)gz;
+                            outInstances[slot].z = (uint16_t)gz;
                             outInstances[slot].packedNormal = (qx << 11) | (qy << 5) | qz; 
                         }
                     }

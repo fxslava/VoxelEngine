@@ -13,8 +13,8 @@ namespace compute::render {
 
     // Структура конфигурации дистанций LOD (в воксельном пространстве LOD 0)
     struct VoxelRenderExtractionConfig {
-        float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f,   512.0f,  1024.0f };
-        float lodMaxDist[svo::SVO_MAX_LODS] = { 256.0f, 2048.0f, 8192.0f };
+        float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 128.0f,  512.0f };
+        float lodMaxDist[svo::SVO_MAX_LODS] = { 128,  512.0f, 2048.0f };
     };
 
     class VoxelRenderManager {

@@ -285,16 +285,20 @@ namespace {
     }
 
 
-    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, const std::string& prefix, uint32_t maxVoxelsToDump) {
+    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, uint32_t lod, const std::string& prefix, uint32_t maxVoxelsToDump) {
         if (!renderMgr) {
             std::cerr << "[Debug] VoxelRenderManager is null.\n";
             return;
         }
 
+        // Получаем тайлы (они общие для всех LOD)
         CUdeviceptr d_tileArgs  = renderMgr->getTileIndirectArgs();
         CUdeviceptr d_tileInst  = renderMgr->getTileInstanceBuf();
-        CUdeviceptr d_shellArgs = renderMgr->getShellIndirectArgs();
-        CUdeviceptr d_shellInst = renderMgr->getShellInstanceBuf();
+        
+        // Получаем воксели для конкретного LOD-а
+        // Убедитесь, что геттеры getShellIndirectArgs(lod) и getShellInstanceBuf(lod) существуют в VoxelRenderManager!
+        CUdeviceptr d_shellArgs = renderMgr->getShellIndirectArgs(lod);
+        CUdeviceptr d_shellInst = renderMgr->getShellInstanceBuf(lod);
 
         if (!d_tileArgs || !d_shellArgs) {
             std::cerr << "[Debug] Render buffers are not initialized.\n";
@@ -312,14 +316,13 @@ namespace {
         uint32_t shellCount = shellArgs[1];
 
         // ---------------------------------------------------------
-        // 1. ДАМП ТАЙЛОВ КАРТЫ ВЫСОТ (X, Z)
+        // 1. ДАМП ТАЙЛОВ КАРТЫ ВЫСОТ (X, Z) - Только для LOD 0
         // ---------------------------------------------------------
-        if (tileCount > 0) {
+        if (lod == 0 && tileCount > 0) {
             std::string tileFilename = prefix + "_tiles.csv";
             std::ofstream outTiles(tileFilename);
             
             if (outTiles) {
-                // Заголовок для Excel
                 outTiles << "X,Z\n"; 
                 
                 std::vector<uint32_t> tiles(tileCount);
@@ -329,8 +332,6 @@ namespace {
                     uint32_t packed = tiles[i];
                     uint32_t tx = packed & 0xFFFF;
                     uint32_t tz = (packed >> 16) & 0xFFFF;
-                    
-                    // Строгий формат: число,число
                     outTiles << tx << "," << tz << "\n";
                 }
                 outTiles.close();
@@ -339,29 +340,29 @@ namespace {
         }
 
         // ---------------------------------------------------------
-        // 2. ДАМП СКОРЛУПЫ ВОКСЕЛЕЙ (X, Y, Z, Color)
+        // 2. ДАМП СКОРЛУПЫ ВОКСЕЛЕЙ (X, Y, Z, Normal) для текущего LOD
         // ---------------------------------------------------------
         if (shellCount > 0) {
-            std::string voxelFilename = prefix + "_voxels.csv";
+            // Добавляем суффикс LOD в имя файла
+            std::string voxelFilename = prefix + "_voxels_lod" + std::to_string(lod) + ".csv";
             std::ofstream outVoxels(voxelFilename);
 
             if (outVoxels) {
-                // Заголовок для Excel
-                outVoxels << "X,Y,Z,Color\n";
+                outVoxels << "X,Y,Z,PackedNormal\n"; // Изменил Color на PackedNormal для точности
 
                 uint32_t dumpCount = std::min(shellCount, maxVoxelsToDump);
                 
-                struct ShellInst { uint16_t x, y, z, c; };
+                // Структура должна совпадать с alignas(8) ShellInstance из ядра
+                struct ShellInst { uint16_t x, y, z, packedNormal; };
                 std::vector<ShellInst> shells(dumpCount);
 
                 CUDA_CHECK(cuMemcpyDtoH(shells.data(), d_shellInst, dumpCount * sizeof(ShellInst)));
 
                 for (uint32_t i = 0; i < dumpCount; ++i) {
-                    // Строгий формат: число,число,число,число
                     outVoxels << shells[i].x << "," 
                               << shells[i].y << "," 
                               << shells[i].z << "," 
-                              << shells[i].c << "\n";
+                              << shells[i].packedNormal << "\n";
                 }
                 outVoxels.close();
                 

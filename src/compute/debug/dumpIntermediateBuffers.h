@@ -13,9 +13,5 @@ namespace cuda {
     
     void dumpVoxelLayerToBMP(const compute::svo::SvoManager* svo, uint32_t voxelY, const std::string& filename, uint32_t lod = 0);
 
-    void dumpRenderInstancesToCSV(
-        const compute::render::VoxelRenderManager* renderMgr, 
-        const std::string& prefix, 
-        uint32_t maxVoxelsToDump = 1000000 // Excel легко потянет миллион строк
-    );
+    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, uint32_t lod, const std::string& prefix, uint32_t maxVoxelsToDump = 0xFFFFFFFF);
 }

@@ -37,16 +37,18 @@ namespace renderer {
 
         // 2. Строим Command Signature, который ожидает D3D12_DRAW_INDEXED_ARGUMENTS
         commandSignature = rhi::commandSignatureBuilder()
-		    .addDrawInstanced() 
-		    .build(device->getNativeDevice());
+            .addDrawInstanced() 
+            .build(device->getNativeDevice());
 
         LOG_INFO("IndirectVoxelPass initialized successfully.");
     }
 
     void IndirectVoxelPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         struct VoxelData {
-            rgResourceHandle shellArgs;
-            rgResourceHandle shellInstances;
+            // Используем статический массив для хранения хэндлов каждого LOD-а
+            rgResourceHandle shellArgs[compute::svo::SVO_MAX_LODS];
+            rgResourceHandle shellInstances[compute::svo::SVO_MAX_LODS];
+            
             rgResourceHandle albedo;
             rgResourceHandle normal;
             rgResourceHandle emissive;
@@ -57,15 +59,21 @@ namespace renderer {
 
         graph.addPass<VoxelData>("Render_Voxel_Shells",
             [&](rgBuilder& builder, VoxelData& data) {
-                // 1. Получаем буферы от VoxelRenderManager
-                rhi::gpuBuffer* shellArgsBuf = voxelManager->getDxShellArgs();
-	            rhi::gpuBuffer* shellInstBuf = voxelManager->getDxShellInstances();
+                // 1. Импортируем буферы для КАЖДОГО LOD-а
+                for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                    rhi::gpuBuffer* shellArgsBuf = voxelManager->getDxShellArgs(lod);
+                    rhi::gpuBuffer* shellInstBuf = voxelManager->getDxShellInstances(lod);
 
-	            data.shellArgs = builder.importResource(
-	                "ShellIndirectArgs", shellArgsBuf, shellArgsBuf->getState());
-	                
-	            data.shellInstances = builder.importResource(
-	                "ShellInstances", shellInstBuf, shellInstBuf->getState());
+                    data.shellArgs[lod] = builder.importResource(
+                        "ShellIndirectArgs_LOD" + std::to_string(lod), shellArgsBuf, shellArgsBuf->getState());
+                        
+                    data.shellInstances[lod] = builder.importResource(
+                        "ShellInstances_LOD" + std::to_string(lod), shellInstBuf, shellInstBuf->getState());
+
+                    // Устанавливаем зависимости для каждого буфера
+                    builder.readIndirect(data.shellArgs[lod]);     
+                    builder.readCompute(data.shellInstances[lod]); 
+                }
 
                 // 2. Получаем G-Buffer
                 data.albedo = builder.getTexture("GBuffer_Albedo");
@@ -75,11 +83,7 @@ namespace renderer {
                 data.velocity = builder.getTexture("GBuffer_Velocity");
                 data.depth = builder.getTexture("MainDepth");
 
-                // 3. Устанавливаем зависимости
-                builder.readIndirect(data.shellArgs);     // Читаем аргументы
-                builder.readCompute(data.shellInstances); // Читаем сами инстансы (Bindless SRV)
-
-                // Пишем ПОВЕРХ существующей геометрии (clear = false)
+                // 3. Пишем ПОВЕРХ существующей геометрии (clear = false)
                 builder.writeRenderTarget(data.albedo, false);
                 builder.writeRenderTarget(data.normal, false);
                 builder.writeRenderTarget(data.emissive, false);
@@ -95,50 +99,50 @@ namespace renderer {
                 cmdList.setPipelineState(shellPSO.Get());
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                // Биндим глобальные константы кадра
-                // 1. Получаем Jitter для TAA (если он у тебя глобально доступен или передается в ctx)
+                // Получаем Jitter для TAA
                 DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
                 if (g_taaEnabled.asBool()) {
                     jitter = core::getJitter(ctx.absoluteFrameCount, ctx.renderWidth, ctx.renderHeight);
                 }
-                // Если TAA включен, Jitter нужно достать (например, через core::getJitter)
                 
                 DirectX::XMMATRIX jitteredProj = ctx.projMatrix;
                 jitteredProj.r[2].m128_f32[0] += jitter.x; 
                 jitteredProj.r[2].m128_f32[1] += jitter.y;
 
-                DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(); 
-                
-                // Заполняем ВСЮ структуру
-                SceneData sceneData = {};
-                sceneData.model = DirectX::XMMatrixTranspose(modelMat);
-                sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
-                sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
-                
-                sceneData.mvp = DirectX::XMMatrixTranspose(modelMat * ctx.viewMatrix * jitteredProj);
-                sceneData.prevMvp = DirectX::XMMatrixTranspose(modelMat * ctx.prevViewMatrix * ctx.prevProjMatrix);
-                sceneData.jitter = jitter;
+                // ЦИКЛ ПО ВСЕМ LOD-АМ
+                for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                    
+                    // 1. Получаем мировую матрицу со скейлом именно для ЭТОГО LOD-а
+                    DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod); 
+                    
+                    SceneData sceneData = {};
+                    sceneData.model = DirectX::XMMatrixTranspose(modelMat);
+                    sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
+                    sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
+                    
+                    sceneData.mvp = DirectX::XMMatrixTranspose(modelMat * ctx.viewMatrix * jitteredProj);
+                    sceneData.prevMvp = DirectX::XMMatrixTranspose(modelMat * ctx.prevViewMatrix * ctx.prevProjMatrix);
+                    sceneData.jitter = jitter;
 
-                // Биндим!
-                ctx.bindSceneData(cmdList, sceneData);
+                    // Биндим глобальные константы!
+                    ctx.bindSceneData(cmdList, sceneData);
 
-                // Передаем Bindless-индекс массива ShellInstance через Push Constants
-                PushConstants constants = {};
-                constants.vbIdx = voxelManager->getShellSrvIndex();
-                constants.chunkId = 0; // Смещение 0
-                cmdList.pushGraphicsConstants(constants);
+                    // 2. Передаем Bindless-индекс массива ShellInstance именно для ЭТОГО LOD-а
+                    PushConstants constants = {};
+                    constants.vbIdx = voxelManager->getShellSrvIndex(lod);
+                    constants.chunkId = 0; // Смещение 0
+                    cmdList.pushGraphicsConstants(constants);
 
-                // Выполняем GPU-Driven отрисовку!
-                gpuResource* argBuf = rgCtx.getResource(data.shellArgs);
-                
-                // ВАЖНО: Мы делаем 1 вызов ExecuteIndirect. Количество инстансов (вокселей)
-                // GPU сам прочитает из буфера argBuf (куда CUDA записала данные)
-                cmdList.executeIndirect(
-                    commandSignature.Get(), 
-                    1,     
-                    argBuf, 
-                    0      
-                );
+                    // 3. Выполняем GPU-Driven отрисовку для текущего LOD-а
+                    gpuResource* argBuf = rgCtx.getResource(data.shellArgs[lod]);
+                    
+                    cmdList.executeIndirect(
+                        commandSignature.Get(), 
+                        1,     
+                        argBuf, 
+                        0      
+                    );
+                }
             }
         );
     }

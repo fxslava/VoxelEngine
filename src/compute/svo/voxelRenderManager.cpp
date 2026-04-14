@@ -2,6 +2,8 @@
 #include "core/logger.h"
 #include <cstddef> 
 
+#include "compute/debug/dumpIntermediateBuffers.h"
+
 namespace compute::render {
 
     bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels) {
@@ -84,7 +86,7 @@ namespace compute::render {
         DirectX::XMFLOAT3 camPos = camera.getPosition();
         float camVoxX = (camPos.x - worldConfig.worldMin.x) / worldConfig.getVoxelSizeX();
         float camVoxY = (camPos.y - worldConfig.worldMin.y) / worldConfig.getVoxelSizeY();
-        float camVoxZ = (-camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
+        float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
 
         // 2. Извлекаем тайлы (Оставляем как есть)
         CUdeviceptr tileCountPtr = m_dTileIndirectArgs + offsetof(renderer::DrawIndirectArgs, InstanceCount);
@@ -98,7 +100,7 @@ namespace compute::render {
         );
 
         // 3. Извлекаем Shell-воксели для КАЖДОГО LOD-а
-        for (uint32_t lod = 0; lod < /*svo::SVO_MAX_LODS*/1; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             CUdeviceptr shellCountPtr = m_dShellIndirectArgs[lod] + offsetof(renderer::DrawIndirectArgs, InstanceCount);
             CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
 
@@ -149,6 +151,8 @@ namespace compute::render {
             );
         }
 
+        //cuda::dumpRenderInstancesToCSV(this, 1, "voxels_dump", 1000000);
+
         m_dataReady = true;
     }
 
@@ -157,24 +161,27 @@ namespace compute::render {
 
         auto config = m_svo->getWorldConfig();
 
-        // Вычисляем множитель размера вокселя для текущего LOD-а
         // lod 0: 1<<0 = 1
         // lod 1: 1<<1 = 2
         // lod 2: 1<<2 = 4
         float lodScale = static_cast<float>(1 << lod);
 
+        // Легализуем "хак": используем единый размер вокселя (куб) для всех осей
+        float uniformVoxelSize = config.getVoxelSizeX();
+
         // 1. Скейл (масштабируем целочисленную сетку в метры с учетом LOD)
         DirectX::XMMATRIX scaleMat = DirectX::XMMatrixScaling(
-            config.getVoxelSizeX() * lodScale, 
-            config.getVoxelSizeX() * lodScale, //config.getVoxelSizeY() * lodScale, // Заодно поправили старую опечатку!
-            config.getVoxelSizeZ() * lodScale
+            uniformVoxelSize * lodScale, 
+            uniformVoxelSize * lodScale, 
+            uniformVoxelSize * lodScale
         );
 
         // 2. Трансляция (смещаем сетку в мировые координаты)
+        // [ИСПРАВЛЕНО]: worldMin НЕ умножается на lodScale!
         DirectX::XMMATRIX transMat = DirectX::XMMatrixTranslation(
-            config.worldMin.x * lodScale, 
-            config.worldMin.y * lodScale, 
-            config.worldMin.z * lodScale
+            config.worldMin.x, 
+            config.worldMin.y, 
+            config.worldMin.z
         );
 
         return scaleMat * transMat;

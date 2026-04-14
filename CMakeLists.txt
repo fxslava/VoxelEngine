@@ -107,7 +107,7 @@ set(SOURCE_RENDERER_CORE
 set(SOURCE_COMPUTE_CORE
     src/compute/cudaHelper.h
     src/compute/cudaManager.h src/compute/cudaManager.cpp
-    src/compute/simulationEngine.h
+    src/compute/simulationEngine.h src/compute/simulationEngine.cpp
 )
 
 set(SOURCE_COMPUTE_GRAPH

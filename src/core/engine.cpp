@@ -1,15 +1,13 @@
 ﻿#include "core/engine.h"
 #include "scene/scene.h"
 #include "assets/systemAssetFactory.h"
+#include "compute/svo/svoManager.h"
 
 namespace core {
     Engine::Engine() : mainWindow(1920, 1080) {}
 
     Engine::~Engine() {
         currentScene->unload();
-        voxelRenderer.destroy();
-        voxelizer.destroy();
-        svoManager.destroy();
         simEngine.destroy();
         cuda.destroy();
         assetManager.destroy();
@@ -55,28 +53,27 @@ namespace core {
         // 2. Поднимаем Asset Manager (он получает готовый Device!)
         assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
 
-        // 4. [NEW] Поднимаем шейдеры и пайплайны (они получают готовый Asset Manager!)
-        renderer.initializePipelines(&assetManager, &voxelRenderer);
-
-        // 3. Собираем системные ассеты (текстура-заглушка и т.д.)
-        SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
-        auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
-        assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
-
+        // 3. Инициализируем SVO-хранилище (CUDA-only, до создания пайплайнов)
         compute::svo::SvoWorldConfig worldConfig;
         worldConfig.gridX = 256;
         worldConfig.gridY = 40;
         worldConfig.gridZ = 256;
         worldConfig.worldMin = DirectX::XMFLOAT3(-1000.0f, -50.0f, -1000.0f);
         worldConfig.worldMax = DirectX::XMFLOAT3(1000.0f, 250.0f, 1000.0f);
-        svoManager.initialize(&cuda, 32768, worldConfig);
+        simEngine.initializeSvo(worldConfig);
 
-        //svoManager.initializeMeshBuilder(&cuda, 1000, 65536, 65536);
-        voxelizer.initialize(&cuda, &svoManager, 256 * 256 * 128);
+        // 4. Поднимаем шейдеры и пайплайны (передаём VoxelRenderManager* до его DX12-инита)
+        renderer.initializePipelines(&assetManager, simEngine.getVoxelRenderer());
 
-        voxelRenderer.initialize(renderer.getDevice(), &cuda, &svoManager, renderer.getRtManager(), 256 * 256, 8192 * 8192);
+        // 5. Инициализируем DX12-часть VoxelRenderManager (после создания пайплайнов)
+        simEngine.initializeSvoRenderer(renderer.getDevice(), renderer.getRtManager());
 
-        // 5. Заполняем контекст
+        // 6. Собираем системные ассеты (текстура-заглушка и т.д.)
+        SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
+        auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
+        assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
+
+        // 7. Заполняем контекст
         context.device = renderer.getDevice();
         context.renderer = &renderer;
         context.pipeline = renderer.getPipelineManager();
@@ -86,9 +83,9 @@ namespace core {
         context.cuda = &cuda;
         context.sim = &simEngine;
         context.particles = &particleSystemManager;
-        context.svoManager = &svoManager;
-        context.voxelizer = &voxelizer;
-        context.voxelRenderer = &voxelRenderer;
+        context.svoManager = simEngine.getSvoManager();
+        context.voxelizer = simEngine.getVoxelizer();
+        context.voxelRenderer = simEngine.getVoxelRenderer();
 
         particleSystemManager.initialize(&context);
 
@@ -98,7 +95,7 @@ namespace core {
 
         debugUI.initialize(&context);
 
-        // 6. Регистрируем шаблон материала
+        // 8. Регистрируем шаблон материала
         rhi::ShaderDesc psDesc = { core::getAssetFullPath(L"shaders/pbr.hlsl"), L"PSMain", L"ps_6_2", {} };
         const auto* reflector = context.pipeline->getShaderReflector(psDesc);
         if (reflector) {

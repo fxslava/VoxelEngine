@@ -79,7 +79,7 @@ __device__ inline uint8_t getVoxelDensityLOD(
 }
 
 // ===========================================================================
-// Kernel 2: extract_shell_voxels_kernel
+// Kernel 2: extract_shell_voxels_lod_kernel
 // Grid: 3D (launchGridX, launchGridY, launchGridZ)
 // ===========================================================================
 extern "C" __global__ void extract_shell_voxels_lod_kernel(
@@ -89,18 +89,17 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
     int lodDim,
     float camX, float camY, float camZ, 
     float minDist, float maxDist,       
-    uint32_t startX, uint32_t startY, uint32_t startZ, // <--- [NEW] Offsets
+    uint32_t startX, uint32_t startY, uint32_t startZ, 
     DrawIndirectArgs* shellArgs,
     ShellInstance* outInstances,
     uint32_t maxShellVoxels)
 {
-    // [NEW] Shift block index by the start offsets to get absolute chunk coordinates
+    // 1. Shift block index by the start offsets to get absolute chunk coordinates
     uint32_t cx = startX + blockIdx.x;
     uint32_t cy = startY + blockIdx.y;
     uint32_t cz = startZ + blockIdx.z;
 
     // --- Distance Culling at the chunk level ---
-    // Chunks of any LOD occupy a physical volume of 32x32x32 in LOD 0 scale
     float chunkCenterX = cx * 32.0f + 16.0f;
     float chunkCenterY = cy * 32.0f + 16.0f;
     float chunkCenterZ = cz * 32.0f + 16.0f;
@@ -118,24 +117,46 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
         return; 
     }
 
-    // Итерируемся до lodDim (а не жестко до 32)
+    // === [NEW] SHARED MEMORY CACHE ===
+    // Max lodDim is 32. 32*32*32 = 32768 bytes (32 KB), safely fits in standard 48 KB shared mem.
+    __shared__ uint8_t s_chunk[32768]; 
+    
+    uint32_t totalVoxels = lodDim * lodDim * lodDim;
+    uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+    uint32_t numThreads = blockDim.x * blockDim.y;
+
+    // Cooperative loading: all threads in the block fetch chunk data into shared memory
+    for (uint32_t i = tid; i < totalVoxels; i += numThreads) {
+        s_chunk[i] = lodPool[pageState * totalVoxels + i];
+    }
+    __syncthreads(); // Wait for all threads to finish loading
+    // ==================================
+
+    // Iterate through the chunk volume
     for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
         for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
-            
             for (int ly = 0; ly < lodDim; ++ly) {
-                uint8_t myDensity = lodPool[pageState * (lodDim*lodDim*lodDim) + ly * (lodDim*lodDim) + lz * lodDim + lx];
+                
+                // Read OUR density from super-fast Shared Memory
+                uint32_t localIdx = ly * (lodDim * lodDim) + lz * lodDim + lx;
+                uint8_t myDensity = s_chunk[localIdx];
 
                 if (myDensity > 127) { 
                     int gx = cx * lodDim + lx;
                     int gy = cy * lodDim + ly;
                     int gz = cz * lodDim + lz;
 
-                    uint8_t dxp = getVoxelDensityLOD(gx+1, gy, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                    uint8_t dxm = getVoxelDensityLOD(gx-1, gy, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                    uint8_t dyp = getVoxelDensityLOD(gx, gy+1, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                    uint8_t dym = getVoxelDensityLOD(gx, gy-1, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                    uint8_t dzp = getVoxelDensityLOD(gx, gy, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                    uint8_t dzm = getVoxelDensityLOD(gx, gy, gz-1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    // [NEW] Hybrid Neighbor Checking
+                    // If neighbor is inside our chunk -> read from s_chunk.
+                    // If neighbor is outside -> fallback to global memory (getVoxelDensityLOD).
+                    uint8_t dxp = (lx + 1 < lodDim) ? s_chunk[ly * (lodDim*lodDim) + lz * lodDim + (lx + 1)] : getVoxelDensityLOD(gx+1, gy, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dxm = (lx > 0)          ? s_chunk[ly * (lodDim*lodDim) + lz * lodDim + (lx - 1)] : getVoxelDensityLOD(gx-1, gy, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    
+                    uint8_t dyp = (ly + 1 < lodDim) ? s_chunk[(ly + 1) * (lodDim*lodDim) + lz * lodDim + lx] : getVoxelDensityLOD(gx, gy+1, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dym = (ly > 0)          ? s_chunk[(ly - 1) * (lodDim*lodDim) + lz * lodDim + lx] : getVoxelDensityLOD(gx, gy-1, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    
+                    uint8_t dzp = (lz + 1 < lodDim) ? s_chunk[ly * (lodDim*lodDim) + (lz + 1) * lodDim + lx] : getVoxelDensityLOD(gx, gy, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                    uint8_t dzm = (lz > 0)          ? s_chunk[ly * (lodDim*lodDim) + (lz - 1) * lodDim + lx] : getVoxelDensityLOD(gx, gy, gz-1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
 
                     bool isShell = (dxp <= 127) || (dxm <= 127) || (dyp <= 127) || (dym <= 127) || (dzp <= 127) || (dzm <= 127);
 
@@ -143,7 +164,7 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
                         uint32_t slot = atomicAdd(&shellArgs->InstanceCount, 1u);
                         if (slot < maxShellVoxels) {
                             
-                            // Упаковка нормали осталась без изменений
+                            // Normal packing logic remains the same
                             float nx = (float)dxm - (float)dxp;
                             float ny = (float)dym - (float)dyp;
                             float nz = (float)dzm - (float)dzp;

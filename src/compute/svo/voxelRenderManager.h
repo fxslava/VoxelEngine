@@ -14,7 +14,7 @@ namespace compute::render {
     // Структура конфигурации дистанций LOD (в воксельном пространстве LOD 0)
     struct VoxelRenderExtractionConfig {
         float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 128.0f,  512.0f };
-        float lodMaxDist[svo::SVO_MAX_LODS] = { 128,  512.0f, 2048.0f };
+        float lodMaxDist[svo::SVO_MAX_LODS] = { 128,  512.0f, 1024.0f };
     };
 
     class VoxelRenderManager {
@@ -24,6 +24,7 @@ namespace compute::render {
 
         // Обновленная функция экстракции
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
+        void extractRenderDataGraph(uint32_t lod, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream);
 
         CUdeviceptr getTileIndirectArgs() const { return m_dTileIndirectArgs; }
         CUdeviceptr getTileInstanceBuf()  const { return m_dTileInstances; }
@@ -42,6 +43,8 @@ namespace compute::render {
 	    DirectX::XMMATRIX getWorldMatrix(uint32_t lod = 0) const;
 
     private:
+        void buildScanGraph(uint32_t lod);
+
         CudaManager* m_cuda = nullptr;
         svo::SvoManager* m_svo  = nullptr;
 
@@ -64,6 +67,17 @@ namespace compute::render {
         CUexternalMemory m_extMemShellArgs[svo::SVO_MAX_LODS] = {nullptr};
         CUexternalMemory m_extMemShellInst[svo::SVO_MAX_LODS] = {nullptr};
         rhi::bindlessIndex m_shellSrvIdx[svo::SVO_MAX_LODS];
+
+        CUgraph m_scanGraph = nullptr;
+		CUgraphExec m_scanGraphExec = nullptr;
+		// Узлы для обновления параметров
+		CUgraphNode m_findChunksNode = nullptr;
+        CUdeviceptr m_dActiveChunkIndices = 0;
+		CUdeviceptr m_dActiveChunkCount = 0;
+		CUdeviceptr m_dVoxelMarks = 0;
+		CUdeviceptr m_dVoxelOffsets = 0;
+		CUdeviceptr m_dCubTempStorage = 0;
+		size_t m_cubTempStorageBytes = 0;
 
         bool m_dataReady = false;
     };

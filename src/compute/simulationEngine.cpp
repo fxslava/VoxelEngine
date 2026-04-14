@@ -2,8 +2,11 @@
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelizer.h"
 #include "compute/svo/voxelRenderManager.h"
+#include "core/debugVariable.h"
 #include "core/logger.h"
 #include "scene/components.h"
+
+core::DebugVariable g_voxelRendererEnabled("r_voxExt", true, "Enable Voxel renderer");
 
 namespace compute {
 
@@ -214,7 +217,9 @@ namespace compute {
             graph->launch(stream);
         }
 
-        m_voxelRenderer->extractRenderData(mainCamera.cam, m_cuda->getAsyncStream());
+        if (g_voxelRendererEnabled.asBool()) {
+			m_voxelRenderer->extractRenderData(mainCamera.cam, m_cuda->getAsyncStream());
+        }
 
         // 3. Сигнализируем DX12, что буферы свободны
         if (m_sharedFence && signalValue > 0) {

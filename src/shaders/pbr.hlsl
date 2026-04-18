@@ -27,7 +27,7 @@ PSInput VSMain_IA(VSInput input) {
     float3 pos = input.position;
 
     if (heightTexIdx != 0) {
-        float2 heightmapUV = float2(input.uv.x, 1.0f - input.uv.y); 
+        float2 heightmapUV = float2(input.uv.x, input.uv.y); 
         float h = Textures[heightTexIdx].SampleLevel(texSampler, heightmapUV, 0).r;
         pos.y += h * heightScale;
     }
@@ -35,10 +35,7 @@ PSInput VSMain_IA(VSInput input) {
     output.position = mul(float4(pos, 1.0f), mvp);
     output.worldPos = mul(float4(pos, 1.0f), model).xyz;
     output.normal = normalize(mul(input.normal, (float3x3)model));
-    output.tangentWS = normalize(mul(input.tangent, (float3x3)model));
-    
-    input.uv.y = 1.0f - input.uv.y; 
-    
+    output.tangentWS = normalize(mul(input.tangent, (float3x3)model));    
     output.color = input.color;
     output.uv = input.uv;
     output.currPos = output.position;
@@ -54,7 +51,7 @@ PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
     float3 pos = v.position;
 
     if (heightTexIdx != 0) {
-        float2 heightmapUV = float2(v.uv.x, 1.0f - v.uv.y);
+        float2 heightmapUV = float2(v.uv.x, v.uv.y);
         float h = Textures[heightTexIdx].SampleLevel(texSampler, heightmapUV, 0).r;
         pos.y += h * heightScale;
     }
@@ -62,10 +59,7 @@ PSInput VSMain_Bindless(uint vertexID : SV_VertexID) {
     output.position = mul(float4(pos, 1.0f), mvp);
     output.worldPos = mul(float4(pos, 1.0f), model).xyz;
     output.normal = normalize(mul(v.normal, (float3x3)model));
-    output.tangentWS = normalize(mul(v.tangent, (float3x3)model));
-    
-    v.uv.y = 1.0f - v.uv.y;
-    
+    output.tangentWS = normalize(mul(v.tangent, (float3x3)model));   
     output.color = v.color;
     output.uv = v.uv;
     output.currPos = output.position;

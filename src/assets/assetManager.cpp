@@ -586,7 +586,7 @@ namespace core {
                 v.normal = { 0.0f, 1.0f, 0.0f };
                 v.tangent = { 1.0f, 0.0f, 0.0f };
                 v.color = { 1.0f, 1.0f, 1.0f, 1.0f };
-                v.uv = { j * du, i * dv };
+                v.uv = { j * du, 1.0f - (i * dv) };
                 vertices.push_back(v);
             }
         }

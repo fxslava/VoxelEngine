@@ -40,7 +40,7 @@ extern "C" __global__ void collide_heightmap_kernel(
 
     // 2. Переводим X, Z в текстурные UV [0.0, 1.0]
     float u = (pos.x - aabbMin.x) / (aabbMax.x - aabbMin.x);
-    float v = 1.0f - (pos.z - aabbMin.z) / (aabbMax.z - aabbMin.z);
+    float v = (pos.z - aabbMin.z) / (aabbMax.z - aabbMin.z);
 
     // ВАЖНО: Используем tex2DLod для выборки из Compute Shader
     float h = tex2DLod<float>(heightmap, u, v, 0.0f);
@@ -61,9 +61,7 @@ extern "C" __global__ void collide_heightmap_kernel(
 
         // Градиент высоты (производные по X и Z с учетом мирового масштаба)
         float dHdx = ((hR - hL) / (2.0f * eps)) * terrainScaleY / (aabbMax.x - aabbMin.x);
-        
-        // Z инвертирован относительно V, поэтому производная по Z имеет знак минус
-        float dHdz = ((hU - hD) / (2.0f * eps)) * terrainScaleY / -(aabbMax.z - aabbMin.z);
+        float dHdz = ((hU - hD) / (2.0f * eps)) * terrainScaleY / (aabbMax.z - aabbMin.z);
 
         // Вектор нормали: N = (-dHdx, 1.0, -dHdz)
         float3 normal = make_float3(-dHdx, 1.0f, -dHdz);

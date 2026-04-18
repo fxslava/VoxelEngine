@@ -63,7 +63,8 @@ namespace compute::algo {
 	inline CUgraphNode buildExclusiveScanGraphRecursive(
         CudaManager* cuda, CUgraph graph, 
         const std::vector<CUgraphNode>& dependencies,
-        CUdeviceptr d_in, CUdeviceptr d_out, uint32_t count, CUdeviceptr d_tempBuf)
+        CUdeviceptr d_in, CUdeviceptr d_out, uint32_t count, CUdeviceptr d_tempBuf,
+        bool isFirstLevel = true) // [NEW] Флаг
     {
         if (count == 0) return dependencies.empty() ? nullptr : dependencies[0];
 
@@ -71,9 +72,17 @@ namespace compute::algo {
         uint32_t numBlocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
         CUdeviceptr d_blockSums = (numBlocks > 1) ? d_tempBuf : 0;
 
-        // 1. Узел локального сканирования
+        // 1. Выбираем ядро в зависимости от уровня
+        // На первом уровне d_in указывает на BITFIELD. Нам нужно посчитать единицы (__popc).
+        // На остальных уровнях d_in указывает на обычные числа (суммы).
+        const auto scanKernel = isFirstLevel ? 
+            compute::KernelID("shaders/compact.ptx|block_exclusive_scan_popc_kernel") : 
+            compute::KernelID("shaders/compact.ptx|block_exclusive_scan_kernel");
+
+        const CUgraphNode* depsPtr = dependencies.empty() ? nullptr : dependencies.data();
+
         CUgraphNode scanNode = cuda->addGraphNode(graph, dependencies,
-            "shaders/compact.ptx|block_exclusive_scan_kernel",
+            scanKernel,
             numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  0,
             d_in, d_out, d_blockSums, count);
 
@@ -81,12 +90,12 @@ namespace compute::algo {
             size_t sumsBytes = alignUp(numBlocks * sizeof(uint32_t), 256);
             CUdeviceptr d_nextTempBuf = d_tempBuf + sumsBytes;
 
-            // 2. Рекурсивная сборка (Зависит от scanNode)
+            // 2. Рекурсивная сборка (Обязательно isFirstLevel = false)
             CUgraphNode recursiveNode = buildExclusiveScanGraphRecursive(
                 cuda, graph, {scanNode}, 
-                d_blockSums, d_blockSums, numBlocks, d_nextTempBuf);
+                d_blockSums, d_blockSums, numBlocks, d_nextTempBuf, false);
 
-            // 3. Узел распространения сумм (Зависит от recursiveNode)
+            // 3. Узел распространения сумм
             CUgraphNode propNode = cuda->addGraphNode(graph, {recursiveNode},
                 "shaders/compact.ptx|propagate_block_sums_kernel",
                 numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  0,
@@ -95,7 +104,7 @@ namespace compute::algo {
             return propNode;
         }
 
-        return scanNode; // Возвращаем финальный узел
+        return scanNode; 
     }
 
 } // namespace compute::algo

@@ -15,10 +15,10 @@ namespace compute::render {
 
         m_cuda->warmupCache({
             "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
-            "shaders/render.ptx|extract_shell_voxels_lod_kernel" // Изменили название ядра
+            "shaders/render.ptx|extract_shell_voxels_lod_kernel" 
         });
 
-        // 1. Создаем Shared-буферы для тайлов (Без изменений)
+        // 1. Создаем Shared-буферы для тайлов
         renderer::bufferDesc argDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
         m_dxTileArgs = rtManager->getPersistentBuffer(argDesc, "TileIndirectArgs");
         
@@ -57,20 +57,26 @@ namespace compute::render {
             CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs[i], &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
         }
 
-        // --- Аллокация буферов для Scan Pipeline ---
-        if (false) {
-	        uint32_t maxPages = m_svo->getMaxPages();
-	        size_t maxVoxels = (size_t)maxPages * 32 * 32 * 32;
+        // =========================================================
+        // --- Аллокация буферов для Scan Pipeline (Bitfields) ---
+        // =========================================================
+        uint32_t maxPages = m_svo->getMaxPages();
+        // Рассчитываем память по худшему случаю: LOD 0 (32x32 колонки на чанк)
+        // Чтобы эти буферы можно было переиспользовать для любого LOD
+        size_t maxColumnsWorstCase = (size_t)maxPages * 32 * 32;
 
-	        CUDA_CHECK(cuMemAlloc(&m_dActiveChunkIndices, maxPages * sizeof(uint32_t)));
-	        CUDA_CHECK(cuMemAlloc(&m_dActiveChunkCount, sizeof(uint32_t)));
-	        CUDA_CHECK(cuMemAlloc(&m_dVoxelMarks, maxVoxels * sizeof(uint8_t)));
-	        CUDA_CHECK(cuMemAlloc(&m_dVoxelOffsets, maxVoxels * sizeof(uint32_t)));
-	        CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 1024 * 1024)); 
+        CUDA_CHECK(cuMemAlloc(&m_dActiveChunkIndices, maxPages * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dActiveChunkCount, sizeof(uint32_t)));
+        
+        // ВАЖНО: Выделяем память под uint32_t, так как теперь это массивы БИТФИЛДОВ
+        CUDA_CHECK(cuMemAlloc(&m_dVoxelMarks, maxColumnsWorstCase * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dVoxelOffsets, maxColumnsWorstCase * sizeof(uint32_t)));
+        
+        // 1 МБ более чем достаточно для временного буфера префиксных сумм
+        CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 1024 * 1024)); 
 
-	        // Инициализируем граф для тестирования на LOD 3
-	        buildScanGraph(2);
-        }
+        // Инициализируем граф для LOD 2
+        buildScanGraph(2);
 
         return true;
     }
@@ -88,6 +94,9 @@ namespace compute::render {
 
         m_dTileIndirectArgs = 0;
         m_dTileInstances = 0;
+        
+        if (m_scanGraphExec) { cuGraphExecDestroy(m_scanGraphExec); m_scanGraphExec = nullptr; }
+        if (m_scanGraph) { cuGraphDestroy(m_scanGraph); m_scanGraph = nullptr; }
     }
 
     void VoxelRenderManager::extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config) {
@@ -128,14 +137,13 @@ namespace compute::render {
             // ==========================================
             // ИНТЕГРАЦИЯ CUDA GRAPH ДЛЯ LOD 2
             // ==========================================
-            if (lod == 2 && false) {
+            if (lod == 2) { // <- Убрали `&& false`, граф теперь работает!
                 extractRenderDataGraph(lod, camVoxX, camVoxY, camVoxZ, minDist, maxDist, stream);
             } 
             // ==========================================
             // КЛАССИЧЕСКИЙ ПАЙПЛАЙН ДЛЯ ОСТАЛЬНЫХ LOD
             // ==========================================
             else {
-                // ЛОКАЛИЗАЦИЯ СЕТКИ (Bounding Box)
                 int chunkRadius = static_cast<int>(std::ceil(maxDist / 32.0f));
 
                 int centerCX = static_cast<int>(camVoxX / 32.0f);
@@ -174,86 +182,59 @@ namespace compute::render {
                 );
             }
         }
-
-        //cuda::dumpRenderInstancesToCSV(this, 2, "voxels_dump", 1000000);
-
         m_dataReady = true;
     }
 
     void VoxelRenderManager::buildScanGraph(uint32_t lod) {
         uint32_t lodDim = svo::SVO_LOD_DIM[lod];
         uint32_t maxPages = m_svo->getMaxPages();
-        uint32_t maxVoxels = maxPages * (lodDim * lodDim * lodDim);
+        uint32_t maxColumns = maxPages * (lodDim * lodDim);
 
         CUDA_CHECK(cuGraphCreate(&m_scanGraph, 0));
 
-        // 1. Memset (CudaManager не имеет обертки для Memset, используем сырой API)
+        // 1. Memset
         CUDA_MEMSET_NODE_PARAMS memsetParams = {};
         memsetParams.dst = m_dActiveChunkCount;
         memsetParams.value = 0;
-        memsetParams.pitch = sizeof(uint32_t);
+        memsetParams.pitch = 0; // Строго 0 для 1D памяти!
         memsetParams.elementSize = sizeof(uint32_t);
         memsetParams.width = 1; memsetParams.height = 1;
         CUgraphNode memsetNode;
         CUDA_CHECK(cuGraphAddMemsetNode(&memsetNode, m_scanGraph, nullptr, 0, &memsetParams, m_cuda->getContext()));
 
-        // 2. Поиск чанков (Используем твой addGraphNode)
+        // 2. Поиск чанков (Зависит от Memset)
         float dummyF = 0.0f;
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
         
         m_findChunksNode = m_cuda->addGraphNode(m_scanGraph, {memsetNode},
             "shaders/render.ptx|find_active_chunks_kernel",
             (gridX + 7)/8, (gridY + 7)/8, (gridZ + 7)/8,  8, 8, 8,  0,
-            gridX, gridY, gridZ, dummyF, dummyF, dummyF, dummyF, dummyF, 
+            (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, 
+            dummyF, dummyF, dummyF, dummyF, dummyF, 
             m_svo->getPageTable(), m_dActiveChunkIndices, m_dActiveChunkCount);
 
-        // Хэндл Условия (CUDA 12.4+)
-        CUgraphConditionalHandle condHandle;
-        cuGraphConditionalHandleCreate(&condHandle, m_scanGraph, m_cuda->getContext(), 0, 0);
-
-        // 3. Оценщик условия
-        CUgraphNode evalNode = m_cuda->addGraphNode(m_scanGraph, {m_findChunksNode},
-            "shaders/render.ptx|evaluate_scan_condition_kernel",
-            1, 1, 1,  1, 1, 1,  0,
-            m_dActiveChunkCount, condHandle);
-
-        // --- ПОДГРАФ ---
-        CUgraph bodyGraph;
-        CUDA_CHECK(cuGraphCreate(&bodyGraph, 0));
-
-        // 4.1 Разметка
+        // 3. Разметка (Напрямую зависит от Поиска!)
         uint32_t blockDim = (lodDim < 16) ? lodDim : 16;
-        CUgraphNode markNode = m_cuda->addGraphNode(bodyGraph, {},
+        CUgraphNode markNode = m_cuda->addGraphNode(m_scanGraph, {m_findChunksNode},
             "shaders/render.ptx|mark_shell_voxels_kernel",
             maxPages, 1, 1,  blockDim, blockDim, 1,  0,
             m_dActiveChunkIndices, m_dActiveChunkCount, m_svo->getPageTable(), m_svo->getVoxelPool(lod),
-            gridX, gridY, gridZ, lodDim, m_dVoxelMarks);
+            (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, (int)lodDim, m_dVoxelMarks);
 
-        // 4.2 Эксклюзивный Scan (Рекурсия)
+        // 4. Эксклюзивный Scan (Для битфилдов)
         CUgraphNode scanNode = compute::algo::buildExclusiveScanGraphRecursive(
-            m_cuda, bodyGraph, {markNode}, 
-            m_dVoxelMarks, m_dVoxelOffsets, maxVoxels, m_dCubTempStorage);
+            m_cuda, m_scanGraph, {markNode}, 
+            m_dVoxelMarks, m_dVoxelOffsets, maxColumns, m_dCubTempStorage);
 
-        // 4.3 Упаковка
-        CUgraphNode packNode = m_cuda->addGraphNode(bodyGraph, {scanNode},
+        // 5. Упаковка
+        CUgraphNode packNode = m_cuda->addGraphNode(m_scanGraph, {scanNode},
             "shaders/render.ptx|pack_shell_voxels_kernel",
-            (maxVoxels + 255) / 256, 1, 1,  256, 1, 1,  0,
-            m_dActiveChunkIndices, m_dActiveChunkCount, gridX, gridY, gridZ, lodDim,
+            (maxColumns + 255) / 256, 1, 1,  256, 1, 1,  0,
+            m_dActiveChunkIndices, m_dActiveChunkCount, 
+            (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, (int)lodDim,
             m_dVoxelMarks, m_dVoxelOffsets, m_dShellIndirectArgs[lod], m_dShellInstances[lod], m_maxShellVoxels);
 
-        // 5. Интеграция подграфа через Conditional Node
-        CUgraphNodeParams condParams = {};
-        condParams.type = CU_GRAPH_NODE_TYPE_CONDITIONAL;
-        condParams.conditional.handle = condHandle;
-        condParams.conditional.type = CU_GRAPH_COND_TYPE_IF; // <-- ИСПРАВЛЕНО НА IF
-        condParams.conditional.size = 1;
-        condParams.conditional.phGraph_out = &bodyGraph;
-        condParams.conditional.ctx = m_cuda->getContext();
-
-        CUgraphNode condNode;
-        CUDA_CHECK(cuGraphAddNode(&condNode, m_scanGraph, &evalNode, nullptr, 1, &condParams));
-
-        // 6. Компиляция (Новое API CUDA 13+ с 3 аргументами)
+        // 6. Компиляция
         CUDA_CHECK(cuGraphInstantiate(&m_scanGraphExec, m_scanGraph, 0));
     }
 
@@ -261,14 +242,14 @@ namespace compute::render {
         
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
         
-        // Используем твой элегантный метод для обновления параметров
+        // Обновляем параметры узла поиска (передаем позицию камеры и дистанции)
         m_cuda->updateGraphNode(m_scanGraphExec, m_findChunksNode,
             "shaders/render.ptx|find_active_chunks_kernel",
             (gridX + 7)/8, (gridY + 7)/8, (gridZ + 7)/8,  8, 8, 8,  0,
             gridX, gridY, gridZ, camVoxX, camVoxY, camVoxZ, minD, maxD, 
             m_svo->getPageTable(), m_dActiveChunkIndices, m_dActiveChunkCount);
 
-        // Огонь!
+        // Запуск
         CUDA_CHECK(cuGraphLaunch(m_scanGraphExec, stream));
     }
 
@@ -276,24 +257,15 @@ namespace compute::render {
         if (!m_svo) return DirectX::XMMatrixIdentity();
 
         auto config = m_svo->getWorldConfig();
-
-        // lod 0: 1<<0 = 1
-        // lod 1: 1<<1 = 2
-        // lod 2: 1<<2 = 4
         float lodScale = static_cast<float>(1 << lod);
-
-        // Легализуем "хак": используем единый размер вокселя (куб) для всех осей
         float uniformVoxelSize = config.getVoxelSizeX();
 
-        // 1. Скейл (масштабируем целочисленную сетку в метры с учетом LOD)
         DirectX::XMMATRIX scaleMat = DirectX::XMMatrixScaling(
             uniformVoxelSize * lodScale, 
             uniformVoxelSize * lodScale, 
             uniformVoxelSize * lodScale
         );
 
-        // 2. Трансляция (смещаем сетку в мировые координаты)
-        // [ИСПРАВЛЕНО]: worldMin НЕ умножается на lodScale!
         DirectX::XMMATRIX transMat = DirectX::XMMatrixTranslation(
             config.worldMin.x, 
             config.worldMin.y, 

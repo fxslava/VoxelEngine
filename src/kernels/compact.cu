@@ -69,6 +69,34 @@ extern "C" __global__ void block_exclusive_scan_kernel(
 }
 
 // ===========================================================================
+// ===========================================================================
+extern "C" __global__ void block_exclusive_scan_popc_kernel(
+    const unsigned int* input_bitfields, unsigned int* output, unsigned int* blockSums, unsigned int count)
+{
+    __shared__ unsigned int buf[2][SCAN_BLOCK_SIZE];
+    unsigned int tid = threadIdx.x;
+    unsigned int gid = blockIdx.x * SCAN_BLOCK_SIZE + tid;
+
+    buf[0][tid] = (gid < count) ? __popc(input_bitfields[gid]) : 0u;
+    __syncthreads();
+
+    int src = 0;
+    for (unsigned int offset = 1; offset < SCAN_BLOCK_SIZE; offset *= 2) {
+        int dst = 1 - src;
+        if (tid >= offset) buf[dst][tid] = buf[src][tid] + buf[src][tid - offset];
+        else buf[dst][tid] = buf[src][tid];
+        __syncthreads();
+        src = dst;
+    }
+
+    unsigned int inclusive = buf[src][tid];
+    if (tid == SCAN_BLOCK_SIZE - 1 && blockSums != nullptr) blockSums[blockIdx.x] = inclusive;
+
+    unsigned int exclusive = (tid > 0) ? buf[src][tid - 1] : 0u;
+    if (gid < count) output[gid] = exclusive;
+}
+
+// ===========================================================================
 // 3. propagate_block_sums - Adds the scanned block sum 
 //    to each element of the corresponding block in the data array.
 // ===========================================================================

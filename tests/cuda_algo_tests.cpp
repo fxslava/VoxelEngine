@@ -36,6 +36,11 @@ namespace TestConfig {
     constexpr uint32_t DIST_PROPAGATE_MAX = 10;
     constexpr uint32_t DIST_IN_PLACE_MIN  = 1;
     constexpr uint32_t DIST_IN_PLACE_MAX  = 10;
+
+    // --- Benchmark Configuration ---
+    constexpr uint32_t BENCHMARK_ELEMENTS = 1024 * 1024 * 16;
+    constexpr int BENCHMARK_ITERATIONS = 50;
+    constexpr float SPARSITY_LEVELS[] = { 0.0f, 0.5f, 0.9f };
 }
 
 // ===========================================================================
@@ -70,6 +75,47 @@ protected:
         std::vector<uint32_t> host(count);
         cuMemcpyDtoH(host.data(), dev, count * sizeof(uint32_t));
         return host;
+    }
+};
+
+class Benchmark_CudaAlgorithm : public CudaAlgorithmTest {
+protected:
+    void fillSparseData(std::vector<uint32_t>& data, float zeroFraction, bool isBitfield) {
+        std::mt19937 rng(TestConfig::SEED_INTEGRATION);
+        std::uniform_real_distribution<float> prob(0.0f, 1.0f);
+        std::uniform_int_distribution<uint32_t> valDist(1, 10);
+        std::uniform_int_distribution<uint32_t> bitDist(0, 0xFFFFFFFF);
+
+        for (auto& x : data) {
+            if (prob(rng) < zeroFraction) {
+                x = 0;
+            } else {
+                x = isBitfield ? bitDist(rng) : valDist(rng);
+            }
+        }
+    }
+
+    float measureExecutionTime(std::function<void()> launchKernel) {
+        CUevent start, stop;
+        cuEventCreate(&start, CU_EVENT_DEFAULT);
+        cuEventCreate(&stop, CU_EVENT_DEFAULT);
+
+        launchKernel();
+
+        cuEventRecord(start, stream);
+        for (int i = 0; i < TestConfig::BENCHMARK_ITERATIONS; ++i) {
+            launchKernel();
+        }
+        cuEventRecord(stop, stream);
+        cuEventSynchronize(stop);
+
+        float milliseconds = 0;
+        cuEventElapsedTime(&milliseconds, start, stop);
+
+        cuEventDestroy(start);
+        cuEventDestroy(stop);
+
+        return milliseconds / TestConfig::BENCHMARK_ITERATIONS;
     }
 };
 
@@ -327,6 +373,70 @@ TEST_F(CudaAlgorithmTest, InPlaceScanTestLarge) {
     }
 
     cuMemFree(d_data); cuMemFree(d_temp);
+}
+
+// ===========================================================================
+// PERFORMANCE BENCHMARKS
+// ===========================================================================
+
+TEST_F(Benchmark_CudaAlgorithm, FullExclusiveScan_16M) {
+    const uint32_t N = TestConfig::BENCHMARK_ELEMENTS;
+    std::vector<uint32_t> h_in(N);
+    
+    CUdeviceptr d_in, d_out, d_temp;
+    cuMemAlloc(&d_in, N * sizeof(uint32_t));
+    cuMemAlloc(&d_out, N * sizeof(uint32_t));
+    cuMemAlloc(&d_temp, TestConfig::TEMP_BUFFER_BYTES);
+
+    printf("[ BENCHMARK ] Full Recursive Exclusive Scan (%u elements)\n", N);
+
+    for (float sparsity : TestConfig::SPARSITY_LEVELS) {
+        fillSparseData(h_in, sparsity, false);
+        cuMemcpyHtoD(d_in, h_in.data(), N * sizeof(uint32_t));
+
+        auto launch = [&]() {
+            compute::algo::exclusiveScan(cuda, stream, d_in, d_out, N, d_temp);
+        };
+
+        float avgMs = measureExecutionTime(launch);
+        printf("  -> Sparsity %.0f%%: Avg Time = %.4f ms (Bandwidth: %.2f GB/s)\n", 
+            sparsity * 100.0f, 
+            avgMs, 
+            // Грубая оценка: чтение N * 4 байт, запись N * 4 байт + оверхед рекурсии
+            (2.0 * N * sizeof(uint32_t)) / (avgMs * 1e6)); 
+    }
+
+    cuMemFree(d_in); cuMemFree(d_out); cuMemFree(d_temp);
+}
+
+TEST_F(Benchmark_CudaAlgorithm, KernelPopcountScan_16M) {
+    const uint32_t N = TestConfig::BENCHMARK_ELEMENTS;
+    const uint32_t numBlocks = (N + TestConfig::BLOCK_SIZE - 1) / TestConfig::BLOCK_SIZE;
+
+    std::vector<uint32_t> h_in(N);
+    
+    CUdeviceptr d_in, d_out, d_sums;
+    cuMemAlloc(&d_in, N * sizeof(uint32_t));
+    cuMemAlloc(&d_out, N * sizeof(uint32_t));
+    cuMemAlloc(&d_sums, numBlocks * sizeof(uint32_t));
+
+    printf("[ BENCHMARK ] Popcount First-Level Scan (%u elements)\n", N);
+
+    for (float sparsity : TestConfig::SPARSITY_LEVELS) {
+        fillSparseData(h_in, sparsity, true); // true = генерируем битовые маски
+        cuMemcpyHtoD(d_in, h_in.data(), N * sizeof(uint32_t));
+
+        auto launch = [&]() {
+            cuda->launchKernel("shaders/compact.ptx|block_exclusive_scan_popc_kernel",
+                numBlocks, 1, 1, TestConfig::BLOCK_SIZE, 1, 1, stream,
+                d_in, d_out, d_sums, N);
+        };
+
+        float avgMs = measureExecutionTime(launch);
+        printf("  -> Sparsity %.0f%% (Zeros): Avg Time = %.4f ms\n", sparsity * 100.0f, avgMs);
+    }
+
+    cuMemFree(d_in); cuMemFree(d_out); cuMemFree(d_sums);
 }
 
 // ===========================================================================

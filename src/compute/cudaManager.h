@@ -4,7 +4,7 @@
 #include <cuda.h>
 #include <dxgiformat.h>
 #include <windows.h>
-#include "compute/cudaHelper.h" // Для макроса CUDA_CHECK в шаблоне
+#include "compute/cudaHelper.h" // For CUDA_CHECK macro in template
 
 class CudaManager {
 private:
@@ -13,7 +13,7 @@ private:
     CUstream mainStream = nullptr;
     CUstream asyncStream = nullptr;
 
-    // Кэш загруженных модулей
+    // Cache of loaded modules
     std::unordered_map<std::string, CUmodule> m_modules;
     std::unordered_map<uint64_t, CUfunction>  m_kernels;
 
@@ -25,12 +25,12 @@ public:
 
     bool isAvailable() const { return context != nullptr; }
 
-    // Загружает модуль или возвращает его из кэша
+    // Loads a module or returns it from cache
     CUmodule loadFatbin(const std::string& filepath);
     CUfunction getKernel(CUmodule module, const std::string& kernelName);
 
     // ====================================================================
-    // Универсальный лаунчер ядер: убивает весь бойлерплейт с void* args[]
+    // Universal kernel launcher: eliminates boilerplate with void* args[]
     // ====================================================================
     template<typename... Args>
     inline void launchKernel(CUfunction kernel, 
@@ -39,7 +39,7 @@ public:
                              CUstream stream, 
                              Args... args) 
     {
-        // Берем адреса всех переданных аргументов и пакуем их в массив указателей
+        // Take addresses of all passed arguments and pack them into an array of pointers
         void* kernel_args[] = { (void*)&args... };
         
         CUDA_CHECK(cuLaunchKernel(
@@ -71,7 +71,7 @@ public:
     }
 
     // ====================================================================
-    // Шаблоны для элегантного построения и обновления CUDA-графов
+    // Templates for elegant CUDA graph construction and updates
     // ====================================================================
     template<typename... Args>
     CUgraphNode addGraphNode(CUgraph graph, const std::vector<CUgraphNode>& deps,

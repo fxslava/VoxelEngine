@@ -8,7 +8,7 @@ namespace compute::algo {
         return (v + a - 1) & ~(a - 1);
     }
 
-    // Рекурсивная реализация эксклюзивного сканирования для поддержки любой глубины
+    // Recursive implementation of exclusive scan to support arbitrary depth
     inline void exclusiveScanRecursive(
         CudaManager* cuda, 
         CUstream stream,
@@ -22,33 +22,33 @@ namespace compute::algo {
         constexpr uint32_t BLOCK_SIZE = 1024;
         uint32_t numBlocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-        // Если блок не один, нам нужно сохранить суммы блоков.
-        // Если блок всего один, нам не нужен массив сумм (передаем 0).
+        // If there is more than one block, we need to store block sums.
+        // If there is only one block, we don't need the sums array (pass 0).
         CUdeviceptr d_blockSums = (numBlocks > 1) ? d_tempBuf : 0;
 
-        // 1. Локальное сканирование на текущем уровне
+        // 1. Local scan on the current level
         cuda->launchKernel("shaders/compact.ptx|block_exclusive_scan_kernel",
             numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  stream,
             d_in, d_out, d_blockSums, count);
 
-        // Если у нас больше одного блока, суммы блоков тоже нужно отсканировать
+        // If we have more than one block, the block sums must also be scanned
         if (numBlocks > 1) {
-            // Сдвигаем указатель временной памяти для следующего уровня вложенности
+            // Offset the temporary memory pointer for the next recursion level
             size_t sumsBytes = alignUp(numBlocks * sizeof(uint32_t), 256);
             CUdeviceptr d_nextTempBuf = d_tempBuf + sumsBytes;
 
-            // 2. Рекурсивный вызов для массива blockSums (in-place сканирование)
+            // 2. Recursive call for blockSums array (in-place scan)
             exclusiveScanRecursive(cuda, stream, d_blockSums, d_blockSums, numBlocks, d_nextTempBuf);
 
-            // 3. Распространение отсканированных сумм обратно на элементы текущего уровня
+            // 3. Propagate the scanned sums back to the elements of the current level
             cuda->launchKernel("shaders/compact.ptx|propagate_block_sums_kernel",
                 numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  stream,
                 d_blockSums, d_out, count);
         }
     }
 
-    // Универсальная эксклюзивная префиксная сумма.
-    // Поддерживает in-place (d_in == d_out) и ЛЮБОЕ количество элементов.
+    // Universal exclusive prefix sum.
+    // Supports in-place (d_in == d_out) and ANY number of elements.
     inline void exclusiveScan(
         CudaManager* cuda, 
         CUstream stream,
@@ -64,7 +64,7 @@ namespace compute::algo {
         CudaManager* cuda, CUgraph graph, 
         const std::vector<CUgraphNode>& dependencies,
         CUdeviceptr d_in, CUdeviceptr d_out, uint32_t count, CUdeviceptr d_tempBuf,
-        bool isFirstLevel = true) // [NEW] Флаг
+        bool isFirstLevel = true) // [NEW] Flag to distinguish data type
     {
         if (count == 0) return dependencies.empty() ? nullptr : dependencies[0];
 
@@ -72,9 +72,9 @@ namespace compute::algo {
         uint32_t numBlocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
         CUdeviceptr d_blockSums = (numBlocks > 1) ? d_tempBuf : 0;
 
-        // 1. Выбираем ядро в зависимости от уровня
-        // На первом уровне d_in указывает на BITFIELD. Нам нужно посчитать единицы (__popc).
-        // На остальных уровнях d_in указывает на обычные числа (суммы).
+        // 1. Select kernel depending on the recursion level
+        // On the first level, d_in points to BITFIELD. We need to count set bits (__popc).
+        // On subsequent levels, d_in points to regular numbers (sums).
         const auto scanKernel = isFirstLevel ? 
             compute::KernelID("shaders/compact.ptx|block_exclusive_scan_popc_kernel") : 
             compute::KernelID("shaders/compact.ptx|block_exclusive_scan_kernel");
@@ -90,12 +90,12 @@ namespace compute::algo {
             size_t sumsBytes = alignUp(numBlocks * sizeof(uint32_t), 256);
             CUdeviceptr d_nextTempBuf = d_tempBuf + sumsBytes;
 
-            // 2. Рекурсивная сборка (Обязательно isFirstLevel = false)
+            // 2. Recursive graph construction (Force isFirstLevel = false)
             CUgraphNode recursiveNode = buildExclusiveScanGraphRecursive(
                 cuda, graph, {scanNode}, 
                 d_blockSums, d_blockSums, numBlocks, d_nextTempBuf, false);
 
-            // 3. Узел распространения сумм
+            // 3. Sum propagation node
             CUgraphNode propNode = cuda->addGraphNode(graph, {recursiveNode},
                 "shaders/compact.ptx|propagate_block_sums_kernel",
                 numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  0,

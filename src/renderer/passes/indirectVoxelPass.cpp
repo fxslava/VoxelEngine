@@ -12,7 +12,7 @@ namespace renderer {
 
     bool IndirectVoxelPass::isEnabled() const {
         // Пасс активен ТОЛЬКО если менеджер существует и данные сгенерированы
-        return voxelManager != nullptr && voxelManager->isDataReady();
+        return voxelManager != nullptr && voxelManager->isDataReady() && false;
     }
 
     void IndirectVoxelPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {

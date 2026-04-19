@@ -47,8 +47,8 @@ VSOutput VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float2 terrainUV = float2(pos.x / totalVoxelsX, pos.z / totalVoxelsZ);
 
     float h = 0.0f;
-    if (extraData != 0) {
-        h = Textures[extraData].SampleLevel(texSampler, terrainUV, 0).r;
+    if (heightTexIdx != 0) {
+        h = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV, 0).r;
     }
     
     // Переводим высоту в метрах обратно в локальный скейл вокселя

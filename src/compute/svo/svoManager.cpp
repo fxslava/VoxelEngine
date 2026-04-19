@@ -203,12 +203,13 @@ namespace compute::svo {
     // Global Terrain Canvas (Fallback System)
     // ===========================================================================
 
-    void SvoManager::setGlobalFallback(CUtexObject texObject, uint32_t srvIdx) {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_globalTexture = texObject;
-        m_globalSrvIdx = srvIdx;
-        LOG_INFO("[SvoManager] Global fallback texture mapped (SRV Index: {})", srvIdx);
-    }
+    void SvoManager::setGlobalFallback(CUtexObject texObject, uint32_t srvIdx, float heightScale) {
+	    std::lock_guard<std::mutex> lk(m_mutex);
+	    m_globalTexture = texObject;
+	    m_globalSrvIdx = srvIdx;
+	    m_globalHeightScale = heightScale; // Сохраняем скейл!
+	    LOG_INFO("[SvoManager] Global fallback mapped (SRV: {}, Scale: {})", srvIdx, heightScale);
+	}
 
     bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution) {
         // Задел на будущее:

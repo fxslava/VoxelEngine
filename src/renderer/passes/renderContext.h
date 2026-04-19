@@ -40,6 +40,16 @@ namespace renderer {
         }
 
         template<typename T>
+        inline void bindMaterialData(rhi::d3d12CommandList& cmdList, const T& data) const {
+            auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);
+            memcpy(alloc.cpuAddress, &data, sizeof(T));
+            cmdList.getGraphicsCommandList()->SetGraphicsRootConstantBufferView(
+                (UINT)rhi::GlobalRootSignatureSlot::MaterialDataCBV, 
+                alloc.resource->GetGPUVirtualAddress() + alloc.offset
+            );
+        }
+
+        template<typename T>
 		inline void bindLightingData(rhi::d3d12CommandList& cmdList, const T& data) const {
 		    auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);
 		    memcpy(alloc.cpuAddress, &data, sizeof(T));

@@ -47,6 +47,24 @@ namespace renderer {
         uint32_t pointLightCount;      // Сколько ламп в кадре
     };
 
+	// ==========================================
+    // Register: b2 (Material Data)
+    // ==========================================
+    struct alignas(256) MaterialData {
+        DirectX::XMFLOAT4 albedoColor;
+        DirectX::XMFLOAT3 emissiveColor;
+        float roughness;
+        float metallic;
+        float occlusion;
+        uint32_t albedoTexIdx;
+        uint32_t normalTexIdx;
+        uint32_t metalRoughTexIdx;
+        uint32_t aoTexIdx;
+        uint32_t emissiveTexIdx;
+        uint32_t heightTexIdx;
+        float heightScale;
+    };
+
     // ==========================================
     // [NEW] Register: b4 (Voxel World Config)
     // ==========================================

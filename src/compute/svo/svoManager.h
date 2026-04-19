@@ -122,7 +122,8 @@ namespace compute::svo {
          * @param texObject The CUDA texture object for physics/voxelizer reads.
          * @param srvIdx The DirectX 12 SRV index for rendering tiles.
          */
-        void setGlobalFallback(CUtexObject texObject, uint32_t srvIdx);
+        void setGlobalFallback(CUtexObject texObject, uint32_t srvIdx, float heightScale);
+		float getGlobalHeightScale() const { return m_globalHeightScale; }
 
         /**
          * @brief Initializes the persistent global heightmap canvas.
@@ -258,6 +259,7 @@ namespace compute::svo {
         size_t       m_tableSizeBytes  = 0;
 
         // Global Canvas Resources
+        float m_globalHeightScale = 0.0f;
         rhi::gpuTexture* m_globalHeightmap = nullptr;
         CUexternalMemory m_extMemHeightmap = nullptr;
         CUmipmappedArray m_mipArrayHeightmap = nullptr;

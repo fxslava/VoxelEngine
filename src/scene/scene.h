@@ -243,7 +243,11 @@ namespace core {
                 );
 
                 // 2. Передаем в SvoManager как Глобальный Фолбэк!
-                engine->svoManager->setGlobalFallback(m_cudaTexObject, mountainHeightmapHandle->textureIndex.load());
+                engine->svoManager->setGlobalFallback(
+				    m_cudaTexObject, 
+				    mountainHeightmapHandle->textureIndex.load(), 
+				    TARGET_MOUNTAIN_HEIGHT_METERS // <-- Передаем масштаб!
+				);
                 
                 // 3. Запускаем вокселизатор
                 compute::svo::VoxelizeOptions opts{};

@@ -43,6 +43,7 @@ namespace compute::render {
         // --- НОВЫЕ МЕТОДЫ ДЛЯ ТАЙЛОВ И КАРТЫ ВЫСОТ ---
         uint32_t getTileSrvIndex() const { return m_tileSrvIdx.index; }
         uint32_t getHeightmapSrvIndex() const { return m_svo ? m_svo->getGlobalHeightmapSrv() : 0; }
+		float getHeightmapScale() const { return m_svo ? m_svo->getGlobalHeightScale() : 0.0f; }
         const D3D12_INDEX_BUFFER_VIEW* getPatchIndexBufferView() const { return &m_patchIbView; }
 
         inline svo::SvoWorldConfig getWorldConfig() const { 

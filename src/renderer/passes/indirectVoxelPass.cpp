@@ -130,12 +130,34 @@ namespace renderer {
                 jitteredProj.r[2].m128_f32[1] += jitter.y;
 
                 // ==========================================
+                // БИНДИНГ ДАННЫХ ВОКСЕЛЬНОГО МИРА (b4)
+                // ==========================================
+                auto config = voxelManager->getWorldConfig();
+                VoxelWorldData voxelData = {};
+                voxelData.gridDimensionsX = config.gridX;
+                voxelData.gridDimensionsY = config.gridY;
+                voxelData.gridDimensionsZ = config.gridZ;
+                voxelData.voxelPageSize   = 32;
+                voxelData.worldMin        = config.worldMin;
+                voxelData.voxelSize       = config.getVoxelSizeX();
+                ctx.bindVoxelWorldData(cmdList, voxelData);
+
+                // ==========================================
                 // ЭТАП 1: ОТРИСОВКА ТАЙЛОВ (ПАТЧИ 32x32)
                 // ==========================================
                 cmdList.setPipelineState(tilePSO.Get());
                 
+                // 1. Биндинг Материала для Тайлов (b2)
+                MaterialData tileMat = {};
+                tileMat.albedoColor = { 0.4f, 0.4f, 0.4f, 1.0f }; // Базовый цвет камня
+                tileMat.roughness = 0.95f;
+                tileMat.metallic = 0.0f;
+                tileMat.heightTexIdx = voxelManager->getHeightmapSrvIndex(); // Текстура из SVO
+                tileMat.heightScale = voxelManager->getHeightmapScale();     // Скейл из SVO
+                ctx.bindMaterialData(cmdList, tileMat);
+
+                // 2. Биндинг Сцены (b1)
                 DirectX::XMMATRIX tileModelMat = voxelManager->getWorldMatrix(0); 
-                
                 SceneData tileSceneData = {};
                 tileSceneData.model = DirectX::XMMatrixTranspose(tileModelMat);
                 tileSceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
@@ -143,31 +165,17 @@ namespace renderer {
                 tileSceneData.mvp   = DirectX::XMMatrixTranspose(tileModelMat * ctx.viewMatrix * jitteredProj);
                 tileSceneData.prevMvp = DirectX::XMMatrixTranspose(tileModelMat * ctx.prevViewMatrix * ctx.prevProjMatrix);
                 tileSceneData.jitter = jitter;
-
                 ctx.bindSceneData(cmdList, tileSceneData);
 
-                // 1. Собираем данные
-				VoxelWorldData voxelData = {};
-				voxelData.gridDimensionsX = voxelManager->getWorldConfig().gridX;
-				voxelData.gridDimensionsY = voxelManager->getWorldConfig().gridY;
-				voxelData.gridDimensionsZ = voxelManager->getWorldConfig().gridZ;
-				voxelData.voxelPageSize   = compute::svo::SVO_PAGE_DIM;
-				voxelData.worldMin        = voxelManager->getWorldConfig().worldMin;
-				voxelData.voxelSize       = voxelManager->getWorldConfig().getVoxelSizeX();
-
-				// 2. Биндим!
-				ctx.bindVoxelWorldData(cmdList, voxelData);
-
+                // 3. Push Constants (b0)
                 PushConstants tileConstants = {};
                 tileConstants.vbIdx = voxelManager->getTileSrvIndex();      
-                tileConstants.extraData = voxelManager->getHeightmapSrvIndex(); 
+                tileConstants.extraData = 0; // БОЛЬШЕ НЕ ИСПОЛЬЗУЕМ ДЛЯ ВЫСОТЫ
                 cmdList.pushGraphicsConstants(tileConstants);
 
                 cmdList.getGraphicsCommandList()->IASetIndexBuffer(voxelManager->getPatchIndexBufferView());
 
                 gpuResource* tileArgBuf = rgCtx.getResource(data.tileArgs);
-                
-                // [ИСПРАВЛЕНО] Вызов для индексной отрисовки (5 аргументов в буфере)
                 cmdList.executeIndirect(cmdSigDrawIndexedInstanced.Get(), 1, tileArgBuf, 0);
 
                 // ==========================================
@@ -175,6 +183,13 @@ namespace renderer {
                 // ==========================================
                 cmdList.setPipelineState(shellPSO.Get());
                 cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
+
+                // Настраиваем дефолтный материал для вокселей
+                MaterialData shellMat = {};
+                shellMat.albedoColor = { 0.8f, 0.8f, 0.8f, 1.0f };
+                shellMat.roughness = 0.8f;
+                shellMat.metallic = 0.0f;
+                ctx.bindMaterialData(cmdList, shellMat);
 
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
                     DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod); 
@@ -192,11 +207,10 @@ namespace renderer {
                     PushConstants constants = {};
                     constants.vbIdx = voxelManager->getShellSrvIndex(lod);
                     constants.chunkId = 0; 
+                    constants.extraData = 0;
                     cmdList.pushGraphicsConstants(constants);
 
                     gpuResource* argBuf = rgCtx.getResource(data.shellArgs[lod]);
-                    
-                    // [ИСПРАВЛЕНО] Вызов для обычной отрисовки по ID вершин (4 аргумента в буфере)
                     cmdList.executeIndirect(cmdSigDrawInstanced.Get(), 1, argBuf, 0);
                 }
             }

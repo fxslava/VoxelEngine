@@ -117,12 +117,13 @@ namespace compute::svo {
          */
 
         /**
-         * @brief Temporarily sets a specific texture as the global fallback. 
-         * @note Used as a stepping stone before the full baking pipeline is established.
-         * @param texObject The CUDA texture object for physics/voxelizer reads.
-         * @param srvIdx The DirectX 12 SRV index for rendering tiles.
-         */
-        void setGlobalFallback(CUtexObject texObject, uint32_t srvIdx, float heightScale);
+		 * @brief Sets global resources for the landscape.
+		 * @param texObject Texture for reading (filtering, particle collisions).
+		 * @param surfObject Surface for writing (erosion simulation).
+		 * @param srvIdx Index in DX12 for rendering.
+		 * @param heightScale Mountain height scale.
+		 */
+        void setGlobalFallback(CUtexObject texObject, CUsurfObject surfObject, uint32_t srvIdx, float heightScale);
 		float getGlobalHeightScale() const { return m_globalHeightScale; }
 
         /**
@@ -144,6 +145,7 @@ namespace compute::svo {
 
         /** @return The CUDA texture object of the global canvas for kernel reads. */
         CUtexObject getGlobalHeightmapCuda() const { return m_globalTexture; }
+        CUsurfObject getGlobalHeightmapSurface() const { return m_globalSurface; }
         
         /** @return The DX12 SRV index of the global canvas for shaders. */
         uint32_t    getGlobalHeightmapSrv() const { return m_globalSrvIdx; }

@@ -162,6 +162,16 @@ public:
      */
     CUsurfObject importDx12Surface(HANDLE sharedHandle, size_t allocSize, uint32_t width, uint32_t height, DXGI_FORMAT format, CUexternalMemory* outExtMem, CUmipmappedArray* outMipArray);
 
+    bool importDx12TextureAndSurface(
+        HANDLE sharedHandle, 
+        size_t allocSize, 
+        uint32_t width, uint32_t height, uint16_t mipLevels, DXGI_FORMAT format, 
+        CUexternalMemory* outExtMem, 
+        CUmipmappedArray* outMipArray,
+        CUtexObject* outTexObject,
+        CUsurfObject* outSurfObject
+    );
+
     /**
      * @brief Imports a DirectX 12 shared fence for cross-API execution synchronization.
      * @param sharedHandle The Windows HANDLE exported by the DX12 ID3D12Fence.

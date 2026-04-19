@@ -203,13 +203,18 @@ namespace compute::svo {
     // Global Terrain Canvas (Fallback System)
     // ===========================================================================
 
-    void SvoManager::setGlobalFallback(CUtexObject texObject, uint32_t srvIdx, float heightScale) {
-	    std::lock_guard<std::mutex> lk(m_mutex);
-	    m_globalTexture = texObject;
-	    m_globalSrvIdx = srvIdx;
-	    m_globalHeightScale = heightScale; // Сохраняем скейл!
-	    LOG_INFO("[SvoManager] Global fallback mapped (SRV: {}, Scale: {})", srvIdx, heightScale);
-	}
+    void SvoManager::setGlobalFallback(CUtexObject texObject, CUsurfObject surfObject, uint32_t srvIdx, float heightScale) {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    
+    // Если старая поверхность была создана нами, её стоит очистить (но в нашем случае за это отвечает Сцена)
+    m_globalTexture = texObject;
+    m_globalSurface = surfObject;
+    m_globalSrvIdx = srvIdx;
+    m_globalHeightScale = heightScale;
+    
+    LOG_INFO("[SvoManager] Global terrain resources mapped (SRV: {}, Scale: {}, Surface: {})", 
+             srvIdx, heightScale, (void*)surfObject);
+}
 
     bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution) {
         // Задел на будущее:

@@ -65,6 +65,7 @@ namespace core {
         CUexternalMemory m_cudaExtMem = nullptr;
         CUmipmappedArray m_cudaMipArray = nullptr;
         CUtexObject      m_cudaTexObject = 0;
+        CUsurfObject     m_cudaSurface = 0;
 
         // ==========================================
         // ПРИВАТНЫЕ ХЕЛПЕРЫ ИНИЦИАЛИЗАЦИИ
@@ -189,11 +190,9 @@ namespace core {
             if (helmetAOHandle && helmetAOHandle->state == AssetState::Ready) { hMat.setTexture(PBR_AO_TEX, helmetAOHandle->textureIndex.load()); helmetAOHandle.reset(); }
             if (helmetEmissiveHandle && helmetEmissiveHandle->state == AssetState::Ready) { hMat.setTexture(PBR_EMISSIVE_TEX, helmetEmissiveHandle->textureIndex.load()); helmetEmissiveHandle.reset(); }
 
-            // --- ГОРА (Карта высот и Вокселизация) ---
+            // --- ГОРА (Карта высот, Поверхность и Вокселизация) ---
             if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Ready) {
-                // [ИЗМЕНЕНО] Нам больше не нужен mMesh и transform для вокселизации!
                 auto& mMat = registry.get<MaterialComponent>(mountainEntity);
-
                 mMat.setTexture(PBR_HEIGHT_TEX, mountainHeightmapHandle->textureIndex.load());
 
                 float TARGET_MOUNTAIN_HEIGHT_METERS = 300.0f;
@@ -201,8 +200,8 @@ namespace core {
                 
                 m_heightmapTex = mountainHeightmapHandle->texture.get();
                 
-                // 1. Импортируем DX12 текстуру в CUDA пространство
-                m_cudaTexObject = engine->cuda->importDx12Texture(
+                // 1. Изящный импорт всего в одну строчку
+                bool success = engine->cuda->importDx12TextureAndSurface(
                     m_heightmapTex->getSharedHandle(),
                     m_heightmapTex->getAllocationSize(),
                     m_heightmapTex->getWidth(),
@@ -210,36 +209,29 @@ namespace core {
                     m_heightmapTex->getMipLevels(),
                     m_heightmapTex->getFormat(),
                     &m_cudaExtMem,
-                    &m_cudaMipArray
+                    &m_cudaMipArray,
+                    &m_cudaTexObject,
+                    &m_cudaSurface
                 );
 
-                // 2. Передаем в SvoManager как Глобальный Фолбэк
-                engine->svoManager->setGlobalFallback(
-                    m_cudaTexObject, 
-                    mountainHeightmapHandle->textureIndex.load(), 
-                    TARGET_MOUNTAIN_HEIGHT_METERS
-                );
-                
-                // ==========================================
-                // 3. ЗАПУСК ВОКСЕЛИЗАТОРА (Глобальные границы)
-                // ==========================================
-                auto worldConfig = engine->svoManager->getWorldConfig();
-                
-                compute::svo::VoxelizeOptions opts{};
-                // Берем границы напрямую из воксельного мира
-                opts.worldMinX = worldConfig.worldMin.x;
-                opts.worldMinY = worldConfig.worldMin.y;
-                opts.worldMinZ = worldConfig.worldMin.z;
-                
-                opts.worldMaxX = worldConfig.worldMax.x;
-                opts.worldMaxZ = worldConfig.worldMax.z;
-                // Верхняя граница вокселизации — это подножие + высота горы
-                opts.worldMaxY = worldConfig.worldMin.y + TARGET_MOUNTAIN_HEIGHT_METERS;
-                
-                opts.heightmapWidth  = m_heightmapTex->getWidth(); 
-                opts.heightmapHeight = m_heightmapTex->getHeight();
+                if (success) {
+                    // 2. Передаем в SvoManager
+                    engine->svoManager->setGlobalFallback(
+                        m_cudaTexObject, 
+                        m_cudaSurface,
+                        mountainHeightmapHandle->textureIndex.load(), 
+                        TARGET_MOUNTAIN_HEIGHT_METERS
+                    );
+                    
+                    // 3. Запуск вокселизатора
+                    auto worldConfig = engine->svoManager->getWorldConfig();
+                    compute::svo::VoxelizeOptions opts{};
+                    opts.worldMinX = worldConfig.worldMin.x; opts.worldMinY = worldConfig.worldMin.y; opts.worldMinZ = worldConfig.worldMin.z;
+                    opts.worldMaxX = worldConfig.worldMax.x; opts.worldMaxZ = worldConfig.worldMax.z;
+                    opts.worldMaxY = worldConfig.worldMin.y + TARGET_MOUNTAIN_HEIGHT_METERS;
+                    opts.heightmapWidth  = m_heightmapTex->getWidth(); 
+                    opts.heightmapHeight = m_heightmapTex->getHeight();
 
-                if (m_cudaTexObject) {
                     std::cout << "[Scene] Starting heightmap voxelization using voxel world bounds...\n";
                     engine->voxelizer->voxelizeHeightmap(m_cudaTexObject, opts, [this]() {
                         std::cout << "[Scene] Voxelization complete!\n";
@@ -328,6 +320,7 @@ namespace core {
             
             // Временно: Очищаем локальные ресурсы CUDA. 
             // Когда мы перенесем importDx12Texture внутрь SvoManager, эти строки можно будет удалить.
+            if (m_cudaSurface) cuSurfObjectDestroy(m_cudaSurface);
             if (m_cudaTexObject) cuTexObjectDestroy(m_cudaTexObject);
             if (m_cudaMipArray) cuMipmappedArrayDestroy(m_cudaMipArray);
             if (m_cudaExtMem) cuDestroyExternalMemory(m_cudaExtMem);

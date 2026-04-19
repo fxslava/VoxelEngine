@@ -12,7 +12,7 @@ set(SOURCE_CORE
     src/core/engineContext.h
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
     src/core/hash.h src/core/dxHelper.h src/core/iRenderer.h
-    src/core/particleSystemManager.h
+    src/core/particleSystemManager.h src/core/particleSystemManager.cpp
 )
 
 # --- SCENE LAYER (Gameplay, ECS, Math) ---
@@ -102,6 +102,8 @@ set(SOURCE_COMPUTE_GRAPH
     src/compute/graph/nodes/ExtractionNode.h
     src/compute/graph/nodes/KinematicsNode.h
     src/compute/graph/nodes/CollisionNode.h
+    src/compute/graph/nodes/ErosionNode.h
+    src/compute/graph/nodes/ErosionEmitterNode.h
     src/compute/graph/nodes/MarchingCubesNode.h
 )
 
@@ -148,6 +150,8 @@ set(CUDA_KERNELS
     "src/kernels/svo.cu"
     "src/kernels/render.cu"
     "src/kernels/pyramid.cu"
+    "src/kernels/erosion.cu"
+    "src/kernels/erosion_emitter.cu"
 )
 
 set(HLSL_SHADER_SOURCES

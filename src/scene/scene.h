@@ -244,24 +244,22 @@ namespace core {
 
             // --- СПАВН ЧАСТИЦ (Когда ландшафт готов) ---
             if (!m_particlesSpawned) {
-                // Проверяем, что SvoManager успешно принял текстуру карты высот
-                CUtexObject globalFallback = engine->svoManager->getGlobalHeightmapCuda();
+                // Получаем и текстуру (для чтения высот), и поверхность (для записи)
+                CUtexObject globalFallbackTex = engine->svoManager->getGlobalHeightmapCuda();
+                CUsurfObject globalFallbackSurf = engine->svoManager->getGlobalHeightmapSurface();
                 
-                if (globalFallback != 0) {
-                    // 1. Берем глобальные размеры мира из SvoManager!
+                if (globalFallbackTex != 0 && globalFallbackSurf != 0) {
+                    // 1. Берем глобальные размеры мира из SvoManager
                     auto worldConfig = engine->svoManager->getWorldConfig();
                     float terrainScale = engine->svoManager->getGlobalHeightScale();
                     
-                    // 2. Границы ландшафта для коллизий (по всему воксельному миру)
+                    // 2. Границы ландшафта (по всему воксельному миру)
                     DirectX::XMFLOAT3 terrainAabbMin = worldConfig.worldMin;
                     DirectX::XMFLOAT3 terrainAabbMax = worldConfig.worldMax;
-                    
-                    // Уточняем верхнюю границу ландшафта, так как worldMax.y может быть огромным (например, для неба),
-                    // а физическая коллизия должна работать в пределах высоты горы (terrainScale).
                     terrainAabbMax.y = terrainAabbMin.y + terrainScale; 
 
-                    // 3. Зона спавна частиц (Облако над всем миром)
-                    // Спавним от worldMin.x до worldMax.x, чтобы покрыть всю карту
+                    // --- ВРЕМЕННО ОТКЛЮЧЕНО: Старый визуальный дождь ---
+                    /*
                     DirectX::XMFLOAT3 spawnMin = { terrainAabbMin.x, terrainAabbMax.y + 10.0f,  terrainAabbMin.z };
                     DirectX::XMFLOAT3 spawnMax = { terrainAabbMax.x, terrainAabbMax.y + 150.0f, terrainAabbMax.z };
 
@@ -269,12 +267,27 @@ namespace core {
                         registry, 
                         1000000, 
                         spawnMin, spawnMax, 0.05f,
-                        globalFallback, 
+                        globalFallbackTex, 
                         terrainAabbMin, terrainAabbMax, terrainScale
+                    );
+                    */
+
+                    // --- ВКЛЮЧЕНО: Новая система гидравлической эрозии ---
+                    // Для эрозии пул в 500k-1M частиц обычно дает отличный реалтайм результат
+                    engine->particles->spawnErosionSystem(
+                        registry, 
+                        10000000,             
+                        globalFallbackTex,  
+                        globalFallbackSurf, 
+                        m_heightmapTex->getWidth(),  // <-- Ширина
+                        m_heightmapTex->getHeight(), // <-- Высота
+                        terrainAabbMin,     
+                        terrainAabbMax,     
+                        0.05f               
                     );
                     
                     m_particlesSpawned = true;
-                    std::cout << "[Scene] Global particle system spawned over voxel world bounds.\n";
+                    std::cout << "[Scene] Lagrangian Erosion system spawned over voxel world bounds.\n";
                 }
             }
         }

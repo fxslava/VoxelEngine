@@ -8,6 +8,7 @@ namespace compute::render
 namespace rhi {
     class graphicsDevice;
     class PipelineManager;
+    struct graphicsSettings;
 }
 
 namespace input {

@@ -10,7 +10,7 @@ private:
     CudaManager* m_cuda = nullptr;
 
     // Параметры эмиттера
-    float    spawnRate       = 50000.0f; // Капель в секунду
+    float    spawnRate       = 500000.0f; // Капель в секунду
     float    fractionalSpawn = 0.0f;
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;

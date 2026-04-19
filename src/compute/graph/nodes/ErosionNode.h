@@ -13,14 +13,19 @@ private:
     DirectX::XMFLOAT3 m_aabbMax = {0,0,0};
     CUsurfObject m_surface = 0;
 
+    CUtexObject  m_tex = 0;
+    CUsurfObject m_surf = 0;
+    uint32_t m_width = 0;
+    uint32_t m_height = 0;
+
     uint32_t m_count = 0;
     float m_currentDt = 0.016f;
 
     // --- Настройки Эрозии ---
-    float m_friction = 0.1f;        // Потеря скорости
+    float m_friction = 0.01f;        // Потеря скорости
     float m_inertia = 0.05f;        // Инерция (насколько капля неохотно меняет направление)
     float m_capacityFactor = 4.0f;  // K_capacity: Макс. осадок, который унесет капля
-    float m_dissolveRate = 0.1f;    // K_dissolve: Как быстро капля отрывает грунт
+    float m_dissolveRate = 0.0001f;    // K_dissolve: Как быстро капля отрывает грунт
     float m_depositionRate = 0.1f;  // K_deposit: Как быстро капля роняет грунт
     float m_evaporationRate = 0.2f; // Как быстро капля сохнет
 
@@ -31,7 +36,10 @@ public:
         m_aabbMin = min; m_aabbMax = max;
     }
     
-    void setSurface(CUsurfObject surf) { m_surface = surf; }
+    // [ИЗМЕНЕНО] Передаем оба вью и размеры
+    void setSurface(CUtexObject tex, CUsurfObject surf, uint32_t w, uint32_t h) { 
+        m_tex = tex; m_surf = surf; m_width = w; m_height = h; 
+    }
 
     // Метод для тюнинга эрозии из UI
     void setErosionParams(float friction, float inertia, float capacity, float dissolve, float deposit, float evap) {
@@ -48,15 +56,10 @@ public:
         return true;
     }
 
-    CUgraphNode buildGraphNode(
-        CUgraph graph,
-        const std::vector<CUgraphNode>& deps,
-        const SimDataBundle& bundle,
-        float dt) override
-    {
+    CUgraphNode buildGraphNode(CUgraph graph, const std::vector<CUgraphNode>& deps, const SimDataBundle& bundle, float dt) override {
         m_count = bundle.particles.count;
-        m_currentDt = dt;
-        if (m_count == 0 || !m_surface) return nullptr;
+        m_currentDt = dt * 0.1;
+        if (m_count == 0 || !m_surf) return nullptr;
 
         uint32_t front = bundle.particles.frame % 2;
         CUdeviceptr positions  = bundle.particles.positions[front];
@@ -67,19 +70,19 @@ public:
         m_graphNode = m_cuda->addGraphNode(graph, deps,
             "shaders/erosion.ptx|erosion_step_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
-            positions, velocities, m_surface, m_count, 
-            m_aabbMin, m_aabbMax, m_currentDt, 
+            positions, velocities, 
+            m_tex, m_surf, m_width, m_height, // <--- Новые параметры
+            m_count, m_aabbMin, m_aabbMax, m_currentDt, 
             m_friction, m_inertia, m_capacityFactor, 
             m_dissolveRate, m_depositionRate, m_evaporationRate);
 
         return m_graphNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override
-    {
-        if (!m_graphNode || !execGraph || m_count == 0 || !m_surface) return;
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override {
+        if (!m_graphNode || !execGraph || m_count == 0 || !m_surf) return;
 
-        m_currentDt = dt;
+        m_currentDt = dt * 0.1f;
 
         uint32_t front = bundle.particles.frame % 2;
         CUdeviceptr positions  = bundle.particles.positions[front];
@@ -90,8 +93,9 @@ public:
         m_cuda->updateGraphNode(execGraph, m_graphNode,
             "shaders/erosion.ptx|erosion_step_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
-            positions, velocities, m_surface, m_count, 
-            m_aabbMin, m_aabbMax, m_currentDt, 
+            positions, velocities, 
+            m_tex, m_surf, m_width, m_height, // <--- Новые параметры
+            m_count, m_aabbMin, m_aabbMax, m_currentDt, 
             m_friction, m_inertia, m_capacityFactor, 
             m_dissolveRate, m_depositionRate, m_evaporationRate);
     }

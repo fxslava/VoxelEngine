@@ -64,6 +64,7 @@ namespace core {
             uint32_t count, 
             CUtexObject heightmapTex, 
             CUsurfObject heightmapSurf,
+            uint32_t mapWidth, uint32_t mapHeight,
             DirectX::XMFLOAT3 terrainMin, 
             DirectX::XMFLOAT3 terrainMax,
             float size = 0.05f); // Добавил size, чтобы капли можно было рендерить

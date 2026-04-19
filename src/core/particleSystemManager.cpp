@@ -1,5 +1,7 @@
 ﻿#include "particleSystemManager.h"
 
+#include "compute/graph/nodes/ThermalErosionNode.h"
+
 namespace core {
 
     // =========================================================================
@@ -144,20 +146,24 @@ namespace core {
     entt::entity ParticleSystemManager::spawnErosionSystem(entt::registry& registry, uint32_t count, 
                                      CUtexObject heightmapTex, 
                                      CUsurfObject heightmapSurf,
+                                     uint32_t mapWidth, uint32_t mapHeight, // <-- Новое
                                      DirectX::XMFLOAT3 terrainMin, DirectX::XMFLOAT3 terrainMax,
-                                     float size) 
+                                     float size)
     {
         // 1. Получаем готовую "базу"
         auto base = createCudaParticleBase(registry, count, size, "ErosionSystem");
 
         // 2. Навешиваем ноды эрозии
         auto* erosionNode = base.graph->addNode<compute::ErosionNode>();
+        auto* thermalNode = base.graph->addNode<compute::ThermalErosionNode>();
         auto* compactNode = base.graph->addNode<compute::CompactionNode>();
         auto* emitNode    = base.graph->addNode<compute::ErosionEmitterNode>();
         auto* extractNode = base.graph->addNode<compute::ExtractionNode>(); // Можно отключить, если не хочешь рендерить капли
 
-        erosionNode->setSurface(heightmapSurf);
+        erosionNode->setSurface(heightmapTex, heightmapSurf, mapWidth, mapHeight);
         erosionNode->setTerrainParams(terrainMin, terrainMax); // Предполагается, что ErosionNode принимает этот метод
+
+        thermalNode->setSurface(heightmapSurf, mapWidth, mapHeight);
 
         emitNode->setHeightmap(heightmapTex);
         emitNode->setSpawnArea(terrainMin, terrainMax); // Предполагается, что ErosionEmitterNode принимает этот метод
@@ -165,7 +171,8 @@ namespace core {
         extractNode->setRenderPayload(base.rp);
 
         // 3. Задаем зависимости (Капля течет/разрушает -> Сохнет(Удаляется) -> Новая спавнится -> Рендер)
-        base.graph->addDependency(erosionNode, compactNode);
+        base.graph->addDependency(erosionNode, thermalNode);
+        base.graph->addDependency(thermalNode, compactNode);
         base.graph->addDependency(compactNode, emitNode);
         base.graph->addDependency(compactNode, extractNode);
 

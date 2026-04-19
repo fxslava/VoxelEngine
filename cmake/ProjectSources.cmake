@@ -104,6 +104,7 @@ set(SOURCE_COMPUTE_GRAPH
     src/compute/graph/nodes/CollisionNode.h
     src/compute/graph/nodes/ErosionNode.h
     src/compute/graph/nodes/ErosionEmitterNode.h
+    src/compute/graph/nodes/ThermalErosionNode.h
     src/compute/graph/nodes/MarchingCubesNode.h
 )
 
@@ -152,6 +153,7 @@ set(CUDA_KERNELS
     "src/kernels/pyramid.cu"
     "src/kernels/erosion.cu"
     "src/kernels/erosion_emitter.cu"
+    "src/kernels/thermal_erosion.cu"
 )
 
 set(HLSL_SHADER_SOURCES

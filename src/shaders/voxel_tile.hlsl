@@ -59,10 +59,10 @@ VSOutput VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float texelSizeX = 1.0f / totalVoxelsX;
     float texelSizeZ = 1.0f / totalVoxelsZ;
     
-    float hL = Textures[extraData].SampleLevel(texSampler, terrainUV - float2(texelSizeX, 0), 0).r;
-    float hR = Textures[extraData].SampleLevel(texSampler, terrainUV + float2(texelSizeX, 0), 0).r;
-    float hD = Textures[extraData].SampleLevel(texSampler, terrainUV - float2(0, texelSizeZ), 0).r;
-    float hU = Textures[extraData].SampleLevel(texSampler, terrainUV + float2(0, texelSizeZ), 0).r;
+    float hL = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV - float2(texelSizeX, 0), 0).r;
+    float hR = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV + float2(texelSizeX, 0), 0).r;
+    float hD = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV - float2(0, texelSizeZ), 0).r;
+    float hU = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV + float2(0, texelSizeZ), 0).r;
     
     float3 localNormal = normalize(float3(
         (hL - hR) * heightScale / model._22, 

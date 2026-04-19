@@ -103,7 +103,7 @@ GBufferOutput PSMain(VSOutput input) {
     GBufferOutput output;
 
     // Voxels are matte (roughness = 0.8) and non-metallic
-    output.AlbedoMetallic = float4(input.color, 0.0f); 
+    output.AlbedoMetallic = float4(0.5f, 0.5f, 0.5f, 0.0f);// = float4(input.color, 0.0f); 
     output.NormalRoughness = float4(input.normal * 0.5f + 0.5f, 0.8f);
     
     // No emissive, Ambient Occlusion = 1.0 (AO can be baked into color in the future)

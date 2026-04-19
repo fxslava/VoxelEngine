@@ -144,23 +144,13 @@ namespace core {
             mountainEntity = registry.create();
             registry.emplace<transform>(mountainEntity, transform{ {0.0f, -50.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f} }); 
 
-            MeshComponent mountainMesh{};
-            mountainMesh.indexCount = 0; 
-            mountainMesh.pipeline = RenderPipeline::ClassicIA;
-            registry.emplace<MeshComponent>(mountainEntity, mountainMesh);
-
             MaterialComponent mountainMat = engine->materials->createMaterial("StandardPBR");
-            float stoneColor[4] = { 0.4f, 0.4f, 0.4f, 1.0f };
-            mountainMat.setFloat4(PBR_ALBEDO_COLOR, stoneColor);
-            mountainMat.setFloat(PBR_ROUGHNESS, 0.95f);
-            mountainMat.setFloat(PBR_METALLIC, 0.0f);
+            // Оставляем только те параметры, которые нужны для высот (scale)
             mountainMat.setFloat(PBR_HEIGHT_SCALE, 300.0f); 
             registry.emplace<MaterialComponent>(mountainEntity, std::move(mountainMat));
 
-            mountainMeshHandle      = engine->assets->loadGridAsync("sys://meshes/grid_1024", 1024, 1024, 2000.0f, 2000.0f);
+            // Загружаем ТОЛЬКО карту высот. Меш, Albedo и Normal для старой горы больше не нужны!
             mountainHeightmapHandle = engine->assets->loadHeightmapAsync("file://assets/Mountain.r32", 8193, 8193);
-            mountainAlbedoHandle    = engine->assets->loadTextureAsync("file://assets/Mountain_Albedo.png");
-            mountainNormalHandle    = engine->assets->loadTextureAsync("file://assets/Mountain_Norm.png");
         }
 
         void setupLighting() {
@@ -199,33 +189,14 @@ namespace core {
             if (helmetAOHandle && helmetAOHandle->state == AssetState::Ready) { hMat.setTexture(PBR_AO_TEX, helmetAOHandle->textureIndex.load()); helmetAOHandle.reset(); }
             if (helmetEmissiveHandle && helmetEmissiveHandle->state == AssetState::Ready) { hMat.setTexture(PBR_EMISSIVE_TEX, helmetEmissiveHandle->textureIndex.load()); helmetEmissiveHandle.reset(); }
 
-            // --- ГОРА (Геометрия) ---
-            if (mountainMeshHandle && mountainMeshHandle->state == AssetState::Ready) {
-                auto& mMesh = registry.get<MeshComponent>(mountainEntity);
-                mMesh.vbSrvIndex = mountainMeshHandle->vbIndex.load();
-                mMesh.ibSrvIndex = mountainMeshHandle->ibIndex.load();
-                mMesh.vbView = mountainMeshHandle->vbView;
-                mMesh.ibView = mountainMeshHandle->ibView;
-                mMesh.indexCount = mountainMeshHandle->indexCount;
-                mMesh.aabbMin.x = mountainMeshHandle->aabbMin.x; mMesh.aabbMin.z = mountainMeshHandle->aabbMin.z;
-                mMesh.aabbMax.x = mountainMeshHandle->aabbMax.x; mMesh.aabbMax.z = mountainMeshHandle->aabbMax.z;
-                mountainMeshHandle.reset();
-            }
-
-            auto& mMat = registry.get<MaterialComponent>(mountainEntity);
-            if (mountainAlbedoHandle && mountainAlbedoHandle->state == AssetState::Ready) { mMat.setTexture(PBR_ALBEDO_TEX, mountainAlbedoHandle->textureIndex.load()); mountainAlbedoHandle.reset(); }
-            if (mountainNormalHandle && mountainNormalHandle->state == AssetState::Ready) { mMat.setTexture(PBR_NORMAL_TEX, mountainNormalHandle->textureIndex.load()); mountainNormalHandle.reset(); }
-
             // --- ГОРА (Карта высот и Вокселизация) ---
             if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Ready) {
-                auto& mMesh = registry.get<MeshComponent>(mountainEntity);
-                mMat.setTexture(PBR_HEIGHT_TEX, mountainHeightmapHandle->textureIndex.load());
-                mMesh.heightmapTexIdx = mountainHeightmapHandle->textureIndex.load();
+                // [ИЗМЕНЕНО] Нам больше не нужен mMesh и transform для вокселизации!
+                auto& mMat = registry.get<MaterialComponent>(mountainEntity);
 
-                // Устанавливаем высоту горы в метрах
+                mMat.setTexture(PBR_HEIGHT_TEX, mountainHeightmapHandle->textureIndex.load());
+
                 float TARGET_MOUNTAIN_HEIGHT_METERS = 300.0f;
-                mMesh.aabbMin.y = 0.0f; 
-                mMesh.aabbMax.y = TARGET_MOUNTAIN_HEIGHT_METERS;    
                 mMat.setFloat(PBR_HEIGHT_SCALE, TARGET_MOUNTAIN_HEIGHT_METERS);
                 
                 m_heightmapTex = mountainHeightmapHandle->texture.get();
@@ -242,23 +213,34 @@ namespace core {
                     &m_cudaMipArray
                 );
 
-                // 2. Передаем в SvoManager как Глобальный Фолбэк!
+                // 2. Передаем в SvoManager как Глобальный Фолбэк
                 engine->svoManager->setGlobalFallback(
-				    m_cudaTexObject, 
-				    mountainHeightmapHandle->textureIndex.load(), 
-				    TARGET_MOUNTAIN_HEIGHT_METERS // <-- Передаем масштаб!
-				);
+                    m_cudaTexObject, 
+                    mountainHeightmapHandle->textureIndex.load(), 
+                    TARGET_MOUNTAIN_HEIGHT_METERS
+                );
                 
-                // 3. Запускаем вокселизатор
+                // ==========================================
+                // 3. ЗАПУСК ВОКСЕЛИЗАТОРА (Глобальные границы)
+                // ==========================================
+                auto worldConfig = engine->svoManager->getWorldConfig();
+                
                 compute::svo::VoxelizeOptions opts{};
-                auto& mountainTf = registry.get<transform>(mountainEntity);
-                opts.worldMinX = mountainTf.position.x + mMesh.aabbMin.x; opts.worldMaxX = mountainTf.position.x + mMesh.aabbMax.x;
-                opts.worldMinY = mountainTf.position.y + mMesh.aabbMin.y; opts.worldMaxY = mountainTf.position.y + mMesh.aabbMax.y;
-                opts.worldMinZ = mountainTf.position.z + mMesh.aabbMin.z; opts.worldMaxZ = mountainTf.position.z + mMesh.aabbMax.z;
-                opts.heightmapWidth  = m_heightmapTex->getWidth(); opts.heightmapHeight = m_heightmapTex->getHeight();
+                // Берем границы напрямую из воксельного мира
+                opts.worldMinX = worldConfig.worldMin.x;
+                opts.worldMinY = worldConfig.worldMin.y;
+                opts.worldMinZ = worldConfig.worldMin.z;
+                
+                opts.worldMaxX = worldConfig.worldMax.x;
+                opts.worldMaxZ = worldConfig.worldMax.z;
+                // Верхняя граница вокселизации — это подножие + высота горы
+                opts.worldMaxY = worldConfig.worldMin.y + TARGET_MOUNTAIN_HEIGHT_METERS;
+                
+                opts.heightmapWidth  = m_heightmapTex->getWidth(); 
+                opts.heightmapHeight = m_heightmapTex->getHeight();
 
                 if (m_cudaTexObject) {
-                    std::cout << "[Scene] Starting async heightmap voxelization...\n";
+                    std::cout << "[Scene] Starting heightmap voxelization using voxel world bounds...\n";
                     engine->voxelizer->voxelizeHeightmap(m_cudaTexObject, opts, [this]() {
                         std::cout << "[Scene] Voxelization complete!\n";
                         CUDA_CHECK(cuStreamSynchronize(engine->cuda->getAsyncStream()));
@@ -269,28 +251,38 @@ namespace core {
             }
 
             // --- СПАВН ЧАСТИЦ (Когда ландшафт готов) ---
-            auto& mMesh = registry.get<MeshComponent>(mountainEntity);
-            if (!m_particlesSpawned && m_heightmapTex && mMesh.indexCount > 0 && mMesh.aabbMax.y > mMesh.aabbMin.y) {
-                
-                // Проверяем, что SvoManager успешно принял текстуру
+            if (!m_particlesSpawned) {
+                // Проверяем, что SvoManager успешно принял текстуру карты высот
                 CUtexObject globalFallback = engine->svoManager->getGlobalHeightmapCuda();
+                
                 if (globalFallback != 0) {
-                    auto& mountainTf = registry.get<transform>(mountainEntity);
-                    float terrainScale = mMesh.aabbMax.y - mMesh.aabbMin.y; 
+                    // 1. Берем глобальные размеры мира из SvoManager!
+                    auto worldConfig = engine->svoManager->getWorldConfig();
+                    float terrainScale = engine->svoManager->getGlobalHeightScale();
                     
-                    DirectX::XMFLOAT3 terrainAabbMin = { mountainTf.position.x + mMesh.aabbMin.x, mountainTf.position.y + mMesh.aabbMin.y, mountainTf.position.z + mMesh.aabbMin.z };
-                    DirectX::XMFLOAT3 terrainAabbMax = { mountainTf.position.x + mMesh.aabbMax.x, mountainTf.position.y + mMesh.aabbMax.y, mountainTf.position.z + mMesh.aabbMax.z };
-                    DirectX::XMFLOAT3 spawnMin = { terrainAabbMin.x, terrainAabbMax.y + 10.0f, terrainAabbMin.z };
+                    // 2. Границы ландшафта для коллизий (по всему воксельному миру)
+                    DirectX::XMFLOAT3 terrainAabbMin = worldConfig.worldMin;
+                    DirectX::XMFLOAT3 terrainAabbMax = worldConfig.worldMax;
+                    
+                    // Уточняем верхнюю границу ландшафта, так как worldMax.y может быть огромным (например, для неба),
+                    // а физическая коллизия должна работать в пределах высоты горы (terrainScale).
+                    terrainAabbMax.y = terrainAabbMin.y + terrainScale; 
+
+                    // 3. Зона спавна частиц (Облако над всем миром)
+                    // Спавним от worldMin.x до worldMax.x, чтобы покрыть всю карту
+                    DirectX::XMFLOAT3 spawnMin = { terrainAabbMin.x, terrainAabbMax.y + 10.0f,  terrainAabbMin.z };
                     DirectX::XMFLOAT3 spawnMax = { terrainAabbMax.x, terrainAabbMax.y + 150.0f, terrainAabbMax.z };
 
                     engine->particles->spawnCudaEmitter(
                         registry, 
                         1000000, 
                         spawnMin, spawnMax, 0.05f,
-                        globalFallback, // Берем текстуру из SvoManager!
+                        globalFallback, 
                         terrainAabbMin, terrainAabbMax, terrainScale
                     );
+                    
                     m_particlesSpawned = true;
+                    std::cout << "[Scene] Global particle system spawned over voxel world bounds.\n";
                 }
             }
         }

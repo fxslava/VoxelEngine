@@ -160,6 +160,7 @@ set(HLSL_SHADER_SOURCES
     src/shaders/generate_mips.hlsl
     src/shaders/particles.hlsl
     src/shaders/voxel_shell.hlsl
+    src/shaders/voxel_tile.hlsl
 )
 
 # --- FINAL COMBINATION ---

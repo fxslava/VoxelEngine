@@ -11,33 +11,50 @@ namespace renderer {
     IndirectVoxelPass::IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer) : iRenderPass("IndirectVoxelPass"), voxelManager(voxelRenderer) {}
 
     bool IndirectVoxelPass::isEnabled() const {
-        // Пасс активен ТОЛЬКО если менеджер существует и данные сгенерированы
-        return voxelManager != nullptr && voxelManager->isDataReady() && false;
+        return voxelManager != nullptr && voxelManager->isDataReady();
     }
 
     void IndirectVoxelPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         rootSignature = globalRS;
 
-        // 1. Создаем PSO (без Input Layout, мы будем тянуть ShellInstance через Bindless в шейдере)
         std::wstring shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl"); 
         
         shellPSO = pManager->getGraphicsPSO("VoxelShellPSO",
             { shaderPath, L"VSMain", L"vs_6_2", {} },
             { shaderPath, L"PSMain", L"ps_6_2", {} },
-            {}, // Empty layout! Vertex Pulling FTW!
+            {}, 
             { 
-                DXGI_FORMAT_R8G8B8A8_UNORM,    // Albedo
-                DXGI_FORMAT_R8G8B8A8_UNORM,    // Normal
-                DXGI_FORMAT_R8G8B8A8_UNORM,    // Emissive+AO
-                DXGI_FORMAT_R32G32B32A32_FLOAT,// WorldPos
-                DXGI_FORMAT_R16G16_FLOAT       // Velocity 
+                DXGI_FORMAT_R8G8B8A8_UNORM,    
+                DXGI_FORMAT_R8G8B8A8_UNORM,    
+                DXGI_FORMAT_R8G8B8A8_UNORM,    
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DXGI_FORMAT_R16G16_FLOAT       
             }, 
             device->getDepthFormat()
         );
 
-        // 2. Строим Command Signature, который ожидает D3D12_DRAW_INDEXED_ARGUMENTS
-        commandSignature = rhi::commandSignatureBuilder()
+        shaderPath = core::getAssetFullPath(L"shaders/voxel_tile.hlsl"); 
+        
+        tilePSO = pManager->getGraphicsPSO("VoxelTilePSO",
+            { shaderPath, L"VSMain", L"vs_6_2", {} },
+            { shaderPath, L"PSMain", L"ps_6_2", {} },
+            {}, 
+            { 
+                DXGI_FORMAT_R8G8B8A8_UNORM,    
+                DXGI_FORMAT_R8G8B8A8_UNORM,    
+                DXGI_FORMAT_R8G8B8A8_UNORM,    
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DXGI_FORMAT_R16G16_FLOAT       
+            }, 
+            device->getDepthFormat()
+        );
+
+        cmdSigDrawInstanced = rhi::commandSignatureBuilder()
             .addDrawInstanced() 
+            .build(device->getNativeDevice());
+
+        cmdSigDrawIndexedInstanced = rhi::commandSignatureBuilder()
+            .addDrawIndexedInstanced() 
             .build(device->getNativeDevice());
 
         LOG_INFO("IndirectVoxelPass initialized successfully.");
@@ -45,9 +62,10 @@ namespace renderer {
 
     void IndirectVoxelPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         struct VoxelData {
-            // Используем статический массив для хранения хэндлов каждого LOD-а
             rgResourceHandle shellArgs[compute::svo::SVO_MAX_LODS];
             rgResourceHandle shellInstances[compute::svo::SVO_MAX_LODS];
+            rgResourceHandle tileArgs;
+            rgResourceHandle tileInstances;
             
             rgResourceHandle albedo;
             rgResourceHandle normal;
@@ -57,9 +75,17 @@ namespace renderer {
             rgResourceHandle depth;
         };
 
-        graph.addPass<VoxelData>("Render_Voxel_Shells",
+        graph.addPass<VoxelData>("Render_Voxel_Shells_And_Tiles",
             [&](rgBuilder& builder, VoxelData& data) {
-                // 1. Импортируем буферы для КАЖДОГО LOD-а
+                rhi::gpuBuffer* tileArgsBuf = voxelManager->getDxTileArgs();
+                rhi::gpuBuffer* tileInstBuf = voxelManager->getDxTileInstance();
+
+                data.tileArgs = builder.importResource("TileIndirectArgs", tileArgsBuf, tileArgsBuf->getState());
+                data.tileInstances = builder.importResource("TileInstances", tileInstBuf, tileInstBuf->getState());
+
+                builder.readIndirect(data.tileArgs);
+                builder.readCompute(data.tileInstances);
+
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
                     rhi::gpuBuffer* shellArgsBuf = voxelManager->getDxShellArgs(lod);
                     rhi::gpuBuffer* shellInstBuf = voxelManager->getDxShellInstances(lod);
@@ -70,12 +96,10 @@ namespace renderer {
                     data.shellInstances[lod] = builder.importResource(
                         "ShellInstances_LOD" + std::to_string(lod), shellInstBuf, shellInstBuf->getState());
 
-                    // Устанавливаем зависимости для каждого буфера
                     builder.readIndirect(data.shellArgs[lod]);     
                     builder.readCompute(data.shellInstances[lod]); 
                 }
 
-                // 2. Получаем G-Buffer
                 data.albedo = builder.getTexture("GBuffer_Albedo");
                 data.normal = builder.getTexture("GBuffer_Normal");
                 data.emissive = builder.getTexture("GBuffer_Emissive");
@@ -83,23 +107,19 @@ namespace renderer {
                 data.velocity = builder.getTexture("GBuffer_Velocity");
                 data.depth = builder.getTexture("MainDepth");
 
-                // 3. Пишем ПОВЕРХ существующей геометрии (clear = false)
                 builder.writeRenderTarget(data.albedo, false);
                 builder.writeRenderTarget(data.normal, false);
                 builder.writeRenderTarget(data.emissive, false);
                 builder.writeRenderTarget(data.worldPos, false);
                 builder.writeRenderTarget(data.velocity, false);
-                builder.writeDepthStencil(data.depth, false); // Включаем Depth-test
+                builder.writeDepthStencil(data.depth, false); 
             },
             [this, ctx](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
-                
-                cmdList.setPipelineState(shellPSO.Get());
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                // Получаем Jitter для TAA
                 DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
                 if (g_taaEnabled.asBool()) {
                     jitter = core::getJitter(ctx.absoluteFrameCount, ctx.renderWidth, ctx.renderHeight);
@@ -109,39 +129,75 @@ namespace renderer {
                 jitteredProj.r[2].m128_f32[0] += jitter.x; 
                 jitteredProj.r[2].m128_f32[1] += jitter.y;
 
-                // ЦИКЛ ПО ВСЕМ LOD-АМ
+                // ==========================================
+                // ЭТАП 1: ОТРИСОВКА ТАЙЛОВ (ПАТЧИ 32x32)
+                // ==========================================
+                cmdList.setPipelineState(tilePSO.Get());
+                
+                DirectX::XMMATRIX tileModelMat = voxelManager->getWorldMatrix(0); 
+                
+                SceneData tileSceneData = {};
+                tileSceneData.model = DirectX::XMMatrixTranspose(tileModelMat);
+                tileSceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
+                tileSceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
+                tileSceneData.mvp   = DirectX::XMMatrixTranspose(tileModelMat * ctx.viewMatrix * jitteredProj);
+                tileSceneData.prevMvp = DirectX::XMMatrixTranspose(tileModelMat * ctx.prevViewMatrix * ctx.prevProjMatrix);
+                tileSceneData.jitter = jitter;
+
+                ctx.bindSceneData(cmdList, tileSceneData);
+
+                // 1. Собираем данные
+				VoxelWorldData voxelData = {};
+				voxelData.gridDimensionsX = voxelManager->getWorldConfig().gridX;
+				voxelData.gridDimensionsY = voxelManager->getWorldConfig().gridY;
+				voxelData.gridDimensionsZ = voxelManager->getWorldConfig().gridZ;
+				voxelData.voxelPageSize   = compute::svo::SVO_PAGE_DIM;
+				voxelData.worldMin        = voxelManager->getWorldConfig().worldMin;
+				voxelData.voxelSize       = voxelManager->getWorldConfig().getVoxelSizeX();
+
+				// 2. Биндим!
+				ctx.bindVoxelWorldData(cmdList, voxelData);
+
+                PushConstants tileConstants = {};
+                tileConstants.vbIdx = voxelManager->getTileSrvIndex();      
+                tileConstants.extraData = voxelManager->getHeightmapSrvIndex(); 
+                cmdList.pushGraphicsConstants(tileConstants);
+
+                cmdList.getGraphicsCommandList()->IASetIndexBuffer(voxelManager->getPatchIndexBufferView());
+
+                gpuResource* tileArgBuf = rgCtx.getResource(data.tileArgs);
+                
+                // [ИСПРАВЛЕНО] Вызов для индексной отрисовки (5 аргументов в буфере)
+                cmdList.executeIndirect(cmdSigDrawIndexedInstanced.Get(), 1, tileArgBuf, 0);
+
+                // ==========================================
+                // ЭТАП 2: ОТРИСОВКА SHELL ВОКСЕЛЕЙ (LODs)
+                // ==========================================
+                cmdList.setPipelineState(shellPSO.Get());
+                cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
+
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                    
-                    // 1. Получаем мировую матрицу со скейлом именно для ЭТОГО LOD-а
                     DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod); 
                     
                     SceneData sceneData = {};
                     sceneData.model = DirectX::XMMatrixTranspose(modelMat);
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
                     sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
-                    
                     sceneData.mvp = DirectX::XMMatrixTranspose(modelMat * ctx.viewMatrix * jitteredProj);
                     sceneData.prevMvp = DirectX::XMMatrixTranspose(modelMat * ctx.prevViewMatrix * ctx.prevProjMatrix);
                     sceneData.jitter = jitter;
 
-                    // Биндим глобальные константы!
                     ctx.bindSceneData(cmdList, sceneData);
 
-                    // 2. Передаем Bindless-индекс массива ShellInstance именно для ЭТОГО LOD-а
                     PushConstants constants = {};
                     constants.vbIdx = voxelManager->getShellSrvIndex(lod);
-                    constants.chunkId = 0; // Смещение 0
+                    constants.chunkId = 0; 
                     cmdList.pushGraphicsConstants(constants);
 
-                    // 3. Выполняем GPU-Driven отрисовку для текущего LOD-а
                     gpuResource* argBuf = rgCtx.getResource(data.shellArgs[lod]);
                     
-                    cmdList.executeIndirect(
-                        commandSignature.Get(), 
-                        1,     
-                        argBuf, 
-                        0      
-                    );
+                    // [ИСПРАВЛЕНО] Вызов для обычной отрисовки по ID вершин (4 аргумента в буфере)
+                    cmdList.executeIndirect(cmdSigDrawInstanced.Get(), 1, argBuf, 0);
                 }
             }
         );
@@ -149,7 +205,9 @@ namespace renderer {
 
     void IndirectVoxelPass::destroy() {
         shellPSO.Reset();
-        commandSignature.Reset();
+        tilePSO.Reset();
+        cmdSigDrawInstanced.Reset();
+        cmdSigDrawIndexedInstanced.Reset();
         LOG_INFO("IndirectVoxelPass destroyed.");
     }
 }

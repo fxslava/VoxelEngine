@@ -199,4 +199,53 @@ namespace compute::svo {
         if (m_meshBuilder) m_meshBuilder->relaunch();
     }
 
+    // ===========================================================================
+    // Global Terrain Canvas (Fallback System)
+    // ===========================================================================
+
+    void SvoManager::setGlobalFallback(CUtexObject texObject, uint32_t srvIdx) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_globalTexture = texObject;
+        m_globalSrvIdx = srvIdx;
+        LOG_INFO("[SvoManager] Global fallback texture mapped (SRV Index: {})", srvIdx);
+    }
+
+    bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution) {
+        // Задел на будущее:
+        // 1. Создаем DX12 текстуру через rtManager (формат R32_FLOAT, флаг UAV)
+        // 2. Импортируем её через m_cuda->importDx12Surface(...)
+        // 3. Сохраняем m_globalSurface, m_globalTexture и m_globalSrvIdx
+        
+        LOG_WARN("[SvoManager] initGlobalCanvas is not fully implemented yet.");
+        return false;
+    }
+
+    void SvoManager::bakeHeightmap(CUtexObject localHeightmap, const DirectX::XMFLOAT3& localMin, const DirectX::XMFLOAT3& localMax, CUstream stream) {
+        if (!m_globalSurface) {
+            LOG_ERROR("[SvoManager] Cannot bake heightmap: Global Canvas Surface is not initialized!");
+            return;
+        }
+
+        // В будущем разрешение будет браться из свойств m_globalHeightmap
+        uint32_t canvasRes = 8192; 
+        
+        uint32_t blockX = 16;
+        uint32_t blockY = 16;
+        uint32_t gridX = (canvasRes + blockX - 1) / blockX;
+        uint32_t gridY = (canvasRes + blockY - 1) / blockY;
+
+        m_cuda->launchKernel(
+            "shaders/svo.ptx|bake_local_to_global_kernel",
+            gridX, gridY, 1,  blockX, blockY, 1,  stream,
+            m_globalSurface, 
+            localHeightmap,
+            m_config.getSizeX(), m_config.getSizeZ(), // globalWorldSizeX, globalWorldSizeZ
+            localMin.x, localMin.z,                   // localMinX, localMinZ
+            localMax.x, localMax.z,                   // localMaxX, localMaxZ
+            canvasRes
+        );
+
+        LOG_INFO("[SvoManager] Dispatched heightmap bake to Global Canvas.");
+    }
+
 } // namespace compute::svo

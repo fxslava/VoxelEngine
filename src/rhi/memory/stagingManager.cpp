@@ -133,8 +133,8 @@ namespace rhi {
 
         D3D12_GPU_DESCRIPTOR_HANDLE heapStart = device->getRegistry()->getHeap()->GetGPUDescriptorHandleForHeapStart();
 
-        commandList->SetComputeRootDescriptorTable(4, heapStart);
-        commandList->SetComputeRootDescriptorTable(5, heapStart);
+        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::BindlessSRV, heapStart);
+        commandList->SetComputeRootDescriptorTable((UINT)GlobalRootSignatureSlot::BindlessUAV, heapStart);
 
         uint32_t srcWidth = texture->getWidth();
         uint32_t srcHeight = texture->getHeight();

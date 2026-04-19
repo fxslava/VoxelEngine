@@ -9,10 +9,10 @@ namespace renderer {
     class IndirectVoxelPass : public iRenderPass {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> shellPSO;
-        // Задел на будущее для 2D-тайлов:
-        // Microsoft::WRL::ComPtr<ID3D12PipelineState> tilePSO; 
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> tilePSO;
         
-        Microsoft::WRL::ComPtr<ID3D12CommandSignature> commandSignature;
+        Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigDrawInstanced;
+        Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigDrawIndexedInstanced;
         compute::render::VoxelRenderManager* voxelManager = nullptr;
         ID3D12RootSignature* rootSignature = nullptr;
 

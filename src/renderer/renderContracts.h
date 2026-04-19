@@ -47,15 +47,37 @@ namespace renderer {
         uint32_t pointLightCount;      // Сколько ламп в кадре
     };
 
+    // ==========================================
+    // [NEW] Register: b4 (Voxel World Config)
+    // ==========================================
+    struct alignas(256) VoxelWorldData {
+        uint32_t gridDimensionsX;
+        uint32_t gridDimensionsY;
+        uint32_t gridDimensionsZ;
+        uint32_t voxelPageSize;
+        
+        DirectX::XMFLOAT3 worldMin;
+        float voxelSize;
+    };
+
     // --- !!! Это новые контракты от CUDA которые нужно учесть в globalRootSignature
 
-    // Строго совпадает с D3D12_DRAW_INDEXED_INSTANCED_ARGUMENTS
-    struct DrawIndirectArgs {
-	    uint32_t VertexCountPerInstance; // Будет 36
-	    uint32_t InstanceCount;          // Сюда CUDA делает atomicAdd
-	    uint32_t StartVertexLocation;    // 0
-	    uint32_t StartInstanceLocation;  // 0
-	};
+    // 16 байт: Для классического DrawInstanced (Воксели)
+    struct alignas(16) DrawIndirectArgs {
+        uint32_t VertexCountPerInstance; 
+        uint32_t InstanceCount;          
+        uint32_t StartVertexLocation;    
+        uint32_t StartInstanceLocation;  
+    };
+
+    // 20 байт: Для DrawIndexedInstanced (Тайлы патчей ландшафта)
+    struct alignas(4) DrawIndexedIndirectArgs {
+        uint32_t IndexCountPerInstance;
+        uint32_t InstanceCount;
+        uint32_t StartIndexLocation;
+        int32_t  BaseVertexLocation;
+        uint32_t StartInstanceLocation;
+    };
 
     // 4 байта на инстанс патча карты высот
     struct alignas(4) TileInstance {

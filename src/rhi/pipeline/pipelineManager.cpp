@@ -24,6 +24,7 @@ namespace rhi {
 	        .addConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_ALL) // b1
 	        .addConstantBufferView(2, 0, D3D12_SHADER_VISIBILITY_ALL) // b2
 	        .addConstantBufferView(3, 0, D3D12_SHADER_VISIBILITY_ALL) // b3
+		    .addConstantBufferView(4, 0, D3D12_SHADER_VISIBILITY_ALL) // b4
 
 	        // СЛОТ 4: ЕДИНАЯ ТАБЛИЦА SRV
 	        // МАГИЯ ЗДЕСЬ: Передаем 0 в качестве 5-го аргумента (offset)!

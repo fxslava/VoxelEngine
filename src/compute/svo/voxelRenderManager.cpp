@@ -1,6 +1,7 @@
 ﻿#include "voxelRenderManager.h"
 #include "core/logger.h"
 #include <cstddef> 
+#include <vector>
 
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/debug/dumpIntermediateBuffers.h"
@@ -18,25 +19,77 @@ namespace compute::render {
             "shaders/render.ptx|extract_shell_voxels_lod_kernel" 
         });
 
-        // 1. Создаем Shared-буферы для тайлов
-        renderer::bufferDesc argDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
-        m_dxTileArgs = rtManager->getPersistentBuffer(argDesc, "TileIndirectArgs");
+        // =========================================================
+        // 1. Инициализация Тайлов (2.5D Ландшафт) - С ИНДЕКСАМИ (20 байт)
+        // =========================================================
+        renderer::bufferDesc tileArgDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndexedIndirectArgs), true, true);
+        m_dxTileArgs = rtManager->getPersistentBuffer(tileArgDesc, "TileIndirectArgs");
         
         renderer::bufferDesc tileInstDesc = renderer::bufferDesc::structured(maxTiles, sizeof(renderer::TileInstance), true, true);
         m_dxTileInstances = rtManager->getPersistentBuffer(tileInstDesc, "TileInstances");
 
-        m_dTileIndirectArgs = m_cuda->importDx12Buffer(m_dxTileArgs->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemTileArgs);
+        // Создаем Bindless SRV для тайлов
+        m_tileSrvIdx = device->getRegistry()->allocate();
+        device->getRegistry()->createSrvBuffer(
+            device->getNativeDevice(),
+            m_dxTileInstances->getNative(),
+            maxTiles,
+            sizeof(renderer::TileInstance),
+            m_tileSrvIdx
+        );
+
+        m_dTileIndirectArgs = m_cuda->importDx12Buffer(m_dxTileArgs->getSharedHandle(), sizeof(renderer::DrawIndexedIndirectArgs), &m_extMemTileArgs);
         m_dTileInstances    = m_cuda->importDx12Buffer(m_dxTileInstances->getSharedHandle(), maxTiles * sizeof(renderer::TileInstance), &m_extMemTileInst);
 
-        renderer::DrawIndirectArgs tileArgsInit  = { 6, 0, 0, 0 }; 
-        CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs,  &tileArgsInit,  sizeof(renderer::DrawIndirectArgs)));
+        // 5 ПАРАМЕТРОВ! (5766 индексов, 0, 0, 0, 0)
+        renderer::DrawIndexedIndirectArgs tileArgsInit = { 5766, 0, 0, 0, 0 }; 
+        CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs, &tileArgsInit, sizeof(renderer::DrawIndexedIndirectArgs)));
 
-        // 2. Создаем буферы для Shell-вокселей для КАЖДОГО LOD-а
+        // =========================================================
+        // [NEW] 1.5. Генерация Index Buffer для патча 32x32
+        // =========================================================
+        std::vector<uint32_t> patchIndices;
+        patchIndices.reserve(31 * 31 * 6);
+        for (uint32_t z = 0; z < 31; ++z) {
+            for (uint32_t x = 0; x < 31; ++x) {
+                uint32_t topLeft = z * 32 + x;
+                uint32_t topRight = topLeft + 1;
+                uint32_t bottomLeft = (z + 1) * 32 + x;
+                uint32_t bottomRight = bottomLeft + 1;
+
+                // Первый треугольник
+                patchIndices.push_back(topLeft);
+                patchIndices.push_back(bottomRight);
+                patchIndices.push_back(topRight);
+                // Второй треугольник
+                patchIndices.push_back(topLeft);
+                patchIndices.push_back(bottomLeft);
+                patchIndices.push_back(bottomRight);
+            }
+        }
+
+        renderer::bufferDesc patchIbDesc = renderer::bufferDesc::structured(patchIndices.size(), sizeof(uint32_t), true, true);
+        m_dxPatchIndexBuffer = rtManager->getPersistentBuffer(patchIbDesc, "PatchIndexBuffer");
+        
+        m_dPatchIndexBuffer = m_cuda->importDx12Buffer(m_dxPatchIndexBuffer->getSharedHandle(), patchIndices.size() * sizeof(uint32_t), &m_extMemPatchIndex);
+        CUDA_CHECK(cuMemcpyHtoD(m_dPatchIndexBuffer, patchIndices.data(), patchIndices.size() * sizeof(uint32_t)));
+
+        // Заполняем View для D3D12
+        m_patchIbView.BufferLocation = m_dxPatchIndexBuffer->getGpuAddress();
+        m_patchIbView.SizeInBytes = static_cast<UINT>(patchIndices.size() * sizeof(uint32_t));
+        m_patchIbView.Format = DXGI_FORMAT_R32_UINT;
+
+        // =========================================================
+        // 2. Инициализация Вокселей-оболочек (Shells)
+        // =========================================================
+
+        renderer::bufferDesc shellArgDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
+
         for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
             std::string argName = "ShellIndirectArgs_LOD" + std::to_string(i);
             std::string instName = "ShellInstances_LOD" + std::to_string(i);
 
-            m_dxShellArgs[i] = rtManager->getPersistentBuffer(argDesc, argName.c_str());
+            m_dxShellArgs[i] = rtManager->getPersistentBuffer(shellArgDesc, argName.c_str());
             
             renderer::bufferDesc shellInstDesc = renderer::bufferDesc::structured(maxShellVoxels, sizeof(renderer::ShellInstance), true, true);
             m_dxShellInstances[i] = rtManager->getPersistentBuffer(shellInstDesc, instName.c_str());
@@ -58,24 +111,19 @@ namespace compute::render {
         }
 
         // =========================================================
-        // --- Аллокация буферов для Scan Pipeline (Bitfields) ---
+        // 3. Аллокация буферов для Scan Pipeline (Bitfields)
         // =========================================================
         uint32_t maxPages = m_svo->getMaxPages();
-        // Рассчитываем память по худшему случаю: LOD 0 (32x32 колонки на чанк)
-        // Чтобы эти буферы можно было переиспользовать для любого LOD
         size_t maxColumnsWorstCase = (size_t)maxPages * 32 * 32;
 
         CUDA_CHECK(cuMemAlloc(&m_dActiveChunkIndices, maxPages * sizeof(uint32_t)));
         CUDA_CHECK(cuMemAlloc(&m_dActiveChunkCount, sizeof(uint32_t)));
         
-        // ВАЖНО: Выделяем память под uint32_t, так как теперь это массивы БИТФИЛДОВ
         CUDA_CHECK(cuMemAlloc(&m_dVoxelMarks, maxColumnsWorstCase * sizeof(uint32_t)));
         CUDA_CHECK(cuMemAlloc(&m_dVoxelOffsets, maxColumnsWorstCase * sizeof(uint32_t)));
         
-        // 1 МБ более чем достаточно для временного буфера префиксных сумм
         CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 1024 * 1024)); 
 
-        // Инициализируем граф для LOD 2
         buildScanGraph(2);
 
         return true;
@@ -84,6 +132,7 @@ namespace compute::render {
     void VoxelRenderManager::destroy() {
         if (m_extMemTileArgs) { cuDestroyExternalMemory(m_extMemTileArgs); m_extMemTileArgs = nullptr; }
         if (m_extMemTileInst) { cuDestroyExternalMemory(m_extMemTileInst); m_extMemTileInst = nullptr; }
+        if (m_extMemPatchIndex) { cuDestroyExternalMemory(m_extMemPatchIndex); m_extMemPatchIndex = nullptr; }
 
         for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
             if (m_extMemShellArgs[i]) { cuDestroyExternalMemory(m_extMemShellArgs[i]); m_extMemShellArgs[i] = nullptr; }
@@ -94,6 +143,7 @@ namespace compute::render {
 
         m_dTileIndirectArgs = 0;
         m_dTileInstances = 0;
+        m_dPatchIndexBuffer = 0;
         
         if (m_scanGraphExec) { cuGraphExecDestroy(m_scanGraphExec); m_scanGraphExec = nullptr; }
         if (m_scanGraph) { cuGraphDestroy(m_scanGraph); m_scanGraph = nullptr; }
@@ -106,15 +156,14 @@ namespace compute::render {
 
         if (gridX == 0 || gridY == 0 || gridZ == 0) return;
 
-        // 1. Вычисляем позицию камеры в воксельном пространстве LOD 0
         auto worldConfig = m_svo->getWorldConfig();
         DirectX::XMFLOAT3 camPos = camera.getPosition();
         float camVoxX = (camPos.x - worldConfig.worldMin.x) / worldConfig.getVoxelSizeX();
         float camVoxY = (camPos.y - worldConfig.worldMin.y) / worldConfig.getVoxelSizeY();
         float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
 
-        // 2. Извлекаем тайлы (Оставляем как есть)
-        CUdeviceptr tileCountPtr = m_dTileIndirectArgs + offsetof(renderer::DrawIndirectArgs, InstanceCount);
+        // 2. Извлекаем тайлы (Смещение от структуры D3D12_DRAW_INDEXED_ARGUMENTS)
+        CUdeviceptr tileCountPtr = m_dTileIndirectArgs + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount);
         CUDA_CHECK(cuMemsetD32Async(tileCountPtr, 0, 1, stream));
         uint32_t tileGridX = (gridX + 15) / 16;
         uint32_t tileGridZ = (gridZ + 15) / 16;
@@ -124,28 +173,21 @@ namespace compute::render {
             m_svo->getPageTable(), m_dTileIndirectArgs, m_dTileInstances, m_maxTiles
         );
 
-        // 3. Извлекаем Shell-воксели для КАЖДОГО LOD-а
+        // 3. Извлекаем Shell-воксели
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            // Очищаем счетчик инстансов для отрисовки (DX12 InstanceCount)
-            CUdeviceptr shellCountPtr = m_dShellIndirectArgs[lod] + offsetof(renderer::DrawIndirectArgs, InstanceCount);
+            // Очищаем счетчик (Смещение от структуры D3D12_DRAW_ARGUMENTS)
+            CUdeviceptr shellCountPtr = m_dShellIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
             CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
 
             uint32_t lodDim = svo::SVO_LOD_DIM[lod];
             float maxDist = config.lodMaxDist[lod];
             float minDist = config.lodMinDist[lod];
 
-            // ==========================================
-            // ИНТЕГРАЦИЯ CUDA GRAPH ДЛЯ LOD 2
-            // ==========================================
-            if (lod == 2) { // <- Убрали `&& false`, граф теперь работает!
+            if (lod == 2) { 
                 extractRenderDataGraph(lod, camVoxX, camVoxY, camVoxZ, minDist, maxDist, stream);
             } 
-            // ==========================================
-            // КЛАССИЧЕСКИЙ ПАЙПЛАЙН ДЛЯ ОСТАЛЬНЫХ LOD
-            // ==========================================
             else {
                 int chunkRadius = static_cast<int>(std::ceil(maxDist / 32.0f));
-
                 int centerCX = static_cast<int>(camVoxX / 32.0f);
                 int centerCY = static_cast<int>(camVoxY / 32.0f);
                 int centerCZ = static_cast<int>(camVoxZ / 32.0f);

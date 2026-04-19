@@ -8,13 +8,14 @@ namespace rhi {
 
     // [NEW] Жесткий контракт нашей Глобальной Root Signature
 	enum class GlobalRootSignatureSlot : UINT {
-	    PushConstants   = 0, // b0
-	    SceneDataCBV    = 1, // b1 (Матрицы камеры, время)
-	    MaterialDataCBV = 2, // b2 (Параметры PBR)
-	    LightingDataCBV = 3, // b3 (Конфигурация света)
-	    BindlessSRV     = 4, // ВСЕ текстуры и буферы на чтение (t0, spaces 0-10)
-	    BindlessUAV     = 5  // ВСЕ текстуры и буферы на запись (u0, spaces 0-10)
-	};
+        PushConstants     = 0, // b0
+        SceneDataCBV      = 1, // b1 (Матрицы камеры, время)
+        MaterialDataCBV   = 2, // b2 (Параметры PBR)
+        LightingDataCBV   = 3, // b3 (Конфигурация света)
+        VoxelWorldDataCBV = 4, // b4 (Данные воксельного мира) [NEW]
+        BindlessSRV       = 5, // ВСЕ текстуры и буферы на чтение (t0, spaces 0-10) [SHIFTED]
+        BindlessUAV       = 6  // ВСЕ текстуры и буферы на запись (u0, spaces 0-10) [SHIFTED]
+    };
 
     class d3d12CommandList {
     private:

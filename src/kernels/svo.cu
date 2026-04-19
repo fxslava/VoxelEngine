@@ -61,3 +61,30 @@ extern "C" __global__ void generate_brick_mip_kernel(
         }
     }
 }
+
+__global__ void bake_local_to_global_kernel(
+    CUsurfObject globalCanvas, 
+    CUtexObject localMap,
+    float globalWorldSizeX, float globalWorldSizeZ,
+    float localMinX, float localMinZ,
+    float localMaxX, float localMaxZ,
+    uint32_t canvasRes)
+{
+    uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= canvasRes || y >= canvasRes) return;
+
+    float worldX = (float)x / canvasRes * globalWorldSizeX;
+    float worldZ = (float)y / canvasRes * globalWorldSizeZ;
+
+    if (worldX >= localMinX && worldX <= localMaxX &&
+        worldZ >= localMinZ && worldZ <= localMaxZ) 
+    {
+        float localU = (worldX - localMinX) / (localMaxX - localMinX);
+        float localV = (worldZ - localMinZ) / (localMaxZ - localMinZ);
+
+        float localH = tex2D<float>(localMap, localU, localV);
+
+        surf2Dwrite(localH, globalCanvas, x * sizeof(float), y);
+    }
+}

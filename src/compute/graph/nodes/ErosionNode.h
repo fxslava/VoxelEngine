@@ -31,9 +31,9 @@ private:
 
     float m_friction = 0.0f;        
     float m_inertia = 0.1f;        
-    float m_capacityFactor = 4.0f;  
+    float m_capacityFactor = 10.0f;  
     float m_dissolveRate = 0.00001f;    
-    float m_depositionRate = 0.001f;  
+    float m_depositionRate = 0.00001f;  
     float m_evaporationRate = 0.2f; 
 
 public:

@@ -31,8 +31,13 @@ extern "C" __global__ void erosion_step_kernel(
     float u = (pos.x - aabbMin.x) / scaleX;
     float v = (pos.z - aabbMin.z) / scaleZ;
 
-    float epsU = 1.0f / (float)mapWidth; 
-    float epsV = 1.0f / (float)mapHeight;
+    // --- [ФИКС 1]: Широкий градиент ---
+    // Раньше мы смотрели на соседний 1 пиксель (1.0f). 
+    // Теперь мы "ощупываем" рельеф на расстоянии 2-3 пикселей. 
+    // Это не даст капле застрять в узкой микро-щели и заставит русло быть шире!
+    float lookahead = 2.0f; 
+    float epsU = lookahead / (float)mapWidth; 
+    float epsV = lookahead / (float)mapHeight;
 
     float h  = tex2DLod<float>(heightmapTex, u, v, 0.0f);
     float hL = tex2DLod<float>(heightmapTex, u - epsU, v, 0.0f);
@@ -40,22 +45,36 @@ extern "C" __global__ void erosion_step_kernel(
     float hD = tex2DLod<float>(heightmapTex, u, v - epsV, 0.0f);
     float hU = tex2DLod<float>(heightmapTex, u, v + epsV, 0.0f);
 
-    // Градиент высоты (Наклон)
     float dHdx = (hR - hL) * scaleY / (2.0f * epsU * scaleX);
     float dHdz = (hU - hD) * scaleY / (2.0f * epsV * scaleZ);
 
-    // --- [НОВЫЙ ФИКС]: Лимит вертикальной скорости (Градиента) ---
-    // Ограничиваем максимальный воспринимаемый уклон. 
-    // Значение 2.0 соответствует очень крутому склону (~63 градуса). 
-    // Всё, что круче, считается "свободным падением", где эрозионная сила стены больше не растет.
     float max_gradient = 2.0f;
     dHdx = max(min(dHdx, max_gradient), -max_gradient);
     dHdz = max(min(dHdz, max_gradient), -max_gradient);
-    // -------------------------------------------------------------
 
-    // Вектор направления на основе инерции и сглаженного градиента
+    // Вектор направления на основе инерции
     float dirX = vel.x * inertia - dHdx * (1.0f - inertia);
     float dirZ = vel.z * inertia - dHdz * (1.0f - inertia);
+
+    // --- [ФИКС 2]: Турбулентность (Извилистость русла) ---
+    // Быстрый хэш для генерации случайного числа прямо в ядре без сохранения стейта
+    unsigned int seed = tid ^ __float_as_uint(pos.x) ^ __float_as_uint(pos.z);
+    seed ^= seed >> 16;
+    seed *= 0x85ebca6b;
+    seed ^= seed >> 13;
+    seed *= 0xc2b2ae35;
+    seed ^= seed >> 16;
+    
+    // Получаем шум от -1.0 до 1.0
+    float jitterX = ((float)(seed & 0xFFFF) / 65535.0f) * 2.0f - 1.0f;
+    float jitterZ = ((float)(seed >> 16) / 65535.0f) * 2.0f - 1.0f;
+
+    // Подмешиваем шум в направление потока. 
+    // Чем выше turbulence, тем сильнее вода будет биться о берега, размывая их вширь!
+    float turbulence = 0.3f; 
+    dirX += jitterX * turbulence;
+    dirZ += jitterZ * turbulence;
+    // ----------------------------------------------------
     
     float len = sqrtf(dirX * dirX + dirZ * dirZ);
     if (len > 0.0001f) { dirX /= len; dirZ /= len; } 

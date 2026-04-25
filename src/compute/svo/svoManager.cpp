@@ -153,52 +153,6 @@ namespace compute::svo {
         }
     }
 
-    // ---------------------------------------------------------------------------
-    // Marching Cubes pipeline
-    // ---------------------------------------------------------------------------
-
-    bool SvoManager::initializeMeshBuilder(
-        CudaManager* cuda,
-        uint32_t     maxChunks,
-        uint32_t     maxVertsPerChunk,
-        uint32_t     maxIndicesPerChunk)
-    {
-        m_meshBuilder = std::make_unique<MeshBuilder>();
-        return m_meshBuilder->initialize(cuda, maxChunks, maxVertsPerChunk, maxIndicesPerChunk);
-    }
-
-    bool SvoManager::generateMesh(float voxelSize) {
-        if (!m_meshBuilder) {
-            LOG_ERROR("[SvoManager] generateMesh called before initializeMeshBuilder\n");
-            return false;
-        }
-
-        std::vector<PageHandle*> dirtyPages;
-        {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            dirtyPages.reserve(m_pages.size());
-            for (auto& [key, page] : m_pages)
-                if (page.isDirty) dirtyPages.push_back(&page);
-        }
-
-        if (dirtyPages.empty()) return false;
-
-        bool ok = m_meshBuilder->generateMesh(dirtyPages, voxelSize);
-
-        if (ok) {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            for (PageHandle* p : dirtyPages)
-                p->isDirty = false;
-            m_lastMeshResult = m_meshBuilder->getMeshResult();
-        }
-
-        return ok;
-    }
-
-    void SvoManager::relaunched() {
-        if (m_meshBuilder) m_meshBuilder->relaunch();
-    }
-
     // ===========================================================================
     // Global Terrain Canvas (Fallback System)
     // ===========================================================================

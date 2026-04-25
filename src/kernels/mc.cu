@@ -1,24 +1,15 @@
+// mc.cu
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <device_functions.h>
 #include <stdint.h>
 
+#include "svo_sampler.cuh" // Подключаем общую логику сэмплирования плотности
+
 // ---------------------------------------------------------------------------
-// Зеркало McChunkParams из mcContracts.h — не тянем C++-заголовок в .cu.
-// Должно совпадать побайтово.
+// Структуры данных
 // ---------------------------------------------------------------------------
-struct McChunkParams {
-    uint64_t density;       // CUdeviceptr → uint8_t[32768], layout [Y][Z][X]
-    uint64_t outVertices;   // CUdeviceptr → McVertex[]
-    uint64_t outIndices;    // CUdeviceptr → uint32_t[]
-    float    worldOriginX, worldOriginY, worldOriginZ;
-    float    voxelSize;
-    int32_t  cx, cy, cz;
-    uint32_t vertexOffset;  // слот в глобальном vertex-буфере (из CPU prefix scan)
-    uint32_t indexOffset;   // слот в глобальном index-буфере
-    uint32_t _pad;
-};
 
 // Зеркало renderer::vertex (60 байт): position(12) color(16) uv(8) normal(12) tangent(12)
 struct McVertex {
@@ -27,6 +18,12 @@ struct McVertex {
     float u, v;
     float nx, ny, nz;
     float tx, ty, tz;
+};
+
+// Инстанс вокселя, генерируемый VoxelRenderManager (8 байт)
+struct alignas(8) ShellInstance {
+    uint16_t x, y, z;       // Глобальные воксельные координаты
+    uint16_t packedNormal;  // (Не используется в мешере, но нужна для выравнивания)
 };
 
 // ---------------------------------------------------------------------------
@@ -337,26 +334,11 @@ __constant__ int triTable[256][16] = {
     {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}
 };
 
-// ---------------------------------------------------------------------------
-// Вспомогательные функции
-// ---------------------------------------------------------------------------
-
 static constexpr uint8_t MC_ISOVALUE = 127u;
 
-__device__ inline uint8_t sampleDensity(const uint8_t* d, int x, int y, int z) {
-    x = max(0, min(31, x));
-    y = max(0, min(31, y));
-    z = max(0, min(31, z));
-    return d[y * 1024 + z * 32 + x];
-}
-
-__device__ inline uint8_t buildCubeIndex(const uint8_t corners[8]) {
-    uint8_t idx = 0;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i)
-        if (corners[i] > MC_ISOVALUE) idx |= (uint8_t)(1u << i);
-    return idx;
-}
+// ---------------------------------------------------------------------------
+// Вспомогательная математика
+// ---------------------------------------------------------------------------
 
 __device__ inline void interpVertex(
     float p0x, float p0y, float p0z, float d0,
@@ -375,112 +357,108 @@ __device__ inline void normalize3(float& x, float& y, float& z) {
     x *= inv; y *= inv; z *= inv;
 }
 
-// ---------------------------------------------------------------------------
-// Kernel 1: mc_count_kernel
-// Подсчёт числа вершин/индексов MC для одного чанка.
-// Запускается напрямую (cuLaunchKernel, не граф), по одному launch на чанк.
-// outVertexCount / outIndexCount — указатели на элемент McChunkCount на GPU
-// (uint32_t[1] каждый, инициализированные в 0 перед launch).
-// blockDim = (8,8,8), gridDim = (4,4,4).
-// ---------------------------------------------------------------------------
-extern "C" __global__ void mc_count_kernel(
-    const uint8_t* __restrict__ density,
-    uint32_t* outVertexCount,
-    uint32_t* outIndexCount
-)
+// ===========================================================================
+// ПАСС 1: Подсчет геометрии (Count Pass)
+// Вычисляет необходимое количество вершин для каждого полезного вокселя.
+// ===========================================================================
+extern "C" __global__ void mc_shell_count_kernel(
+    const ShellInstance* __restrict__ instances,
+    uint32_t instanceCount,
+    const uint32_t* __restrict__ pageTable,
+    const uint8_t* __restrict__ lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    uint32_t* __restrict__ out_vertexCounts) 
 {
-    __shared__ uint32_t s_verts;
-    __shared__ uint32_t s_inds;
-    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
-        s_verts = 0; s_inds = 0;
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= instanceCount) return;
+
+    ShellInstance shell = instances[idx];
+    int gx = shell.x;
+    int gy = shell.y;
+    int gz = shell.z;
+
+    // Сэмплируем плотность в 8 углах куба через бесшовный сэмплер SVO
+    float fd[8];
+    fd[0] = (float)getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[1] = (float)getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[2] = (float)getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[3] = (float)getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[4] = (float)getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[5] = (float)getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[6] = (float)getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[7] = (float)getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+
+    uint8_t cubeIndex = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (fd[i] > (float)MC_ISOVALUE) cubeIndex |= (1 << i);
     }
-    __syncthreads();
-
-    uint32_t lx = blockIdx.x * 8u + threadIdx.x;
-    uint32_t ly = blockIdx.y * 8u + threadIdx.y;
-    uint32_t lz = blockIdx.z * 8u + threadIdx.z;
-
-    if (lx < 31 && ly < 31 && lz < 31) {
-        uint8_t c[8];
-        c[0] = sampleDensity(density, lx,   ly,   lz  );
-        c[1] = sampleDensity(density, lx+1, ly,   lz  );
-        c[2] = sampleDensity(density, lx+1, ly,   lz+1);
-        c[3] = sampleDensity(density, lx,   ly,   lz+1);
-        c[4] = sampleDensity(density, lx,   ly+1, lz  );
-        c[5] = sampleDensity(density, lx+1, ly+1, lz  );
-        c[6] = sampleDensity(density, lx+1, ly+1, lz+1);
-        c[7] = sampleDensity(density, lx,   ly+1, lz+1);
-
-        uint8_t ci = buildCubeIndex(c);
-        if (edgeTable[ci] != 0) {
-            uint32_t triCount = 0;
-            for (int t = 0; triTable[ci][t] != -1; t += 3)
-                ++triCount;
-            if (triCount > 0) {
-                atomicAdd(&s_verts, triCount * 3u);
-                atomicAdd(&s_inds,  triCount * 3u);
-            }
-        }
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
-        if (s_verts > 0) atomicAdd(outVertexCount, s_verts);
-        if (s_inds  > 0) atomicAdd(outIndexCount,  s_inds);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Kernel 2: mc_generate_kernel
-// Генерирует вершины и индексы меша для одного чанка.
-// Запускается как нода статического CUgraph из MeshBuilder.
-// params: указатель на GPU-элемент массива McChunkParams[N].
-// perChunkCounters: uint32_t[N], инициализированы в 0 перед построением графа.
-//   Каждый поток делает atomicAdd для получения уникального слота в чанке.
-// blockDim = (8,8,8), gridDim = (4,4,4).
-// ---------------------------------------------------------------------------
-extern "C" __global__ void mc_generate_kernel(
-    const McChunkParams* __restrict__ params,
-    uint32_t* __restrict__            perChunkCounters,
-    uint32_t                          chunkIndex
-)
-{
-    uint32_t lx = blockIdx.x * 8u + threadIdx.x;
-    uint32_t ly = blockIdx.y * 8u + threadIdx.y;
-    uint32_t lz = blockIdx.z * 8u + threadIdx.z;
-    if (lx >= 31 || ly >= 31 || lz >= 31) return;
-
-    const uint8_t* density = (const uint8_t*)params->density;
-
-    uint8_t c[8];
-    c[0] = sampleDensity(density, lx,   ly,   lz  );
-    c[1] = sampleDensity(density, lx+1, ly,   lz  );
-    c[2] = sampleDensity(density, lx+1, ly,   lz+1);
-    c[3] = sampleDensity(density, lx,   ly,   lz+1);
-    c[4] = sampleDensity(density, lx,   ly+1, lz  );
-    c[5] = sampleDensity(density, lx+1, ly+1, lz  );
-    c[6] = sampleDensity(density, lx+1, ly+1, lz+1);
-    c[7] = sampleDensity(density, lx,   ly+1, lz+1);
-
-    uint8_t ci = buildCubeIndex(c);
-    if (edgeTable[ci] == 0) return;
 
     uint32_t triCount = 0;
-    for (int t = 0; triTable[ci][t] != -1; t += 3)
-        ++triCount;
-    if (triCount == 0) return;
+    if (edgeTable[cubeIndex] != 0) {
+        for (int t = 0; triTable[cubeIndex][t] != -1; t += 3) {
+            ++triCount;
+        }
+    }
 
-    // Атомарно резервируем слот внутри чанка
-    uint32_t localSlot = atomicAdd(&perChunkCounters[chunkIndex], triCount * 3u);
-    uint32_t baseVert  = params->vertexOffset + localSlot;
-    uint32_t baseIdx   = params->indexOffset  + localSlot;
+    // Записываем количество вершин (треугольники * 3) для последующего Prefix Scan
+    out_vertexCounts[idx] = triCount * 3;
+}
 
-    // Мировые координаты угла куба (lx, ly, lz)
-    float wx = params->worldOriginX + (float)lx * params->voxelSize;
-    float wy = params->worldOriginY + (float)ly * params->voxelSize;
-    float wz = params->worldOriginZ + (float)lz * params->voxelSize;
-    float vs = params->voxelSize;
+// ===========================================================================
+// ПАСС 2: Генерация геометрии (Generate Pass)
+// Детерминированная запись вершин и индексов в глобальный буфер без атомиков,
+// используя смещения из Exclusive Prefix Scan.
+// ===========================================================================
+extern "C" __global__ void mc_shell_generate_kernel(
+    const ShellInstance* __restrict__ instances,
+    uint32_t instanceCount,
+    const uint32_t* __restrict__ vertexOffsets, // Результат Prefix Scan (эксклюзивный)
+    const uint32_t* __restrict__ pageTable,
+    const uint8_t* __restrict__ lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    float originX, float originY, float originZ, float voxelSize,
+    McVertex* __restrict__ out_vertices,
+    uint32_t* __restrict__ out_indices)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= instanceCount) return;
 
+    // Глобальное смещение для записи вершин текущего вокселя
+    uint32_t baseVertIdx = vertexOffsets[idx];
+
+    ShellInstance shell = instances[idx];
+    int gx = shell.x;
+    int gy = shell.y;
+    int gz = shell.z;
+
+    // Повторяем сэмплирование (в регистры)
+    float fd[8];
+    fd[0] = (float)getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[1] = (float)getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[2] = (float)getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[3] = (float)getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[4] = (float)getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[5] = (float)getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[6] = (float)getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[7] = (float)getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+
+    uint8_t cubeIndex = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (fd[i] > (float)MC_ISOVALUE) cubeIndex |= (1 << i);
+    }
+
+    int edgeMask = edgeTable[cubeIndex];
+    if (edgeMask == 0) return; // Геометрии нет
+
+    // Мировые координаты базовой точки куба
+    float wx = originX + (float)gx * voxelSize;
+    float wy = originY + (float)gy * voxelSize;
+    float wz = originZ + (float)gz * voxelSize;
+    float vs = voxelSize;
+
+    // Локальные физические координаты 8 углов
     float px[8], py[8], pz[8];
     px[0]=wx;    py[0]=wy;    pz[0]=wz;
     px[1]=wx+vs; py[1]=wy;    pz[1]=wz;
@@ -491,23 +469,12 @@ extern "C" __global__ void mc_generate_kernel(
     px[6]=wx+vs; py[6]=wy+vs; pz[6]=wz+vs;
     px[7]=wx;    py[7]=wy+vs; pz[7]=wz+vs;
 
-    float fd[8];
-    fd[0] = (float)sampleDensity(density, lx,   ly,   lz  );
-    fd[1] = (float)sampleDensity(density, lx+1, ly,   lz  );
-    fd[2] = (float)sampleDensity(density, lx+1, ly,   lz+1);
-    fd[3] = (float)sampleDensity(density, lx,   ly,   lz+1);
-    fd[4] = (float)sampleDensity(density, lx,   ly+1, lz  );
-    fd[5] = (float)sampleDensity(density, lx+1, ly+1, lz  );
-    fd[6] = (float)sampleDensity(density, lx+1, ly+1, lz+1);
-    fd[7] = (float)sampleDensity(density, lx,   ly+1, lz+1);
-
     // Пары вершин 12 рёбер
     const int ev0[12] = {0,1,2,3,4,5,6,7,0,1,2,3};
     const int ev1[12] = {1,2,3,0,5,6,7,4,4,5,6,7};
 
-    // Интерполированные позиции на активных рёбрах
+    // Точки интерсекции изоповерхности с рёбрами куба
     float ex[12], ey[12], ez[12];
-    int edgeMask = edgeTable[ci];
     #pragma unroll
     for (int e = 0; e < 12; ++e) {
         if (edgeMask & (1 << e)) {
@@ -518,22 +485,20 @@ extern "C" __global__ void mc_generate_kernel(
         }
     }
 
-    McVertex* vertices = (McVertex*)params->outVertices;
-    uint32_t* indices  = (uint32_t*)params->outIndices;
+    float texScale = 32.0f * vs; // Базовый скейл для трипланарного маппинга
+    uint32_t localOffset = 0;
 
-    float chunkSize = 32.0f * vs;
-
-    for (uint32_t triIdx = 0; triIdx < triCount; ++triIdx) {
-        int t  = (int)triIdx * 3;
-        int e0 = triTable[ci][t];
-        int e1 = triTable[ci][t+1];
-        int e2 = triTable[ci][t+2];
+    // Генерация треугольников
+    for (int t = 0; triTable[cubeIndex][t] != -1; t += 3) {
+        int e0 = triTable[cubeIndex][t];
+        int e1 = triTable[cubeIndex][t+1];
+        int e2 = triTable[cubeIndex][t+2];
 
         float v0x = ex[e0], v0y = ey[e0], v0z = ez[e0];
         float v1x = ex[e1], v1y = ey[e1], v1z = ez[e1];
         float v2x = ex[e2], v2y = ey[e2], v2z = ez[e2];
 
-        // Flat нормаль из двух рёберных векторов
+        // 1. Расчет Flat-нормали (векторное произведение ребер)
         float ax = v1x - v0x, ay = v1y - v0y, az = v1z - v0z;
         float bx = v2x - v0x, by = v2y - v0y, bz = v2z - v0z;
         float nx = ay*bz - az*by;
@@ -541,37 +506,33 @@ extern "C" __global__ void mc_generate_kernel(
         float nz = ax*by - ay*bx;
         normalize3(nx, ny, nz);
 
-        // Тангент перпендикулярен нормали
-        float tx = 1.0f - nx*nx;
-        float ty =      - nx*ny;
-        float tz =      - nx*nz;
+        // 2. Расчет Тангенса (перпендикулярен нормали)
+        float tx = 1.0f - nx*nx, ty = -nx*ny, tz = -nx*nz;
         if (tx*tx + ty*ty + tz*tz < 0.01f) {
             tx = -ny*nx; ty = 1.0f - ny*ny; tz = -ny*nz;
         }
         normalize3(tx, ty, tz);
 
-        // Доминантная ось для UV-маппинга
+        // 3. Определение доминантной оси для UV маппинга
         float au = fabsf(nx), av = fabsf(ny), aw = fabsf(nz);
-
-        uint32_t slotBase = baseVert + triIdx * 3u;
-        uint32_t idxBase  = baseIdx  + triIdx * 3u;
 
         float vx[3] = {v0x, v1x, v2x};
         float vy[3] = {v0y, v1y, v2y};
         float vz_[3] = {v0z, v1z, v2z};
 
+        // Запись трех вершин треугольника
         #pragma unroll
         for (int vi = 0; vi < 3; ++vi) {
             float uu, uv;
             if (au >= av && au >= aw) {
-                uu = (vz_[vi] - params->worldOriginZ) / chunkSize;
-                uv = (vy[vi]  - params->worldOriginY) / chunkSize;
+                uu = (vz_[vi] - originZ) / texScale;
+                uv = (vy[vi]  - originY) / texScale;
             } else if (av >= au && av >= aw) {
-                uu = (vx[vi]  - params->worldOriginX) / chunkSize;
-                uv = (vz_[vi] - params->worldOriginZ) / chunkSize;
+                uu = (vx[vi]  - originX) / texScale;
+                uv = (vz_[vi] - originZ) / texScale;
             } else {
-                uu = (vx[vi]  - params->worldOriginX) / chunkSize;
-                uv = (vy[vi]  - params->worldOriginY) / chunkSize;
+                uu = (vx[vi]  - originX) / texScale;
+                uv = (vy[vi]  - originY) / texScale;
             }
 
             McVertex vtx;
@@ -581,8 +542,12 @@ extern "C" __global__ void mc_generate_kernel(
             vtx.nx = nx; vtx.ny = ny; vtx.nz = nz;
             vtx.tx = tx; vtx.ty = ty; vtx.tz = tz;
 
-            vertices[slotBase + vi] = vtx;
-            indices [idxBase  + vi] = slotBase + vi;
+            uint32_t writeIdx = baseVertIdx + localOffset + vi;
+            
+            // Прямая запись без коллизий
+            out_vertices[writeIdx] = vtx;
+            out_indices[writeIdx] = writeIdx; 
         }
+        localOffset += 3;
     }
 }

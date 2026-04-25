@@ -1,274 +1,134 @@
-#include "compute/svo/meshBuilder.h"
+#include "meshBuilder.h"
+#include "compute/cuda/cudaAlgorithm.h" // Подключаем наши новые шаблоны
 #include <iostream>
-#include <cassert>
-#include <cstddef>
 
-// sizeof(renderer::vertex) = 3×4 + 4×4 + 2×4 + 3×4 + 3×4 = 60 байт
 static constexpr size_t kVertexSize = 60u;
 
 namespace compute::svo {
 
-bool MeshBuilder::initialize(
-    CudaManager* cuda,
-    uint32_t     maxChunks,
-    uint32_t     maxVertsPerChunk,
-    uint32_t     maxIndicesPerChunk)
-{
-    m_cuda              = cuda;
-    m_maxChunks         = maxChunks;
-    m_maxVertsPerChunk  = maxVertsPerChunk;
-    m_maxIndicesPerChunk = maxIndicesPerChunk;
+bool MeshBuilder::initialize(CudaManager* cuda, uint32_t maxShellVoxels) {
+    m_cuda = cuda;
+    m_maxShellVoxels = maxShellVoxels;
+    
+    // В худшем случае один воксель генерирует 5 треугольников = 15 вершин
+    m_maxVertices = maxShellVoxels * 15; 
 
-    m_module = cuda->loadFatbin("shaders/mc.ptx");
-    if (!m_module) {
-        std::cerr << "[MeshBuilder] Failed to load mc.ptx\n";
-        return false;
-    }
+    // Загружаем и кэшируем PTX модули через CudaManager (никаких ручных cuModuleLoad!)
+    m_cuda->warmupCache({
+        "shaders/mc.ptx|mc_shell_count_kernel",
+        "shaders/mc.ptx|mc_shell_generate_kernel"
+    });
 
-    m_countKernel    = cuda->getKernel(m_module, "mc_count_kernel");
-    m_generateKernel = cuda->getKernel(m_module, "mc_generate_kernel");
-    if (!m_countKernel || !m_generateKernel) {
-        std::cerr << "[MeshBuilder] Failed to find kernels in mc.ptx\n";
-        return false;
-    }
+    // Аллокация промежуточных буферов
+    cuMemAlloc(&m_dVertexCounts,   maxShellVoxels * sizeof(uint32_t));
+    cuMemAlloc(&m_dVertexOffsets,  maxShellVoxels * sizeof(uint32_t));
+    cuMemAlloc(&m_dCubTempStorage, 2 * 1024 * 1024); // 2 MB для CUB
 
-    // Scratch-буферы
-    if (cuMemAlloc(&m_gpuCounts,        (size_t)maxChunks * sizeof(McChunkCount))  != CUDA_SUCCESS ||
-        cuMemAlloc(&m_gpuMcParams,      (size_t)maxChunks * sizeof(McChunkParams)) != CUDA_SUCCESS ||
-        cuMemAlloc(&m_gpuChunkCounters, (size_t)maxChunks * sizeof(uint32_t))      != CUDA_SUCCESS)
-    {
-        std::cerr << "[MeshBuilder] Failed to allocate scratch buffers\n";
-        return false;
-    }
-
-    // Output-буферы (глобальный vertex/index pool)
-    size_t vbSize = (size_t)maxChunks * maxVertsPerChunk   * kVertexSize;
-    size_t ibSize = (size_t)maxChunks * maxIndicesPerChunk * sizeof(uint32_t);
-    if (cuMemAlloc(&m_gpuVertices, vbSize) != CUDA_SUCCESS ||
-        cuMemAlloc(&m_gpuIndices,  ibSize) != CUDA_SUCCESS)
-    {
-        std::cerr << "[MeshBuilder] Failed to allocate vertex/index buffers\n";
-        return false;
-    }
-
-    m_cpuCounts.resize(maxChunks);
-    m_vertexOffsets.resize(maxChunks);
-    m_indexOffsets.resize(maxChunks);
+    // Аллокация финальных буферов меша
+    cuMemAlloc(&m_gpuVertices, m_maxVertices * kVertexSize);
+    cuMemAlloc(&m_gpuIndices,  m_maxVertices * sizeof(uint32_t));
 
     return true;
 }
 
 void MeshBuilder::destroy() {
-    destroyGraph();
-    if (m_gpuVertices)      { cuMemFree(m_gpuVertices);      m_gpuVertices      = 0; }
-    if (m_gpuIndices)       { cuMemFree(m_gpuIndices);       m_gpuIndices       = 0; }
-    if (m_gpuCounts)        { cuMemFree(m_gpuCounts);        m_gpuCounts        = 0; }
-    if (m_gpuMcParams)      { cuMemFree(m_gpuMcParams);      m_gpuMcParams      = 0; }
-    if (m_gpuChunkCounters) { cuMemFree(m_gpuChunkCounters); m_gpuChunkCounters = 0; }
-    m_module = nullptr;
+    if (m_gpuVertices)     cuMemFree(m_gpuVertices);
+    if (m_gpuIndices)      cuMemFree(m_gpuIndices);
+    if (m_dVertexCounts)   cuMemFree(m_dVertexCounts);
+    if (m_dVertexOffsets)  cuMemFree(m_dVertexOffsets);
+    if (m_dCubTempStorage) cuMemFree(m_dCubTempStorage);
 }
 
-void MeshBuilder::destroyGraph() {
-    m_nodes.clear(); // ноды должны умереть до уничтожения графа
-    if (m_execGraph) { cuGraphExecDestroy(m_execGraph); m_execGraph = nullptr; }
-    if (m_graph)     { cuGraphDestroy(m_graph);         m_graph     = nullptr; }
-}
+bool MeshBuilder::generateMesh(render::VoxelRenderManager* renderManager, svo::SvoManager* svo, uint32_t lod) {
+    if (!renderManager->isDataReady()) return false;
 
-// ---------------------------------------------------------------------------
-bool MeshBuilder::generateMesh(const std::vector<PageHandle*>& dirtyPages, float voxelSize)
-{
-    if (dirtyPages.empty()) return false;
-
-    uint32_t chunkCount = static_cast<uint32_t>(dirtyPages.size());
-    if (chunkCount > m_maxChunks) {
-        std::cerr << "[MeshBuilder] chunkCount " << chunkCount
-                  << " exceeds maxChunks " << m_maxChunks << "\n";
-        chunkCount = m_maxChunks;
-    }
-
-    // Строим CPU-массив McChunkParams (vertexOffset/indexOffset пока 0)
-    std::vector<McChunkParams> cpuParams(chunkCount);
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        const PageHandle* page = dirtyPages[i];
-        McChunkParams& p = cpuParams[i];
-        p.density      = page->pageIndex;
-        p.outVertices  = m_gpuVertices;
-        p.outIndices   = m_gpuIndices;
-        p.worldOriginX = (float)page->cx * (float)SVO_PAGE_DIM * voxelSize;
-        p.worldOriginY = (float)page->cy * (float)SVO_PAGE_DIM * voxelSize;
-        p.worldOriginZ = (float)page->cz * (float)SVO_PAGE_DIM * voxelSize;
-        p.voxelSize    = voxelSize;
-        p.cx           = page->cx;
-        p.cy           = page->cy;
-        p.cz           = page->cz;
-        p.vertexOffset = 0;
-        p.indexOffset  = 0;
-        p._pad         = 0;
-    }
-
-    // Фаза 1: count-pass
-    if (!runCountPass(cpuParams, chunkCount)) return false;
-
-    // Фаза 2: CPU prefix scan
-    uint32_t totalVerts = 0, totalIndices = 0;
-    prefixScan(chunkCount, totalVerts, totalIndices);
-
-    if (totalVerts == 0) return false; // нечего генерировать
-
-    // Заполняем offsets в CPU params
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        cpuParams[i].vertexOffset = m_vertexOffsets[i];
-        cpuParams[i].indexOffset  = m_indexOffsets[i];
-    }
-
-    // Фаза 3: build + launch static graph
-    return buildAndLaunchGraph(cpuParams, chunkCount, totalVerts, totalIndices);
-}
-
-// ---------------------------------------------------------------------------
-bool MeshBuilder::runCountPass(
-    const std::vector<McChunkParams>& cpuParams,
-    uint32_t                          chunkCount)
-{
     CUstream stream = m_cuda->getAsyncStream();
 
-    // Обнуляем McChunkCount[N] одним cuMemsetD32
-    // sizeof(McChunkCount) = 8 = 2 × uint32_t, обнуляем как пары uint32_t
-    cuMemsetD32(m_gpuCounts, 0u, (size_t)chunkCount * 2u);
+    CUdeviceptr shellInstances    = renderManager->getShellInstanceBuf(lod);
+    CUdeviceptr shellIndirectArgs = renderManager->getShellIndirectArgs(lod);
 
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        CUdeviceptr densityPtr    = cpuParams[i].density;
-        CUdeviceptr vertCountPtr  = m_gpuCounts + i * sizeof(McChunkCount)
-                                    + offsetof(McChunkCount, vertexCount);
-        CUdeviceptr idxCountPtr   = m_gpuCounts + i * sizeof(McChunkCount)
-                                    + offsetof(McChunkCount, indexCount);
+    // 1. Читаем InstanceCount используя структуру контракта
+    uint32_t shellCount = 0;
+    size_t countOffset = offsetof(McDrawIndirectArgs, InstanceCount);
+    
+    cuMemcpyDtoHAsync(&shellCount, shellIndirectArgs + countOffset, sizeof(uint32_t), stream);
+    cuStreamSynchronize(stream); 
 
-        void* args[] = { &densityPtr, &vertCountPtr, &idxCountPtr };
-        CUresult res = cuLaunchKernel(
-            m_countKernel,
-            4, 4, 4,   // gridDim
-            8, 8, 8,   // blockDim
-            0, stream,
-            args, nullptr);
+    if (shellCount == 0) return false;
+    if (shellCount > m_maxShellVoxels) shellCount = m_maxShellVoxels;
 
-        if (res != CUDA_SUCCESS) {
-            const char* name = nullptr;
-            cuGetErrorName(res, &name);
-            std::cerr << "[MeshBuilder] mc_count_kernel launch failed (chunk " << i
-                      << "): " << (name ? name : "unknown") << "\n";
-            return false;
-        }
-    }
+    // Конфигурация SVO
+    uint32_t gridX = svo->getGridX();
+    uint32_t gridY = svo->getGridY();
+    uint32_t gridZ = svo->getGridZ();
+    int lodDim = svo::SVO_LOD_DIM[lod];
+    
+    CUdeviceptr pageTable = svo->getPageTable();
+    CUdeviceptr lodPool = svo->getVoxelPool(lod);
 
+    auto worldConfig = svo->getWorldConfig();
+    float voxelSize = worldConfig.getVoxelSizeX() * (float)(1 << lod);
+    float originX = worldConfig.worldMin.x;
+    float originY = worldConfig.worldMin.y;
+    float originZ = worldConfig.worldMin.z;
+
+    uint32_t blockSize = 256;
+    uint32_t gridDimX = (shellCount + blockSize - 1) / blockSize;
+
+    // ==========================================================
+    // ПАСС 1: Подсчет вершин (Count Kernel)
+    // ==========================================================
+    // Вызываем ядро напрямую по его KernelID
+    m_cuda->launchKernel(
+        "shaders/mc.ptx|mc_shell_count_kernel",
+        gridDimX, 1, 1,  blockSize, 1, 1,  stream,
+        shellInstances, shellCount,
+        pageTable, lodPool,
+        gridX, gridY, gridZ, lodDim,
+        m_dVertexCounts
+    );
+
+    // ==========================================================
+    // ПАСС 2: Exclusive Prefix Scan
+    // ==========================================================
+    // Используем типобезопасный вызов с концептами (Mode::Numeric по умолчанию)
+    compute::algo::exclusiveScan(
+        m_cuda, stream, 
+        m_dVertexCounts, m_dVertexOffsets, shellCount, 
+        m_dCubTempStorage
+    );
+
+    // Читаем последнее смещение и последний каунт, чтобы узнать общее число вершин
+    uint32_t lastOffset = 0, lastCount = 0;
+    cuMemcpyDtoHAsync(&lastOffset, m_dVertexOffsets + (shellCount - 1) * sizeof(uint32_t), sizeof(uint32_t), stream);
+    cuMemcpyDtoHAsync(&lastCount,  m_dVertexCounts  + (shellCount - 1) * sizeof(uint32_t), sizeof(uint32_t), stream);
     cuStreamSynchronize(stream);
 
-    // DtoH: читаем McChunkCount[N]
-    cuMemcpyDtoH(m_cpuCounts.data(), m_gpuCounts,
-                 (size_t)chunkCount * sizeof(McChunkCount));
-    return true;
-}
+    uint32_t totalVertices = lastOffset + lastCount;
+    if (totalVertices == 0 || totalVertices > m_maxVertices) return false;
 
-// ---------------------------------------------------------------------------
-void MeshBuilder::prefixScan(
-    uint32_t  chunkCount,
-    uint32_t& totalVerts,
-    uint32_t& totalIndices)
-{
-    uint32_t vOff = 0, iOff = 0;
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        m_vertexOffsets[i] = vOff;
-        m_indexOffsets[i]  = iOff;
+    // ==========================================================
+    // ПАСС 3: Генерация меша (Generate Kernel)
+    // ==========================================================
+    m_cuda->launchKernel(
+        "shaders/mc.ptx|mc_shell_generate_kernel",
+        gridDimX, 1, 1,  blockSize, 1, 1,  stream,
+        shellInstances, shellCount,
+        m_dVertexOffsets,
+        pageTable, lodPool,
+        gridX, gridY, gridZ, lodDim,
+        originX, originY, originZ, voxelSize,
+        m_gpuVertices, m_gpuIndices
+    );
 
-        // Клемпим счёт до максимума чанка (защита от плохих данных)
-        uint32_t vc = m_cpuCounts[i].vertexCount;
-        uint32_t ic = m_cpuCounts[i].indexCount;
-        if (vc > m_maxVertsPerChunk)   vc = m_maxVertsPerChunk;
-        if (ic > m_maxIndicesPerChunk) ic = m_maxIndicesPerChunk;
-
-        vOff += vc;
-        iOff += ic;
-    }
-    totalVerts   = vOff;
-    totalIndices = iOff;
-}
-
-// ---------------------------------------------------------------------------
-bool MeshBuilder::buildAndLaunchGraph(
-    const std::vector<McChunkParams>& params,
-    uint32_t                          chunkCount,
-    uint32_t                          totalVerts,
-    uint32_t                          totalIndices)
-{
-    CUstream stream = m_cuda->getAsyncStream();
-
-    // Уничтожаем предыдущий граф (если был)
-    destroyGraph();
-
-    // Загружаем McChunkParams на GPU
-    cuMemcpyHtoD(m_gpuMcParams, params.data(),
-                 (size_t)chunkCount * sizeof(McChunkParams));
-
-    // Обнуляем per-chunk счётчики
-    cuMemsetD32(m_gpuChunkCounters, 0u, (size_t)chunkCount);
-
-    // Создаём CUgraph
-    CUresult res = cuGraphCreate(&m_graph, 0);
-    if (res != CUDA_SUCCESS) {
-        std::cerr << "[MeshBuilder] cuGraphCreate failed\n";
-        return false;
-    }
-
-    m_nodes.resize(chunkCount);
-    std::vector<CUgraphNode> allGenNodes;
-    allGenNodes.reserve(chunkCount);
-
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        if (m_cpuCounts[i].vertexCount == 0) continue; // пустой чанк — пропускаем
-
-        m_nodes[i] = std::make_unique<MarchingCubesNode>();
-        m_nodes[i]->setKernelDirect(m_generateKernel);
-        m_nodes[i]->setGpuParamsPtr(m_gpuMcParams + (size_t)i * sizeof(McChunkParams));
-        m_nodes[i]->setPerChunkCounters(m_gpuChunkCounters);
-
-        CUgraphNode node = m_nodes[i]->buildStandaloneNode(m_graph, {}, i);
-        if (node) allGenNodes.push_back(node);
-    }
-
-    // EmptyBarrier — точка синхронизации для всех нод генерации
-    if (!allGenNodes.empty()) {
-        CUgraphNode barrierNode = nullptr;
-        cuGraphAddEmptyNode(&barrierNode, m_graph,
-                            allGenNodes.data(), allGenNodes.size());
-    }
-
-    // Инстанцируем граф
-    res = cuGraphInstantiate(&m_execGraph, m_graph, 0);
-    if (res != CUDA_SUCCESS) {
-        const char* name = nullptr;
-        cuGetErrorName(res, &name);
-        std::cerr << "[MeshBuilder] cuGraphInstantiate failed: "
-                  << (name ? name : "unknown") << "\n";
-        destroyGraph();
-        return false;
-    }
-
-    // Запускаем
-    cuGraphLaunch(m_execGraph, stream);
-    cuStreamSynchronize(stream);
-
+    // Сохраняем результаты
     m_lastResult.vertices    = m_gpuVertices;
     m_lastResult.indices     = m_gpuIndices;
-    m_lastResult.vertexCount = totalVerts;
-    m_lastResult.indexCount  = totalIndices;
-    m_lastResult.chunkCount  = chunkCount;
+    m_lastResult.vertexCount = totalVertices;
+    m_lastResult.indexCount  = totalVertices; // Без дедупликации совпадает
+    m_lastResult.shellCount  = shellCount;
 
     return true;
-}
-
-// ---------------------------------------------------------------------------
-void MeshBuilder::relaunch() {
-    if (!m_execGraph) return;
-    cuGraphLaunch(m_execGraph, m_cuda->getAsyncStream());
 }
 
 } // namespace compute::svo

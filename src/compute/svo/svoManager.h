@@ -222,16 +222,6 @@ namespace compute::svo {
 
         /** @} */
 
-        /**
-         * @name Mesh Generation (Marching Cubes)
-         * @{
-         */
-        bool initializeMeshBuilder(CudaManager* cuda, uint32_t maxChunks = 256, uint32_t maxVertsPerChunk = 98304, uint32_t maxIndicesPerChunk = 98304);
-        bool generateMesh(float voxelSize);
-        void relaunched();
-        const MeshResult& getMeshResult() const { return m_lastMeshResult; }
-        /** @} */
-
     private:
         struct PageUpdateCmd {
             uint32_t macroIdx;
@@ -277,9 +267,6 @@ namespace compute::svo {
         std::unordered_map<uint64_t, PageHandle> m_pages;
         mutable std::mutex m_mutex;
 
-        // Mesh Generation Components
-        std::unique_ptr<MeshBuilder> m_meshBuilder;
-        MeshResult                   m_lastMeshResult{};
         SvoWorldConfig               m_config;
     };
 

@@ -20,13 +20,13 @@ bool MeshBuilder::initialize(CudaManager* cuda, uint32_t maxShellVoxels) {
     });
 
     // Аллокация промежуточных буферов
-    cuMemAlloc(&m_dVertexCounts,   maxShellVoxels * sizeof(uint32_t));
-    cuMemAlloc(&m_dVertexOffsets,  maxShellVoxels * sizeof(uint32_t));
-    cuMemAlloc(&m_dCubTempStorage, 2 * 1024 * 1024); // 2 MB для CUB
+    CUDA_CHECK(cuMemAlloc(&m_dVertexCounts,   maxShellVoxels * sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAlloc(&m_dVertexOffsets,  maxShellVoxels * sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 2 * 1024 * 1024)); // 2 MB для CUB
 
     // Аллокация финальных буферов меша
-    cuMemAlloc(&m_gpuVertices, m_maxVertices * kVertexSize);
-    cuMemAlloc(&m_gpuIndices,  m_maxVertices * sizeof(uint32_t));
+    CUDA_CHECK(cuMemAlloc(&m_gpuVertices, m_maxVertices * kVertexSize));
+	CUDA_CHECK(cuMemAlloc(&m_gpuIndices,  m_maxVertices * sizeof(uint32_t)));
 
     return true;
 }
@@ -105,7 +105,10 @@ bool MeshBuilder::generateMesh(render::VoxelRenderManager* renderManager, svo::S
     cuStreamSynchronize(stream);
 
     uint32_t totalVertices = lastOffset + lastCount;
-    if (totalVertices == 0 || totalVertices > m_maxVertices) return false;
+	if (totalVertices == 0 || totalVertices > m_maxVertices) {
+	    LOG_WARN("Слишком плотная геометрия! Превышен лимит вершин.");
+	    return false; // Отменяем генерацию, спасая контекст от падения
+	}
 
     // ==========================================================
     // ПАСС 3: Генерация меша (Generate Kernel)

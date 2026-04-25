@@ -5,7 +5,10 @@
 namespace compute::svo {
 
     SvoManager::SvoManager() = default;
-    SvoManager::~SvoManager() = default;
+    SvoManager::~SvoManager()
+    {
+	    LOG_INFO("SVO Manager убит!!!");
+    }
 
     bool SvoManager::initialize(CudaManager* cuda, uint32_t maxPages, const SvoWorldConfig& config) {
         m_cuda = cuda;

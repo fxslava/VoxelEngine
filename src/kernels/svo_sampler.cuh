@@ -10,37 +10,38 @@
 
 /**
  * @brief Универсальная функция получения плотности вокселя по глобальным координатам.
- * * Автоматически вычисляет нужный макро-чанк (pageTable) и локальные координаты
- * внутри чанка (lodPool). Гарантирует корректное сэмплирование даже на границах
- * чанков, что критически важно для сшивания (бесшовности) меша в Marching Cubes.
  */
-__device__ inline uint8_t getVoxelDensityLOD(
+__device__ __forceinline__ uint8_t getVoxelDensityLOD(
     int gx, int gy, int gz, 
-    const uint32_t* __restrict__ pageTable, 
-    const uint8_t* __restrict__ lodPool, 
-    int gridX, int gridY, int gridZ, int lodDim) 
+    const uint32_t* pageTable, // Убрали __restrict__
+    const uint8_t* lodPool,    // Убрали __restrict__
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, uint32_t lodDim) 
 {
-    // Защита от выхода за пределы глобальной сетки
+    // Защита от выхода за пределы глобальной сетки (отрицательные координаты)
     if (gx < 0 || gy < 0 || gz < 0) return 0;
     
-    int cx = gx / lodDim; 
-    int cy = gy / lodDim; 
-    int cz = gz / lodDim;
+    uint32_t cx = (uint32_t)gx / lodDim; 
+    uint32_t cy = (uint32_t)gy / lodDim; 
+    uint32_t cz = (uint32_t)gz / lodDim;
     
     if (cx >= gridX || cy >= gridY || cz >= gridZ) return 0;
 
-    // Читаем состояние макро-чанка
-    uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
+    // ПРИНУДИТЕЛЬНАЯ 64-битная математика (size_t) для предотвращения переполнения в Release!
+    size_t macroIdx = (size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx;
+    uint32_t pageState = pageTable[macroIdx];
     
-    // Оптимизация (Empty Space Skipping) на уровне целого чанка
     if (pageState == SVO_PAGE_EMPTY) return 0;
     if (pageState == SVO_PAGE_SOLID) return 255;
-    if (pageState == SVO_PAGE_FALLBACK) return 0; // Для Fallback геометрия строится отдельно (тайлы)
+    if (pageState == SVO_PAGE_FALLBACK) return 0;
 
-    // Если чанк детализирован, читаем конкретный воксель
-    int lx = gx % lodDim; 
-    int ly = gy % lodDim; 
-    int lz = gz % lodDim;
+    uint32_t lx = (uint32_t)gx % lodDim; 
+    uint32_t ly = (uint32_t)gy % lodDim; 
+    uint32_t lz = (uint32_t)gz % lodDim;
     
-    return lodPool[pageState * (lodDim * lodDim * lodDim) + ly * (lodDim * lodDim) + lz * lodDim + lx];
+    // Строгий расчет смещения пула через 64-битные типы
+    size_t voxelOffset = (size_t)pageState * (lodDim * lodDim * lodDim) + 
+                         (size_t)ly * (lodDim * lodDim) + 
+                         (size_t)lz * lodDim + lx;
+                         
+    return lodPool[voxelOffset];
 }

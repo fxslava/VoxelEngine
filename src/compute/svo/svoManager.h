@@ -236,6 +236,7 @@ namespace compute::svo {
 
     private:
         CudaManager* m_cuda    = nullptr;
+        SvoWorldConfig m_config;
         
         // Parallel pools for different Level of Detail (LOD)
         CUdeviceptr  m_lodPools[SVO_MAX_LODS] = { 0 };
@@ -266,8 +267,6 @@ namespace compute::svo {
 
         std::unordered_map<uint64_t, PageHandle> m_pages;
         mutable std::mutex m_mutex;
-
-        SvoWorldConfig               m_config;
     };
 
 } // namespace compute::svo

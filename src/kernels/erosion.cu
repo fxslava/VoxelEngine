@@ -71,7 +71,7 @@ extern "C" __global__ void erosion_step_kernel(
 
     // Подмешиваем шум в направление потока. 
     // Чем выше turbulence, тем сильнее вода будет биться о берега, размывая их вширь!
-    float turbulence = 0.3f; 
+    float turbulence = 0.5f; 
     dirX += jitterX * turbulence;
     dirZ += jitterZ * turbulence;
     // ----------------------------------------------------
@@ -84,7 +84,7 @@ extern "C" __global__ void erosion_step_kernel(
         evaporationRate *= 50.0f; 
     }
 
-    float max_speed = 10.0f; 
+    float max_speed = 5.0f; 
     float speed = min(len * 50.0f, max_speed);
 
     pos.x += dirX * speed * dt; 
@@ -132,11 +132,37 @@ extern "C" __global__ void erosion_step_kernel(
         sediment -= amount;
     }
 
-    // Атомарная запись дельты в буфер
-    int px = max(0, min((int)(u * mapWidth), (int)mapWidth - 1));
-    int py = max(0, min((int)(v * mapHeight), (int)mapHeight - 1));
-    atomicAdd(&heightmapDeltas[py * mapWidth + px], height_change);
+    // 1. Находим точные координаты на сетке в пикселях (float)
+    float px_float = u * mapWidth;
+    float py_float = v * mapHeight;
 
+    // 2. Находим индексы базового (верхнего левого) пикселя ячейки
+    int px_int = (int)floorf(px_float);
+    int py_int = (int)floorf(py_float);
+
+    // 3. Находим дробную часть (те самые nodeX и nodeY со скриншота)
+    float fx = px_float - px_int;
+    float fy = py_float - py_int;
+
+    // 4. Защита от выхода за границы карты для всех 4 соседей
+    int px0 = max(0, min(px_int, (int)mapWidth - 1));
+    int py0 = max(0, min(py_int, (int)mapHeight - 1));
+    int px1 = max(0, min(px_int + 1, (int)mapWidth - 1));
+    int py1 = max(0, min(py_int + 1, (int)mapHeight - 1));
+
+    // 5. Вычисляем билинейные веса
+    float w00 = (1.0f - fx) * (1.0f - fy); // Верхний левый
+    float w10 = fx * (1.0f - fy);          // Верхний правый
+    float w01 = (1.0f - fx) * fy;          // Нижний левый
+    float w11 = fx * fy;                   // Нижний правый
+
+    // 6. Атомарно распределяем дельту (и эрозию, и осадок) по 4 пикселям!
+    atomicAdd(&heightmapDeltas[py0 * mapWidth + px0], height_change * w00);
+    atomicAdd(&heightmapDeltas[py0 * mapWidth + px1], height_change * w10);
+    atomicAdd(&heightmapDeltas[py1 * mapWidth + px0], height_change * w01);
+    atomicAdd(&heightmapDeltas[py1 * mapWidth + px1], height_change * w11);
+
+    // Финализация
     pos.w = max(pos.w - evaporationRate * dt, 0.0f);
     vel.x = dirX; vel.z = dirZ; vel.w = sediment;
 

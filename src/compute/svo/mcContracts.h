@@ -4,8 +4,7 @@
 
 namespace compute::svo {
 
-// Структура аргументов для косвенной отрисовки (Indirect Draw).
-// Строго соответствует 16-байтному D3D12_DRAW_ARGUMENTS.
+// Для классического DrawInstanced (16 байт)
 struct McDrawIndirectArgs {
     uint32_t VertexCountPerInstance;
     uint32_t InstanceCount;
@@ -13,13 +12,23 @@ struct McDrawIndirectArgs {
     uint32_t StartInstanceLocation;
 };
 
+// [NEW] Для DrawIndexedInstanced (20 байт) - используется нашим мешем!
+struct McDrawIndexedIndirectArgs {
+    uint32_t IndexCountPerInstance;
+    uint32_t InstanceCount;
+    uint32_t StartIndexLocation;
+    int32_t  BaseVertexLocation;
+    uint32_t StartInstanceLocation;
+};
+
 // Итоговые GPU-буферы и размеры после генерации меша.
 struct MeshResult {
     CUdeviceptr vertices;     // renderer::vertex[] на GPU
     CUdeviceptr indices;      // uint32_t[] на GPU
-    uint32_t    vertexCount;  // Общее количество сгенерированных вершин
-    uint32_t    indexCount;   // Общее количество сгенерированных индексов
-    uint32_t    shellCount;   // Количество вокселей-оболочек, сформировавших меш
+    CUdeviceptr indirectArgs; // [NEW] McDrawIndexedIndirectArgs на GPU
+    uint32_t    vertexCount;
+    uint32_t    indexCount;
+    uint32_t    shellCount;
 };
 
 } // namespace compute::svo

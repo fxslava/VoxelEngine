@@ -55,9 +55,9 @@ namespace core {
 
         // 3. Инициализируем SVO-хранилище (CUDA-only, до создания пайплайнов)
         compute::svo::SvoWorldConfig worldConfig;
-        worldConfig.gridX = 256;
-        worldConfig.gridY = 40;
-        worldConfig.gridZ = 256;
+        worldConfig.gridX = 128;
+        worldConfig.gridY = 20;
+        worldConfig.gridZ = 128;
         worldConfig.worldMin = DirectX::XMFLOAT3(-1000.0f, -50.0f, -1000.0f);
         worldConfig.worldMax = DirectX::XMFLOAT3(1000.0f, 250.0f, 1000.0f);
         simEngine.initializeSvo(worldConfig);

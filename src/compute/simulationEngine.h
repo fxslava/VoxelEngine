@@ -10,7 +10,7 @@
 // Forward declarations — keeps the compute layer free of DX12/SVO headers
 namespace rhi                { class graphicsDevice; }
 namespace renderer           { class renderTargetManager; }
-namespace compute::svo       { class SvoManager; class Voxelizer; struct SvoWorldConfig; }
+namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig; }
 namespace compute::render    { class VoxelRenderManager; }
 
 namespace compute {
@@ -57,6 +57,7 @@ namespace compute {
         // ── SVO ───────────────────────────────────────────────────────────────
         std::unique_ptr<svo::SvoManager>            m_svoManager;
         std::unique_ptr<svo::Voxelizer>             m_voxelizer;
+        std::unique_ptr<svo::MeshBuilder>           m_meshBuilder;
         std::unique_ptr<render::VoxelRenderManager> m_voxelRenderer;
 
     public:
@@ -101,6 +102,7 @@ namespace compute {
 
         svo::SvoManager*            getSvoManager()    const { return m_svoManager.get(); }
         svo::Voxelizer*             getVoxelizer()     const { return m_voxelizer.get(); }
+        svo::MeshBuilder*           getMeshBuilder()   const { return m_meshBuilder.get(); }
         render::VoxelRenderManager* getVoxelRenderer() const { return m_voxelRenderer.get(); }
     };
 

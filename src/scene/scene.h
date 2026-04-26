@@ -151,7 +151,7 @@ namespace core {
             registry.emplace<MaterialComponent>(mountainEntity, std::move(mountainMat));
 
             // Загружаем ТОЛЬКО карту высот. Меш, Albedo и Normal для старой горы больше не нужны!
-            mountainHeightmapHandle = engine->assets->loadHeightmapAsync("file://assets/Mountain.r32", 8193, 8193);
+            mountainHeightmapHandle = engine->assets->loadHeightmapAsync("file://assets/mountain_raw.r32", 4097, 4097);
         }
 
         void setupLighting() {

@@ -1,10 +1,12 @@
 ﻿#include "renderer/passes/indirectVoxelPass.h"
-
+#include "renderer/vertex.h"
 #include "iRenderPipeline.h"
 #include "renderer/renderContracts.h"
 #include "rhi/pipeline/commandSignatureBuilder.h"
 #include "core/logger.h"
 #include "core/debugVariable.h"
+
+static core::DebugVariable g_renderSmoothMesh("r_voxelSmoothMesh", false, "Toggle between smooth mesh and voxel shells");
 
 namespace renderer {
 
@@ -19,17 +21,29 @@ namespace renderer {
 
         std::wstring shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl"); 
         
+        // 1. PSO для инстансов (без Input Layout)
         shellPSO = pManager->getGraphicsPSO("VoxelShellPSO",
             { shaderPath, L"VSMain", L"vs_6_2", {} },
             { shaderPath, L"PSMain", L"ps_6_2", {} },
             {}, 
-            { 
-                DXGI_FORMAT_R8G8B8A8_UNORM,    
-                DXGI_FORMAT_R8G8B8A8_UNORM,    
-                DXGI_FORMAT_R8G8B8A8_UNORM,    
-                DXGI_FORMAT_R32G32B32A32_FLOAT,
-                DXGI_FORMAT_R16G16_FLOAT       
-            }, 
+            { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT }, 
+            device->getDepthFormat()
+        );
+
+        // 2. [НОВОЕ] PSO для классического меша (с Input Layout)
+        std::vector<D3D12_INPUT_ELEMENT_DESC> meshInputLayout = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
+        };
+
+        shellMeshPSO = pManager->getGraphicsPSO("VoxelShellMeshPSO",
+            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"PSMain", L"ps_6_2", {} },
+            meshInputLayout, 
+            { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT }, 
             device->getDepthFormat()
         );
 
@@ -179,11 +193,9 @@ namespace renderer {
                 cmdList.executeIndirect(cmdSigDrawIndexedInstanced.Get(), 1, tileArgBuf, 0);
 
                 // ==========================================
-                // ЭТАП 2: ОТРИСОВКА SHELL ВОКСЕЛЕЙ (LODs)
+                // ЭТАП 2: ОТРИСОВКА SHELL ВОКСЕЛЕЙ ИЛИ СГЛАЖЕННОГО МЕША
                 // ==========================================
-                cmdList.setPipelineState(shellPSO.Get());
-                cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
-
+                
                 // Настраиваем дефолтный материал для вокселей
                 MaterialData shellMat = {};
                 shellMat.albedoColor = { 0.8f, 0.8f, 0.8f, 1.0f };
@@ -204,14 +216,43 @@ namespace renderer {
 
                     ctx.bindSceneData(cmdList, sceneData);
 
-                    PushConstants constants = {};
-                    constants.vbIdx = voxelManager->getShellSrvIndex(lod);
-                    constants.chunkId = 0; 
-                    constants.extraData = 0;
-                    cmdList.pushGraphicsConstants(constants);
+                    // ПРОВЕРЯЕМ ФЛАГ: Если включен рендер меша и меш доступен
+                    if (g_renderSmoothMesh.asBool() && voxelManager->hasSmoothMesh(lod)) {
+                        
+                        cmdList.setPipelineState(shellMeshPSO.Get());
 
-                    gpuResource* argBuf = rgCtx.getResource(data.shellArgs[lod]);
-                    cmdList.executeIndirect(cmdSigDrawInstanced.Get(), 1, argBuf, 0);
+                        // Подготовка Vertex Buffer View
+                        D3D12_VERTEX_BUFFER_VIEW vbView = {};
+                        vbView.BufferLocation = voxelManager->getSmoothMeshVB(lod);
+                        vbView.StrideInBytes = sizeof(vertex); // 60 байт
+                        vbView.SizeInBytes = voxelManager->getSmoothMeshVertexCount(lod) * sizeof(vertex);
+                        
+                        // Подготовка Index Buffer View
+                        D3D12_INDEX_BUFFER_VIEW ibView = {};
+                        ibView.BufferLocation = voxelManager->getSmoothMeshIB(lod);
+                        ibView.Format = DXGI_FORMAT_R32_UINT; // Предполагается формат u32 для индексов
+                        ibView.SizeInBytes = voxelManager->getSmoothMeshIndexCount(lod) * sizeof(uint32_t);
+
+                        cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &vbView);
+                        cmdList.getGraphicsCommandList()->IASetIndexBuffer(&ibView);
+
+                        // Отрисовка
+                        cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
+
+                    } else {
+                        // ОРИГИНАЛЬНЫЙ РЕНДЕР ИНСТАНСОВ ВОКСЕЛЕЙ
+                        cmdList.setPipelineState(shellPSO.Get());
+                        cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
+
+                        PushConstants constants = {};
+                        constants.vbIdx = voxelManager->getShellSrvIndex(lod);
+                        constants.chunkId = 0; 
+                        constants.extraData = 0;
+                        cmdList.pushGraphicsConstants(constants);
+
+                        gpuResource* argBuf = rgCtx.getResource(data.shellArgs[lod]);
+                        cmdList.executeIndirect(cmdSigDrawInstanced.Get(), 1, argBuf, 0);
+                    }
                 }
             }
         );
@@ -219,6 +260,7 @@ namespace renderer {
 
     void IndirectVoxelPass::destroy() {
         shellPSO.Reset();
+        shellMeshPSO.Reset(); // Не забыть очистить
         tilePSO.Reset();
         cmdSigDrawInstanced.Reset();
         cmdSigDrawIndexedInstanced.Reset();

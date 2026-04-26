@@ -5,6 +5,7 @@
 #include "rhi/memory/bindlessRegistry.h"
 #include "rhi/device/graphicsDevice.h"
 #include "renderer/memory/renderTargetManager.h"
+#include "compute/svo/meshBuilder.h" // [NEW] Для RawMeshResult
 #include <cuda.h>
 
 #include "scene/camera.h"
@@ -18,7 +19,7 @@ namespace compute::render {
 
     class VoxelRenderManager {
     public:
-        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels);
+        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels);
         void destroy();
 
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
@@ -51,6 +52,28 @@ namespace compute::render {
         }
 
         DirectX::XMMATRIX getWorldMatrix(uint32_t lod = 0) const;
+
+        // ── НОВЫЕ МЕТОДЫ ДЛЯ СГЛАЖЕННОГО МЕША (DX12) ─────────────────────────
+		bool hasSmoothMesh(uint32_t lod) const { 
+		    return lod < svo::SVO_MAX_LODS && m_smoothMeshes[lod].indexCount > 0; 
+		}
+
+		// [NEW] Возвращает количество вершин
+		uint32_t getSmoothMeshVertexCount(uint32_t lod) const { 
+		    return lod < svo::SVO_MAX_LODS ? m_smoothMeshes[lod].vertexCount : 0; 
+		}
+
+		uint32_t getSmoothMeshIndexCount(uint32_t lod) const { 
+		    return lod < svo::SVO_MAX_LODS ? m_smoothMeshes[lod].indexCount : 0; 
+		}
+
+		// Геттеры теперь возвращают правильный DX12 GPU адрес!
+	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshVB(uint32_t lod) const { 
+	        return m_dxSmoothVertices[lod] ? m_dxSmoothVertices[lod]->getGpuAddress() : 0; 
+	    }
+	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshIB(uint32_t lod) const { 
+	        return m_dxSmoothIndices[lod] ? m_dxSmoothIndices[lod]->getGpuAddress() : 0; 
+	    }
 
     private:
         void buildScanGraph(uint32_t lod);
@@ -95,6 +118,20 @@ namespace compute::render {
         CUdeviceptr m_dCubTempStorage = 0;
 
         bool m_dataReady = false;
+
+        svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Ссылка на глобальный мешер
+        svo::RawMeshResult m_smoothMeshes[svo::SVO_MAX_LODS] = {}; // [NEW] Кэш мешей для отрисовки
+
+        uint32_t m_maxSmoothVertices = 0;
+
+	    // [NEW] Буферы для сглаженного меша (DX12 + CUDA Interop)
+	    rhi::gpuBuffer* m_dxSmoothVertices[svo::SVO_MAX_LODS] = {nullptr};
+	    rhi::gpuBuffer* m_dxSmoothIndices[svo::SVO_MAX_LODS]  = {nullptr};
+	    CUdeviceptr m_dSmoothVertices[svo::SVO_MAX_LODS] = {0};
+	    CUdeviceptr m_dSmoothIndices[svo::SVO_MAX_LODS]  = {0};
+	    CUexternalMemory m_extMemSmoothVerts[svo::SVO_MAX_LODS] = {nullptr};
+	    CUexternalMemory m_extMemSmoothInds[svo::SVO_MAX_LODS]  = {nullptr};
+	    
     };
 
 } // namespace compute::render

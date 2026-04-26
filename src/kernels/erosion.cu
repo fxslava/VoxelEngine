@@ -71,7 +71,7 @@ extern "C" __global__ void erosion_step_kernel(
 
     // Подмешиваем шум в направление потока. 
     // Чем выше turbulence, тем сильнее вода будет биться о берега, размывая их вширь!
-    float turbulence = 0.5f; 
+    float turbulence = 1.0f; 
     dirX += jitterX * turbulence;
     dirZ += jitterZ * turbulence;
     // ----------------------------------------------------
@@ -84,7 +84,7 @@ extern "C" __global__ void erosion_step_kernel(
         evaporationRate *= 50.0f; 
     }
 
-    float max_speed = 5.0f; 
+    float max_speed = 10.0f; 
     float speed = min(len * 50.0f, max_speed);
 
     pos.x += dirX * speed * dt; 

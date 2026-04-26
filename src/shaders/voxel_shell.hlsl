@@ -10,6 +10,39 @@ struct VSOutput {
 };
 
 // ==========================================
+// MESH VERTEX SHADER (Классический VB/IB)
+// ==========================================
+
+// Структура для Input Assembler (соответствует Vertex из common.hlsli)
+struct VSInputMesh {
+    float3 position : POSITION;
+    float4 color    : COLOR;
+    float2 uv       : TEXCOORD;
+    float3 normal   : NORMAL;
+    float3 tangent  : TANGENT;
+};
+
+VSOutput VSMainMesh(VSInputMesh input) {
+    VSOutput output;
+    
+    // Трансформация позиции
+    output.worldPos = mul(float4(input.position, 1.0f), model).xyz;
+    output.position = mul(float4(input.position, 1.0f), mvp);
+    
+    // Трансформация нормали
+    output.normal = normalize(mul(input.normal, (float3x3)model));
+    
+    // Передаем цвет
+    output.color = input.color.rgb;
+    
+    // Для расчета Velocity
+    output.currPos = output.position;
+    output.prevPos = mul(float4(input.position, 1.0f), prevMvp);
+    
+    return output;
+}
+
+// ==========================================
 // PROCEDURAL VOXEL GEOMETRY (Unit Cube 0..1)
 // ==========================================
 static const float3 positions[8] = {

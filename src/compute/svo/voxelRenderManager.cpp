@@ -8,11 +8,13 @@
 
 namespace compute::render {
 
-    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels) {
+    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels) {
         m_cuda = cuda;
         m_svo  = svo;
+        m_meshBuilder = meshBuilder; // [NEW] Сохраняем зависимость
         m_maxTiles = maxTiles;
         m_maxShellVoxels = maxShellVoxels;
+        m_maxSmoothVertices = (maxShellVoxels / 256) * 5;
 
         m_cuda->warmupCache({
             "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
@@ -108,6 +110,20 @@ namespace compute::render {
 
             renderer::DrawIndirectArgs shellArgsInit = { 36, 0, 0, 0 };
             CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs[i], &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
+
+	        // [NEW] Аллокация вершинного и индексного буфера (DX12)
+	        std::string vbName = "SmoothMeshVB_LOD" + std::to_string(i);
+	        std::string ibName = "SmoothMeshIB_LOD" + std::to_string(i);
+
+	        renderer::bufferDesc vbDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, 60, true, true); // 60 байт = McVertex
+	        renderer::bufferDesc ibDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, 4, true, true);  // 4 байта = uint32_t
+	        
+	        m_dxSmoothVertices[i] = rtManager->getPersistentBuffer(vbDesc, vbName.c_str());
+	        m_dxSmoothIndices[i]  = rtManager->getPersistentBuffer(ibDesc, ibName.c_str());
+
+	        // [NEW] Импорт в CUDA
+	        m_dSmoothVertices[i] = m_cuda->importDx12Buffer(m_dxSmoothVertices[i]->getSharedHandle(), m_maxSmoothVertices * 60, &m_extMemSmoothVerts[i]);
+	        m_dSmoothIndices[i]  = m_cuda->importDx12Buffer(m_dxSmoothIndices[i]->getSharedHandle(), m_maxSmoothVertices * 4, &m_extMemSmoothInds[i]);
         }
 
         // =========================================================
@@ -139,6 +155,12 @@ namespace compute::render {
             if (m_extMemShellInst[i]) { cuDestroyExternalMemory(m_extMemShellInst[i]); m_extMemShellInst[i] = nullptr; }
             m_dShellIndirectArgs[i] = 0;
             m_dShellInstances[i] = 0;
+
+            // [NEW] Очистка Smooth Mesh ресурсов
+		    if (m_extMemSmoothVerts[i]) { cuDestroyExternalMemory(m_extMemSmoothVerts[i]); m_extMemSmoothVerts[i] = nullptr; }
+		    if (m_extMemSmoothInds[i])  { cuDestroyExternalMemory(m_extMemSmoothInds[i]);  m_extMemSmoothInds[i] = nullptr; }
+		    m_dSmoothVertices[i] = 0;
+		    m_dSmoothIndices[i] = 0;
         }
 
         m_dTileIndirectArgs = 0;
@@ -222,6 +244,30 @@ namespace compute::render {
                     startX, startY, startZ, 
                     m_dShellIndirectArgs[lod], m_dShellInstances[lod], m_maxShellVoxels
                 );
+            }
+
+            if (m_meshBuilder) {
+                uint32_t shellCount = 0;
+                
+                // ВАЖНО: Читаем количество вокселей из GPU-буфера, которое записал наш extract-ядро
+                // В DX12 DrawIndirectArgs поле InstanceCount лежит по смещению 4 байта (VertexCount=0)
+                CUdeviceptr countPtr = m_dShellIndirectArgs[lod] + offsetof(renderer::DrawIndirectArgs, InstanceCount);
+                cuMemcpyDtoHAsync(&shellCount, countPtr, sizeof(uint32_t), stream);
+                
+                // Ждем пока скопируется, так как MeshBuilder требует count на CPU
+                cuStreamSynchronize(stream); 
+
+                if (shellCount > 0) {
+                    // ПЕРЕДАЕМ DX12(CUDA) буферы в мешер!
+	                m_smoothMeshes[lod] = m_meshBuilder->generateMesh(
+	                    m_dShellInstances[lod], shellCount, 
+	                    m_dSmoothVertices[lod], m_dSmoothIndices[lod], m_maxSmoothVertices, // <--- Передаем память!
+	                    m_svo, lod, stream
+	                );
+                } else {
+                    // Если пусто, сбрасываем счетчик, чтобы не пытаться рисовать старый меш
+                    m_smoothMeshes[lod] = {}; 
+                }
             }
         }
         m_dataReady = true;

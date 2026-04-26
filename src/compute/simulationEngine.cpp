@@ -110,8 +110,16 @@ namespace compute {
             LOG_ERROR("SimulationEngine: call initializeSvo() before initializeSvoRenderer()");
             return false;
         }
-        if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(),
-                                         rtManager, maxTiles, maxShellVoxels)) {
+
+        // [NEW] 1. Сначала инициализируем глобальный MeshBuilder
+        m_meshBuilder = std::make_unique<svo::MeshBuilder>();
+        if (!m_meshBuilder->initialize(m_cuda, maxShellVoxels / 256)) {
+            LOG_ERROR("SimulationEngine: MeshBuilder init failed");
+            return false;
+        }
+
+        // [NEW] 2. Передаем указатель на MeshBuilder в VoxelRenderManager
+        if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(), m_meshBuilder.get(), rtManager, maxTiles, maxShellVoxels)) {
             LOG_ERROR("SimulationEngine: VoxelRenderManager init failed");
             return false;
         }

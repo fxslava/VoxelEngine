@@ -413,11 +413,10 @@ extern "C" __global__ void mc_shell_count_kernel(
 extern "C" __global__ void mc_shell_generate_kernel(
     const ShellInstance* __restrict__ instances,
     uint32_t instanceCount,
-    const uint32_t* __restrict__ vertexOffsets, // Результат Prefix Scan (эксклюзивный)
+    const uint32_t* __restrict__ vertexOffsets, 
     const uint32_t* __restrict__ pageTable,
     const uint8_t* __restrict__ lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
-    float originX, float originY, float originZ, float voxelSize,
     McVertex* __restrict__ out_vertices,
     uint32_t* __restrict__ out_indices)
 {
@@ -452,22 +451,16 @@ extern "C" __global__ void mc_shell_generate_kernel(
     int edgeMask = edgeTable[cubeIndex];
     if (edgeMask == 0) return; // Геометрии нет
 
-    // Мировые координаты базовой точки куба
-    float wx = originX + (float)gx * voxelSize;
-    float wy = originY + (float)gy * voxelSize;
-    float wz = originZ + (float)gz * voxelSize;
-    float vs = voxelSize;
-
     // Локальные физические координаты 8 углов
     float px[8], py[8], pz[8];
-    px[0]=wx;    py[0]=wy;    pz[0]=wz;
-    px[1]=wx+vs; py[1]=wy;    pz[1]=wz;
-    px[2]=wx+vs; py[2]=wy;    pz[2]=wz+vs;
-    px[3]=wx;    py[3]=wy;    pz[3]=wz+vs;
-    px[4]=wx;    py[4]=wy+vs; pz[4]=wz;
-    px[5]=wx+vs; py[5]=wy+vs; pz[5]=wz;
-    px[6]=wx+vs; py[6]=wy+vs; pz[6]=wz+vs;
-    px[7]=wx;    py[7]=wy+vs; pz[7]=wz+vs;
+    px[0]=gx;   py[0]=gy;   pz[0]=gz;
+    px[1]=gx+1; py[1]=gy;   pz[1]=gz;
+    px[2]=gx+1; py[2]=gy;   pz[2]=gz+1;
+    px[3]=gx;   py[3]=gy;   pz[3]=gz+1;
+    px[4]=gx;   py[4]=gy+1; pz[4]=gz;
+    px[5]=gx+1; py[5]=gy+1; pz[5]=gz;
+    px[6]=gx+1; py[6]=gy+1; pz[6]=gz+1;
+    px[7]=gx;   py[7]=gy+1; pz[7]=gz+1;
 
     // Пары вершин 12 рёбер
     const int ev0[12] = {0,1,2,3,4,5,6,7,0,1,2,3};
@@ -485,7 +478,7 @@ extern "C" __global__ void mc_shell_generate_kernel(
         }
     }
 
-    float texScale = 32.0f * vs; // Базовый скейл для трипланарного маппинга
+    float texScale = (float)lodDim; // Базовый скейл для трипланарного маппинга
     uint32_t localOffset = 0;
 
     // Генерация треугольников
@@ -524,15 +517,16 @@ extern "C" __global__ void mc_shell_generate_kernel(
         #pragma unroll
         for (int vi = 0; vi < 3; ++vi) {
             float uu, uv;
+            // [ИЗМЕНЕНИЕ]: UV генерируется напрямую из локальных координат
             if (au >= av && au >= aw) {
-                uu = (vz_[vi] - originZ) / texScale;
-                uv = (vy[vi]  - originY) / texScale;
+                uu = vz_[vi] / texScale;
+                uv = vy[vi]  / texScale;
             } else if (av >= au && av >= aw) {
-                uu = (vx[vi]  - originX) / texScale;
-                uv = (vz_[vi] - originZ) / texScale;
+                uu = vx[vi]  / texScale;
+                uv = vz_[vi] / texScale;
             } else {
-                uu = (vx[vi]  - originX) / texScale;
-                uv = (vy[vi]  - originY) / texScale;
+                uu = vx[vi]  / texScale;
+                uv = vy[vi]  / texScale;
             }
 
             McVertex vtx;

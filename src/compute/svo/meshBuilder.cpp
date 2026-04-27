@@ -96,7 +96,7 @@ RawMeshResult MeshBuilder::generateMesh(
         voxelInstances, instanceCount,
         m_dVertexOffsets, pageTable, lodPool,
         gridX, gridY, gridZ, lodDim,
-        outVertices, outIndices
+        outVertices, outIndices, maxOutVertices
     );
 
     // Возвращаем чистый результат. Тот, кто вызвал (Рендерер или Экспортер),

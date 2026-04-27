@@ -298,3 +298,130 @@ extern "C" __global__ void pack_shell_voxels_kernel(
         atomicMax(&shellArgs->InstanceCount, baseWriteSlot + localOffset);
     }
 }
+
+// ===========================================================================
+// Kernel: extract_mc_cells_lod_kernel (Прямое извлечение ячеек для MeshBuilder)
+// ===========================================================================
+extern "C" __global__ void extract_mc_cells_lod_kernel(
+    const uint32_t* pageTable, const uint8_t* lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    float camX, float camY, float camZ, float minDist, float maxDist,       
+    uint32_t startX, uint32_t startY, uint32_t startZ, 
+    DrawIndirectArgs* mcArgs, 
+    ShellInstance* outCells, uint32_t maxCells)
+{
+    uint32_t cx = startX + blockIdx.x;
+    uint32_t cy = startY + blockIdx.y;
+    uint32_t cz = startZ + blockIdx.z;
+
+    float chunkCenterX = cx * 32.0f + 16.0f;
+    float chunkCenterY = cy * 32.0f + 16.0f;
+    float chunkCenterZ = cz * 32.0f + 16.0f;
+
+    float dx = chunkCenterX - camX, dy = chunkCenterY - camY, dz = chunkCenterZ - camZ;
+    float dist = sqrtf(dx*dx + dy*dy + dz*dz);
+
+    if (dist < minDist || dist > maxDist) return;
+
+    // Быстрая отбраковка пустых/полных макро-чанков
+    uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
+
+    bool isUniformChunk = (pageState == SVO_PAGE_EMPTY || pageState == SVO_PAGE_SOLID || pageState == SVO_PAGE_FALLBACK);
+
+    // [FIX] Добавлены циклы Grid-Stride для обработки всех 32x32 колонок
+    // даже если блок потоков ограничен размером 16x16!
+    for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
+        for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
+            
+            for (int ly = 0; ly < lodDim; ++ly) {
+
+                // Мы вычисляем только те ячейки, которые лежат на границе (+X, +Y, +Z) с соседним чанком.
+                if (isUniformChunk && (lx != lodDim - 1) && (ly != lodDim - 1) && (lz != lodDim - 1)) {
+                    continue; 
+                }
+
+                int gx = cx * lodDim + lx;
+                int gy = cy * lodDim + ly;
+                int gz = cz * lodDim + lz;
+
+                // Получаем 8 углов ячейки (Стандарт Paul Bourke)
+                uint8_t d0 = getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d1 = getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d2 = getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d3 = getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d4 = getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d5 = getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d6 = getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d7 = getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+
+                bool hasSolid = (d0>127)||(d1>127)||(d2>127)||(d3>127)||(d4>127)||(d5>127)||(d6>127)||(d7>127);
+                bool hasEmpty = (d0<=127)||(d1<=127)||(d2<=127)||(d3<=127)||(d4<=127)||(d5<=127)||(d6<=127)||(d7<=127);
+
+                if (hasSolid && hasEmpty) {
+                    uint32_t slot = atomicAdd(&mcArgs->InstanceCount, 1u);
+                    if (slot < maxCells) {
+                        outCells[slot].x = (uint16_t)gx;
+                        outCells[slot].y = (uint16_t)gy;
+                        outCells[slot].z = (uint16_t)gz;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Kernel: mark_mc_cells_kernel (Для Graph-пайплайна LOD 2)
+// ===========================================================================
+extern "C" __global__ void mark_mc_cells_kernel(
+    const uint32_t* activeChunkIndices, const uint32_t* activeChunkCountPtr,
+    const uint32_t* pageTable, const uint8_t* lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    uint32_t* cellColumnMarks) 
+{
+    uint32_t activeChunkCount = *activeChunkCountPtr;
+    uint32_t chunkSlot = blockIdx.x;
+
+    if (chunkSlot >= activeChunkCount) {
+        // [FIX] Также исправлена очистка массива через цикл
+        for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
+            for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
+                cellColumnMarks[chunkSlot * (lodDim * lodDim) + lz * lodDim + lx] = 0u;
+            }
+        }
+        return;
+    }
+
+    uint32_t macroIdx = activeChunkIndices[chunkSlot];
+    uint32_t cx = macroIdx % gridX, cz = (macroIdx / gridX) % gridZ, cy = macroIdx / (gridX * gridZ);
+    uint32_t markBaseIdx = chunkSlot * (lodDim * lodDim);
+
+    // [FIX] Добавлены циклы Grid-Stride
+    for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
+        for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
+
+            int gx = cx * lodDim + lx;
+            int gz = cz * lodDim + lz;
+            uint32_t bitfield = 0; 
+
+            for (int ly = 0; ly < lodDim; ++ly) {
+                int gy = cy * lodDim + ly;
+
+                uint8_t d0 = getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d1 = getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d2 = getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d3 = getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d4 = getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d5 = getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d6 = getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d7 = getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+
+                bool hasSolid = (d0>127)||(d1>127)||(d2>127)||(d3>127)||(d4>127)||(d5>127)||(d6>127)||(d7>127);
+                bool hasEmpty = (d0<=127)||(d1<=127)||(d2<=127)||(d3<=127)||(d4<=127)||(d5<=127)||(d6<=127)||(d7<=127);
+
+                if (hasSolid && hasEmpty) bitfield |= (1u << ly); 
+            }
+            cellColumnMarks[markBaseIdx + lz * lodDim + lx] = bitfield;
+        }
+    }
+}

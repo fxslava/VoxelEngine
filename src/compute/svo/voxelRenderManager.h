@@ -15,6 +15,10 @@ namespace compute::render {
     struct VoxelRenderExtractionConfig {
         float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 256.0f,  512.0f };
         float lodMaxDist[svo::SVO_MAX_LODS] = { 256,  512.0f, 2048.0f };
+        
+        // [NEW] Флаги управления геометрией
+        bool buildClassicVoxels = false; // Для отрисовки Minecraft-кубиков
+        bool buildSmoothMesh    = true; // Для генерации Marching Cubes
     };
 
     class VoxelRenderManager {
@@ -131,7 +135,19 @@ namespace compute::render {
 	    CUdeviceptr m_dSmoothIndices[svo::SVO_MAX_LODS]  = {0};
 	    CUexternalMemory m_extMemSmoothVerts[svo::SVO_MAX_LODS] = {nullptr};
 	    CUexternalMemory m_extMemSmoothInds[svo::SVO_MAX_LODS]  = {nullptr};
-	    
+
+        // В секцию private: добавь новые буферы для MC
+        CUdeviceptr m_dMcIndirectArgs[svo::SVO_MAX_LODS] = {0};
+        CUdeviceptr m_dMcCells[svo::SVO_MAX_LODS]    = {0};
+        rhi::gpuBuffer* m_dxMcArgs[svo::SVO_MAX_LODS] = {nullptr};
+        rhi::gpuBuffer* m_dxMcCells[svo::SVO_MAX_LODS] = {nullptr};
+        CUexternalMemory m_extMemMcArgs[svo::SVO_MAX_LODS] = {nullptr};
+        CUexternalMemory m_extMemMcCells[svo::SVO_MAX_LODS] = {nullptr};
+        
+        // Для графа
+        CUgraph m_mcScanGraph = nullptr;
+        CUgraphExec m_mcScanGraphExec = nullptr;
+        CUgraphNode m_mcFindChunksNode = nullptr;
     };
 
 } // namespace compute::render

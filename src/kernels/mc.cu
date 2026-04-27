@@ -418,7 +418,8 @@ extern "C" __global__ void mc_shell_generate_kernel(
     const uint8_t* __restrict__ lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
     McVertex* __restrict__ out_vertices,
-    uint32_t* __restrict__ out_indices)
+    uint32_t* __restrict__ out_indices,
+    uint32_t maxOutVertices)
 {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= instanceCount) return;
@@ -537,10 +538,10 @@ extern "C" __global__ void mc_shell_generate_kernel(
             vtx.tx = tx; vtx.ty = ty; vtx.tz = tz;
 
             uint32_t writeIdx = baseVertIdx + localOffset + vi;
-            
-            // Прямая запись без коллизий
-            out_vertices[writeIdx] = vtx;
-            out_indices[writeIdx] = writeIdx; 
+            if (writeIdx < maxOutVertices) {
+	            out_vertices[writeIdx] = vtx;
+	            out_indices[writeIdx] = writeIdx; 
+	        }
         }
         localOffset += 3;
     }

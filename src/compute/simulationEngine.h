@@ -77,7 +77,7 @@ namespace compute {
         bool initializeSvoRenderer(rhi::graphicsDevice*           device,
                                    renderer::renderTargetManager* rtManager,
                                    uint32_t maxTiles       = 256 * 256,
-                                   uint32_t maxShellVoxels = 8192 * 8192);
+                                   uint32_t maxShellVoxels = 256 * 256);
 
         // Регистрация DX12 Fence. Вызывается один раз после поднятия рендерера.
         bool registerSyncFence(HANDLE fenceSharedHandle);

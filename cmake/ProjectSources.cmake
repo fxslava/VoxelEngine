@@ -1,4 +1,4 @@
-# --- ROOT (Main Entry) ---
+﻿# --- ROOT (Main Entry) ---
 set(SOURCE_ROOT
     src/main.cpp
 )
@@ -122,6 +122,7 @@ set(SOURCE_COMPUTE_SVO
 )
 
 set(SOURCE_COMPUTE_CUDA
+    src/compute/cuda/сudaScratchAllocator.h
     src/compute/cuda/cudaAlgorithm.h
     src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
 )

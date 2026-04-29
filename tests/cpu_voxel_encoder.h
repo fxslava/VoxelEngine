@@ -173,7 +173,9 @@ public:
 
         // --- ФАЗА СБОРКИ БИНАРНИКА (Без изменений) ---
         uint32_t totalElements = 0;
-        for (uint32_t c = 0; c < chunkCount; ++c) totalElements += all_payloads[c].size();
+        for (uint32_t c = 0; c < chunkCount; ++c) {
+            totalElements += all_seeds[c].size() + all_payloads[c].size(); // Добавили сиды!
+        }
 
         size_t headerSize = sizeof(VoxelBitstreamHeader);
         size_t tocSize = chunkCount * sizeof(VoxelChunkTOCEntry);
@@ -194,6 +196,9 @@ public:
             toc[c].dataOffset = headerSize + tocSize + (currentOffsetWords * sizeof(uint16_t));
             toc[c].seedCount = all_seeds[c].size(); 
             toc[c].totalElements = all_payloads[c].size();
+
+            std::copy(all_seeds[c].begin(), all_seeds[c].end(), dataPtr + currentOffsetWords);
+			currentOffsetWords += all_seeds[c].size();
 
             std::copy(all_payloads[c].begin(), all_payloads[c].end(), dataPtr + currentOffsetWords);
             currentOffsetWords += all_payloads[c].size();

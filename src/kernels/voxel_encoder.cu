@@ -100,14 +100,14 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 
     for (int i = tid; i < my_seed_count; i += 256) {
         uint16_t s = in_seeds[seed_base + i];
-        out_temp_payloads[chunk_base_1d + i] = s; 
+        // УДАЛИТЬ ЭТУ СТРОКУ: out_temp_payloads[chunk_base_1d + i] = s; 
 
         int sx = s % 32, sy = (s / 32) % 32, sz = s / 1024;
         atomicOr(&smem_wave_in[sy][sx], (1u << sz));
         atomicOr(&smem_visited[sy][sx], (1u << sz));
     }
 
-    if (tid == 0) smem_chunk_head = my_seed_count; 
+    if (tid == 0) smem_chunk_head = 0; // ИЗМЕНИТЬ my_seed_count на 0 !!!
     __syncthreads();
 
     // --- 2. ЗАГРУЗКА ПЛОТНОСТЕЙ И ГЕОМЕТРИИ (BFI Optimization) ---
@@ -286,30 +286,37 @@ extern "C" __global__ void pack_bitstream_kernel(
     int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
 
-    // --- 1. Нулевой поток блока считает глобальные смещения и пишет TOC ---
+    // --- 1. Нулевой поток блока считает смещения и пишет TOC ---
     __shared__ uint32_t smem_chunk_global_offset;
     
     if (tid == 0) {
-        // Заполняем Глобальный Заголовок (только поток 0 чанка 0)
-        if (chunkIdx == 0) {
-            uint32_t* header = (uint32_t*)out_bitstream;
-            header[0] = chunkCount; // chunkCount
-            // totalSizeBytes можно вычислить на CPU или атомиком, для теста пока пропускаем
-        }
-
-        // Чтобы не запускать CUB Scan, мы можем просто посчитать смещение прямо здесь
-        // (Для продакшена лучше использовать CUB, но для теста с небольшим батчем этот цикл отработает за наносекунды)
+        // Считаем смещение для текущего чанка
         uint32_t offset = 0;
         for (int i = 0; i < chunkIdx; ++i) {
             offset += in_seed_counts[i] + in_payload_counts[i];
         }
         smem_chunk_global_offset = offset;
 
-        // Пишем TOC (Table of Contents)
-        size_t headerSize = 16; // 4 * uint32_t
-        size_t tocSize = chunkCount * 24; // sizeof(VoxelChunkTOCEntry) == 24 байта
+        size_t headerSize = 16; // sizeof(VoxelBitstreamHeader)
+        size_t tocSize = chunkCount * 20; // sizeof(VoxelChunkTOCEntry)
 
-        uint32_t* toc_ptr = (uint32_t*)(out_bitstream + headerSize + chunkIdx * 24);
+        // Заполняем Глобальный Заголовок (только поток 0 чанка 0)
+        if (chunkIdx == 0) {
+            uint32_t* header = (uint32_t*)out_bitstream;
+            header[0] = chunkCount;
+            
+            // Считаем полное количество элементов во всех чанках
+            uint32_t total_elements = 0;
+            for (int i = 0; i < chunkCount; ++i) {
+                total_elements += in_seed_counts[i] + in_payload_counts[i];
+            }
+            
+            // Записываем точный итоговый размер в байтах!
+            header[1] = headerSize + tocSize + (total_elements * sizeof(uint16_t));
+        }
+
+        // Пишем TOC (Table of Contents) для текущего чанка
+        uint32_t* toc_ptr = (uint32_t*)(out_bitstream + headerSize + chunkIdx * 20);
         toc_ptr[0] = chunkIdx; // x (заглушка)
         toc_ptr[1] = 0;        // y
         toc_ptr[2] = 0;        // z
@@ -326,7 +333,7 @@ extern "C" __global__ void pack_bitstream_kernel(
 
     // --- 2. Параллельное копирование Сидов и Payload-ов ---
     size_t headerSize = 16;
-    size_t tocSize = chunkCount * 24;
+    size_t tocSize = chunkCount * 20;
     uint16_t* final_data = (uint16_t*)(out_bitstream + headerSize + tocSize);
     
     uint32_t global_base = smem_chunk_global_offset;

@@ -1,0 +1,123 @@
+﻿#pragma once
+#include <vector>
+#include <cstdint>
+#include <stdexcept>
+
+namespace compute::cpu {
+
+class CpuVoxelDecoder {
+    static constexpr int VOXELS_PER_CHUNK = 32768;
+
+    static inline int countr_zero(uint32_t val) {
+#if defined(__GNUC__) || defined(__clang__)
+        return __builtin_ctz(val);
+#elif defined(_MSC_VER)
+        unsigned long index;
+        _BitScanForward(&index, val);
+        return index;
+#else
+        int z = 0;
+        while ((val & (1u << z)) == 0) z++;
+        return z;
+#endif
+    }
+
+public:
+    static void decompressBatch(
+        const std::vector<uint8_t>& bitstream,
+        uint32_t expectedChunkCount,
+        std::vector<uint8_t>& outDensities) 
+    {
+        if (bitstream.size() < sizeof(VoxelBitstreamHeader)) {
+            throw std::runtime_error("Bitstream too small!");
+        }
+
+        const VoxelBitstreamHeader* header = reinterpret_cast<const VoxelBitstreamHeader*>(bitstream.data());
+        if (header->chunkCount != expectedChunkCount) {
+            throw std::runtime_error("Chunk count mismatch!");
+        }
+
+        outDensities.assign(expectedChunkCount * VOXELS_PER_CHUNK, 0);
+
+        const VoxelChunkTOCEntry* toc = reinterpret_cast<const VoxelChunkTOCEntry*>(bitstream.data() + sizeof(VoxelBitstreamHeader));
+
+        const int TILE_X[4] = {0, 16, 0, 16};
+        const int TILE_Y[4] = {0, 0, 16, 16};
+
+        for (uint32_t c = 0; c < expectedChunkCount; ++c) {
+            uint32_t wave_in[32][32] = {0};
+            uint32_t wave_out[32][32] = {0};
+
+            const uint16_t* chunk_data = reinterpret_cast<const uint16_t*>(bitstream.data() + toc[c].dataOffset);
+            const uint16_t* seeds = chunk_data;
+            const uint16_t* payloads = chunk_data + toc[c].seedCount;
+            
+            uint32_t payload_idx = 0;
+
+            // --- 1. ЗАГРУЗКА СИДОВ ---
+            for (int i = 0; i < toc[c].seedCount; ++i) {
+                uint16_t s = seeds[i];
+                int sz = s % 32;
+                int sx = (s / 32) % 32;
+                int sy = s / 1024;
+                wave_in[sy][sx] |= (1u << sz);
+            }
+
+            // --- 2. ВОССТАНОВЛЕНИЕ (Декодирование) ---
+            int active_wave = 1;
+            int chunk_base_idx = c * VOXELS_PER_CHUNK;
+
+            while (active_wave > 0) {
+                // Идем строго по аппаратному паттерну GPU 16x16!
+                for (int tid = 0; tid < 256; ++tid) {
+                    int tx = tid % 16;
+                    int ty = tid / 16;
+                    
+                    for (int t = 0; t < 4; ++t) {
+                        int cx = tx + TILE_X[t];
+                        int cy = ty + TILE_Y[t];
+                        uint32_t w = wave_in[cy][cx];
+                        
+                        while (w > 0) {
+                            int z = countr_zero(w);
+                            w &= ~(1u << z);
+
+                            // Читаем Payload
+                            if (payload_idx >= toc[c].totalElements) {
+                                throw std::runtime_error("Payload out of bounds (corrupt stream)!");
+                            }
+                            uint16_t p = payloads[payload_idx++];
+                            
+                            // Извлекаем данные
+                            uint8_t child_mask = p & 0x3F; // Младшие 6 бит
+                            uint8_t density = p >> 6;      // Старшие 8+ бит
+
+                            // 1. ЗАПИСЫВАЕМ ПЛОТНОСТЬ В VRAM
+                            outDensities[chunk_base_idx + z + cx * 32 + cy * 1024] = density;
+
+                            // 2. ПОРОЖДАЕМ ДЕТЕЙ В СЛЕДУЮЩУЮ ВОЛНУ
+                            if ((child_mask & (1 << 0)) && cx < 31) wave_out[cy][cx + 1] |= (1u << z);
+                            if ((child_mask & (1 << 1)) && cx > 0)  wave_out[cy][cx - 1] |= (1u << z);
+                            if ((child_mask & (1 << 2)) && cy < 31) wave_out[cy + 1][cx] |= (1u << z);
+                            if ((child_mask & (1 << 3)) && cy > 0)  wave_out[cy - 1][cx] |= (1u << z);
+                            if ((child_mask & (1 << 4)) && z < 31)  wave_out[cy][cx] |= (1u << (z + 1));
+                            if ((child_mask & (1 << 5)) && z > 0)   wave_out[cy][cx] |= (1u << (z - 1));
+                        }
+                    }
+                }
+
+                // Свап буферов
+                active_wave = 0;
+                for (int cy = 0; cy < 32; ++cy) {
+                    for (int cx = 0; cx < 32; ++cx) {
+                        wave_in[cy][cx] = wave_out[cy][cx];
+                        wave_out[cy][cx] = 0;
+                        if (wave_in[cy][cx] > 0) active_wave = 1;
+                    }
+                }
+            }
+        }
+    }
+};
+
+} // namespace compute::cpu

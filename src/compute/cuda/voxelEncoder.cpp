@@ -44,15 +44,10 @@ void VoxelEncoder::destroy() {
     safeFree(d_chunkDataOffsets); safeFree(d_scanTempBuf); safeFree(d_bitstreamBuffer);
 }
 
-void VoxelEncoder::compressBatchForTest(
-    CUdeviceptr d_inputDensities, 
-    const std::vector<std::vector<uint16_t>>& host_seeds,
-    uint32_t chunkCount, 
-    CUdeviceptr d_chunkCoords) 
-{
+void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount) {
     if (chunkCount == 0 || chunkCount > m_maxBatchSize) return;
 
-    // 1. ПОДГОТОВКА СИДОВ НА CPU (Плоская упаковка для GPU)
+    // 1. ПОДГОТОВКА СИДОВ НА CPU
     std::vector<uint16_t> flat_seeds;
     std::vector<uint32_t> seed_counts(chunkCount, 0);
     std::vector<uint32_t> seed_offsets(chunkCount, 0);
@@ -65,32 +60,42 @@ void VoxelEncoder::compressBatchForTest(
         current_offset += host_seeds[i].size();
     }
 
-    // 2. ЗАГРУЗКА СИДОВ В GPU
+    // 2. ЗАГРУЗКА В GPU (Host-to-Device)
     cuMemcpyHtoDAsync(d_inSeeds, flat_seeds.data(), flat_seeds.size() * sizeof(uint16_t), m_stream);
     cuMemcpyHtoDAsync(d_inSeedCounts, seed_counts.data(), chunkCount * sizeof(uint32_t), m_stream);
     cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_stream);
+    
+    // Синхронизируем шину, чтобы таймеры бенчмарка не захватили остатки копирования
+    cuStreamSynchronize(m_stream); 
+}
 
-    // 3. ЗАПУСК MEGA-KERNEL (Сердце алгоритма)
-    // Строго 256 потоков на блок!
+void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr d_chunkCoords) {
+    // 3. ЧИСТЫЙ ЗАПУСК MEGA-KERNEL
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_encoder_kernel_256"), 
-        chunkCount, 1, 1,    // Grid: [chunkCount]
-        256, 1, 1,           // Block: [256]
-        m_stream, 
+        chunkCount, 1, 1, 256, 1, 1, m_stream, 
         d_inputDensities, d_inSeeds, d_inSeedCounts, d_inSeedOffsets, 
         d_outTempPayloads, d_outPayloadCounts, chunkCount
     );
 
-    // 4. КОМПАКТИЗАЦИЯ (Сборка бинарника)
-    // Запускаем новое, ультра-простое ядро, которое собирает TOC и склеивает массивы
+    // 4. КОМПАКТИЗАЦИЯ
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|pack_bitstream_kernel"),
-        chunkCount, 1, 1, 
-        256, 1, 1, 
-        m_stream,
+        chunkCount, 1, 1, 256, 1, 1, m_stream,
         d_bitstreamBuffer, d_inSeeds, d_inSeedCounts, d_inSeedOffsets,
         d_outTempPayloads, d_outPayloadCounts, d_chunkCoords, chunkCount
     );
+}
+
+// Старая обертка для обратной совместимости с первым тестом
+void VoxelEncoder::compressBatchForTest(
+    CUdeviceptr d_inputDensities, 
+    const std::vector<std::vector<uint16_t>>& host_seeds,
+    uint32_t chunkCount, 
+    CUdeviceptr d_chunkCoords) 
+{
+    uploadDataForTest(d_inputDensities, host_seeds, chunkCount);
+    executeKernelsForTest(d_inputDensities, chunkCount, d_chunkCoords);
 }
 
 uint32_t VoxelEncoder::getCompressedSizeBytes() {

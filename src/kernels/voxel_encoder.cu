@@ -100,9 +100,12 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 
     for (int i = tid; i < my_seed_count; i += 256) {
         uint16_t s = in_seeds[seed_base + i];
-        // УДАЛИТЬ ЭТУ СТРОКУ: out_temp_payloads[chunk_base_1d + i] = s; 
 
-        int sx = s % 32, sy = (s / 32) % 32, sz = s / 1024;
+        // ИСПРАВЛЕННОЕ ИЗВЛЕЧЕНИЕ ОСЕЙ!
+        int sz = s % 32;          // Самый быстрый индекс (z)
+        int sx = (s / 32) % 32;   // Средний индекс (x)
+        int sy = s / 1024;        // Самый медленный индекс (y)
+
         atomicOr(&smem_wave_in[sy][sx], (1u << sz));
         atomicOr(&smem_visited[sy][sx], (1u << sz));
     }
@@ -123,7 +126,6 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
             uint8_t d = in_densities[base_idx + z]; 
             if (d > 0) {
                 my_geometry |= (1u << z);
-                // Оптимизированная BFI упаковка плотностей:
                 uint32_t bit_pos = (z & 3) << 3; 
                 density_packed[t][z / 4] = ptx_bfi(d, density_packed[t][z / 4], bit_pos, 8);
             }

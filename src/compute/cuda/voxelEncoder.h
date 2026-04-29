@@ -47,6 +47,10 @@ public:
     bool initialize(CudaManager* cuda, uint32_t maxBatchSize);
     void destroy();
 
+    // Разделенные методы для чистого профилирования GPU
+    void uploadDataForTest(CUdeviceptr d_inputDensities, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount);
+    void executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr d_chunkCoords = 0);
+
     // Специальная функция для Unit-тестов: принимает сиды с хоста
     void compressBatchForTest(
         CUdeviceptr d_inputDensities, 

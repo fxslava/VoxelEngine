@@ -2,6 +2,7 @@
 #include "compute/cudaManager.h"
 #include "compute/cuda/voxelEncoder.h"
 #include "cpu_voxel_encoder.h" // Убедись, что тут лежит НОВАЯ SWAR-версия с сидами!
+#include "cpu_voxel_decoder.h"
 #include "core/logger.h"
 #include <vector>
 #include <random>
@@ -230,6 +231,181 @@ TEST_F(VoxelCompressionTest, HeightmapCompressionRatio) {
     std::cout << "Compression Ratio:    " << ratio << "x\n";
     std::cout << "Bytes per Voxel:      " << static_cast<float>(compressedSize) / activeVoxels << " bytes\n";
     std::cout << "==================================================\n\n";
+
+    cuMemFree(d_densities);
+}
+
+// ===========================================================================
+// БЕНЧМАРК: MEGA STRESS TEST (134 Миллиона вокселей)
+// ===========================================================================
+TEST_F(VoxelCompressionTest, MegaStressBenchmark) {
+    const uint32_t CHUNKS_X = 64; // 2048 вокселей в ширину
+    const uint32_t CHUNKS_Y = 64; // 2048 вокселей в длину
+    const uint32_t CHUNK_COUNT = CHUNKS_X * CHUNKS_Y; // 4096 чанков
+    const size_t TOTAL_VOXELS = CHUNK_COUNT * 32768ull;
+    const size_t RAW_SIZE_MB = TOTAL_VOXELS / (1024 * 1024);
+
+    // Переинициализируем энкодер для гигантского батча
+    gpuEncoder->destroy();
+    ASSERT_TRUE(gpuEncoder->initialize(cuda, CHUNK_COUNT));
+
+    std::vector<uint8_t> h_densities(TOTAL_VOXELS, 0);
+    std::vector<std::vector<uint16_t>> all_seeds(CHUNK_COUNT);
+
+    std::cout << "\n[INFO] Generating seamless landscape (" << CHUNKS_X << "x" << CHUNKS_Y 
+              << " chunks, " << RAW_SIZE_MB << " MB raw data)..." << std::endl;
+
+    size_t totalActiveVoxels = 0;
+    uint32_t currentChunk = 0;
+    
+    for (uint32_t cy = 0; cy < CHUNKS_Y; ++cy) {
+        for (uint32_t cx = 0; cx < CHUNKS_X; ++cx) {
+            std::vector<uint8_t> chunkDensities;
+            generateHeightmapChunk(cx, cy, chunkDensities, all_seeds[currentChunk]);
+            
+            // Подсчет активных вокселей для статистики
+            for(auto d : chunkDensities) { if (d > 0) totalActiveVoxels++; }
+
+            std::copy(chunkDensities.begin(), chunkDensities.end(), 
+                      h_densities.begin() + currentChunk * 32768);
+            currentChunk++;
+        }
+    }
+
+    std::cout << "[INFO] Uploading to GPU..." << std::endl;
+    CUdeviceptr d_densities;
+    cuMemAlloc(&d_densities, TOTAL_VOXELS);
+    cuMemcpyHtoD(d_densities, h_densities.data(), TOTAL_VOXELS);
+
+    // Загружаем метаданные на GPU до начала таймера!
+    gpuEncoder->uploadDataForTest(d_densities, all_seeds, CHUNK_COUNT);
+
+    // --- ПРОГРЕВ (Warmup) ---
+    // Прогреваем кэши инструкций и пайплайн
+    gpuEncoder->executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
+    cuStreamSynchronize(cuda->getMainStream()); 
+
+    // --- ЧИСТЫЙ БЕНЧМАРК MEGA-KERNEL ---
+    const int ITERATIONS = 20;
+    std::cout << "[INFO] Running Pure GPU Stress Test (" << ITERATIONS << " iterations)..." << std::endl;
+
+    CUevent start, stop;
+    cuEventCreate(&start, CU_EVENT_DEFAULT);
+    cuEventCreate(&stop, CU_EVENT_DEFAULT);
+
+    cuEventRecord(start, cuda->getMainStream());
+    for (int i = 0; i < ITERATIONS; ++i) {
+        // Запускаем ТОЛЬКО исполнение CUDA ядер
+        gpuEncoder->executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
+    }
+    cuEventRecord(stop, cuda->getMainStream());
+    cuEventSynchronize(stop);
+
+    float milliseconds = 0;
+    cuEventElapsedTime(&milliseconds, start, stop);
+    float avgMs = milliseconds / ITERATIONS;
+
+    cuEventDestroy(start);
+    cuEventDestroy(stop);
+
+    // --- МЕТРИКИ ---
+    uint32_t compressedSizeBytes = gpuEncoder->getCompressedSizeBytes();
+    float compressedSizeMB = compressedSizeBytes / (1024.0f * 1024.0f);
+    float compressionRatio = static_cast<float>(TOTAL_VOXELS) / compressedSizeBytes;
+    float bytesPerVoxel = static_cast<float>(compressedSizeBytes) / totalActiveVoxels;
+    
+    // Пропускная способность (GB/s). Берем полный объем данных, который ядро должно прочитать
+    float throughputGBs = (TOTAL_VOXELS / (1024.0f * 1024.0f * 1024.0f)) / (avgMs / 1000.0f);
+
+    std::cout << "\n=======================================================\n";
+    std::cout << "        [ GLORY BOARD: VOXEL MEGA-COMPRESSOR ]         \n";
+    std::cout << "=======================================================\n";
+    std::cout << " Target:           " << CHUNKS_X * 32 << " x " << CHUNKS_Y * 32 << " Voxels (" << CHUNK_COUNT << " Chunks)\n";
+    std::cout << " Raw Density Size: " << RAW_SIZE_MB << " MB (" << TOTAL_VOXELS << " voxels)\n";
+    std::cout << " Active Surface:   " << totalActiveVoxels << " voxels\n";
+    std::cout << "-------------------------------------------------------\n";
+    std::cout << " Compressed Size:  " << compressedSizeMB << " MB\n";
+    std::cout << " Compression Ratio:" << compressionRatio << "x\n";
+    std::cout << " Bytes per Voxel:  " << bytesPerVoxel << " bytes\n";
+    std::cout << "-------------------------------------------------------\n";
+    std::cout << " Avg Time per Run: " << avgMs << " ms\n";
+    std::cout << " Max Frame Target: " << 1000.0f / avgMs << " FPS\n";
+    std::cout << " Memory Bandwidth: " << throughputGBs << " GB/s\n";
+    std::cout << "=======================================================\n\n";
+
+    cuMemFree(d_densities);
+}
+
+// ===========================================================================
+// ТЕСТ: LOSSLESS ВОССТАНОВЛЕНИЕ (Оригинал == Распаковка)
+// ===========================================================================
+TEST_F(VoxelCompressionTest, LosslessReconstruction) {
+    const uint32_t CHUNKS_X = 2;
+    const uint32_t CHUNKS_Y = 2;
+    const uint32_t CHUNK_COUNT = CHUNKS_X * CHUNKS_Y;
+    const size_t TOTAL_VOXELS = CHUNK_COUNT * 32768;
+    
+    std::vector<uint8_t> original_densities(TOTAL_VOXELS, 0);
+    std::vector<std::vector<uint16_t>> all_seeds(CHUNK_COUNT);
+    
+    // 1. Генерируем оригинальную поверхность
+    uint32_t currentChunk = 0;
+    for (uint32_t cy = 0; cy < CHUNKS_Y; ++cy) {
+        for (uint32_t cx = 0; cx < CHUNKS_X; ++cx) {
+            std::vector<uint8_t> chunkDensities;
+            generateHeightmapChunk(cx, cy, chunkDensities, all_seeds[currentChunk]);
+            std::copy(chunkDensities.begin(), chunkDensities.end(), 
+                      original_densities.begin() + currentChunk * 32768);
+            currentChunk++;
+        }
+    }
+
+    // 2. Сжимаем на GPU (Наш Мега-Кернел)
+    CUdeviceptr d_densities;
+    cuMemAlloc(&d_densities, TOTAL_VOXELS);
+    cuMemcpyHtoD(d_densities, original_densities.data(), TOTAL_VOXELS);
+
+    gpuEncoder->uploadDataForTest(d_densities, all_seeds, CHUNK_COUNT);
+    gpuEncoder->executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
+    
+    uint32_t gpuSize = gpuEncoder->getCompressedSizeBytes();
+    std::vector<uint8_t> compressed_bitstream(gpuSize);
+    gpuEncoder->copyBitstreamToHost(compressed_bitstream.data(), gpuSize);
+
+    // 3. Распаковываем на CPU (Наш новый Декодер)
+    std::vector<uint8_t> reconstructed_densities;
+    compute::cpu::CpuVoxelDecoder::decompressBatch(
+        compressed_bitstream, 
+        CHUNK_COUNT, 
+        reconstructed_densities
+    );
+
+    // 4. ВАЛИДАЦИЯ LOSSLESS (Оригинал против Восстановленного)
+    ASSERT_EQ(original_densities.size(), reconstructed_densities.size());
+
+    size_t mismatchCount = 0;
+    for (size_t i = 0; i < TOTAL_VOXELS; ++i) {
+        if (original_densities[i] != reconstructed_densities[i]) {
+            if (mismatchCount == 0) {
+                // Логируем первую ошибку для дебага
+                int c = i / 32768;
+                int rem = i % 32768;
+                int z = rem % 32;
+                int x = (rem / 32) % 32;
+                int y = rem / 1024;
+                std::cout << "[ERROR] Mismatch at Chunk " << c 
+                          << " (x:" << x << ", y:" << y << ", z:" << z << "). "
+                          << "Expected: " << (int)original_densities[i] 
+                          << ", Got: " << (int)reconstructed_densities[i] << std::endl;
+            }
+            mismatchCount++;
+        }
+    }
+
+    EXPECT_EQ(mismatchCount, 0) << "Found " << mismatchCount << " mismatched voxels!";
+    if (mismatchCount == 0) {
+        std::cout << "[INFO] SUCCESS! Compression is 100% Lossless." << std::endl;
+    }
 
     cuMemFree(d_densities);
 }

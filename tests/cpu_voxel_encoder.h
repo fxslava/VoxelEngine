@@ -87,6 +87,13 @@ public:
                 visited[sy][sx] |= (1u << sz);
             }
 
+            for (int cy = 0; cy < 32; ++cy) {
+		        for (int cx = 0; cx < 32; ++cx) {
+		            wave_in[cy][cx] &= geometry[cy][cx];
+		            visited[cy][cx] &= geometry[cy][cx];
+		        }
+		    }
+
             // --- 3. ЦИКЛ КЛЕТОЧНОГО АВТОМАТА (SWAR Edition) ---
             std::vector<uint16_t> payloads;
             int active_wave = 1;

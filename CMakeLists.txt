@@ -100,7 +100,7 @@ setup_runtime_environment(${PROJECT_NAME}) # Деплоим ресурсы
 # 4. UNIT ТЕСТЫ
 # ===========================================================================
 enable_testing()
-add_executable(CudaAlgoTests tests/cuda_algo_tests.cpp)
+add_executable(CudaAlgoTests tests/cuda_algo_tests.cpp tests/cuda_compression_tests.cpp)
 target_link_libraries(CudaAlgoTests PRIVATE EngineCore GTest::gtest)
 add_dependencies(CudaAlgoTests CompileKernels)
 setup_runtime_environment(CudaAlgoTests) # Деплоим те же ресурсы для тестов

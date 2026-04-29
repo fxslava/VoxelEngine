@@ -125,6 +125,7 @@ set(SOURCE_COMPUTE_CUDA
     src/compute/cuda/сudaScratchAllocator.h
     src/compute/cuda/cudaAlgorithm.h
     src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
+    src/compute/cuda/voxelEncoder.h src/compute/cuda/voxelEncoder.cpp
 )
 
 set(SOURCE_COMPUTE_DEBUG
@@ -155,6 +156,7 @@ set(CUDA_KERNELS
     "src/kernels/erosion.cu"
     "src/kernels/erosion_emitter.cu"
     "src/kernels/thermal_erosion.cu"
+    "src/kernels/voxel_encoder.cu"
 )
 
 set(HLSL_SHADER_SOURCES

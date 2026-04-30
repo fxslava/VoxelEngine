@@ -2,23 +2,14 @@
 #include <vector>
 #include <cstdint>
 #include <algorithm>
+#include "cpu_voxel_codec_common.h"
 
 namespace compute::cpu {
-
-struct VoxelChunkTOCEntry {
-    uint32_t chunkX, chunkY, chunkZ, dataOffset;
-    uint16_t seedCount, totalElements;
-};
-
-struct VoxelBitstreamHeader {
-    uint32_t chunkCount, totalSizeBytes, reserved[2];
-};
 
 class CpuVoxelEncoder {
     static constexpr int CHUNK_SIZE = 32;
     static constexpr int VOXELS_PER_CHUNK = 32768;
 
-    // Кроссплатформенный аналог __ffs / __builtin_ctz
     static inline int countr_zero(uint32_t val) {
 #if defined(__GNUC__) || defined(__clang__)
         return __builtin_ctz(val);
@@ -33,7 +24,6 @@ class CpuVoxelEncoder {
 #endif
     }
 
-    // Хелперы для безопасного чтения масок (Точная копия GPU)
     static inline uint32_t get_W(int y, int x, const uint32_t W[32][32]) {
         if (x >= 0 && x < 32 && y >= 0 && y < 32) return W[y][x];
         return 0;
@@ -45,7 +35,6 @@ class CpuVoxelEncoder {
     }
 
 public:
-    // Измененная сигнатура: теперь энкодер принимает заранее найденные сиды
     static void compressBatch(
         const std::vector<uint8_t>& densities, 
         const std::vector<std::vector<uint16_t>>& all_seeds,
@@ -63,8 +52,6 @@ public:
             uint32_t wave_in[32][32] = {0};
             uint32_t wave_out[32][32] = {0};
 
-            // --- 1. ЗАГРУЗКА ПЛОТНОСТЕЙ ---
-            // Внимание: Сохраняем 1D развертку как в GPU (z - непрерывен)
             for (int cy = 0; cy < 32; ++cy) {
                 for (int cx = 0; cx < 32; ++cx) {
                     uint32_t my_geom = 0;
@@ -78,23 +65,22 @@ public:
                 }
             }
 
-            // --- 2. ИНЪЕКЦИЯ СИДОВ ---
+            // --- ИСПРАВЛЕННЫЕ ОСИ СИДОВ ---
             for (uint16_t s : seeds) {
-                int sx = s % 32;
-                int sy = (s / 32) % 32;
-                int sz = s / 1024;
+                int sz = s % 32;          // Z
+                int sx = (s / 32) % 32;   // X
+                int sy = s / 1024;        // Y
                 wave_in[sy][sx] |= (1u << sz);
                 visited[sy][sx] |= (1u << sz);
             }
 
             for (int cy = 0; cy < 32; ++cy) {
-		        for (int cx = 0; cx < 32; ++cx) {
-		            wave_in[cy][cx] &= geometry[cy][cx];
-		            visited[cy][cx] &= geometry[cy][cx];
-		        }
-		    }
+                for (int cx = 0; cx < 32; ++cx) {
+                    wave_in[cy][cx] &= geometry[cy][cx];
+                    visited[cy][cx] &= geometry[cy][cx];
+                }
+            }
 
-            // --- 3. ЦИКЛ КЛЕТОЧНОГО АВТОМАТА (SWAR Edition) ---
             std::vector<uint16_t> payloads;
             int active_wave = 1;
 
@@ -102,9 +88,6 @@ public:
             const int TILE_Y[4] = {0, 0, 16, 16};
 
             while (active_wave > 0) {
-                
-                // Чтобы порядок записи Payload'ов совпал с GPU, мы ОБЯЗАНЫ 
-                // итерироваться строго по паттерну запуска 256 потоков (Тайлинг 16x16)
                 for (int tid = 0; tid < 256; ++tid) {
                     int tx = tid % 16;
                     int ty = tid / 16;
@@ -115,7 +98,6 @@ public:
                         uint32_t w = wave_in[cy][cx];
                         
                         if (w > 0) {
-                            // Идентичная логика валидации соседей
                             uint32_t v0   = get_V(cy, cx + 1, geometry, visited);
                             uint32_t v1   = get_V(cy, cx - 1, geometry, visited);
                             uint32_t v2   = get_V(cy + 1, cx, geometry, visited);
@@ -125,7 +107,6 @@ public:
                             uint32_t z_neighbors = get_W(cy, cx-1, wave_in) | get_W(cy, cx+1, wave_in) | 
                                                    get_W(cy-1, cx, wave_in) | get_W(cy+1, cx, wave_in);
 
-                            // SWAR Вычисление масок захвата
                             uint32_t m0 = w & v0;
                             uint32_t m1 = w & ~get_W(cy, cx - 2, wave_in) & v1;
                             uint32_t m2 = w & ~(get_W(cy + 1, cx - 1, wave_in) | get_W(cy + 1, cx + 1, wave_in)) & v2;
@@ -133,7 +114,6 @@ public:
                             uint32_t m4 = w & ~(z_neighbors >> 1) & (v4_5 >> 1);
                             uint32_t m5 = w & ~(z_neighbors << 1) & ~(w << 2) & (v4_5 << 1);
 
-                            // Запись захватов в wave_out
                             if (m0) wave_out[cy][cx + 1] |= m0;
                             if (m1) wave_out[cy][cx - 1] |= m1;
                             if (m2) wave_out[cy + 1][cx] |= m2;
@@ -141,7 +121,6 @@ public:
                             if (m4) wave_out[cy][cx] |= (m4 << 1);
                             if (m5) wave_out[cy][cx] |= (m5 >> 1);
 
-                            // Сборка Payloads (Полностью эквивалентно __ffs, bfe, bfi)
                             uint32_t wave_copy = w;
                             while (wave_copy > 0) {
                                 int z = countr_zero(wave_copy);
@@ -162,7 +141,6 @@ public:
                     }
                 }
 
-                // --- ПРОХОД 3: Свап буферов (Имитация __syncthreads) ---
                 active_wave = 0;
                 for (int cy = 0; cy < 32; ++cy) {
                     for (int cx = 0; cx < 32; ++cx) {
@@ -170,7 +148,6 @@ public:
                         wave_in[cy][cx] = next_w;
                         visited[cy][cx] |= next_w;
                         wave_out[cy][cx] = 0;
-                        
                         if (next_w > 0) active_wave = 1;
                     }
                 }
@@ -178,15 +155,13 @@ public:
             all_payloads[c] = payloads;
         }
 
-        // --- ФАЗА СБОРКИ БИНАРНИКА (Без изменений) ---
         uint32_t totalElements = 0;
         for (uint32_t c = 0; c < chunkCount; ++c) {
-            totalElements += all_seeds[c].size() + all_payloads[c].size(); // Добавили сиды!
+            totalElements += all_seeds[c].size() + all_payloads[c].size(); 
         }
 
         size_t headerSize = sizeof(VoxelBitstreamHeader);
         size_t tocSize = chunkCount * sizeof(VoxelChunkTOCEntry);
-        // Обрати внимание: сиды теперь не пишутся в сам бинарник Payload-ов
         size_t totalBytes = headerSize + tocSize + (totalElements * sizeof(uint16_t));
         outBitstream.resize(totalBytes, 0);
 
@@ -205,7 +180,7 @@ public:
             toc[c].totalElements = all_payloads[c].size();
 
             std::copy(all_seeds[c].begin(), all_seeds[c].end(), dataPtr + currentOffsetWords);
-			currentOffsetWords += all_seeds[c].size();
+            currentOffsetWords += all_seeds[c].size();
 
             std::copy(all_payloads[c].begin(), all_payloads[c].end(), dataPtr + currentOffsetWords);
             currentOffsetWords += all_payloads[c].size();

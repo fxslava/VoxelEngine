@@ -2,6 +2,9 @@
 #include <vector>
 #include <cstdint>
 #include <stdexcept>
+#include <iostream>
+#include <string>
+#include "cpu_voxel_codec_common.h"
 
 namespace compute::cpu {
 
@@ -33,6 +36,12 @@ public:
         }
 
         const VoxelBitstreamHeader* header = reinterpret_cast<const VoxelBitstreamHeader*>(bitstream.data());
+        
+        // --- ОТЛАДОЧНЫЙ ЛОГ ---
+        std::cout << "[DECODER] Bitstream Size: " << bitstream.size() << " bytes\n";
+        std::cout << "[DECODER] Header Reports: " << header->totalSizeBytes << " bytes, " 
+                  << header->chunkCount << " chunks\n";
+
         if (header->chunkCount != expectedChunkCount) {
             throw std::runtime_error("Chunk count mismatch!");
         }
@@ -52,6 +61,15 @@ public:
             const uint16_t* seeds = chunk_data;
             const uint16_t* payloads = chunk_data + toc[c].seedCount;
             
+            std::cout << "[DECODER] Chunk " << c << " -> Seeds: " << toc[c].seedCount 
+                      << ", Payloads: " << toc[c].totalElements << "\n";
+
+            // Если GPU сгенерировал 0 пэйлоадов, нет смысла пускать волну!
+            if (toc[c].totalElements == 0) {
+                std::cout << "[WARNING] Chunk " << c << " is empty (0 payloads). Skipping wave propagation.\n";
+                continue; 
+            }
+
             uint32_t payload_idx = 0;
 
             // --- 1. ЗАГРУЗКА СИДОВ ---
@@ -63,12 +81,11 @@ public:
                 wave_in[sy][sx] |= (1u << sz);
             }
 
-            // --- 2. ВОССТАНОВЛЕНИЕ (Декодирование) ---
+            // --- 2. ВОССТАНОВЛЕНИЕ ---
             int active_wave = 1;
             int chunk_base_idx = c * VOXELS_PER_CHUNK;
 
             while (active_wave > 0) {
-                // Идем строго по аппаратному паттерну GPU 16x16!
                 for (int tid = 0; tid < 256; ++tid) {
                     int tx = tid % 16;
                     int ty = tid / 16;
@@ -82,20 +99,17 @@ public:
                             int z = countr_zero(w);
                             w &= ~(1u << z);
 
-                            // Читаем Payload
                             if (payload_idx >= toc[c].totalElements) {
-                                throw std::runtime_error("Payload out of bounds (corrupt stream)!");
+                                throw std::runtime_error("Payload out of bounds!");
                             }
+
                             uint16_t p = payloads[payload_idx++];
                             
-                            // Извлекаем данные
-                            uint8_t child_mask = p & 0x3F; // Младшие 6 бит
-                            uint8_t density = p >> 6;      // Старшие 8+ бит
+                            uint8_t child_mask = p & 0x3F;
+                            uint8_t density = p >> 6;
 
-                            // 1. ЗАПИСЫВАЕМ ПЛОТНОСТЬ В VRAM
                             outDensities[chunk_base_idx + z + cx * 32 + cy * 1024] = density;
 
-                            // 2. ПОРОЖДАЕМ ДЕТЕЙ В СЛЕДУЮЩУЮ ВОЛНУ
                             if ((child_mask & (1 << 0)) && cx < 31) wave_out[cy][cx + 1] |= (1u << z);
                             if ((child_mask & (1 << 1)) && cx > 0)  wave_out[cy][cx - 1] |= (1u << z);
                             if ((child_mask & (1 << 2)) && cy < 31) wave_out[cy + 1][cx] |= (1u << z);
@@ -106,7 +120,6 @@ public:
                     }
                 }
 
-                // Свап буферов
                 active_wave = 0;
                 for (int cy = 0; cy < 32; ++cy) {
                     for (int cx = 0; cx < 32; ++cx) {

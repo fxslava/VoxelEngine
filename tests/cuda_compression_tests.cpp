@@ -85,7 +85,7 @@ TEST_F(VoxelCompressionTest, CompareGpuAndCpuOutputs) {
     // --- GPU Сжатие ---
     CUdeviceptr d_densities;
     cuMemAlloc(&d_densities, h_densities.size());
-    cuMemcpyHtoD(d_densities, h_densities.data(), h_densities.size());
+    gpuEncoder->uploadDensitiesAsync(d_densities, h_densities.data(), h_densities.size());
 
     // Вызываем новую функцию для тестов
     gpuEncoder->compressBatchForTest(d_densities, all_seeds, CHUNK_COUNT, 0);
@@ -197,8 +197,8 @@ TEST_F(VoxelCompressionTest, HeightmapCompressionRatio) {
 
     // --- GPU Сжатие ---
     CUdeviceptr d_densities;
-    cuMemAlloc(&d_densities, h_densities.size());
-    cuMemcpyHtoD(d_densities, h_densities.data(), h_densities.size());
+    CUDA_CHECK(cuMemAlloc(&d_densities, h_densities.size()));
+    gpuEncoder->uploadDensitiesAsync(d_densities, h_densities.data(), h_densities.size());
 
     gpuEncoder->compressBatchForTest(d_densities, all_seeds, CHUNK_COUNT, 0);
     uint32_t gpuSize = gpuEncoder->getCompressedSizeBytes();
@@ -274,8 +274,8 @@ TEST_F(VoxelCompressionTest, MegaStressBenchmark) {
 
     std::cout << "[INFO] Uploading to GPU..." << std::endl;
     CUdeviceptr d_densities;
-    cuMemAlloc(&d_densities, TOTAL_VOXELS);
-    cuMemcpyHtoD(d_densities, h_densities.data(), TOTAL_VOXELS);
+    CUDA_CHECK(cuMemAlloc(&d_densities, TOTAL_VOXELS));
+    gpuEncoder->uploadDensitiesAsync(d_densities, h_densities.data(), h_densities.size());
 
     // Загружаем метаданные на GPU до начала таймера!
     gpuEncoder->uploadDataForTest(d_densities, all_seeds, CHUNK_COUNT);
@@ -362,8 +362,8 @@ TEST_F(VoxelCompressionTest, LosslessReconstruction) {
 
     // 2. Сжимаем на GPU (Наш Мега-Кернел)
     CUdeviceptr d_densities;
-    cuMemAlloc(&d_densities, TOTAL_VOXELS);
-    cuMemcpyHtoD(d_densities, original_densities.data(), TOTAL_VOXELS);
+    CUDA_CHECK(cuMemAlloc(&d_densities, TOTAL_VOXELS));
+    gpuEncoder->uploadDensitiesAsync(d_densities, original_densities.data(), original_densities.size());
 
     gpuEncoder->uploadDataForTest(d_densities, all_seeds, CHUNK_COUNT);
     gpuEncoder->executeKernelsForTest(d_densities, CHUNK_COUNT, 0);

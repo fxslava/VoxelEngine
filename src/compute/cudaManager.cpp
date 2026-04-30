@@ -1,6 +1,8 @@
-#include "compute/cudaManager.h"
+﻿#include "compute/cudaManager.h"
 #include "core/logger.h"
 #include "core/dxHelper.h"
+#include <fstream>
+#include <sstream>
 
 static bool SafeCuInit() {
     __try {
@@ -111,6 +113,7 @@ CUfunction CudaManager::resolveKernel(compute::KernelID id) {
     return kernel;
 }
 
+
 CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     if (!context) return nullptr;
 
@@ -119,17 +122,72 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
         return it->second;
     }
 
+    std::string fullPath = core::getAssetFullPath(filepath);
+    
+    std::ifstream file(fullPath);
+    if (!file.is_open()) {
+        LOG_ERROR("Failed to open PTX file: {}", fullPath);
+        return nullptr;
+    }
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    std::string ptxData = buffer.str();
+
+// === DEBUG КОНФИГУРАЦИЯ ===
+#if defined(_DEBUG) || !defined(NDEBUG)
+    // Убиваем кэш драйвера только в Дебаге, чтобы всегда видеть актуальный код
+    ptxData += "\n// CACHE BUSTER: " + std::to_string(std::rand());
+#endif
+
     CUmodule module = nullptr;
-    CUresult res = cuModuleLoad(&module, core::getAssetFullPath(filepath).c_str());
+    CUresult res;
+
+    // Динамически собираем опции
+    std::vector<CUjit_option> options;
+    std::vector<void*> values;
+
+    char errorLogBuffer[8192] = {0};
+    char infoLogBuffer[8192] = {0};
+
+    // --- БАЗОВЫЕ ОПЦИИ (Всегда нужны для отлова ошибок компиляции) ---
+    options.push_back(CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES);
+    values.push_back((void*)sizeof(errorLogBuffer));
+
+    options.push_back(CU_JIT_ERROR_LOG_BUFFER);
+    values.push_back((void*)errorLogBuffer);
+
+// --- ОПЦИИ ТОЛЬКО ДЛЯ DEBUG ---
+#if defined(_DEBUG) || !defined(NDEBUG)
+    options.push_back(CU_JIT_GENERATE_DEBUG_INFO);
+    values.push_back((void*)1);
+
+    options.push_back(CU_JIT_GENERATE_LINE_INFO);
+    values.push_back((void*)1);
+
+    options.push_back(CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES);
+    values.push_back((void*)sizeof(infoLogBuffer));
+
+    options.push_back(CU_JIT_INFO_LOG_BUFFER);
+    values.push_back((void*)infoLogBuffer);
+#endif
+
+    // Передаем динамические массивы в CUDA API
+    res = cuModuleLoadDataEx(&module, ptxData.c_str(), static_cast<unsigned int>(options.size()), options.data(), values.data());
+    
     if (res != CUDA_SUCCESS) {
         const char* errName;
         cuGetErrorName(res, &errName);
-        LOG_ERROR("Failed to load module: {} (Error: {})", filepath, (errName ? errName : "Unknown"));
+        LOG_ERROR("Failed to JIT compile module: {} (Error: {})", filepath, (errName ? errName : "Unknown"));
+        LOG_ERROR("JIT Error Log: \n{}", errorLogBuffer); 
         return nullptr;
     }
     
+#if defined(_DEBUG) || !defined(NDEBUG)
+    LOG_INFO("JIT Info Log for {}: \n{}", filepath, infoLogBuffer);
+#endif
+    
     m_modules[filepath] = module;
-    LOG_INFO("Loaded and cached CUDA module: {}", filepath);
+    LOG_INFO("Loaded and JIT-compiled CUDA module: {}", filepath);
     
     return module;
 }

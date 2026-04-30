@@ -44,6 +44,11 @@ void VoxelEncoder::destroy() {
     safeFree(d_chunkDataOffsets); safeFree(d_scanTempBuf); safeFree(d_bitstreamBuffer);
 }
 
+
+void VoxelEncoder::uploadDensitiesAsync(CUdeviceptr d_dest, const void* h_src, size_t sizeBytes) {
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_dest, h_src, sizeBytes, m_stream));
+}
+
 void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount) {
     if (chunkCount == 0 || chunkCount > m_maxBatchSize) return;
 
@@ -66,7 +71,8 @@ void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::ve
     cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_stream);
     
     // Синхронизируем шину, чтобы таймеры бенчмарка не захватили остатки копирования
-    cuStreamSynchronize(m_stream); 
+    cuStreamSynchronize(m_stream);
+    //cuStreamSynchronize(0); 
 }
 
 void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr d_chunkCoords) {

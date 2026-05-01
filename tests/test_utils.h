@@ -79,6 +79,37 @@ inline void generateEmptyChunk(std::vector<uint8_t>& densities, std::vector<uint
     // Сидов нет!
 }
 
+inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
+    densities.assign(32768, 0);
+    int centerX = 16, centerY = 16, centerZ = 16;
+    float radius = 12.0f;
+
+    for (int z = 0; z < 32; ++z) {
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                float dist = std::sqrt(std::pow(x - centerX, 2) + std::pow(y - centerY, 2) + std::pow(z - centerZ, 2));
+                int idx = z + x * 32 + y * 1024;
+                
+                // Основная сфера
+                if (dist <= radius) densities[idx] = 255;
+                
+                // "Летающий остров" 
+                if (x >= 2 && x <= 4 && y >= 2 && y <= 4 && z >= 2 && z <= 4) densities[idx] = 128;
+            }
+        }
+    }
+    
+    // Два сида для оторванных друг от друга кусков породы
+    int seed1 = 16 + 16 * 32 + 16 * 1024; 
+    int seed2 = 3 + 3 * 32 + 3 * 1024;    
+    
+    densities[seed1] = 255;
+    densities[seed2] = 128;
+
+    out_seeds.push_back(static_cast<uint16_t>(seed1));
+    out_seeds.push_back(static_cast<uint16_t>(seed2));
+}
+
 // ===========================================================================
 // БАЗОВАЯ ФИКСТУРА (Универсальная основа для всех тестов)
 // ===========================================================================

@@ -66,13 +66,13 @@ void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::ve
     }
 
     // 2. ЗАГРУЗКА В GPU (Host-to-Device)
-    cuMemcpyHtoDAsync(d_inSeeds, flat_seeds.data(), flat_seeds.size() * sizeof(uint16_t), m_stream);
-    cuMemcpyHtoDAsync(d_inSeedCounts, seed_counts.data(), chunkCount * sizeof(uint32_t), m_stream);
-    cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_stream);
-    
-    // Синхронизируем шину, чтобы таймеры бенчмарка не захватили остатки копирования
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeeds, flat_seeds.data(), flat_seeds.size() * sizeof(uint16_t), m_stream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedCounts, seed_counts.data(), chunkCount * sizeof(uint32_t), m_stream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_stream));
+
+	// Синхронизируем шину, чтобы таймеры бенчмарка не захватили остатки копирования
     cuStreamSynchronize(m_stream);
-    //cuStreamSynchronize(0); 
+    cuStreamSynchronize(0); 
 }
 
 void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr d_chunkCoords) {

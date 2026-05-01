@@ -450,7 +450,7 @@ int main(int argc, char **argv) {
 
     // Mute the logger to keep test output clean
     if (auto logger = core::Logger::getCoreLogger()) {
-        logger->set_level(spdlog::level::off);
+        //logger->set_level(spdlog::level::off);
     }
 
     return RUN_ALL_TESTS();

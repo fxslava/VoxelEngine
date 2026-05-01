@@ -136,7 +136,7 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
 // === DEBUG КОНФИГУРАЦИЯ ===
 #if defined(_DEBUG) || !defined(NDEBUG)
     // Убиваем кэш драйвера только в Дебаге, чтобы всегда видеть актуальный код
-    ptxData += "\n// CACHE BUSTER: " + std::to_string(std::rand());
+    ptxData += "\n// CACHE BUSTER: " + std::to_string(std::rand()) + "\n";
 #endif
 
     CUmodule module = nullptr;

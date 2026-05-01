@@ -1,0 +1,145 @@
+﻿#pragma once
+
+#include <gtest/gtest.h>
+#include "compute/cudaManager.h"
+#include "compute/cuda/voxelEncoder.h"
+#include "compute/cuda/voxelDecoder.h"
+#include "cpu_voxel_encoder.h"
+#include "cpu_voxel_decoder.h"
+#include <vector>
+#include <random>
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+
+namespace test_utils {
+
+// ===========================================================================
+// УТИЛИТЫ ОТРАВЛЕНИЯ ПАМЯТИ (BUFFER POISONING)
+// ===========================================================================
+
+// Заполняет CPU-вектор "ядовитым" паттерном (0xCD = 205)
+inline void poisonBuffer(std::vector<uint8_t>& buf, uint8_t pattern = 0xCD) {
+    std::fill(buf.begin(), buf.end(), pattern);
+}
+
+// Заполняет GPU-буфер "ядовитым" паттерном
+inline void poisonGpuBuffer(CUdeviceptr d_ptr, size_t sizeBytes, uint8_t pattern = 0xCD) {
+    if (d_ptr) {
+        cuMemsetD8(d_ptr, pattern, sizeBytes);
+    }
+}
+
+// ===========================================================================
+// ГЕНЕРАТОРЫ ТОПОЛОГИИ
+// ===========================================================================
+
+inline void generateHeightmapChunk(int offsetX, int offsetY, std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
+    densities.assign(32768, 0);
+    int seedZ = -1;
+
+    auto getHeight = [&](int px, int py) -> int {
+        float gx = offsetX * 32.0f + px;
+        float gy = offsetY * 32.0f + py;
+        float h = std::sin(gx * 0.1f) * 4.0f + 
+                  std::cos(gy * 0.1f) * 4.0f + 
+                  std::sin((gx + gy) * 0.05f) * 3.0f + 16.0f;
+        return std::clamp(static_cast<int>(h), 1, 30);
+    };
+
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            int z_curr = getHeight(x, y);
+            int z_min = z_curr;
+            z_min = std::min(z_min, getHeight(x - 1, y));
+            z_min = std::min(z_min, getHeight(x + 1, y));
+            z_min = std::min(z_min, getHeight(x, y - 1));
+            z_min = std::min(z_min, getHeight(x, y + 1));
+
+            for (int z = z_min; z <= z_curr; ++z) {
+                int idx = z + x * 32 + y * 1024;
+                densities[idx] = (z == z_curr) ? 200 : 250; 
+            }
+
+            if (x == 16 && y == 16) seedZ = z_curr;
+        }
+    }
+
+    int seedIdx = seedZ + 16 * 32 + 16 * 1024;
+    out_seeds.push_back(static_cast<uint16_t>(seedIdx));
+}
+
+inline void generateSolidChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
+    densities.assign(32768, 255); // Сплошной монолитный куб
+    out_seeds.push_back(16 + 16 * 32 + 16 * 1024); // Один сид в самом центре
+}
+
+inline void generateEmptyChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
+    densities.assign(32768, 0); // Чистый воздух
+    // Сидов нет!
+}
+
+// ===========================================================================
+// БАЗОВАЯ ФИКСТУРА (Универсальная основа для всех тестов)
+// ===========================================================================
+
+class VoxelCodecTestBase : public ::testing::Test {
+protected:
+    CudaManager* cuda = nullptr;
+
+    void SetUp() override {
+        cuda = new CudaManager();
+        ASSERT_TRUE(cuda->initialize()) << "Failed to initialize CUDA Manager";
+    }
+
+    void TearDown() override {
+        if (cuda) {
+            cuda->destroy();
+            delete cuda;
+            cuda = nullptr;
+        }
+    }
+
+    // --- GPU Memory Helpers ---
+    
+    CUdeviceptr allocAndCopy(const std::vector<uint8_t>& hostData) {
+        CUdeviceptr ptr;
+        cuMemAlloc(&ptr, hostData.size());
+        cuMemcpyHtoD(ptr, hostData.data(), hostData.size());
+        return ptr;
+    }
+
+    std::vector<uint8_t> downloadFromGpu(CUdeviceptr ptr, size_t sizeBytes) {
+        std::vector<uint8_t> hostData(sizeBytes);
+        cuMemcpyDtoH(hostData.data(), ptr, sizeBytes);
+        return hostData;
+    }
+    
+    // --- Validation Helper ---
+
+    // Сравнивает два массива вокселей и выводит красивые человекочитаемые координаты при ошибке
+    void expectVoxelsMatch(const std::vector<uint8_t>& expected, const std::vector<uint8_t>& actual, const std::string& name = "Data") {
+        ASSERT_EQ(expected.size(), actual.size()) << name << " size mismatch!";
+        size_t mismatchCount = 0;
+        
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (expected[i] != actual[i]) {
+                if (mismatchCount == 0) {
+                    int c = i / 32768;
+                    int rem = i % 32768;
+                    int z = rem % 32;
+                    int x = (rem / 32) % 32;
+                    int y = rem / 1024;
+                    std::cerr << "\n[ERROR] " << name << " Mismatch at Chunk " << c 
+                              << " (x:" << x << ", y:" << y << ", z:" << z << "). "
+                              << "Expected: " << (int)expected[i] 
+                              << ", Got: " << (int)actual[i] << "\n";
+                }
+                mismatchCount++;
+            }
+        }
+        EXPECT_EQ(mismatchCount, 0) << "Found " << mismatchCount << " mismatched voxels in " << name;
+    }
+};
+
+} // namespace test_utils

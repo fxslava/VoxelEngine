@@ -49,6 +49,8 @@ public:
 
     uint32_t getCompressedSizeBytes();
     void copyBitstreamToHost(void* h_destArray, uint32_t bufferSizeBytes);
+
+    CUdeviceptr getBitstreamBufferPtr() const { return d_bitstreamBuffer; }
 };
 
 } // namespace compute

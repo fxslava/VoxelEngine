@@ -1,7 +1,8 @@
 ﻿#include <gtest/gtest.h>
 #include "compute/cudaManager.h"
 #include "compute/cuda/voxelEncoder.h"
-#include "cpu_voxel_encoder.h" // Убедись, что тут лежит НОВАЯ SWAR-версия с сидами!
+#include "compute/cuda/voxelDecoder.h"
+#include "cpu_voxel_encoder.h"
 #include "cpu_voxel_decoder.h"
 #include "core/logger.h"
 #include <vector>
@@ -408,4 +409,99 @@ TEST_F(VoxelCompressionTest, LosslessReconstruction) {
     }
 
     cuMemFree(d_densities);
+}
+
+// ===========================================================================
+// ТЕСТ: ИЗОЛИРОВАННЫЙ GPU ДЕКОДЕР (CPU Encode -> GPU Decode)
+// ===========================================================================
+TEST_F(VoxelCompressionTest, GpuDecoderHeightmapReconstruction) {
+    const uint32_t CHUNKS_X = 2;
+    const uint32_t CHUNKS_Y = 2;
+    const uint32_t CHUNK_COUNT = CHUNKS_X * CHUNKS_Y;
+    const size_t TOTAL_VOXELS = CHUNK_COUNT * 32768;
+
+    std::vector<uint8_t> original_densities(TOTAL_VOXELS, 0);
+    std::vector<std::vector<uint16_t>> all_seeds(CHUNK_COUNT);
+
+    // 1. Генерируем оригинальную поверхность (Heightmap Manifold)
+    uint32_t currentChunk = 0;
+    for (uint32_t cy = 0; cy < CHUNKS_Y; ++cy) {
+        for (uint32_t cx = 0; cx < CHUNKS_X; ++cx) {
+            std::vector<uint8_t> chunkDensities;
+            generateHeightmapChunk(cx, cy, chunkDensities, all_seeds[currentChunk]);
+            std::copy(chunkDensities.begin(), chunkDensities.end(), 
+                      original_densities.begin() + currentChunk * 32768);
+            currentChunk++;
+        }
+    }
+
+    // 2. ИЗОЛЯЦИЯ: Сжимаем на CPU (Создаем 100% корректный эталонный бинарник)
+    std::vector<uint8_t> bitstream;
+    compute::cpu::CpuVoxelEncoder::compressBatch(original_densities, all_seeds, CHUNK_COUNT, bitstream);
+    ASSERT_GT(bitstream.size(), sizeof(compute::VoxelBitstreamHeader)) << "CPU Encoder failed to generate valid bitstream!";
+
+    // 3. РЕФЕРЕНС: Распаковываем на CPU (Для тройной проверки)
+    std::vector<uint8_t> cpu_reconstructed;
+    compute::cpu::CpuVoxelDecoder::decompressBatch(bitstream, CHUNK_COUNT, cpu_reconstructed);
+
+    // 4. ТЕСТИРУЕМЫЙ КОД: Распаковываем на GPU
+    compute::VoxelDecoder gpuDecoder;
+    ASSERT_TRUE(gpuDecoder.initialize(cuda)) << "Failed to initialize GPU Decoder!";
+
+    CUdeviceptr d_bitstream = 0;
+    CUdeviceptr d_outDensities = 0;
+
+    // Выделяем память и копируем эталонный бинарник на GPU
+    CUDA_CHECK(cuMemAlloc(&d_bitstream, bitstream.size()));
+    CUDA_CHECK(cuMemcpyHtoD(d_bitstream, bitstream.data(), bitstream.size()));
+
+    // Выделяем память под результат (обязательно зачищаем нулями, чтобы не было мусора!)
+    CUDA_CHECK(cuMemAlloc(&d_outDensities, TOTAL_VOXELS));
+    CUDA_CHECK(cuMemsetD8(d_outDensities, 0, TOTAL_VOXELS)); 
+
+    // Запускаем GPU Декодер
+    gpuDecoder.decodeBatchAsync(d_bitstream, d_outDensities, CHUNK_COUNT);
+    cuStreamSynchronize(cuda->getMainStream()); // Ждем завершения ядра
+
+    // Скачиваем результат с видеокарты
+    std::vector<uint8_t> gpu_reconstructed(TOTAL_VOXELS, 0);
+    CUDA_CHECK(cuMemcpyDtoH(gpu_reconstructed.data(), d_outDensities, TOTAL_VOXELS));
+
+    // 5. ВАЛИДАЦИЯ (Оригинал vs CPU Decoder vs GPU Decoder)
+    ASSERT_EQ(original_densities.size(), gpu_reconstructed.size());
+
+    size_t cpuMismatchCount = 0;
+    size_t gpuMismatchCount = 0;
+
+    for (size_t i = 0; i < TOTAL_VOXELS; ++i) {
+        if (original_densities[i] != cpu_reconstructed[i]) cpuMismatchCount++;
+        
+        if (original_densities[i] != gpu_reconstructed[i]) {
+            if (gpuMismatchCount == 0) {
+                // Логируем только первую ошибку, чтобы не засорять консоль
+                int c = i / 32768;
+                int rem = i % 32768;
+                int z = rem % 32;
+                int x = (rem / 32) % 32;
+                int y = rem / 1024;
+                std::cout << "[ERROR] GPU Mismatch at Chunk " << c 
+                          << " (x:" << x << ", y:" << y << ", z:" << z << "). "
+                          << "Expected: " << (int)original_densities[i] 
+                          << ", Got: " << (int)gpu_reconstructed[i] << std::endl;
+            }
+            gpuMismatchCount++;
+        }
+    }
+
+    EXPECT_EQ(cpuMismatchCount, 0) << "CPU Decoder failed! The reference is broken.";
+    EXPECT_EQ(gpuMismatchCount, 0) << "GPU Decoder failed to match the original data!";
+
+    if (gpuMismatchCount == 0 && cpuMismatchCount == 0) {
+        std::cout << "[INFO] SUCCESS! GPU Decoder perfectly matched both the Original Data and the CPU Decoder." << std::endl;
+    }
+
+    // Очистка памяти
+    cuMemFree(d_bitstream);
+    cuMemFree(d_outDensities);
+    gpuDecoder.destroy();
 }

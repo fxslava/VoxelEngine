@@ -115,10 +115,6 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/mcContracts.h
     src/compute/svo/voxelRenderManager.h src/compute/svo/voxelRenderManager.cpp
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
-    #src/compute/svo/voxelCompressorContracts.h
-    #src/compute/svo/voxelBlockCompressor.h src/compute/svo/voxelBlockCompressor.cpp
-    #src/compute/svo/lossless8BitCodec.h src/compute/svo/lossless8BitCodec.cpp
-    #src/compute/graph/nodes/VoxelizationNode.h
 )
 
 set(SOURCE_COMPUTE_CUDA
@@ -126,6 +122,7 @@ set(SOURCE_COMPUTE_CUDA
     src/compute/cuda/cudaAlgorithm.h
     src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
     src/compute/cuda/voxelEncoder.h src/compute/cuda/voxelEncoder.cpp
+    src/compute/cuda/voxelDecoder.h src/compute/cuda/voxelDecoder.cpp
 )
 
 set(SOURCE_COMPUTE_DEBUG

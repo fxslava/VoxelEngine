@@ -28,8 +28,8 @@ namespace compute {
                       (errName ? errName : "Unknown"), 
                       (errStr ? errStr : "No description"), 
                       file, line, call);
-            
-            // throw std::runtime_error("CUDA Critical Error");
+
+            //throw std::runtime_error("CUDA Critical Error");
         }
     }
 

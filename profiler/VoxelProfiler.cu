@@ -1,0 +1,243 @@
+﻿#include <iostream>
+#include <vector>
+#include <iomanip>
+#include <fstream>
+#include <string>
+
+#include <cuda_runtime.h>
+
+#include "compute/cudaManager.h"
+#include "compute/cuda/voxelEncoder.h"
+#include "compute/cuda/voxelDecoder.h"
+#include "topology_generators.h" // Наши генераторы без зависимости от GTest!
+
+#include <nvcomp/lz4.hpp>
+
+using namespace compute;
+
+struct BenchmarkResult {
+    std::string topology;
+    uint32_t chunks;
+    size_t voxels;
+    float rawSizeMB;
+    
+    // CA Codec (Твой алгоритм)
+    float compressedSizeMB;
+    float ratio;
+    float encodeTimeMs;
+    float encodeBandwidth;
+    float decodeTimeMs;
+    float decodeBandwidth;
+    
+    // nvCOMP (Конкурент)
+    float nvcomp_SizeMB;
+    float nvcomp_Ratio;
+    float nvcomp_EncTimeMs;
+    float nvcomp_EncBandwidth;
+    float nvcomp_DecTimeMs;
+    float nvcomp_DecBandwidth;
+};
+
+// Функция для замера времени (возвращает миллисекунды)
+float measureExecutionTime(CudaManager* cuda, std::function<void()> launchKernel, int iterations = 20) {
+    CUevent start, stop;
+    cuEventCreate(&start, CU_EVENT_DEFAULT);
+    cuEventCreate(&stop, CU_EVENT_DEFAULT);
+
+    cuEventRecord(start, cuda->getMainStream());
+    for (int i = 0; i < iterations; ++i) {
+        launchKernel();
+    }
+    cuEventRecord(stop, cuda->getMainStream());
+    cuStreamSynchronize(cuda->getMainStream());
+
+    float ms = 0;
+    cuEventElapsedTime(&ms, start, stop);
+
+    cuEventDestroy(start);
+    cuEventDestroy(stop);
+
+    return ms / iterations;
+}
+
+int main() {
+    core::Logger::init();
+
+    std::cout << "=========================================================\n";
+    std::cout << "         VOXEL CODEC R&D PROFILER (Release Mode)         \n";
+    std::cout << "=========================================================\n\n";
+
+    CudaManager cuda;
+    if (!cuda.initialize()) {
+        std::cerr << "Failed to initialize CUDA!" << std::endl;
+        return -1;
+    }
+
+    // Параметры для исследования (от 1 чанка до ~134 млн вокселей)
+    std::vector<uint32_t> batchSizes = { 1, 16, 64, 256, 1024, 4096 };
+    std::vector<std::string> topologies = { "Heightmap", "Complex (Sphere+Island)" };
+
+    std::vector<BenchmarkResult> allResults;
+
+    for (const auto& topoName : topologies) {
+        std::cout << "\n>>> Sweeping Topology: " << topoName << " <<<\n";
+
+        for (uint32_t chunks : batchSizes) {
+            size_t totalVoxels = chunks * 32768ull;
+            float rawSizeMB = totalVoxels / (1024.0f * 1024.0f);
+
+            std::vector<uint8_t> h_densities(totalVoxels, 0);
+            std::vector<std::vector<uint16_t>> h_seeds(chunks);
+
+            // Генерация данных
+            for (uint32_t c = 0; c < chunks; ++c) {
+                std::vector<uint8_t> chunkData;
+                if (topoName == "Heightmap") {
+                    // Используем координаты c%64, c/64 для разнообразия
+                    test_utils::generateHeightmapChunk(c % 64, c / 64, chunkData, h_seeds[c]); 
+                } else {
+	                test_utils::generateComplexTopologyChunk(chunkData, h_seeds[c]);
+                }
+                std::copy(chunkData.begin(), chunkData.end(), h_densities.begin() + c * 32768);
+            }
+
+            // Инициализация кодеков
+            VoxelEncoder encoder;
+            VoxelDecoder decoder;
+            encoder.initialize(&cuda, chunks);
+            decoder.initialize(&cuda);
+
+            CUdeviceptr d_densities;
+            cuMemAlloc(&d_densities, totalVoxels);
+            encoder.uploadDensitiesAsync(d_densities, h_densities.data(), totalVoxels);
+            encoder.uploadDataForTest(d_densities, h_seeds, chunks);
+
+            // --- 1. ПРОФИЛИРОВАНИЕ ЭНКОДЕРА ---
+            encoder.executeKernelsForTest(d_densities, chunks, 0); // Warmup
+            cuStreamSynchronize(cuda.getMainStream());
+
+            float encTime = measureExecutionTime(&cuda, [&]() {
+                encoder.executeKernelsForTest(d_densities, chunks, 0);
+            });
+
+            uint32_t compBytes = encoder.getCompressedSizeBytes();
+            float compMB = compBytes / (1024.0f * 1024.0f);
+            float ratio = (float)totalVoxels / compBytes;
+            float encGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (encTime / 1000.0f);
+
+            // --- 2. ПРОФИЛИРОВАНИЕ ДЕКОДЕРА ---
+            CUdeviceptr d_bitstream = encoder.getBitstreamBufferPtr();
+            CUdeviceptr d_outDensities;
+            cuMemAlloc(&d_outDensities, totalVoxels);
+            cuMemsetD8(d_outDensities, 0, totalVoxels);
+
+            decoder.decodeBatchAsync(d_bitstream, d_outDensities, chunks); // Warmup
+            cuStreamSynchronize(cuda.getMainStream());
+
+            float decTime = measureExecutionTime(&cuda, [&]() {
+                decoder.decodeBatchAsync(d_bitstream, d_outDensities, chunks);
+            }, 50); // Декодер быстрый, делаем больше итераций
+
+            float decGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (decTime / 1000.0f);
+
+            // =======================================================================
+			// 3. ПРОФИЛИРОВАНИЕ КОНКУРЕНТА (NVIDIA nvCOMP GPU LZ4)
+			// =======================================================================
+			std::cout << "  [Benchmarking nvCOMP GPU LZ4...]\n";
+
+			// 1. Инициализируем менеджер LZ4 
+			// (передаем стандартный размер чанка для LZ4 - 64 КБ)
+			nvcomp::LZ4Manager nvcomp_manager(65536);
+
+			// 2. Спрашиваем у nvCOMP, сколько памяти ему нужно
+			nvcomp::CompressionConfig comp_config = nvcomp_manager.configure_compression(totalVoxels);
+			CUdeviceptr d_nvcomp_compressed;
+			cuMemAlloc(&d_nvcomp_compressed, comp_config.max_compressed_buffer_size);
+
+			// --- Замер времени СЖАТИЯ (Encode) ---
+			float nvcomp_enc_time = measureExecutionTime(&cuda, [&]() {
+			    // Сигнатура: compress(const uint8_t* in, uint8_t* out, config)
+			    nvcomp_manager.compress(
+			        reinterpret_cast<const uint8_t*>(d_densities),        
+			        reinterpret_cast<uint8_t*>(d_nvcomp_compressed),      
+			        comp_config
+			    );
+			});
+
+			// --- ПОЛУЧЕНИЕ РАЗМЕРА ---
+			// В новом API функция возвращает размер напрямую! Больше никаких cuMemcpyDtoH
+			size_t h_nvcomp_actual_size = nvcomp_manager.get_compressed_output_size(
+			    reinterpret_cast<uint8_t*>(d_nvcomp_compressed)
+			);
+
+			// --- Подготовка к РАСПАКОВКЕ ---
+			nvcomp::DecompressionConfig decomp_config = nvcomp_manager.configure_decompression(
+			    reinterpret_cast<const uint8_t*>(d_nvcomp_compressed)
+			);
+			CUdeviceptr d_nvcomp_decompressed;
+			cuMemAlloc(&d_nvcomp_decompressed, decomp_config.decomp_data_size);
+
+			// --- Замер времени РАСПАКОВКИ (Decode) ---
+			float nvcomp_dec_time = measureExecutionTime(&cuda, [&]() {
+			    // ВНИМАНИЕ: Порядок аргументов изменился (OUT, IN, CONFIG)
+			    nvcomp_manager.decompress(
+			        reinterpret_cast<uint8_t*>(d_nvcomp_decompressed),    // OUT
+			        reinterpret_cast<const uint8_t*>(d_nvcomp_compressed), // IN
+			        decomp_config                                         // CONFIG
+			    );
+			});
+
+			// Метрики nvCOMP
+			float nvcomp_compMB = h_nvcomp_actual_size / (1024.0f * 1024.0f);
+			float nvcomp_ratio = (float)totalVoxels / h_nvcomp_actual_size;
+			float nvcomp_encGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (nvcomp_enc_time / 1000.0f);
+			float nvcomp_decGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (nvcomp_dec_time / 1000.0f);
+
+			// Очистка памяти
+			cuMemFree(d_nvcomp_compressed);
+			cuMemFree(d_nvcomp_decompressed);
+
+            // --- СОХРАНЯЕМ РЕЗУЛЬТАТ В ВЕКТОР ---
+		    allResults.push_back({ 
+		        topoName, chunks, totalVoxels, rawSizeMB, 
+		        // Твои метрики
+		        compMB, ratio, encTime, encGBs, decTime, decGBs,
+		        // Метрики nvCOMP
+		        nvcomp_compMB, nvcomp_ratio, nvcomp_enc_time, nvcomp_encGBs, nvcomp_dec_time, nvcomp_decGBs
+		    });
+
+            std::cout << std::fixed << std::setprecision(2);
+            std::cout << "  Chunks: " << std::setw(5) << chunks 
+                      << " | Ratio: " << std::setw(5) << ratio << "x"
+                      << " | Enc: " << std::setw(5) << encTime << " ms (" << std::setw(5) << encGBs << " GB/s)"
+                      << " | Dec: " << std::setw(5) << decTime << " ms (" << std::setw(5) << decGBs << " GB/s)\n";
+            std::cout << std::fixed << std::setprecision(2);
+			std::cout << "  Chunks: " << std::setw(5) << chunks << " (" << rawSizeMB << " MB)\n"
+			          << "    [Your CA Codec] Size: " << std::setw(6) << compMB << " MB | Ratio: " << std::setw(6) << ratio << "x | Enc: " << std::setw(5) << encTime << " ms | Dec: " << std::setw(5) << decTime << " ms (" << decGBs << " GB/s)\n"
+			          << "    [nvCOMP LZ4  ] Size: " << std::setw(6) << nvcomp_compMB << " MB | Ratio: " << std::setw(6) << nvcomp_ratio << "x | Enc: " << std::setw(5) << nvcomp_enc_time << " ms | Dec: " << std::setw(5) << nvcomp_dec_time << " ms (" << nvcomp_decGBs << " GB/s)\n\n";
+
+            cuMemFree(d_densities);
+            cuMemFree(d_outDensities);
+            encoder.destroy();
+            decoder.destroy();
+        }
+    }
+
+    // --- ЭКСПОРТ В CSV ---
+    std::ofstream csv("benchmark_results.csv");
+    csv << "Topology,Chunks,Voxels,RawSize_MB,"
+        << "CA_Compressed_MB,CA_Ratio,CA_EncTime_ms,CA_EncBW_GBs,CA_DecTime_ms,CA_DecBW_GBs,"
+        << "LZ4_Compressed_MB,LZ4_Ratio,LZ4_EncTime_ms,LZ4_EncBW_GBs,LZ4_DecTime_ms,LZ4_DecBW_GBs\n";
+        
+    for (const auto& res : allResults) {
+        csv << res.topology << "," << res.chunks << "," << res.voxels << "," << res.rawSizeMB << ","
+            << res.compressedSizeMB << "," << res.ratio << "," << res.encodeTimeMs << "," << res.encodeBandwidth << ","
+            << res.decodeTimeMs << "," << res.decodeBandwidth << ","
+            << res.nvcomp_SizeMB << "," << res.nvcomp_Ratio << "," << res.nvcomp_EncTimeMs << "," << res.nvcomp_EncBandwidth << ","
+            << res.nvcomp_DecTimeMs << "," << res.nvcomp_DecBandwidth << "\n";
+    }
+    csv.close();
+
+    std::cout << "\n[INFO] Profiling complete! Results saved to 'benchmark_results.csv'.\n";
+    return 0;
+}

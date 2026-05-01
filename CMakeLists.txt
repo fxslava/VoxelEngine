@@ -65,18 +65,26 @@ if(ENABLE_PROFILING)
 endif()
 
 if(MSVC)
-    target_compile_options(EngineCore PUBLIC /W4)
+    # Прячем /W4 от CUDA, отдаем только C++
+    target_compile_options(EngineCore PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/W4>)
     target_compile_definitions(EngineCore PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX __CUDACC__)
     set_target_properties(EngineCore PROPERTIES VS_GLOBAL_IncludePath "${CUDAToolkit_INCLUDE_DIRS};$(IncludePath)")
 
     target_link_options(EngineCore PUBLIC /DELAYLOAD:nvcuda.dll)
 
-    target_compile_options(EngineCore PUBLIC $<$<CONFIG:Release>:/O2 /Zi /Zo>)
+    # Release флаги: объединяем /O2 /Zi /Zo и прячем их от CUDA
+    target_compile_options(EngineCore PUBLIC $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/O2 /Zi /Zo>)
     target_link_options(EngineCore PUBLIC $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
 
-    target_compile_options(EngineCore PUBLIC $<$<CONFIG:Retail>:/O2 /GL /Gw /GS->)
+    # Retail флаги: тоже прячем от CUDA
+    target_compile_options(EngineCore PUBLIC $<$<AND:$<CONFIG:Retail>,$<COMPILE_LANGUAGE:CXX>>:/O2 /GL /Gw /GS->)
     target_compile_definitions(EngineCore PUBLIC $<$<CONFIG:Retail>:NDEBUG RETAIL_BUILD>)
     target_link_options(EngineCore PUBLIC $<$<CONFIG:Retail>:/LTCG /OPT:REF /OPT:ICF>)
+
+    target_compile_definitions(EngineCore PUBLIC 
+    FMT_CONSTEVAL=constexpr 
+    FMT_USE_NONTYPE_TEMPLATE_PARAMETERS=0
+)
 endif()
 
 # Восстанавливаем папочки для Visual Studio
@@ -112,3 +120,12 @@ add_dependencies(CudaAlgoTests CompileKernels)
 setup_runtime_environment(CudaAlgoTests) # Деплоим те же ресурсы для тестов
 
 add_test(NAME CudaAlgorithms COMMAND CudaAlgoTests)
+
+# ==============================================================================
+# ПРОФАЙЛЕРЫ И БЕНЧМАРКИ
+# ==============================================================================
+# Задаем путь к nvcomp до вызова поддиректории, чтобы find_package внутри сработал
+set(nvcomp_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/nvcomp/lib/cmake/nvcomp")
+
+# Подключаем изолированную папку
+add_subdirectory(profiler)

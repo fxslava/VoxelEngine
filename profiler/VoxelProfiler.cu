@@ -36,6 +36,14 @@ struct BenchmarkResult {
     float nvcomp_EncBandwidth;
     float nvcomp_DecTimeMs;
     float nvcomp_DecBandwidth;
+
+    // Cascade (CA + LZ4)
+    float cascade_SizeMB;
+    float cascade_Ratio;
+    float cascade_EncTimeMs;
+    float cascade_EncBandwidth;
+    float cascade_DecTimeMs;
+    float cascade_DecBandwidth;
 };
 
 // Функция для замера времени (возвращает миллисекунды)
@@ -165,7 +173,6 @@ int main() {
 			});
 
 			// --- ПОЛУЧЕНИЕ РАЗМЕРА ---
-			// В новом API функция возвращает размер напрямую! Больше никаких cuMemcpyDtoH
 			size_t h_nvcomp_actual_size = nvcomp_manager.get_compressed_output_size(
 			    reinterpret_cast<uint8_t*>(d_nvcomp_compressed)
 			);
@@ -179,7 +186,7 @@ int main() {
 
 			// --- Замер времени РАСПАКОВКИ (Decode) ---
 			float nvcomp_dec_time = measureExecutionTime(&cuda, [&]() {
-			    // ВНИМАНИЕ: Порядок аргументов изменился (OUT, IN, CONFIG)
+			    // ВНИМАНИЕ: Порядок аргументов (OUT, IN, CONFIG)
 			    nvcomp_manager.decompress(
 			        reinterpret_cast<uint8_t*>(d_nvcomp_decompressed),    // OUT
 			        reinterpret_cast<const uint8_t*>(d_nvcomp_compressed), // IN
@@ -193,29 +200,77 @@ int main() {
 			float nvcomp_encGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (nvcomp_enc_time / 1000.0f);
 			float nvcomp_decGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (nvcomp_dec_time / 1000.0f);
 
-			// Очистка памяти
-			cuMemFree(d_nvcomp_compressed);
-			cuMemFree(d_nvcomp_decompressed);
+
+            // =======================================================================
+            // 4. ЭКСПЕРИМЕНТ: КАСКАДНОЕ СЖАТИЕ (CA Codec -> nvCOMP LZ4)
+            // =======================================================================
+            std::cout << "  [Benchmarking Cascade: CA Codec -> LZ4...]\n";
+
+            // Настраиваем LZ4 для сжатия УЖЕ СЖАТОГО твоего буфера (d_bitstream)
+            nvcomp::CompressionConfig cascade_comp_config = nvcomp_manager.configure_compression(compBytes);
+            CUdeviceptr d_cascade_compressed;
+            cuMemAlloc(&d_cascade_compressed, cascade_comp_config.max_compressed_buffer_size);
+
+            // --- Замер времени СЖАТИЯ (LZ4 поверх CA) ---
+            float cascade_lz4_enc_time = measureExecutionTime(&cuda, [&]() {
+                nvcomp_manager.compress(
+                    reinterpret_cast<const uint8_t*>(d_bitstream), // Читаем напрямую из твоего энкодера
+                    reinterpret_cast<uint8_t*>(d_cascade_compressed),
+                    cascade_comp_config
+                );
+            });
+
+            size_t h_cascade_actual_size = nvcomp_manager.get_compressed_output_size(
+                reinterpret_cast<uint8_t*>(d_cascade_compressed)
+            );
+
+            // --- Подготовка к РАСПАКОВКЕ (LZ4 -> CA буфер) ---
+            nvcomp::DecompressionConfig cascade_decomp_config = nvcomp_manager.configure_decompression(
+                reinterpret_cast<const uint8_t*>(d_cascade_compressed)
+            );
+            CUdeviceptr d_cascade_decompressed;
+            cuMemAlloc(&d_cascade_decompressed, cascade_decomp_config.decomp_data_size);
+
+            // --- Замер времени РАСПАКОВКИ первого каскада ---
+            float cascade_lz4_dec_time = measureExecutionTime(&cuda, [&]() {
+                nvcomp_manager.decompress(
+                    reinterpret_cast<uint8_t*>(d_cascade_decompressed),
+                    reinterpret_cast<const uint8_t*>(d_cascade_compressed),
+                    cascade_decomp_config
+                );
+            });
+
+            float cascade_compMB = h_cascade_actual_size / (1024.0f * 1024.0f);
+            float cascade_ratio = (float)totalVoxels / h_cascade_actual_size;
+            
+            // Суммарное время = Время твоего CA + Время LZ4
+            float cascade_total_enc_time = encTime + cascade_lz4_enc_time;
+            float cascade_total_dec_time = decTime + cascade_lz4_dec_time;
+            
+            // Эффективная пропускная способность каскада относительно ИСХОДНОГО размера
+            float cascade_encGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (cascade_total_enc_time / 1000.0f);
+            float cascade_decGBs = (totalVoxels / (1024.0f * 1024.0f * 1024.0f)) / (cascade_total_dec_time / 1000.0f);
+
 
             // --- СОХРАНЯЕМ РЕЗУЛЬТАТ В ВЕКТОР ---
 		    allResults.push_back({ 
 		        topoName, chunks, totalVoxels, rawSizeMB, 
-		        // Твои метрики
 		        compMB, ratio, encTime, encGBs, decTime, decGBs,
-		        // Метрики nvCOMP
-		        nvcomp_compMB, nvcomp_ratio, nvcomp_enc_time, nvcomp_encGBs, nvcomp_dec_time, nvcomp_decGBs
+		        nvcomp_compMB, nvcomp_ratio, nvcomp_enc_time, nvcomp_encGBs, nvcomp_dec_time, nvcomp_decGBs,
+                cascade_compMB, cascade_ratio, cascade_total_enc_time, cascade_encGBs, cascade_total_dec_time, cascade_decGBs
 		    });
 
             std::cout << std::fixed << std::setprecision(2);
-            std::cout << "  Chunks: " << std::setw(5) << chunks 
-                      << " | Ratio: " << std::setw(5) << ratio << "x"
-                      << " | Enc: " << std::setw(5) << encTime << " ms (" << std::setw(5) << encGBs << " GB/s)"
-                      << " | Dec: " << std::setw(5) << decTime << " ms (" << std::setw(5) << decGBs << " GB/s)\n";
-            std::cout << std::fixed << std::setprecision(2);
 			std::cout << "  Chunks: " << std::setw(5) << chunks << " (" << rawSizeMB << " MB)\n"
-			          << "    [Your CA Codec] Size: " << std::setw(6) << compMB << " MB | Ratio: " << std::setw(6) << ratio << "x | Enc: " << std::setw(5) << encTime << " ms | Dec: " << std::setw(5) << decTime << " ms (" << decGBs << " GB/s)\n"
-			          << "    [nvCOMP LZ4  ] Size: " << std::setw(6) << nvcomp_compMB << " MB | Ratio: " << std::setw(6) << nvcomp_ratio << "x | Enc: " << std::setw(5) << nvcomp_enc_time << " ms | Dec: " << std::setw(5) << nvcomp_dec_time << " ms (" << nvcomp_decGBs << " GB/s)\n\n";
+			          << "    [CA Codec    ] Size: " << std::setw(6) << compMB << " MB | Ratio: " << std::setw(6) << ratio << "x | Enc: " << std::setw(5) << encTime << " ms | Dec: " << std::setw(5) << decTime << " ms (" << decGBs << " GB/s)\n"
+			          << "    [nvCOMP LZ4  ] Size: " << std::setw(6) << nvcomp_compMB << " MB | Ratio: " << std::setw(6) << nvcomp_ratio << "x | Enc: " << std::setw(5) << nvcomp_enc_time << " ms | Dec: " << std::setw(5) << nvcomp_dec_time << " ms (" << nvcomp_decGBs << " GB/s)\n"
+                      << "    [Cascade Dual] Size: " << std::setw(6) << cascade_compMB << " MB | Ratio: " << std::setw(6) << cascade_ratio << "x | Enc: " << std::setw(5) << cascade_total_enc_time << " ms | Dec: " << std::setw(5) << cascade_total_dec_time << " ms (" << cascade_decGBs << " GB/s)\n\n";
 
+			// Очистка памяти
+			cuMemFree(d_nvcomp_compressed);
+			cuMemFree(d_nvcomp_decompressed);
+            cuMemFree(d_cascade_compressed);
+            cuMemFree(d_cascade_decompressed);
             cuMemFree(d_densities);
             cuMemFree(d_outDensities);
             encoder.destroy();
@@ -227,14 +282,17 @@ int main() {
     std::ofstream csv("benchmark_results.csv");
     csv << "Topology,Chunks,Voxels,RawSize_MB,"
         << "CA_Compressed_MB,CA_Ratio,CA_EncTime_ms,CA_EncBW_GBs,CA_DecTime_ms,CA_DecBW_GBs,"
-        << "LZ4_Compressed_MB,LZ4_Ratio,LZ4_EncTime_ms,LZ4_EncBW_GBs,LZ4_DecTime_ms,LZ4_DecBW_GBs\n";
+        << "LZ4_Compressed_MB,LZ4_Ratio,LZ4_EncTime_ms,LZ4_EncBW_GBs,LZ4_DecTime_ms,LZ4_DecBW_GBs,"
+        << "Cascade_Compressed_MB,Cascade_Ratio,Cascade_EncTime_ms,Cascade_EncBW_GBs,Cascade_DecTime_ms,Cascade_DecBW_GBs\n";
         
     for (const auto& res : allResults) {
         csv << res.topology << "," << res.chunks << "," << res.voxels << "," << res.rawSizeMB << ","
             << res.compressedSizeMB << "," << res.ratio << "," << res.encodeTimeMs << "," << res.encodeBandwidth << ","
             << res.decodeTimeMs << "," << res.decodeBandwidth << ","
             << res.nvcomp_SizeMB << "," << res.nvcomp_Ratio << "," << res.nvcomp_EncTimeMs << "," << res.nvcomp_EncBandwidth << ","
-            << res.nvcomp_DecTimeMs << "," << res.nvcomp_DecBandwidth << "\n";
+            << res.nvcomp_DecTimeMs << "," << res.nvcomp_DecBandwidth << ","
+            << res.cascade_SizeMB << "," << res.cascade_Ratio << "," << res.cascade_EncTimeMs << "," << res.cascade_EncBandwidth << ","
+            << res.cascade_DecTimeMs << "," << res.cascade_DecBandwidth << "\n";
     }
     csv.close();
 

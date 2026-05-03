@@ -362,6 +362,97 @@ extern "C" __global__ void pack_bitstream_kernel(
 }
 
 // ===========================================================================
+// ХЕЛПЕР: Считаем суммарный размер каждого чанка
+// Сетка: Grid((chunkCount + 255) / 256), Block(256)
+// ===========================================================================
+extern "C" __global__ void compute_chunk_sizes_kernel(
+    const unsigned int* in_seed_counts,
+    const unsigned int* in_payload_counts,
+    unsigned int* out_chunk_sizes,
+    unsigned int chunkCount)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (i < chunkCount) {
+        out_chunk_sizes[i] = in_seed_counts[i] + in_payload_counts[i];
+    } else if (i == chunkCount) {
+        // [МАГИЯ СКАНА] Добавляем 0 в конец массива. 
+        // Алгоритм Exclusive Scan положит сюда итоговую сумму всех элементов!
+        out_chunk_sizes[i] = 0; 
+    }
+}
+
+// ===========================================================================
+// ОПТИМИЗИРОВАННЫЙ УПАКОВЩИК (O(1) на блок)
+// Сетка: Grid(chunkCount), Block(256)
+// ===========================================================================
+extern "C" __global__ void pack_bitstream_kernel_optimized(
+    uint8_t* out_bitstream,
+    const uint16_t* in_seeds,
+    const unsigned int* in_seed_counts,
+    const unsigned int* in_seed_offsets,
+    const uint16_t* in_temp_payloads,
+    const unsigned int* in_payload_counts,
+    const unsigned int* in_global_offsets, // <- Результат работы твоего скана!
+    unsigned int chunkCount)
+{
+    int chunkIdx = blockIdx.x;
+    int tid = threadIdx.x;
+
+    uint32_t s_count = in_seed_counts[chunkIdx];
+    uint32_t p_count = in_payload_counts[chunkIdx];
+    
+    // Мгновенно получаем глобальное смещение за O(1)! 
+    // Никаких циклов и ожидания других блоков.
+    uint32_t global_offset = in_global_offsets[chunkIdx];
+
+    size_t headerSize = 16; 
+    size_t tocSize = chunkCount * 20; 
+
+    // Только 0-й поток нулевого блока пишет глобальный заголовок файла
+    if (chunkIdx == 0 && tid == 0) {
+        uint32_t* header = (uint32_t*)out_bitstream;
+        header[0] = chunkCount;
+        
+        // Забираем общий размер из самой последней ячейки массива оффсетов
+        uint32_t total_elements = in_global_offsets[chunkCount]; 
+        header[1] = headerSize + tocSize + (total_elements * sizeof(uint16_t));
+    }
+
+    // 0-й поток каждого блока пишет TOC (Table of Contents) для своего чанка
+    if (tid == 0) {
+        uint32_t* toc_ptr = (uint32_t*)(out_bitstream + headerSize + chunkIdx * 20);
+        toc_ptr[0] = chunkIdx; 
+        toc_ptr[1] = 0;        
+        toc_ptr[2] = 0;        
+        
+        uint32_t data_words_start = (headerSize + tocSize) / 2;
+        toc_ptr[3] = (data_words_start + global_offset) * 2; 
+        
+        uint16_t* toc_counts = (uint16_t*)(&toc_ptr[4]);
+        toc_counts[0] = s_count;
+        toc_counts[1] = p_count;
+    }
+
+    // Обязательный барьер, чтобы гарантировать, что заголовки записаны
+    __syncthreads(); 
+
+    // Пишем данные. 256 потоков коалесцированно (сплошным блоком) 
+    // перекидывают сиды и пейлоады из временных буферов в финальный битстрим.
+    uint16_t* final_data = (uint16_t*)(out_bitstream + headerSize + tocSize);
+    
+    uint32_t s_offset = in_seed_offsets[chunkIdx];
+    for (int i = tid; i < s_count; i += blockDim.x) {
+        final_data[global_offset + i] = in_seeds[s_offset + i];
+    }
+    
+    uint32_t p_src_base = chunkIdx * 32768;
+    for (int i = tid; i < p_count; i += blockDim.x) {
+        final_data[global_offset + s_count + i] = in_temp_payloads[p_src_base + i];
+    }
+}
+
+// ===========================================================================
 // МЕГАКЕРНЕЛ РАСПАКОВКИ (GPU Decoder)
 // Сетка: Grid(chunkCount), Block(256)
 // ===========================================================================

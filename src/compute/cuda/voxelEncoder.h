@@ -24,7 +24,8 @@ private:
     CUdeviceptr d_outPayloadCounts = 0;  // Количество пейлоадов на чанк
 
     // --- Буферы для компактизации ---
-    CUdeviceptr d_chunkDataOffsets = 0;  // Эксклюзивный скан (seeds + payloads)
+    CUdeviceptr d_chunkSizes = 0;
+    CUdeviceptr d_globalOffsets = 0;
     CUdeviceptr d_scanTempBuf = 0;       // Временный буфер для CUB Scan
     CUdeviceptr d_bitstreamBuffer = 0;   // Итоговый плотный бинарник
 

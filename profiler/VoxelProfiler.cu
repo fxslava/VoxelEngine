@@ -27,14 +27,16 @@ struct BenchmarkResult {
     
     // CA Codec
     float ca_SizeMB; float ca_Ratio; float ca_EncTimeMs; float ca_EncBW_GBs; float ca_DecTimeMs; float ca_DecBW_GBs;
-    // LZ4
+    
+    // Одиночные алгоритмы (Solo)
     float lz4_SizeMB; float lz4_Ratio; float lz4_EncTimeMs; float lz4_EncBW_GBs; float lz4_DecTimeMs; float lz4_DecBW_GBs;
-    // Snappy
     float snappy_SizeMB; float snappy_Ratio; float snappy_EncTimeMs; float snappy_EncBW_GBs; float snappy_DecTimeMs; float snappy_DecBW_GBs;
-    // Gdeflate
     float gdeflate_SizeMB; float gdeflate_Ratio; float gdeflate_EncTimeMs; float gdeflate_EncBW_GBs; float gdeflate_DecTimeMs; float gdeflate_DecBW_GBs;
-    // Cascade (CA + LZ4)
-    float cascade_SizeMB; float cascade_Ratio; float cascade_EncTimeMs; float cascade_EncBW_GBs; float cascade_DecTimeMs; float cascade_DecBW_GBs;
+    
+    // Каскады (CA + Algo)
+    float casc_lz4_SizeMB; float casc_lz4_Ratio; float casc_lz4_EncTimeMs; float casc_lz4_EncBW_GBs; float casc_lz4_DecTimeMs; float casc_lz4_DecBW_GBs;
+    float casc_snappy_SizeMB; float casc_snappy_Ratio; float casc_snappy_EncTimeMs; float casc_snappy_EncBW_GBs; float casc_snappy_DecTimeMs; float casc_snappy_DecBW_GBs;
+    float casc_gdeflate_SizeMB; float casc_gdeflate_Ratio; float casc_gdeflate_EncTimeMs; float casc_gdeflate_EncBW_GBs; float casc_gdeflate_DecTimeMs; float casc_gdeflate_DecBW_GBs;
 };
 
 float measureExecutionTime(CudaManager* cuda, std::function<void()> launchKernel, int iterations = 20) {
@@ -42,10 +44,21 @@ float measureExecutionTime(CudaManager* cuda, std::function<void()> launchKernel
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
+    // Гарантируем, что GPU свободен перед замером
+    cudaDeviceSynchronize();
+
     cuEventRecord(start, cuda->getMainStream());
     for (int i = 0; i < iterations; ++i) {
         launchKernel();
     }
+
+    // [КРОСС-СТРИМОВАЯ СИНХРОНИЗАЦИЯ]: nvCOMP использует Stream 0.
+    // Заставляем наш MainStream дождаться завершения Stream 0, прежде чем остановить таймер!
+    CUevent sync0;
+    cuEventCreate(&sync0, CU_EVENT_DISABLE_TIMING);
+    cuEventRecord(sync0, 0); // 0 - это Legacy Default Stream
+    cuStreamWaitEvent(cuda->getMainStream(), sync0, 0);
+
     cuEventRecord(stop, cuda->getMainStream());
     cuStreamSynchronize(cuda->getMainStream());
 
@@ -54,6 +67,7 @@ float measureExecutionTime(CudaManager* cuda, std::function<void()> launchKernel
 
     cuEventDestroy(start);
     cuEventDestroy(stop);
+    cuEventDestroy(sync0);
 
     return ms / iterations;
 }
@@ -62,7 +76,7 @@ int main() {
     core::Logger::init();
 
     std::cout << "=========================================================\n";
-    std::cout << "  VOXEL CODEC R&D PROFILER (CA vs LZ4 vs Snappy vs Gdeflate)\n";
+    std::cout << "  VOXEL CODEC R&D PROFILER (Cross-Stream Sync Edition)   \n";
     std::cout << "=========================================================\n\n";
 
     CudaManager cuda;
@@ -96,7 +110,7 @@ int main() {
             void* p = nullptr;
             cudaError_t err = cudaMallocFromPoolAsync(&p, size, hwDecompPool, cuda.getMainStream());
             if (err != cudaSuccess) throw std::runtime_error("cudaMallocFromPoolAsync failed");
-            cudaStreamSynchronize(cuda.getMainStream());
+            cudaStreamSynchronize(cuda.getMainStream()); 
             return reinterpret_cast<CUdeviceptr>(p);
         } else {
             CUdeviceptr p;
@@ -109,8 +123,8 @@ int main() {
         if (p == 0) return;
         if (hwDecompPool) {
             cudaFreeAsync(reinterpret_cast<void*>(p), cuda.getMainStream());
-            cudaStreamSynchronize(cuda.getMainStream());
         } else {
+            cudaDeviceSynchronize(); 
             cuMemFree(p);
         }
     };
@@ -150,6 +164,7 @@ int main() {
                 encoder.uploadDensitiesAsync(d_densities, h_densities.data(), totalVoxels);
                 encoder.uploadDataForTest(d_densities, h_seeds, chunks);
 
+                // --- 1. ПРОФИЛИРОВАНИЕ CA CODEC ---
                 encoder.executeKernelsForTest(d_densities, chunks, 0); 
                 cuStreamSynchronize(cuda.getMainStream());
 
@@ -160,7 +175,6 @@ int main() {
                 uint32_t compBytes = encoder.getCompressedSizeBytes();
                 float ca_compMB = compBytes / (1024.0f * 1024.0f);
                 float ca_ratio = (float)totalVoxels / compBytes;
-                // ИСПРАВЛЕННАЯ МАТЕМАТИКА: (MB / 1024) = GB
                 float ca_encGBs = (rawSizeMB / 1024.0f) / (ca_encTime / 1000.0f);
 
                 CUdeviceptr d_bitstream = encoder.getBitstreamBufferPtr();
@@ -187,14 +201,17 @@ int main() {
                           << " MB | Ratio: " << std::setw(6) << res.ca_Ratio << "x | Enc: " << std::setw(5) << res.ca_EncTimeMs 
                           << " ms | Dec: " << std::setw(5) << res.ca_DecTimeMs << " ms (" << res.ca_DecBW_GBs << " GB/s)\n";
 
-                auto runNvcompAlgo = [&](auto& manager, const std::string& name, float& sMB, float& r, float& eT, float& eBW, float& dT, float& dBW) {
+                // --- 2. УНИВЕРСАЛЬНАЯ ЛЯМБДА ДЛЯ SOLO ---
+                auto runNvcompSolo = [&](auto& manager, const std::string& name, float& sMB, float& r, float& eT, float& eBW, float& dT, float& dBW) {
                     nvcomp::CompressionConfig c_conf = manager.configure_compression(totalVoxels);
                     CUdeviceptr d_comp = allocBuffer(c_conf.max_compressed_buffer_size);
 
                     eT = measureExecutionTime(&cuda, [&](){
+                        // [FIX] Убрали четвертый аргумент, позволив nvCOMP использовать Stream 0
                         manager.compress(reinterpret_cast<const uint8_t*>(d_densities), reinterpret_cast<uint8_t*>(d_comp), c_conf);
                     });
 
+                    // Теперь measureExecutionTime честно дожидается Stream 0, и размеры будут точными
                     size_t out_sz = manager.get_compressed_output_size(reinterpret_cast<uint8_t*>(d_comp));
                     sMB = out_sz / (1024.0f * 1024.0f);
                     r = (float)totalVoxels / out_sz;
@@ -217,45 +234,57 @@ int main() {
                 };
 
                 nvcomp::LZ4Manager lz4_manager(65536);
-                runNvcompAlgo(lz4_manager, "LZ4", res.lz4_SizeMB, res.lz4_Ratio, res.lz4_EncTimeMs, res.lz4_EncBW_GBs, res.lz4_DecTimeMs, res.lz4_DecBW_GBs);
+                runNvcompSolo(lz4_manager, "LZ4 Solo", res.lz4_SizeMB, res.lz4_Ratio, res.lz4_EncTimeMs, res.lz4_EncBW_GBs, res.lz4_DecTimeMs, res.lz4_DecBW_GBs);
 
                 nvcomp::SnappyManager snappy_manager(65536);
-                runNvcompAlgo(snappy_manager, "Snappy", res.snappy_SizeMB, res.snappy_Ratio, res.snappy_EncTimeMs, res.snappy_EncBW_GBs, res.snappy_DecTimeMs, res.snappy_DecBW_GBs);
+                runNvcompSolo(snappy_manager, "Snappy Solo", res.snappy_SizeMB, res.snappy_Ratio, res.snappy_EncTimeMs, res.snappy_EncBW_GBs, res.snappy_DecTimeMs, res.snappy_DecBW_GBs);
 
                 nvcomp::GdeflateManager gdeflate_manager(65536);
-                runNvcompAlgo(gdeflate_manager, "Gdeflate", res.gdeflate_SizeMB, res.gdeflate_Ratio, res.gdeflate_EncTimeMs, res.gdeflate_EncBW_GBs, res.gdeflate_DecTimeMs, res.gdeflate_DecBW_GBs);
+                runNvcompSolo(gdeflate_manager, "Gdeflate Solo", res.gdeflate_SizeMB, res.gdeflate_Ratio, res.gdeflate_EncTimeMs, res.gdeflate_EncBW_GBs, res.gdeflate_DecTimeMs, res.gdeflate_DecBW_GBs);
 
+                // --- 3. УНИВЕРСАЛЬНАЯ ЛЯМБДА ДЛЯ КАСКАДОВ ---
+                auto runCascade = [&](auto& manager, const std::string& name, float& sMB, float& r, float& eT, float& eBW, float& dT, float& dBW) {
+                    size_t ca_sz = compBytes; 
+                    nvcomp::CompressionConfig c_conf = manager.configure_compression(ca_sz);
+                    CUdeviceptr d_comp = allocBuffer(c_conf.max_compressed_buffer_size);
 
-                // --- 3. КАСКАДНОЕ СЖАТИЕ (CA Codec -> LZ4) ---
-                size_t ca_sz = compBytes; 
-                nvcomp::CompressionConfig c_conf = lz4_manager.configure_compression(ca_sz);
-                CUdeviceptr d_cascade_comp = allocBuffer(c_conf.max_compressed_buffer_size);
+                    float casc_enc_t = measureExecutionTime(&cuda, [&](){
+                        manager.compress(reinterpret_cast<const uint8_t*>(d_bitstream), reinterpret_cast<uint8_t*>(d_comp), c_conf);
+                    });
 
-                float cascade_enc_t = measureExecutionTime(&cuda, [&]() {
-                    lz4_manager.compress(reinterpret_cast<const uint8_t*>(d_bitstream), reinterpret_cast<uint8_t*>(d_cascade_comp), c_conf);
-                });
+                    size_t out_sz = manager.get_compressed_output_size(reinterpret_cast<uint8_t*>(d_comp));
+                    sMB = out_sz / (1024.0f * 1024.0f);
+                    r = (float)totalVoxels / out_sz;
+                    eT = ca_encTime + casc_enc_t; 
+                    eBW = (rawSizeMB / 1024.0f) / (eT / 1000.0f);
 
-                size_t cascade_actual_sz = lz4_manager.get_compressed_output_size(reinterpret_cast<uint8_t*>(d_cascade_comp));
-                nvcomp::DecompressionConfig d_conf = lz4_manager.configure_decompression(reinterpret_cast<const uint8_t*>(d_cascade_comp));
-                CUdeviceptr d_cascade_decomp = allocBuffer(d_conf.decomp_data_size);
+                    nvcomp::DecompressionConfig d_conf = manager.configure_decompression(reinterpret_cast<const uint8_t*>(d_comp));
+                    CUdeviceptr d_decomp = allocBuffer(d_conf.decomp_data_size);
 
-                float cascade_dec_t = measureExecutionTime(&cuda, [&]() {
-                    lz4_manager.decompress(reinterpret_cast<uint8_t*>(d_cascade_decomp), reinterpret_cast<const uint8_t*>(d_cascade_comp), d_conf);
-                });
+                    float casc_dec_t = measureExecutionTime(&cuda, [&](){
+                        manager.decompress(reinterpret_cast<uint8_t*>(d_decomp), reinterpret_cast<const uint8_t*>(d_comp), d_conf);
+                    });
+                    
+                    dT = ca_decTime + casc_dec_t; 
+                    dBW = (rawSizeMB / 1024.0f) / (dT / 1000.0f);
 
-                res.cascade_SizeMB = cascade_actual_sz / (1024.0f * 1024.0f);
-                res.cascade_Ratio = (float)totalVoxels / cascade_actual_sz;
-                res.cascade_EncTimeMs = ca_encTime + cascade_enc_t;
-                res.cascade_DecTimeMs = ca_decTime + cascade_dec_t;
-                res.cascade_EncBW_GBs = (rawSizeMB / 1024.0f) / (res.cascade_EncTimeMs / 1000.0f);
-                res.cascade_DecBW_GBs = (rawSizeMB / 1024.0f) / (res.cascade_DecTimeMs / 1000.0f);
+                    std::cout << "    [" << std::setw(12) << name << "] Size: " << std::setw(6) << sMB 
+                              << " MB | Ratio: " << std::setw(6) << r << "x | Enc: " << std::setw(5) << eT 
+                              << " ms | Dec: " << std::setw(5) << dT << " ms (" << dBW << " GB/s)\n";
 
-                std::cout << "    [" << std::setw(12) << "Cascade(Dual)" << "] Size: " << std::setw(6) << res.cascade_SizeMB 
-                          << " MB | Ratio: " << std::setw(6) << res.cascade_Ratio << "x | Enc: " << std::setw(5) << res.cascade_EncTimeMs 
-                          << " ms | Dec: " << std::setw(5) << res.cascade_DecTimeMs << " ms (" << res.cascade_DecBW_GBs << " GB/s)\n\n";
+                    freeBuffer(d_comp);
+                    freeBuffer(d_decomp);
+                };
 
-                freeBuffer(d_cascade_comp);
-                freeBuffer(d_cascade_decomp);
+                std::cout << "    --------------------------------------------------------------------------------\n";
+                runCascade(lz4_manager, "CA->LZ4", res.casc_lz4_SizeMB, res.casc_lz4_Ratio, res.casc_lz4_EncTimeMs, res.casc_lz4_EncBW_GBs, res.casc_lz4_DecTimeMs, res.casc_lz4_DecBW_GBs);
+                runCascade(snappy_manager, "CA->Snappy", res.casc_snappy_SizeMB, res.casc_snappy_Ratio, res.casc_snappy_EncTimeMs, res.casc_snappy_EncBW_GBs, res.casc_snappy_DecTimeMs, res.casc_snappy_DecBW_GBs);
+                runCascade(gdeflate_manager, "CA->Gdeflate", res.casc_gdeflate_SizeMB, res.casc_gdeflate_Ratio, res.casc_gdeflate_EncTimeMs, res.casc_gdeflate_EncBW_GBs, res.casc_gdeflate_DecTimeMs, res.casc_gdeflate_DecBW_GBs);
+                std::cout << "\n";
+
+                // [БЕТОННАЯ СИНХРОНИЗАЦИЯ] Ждем завершения ВСЕХ стримов перед удалением памяти!
+                cudaDeviceSynchronize();
+
                 cuMemFree(d_densities);
                 cuMemFree(d_outDensities);
                 encoder.destroy();
@@ -263,7 +292,7 @@ int main() {
                 
                 allResults.push_back(res);
 
-                // Защита от OOM: принудительно возвращаем память пула системе
+                // Очищаем пул только когда GPU точно спит
                 if (hwDecompPool) {
                     size_t bytesToKeep = 0;
                     cudaMemPoolTrimTo(hwDecompPool, bytesToKeep);
@@ -274,6 +303,8 @@ int main() {
         std::cerr << "\n[CRITICAL RUNTIME ERROR]: " << e.what() << "\n";
     }
 
+    // [БЕТОННАЯ СИНХРОНИЗАЦИЯ 2] Перед разрушением пула
+    cudaDeviceSynchronize();
     if (hwDecompPool) cudaMemPoolDestroy(hwDecompPool);
 
     std::ofstream csv("benchmark_results.csv");
@@ -282,15 +313,21 @@ int main() {
         << "LZ4_SizeMB,LZ4_Ratio,LZ4_EncTime,LZ4_EncBW,LZ4_DecTime,LZ4_DecBW,"
         << "Snappy_SizeMB,Snappy_Ratio,Snappy_EncTime,Snappy_EncBW,Snappy_DecTime,Snappy_DecBW,"
         << "Gdeflate_SizeMB,Gdeflate_Ratio,Gdeflate_EncTime,Gdeflate_EncBW,Gdeflate_DecTime,Gdeflate_DecBW,"
-        << "Cascade_SizeMB,Cascade_Ratio,Cascade_EncTime,Cascade_EncBW,Cascade_DecTime,Cascade_DecBW\n";
+        << "CascLZ4_SizeMB,CascLZ4_Ratio,CascLZ4_EncTime,CascLZ4_EncBW,CascLZ4_DecTime,CascLZ4_DecBW,"
+        << "CascSnappy_SizeMB,CascSnappy_Ratio,CascSnappy_EncTime,CascSnappy_EncBW,CascSnappy_DecTime,CascSnappy_DecBW,"
+        << "CascGdeflate_SizeMB,CascGdeflate_Ratio,CascGdeflate_EncTime,CascGdeflate_EncBW,CascGdeflate_DecTime,CascGdeflate_DecBW\n";
         
     for (const auto& r : allResults) {
         csv << r.topology << "," << r.chunks << "," << r.voxels << "," << r.rawSizeMB << ","
             << r.ca_SizeMB << "," << r.ca_Ratio << "," << r.ca_EncTimeMs << "," << r.ca_EncBW_GBs << "," << r.ca_DecTimeMs << "," << r.ca_DecBW_GBs << ","
+            
             << r.lz4_SizeMB << "," << r.lz4_Ratio << "," << r.lz4_EncTimeMs << "," << r.lz4_EncBW_GBs << "," << r.lz4_DecTimeMs << "," << r.lz4_DecBW_GBs << ","
             << r.snappy_SizeMB << "," << r.snappy_Ratio << "," << r.snappy_EncTimeMs << "," << r.snappy_EncBW_GBs << "," << r.snappy_DecTimeMs << "," << r.snappy_DecBW_GBs << ","
             << r.gdeflate_SizeMB << "," << r.gdeflate_Ratio << "," << r.gdeflate_EncTimeMs << "," << r.gdeflate_EncBW_GBs << "," << r.gdeflate_DecTimeMs << "," << r.gdeflate_DecBW_GBs << ","
-            << r.cascade_SizeMB << "," << r.cascade_Ratio << "," << r.cascade_EncTimeMs << "," << r.cascade_EncBW_GBs << "," << r.cascade_DecTimeMs << "," << r.cascade_DecBW_GBs << "\n";
+            
+            << r.casc_lz4_SizeMB << "," << r.casc_lz4_Ratio << "," << r.casc_lz4_EncTimeMs << "," << r.casc_lz4_EncBW_GBs << "," << r.casc_lz4_DecTimeMs << "," << r.casc_lz4_DecBW_GBs << ","
+            << r.casc_snappy_SizeMB << "," << r.casc_snappy_Ratio << "," << r.casc_snappy_EncTimeMs << "," << r.casc_snappy_EncBW_GBs << "," << r.casc_snappy_DecTimeMs << "," << r.casc_snappy_DecBW_GBs << ","
+            << r.casc_gdeflate_SizeMB << "," << r.casc_gdeflate_Ratio << "," << r.casc_gdeflate_EncTimeMs << "," << r.casc_gdeflate_EncBW_GBs << "," << r.casc_gdeflate_DecTimeMs << "," << r.casc_gdeflate_DecBW_GBs << "\n";
     }
     csv.close();
 

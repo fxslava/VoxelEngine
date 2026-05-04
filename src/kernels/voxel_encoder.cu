@@ -170,23 +170,22 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
             
             uint32_t my_v = reg_geometry[t] & ~reg_visited[t];
 
-            // --- 1. GATHER LOGIC ---
+            // --- 1. GATHER LOGIC (Обновление сетки) ---
             uint32_t w_L = smem_wave_in[sy][sx - 1];
             uint32_t w_R = smem_wave_in[sy][sx + 1];
             uint32_t w_U = smem_wave_in[sy - 1][sx];
             uint32_t w_D = smem_wave_in[sy + 1][sx];
 
-            uint32_t recv_L = w_L & my_v;
-            uint32_t recv_R = ptx_and_not_and(w_R, w_L, my_v);
-            uint32_t recv_U = ptx_and_not_and(w_U, w_L | w_R, my_v);
-            uint32_t recv_D = ptx_and_not_and(w_D, w_L | w_R | w_U, my_v);
-            
+            // Собираем все соседние искры в одну маску (нам уже нужна эта переменная)
             uint32_t z_neighbors = w_L | w_R | w_U | w_D;
+            
+            // Внимание: для оси Z логика приоритетов нужна, так как Z-соседи 
+            // передаются через регистры, а не через SMEM
             uint32_t m4 = ptx_and_not_and(w, z_neighbors >> 1, my_v >> 1);
             uint32_t m5 = ptx_and_not_and(w, (z_neighbors << 1) | (w << 2), my_v << 1);
 
             if (m4) reg_z_out[t] |= (m4 << 1); 
-            if (m5) reg_z_out[t] |= (m5 >> 1); 
+            if (m5) reg_z_out[t] |= (m5 >> 1);
 
             // --- 2. SENDER LOGIC ---
             if (w > 0) {
@@ -227,7 +226,9 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
             }
 
             // --- 3. ОБНОВЛЕНИЕ ВОЛНЫ В РЕГИСТРАХ ---
-            uint32_t next_w = recv_L | recv_R | recv_U | recv_D | reg_z_out[t];
+            // ТВОЯ ОПТИМИЗАЦИЯ: Просто берем всех соседей и накладываем на валидную геометрию
+            uint32_t next_w = (z_neighbors & my_v) | reg_z_out[t];
+
             reg_z_out[t] = 0; 
             reg_wave_in[t] = next_w;          
             reg_visited[t] |= next_w;

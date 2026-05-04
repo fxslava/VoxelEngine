@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // ===========================================================================
-// PTX ИНТРИНСИКИ И ХЕЛПЕРЫ
+// PTX ИНТРИНСИКИ (Для обхода ограничений компилятора)
 // ===========================================================================
 
 // Выполняет логику: (A & ~B & C) за 1 такт. LUT = 0x20
@@ -20,6 +20,14 @@ __device__ __forceinline__ uint32_t ptx_bfe_1(uint32_t src_reg, uint32_t pos_reg
     return bit;
 }
 
+// Извлекает 8 бит (1 байт) из src_reg по индексу байта byte_idx (0-3)
+__device__ __forceinline__ uint32_t ptx_bfe_8(uint32_t src_reg, uint32_t byte_idx) {
+    uint32_t res;
+    uint32_t bit_pos = byte_idx << 3; 
+    asm("bfe.u32 %0, %1, %2, 8;" : "=r"(res) : "r"(src_reg), "r"(bit_pos));
+    return res;
+}
+
 // Вставляет 'len' бит из 'insert_val' в 'base_val', начиная с позиции 'pos'
 __device__ __forceinline__ uint32_t ptx_bfi(uint32_t insert_val, uint32_t base_val, uint32_t pos, uint32_t len) {
     uint32_t res;
@@ -27,19 +35,9 @@ __device__ __forceinline__ uint32_t ptx_bfi(uint32_t insert_val, uint32_t base_v
     return res;
 }
 
-// Хелпер: проверяет 4 байта из uint32_t и ставит биты со сдвигом z_base (Векторизация)
-__device__ __forceinline__ uint32_t eval_4b(uint32_t val, int z_base) {
-    uint32_t mask = 0;
-    if (val) { // Быстрый пропуск пустых секторов (воздуха)
-        if (val & 0x000000FF) mask |= (1u << (z_base + 0));
-        if (val & 0x0000FF00) mask |= (1u << (z_base + 1));
-        if (val & 0x00FF0000) mask |= (1u << (z_base + 2));
-        if (val & 0xFF000000) mask |= (1u << (z_base + 3));
-    }
-    return mask;
-}
-
-// Хелперы для чтения SMEM соседей
+// ===========================================================================
+// ХЕЛПЕРЫ ДЛЯ ЧТЕНИЯ SMEM СОСЕДЕЙ (Безопасность границ)
+// ===========================================================================
 __device__ __forceinline__ uint32_t get_W(int y, int x, const uint32_t W[32][33]) {
     if (x >= 0 && x <= 31 && y >= 0 && y <= 31) return W[y][x];
     return 0;
@@ -51,7 +49,7 @@ __device__ __forceinline__ uint32_t get_V(int y, int x, const uint32_t G[32][33]
 }
 
 // ===========================================================================
-// МЕГАКЕРНЕЛ СЖАТИЯ (The Ultimate Edition: Gather + Vectorized SMEM Cache)
+// МЕГАКЕРНЕЛ СЖАТИЯ (Tiled 256 + SWAR + GATHER + LOW REGISTER PRESSURE)
 // Сетка: Grid(chunkCount), Block(256)
 // ===========================================================================
 extern "C" __global__ void mega_cellular_encoder_kernel_256(
@@ -74,27 +72,16 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     const int TILE_X[4] = {0, 16,  0, 16};
     const int TILE_Y[4] = {0,  0, 16, 16};
 
-    // --- SHARED MEMORY (~44.6 KB / 48 KB limit) ---
-    __shared__ uint8_t smem_densities[32768];  // Векторизованный кэш всего чанка (32 KB)
-    __shared__ uint32_t smem_geometry[32][33]; // ~4.2 KB
-    __shared__ uint32_t smem_visited[32][33];  // ~4.2 KB
-    __shared__ uint32_t smem_wave_in[32][33];  // ~4.2 KB
+    // --- SHARED MEMORY ---
+    __shared__ uint32_t smem_geometry[32][33];
+    __shared__ uint32_t smem_visited[32][33];
+    __shared__ uint32_t smem_wave_in[32][33];  
     
     __shared__ uint32_t smem_warp_sums[32]; 
     __shared__ uint32_t smem_chunk_head; 
     __shared__ uint32_t smem_block_payload_count;
 
-    int chunk_base_1d = chunkIdx * 32768;
-
-    // --- 0. ИНИЦИАЛИЗАЦИЯ И ВЕКТОРИЗОВАННАЯ ЗАГРУЗКА ---
-    // 1. Грузим чанк из VRAM в SMEM векторами по 16 байт (uint4). Идеальный Coalescing!
-    uint4* smem_vec = (uint4*)smem_densities;
-    const uint4* gmem_vec = (const uint4*)(&in_densities[chunk_base_1d]);
-    for (int i = tid; i < 2048; i += 256) {
-        smem_vec[i] = gmem_vec[i];
-    }
-
-    // 2. Инициализируем рабочие матрицы
+    // --- 0. ИНИЦИАЛИЗАЦИЯ SMEM ---
     for (int t = 0; t < 4; ++t) {
         int cx = tx + TILE_X[t];
         int cy = ty + TILE_Y[t];
@@ -102,13 +89,12 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         smem_visited[cy][cx] = 0;
     }
     if (tid < 32) smem_warp_sums[tid] = 0;
-    if (tid == 0) smem_chunk_head = 0;
-    
-    __syncthreads(); // Ждем завершения загрузки кэша
+    __syncthreads();
 
     // --- 1. ИНЪЕКЦИЯ СИДОВ ---
     int my_seed_count = in_seed_counts[chunkIdx];
     int seed_base = in_seed_offsets[chunkIdx];
+    int chunk_base_1d = chunkIdx * 32768;
 
     for (int i = tid; i < my_seed_count; i += 256) {
         uint16_t s = in_seeds[seed_base + i];
@@ -118,9 +104,12 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         atomicOr(&smem_wave_in[sy][sx], (1u << sz));
         atomicOr(&smem_visited[sy][sx], (1u << sz));
     }
+
+    if (tid == 0) smem_chunk_head = 0;
     __syncthreads();
 
-    // --- 2. ПОСТРОЕНИЕ ГЕОМЕТРИИ (Без Bank Conflicts) ---
+    // --- 2. ЗАГРУЗКА БЕЗ ПЕРЕГРУЗКИ РЕГИСТРОВ ---
+    // Убрали density_packed[4][8]! Сэкономили 32 регистра на поток.
     uint32_t reg_geometry[4] = {0};
     uint32_t reg_visited[4] = {0};
     uint32_t reg_wave_in[4] = {0};
@@ -131,25 +120,14 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         int cy = ty + TILE_Y[t];
         uint32_t my_geometry = 0;
         
-        // Берем указатель на колонку Z как на массив 128-битных векторов
-        uint4* col_ptr = (uint4*)&smem_densities[cy * 1024 + cx * 32];
-        
-        // Читаем Z(0..15) за 1 инструкцию!
-        uint4 v0 = col_ptr[0];
-        my_geometry |= eval_4b(v0.x, 0);
-        my_geometry |= eval_4b(v0.y, 4);
-        my_geometry |= eval_4b(v0.z, 8);
-        my_geometry |= eval_4b(v0.w, 12);
-        
-        // Читаем Z(16..31) за 1 инструкцию!
-        uint4 v1 = col_ptr[1];
-        my_geometry |= eval_4b(v1.x, 16);
-        my_geometry |= eval_4b(v1.y, 20);
-        my_geometry |= eval_4b(v1.z, 24);
-        my_geometry |= eval_4b(v1.w, 28);
+        int base_idx = chunk_base_1d + cy * 1024 + cx * 32;
+        for (int z = 0; z < 32; ++z) {
+            if (in_densities[base_idx + z] > 0) {
+                my_geometry |= (1u << z);
+            }
+        }
         
         smem_geometry[cy][cx] = my_geometry;
-        
         uint32_t my_w = smem_wave_in[cy][cx] & my_geometry;
         uint32_t my_v = smem_visited[cy][cx] & my_geometry;
         
@@ -164,7 +142,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 
     // --- 3. ЦИКЛ КЛЕТОЧНОГО АВТОМАТА ---
     int active_wave = 1; 
-    int num_warps = blockDim.x / 32;
+    int num_warps = blockDim.x / 32; // Динамический расчет варпов (защита от багов)
 
     while (active_wave > 0) 
     {
@@ -252,8 +230,8 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
                         (ptx_bfe_1(m4, z) << 4) | (ptx_bfe_1(m5, z) << 5);
 
                     if (write_ptr < chunk_base_1d + 32768) {
-                        // Читаем плотность из сверхбыстрого SMEM кэша!
-                        uint32_t d = smem_densities[cy * 1024 + cx * 32 + z];
+                        // [FIX] Прямое чтение из глобальной памяти! Быстро и без регистров.
+                        uint32_t d = in_densities[chunk_base_1d + cy * 1024 + cx * 32 + z];
                         uint16_t payload = (uint16_t)ptx_bfi(d, child_mask, 6, 8);
                         out_temp_payloads[write_ptr++] = payload;
                     }

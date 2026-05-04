@@ -36,20 +36,7 @@ __device__ __forceinline__ uint32_t ptx_bfi(uint32_t insert_val, uint32_t base_v
 }
 
 // ===========================================================================
-// ХЕЛПЕРЫ ДЛЯ ЧТЕНИЯ SMEM СОСЕДЕЙ (Безопасность границ)
-// ===========================================================================
-__device__ __forceinline__ uint32_t get_W(int y, int x, const uint32_t W[32][33]) {
-    if (x >= 0 && x <= 31 && y >= 0 && y <= 31) return W[y][x];
-    return 0;
-}
-
-__device__ __forceinline__ uint32_t get_V(int y, int x, const uint32_t G[32][33], const uint32_t V[32][33]) {
-    if (x >= 0 && x <= 31 && y >= 0 && y <= 31) return G[y][x] & ~V[y][x];
-    return 0;
-}
-
-// ===========================================================================
-// МЕГАКЕРНЕЛ СЖАТИЯ (Tiled 256 + SWAR + GATHER + LOW REGISTER PRESSURE)
+// МЕГАКЕРНЕЛ СЖАТИЯ (Tiled 256 + Halo Padding + Branchless)
 // Сетка: Grid(chunkCount), Block(256)
 // ===========================================================================
 extern "C" __global__ void mega_cellular_encoder_kernel_256(
@@ -72,26 +59,28 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     const int TILE_X[4] = {0, 16,  0, 16};
     const int TILE_Y[4] = {0,  0, 16, 16};
 
-    // --- SHARED MEMORY ---
-    __shared__ uint32_t smem_geometry[32][33];
-    __shared__ uint32_t smem_visited[32][33];
-    __shared__ uint32_t smem_wave_in[32][33];  
+    // --- SHARED MEMORY (Матрицы 35x35 с рамкой +2 слева/сверху и +1 справа/снизу) ---
+    // Размер 35*35*4 = 4900 байт на массив. Итого: ~14.7 КБ. 
+    __shared__ uint32_t smem_geometry[35][35];
+    __shared__ uint32_t smem_visited[35][35];
+    __shared__ uint32_t smem_wave_in[35][35];  
     
     __shared__ uint32_t smem_warp_sums[32]; 
     __shared__ uint32_t smem_chunk_head; 
     __shared__ uint32_t smem_block_payload_count;
 
-    // --- 0. ИНИЦИАЛИЗАЦИЯ SMEM ---
-    for (int t = 0; t < 4; ++t) {
-        int cx = tx + TILE_X[t];
-        int cy = ty + TILE_Y[t];
-        smem_wave_in[cy][cx] = 0;
-        smem_visited[cy][cx] = 0;
+    // --- 0. БЕЗОПАСНАЯ ИНИЦИАЛИЗАЦИЯ 1D ---
+    // 35 * 35 = 1225 элементов. Инициализируем всю матрицу (включая рамку) нулями!
+    for (int i = tid; i < 1225; i += 256) {
+        ((uint32_t*)smem_geometry)[i] = 0;
+        ((uint32_t*)smem_visited)[i] = 0;
+        ((uint32_t*)smem_wave_in)[i] = 0;
     }
     if (tid < 32) smem_warp_sums[tid] = 0;
+    if (tid == 0) smem_chunk_head = 0;
     __syncthreads();
 
-    // --- 1. ИНЪЕКЦИЯ СИДОВ ---
+    // --- 1. ИНЪЕКЦИЯ СИДОВ С ЦЕНТРОВКОЙ (+2) ---
     int my_seed_count = in_seed_counts[chunkIdx];
     int seed_base = in_seed_offsets[chunkIdx];
     int chunk_base_1d = chunkIdx * 32768;
@@ -99,17 +88,14 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     for (int i = tid; i < my_seed_count; i += 256) {
         uint16_t s = in_seeds[seed_base + i];
         int sz = s % 32;          
-        int sx = (s / 32) % 32;   
-        int sy = s / 1024;        
+        int sx = (s / 32) % 32 + 2; // Смещение в центр рамки
+        int sy = s / 1024 + 2;      // Смещение в центр рамки
         atomicOr(&smem_wave_in[sy][sx], (1u << sz));
         atomicOr(&smem_visited[sy][sx], (1u << sz));
     }
-
-    if (tid == 0) smem_chunk_head = 0;
     __syncthreads();
 
     // --- 2. ЗАГРУЗКА БЕЗ ПЕРЕГРУЗКИ РЕГИСТРОВ ---
-    // Убрали density_packed[4][8]! Сэкономили 32 регистра на поток.
     uint32_t reg_geometry[4] = {0};
     uint32_t reg_visited[4] = {0};
     uint32_t reg_wave_in[4] = {0};
@@ -127,12 +113,16 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
             }
         }
         
-        smem_geometry[cy][cx] = my_geometry;
-        uint32_t my_w = smem_wave_in[cy][cx] & my_geometry;
-        uint32_t my_v = smem_visited[cy][cx] & my_geometry;
+        // Транслируем координаты в паддинг (+2)
+        int sx = cx + 2;
+        int sy = cy + 2;
+
+        smem_geometry[sy][sx] = my_geometry;
+        uint32_t my_w = smem_wave_in[sy][sx] & my_geometry;
+        uint32_t my_v = smem_visited[sy][sx] & my_geometry;
         
-        smem_wave_in[cy][cx] = my_w; 
-        smem_visited[cy][cx] = my_v;
+        smem_wave_in[sy][sx] = my_w; 
+        smem_visited[sy][sx] = my_v;
         
         reg_geometry[t] = my_geometry;
         reg_wave_in[t] = my_w;
@@ -142,11 +132,13 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 
     // --- 3. ЦИКЛ КЛЕТОЧНОГО АВТОМАТА ---
     int active_wave = 1; 
-    int num_warps = blockDim.x / 32; // Динамический расчет варпов (защита от багов)
+    
+    // Внедряем безопасный Unroll через constexpr
+    constexpr int NUM_WARPS = 256 / 32; 
 
     while (active_wave > 0) 
     {
-        // === ПРОХОД 1: Мгновенный Prefix Sum ===
+        // === ПРОХОД 1: Мгновенный Prefix Sum (С локальным кэшированием) ===
         int my_payload_count = 0;
         for (int t = 0; t < 4; ++t) {
             my_payload_count += __popc(reg_wave_in[t]); 
@@ -164,15 +156,17 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         __syncthreads();
 
         if (warp_id == 0) {
-            int w_sum = (lane_id < num_warps) ? smem_warp_sums[lane_id] : 0;
+            int warp_base = (lane_id < NUM_WARPS) ? smem_warp_sums[lane_id] : 0;
+            int w_sum = warp_base;
+            
             #pragma unroll
-            for (int offset = 1; offset < 32; offset *= 2) {
+            for (int offset = 1; offset < NUM_WARPS; offset *= 2) {
                 int n = __shfl_up_sync(0xFFFFFFFF, w_sum, offset);
                 if (lane_id >= offset) w_sum += n;
             }
-            if (lane_id < num_warps) {
-                smem_warp_sums[lane_id] = w_sum - ((lane_id < num_warps) ? smem_warp_sums[lane_id] : 0); 
-                if (lane_id == num_warps - 1) smem_block_payload_count = w_sum;
+            if (lane_id < NUM_WARPS) {
+                smem_warp_sums[lane_id] = w_sum - warp_base; 
+                if (lane_id == NUM_WARPS - 1) smem_block_payload_count = w_sum;
             }
         }
         __syncthreads();
@@ -180,19 +174,23 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         int read_warp_offset = smem_warp_sums[warp_id]; 
         int write_ptr = chunk_base_1d + smem_chunk_head + read_warp_offset + my_warp_offset;
 
-        // === ПРОХОД 2: SENDER (Payloads) + GATHER (Next Wave) ===
+        // === ПРОХОД 2: SENDER + GATHER (АБСОЛЮТНО БЕЗ ВЕТВЛЕНИЙ) ===
         for (int t = 0; t < 4; ++t) {
             uint32_t w = reg_wave_in[t]; 
             int cx = tx + TILE_X[t];
             int cy = ty + TILE_Y[t];
             
+            // Координаты с учетом рамки Halo (+2)
+            int sx = cx + 2;
+            int sy = cy + 2;
+            
             uint32_t my_v = reg_geometry[t] & ~reg_visited[t];
 
-            // --- 1. GATHER LOGIC (Читаем волны соседей из SMEM) ---
-            uint32_t w_L = get_W(cy, cx - 1, smem_wave_in);
-            uint32_t w_R = get_W(cy, cx + 1, smem_wave_in);
-            uint32_t w_U = get_W(cy - 1, cx, smem_wave_in);
-            uint32_t w_D = get_W(cy + 1, cx, smem_wave_in);
+            // --- 1. GATHER LOGIC (Прямое чтение из SMEM) ---
+            uint32_t w_L = smem_wave_in[sy][sx - 1];
+            uint32_t w_R = smem_wave_in[sy][sx + 1];
+            uint32_t w_U = smem_wave_in[sy - 1][sx];
+            uint32_t w_D = smem_wave_in[sy + 1][sx];
 
             uint32_t recv_L = w_L & my_v;
             uint32_t recv_R = ptx_and_not_and(w_R, w_L, my_v);
@@ -206,18 +204,18 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
             if (m4) reg_z_out[t] |= (m4 << 1); 
             if (m5) reg_z_out[t] |= (m5 >> 1); 
 
-            // --- 2. SENDER LOGIC (Генерация Payload) ---
+            // --- 2. SENDER LOGIC (Tie-Breaker без if-ов) ---
             if (w > 0) {
-                // Bounds safety is implicitly guaranteed by get_V() returning 0
-                uint32_t v0 = get_V(cy, cx + 1, smem_geometry, smem_visited);
-                uint32_t v1 = get_V(cy, cx - 1, smem_geometry, smem_visited);
-                uint32_t v2 = get_V(cy + 1, cx, smem_geometry, smem_visited);
-                uint32_t v3 = get_V(cy - 1, cx, smem_geometry, smem_visited);
+                // Если сосед за границей, мы прочитаем 0 из паддинга, 0 & ~0 = 0 (безопасно)
+                uint32_t v0 = smem_geometry[sy][sx + 1] & ~smem_visited[sy][sx + 1];
+                uint32_t v1 = smem_geometry[sy][sx - 1] & ~smem_visited[sy][sx - 1];
+                uint32_t v2 = smem_geometry[sy + 1][sx] & ~smem_visited[sy + 1][sx];
+                uint32_t v3 = smem_geometry[sy - 1][sx] & ~smem_visited[sy - 1][sx];
 
                 uint32_t m0 = w & v0;
-                uint32_t m1 = ptx_and_not_and(w, get_W(cy, cx - 2, smem_wave_in), v1);
-                uint32_t m2 = ptx_and_not_and(w, get_W(cy + 1, cx - 1, smem_wave_in) | get_W(cy + 1, cx + 1, smem_wave_in), v2);
-                uint32_t m3 = ptx_and_not_and(w, get_W(cy - 1, cx - 1, smem_wave_in) | get_W(cy - 1, cx + 1, smem_wave_in) | get_W(cy - 2, cx, smem_wave_in), v3);
+                uint32_t m1 = ptx_and_not_and(w, smem_wave_in[sy][sx - 2], v1);
+                uint32_t m2 = ptx_and_not_and(w, smem_wave_in[sy + 1][sx - 1] | smem_wave_in[sy + 1][sx + 1], v2);
+                uint32_t m3 = ptx_and_not_and(w, smem_wave_in[sy - 1][sx - 1] | smem_wave_in[sy - 1][sx + 1] | smem_wave_in[sy - 2][sx], v3);
 
                 uint32_t wave_copy = w;
                 while (wave_copy > 0) {
@@ -230,7 +228,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
                         (ptx_bfe_1(m4, z) << 4) | (ptx_bfe_1(m5, z) << 5);
 
                     if (write_ptr < chunk_base_1d + 32768) {
-                        // [FIX] Прямое чтение из глобальной памяти! Быстро и без регистров.
+                        // Внимание: in_densities читаем по исходным глобальным (cx, cy)
                         uint32_t d = in_densities[chunk_base_1d + cy * 1024 + cx * 32 + z];
                         uint16_t payload = (uint16_t)ptx_bfi(d, child_mask, 6, 8);
                         out_temp_payloads[write_ptr++] = payload;
@@ -238,7 +236,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
                 }
             }
 
-            // --- 3. ОБНОВЛЕНИЕ ВОЛНЫ (В регистрах) ---
+            // --- 3. ОБНОВЛЕНИЕ ВОЛНЫ В РЕГИСТРАХ ---
             uint32_t next_w = recv_L | recv_R | recv_U | recv_D | reg_z_out[t];
             reg_z_out[t] = 0; 
             reg_wave_in[t] = next_w;          
@@ -247,14 +245,14 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 
         __syncthreads(); 
 
-        // === ПРОХОД 3: ПУБЛИКАЦИЯ В SMEM ===
+        // === ПРОХОД 3: ПУБЛИКАЦИЯ В SMEM (С ЦЕНТРОВКОЙ +2) ===
         int my_active = 0;
         for (int t = 0; t < 4; ++t) {
             int cx = tx + TILE_X[t];
             int cy = ty + TILE_Y[t];
             
-            smem_wave_in[cy][cx] = reg_wave_in[t];
-            smem_visited[cy][cx] = reg_visited[t]; 
+            smem_wave_in[cy + 2][cx + 2] = reg_wave_in[t];
+            smem_visited[cy + 2][cx + 2] = reg_visited[t]; 
             
             if (reg_wave_in[t] > 0) my_active = 1;
         }

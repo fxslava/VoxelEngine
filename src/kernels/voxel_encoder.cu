@@ -3,20 +3,20 @@
 #include <stdint.h>
 
 // ===========================================================================
-// PTX ИНТРИНСИКИ 
+// PTX INTRINSICS
 // ===========================================================================
 
-// Выполняет логику: (A & ~B & C) за 1 такт. LUT = 0x20
+// Executes logic: (A & ~B & C) in 1 clock cycle. LUT = 0x20
 __device__ __forceinline__ uint32_t ptx_and_not_and(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t res;
     asm("lop3.b32 %0, %1, %2, %3, 0x20;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
     return res;
 }
 
-// Хелпер: проверяет 4 байта из uint32_t и ставит биты со сдвигом z_base (Векторизация)
+// Helper: checks 4 bytes from uint32_t and sets bits with z_base shift (Vectorization)
 __device__ __forceinline__ uint32_t eval_4b(uint32_t val, int z_base) {
     uint32_t mask = 0;
-    if (val) { // Быстрый пропуск пустых секторов (воздуха)
+    if (val) { // Fast skip of empty sectors (air)
         if (val & 0x000000FF) mask |= (1u << (z_base + 0));
         if (val & 0x0000FF00) mask |= (1u << (z_base + 1));
         if (val & 0x00FF0000) mask |= (1u << (z_base + 2));
@@ -26,8 +26,8 @@ __device__ __forceinline__ uint32_t eval_4b(uint32_t val, int z_base) {
 }
 
 // ===========================================================================
-// МЕГАКЕРНЕЛ СЖАТИЯ (Tiled 256 + Halo Padding + Branchless + No BFE/BFI)
-// Сетка: Grid(chunkCount), Block(256)
+// COMPRESSION MEGAKERNEL (Tiled 256 + Halo Padding + Branchless + No BFE/BFI)
+// Grid: Grid(chunkCount), Block(256)
 // ===========================================================================
 extern "C" __global__ void mega_cellular_encoder_kernel_256(
     const uint8_t* in_densities,      
@@ -49,7 +49,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     const int TILE_X[4] = {0, 16,  0, 16};
     const int TILE_Y[4] = {0,  0, 16, 16};
 
-    // --- SHARED MEMORY (Матрицы 35x35 с рамкой +2 слева/сверху и +1 справа/снизу) ---
+    // --- SHARED MEMORY (35x35 matrices with +2 border left/top and +1 right/bottom) ---
     __shared__ uint32_t smem_geometry[35][35];
     __shared__ uint32_t smem_visited[35][35];
     __shared__ uint32_t smem_wave_in[35][35];  
@@ -58,7 +58,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     __shared__ uint32_t smem_chunk_head; 
     __shared__ uint32_t smem_block_payload_count;
 
-    // --- 0. БЕЗОПАСНАЯ ИНИЦИАЛИЗАЦИЯ 1D ---
+    // --- 0. SAFE 1D INITIALIZATION ---
     for (int i = tid; i < 1225; i += 256) {
         ((uint32_t*)smem_geometry)[i] = 0;
         ((uint32_t*)smem_visited)[i] = 0;
@@ -68,7 +68,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     if (tid == 0) smem_chunk_head = 0;
     __syncthreads();
 
-    // --- 1. ИНЪЕКЦИЯ СИДОВ С ЦЕНТРОВКОЙ (+2) ---
+    // --- 1. SEED INJECTION WITH CENTERING (+2) ---
     int my_seed_count = in_seed_counts[chunkIdx];
     int seed_base = in_seed_offsets[chunkIdx];
     int chunk_base_1d = chunkIdx * 32768;
@@ -83,7 +83,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     }
     __syncthreads();
 
-    // --- 2. ЗАГРУЗКА ---
+    // --- 2. LOADING ---
     uint32_t reg_geometry[4] = {0};
     uint32_t reg_visited[4] = {0};
     uint32_t reg_wave_in[4] = {0};
@@ -117,13 +117,13 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     }
     __syncthreads();
 
-    // --- 3. ЦИКЛ КЛЕТОЧНОГО АВТОМАТА ---
+    // --- 3. CELLULAR AUTOMATA LOOP ---
     int active_wave = 1; 
     constexpr int NUM_WARPS = 256 / 32; 
 
     while (active_wave > 0) 
     {
-        // === ПРОХОД 1: Мгновенный Prefix Sum ===
+        // === PASS 1: Instant Prefix Sum ===
         int my_payload_count = 0;
         for (int t = 0; t < 4; ++t) {
             my_payload_count += __popc(reg_wave_in[t]); 
@@ -159,7 +159,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         int read_warp_offset = smem_warp_sums[warp_id]; 
         int write_ptr = chunk_base_1d + smem_chunk_head + read_warp_offset + my_warp_offset;
 
-        // === ПРОХОД 2: SENDER + GATHER (АБСОЛЮТНО БЕЗ ВЕТВЛЕНИЙ) ===
+        // === PASS 2: SENDER + GATHER (ABSOLUTELY BRANCHLESS) ===
         for (int t = 0; t < 4; ++t) {
             uint32_t w = reg_wave_in[t]; 
             int cx = tx + TILE_X[t];
@@ -170,17 +170,17 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
             
             uint32_t my_v = reg_geometry[t] & ~reg_visited[t];
 
-            // --- 1. GATHER LOGIC (Обновление сетки) ---
+            // --- 1. GATHER LOGIC (Grid update) ---
             uint32_t w_L = smem_wave_in[sy][sx - 1];
             uint32_t w_R = smem_wave_in[sy][sx + 1];
             uint32_t w_U = smem_wave_in[sy - 1][sx];
             uint32_t w_D = smem_wave_in[sy + 1][sx];
 
-            // Собираем все соседние искры в одну маску (нам уже нужна эта переменная)
+            // Gather all neighboring sparks into one mask (we already need this variable)
             uint32_t z_neighbors = w_L | w_R | w_U | w_D;
             
-            // Внимание: для оси Z логика приоритетов нужна, так как Z-соседи 
-            // передаются через регистры, а не через SMEM
+            // Attention: priority logic is required for the Z axis, because Z-neighbors 
+            // are passed via registers, not via SMEM
             uint32_t m4 = ptx_and_not_and(w, z_neighbors >> 1, my_v >> 1);
             uint32_t m5 = ptx_and_not_and(w, (z_neighbors << 1) | (w << 2), my_v << 1);
 
@@ -204,10 +204,10 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
                     uint32_t z = __ffs(wave_copy) - 1;
                     wave_copy &= ~(1u << z); 
                     
-                    // [CLEAN] Один сдвиг для маски проверки
+                    // [CLEAN] One shift for the check mask
                     uint32_t mask_z = 1u << z;
                     
-                    // [CLEAN] Без ptx_bfe! Компилятор свернет это в ISETP/LOP3
+                    // [CLEAN] No ptx_bfe! The compiler will fold this into ISETP/LOP3
                     uint32_t child_mask = 
                         ( (m0 & mask_z) ? 1 : 0 ) |
                         ( (m1 & mask_z) ? 2 : 0 ) |
@@ -218,15 +218,15 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 
                     if (write_ptr < chunk_base_1d + 32768) {
                         uint32_t d = in_densities[chunk_base_1d + cy * 1024 + cx * 32 + z];
-                        // [CLEAN] Без ptx_bfi! Простой OR со сдвигом плотности
+                        // [CLEAN] No ptx_bfi! Simple OR with density shift
                         uint16_t payload = (uint16_t)(child_mask | (d << 6));
                         out_temp_payloads[write_ptr++] = payload;
                     }
                 }
             }
 
-            // --- 3. ОБНОВЛЕНИЕ ВОЛНЫ В РЕГИСТРАХ ---
-            // ТВОЯ ОПТИМИЗАЦИЯ: Просто берем всех соседей и накладываем на валидную геометрию
+            // --- 3. WAVE UPDATE IN REGISTERS ---
+            // YOUR OPTIMIZATION: Just take all neighbors and apply to valid geometry
             uint32_t next_w = (z_neighbors & my_v) | reg_z_out[t];
 
             reg_z_out[t] = 0; 
@@ -236,7 +236,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 
         __syncthreads(); 
 
-        // === ПРОХОД 3: ПУБЛИКАЦИЯ В SMEM (С ЦЕНТРОВКОЙ +2) ===
+        // === PASS 3: PUBLISH TO SMEM (WITH CENTERING +2) ===
         int my_active = 0;
         for (int t = 0; t < 4; ++t) {
             int cx = tx + TILE_X[t];
@@ -258,7 +258,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 }
 
 // ===========================================================================
-// ХЕЛПЕР: Считаем суммарный размер каждого чанка
+// HELPER: Calculate the total size of each chunk
 // ===========================================================================
 extern "C" __global__ void compute_chunk_sizes_kernel(
     const unsigned int* in_seed_counts,
@@ -276,7 +276,7 @@ extern "C" __global__ void compute_chunk_sizes_kernel(
 }
 
 // ===========================================================================
-// ОПТИМИЗИРОВАННЫЙ УПАКОВЩИК (O(1) на блок)
+// OPTIMIZED PACKER (O(1) per block)
 // ===========================================================================
 extern "C" __global__ void pack_bitstream_kernel_optimized(
     uint8_t* out_bitstream,
@@ -337,7 +337,7 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
 }
 
 // ===========================================================================
-// МЕГАКЕРНЕЛ РАСПАКОВКИ (GPU Decoder)
+// DECOMPRESSION MEGAKERNEL (GPU Decoder)
 // ===========================================================================
 extern "C" __global__ void mega_cellular_decoder_kernel_256(
     const uint8_t* in_bitstream,

@@ -4,61 +4,64 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import matplotlib.patches as patches
 
-def generate_geometry(nx, ny, nz):
+def generate_sdf_geometry(nx, ny, nz):
     """
-    Генерирует 6-связную воксельную оболочку (пленку).
-    Устраняет диагональные разрывы, заполняя перепады высот по оси Z.
+    Генерирует 6-связную воксельную оболочку с помощью точного SDF.
+    Создает объединение трех сфер, одна из которых срезается границей чанка.
     """
     geometry = np.zeros((nx, ny, nz), dtype=bool)
-    H = np.zeros((nx, ny), dtype=int)
     
-    # 1. Вычисляем базовую карту высот (2.5D поверхность)
+    c1 = np.array([7, 8, 6])
+    r1 = 4.0
+    
+    c2 = np.array([13, 8, 6])
+    r2 = 7.0
+    
+    c3 = np.array([16, 0, 16]) 
+    r3 = 16.0
+    
+    # Порог толщины оболочки
+    threshold = 0.8 
+    
     for x in range(nx):
         for y in range(ny):
-            H[x, y] = int(4 + 3 * np.sin(x * 0.5) + 2 * np.cos(y * 0.5))
-            
-    # 2. Устраняем разрывы (Gap Filling) для обеспечения 6-way связности
-    for x in range(nx):
-        for y in range(ny):
-            z_curr = H[x, y]
-            if 0 <= z_curr < nz:
-                geometry[x, y, z_curr] = True
+            for z in range(nz):
+                p = np.array([x, y, z])
                 
-            # Связываем с соседом позади по оси X
-            if x > 0:
-                z_prev = H[x-1, y]
-                z_start, z_end = min(z_curr, z_prev), max(z_curr, z_prev)
-                # Строим вертикальную стенку между перепадами высот
-                for z in range(z_start, z_end + 1):
-                    if 0 <= z < nz: geometry[x, y, z] = True
-                    
-            # Связываем с соседом позади по оси Y
-            if y > 0:
-                z_prev = H[x, y-1]
-                z_start, z_end = min(z_curr, z_prev), max(z_curr, z_prev)
-                # Строим вертикальную стенку между перепадами высот
-                for z in range(z_start, z_end + 1):
-                    if 0 <= z < nz: geometry[x, y, z] = True
-                    
+                # Считаем расстояние до центров
+                d1 = np.linalg.norm(p - c1) - r1
+                d2 = np.linalg.norm(p - c2) - r2
+                d3 = np.linalg.norm(p - c3) - r3
+                
+                # Объединение (Union) трех SDF - это их минимум
+                sdf_val = min(d1, d2, d3)
+                
+                # Если воксель пересекает изоповерхность (SDF = 0)
+                if abs(sdf_val) <= threshold:
+                    geometry[x, y, z] = True
+
     return geometry
 
 def simulate_3d_wave(num_iterations):
     """
-    Симулирует распространение волны по геометрии.
-    Возвращает геометрию, списки состояний и сгенерированные маски для каждого шага.
+    Симулирует распространение волны по SDF-геометрии.
     """
-    nx, ny, nz = 12, 12, 12
-    geometry = generate_geometry(nx, ny, nz)
+    nx, ny, nz = 16, 16, 16
+    geometry = generate_sdf_geometry(nx, ny, nz)
 
     steps_data = []
     visited = np.zeros_like(geometry)
     wave = np.zeros_like(geometry)
     
-    # Адаптивный поиск Seed (стартовой точки) в центре (6, 6)
-    valid_zs = np.where(geometry[6, 6, :])[0]
-    if len(valid_zs) > 0:
-        seed_z = valid_zs[0] # Берем самый нижний воксель оболочки в этой колонке
-        wave[6, 6, seed_z] = True
+    # Умный поиск Seed'а: найдем воксель оболочки на "дне" первой сферы
+    # чтобы волна поднималась вверх и заходила внутрь срезанного купола
+    valid_coords = np.argwhere(geometry)
+    if len(valid_coords) > 0:
+        target_pole = np.array([7, 8, 0]) 
+        distances = np.linalg.norm(valid_coords - target_pole, axis=1)
+        best_idx = np.argmin(distances)
+        sx, sy, sz = valid_coords[best_idx]
+        wave[sx, sy, sz] = True 
     
     for step in range(num_iterations):
         # 1. Собираем payloads (генерация 16-битных пакетов)
@@ -79,7 +82,7 @@ def simulate_3d_wave(num_iterations):
         
         steps_data.append((geometry.copy(), visited.copy(), wave.copy(), current_payloads))
         
-        # 2. Переход автомата (вычисление новой волны)
+        # 2. Переход автомата
         if step < num_iterations - 1:
             visited = visited | wave
             new_wave = np.zeros_like(geometry)
@@ -99,7 +102,7 @@ def simulate_3d_wave(num_iterations):
     return steps_data
 
 def plot_infographics_separate(num_iterations):
-    """Генерирует отдельные изображения для каждой итерации с динамическим масштабированием."""
+    """Генерирует изображения для каждой итерации с Динамическим Масштабированием."""
     steps_data = simulate_3d_wave(num_iterations)
     
     colors_dict = {
@@ -185,7 +188,7 @@ def plot_infographics_separate(num_iterations):
                                 text_pos_y = py + sz_y/2
                                 text_pos_z = pz + sz_z/2 + 0.3
                                 ax3d.text(text_pos_x, text_pos_y, text_pos_z, label, 
-                                          color='black', fontsize=6, weight='bold', 
+                                          color='black', fontsize=5, weight='bold', 
                                           ha='center', va='center')
 
                     process_connection((1, 0, 0), 0, 1) # +X
@@ -211,7 +214,7 @@ def plot_infographics_separate(num_iterations):
 
         num_payloads = len(payloads)
         
-        # --- A) DYNAMIC SCALING LOGIC FOR MASKS ---
+        # --- A) DYNAMIC SCALING FOR MASKS ---
         if num_payloads > 0:
             k = max(1, int(np.ceil(np.sqrt(num_payloads / 15.0))))
         else:
@@ -268,7 +271,7 @@ def plot_infographics_separate(num_iterations):
                     ax2d.text(bit_start_x + b_idx*(bit_w+bit_gap) + bit_w/2, start_y + dens_h/2, str(b_idx), 
                               ha='center', va='center', fontsize=font_bit, fontweight=fw)
 
-        # --- B) DYNAMIC SCALING LOGIC FOR BITSTREAM ---
+        # --- B) DYNAMIC SCALING FOR BITSTREAM ---
         added_payloads = len(payloads)
         cumulative_payloads += added_payloads
         
@@ -276,7 +279,7 @@ def plot_infographics_separate(num_iterations):
         total_bytes = cumulative_payloads * 2
         
         bs_title = f"Bitstream Queue (Total: {total_bytes} Bytes | +{added_bytes} Bytes this step)"
-        ax2d.text(5, 2.3, bs_title, ha='center', fontsize=11, color='#333333', fontweight='bold')
+        ax2d.text(5, 2.0, bs_title, ha='center', fontsize=11, color='#333333', fontweight='bold')
         
         base_bs_capacity = 66
         if cumulative_payloads > 0:
@@ -310,10 +313,11 @@ def plot_infographics_separate(num_iterations):
         print(f"Saved: {filename} (Total Data: {total_bytes} B, Bitstream Scale: {scale_bs:.2f}x)")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate WaveCA infographics with dynamic scaling.")
-    parser.add_argument("-i", "--iterations", type=int, default=4, help="Number of iterations to simulate and plot (default: 4).")
+    parser = argparse.ArgumentParser(description="Generate WaveCA infographics with SDF Cutaway.")
+    # Рекомендую генерировать 8-10 итераций, чтобы волна успела затечь в полый купол!
+    parser.add_argument("-i", "--iterations", type=int, default=8, help="Number of iterations to simulate and plot.")
     args = parser.parse_args()
     
-    print(f"Starting simulation for {args.iterations} iterations...")
+    print(f"Starting simulation for {args.iterations} iterations with SDF Cutaway geometry...")
     plot_infographics_separate(args.iterations)
-    print("Generation of individual iteration frames completed!")
+    print("Generation completed successfully!")

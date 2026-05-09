@@ -2,6 +2,7 @@
 #include <vector>
 #include <cstdint>
 #include <algorithm>
+#include <cstring> // Для std::memcpy
 #include "cpu_voxel_codec_common.h"
 
 namespace compute::cpu {
@@ -41,7 +42,9 @@ public:
         uint32_t chunkCount, 
         std::vector<uint8_t>& outBitstream) 
     {
-        std::vector<std::vector<uint16_t>> all_payloads(chunkCount);
+        // Храним маски и плотности в отдельных массивах
+        std::vector<std::vector<uint8_t>> all_masks(chunkCount);
+        std::vector<std::vector<uint8_t>> all_densities(chunkCount);
         
         for (uint32_t c = 0; c < chunkCount; ++c) {
             const uint8_t* chunk_densities = &densities[c * VOXELS_PER_CHUNK];
@@ -65,11 +68,10 @@ public:
                 }
             }
 
-            // --- ИСПРАВЛЕННЫЕ ОСИ СИДОВ ---
             for (uint16_t s : seeds) {
-                int sz = s % 32;          // Z
-                int sx = (s / 32) % 32;   // X
-                int sy = s / 1024;        // Y
+                int sz = s % 32;          
+                int sx = (s / 32) % 32;   
+                int sy = s / 1024;        
                 wave_in[sy][sx] |= (1u << sz);
                 visited[sy][sx] |= (1u << sz);
             }
@@ -81,7 +83,8 @@ public:
                 }
             }
 
-            std::vector<uint16_t> payloads;
+            std::vector<uint8_t> masks;
+            std::vector<uint8_t> payload_densities;
             int active_wave = 1;
 
             const int TILE_X[4] = {0, 16, 0, 16};
@@ -126,7 +129,7 @@ public:
                                 int z = countr_zero(wave_copy);
                                 wave_copy &= ~(1u << z);
 
-                                uint16_t child_mask = 0;
+                                uint8_t child_mask = 0;
                                 child_mask |= ((m0 >> z) & 1) << 0;
                                 child_mask |= ((m1 >> z) & 1) << 1;
                                 child_mask |= ((m2 >> z) & 1) << 2;
@@ -135,7 +138,10 @@ public:
                                 child_mask |= ((m5 >> z) & 1) << 5;
 
                                 uint8_t d = chunk_densities[cy * 1024 + cx * 32 + z];
-                                payloads.push_back((child_mask & 0x3F) | (static_cast<uint16_t>(d) << 6));
+                                
+                                // Записываем в раздельные массивы
+                                masks.push_back(child_mask);
+                                payload_densities.push_back(d);
                             }
                         }
                     }
@@ -152,17 +158,20 @@ public:
                     }
                 }
             }
-            all_payloads[c] = payloads;
+            all_masks[c] = masks;
+            all_densities[c] = payload_densities;
         }
 
-        uint32_t totalElements = 0;
+        // Подсчет итогового размера в байтах
+        size_t totalDataBytes = 0;
         for (uint32_t c = 0; c < chunkCount; ++c) {
-            totalElements += all_seeds[c].size() + all_payloads[c].size(); 
+            // Сиды (uint16_t = 2 байта) + маски (1 байт) + плотности (1 байт)
+            totalDataBytes += (all_seeds[c].size() * 2) + all_masks[c].size() + all_densities[c].size(); 
         }
 
         size_t headerSize = sizeof(VoxelBitstreamHeader);
         size_t tocSize = chunkCount * sizeof(VoxelChunkTOCEntry);
-        size_t totalBytes = headerSize + tocSize + (totalElements * sizeof(uint16_t));
+        size_t totalBytes = headerSize + tocSize + totalDataBytes;
         outBitstream.resize(totalBytes, 0);
 
         VoxelBitstreamHeader* header = reinterpret_cast<VoxelBitstreamHeader*>(outBitstream.data());
@@ -170,20 +179,32 @@ public:
         header->totalSizeBytes = totalBytes;
 
         VoxelChunkTOCEntry* toc = reinterpret_cast<VoxelChunkTOCEntry*>(outBitstream.data() + headerSize);
-        uint16_t* dataPtr = reinterpret_cast<uint16_t*>(outBitstream.data() + headerSize + tocSize);
+        uint8_t* dataPtr = outBitstream.data() + headerSize + tocSize;
         
-        uint32_t currentOffsetWords = 0;
+        size_t currentOffsetBytes = 0;
         for (uint32_t c = 0; c < chunkCount; ++c) {
             toc[c].chunkX = c; toc[c].chunkY = 0; toc[c].chunkZ = 0;
-            toc[c].dataOffset = headerSize + tocSize + (currentOffsetWords * sizeof(uint16_t));
+            toc[c].dataOffset = headerSize + tocSize + currentOffsetBytes;
             toc[c].seedCount = all_seeds[c].size(); 
-            toc[c].totalElements = all_payloads[c].size();
+            toc[c].totalElements = all_masks[c].size(); // Количество элементов пэйлоада
 
-            std::copy(all_seeds[c].begin(), all_seeds[c].end(), dataPtr + currentOffsetWords);
-            currentOffsetWords += all_seeds[c].size();
+            uint8_t* chunkBase = dataPtr + currentOffsetBytes;
+            
+            // 1. Копируем сиды (uint16_t)
+            size_t seedsByteSize = all_seeds[c].size() * sizeof(uint16_t);
+            std::memcpy(chunkBase, all_seeds[c].data(), seedsByteSize);
+            chunkBase += seedsByteSize;
 
-            std::copy(all_payloads[c].begin(), all_payloads[c].end(), dataPtr + currentOffsetWords);
-            currentOffsetWords += all_payloads[c].size();
+            // 2. Копируем непрерывный массив масок (uint8_t)
+            size_t masksByteSize = all_masks[c].size();
+            std::memcpy(chunkBase, all_masks[c].data(), masksByteSize);
+            chunkBase += masksByteSize;
+
+            // 3. Копируем непрерывный массив плотностей (uint8_t)
+            size_t densitiesByteSize = all_densities[c].size();
+            std::memcpy(chunkBase, all_densities[c].data(), densitiesByteSize);
+
+            currentOffsetBytes += seedsByteSize + masksByteSize + densitiesByteSize;
         }
     }
 };

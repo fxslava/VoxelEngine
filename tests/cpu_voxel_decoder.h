@@ -57,14 +57,21 @@ public:
             uint32_t wave_in[32][32] = {0};
             uint32_t wave_out[32][32] = {0};
 
-            const uint16_t* chunk_data = reinterpret_cast<const uint16_t*>(bitstream.data() + toc[c].dataOffset);
-            const uint16_t* seeds = chunk_data;
-            const uint16_t* payloads = chunk_data + toc[c].seedCount;
+            // Получаем базовый указатель на данные чанка в байтах
+            const uint8_t* chunk_data_bytes = bitstream.data() + toc[c].dataOffset;
+            
+            // 1. Сиды идут первыми (каждый по 2 байта)
+            const uint16_t* seeds = reinterpret_cast<const uint16_t*>(chunk_data_bytes);
+            
+            // 2. Маски идут сразу после сидов
+            const uint8_t* masks = chunk_data_bytes + (toc[c].seedCount * sizeof(uint16_t));
+            
+            // 3. Плотности идут сразу после масок
+            const uint8_t* payload_densities = masks + toc[c].totalElements;
             
             std::cout << "[DECODER] Chunk " << c << " -> Seeds: " << toc[c].seedCount 
                       << ", Payloads: " << toc[c].totalElements << "\n";
 
-            // Если GPU сгенерировал 0 пэйлоадов, нет смысла пускать волну!
             if (toc[c].totalElements == 0) {
                 std::cout << "[WARNING] Chunk " << c << " is empty (0 payloads). Skipping wave propagation.\n";
                 continue; 
@@ -103,10 +110,10 @@ public:
                                 throw std::runtime_error("Payload out of bounds!");
                             }
 
-                            uint16_t p = payloads[payload_idx++];
-                            
-                            uint8_t child_mask = p & 0x3F;
-                            uint8_t density = p >> 6;
+                            // Читаем из раздельных массивов
+                            uint8_t child_mask = masks[payload_idx];
+                            uint8_t density = payload_densities[payload_idx];
+                            payload_idx++;
 
                             outDensities[chunk_base_idx + z + cx * 32 + cy * 1024] = density;
 

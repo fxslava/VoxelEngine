@@ -276,7 +276,7 @@ extern "C" __global__ void compute_chunk_sizes_kernel(
 }
 
 // ===========================================================================
-// OPTIMIZED PACKER (O(1) per block)
+// OPTIMIZED PACKER (O(1) per block) - ОБНОВЛЕН ДЛЯ РАЗДЕЛЬНОЙ ЗАПИСИ
 // ===========================================================================
 extern "C" __global__ void pack_bitstream_kernel_optimized(
     uint8_t* out_bitstream,
@@ -304,6 +304,7 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         header[0] = chunkCount;
         
         uint32_t total_elements = in_global_offsets[chunkCount]; 
+        // Итоговый размер в байтах остается тем же (total_elements * 2 байта)
         header[1] = headerSize + tocSize + (total_elements * sizeof(uint16_t));
     }
 
@@ -314,7 +315,7 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         toc_ptr[2] = 0;        
         
         uint32_t data_words_start = (headerSize + tocSize) / 2;
-        toc_ptr[3] = (data_words_start + global_offset) * 2; 
+        toc_ptr[3] = (data_words_start + global_offset) * 2; // Смещение в байтах
         
         uint16_t* toc_counts = (uint16_t*)(&toc_ptr[4]);
         toc_counts[0] = s_count;
@@ -323,21 +324,30 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
 
     __syncthreads(); 
 
-    uint16_t* final_data = (uint16_t*)(out_bitstream + headerSize + tocSize);
+    // Базовый адрес данных текущего чанка в байтах
+    uint8_t* chunk_base = out_bitstream + headerSize + tocSize + (global_offset * 2);
+    
+    // Раскладываем указатели на 3 непрерывные секции
+    uint16_t* final_seeds    = (uint16_t*)chunk_base;
+    uint8_t* final_masks    = chunk_base + (s_count * 2);
+    uint8_t* final_densities = final_masks + p_count;
     
     uint32_t s_offset = in_seed_offsets[chunkIdx];
     for (int i = tid; i < s_count; i += blockDim.x) {
-        final_data[global_offset + i] = in_seeds[s_offset + i];
+        final_seeds[i] = in_seeds[s_offset + i];
     }
     
+    // Читаем из временного 16-битного буфера и раскладываем по 8-битным массивам
     uint32_t p_src_base = chunkIdx * 32768;
     for (int i = tid; i < p_count; i += blockDim.x) {
-        final_data[global_offset + s_count + i] = in_temp_payloads[p_src_base + i];
+        uint16_t temp_payload = in_temp_payloads[p_src_base + i];
+        final_masks[i]     = (uint8_t)(temp_payload & 0x3F);
+        final_densities[i] = (uint8_t)(temp_payload >> 6);
     }
 }
 
 // ===========================================================================
-// DECOMPRESSION MEGAKERNEL (GPU Decoder)
+// DECOMPRESSION MEGAKERNEL (GPU Decoder) - ОБНОВЛЕН ДЛЯ РАЗДЕЛЬНОГО ЧТЕНИЯ
 // ===========================================================================
 extern "C" __global__ void mega_cellular_decoder_kernel_256(
     const uint8_t* in_bitstream,
@@ -380,9 +390,11 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
 
     if (seed_count == 0 && payload_count == 0) return;
 
-    const uint16_t* chunk_data = (const uint16_t*)(in_bitstream + data_offset_bytes);
-    const uint16_t* seeds = chunk_data;
-    const uint16_t* payloads = chunk_data + seed_count;
+    // Настраиваем раздельные указатели для чтения
+    const uint8_t* chunk_base = in_bitstream + data_offset_bytes;
+    const uint16_t* seeds     = (const uint16_t*)chunk_base;
+    const uint8_t* masks     = chunk_base + (seed_count * 2);
+    const uint8_t* densities = masks + payload_count;
 
     for (int i = tid; i < seed_count; i += 256) {
         uint16_t s = seeds[i];
@@ -450,9 +462,10 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
                     uint32_t z = __ffs(w) - 1;
                     w &= ~(1u << z); 
 
-                    uint16_t p = payloads[read_ptr++];
-                    uint8_t child_mask = p & 0x3F;
-                    uint8_t density = p >> 6;
+                    // Читаем маску и плотность по одному индексу из разных массивов
+                    uint8_t child_mask = masks[read_ptr];
+                    uint8_t density    = densities[read_ptr];
+                    read_ptr++;
 
                     out_densities[chunk_base_1d + cy * 1024 + cx * 32 + z] = density;
 

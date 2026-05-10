@@ -152,3 +152,63 @@ TEST_F(BenchmarkTest, DecoderStress) {
     cuMemFree(d_densities);
     cuMemFree(d_out);
 }
+
+// ===========================================================================
+// БЕНЧМАРК: СКОРОСТЬ ТРАНСКОДИРОВАНИЯ В УСКОРЯЮЩУЮ СТРУКТУРУ (UINT4)
+// ===========================================================================
+TEST_F(BenchmarkTest, TranscoderStress) {
+    // 1. Подготавливаем исходный CA-битстрим с помощью эталонного энкодера
+    compute::VoxelEncoder encoder;
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    CUdeviceptr d_densities = allocAndCopy(original_densities);
+    encoder.uploadDataForTest(d_densities, all_seeds, CHUNK_COUNT);
+    encoder.executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
+
+    CUdeviceptr d_caBitstream = encoder.getBitstreamBufferPtr();
+    
+    // 2. Инициализируем наш транскодер
+    compute::VoxelTranscoderToUint4 transcoder;
+    ASSERT_TRUE(transcoder.initialize(cuda, CHUNK_COUNT));
+
+    // --- ПРОГРЕВ ---
+    transcoder.transcodeBatchAsync(d_caBitstream, CHUNK_COUNT);
+    cuStreamSynchronize(cuda->getMainStream());
+
+    const int ITERATIONS = 20; // 20 итераций для точного усреднения
+    CUevent start, stop;
+    cuEventCreate(&start, CU_EVENT_DEFAULT);
+    cuEventCreate(&stop, CU_EVENT_DEFAULT);
+
+    // --- ЗАМЕР ---
+    cuEventRecord(start, cuda->getMainStream());
+    for (int i = 0; i < ITERATIONS; ++i) {
+        // Выполняет полный асинхронный пайплайн переупаковки с CUB-сканированием
+        transcoder.transcodeBatchAsync(d_caBitstream, CHUNK_COUNT);
+    }
+    cuEventRecord(stop, cuda->getMainStream());
+    cuStreamSynchronize(cuda->getMainStream());
+
+    float milliseconds = 0;
+    cuEventElapsedTime(&milliseconds, start, stop);
+    float avgMs = milliseconds / ITERATIONS;
+
+    cuEventDestroy(start);
+    cuEventDestroy(stop);
+
+    uint32_t compactedSize = transcoder.getCompactedSizeBytes();
+    
+    // Считаем эквивалентную пропускную способность относительно полного объема вокселей
+    float throughputGBs = (TOTAL_VOXELS / (1024.0f * 1024.0f * 1024.0f)) / (avgMs / 1000.0f);
+
+    std::cout << "\n=======================================================\n";
+    std::cout << " [ BENCHMARK ] GPU TRANSCODER (CA -> UINT4 STRUCTURE) \n";
+    std::cout << "=======================================================\n";
+    std::cout << " Input Volume:     " << RAW_SIZE_MB << " MB (" << TOTAL_VOXELS << " voxels)\n";
+    std::cout << " Compacted Output: " << compactedSize / (1024.0f * 1024.0f) << " MB\n";
+    std::cout << " Structure Ratio:  " << static_cast<float>(TOTAL_VOXELS) / compactedSize << "x\n";
+    std::cout << " Avg Time per Run: " << avgMs << " ms\n";
+    std::cout << " Processing Speed: " << throughputGBs << " GB/s\n";
+    std::cout << "=======================================================\n\n";
+
+    cuMemFree(d_densities);
+}

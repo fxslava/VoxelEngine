@@ -123,6 +123,7 @@ set(SOURCE_COMPUTE_CUDA
     src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
     src/compute/cuda/voxelEncoder.h src/compute/cuda/voxelEncoder.cpp
     src/compute/cuda/voxelDecoder.h src/compute/cuda/voxelDecoder.cpp
+    src/compute/cuda/voxelTranscoderToUint4.h src/compute/cuda/voxelTranscoderToUint4.cpp
 )
 
 set(SOURCE_COMPUTE_DEBUG

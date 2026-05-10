@@ -113,3 +113,32 @@ TEST_F(EquivalenceTest, EncoderMatch_ComplexTopology) {
 
     cuMemFree(d_densities);
 }
+
+TEST_F(EquivalenceTest, TranscoderMatch_CpuVsGpu_Compacted) {
+    // 1. Создаем эталонный входной CA-битстрим
+    std::vector<uint8_t> caBitstream;
+    compute::cpu::CpuVoxelEncoder::compressBatch(h_densities, all_seeds, CHUNK_COUNT, caBitstream);
+
+    // 2. Компактизируем на CPU
+    std::vector<uint8_t> cpuTranscoded;
+    compute::cpu::CpuVoxelTranscoder::transcodeBatch(caBitstream, CHUNK_COUNT, cpuTranscoded);
+
+    // 3. Компактизируем на GPU
+    compute::VoxelTranscoderToUint4 gpuTranscoder;
+    ASSERT_TRUE(gpuTranscoder.initialize(cuda, CHUNK_COUNT));
+
+    CUdeviceptr d_caBitstream = allocAndCopy(caBitstream);
+    gpuTranscoder.transcodeBatchAsync(d_caBitstream, CHUNK_COUNT);
+    cuStreamSynchronize(cuda->getMainStream());
+
+    uint32_t gpuSize = gpuTranscoder.getCompactedSizeBytes();
+    std::vector<uint8_t> gpuTranscoded = downloadFromGpu(gpuTranscoder.getBitstreamBufferPtr(), gpuSize);
+
+    // 4. Мгновенное прямое побайтовое сравнение всего буфера!
+    ASSERT_EQ(cpuTranscoded.size(), gpuTranscoded.size()) << "Compacted bitstream sizes differ!";
+    for (size_t i = 0; i < cpuTranscoded.size(); ++i) {
+        ASSERT_EQ(cpuTranscoded[i], gpuTranscoded[i]) << "Compacted bitstreams differ at byte " << i;
+    }
+
+    cuMemFree(d_caBitstream);
+}

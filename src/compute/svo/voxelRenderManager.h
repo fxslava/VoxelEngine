@@ -17,7 +17,9 @@ namespace compute::render {
         float lodMaxDist[svo::SVO_MAX_LODS] = { 256,  512.0f, 2048.0f };
         
         // [NEW] Флаги управления геометрией
-        bool buildClassicVoxels = false; // Для отрисовки Minecraft-кубиков
+        // Должен совпадать с дефолтом r_voxelSmoothMesh (indirectVoxelPass.cpp):
+        // рендер по умолчанию рисует классические кубики — извлекаем их тоже.
+        bool buildClassicVoxels = true; // Для отрисовки Minecraft-кубиков
         bool buildSmoothMesh    = true; // Для генерации Marching Cubes
     };
 
@@ -29,24 +31,27 @@ namespace compute::render {
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
         void extractRenderDataGraph(uint32_t lod, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream);
 
-        CUdeviceptr getTileIndirectArgs() const { return m_dTileIndirectArgs; }
-        CUdeviceptr getTileInstanceBuf()  const { return m_dTileInstances; }
+        // Все геттеры ниже возвращают буферы ТЕКУЩЕГО слота кадра (см. m_frameSlot):
+        // CUDA пишет в слот кадра N, DX12 в том же кадре записывает команды чтения
+        // из того же слота; кадр N+1 использует другой слот — футпринты изолированы.
+        CUdeviceptr getTileIndirectArgs() const { return m_dTileIndirectArgs[m_frameSlot]; }
+        CUdeviceptr getTileInstanceBuf()  const { return m_dTileInstances[m_frameSlot]; }
 
-        rhi::gpuBuffer* getDxTileArgs() const { return m_dxTileArgs; }
-        rhi::gpuBuffer* getDxTileInstance()  const { return m_dxTileInstances; }
+        rhi::gpuBuffer* getDxTileArgs() const { return m_dxTileArgs[m_frameSlot]; }
+        rhi::gpuBuffer* getDxTileInstance()  const { return m_dxTileInstances[m_frameSlot]; }
 
-        CUdeviceptr getShellIndirectArgs(uint32_t lod = 0) const { return m_dShellIndirectArgs[lod]; }
-        CUdeviceptr getShellInstanceBuf(uint32_t lod = 0)  const { return m_dShellInstances[lod]; }
+        CUdeviceptr getShellIndirectArgs(uint32_t lod = 0) const { return m_dShellIndirectArgs[m_frameSlot][lod]; }
+        CUdeviceptr getShellInstanceBuf(uint32_t lod = 0)  const { return m_dShellInstances[m_frameSlot][lod]; }
 
-        rhi::gpuBuffer* getDxShellArgs(uint32_t lod = 0) const { return m_dxShellArgs[lod]; }
-        rhi::gpuBuffer* getDxShellInstances(uint32_t lod = 0) const { return m_dxShellInstances[lod]; }
+        rhi::gpuBuffer* getDxShellArgs(uint32_t lod = 0) const { return m_dxShellArgs[m_frameSlot][lod]; }
+        rhi::gpuBuffer* getDxShellInstances(uint32_t lod = 0) const { return m_dxShellInstances[m_frameSlot][lod]; }
 
         bool isDataReady() const { return m_dataReady; }
 
-        uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[lod].index; }
-        
+        uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[m_frameSlot][lod].index; }
+
         // --- НОВЫЕ МЕТОДЫ ДЛЯ ТАЙЛОВ И КАРТЫ ВЫСОТ ---
-        uint32_t getTileSrvIndex() const { return m_tileSrvIdx.index; }
+        uint32_t getTileSrvIndex() const { return m_tileSrvIdx[m_frameSlot].index; }
         uint32_t getHeightmapSrvIndex() const { return m_svo ? m_svo->getGlobalHeightmapSrv() : 0; }
 		float getHeightmapScale() const { return m_svo ? m_svo->getGlobalHeightScale() : 0.0f; }
         const D3D12_INDEX_BUFFER_VIEW* getPatchIndexBufferView() const { return &m_patchIbView; }
@@ -80,6 +85,9 @@ namespace compute::render {
 	    }
 
     private:
+        // Кол-во слотов мультибуферизации CUDA↔DX12 (соответствует frameCount свапчейна).
+        static constexpr uint32_t kFrameSlots = 2;
+
         void buildScanGraph(uint32_t lod);
 
         CudaManager* m_cuda = nullptr;
@@ -87,39 +95,42 @@ namespace compute::render {
 
         uint32_t m_maxTiles = 0;
         uint32_t m_maxShellVoxels = 0;
+        uint32_t m_frameSlot = 0; // Текущий слот; продвигается в начале extractRenderData()
 
-        // 2D Тайлы
-        CUdeviceptr m_dTileIndirectArgs = 0;
-        CUdeviceptr m_dTileInstances    = 0;
-        rhi::gpuBuffer* m_dxTileArgs = nullptr;
-        rhi::gpuBuffer* m_dxTileInstances = nullptr;
-        CUexternalMemory m_extMemTileArgs = nullptr;
-        CUexternalMemory m_extMemTileInst = nullptr;
-        rhi::bindlessIndex m_tileSrvIdx; // [NEW] SRV для тайлов
+        // 2D Тайлы (мультибуферизованы по слотам кадра)
+        CUdeviceptr m_dTileIndirectArgs[kFrameSlots] = {0};
+        CUdeviceptr m_dTileInstances[kFrameSlots]    = {0};
+        rhi::gpuBuffer* m_dxTileArgs[kFrameSlots] = {nullptr};
+        rhi::gpuBuffer* m_dxTileInstances[kFrameSlots] = {nullptr};
+        CUexternalMemory m_extMemTileArgs[kFrameSlots] = {nullptr};
+        CUexternalMemory m_extMemTileInst[kFrameSlots] = {nullptr};
+        rhi::bindlessIndex m_tileSrvIdx[kFrameSlots]; // [NEW] SRV для тайлов
 
-        // [NEW] Индексный буфер для 32x32 патча
+        // [NEW] Индексный буфер для 32x32 патча (статичный, пишется один раз — один экземпляр)
         rhi::gpuBuffer* m_dxPatchIndexBuffer = nullptr;
         CUdeviceptr m_dPatchIndexBuffer = 0;
         CUexternalMemory m_extMemPatchIndex = nullptr;
         D3D12_INDEX_BUFFER_VIEW m_patchIbView = {};
 
-        // Воксели-оболочки
-        CUdeviceptr m_dShellIndirectArgs[svo::SVO_MAX_LODS] = {0};
-        CUdeviceptr m_dShellInstances[svo::SVO_MAX_LODS]    = {0};
-        rhi::gpuBuffer* m_dxShellArgs[svo::SVO_MAX_LODS] = {nullptr};
-        rhi::gpuBuffer* m_dxShellInstances[svo::SVO_MAX_LODS] = {nullptr};
-        CUexternalMemory m_extMemShellArgs[svo::SVO_MAX_LODS] = {nullptr};
-        CUexternalMemory m_extMemShellInst[svo::SVO_MAX_LODS] = {nullptr};
-        rhi::bindlessIndex m_shellSrvIdx[svo::SVO_MAX_LODS];
+        // Воксели-оболочки (мультибуферизованы по слотам кадра)
+        CUdeviceptr m_dShellIndirectArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        CUdeviceptr m_dShellInstances[kFrameSlots][svo::SVO_MAX_LODS]    = {};
+        rhi::gpuBuffer* m_dxShellArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        rhi::gpuBuffer* m_dxShellInstances[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        CUexternalMemory m_extMemShellArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        CUexternalMemory m_extMemShellInst[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        rhi::bindlessIndex m_shellSrvIdx[kFrameSlots][svo::SVO_MAX_LODS];
 
-        CUgraph m_scanGraph = nullptr;
-        CUgraphExec m_scanGraphExec = nullptr;
-        CUgraphNode m_findChunksNode = nullptr;
+        // Scan-граф LOD2 запекает указатели буферов в узлы → отдельный граф на слот.
+        CUgraph m_scanGraph[kFrameSlots] = {nullptr};
+        CUgraphExec m_scanGraphExec[kFrameSlots] = {nullptr};
+        CUgraphNode m_findChunksNode[kFrameSlots] = {nullptr};
         CUdeviceptr m_dActiveChunkIndices = 0;
         CUdeviceptr m_dActiveChunkCount = 0;
         CUdeviceptr m_dVoxelMarks = 0;
         CUdeviceptr m_dVoxelOffsets = 0;
         CUdeviceptr m_dCubTempStorage = 0;
+        size_t m_cubTempStorageBytes = 0;
 
         bool m_dataReady = false;
 

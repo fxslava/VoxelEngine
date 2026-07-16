@@ -1,4 +1,5 @@
 ﻿#include "core/engine.h"
+#include <cstdio>
 #include "scene/scene.h"
 #include "assets/systemAssetFactory.h"
 #include "compute/svo/svoManager.h"
@@ -143,6 +144,7 @@ namespace core {
 
     void Engine::run() {
         auto lastTime = std::chrono::high_resolution_clock::now();
+        uint64_t frameIndex = 0;
 
         while (mainWindow.processMessages()) {
 
@@ -210,6 +212,21 @@ namespace core {
             currentSimFenceValue = signalDX12;
 
             inputManager.update();
+
+            // [CLI] Headless run: stop cleanly after N rendered frames (--exit-after-frame).
+            ++frameIndex;
+            if (runOptions.exitAfterFrame > 0 && frameIndex >= runOptions.exitAfterFrame) {
+                LOG_INFO("[CLI] Frame limit reached ({}) — shutting down.", frameIndex);
+                break;
+            }
+        }
+
+        // [CLI] --dump-buffers: final-frame snapshot request.
+        // TODO: route into compute::debug::dumpIntermediateBuffers for the requested sim node.
+        if (!runOptions.dumpBuffersNode.empty()) {
+            printf("[Diagnostic] Dump requested for buffer: %s\n", runOptions.dumpBuffersNode.c_str());
+            fflush(stdout);
+            LOG_INFO("[Diagnostic] Dump requested for buffer: {}", runOptions.dumpBuffersNode);
         }
     }
 }

@@ -71,7 +71,17 @@ namespace compute {
     bool SimulationEngine::initialize(CudaManager* cudaManager, uint32_t maxTotalParticles) {
         m_cuda = cudaManager;
         if (!m_cuda || !m_cuda->isAvailable()) return false;
-        return m_particlePool.initialize(m_cuda, maxTotalParticles);
+        if (!m_particlePool.initialize(m_cuda, maxTotalParticles)) return false;
+
+        if (cuEventCreate(&m_extractDoneEvent, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
+            LOG_ERROR("SimulationEngine: cuEventCreate failed — extraction sync event unavailable");
+            m_extractDoneEvent = nullptr;
+        }
+        if (cuEventCreate(&m_simDoneEvent, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
+            LOG_ERROR("SimulationEngine: cuEventCreate failed — sim sync event unavailable");
+            m_simDoneEvent = nullptr;
+        }
+        return true;
     }
 
     bool SimulationEngine::initializeSvo(const svo::SvoWorldConfig& config,
@@ -141,6 +151,14 @@ namespace compute {
             cuDestroyExternalSemaphore(m_sharedFence);
             m_sharedFence = nullptr;
         }
+        if (m_extractDoneEvent) {
+            cuEventDestroy(m_extractDoneEvent);
+            m_extractDoneEvent = nullptr;
+        }
+        if (m_simDoneEvent) {
+            cuEventDestroy(m_simDoneEvent);
+            m_simDoneEvent = nullptr;
+        }
         m_activeGraphs.clear();
         m_particlePool.destroy();
     }
@@ -187,11 +205,13 @@ namespace compute {
 
 
         core::CameraComponent mainCamera;
+        bool hasMainCamera = false;
         auto camView = registry.view<core::CameraComponent>();
         for (auto entity : camView) {
             auto& camComp = camView.get<core::CameraComponent>(entity);
             if (camComp.isMain) {
                 mainCamera = camComp;
+                hasMainCamera = true;
                 break;
             }
         }
@@ -203,6 +223,8 @@ namespace compute {
             CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
             waitParams.params.fence.value = waitValue;
             cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, stream);
+            // Extraction пишет в DX12-shared буферы на async-стриме — он тоже обязан ждать DX12.
+            cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, m_cuda->getAsyncStream());
         }
 
         // 2. Итерация по всем системам частиц (ECS)
@@ -225,8 +247,27 @@ namespace compute {
             graph->launch(stream);
         }
 
-        if (g_voxelRendererEnabled.asBool()) {
-			m_voxelRenderer->extractRenderData(mainCamera.cam, m_cuda->getAsyncStream());
+        // LOD-выборка строго от активной главной камеры: extraction с дефолтной
+        // камерой (позиция 0,0,0) отсекал бы геометрию по неверным дистанциям.
+        // Нет камеры — сохраняем данные прошлого кадра, ничего не перезаписываем.
+        if (g_voxelRendererEnabled.asBool() && m_voxelRenderer && hasMainCamera) {
+            CUstream extractStream = m_cuda->getAsyncStream();
+
+            // Мост main → async: sim-графы выше пишут воксельные пулы на main stream,
+            // extraction читает их на async stream — упорядочиваем чтение после записи.
+            if (m_simDoneEvent) {
+                cuEventRecord(m_simDoneEvent, stream);
+                cuStreamWaitEvent(extractStream, m_simDoneEvent, 0);
+            }
+
+            m_voxelRenderer->extractRenderData(mainCamera.cam, extractStream);
+
+            // Мост async → main: сигнал DX12-фенса (ниже, на main stream) не должен
+            // уйти раньше, чем extraction допишет DX12-shared буферы.
+            if (m_extractDoneEvent) {
+                cuEventRecord(m_extractDoneEvent, extractStream);
+                cuStreamWaitEvent(stream, m_extractDoneEvent, 0);
+            }
         }
 
         // 3. Сигнализируем DX12, что буферы свободны

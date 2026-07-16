@@ -65,6 +65,14 @@ namespace compute::svo {
         if (it != m_pages.end())
             return &it->second;
 
+        // Чанк вне таблицы страниц не выделяем: такую страницу невозможно найти
+        // при lookup'е — это невидимая утечка пула (см. сетку вокселизатора 129 vs 128).
+        if (cx < 0 || cx >= (int)m_gridX || cy < 0 || cy >= (int)m_gridY || cz < 0 || cz >= (int)m_gridZ) {
+            LOG_WARN("[SvoManager] allocPage rejected: chunk ({}, {}, {}) is outside page table grid {}x{}x{}",
+                     cx, cy, cz, m_gridX, m_gridY, m_gridZ);
+            return nullptr;
+        }
+
         // Проверяем, есть ли свободные страницы
         if (m_nextFreePageIndex >= m_maxPages) {
             LOG_ERROR("[SvoManager] Out of pool memory at chunk ({}, {}, {})", cx, cy, cz);

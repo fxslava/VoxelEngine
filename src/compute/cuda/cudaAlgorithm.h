@@ -8,6 +8,19 @@ namespace compute::algo {
         return (v + a - 1) & ~(a - 1);
     }
 
+    // Exact temp-storage requirement for exclusiveScan / buildExclusiveScanGraphRecursive:
+    // one aligned block-sums array per recursion level. Must mirror their BLOCK_SIZE/recursion.
+    inline size_t exclusiveScanTempBytes(uint32_t count) {
+        constexpr uint32_t BLOCK_SIZE = 1024;
+        size_t total = 0;
+        while (count > BLOCK_SIZE) {
+            uint32_t numBlocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            total += alignUp(numBlocks * sizeof(uint32_t), 256);
+            count = numBlocks;
+        }
+        return total;
+    }
+
     // Recursive implementation of exclusive scan to support arbitrary depth
     inline void exclusiveScanRecursive(
         CudaManager* cuda, 

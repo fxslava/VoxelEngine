@@ -9,6 +9,7 @@
 #include <memory>
 #include <cuda.h>
 #include <cmath>
+#include <algorithm>
 
 namespace compute::svo {
     // ---------------------------------------------------------------------------
@@ -97,6 +98,17 @@ namespace compute::svo {
         uint32_t gridX = (opts.heightmapWidth + 31) / 32;
         uint32_t gridZ = (opts.heightmapHeight + 31) / 32;
         uint32_t gridY = (uint32_t)ceilf(maxVoxelY / 32.0f);
+
+        // Клампим к таблице страниц SVO: чанки за её пределами невозможно
+        // отрендерить (page table lookup их не увидит), выделять их — утечка пула.
+        const uint32_t svoGridX = m_svo->getGridX(), svoGridY = m_svo->getGridY(), svoGridZ = m_svo->getGridZ();
+        if (gridX > svoGridX || gridY > svoGridY || gridZ > svoGridZ) {
+            LOG_WARN("Voxelizer grid {}x{}x{} exceeds SVO page table {}x{}x{} — clamping edge chunks.",
+                     gridX, gridY, gridZ, svoGridX, svoGridY, svoGridZ);
+            gridX = std::min(gridX, svoGridX);
+            gridY = std::min(gridY, svoGridY);
+            gridZ = std::min(gridZ, svoGridZ);
+        }
 
         uint32_t totalChunks = gridX * gridY * gridZ;
         LOG_INFO("Discrete Grid: {}x{}x{} (Total: {}). MaxVoxelY: {:.1f}", gridX, gridY, gridZ, totalChunks, maxVoxelY);

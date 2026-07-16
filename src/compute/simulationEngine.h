@@ -43,6 +43,11 @@ namespace compute {
     private:
         // ── Sync Fence ────────────────────────────────────────────────────────
         CUexternalSemaphore m_sharedFence = nullptr;
+        // Мост async → main stream: сигнал DX12-фенса не должен обгонять extraction.
+        CUevent m_extractDoneEvent = nullptr;
+        // Мост main → async stream: extraction читает воксельные пулы, которые
+        // sim-графы (эрозия и т.д.) пишут на main stream в этом же кадре.
+        CUevent m_simDoneEvent = nullptr;
 
         // ── Compute Context ───────────────────────────────────────────────────
         CudaManager* m_cuda = nullptr;

@@ -23,26 +23,31 @@ namespace compute::render {
         m_cuda->warmupCache({
             "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
             "shaders/render.ptx|extract_shell_voxels_lod_kernel",
-            "shaders/render.ptx|extract_mc_cells_lod_kernel" // [NEW] Прогреваем новое ядро
+            "shaders/render.ptx|extract_mc_cells_lod_kernel", // [NEW] Прогреваем новое ядро
+            "shaders/render.ptx|clamp_count_kernel"           // [FIX] Кламп indirect-счетчиков
         });
 
         // =========================================================
-        // 1. Инициализация Тайлов (Без изменений)
+        // 1. Инициализация Тайлов (мультибуферизация по слотам кадра:
+        //    CUDA пишет слот N, пока GPU читает слот N-1 — нет WAR/RAW между кадрами)
         // =========================================================
         renderer::bufferDesc tileArgDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndexedIndirectArgs), true, true);
-        m_dxTileArgs = rtManager->getPersistentBuffer(tileArgDesc, "TileIndirectArgs");
-        
         renderer::bufferDesc tileInstDesc = renderer::bufferDesc::structured(maxTiles, sizeof(renderer::TileInstance), true, true);
-        m_dxTileInstances = rtManager->getPersistentBuffer(tileInstDesc, "TileInstances");
 
-        m_tileSrvIdx = device->getRegistry()->allocate();
-        device->getRegistry()->createSrvBuffer(device->getNativeDevice(), m_dxTileInstances->getNative(), maxTiles, sizeof(renderer::TileInstance), m_tileSrvIdx);
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            const std::string slotSuffix = "_S" + std::to_string(s);
+            m_dxTileArgs[s] = rtManager->getPersistentBuffer(tileArgDesc, ("TileIndirectArgs" + slotSuffix).c_str());
+            m_dxTileInstances[s] = rtManager->getPersistentBuffer(tileInstDesc, ("TileInstances" + slotSuffix).c_str());
 
-        m_dTileIndirectArgs = m_cuda->importDx12Buffer(m_dxTileArgs->getSharedHandle(), sizeof(renderer::DrawIndexedIndirectArgs), &m_extMemTileArgs);
-        m_dTileInstances    = m_cuda->importDx12Buffer(m_dxTileInstances->getSharedHandle(), maxTiles * sizeof(renderer::TileInstance), &m_extMemTileInst);
+            m_tileSrvIdx[s] = device->getRegistry()->allocate();
+            device->getRegistry()->createSrvBuffer(device->getNativeDevice(), m_dxTileInstances[s]->getNative(), maxTiles, sizeof(renderer::TileInstance), m_tileSrvIdx[s]);
 
-        renderer::DrawIndexedIndirectArgs tileArgsInit = { 5766, 0, 0, 0, 0 }; 
-        CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs, &tileArgsInit, sizeof(renderer::DrawIndexedIndirectArgs)));
+            m_dTileIndirectArgs[s] = m_cuda->importDx12Buffer(m_dxTileArgs[s]->getSharedHandle(), sizeof(renderer::DrawIndexedIndirectArgs), &m_extMemTileArgs[s]);
+            m_dTileInstances[s]    = m_cuda->importDx12Buffer(m_dxTileInstances[s]->getSharedHandle(), maxTiles * sizeof(renderer::TileInstance), &m_extMemTileInst[s]);
+
+            renderer::DrawIndexedIndirectArgs tileArgsInit = { 5766, 0, 0, 0, 0 };
+            CUDA_CHECK(cuMemcpyHtoD(m_dTileIndirectArgs[s], &tileArgsInit, sizeof(renderer::DrawIndexedIndirectArgs)));
+        }
 
         // =========================================================
         // 1.5. Генерация Index Buffer для патча 32x32 (Без изменений)
@@ -73,19 +78,23 @@ namespace compute::render {
         renderer::bufferDesc shellArgDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
 
         for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
-            // Классические воксели
-            m_dxShellArgs[i] = rtManager->getPersistentBuffer(shellArgDesc, ("ShellIndirectArgs_LOD" + std::to_string(i)).c_str());
+            // Классические воксели (мультибуферизация по слотам кадра)
             renderer::bufferDesc shellInstDesc = renderer::bufferDesc::structured(maxShellVoxels, sizeof(renderer::ShellInstance), true, true);
-            m_dxShellInstances[i] = rtManager->getPersistentBuffer(shellInstDesc, ("ShellInstances_LOD" + std::to_string(i)).c_str());
 
-            m_shellSrvIdx[i] = device->getRegistry()->allocate();
-            device->getRegistry()->createSrvBuffer(device->getNativeDevice(), m_dxShellInstances[i]->getNative(), maxShellVoxels, sizeof(renderer::ShellInstance), m_shellSrvIdx[i]);
+            for (uint32_t s = 0; s < kFrameSlots; ++s) {
+                const std::string lodSlot = "_LOD" + std::to_string(i) + "_S" + std::to_string(s);
+                m_dxShellArgs[s][i] = rtManager->getPersistentBuffer(shellArgDesc, ("ShellIndirectArgs" + lodSlot).c_str());
+                m_dxShellInstances[s][i] = rtManager->getPersistentBuffer(shellInstDesc, ("ShellInstances" + lodSlot).c_str());
 
-            m_dShellIndirectArgs[i] = m_cuda->importDx12Buffer(m_dxShellArgs[i]->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemShellArgs[i]);
-            m_dShellInstances[i]    = m_cuda->importDx12Buffer(m_dxShellInstances[i]->getSharedHandle(), maxShellVoxels * sizeof(renderer::ShellInstance), &m_extMemShellInst[i]);
+                m_shellSrvIdx[s][i] = device->getRegistry()->allocate();
+                device->getRegistry()->createSrvBuffer(device->getNativeDevice(), m_dxShellInstances[s][i]->getNative(), maxShellVoxels, sizeof(renderer::ShellInstance), m_shellSrvIdx[s][i]);
 
-            renderer::DrawIndirectArgs shellArgsInit = { 36, 0, 0, 0 };
-            CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs[i], &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
+                m_dShellIndirectArgs[s][i] = m_cuda->importDx12Buffer(m_dxShellArgs[s][i]->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemShellArgs[s][i]);
+                m_dShellInstances[s][i]    = m_cuda->importDx12Buffer(m_dxShellInstances[s][i]->getSharedHandle(), maxShellVoxels * sizeof(renderer::ShellInstance), &m_extMemShellInst[s][i]);
+
+                renderer::DrawIndirectArgs shellArgsInit = { 36, 0, 0, 0 };
+                CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs[s][i], &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
+            }
 
             // Ячейки Marching Cubes
             m_dxMcArgs[i] = rtManager->getPersistentBuffer(shellArgDesc, ("McIndirectArgs_LOD" + std::to_string(i)).c_str());
@@ -115,7 +124,13 @@ namespace compute::render {
         CUDA_CHECK(cuMemAlloc(&m_dActiveChunkCount, sizeof(uint32_t)));
         CUDA_CHECK(cuMemAlloc(&m_dVoxelMarks, maxColumnsWorstCase * sizeof(uint32_t)));
         CUDA_CHECK(cuMemAlloc(&m_dVoxelOffsets, maxColumnsWorstCase * sizeof(uint32_t)));
-        CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 1024 * 1024)); 
+
+        // Размер scratch-буфера скана считаем точно (а не хардкодим 1 МБ):
+        // молчаливый overflow здесь = порча соседней GPU-памяти.
+        m_cubTempStorageBytes = std::max<size_t>(
+            compute::algo::exclusiveScanTempBytes(static_cast<uint32_t>(std::min<size_t>(maxColumnsWorstCase, UINT32_MAX))),
+            1024 * 1024);
+        CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, m_cubTempStorageBytes));
 
         buildScanGraph(2);
 
@@ -123,35 +138,44 @@ namespace compute::render {
     }
 
     void VoxelRenderManager::destroy() {
-        if (m_extMemTileArgs) { cuDestroyExternalMemory(m_extMemTileArgs); m_extMemTileArgs = nullptr; }
-        if (m_extMemTileInst) { cuDestroyExternalMemory(m_extMemTileInst); m_extMemTileInst = nullptr; }
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            if (m_extMemTileArgs[s]) { cuDestroyExternalMemory(m_extMemTileArgs[s]); m_extMemTileArgs[s] = nullptr; }
+            if (m_extMemTileInst[s]) { cuDestroyExternalMemory(m_extMemTileInst[s]); m_extMemTileInst[s] = nullptr; }
+            m_dTileIndirectArgs[s] = 0; m_dTileInstances[s] = 0;
+
+            if (m_scanGraphExec[s]) { cuGraphExecDestroy(m_scanGraphExec[s]); m_scanGraphExec[s] = nullptr; }
+            if (m_scanGraph[s]) { cuGraphDestroy(m_scanGraph[s]); m_scanGraph[s] = nullptr; }
+        }
         if (m_extMemPatchIndex) { cuDestroyExternalMemory(m_extMemPatchIndex); m_extMemPatchIndex = nullptr; }
 
         for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
-            if (m_extMemShellArgs[i]) { cuDestroyExternalMemory(m_extMemShellArgs[i]); m_extMemShellArgs[i] = nullptr; }
-            if (m_extMemShellInst[i]) { cuDestroyExternalMemory(m_extMemShellInst[i]); m_extMemShellInst[i] = nullptr; }
-            
+            for (uint32_t s = 0; s < kFrameSlots; ++s) {
+                if (m_extMemShellArgs[s][i]) { cuDestroyExternalMemory(m_extMemShellArgs[s][i]); m_extMemShellArgs[s][i] = nullptr; }
+                if (m_extMemShellInst[s][i]) { cuDestroyExternalMemory(m_extMemShellInst[s][i]); m_extMemShellInst[s][i] = nullptr; }
+                m_dShellIndirectArgs[s][i] = 0; m_dShellInstances[s][i] = 0;
+            }
+
             // [FIX] Очищаем новые MC-буферы!
             if (m_extMemMcArgs[i])    { cuDestroyExternalMemory(m_extMemMcArgs[i]); m_extMemMcArgs[i] = nullptr; }
             if (m_extMemMcCells[i])   { cuDestroyExternalMemory(m_extMemMcCells[i]); m_extMemMcCells[i] = nullptr; }
 
             if (m_extMemSmoothVerts[i]) { cuDestroyExternalMemory(m_extMemSmoothVerts[i]); m_extMemSmoothVerts[i] = nullptr; }
             if (m_extMemSmoothInds[i])  { cuDestroyExternalMemory(m_extMemSmoothInds[i]);  m_extMemSmoothInds[i] = nullptr; }
-            
-            m_dShellIndirectArgs[i] = 0; m_dShellInstances[i] = 0;
+
             m_dMcIndirectArgs[i] = 0; m_dMcCells[i] = 0;
             m_dSmoothVertices[i] = 0; m_dSmoothIndices[i] = 0;
         }
 
-        m_dTileIndirectArgs = 0; m_dTileInstances = 0; m_dPatchIndexBuffer = 0;
-        
-        if (m_scanGraphExec) { cuGraphExecDestroy(m_scanGraphExec); m_scanGraphExec = nullptr; }
-        if (m_scanGraph) { cuGraphDestroy(m_scanGraph); m_scanGraph = nullptr; }
+        m_dPatchIndexBuffer = 0;
     }
 
     void VoxelRenderManager::extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config) {
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
         if (gridX == 0 || gridY == 0 || gridZ == 0) return;
+
+        // Продвигаем слот кадра: пишем в буферы, которые GPU гарантированно не читает
+        // (их читал кадр N-2; кадр N-1 читает соседний слот).
+        m_frameSlot = (m_frameSlot + 1) % kFrameSlots;
 
         auto worldConfig = m_svo->getWorldConfig();
         DirectX::XMFLOAT3 camPos = camera.getPosition();
@@ -162,15 +186,17 @@ namespace compute::render {
         // =========================================================
         // 1. Извлекаем тайлы (2.5D Ландшафт)
         // =========================================================
-        CUdeviceptr tileCountPtr = m_dTileIndirectArgs + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount);
+        CUdeviceptr tileCountPtr = m_dTileIndirectArgs[m_frameSlot] + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount);
         CUDA_CHECK(cuMemsetD32Async(tileCountPtr, 0, 1, stream));
         uint32_t tileGridX = (gridX + 15) / 16;
         uint32_t tileGridZ = (gridZ + 15) / 16;
         m_cuda->launchKernel("shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
             tileGridX, tileGridZ, 1,  16, 16, 1,  stream,
             gridX, gridY, gridZ,
-            m_svo->getPageTable(), m_dTileIndirectArgs, m_dTileInstances, m_maxTiles
+            m_svo->getPageTable(), m_dTileIndirectArgs[m_frameSlot], m_dTileInstances[m_frameSlot], m_maxTiles
         );
+        m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
+            tileCountPtr, m_maxTiles);
 
         // =========================================================
         // 2. Обход всех LOD-ов
@@ -183,9 +209,11 @@ namespace compute::render {
             // --- ОБЩАЯ МАТЕМАТИКА BOUNDING BOX ---
             // Вычисляем границы обхода (пригодится и для Кубиков, и для Ячеек MC)
             int chunkRadius = static_cast<int>(std::ceil(maxDist / 32.0f));
-            int centerCX = static_cast<int>(camVoxX / 32.0f);
-            int centerCY = static_cast<int>(camVoxY / 32.0f);
-            int centerCZ = static_cast<int>(camVoxZ / 32.0f);
+            // [FIX] floor, а не усечение к нулю: при camVox < 0 (камера за worldMin)
+            // (int)-каст сдвигал окно обхода на +1 чанк — геометрия пропадала с этой стороны.
+            int centerCX = static_cast<int>(std::floor(camVoxX / 32.0f));
+            int centerCY = static_cast<int>(std::floor(camVoxY / 32.0f));
+            int centerCZ = static_cast<int>(std::floor(camVoxZ / 32.0f));
 
             int startX_i = std::max(0, centerCX - chunkRadius);
             int startY_i = std::max(0, centerCY - chunkRadius);
@@ -210,21 +238,25 @@ namespace compute::render {
 
             // --- ПАЙПЛАЙН 1: КЛАССИЧЕСКИЕ ВОКСЕЛИ (КУБИКИ) ---
             if (config.buildClassicVoxels) {
-                CUdeviceptr shellCountPtr = m_dShellIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
+                CUdeviceptr shellCountPtr = m_dShellIndirectArgs[m_frameSlot][lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
                 CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
 
-                if (lod == 2) { 
+                if (lod == 2) {
                     extractRenderDataGraph(lod, camVoxX, camVoxY, camVoxZ, minDist, maxDist, stream);
                 } else {
                     m_cuda->launchKernel("shaders/render.ptx|extract_shell_voxels_lod_kernel",
-                        launchGridX, launchGridY, launchGridZ,  blockX, blockY, 1,  stream, 
+                        launchGridX, launchGridY, launchGridZ,  blockX, blockY, 1,  stream,
                         m_svo->getPageTable(), m_svo->getVoxelPool(lod),
                         gridX, gridY, gridZ, lodDim,
                         camVoxX, camVoxY, camVoxZ, minDist, maxDist,
-                        startX, startY, startZ, 
-                        m_dShellIndirectArgs[lod], m_dShellInstances[lod], m_maxShellVoxels
+                        startX, startY, startZ,
+                        m_dShellIndirectArgs[m_frameSlot][lod], m_dShellInstances[m_frameSlot][lod], m_maxShellVoxels
                     );
                 }
+                // [FIX] InstanceCount мог перерасти вместимость буфера (atomicAdd без
+                // ограничения) — DrawInstanced рисовал бы незаписанные слоты.
+                m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
+                    shellCountPtr, m_maxShellVoxels);
             }
 
             // --- ПАЙПЛАЙН 2: СГЛАЖЕННЫЙ МЕШ (MARCHING CUBES) ---
@@ -242,9 +274,15 @@ namespace compute::render {
                     m_dMcIndirectArgs[lod], m_dMcCells[lod], m_maxShellVoxels
                 );
                 
+                // [FIX] Кламп до readback'а: generateMesh не должен читать ячейки
+                // за пределами реально записанного диапазона буфера.
+                m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
+                    mcCountPtr, m_maxShellVoxels);
+
                 uint32_t mcCellCount = 0;
                 cuMemcpyDtoHAsync(&mcCellCount, mcCountPtr, sizeof(uint32_t), stream);
-                cuStreamSynchronize(stream); 
+                cuStreamSynchronize(stream);
+                mcCellCount = std::min(mcCellCount, m_maxShellVoxels); // страховка CPU-стороны
 
                 if (mcCellCount > 0) {
                     m_smoothMeshes[lod] = m_meshBuilder->generateMesh(
@@ -265,67 +303,80 @@ namespace compute::render {
         uint32_t maxPages = m_svo->getMaxPages();
         uint32_t maxColumns = maxPages * (lodDim * lodDim);
 
-        CUDA_CHECK(cuGraphCreate(&m_scanGraph, 0));
+        // Страховка от молчаливой порчи памяти: scan scratch обязан вмещать все уровни рекурсии.
+        const size_t requiredTemp = compute::algo::exclusiveScanTempBytes(maxColumns);
+        if (requiredTemp > m_cubTempStorageBytes) {
+            LOG_CRITICAL("[VoxelRenderManager] Scan temp storage too small: need {} bytes, have {} — scan graph disabled!",
+                         requiredTemp, m_cubTempStorageBytes);
+            return;
+        }
 
-        // 1. Memset
-        CUDA_MEMSET_NODE_PARAMS memsetParams = {};
-        memsetParams.dst = m_dActiveChunkCount;
-        memsetParams.value = 0;
-        memsetParams.pitch = 0; // Строго 0 для 1D памяти!
-        memsetParams.elementSize = sizeof(uint32_t);
-        memsetParams.width = 1; memsetParams.height = 1;
-        CUgraphNode memsetNode;
-        CUDA_CHECK(cuGraphAddMemsetNode(&memsetNode, m_scanGraph, nullptr, 0, &memsetParams, m_cuda->getContext()));
+        // Узел Упаковки запекает указатели на shell-буферы конкретного слота,
+        // поэтому строим отдельный граф на каждый слот мультибуферизации.
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            CUDA_CHECK(cuGraphCreate(&m_scanGraph[s], 0));
 
-        // 2. Поиск чанков (Зависит от Memset)
-        float dummyF = 0.0f;
-        uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
-        
-        m_findChunksNode = m_cuda->addGraphNode(m_scanGraph, {memsetNode},
-            "shaders/render.ptx|find_active_chunks_kernel",
-            (gridX + 7)/8, (gridY + 7)/8, (gridZ + 7)/8,  8, 8, 8,  0,
-            (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, 
-            dummyF, dummyF, dummyF, dummyF, dummyF, 
-            m_svo->getPageTable(), m_dActiveChunkIndices, m_dActiveChunkCount);
+            // 1. Memset
+            CUDA_MEMSET_NODE_PARAMS memsetParams = {};
+            memsetParams.dst = m_dActiveChunkCount;
+            memsetParams.value = 0;
+            memsetParams.pitch = 0; // Строго 0 для 1D памяти!
+            memsetParams.elementSize = sizeof(uint32_t);
+            memsetParams.width = 1; memsetParams.height = 1;
+            CUgraphNode memsetNode;
+            CUDA_CHECK(cuGraphAddMemsetNode(&memsetNode, m_scanGraph[s], nullptr, 0, &memsetParams, m_cuda->getContext()));
 
-        // 3. Разметка (Напрямую зависит от Поиска!)
-        uint32_t blockDim = (lodDim < 16) ? lodDim : 16;
-        CUgraphNode markNode = m_cuda->addGraphNode(m_scanGraph, {m_findChunksNode},
-            "shaders/render.ptx|mark_shell_voxels_kernel",
-            maxPages, 1, 1,  blockDim, blockDim, 1,  0,
-            m_dActiveChunkIndices, m_dActiveChunkCount, m_svo->getPageTable(), m_svo->getVoxelPool(lod),
-            (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, (int)lodDim, m_dVoxelMarks);
+            // 2. Поиск чанков (Зависит от Memset)
+            float dummyF = 0.0f;
+            uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
 
-        // 4. Эксклюзивный Scan (Для битфилдов)
-        CUgraphNode scanNode = compute::algo::buildExclusiveScanGraphRecursive(
-            m_cuda, m_scanGraph, {markNode}, 
-            m_dVoxelMarks, m_dVoxelOffsets, maxColumns, m_dCubTempStorage);
+            m_findChunksNode[s] = m_cuda->addGraphNode(m_scanGraph[s], {memsetNode},
+                "shaders/render.ptx|find_active_chunks_kernel",
+                (gridX + 7)/8, (gridY + 7)/8, (gridZ + 7)/8,  8, 8, 8,  0,
+                (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ,
+                dummyF, dummyF, dummyF, dummyF, dummyF,
+                m_svo->getPageTable(), m_dActiveChunkIndices, m_dActiveChunkCount);
 
-        // 5. Упаковка
-        CUgraphNode packNode = m_cuda->addGraphNode(m_scanGraph, {scanNode},
-            "shaders/render.ptx|pack_shell_voxels_kernel",
-            (maxColumns + 255) / 256, 1, 1,  256, 1, 1,  0,
-            m_dActiveChunkIndices, m_dActiveChunkCount, 
-            (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, (int)lodDim,
-            m_dVoxelMarks, m_dVoxelOffsets, m_dShellIndirectArgs[lod], m_dShellInstances[lod], m_maxShellVoxels);
+            // 3. Разметка (Напрямую зависит от Поиска!)
+            uint32_t blockDim = (lodDim < 16) ? lodDim : 16;
+            CUgraphNode markNode = m_cuda->addGraphNode(m_scanGraph[s], {m_findChunksNode[s]},
+                "shaders/render.ptx|mark_shell_voxels_kernel",
+                maxPages, 1, 1,  blockDim, blockDim, 1,  0,
+                m_dActiveChunkIndices, m_dActiveChunkCount, m_svo->getPageTable(), m_svo->getVoxelPool(lod),
+                (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, (int)lodDim, m_dVoxelMarks);
 
-        // 6. Компиляция
-        CUDA_CHECK(cuGraphInstantiate(&m_scanGraphExec, m_scanGraph, 0));
+            // 4. Эксклюзивный Scan (Для битфилдов)
+            CUgraphNode scanNode = compute::algo::buildExclusiveScanGraphRecursive(
+                m_cuda, m_scanGraph[s], {markNode},
+                m_dVoxelMarks, m_dVoxelOffsets, maxColumns, m_dCubTempStorage);
+
+            // 5. Упаковка (в буферы слота s)
+            CUgraphNode packNode = m_cuda->addGraphNode(m_scanGraph[s], {scanNode},
+                "shaders/render.ptx|pack_shell_voxels_kernel",
+                (maxColumns + 255) / 256, 1, 1,  256, 1, 1,  0,
+                m_dActiveChunkIndices, m_dActiveChunkCount,
+                (uint32_t)gridX, (uint32_t)gridY, (uint32_t)gridZ, (int)lodDim,
+                m_dVoxelMarks, m_dVoxelOffsets, m_dShellIndirectArgs[s][lod], m_dShellInstances[s][lod], m_maxShellVoxels);
+
+            // 6. Компиляция
+            CUDA_CHECK(cuGraphInstantiate(&m_scanGraphExec[s], m_scanGraph[s], 0));
+        }
     }
 
     void VoxelRenderManager::extractRenderDataGraph(uint32_t lod, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream) {
-        
+        if (!m_scanGraphExec[m_frameSlot]) return; // buildScanGraph отказал (см. LOG_CRITICAL там)
+
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
-        
+
         // Обновляем параметры узла поиска (передаем позицию камеры и дистанции)
-        m_cuda->updateGraphNode(m_scanGraphExec, m_findChunksNode,
+        m_cuda->updateGraphNode(m_scanGraphExec[m_frameSlot], m_findChunksNode[m_frameSlot],
             "shaders/render.ptx|find_active_chunks_kernel",
             (gridX + 7)/8, (gridY + 7)/8, (gridZ + 7)/8,  8, 8, 8,  0,
-            gridX, gridY, gridZ, camVoxX, camVoxY, camVoxZ, minD, maxD, 
+            gridX, gridY, gridZ, camVoxX, camVoxY, camVoxZ, minD, maxD,
             m_svo->getPageTable(), m_dActiveChunkIndices, m_dActiveChunkCount);
 
         // Запуск
-        CUDA_CHECK(cuGraphLaunch(m_scanGraphExec, stream));
+        CUDA_CHECK(cuGraphLaunch(m_scanGraphExec[m_frameSlot], stream));
     }
 
     DirectX::XMMATRIX VoxelRenderManager::getWorldMatrix(uint32_t lod) const {

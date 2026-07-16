@@ -160,6 +160,17 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
     }
 }
 
+// ===========================================================================
+// Kernel: clamp_count_kernel
+// InstanceCount растет atomicAdd'ом без ограничения, а записи инстансов
+// отбрасываются при slot >= max. Без клампа DrawInstanced читает
+// незаписанные слоты буфера — камерозависимые "срезы" и мусорные воксели.
+// Запускается 1 потоком сразу после extraction-ядра на том же стриме.
+// ===========================================================================
+extern "C" __global__ void clamp_count_kernel(uint32_t* count, uint32_t maxCount) {
+    if (*count > maxCount) *count = maxCount;
+}
+
 // 1. Ядро поиска активных макро-чанков
 extern "C" __global__ void find_active_chunks_kernel(
     uint32_t gridX, uint32_t gridY, uint32_t gridZ,
@@ -295,7 +306,9 @@ extern "C" __global__ void pack_shell_voxels_kernel(
             }
             localOffset++;
         }
-        atomicMax(&shellArgs->InstanceCount, baseWriteSlot + localOffset);
+        // Кламп к вместимости буфера: записи выше maxShellVoxels отброшены,
+        // и InstanceCount не имеет права указывать за пределы записанного.
+        atomicMax(&shellArgs->InstanceCount, min(baseWriteSlot + localOffset, maxShellVoxels));
     }
 }
 

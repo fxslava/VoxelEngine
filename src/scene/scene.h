@@ -7,6 +7,7 @@
 
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"
+#include "core/logger.h"
 #include <memory>
 #include <iostream>
 
@@ -191,6 +192,16 @@ namespace core {
             if (helmetEmissiveHandle && helmetEmissiveHandle->state == AssetState::Ready) { hMat.setTexture(PBR_EMISSIVE_TEX, helmetEmissiveHandle->textureIndex.load()); helmetEmissiveHandle.reset(); }
 
             // --- ГОРА (Карта высот, Поверхность и Вокселизация) ---
+            // Провал загрузки — это НЕ тихий no-op: без карты высот нет вокселизации,
+            // нет страниц SVO — воксельный мир не отрисуется вообще.
+            if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Failed) {
+                LOG_CRITICAL("[Scene] Heightmap '{}' FAILED to load — voxelization skipped, voxel terrain will NOT render!",
+                             mountainHeightmapHandle->uri);
+                std::cout << "[Scene][CRITICAL] Heightmap asset missing/unreadable ("
+                          << mountainHeightmapHandle->uri << ") — voxels cannot render!\n";
+                mountainHeightmapHandle.reset();
+            }
+
             if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Ready) {
                 auto& mMat = registry.get<MaterialComponent>(mountainEntity);
                 mMat.setTexture(PBR_HEIGHT_TEX, mountainHeightmapHandle->textureIndex.load());
@@ -237,6 +248,9 @@ namespace core {
                         std::cout << "[Scene] Voxelization complete!\n";
                         CUDA_CHECK(cuStreamSynchronize(engine->cuda->getAsyncStream()));
                     });
+                } else {
+                    LOG_CRITICAL("[Scene] CUDA import of heightmap texture FAILED — voxelization skipped, voxel terrain will NOT render!");
+                    std::cout << "[Scene][CRITICAL] CUDA/DX12 heightmap interop import failed — voxels cannot render!\n";
                 }
 
                 mountainHeightmapHandle.reset();

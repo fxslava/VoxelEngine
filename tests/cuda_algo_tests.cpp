@@ -402,7 +402,7 @@ TEST_F(Benchmark_CudaAlgorithm, FullExclusiveScan_16M) {
         printf("  -> Sparsity %.0f%%: Avg Time = %.4f ms (Bandwidth: %.2f GB/s)\n", 
             sparsity * 100.0f, 
             avgMs, 
-            // Грубая оценка: чтение N * 4 байт, запись N * 4 байт + оверхед рекурсии
+            // Rough estimate: N * 4 bytes read, N * 4 bytes written + recursion overhead
             (2.0 * N * sizeof(uint32_t)) / (avgMs * 1e6)); 
     }
 
@@ -423,7 +423,7 @@ TEST_F(Benchmark_CudaAlgorithm, KernelPopcountScan_16M) {
     printf("[ BENCHMARK ] Popcount First-Level Scan (%u elements)\n", N);
 
     for (float sparsity : TestConfig::SPARSITY_LEVELS) {
-        fillSparseData(h_in, sparsity, true); // true = генерируем битовые маски
+        fillSparseData(h_in, sparsity, true); // true = generate bitmasks
         cuMemcpyHtoD(d_in, h_in.data(), N * sizeof(uint32_t));
 
         auto launch = [&]() {

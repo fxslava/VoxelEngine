@@ -41,7 +41,7 @@ namespace renderer {
                 cmdList.setPipelineState(computeTessPSO.Get());
                 cmdList.setComputeRootSignature(globalRootSignature);
                 
-                // Это автоматически забиндит слоты 3, 4, 5, 6!
+                // This automatically binds slots 3, 4, 5, 6!
                 cmdList.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
                 auto meshView = ctx.registry->view<core::MeshComponent>();
@@ -73,14 +73,14 @@ namespace renderer {
         globalRootSignature = globalRS;
         std::wstring path = core::getAssetFullPath(L"shaders/lighting.hlsl");
 
-        // Пасс освещения не читает и не пишет в буфер глубины!
+        // The lighting pass neither reads nor writes the depth buffer!
         pso = pManager->getGraphicsPSO("LightingPSO",
             { path, L"VSMain", L"vs_6_2", {} },
             { path, L"PSMain", L"ps_6_2", {} },
             {}, 
             { DXGI_FORMAT_R16G16B16A16_FLOAT }, 
             DXGI_FORMAT_UNKNOWN,
-            rhi::RenderStateDesc::NoDepth() // <--- [NEW] Исправляет Warning!
+            rhi::RenderStateDesc::NoDepth() // <--- [NEW] Fixes the warning!
         );
 
         pointLightsSrv = device->getRegistry()->allocate();
@@ -98,14 +98,14 @@ namespace renderer {
 
         graph.addPass<LightGraphData>("Lighting_Pass",
             [&](rgBuilder& builder, LightGraphData& data) {
-                // Забираем G-Buffer
+                // Grab the G-Buffer
                 data.albedo = builder.getTexture("GBuffer_Albedo");
                 data.normal = builder.getTexture("GBuffer_Normal");
                 data.emissive = builder.getTexture("GBuffer_Emissive");
                 data.worldPos = builder.getTexture("GBuffer_WorldPos");
                 data.velocity = builder.getTexture("GBuffer_Velocity");
 
-                // Создаем текстуру для финальной картинки (HDR 16-bit)
+                // Create the texture for the final image (HDR 16-bit)
                 textureDesc finalDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
                 data.finalColor = builder.createTexture("SceneColor", finalDesc);
 
@@ -129,7 +129,7 @@ namespace renderer {
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 cmdList.setPipelineState(pso.Get());
 
-                // === 1. СОБИРАЕМ ТОЧЕЧНЫЕ ИСТОЧНИКИ СВЕТА ИЗ ECS ===
+                // === 1. COLLECT POINT LIGHTS FROM THE ECS ===
                 std::vector<core::PointLightGPU> pointLights;
                 auto lightView = ctx.registry->view<core::transform, core::PointLightComponent>();
                 for (auto entity : lightView) {
@@ -144,42 +144,42 @@ namespace renderer {
                     pointLights.push_back(gpuLight);
                 }
 
-                // === 2. ЗАЛИВАЕМ В DYNAMIC BUFFER (Upload Heap) ===
+                // === 2. POUR THEM INTO THE DYNAMIC BUFFER (Upload Heap) ===
                 if (!pointLights.empty()) {
                     size_t dataSize = pointLights.size() * sizeof(core::PointLightGPU);
                     
-                    // 1. Берем кусок памяти на этот кадр (с выравниванием под элементы)
+                    // 1. Take a chunk of memory for this frame (aligned per element)
                     auto allocation = ctx.dynamicBuffers->allocate(ctx.frameIndex, dataSize, sizeof(core::PointLightGPU));
                     
-                    // 2. Копируем данные
+                    // 2. Copy the data
                     memcpy(allocation.cpuAddress, pointLights.data(), dataSize);
                     
-                    // 3. Элегантно обновляем SRV-дескриптор, используя новые поля!
+                    // 3. Elegantly update the SRV descriptor using the new fields!
                     uint32_t firstElement = static_cast<uint32_t>(allocation.offset / sizeof(core::PointLightGPU));
                     
                     ctx.device->getRegistry()->createSrvBuffer(
                         ctx.device->getNativeDevice(),
-                        allocation.resource,        // Передаем ID3D12Resource
-                        pointLights.size(),         // Количество ламп
+                        allocation.resource,        // Pass the ID3D12Resource
+                        pointLights.size(),         // Light count
                         sizeof(core::PointLightGPU),// Stride
-                        pointLightsSrv,             // Наш постоянный индекс
-                        firstElement                // Смещение (в штуках)
+                        pointLightsSrv,             // Our persistent index
+                        firstElement                // Offset (in elements)
                     );
                 }
 
-                // === 3. НАСТРАИВАЕМ ПАРАМЕТРЫ СВЕТА (LightingData) ===
+                // === 3. CONFIGURE THE LIGHT PARAMETERS (LightingData) ===
                 LightingData lightData = {};
                 
-                // Достаем позицию камеры из матрицы вида
+                // Extract the camera position from the view matrix
                 DirectX::XMVECTOR det;
                 DirectX::XMMATRIX invView = DirectX::XMMatrixInverse(&det, ctx.viewMatrix);
                 DirectX::XMStoreFloat4(&lightData.cameraPos, invView.r[3]);
                 
-                // Настройки Directional Light (Солнца)
+                // Directional light (sun) settings
                 lightData.lightDir = { 1.0f, 1.0f, -1.0f, 5.0f }; 
                 lightData.lightColor = { 1.0f, 0.95f, 0.9f, 1.0f };
 
-                // Индексы G-Buffer
+                // G-Buffer indices
                 lightData.albedoTexIdx = rgCtx.getSrvIndex(data.albedo);
                 lightData.normalTexIdx = rgCtx.getSrvIndex(data.normal);
                 lightData.emissiveAoTexIdx = rgCtx.getSrvIndex(data.emissive);
@@ -187,11 +187,11 @@ namespace renderer {
                 lightData.velocityTexIdx = rgCtx.getSrvIndex(data.velocity);
                 lightData.viewMode = g_viewMode.asEnum();
 
-                // [NEW] Данные массива Point Lights
+                // [NEW] Point light array data
                 lightData.pointLightsBufferIdx = pointLightsSrv.index;
                 lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
 
-                // Биндим и рисуем полноэкранный треугольник!
+                // Bind and draw the fullscreen triangle!
                 ctx.bindLightingData(cmdList, lightData);
 				cmdList.drawInstanced(3, 1, 0, 0);
             }
@@ -204,15 +204,15 @@ namespace renderer {
         
         std::wstring path = core::getAssetFullPath(L"shaders/particles.hlsl");
 
-        // Создаем PSO для частиц
+        // Create the PSO for particles
         pso = pManager->getGraphicsPSO(
             "ParticlesAdditivePSO",
             { path, L"VSMain", L"vs_6_2", {} },
             { path, L"PSMain", L"ps_6_2", {} },
-            {}, // Пустой Input Layout, так как используем Vertex Pulling из SV_VertexID
-            { DXGI_FORMAT_R16G16B16A16_FLOAT }, // Рисуем в HDR-буфер SceneColor
-            device->getDepthFormat(),           // Формат Z-буфера
-            rhi::RenderStateDesc::Additive()    // [NEW] Наш элегантный аддитивный пресет!
+            {}, // Empty Input Layout since we use vertex pulling from SV_VertexID
+            { DXGI_FORMAT_R16G16B16A16_FLOAT }, // Draw into the HDR SceneColor buffer
+            device->getDepthFormat(),           // Z-buffer format
+            rhi::RenderStateDesc::Additive()    // [NEW] Our elegant additive preset!
         );
     }
 
@@ -224,16 +224,16 @@ namespace renderer {
 
         graph.addPass<TransparentData>("Transparent_Pass",
             [&](rgBuilder& builder, TransparentData& data) {
-                // 1. Берем HDR-текстуру, в которую только что отработал LightingPass
+                // 1. Take the HDR texture that LightingPass just finished writing
                 data.sceneColor = builder.getTexture("SceneColor");
                 
-                // 2. Берем главный Z-буфер для Depth-Test (чтобы частицы прятались за стенами)
+                // 2. Take the main Z-buffer for the depth test (so particles hide behind walls)
                 data.depth = builder.getTexture("MainDepth");
 
-                // ВАЖНО: false означает "не очищать (LoadOp::Load)", мы пишем ПОВЕРХ существующей картинки
+                // IMPORTANT: false means "don't clear (LoadOp::Load)"; we draw ON TOP of the existing image
                 builder.writeRenderTarget(data.sceneColor, false);
                 
-                // ВАЖНО: Читаем Depth, так как в стейте Additive отключена запись (DepthWriteMask = ZERO)
+                // IMPORTANT: read Depth, since the Additive state disables writes (DepthWriteMask = ZERO)
                 builder.readDepthStencil(data.depth); 
             },
             [this, ctx](const TransparentData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
@@ -247,15 +247,15 @@ namespace renderer {
                 
                 cmdList.setPipelineState(pso.Get());
                 
-                // Биллборды будем рисовать обычными треугольниками (2 треугольника = 1 частица)
+                // Billboards are drawn as regular triangles (2 triangles = 1 particle)
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
                 auto view = ctx.registry->view<core::ParticleRenderComponent>();
 				for (auto entity : view) {
 				    auto& emitter = view.get<core::ParticleRenderComponent>(entity);
 				    
-				    // Биндим матрицы для конкретной системы (если она привязана к transform, 
-				    // хотя пока они в мировых координатах)
+				    // Bind the matrices for the specific system (if it's attached to a transform,
+				    // though for now they are in world coordinates)
 				    SceneData sceneData = {}; 
 				    sceneData.view = DirectX::XMMatrixTranspose(ctx.viewMatrix);
 				    sceneData.proj = DirectX::XMMatrixTranspose(ctx.projMatrix);
@@ -263,35 +263,35 @@ namespace renderer {
 				    ctx.bindSceneData(cmdList, sceneData);
 
 				    PushConstants constants = {};
-				    constants.vbIdx = emitter.srvIndex; // У каждой системы свой личный индекс!
+				    constants.vbIdx = emitter.srvIndex; // Every system has its own personal index!
 				    constants.extraData = *reinterpret_cast<uint32_t*>(&emitter.particleSize); 
 
 				    cmdList.pushGraphicsConstants(constants);
 
-				    // Рисуем все слоты (мертвые отсекутся в вершинном шейдере)
+				    // Draw all slots (dead ones are culled in the vertex shader)
 				    cmdList.drawInstanced(6, emitter.maxParticles, 0, 0);
 				}
 
-                // [NEW] Отрисовка CUDA-driven частиц
+                // [NEW] CUDA-driven particle rendering
 		        auto cudaView = ctx.registry->view<core::CudaParticleRenderComponent>();
 		        for (auto entity : cudaView) {
 		            auto& emitter = cudaView.get<core::CudaParticleRenderComponent>(entity);
 
-		            // Биндим матрицы
+		            // Bind the matrices
 		            SceneData sceneData{};
 		            sceneData.view = DirectX::XMMatrixTranspose(ctx.viewMatrix);
 		            sceneData.proj = DirectX::XMMatrixTranspose(ctx.projMatrix);
 		            ctx.bindSceneData(cmdList, sceneData);
 
-		            // Передаем Bindless-индекс Shared-буфера и размер частицы
+		            // Pass the shared buffer's bindless index and the particle size
 		            PushConstants constants{};
 		            constants.vbIdx     = emitter.srvIndex;
-		            constants.chunkId   = 0; // Для CUDA-буферов смещение всегда 0, так как у каждой системы свой буфер
+		            constants.chunkId   = 0; // For CUDA buffers the offset is always 0 since each system has its own buffer
 		            constants.extraData = *reinterpret_cast<uint32_t*>(&emitter.particleSize);
 		            
 		            cmdList.pushGraphicsConstants(constants);
 
-		            // Рисуем! Мертвые частицы отбросятся вершинным шейдером
+		            // Draw! Dead particles are discarded by the vertex shader
 		            cmdList.drawInstanced(6, emitter.maxParticles, 0, 0);
 		        }
             }
@@ -349,10 +349,10 @@ namespace renderer {
                 params.historyIdx  = rgCtx.getSrvIndex(data.historyRead);
                 params.outputIdx   = rgCtx.getUavIndex(data.historyWrite);
 
-                // Используем Push Constants для передачи индексов в шейдер
+                // Use push constants to pass the indices to the shader
                 cmdList.getGraphicsCommandList()->SetComputeRoot32BitConstants(0, sizeof(TAAParams) / 4, &params, 0);
 
-                // Dispatch: делим экран на группы 8x8 пикселей
+                // Dispatch: split the screen into 8x8 pixel groups
                 UINT groupsX = (ctx.renderWidth + 7) / 8;
                 UINT groupsY = (ctx.renderHeight + 7) / 8;
                 cmdList.dispatch(groupsX, groupsY, 1);
@@ -369,7 +369,7 @@ namespace renderer {
         globalRootSignature = globalRS;
         std::wstring path = core::getAssetFullPath(L"shaders/postprocess.hlsl");
 
-        // Пишем напрямую в BackBuffer (UNORM)
+        // Write directly into the BackBuffer (UNORM)
         pso = pManager->getGraphicsPSO("TonemapPSO",
             { path, L"VSMain", L"vs_6_2", {} },
             { path, L"PSMain", L"ps_6_2", {} },
@@ -387,13 +387,13 @@ namespace renderer {
         // 1. TONEMAPPING PASS
         graph.addPass<TonemapData>("Tonemap_Pass",
             [&](rgBuilder& builder, TonemapData& data) {
-                // Если TAA включен — читаем его историю. Иначе — сырой свет.
+                // If TAA is enabled — read its history. Otherwise — the raw light.
                 std::string srcName = g_taaEnabled.asBool() ? 
                     "TAA_History_" + std::to_string(ctx.frameIndex) : 
                     "SceneColor";
 
                 data.srcHDR = builder.getTexture(srcName);
-                // Импортируем BackBuffer как Render Target
+                // Import the BackBuffer as a render target
                 data.dstLDR = builder.importResource("BackBuffer", ctx.currentBackBuffer, D3D12_RESOURCE_STATE_PRESENT);
                 
                 builder.read(data.srcHDR);
@@ -415,7 +415,7 @@ namespace renderer {
                 constants.vbIdx = rgCtx.getSrvIndex(data.srcHDR);
                 cmdList.pushGraphicsConstants(constants);
 
-                // Рисуем 1 треугольник (3 вершины) на весь экран
+                // Draw 1 triangle (3 vertices) covering the whole screen
                 cmdList.drawInstanced(3, 1, 0, 0);
             }
         );

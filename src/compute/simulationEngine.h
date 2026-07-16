@@ -16,17 +16,17 @@ namespace compute::render    { class VoxelRenderManager; }
 namespace compute {
 
     // ── Particle Pool ──────────────────────────────────────────────────────────
-    // Единый CUDA-аллокатор для всех систем частиц.
-    // Выдаёт слайсы (ParticleSlice) из одного большого cuMemAlloc.
-    // Свободные слоты отслеживаются GPU — CPU-side free list не нужен.
+    // A single CUDA allocator for all particle systems.
+    // Hands out slices (ParticleSlice) from one large cuMemAlloc.
+    // Free slots are tracked on the GPU — no CPU-side free list is needed.
     class CudaParticlePool {
     private:
         CUdeviceptr m_pool     = 0;
-        size_t      m_capacity = 0;  // байт
-        size_t      m_head     = 0;  // bump pointer в байтах
+        size_t      m_capacity = 0;  // bytes
+        size_t      m_head     = 0;  // bump pointer, in bytes
 
-        // Консервативный резерв CUB temp на слайс (~40–80 КБ для 10M частиц).
-        static constexpr size_t CUB_TEMP_RESERVE = 1u << 20; // 1 МБ
+        // Conservative per-slice CUB temp reserve (~40–80 KB for 10M particles).
+        static constexpr size_t CUB_TEMP_RESERVE = 1u << 20; // 1 MB
         static constexpr size_t ALIGN            = 256;
 
         static size_t alignUp(size_t v) { return (v + ALIGN - 1) & ~(ALIGN - 1); }
@@ -34,7 +34,7 @@ namespace compute {
     public:
         bool          initialize(CudaManager* cuda, uint32_t maxTotalParticles);
         ParticleSlice alloc(uint32_t count);
-        void          free(ParticleSlice) { /* bump-аллокатор: рекламация отдельных слайсов не реализована */ }
+        void          free(ParticleSlice) { /* bump allocator: reclaiming individual slices is not implemented */ }
         void          destroy();
     };
 
@@ -43,10 +43,10 @@ namespace compute {
     private:
         // ── Sync Fence ────────────────────────────────────────────────────────
         CUexternalSemaphore m_sharedFence = nullptr;
-        // Мост async → main stream: сигнал DX12-фенса не должен обгонять extraction.
+        // Bridge async → main stream: the DX12 fence signal must not outrun extraction.
         CUevent m_extractDoneEvent = nullptr;
-        // Мост main → async stream: extraction читает воксельные пулы, которые
-        // sim-графы (эрозия и т.д.) пишут на main stream в этом же кадре.
+        // Bridge main → async stream: extraction reads the voxel pools that the
+        // sim graphs (erosion etc.) write on the main stream within the same frame.
         CUevent m_simDoneEvent = nullptr;
 
         // ── Compute Context ───────────────────────────────────────────────────
@@ -68,30 +68,30 @@ namespace compute {
     public:
         // ── Lifecycle ─────────────────────────────────────────────────────────
 
-        // Инициализация частичного пула. Вызывается сразу после cuda.initialize().
+        // Particle pool initialization. Called right after cuda.initialize().
         bool initialize(CudaManager* cudaManager, uint32_t maxTotalParticles = 10'000'000);
 
-        // Инициализация SVO-хранилища (только CUDA).
-        // Вызывается после initialize(), до renderer.initializePipelines().
+        // SVO storage initialization (CUDA only).
+        // Called after initialize(), before renderer.initializePipelines().
         bool initializeSvo(const svo::SvoWorldConfig& config,
                            uint32_t maxPages  = 32768,
                            uint32_t maxChunks = 256 * 256 * 128);
 
-        // Инициализация рендер-части SVO (CUDA + DX12 interop).
-        // Вызывается после renderer.initializePipelines().
+        // SVO render-side initialization (CUDA + DX12 interop).
+        // Called after renderer.initializePipelines().
         bool initializeSvoRenderer(rhi::graphicsDevice*           device,
                                    renderer::renderTargetManager* rtManager,
                                    uint32_t maxTiles       = 256 * 256,
                                    uint32_t maxShellVoxels = 256 * 256);
 
-        // Регистрация DX12 Fence. Вызывается один раз после поднятия рендерера.
+        // DX12 fence registration. Called once after the renderer is up.
         bool registerSyncFence(HANDLE fenceSharedHandle);
 
         void destroy();
 
         // ── Particle Graphs ───────────────────────────────────────────────────
 
-        // Выделяет слайс из пула. Caller заполняет SimDataBundle и передаёт в createGraph.
+        // Allocates a slice from the pool. The caller fills SimDataBundle and passes it to createGraph.
         ParticleSlice allocParticleSlice(uint32_t count);
         uint32_t      createGraph(SimDataBundle bundle, const std::string& name = "UnnamedGraph");
         SimGraph*     getGraph(uint32_t id);
@@ -99,8 +99,8 @@ namespace compute {
 
         // ── Per-frame ─────────────────────────────────────────────────────────
 
-        // waitValue  — fence-значение, которое ждём от DX12 (рендер предыдущего кадра завершён).
-        // signalValue — fence-значение, которое сигналим DX12 (симуляция завершена).
+        // waitValue  — the fence value we wait on from DX12 (previous frame's render finished).
+        // signalValue — the fence value we signal to DX12 (simulation finished).
         void update(entt::registry& registry, float dt, uint64_t waitValue, uint64_t signalValue);
 
         // ── SVO Accessors ─────────────────────────────────────────────────────

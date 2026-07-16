@@ -4,7 +4,7 @@
 
 namespace compute::svo {
 
-// Для классического DrawInstanced (16 байт)
+// For classic DrawInstanced (16 bytes)
 struct McDrawIndirectArgs {
     uint32_t VertexCountPerInstance;
     uint32_t InstanceCount;
@@ -12,7 +12,7 @@ struct McDrawIndirectArgs {
     uint32_t StartInstanceLocation;
 };
 
-// [NEW] Для DrawIndexedInstanced (20 байт) - используется нашим мешем!
+// [NEW] For DrawIndexedInstanced (20 bytes) — used by our mesh!
 struct McDrawIndexedIndirectArgs {
     uint32_t IndexCountPerInstance;
     uint32_t InstanceCount;
@@ -21,11 +21,11 @@ struct McDrawIndexedIndirectArgs {
     uint32_t StartInstanceLocation;
 };
 
-// Итоговые GPU-буферы и размеры после генерации меша.
+// Final GPU buffers and sizes after mesh generation.
 struct MeshResult {
-    CUdeviceptr vertices;     // renderer::vertex[] на GPU
-    CUdeviceptr indices;      // uint32_t[] на GPU
-    CUdeviceptr indirectArgs; // [NEW] McDrawIndexedIndirectArgs на GPU
+    CUdeviceptr vertices;     // renderer::vertex[] on the GPU
+    CUdeviceptr indices;      // uint32_t[] on the GPU
+    CUdeviceptr indirectArgs; // [NEW] McDrawIndexedIndirectArgs on the GPU
     uint32_t    vertexCount;
     uint32_t    indexCount;
     uint32_t    shellCount;

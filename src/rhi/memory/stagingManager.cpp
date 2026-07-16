@@ -143,11 +143,11 @@ namespace rhi {
             uint32_t dstWidth = std::max(1u, srcWidth >> 1);
             uint32_t dstHeight = std::max(1u, srcHeight >> 1);
 
-            // 1. Переводим ТОЛЬКО целевой мип (i) в состояние UAV (Запись)
+            // 1. Transition ONLY the target mip (i) into the UAV (write) state
             D3D12_RESOURCE_BARRIER uavBarrier = {};
             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             uavBarrier.Transition.pResource = texture->getNative();
-            uavBarrier.Transition.Subresource = i; // Указываем конкретный мип!
+            uavBarrier.Transition.Subresource = i; // Target the specific mip!
             uavBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             uavBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             commandList->ResourceBarrier(1, &uavBarrier);
@@ -155,7 +155,7 @@ namespace rhi {
             renderer::PushConstants constants = {};
             constants.vbIdx = texture->getSrv().index;
             constants.chunkId = texture->getMipUav(i).index;
-            constants.materialId = i - 1; // Читаем из предыдущего мипа
+            constants.materialId = i - 1; // Read from the previous mip
             constants.extraData = 0;
 
             commandList->SetComputeRoot32BitConstants(0, sizeof(renderer::PushConstants) / 4, &constants, 0);
@@ -164,9 +164,9 @@ namespace rhi {
             uint32_t groupsY = (dstHeight + 7) / 8;
             commandList->Dispatch(groupsX, groupsY, 1);
 
-            // 2. Сразу после записи переводим ЭТОТ ЖЕ мип (i) обратно в режим ЧТЕНИЯ.
-            // Зачем? Потому что на следующей итерации цикла (когда i станет i+1),
-            // мы будем из него читать!
+            // 2. Right after writing, transition THIS SAME mip (i) back to the READ state.
+            // Why? Because on the next loop iteration (when i becomes i+1),
+            // we will be reading from it!
             uavBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             uavBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             commandList->ResourceBarrier(1, &uavBarrier);
@@ -176,9 +176,9 @@ namespace rhi {
         }
 
         // =========================================================
-        // УДАЛЕНО: Глобальный возврат текстуры в PIXEL_SHADER_RESOURCE.
-        // Нам это больше не нужно, так как внутри цикла мы уже 
-        // вернули каждый затронутый мип обратно в чтение!
+        // REMOVED: the global transition of the texture back to PIXEL_SHADER_RESOURCE.
+        // We no longer need it, because inside the loop we already
+        // returned every touched mip back to the read state!
         // =========================================================
     }
 
@@ -189,17 +189,17 @@ namespace rhi {
         ID3D12CommandList* lists[] = { commandList.Get() };
         device->getMainQueue()->getNativeQueue()->ExecuteCommandLists(1, lists);
         
-        // Сигнализируем очередь, но НЕ ЖДЕМ!
+        // Signal the queue but DO NOT wait!
         lastSubmittedFence = device->getMainQueue()->signal(); 
         
-        // ВАЖНОЕ АРХИТЕКТУРНОЕ ПРАВИЛО:
-        // Так как мы не ждем, мы не можем обнулить currentOffset здесь.
-        // Если мы его обнулим, следующая загрузка затрет данные, которые GPU еще копирует!
-        // Для безопасного async upload нам нужно будет сделать Ring Buffer или ждать перед СЛЕДУЮЩЕЙ аллокацией.
-        // Пока мы используем простой подход: блокируем CPU только если пытаемся загрузить что-то новое, 
-        // а старое еще не ушло (это будет работать 90% времени, так как загрузка идет блоками).
+        // IMPORTANT ARCHITECTURAL RULE:
+        // Since we don't wait, we cannot reset currentOffset here.
+        // If we reset it, the next upload would overwrite data the GPU is still copying!
+        // Safe async upload will require a ring buffer, or waiting before the NEXT allocation.
+        // For now we use the simple approach: block the CPU only when trying to upload something new
+        // while the old data hasn't left yet (works 90% of the time since uploads come in blocks).
         
-        device->getMainQueue()->waitForFence(lastSubmittedFence); // ВРЕМЕННО оставим блок, чтобы не сломать память, пока не сделаем Ring Buffer!
+        device->getMainQueue()->waitForFence(lastSubmittedFence); // TEMPORARILY keep the block to avoid memory corruption until we build a ring buffer!
         currentOffset = 0;
         
         return lastSubmittedFence;

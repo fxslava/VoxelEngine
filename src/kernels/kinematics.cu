@@ -1,6 +1,6 @@
 ﻿#include <cuda_runtime.h>
 #include <device_launch_parameters.h>
-#include <device_functions.h> // Для спокойствия IntelliSense
+#include <device_functions.h> // For IntelliSense's peace of mind
 
 extern "C" __global__ void integrate_kinematics_kernel(
     float4* positions,
@@ -14,25 +14,25 @@ extern "C" __global__ void integrate_kinematics_kernel(
 
     float4 pos = positions[tid];
     
-    // Если w <= 0, частица мертва (не активна)
+    // If w <= 0, the particle is dead (inactive)
     if (pos.w <= 0.0f) return;
 
     float4 vel = velocities[tid];
 
-    // 1. Интеграция скорости (v = v + g * dt)
+    // 1. Velocity integration (v = v + g * dt)
     vel.x += gravity.x * dt;
     vel.y += gravity.y * dt;
     vel.z += gravity.z * dt;
 
-    // 2. Интеграция позиции (p = p + v * dt)
+    // 2. Position integration (p = p + v * dt)
     pos.x += vel.x * dt;
     pos.y += vel.y * dt;
     pos.z += vel.z * dt;
 
-    // 3. Уменьшаем время жизни (хранится в pos.w)
+    // 3. Decrease the lifetime (stored in pos.w)
     pos.w -= dt;
 
-    // Записываем обратно
+    // Write back
     positions[tid] = pos;
     velocities[tid] = vel;
 }

@@ -6,12 +6,12 @@
 struct alignas(16) ChunkParams {
     uint16_t cx, cy, cz, _pad;
     uint32_t pageIndex;
-    uint32_t _pad2; // Добиваем до 16 байт для эффективного чтения в shared memory
+    uint32_t _pad2; // Pad to 16 bytes for efficient shared-memory reads
 };
 
 // ---------------------------------------------------------------------------
 // Kernel 1: analyze_mark_kernel
-// Теперь работает ИСКЛЮЧИТЕЛЬНО в целочисленном воксельном пространстве.
+// Now works EXCLUSIVELY in integer voxel space.
 // ---------------------------------------------------------------------------
 // 0 = Empty, 1 = Surface (Needs Voxelization), 2 = Solid
 extern "C" __global__ void analyze_mark_kernel(
@@ -42,24 +42,24 @@ extern "C" __global__ void analyze_mark_kernel(
     uint32_t chunkMinY = cy * 32;
     uint32_t chunkMaxY = chunkMinY + 31;
 
-    // Логика состояний
+    // State logic
     if (chunkMinY > vmax) {
-        isActive[idx] = 0; // Воздух
+        isActive[idx] = 0; // Air
     } else if (chunkMaxY < vmin) {
-        isActive[idx] = 2; // Монолит (глубоко под землей)
+        isActive[idx] = 2; // Solid (deep underground)
     } else {
-        // Чанк пересекает рельеф. Решаем, кто будет его рендерить.
+        // The chunk intersects the terrain. Decide who renders it.
         if (result.z > 0.5f || result.w > 0.5f) {
-            isActive[idx] = 1; // Вокселизация (сложный рельеф, арки, обрывы)
+            isActive[idx] = 1; // Voxelization (complex terrain, arches, cliffs)
         } else {
-            isActive[idx] = 3; // Фолбак (гладкий рельеф, рисуем картой высот)
+            isActive[idx] = 3; // Fallback (smooth terrain, drawn via the heightmap)
         }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Kernel 2: analyze_compact_kernel
-// Теперь это просто элементарный Scatter. (В будущем легко меняется на CUB).
+// Now it's just an elementary scatter. (Easily replaced with CUB later.)
 // ---------------------------------------------------------------------------
 extern "C" __global__ void analyze_compact_kernel(
     uint32_t        gridX, uint32_t gridY, uint32_t gridZ,
@@ -81,7 +81,7 @@ extern "C" __global__ void analyze_compact_kernel(
 
         if (slot < maxChunks) {
             ChunkParams p;
-            // Явный каст гасит варнинги компилятора
+            // The explicit cast silences compiler warnings
             p.cx = (uint16_t)cx; 
             p.cy = (uint16_t)cy; 
             p.cz = (uint16_t)cz; 
@@ -94,7 +94,7 @@ extern "C" __global__ void analyze_compact_kernel(
 
 // ---------------------------------------------------------------------------
 // Kernel 4: voxelize_chunk_kernel
-// Избавлен от world-координат. Максимально прямолинейная адресация.
+// Freed from world coordinates. Addressing as straightforward as possible.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void voxelize_chunk_kernel(
     CUtexObject        heightmap,
@@ -103,7 +103,7 @@ extern "C" __global__ void voxelize_chunk_kernel(
     float              maxVoxelY,
     const ChunkParams* chunkList, 
     uint32_t           chunkCount,
-    uint8_t* poolLOD0   // ДОБАВЛЕНО: Передаем пул нулевого лода
+    uint8_t* poolLOD0   // ADDED: pass the LOD 0 pool
 )
 {
     uint32_t chunkIdx = blockIdx.x;
@@ -136,8 +136,8 @@ extern "C" __global__ void voxelize_chunk_kernel(
     int   solidTop = (int)localH;
     float frac     = localH - (float)solidTop;
 
-    // ДОБАВЛЕНО: Вычисляем указатель на основе pageIndex
-    // 32768 - это размер чанка LOD0 в байтах (32*32*32)
+    // ADDED: compute the pointer from pageIndex
+    // 32768 is the LOD0 chunk size in bytes (32*32*32)
     uint8_t* outDensityPtr = poolLOD0 + s_chunk.pageIndex * 32768;
 
     for (uint32_t y = 0; y < 32u; ++y) {

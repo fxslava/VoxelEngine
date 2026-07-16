@@ -42,9 +42,9 @@ namespace renderer {
         if (!ImGui_ImplDX12_CreateDeviceObjects()) throw std::runtime_error("ImGui failed to create DX12 device objects");
     }
 
-    // 1. Изменяем инициализацию (убираем хардкод settings)
+    // 1. Initialization changed (hardcoded settings removed)
     void dx12Renderer::initialize(HWND hwnd, const rhi::graphicsSettings& settings) {
-        // Убрали локальную структуру settings, используем переданную снаружи
+        // Local settings struct removed; use the one passed from outside
         DX_CHECK(device.initialize(hwnd, settings) ? S_OK : E_FAIL);
 
         uint32_t frameCount = settings.frameCount;
@@ -131,13 +131,13 @@ namespace renderer {
         bool isCaptureRequested = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (isCaptureRequested) device.startCapture();
 
-        // 1. Начало кадра
+        // 1. Frame start
         ImGui::Render();
 
         uint32_t frameIndex = device.getFrameIndex();
         dynamicBuffers.reset(frameIndex);
 
-        // 2. Ищем активную камеру
+        // 2. Find the active camera
         DirectX::XMMATRIX viewMat = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX projMat = DirectX::XMMatrixIdentity();
         auto camView = registry.view<core::CameraComponent>();
@@ -150,22 +150,22 @@ namespace renderer {
             }
         }
 
-        // 3. Формируем контекст
+        // 3. Build the context
         RenderContext ctx;
         ctx.device = &device;
         ctx.dynamicBuffers = &dynamicBuffers;
         ctx.registry = &registry;
         
-        // Текущие матрицы
+        // Current matrices
         ctx.viewMatrix = viewMat;
         ctx.projMatrix = projMat;
         
-        // [NEW] Матрицы из прошлого кадра
+        // [NEW] Previous frame's matrices
         ctx.prevViewMatrix = this->prevViewMatrix;
         ctx.prevProjMatrix = this->prevProjMatrix;
         
         ctx.frameIndex = frameIndex;
-        ctx.absoluteFrameCount = this->absoluteFrameCount++; // Используем поле класса
+        ctx.absoluteFrameCount = this->absoluteFrameCount++; // Use the class member
         ctx.renderWidth = device.getSettings().renderWidth;
         ctx.renderHeight = device.getSettings().renderHeight;
         ctx.displayWidth = device.getSettings().width;
@@ -173,7 +173,7 @@ namespace renderer {
         ctx.currentBackBuffer = &renderTargets[frameIndex];
         ctx.currentRtv = renderTargets[frameIndex].getRtv().cpuHandle;
 
-        // Сбрасываем граф и CommandList
+        // Reset the graph and the CommandList
         mainList.reset(frameIndex);
         
         ID3D12DescriptorHeap* descriptorHeaps[] = { device.getRegistry()->getHeap() };
@@ -187,15 +187,15 @@ namespace renderer {
         frameGraph.execute(&mainList);
         mainList.close();
 
-        // [NEW] 1. Заставляем DX12 подождать завершения CUDA-симуляции
+        // [NEW] 1. Make DX12 wait for the CUDA simulation to finish
         if (waitSimValue > 0) {
             device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue);
         }
 
-        // 2. Отправляем графические команды на GPU
+        // 2. Submit the graphics commands to the GPU
         device.getMainQueue()->executeCommandList(&mainList);
         
-        // [NEW] 3. Сигнализируем, что DX12 закончил отрисовку кадра
+        // [NEW] 3. Signal that DX12 finished rendering the frame
         if (signalSimValue > 0) {
             device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue);
         }

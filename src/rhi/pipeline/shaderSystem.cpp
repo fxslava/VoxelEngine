@@ -34,7 +34,7 @@ namespace rhi {
             desc.path.c_str(),
             L"-E", desc.entryPoint.c_str(),
             L"-T", desc.targetProfile.c_str(),
-            L"-Qstrip_reflect", // Оставляем! Это супер-полезно для Release.
+            L"-Qstrip_reflect", // Keep it! Extremely useful for Release.
             L"-enable-16bit-types"
         };
 
@@ -67,16 +67,16 @@ namespace rhi {
             throw std::runtime_error("Shader compilation failed.");
         }
 
-        // 1. Получаем чистый, обрезанный бинарник для GPU
+        // 1. Get the clean, stripped binary for the GPU
         result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&outShader.blob), nullptr);
 
-        // 2. [NEW] Достаем отдельный блоб с рефлексией!
+        // 2. [NEW] Extract the separate reflection blob!
         Microsoft::WRL::ComPtr<IDxcBlob> reflectionBlob;
         if (SUCCEEDED(result->GetOutput(DXC_OUT_REFLECTION, IID_PPV_ARGS(&reflectionBlob), nullptr)) && reflectionBlob != nullptr) {
-            // Кормим рефлектор полноценными данными со строками
+            // Feed the reflector full data including strings
             outShader.reflector.reflect(reflectionBlob.Get());
         } else {
-            // Фолбэк на случай, если -Qstrip_reflect уберут
+            // Fallback in case -Qstrip_reflect gets removed
             outShader.reflector.reflect(outShader.blob.Get());
         }
         
@@ -92,7 +92,7 @@ namespace rhi {
 
         CachedShader newShader;
         
-        // Компилируем и рефлексируем за один проход
+        // Compile and reflect in a single pass
         if (compileShader(desc, newShader)) {
             logReflection(desc, newShader.reflector);
             cache[hash] = std::move(newShader);
@@ -103,11 +103,11 @@ namespace rhi {
     }
 
     void shaderCache::logReflection(const ShaderDesc& desc, const shaderReflector& reflector) {
-        // Конвертируем wstring (entryPoint) в string для вывода
+        // Convert the wstring (entryPoint) to string for output
         std::string entry(desc.entryPoint.begin(), desc.entryPoint.end());
         std::string path(desc.path.begin(), desc.path.end());
         
-        // Достаем короткое имя файла из пути (опционально, для красоты)
+        // Extract the short file name from the path (optional, for readability)
         size_t lastSlash = path.find_last_of("/\\");
         std::string fileName = (lastSlash != std::string::npos) ? path.substr(lastSlash + 1) : path;
 

@@ -138,7 +138,7 @@ namespace core {
 
         assetCache[id] = handle;
 
-        // Запускаем фоновый парсинг меша
+        // Kick off background mesh parsing
         std::thread(&AssetManager::workerLoadGLTF, this, uri, handle).detach();
 
         return handle; 
@@ -152,7 +152,7 @@ namespace core {
         cgltf_options options = {};
         cgltf_data* data = nullptr;
         
-        // Читаем JSON и бинарные .bin файлы
+        // Read the JSON and the binary .bin files
         if (cgltf_parse_file(&options, filepath.c_str(), &data) != cgltf_result_success ||
             cgltf_load_buffers(&options, data, filepath.c_str()) != cgltf_result_success) {
             std::cerr << "[AssetManager] Failed to load glTF: " << filepath << std::endl;
@@ -161,7 +161,7 @@ namespace core {
             return;
         }
 
-        // Берем первый меш и первый примитив (пока делаем просто!)
+        // Take the first mesh and first primitive (keeping it simple for now!)
         if (data->meshes_count == 0 || data->meshes[0].primitives_count == 0) {
             cgltf_free(data);
             handle->state = AssetState::Failed;
@@ -173,17 +173,17 @@ namespace core {
         std::vector<renderer::vertex> vertices;
         std::vector<uint32_t> indices;
 
-        // 1. Извлекаем индексы
+        // 1. Extract the indices
         if (primitive->indices != nullptr) {
             size_t iCount = primitive->indices->count;
             indices.resize(iCount);
             for (size_t i = 0; i < iCount; ++i) {
-                // cgltf сам разберется, там uint16 или uint32, и вернет нам size_t
+                // cgltf figures out whether it's uint16 or uint32 and returns size_t
                 indices[i] = static_cast<uint32_t>(cgltf_accessor_read_index(primitive->indices, i));
             }
         }
 
-        // 2. Ищем атрибуты вершин
+        // 2. Find the vertex attributes
         cgltf_accessor* posAcc = nullptr;
         cgltf_accessor* uvAcc = nullptr;
         cgltf_accessor* normAcc = nullptr;
@@ -193,10 +193,10 @@ namespace core {
             if (primitive->attributes[i].type == cgltf_attribute_type_position) posAcc = primitive->attributes[i].data;
             else if (primitive->attributes[i].type == cgltf_attribute_type_texcoord) uvAcc = primitive->attributes[i].data;
             else if (primitive->attributes[i].type == cgltf_attribute_type_normal) normAcc = primitive->attributes[i].data;
-            else if (primitive->attributes[i].type == cgltf_attribute_type_tangent) tanAcc = primitive->attributes[i].data; // [NEW] Находим тангенсы
+            else if (primitive->attributes[i].type == cgltf_attribute_type_tangent) tanAcc = primitive->attributes[i].data; // [NEW] Locate the tangents
         }
 
-        // 3. Собираем Fat Vertex
+        // 3. Assemble the fat vertex
         if (posAcc) {
             vertices.resize(posAcc->count);
 
@@ -213,16 +213,16 @@ namespace core {
                 if (vx < minX) minX = vx; if (vy < minY) minY = vy; if (vz < minZ) minZ = vz;
                 if (vx > maxX) maxX = vx; if (vy > maxY) maxY = vy; if (vz > maxZ) maxZ = vz;
 
-                vertices[i].color = {1.0f, 1.0f, 1.0f, 1.0f}; // Белый цвет по дефолту
+                vertices[i].color = {1.0f, 1.0f, 1.0f, 1.0f}; // White by default
                 
                 if (uvAcc) cgltf_accessor_read_float(uvAcc, i, &vertices[i].uv.x, 2);
                 if (normAcc) cgltf_accessor_read_float(normAcc, i, &vertices[i].normal.x, 3);
                 
-                // [NEW] Читаем 3 компоненты тангенса (игнорируя 4-й знак битангенса, если он есть)
+                // [NEW] Read 3 tangent components (ignoring the 4th bitangent sign if present)
                 if (tanAcc) {
                     cgltf_accessor_read_float(tanAcc, i, &vertices[i].tangent.x, 3);
                 } else {
-                    // Фолбэк на случай, если 3D-художник забыл экспортировать тангенсы в glTF
+                    // Fallback in case the artist forgot to export tangents to glTF
                     vertices[i].tangent = { 1.0f, 0.0f, 0.0f }; 
                 }
             }
@@ -231,9 +231,9 @@ namespace core {
             handle->aabbMax = { maxX, maxY, maxZ };
         }
 
-        // 4. [NEW] ВЫЧИСЛЯЕМ ТАНГЕНСЫ, если их не было в файле
+        // 4. [NEW] COMPUTE TANGENTS if the file didn't provide them
         if (!tanAcc && !indices.empty() && uvAcc && normAcc) {
-            // Проходим по каждому треугольнику
+            // Walk every triangle
             for (size_t i = 0; i < indices.size(); i += 3) {
                 uint32_t i0 = indices[i];
                 uint32_t i1 = indices[i + 1];
@@ -243,7 +243,7 @@ namespace core {
                 auto& v1 = vertices[i1];
                 auto& v2 = vertices[i2];
 
-                // Векторы сторон треугольника
+                // Triangle edge vectors
                 float e1x = v1.position.x - v0.position.x;
                 float e1y = v1.position.y - v0.position.y;
                 float e1z = v1.position.z - v0.position.z;
@@ -252,7 +252,7 @@ namespace core {
                 float e2y = v2.position.y - v0.position.y;
                 float e2z = v2.position.z - v0.position.z;
 
-                // Разницы UV координат
+                // UV coordinate deltas
                 float du1 = v1.uv.x - v0.uv.x;
                 float dv1 = v1.uv.y - v0.uv.y;
                 float du2 = v2.uv.x - v0.uv.x;
@@ -261,45 +261,45 @@ namespace core {
                 float det = (du1 * dv2 - du2 * dv1);
                 float f = (det == 0.0f) ? 0.0f : 1.0f / det;
 
-                // Вычисляем сам тангенс
+                // Compute the tangent itself
                 float tx = f * (dv2 * e1x - dv1 * e2x);
                 float ty = f * (dv2 * e1y - dv1 * e2y);
                 float tz = f * (dv2 * e1z - dv1 * e2z);
 
-                // Плюсуем его ко всем трем вершинам (позже мы их усредним)
+                // Accumulate it into all three vertices (averaged later)
                 v0.tangent.x += tx; v0.tangent.y += ty; v0.tangent.z += tz;
                 v1.tangent.x += tx; v1.tangent.y += ty; v1.tangent.z += tz;
                 v2.tangent.x += tx; v2.tangent.y += ty; v2.tangent.z += tz;
             }
 
-            // Усредняем, ортогонализируем (Грам-Шмидт) и нормализуем
+            // Average, orthogonalize (Gram-Schmidt) and normalize
             for (auto& v : vertices) {
                 float nx = v.normal.x, ny = v.normal.y, nz = v.normal.z;
                 float tx = v.tangent.x, ty = v.tangent.y, tz = v.tangent.z;
 
-                // Скалярное произведение N * T
+                // Dot product N * T
                 float dotNT = nx * tx + ny * ty + nz * tz;
 
-                // Делаем тангенс строго перпендикулярным нормали
+                // Make the tangent strictly perpendicular to the normal
                 tx -= nx * dotNT;
                 ty -= ny * dotNT;
                 tz -= nz * dotNT;
 
-                // Нормализуем длину вектора
+                // Normalize the vector length
                 float len = std::sqrt(tx * tx + ty * ty + tz * tz);
                 if (len > 0.0001f) {
                     v.tangent.x = tx / len;
                     v.tangent.y = ty / len;
                     v.tangent.z = tz / len;
                 } else {
-                    v.tangent = { 1.0f, 0.0f, 0.0f }; // Фолбэк для вырожденных вершин
+                    v.tangent = { 1.0f, 0.0f, 0.0f }; // Fallback for degenerate vertices
                 }
             }
         }
 
         cgltf_free(data);
 
-        // 4. Пакуем в GPUUploadTask
+        // 4. Pack into a GPUUploadTask
         GPUUploadTask task;
         task.handle = handle;
         task.isTexture = false;
@@ -342,35 +342,35 @@ namespace core {
 
                 uint16_t mipLevels = static_cast<uint16_t>(std::floor(std::log2(std::max(task.width, task.height)))) + 1;
 
-                // [NEW] 2. Используем RAII: текстура сама создаст себе SRV и массив UAV для каждого мипа!
+                // [NEW] 2. RAII: the texture creates its own SRV and a UAV array for every mip!
                 task.handle->texture->createTexture2DWithViews(
                     device->getNativeDevice(),
                     device->getAllocator(),
                     device->getRegistry(),
-                    nullptr, // Нам не нужен RTV
+                    nullptr, // We don't need an RTV
                     task.width, task.height, 
                     fmt, 
-                    true, // createUAV = true (Обязательно для Compute Shader'а!)
+                    true, // createUAV = true (required for the compute shader!)
                     D3D12_RESOURCE_STATE_COMMON, 
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, // Разрешаем запись из Compute Shader
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, // Allow writes from the compute shader
                     nullptr, 
                     mipLevels,
                     task.isShared
                 );
                 
-                // 3. Загружаем нулевой мип из оперативной памяти
+                // 3. Upload mip zero from system memory
                 stager->uploadTexture(task.handle->texture.get(), task.rawData.data(), task.width, task.height, task.channels);
                 
-                // [NEW] 4. Генерируем остальные мипы на GPU
+                // [NEW] 4. Generate the remaining mips on the GPU
                 stager->generateMips(task.handle->texture.get());
 
-                // 5. Ждем завершения (пока синхронно)
+                // 5. Wait for completion (synchronous for now)
                 stager->submitAndWait();
 
-                // [ИЗМЕНЕНО] 6. Просто берем готовый индекс из текстуры!
-                // (Старый код ручного создания SRV удален)
+                // [CHANGED] 6. Just take the ready index from the texture!
+                // (The old manual SRV creation code has been removed)
                 task.handle->textureIndex = task.handle->texture->getSrv().index;}
-            else { // --- ОБРАБОТКА МЕШЕЙ ---
+            else { // --- MESH PROCESSING ---
                 auto vb = std::make_unique<rhi::gpuBuffer>();
                 auto ib = std::make_unique<rhi::gpuBuffer>();
 
@@ -380,9 +380,9 @@ namespace core {
                 stager->uploadBuffer(vb.get(), task.rawData.data(), task.rawData.size());
                 stager->uploadBuffer(ib.get(), task.indexData.data(), task.indexData.size());
                 
-                stager->submitAndWait(); // Ждем окончания копирования в VRAM
+                stager->submitAndWait(); // Wait for the copy into VRAM to finish
 
-                // Создаем Bindless SRV для нового меша
+                // Create a bindless SRV for the new mesh
                 rhi::bindlessRegistry* reg = device->getRegistry();
                 rhi::bindlessIndex vIdx = reg->allocate();
                 rhi::bindlessIndex iIdx = reg->allocate();
@@ -391,7 +391,7 @@ namespace core {
                 reg->createSrvBuffer(device->getNativeDevice(), vb->getNative(), vertexCount, task.vertexStride, vIdx);
                 reg->createSrvBuffer(device->getNativeDevice(), ib->getNative(), task.indexCount, sizeof(uint32_t), iIdx);
 
-                // Заполняем Handle
+                // Fill in the handle
                 task.handle->vertexBuffer = std::move(vb);
                 task.handle->indexBuffer = std::move(ib);
 
@@ -405,7 +405,7 @@ namespace core {
 
                 task.handle->indexCount = task.indexCount;
 
-                // Атомарно обновляем индексы (в этот момент меш "поп-апится" на экране)
+                // Atomically update the indices (the mesh "pops in" on screen at this point)
                 task.handle->vbIndex = vIdx.index;
                 task.handle->ibIndex = iIdx.index;
             }
@@ -414,23 +414,23 @@ namespace core {
             std::cout << "[AssetManager] Asset Ready: " << task.handle->uri << std::endl;
         }
 
-        // [NEW] Проверяем, не загрузились ли ресурсы, ожидающие вокселизацию
+        // [NEW] Check whether resources awaiting voxelization have finished loading
         {
             std::lock_guard<std::mutex> lk(m_voxelPendingMutex);
             for (auto it = m_voxelPending.begin(); it != m_voxelPending.end(); ) {
                 auto& req = it->second;
                 
                 if (req.handle->state.load() == AssetState::Ready) {
-                    // Текстура готова! Запускаем асинхронную вокселизацию на GPU
+                    // Texture is ready! Kick off asynchronous voxelization on the GPU
                     req.voxelizer->voxelizeHeightmap(req.heightmapTex, req.opts);
                     it = m_voxelPending.erase(it);
                 } 
                 else if (req.handle->state.load() == AssetState::Failed) {
-                    // Если загрузка сломалась, удаляем заявку, чтобы не висела вечно
+                    // If the load broke, remove the request so it doesn't linger forever
                     it = m_voxelPending.erase(it);
                 } 
                 else { 
-                    ++it; // Все еще грузится, ждем следующего кадра
+                    ++it; // Still loading, wait for the next frame
                 }
             }
         }
@@ -512,7 +512,7 @@ namespace core {
         file.read(reinterpret_cast<char*>(heightData.data()), fileSize);
         file.close();
 
-        // Нормализация (0.0 -> 1.0)
+        // Normalization (0.0 -> 1.0)
         float minH = heightData[0], maxH = heightData[0];
         for (float h : heightData) {
             if (h < minH) minH = h;
@@ -531,7 +531,7 @@ namespace core {
         task.isShared = true;
         task.width = width;
         task.height = height;
-        task.channels = 4; // float = 4 байта
+        task.channels = 4; // float = 4 bytes
         task.format = DXGI_FORMAT_R32_FLOAT; 
 
         size_t dataSize = width * height * sizeof(float);

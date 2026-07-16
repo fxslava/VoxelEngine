@@ -6,15 +6,15 @@
 
 namespace rhi {
 
-    // [NEW] Жесткий контракт нашей Глобальной Root Signature
+    // [NEW] The hard contract of our global Root Signature
 	enum class GlobalRootSignatureSlot : UINT {
         PushConstants     = 0, // b0
-        SceneDataCBV      = 1, // b1 (Матрицы камеры, время)
-        MaterialDataCBV   = 2, // b2 (Параметры PBR)
-        LightingDataCBV   = 3, // b3 (Конфигурация света)
-        VoxelWorldDataCBV = 4, // b4 (Данные воксельного мира) [NEW]
-        BindlessSRV       = 5, // ВСЕ текстуры и буферы на чтение (t0, spaces 0-10) [SHIFTED]
-        BindlessUAV       = 6  // ВСЕ текстуры и буферы на запись (u0, spaces 0-10) [SHIFTED]
+        SceneDataCBV      = 1, // b1 (camera matrices, time)
+        MaterialDataCBV   = 2, // b2 (PBR parameters)
+        LightingDataCBV   = 3, // b3 (light configuration)
+        VoxelWorldDataCBV = 4, // b4 (voxel world data) [NEW]
+        BindlessSRV       = 5, // ALL textures and buffers for reading (t0, spaces 0-10) [SHIFTED]
+        BindlessUAV       = 6  // ALL textures and buffers for writing (u0, spaces 0-10) [SHIFTED]
     };
 
     class d3d12CommandList {
@@ -33,7 +33,7 @@ namespace rhi {
         void clearDepthStencil(const descriptorHandle& dsvHandle, float depth = 1.0f, uint8_t stencil = 0);
 
         // ==========================================
-        // [NEW] СЕМАНТИЧЕСКИЙ BINDING API
+        // [NEW] SEMANTIC BINDING API
         // ==========================================
         void bindGraphicsBindlessHeaps(ID3D12DescriptorHeap* heap);
         void bindComputeBindlessHeaps(ID3D12DescriptorHeap* heap);
@@ -57,7 +57,7 @@ namespace rhi {
         }
         // ==========================================
 
-        // Pipeline setup (старые методы оставляем для внутренней работы)
+        // Pipeline setup (the old methods remain for internal use)
         void setPipelineState(ID3D12PipelineState* pso);
         void setGraphicsRootSignature(ID3D12RootSignature* rootSig);
         void setGraphicsRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset);

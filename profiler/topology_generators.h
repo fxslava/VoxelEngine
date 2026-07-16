@@ -8,15 +8,15 @@
 namespace test_utils {
 
 // ===========================================================================
-// ГЕНЕРАТОРЫ ТОПОЛОГИИ ДЛЯ ТЕСТОВ И БЕНЧМАРКОВ (С АНТИАЛИАСИНГОМ)
+// TOPOLOGY GENERATORS FOR TESTS AND BENCHMARKS (WITH ANTI-ALIASING)
 // ===========================================================================
 
-// 1. Генерация 2.5D ландшафта (6-связное многообразие с оценкой объема породы)
+// 1. 2.5D landscape generation (6-connected manifold with rock volume estimation)
 inline void generateHeightmapChunk(int offsetX, int offsetY, std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
     densities.assign(32768, 0);
     int seedZ = -1;
 
-    // Лямбда для вычисления точной float-высоты
+    // Lambda computing the exact float height
     auto getHeightFloat = [&](int px, int py) -> float {
         float gx = offsetX * 32.0f + px;
         float gy = offsetY * 32.0f + py;
@@ -32,7 +32,7 @@ inline void generateHeightmapChunk(int offsetX, int offsetY, std::vector<uint8_t
             float h_curr = getHeightFloat(x, y);
             int z_curr = std::clamp(static_cast<int>(h_curr), 1, 30);
             
-            // Ищем минимальную высоту среди 4-х прямых соседей для непрерывности сшивки
+            // Find the minimum height among the 4 direct neighbors for seam continuity
             float h_min = h_curr;
             h_min = std::min(h_min, getHeightFloat(x - 1, y));
             h_min = std::min(h_min, getHeightFloat(x + 1, y));
@@ -41,19 +41,19 @@ inline void generateHeightmapChunk(int offsetX, int offsetY, std::vector<uint8_t
 
             int z_min = std::clamp(static_cast<int>(h_min), 1, 30);
 
-            // Строим колонку ровно от z_min до z_curr
+            // Build the column exactly from z_min to z_curr
             for (int z = z_min; z <= z_curr; ++z) {
                 int idx = z + x * 32 + y * 1024;
                 
-                // Оцениваем, насколько центр вокселя погружен в породу относительно h_curr.
-                // Дает плавную градацию на поверхности и 255 в глубине сшивки.
+                // Estimate how deep the voxel center is submerged in rock relative to h_curr.
+                // Gives smooth gradation at the surface and 255 deep inside the seam.
                 float submersion = h_curr - static_cast<float>(z) + 0.5f; 
                 int d = std::clamp(static_cast<int>(submersion * 255.0f), 1, 255);
                 
                 densities[idx] = static_cast<uint8_t>(d);
             }
 
-            // Фиксируем корень топологии
+            // Pin the topology root
             if (x == 16 && y == 16) {
                 seedZ = z_curr;
             }
@@ -64,7 +64,7 @@ inline void generateHeightmapChunk(int offsetX, int offsetY, std::vector<uint8_t
     out_seeds.push_back(static_cast<uint16_t>(seedIdx));
 }
 
-// 2. Генерация полой 3D оболочки (Сфера + Летающий остров с учетом материала)
+// 2. Hollow 3D shell generation (sphere + floating island, material-aware)
 inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
     densities.assign(32768, 0);
     int centerX = 16, centerY = 16, centerZ = 16;
@@ -76,19 +76,19 @@ inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::v
                 float dist = std::sqrt(std::pow(x - centerX, 2) + std::pow(y - centerY, 2) + std::pow(z - centerZ, 2));
                 int idx = z + x * 32 + y * 1024;
                 
-                // Вычисляем погружение относительно поверхности сферы
+                // Compute the submersion relative to the sphere surface
                 float submersion = radius - dist;
                 
-                // Вокселизуем строго ОБОЛОЧКУ (shell) толщиной в 2 вокселя.
-                // Всё, что глубже submersion > 1.5f, остается пустым воздухом (0).
+                // Voxelize strictly the SHELL, 2 voxels thick.
+                // Everything deeper than submersion > 1.5f stays empty air (0).
                 if (submersion >= -0.5f && submersion <= 1.5f) {
-                    // Оценка объема материала в вокселе (антиалиасинг границы)
+                    // Estimate of the material volume in the voxel (boundary anti-aliasing)
                     float fraction = 0.5f + submersion;
                     int d = std::clamp(static_cast<int>(fraction * 255.0f), 1, 255);
                     densities[idx] = static_cast<uint8_t>(d);
                 }
                 
-                // "Летающий остров" (оставляем небольшой плотной породой)
+                // The "floating island" (kept as a small patch of dense rock)
                 if (x >= 2 && x <= 4 && y >= 2 && y <= 4 && z >= 2 && z <= 4) {
                     densities[idx] = 128;
                 }
@@ -96,12 +96,12 @@ inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::v
         }
     }
     
-    // Сиды обязаны лежать строго на существующей породе!
-    // Так как центр сферы теперь пустой, берем гарантированную точку на скорлупе (z = 16 + 12 = 28)
+    // Seeds must lie strictly on existing rock!
+    // Since the sphere's center is now hollow, take a guaranteed point on the shell (z = 16 + 12 = 28)
     int seed1 = 28 + 16 * 32 + 16 * 1024; 
-    int seed2 = 3 + 3 * 32 + 3 * 1024;    // Внутри острова
+    int seed2 = 3 + 3 * 32 + 3 * 1024;    // Inside the island
     
-    // Подстраховка активации сидов
+    // Seed activation safety net
     if (densities[seed1] == 0) densities[seed1] = 127;
     if (densities[seed2] == 0) densities[seed2] = 128;
 
@@ -109,13 +109,13 @@ inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::v
     out_seeds.push_back(static_cast<uint16_t>(seed2));
 }
 
-// 3. Генерация монолитного куба
+// 3. Solid cube generation
 inline void generateSolidChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
     densities.assign(32768, 255); 
     out_seeds.push_back(16 + 16 * 32 + 16 * 1024); 
 }
 
-// 4. Генерация пустоты (воздуха)
+// 4. Emptiness (air) generation
 inline void generateEmptyChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
     densities.assign(32768, 0); 
 }

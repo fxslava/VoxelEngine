@@ -5,7 +5,7 @@
 namespace core {
 
     // =========================================================================
-    // DRY HELPER: Вся DX12/CUDA/ECS магия живет здесь (Вызывается 1 раз для системы)
+    // DRY HELPER: all the DX12/CUDA/ECS magic lives here (called once per system)
     // =========================================================================
     ParticleSystemManager::CudaParticleBase ParticleSystemManager::createCudaParticleBase(
         entt::registry& reg, uint32_t count, float size, const std::string& namePrefix) 
@@ -14,11 +14,11 @@ namespace core {
         base.entity = reg.create();
         std::string name = namePrefix + "_" + std::to_string(static_cast<uint32_t>(base.entity));
 
-        // 1. DX12 Буфер (uav=true, isShared=true)
+        // 1. DX12 buffer (uav=true, isShared=true)
         renderer::bufferDesc rDesc = renderer::bufferDesc::structured(count, sizeof(compute::RenderParticle), true, true);
         rhi::gpuBuffer* renderBuf = ctx->renderer->getRtManager()->getPersistentBuffer(rDesc, name + "_Render");
 
-        // 2. Импорт памяти в CUDA
+        // 2. Import the memory into CUDA
         CUexternalMemory extMem = nullptr;
         CUdeviceptr cudaRenderPtr = ctx->cuda->importDx12Buffer(
             renderBuf->getSharedHandle(),
@@ -26,18 +26,18 @@ namespace core {
             &extMem
         );
 
-        // 3. Счетчик рендера
+        // 3. Render counter
         CUdeviceptr cudaRenderCount = 0;
         cuMemAlloc(&cudaRenderCount, sizeof(uint32_t));
         cuMemsetD32(cudaRenderCount, 0, 1);
 
-        // 4. Payload для ExtractionNode
+        // 4. Payload for ExtractionNode
         base.rp.renderBuffer       = cudaRenderPtr;
         base.rp.renderCount        = cudaRenderCount;
         base.rp.maxRenderParticles = count;
         base.rp.decimationFactor   = 1;
 
-        // 5. Граф симуляции
+        // 5. Simulation graph
         compute::ParticleSlice slice = ctx->sim->allocParticleSlice(count);
         compute::SimDataBundle bundle{};
         bundle.particles = slice;
@@ -45,7 +45,7 @@ namespace core {
         base.graphId = ctx->sim->createGraph(bundle, name);
         base.graph = ctx->sim->getGraph(base.graphId);
 
-        // 6. Bindless-индекс для рендера
+        // 6. Bindless index for rendering
         rhi::bindlessIndex srvIdx = ctx->device->getRegistry()->allocate();
         ctx->device->getRegistry()->createSrvBuffer(
             ctx->device->getNativeDevice(),
@@ -55,7 +55,7 @@ namespace core {
             srvIdx
         );
 
-        // 7. Компоненты ECS
+        // 7. ECS components
         CudaParticleRenderComponent renderComp{};
         renderComp.renderBuffer    = renderBuf;
         renderComp.cudaExtMem      = extMem;
@@ -75,7 +75,7 @@ namespace core {
     }
 
     // =========================================================================
-    // Обычные CPU Частицы (Без изменений)
+    // Regular CPU particles (unchanged)
     // =========================================================================
     entt::entity ParticleSystemManager::spawnBoxEmitter(entt::registry& registry, uint32_t count, 
                                  DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, float size) {
@@ -108,17 +108,17 @@ namespace core {
     }
 
     // =========================================================================
-    // Дождь (Обычная кинематика + Коллизии)
+    // Rain (regular kinematics + collisions)
     // =========================================================================
     entt::entity ParticleSystemManager::spawnCudaEmitter(entt::registry& registry, uint32_t count, 
                                   DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, float size,
                                   CUtexObject heightmapCudaTex,
                                   DirectX::XMFLOAT3 terrainMin, DirectX::XMFLOAT3 terrainMax, float terrainScale)
     {
-        // 1. Получаем готовую "базу"
+        // 1. Get the ready-made "base"
         auto base = createCudaParticleBase(registry, count, size, "CudaRainSystem");
 
-        // 2. Навешиваем ноды
+        // 2. Attach the nodes
         auto* kinNode       = base.graph->addNode<compute::KinematicsNode>();
         auto* collisionNode = base.graph->addNode<compute::CollisionNode>();
         auto* compactNode   = base.graph->addNode<compute::CompactionNode>();
@@ -131,7 +131,7 @@ namespace core {
         emitNode->setBounds({min.x, min.y, min.z}, {max.x, max.y, max.z});
         extractNode->setRenderPayload(base.rp);
 
-        // 3. Задаем зависимости
+        // 3. Set the dependencies
         base.graph->addDependency(kinNode,       collisionNode);
         base.graph->addDependency(collisionNode, compactNode);
         base.graph->addDependency(compactNode,   emitNode);
@@ -141,36 +141,36 @@ namespace core {
     }
 
     // =========================================================================
-    // Эрозия (Специализированный эмиттер + Модификация ландшафта)
+    // Erosion (specialized emitter + terrain modification)
     // =========================================================================
     entt::entity ParticleSystemManager::spawnErosionSystem(entt::registry& registry, uint32_t count, 
                                      CUtexObject heightmapTex, 
                                      CUsurfObject heightmapSurf,
-                                     uint32_t mapWidth, uint32_t mapHeight, // <-- Новое
+                                     uint32_t mapWidth, uint32_t mapHeight, // <-- New
                                      DirectX::XMFLOAT3 terrainMin, DirectX::XMFLOAT3 terrainMax,
                                      float size)
     {
-        // 1. Получаем готовую "базу"
+        // 1. Get the ready-made "base"
         auto base = createCudaParticleBase(registry, count, size, "ErosionSystem");
 
-        // 2. Навешиваем ноды эрозии
+        // 2. Attach the erosion nodes
         auto* erosionNode = base.graph->addNode<compute::ErosionNode>();
         //auto* thermalNode = base.graph->addNode<compute::ThermalErosionNode>();
         auto* compactNode = base.graph->addNode<compute::CompactionNode>();
         auto* emitNode    = base.graph->addNode<compute::ErosionEmitterNode>();
-        auto* extractNode = base.graph->addNode<compute::ExtractionNode>(); // Можно отключить, если не хочешь рендерить капли
+        auto* extractNode = base.graph->addNode<compute::ExtractionNode>(); // Can be disabled if you don't want to render the droplets
 
         erosionNode->setSurface(heightmapTex, heightmapSurf, mapWidth, mapHeight);
-        erosionNode->setTerrainParams(terrainMin, terrainMax); // Предполагается, что ErosionNode принимает этот метод
+        erosionNode->setTerrainParams(terrainMin, terrainMax); // Assumes ErosionNode exposes this method
 
         //thermalNode->setSurface(heightmapSurf, mapWidth, mapHeight);
 
         emitNode->setHeightmap(heightmapTex);
-        emitNode->setSpawnArea(terrainMin, terrainMax); // Предполагается, что ErosionEmitterNode принимает этот метод
+        emitNode->setSpawnArea(terrainMin, terrainMax); // Assumes ErosionEmitterNode exposes this method
 
         extractNode->setRenderPayload(base.rp);
 
-        // 3. Задаем зависимости (Капля течет/разрушает -> Сохнет(Удаляется) -> Новая спавнится -> Рендер)
+        // 3. Set the dependencies (droplet flows/erodes -> dries (removed) -> new one spawns -> render)
         //base.graph->addDependency(erosionNode, thermalNode);
         //base.graph->addDependency(thermalNode, compactNode);
         base.graph->addDependency(erosionNode, compactNode);
@@ -181,7 +181,7 @@ namespace core {
     }
 
     // =========================================================================
-    // Обновление CPU Частиц
+    // Update CPU particles
     // =========================================================================
     void ParticleSystemManager::update(entt::registry& registry) {
         auto view = registry.view<ParticleRenderComponent, CPUBoxEmitterComponent>();

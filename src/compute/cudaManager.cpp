@@ -133,30 +133,30 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     buffer << file.rdbuf();
     std::string ptxData = buffer.str();
 
-// === DEBUG КОНФИГУРАЦИЯ ===
+// === DEBUG CONFIGURATION ===
 #if defined(_DEBUG) || !defined(NDEBUG)
-    // Убиваем кэш драйвера только в Дебаге, чтобы всегда видеть актуальный код
+    // Kill the driver cache only in Debug so we always see up-to-date code
     ptxData += "\n// CACHE BUSTER: " + std::to_string(std::rand()) + "\n";
 #endif
 
     CUmodule module = nullptr;
     CUresult res;
 
-    // Динамически собираем опции
+    // Build the options dynamically
     std::vector<CUjit_option> options;
     std::vector<void*> values;
 
     char errorLogBuffer[8192] = {0};
     char infoLogBuffer[8192] = {0};
 
-    // --- БАЗОВЫЕ ОПЦИИ (Всегда нужны для отлова ошибок компиляции) ---
+    // --- BASE OPTIONS (always needed to catch compilation errors) ---
     options.push_back(CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES);
     values.push_back((void*)sizeof(errorLogBuffer));
 
     options.push_back(CU_JIT_ERROR_LOG_BUFFER);
     values.push_back((void*)errorLogBuffer);
 
-// --- ОПЦИИ ТОЛЬКО ДЛЯ DEBUG ---
+// --- DEBUG-ONLY OPTIONS ---
 #if defined(_DEBUG) || !defined(NDEBUG)
     options.push_back(CU_JIT_GENERATE_DEBUG_INFO);
     values.push_back((void*)1);
@@ -171,7 +171,7 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     values.push_back((void*)infoLogBuffer);
 #endif
 
-    // Передаем динамические массивы в CUDA API
+    // Pass the dynamic arrays to the CUDA API
     res = cuModuleLoadDataEx(&module, ptxData.c_str(), static_cast<unsigned int>(options.size()), options.data(), values.data());
     
     if (res != CUDA_SUCCESS) {

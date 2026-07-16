@@ -48,5 +48,5 @@ extern "C" __global__ void emit_erosion_drops_kernel(
     float y = aabbMin.y + (h * terrainScaleY) + 0.05f;
 
     positions[tid] = make_float4(x, y, z, initialWaterVolume);
-    velocities[tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // Нет скорости, нет осадка
+    velocities[tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // No velocity, no sediment
 }

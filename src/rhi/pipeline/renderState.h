@@ -3,24 +3,24 @@
 
 namespace rhi {
     
-    // Чистый контейнер стейтов
+    // A pure state container
     struct RenderStateDesc {
         D3D12_RASTERIZER_DESC rasterizer;
         D3D12_BLEND_DESC blend;
         D3D12_DEPTH_STENCIL_DESC depthStencil;
 
-        // --- Фабрики пресетов ---
+        // --- Preset factories ---
 
-        // 1. Стандартный (Непрозрачный, читает и пишет Depth, Back-face Culling)
+        // 1. Standard (opaque, reads and writes depth, back-face culling)
         static RenderStateDesc Opaque();
 
-        // 2. Для наших частиц! (Аддитивный бленд, читает Depth, но НЕ пишет)
+        // 2. For our particles! (additive blend, reads depth but does NOT write)
         static RenderStateDesc Additive();
 
-        // 3. Для UI / ImGui (Альфа-бленд, без Depth)
+        // 3. For UI / ImGui (alpha blend, no depth)
         static RenderStateDesc AlphaBlendNoDepth();
 
-        // 4. Задел на будущее (Твои стенсил-тени)
+        // 4. Groundwork for the future (your stencil shadows)
         static RenderStateDesc StencilWrite();
 
         static RenderStateDesc NoDepth();

@@ -11,22 +11,22 @@ namespace core {
     private:
         EngineContext* engine = nullptr;
         
-        // Главный рубильник верхней панели (по F5)
+        // Main kill switch for the top panel (toggled by F5)
         bool showMainMenuBar = true; 
 
-        // Рубильники отдельных окон
+        // Toggles for the individual windows
         bool showStatsWindow = false;
         bool showSettingsWindow = false;
         bool showRegistryWindow = false;
 
         std::string getAspectRatioStr(uint32_t w, uint32_t h) const {
-            if (w == 1366 && h == 768) return "16:9"; // Хак для популярного ноутбучного разрешения
+            if (w == 1366 && h == 768) return "16:9"; // Hack for the popular laptop resolution
             
             uint32_t divisor = std::gcd(w, h);
             uint32_t rx = w / divisor;
             uint32_t ry = h / divisor;
             
-            if (rx == 8 && ry == 5) return "16:10"; // 16:10 привычнее звучит, чем 8:5
+            if (rx == 8 && ry == 5) return "16:10"; // 16:10 reads more naturally than 8:5
             
             return std::to_string(rx) + ":" + std::to_string(ry);
         }
@@ -40,25 +40,25 @@ namespace core {
             if (!showMainMenuBar) return;
 
             // ==========================================
-            // ВЕРХНЕЕ МЕНЮ (MAIN MENU BAR)
+            // TOP MENU (MAIN MENU BAR)
             // ==========================================
             if (ImGui::BeginMainMenuBar()) {
                 
-                // Просто текст (некликабельный), как ты просил
+                // Plain (non-clickable) text, as requested
                 ImGui::TextDisabled("(Game WIP)");
                 ImGui::TextDisabled("(Engine WIP)");
                 
-                ImGui::Separator(); // Вертикальная палочка-разделитель
+                ImGui::Separator(); // Vertical separator bar
 
-                // Пункт меню: Render
+                // Menu item: Render
                 if (ImGui::BeginMenu("Render")) {
-                    // Клик по MenuItem переключает bool флаг
+                    // Clicking the MenuItem toggles the bool flag
                     ImGui::MenuItem("Stats", nullptr, &showStatsWindow);
                     ImGui::MenuItem("Settings", nullptr, &showSettingsWindow);
                     ImGui::EndMenu();
                 }
 
-                // Пункт меню: Debug
+                // Menu item: Debug
                 if (ImGui::BeginMenu("Debug")) {
                     ImGui::MenuItem("Debug Registry", nullptr, &showRegistryWindow);
                     ImGui::EndMenu();
@@ -68,7 +68,7 @@ namespace core {
             }
 
             // ==========================================
-            // ОТДЕЛЬНЫЕ ПЛАВАЮЩИЕ ОКНА
+            // SEPARATE FLOATING WINDOWS
             // ==========================================
             
             if (showStatsWindow) {
@@ -87,13 +87,13 @@ namespace core {
                         const auto& nativeMode = displayMgr.getNativeMode();
                         const auto& currentSettings = engine->device->getSettings();
 
-                        // Локальные состояния для ДВУХ списков
+                        // Local state for the TWO lists
                         static int displaySelectedIdx = -1;
                         static int renderSelectedIdx = -1;
                         static bool vsync = currentSettings.vsync;
                         static bool fullscreen = currentSettings.fullscreen;
 
-                        // Инициализируем индексы при первом открытии
+                        // Initialize the indices on first open
                         if (displaySelectedIdx == -1 && !modes.empty()) {
                             for (int i = 0; i < modes.size(); ++i) {
                                 if (modes[i].width == currentSettings.width && modes[i].height == currentSettings.height) {
@@ -109,13 +109,13 @@ namespace core {
                                     renderSelectedIdx = i; break;
                                 }
                             }
-                            if (renderSelectedIdx == -1) renderSelectedIdx = displaySelectedIdx; // Фолбек на дисплейное
+                            if (renderSelectedIdx == -1) renderSelectedIdx = displaySelectedIdx; // Fall back to the display resolution
                         }
 
                         if (!modes.empty()) {
                             
                             // ==========================================
-                            // Лямбда для отрисовки ComboBox'а
+                            // Lambda that draws a ComboBox
                             // ==========================================
                             auto drawResCombo = [&](const char* label, int& outIdx) {
                                 std::string preview = std::to_string(modes[outIdx].width) + "x" + 
@@ -160,7 +160,7 @@ namespace core {
                             };
 
                             // ==========================================
-                            // Отрисовываем UI элементы
+                            // Draw the UI elements
                             // ==========================================
                             ImGui::Text("Display Settings (Window / SwapChain)");
                             drawResCombo("##DisplayRes", displaySelectedIdx);
@@ -174,7 +174,7 @@ namespace core {
                             ImGui::Text("3D Render Settings (Internal Scale)");
                             drawResCombo("##RenderRes", renderSelectedIdx);
                             
-                            // Подсчитываем текущий процент скейлинга
+                            // Compute the current scaling percentage
                             float scalePct = ((float)modes[renderSelectedIdx].width / (float)modes[displaySelectedIdx].width) * 100.0f;
                             if (std::abs(scalePct - 100.0f) < 1.0f) {
                                 ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Render Scale: Native (100%%)");
@@ -192,18 +192,18 @@ namespace core {
                         ImGui::Spacing();
 
                         // ==========================================
-                        // Кнопка Apply
+                        // Apply button
                         // ==========================================
                         if (ImGui::Button("Apply Settings", ImVec2(-1, 30))) {
                             rhi::graphicsSettings newSettings = currentSettings;
                             if (!modes.empty()) {
-                                // 1. Настройки окна (SwapChain)
+                                // 1. Window (SwapChain) settings
                                 newSettings.width = modes[displaySelectedIdx].width;
                                 newSettings.height = modes[displaySelectedIdx].height;
                                 newSettings.refreshRateNumerator = modes[displaySelectedIdx].refreshRateNum;
                                 newSettings.refreshRateDenominator = modes[displaySelectedIdx].refreshRateDen;
                                 
-                                // 2. Настройки внутреннего 3D Рендера
+                                // 2. Internal 3D render settings
                                 newSettings.renderWidth = modes[renderSelectedIdx].width;
                                 newSettings.renderHeight = modes[renderSelectedIdx].height;
                             }
@@ -222,11 +222,11 @@ namespace core {
             }
 
             if (showRegistryWindow) {
-                // Задаем размер окна по умолчанию, если оно открывается впервые
+                // Set the default window size when it opens for the first time
                 ImGui::SetNextWindowSize(ImVec2(300, 400), ImGuiCond_FirstUseEver);
                 
                 if (ImGui::Begin("Debug Registry", &showRegistryWindow)) {
-                    // Вызываем наш реестр переменных (он нарисует ползунки и чекбоксы)
+                    // Invoke our variable registry (it draws the sliders and checkboxes)
                     DebugRegistry::get().renderImGui();
                 }
                 ImGui::End();

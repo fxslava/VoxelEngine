@@ -96,25 +96,25 @@ struct CombinedReducer {
         float du = 1.0f / (float)w;
         float dv = 1.0f / (float)h;
 
-        // Одно чтение креста для всех метрик!
+        // One cross-shaped read for all metrics!
         float h_c     = tex2D<float>(tex, u, v);
         float h_left  = tex2D<float>(tex, u - du, v);
         float h_right = tex2D<float>(tex, u + du, v);
         float h_down  = tex2D<float>(tex, u, v - dv);
         float h_up    = tex2D<float>(tex, u, v + dv);
 
-        // 1. Вычисляем кривизну
+        // 1. Compute the curvature
         float laplacian = (h_left + h_right + h_down + h_up) - 4.0f * h_c;
         float scaled_laplacian = laplacian * scale;
 
         float dent = fmaxf(scaled_laplacian, 0.0f);
         float peak = fmaxf(-scaled_laplacian, 0.0f);
 
-        // Возвращаем float4:
-        // x (R) = min height (на 0-м мипе это просто высота)
-        // y (G) = max height (на 0-м мипе это просто высота)
-        // z (B) = pos curvature (вмятина)
-        // w (A) = neg curvature (выпуклость)
+        // Return float4:
+        // x (R) = min height (at mip 0 it's just the height)
+        // y (G) = max height (at mip 0 it's just the height)
+        // z (B) = pos curvature (dent)
+        // w (A) = neg curvature (bulge)
         return make_float4(h_c, h_c, dent, peak);
     }
 

@@ -9,15 +9,15 @@ class ErosionEmitterNode : public iSimNode {
 private:
     CudaManager* m_cuda = nullptr;
 
-    // Параметры эмиттера
-    float    spawnRate       = 500000.0f; // Капель в секунду
+    // Emitter parameters
+    float    spawnRate       = 500000.0f; // Droplets per second
     float    fractionalSpawn = 0.0f;
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;
 
     DirectX::XMFLOAT3 areaMin = {0,0,0};
     DirectX::XMFLOAT3 areaMax = {0,0,0};
-    float initialWaterVolume  = 1.0f; // Начальный объем воды (pos.w)
+    float initialWaterVolume  = 1.0f; // Initial water volume (pos.w)
 
     uint32_t m_maxParticles = 0;
     CUtexObject m_heightmapTex = 0;

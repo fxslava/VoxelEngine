@@ -99,8 +99,8 @@ namespace compute::svo {
         uint32_t gridZ = (opts.heightmapHeight + 31) / 32;
         uint32_t gridY = (uint32_t)ceilf(maxVoxelY / 32.0f);
 
-        // Клампим к таблице страниц SVO: чанки за её пределами невозможно
-        // отрендерить (page table lookup их не увидит), выделять их — утечка пула.
+        // Clamp to the SVO page table: chunks beyond it can never be rendered
+        // (the page table lookup won't see them); allocating them leaks the pool.
         const uint32_t svoGridX = m_svo->getGridX(), svoGridY = m_svo->getGridY(), svoGridZ = m_svo->getGridZ();
         if (gridX > svoGridX || gridY > svoGridY || gridZ > svoGridZ) {
             LOG_WARN("Voxelizer grid {}x{}x{} exceeds SVO page table {}x{}x{} — clamping edge chunks.",
@@ -201,10 +201,10 @@ namespace compute::svo {
             if (!page) page = m_svo->allocPage(p.cx, p.cy, p.cz);
 
             if (page) {
-                p.pageIndex = page->pageIndex; // ИЗМЕНЕНО: Записываем индекс
+                p.pageIndex = page->pageIndex; // CHANGED: store the index
                 page->isDirty = true;
             } else {
-                p.pageIndex = 0xFFFFFFFF; // Ошибка выделения
+                p.pageIndex = 0xFFFFFFFF; // Allocation failure
             }
         }
 
@@ -222,7 +222,7 @@ namespace compute::svo {
             stream,              
             tex, opts.heightmapWidth, opts.heightmapHeight, maxVoxelY, 
             m_chunkListBuf, chunkCount,
-            m_svo->getVoxelPool(0) // ДОБАВЛЕНО: Передаем пул LOD 0
+            m_svo->getVoxelPool(0) // ADDED: pass the LOD 0 pool
         );
 
         // -----------------------------------------------------------------------
@@ -231,26 +231,26 @@ namespace compute::svo {
         LOG_INFO("Stage 6: Generating Brick-level MIPs...");
         
         // LOD 0 -> LOD 1 (16x16x16)
-        // Сетка блоков: chunkCount. Размер блока: 16x16x4 = 1024 потоков (максимум для CUDA)
-        // Поскольку 16*16*16 = 4096 потоков не влезет в блок, 
-        // ядро в svo.cu использует 3D размер (16x16x16) - мы запустим его как 16x16x16?
-        // Нет, лимит блока 1024. Запустим блок 16x16x1 и внутри цикла, или запустим блок 8x8x8.
-        // Ядро в svo.cu написано под 3D сетку потоков: lx = threadIdx.x, ly = threadIdx.y, lz = threadIdx.z
+        // Block grid: chunkCount. Block size: 16x16x4 = 1024 threads (CUDA maximum)
+        // Since 16*16*16 = 4096 threads won't fit in a block,
+        // the kernel in svo.cu uses a 3D size (16x16x16) - do we launch it as 16x16x16?
+        // No, the block limit is 1024. Launch a 16x16x1 block with an inner loop, or an 8x8x8 block.
+        // The kernel in svo.cu is written for a 3D thread grid: lx = threadIdx.x, ly = threadIdx.y, lz = threadIdx.z
         
-        // Для LOD 1 (целевой размер 16): Запускаем блок 16x8x8 = 1024 потока 
+        // For LOD 1 (target size 16): launch a 16x8x8 block = 1024 threads
         m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
             chunkCount, 1, 1,
-            16, 8, 8, // 1024 потока
+            16, 8, 8, // 1024 threads
             stream,
             m_chunkListBuf, chunkCount,
             m_svo->getVoxelPool(0), m_svo->getVoxelPool(1), 16u
         );
 
         // LOD 1 -> LOD 2 (8x8x8)
-        // Для LOD 2 (целевой размер 8): Запускаем блок 8x8x8 = 512 потоков
+        // For LOD 2 (target size 8): launch an 8x8x8 block = 512 threads
         m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
             chunkCount, 1, 1,
-            8, 8, 8, // 512 потоков
+            8, 8, 8, // 512 threads
             stream,
             m_chunkListBuf, chunkCount,
             m_svo->getVoxelPool(1), m_svo->getVoxelPool(2), 8u
@@ -258,7 +258,7 @@ namespace compute::svo {
 
         CUDA_CHECK(cuStreamSynchronize(stream));
 
-		// Выведет карту мира на высоте 1120 вокселей (верхушки гор)
+		// Prints the world map at voxel height 1120 (mountain tops)
     	//cuda::dumpVoxelLayerToBMP(m_svo, 1120, "world_layer_LOD0.bmp");
         //cuda::dumpVoxelLayerToBMP(m_svo, 560, "world_layer_LOD1.bmp", 1);
         //cuda::dumpVoxelLayerToBMP(m_svo, 280, "world_layer_LOD3.bmp", 2);

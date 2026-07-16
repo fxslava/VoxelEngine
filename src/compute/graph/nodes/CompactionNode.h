@@ -10,7 +10,7 @@ class CompactionNode : public iSimNode {
 private:
     static constexpr uint32_t SCAN_BLOCK_SIZE = 1024;
 
-    // Сохраняем только те ноды, которые зависят от ping-pong буфера (кадров)
+    // Store only the nodes that depend on the ping-pong (per-frame) buffers
     CUgraphNode m_maskNode    = nullptr;
     CUgraphNode m_scatterNode = nullptr;
     
@@ -120,7 +120,7 @@ public:
     {
         if (!execGraph || !m_maskNode || m_count == 0) return;
 
-        // Ping-pong: вытаскиваем актуальные буферы для текущего кадра
+        // Ping-pong: pull the current frame's buffers
         uint32_t front = bundle.particles.frame % 2;
         CUdeviceptr posFront = bundle.particles.positions[front];
         CUdeviceptr velFront = bundle.particles.velocities[front];
@@ -129,7 +129,7 @@ public:
 
         uint32_t gridX = (m_count + 255) / 256;
 
-        // Обновляем только те ноды, которые зависят от ping-pong буферов
+        // Update only the nodes that depend on the ping-pong buffers
         m_cuda->updateGraphNode(execGraph, m_maskNode,
             "shaders/compact.ptx|build_alive_mask_kernel",
             gridX, 1, 1,  256, 1, 1,  0,

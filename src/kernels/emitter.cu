@@ -3,7 +3,7 @@
 #include <device_launch_parameters.h>
 
 // ═══════════════════════════════════════════════════════════════════
-// 1. Murmur3 Finalizer Hash — идеален для перемешивания битов (Лавинный эффект)
+// 1. Murmur3 finalizer hash — ideal for bit mixing (avalanche effect)
 // ═══════════════════════════════════════════════════════════════════
 __device__ unsigned int murmur_hash(unsigned int k) {
     k ^= k >> 16;
@@ -15,14 +15,14 @@ __device__ unsigned int murmur_hash(unsigned int k) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// 2. Состояние генератора для текущего потока
+// 2. Generator state for the current thread
 // ═══════════════════════════════════════════════════════════════════
 struct RngState {
     unsigned int state;
 };
 
-// Инициализация сида: Хешируем кадр, прибавляем индекс, хешируем результат.
-// Никаких XOR-паттернов, стопроцентно уникальный сид для каждой частицы в любом кадре.
+// Seed initialization: hash the frame, add the index, hash the result.
+// No XOR patterns; a guaranteed-unique seed for every particle in any frame.
 __device__ RngState init_rng(unsigned int index, unsigned int frameSeed) {
     RngState rng;
     rng.state = murmur_hash(murmur_hash(frameSeed) + index);
@@ -30,30 +30,30 @@ __device__ RngState init_rng(unsigned int index, unsigned int frameSeed) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// 3. PCG Генератор (продвигает состояние и выдает случайное число)
+// 3. PCG generator (advances the state and produces a random number)
 // ═══════════════════════════════════════════════════════════════════
 __device__ unsigned int rand_pcg(RngState& rng) {
     unsigned int old_state = rng.state;
-    // Линейный конгруэнтный шаг для продвижения внутреннего состояния
+    // Linear congruential step to advance the internal state
     rng.state = old_state * 747796405u + 2891336453u;
     
-    // Перестановка битов (RXS-M-XS) для выходного значения
+    // Bit permutation (RXS-M-XS) for the output value
     unsigned int word = ((old_state >> ((old_state >> 28u) + 4u)) ^ old_state) * 277803737u;
     return (word >> 22u) ^ word;
 }
 
-// Возвращает float в диапазоне [0.0, 1.0)
+// Returns a float in [0.0, 1.0)
 __device__ float random_float(RngState& rng) {
     return (float)rand_pcg(rng) / (float)0xFFFFFFFFu;
 }
 
-// Возвращает float в диапазоне [minVal, maxVal)
+// Returns a float in [minVal, maxVal)
 __device__ float random_range(RngState& rng, float minVal, float maxVal) {
     return minVal + random_float(rng) * (maxVal - minVal);
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// 4. Ядро Эмиттера
+// 4. Emitter kernel
 // ═══════════════════════════════════════════════════════════════════
 extern "C" __global__ void emit_particles_kernel(
     float4* positions, 
@@ -66,7 +66,7 @@ extern "C" __global__ void emit_particles_kernel(
     float baseLife,                
     unsigned int frameSeed) 
 {
-    // [ФИКС] Индекс потока теперь идет вплоть до maxParticles!
+    // [FIX] The thread index now runs all the way to maxParticles!
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= maxParticles) return;
 
@@ -74,19 +74,19 @@ extern "C" __global__ void emit_particles_kernel(
     unsigned int endOffset = startOffset + spawnCount;
 
     if (tid < startOffset) {
-        // 1. Это живые частицы, заботливо перенесенные CompactionNode. Их не трогаем!
+        // 1. These are live particles carefully carried over by CompactionNode. Don't touch them!
         return;
     } 
     else if (tid >= endOffset) {
-        // 2. [ФИКС ПРИЗРАКОВ] Это хвост буфера с мусором из прошлых кадров.
-        // Принудительно ставим w = 0, чтобы Extraction и Kinematics их проигнорировали.
+        // 2. [GHOST FIX] This is the buffer tail with garbage from previous frames.
+        // Force w = 0 so Extraction and Kinematics ignore them.
         positions[tid].w = 0.0f;
         return;
     }
 
-    // 3. --- ЗДЕСЬ ИДЕТ СПАВН НОВЫХ ЧАСТИЦ (startOffset <= tid < endOffset) ---
+    // 3. --- NEW PARTICLE SPAWN HAPPENS HERE (startOffset <= tid < endOffset) ---
     
-    // tid идеально совпадает с глобальным индексом слота, сидируем им!
+    // tid matches the global slot index exactly — seed with it!
     RngState rng = init_rng(tid, frameSeed); 
 
     float x = random_range(rng, areaMin.x, areaMax.x);

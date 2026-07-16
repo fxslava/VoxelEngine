@@ -6,10 +6,10 @@ extern "C" __global__ void thermal_erosion_kernel(
     unsigned int mapWidth, 
     unsigned int mapHeight,
     float dt, 
-    float talusThreshold, // Порог угла осыпания (например, 0.005f)
-    float thermalRate)    // Скорость осыпания (например, 2.0f)
+    float talusThreshold, // Slope angle threshold for sliding (e.g. 0.005f)
+    float thermalRate)    // Sliding speed (e.g. 2.0f)
 {
-    // Здесь мы используем 2D сетку потоков!
+    // We use a 2D thread grid here!
     unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -18,7 +18,7 @@ extern "C" __global__ void thermal_erosion_kernel(
     float h;
     surf2Dread(&h, heightmapSurf, x * sizeof(float), y);
 
-    // Читаем соседей (с защитой от выхода за границы)
+    // Read the neighbors (guarded against boundary overruns)
     float hL, hR, hD, hU;
     surf2Dread(&hL, heightmapSurf, max((int)x - 1, 0) * sizeof(float), y);
     surf2Dread(&hR, heightmapSurf, min((int)x + 1, (int)mapWidth - 1) * sizeof(float), y);
@@ -26,11 +26,11 @@ extern "C" __global__ void thermal_erosion_kernel(
     surf2Dread(&hU, heightmapSurf, x * sizeof(float), min((int)y + 1, (int)mapHeight - 1));
 
     float flow = 0.0f;
-    float maxFlowRate = 0.1f; // Ограничитель стабильности (чтобы не было инверсии высот)
+    float maxFlowRate = 0.1f; // Stability limiter (prevents height inversion)
 
-    // Лямбда для обмена материалом между соседями
-    // Если сосед сильно выше — порода сыпется к нам (+)
-    // Если сосед сильно ниже — порода сыпется от нас (-)
+    // Lambda for exchanging material between neighbors
+    // If the neighbor is much higher — material slides toward us (+)
+    // If the neighbor is much lower — material slides away from us (-)
     auto processNeighbor = [&](float n_h) {
         float diff = n_h - h;
         if (diff > talusThreshold) {
@@ -45,9 +45,9 @@ extern "C" __global__ void thermal_erosion_kernel(
     processNeighbor(hD);
     processNeighbor(hU);
 
-    // Применяем изменения
+    // Apply the changes
     h += flow;
 
-    // Пишем обратно в поверхность
+    // Write back into the surface
     surf2Dwrite(h, heightmapSurf, x * sizeof(float), y);
 }

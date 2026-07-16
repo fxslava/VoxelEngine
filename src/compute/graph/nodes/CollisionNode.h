@@ -10,7 +10,7 @@ class CollisionNode : public iSimNode {
 private:
     CudaManager* m_cuda = nullptr;
 
-    // Настройки коллизии
+    // Collision settings
     DirectX::XMFLOAT3 m_aabbMin = {0,0,0};
     DirectX::XMFLOAT3 m_aabbMax = {0,0,0};
     float m_heightScale = 300.0f;
@@ -18,7 +18,7 @@ private:
     float m_friction = 0.8f;
     uint32_t m_count = 0;
 
-    // CUDA ресурсы для текстуры
+    // CUDA resources for the texture
     CUtexObject m_texObject = 0;
 
 public:
@@ -33,7 +33,7 @@ public:
         return true;
     }
 
-    // Вызывается снаружи перед сборкой графа!
+    // Called externally before the graph is built!
     void setHeightmap(CUtexObject texObject) {
         m_texObject = texObject;
     }

@@ -13,7 +13,7 @@
 
 #include "compute/debug/dumpIntermediateBuffers.h"
 
-// --- ПЕРЕМЕННЫЕ ДЛЯ КУБА ---
+// --- CUBE VARIABLES ---
 static core::DebugVariable g_rotationSpeed("r_rotSpeed", 0.01f, "Speed of cube rotation");
 static core::DebugVariable g_enableRotation("r_enableRotation", true, "Toggle cube animation");
 static core::DebugVariable g_drawMode("r_drawMode", 
@@ -21,13 +21,13 @@ static core::DebugVariable g_drawMode("r_drawMode",
     "Select which cube to draw"
 );
 
-// --- ПЕРЕМЕННЫЕ ДЛЯ ШЛЕМА ---
+// --- HELMET VARIABLES ---
 static core::DebugVariable g_helmetScale("r_helmetScale", 1.5f, "Scale of the helmet");
 static core::DebugVariable g_helmetRotSpeed("r_helmetRotSpeed", 0.01f, "Speed of helmet rotation");
 static core::DebugVariable g_enableHelmetRotation("r_enableHelmetRot", true, "Toggle helmet animation");
 
 namespace core {
-    // Хэши для PBR параметров
+    // Hashes for the PBR parameters
     constexpr uint32_t PBR_ALBEDO_COLOR   = core::hashString("albedoColor");
     constexpr uint32_t PBR_ALBEDO_TEX     = core::hashString("albedoTexIdx");
     constexpr uint32_t PBR_NORMAL_TEX     = core::hashString("normalTexIdx");   
@@ -47,12 +47,12 @@ namespace core {
         std::unique_ptr<core::iCameraController> activeCameraController;
         EngineContext* engine = nullptr;
 
-        // --- Сущности (Entities) ---
+        // --- Entities ---
         entt::entity myCubeEntity;
         entt::entity helmetEntity;
         entt::entity mountainEntity;
 
-        // --- Хэндлы асинхронной загрузки ---
+        // --- Async loading handles ---
         std::shared_ptr<AssetHandle> helmetMeshHandle;
         std::shared_ptr<AssetHandle> helmetTexHandle, helmetNormalHandle, helmetMRHandle, helmetAOHandle, helmetEmissiveHandle;
         
@@ -62,14 +62,14 @@ namespace core {
         rhi::gpuTexture* m_heightmapTex = nullptr;
         bool m_particlesSpawned = false;
 
-        // --- Локальные CUDA ресурсы (временно, пока не перенесем внутрь SvoManager) ---
+        // --- Local CUDA resources (temporary, until moved inside SvoManager) ---
         CUexternalMemory m_cudaExtMem = nullptr;
         CUmipmappedArray m_cudaMipArray = nullptr;
         CUtexObject      m_cudaTexObject = 0;
         CUsurfObject     m_cudaSurface = 0;
 
         // ==========================================
-        // ПРИВАТНЫЕ ХЕЛПЕРЫ ИНИЦИАЛИЗАЦИИ
+        // PRIVATE INITIALIZATION HELPERS
         // ==========================================
         void setupCamera() {
             mainCamera.setPosition(0.0f, 1.5f, -3.0f);
@@ -147,11 +147,11 @@ namespace core {
             registry.emplace<transform>(mountainEntity, transform{ {0.0f, -50.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f} }); 
 
             MaterialComponent mountainMat = engine->materials->createMaterial("StandardPBR");
-            // Оставляем только те параметры, которые нужны для высот (scale)
+            // Keep only the parameters needed for the heights (scale)
             mountainMat.setFloat(PBR_HEIGHT_SCALE, 300.0f); 
             registry.emplace<MaterialComponent>(mountainEntity, std::move(mountainMat));
 
-            // Загружаем ТОЛЬКО карту высот. Меш, Albedo и Normal для старой горы больше не нужны!
+            // Load ONLY the heightmap. The old mountain's mesh, albedo, and normal are no longer needed!
             mountainHeightmapHandle = engine->assets->loadHeightmapAsync("file://assets/mountain_raw.r32", 4097, 4097);
         }
 
@@ -170,10 +170,10 @@ namespace core {
         }
 
         // ==========================================
-        // ОБРАБОТКА АСИНХРОННОЙ ЗАГРУЗКИ (POP-INS)
+        // ASYNC LOADING HANDLING (POP-INS)
         // ==========================================
         void processAsyncPopins() {
-            // --- ШЛЕМ (Геометрия и Текстуры) ---
+            // --- HELMET (geometry and textures) ---
             if (helmetMeshHandle && helmetMeshHandle->state == AssetState::Ready) {
                 auto& hMesh = registry.get<MeshComponent>(helmetEntity);
                 hMesh.vbSrvIndex = helmetMeshHandle->vbIndex.load();
@@ -191,9 +191,9 @@ namespace core {
             if (helmetAOHandle && helmetAOHandle->state == AssetState::Ready) { hMat.setTexture(PBR_AO_TEX, helmetAOHandle->textureIndex.load()); helmetAOHandle.reset(); }
             if (helmetEmissiveHandle && helmetEmissiveHandle->state == AssetState::Ready) { hMat.setTexture(PBR_EMISSIVE_TEX, helmetEmissiveHandle->textureIndex.load()); helmetEmissiveHandle.reset(); }
 
-            // --- ГОРА (Карта высот, Поверхность и Вокселизация) ---
-            // Провал загрузки — это НЕ тихий no-op: без карты высот нет вокселизации,
-            // нет страниц SVO — воксельный мир не отрисуется вообще.
+            // --- MOUNTAIN (heightmap, surface, and voxelization) ---
+            // A load failure is NOT a silent no-op: without the heightmap there is no voxelization,
+            // no SVO pages — the voxel world will not render at all.
             if (mountainHeightmapHandle && mountainHeightmapHandle->state == AssetState::Failed) {
                 LOG_CRITICAL("[Scene] Heightmap '{}' FAILED to load — voxelization skipped, voxel terrain will NOT render!",
                              mountainHeightmapHandle->uri);
@@ -211,7 +211,7 @@ namespace core {
                 
                 m_heightmapTex = mountainHeightmapHandle->texture.get();
                 
-                // 1. Изящный импорт всего в одну строчку
+                // 1. Elegant one-line import of everything
                 bool success = engine->cuda->importDx12TextureAndSurface(
                     m_heightmapTex->getSharedHandle(),
                     m_heightmapTex->getAllocationSize(),
@@ -226,7 +226,7 @@ namespace core {
                 );
 
                 if (success) {
-                    // 2. Передаем в SvoManager
+                    // 2. Hand it to SvoManager
                     engine->svoManager->setGlobalFallback(
                         m_cudaTexObject, 
                         m_cudaSurface,
@@ -234,7 +234,7 @@ namespace core {
                         TARGET_MOUNTAIN_HEIGHT_METERS
                     );
                     
-                    // 3. Запуск вокселизатора
+                    // 3. Launch the voxelizer
                     auto worldConfig = engine->svoManager->getWorldConfig();
                     compute::svo::VoxelizeOptions opts{};
                     opts.worldMinX = worldConfig.worldMin.x; opts.worldMinY = worldConfig.worldMin.y; opts.worldMinZ = worldConfig.worldMin.z;
@@ -256,23 +256,23 @@ namespace core {
                 mountainHeightmapHandle.reset();
             }
 
-            // --- СПАВН ЧАСТИЦ (Когда ландшафт готов) ---
+            // --- PARTICLE SPAWN (once the terrain is ready) ---
             if (!m_particlesSpawned) {
-                // Получаем и текстуру (для чтения высот), и поверхность (для записи)
+                // Fetch both the texture (for reading heights) and the surface (for writing)
                 CUtexObject globalFallbackTex = engine->svoManager->getGlobalHeightmapCuda();
                 CUsurfObject globalFallbackSurf = engine->svoManager->getGlobalHeightmapSurface();
                 
                 if (globalFallbackTex != 0 && globalFallbackSurf != 0) {
-                    // 1. Берем глобальные размеры мира из SvoManager
+                    // 1. Take the global world dimensions from SvoManager
                     auto worldConfig = engine->svoManager->getWorldConfig();
                     float terrainScale = engine->svoManager->getGlobalHeightScale();
                     
-                    // 2. Границы ландшафта (по всему воксельному миру)
+                    // 2. Terrain bounds (across the whole voxel world)
                     DirectX::XMFLOAT3 terrainAabbMin = worldConfig.worldMin;
                     DirectX::XMFLOAT3 terrainAabbMax = worldConfig.worldMax;
                     terrainAabbMax.y = terrainAabbMin.y + terrainScale; 
 
-                    // --- ВРЕМЕННО ОТКЛЮЧЕНО: Старый визуальный дождь ---
+                    // --- TEMPORARILY DISABLED: the old visual rain ---
                     /*
                     DirectX::XMFLOAT3 spawnMin = { terrainAabbMin.x, terrainAabbMax.y + 10.0f,  terrainAabbMin.z };
                     DirectX::XMFLOAT3 spawnMax = { terrainAabbMax.x, terrainAabbMax.y + 150.0f, terrainAabbMax.z };
@@ -286,15 +286,15 @@ namespace core {
                     );
                     */
 
-                    // --- ВКЛЮЧЕНО: Новая система гидравлической эрозии ---
-                    // Для эрозии пул в 500k-1M частиц обычно дает отличный реалтайм результат
+                    // --- ENABLED: the new hydraulic erosion system ---
+                    // A pool of 500k-1M particles usually gives an excellent realtime result for erosion
                     engine->particles->spawnErosionSystem(
                         registry, 
                         10000000,             
                         globalFallbackTex,  
                         globalFallbackSurf, 
-                        m_heightmapTex->getWidth(),  // <-- Ширина
-                        m_heightmapTex->getHeight(), // <-- Высота
+                        m_heightmapTex->getWidth(),  // <-- Width
+                        m_heightmapTex->getHeight(), // <-- Height
                         terrainAabbMin,     
                         terrainAabbMax,     
                         0.05f               
@@ -307,10 +307,10 @@ namespace core {
         }
 
         // ==========================================
-        // ЛОГИКА АНИМАЦИЙ
+        // ANIMATION LOGIC
         // ==========================================
         void updateAnimations(float deltaTime) {
-            // Анимация куба
+            // Cube animation
             if (g_enableRotation.asBool()) {
                 auto& tf = registry.get<transform>(myCubeEntity);
                 tf.rotation.y += g_rotationSpeed.asFloat();
@@ -320,7 +320,7 @@ namespace core {
             auto& cubeMesh = registry.get<MeshComponent>(myCubeEntity);
             cubeMesh.pipeline = (g_drawMode.asEnum() == 0) ? RenderPipeline::ClassicIA : RenderPipeline::BindlessTessellation;
 
-            // Анимация шлема
+            // Helmet animation
             auto& helmetTf = registry.get<transform>(helmetEntity);
             float s = g_helmetScale.asFloat();
             helmetTf.scale = { s, s, s };
@@ -345,8 +345,8 @@ namespace core {
         void unload() override {
             iScene::unload();
             
-            // Временно: Очищаем локальные ресурсы CUDA. 
-            // Когда мы перенесем importDx12Texture внутрь SvoManager, эти строки можно будет удалить.
+            // Temporary: clean up the local CUDA resources.
+            // Once importDx12Texture moves inside SvoManager, these lines can be removed.
             if (m_cudaSurface) cuSurfObjectDestroy(m_cudaSurface);
             if (m_cudaTexObject) cuTexObjectDestroy(m_cudaTexObject);
             if (m_cudaMipArray) cuMipmappedArrayDestroy(m_cudaMipArray);
@@ -354,7 +354,7 @@ namespace core {
         }
 
         void update(float deltaTime) override {
-            // 1. Обновляем камеру
+            // 1. Update the camera
             float aspect = (float)engine->device->getSettings().renderWidth / (float)engine->device->getSettings().renderHeight;
             mainCamera.setAspectRatio(aspect);
 
@@ -367,13 +367,13 @@ namespace core {
                 }
             }
 
-            // 2. Обрабатываем асинхронную загрузку объектов
+            // 2. Process async object loading
             processAsyncPopins();
 
-            // 3. Обновляем анимации
+            // 3. Update the animations
             updateAnimations(deltaTime);
 
-            // 4. Обновляем историю трансформаций для интерполяции/TAA
+            // 4. Update the transform history for interpolation/TAA
             auto view = registry.view<transform>();
             for (auto entity : view) {
                 registry.get<transform>(entity).updateHistory();

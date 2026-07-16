@@ -5,7 +5,7 @@ using namespace test_utils;
 
 class BenchmarkTest : public VoxelCodecTestBase {
 protected:
-    // Настройки для Mega Stress Test (134 миллиона вокселей)
+    // Settings for the Mega Stress Test (134 million voxels)
     const uint32_t CHUNKS_X = 128;
     const uint32_t CHUNKS_Y = 128;
     const uint32_t CHUNK_COUNT = CHUNKS_X * CHUNKS_Y;
@@ -41,7 +41,7 @@ protected:
 };
 
 // ===========================================================================
-// БЕНЧМАРК: СКОРОСТЬ СЖАТИЯ (ENCODER)
+// BENCHMARK: COMPRESSION SPEED (ENCODER)
 // ===========================================================================
 TEST_F(BenchmarkTest, EncoderStress) {
     compute::VoxelEncoder encoder;
@@ -50,7 +50,7 @@ TEST_F(BenchmarkTest, EncoderStress) {
     CUdeviceptr d_densities = allocAndCopy(original_densities);
     encoder.uploadDataForTest(d_densities, all_seeds, CHUNK_COUNT);
 
-    // --- ПРОГРЕВ ---
+    // --- WARMUP ---
     encoder.executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
     cuStreamSynchronize(cuda->getMainStream()); 
 
@@ -59,7 +59,7 @@ TEST_F(BenchmarkTest, EncoderStress) {
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
-    // --- ЗАМЕР ---
+    // --- MEASUREMENT ---
     cuEventRecord(start, cuda->getMainStream());
     for (int i = 0; i < ITERATIONS; ++i) {
         encoder.executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
@@ -91,10 +91,10 @@ TEST_F(BenchmarkTest, EncoderStress) {
 }
 
 // ===========================================================================
-// БЕНЧМАРК: СКОРОСТЬ РАСПАКОВКИ (DECODER)
+// BENCHMARK: DECOMPRESSION SPEED (DECODER)
 // ===========================================================================
 TEST_F(BenchmarkTest, DecoderStress) {
-    // 1. Подготавливаем бинарник с помощью энкодера
+    // 1. Prepare the binary using the encoder
     compute::VoxelEncoder encoder;
     ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
     CUdeviceptr d_densities = allocAndCopy(original_densities);
@@ -103,7 +103,7 @@ TEST_F(BenchmarkTest, DecoderStress) {
 
     CUdeviceptr d_bitstream = encoder.getBitstreamBufferPtr();
     
-    // 2. Инициализируем декодер
+    // 2. Initialize the decoder
     compute::VoxelDecoder decoder;
     ASSERT_TRUE(decoder.initialize(cuda));
 
@@ -111,21 +111,21 @@ TEST_F(BenchmarkTest, DecoderStress) {
     cuMemAlloc(&d_out, TOTAL_VOXELS);
     cuMemsetD8(d_out, 0, TOTAL_VOXELS);
 
-    // --- ПРОГРЕВ ---
+    // --- WARMUP ---
     decoder.decodeBatchAsync(d_bitstream, d_out, CHUNK_COUNT);
     cuStreamSynchronize(cuda->getMainStream());
 
-    const int ITERATIONS = 50; // Декодер очень быстрый, можно больше итераций
+    const int ITERATIONS = 50; // The decoder is very fast; more iterations are fine
     CUevent start, stop;
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
-    // --- ЗАМЕР ---
+    // --- MEASUREMENT ---
     cuEventRecord(start, cuda->getMainStream());
     for (int i = 0; i < ITERATIONS; ++i) {
-        // Мы не делаем memset внутри цикла замеров, так как в реальном движке 
-        // очистка памяти часто делается асинхронно или используется Ring Buffer.
-        // Здесь мы тестируем чистую скорость математики/записи декодера.
+        // We don't memset inside the measurement loop because in a real engine
+        // memory clearing is often asynchronous or uses a ring buffer.
+        // Here we measure the pure math/write speed of the decoder.
         decoder.decodeBatchAsync(d_bitstream, d_out, CHUNK_COUNT);
     }
     cuEventRecord(stop, cuda->getMainStream());
@@ -138,7 +138,7 @@ TEST_F(BenchmarkTest, DecoderStress) {
     cuEventDestroy(start);
     cuEventDestroy(stop);
 
-    // Считаем пропускную способность "на выход" (сколько вокселей мы восстановили за секунду)
+    // Compute the output throughput (how many voxels we reconstructed per second)
     float throughputGBs = (TOTAL_VOXELS / (1024.0f * 1024.0f * 1024.0f)) / (avgMs / 1000.0f);
 
     std::cout << "\n=======================================================\n";
@@ -154,10 +154,10 @@ TEST_F(BenchmarkTest, DecoderStress) {
 }
 
 // ===========================================================================
-// БЕНЧМАРК: СКОРОСТЬ ТРАНСКОДИРОВАНИЯ В УСКОРЯЮЩУЮ СТРУКТУРУ (UINT4)
+// BENCHMARK: TRANSCODE SPEED INTO THE ACCELERATION STRUCTURE (UINT4)
 // ===========================================================================
 TEST_F(BenchmarkTest, TranscoderStress) {
-    // 1. Подготавливаем исходный CA-битстрим с помощью эталонного энкодера
+    // 1. Prepare the source CA bitstream using the reference encoder
     compute::VoxelEncoder encoder;
     ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
     CUdeviceptr d_densities = allocAndCopy(original_densities);
@@ -166,23 +166,23 @@ TEST_F(BenchmarkTest, TranscoderStress) {
 
     CUdeviceptr d_caBitstream = encoder.getBitstreamBufferPtr();
     
-    // 2. Инициализируем наш транскодер
+    // 2. Initialize our transcoder
     compute::VoxelTranscoderToUint4 transcoder;
     ASSERT_TRUE(transcoder.initialize(cuda, CHUNK_COUNT));
 
-    // --- ПРОГРЕВ ---
+    // --- WARMUP ---
     transcoder.transcodeBatchAsync(d_caBitstream, CHUNK_COUNT);
     cuStreamSynchronize(cuda->getMainStream());
 
-    const int ITERATIONS = 20; // 20 итераций для точного усреднения
+    const int ITERATIONS = 20; // 20 iterations for accurate averaging
     CUevent start, stop;
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
-    // --- ЗАМЕР ---
+    // --- MEASUREMENT ---
     cuEventRecord(start, cuda->getMainStream());
     for (int i = 0; i < ITERATIONS; ++i) {
-        // Выполняет полный асинхронный пайплайн переупаковки с CUB-сканированием
+        // Runs the full asynchronous repacking pipeline with CUB scanning
         transcoder.transcodeBatchAsync(d_caBitstream, CHUNK_COUNT);
     }
     cuEventRecord(stop, cuda->getMainStream());
@@ -197,7 +197,7 @@ TEST_F(BenchmarkTest, TranscoderStress) {
 
     uint32_t compactedSize = transcoder.getCompactedSizeBytes();
     
-    // Считаем эквивалентную пропускную способность относительно полного объема вокселей
+    // Compute the equivalent throughput relative to the full voxel volume
     float throughputGBs = (TOTAL_VOXELS / (1024.0f * 1024.0f * 1024.0f)) / (avgMs / 1000.0f);
 
     std::cout << "\n=======================================================\n";

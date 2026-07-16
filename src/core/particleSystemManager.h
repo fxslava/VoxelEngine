@@ -27,7 +27,7 @@ namespace core {
         EngineContext* ctx = nullptr;
         entt::registry* registry = nullptr;
 
-        // --- [NEW] DRY Хелпер: Общая база для любой CUDA-симуляции частиц ---
+        // --- [NEW] DRY helper: shared base for any CUDA particle simulation ---
         struct CudaParticleBase {
             entt::entity entity;
             uint32_t graphId;
@@ -67,7 +67,7 @@ namespace core {
             uint32_t mapWidth, uint32_t mapHeight,
             DirectX::XMFLOAT3 terrainMin, 
             DirectX::XMFLOAT3 terrainMax,
-            float size = 0.05f); // Добавил size, чтобы капли можно было рендерить
+            float size = 0.05f); // Added size so the droplets can be rendered
 
         void update(entt::registry& registry);
     };

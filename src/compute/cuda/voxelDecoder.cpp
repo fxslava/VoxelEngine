@@ -9,7 +9,7 @@ bool VoxelDecoder::initialize(CudaManager* cuda) {
     m_cuda = cuda;
     m_stream = cuda->getMainStream();
 
-    // Прогреваем кэш только для ядра декодера
+    // Warm up the cache for the decoder kernel only
     m_cuda->warmupCache({
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_decoder_kernel_256")
     });
@@ -29,9 +29,9 @@ void VoxelDecoder::decodeBatchAsync(
 {
     if (!m_cuda || expectedChunkCount == 0) return;
 
-    // Запуск ядра декодера
-    // Grid: Каждому чанку — свой блок (SM умеет эффективно их распределять)
-    // Block: 256 потоков (сохраняем ту же логику тайлинга 2x2, что и в энкодере)
+    // Decoder kernel launch
+    // Grid: one block per chunk (the SM scheduler distributes them efficiently)
+    // Block: 256 threads (same 2x2 tiling logic as the encoder)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_decoder_kernel_256"),
         expectedChunkCount, 1, 1,  // Grid

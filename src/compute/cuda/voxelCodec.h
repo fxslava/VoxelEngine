@@ -4,8 +4,8 @@
 #include <cstdint>
 
 namespace compute {
-// ЖЕСТКО запрещаем компилятору добавлять padding-байты!
-// Это гарантирует, что размер заголовков на CPU и GPU совпадает бит в бит.
+// STRICTLY forbid the compiler from inserting padding bytes!
+// This guarantees the header sizes match bit-for-bit between CPU and GPU.
 #pragma pack(push, 1)
 
     struct VoxelBitstreamHeader {

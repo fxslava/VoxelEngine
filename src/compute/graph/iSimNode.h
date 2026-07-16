@@ -11,7 +11,7 @@ namespace compute {
         std::string nodeName;
         CUfunction kernel = nullptr;
 
-        // Храним хэндл узла после его создания, чтобы обновлять его параметры
+        // Store the node handle after creation so its parameters can be updated
         CUgraphNode m_graphNode = nullptr;
 
     public:
@@ -26,8 +26,8 @@ namespace compute {
             const SimDataBundle& bundle,
             float deltaTime) = 0;
 
-        // Горячее обновление параметров без перезапекания.
-        // Вызывается каждый кадр после SimGraph::updateRuntimeParams инкрементирует frame.
+        // Hot parameter update without re-baking.
+        // Called every frame after SimGraph::updateRuntimeParams increments the frame.
         virtual void updateRuntimeParams(
             CUgraphExec execGraph,
             const SimDataBundle& bundle,

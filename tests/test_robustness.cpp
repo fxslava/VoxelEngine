@@ -4,7 +4,7 @@ using namespace test_utils;
 
 class RobustnessTest : public VoxelCodecTestBase {};
 
-// Тест 1: Контракт очистки VRAM (Отравление памяти)
+// Test 1: The VRAM clearing contract (memory poisoning)
 TEST_F(RobustnessTest, DirtyVramDecodingContract) {
     const uint32_t CHUNK_COUNT = 1;
     const size_t TOTAL_VOXELS = 32768;
@@ -23,10 +23,10 @@ TEST_F(RobustnessTest, DirtyVramDecodingContract) {
     CUdeviceptr d_out;
     cuMemAlloc(&d_out, TOTAL_VOXELS);
 
-    // === ОТРАВЛЯЕМ ПАМЯТЬ МУСОРОМ ===
+    // === POISON THE MEMORY WITH GARBAGE ===
     poisonGpuBuffer(d_out, TOTAL_VOXELS, 0xCD);
 
-    // Выполняем контракт: очищаем перед декодированием
+    // Honor the contract: clear before decoding
     cuMemsetD8(d_out, 0, TOTAL_VOXELS);
     cuStreamSynchronize(0);
 
@@ -35,14 +35,14 @@ TEST_F(RobustnessTest, DirtyVramDecodingContract) {
 
     std::vector<uint8_t> reconstructed = downloadFromGpu(d_out, TOTAL_VOXELS);
     
-    // Если контракт очистки работает, мусора 0xCD быть не должно
+    // If the clearing contract works, no 0xCD garbage should remain
     expectVoxelsMatch(original, reconstructed, "Dirty VRAM Recovery");
 
     cuMemFree(d_bitstream);
     cuMemFree(d_out);
 }
 
-// Тест 2: Полностью пустой чанк (Чистый воздух)
+// Test 2: A completely empty chunk (pure air)
 TEST_F(RobustnessTest, EmptyChunkHandling) {
     const uint32_t CHUNK_COUNT = 1;
     const size_t TOTAL_VOXELS = 32768;
@@ -51,7 +51,7 @@ TEST_F(RobustnessTest, EmptyChunkHandling) {
     std::vector<std::vector<uint16_t>> seeds(CHUNK_COUNT);
     generateEmptyChunk(original, seeds[0]);
 
-    // Сжимаем
+    // Compress
     compute::VoxelEncoder encoder;
     ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
     CUdeviceptr d_densities = allocAndCopy(original);
@@ -61,10 +61,10 @@ TEST_F(RobustnessTest, EmptyChunkHandling) {
 
     uint32_t size = encoder.getCompressedSizeBytes();
     
-    // Заголовок (16) + TOC (20) = 36 байт. Пэйлоадов быть не должно!
+    // Header (16) + TOC (20) = 36 bytes. There must be no payloads!
     EXPECT_EQ(size, 36) << "Empty chunk bitstream should only contain headers!";
 
-    // Распаковываем
+    // Decompress
     CUdeviceptr d_bitstream = encoder.getBitstreamBufferPtr();
     compute::VoxelDecoder decoder;
     ASSERT_TRUE(decoder.initialize(cuda));
@@ -83,7 +83,7 @@ TEST_F(RobustnessTest, EmptyChunkHandling) {
     cuMemFree(d_out);
 }
 
-// Тест 3: Монолитный куб (100% заполнение)
+// Test 3: A solid cube (100% fill)
 TEST_F(RobustnessTest, SolidChunkHandling) {
     const uint32_t CHUNK_COUNT = 1;
     const size_t TOTAL_VOXELS = 32768;

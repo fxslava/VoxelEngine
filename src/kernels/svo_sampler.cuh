@@ -3,21 +3,21 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-// Константы состояний SVO (должны совпадать с C++)
+// SVO state constants (must match the C++ side)
 #define SVO_PAGE_EMPTY    0xFFFFFFFF
 #define SVO_PAGE_SOLID    0xFFFFFFFE
 #define SVO_PAGE_FALLBACK 0xFFFFFFFD
 
 /**
- * @brief Универсальная функция получения плотности вокселя по глобальным координатам.
+ * @brief Universal function to fetch a voxel's density from global coordinates.
  */
 __device__ __forceinline__ uint8_t getVoxelDensityLOD(
     int gx, int gy, int gz, 
-    const uint32_t* pageTable, // Убрали __restrict__
-    const uint8_t* lodPool,    // Убрали __restrict__
+    const uint32_t* pageTable, // __restrict__ removed
+    const uint8_t* lodPool,    // __restrict__ removed
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, uint32_t lodDim) 
 {
-    // Защита от выхода за пределы глобальной сетки (отрицательные координаты)
+    // Guard against leaving the global grid (negative coordinates)
     if (gx < 0 || gy < 0 || gz < 0) return 0;
     
     uint32_t cx = (uint32_t)gx / lodDim; 
@@ -26,7 +26,7 @@ __device__ __forceinline__ uint8_t getVoxelDensityLOD(
     
     if (cx >= gridX || cy >= gridY || cz >= gridZ) return 0;
 
-    // ПРИНУДИТЕЛЬНАЯ 64-битная математика (size_t) для предотвращения переполнения в Release!
+    // FORCED 64-bit math (size_t) to prevent overflow in Release!
     size_t macroIdx = (size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx;
     uint32_t pageState = pageTable[macroIdx];
     
@@ -38,7 +38,7 @@ __device__ __forceinline__ uint8_t getVoxelDensityLOD(
     uint32_t ly = (uint32_t)gy % lodDim; 
     uint32_t lz = (uint32_t)gz % lodDim;
     
-    // Строгий расчет смещения пула через 64-битные типы
+    // Strict pool offset computation via 64-bit types
     size_t voxelOffset = (size_t)pageState * (lodDim * lodDim * lodDim) + 
                          (size_t)ly * (lodDim * lodDim) + 
                          (size_t)lz * lodDim + lx;

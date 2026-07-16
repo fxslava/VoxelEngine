@@ -17,15 +17,15 @@
 namespace test_utils {
 
 // ===========================================================================
-// УТИЛИТЫ ОТРАВЛЕНИЯ ПАМЯТИ (BUFFER POISONING)
+// MEMORY POISONING UTILITIES (BUFFER POISONING)
 // ===========================================================================
 
-// Заполняет CPU-вектор "ядовитым" паттерном (0xCD = 205)
+// Fills a CPU vector with the "poison" pattern (0xCD = 205)
 inline void poisonBuffer(std::vector<uint8_t>& buf, uint8_t pattern = 0xCD) {
     std::fill(buf.begin(), buf.end(), pattern);
 }
 
-// Заполняет GPU-буфер "ядовитым" паттерном
+// Fills a GPU buffer with the "poison" pattern
 inline void poisonGpuBuffer(CUdeviceptr d_ptr, size_t sizeBytes, uint8_t pattern = 0xCD) {
     if (d_ptr) {
         cuMemsetD8(d_ptr, pattern, sizeBytes);
@@ -33,7 +33,7 @@ inline void poisonGpuBuffer(CUdeviceptr d_ptr, size_t sizeBytes, uint8_t pattern
 }
 
 // ===========================================================================
-// ГЕНЕРАТОРЫ ТОПОЛОГИИ
+// TOPOLOGY GENERATORS
 // ===========================================================================
 
 inline void generateHeightmapChunk(int offsetX, int offsetY, std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
@@ -72,13 +72,13 @@ inline void generateHeightmapChunk(int offsetX, int offsetY, std::vector<uint8_t
 }
 
 inline void generateSolidChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
-    densities.assign(32768, 255); // Сплошной монолитный куб
-    out_seeds.push_back(16 + 16 * 32 + 16 * 1024); // Один сид в самом центре
+    densities.assign(32768, 255); // A solid monolithic cube
+    out_seeds.push_back(16 + 16 * 32 + 16 * 1024); // A single seed at the very center
 }
 
 inline void generateEmptyChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
-    densities.assign(32768, 0); // Чистый воздух
-    // Сидов нет!
+    densities.assign(32768, 0); // Pure air
+    // No seeds!
 }
 
 inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
@@ -92,16 +92,16 @@ inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::v
                 float dist = std::sqrt(std::pow(x - centerX, 2) + std::pow(y - centerY, 2) + std::pow(z - centerZ, 2));
                 int idx = z + x * 32 + y * 1024;
                 
-                // Основная сфера
+                // The main sphere
                 if (dist <= radius) densities[idx] = 255;
                 
-                // "Летающий остров" 
+                // The "floating island"
                 if (x >= 2 && x <= 4 && y >= 2 && y <= 4 && z >= 2 && z <= 4) densities[idx] = 128;
             }
         }
     }
     
-    // Два сида для оторванных друг от друга кусков породы
+    // Two seeds for the two disconnected pieces of rock
     int seed1 = 16 + 16 * 32 + 16 * 1024; 
     int seed2 = 3 + 3 * 32 + 3 * 1024;    
     
@@ -113,7 +113,7 @@ inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::v
 }
 
 // ===========================================================================
-// БАЗОВАЯ ФИКСТУРА (Универсальная основа для всех тестов)
+// BASE FIXTURE (the universal foundation for all tests)
 // ===========================================================================
 
 class VoxelCodecTestBase : public ::testing::Test {
@@ -150,7 +150,7 @@ protected:
     
     // --- Validation Helper ---
 
-    // Сравнивает два массива вокселей и выводит красивые человекочитаемые координаты при ошибке
+    // Compares two voxel arrays and prints nice human-readable coordinates on mismatch
     void expectVoxelsMatch(const std::vector<uint8_t>& expected, const std::vector<uint8_t>& actual, const std::string& name = "Data") {
         ASSERT_EQ(expected.size(), actual.size()) << name << " size mismatch!";
         size_t mismatchCount = 0;

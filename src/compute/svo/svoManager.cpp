@@ -7,35 +7,35 @@ namespace compute::svo {
     SvoManager::SvoManager() = default;
     SvoManager::~SvoManager()
     {
-	    LOG_INFO("SVO Manager убит!!!");
+	    LOG_INFO("SVO Manager destroyed");
     }
 
     bool SvoManager::initialize(CudaManager* cuda, uint32_t maxPages, const SvoWorldConfig& config) {
         m_cuda = cuda;
         m_config = config;
         m_maxPages = maxPages;
-        m_nextFreePageIndex = 0; // Начинаем с нулевого индекса
+        m_nextFreePageIndex = 0; // Start from index zero
         m_gridX = config.gridX; m_gridY = config.gridY; m_gridZ = config.gridZ;
         m_tableSizeBytes = (size_t)m_gridX * m_gridY * m_gridZ * sizeof(uint32_t);
 
         m_cuda->warmupCache({ "shaders/svo.ptx|update_page_table_kernel" });
 
-        // 1. Выделяем пулы вокселей для каждого LOD уровня
+        // 1. Allocate voxel pools for every LOD level
         for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
             m_lodCapacities[i] = (size_t)m_maxPages * getLodPageBytes(i);
             CUDA_CHECK(cuMemAlloc(&m_lodPools[i], m_lodCapacities[i]));
             CUDA_CHECK(cuMemsetD8(m_lodPools[i], 0, m_lodCapacities[i]));
         }
 
-        // 2. Таблица страниц (ОДНА ДЛЯ ВСЕХ LOD)
+        // 2. Page table (ONE shared across all LODs)
         CUDA_CHECK(cuMemAlloc(&m_devicePageTable, m_tableSizeBytes));
         CUDA_CHECK(cuMemsetD32(m_devicePageTable, 0xFFFFFFFF, m_tableSizeBytes / sizeof(uint32_t)));
 
-        // 3. Таблица страниц (CPU Shadow Copy)
+        // 3. Page table (CPU shadow copy)
         CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_hostPageTable), m_tableSizeBytes));
         std::fill_n(m_hostPageTable, m_gridX * m_gridY * m_gridZ, 0xFFFFFFFF);
 
-        // 4. Очередь команд
+        // 4. Command queue
         CUDA_CHECK(cuMemAlloc(&m_deviceUpdateQueue, m_maxUpdates * sizeof(PageUpdateCmd)));
         m_updateQueue.reserve(m_maxUpdates);
 
@@ -65,15 +65,15 @@ namespace compute::svo {
         if (it != m_pages.end())
             return &it->second;
 
-        // Чанк вне таблицы страниц не выделяем: такую страницу невозможно найти
-        // при lookup'е — это невидимая утечка пула (см. сетку вокселизатора 129 vs 128).
+        // Don't allocate chunks outside the page table: such a page could never be found
+        // during lookup — an invisible pool leak (see the 129-vs-128 voxelizer grid).
         if (cx < 0 || cx >= (int)m_gridX || cy < 0 || cy >= (int)m_gridY || cz < 0 || cz >= (int)m_gridZ) {
             LOG_WARN("[SvoManager] allocPage rejected: chunk ({}, {}, {}) is outside page table grid {}x{}x{}",
                      cx, cy, cz, m_gridX, m_gridY, m_gridZ);
             return nullptr;
         }
 
-        // Проверяем, есть ли свободные страницы
+        // Check whether free pages remain
         if (m_nextFreePageIndex >= m_maxPages) {
             LOG_ERROR("[SvoManager] Out of pool memory at chunk ({}, {}, {})", cx, cy, cz);
             return nullptr;
@@ -81,20 +81,20 @@ namespace compute::svo {
 
         uint32_t pageIndex = m_nextFreePageIndex++;
 
-        // Асинхронно очищаем память для этой страницы во ВСЕХ пулах лодов
+        // Asynchronously clear this page's memory in ALL LOD pools
         for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
             CUdeviceptr ptr = m_lodPools[i] + (size_t)pageIndex * getLodPageBytes(i);
             cuMemsetD8Async(ptr, 0, getLodPageBytes(i), m_cuda->getAsyncStream());
         }
 
         PageHandle page{};
-        page.pageIndex = pageIndex; // Сохраняем только индекс
+        page.pageIndex = pageIndex; // Store only the index
         page.cx = cx; page.cy = cy; page.cz = cz;
         page.isDirty = false;
 
         auto [ins, ok] = m_pages.emplace(key, page);
 
-        // --- Гибридное обновление ---
+        // --- Hybrid update ---
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             
@@ -171,7 +171,7 @@ namespace compute::svo {
     void SvoManager::setGlobalFallback(CUtexObject texObject, CUsurfObject surfObject, uint32_t srvIdx, float heightScale) {
     std::lock_guard<std::mutex> lk(m_mutex);
     
-    // Если старая поверхность была создана нами, её стоит очистить (но в нашем случае за это отвечает Сцена)
+    // If the old surface was created by us it should be cleaned up (in our case the Scene owns that)
     m_globalTexture = texObject;
     m_globalSurface = surfObject;
     m_globalSrvIdx = srvIdx;
@@ -182,10 +182,10 @@ namespace compute::svo {
 }
 
     bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution) {
-        // Задел на будущее:
-        // 1. Создаем DX12 текстуру через rtManager (формат R32_FLOAT, флаг UAV)
-        // 2. Импортируем её через m_cuda->importDx12Surface(...)
-        // 3. Сохраняем m_globalSurface, m_globalTexture и m_globalSrvIdx
+        // Groundwork for the future:
+        // 1. Create a DX12 texture via rtManager (R32_FLOAT format, UAV flag)
+        // 2. Import it via m_cuda->importDx12Surface(...)
+        // 3. Store m_globalSurface, m_globalTexture and m_globalSrvIdx
         
         LOG_WARN("[SvoManager] initGlobalCanvas is not fully implemented yet.");
         return false;
@@ -197,7 +197,7 @@ namespace compute::svo {
             return;
         }
 
-        // В будущем разрешение будет браться из свойств m_globalHeightmap
+        // The resolution will come from m_globalHeightmap's properties in the future
         uint32_t canvasRes = 8192; 
         
         uint32_t blockX = 16;

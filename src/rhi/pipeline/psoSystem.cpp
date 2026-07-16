@@ -18,7 +18,7 @@ namespace rhi {
         desc.rasterizer.ForcedSampleCount = 0;
         desc.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
-        // Blend (Отключен)
+        // Blend (disabled)
         desc.blend.AlphaToCoverageEnable = FALSE;
         desc.blend.IndependentBlendEnable = FALSE;
         const D3D12_RENDER_TARGET_BLEND_DESC defaultRTBlend = {
@@ -31,7 +31,7 @@ namespace rhi {
             desc.blend.RenderTarget[i] = defaultRTBlend;
         }
 
-        // Depth Stencil (Читаем и пишем)
+        // Depth Stencil (read and write)
         desc.depthStencil.DepthEnable = TRUE;
         desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
@@ -41,23 +41,23 @@ namespace rhi {
     }
 
     RenderStateDesc RenderStateDesc::Additive() {
-        RenderStateDesc desc = Opaque(); // Наследуем базу от Opaque
+        RenderStateDesc desc = Opaque(); // Inherit the base from Opaque
 
-        // Меняем Blend на Аддитивный
+        // Switch the blend to additive
         desc.blend.RenderTarget[0].BlendEnable = TRUE;
-        desc.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA; // Или D3D12_BLEND_ONE
+        desc.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA; // Or D3D12_BLEND_ONE
         desc.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
         desc.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
         desc.blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
         desc.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
         desc.blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
 
-        // Меняем Depth (Читаем, но НЕ пишем, чтобы частицы не перекрывали друг друга)
+        // Change Depth (read but DON'T write, so particles don't occlude each other)
         desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        // LESS_EQUAL помогает избежать z-fighting
+        // LESS_EQUAL helps avoid z-fighting
         desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; 
 
-        // Отключаем Culling (частицы обычно двусторонние билборды)
+        // Disable culling (particles are usually two-sided billboards)
         desc.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
 
         return desc;
@@ -70,7 +70,7 @@ namespace rhi {
         return desc;
     }
 
-    // === ОБНОВЛЕННЫЙ КОНСТРУКТОР БИЛДЕРА ===
+    // === THE UPDATED BUILDER CONSTRUCTOR ===
     graphicsPsoBuilder::graphicsPsoBuilder() {
         desc = {};
         desc.SampleMask = UINT_MAX;
@@ -80,7 +80,7 @@ namespace rhi {
         desc.SampleDesc.Count = 1;
         desc.SampleDesc.Quality = 0;
         
-        // По умолчанию ставим Opaque стейт
+        // Default to the Opaque state
         setRenderState(RenderStateDesc::Opaque()); 
     }
 

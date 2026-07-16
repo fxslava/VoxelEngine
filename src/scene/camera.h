@@ -28,7 +28,7 @@ namespace core {
         void setAspectRatio(float aspect) { aspectRatio = aspect; }
 
         // ==========================================
-        // [NEW] МЕТОДЫ ЧТЕНИЯ ДЛЯ КОНТРОЛЛЕРОВ
+        // [NEW] READ ACCESSORS FOR CONTROLLERS
         // ==========================================
         
         DirectX::XMFLOAT3 getPosition() const { 
@@ -39,7 +39,7 @@ namespace core {
             DirectX::XMVECTOR posVec = DirectX::XMLoadFloat3(&position);
             DirectX::XMVECTOR targetVec = DirectX::XMLoadFloat3(&target);
             
-            // Вычисляем вектор "вперед" (Target - Position) и сразу нормализуем его
+            // Compute the "forward" vector (Target - Position) and normalize it immediately
             DirectX::XMVECTOR forwardVec = DirectX::XMVector3Normalize(DirectX::XMVectorSubtract(targetVec, posVec));
             
             DirectX::XMFLOAT3 forward;

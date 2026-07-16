@@ -2,7 +2,7 @@
 #include "compute/cuda/cudaAlgorithm.h"
 #include "core/logger.h"
 
-static constexpr size_t kVertexSize = 60u; // Размер структуры McVertex
+static constexpr size_t kVertexSize = 60u; // Size of the McVertex struct
 
 namespace compute::svo {
 
@@ -51,7 +51,7 @@ RawMeshResult MeshBuilder::generateMesh(
     uint32_t gridDimX = (instanceCount + blockSize - 1) / blockSize;
 
     // ==========================================================
-    // ПАСС 1: Подсчет вершин
+    // PASS 1: Vertex counting
     // ==========================================================
     m_cuda->launchKernel(
         "shaders/mc.ptx|mc_shell_count_kernel",
@@ -63,7 +63,7 @@ RawMeshResult MeshBuilder::generateMesh(
     );
 
     // ==========================================================
-    // ПАСС 2: Exclusive Prefix Scan
+    // PASS 2: Exclusive prefix scan
     // ==========================================================
     compute::algo::exclusiveScan(
         m_cuda, execStream, 
@@ -72,7 +72,7 @@ RawMeshResult MeshBuilder::generateMesh(
     );
 
     // ==========================================================
-    // СИНХРОНИЗАЦИЯ: Читаем общее число сгенерированных вершин
+    // SYNC: read back the total number of generated vertices
     // ==========================================================
     uint32_t lastOffset = 0, lastCount = 0;
     cuMemcpyDtoHAsync(&lastOffset, m_dVertexOffsets + (instanceCount - 1) * sizeof(uint32_t), sizeof(uint32_t), execStream);
@@ -83,12 +83,12 @@ RawMeshResult MeshBuilder::generateMesh(
     if (totalVertices == 0) return { 0, 0 };
 
     if (totalVertices > maxOutVertices) {
-        LOG_WARN("[MeshBuilder] Лимит вершин превышен. Ожидалось %u, лимит %u.", totalVertices, maxOutVertices);
+        LOG_WARN("[MeshBuilder] Vertex limit exceeded. Expected %u, limit %u.", totalVertices, maxOutVertices);
         totalVertices = maxOutVertices; 
     }
 
     // ==========================================================
-    // ПАСС 3: Генерация меша
+    // PASS 3: Mesh generation
     // ==========================================================
     m_cuda->launchKernel(
         "shaders/mc.ptx|mc_shell_generate_kernel",
@@ -99,8 +99,8 @@ RawMeshResult MeshBuilder::generateMesh(
         outVertices, outIndices, maxOutVertices
     );
 
-    // Возвращаем чистый результат. Тот, кто вызвал (Рендерер или Экспортер),
-    // сам решит, что с этим делать (оборачивать в DX12 аргументы или сохранять в .obj).
+    // Return the raw result. The caller (renderer or exporter)
+    // decides what to do with it (wrap in DX12 arguments or save to .obj).
     return { totalVertices, totalVertices };
 }
 

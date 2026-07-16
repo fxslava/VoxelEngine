@@ -5,7 +5,7 @@
 #include "rhi/memory/bindlessRegistry.h"
 #include "rhi/device/graphicsDevice.h"
 #include "renderer/memory/renderTargetManager.h"
-#include "compute/svo/meshBuilder.h" // [NEW] Для RawMeshResult
+#include "compute/svo/meshBuilder.h" // [NEW] For RawMeshResult
 #include <cuda.h>
 
 #include "scene/camera.h"
@@ -16,11 +16,11 @@ namespace compute::render {
         float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 256.0f,  512.0f };
         float lodMaxDist[svo::SVO_MAX_LODS] = { 256,  512.0f, 2048.0f };
         
-        // [NEW] Флаги управления геометрией
-        // Должен совпадать с дефолтом r_voxelSmoothMesh (indirectVoxelPass.cpp):
-        // рендер по умолчанию рисует классические кубики — извлекаем их тоже.
-        bool buildClassicVoxels = true; // Для отрисовки Minecraft-кубиков
-        bool buildSmoothMesh    = true; // Для генерации Marching Cubes
+        // [NEW] Geometry control flags
+        // Must match the default of r_voxelSmoothMesh (indirectVoxelPass.cpp):
+        // the renderer draws classic cubes by default — extract them as well.
+        bool buildClassicVoxels = true; // For drawing Minecraft-style cubes
+        bool buildSmoothMesh    = true; // For Marching Cubes generation
     };
 
     class VoxelRenderManager {
@@ -31,9 +31,9 @@ namespace compute::render {
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
         void extractRenderDataGraph(uint32_t lod, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream);
 
-        // Все геттеры ниже возвращают буферы ТЕКУЩЕГО слота кадра (см. m_frameSlot):
-        // CUDA пишет в слот кадра N, DX12 в том же кадре записывает команды чтения
-        // из того же слота; кадр N+1 использует другой слот — футпринты изолированы.
+        // All getters below return the CURRENT frame slot's buffers (see m_frameSlot):
+        // CUDA writes into frame N's slot, DX12 records read commands from that same
+        // slot within the same frame; frame N+1 uses the other slot — footprints are isolated.
         CUdeviceptr getTileIndirectArgs() const { return m_dTileIndirectArgs[m_frameSlot]; }
         CUdeviceptr getTileInstanceBuf()  const { return m_dTileInstances[m_frameSlot]; }
 
@@ -50,7 +50,7 @@ namespace compute::render {
 
         uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[m_frameSlot][lod].index; }
 
-        // --- НОВЫЕ МЕТОДЫ ДЛЯ ТАЙЛОВ И КАРТЫ ВЫСОТ ---
+        // --- NEW METHODS FOR TILES AND THE HEIGHTMAP ---
         uint32_t getTileSrvIndex() const { return m_tileSrvIdx[m_frameSlot].index; }
         uint32_t getHeightmapSrvIndex() const { return m_svo ? m_svo->getGlobalHeightmapSrv() : 0; }
 		float getHeightmapScale() const { return m_svo ? m_svo->getGlobalHeightScale() : 0.0f; }
@@ -62,12 +62,12 @@ namespace compute::render {
 
         DirectX::XMMATRIX getWorldMatrix(uint32_t lod = 0) const;
 
-        // ── НОВЫЕ МЕТОДЫ ДЛЯ СГЛАЖЕННОГО МЕША (DX12) ─────────────────────────
+        // ── NEW METHODS FOR THE SMOOTH MESH (DX12) ───────────────────────────
 		bool hasSmoothMesh(uint32_t lod) const { 
 		    return lod < svo::SVO_MAX_LODS && m_smoothMeshes[lod].indexCount > 0; 
 		}
 
-		// [NEW] Возвращает количество вершин
+		// [NEW] Returns the vertex count
 		uint32_t getSmoothMeshVertexCount(uint32_t lod) const { 
 		    return lod < svo::SVO_MAX_LODS ? m_smoothMeshes[lod].vertexCount : 0; 
 		}
@@ -76,7 +76,7 @@ namespace compute::render {
 		    return lod < svo::SVO_MAX_LODS ? m_smoothMeshes[lod].indexCount : 0; 
 		}
 
-		// Геттеры теперь возвращают правильный DX12 GPU адрес!
+		// The getters now return the correct DX12 GPU address!
 	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshVB(uint32_t lod) const { 
 	        return m_dxSmoothVertices[lod] ? m_dxSmoothVertices[lod]->getGpuAddress() : 0; 
 	    }
@@ -85,7 +85,7 @@ namespace compute::render {
 	    }
 
     private:
-        // Кол-во слотов мультибуферизации CUDA↔DX12 (соответствует frameCount свапчейна).
+        // Number of CUDA↔DX12 multi-buffering slots (matches the swapchain frameCount).
         static constexpr uint32_t kFrameSlots = 2;
 
         void buildScanGraph(uint32_t lod);
@@ -95,24 +95,24 @@ namespace compute::render {
 
         uint32_t m_maxTiles = 0;
         uint32_t m_maxShellVoxels = 0;
-        uint32_t m_frameSlot = 0; // Текущий слот; продвигается в начале extractRenderData()
+        uint32_t m_frameSlot = 0; // Current slot; advanced at the start of extractRenderData()
 
-        // 2D Тайлы (мультибуферизованы по слотам кадра)
+        // 2D tiles (multi-buffered per frame slot)
         CUdeviceptr m_dTileIndirectArgs[kFrameSlots] = {0};
         CUdeviceptr m_dTileInstances[kFrameSlots]    = {0};
         rhi::gpuBuffer* m_dxTileArgs[kFrameSlots] = {nullptr};
         rhi::gpuBuffer* m_dxTileInstances[kFrameSlots] = {nullptr};
         CUexternalMemory m_extMemTileArgs[kFrameSlots] = {nullptr};
         CUexternalMemory m_extMemTileInst[kFrameSlots] = {nullptr};
-        rhi::bindlessIndex m_tileSrvIdx[kFrameSlots]; // [NEW] SRV для тайлов
+        rhi::bindlessIndex m_tileSrvIdx[kFrameSlots]; // [NEW] SRV for the tiles
 
-        // [NEW] Индексный буфер для 32x32 патча (статичный, пишется один раз — один экземпляр)
+        // [NEW] Index buffer for the 32x32 patch (static, written once — single instance)
         rhi::gpuBuffer* m_dxPatchIndexBuffer = nullptr;
         CUdeviceptr m_dPatchIndexBuffer = 0;
         CUexternalMemory m_extMemPatchIndex = nullptr;
         D3D12_INDEX_BUFFER_VIEW m_patchIbView = {};
 
-        // Воксели-оболочки (мультибуферизованы по слотам кадра)
+        // Shell voxels (multi-buffered per frame slot)
         CUdeviceptr m_dShellIndirectArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
         CUdeviceptr m_dShellInstances[kFrameSlots][svo::SVO_MAX_LODS]    = {};
         rhi::gpuBuffer* m_dxShellArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
@@ -121,7 +121,7 @@ namespace compute::render {
         CUexternalMemory m_extMemShellInst[kFrameSlots][svo::SVO_MAX_LODS] = {};
         rhi::bindlessIndex m_shellSrvIdx[kFrameSlots][svo::SVO_MAX_LODS];
 
-        // Scan-граф LOD2 запекает указатели буферов в узлы → отдельный граф на слот.
+        // The LOD2 scan graph bakes buffer pointers into its nodes → one graph per slot.
         CUgraph m_scanGraph[kFrameSlots] = {nullptr};
         CUgraphExec m_scanGraphExec[kFrameSlots] = {nullptr};
         CUgraphNode m_findChunksNode[kFrameSlots] = {nullptr};
@@ -134,12 +134,12 @@ namespace compute::render {
 
         bool m_dataReady = false;
 
-        svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Ссылка на глобальный мешер
-        svo::RawMeshResult m_smoothMeshes[svo::SVO_MAX_LODS] = {}; // [NEW] Кэш мешей для отрисовки
+        svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Reference to the global mesher
+        svo::RawMeshResult m_smoothMeshes[svo::SVO_MAX_LODS] = {}; // [NEW] Mesh cache for drawing
 
         uint32_t m_maxSmoothVertices = 0;
 
-	    // [NEW] Буферы для сглаженного меша (DX12 + CUDA Interop)
+	    // [NEW] Buffers for the smooth mesh (DX12 + CUDA interop)
 	    rhi::gpuBuffer* m_dxSmoothVertices[svo::SVO_MAX_LODS] = {nullptr};
 	    rhi::gpuBuffer* m_dxSmoothIndices[svo::SVO_MAX_LODS]  = {nullptr};
 	    CUdeviceptr m_dSmoothVertices[svo::SVO_MAX_LODS] = {0};
@@ -147,7 +147,7 @@ namespace compute::render {
 	    CUexternalMemory m_extMemSmoothVerts[svo::SVO_MAX_LODS] = {nullptr};
 	    CUexternalMemory m_extMemSmoothInds[svo::SVO_MAX_LODS]  = {nullptr};
 
-        // В секцию private: добавь новые буферы для MC
+        // Additional MC buffers for the private section
         CUdeviceptr m_dMcIndirectArgs[svo::SVO_MAX_LODS] = {0};
         CUdeviceptr m_dMcCells[svo::SVO_MAX_LODS]    = {0};
         rhi::gpuBuffer* m_dxMcArgs[svo::SVO_MAX_LODS] = {nullptr};
@@ -155,7 +155,7 @@ namespace compute::render {
         CUexternalMemory m_extMemMcArgs[svo::SVO_MAX_LODS] = {nullptr};
         CUexternalMemory m_extMemMcCells[svo::SVO_MAX_LODS] = {nullptr};
         
-        // Для графа
+        // For the graph
         CUgraph m_mcScanGraph = nullptr;
         CUgraphExec m_mcScanGraphExec = nullptr;
         CUgraphNode m_mcFindChunksNode = nullptr;

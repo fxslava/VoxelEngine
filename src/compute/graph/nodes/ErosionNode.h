@@ -17,11 +17,11 @@ private:
     uint32_t m_width = 0;
     uint32_t m_height = 0;
 
-    // [NEW] Буфер для накопления дельт
+    // [NEW] Buffer for delta accumulation
     CUdeviceptr m_dDeltas = 0;
     uint32_t m_deltasSize = 0;
 
-    // Внутренние ноды графа
+    // Internal graph nodes
     CUgraphNode m_memsetNode = nullptr;
     CUgraphNode m_erosionNode = nullptr;
     CUgraphNode m_applyNode = nullptr;
@@ -50,7 +50,7 @@ public:
     void setSurface(CUtexObject tex, CUsurfObject surf, uint32_t w, uint32_t h) { 
         m_tex = tex; m_surf = surf; m_width = w; m_height = h; 
         
-        // Выделяем память под буфер дельт, если размер карты изменился
+        // Allocate the delta buffer if the map size changed
         uint32_t newSize = w * h * sizeof(float);
         if (m_deltasSize != newSize) {
             if (m_dDeltas) cuMemFree(m_dDeltas);
@@ -77,7 +77,7 @@ public:
         CUdeviceptr positions  = bundle.particles.positions[front];
         CUdeviceptr velocities = bundle.particles.velocities[front];
 
-        // 1. Нода очистки буфера (Memset)
+        // 1. Buffer clear node (Memset)
         CUDA_MEMSET_NODE_PARAMS memsetParams = {};
         memsetParams.dst = m_dDeltas;
         memsetParams.value = 0;
@@ -92,7 +92,7 @@ public:
             cuGraphAddMemsetNode(&m_memsetNode, graph, currentDeps.data(), currentDeps.size(), &memsetParams, m_cuda->getContext());
         }
 
-        // 2. Нода симуляции частиц (пишет в m_dDeltas)
+        // 2. Particle simulation node (writes to m_dDeltas)
         uint32_t gridX = (m_count + 255) / 256;
         m_erosionNode = m_cuda->addGraphNode(graph, {m_memsetNode},
             "shaders/erosion.ptx|erosion_step_kernel",
@@ -103,7 +103,7 @@ public:
             m_friction, m_inertia, m_capacityFactor, 
             m_dissolveRate, m_depositionRate, m_evaporationRate);
 
-        // 3. Нода применения изменений к поверхности (пишет в m_surf)
+        // 3. Surface application node (writes to m_surf)
         uint32_t applyGridX = (m_width + 15) / 16;
         uint32_t applyGridY = (m_height + 15) / 16;
         m_applyNode = m_cuda->addGraphNode(graph, {m_erosionNode},
@@ -111,7 +111,7 @@ public:
             applyGridX, applyGridY, 1,  16, 16, 1,  0,
             m_surf, m_dDeltas, m_width, m_height);
 
-        // Хвост нашего мини-графа становится зависимостью для следующих нод (например, Термальной Эрозии)
+        // The tail of our mini-graph becomes the dependency for subsequent nodes (e.g. thermal erosion)
         m_graphNode = m_applyNode;
         return m_graphNode;
     }

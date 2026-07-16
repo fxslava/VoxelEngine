@@ -11,8 +11,8 @@ namespace cuda {
 
 namespace {
     // =======================================================================
-    // DRY Helper: Сохраняет сырой RGB (8 бит на канал) массив в BMP файл.
-    // Берет на себя всю работу с заголовками, паддингами и переворотом Y.
+    // DRY helper: saves a raw RGB (8 bits per channel) array to a BMP file.
+    // Handles all the header work, padding, and the Y-flip.
     // =======================================================================
     void saveBMP(const std::string& filename, uint32_t width, uint32_t height, const std::vector<uint8_t>& rgbData) {
         uint32_t rowStride = width * 3;
@@ -23,7 +23,7 @@ namespace {
 
         std::vector<uint8_t> bmpData(fileSize, 0);
 
-        // --- Заголовки (BITMAPFILEHEADER & BITMAPINFOHEADER) ---
+        // --- Headers (BITMAPFILEHEADER & BITMAPINFOHEADER) ---
         bmpData[0] = 'B'; bmpData[1] = 'M';
         *reinterpret_cast<uint32_t*>(&bmpData[2]) = fileSize;
         *reinterpret_cast<uint32_t*>(&bmpData[10]) = 54; 
@@ -33,7 +33,7 @@ namespace {
         *reinterpret_cast<uint16_t*>(&bmpData[26]) = 1;  
         *reinterpret_cast<uint16_t*>(&bmpData[28]) = 24; 
 
-        // --- Запись пикселей (переворот Y, конвертация RGB -> BGR) ---
+        // --- Pixel writing (Y-flip, RGB -> BGR conversion) ---
         uint8_t* pixelData = &bmpData[54];
         for (uint32_t y = 0; y < height; ++y) {
             uint32_t bmpY = height - 1 - y;
@@ -47,7 +47,7 @@ namespace {
             }
         }
 
-        // --- Сброс на диск ---
+        // --- Flush to disk ---
         std::ofstream file(filename, std::ios::binary);
         if (file) {
             file.write(reinterpret_cast<char*>(bmpData.data()), bmpData.size());
@@ -124,13 +124,13 @@ namespace {
                     
                     uint8_t r = 0, g = 0, b = 0;
                     if (isActive == 1) {
-                        // Поверхность (Surface) - Неоновый Зеленый
+                        // Surface — neon green
                         r = 50; g = 255; b = 50;
                     } else if (isActive == 2) {
-                        // Монолит (Solid) - Синий
+                        // Solid — blue
                         r = 50; g = 50; b = 255;
                     } else if (isActive == 3) {
-                        // Фолбак на карту высот - Красный
+                        // Heightmap fallback — red
                         r = 255; g = 50; b = 50;
                     }
 
@@ -161,7 +161,7 @@ namespace {
             std::vector<uint8_t> rgbData(DIM * DIM * 3);
             for (uint32_t z = 0; z < DIM; ++z) {
                 for (uint32_t x = 0; x < DIM; ++x) {
-                    // Раскладка SVO: [Y][Z][X]
+                    // SVO layout: [Y][Z][X]
                     uint32_t idx = y * (DIM * DIM) + z * DIM + x;
                     uint8_t val = h_density[idx];
                     
@@ -188,7 +188,7 @@ namespace {
             return;
         }
 
-        // Получаем размерность чанка для запрошенного LOD (32, 16 или 8)
+        // Get the chunk dimension for the requested LOD (32, 16, or 8)
         uint32_t lodDim = compute::svo::SVO_LOD_DIM[lod];
         uint32_t lodPageBytes = compute::svo::getLodPageBytes(lod);
 
@@ -199,7 +199,7 @@ namespace {
         uint32_t width = gridX * lodDim;
         uint32_t depth = gridZ * lodDim;
 
-        // Определяем индексы (масштабируем voxelY относительно выбранного LOD)
+        // Compute the indices (scale voxelY relative to the selected LOD)
         uint32_t cy = voxelY / lodDim; 
         uint32_t ly = voxelY % lodDim; 
 
@@ -211,7 +211,7 @@ namespace {
         std::vector<uint8_t> rgbData(width * depth * 3, 0);
 
         const uint32_t* hostTable = svo->getHostPageTable();
-        CUdeviceptr voxelPool = svo->getVoxelPool(lod); // ЯВНО берем нужный LOD
+        CUdeviceptr voxelPool = svo->getVoxelPool(lod); // Take the specific LOD explicitly
 
         std::vector<uint8_t> tempChunk(lodPageBytes);
         uint32_t chunksDownloaded = 0;
@@ -261,7 +261,7 @@ namespace {
 
                         for (uint32_t lz = 0; lz < lodDim; ++lz) {
                             for (uint32_t lx = 0; lx < lodDim; ++lx) {
-                                // Раскладка SVO чанка: [ly][lz][lx]
+                                // SVO chunk layout: [ly][lz][lx]
                                 uint8_t val = tempChunk[(ly * lodDim * lodDim) + (lz * lodDim) + lx];
                                 
                                 uint32_t globalX = cx * lodDim + lx;
@@ -291,12 +291,12 @@ namespace {
             return;
         }
 
-        // Получаем тайлы (они общие для всех LOD)
+        // Fetch the tiles (shared across all LODs)
         CUdeviceptr d_tileArgs  = renderMgr->getTileIndirectArgs();
         CUdeviceptr d_tileInst  = renderMgr->getTileInstanceBuf();
         
-        // Получаем воксели для конкретного LOD-а
-        // Убедитесь, что геттеры getShellIndirectArgs(lod) и getShellInstanceBuf(lod) существуют в VoxelRenderManager!
+        // Fetch the voxels for the specific LOD
+        // Make sure the getters getShellIndirectArgs(lod) and getShellInstanceBuf(lod) exist in VoxelRenderManager!
         CUdeviceptr d_shellArgs = renderMgr->getShellIndirectArgs(lod);
         CUdeviceptr d_shellInst = renderMgr->getShellInstanceBuf(lod);
 
@@ -305,7 +305,7 @@ namespace {
             return;
         }
 
-        // Читаем аргументы
+        // Read the arguments
         uint32_t tileArgs[4] = {0};
         uint32_t shellArgs[4] = {0};
 
@@ -316,7 +316,7 @@ namespace {
         uint32_t shellCount = shellArgs[1];
 
         // ---------------------------------------------------------
-        // 1. ДАМП ТАЙЛОВ КАРТЫ ВЫСОТ (X, Z) - Только для LOD 0
+        // 1. HEIGHTMAP TILE DUMP (X, Z) — LOD 0 only
         // ---------------------------------------------------------
         if (lod == 0 && tileCount > 0) {
             std::string tileFilename = prefix + "_tiles.csv";
@@ -340,19 +340,19 @@ namespace {
         }
 
         // ---------------------------------------------------------
-        // 2. ДАМП СКОРЛУПЫ ВОКСЕЛЕЙ (X, Y, Z, Normal) для текущего LOD
+        // 2. VOXEL SHELL DUMP (X, Y, Z, Normal) for the current LOD
         // ---------------------------------------------------------
         if (shellCount > 0) {
-            // Добавляем суффикс LOD в имя файла
+            // Append the LOD suffix to the file name
             std::string voxelFilename = prefix + "_voxels_lod" + std::to_string(lod) + ".csv";
             std::ofstream outVoxels(voxelFilename);
 
             if (outVoxels) {
-                outVoxels << "X,Y,Z,PackedNormal\n"; // Изменил Color на PackedNormal для точности
+                outVoxels << "X,Y,Z,PackedNormal\n"; // Changed Color to PackedNormal for accuracy
 
                 uint32_t dumpCount = std::min(shellCount, maxVoxelsToDump);
                 
-                // Структура должна совпадать с alignas(8) ShellInstance из ядра
+                // The struct must match alignas(8) ShellInstance from the kernel
                 struct ShellInst { uint16_t x, y, z, packedNormal; };
                 std::vector<ShellInst> shells(dumpCount);
 

@@ -6,7 +6,7 @@
 
 namespace compute::svo {
 
-// Теперь возвращаем только количество сгенерированных элементов
+// Now returns only the number of generated elements
 struct RawMeshResult {
     uint32_t vertexCount;  
     uint32_t indexCount;   
@@ -14,14 +14,14 @@ struct RawMeshResult {
 
 class MeshBuilder {
 public:
-    // Больше не нужно выделять память под вершины внутри инициализации
+    // No longer allocates vertex memory during initialization
     bool initialize(CudaManager* cuda, uint32_t maxShellVoxels);
     void destroy();
 
-    // Универсальный метод принимает ВЫХОДНЫЕ буферы как аргументы!
+    // The universal method takes the OUTPUT buffers as arguments!
     RawMeshResult generateMesh(
         CUdeviceptr voxelInstances, uint32_t instanceCount,
-        CUdeviceptr outVertices, CUdeviceptr outIndices, uint32_t maxOutVertices, // [NEW] Куда писать результат
+        CUdeviceptr outVertices, CUdeviceptr outIndices, uint32_t maxOutVertices, // [NEW] Where to write the result
         svo::SvoManager* svo, uint32_t lod = 0, CUstream stream = 0
     );
 
@@ -29,7 +29,7 @@ private:
     CudaManager* m_cuda = nullptr;
     uint32_t m_maxShellVoxels = 0;
 
-    // --- Scratch GPU-буферы для алгоритмов (ими управляет MeshBuilder) ---
+    // --- Scratch GPU buffers for the algorithms (owned by MeshBuilder) ---
     CUdeviceptr m_dVertexCounts   = 0;
     CUdeviceptr m_dVertexOffsets  = 0;
     CUdeviceptr m_dCubTempStorage = 0;

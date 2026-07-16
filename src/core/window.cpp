@@ -66,10 +66,10 @@ namespace core
     }
 
     // ==========================================
-    // ЛОГИКА FULLSCREEN (Borderless)
+    // FULLSCREEN LOGIC (Borderless)
     // ==========================================
     void window::setFullscreen(bool state) {
-        if (isFullscreen == state) return; // Ничего не делаем, если состояние то же
+        if (isFullscreen == state) return; // Do nothing if the state is unchanged
         isFullscreen = state;
 
         if (isFullscreen) {
@@ -94,7 +94,7 @@ namespace core
     }
 
     // ==========================================
-    // ОБРАБОТКА СООБЩЕНИЙ
+    // MESSAGE HANDLING
     // ==========================================
     LRESULT CALLBACK window::WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     {
@@ -109,12 +109,12 @@ namespace core
 
         switch (uMsg)
         {
-        // [NEW] Пользователь начал тянуть за край окна
+        // [NEW] The user started dragging the window edge
         case WM_ENTERSIZEMOVE:
             if (pThis) pThis->isResizing = true;
             return 0;
 
-        // [NEW] Пользователь отпустил край окна — делаем ресайз!
+        // [NEW] The user released the window edge — perform the resize!
         case WM_EXITSIZEMOVE:
             if (pThis) {
                 pThis->isResizing = false;
@@ -134,7 +134,7 @@ namespace core
                     pThis->isMinimized = true;
                 } else {
                     pThis->isMinimized = false;
-                    // Вызываем ресайз только если мы НЕ в процессе перетаскивания (например, при Maximize или Fullscreen)
+                    // Only resize when NOT mid-drag (e.g. on Maximize or Fullscreen)
                     if (!pThis->isResizing && pThis->renderer) {
                         pThis->width = LOWORD(lParam);
                         pThis->height = HIWORD(lParam);
@@ -144,16 +144,16 @@ namespace core
             }
             return 0;
 
-        // [NEW] Горячая клавиша для Fullscreen (Alt + Enter)
+        // [NEW] Fullscreen hotkey (Alt + Enter)
         case WM_SYSKEYDOWN:
-            if (wParam == VK_RETURN && (lParam & (1 << 29))) { // (1 << 29) проверяет, зажат ли Alt
+            if (wParam == VK_RETURN && (lParam & (1 << 29))) { // (1 << 29) checks whether Alt is held
                 if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
             }
             break;
 
         case WM_KEYDOWN:
-            if (wParam == VK_F11) { // Альтернатива — по кнопке F11
+            if (wParam == VK_F11) { // Alternative — via the F11 key
                 if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
             }

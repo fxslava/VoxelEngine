@@ -99,7 +99,7 @@ namespace renderer {
                 cmdList.getGraphicsCommandList()->RSSetViewports(1, &renderVP);
                 cmdList.getGraphicsCommandList()->RSSetScissorRects(1, &renderRect);
 
-                // [NEW] Один вызов вместо четырех магических таблиц!
+                // [NEW] One call instead of four magic tables!
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -124,27 +124,27 @@ namespace renderer {
                     auto& tf = view.get<core::transform>(entity);
                     auto& mat = view.get<core::MaterialComponent>(entity);
 
-                    // 1. Формируем системные данные (Чистая C++ структура)
+                    // 1. Build the system data (a clean C++ struct)
                     SceneData sceneData;
                     sceneData.model = DirectX::XMMatrixTranspose(tf.currentMatrix);
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
                     sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
                     sceneData.mvp   = DirectX::XMMatrixTranspose(tf.currentMatrix * ctx.viewMatrix * jitteredProj);
 
-                    // [NEW] Считаем матрицу прошлого кадра (БЕЗ Jitter-а прошлого кадра, для стабильности!)
+                    // [NEW] Compute the previous frame's matrix (WITHOUT the previous frame's jitter, for stability!)
                     sceneData.prevMvp = DirectX::XMMatrixTranspose(tf.previousMatrix * ctx.prevViewMatrix * ctx.prevProjMatrix);
                     sceneData.jitter  = jitter;
 
-                    // [МАГИЯ ЗДЕСЬ] Делегируем всю низкоуровневую грязь контексту!
+                    // [MAGIC HERE] Delegate all the low-level dirt to the context!
                     ctx.bindSceneData(cmdList, sceneData);
                     ctx.bindMaterial(cmdList, mat);
 
-                    // 2. Отправляем Push Константы
+                    // 2. Submit the push constants
                     PushConstants constants = {};
                     constants.vbIdx = 0; 
                     cmdList.pushGraphicsConstants(constants);
 
-                    // 3. Рисуем
+                    // 3. Draw
                     cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &mesh.vbView);
                     cmdList.getGraphicsCommandList()->IASetIndexBuffer(&mesh.ibView);
                     cmdList.getGraphicsCommandList()->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
@@ -165,11 +165,11 @@ namespace renderer {
                     sceneData.proj  = DirectX::XMMatrixTranspose(jitteredProj);
                     sceneData.mvp   = DirectX::XMMatrixTranspose(tf.currentMatrix * ctx.viewMatrix * jitteredProj);
 
-                    // [NEW] Считаем матрицу прошлого кадра (БЕЗ Jitter-а прошлого кадра, для стабильности!)
+                    // [NEW] Compute the previous frame's matrix (WITHOUT the previous frame's jitter, for stability!)
                     sceneData.prevMvp = DirectX::XMMatrixTranspose(tf.previousMatrix * ctx.prevViewMatrix * ctx.prevProjMatrix);
                     sceneData.jitter  = jitter;
 
-                    // [И СНОВА МАГИЯ]
+                    // [MAGIC AGAIN]
                     ctx.bindSceneData(cmdList, sceneData);
                     ctx.bindMaterial(cmdList, mat);
 

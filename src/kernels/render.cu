@@ -4,12 +4,12 @@
 #include <device_launch_parameters.h>
 #include <cuda_device_runtime_api.h>
 
-// Константы состояний SVO (должны совпадать с C++)
+// SVO state constants (must match the C++ side)
 #define SVO_PAGE_EMPTY    0xFFFFFFFF
 #define SVO_PAGE_SOLID    0xFFFFFFFE
 #define SVO_PAGE_FALLBACK 0xFFFFFFFD
 
-// 16 байт - Для классического DrawInstanced (Воксели)
+// 16 bytes - for classic DrawInstanced (voxels)
 struct DrawIndirectArgs {
     uint32_t VertexCountPerInstance;
     uint32_t InstanceCount;
@@ -17,7 +17,7 @@ struct DrawIndirectArgs {
     uint32_t StartInstanceLocation;
 };
 
-// 20 байт - Для DrawIndexedInstanced (Тайлы патчей)
+// 20 bytes - for DrawIndexedInstanced (landscape patch tiles)
 struct DrawIndexedIndirectArgs {
     uint32_t IndexCountPerInstance;
     uint32_t InstanceCount;
@@ -38,7 +38,7 @@ struct alignas(8) ShellInstance {
 extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
     uint32_t gridX, uint32_t gridY, uint32_t gridZ,
     const uint32_t* pageTable,
-    DrawIndexedIndirectArgs* tileArgs, // ИСПОЛЬЗУЕТ 20-БАЙТНУЮ СТРУКТУРУ!
+    DrawIndexedIndirectArgs* tileArgs, // USES THE 20-BYTE STRUCT!
     TileInstance* outTiles,
     uint32_t maxTiles)
 {
@@ -64,7 +64,7 @@ extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
     }
 }
 
-// Вспомогательная функция для проверки соседей
+// Helper for checking the neighbors
 __device__ inline uint8_t getVoxelDensityLOD(
     int gx, int gy, int gz, 
     const uint32_t* pageTable, const uint8_t* lodPool, 
@@ -93,7 +93,7 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
     float camX, float camY, float camZ, float minDist, float maxDist,       
     uint32_t startX, uint32_t startY, uint32_t startZ, 
-    DrawIndirectArgs* shellArgs, // ИСПОЛЬЗУЕТ 16-БАЙТНУЮ СТРУКТУРУ!
+    DrawIndirectArgs* shellArgs, // USES THE 16-BYTE STRUCT!
     ShellInstance* outInstances, uint32_t maxShellVoxels)
 {
     uint32_t cx = startX + blockIdx.x;
@@ -162,16 +162,16 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
 
 // ===========================================================================
 // Kernel: clamp_count_kernel
-// InstanceCount растет atomicAdd'ом без ограничения, а записи инстансов
-// отбрасываются при slot >= max. Без клампа DrawInstanced читает
-// незаписанные слоты буфера — камерозависимые "срезы" и мусорные воксели.
-// Запускается 1 потоком сразу после extraction-ядра на том же стриме.
+// InstanceCount grows via unbounded atomicAdd while instance writes are
+// dropped when slot >= max. Without the clamp, DrawInstanced reads
+// unwritten buffer slots — camera-dependent "slices" and garbage voxels.
+// Launched with 1 thread right after the extraction kernel on the same stream.
 // ===========================================================================
 extern "C" __global__ void clamp_count_kernel(uint32_t* count, uint32_t maxCount) {
     if (*count > maxCount) *count = maxCount;
 }
 
-// 1. Ядро поиска активных макро-чанков
+// 1. Active macro-chunk search kernel
 extern "C" __global__ void find_active_chunks_kernel(
     uint32_t gridX, uint32_t gridY, uint32_t gridZ,
     float camX, float camY, float camZ, float minDist, float maxDist,
@@ -271,7 +271,7 @@ extern "C" __global__ void pack_shell_voxels_kernel(
     const uint32_t* activeChunkIndices, const uint32_t* activeChunkCountPtr,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
     const uint32_t* voxelColumnMarks, const uint32_t* columnOffsets, 
-    DrawIndirectArgs* shellArgs, // ИСПОЛЬЗУЕТ 16-БАЙТНУЮ СТРУКТУРУ!
+    DrawIndirectArgs* shellArgs, // USES THE 16-BYTE STRUCT!
     ShellInstance* outInstances, uint32_t maxShellVoxels)
 {
     uint32_t activeChunkCount = *activeChunkCountPtr;
@@ -306,14 +306,14 @@ extern "C" __global__ void pack_shell_voxels_kernel(
             }
             localOffset++;
         }
-        // Кламп к вместимости буфера: записи выше maxShellVoxels отброшены,
-        // и InstanceCount не имеет права указывать за пределы записанного.
+        // Clamp to the buffer capacity: writes above maxShellVoxels were dropped,
+        // and InstanceCount must not point past what was actually written.
         atomicMax(&shellArgs->InstanceCount, min(baseWriteSlot + localOffset, maxShellVoxels));
     }
 }
 
 // ===========================================================================
-// Kernel: extract_mc_cells_lod_kernel (Прямое извлечение ячеек для MeshBuilder)
+// Kernel: extract_mc_cells_lod_kernel (direct cell extraction for MeshBuilder)
 // ===========================================================================
 extern "C" __global__ void extract_mc_cells_lod_kernel(
     const uint32_t* pageTable, const uint8_t* lodPool,
@@ -336,19 +336,19 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
 
     if (dist < minDist || dist > maxDist) return;
 
-    // Быстрая отбраковка пустых/полных макро-чанков
+    // Fast rejection of empty/solid macro-chunks
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
 
     bool isUniformChunk = (pageState == SVO_PAGE_EMPTY || pageState == SVO_PAGE_SOLID || pageState == SVO_PAGE_FALLBACK);
 
-    // [FIX] Добавлены циклы Grid-Stride для обработки всех 32x32 колонок
-    // даже если блок потоков ограничен размером 16x16!
+    // [FIX] Grid-stride loops added to process all 32x32 columns
+    // even when the thread block is limited to 16x16!
     for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
         for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
             
             for (int ly = 0; ly < lodDim; ++ly) {
 
-                // Мы вычисляем только те ячейки, которые лежат на границе (+X, +Y, +Z) с соседним чанком.
+                // We only evaluate the cells lying on the (+X, +Y, +Z) boundary with the neighboring chunk.
                 if (isUniformChunk && (lx != lodDim - 1) && (ly != lodDim - 1) && (lz != lodDim - 1)) {
                     continue; 
                 }
@@ -357,7 +357,7 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
                 int gy = cy * lodDim + ly;
                 int gz = cz * lodDim + lz;
 
-                // Получаем 8 углов ячейки (Стандарт Paul Bourke)
+                // Fetch the cell's 8 corners (Paul Bourke standard)
                 uint8_t d0 = getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
                 uint8_t d1 = getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
                 uint8_t d2 = getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
@@ -384,7 +384,7 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
 }
 
 // ===========================================================================
-// Kernel: mark_mc_cells_kernel (Для Graph-пайплайна LOD 2)
+// Kernel: mark_mc_cells_kernel (for the LOD 2 graph pipeline)
 // ===========================================================================
 extern "C" __global__ void mark_mc_cells_kernel(
     const uint32_t* activeChunkIndices, const uint32_t* activeChunkCountPtr,
@@ -396,7 +396,7 @@ extern "C" __global__ void mark_mc_cells_kernel(
     uint32_t chunkSlot = blockIdx.x;
 
     if (chunkSlot >= activeChunkCount) {
-        // [FIX] Также исправлена очистка массива через цикл
+        // [FIX] Array clearing fixed to use a loop as well
         for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
             for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
                 cellColumnMarks[chunkSlot * (lodDim * lodDim) + lz * lodDim + lx] = 0u;
@@ -409,7 +409,7 @@ extern "C" __global__ void mark_mc_cells_kernel(
     uint32_t cx = macroIdx % gridX, cz = (macroIdx / gridX) % gridZ, cy = macroIdx / (gridX * gridZ);
     uint32_t markBaseIdx = chunkSlot * (lodDim * lodDim);
 
-    // [FIX] Добавлены циклы Grid-Stride
+    // [FIX] Grid-stride loops added
     for (uint32_t lz = threadIdx.y; lz < lodDim; lz += blockDim.y) {
         for (uint32_t lx = threadIdx.x; lx < lodDim; lx += blockDim.x) {
 

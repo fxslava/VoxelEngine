@@ -15,19 +15,19 @@ private:
 
     static constexpr uint32_t VOXELS_PER_CHUNK = 32768;
 
-    // --- Буферы для Mega-Kernel ---
-    CUdeviceptr d_inSeeds = 0;           // Сплющенный массив всех сидов
-    CUdeviceptr d_inSeedCounts = 0;      // Количество сидов на чанк
-    CUdeviceptr d_inSeedOffsets = 0;     // Глобальные смещения сидов
+    // --- Buffers for the Mega-Kernel ---
+    CUdeviceptr d_inSeeds = 0;           // Flattened array of all seeds
+    CUdeviceptr d_inSeedCounts = 0;      // Seed count per chunk
+    CUdeviceptr d_inSeedOffsets = 0;     // Global seed offsets
     
-    CUdeviceptr d_outTempPayloads = 0;   // Сырые пейлоады (страйд 32768 на чанк)
-    CUdeviceptr d_outPayloadCounts = 0;  // Количество пейлоадов на чанк
+    CUdeviceptr d_outTempPayloads = 0;   // Raw payloads (stride 32768 per chunk)
+    CUdeviceptr d_outPayloadCounts = 0;  // Payload count per chunk
 
-    // --- Буферы для компактизации ---
+    // --- Buffers for compaction ---
     CUdeviceptr d_chunkSizes = 0;
     CUdeviceptr d_globalOffsets = 0;
-    CUdeviceptr d_scanTempBuf = 0;       // Временный буфер для CUB Scan
-    CUdeviceptr d_bitstreamBuffer = 0;   // Итоговый плотный бинарник
+    CUdeviceptr d_scanTempBuf = 0;       // Temporary buffer for CUB Scan
+    CUdeviceptr d_bitstreamBuffer = 0;   // Final dense binary
 
 public:
     VoxelEncoder() = default;
@@ -36,12 +36,12 @@ public:
     bool initialize(CudaManager* cuda, uint32_t maxBatchSize);
     void destroy();
 
-    // Разделенные методы для чистого профилирования GPU
+    // Split methods for clean GPU profiling
     void uploadDensitiesAsync(CUdeviceptr d_dest, const void* h_src, size_t sizeBytes);
     void uploadDataForTest(CUdeviceptr d_inputDensities, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount);
     void executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr d_chunkCoords = 0);
 
-    // Специальная функция для Unit-тестов: принимает сиды с хоста
+    // Special function for unit tests: takes seeds from the host
     void compressBatchForTest(
         CUdeviceptr d_inputDensities, 
         const std::vector<std::vector<uint16_t>>& host_seeds,

@@ -7,11 +7,11 @@ namespace rhi {
     void graphicsDevice::createDepthBuffer() {
          depthBuffer.destroy();
 
-         // [NEW] Используем новый метод, который сам создаст и запомнит DSV внутри текстуры
+         // [NEW] Use the new method that creates and stores the DSV inside the texture itself
          if (!depthBuffer.createDepthWithViews(
              d3dDevice.Get(),
              allocator.Get(),
-             &dsvHeap, // Передаем кучу, текстура сама возьмет оттуда дескриптор
+             &dsvHeap, // Pass the heap; the texture takes its descriptor from it
              settings.renderWidth, settings.renderHeight, DXGI_FORMAT_D32_FLOAT)) {
              
              throw std::runtime_error("Failed to create depth texture.");
@@ -45,13 +45,13 @@ namespace rhi {
         DX_CHECK(dxgiFactory->EnumAdapters1(0, &adapter));
 
         // ==========================================
-        // [NEW] Валидация графических настроек
+        // [NEW] Graphics settings validation
         // ==========================================
         displayManager.queryDisplayModes(adapter.Get());
-        settings = displayManager.validate(initialSettings); // Теперь settings гарантированно безопасны
+        settings = displayManager.validate(initialSettings); // settings are now guaranteed safe
         
-        // Если валидатор изменил разрешение (например, юзер ввел дичь), 
-        // подгоняем размер самого окна Windows под новые правильные настройки
+        // If the validator changed the resolution (e.g. the user entered nonsense),
+        // resize the actual Windows window to match the corrected settings
         if (settings.width != initialSettings.width || settings.height != initialSettings.height) {
             SetWindowPos(hwnd, nullptr, 0, 0, settings.width, settings.height, SWP_NOMOVE | SWP_NOZORDER);
         }
@@ -87,9 +87,9 @@ namespace rhi {
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.SampleDesc.Count = 1;
 
-        // [NEW] Дескриптор полноэкранного режима (используем для передачи Refresh Rate)
+        // [NEW] Fullscreen mode descriptor (used to pass the refresh rate)
         DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
-        fsDesc.Windowed = TRUE; // Мы всегда стартуем в окне (а Fullscreen делаем через Alt+Enter)
+        fsDesc.Windowed = TRUE; // We always start windowed (fullscreen is via Alt+Enter)
         fsDesc.RefreshRate.Numerator = settings.refreshRateNumerator;
         fsDesc.RefreshRate.Denominator = settings.refreshRateDenominator;
         fsDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
@@ -101,19 +101,19 @@ namespace rhi {
 
         tempSwapChain.As(&swapChain);
 
-        // Создаем фенс для синхронизации с CUDA
+        // Create the fence for CUDA synchronization
         if (FAILED(d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&simFence)))) {
             return false;
         }
 
-        // Получаем NT Handle для передачи в другой API (CUDA)
+        // Get the NT handle for passing to the other API (CUDA)
         if (FAILED(d3dDevice->CreateSharedHandle(
             simFence.Get(), nullptr, GENERIC_ALL, nullptr, &simFenceHandle))) {
             return false;
         }
 
         // ==========================================
-        // [NEW] Отключаем встроенный Alt+Enter от DXGI
+        // [NEW] Disable DXGI's built-in Alt+Enter
         // ==========================================
         DX_CHECK(dxgiFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
 
@@ -137,7 +137,7 @@ namespace rhi {
     void graphicsDevice::resize(int width, int height) {
         if (width == 0 || height == 0) return;
         
-        // [NEW] Защита от ложных срабатываний
+        // [NEW] Protection against spurious triggers
         if (settings.width == width && settings.height == height) return;
 
         settings.width = width;

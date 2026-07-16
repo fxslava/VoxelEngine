@@ -2,7 +2,7 @@
 #include <vector>
 #include <cstdint>
 #include <algorithm>
-#include <cstring> // Для std::memcpy
+#include <cstring> // For std::memcpy
 #include "cpu_voxel_codec_common.h"
 
 namespace compute::cpu {
@@ -42,7 +42,7 @@ public:
         uint32_t chunkCount, 
         std::vector<uint8_t>& outBitstream) 
     {
-        // Храним маски и плотности в отдельных массивах
+        // Keep the masks and densities in separate arrays
         std::vector<std::vector<uint8_t>> all_masks(chunkCount);
         std::vector<std::vector<uint8_t>> all_densities(chunkCount);
         
@@ -139,7 +139,7 @@ public:
 
                                 uint8_t d = chunk_densities[cy * 1024 + cx * 32 + z];
                                 
-                                // Записываем в раздельные массивы
+                                // Write into the split arrays
                                 masks.push_back(child_mask);
                                 payload_densities.push_back(d);
                             }
@@ -162,10 +162,10 @@ public:
             all_densities[c] = payload_densities;
         }
 
-        // Подсчет итогового размера в байтах
+        // Compute the final size in bytes
         size_t totalDataBytes = 0;
         for (uint32_t c = 0; c < chunkCount; ++c) {
-            // Сиды (uint16_t = 2 байта) + маски (1 байт) + плотности (1 байт)
+            // Seeds (uint16_t = 2 bytes) + masks (1 byte) + densities (1 byte)
             totalDataBytes += (all_seeds[c].size() * 2) + all_masks[c].size() + all_densities[c].size(); 
         }
 
@@ -186,21 +186,21 @@ public:
             toc[c].chunkX = c; toc[c].chunkY = 0; toc[c].chunkZ = 0;
             toc[c].dataOffset = headerSize + tocSize + currentOffsetBytes;
             toc[c].seedCount = all_seeds[c].size(); 
-            toc[c].totalElements = all_masks[c].size(); // Количество элементов пэйлоада
+            toc[c].totalElements = all_masks[c].size(); // Payload element count
 
             uint8_t* chunkBase = dataPtr + currentOffsetBytes;
             
-            // 1. Копируем сиды (uint16_t)
+            // 1. Copy the seeds (uint16_t)
             size_t seedsByteSize = all_seeds[c].size() * sizeof(uint16_t);
             std::memcpy(chunkBase, all_seeds[c].data(), seedsByteSize);
             chunkBase += seedsByteSize;
 
-            // 2. Копируем непрерывный массив масок (uint8_t)
+            // 2. Copy the contiguous mask array (uint8_t)
             size_t masksByteSize = all_masks[c].size();
             std::memcpy(chunkBase, all_masks[c].data(), masksByteSize);
             chunkBase += masksByteSize;
 
-            // 3. Копируем непрерывный массив плотностей (uint8_t)
+            // 3. Copy the contiguous density array (uint8_t)
             size_t densitiesByteSize = all_densities[c].size();
             std::memcpy(chunkBase, all_densities[c].data(), densitiesByteSize);
 

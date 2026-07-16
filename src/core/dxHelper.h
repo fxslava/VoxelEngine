@@ -31,11 +31,11 @@ namespace core {
             _com_error err(hr);
             std::string message = std::system_category().message(hr);
             
-            // Пишем красивую ошибку во все синки (консоль, файл, VS Output)
+            // Write a nicely formatted error to all sinks (console, file, VS Output)
             LOG_CRITICAL("DirectX 12 Critical Error! Message: {}, HRESULT: {:#010x}, File: {}, Line: {}", 
                          message, (uint32_t)hr, file, line);
             
-            // Собираем минимальную строку для совместимости с try/catch блоками
+            // Build a minimal string for compatibility with try/catch blocks
             std::string fullError = "DirectX 12 Critical Error!\nMessage: " + message + 
                                     "\nHRESULT: " + std::to_string(hr);
             
@@ -53,13 +53,13 @@ namespace core {
 
     inline std::string getAssetFullPath(const std::string& assetName) {
 	    char path[MAX_PATH];
-	    // Используем ANSI версию функции (GetModuleFileNameA)
+	    // Use the ANSI version of the function (GetModuleFileNameA)
 	    GetModuleFileNameA(nullptr, path, MAX_PATH);
 	    
 	    std::string exePath(path);
 	    size_t lastSlash = exePath.find_last_of("\\/");
 	    
-	    // Если разделитель не найден, возвращаем просто имя ассета
+	    // If no separator is found, return just the asset name
 	    if (lastSlash == std::string::npos) {
 	        return assetName;
 	    }
@@ -67,7 +67,7 @@ namespace core {
 	    return exePath.substr(0, lastSlash + 1) + assetName;
 	}
 
-    // Генерация последовательности Халтона
+    // Halton sequence generation
     inline float halton(uint32_t index, uint32_t base) {
         float f = 1.0f;
         float r = 0.0f;
@@ -79,17 +79,17 @@ namespace core {
         return r;
     }
 
-    // Получаем Jitter для текущего кадра (обычно используют 16 фаз для TAA)
+    // Get the jitter for the current frame (16 phases are typically used for TAA)
     inline DirectX::XMFLOAT2 getJitter(uint64_t frameIndex, uint32_t screenWidth, uint32_t screenHeight) {
-        // Берем индекс от 1 до 16
+        // Take an index from 1 to 16
         uint32_t index = (frameIndex % 16) + 1; 
 
-        // Халтон (база 2 и 3) дает значения от 0 до 1. 
-        // Смещаем их в -0.5 .. 0.5 и делим на разрешение экрана
+        // Halton (base 2 and 3) yields values in 0..1.
+        // Shift them into -0.5..0.5 and divide by the screen resolution
         float jitterX = (halton(index, 2) - 0.5f) / static_cast<float>(screenWidth);
         float jitterY = (halton(index, 3) - 0.5f) / static_cast<float>(screenHeight);
 
-        return { jitterX * 2.0f, jitterY * 2.0f }; // Умножаем на 2.0, так как NDC пространство от -1 до 1
+        return { jitterX * 2.0f, jitterY * 2.0f }; // Multiply by 2.0 since NDC space spans -1..1
     }
 
     inline bool getCudaFormatFromDxgi(DXGI_FORMAT format, CUarray_format& outCuFormat, unsigned int& outNumChannels) {

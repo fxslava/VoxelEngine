@@ -10,16 +10,16 @@ namespace rhi {
         UINT byteStride = 0;
 
     public:
-        // Добавление классического DrawInstanced
+        // Adds a classic DrawInstanced
         commandSignatureBuilder& addDrawInstanced();
         
-        // Добавление DrawIndexedInstanced (то, что нужно для ваших вокселей и тайлов)
+        // Adds DrawIndexedInstanced (what your voxels and tiles need)
         commandSignatureBuilder& addDrawIndexedInstanced();
         
-        // Позволяет изменять Push Constants прямо из GPU-буфера!
+        // Allows modifying push constants straight from a GPU buffer!
         commandSignatureBuilder& addConstant(UINT rootParameterIndex, UINT destOffsetIn32BitValues, UINT num32BitValuesToSet);
 
-        // Установить кастомный шаг (если в буфере лежат не только аргументы, но и другие данные)
+        // Set a custom stride (when the buffer holds more than just the arguments)
         commandSignatureBuilder& setByteStride(UINT stride);
 
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> build(ID3D12Device* device, ID3D12RootSignature* rootSignature = nullptr);

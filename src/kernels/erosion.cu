@@ -1,11 +1,11 @@
 ﻿#include <cuda_runtime.h>
 #include <math_constants.h>
 
-// ЯДРО 1: Симуляция частиц и накопление дельт
+// KERNEL 1: Particle simulation and delta accumulation
 extern "C" __global__ void erosion_step_kernel(
     float4* positions, float4* velocities, 
-    cudaTextureObject_t heightmapTex,   // Читаем высоту отсюда
-    float* heightmapDeltas,             // [NEW] Пишем изменения сюда через atomicAdd!
+    cudaTextureObject_t heightmapTex,   // Read the height from here
+    float* heightmapDeltas,             // [NEW] Write changes here via atomicAdd!
     unsigned int mapWidth, unsigned int mapHeight, 
     unsigned int count, float3 aabbMin, float3 aabbMax, float dt,
     float friction, float inertia, float capacityFactor, 
@@ -31,10 +31,10 @@ extern "C" __global__ void erosion_step_kernel(
     float u = (pos.x - aabbMin.x) / scaleX;
     float v = (pos.z - aabbMin.z) / scaleZ;
 
-    // --- [ФИКС 1]: Широкий градиент ---
-    // Раньше мы смотрели на соседний 1 пиксель (1.0f). 
-    // Теперь мы "ощупываем" рельеф на расстоянии 2-3 пикселей. 
-    // Это не даст капле застрять в узкой микро-щели и заставит русло быть шире!
+    // --- [FIX 1]: Wide gradient ---
+    // We used to look at the adjacent 1 pixel (1.0f).
+    // Now we "feel out" the terrain 2-3 pixels away.
+    // This keeps a droplet from getting stuck in a narrow micro-crevice and makes channels wider!
     float lookahead = 2.0f; 
     float epsU = lookahead / (float)mapWidth; 
     float epsV = lookahead / (float)mapHeight;
@@ -52,12 +52,12 @@ extern "C" __global__ void erosion_step_kernel(
     dHdx = max(min(dHdx, max_gradient), -max_gradient);
     dHdz = max(min(dHdz, max_gradient), -max_gradient);
 
-    // Вектор направления на основе инерции
+    // Direction vector based on inertia
     float dirX = vel.x * inertia - dHdx * (1.0f - inertia);
     float dirZ = vel.z * inertia - dHdz * (1.0f - inertia);
 
-    // --- [ФИКС 2]: Турбулентность (Извилистость русла) ---
-    // Быстрый хэш для генерации случайного числа прямо в ядре без сохранения стейта
+    // --- [FIX 2]: Turbulence (channel meandering) ---
+    // Fast hash to generate a random number right in the kernel without stored state
     unsigned int seed = tid ^ __float_as_uint(pos.x) ^ __float_as_uint(pos.z);
     seed ^= seed >> 16;
     seed *= 0x85ebca6b;
@@ -65,12 +65,12 @@ extern "C" __global__ void erosion_step_kernel(
     seed *= 0xc2b2ae35;
     seed ^= seed >> 16;
     
-    // Получаем шум от -1.0 до 1.0
+    // Get noise in the range -1.0 to 1.0
     float jitterX = ((float)(seed & 0xFFFF) / 65535.0f) * 2.0f - 1.0f;
     float jitterZ = ((float)(seed >> 16) / 65535.0f) * 2.0f - 1.0f;
 
-    // Подмешиваем шум в направление потока. 
-    // Чем выше turbulence, тем сильнее вода будет биться о берега, размывая их вширь!
+    // Mix noise into the flow direction.
+    // The higher the turbulence, the harder the water slams the banks, eroding them sideways!
     float turbulence = 1.0f; 
     dirX += jitterX * turbulence;
     dirZ += jitterZ * turbulence;
@@ -91,16 +91,16 @@ extern "C" __global__ void erosion_step_kernel(
     pos.z += dirZ * speed * dt;
     pos.y = aabbMin.y + (h * scaleY);
 
-    // --- ЭРОЗИЯ И ОСАЖДЕНИЕ ---
+    // --- EROSION AND DEPOSITION ---
     float slope = sqrtf(dHdx * dHdx + dHdz * dHdz);
     
-    // [ФИКС 1]: Убираем искусственный минимум уклона. 
-    // На плоском дне (slope == 0) вода больше не имеет силы копать!
+    // [FIX 1]: Remove the artificial slope minimum.
+    // On a flat bottom (slope == 0) water no longer has the power to dig!
     float capacity = slope * speed * pos.w * capacityFactor;
     
-    // [ФИКС 2]: "Эффект лужи" (Sediment Shielding)
-    // Если капля практически остановилась (застряла в яме), она мгновенно 
-    // теряет способность размывать грунт (даже если у нее была скорость).
+    // [FIX 2]: The "puddle effect" (sediment shielding)
+    // If a droplet has nearly stopped (stuck in a pit), it instantly
+    // loses its ability to erode soil (even if it still had velocity).
     if (len < 0.05f) {
         capacity = 0.0f; 
     }
@@ -110,59 +110,59 @@ extern "C" __global__ void erosion_step_kernel(
     float maxDigPerDrop = 0.0005f; 
 
     if (sediment < capacity) {
-        // Растворяем грунт (Эрозия)
+        // Dissolve soil (erosion)
         float amount = min((capacity - sediment) * dissolveRate * dt, h);
         amount = min(amount, maxDigPerDrop); 
         height_change = -amount; 
         sediment += amount;
     } else {
-        // Уронить грунт (Осаждение)
+        // Drop soil (deposition)
         float amount = (sediment - capacity) * depositionRate * dt;
         
-        // [ФИКС 3]: Форсированный сброс осадка в ямах.
-        // Если мы в яме, отдаем ВЕСЬ грунт ландшафту, чтобы залечить дыру.
+        // [FIX 3]: Forced sediment release in pits.
+        // If we're in a pit, give ALL the sediment back to the terrain to heal the hole.
         if (len < 0.05f) {
             amount = sediment; 
         }
         
-        // Разрешаем намывать породу (осаждать) быстрее, чем копать, 
-        // чтобы ямы эффективно "заиливались".
+        // Allow depositing material faster than digging,
+        // so pits silt up effectively.
         amount = min(amount, maxDigPerDrop * 5.0f); 
         height_change = amount;  
         sediment -= amount;
     }
 
-    // 1. Находим точные координаты на сетке в пикселях (float)
+    // 1. Compute the exact grid coordinates in pixels (float)
     float px_float = u * mapWidth;
     float py_float = v * mapHeight;
 
-    // 2. Находим индексы базового (верхнего левого) пикселя ячейки
+    // 2. Compute the base (top-left) pixel indices of the cell
     int px_int = (int)floorf(px_float);
     int py_int = (int)floorf(py_float);
 
-    // 3. Находим дробную часть (те самые nodeX и nodeY со скриншота)
+    // 3. Compute the fractional part (the nodeX and nodeY from the screenshot)
     float fx = px_float - px_int;
     float fy = py_float - py_int;
 
-    // 4. Защита от выхода за границы карты для всех 4 соседей
+    // 4. Guard all 4 neighbors against map-boundary overruns
     int px0 = max(0, min(px_int, (int)mapWidth - 1));
     int py0 = max(0, min(py_int, (int)mapHeight - 1));
     int px1 = max(0, min(px_int + 1, (int)mapWidth - 1));
     int py1 = max(0, min(py_int + 1, (int)mapHeight - 1));
 
-    // 5. Вычисляем билинейные веса
-    float w00 = (1.0f - fx) * (1.0f - fy); // Верхний левый
-    float w10 = fx * (1.0f - fy);          // Верхний правый
-    float w01 = (1.0f - fx) * fy;          // Нижний левый
-    float w11 = fx * fy;                   // Нижний правый
+    // 5. Compute the bilinear weights
+    float w00 = (1.0f - fx) * (1.0f - fy); // Top-left
+    float w10 = fx * (1.0f - fy);          // Top-right
+    float w01 = (1.0f - fx) * fy;          // Bottom-left
+    float w11 = fx * fy;                   // Bottom-right
 
-    // 6. Атомарно распределяем дельту (и эрозию, и осадок) по 4 пикселям!
+    // 6. Atomically distribute the delta (both erosion and sediment) across the 4 pixels!
     atomicAdd(&heightmapDeltas[py0 * mapWidth + px0], height_change * w00);
     atomicAdd(&heightmapDeltas[py0 * mapWidth + px1], height_change * w10);
     atomicAdd(&heightmapDeltas[py1 * mapWidth + px0], height_change * w01);
     atomicAdd(&heightmapDeltas[py1 * mapWidth + px1], height_change * w11);
 
-    // Финализация
+    // Finalization
     pos.w = max(pos.w - evaporationRate * dt, 0.0f);
     vel.x = dirX; vel.z = dirZ; vel.w = sediment;
 
@@ -170,7 +170,7 @@ extern "C" __global__ void erosion_step_kernel(
     velocities[tid] = vel;
 }
 
-// ЯДРО 2: Применение СГЛАЖЕННЫХ дельт к поверхности
+// KERNEL 2: Applying the SMOOTHED deltas to the surface
 extern "C" __global__ void apply_erosion_deltas_kernel(
     cudaSurfaceObject_t heightmapSurf,
     float* heightmapDeltas,
@@ -181,18 +181,18 @@ extern "C" __global__ void apply_erosion_deltas_kernel(
 
     if (x >= mapWidth || y >= mapHeight) return;
 
-    // --- СГЛАЖИВАНИЕ ДЕЛЬТ (3x3 Gaussian-подобный фильтр) ---
+    // --- DELTA SMOOTHING (3x3 Gaussian-like filter) ---
     float smoothedDelta = 0.0f;
     float weightSum = 0.0f;
 
-    // Веса для 3x3 фильтра: Центр = 4, Края = 2, Углы = 1
+    // 3x3 filter weights: center = 4, edges = 2, corners = 1
     const float weights[3][3] = {
         {1.0f, 2.0f, 1.0f},
         {2.0f, 4.0f, 2.0f},
         {1.0f, 2.0f, 1.0f}
     };
 
-    // Собираем дельты с соседей (с защитой от выхода за границы карты)
+    // Gather deltas from the neighbors (guarded against map-boundary overruns)
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             int nx = max(0, min((int)x + dx, (int)mapWidth - 1));
@@ -204,21 +204,21 @@ extern "C" __global__ void apply_erosion_deltas_kernel(
         }
     }
     
-    // Нормализуем дельту
+    // Normalize the delta
     smoothedDelta /= weightSum;
 
-    // Если в этом пикселе (или у соседей) были изменения
+    // If this pixel (or its neighbors) had changes
     if (abs(smoothedDelta) > 0.000001f) {
         
-        // Лимит всё еще нужен для экстремальных случаев, но теперь его можно сделать мягче!
-        // 0.01f - это ~3 метра за кадр
+        // The limit is still needed for extreme cases, but it can be softer now!
+        // 0.01f is roughly 3 meters per frame
         float maxDeltaPerFrame = 0.01f; 
         smoothedDelta = max(min(smoothedDelta, maxDeltaPerFrame), -maxDeltaPerFrame);
 
         float h;
         surf2Dread(&h, heightmapSurf, x * sizeof(float), y);
         
-        h = max(h + smoothedDelta, 0.0f); // Защита от копания ниже нуля
+        h = max(h + smoothedDelta, 0.0f); // Guard against digging below zero
         
         surf2Dwrite(h, heightmapSurf, x * sizeof(float), y);
     }

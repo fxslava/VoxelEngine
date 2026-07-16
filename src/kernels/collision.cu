@@ -1,7 +1,7 @@
 ﻿#include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 
-// Вспомогательная функция для нормализации 3D вектора
+// Helper for normalizing a 3D vector
 __device__ float3 normalize_vec(float3 v) {
     float len = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
     if (len > 1e-6f) {
@@ -28,7 +28,7 @@ extern "C" __global__ void collide_heightmap_kernel(
 
     float4 pos = positions[tid];
     
-    // Игнорируем мертвые частицы
+    // Ignore dead particles
     if (pos.w <= 0.0f) return;
 
     // 1. AABB Check
@@ -38,66 +38,66 @@ extern "C" __global__ void collide_heightmap_kernel(
         return; 
     }
 
-    // 2. Переводим X, Z в текстурные UV [0.0, 1.0]
+    // 2. Convert X, Z into texture UVs [0.0, 1.0]
     float u = (pos.x - aabbMin.x) / (aabbMax.x - aabbMin.x);
     float v = (pos.z - aabbMin.z) / (aabbMax.z - aabbMin.z);
 
-    // ВАЖНО: Используем tex2DLod для выборки из Compute Shader
+    // IMPORTANT: use tex2DLod for sampling from a compute context
     float h = tex2DLod<float>(heightmap, u, v, 0.0f);
     float terrainScaleY = aabbMax.y - aabbMin.y;
     float terrainY = aabbMin.y + (h * terrainScaleY);
 
-    // 4. Проверяем столкновение
+    // 4. Collision check
     if (pos.y <= terrainY) {
         float4 vel = velocities[tid];
 
-        // --- ВЫЧИСЛЕНИЕ НОРМАЛИ (Finite Differences) ---
-        float eps = 0.001f; // Смещение для сэмплинга соседей
+        // --- NORMAL COMPUTATION (Finite Differences) ---
+        float eps = 0.001f; // Offset for sampling the neighbors
         
         float hL = tex2DLod<float>(heightmap, u - eps, v, 0.0f);
         float hR = tex2DLod<float>(heightmap, u + eps, v, 0.0f);
         float hD = tex2DLod<float>(heightmap, u, v - eps, 0.0f);
         float hU = tex2DLod<float>(heightmap, u, v + eps, 0.0f);
 
-        // Градиент высоты (производные по X и Z с учетом мирового масштаба)
+        // Height gradient (X and Z derivatives, accounting for world scale)
         float dHdx = ((hR - hL) / (2.0f * eps)) * terrainScaleY / (aabbMax.x - aabbMin.x);
         float dHdz = ((hU - hD) / (2.0f * eps)) * terrainScaleY / (aabbMax.z - aabbMin.z);
 
-        // Вектор нормали: N = (-dHdx, 1.0, -dHdz)
+        // Normal vector: N = (-dHdx, 1.0, -dHdz)
         float3 normal = make_float3(-dHdx, 1.0f, -dHdz);
         normal = normalize_vec(normal);
         // ------------------------------------------------
 
-        // --- ПЕРЕНАПРАВЛЕНИЕ СКОРОСТИ (Sliding / Deflection) ---
+        // --- VELOCITY REDIRECTION (Sliding / Deflection) ---
         float3 vel3 = make_float3(vel.x, vel.y, vel.z);
         
-        // Находим проекцию скорости на нормаль (dot product)
+        // Project the velocity onto the normal (dot product)
         float dotVN = vel3.x * normal.x + vel3.y * normal.y + vel3.z * normal.z;
 
-        // Если частица летит "внутрь" склона
+        // If the particle is flying "into" the slope
         if (dotVN < 0.0f) {
-            // 1. Вычитаем из скорости ту часть, что направлена прямо в землю.
-            // Остается только касательная скорость (вдоль склона)
+            // 1. Subtract the velocity component pointing straight into the ground.
+            // Only the tangential velocity (along the slope) remains
             vel3.x -= normal.x * dotVN;
             vel3.y -= normal.y * dotVN;
             vel3.z -= normal.z * dotVN;
 
-            // 2. Добавляем отскок от нормали (если bounce > 0)
+            // 2. Add a bounce off the normal (if bounce > 0)
             vel3.x -= normal.x * dotVN * bounce;
             vel3.y -= normal.y * dotVN * bounce;
             vel3.z -= normal.z * dotVN * bounce;
 
-            // 3. Применяем силу трения к итоговой скорости
+            // 3. Apply friction to the resulting velocity
             vel.x = vel3.x * friction;
             vel.y = vel3.y * friction;
             vel.z = vel3.z * friction;
         }
         // ------------------------------------------------
 
-        // Выталкиваем частицу на поверхность, чтобы не застряла
+        // Push the particle up to the surface so it doesn't get stuck
         pos.y = terrainY + 0.05f;
 
-        // Записываем обратно In-Place
+        // Write back in-place
         positions[tid] = pos;
         velocities[tid] = vel;
     }

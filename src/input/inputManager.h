@@ -5,35 +5,35 @@ namespace input {
 
     class InputManager {
     private:
-        // Массивы для состояний клавиш (256 виртуальных кодов Win32)
+        // Arrays for key states (256 Win32 virtual key codes)
         bool currentKeys[256] = { false };
         bool previousKeys[256] = { false };
 
-        // Состояние мыши
+        // Mouse state
         float mouseX = 0.0f;
         float mouseY = 0.0f;
         float mouseDeltaX = 0.0f;
         float mouseDeltaY = 0.0f;
-        bool firstMouseInput = true; // Чтобы камера не дергалась при первом клике
+        bool firstMouseInput = true; // Prevents the camera from jerking on the first click
 
         bool rightMouseDown = false;
 
     public:
         void initialize() {}
 
-        // Вызывать в начале каждого кадра (до обработки оконных сообщений)
+        // Call at the start of every frame (before window message processing)
         void update() {
-            // Сохраняем старые нажатия, чтобы ловить клики (одиночные нажатия)
+            // Save the previous key states so we can detect clicks (single presses)
             for (int i = 0; i < 256; ++i) {
                 previousKeys[i] = currentKeys[i];
             }
             
-            // Сбрасываем дельту мыши каждый кадр!
+            // Reset the mouse delta every frame!
             mouseDeltaX = 0.0f;
             mouseDeltaY = 0.0f;
         }
 
-        // Вызывать из WindowProc (или где у тебя обрабатывается цикл сообщений)
+        // Call from WindowProc (or wherever the message loop is handled)
         void processMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             switch (message) {
                 case WM_KEYDOWN:
@@ -64,7 +64,7 @@ namespace input {
                         firstMouseInput = false;
                     }
 
-                    // Считаем сдвиг только если зажата правая кнопка (удобно для дебага с ImGui)
+                    // Only accumulate the delta while the right button is held (convenient for debugging with ImGui)
                     if (rightMouseDown) {
                         mouseDeltaX = newX - mouseX;
                         mouseDeltaY = newY - mouseY;
@@ -77,15 +77,15 @@ namespace input {
             }
         }
 
-        // --- Удобные геттеры для Gameplay кода ---
+        // --- Convenience getters for gameplay code ---
 
-        // Зажата ли кнопка (для движения WASD)
+        // Is the key held down (for WASD movement)
         bool isKeyDown(int vkCode) const {
             if (vkCode < 0 || vkCode >= 256) return false;
             return currentKeys[vkCode];
         }
 
-        // Была ли нажата именно в этот кадр (для одиночных действий, типа Прыжок)
+        // Was it pressed this exact frame (for one-shot actions like Jump)
         bool isKeyPressed(int vkCode) const {
             if (vkCode < 0 || vkCode >= 256) return false;
             return currentKeys[vkCode] && !previousKeys[vkCode];

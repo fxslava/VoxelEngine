@@ -13,7 +13,7 @@ namespace compute {
     // ── CudaParticlePool ───────────────────────────────────────────────────────
 
     bool CudaParticlePool::initialize(CudaManager* /*cuda*/, uint32_t maxTotalParticles) {
-        // 72 байт/частицу (4×float4 ping-pong + 2×uint32 scratch) + CUB overhead на слайс
+        // 72 bytes/particle (4×float4 ping-pong + 2×uint32 scratch) + CUB overhead per slice
         m_capacity = (size_t)maxTotalParticles * 72 + CUB_TEMP_RESERVE * 16;
         CUresult res = cuMemAlloc(&m_pool, m_capacity);
         if (res != CUDA_SUCCESS) {
@@ -41,7 +41,7 @@ namespace compute {
 
         if (m_head + total > m_capacity) {
             LOG_ERROR("CudaParticlePool: out of memory for {} particles", count);
-            return slice; // slice.positions[0] == 0 — признак ошибки
+            return slice; // slice.positions[0] == 0 signals failure
         }
 
         CUdeviceptr base = m_pool + m_head;
@@ -104,9 +104,9 @@ namespace compute {
             return false;
         }
 
-        // Создаём объект заранее, чтобы getVoxelRenderer() вернул валидный указатель
-        // до вызова initializeSvoRenderer() — это позволяет передать его в
-        // renderer.initializePipelines() до фактической инициализации DX12-ресурсов.
+        // Create the object up front so getVoxelRenderer() returns a valid pointer
+        // before initializeSvoRenderer() is called — this lets us pass it into
+        // renderer.initializePipelines() before the DX12 resources are actually initialized.
         m_voxelRenderer = std::make_unique<render::VoxelRenderManager>();
 
         return true;
@@ -121,14 +121,14 @@ namespace compute {
             return false;
         }
 
-        // [NEW] 1. Сначала инициализируем глобальный MeshBuilder
+        // [NEW] 1. Initialize the global MeshBuilder first
         m_meshBuilder = std::make_unique<svo::MeshBuilder>();
         if (!m_meshBuilder->initialize(m_cuda, maxShellVoxels / 256)) {
             LOG_ERROR("SimulationEngine: MeshBuilder init failed");
             return false;
         }
 
-        // [NEW] 2. Передаем указатель на MeshBuilder в VoxelRenderManager
+        // [NEW] 2. Pass the MeshBuilder pointer into VoxelRenderManager
         if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(), m_meshBuilder.get(), rtManager, maxTiles, maxShellVoxels)) {
             LOG_ERROR("SimulationEngine: VoxelRenderManager init failed");
             return false;
@@ -193,7 +193,7 @@ namespace compute {
             m_activeGraphs[id]->destroy();
             m_activeGraphs[id].reset();
             m_freeGraphIds.push_back(id);
-            // Caller возвращает слайс через particlePool.free(simComp.data.particles)
+            // The caller returns the slice via particlePool.free(simComp.data.particles)
         }
     }
 
@@ -218,16 +218,16 @@ namespace compute {
 
         CUstream stream = m_cuda->getMainStream();
 
-        // 1. Ждём, пока DX12 освободит буферы (асинхронно на GPU)
+        // 1. Wait until DX12 releases the buffers (asynchronously on the GPU)
         if (m_sharedFence && waitValue > 0) {
             CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
             waitParams.params.fence.value = waitValue;
             cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, stream);
-            // Extraction пишет в DX12-shared буферы на async-стриме — он тоже обязан ждать DX12.
+            // Extraction writes into DX12-shared buffers on the async stream — it must wait for DX12 too.
             cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, m_cuda->getAsyncStream());
         }
 
-        // 2. Итерация по всем системам частиц (ECS)
+        // 2. Iterate over all particle systems (ECS)
         auto view = registry.view<scene::LagrangianSimulationComponent>();
         for (auto entity : view) {
             auto& simComp = view.get<scene::LagrangianSimulationComponent>(entity);
@@ -240,21 +240,21 @@ namespace compute {
                 graph->bake(dt);
                 simComp.isGraphBaked = true;
             } else {
-                // Горячее обновление параметров (без перезапекания)
+                // Hot parameter update (no re-baking)
                 graph->updateRuntimeParams(dt);
             }
 
             graph->launch(stream);
         }
 
-        // LOD-выборка строго от активной главной камеры: extraction с дефолтной
-        // камерой (позиция 0,0,0) отсекал бы геометрию по неверным дистанциям.
-        // Нет камеры — сохраняем данные прошлого кадра, ничего не перезаписываем.
+        // LOD selection strictly from the active main camera: extraction with a default
+        // camera (position 0,0,0) would cull geometry against wrong distances.
+        // No camera — keep the previous frame's data, overwrite nothing.
         if (g_voxelRendererEnabled.asBool() && m_voxelRenderer && hasMainCamera) {
             CUstream extractStream = m_cuda->getAsyncStream();
 
-            // Мост main → async: sim-графы выше пишут воксельные пулы на main stream,
-            // extraction читает их на async stream — упорядочиваем чтение после записи.
+            // Bridge main → async: the sim graphs above write the voxel pools on the main stream,
+            // extraction reads them on the async stream — order the read after the write.
             if (m_simDoneEvent) {
                 cuEventRecord(m_simDoneEvent, stream);
                 cuStreamWaitEvent(extractStream, m_simDoneEvent, 0);
@@ -262,15 +262,15 @@ namespace compute {
 
             m_voxelRenderer->extractRenderData(mainCamera.cam, extractStream);
 
-            // Мост async → main: сигнал DX12-фенса (ниже, на main stream) не должен
-            // уйти раньше, чем extraction допишет DX12-shared буферы.
+            // Bridge async → main: the DX12 fence signal (below, on the main stream) must not
+            // fire before extraction finishes writing the DX12-shared buffers.
             if (m_extractDoneEvent) {
                 cuEventRecord(m_extractDoneEvent, extractStream);
                 cuStreamWaitEvent(stream, m_extractDoneEvent, 0);
             }
         }
 
-        // 3. Сигнализируем DX12, что буферы свободны
+        // 3. Signal DX12 that the buffers are free
         if (m_sharedFence && signalValue > 0) {
             CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sigParams = {};
             sigParams.params.fence.value = signalValue;

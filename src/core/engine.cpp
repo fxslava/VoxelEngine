@@ -29,19 +29,19 @@ namespace core {
         currentSettings.frameCount = 2;
         currentSettings.fullscreen = false;
         
-        // 1. Поднимаем "Железо" (Device, Command Lists, SwapChain)
+        // 1. Bring up the "hardware" (Device, Command Lists, SwapChain)
         renderer.initialize(mainWindow.getHandle(), currentSettings);
 
-        // 1.5 Поднимаем CUDA
+        // 1.5 Bring up CUDA
         LOG_INFO("Attempting to initialize CUDA...");
         if (cuda.initialize()) {
             LOG_INFO("CUDA is ready for DX12 Interop!");
             
-            // [NEW] Поднимаем симуляцию, если CUDA доступна
+            // [NEW] Bring up the simulation if CUDA is available
             if (simEngine.initialize(&cuda)) {
                 LOG_WARN("Simulation Engine Initialized!");
                 
-                // Передаем Handle от DX12 в CUDA
+                // Pass the DX12 handle over to CUDA
                 HANDLE fenceHandle = renderer.getDevice()->getSimFenceHandle();
                 simEngine.registerSyncFence(fenceHandle);
             }
@@ -51,10 +51,10 @@ namespace core {
 
         mainWindow.setRenderer(&renderer);
         
-        // 2. Поднимаем Asset Manager (он получает готовый Device!)
+        // 2. Bring up the Asset Manager (it receives the ready Device!)
         assetManager.initialize(renderer.getDevice(), renderer.getStager(), 0);
 
-        // 3. Инициализируем SVO-хранилище (CUDA-only, до создания пайплайнов)
+        // 3. Initialize the SVO storage (CUDA-only, before pipeline creation)
         compute::svo::SvoWorldConfig worldConfig;
         worldConfig.gridX = 128;
         worldConfig.gridY = 20;
@@ -63,18 +63,18 @@ namespace core {
         worldConfig.worldMax = DirectX::XMFLOAT3(1000.0f, 250.0f, 1000.0f);
         simEngine.initializeSvo(worldConfig);
 
-        // 4. Поднимаем шейдеры и пайплайны (передаём VoxelRenderManager* до его DX12-инита)
+        // 4. Bring up shaders and pipelines (pass VoxelRenderManager* before its DX12 init)
         renderer.initializePipelines(&assetManager, simEngine.getVoxelRenderer());
 
-        // 5. Инициализируем DX12-часть VoxelRenderManager (после создания пайплайнов)
+        // 5. Initialize the DX12 part of VoxelRenderManager (after the pipelines are created)
         simEngine.initializeSvoRenderer(renderer.getDevice(), renderer.getRtManager());
 
-        // 6. Собираем системные ассеты (текстура-заглушка и т.д.)
+        // 6. Build the system assets (fallback texture, etc.)
         SystemAssetFactory::buildFallbacks(renderer.getDevice(), renderer.getStager(), &assetManager);
         auto fallbackHandle = assetManager.getAsset("sys://textures/fallback");
         assetManager.setFallbackTextureIndex(fallbackHandle->textureIndex.load());
 
-        // 7. Заполняем контекст
+        // 7. Fill in the context
         context.device = renderer.getDevice();
         context.renderer = &renderer;
         context.pipeline = renderer.getPipelineManager();
@@ -96,14 +96,14 @@ namespace core {
 
         debugUI.initialize(&context);
 
-        // 8. Регистрируем шаблон материала
+        // 8. Register the material template
         rhi::ShaderDesc psDesc = { core::getAssetFullPath(L"shaders/pbr.hlsl"), L"PSMain", L"ps_6_2", {} };
         const auto* reflector = context.pipeline->getShaderReflector(psDesc);
         if (reflector) {
             materialManager.registerTemplate("StandardPBR", reflector->getMaterialProperties(), reflector->getMaterialBufferSize());
         }
 
-        // 7. Запускаем сцену
+        // 7. Start the scene
         currentScene = std::make_unique<TestScene>();
         currentScene->init(&context);
         
@@ -115,19 +115,19 @@ namespace core {
 
         renderer.getDevice()->setVsync(newSettings.vsync);
 
-        // 1. Если изменилось разрешение рендера — командуем рендереру перестроить конвейер
+        // 1. If the render resolution changed — tell the renderer to rebuild the pipeline
         if (currentSettings.renderWidth != newSettings.renderWidth || 
             currentSettings.renderHeight != newSettings.renderHeight) {
             
             renderer.setRenderResolution(newSettings.renderWidth, newSettings.renderHeight);
         }
 
-        // 2. Оконный / Полноэкранный режим
+        // 2. Windowed / fullscreen mode
         if (currentSettings.fullscreen != newSettings.fullscreen) {
             mainWindow.setFullscreen(newSettings.fullscreen);
         }
 
-        // 3. Ресайз окна (Только если мы НЕ в Borderless Fullscreen)
+        // 3. Window resize (only when NOT in borderless fullscreen)
         if (!newSettings.fullscreen && 
            (actualDeviceSettings.width != newSettings.width || actualDeviceSettings.height != newSettings.height)) {
             
@@ -151,11 +151,11 @@ namespace core {
             context.executeCommands();
 
             if (mainWindow.getIsMinimized() || mainWindow.getIsResizing()) {
-                Sleep(10); // Отдаем процессорное время ОС
+                Sleep(10); // Yield CPU time to the OS
                 continue;
             }
 
-            // [NEW] Вычисляем реальный dt
+            // [NEW] Compute the real dt
             auto currentTime = std::chrono::high_resolution_clock::now();
             float dt = std::chrono::duration<float, std::chrono::seconds::period>(currentTime - lastTime).count();
             lastTime = currentTime;
@@ -168,22 +168,22 @@ namespace core {
             if (inputManager.isKeyPressed(VK_F5)) debugUI.toggle();
 
             // ==========================================
-            // ЗАПУСК СИМУЛЯЦИИ И РЕНДЕРА (GPU Ping-Pong)
+            // SIMULATION & RENDER KICKOFF (GPU Ping-Pong)
             // ==========================================
             
-            // 1. Значения для CUDA
-            uint64_t waitDX12 = currentSimFenceValue;     // Ждем, пока DX12 отрисует прошлый кадр
-            uint64_t signalCUDA = currentSimFenceValue + 1; // Сигналим, что симуляция завершена
+            // 1. Values for CUDA
+            uint64_t waitDX12 = currentSimFenceValue;     // Wait until DX12 has drawn the previous frame
+            uint64_t signalCUDA = currentSimFenceValue + 1; // Signal that the simulation is complete
 
             if (cuda.isAvailable()) {
                 simEngine.update(currentScene->getRegistry(), dt, waitDX12, signalCUDA);
             } else {
-                // Если CUDA нет, просто "прокидываем" сигнал, чтобы рендер не завис
+                // If CUDA is absent, just pass the signal through so the renderer doesn't stall
                 signalCUDA = waitDX12; 
             }
 
-            // 2. Значения для DX12
-            uint64_t signalDX12 = signalCUDA + 1; // Сигналим, что рендер завершен
+            // 2. Values for DX12
+            uint64_t signalDX12 = signalCUDA + 1; // Signal that rendering is complete
 
             renderer.beginFrame();
             debugUI.draw();
@@ -208,7 +208,7 @@ namespace core {
                 }
             }
 
-            // Продвигаем глобальный счетчик для следующего кадра
+            // Advance the global counter for the next frame
             currentSimFenceValue = signalDX12;
 
             inputManager.update();

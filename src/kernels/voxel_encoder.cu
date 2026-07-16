@@ -7,15 +7,15 @@
 // ===========================================================================
 extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
     const uint8_t* in_densities,
-    uint16_t* out_temp_seeds,       // Выходной буфер сидов (страйд 1024)
-    unsigned int* out_seed_counts,  // Количество найденных сидов на чанк
+    uint16_t* out_temp_seeds,       // Output seed buffer (stride 1024)
+    unsigned int* out_seed_counts,  // Number of seeds found per chunk
     unsigned int chunkCount)
 {
     unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
     
-    // Динамическая Shared-память ровно на 64 KB (32768 элементов uint16_t)
-    // Хранит текущие минимальные метки сегментов
+    // Dynamic shared memory of exactly 64 KB (32768 uint16_t elements)
+    // Holds the current minimum segment labels
     extern __shared__ uint16_t smem_labels_flat[]; 
     
     __shared__ unsigned int smem_seed_count;
@@ -30,7 +30,7 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
     
     int chunk_base_1d = chunkIdx * 32768;
     
-    // --- 1. ЗАГРУЗКА ГЕОМЕТРИИ И ПЕРВИЧНЫХ МЕТОК ---
+    // --- 1. LOAD GEOMETRY AND INITIAL LABELS ---
     uint32_t reg_geometry[4] = {0};
     
     for (int t = 0; t < 4; ++t) {
@@ -43,10 +43,10 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
             int flat_idx = cy * 1024 + cx * 32 + z;
             if (in_densities[base_idx + z] > 0) {
                 geom |= (1u << z);
-                // Стартовая метка — это собственный 1D-индекс вокселя
+                // The starting label is the voxel's own 1D index
                 smem_labels_flat[flat_idx] = (uint16_t)flat_idx;
             } else {
-                // Пустой воздух помечаем как 0xFFFF
+                // Mark empty air as 0xFFFF
                 smem_labels_flat[flat_idx] = 0xFFFF; 
             }
         }
@@ -54,14 +54,14 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
     }
     __syncthreads();
     
-    // --- 2. ФИКСИРОВАННЫЙ ЦИКЛ CCL НА 32 ИТЕРАЦИИ (GATHER) ---
+    // --- 2. FIXED 32-ITERATION CCL LOOP (GATHER) ---
     #pragma unroll 4
     for (int iter = 0; iter < 32; ++iter) {
         int my_changed = 0;
         
         for (int t = 0; t < 4; ++t) {
             uint32_t geom = reg_geometry[t];
-            if (!geom) continue; // Пропускаем абсолютно пустые вертикали
+            if (!geom) continue; // Skip completely empty verticals
             
             int cx = tx + TILE_X[t];
             int cy = ty + TILE_Y[t];
@@ -75,11 +75,11 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
                 uint16_t curr_label = smem_labels_flat[flat_idx];
                 uint16_t min_label = curr_label;
                 
-                // Проверяем соседей по Z (сверху и снизу)
+                // Check the Z neighbors (above and below)
                 if (z > 0  && (geom & (1u << (z - 1)))) min_label = min(min_label, smem_labels_flat[flat_idx - 1]);
                 if (z < 31 && (geom & (1u << (z + 1)))) min_label = min(min_label, smem_labels_flat[flat_idx + 1]);
                 
-                // Проверяем соседей по X (шаг адресации 32). Трюк: если метка != 0xFFFF, значит там есть сосед!
+                // Check the X neighbors (addressing stride 32). Trick: if the label != 0xFFFF, a neighbor exists there!
                 if (cx > 0) {
                     uint16_t n_label = smem_labels_flat[flat_idx - 32];
                     if (n_label != 0xFFFF) min_label = min(min_label, n_label);
@@ -89,7 +89,7 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
                     if (n_label != 0xFFFF) min_label = min(min_label, n_label);
                 }
                 
-                // Проверяем соседей по Y (шаг адресации 1024)
+                // Check the Y neighbors (addressing stride 1024)
                 if (cy > 0) {
                     uint16_t n_label = smem_labels_flat[flat_idx - 1024];
                     if (n_label != 0xFFFF) min_label = min(min_label, n_label);
@@ -99,7 +99,7 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
                     if (n_label != 0xFFFF) min_label = min(min_label, n_label);
                 }
                 
-                // Обновляем свой воксель, если нашли метку меньше
+                // Update our voxel if a smaller label was found
                 if (min_label < curr_label) {
                     smem_labels_flat[flat_idx] = min_label;
                     my_changed = 1;
@@ -108,13 +108,13 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
         }
         __syncthreads();
         
-        // Бесплатная оптимизация: если вся волна сошлась раньше 32 итераций — выходим
+        // Free optimization: if the whole wave converged before 32 iterations — exit
         if (__syncthreads_count(my_changed) == 0) {
             break; 
         }
     }
     
-    // --- 3. ИЗВЛЕЧЕНИЕ СИДОВ (Корни сегментов) ---
+    // --- 3. SEED EXTRACTION (segment roots) ---
     int seed_out_base = chunkIdx * 1024;
     
     for (int t = 0; t < 4; ++t) {
@@ -131,7 +131,7 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
             
             uint16_t my_1d_id = (uint16_t)(z + cx * 32 + cy * 1024);
             
-            // Если после всех итераций моя метка осталась равна моему ID — я корень сегмента!
+            // If my label still equals my ID after all iterations — I am a segment root!
             if (smem_labels_flat[my_1d_id] == my_1d_id) {
                 unsigned int s_idx = atomicAdd(&smem_seed_count, 1);
                 if (s_idx < 1024) {
@@ -421,7 +421,7 @@ extern "C" __global__ void compute_chunk_sizes_kernel(
 }
 
 // ===========================================================================
-// OPTIMIZED PACKER (O(1) per block) - ОБНОВЛЕН ДЛЯ РАЗДЕЛЬНОЙ ЗАПИСИ
+// OPTIMIZED PACKER (O(1) per block) - UPDATED FOR SPLIT WRITES
 // ===========================================================================
 extern "C" __global__ void pack_bitstream_kernel_optimized(
     uint8_t* out_bitstream,
@@ -449,7 +449,7 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         header[0] = chunkCount;
         
         uint32_t total_elements = in_global_offsets[chunkCount]; 
-        // Итоговый размер в байтах остается тем же (total_elements * 2 байта)
+        // The final size in bytes stays the same (total_elements * 2 bytes)
         header[1] = headerSize + tocSize + (total_elements * sizeof(uint16_t));
     }
 
@@ -460,7 +460,7 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         toc_ptr[2] = 0;        
         
         uint32_t data_words_start = (headerSize + tocSize) / 2;
-        toc_ptr[3] = (data_words_start + global_offset) * 2; // Смещение в байтах
+        toc_ptr[3] = (data_words_start + global_offset) * 2; // Offset in bytes
         
         uint16_t* toc_counts = (uint16_t*)(&toc_ptr[4]);
         toc_counts[0] = s_count;
@@ -469,10 +469,10 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
 
     __syncthreads(); 
 
-    // Базовый адрес данных текущего чанка в байтах
+    // Base address of the current chunk's data, in bytes
     uint8_t* chunk_base = out_bitstream + headerSize + tocSize + (global_offset * 2);
     
-    // Раскладываем указатели на 3 непрерывные секции
+    // Lay out pointers to the 3 contiguous sections
     uint16_t* final_seeds    = (uint16_t*)chunk_base;
     uint8_t* final_masks    = chunk_base + (s_count * 2);
     uint8_t* final_densities = final_masks + p_count;
@@ -482,7 +482,7 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         final_seeds[i] = in_seeds[s_offset + i];
     }
     
-    // Читаем из временного 16-битного буфера и раскладываем по 8-битным массивам
+    // Read from the temporary 16-bit buffer and distribute into the 8-bit arrays
     uint32_t p_src_base = chunkIdx * 32768;
     for (int i = tid; i < p_count; i += blockDim.x) {
         uint16_t temp_payload = in_temp_payloads[p_src_base + i];
@@ -510,7 +510,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     const int TILE_X[4] = {0, 16,  0, 16};
     const int TILE_Y[4] = {0,  0, 16, 16};
 
-    // SMEM с паддингом 33 для защиты от конфликтов банков
+    // SMEM with padding of 33 to guard against bank conflicts
     __shared__ uint32_t smem_wave_in[32][33];  
     __shared__ uint32_t smem_wave_out[32][33]; 
     __shared__ uint32_t smem_warp_sums[32]; 
@@ -536,13 +536,13 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
 
     if (seed_count == 0 && payload_count == 0) return;
 
-    // Сохраняем раздельные указатели на непрерывные массивы из нашей первой доработки
+    // Keep the split pointers to the contiguous arrays from our first rework
     const uint8_t* chunk_base = in_bitstream + data_offset_bytes;
     const uint16_t* seeds     = (const uint16_t*)chunk_base;
     const uint8_t* masks      = chunk_base + (seed_count * 2);
     const uint8_t* densities  = masks + payload_count;
 
-    // --- 1. ЗАГРУЗКА СИДОВ ---
+    // --- 1. SEED LOADING ---
     for (int i = tid; i < seed_count; i += 256) {
         uint16_t s = seeds[i];
         int sz = s % 32;          
@@ -563,10 +563,10 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     int active_wave = 1;
     int chunk_base_1d = chunkIdx * 32768;
 
-    // --- 2. ГЛАВНЫЙ ЦИКЛ ВОССТАНОВЛЕНИЯ ---
+    // --- 2. MAIN RECONSTRUCTION LOOP ---
     while (active_wave > 0) 
     {
-        // === ПАСС 1: Оптимизированная префиксная сумма ===
+        // === PASS 1: Optimized prefix sum ===
         int my_payload_count = 0;
         for (int t = 0; t < 4; ++t) {
             my_payload_count += __popc(reg_wave_in[t]);
@@ -583,7 +583,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
         if (lane_id == 31) smem_warp_sums[warp_id] = warp_sum;
         __syncthreads();
 
-        // ОПТИМИЗАЦИЯ РЕДУКЦИЮ: Читаем из SMEM один раз в регистр warp_base
+        // REDUCTION OPTIMIZATION: read from SMEM once into the warp_base register
         if (warp_id == 0) {
             int warp_base = (lane_id < 8) ? smem_warp_sums[lane_id] : 0;
             int w_sum = warp_base;
@@ -594,7 +594,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
                 if (lane_id >= offset) w_sum += n;
             }
             if (lane_id < 8) {
-                smem_warp_sums[lane_id] = w_sum - warp_base; // Быстрый расчет на регистрах
+                smem_warp_sums[lane_id] = w_sum - warp_base; // Fast register-based computation
                 if (lane_id == 7) smem_block_payload_count = w_sum;
             }
         }
@@ -603,7 +603,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
         int read_warp_offset = smem_warp_sums[warp_id];
         int read_ptr = smem_chunk_head + read_warp_offset + my_warp_offset;
 
-        // === ПАСС 2: SCATTER (Эффективная по L1 рассылка через атомики) ===
+        // === PASS 2: SCATTER (L1-efficient distribution via atomics) ===
         for (int t = 0; t < 4; ++t) {
             uint32_t w = reg_wave_in[t];
             
@@ -615,14 +615,14 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
                     uint32_t z = __ffs(w) - 1;
                     w &= ~(1u << z); 
 
-                    // Читаем из новых раздельных массивов
+                    // Read from the new split arrays
                     uint8_t child_mask = masks[read_ptr];
                     uint8_t density    = densities[read_ptr];
                     read_ptr++;
 
                     out_densities[chunk_base_1d + cy * 1024 + cx * 32 + z] = density;
 
-                    // Локальные атомики прямо в SMEM
+                    // Local atomics straight into SMEM
                     if ((child_mask & (1 << 0)) && cx < 31) atomicOr(&smem_wave_out[cy][cx + 1], 1u << z);
                     if ((child_mask & (1 << 1)) && cx > 0)  atomicOr(&smem_wave_out[cy][cx - 1], 1u << z);
                     if ((child_mask & (1 << 2)) && cy < 31) atomicOr(&smem_wave_out[cy + 1][cx], 1u << z);
@@ -635,7 +635,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
         }
         __syncthreads();
 
-        // === ПАСС 3: ОБНОВЛЕНИЕ ВОЛНЫ ===
+        // === PASS 3: WAVE UPDATE ===
         int my_active = 0;
         for (int t = 0; t < 4; ++t) {
             int cx = tx + TILE_X[t];
@@ -647,7 +647,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
             reg_wave_in[t] = next_w;          
             
             smem_wave_in[cy][cx] = next_w;
-            smem_wave_out[cy][cx] = 0; // Очищаем ячейку для следующего шага
+            smem_wave_out[cy][cx] = 0; // Clear the cell for the next step
             
             if (next_w > 0) my_active = 1;
         }
@@ -664,10 +664,10 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
 // ===========================================================================
 extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
     const uint8_t* in_bitstream,
-    uint8_t* staging_densities_global,  // stride: 32768 байт
-    uint4* staging_tile_masks,          // stride: 256 элементов (4096 байт)
-    uint16_t* staging_tile_offsets,     // stride: 256 элементов (512 байт)
-    uint32_t* out_chunk_density_counts, // Количество плотностей на чанк
+    uint8_t* staging_densities_global,  // stride: 32768 bytes
+    uint4* staging_tile_masks,          // stride: 256 elements (4096 bytes)
+    uint16_t* staging_tile_offsets,     // stride: 256 elements (512 bytes)
+    uint32_t* out_chunk_density_counts, // Density count per chunk
     unsigned int expectedChunkCount)
 {
     unsigned int chunkIdx = blockIdx.x;
@@ -708,7 +708,7 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
 
     if (seed_count == 0 && payload_count == 0) {
         if (tid == 0) out_chunk_density_counts[chunkIdx] = 0;
-        // Заполняем staging нулями для пустого чанка
+        // Fill the staging with zeros for an empty chunk
         staging_tile_masks[chunkIdx * 256 + tid] = make_uint4(0, 0, 0, 0);
         staging_tile_offsets[chunkIdx * 256 + tid] = 0;
         return;
@@ -740,7 +740,7 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
 
     int active_wave = 1;
 
-    // --- ВОЛНОВОЙ ЦИКЛ СА ---
+    // --- CA WAVE LOOP ---
     while (active_wave > 0) {
         int my_payload_count = 0;
         #pragma unroll
@@ -820,7 +820,7 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
         active_wave = __syncthreads_count(my_active > 0);
     }
 
-    // --- РЕДУКЦИЯ ТАЙЛОВ 2x2 ---
+    // --- 2x2 TILE REDUCTION ---
     int tile_x = tid % 16;
     int tile_y = tid / 16;
     int cx0 = tile_x * 2 + 0;
@@ -860,18 +860,18 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
 
     int my_tile_base_offset = smem_warp_sums[warp_id] + my_warp_base_offset;
 
-    // Записываем результаты во временные буферы
+    // Write the results into the temporary buffers
     staging_tile_masks[chunkIdx * 256 + tid]   = make_uint4(m0, m1, m2, m3);
     staging_tile_offsets[chunkIdx * 256 + tid] = (uint16_t)my_tile_base_offset;
 
-    // Последний поток знает общее количество плотностей в чанке
+    // The last thread knows the chunk's total density count
     if (tid == 255) {
         out_chunk_density_counts[chunkIdx] = my_tile_base_offset + my_tile_popc;
     }
 }
 
 // ===========================================================================
-// 2. СЧИТАЕМ ВЫРОВНЕННЫЕ РАЗМЕРЫ ЧАНКОВ (С выравниванием 16 байт!)
+// 2. COMPUTE ALIGNED CHUNK SIZES (16-byte alignment!)
 // ===========================================================================
 extern "C" __global__ void compute_transcoded_chunk_sizes_aligned_kernel(
     const uint32_t* in_density_counts,
@@ -881,16 +881,16 @@ extern "C" __global__ void compute_transcoded_chunk_sizes_aligned_kernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < chunkCount) {
         uint32_t densities_bytes = in_density_counts[i];
-        // 4096 (маски) + 512 (оффсеты) + плотности. Выравниваем итоговый размер до 16 байт:
+        // 4096 (masks) + 512 (offsets) + densities. Align the final size to 16 bytes:
         uint32_t raw_size = 4608 + densities_bytes;
         out_chunk_sizes_bytes[i] = (raw_size + 15) & ~15;
     } else if (i == chunkCount) {
-        out_chunk_sizes_bytes[i] = 0; // Для эксклюзивного скана
+        out_chunk_sizes_bytes[i] = 0; // For the exclusive scan
     }
 }
 
 // ===========================================================================
-// 3. O(1) ПАКОВЩИК В ПЛОТНЫЙ БИТСТРИМ (С ИДЕАЛЬНЫМ GATHER ПЛОТНОСТЕЙ)
+// 3. O(1) PACKER INTO A DENSE BITSTREAM (WITH PERFECT DENSITY GATHER)
 // ===========================================================================
 extern "C" __global__ void pack_transcoded_bitstream_uint4_kernel(
     uint8_t* out_compacted_bitstream,
@@ -907,9 +907,9 @@ extern "C" __global__ void pack_transcoded_bitstream_uint4_kernel(
     uint32_t density_count = in_density_counts[chunkIdx];
     uint32_t my_global_offset = in_global_offsets_bytes[chunkIdx];
 
-    // Гарантируем, что секция данных начнется с адреса, кратного 16 байт
+    // Guarantee the data section starts at a 16-byte-aligned address
     size_t headerSize = 16;
-    size_t tocSize = chunkCount * 20; // 20 байт на TOC запись
+    size_t tocSize = chunkCount * 20; // 20 bytes per TOC entry
     size_t dataSectionStart = (headerSize + tocSize + 15) & ~15;
 
     if (chunkIdx == 0 && tid == 0) {
@@ -924,28 +924,28 @@ extern "C" __global__ void pack_transcoded_bitstream_uint4_kernel(
         toc_ptr[0] = chunkIdx;
         toc_ptr[1] = 0;
         toc_ptr[2] = 0;
-        // Смещение данных чанка относительно начала битстрима
+        // Chunk data offset relative to the start of the bitstream
         toc_ptr[3] = dataSectionStart + my_global_offset; 
-        toc_ptr[4] = density_count; // Сохраняем количество валидных плотностей
+        toc_ptr[4] = density_count; // Store the number of valid densities
     }
     __syncthreads();
 
-    // Базовый адрес идеально выровнен под uint4
+    // The base address is perfectly aligned for uint4
     uint8_t* my_chunk_dest = out_compacted_bitstream + dataSectionStart + my_global_offset;
     
     uint4* dest_masks       = (uint4*)my_chunk_dest;
     uint16_t* dest_offsets  = (uint16_t*)(my_chunk_dest + 4096);
     uint8_t* dest_densities = my_chunk_dest + 4608;
 
-    // Читаем подготовленные маску и смещение для тайла текущего потока
+    // Read the prepared mask and offset for this thread's tile
     uint4 m = staging_tile_masks[chunkIdx * 256 + tid];
     uint16_t my_tile_offset = staging_tile_offsets[chunkIdx * 256 + tid];
 
-    // 1 & 2. Записываем маску и оффсет
+    // 1 & 2. Write the mask and the offset
     dest_masks[tid] = m;
     dest_offsets[tid] = my_tile_offset;
 
-    // 3. ИДЕАЛЬНЫЙ GATHER ПЛОТНОСТЕЙ (Каждый поток собирает свой тайл 2x2)
+    // 3. PERFECT DENSITY GATHER (each thread collects its own 2x2 tile)
     const uint8_t* my_staging_densities = staging_densities_global + (chunkIdx * 32768);
 
     int tile_x = tid % 16;
@@ -971,7 +971,7 @@ extern "C" __global__ void pack_transcoded_bitstream_uint4_kernel(
             uint32_t z = __ffs(mask_copy) - 1;
             mask_copy &= ~(1u << z);
             
-            // Точечно забираем валидную плотность из абсолютной позиции и кладем в плотный стрим
+            // Fetch the valid density from its absolute position and place it into the dense stream
             dest_densities[write_ptr++] = my_staging_densities[staging_base_idx + z];
         }
     }

@@ -1,5 +1,5 @@
 ﻿#pragma once
-#include "compute/svo/svoManager.h" // Нужен для доступа к менеджеру
+#include "compute/svo/svoManager.h" // Needed for access to the manager
 #include "compute/svo/voxelRenderManager.h"
 #include <cuda.h>
 #include <DirectXMath.h>

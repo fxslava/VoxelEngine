@@ -12,16 +12,16 @@ namespace rhi {
         DisplayMode nativeMode{};
 
     public:
-        // Опрашиваем адаптер (видеокарту) и монитор (Output)
+        // Query the adapter (GPU) and the monitor (Output)
         bool queryDisplayModes(IDXGIAdapter1* adapter);
 
-        // Получить список всех режимов (например, для UI меню настроек)
+        // Get the list of all modes (e.g. for a settings menu UI)
         const std::vector<DisplayMode>& getSupportedModes() const { return supportedModes; }
         
-        // Получить родное разрешение монитора
+        // Get the monitor's native resolution
         const DisplayMode& getNativeMode() const { return nativeMode; }
 
-        // Валидация: если настройки кривые, возвращает исправленную и безопасную копию
+        // Validation: if the settings are broken, returns a corrected, safe copy
         graphicsSettings validate(const graphicsSettings& requestedSettings) const;
     };
 }

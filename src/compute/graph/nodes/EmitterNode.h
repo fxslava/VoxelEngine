@@ -9,8 +9,8 @@ class EmitterNode : public iSimNode {
 private:
     CudaManager* m_cuda = nullptr;
 
-    // Параметры эмиттера
-    float    spawnRate       = 1000000.0f; // Частиц в секунду
+    // Emitter parameters
+    float    spawnRate       = 1000000.0f; // Particles per second
     float    fractionalSpawn = 0.0f;
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;
@@ -54,7 +54,7 @@ public:
         CUdeviceptr velocitiesBack = bundle.particles.velocities[1 - front];
         CUdeviceptr compactedCount = bundle.particles.compactedCount;
 
-        // Фиксируем СТРОГО максимальный размер сетки, чтобы граф не сломался при обновлении
+        // Pin the STRICT maximum grid size so the graph doesn't break on update
         uint32_t maxGridX = (m_maxParticles + 255) / 256;
 
         m_graphNode = m_cuda->addGraphNode(graph, deps,
@@ -82,7 +82,7 @@ public:
         CUdeviceptr velocitiesBack = bundle.particles.velocities[1 - front];
         CUdeviceptr compactedCount = bundle.particles.compactedCount;
 
-        // Используем тот же максимальный размер сетки
+        // Use the same maximum grid size
         uint32_t maxGridX = (m_maxParticles + 255) / 256;
 
         m_cuda->updateGraphNode(execGraph, m_graphNode,

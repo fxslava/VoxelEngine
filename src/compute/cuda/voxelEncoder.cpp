@@ -1,5 +1,5 @@
 ﻿#include "voxelEncoder.h"
-#include "compute/cuda/cudaAlgorithm.h" // Твой алгоритм уплотнения
+#include "compute/cuda/cudaAlgorithm.h" // The compaction algorithm
 #include <iostream>
 
 namespace compute {
@@ -11,12 +11,12 @@ bool VoxelEncoder::initialize(CudaManager* cuda, uint32_t maxBatchSize) {
     m_stream = cuda->getMainStream(); 
     m_maxBatchSize = maxBatchSize;
 
-    // Максимальный размер данных на 1 чанк (если всё сплошной куб)
+    // Maximum data size per chunk (if everything is one solid cube)
     size_t maxPayloadsBytes = maxBatchSize * VOXELS_PER_CHUNK * sizeof(uint16_t);
-    // Для сидов выделим с запасом (например, до 1024 сидов на чанк)
+    // Allocate seeds with headroom (e.g. up to 1024 seeds per chunk)
     size_t maxSeedsBytes = maxBatchSize * 1024 * sizeof(uint16_t);
     
-    // ВАЖНО: Выделяем на 1 элемент больше (+1), чтобы CUB/Scan смог записать итоговую сумму в конец!
+    // IMPORTANT: allocate one extra element (+1) so CUB/Scan can write the total sum at the end!
     size_t countsBytes = (maxBatchSize + 1) * sizeof(uint32_t);
 
     CUDA_CHECK(cuMemAlloc(&d_inSeeds, maxSeedsBytes));
@@ -26,7 +26,7 @@ bool VoxelEncoder::initialize(CudaManager* cuda, uint32_t maxBatchSize) {
     CUDA_CHECK(cuMemAlloc(&d_outTempPayloads, maxPayloadsBytes));
     CUDA_CHECK(cuMemAlloc(&d_outPayloadCounts, countsBytes));
     
-    // Новые буферы для O(1) упаковщика
+    // New buffers for the O(1) packer
     CUDA_CHECK(cuMemAlloc(&d_chunkSizes, countsBytes));
     CUDA_CHECK(cuMemAlloc(&d_globalOffsets, countsBytes));
     CUDA_CHECK(cuMemAlloc(&d_scanTempBuf, maxBatchSize * 1024 * sizeof(uint32_t)));
@@ -34,13 +34,13 @@ bool VoxelEncoder::initialize(CudaManager* cuda, uint32_t maxBatchSize) {
     size_t bitstreamMaxSize = sizeof(VoxelBitstreamHeader) + (maxBatchSize * sizeof(VoxelChunkTOCEntry)) + maxPayloadsBytes + maxSeedsBytes; 
     CUDA_CHECK(cuMemAlloc(&d_bitstreamBuffer, bitstreamMaxSize));
 
-    // Разогреваем кэш модулей (JIT-компиляция происходит здесь, без спайков в рантайме)
+    // Warm up the module cache (JIT compilation happens here, no runtime spikes)
     m_cuda->warmupCache({
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_encoder_kernel_256"),
         compute::KernelID("shaders/voxel_encoder.ptx|compute_chunk_sizes_kernel"),
         compute::KernelID("shaders/voxel_encoder.ptx|pack_bitstream_kernel_optimized"),
         
-        // Ядра из твоего cudaAlgorithm для сканирования:
+        // Kernels from cudaAlgorithm used for scanning:
         compute::KernelID("shaders/compact.ptx|block_exclusive_scan_kernel"),
         compute::KernelID("shaders/compact.ptx|propagate_block_sums_kernel")
     });
@@ -63,7 +63,7 @@ void VoxelEncoder::uploadDensitiesAsync(CUdeviceptr d_dest, const void* h_src, s
 void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount) {
     if (chunkCount == 0 || chunkCount > m_maxBatchSize) return;
 
-    // 1. ПОДГОТОВКА СИДОВ НА CPU
+    // 1. SEED PREPARATION ON THE CPU
     std::vector<uint16_t> flat_seeds;
     std::vector<uint32_t> seed_counts(chunkCount, 0);
     std::vector<uint32_t> seed_offsets(chunkCount, 0);
@@ -76,18 +76,18 @@ void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::ve
         current_offset += host_seeds[i].size();
     }
 
-    // 2. ЗАГРУЗКА В GPU (Host-to-Device)
+    // 2. UPLOAD TO GPU (Host-to-Device)
     CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeeds, flat_seeds.data(), flat_seeds.size() * sizeof(uint16_t), m_stream));
     CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedCounts, seed_counts.data(), chunkCount * sizeof(uint32_t), m_stream));
     CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_stream));
 
-    // Синхронизируем шину, чтобы таймеры бенчмарка не захватили остатки копирования
+    // Sync the bus so benchmark timers don't capture leftover copies
     cuStreamSynchronize(m_stream);
     cuStreamSynchronize(0); 
 }
 
 void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr d_chunkCoords) {
-    // 1. ЧИСТЫЙ ЗАПУСК MEGA-KERNEL (Генерация сидов и payload-ов)
+    // 1. CLEAN MEGA-KERNEL LAUNCH (seed and payload generation)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_encoder_kernel_256"), 
         chunkCount, 1, 1, 256, 1, 1, m_stream, 
@@ -95,7 +95,7 @@ void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t 
         d_outTempPayloads, d_outPayloadCounts, chunkCount
     );
 
-    // 2. СЧИТАЕМ РАЗМЕРЫ ЧАНКОВ
+    // 2. COMPUTE CHUNK SIZES
     int gridSizeSizes = (chunkCount + 1 + 255) / 256;
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|compute_chunk_sizes_kernel"),
@@ -103,15 +103,15 @@ void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t 
         d_inSeedCounts, d_outPayloadCounts, d_chunkSizes, chunkCount
     );
 
-    // 3. ЭКСКЛЮЗИВНЫЙ СКАН (Алгоритм уплотнения)
-    // Сканируем chunkCount + 1 элементов, чтобы получить общий размер в конце массива!
+    // 3. EXCLUSIVE SCAN (compaction algorithm)
+    // Scan chunkCount + 1 elements so the total size lands at the end of the array!
     compute::algo::exclusiveScan(
         m_cuda, m_stream, 
         d_chunkSizes, d_globalOffsets, 
         chunkCount + 1, d_scanTempBuf
     );
 
-    // 4. МГНОВЕННАЯ УПАКОВКА В O(1)
+    // 4. INSTANT O(1) PACKING
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|pack_bitstream_kernel_optimized"),
         chunkCount, 1, 1, 256, 1, 1, m_stream,
@@ -120,7 +120,7 @@ void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t 
     );
 }
 
-// Старая обертка для обратной совместимости с первым тестом
+// Legacy wrapper for backward compatibility with the first test
 void VoxelEncoder::compressBatchForTest(
     CUdeviceptr d_inputDensities, 
     const std::vector<std::vector<uint16_t>>& host_seeds,

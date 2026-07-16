@@ -5,7 +5,7 @@
 namespace core {
 
     void SystemAssetFactory::buildFallbacks(rhi::graphicsDevice* device, rhi::stagingManager* stager, AssetManager* am) {
-        // --- 1. ШАХМАТНАЯ ТЕКСТУРА (Fallback) ---
+        // --- 1. CHECKERBOARD TEXTURE (Fallback) ---
         const uint32_t texWidth = 256, texHeight = 256;
         std::vector<uint8_t> textureData(texWidth * texHeight * 4);
         for (uint32_t y = 0; y < texHeight; y++) {
@@ -31,7 +31,7 @@ namespace core {
             nullptr,
             texWidth, texHeight, 
             DXGI_FORMAT_R8G8B8A8_UNORM,
-            true, // Нужны UAV для генерации мипов
+            true, // UAVs are needed for mip generation
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             nullptr,
@@ -40,15 +40,15 @@ namespace core {
 
         stager->uploadTexture(checkerTex.get(), textureData.data(), texWidth, texHeight, 4);
 
-        // [NEW] Генерируем мипы для заглушки
+        // [NEW] Generate mips for the fallback texture
         stager->generateMips(checkerTex.get());
         stager->submitAndWait();
         
-        // Запоминаем индекс SRV перед тем как переместить unique_ptr
+        // Remember the SRV index before moving the unique_ptr away
         uint32_t checkerIndex = checkerTex->getSrv().index;
 
-        // --- 2. СИСТЕМНЫЙ КУБ (Geometry) ---
-        // Добавлен 5-й параметр: DirectX::XMFLOAT3 tangent
+        // --- 2. SYSTEM CUBE (Geometry) ---
+        // 5th parameter added: DirectX::XMFLOAT3 tangent
         std::vector<renderer::vertex> vertices = {
             // Front (Normal: 0, 0, -1) -> Tangent: 1, 0, 0
             { DirectX::XMFLOAT3{ -0.5f, -0.5f, -0.5f }, DirectX::XMFLOAT4{ 1,1,1,1 }, DirectX::XMFLOAT2{ 0,1 }, DirectX::XMFLOAT3{ 0,0,-1 }, DirectX::XMFLOAT3{ 1,0,0 } },
@@ -104,7 +104,7 @@ namespace core {
         stager->uploadBuffer(vb.get(), vertices.data(), vSize);
         stager->uploadBuffer(ib.get(), indices.data(), iSize);
 
-        // Регистрация в Bindless куче как StructuredBuffer
+        // Register in the bindless heap as a StructuredBuffer
         rhi::bindlessRegistry* reg = device->getRegistry();
         rhi::bindlessIndex vIdx = reg->allocate();
         rhi::bindlessIndex iIdx = reg->allocate();
@@ -112,11 +112,11 @@ namespace core {
         reg->createSrvBuffer(device->getNativeDevice(), vb->getNative(), static_cast<uint32_t>(vertices.size()), sizeof(renderer::vertex), vIdx);
         reg->createSrvBuffer(device->getNativeDevice(), ib->getNative(), static_cast<uint32_t>(indices.size()), sizeof(uint32_t), iIdx);
 
-        // Ждем завершения копирования в VRAM
+        // Wait for the copy into VRAM to finish
         stager->submitAndWait(); 
 
         D3D12_VERTEX_BUFFER_VIEW vbView{};
-        vbView.BufferLocation = vb->getGpuAddress(); // Тебе нужно будет добавить метод getGpuAddress() в gpuBuffer, если его нет
+        vbView.BufferLocation = vb->getGpuAddress(); // You'll need to add getGpuAddress() to gpuBuffer if it's missing
         vbView.StrideInBytes = sizeof(renderer::vertex);
         vbView.SizeInBytes = static_cast<UINT>(vSize);
 
@@ -125,14 +125,14 @@ namespace core {
         ibView.Format = DXGI_FORMAT_R32_UINT;
         ibView.SizeInBytes = static_cast<UINT>(iSize);
 
-        // --- 3. ФИНАЛЬНАЯ РЕГИСТРАЦИЯ ---
-        // Регистрируем текстуру
+        // --- 3. FINAL REGISTRATION ---
+        // Register the texture
         am->registerProceduralAsset(
             "sys://textures/fallback", 
             std::move(checkerTex), checkerIndex
         );
 
-        // Регистрируем меш (без текстуры)
+        // Register the mesh (no texture)
         auto cubeHandle = am->registerProceduralAsset(
             "sys://meshes/cube",
             nullptr, 0, 
@@ -140,7 +140,7 @@ namespace core {
             vIdx.index, iIdx.index, static_cast<uint32_t>(indices.size())
         );
 
-        // [NEW] Заполняем физические View для старого пайплайна
+        // [NEW] Fill in the physical views for the legacy pipeline
         cubeHandle->vbView.BufferLocation = cubeHandle->vertexBuffer->getGpuAddress();
         cubeHandle->vbView.StrideInBytes = sizeof(renderer::vertex);
         cubeHandle->vbView.SizeInBytes = static_cast<UINT>(vSize);

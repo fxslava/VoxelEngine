@@ -19,8 +19,8 @@ public:
     void destroy();
 
     /**
-     * @brief Асинхронное декодирование батча чанков прямо в VRAM
-     * Принимает сжатый бинарник и разворачивает его в плотный массив плотностей.
+     * @brief Asynchronous batch decode of chunks straight into VRAM
+     * Takes the compressed binary and unpacks it into a dense density array.
      */
     void decodeBatchAsync(
         CUdeviceptr d_bitstream, 

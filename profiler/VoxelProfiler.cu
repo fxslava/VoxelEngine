@@ -28,12 +28,12 @@ struct BenchmarkResult {
     // CA Codec
     float ca_SizeMB; float ca_Ratio; float ca_EncTimeMs; float ca_EncBW_GBs; float ca_DecTimeMs; float ca_DecBW_GBs;
     
-    // Одиночные алгоритмы (Solo)
+    // Standalone algorithms (Solo)
     float lz4_SizeMB; float lz4_Ratio; float lz4_EncTimeMs; float lz4_EncBW_GBs; float lz4_DecTimeMs; float lz4_DecBW_GBs;
     float snappy_SizeMB; float snappy_Ratio; float snappy_EncTimeMs; float snappy_EncBW_GBs; float snappy_DecTimeMs; float snappy_DecBW_GBs;
     float gdeflate_SizeMB; float gdeflate_Ratio; float gdeflate_EncTimeMs; float gdeflate_EncBW_GBs; float gdeflate_DecTimeMs; float gdeflate_DecBW_GBs;
     
-    // Каскады (CA + Algo)
+    // Cascades (CA + Algo)
     float casc_lz4_SizeMB; float casc_lz4_Ratio; float casc_lz4_EncTimeMs; float casc_lz4_EncBW_GBs; float casc_lz4_DecTimeMs; float casc_lz4_DecBW_GBs;
     float casc_snappy_SizeMB; float casc_snappy_Ratio; float casc_snappy_EncTimeMs; float casc_snappy_EncBW_GBs; float casc_snappy_DecTimeMs; float casc_snappy_DecBW_GBs;
     float casc_gdeflate_SizeMB; float casc_gdeflate_Ratio; float casc_gdeflate_EncTimeMs; float casc_gdeflate_EncBW_GBs; float casc_gdeflate_DecTimeMs; float casc_gdeflate_DecBW_GBs;
@@ -44,7 +44,7 @@ float measureExecutionTime(CudaManager* cuda, std::function<void()> launchKernel
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
-    // Гарантируем, что GPU свободен перед замером
+    // Guarantee the GPU is idle before measuring
     cudaDeviceSynchronize();
 
     cuEventRecord(start, cuda->getMainStream());
@@ -52,11 +52,11 @@ float measureExecutionTime(CudaManager* cuda, std::function<void()> launchKernel
         launchKernel();
     }
 
-    // [КРОСС-СТРИМОВАЯ СИНХРОНИЗАЦИЯ]: nvCOMP использует Stream 0.
-    // Заставляем наш MainStream дождаться завершения Stream 0, прежде чем остановить таймер!
+    // [CROSS-STREAM SYNC]: nvCOMP uses Stream 0.
+    // Make our MainStream wait for Stream 0 to finish before stopping the timer!
     CUevent sync0;
     cuEventCreate(&sync0, CU_EVENT_DISABLE_TIMING);
-    cuEventRecord(sync0, 0); // 0 - это Legacy Default Stream
+    cuEventRecord(sync0, 0); // 0 is the legacy default stream
     cuStreamWaitEvent(cuda->getMainStream(), sync0, 0);
 
     cuEventRecord(stop, cuda->getMainStream());
@@ -164,7 +164,7 @@ int main() {
                 encoder.uploadDensitiesAsync(d_densities, h_densities.data(), totalVoxels);
                 encoder.uploadDataForTest(d_densities, h_seeds, chunks);
 
-                // --- 1. ПРОФИЛИРОВАНИЕ CA CODEC ---
+                // --- 1. CA CODEC PROFILING ---
                 encoder.executeKernelsForTest(d_densities, chunks, 0); 
                 cuStreamSynchronize(cuda.getMainStream());
 
@@ -201,17 +201,17 @@ int main() {
                           << " MB | Ratio: " << std::setw(6) << res.ca_Ratio << "x | Enc: " << std::setw(5) << res.ca_EncTimeMs 
                           << " ms | Dec: " << std::setw(5) << res.ca_DecTimeMs << " ms (" << res.ca_DecBW_GBs << " GB/s)\n";
 
-                // --- 2. УНИВЕРСАЛЬНАЯ ЛЯМБДА ДЛЯ SOLO ---
+                // --- 2. UNIVERSAL LAMBDA FOR SOLO RUNS ---
                 auto runNvcompSolo = [&](auto& manager, const std::string& name, float& sMB, float& r, float& eT, float& eBW, float& dT, float& dBW) {
                     nvcomp::CompressionConfig c_conf = manager.configure_compression(totalVoxels);
                     CUdeviceptr d_comp = allocBuffer(c_conf.max_compressed_buffer_size);
 
                     eT = measureExecutionTime(&cuda, [&](){
-                        // [FIX] Убрали четвертый аргумент, позволив nvCOMP использовать Stream 0
+                        // [FIX] Removed the fourth argument, letting nvCOMP use Stream 0
                         manager.compress(reinterpret_cast<const uint8_t*>(d_densities), reinterpret_cast<uint8_t*>(d_comp), c_conf);
                     });
 
-                    // Теперь measureExecutionTime честно дожидается Stream 0, и размеры будут точными
+                    // measureExecutionTime now honestly waits for Stream 0, so the sizes will be accurate
                     size_t out_sz = manager.get_compressed_output_size(reinterpret_cast<uint8_t*>(d_comp));
                     sMB = out_sz / (1024.0f * 1024.0f);
                     r = (float)totalVoxels / out_sz;
@@ -242,7 +242,7 @@ int main() {
                 nvcomp::GdeflateManager gdeflate_manager(65536);
                 runNvcompSolo(gdeflate_manager, "Gdeflate Solo", res.gdeflate_SizeMB, res.gdeflate_Ratio, res.gdeflate_EncTimeMs, res.gdeflate_EncBW_GBs, res.gdeflate_DecTimeMs, res.gdeflate_DecBW_GBs);
 
-                // --- 3. УНИВЕРСАЛЬНАЯ ЛЯМБДА ДЛЯ КАСКАДОВ ---
+                // --- 3. UNIVERSAL LAMBDA FOR CASCADES ---
                 auto runCascade = [&](auto& manager, const std::string& name, float& sMB, float& r, float& eT, float& eBW, float& dT, float& dBW) {
                     size_t ca_sz = compBytes; 
                     nvcomp::CompressionConfig c_conf = manager.configure_compression(ca_sz);
@@ -282,7 +282,7 @@ int main() {
                 runCascade(gdeflate_manager, "CA->Gdeflate", res.casc_gdeflate_SizeMB, res.casc_gdeflate_Ratio, res.casc_gdeflate_EncTimeMs, res.casc_gdeflate_EncBW_GBs, res.casc_gdeflate_DecTimeMs, res.casc_gdeflate_DecBW_GBs);
                 std::cout << "\n";
 
-                // [БЕТОННАЯ СИНХРОНИЗАЦИЯ] Ждем завершения ВСЕХ стримов перед удалением памяти!
+                // [CONCRETE SYNC] Wait for ALL streams to finish before freeing memory!
                 cudaDeviceSynchronize();
 
                 cuMemFree(d_densities);
@@ -292,7 +292,7 @@ int main() {
                 
                 allResults.push_back(res);
 
-                // Очищаем пул только когда GPU точно спит
+                // Clear the pool only when the GPU is definitely asleep
                 if (hwDecompPool) {
                     size_t bytesToKeep = 0;
                     cudaMemPoolTrimTo(hwDecompPool, bytesToKeep);
@@ -303,7 +303,7 @@ int main() {
         std::cerr << "\n[CRITICAL RUNTIME ERROR]: " << e.what() << "\n";
     }
 
-    // [БЕТОННАЯ СИНХРОНИЗАЦИЯ 2] Перед разрушением пула
+    // [CONCRETE SYNC 2] Before destroying the pool
     cudaDeviceSynchronize();
     if (hwDecompPool) cudaMemPoolDestroy(hwDecompPool);
 

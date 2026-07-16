@@ -26,8 +26,8 @@ namespace rhi {
 	        .addConstantBufferView(3, 0, D3D12_SHADER_VISIBILITY_ALL) // b3
 		    .addConstantBufferView(4, 0, D3D12_SHADER_VISIBILITY_ALL) // b4
 
-	        // СЛОТ 4: ЕДИНАЯ ТАБЛИЦА SRV
-	        // МАГИЯ ЗДЕСЬ: Передаем 0 в качестве 5-го аргумента (offset)!
+	        // SLOT 4: THE UNIFIED SRV TABLE
+	        // MAGIC HERE: pass 0 as the 5th argument (offset)!
 	        .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 0, 0) // space0
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0) // space1
@@ -38,7 +38,7 @@ namespace rhi {
 				.addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 6, 0)
 	        .endDescriptorTable()
 	        
-	        // СЛОТ 5: ЕДИНАЯ ТАБЛИЦА UAV
+	        // SLOT 5: THE UNIFIED UAV TABLE
 	        .beginDescriptorTable(D3D12_SHADER_VISIBILITY_ALL)
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0, 0) // space0
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 1, 0) // space1
@@ -52,7 +52,7 @@ namespace rhi {
 	            0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
 	            0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL
 	        })
-	        .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{ // Ваш texSampler (s1)
+	        .addStaticSampler(D3D12_STATIC_SAMPLER_DESC{ // Your texSampler (s1)
 	            D3D12_FILTER_MIN_MAG_MIP_LINEAR,
 	            D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
 	            0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,

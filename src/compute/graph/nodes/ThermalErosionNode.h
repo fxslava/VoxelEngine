@@ -14,9 +14,9 @@ private:
     uint32_t m_height = 0;
     float m_currentDt = 0.016f;
 
-    // Параметры термальной эрозии
-    float m_talusThreshold = 0.001f; // Насколько крутым должен быть склон для осыпания
-    float m_thermalRate = 0.1f;      // Как быстро осыпается
+    // Thermal erosion parameters
+    float m_talusThreshold = 0.001f; // How steep a slope must be before material slides
+    float m_thermalRate = 0.1f;      // How quickly it slides
 
 public:
     ThermalErosionNode() : iSimNode("ThermalErosion") {}
@@ -41,7 +41,7 @@ public:
         m_currentDt = dt;
         if (!m_surface || m_width == 0 || m_height == 0) return nullptr;
 
-        // ВАЖНО: Запускаем 2D сетку блоков, а не 1D по частицам!
+        // IMPORTANT: launch a 2D grid of blocks, not 1D over particles!
         uint32_t gridX = (m_width + 15) / 16;
         uint32_t gridY = (m_height + 15) / 16;
 

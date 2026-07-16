@@ -15,7 +15,7 @@ namespace core {
 
 }
 
-// Макросы для удобного использования логгера в любом месте движка
+// Macros for convenient logger access anywhere in the engine
 #define LOG_TRACE(...)    ::core::Logger::getCoreLogger()->trace(__VA_ARGS__)
 #define LOG_INFO(...)     ::core::Logger::getCoreLogger()->info(__VA_ARGS__)
 #define LOG_WARN(...)     ::core::Logger::getCoreLogger()->warn(__VA_ARGS__)

@@ -21,7 +21,7 @@ namespace renderer {
 
         std::wstring shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl"); 
         
-        // 1. PSO для инстансов (без Input Layout)
+        // 1. PSO for instances (no Input Layout)
         shellPSO = pManager->getGraphicsPSO("VoxelShellPSO",
             { shaderPath, L"VSMain", L"vs_6_2", {} },
             { shaderPath, L"PSMain", L"ps_6_2", {} },
@@ -30,7 +30,7 @@ namespace renderer {
             device->getDepthFormat()
         );
 
-        // 2. [НОВОЕ] PSO для классического меша (с Input Layout)
+        // 2. [NEW] PSO for the classic mesh (with an Input Layout)
         std::vector<D3D12_INPUT_ELEMENT_DESC> meshInputLayout = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -144,7 +144,7 @@ namespace renderer {
                 jitteredProj.r[2].m128_f32[1] += jitter.y;
 
                 // ==========================================
-                // БИНДИНГ ДАННЫХ ВОКСЕЛЬНОГО МИРА (b4)
+                // VOXEL WORLD DATA BINDING (b4)
                 // ==========================================
                 auto config = voxelManager->getWorldConfig();
                 VoxelWorldData voxelData = {};
@@ -157,20 +157,20 @@ namespace renderer {
                 ctx.bindVoxelWorldData(cmdList, voxelData);
 
                 // ==========================================
-                // ЭТАП 1: ОТРИСОВКА ТАЙЛОВ (ПАТЧИ 32x32)
+                // STAGE 1: TILE RENDERING (32x32 PATCHES)
                 // ==========================================
                 cmdList.setPipelineState(tilePSO.Get());
                 
-                // 1. Биндинг Материала для Тайлов (b2)
+                // 1. Material binding for the tiles (b2)
                 MaterialData tileMat = {};
-                tileMat.albedoColor = { 0.4f, 0.4f, 0.4f, 1.0f }; // Базовый цвет камня
+                tileMat.albedoColor = { 0.4f, 0.4f, 0.4f, 1.0f }; // Base stone color
                 tileMat.roughness = 0.95f;
                 tileMat.metallic = 0.0f;
-                tileMat.heightTexIdx = voxelManager->getHeightmapSrvIndex(); // Текстура из SVO
-                tileMat.heightScale = voxelManager->getHeightmapScale();     // Скейл из SVO
+                tileMat.heightTexIdx = voxelManager->getHeightmapSrvIndex(); // Texture from the SVO
+                tileMat.heightScale = voxelManager->getHeightmapScale();     // Scale from the SVO
                 ctx.bindMaterialData(cmdList, tileMat);
 
-                // 2. Биндинг Сцены (b1)
+                // 2. Scene binding (b1)
                 DirectX::XMMATRIX tileModelMat = voxelManager->getWorldMatrix(0); 
                 SceneData tileSceneData = {};
                 tileSceneData.model = DirectX::XMMatrixTranspose(tileModelMat);
@@ -184,7 +184,7 @@ namespace renderer {
                 // 3. Push Constants (b0)
                 PushConstants tileConstants = {};
                 tileConstants.vbIdx = voxelManager->getTileSrvIndex();      
-                tileConstants.extraData = 0; // БОЛЬШЕ НЕ ИСПОЛЬЗУЕМ ДЛЯ ВЫСОТЫ
+                tileConstants.extraData = 0; // NO LONGER USED FOR HEIGHT
                 cmdList.pushGraphicsConstants(tileConstants);
 
                 cmdList.getGraphicsCommandList()->IASetIndexBuffer(voxelManager->getPatchIndexBufferView());
@@ -193,10 +193,10 @@ namespace renderer {
                 cmdList.executeIndirect(cmdSigDrawIndexedInstanced.Get(), 1, tileArgBuf, 0);
 
                 // ==========================================
-                // ЭТАП 2: ОТРИСОВКА SHELL ВОКСЕЛЕЙ ИЛИ СГЛАЖЕННОГО МЕША
+                // STAGE 2: RENDER SHELL VOXELS OR THE SMOOTH MESH
                 // ==========================================
                 
-                // Настраиваем дефолтный материал для вокселей
+                // Set up the default material for the voxels
                 MaterialData shellMat = {};
                 shellMat.albedoColor = { 0.8f, 0.8f, 0.8f, 1.0f };
                 shellMat.roughness = 0.8f;
@@ -216,31 +216,31 @@ namespace renderer {
 
                     ctx.bindSceneData(cmdList, sceneData);
 
-                    // ПРОВЕРЯЕМ ФЛАГ: Если включен рендер меша и меш доступен
+                    // CHECK THE FLAG: if mesh rendering is enabled and the mesh is available
                     if (g_renderSmoothMesh.asBool() && voxelManager->hasSmoothMesh(lod)) {
                         
                         cmdList.setPipelineState(shellMeshPSO.Get());
 
-                        // Подготовка Vertex Buffer View
+                        // Prepare the Vertex Buffer View
                         D3D12_VERTEX_BUFFER_VIEW vbView = {};
                         vbView.BufferLocation = voxelManager->getSmoothMeshVB(lod);
-                        vbView.StrideInBytes = sizeof(vertex); // 60 байт
+                        vbView.StrideInBytes = sizeof(vertex); // 60 bytes
                         vbView.SizeInBytes = voxelManager->getSmoothMeshVertexCount(lod) * sizeof(vertex);
                         
-                        // Подготовка Index Buffer View
+                        // Prepare the Index Buffer View
                         D3D12_INDEX_BUFFER_VIEW ibView = {};
                         ibView.BufferLocation = voxelManager->getSmoothMeshIB(lod);
-                        ibView.Format = DXGI_FORMAT_R32_UINT; // Предполагается формат u32 для индексов
+                        ibView.Format = DXGI_FORMAT_R32_UINT; // u32 index format assumed
                         ibView.SizeInBytes = voxelManager->getSmoothMeshIndexCount(lod) * sizeof(uint32_t);
 
                         cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &vbView);
                         cmdList.getGraphicsCommandList()->IASetIndexBuffer(&ibView);
 
-                        // Отрисовка
+                        // Draw
                         cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
 
                     } else {
-                        // ОРИГИНАЛЬНЫЙ РЕНДЕР ИНСТАНСОВ ВОКСЕЛЕЙ
+                        // ORIGINAL VOXEL INSTANCE RENDERING
                         cmdList.setPipelineState(shellPSO.Get());
                         cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
 
@@ -260,7 +260,7 @@ namespace renderer {
 
     void IndirectVoxelPass::destroy() {
         shellPSO.Reset();
-        shellMeshPSO.Reset(); // Не забыть очистить
+        shellMeshPSO.Reset(); // Don't forget to clean up
         tilePSO.Reset();
         cmdSigDrawInstanced.Reset();
         cmdSigDrawIndexedInstanced.Reset();

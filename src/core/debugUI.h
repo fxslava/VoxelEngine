@@ -96,7 +96,8 @@ namespace core {
                         // Initialize the indices on first open
                         if (displaySelectedIdx == -1 && !modes.empty()) {
                             for (int i = 0; i < modes.size(); ++i) {
-                                if (modes[i].width == currentSettings.width && modes[i].height == currentSettings.height) {
+                                if (modes[i].width == static_cast<uint32_t>(currentSettings.width) &&
+                                    modes[i].height == static_cast<uint32_t>(currentSettings.height)) {
                                     displaySelectedIdx = i; break;
                                 }
                             }
@@ -105,7 +106,8 @@ namespace core {
 
                         if (renderSelectedIdx == -1 && !modes.empty()) {
                             for (int i = 0; i < modes.size(); ++i) {
-                                if (modes[i].width == currentSettings.renderWidth && modes[i].height == currentSettings.renderHeight) {
+                                if (modes[i].width == static_cast<uint32_t>(currentSettings.renderWidth) &&
+                                    modes[i].height == static_cast<uint32_t>(currentSettings.renderHeight)) {
                                     renderSelectedIdx = i; break;
                                 }
                             }

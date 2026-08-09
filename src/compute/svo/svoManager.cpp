@@ -181,7 +181,7 @@ namespace compute::svo {
              srvIdx, heightScale, (void*)surfObject);
 }
 
-    bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution) {
+    bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* /*rtManager*/, uint32_t /*resolution*/) {
         // Groundwork for the future:
         // 1. Create a DX12 texture via rtManager (R32_FLOAT format, UAV flag)
         // 2. Import it via m_cuda->importDx12Surface(...)

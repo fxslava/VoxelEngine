@@ -1,9 +1,23 @@
 ﻿#pragma once
+#include <cstdint>
 #include <functional>
 #include <string>
 
 namespace core {
-    
+
+    // Compile-time FNV-1a over a C string. Used to key shader reflection data by
+    // property name (engine_rhi) and to declare material property IDs
+    // (engine_renderer), so it lives here rather than in scene/components.h.
+    constexpr uint32_t hashString(const char* str) {
+        uint32_t hash = 2166136261u;
+        while (*str) {
+            hash ^= static_cast<uint32_t>(*str++);
+            hash *= 16777619u;
+        }
+        return hash;
+    }
+
+
     template <class T>
     inline void hash_combine(std::size_t& seed, const T& v) {
         std::hash<T> hasher;

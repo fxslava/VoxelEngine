@@ -16,7 +16,7 @@
 #include "compute/simulationEngine.h"
 
 #include "core/engineContext.h"
-#include "renderer/memory/bufferDesc.h"
+#include "rhi/memory/bufferDesc.h"
 #include "renderer/dx12Renderer.h"
 #include "rhi/memory/bindlessRegistry.h"
 
@@ -43,14 +43,14 @@ namespace core {
         }
 
         entt::entity spawnBoxEmitter(
-            entt::registry& registry, 
+            entt::registry& reg, 
             uint32_t count,
             DirectX::XMFLOAT3 min,
             DirectX::XMFLOAT3 max,
             float size = 0.05f);
 
         entt::entity spawnCudaEmitter(
-            entt::registry& registry, 
+            entt::registry& reg, 
             uint32_t count,
             DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, 
             float size,
@@ -60,7 +60,7 @@ namespace core {
             float terrainScale);
 
         entt::entity spawnErosionSystem(
-            entt::registry& registry, 
+            entt::registry& reg, 
             uint32_t count, 
             CUtexObject heightmapTex, 
             CUsurfObject heightmapSurf,
@@ -69,6 +69,6 @@ namespace core {
             DirectX::XMFLOAT3 terrainMax,
             float size = 0.05f); // Added size so the droplets can be rendered
 
-        void update(entt::registry& registry);
+        void update(entt::registry& reg);
     };
 }

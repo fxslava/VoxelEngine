@@ -16,6 +16,20 @@ namespace renderer {
     };
 
     // ==========================================
+    // HLSL constant buffers (b1..b4).
+    //
+    // These carry alignas(256) because DX12 requires CBV allocations to be
+    // 256-byte aligned. The compiler therefore pads them, which is exactly the
+    // intent -- so C4324 ("structure was padded due to alignment specifier") is
+    // pure noise here and is suppressed for this block only. Do NOT widen this
+    // region: outside it, C4324 usually signals an accidental layout bug.
+    // ==========================================
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+
+    // ==========================================
     // Register: b1 (Constant Buffer View)
     // Size: multiple of 256 bytes (DX12 requirement for CBVs)
     // ==========================================
@@ -78,6 +92,10 @@ namespace renderer {
         float voxelSize;
     };
 
+#if defined(_MSC_VER)
+#pragma warning(pop) // 4324 -- end of the aligned constant-buffer block
+#endif
+
     // --- !!! These are the new CUDA contracts that globalRootSignature must account for
 
     // 16 bytes: for classic DrawInstanced (voxels)
@@ -102,11 +120,18 @@ namespace renderer {
         uint32_t packedXZ; // [16-bit X] [16-bit Z]
     };
 
-    // 4 bytes per shell voxel instance
-    struct alignas(4) ShellInstance {
+    // 8 bytes per shell voxel instance.
+    // Must stay byte-for-byte identical to ShellInstance in src/kernels/render.cu,
+    // which writes this buffer from CUDA. The kernel names the last field
+    // packedNormal; it occupies the same 2 bytes at offset 6.
+    struct alignas(8) ShellInstance {
         uint16_t x;
         uint16_t y;
         uint16_t z;
         uint16_t color565; // RGB565 voxel color (white for now: 0xFFFF)
     };
+    static_assert(sizeof(ShellInstance) == 8,
+        "ShellInstance layout mismatch - must match src/kernels/render.cu");
+    static_assert(alignof(ShellInstance) == 8,
+        "ShellInstance alignment mismatch - must match src/kernels/render.cu");
 }

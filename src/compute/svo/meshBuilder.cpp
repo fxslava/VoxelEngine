@@ -6,17 +6,17 @@ static constexpr size_t kVertexSize = 60u; // Size of the McVertex struct
 
 namespace compute::svo {
 
-bool MeshBuilder::initialize(CudaManager* cuda, uint32_t maxShellVoxels) {
+bool MeshBuilder::initialize(CudaManager* cuda, uint32_t maxMcCells) {
     m_cuda = cuda;
-    m_maxShellVoxels = maxShellVoxels;
+    m_maxMcCells = maxMcCells;
 
     m_cuda->warmupCache({
         "shaders/mc.ptx|mc_shell_count_kernel",
         "shaders/mc.ptx|mc_shell_generate_kernel"
     });
 
-    CUDA_CHECK(cuMemAlloc(&m_dVertexCounts,   maxShellVoxels * sizeof(uint32_t)));
-    CUDA_CHECK(cuMemAlloc(&m_dVertexOffsets,  maxShellVoxels * sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAlloc(&m_dVertexCounts,   maxMcCells * sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAlloc(&m_dVertexOffsets,  maxMcCells * sizeof(uint32_t)));
     CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 2 * 1024 * 1024)); 
 
     return true;
@@ -35,7 +35,7 @@ RawMeshResult MeshBuilder::generateMesh(
 {
     if (instanceCount == 0 || lod >= svo::SVO_MAX_LODS) return { 0, 0 };
 
-    if (instanceCount > m_maxShellVoxels) instanceCount = m_maxShellVoxels;
+    if (instanceCount > m_maxMcCells) instanceCount = m_maxMcCells;
 
     CUstream execStream = stream ? stream : m_cuda->getAsyncStream();
 

@@ -4,9 +4,9 @@
 
 namespace rhi {
 
-    void PipelineManager::initialize(ID3D12Device* dev, core::AssetManager* assetManager) {
+    void PipelineManager::initialize(ID3D12Device* dev, core::IAssetSource* assetSource) {
         device = dev;
-        assets = assetManager;
+        assets = assetSource;
         sCache.initialize(assets);
         buildGlobalRootSignature();
     }
@@ -66,6 +66,13 @@ namespace rhi {
 
         CachedShader* cs = sCache.getOrCompile(csDesc); // [UPDATED]
 
+        // getOrCompile() returns null when compilation fails (shaderSystem logs the
+        // reason). PSOs are built during startup and there is no usable fallback, so
+        // fail loudly here rather than dereferencing null or binding a null PSO.
+        if (cs == nullptr || cs->blob == nullptr) {
+            throw std::runtime_error("Compute shader compilation failed for PSO '" + psoName + "'");
+        }
+
         auto pso = computePsoBuilder()
             .setRootSignature(globalRootSignature.Get())
             .setComputeShader(cs->blob.Get()) // [UPDATED]
@@ -80,6 +87,15 @@ namespace rhi {
 
         CachedShader* vs = sCache.getOrCompile(vsDesc); // [UPDATED]
         CachedShader* ps = sCache.getOrCompile(psDesc); // [UPDATED]
+
+        // See the note in getComputePSO(): a failed compile must not reach the
+        // builder as a null blob.
+        if (vs == nullptr || vs->blob == nullptr) {
+            throw std::runtime_error("Vertex shader compilation failed for PSO '" + psoName + "'");
+        }
+        if (ps == nullptr || ps->blob == nullptr) {
+            throw std::runtime_error("Pixel shader compilation failed for PSO '" + psoName + "'");
+        }
 
         auto pso = graphicsPsoBuilder()
             .setRootSignature(globalRootSignature.Get())

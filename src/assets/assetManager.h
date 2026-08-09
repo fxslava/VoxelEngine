@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <atomic>
 
+#include "core/iAssetSource.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/stagingManager.h"
 #include "rhi/resources/gpuResource.h"
@@ -77,7 +78,7 @@ namespace core {
         std::vector<uint8_t> indexData;
     };
 
-    class AssetManager {
+    class AssetManager : public IAssetSource {
     private:
         rhi::graphicsDevice* device;
         rhi::stagingManager* stager;
@@ -127,7 +128,7 @@ namespace core {
         std::shared_ptr<AssetHandle> loadHeightmapAsync(const std::string& uri, uint32_t width, uint32_t height);
         std::shared_ptr<AssetHandle> loadGridAsync(const std::string& uri, uint32_t sizeX, uint32_t sizeZ, float width, float depth);
 
-        std::vector<uint8_t> readRawBytesSync(const std::wstring& path);
+        std::vector<uint8_t> readRawBytesSync(const std::wstring& path) override;
 
         void requestVoxelization(
             std::shared_ptr<AssetHandle>  handle,

@@ -1,0 +1,82 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "installDir": "${sourceDir}/out/install/${presetName}",
+      "architecture": { "value": "x64", "strategy": "external" },
+      "toolset": { "value": "host=x64", "strategy": "external" },
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "ENABLE_PROFILING": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "x64 Debug",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "release",
+      "displayName": "x64 Release (O2 + PDB)",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "retail",
+      "displayName": "x64 Retail (LTCG, no profiling)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Retail",
+        "ENABLE_PROFILING": "OFF"
+      }
+    },
+    {
+      "name": "vs",
+      "displayName": "x64 Visual Studio solution (multi-config)",
+      "description": "Generates DX12App.sln with Engine/Vendors/Tests/Tools/App solution folders. The Ninja presets above cannot produce a .sln -- USE_FOLDERS, target FOLDER properties and source_group are only honoured by IDE generators. Uses VS 2022 because that is where the CUDA 13.2 MSBuild integration is installed (extras/visual_studio_integration); VS 2026 fails with 'No CUDA toolset found'.",
+      "generator": "Visual Studio 17 2022",
+      "architecture": { "value": "x64", "strategy": "set" },
+      "binaryDir": "${sourceDir}/out/build/vs",
+      "installDir": "${sourceDir}/out/install/vs",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "ENABLE_PROFILING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "retail", "configurePreset": "retail" },
+    {
+      "name": "tests",
+      "configurePreset": "release",
+      "targets": [ "CudaAlgoTests" ]
+    },
+    {
+      "name": "vs",
+      "configurePreset": "vs",
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "correctness",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true },
+      "environment": { "GTEST_FILTER": "-*Benchmark*" }
+    },
+    {
+      "name": "benchmarks",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true, "verbosity": "verbose" },
+      "environment": { "GTEST_FILTER": "*Benchmark*" }
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 #include <dxgi1_6.h>
 #include <wrl.h>
 #include <vector>
-#include "rhi/device/graphicsSettings.h"
+#include "core/graphicsSettings.h"
 
 namespace rhi {
     class DisplayManager {

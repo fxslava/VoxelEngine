@@ -46,7 +46,7 @@ public:
         CUgraph graph,
         const std::vector<CUgraphNode>& deps,
         const SimDataBundle& bundle,
-        float dt) override
+        float /*dt*/) override
     {
         m_count = bundle.particles.count;
         if (m_count == 0) return nullptr;
@@ -66,7 +66,7 @@ public:
         return m_graphNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float /*dt*/) override
     {
         if (!m_graphNode || !execGraph || m_count == 0) return;
 

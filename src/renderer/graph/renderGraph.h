@@ -3,7 +3,7 @@
 #include "rhi/device/d3d12CommandList.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/resources/gpuTexture.h"
-#include "renderer/memory/renderTargetManager.h"
+#include "rhi/memory/renderTargetManager.h"
 #include <string>
 #include <vector>
 #include <functional>

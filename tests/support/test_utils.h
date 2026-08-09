@@ -5,9 +5,9 @@
 #include "compute/cuda/voxelEncoder.h"
 #include "compute/cuda/voxelDecoder.h"
 #include "compute/cuda/voxelTranscoderToUint4.h"
-#include "cpu_voxel_encoder.h"
-#include "cpu_voxel_decoder.h"
-#include "cpu_voxel_transcoder.h"
+#include "reference/cpu_voxel_encoder.h"
+#include "reference/cpu_voxel_decoder.h"
+#include "reference/cpu_voxel_transcoder.h"
 #include <vector>
 #include <random>
 #include <algorithm>

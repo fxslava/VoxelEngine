@@ -6,7 +6,7 @@
 #include <vector>
 #include <unordered_map>
 #include "core/hash.h"
-#include "assets/AssetManager.h"
+#include "core/iAssetSource.h"
 #include "rhi/pipeline/shaderReflector.h"
 
 namespace rhi {
@@ -39,7 +39,7 @@ namespace rhi {
 
     class shaderCache {
     private:
-        core::AssetManager* assets = nullptr;
+        core::IAssetSource* assets = nullptr;
         std::unordered_map<size_t, CachedShader> cache;
 
         Microsoft::WRL::ComPtr<IDxcUtils> dxcUtils;
@@ -52,7 +52,7 @@ namespace rhi {
 
     public:
         shaderCache();
-        void initialize(core::AssetManager* assetManager) { assets = assetManager; }
+        void initialize(core::IAssetSource* assetSource) { assets = assetSource; }
 
         CachedShader* getOrCompile(const ShaderDesc& desc);
         void clear();

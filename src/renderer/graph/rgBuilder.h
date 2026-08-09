@@ -1,8 +1,8 @@
 #pragma once
 #include "renderer/graph/rgHandle.h"
 #include "rhi/resources/gpuResource.h"
-#include "renderer/memory/textureDesc.h"
-#include "renderer/memory/bufferDesc.h"
+#include "rhi/memory/textureDesc.h"
+#include "rhi/memory/bufferDesc.h"
 #include <string>
 #include <dxgiformat.h>
 

@@ -11,6 +11,7 @@ install/
 compile_commands.json
 CTestTestfile.cmake
 _deps/
+out/
 
 # =========================================
 # Visual Studio
@@ -26,7 +27,7 @@ _deps/
 *.db
 
 # =========================================
-# Visual Studio Code / CLion (Опционально)
+# Visual Studio Code / CLion (optional)
 # =========================================
 .vscode/
 .idea/
@@ -50,6 +51,14 @@ cmake-build-*/
 # OS / Windows Specific
 # =========================================
 Thumbs.db
+
+# =========================================
+# Captured dumps and profiler reports
+# =========================================
+*_dump.txt
+*_dump.csv
+docs/dumps/
+imgui.ini
 
 
 .claude/

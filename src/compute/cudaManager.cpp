@@ -1,6 +1,6 @@
 ﻿#include "compute/cudaManager.h"
 #include "core/logger.h"
-#include "core/dxHelper.h"
+#include "rhi/dxHelper.h"
 #include <fstream>
 #include <sstream>
 
@@ -147,7 +147,6 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     std::vector<void*> values;
 
     char errorLogBuffer[8192] = {0};
-    char infoLogBuffer[8192] = {0};
 
     // --- BASE OPTIONS (always needed to catch compilation errors) ---
     options.push_back(CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES);
@@ -158,6 +157,10 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
 
 // --- DEBUG-ONLY OPTIONS ---
 #if defined(_DEBUG) || !defined(NDEBUG)
+    // Declared inside the guard: the JIT info log is only requested and printed in
+    // debug builds, so in Release this buffer would be an unused 8 KiB local.
+    char infoLogBuffer[8192] = {0};
+
     options.push_back(CU_JIT_GENERATE_DEBUG_INFO);
     values.push_back((void*)1);
 

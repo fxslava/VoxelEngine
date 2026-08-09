@@ -3,8 +3,6 @@
 
 #pragma comment(lib, "dxguid.lib")
 
-#pragma optimize("" off)
-
 namespace rhi {
     bool shaderReflector::reflect(IDxcBlob* shaderBlob) {
         if (!shaderBlob) return false;

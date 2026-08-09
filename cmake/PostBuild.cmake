@@ -1,11 +1,11 @@
 ﻿function(setup_runtime_environment TARGET_NAME)
-    # Создаем папки
+    # Create the runtime output folders
     add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders"
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
     )
 
-    # Копируем HLSL
+    # Deploy HLSL shader sources
     foreach(_shader ${HLSL_SHADER_SOURCES})
         get_filename_component(_shader_name ${_shader} NAME)
         add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
@@ -15,7 +15,7 @@
         )
     endforeach()
 
-    # Копируем PTX
+    # Deploy compiled CUDA PTX
     foreach(_ptx ${GENERATED_PTX_FILES})
         get_filename_component(_ptx_name "${_ptx}" NAME)
         add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
@@ -35,7 +35,7 @@
             "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12/d3d12SDKLayers.dll"
     )
 
-    # PIX (если включен)
+    # PIX runtime (only when profiling is enabled)
     if(ENABLE_PROFILING)
         add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different

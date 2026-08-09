@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.15)
 project(DX12App LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -12,6 +12,10 @@ endif()
 set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} "-gencode=arch=compute_75,code=compute_75")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+# Group targets into folders in IDE generators (Visual Studio / Xcode). Inert
+# under Ninja; see the "vs" configure preset for a generator that honours it.
+set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 if(CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_CONFIGURATION_TYPES "Debug;Release;Retail" CACHE STRING "Available build configurations" FORCE)
 endif()
@@ -21,9 +25,9 @@ option(ENABLE_PROFILING "Enable GPU Profiling Markers" ON)
 include(Dependencies)
 include(ProjectSources)
 include(CudaPTX)
-include(PostBuild) # <-- Наш новый файл
+include(PostBuild)
 
-# Поиск DXC (нужен для функции PostBuild)
+# Locate DXC (required by setup_runtime_environment in PostBuild.cmake)
 find_program(DXC_EXE NAMES dxc)
 if(DXC_EXE)
     get_filename_component(DXC_DIR "${DXC_EXE}" DIRECTORY)
@@ -31,107 +35,250 @@ if(DXC_EXE)
     set(DXIL_DLL "${DXC_DIR}/dxil.dll")
 endif()
 
-# Отключаем дефолтную сборку .cu
+# Disable the default .cu build rules: kernels are compiled to PTX separately below.
 set_source_files_properties(${CUDA_KERNELS} PROPERTIES HEADER_FILE_ONLY TRUE LANGUAGE "" VS_TOOL_OVERRIDE "None")
 
+# Uniform CRT across every target and dependency. googletest is the usual source
+# of an /MT vs /MD split (hence gtest_force_shared_crt in Dependencies.cmake);
+# stating it here makes the choice explicit rather than incidental.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+
 # ===========================================================================
-# 1. БИБЛИОТЕКА ДВИЖКА (ENGINE CORE)
+# VENDORED IMGUI
+#
+# Built as its own targets so our /W4 policy never applies to upstream code.
+# (Setting /W0 as a source-file property instead would append it after the
+# target's /W4 and trigger command-line warning D9025 on every such file.)
+#
+# Kept split along ImGui's core/backend seam to match the engine layering:
+# the core widgets are platform-agnostic and used by engine_core, while only the
+# backends touch d3d12 and the Win32 message loop.
 # ===========================================================================
-add_library(EngineCore STATIC ${ENGINE_SOURCES} ${IMGUI_SOURCES} ${CUDA_KERNELS})
+add_library(imgui_core_vendor STATIC ${IMGUI_CORE_SOURCES})
+target_include_directories(imgui_core_vendor PUBLIC ${imgui_SOURCE_DIR})
 
-# Ключевой момент: PUBLIC делает эти пути доступными для DX12App и CudaAlgoTests
-target_include_directories(EngineCore PUBLIC 
-    src
-    ${d3d12memoryallocator_SOURCE_DIR}/include
-    ${agilitysdk_SOURCE_DIR}/build/native/include
-    ${imgui_SOURCE_DIR} 
-    ${imgui_SOURCE_DIR}/backends
-    ${entt_SOURCE_DIR}/src
-    ${cgltf_SOURCE_DIR}
-    ${stb_SOURCE_DIR}
-    ${CUDAToolkit_INCLUDE_DIRS}
-    ${spdlog_SOURCE_DIR}/include
-    ${json_SOURCE_DIR}/include
-)
-
-target_link_libraries(EngineCore PUBLIC
-    d3d12.lib dxgi.lib d3dcompiler.lib dxguid.lib
-    D3D12MemoryAllocator
-    EnTT::EnTT
-    CUDA::cuda_driver
-    delayimp.lib
-    nlohmann_json::nlohmann_json
-    spdlog::spdlog
-)
-
-if(ENABLE_PROFILING)
-    target_compile_definitions(EngineCore PUBLIC USE_PROFILING)
-    target_include_directories(EngineCore PUBLIC ${winpixeventruntime_SOURCE_DIR}/Include/WinPixEventRuntime)
-    target_link_libraries(EngineCore PUBLIC ${winpixeventruntime_SOURCE_DIR}/bin/x64/WinPixEventRuntime.lib)
-endif()
+add_library(imgui_backends_vendor STATIC ${IMGUI_BACKEND_SOURCES})
+target_include_directories(imgui_backends_vendor PUBLIC ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(imgui_backends_vendor PUBLIC imgui_core_vendor)
 
 if(MSVC)
-    # Прячем /W4 от CUDA, отдаем только C++
-    target_compile_options(EngineCore PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-    target_compile_definitions(EngineCore PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX __CUDACC__)
-    set_target_properties(EngineCore PROPERTIES VS_GLOBAL_IncludePath "${CUDAToolkit_INCLUDE_DIRS};$(IncludePath)")
-
-    target_link_options(EngineCore PUBLIC /DELAYLOAD:nvcuda.dll)
-
-    # Release флаги: объединяем /O2 /Zi /Zo и прячем их от CUDA
-    target_compile_options(EngineCore PUBLIC $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/O2 /Zi /Zo>)
-    target_link_options(EngineCore PUBLIC $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
-
-    # Retail флаги: тоже прячем от CUDA
-    target_compile_options(EngineCore PUBLIC $<$<AND:$<CONFIG:Retail>,$<COMPILE_LANGUAGE:CXX>>:/O2 /GL /Gw /GS->)
-    target_compile_definitions(EngineCore PUBLIC $<$<CONFIG:Retail>:NDEBUG RETAIL_BUILD>)
-    target_link_options(EngineCore PUBLIC $<$<CONFIG:Retail>:/LTCG /OPT:REF /OPT:ICF>)
-
-    target_compile_definitions(EngineCore PUBLIC 
-    FMT_CONSTEVAL=constexpr 
-    FMT_USE_NONTYPE_TEMPLATE_PARAMETERS=0
-)
+    foreach(_v imgui_core_vendor imgui_backends_vendor)
+        target_compile_options(${_v} PRIVATE /W0)
+        target_compile_definitions(${_v} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endforeach()
 endif()
 
-# Восстанавливаем папочки для Visual Studio
+# ===========================================================================
+# SHARED COMPILE SETTINGS
+#
+# Applied to each engine target via a helper instead of being inherited PUBLIC
+# from one monolith. Warnings and optimisation flags are PRIVATE: they describe
+# how a target is built, not how it is consumed, so they must not propagate.
+# ===========================================================================
+function(engine_target_defaults TARGET_NAME)
+    target_compile_features(${TARGET_NAME} PUBLIC cxx_std_17)
+
+    if(MSVC)
+        # Keep /W4 away from nvcc; apply it to C++ only.
+        target_compile_options(${TARGET_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+
+        # Release: /O2 /Zi /Zo, hidden from nvcc.
+        target_compile_options(${TARGET_NAME} PRIVATE
+            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/O2 /Zi /Zo>)
+
+        # Retail: whole-program optimisation, no security cookies.
+        target_compile_options(${TARGET_NAME} PRIVATE
+            $<$<AND:$<CONFIG:Retail>,$<COMPILE_LANGUAGE:CXX>>:/O2 /GL /Gw /GS->)
+        target_compile_definitions(${TARGET_NAME} PUBLIC $<$<CONFIG:Retail>:NDEBUG RETAIL_BUILD>)
+    endif()
+endfunction()
+
+# ===========================================================================
+# 1. ENGINE_CORE -- foundation: logging, hashing, window, ECS data, contracts.
+#
+# Links no graphics or compute library. It does need the d3d12 and CUDA headers
+# because scene/components.h embeds a D3D12_VERTEX_BUFFER_VIEW and
+# scene/simComponents.h a CUdeviceptr; replacing those with PODs would let both
+# include paths go away.
+# ===========================================================================
+add_library(engine_core STATIC ${ENGINE_CORE_SOURCES})
+
+target_include_directories(engine_core PUBLIC
+    src
+    ${entt_SOURCE_DIR}/src
+    ${spdlog_SOURCE_DIR}/include
+    ${json_SOURCE_DIR}/include
+    ${CUDAToolkit_INCLUDE_DIRS}   # cuda.h only -- no driver library is linked here
+)
+
+# PUBLIC because these types appear in engine_core's own headers:
+#   spdlog -> logger.h macros, EnTT -> components.h / iRenderer.h,
+#   ImGui -> debugRegistry.h / debugUI.h expose ImGui calls to their callers.
+target_link_libraries(engine_core PUBLIC
+    EnTT::EnTT
+    spdlog::spdlog
+    imgui_core_vendor
+)
+target_link_libraries(engine_core PRIVATE
+    nlohmann_json::nlohmann_json
+)
+
+if(MSVC)
+    target_compile_definitions(engine_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
+    # spdlog/fmt compatibility, needed by every consumer of logger.h.
+    target_compile_definitions(engine_core PUBLIC
+        FMT_CONSTEVAL=constexpr
+        FMT_USE_NONTYPE_TEMPLATE_PARAMETERS=0
+    )
+endif()
+
+engine_target_defaults(engine_core)
+
+# ===========================================================================
+# 2. ENGINE_RHI -- Render Hardware Interface. Owns Direct3D 12.
+# ===========================================================================
+add_library(engine_rhi STATIC ${ENGINE_RHI_SOURCES})
+
+target_include_directories(engine_rhi PUBLIC
+    ${d3d12memoryallocator_SOURCE_DIR}/include  # D3D12MA::Allocation in gpuResource.h
+    ${agilitysdk_SOURCE_DIR}/build/native/include
+)
+
+# PUBLIC: d3d12 types and D3D12MA::Allocation are exposed by rhi headers.
+target_link_libraries(engine_rhi PUBLIC
+    engine_core
+    d3d12.lib dxgi.lib dxguid.lib
+    D3D12MemoryAllocator
+)
+# PRIVATE: only shaderSystem.cpp / shaderReflector.cpp call into the compiler.
+target_link_libraries(engine_rhi PRIVATE
+    d3dcompiler.lib
+)
+
+# PIX markers are used exclusively by src/rhi/device. USE_PROFILING is PUBLIC
+# because it gates inline helpers in rhi headers.
+if(ENABLE_PROFILING)
+    target_compile_definitions(engine_rhi PUBLIC USE_PROFILING)
+    target_include_directories(engine_rhi PUBLIC ${winpixeventruntime_SOURCE_DIR}/Include/WinPixEventRuntime)
+    target_link_libraries(engine_rhi PRIVATE ${winpixeventruntime_SOURCE_DIR}/bin/x64/WinPixEventRuntime.lib)
+endif()
+
+engine_target_defaults(engine_rhi)
+
+# ===========================================================================
+# 3. ENGINE_COMPUTE -- CUDA / GPGPU. Owns the CUDA driver API.
+# ===========================================================================
+add_library(engine_compute STATIC ${ENGINE_COMPUTE_SOURCES} ${CUDA_KERNELS})
+
+# PUBLIC: CUdeviceptr / CUstream appear throughout compute headers.
+#
+# Note: there is deliberately no /DELAYLOAD:nvcuda.dll here. The CUDA 13 cuda.lib
+# resolves the driver itself at runtime, so the linked binaries carry no static
+# nvcuda.dll import for a delay-load stub to hook (verified with dumpbin
+# /dependents: nvcuda appears in neither the normal nor the delay-load table).
+# Graceful degradation on a machine with no NVIDIA driver is preserved by the
+# cuInit() check in CudaManager::isAvailable(), not by delay loading.
+target_link_libraries(engine_compute PUBLIC
+    engine_core
+    engine_rhi
+    CUDA::cuda_driver
+)
+
+engine_target_defaults(engine_compute)
+
+# ===========================================================================
+# 4. ENGINE_RENDERER -- high-level pipeline, asset I/O, app composition root.
+# ===========================================================================
+add_library(engine_renderer STATIC ${ENGINE_RENDERER_SOURCES})
+
+# PRIVATE: cgltf and stb are implementation details of the asset loaders. Neither
+# appears in this target's public headers, so consumers must not inherit them.
+# (The platform-agnostic ImGui include path comes through engine_core.)
+target_include_directories(engine_renderer PRIVATE
+    ${cgltf_SOURCE_DIR}
+    ${stb_SOURCE_DIR}
+)
+
+target_link_libraries(engine_renderer PUBLIC
+    engine_core
+    engine_rhi
+    engine_compute
+)
+# PRIVATE: only dx12Renderer.cpp talks to the ImGui DX12/Win32 backends.
+target_link_libraries(engine_renderer PRIVATE
+    imgui_backends_vendor
+)
+
+engine_target_defaults(engine_renderer)
+
+if(MSVC)
+    # Retail LTCG must be set on every target that contributes /GL objects.
+    foreach(_t engine_core engine_rhi engine_compute engine_renderer)
+        target_link_options(${_t} PUBLIC $<$<CONFIG:Retail>:/LTCG /OPT:REF /OPT:ICF>)
+        target_link_options(${_t} PUBLIC $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+    endforeach()
+endif()
+
+# Backwards-compatible alias so out-of-tree targets (profiler/) keep working
+# while they migrate to the specific layer they actually need.
+add_library(EngineCore INTERFACE)
+target_link_libraries(EngineCore INTERFACE engine_renderer)
+
+# ===========================================================================
+# IDE ORGANISATION
+#
+# Only consumed by IDE generators (Visual Studio / Xcode); harmless under Ninja.
+# ===========================================================================
+set_target_properties(engine_core engine_rhi engine_compute engine_renderer
+                      PROPERTIES FOLDER "Engine")
+set_target_properties(imgui_core_vendor imgui_backends_vendor
+                      PROPERTIES FOLDER "Vendors")
+
+# Mirror the on-disk tree in Solution Explorer (must follow the target defs).
 include(SourceFilters)
 
 # ===========================================================================
-# 2. CUDA PTX КОМПИЛЯЦИЯ
+# 5. CUDA PTX COMPILATION
 # ===========================================================================
 compile_kernels_to_ptx("${CUDA_KERNELS}" GENERATED_PTX_FILES)
 add_custom_target(CompileKernels ALL DEPENDS ${GENERATED_PTX_FILES})
 
 # ===========================================================================
-# 3. ОСНОВНОЕ ПРИЛОЖЕНИЕ
+# 6. MAIN APPLICATION
 # ===========================================================================
 add_executable(${PROJECT_NAME} WIN32 src/main.cpp)
-target_link_libraries(${PROJECT_NAME} PRIVATE EngineCore)
+target_link_libraries(${PROJECT_NAME} PRIVATE engine_renderer)
 add_dependencies(${PROJECT_NAME} CompileKernels)
-setup_runtime_environment(${PROJECT_NAME}) # Деплоим ресурсы
+setup_runtime_environment(${PROJECT_NAME}) # Deploy runtime assets
 
 # ===========================================================================
-# 4. UNIT ТЕСТЫ
+# 7. UNIT TESTS
 # ===========================================================================
 enable_testing()
-add_executable(CudaAlgoTests 
-    tests/cuda_algo_tests.cpp 
-    tests/test_end_to_end.cpp 
-    tests/test_equivalence.cpp
-    tests/test_robustness.cpp
-    tests/test_benchmarks.cpp
-)
-target_link_libraries(CudaAlgoTests PRIVATE EngineCore GTest::gtest)
+# TEST_REFERENCE / TEST_SUPPORT are headers; listing them makes them visible in
+# the IDE tree alongside the suites that consume them.
+add_executable(CudaAlgoTests ${TEST_SUITES} ${TEST_SUPPORT} ${TEST_REFERENCE})
+
+# Lets the suites include "support/..." and "reference/..." rather than reaching
+# across directories with relative paths.
+target_include_directories(CudaAlgoTests PRIVATE tests)
+
+# The test suite exercises the CUDA codec only -- it does not need the renderer.
+target_link_libraries(CudaAlgoTests PRIVATE engine_compute GTest::gtest)
 add_dependencies(CudaAlgoTests CompileKernels)
-setup_runtime_environment(CudaAlgoTests) # Деплоим те же ресурсы для тестов
+setup_runtime_environment(CudaAlgoTests) # Deploy the same assets for the tests
 
 add_test(NAME CudaAlgorithms COMMAND CudaAlgoTests)
 
+# IDE folders for the executables (the engine/vendor libs are set further up).
+set_target_properties(${PROJECT_NAME} PROPERTIES FOLDER "App")
+set_target_properties(CudaAlgoTests   PROPERTIES FOLDER "Tests")
+
 # ==============================================================================
-# ПРОФАЙЛЕРЫ И БЕНЧМАРКИ
+# PROFILERS AND BENCHMARKS
 # ==============================================================================
-# Задаем путь к nvcomp до вызова поддиректории, чтобы find_package внутри сработал
+# Set the nvcomp path before descending, so find_package() succeeds in the subdirectory.
 set(nvcomp_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/nvcomp/lib/cmake/nvcomp")
 
-# Подключаем изолированную папку
+# Pull in the isolated profiler directory
 add_subdirectory(profiler)

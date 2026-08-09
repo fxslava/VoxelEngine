@@ -2,7 +2,7 @@
 #include "compute/cuda/pyramidBuilder.h"
 #include "compute/debug/dumpIntermediateBuffers.h"
 #include "compute/cudaHelper.h" 
-#include "core/dxHelper.h"
+#include "rhi/dxHelper.h"
 #include <thread>
 #include <vector>
 #include <fstream>
@@ -30,7 +30,6 @@ namespace compute::svo {
         // 1. Warm up the kernel cache (loads .ptx files and caches CUfunctions)
         m_cuda->warmupCache({
             "shaders/voxelize.ptx|analyze_mark_kernel",
-            "shaders/voxelize.ptx|analyze_expand_diagonal_kernel",
             "shaders/voxelize.ptx|analyze_compact_kernel",
             "shaders/voxelize.ptx|voxelize_chunk_kernel",
             "shaders/svo.ptx|generate_brick_mip_kernel"

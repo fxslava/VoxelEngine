@@ -2,8 +2,8 @@
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/resources/gpuTexture.h"
 #include "rhi/resources/gpuResource.h"
-#include "renderer/memory/textureDesc.h"
-#include "renderer/memory/bufferDesc.h"
+#include "rhi/memory/textureDesc.h"
+#include "rhi/memory/bufferDesc.h"
 #include "rhi/memory/poolDescriptorAllocator.h"
 #include <vector>
 #include <memory>

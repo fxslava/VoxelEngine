@@ -1,10 +1,10 @@
 ﻿#pragma once
 #include "compute/cudaManager.h"
 #include "compute/svo/svoManager.h"
-#include "renderer/renderContracts.h"
+#include "core/renderContracts.h"
 #include "rhi/memory/bindlessRegistry.h"
 #include "rhi/device/graphicsDevice.h"
-#include "renderer/memory/renderTargetManager.h"
+#include "rhi/memory/renderTargetManager.h"
 #include "compute/svo/meshBuilder.h" // [NEW] For RawMeshResult
 #include <cuda.h>
 
@@ -25,7 +25,13 @@ namespace compute::render {
 
     class VoxelRenderManager {
     public:
-        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels);
+        // maxShellVoxels and maxMcCells are INDEPENDENT budgets:
+        //   maxShellVoxels sizes the classic-cube instance buffers only.
+        //   maxMcCells sizes the Marching Cubes cell buffer and, through it, the
+        //   smooth vertex/index buffers (maxMcCells * 15 vertices).
+        // Do not derive one from the other: a shell voxel costs 8 bytes, while an MC
+        // cell costs 8 + 15*(60+4) = 968 bytes once its vertices are accounted for.
+        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells);
         void destroy();
 
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
@@ -94,7 +100,8 @@ namespace compute::render {
         svo::SvoManager* m_svo  = nullptr;
 
         uint32_t m_maxTiles = 0;
-        uint32_t m_maxShellVoxels = 0;
+        uint32_t m_maxShellVoxels = 0; // Capacity of the classic-cube instance buffers
+        uint32_t m_maxMcCells = 0;     // Capacity of the Marching Cubes cell buffer
         uint32_t m_frameSlot = 0; // Current slot; advanced at the start of extractRenderData()
 
         // 2D tiles (multi-buffered per frame slot)

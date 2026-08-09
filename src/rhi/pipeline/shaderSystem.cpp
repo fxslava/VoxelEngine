@@ -1,4 +1,5 @@
 ﻿#include "rhi/pipeline/shaderSystem.h"
+#include "rhi/dxHelper.h" // core::wstringToString
 #include <stdexcept>
 #include <vector>
 #include <string>
@@ -51,6 +52,9 @@ namespace rhi {
             arguments.push_back(defineStrings.back().c_str());
         }
 
+        const std::string shaderLabel = core::wstringToString(desc.path) + ":" +
+                                        core::wstringToString(desc.entryPoint);
+
         Microsoft::WRL::ComPtr<IDxcResult> result;
         HRESULT hr = dxcCompiler->Compile(
             &sourceBuffer,
@@ -60,15 +64,44 @@ namespace rhi {
             IID_PPV_ARGS(&result)
         );
 
+        // A failed Compile() call leaves `result` null -- every GetOutput() below
+        // would dereference it, so bail out before touching it.
+        if (FAILED(hr) || result == nullptr) {
+            LOG_ERROR("DXC Compile() could not run for '{}' (HRESULT {:#010x})",
+                      shaderLabel, static_cast<uint32_t>(hr));
+            return false;
+        }
+
+        // DXC reports warnings through the same blob as errors, so the blob being
+        // non-empty is NOT by itself a failure. GetStatus() is the authority.
+        HRESULT compileStatus = S_OK;
+        if (FAILED(result->GetStatus(&compileStatus))) {
+            LOG_ERROR("DXC GetStatus() failed for '{}'", shaderLabel);
+            return false;
+        }
+
         Microsoft::WRL::ComPtr<IDxcBlobUtf8> errors;
-        result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr);
-        if (errors != nullptr && errors->GetStringLength() > 0) {
-            OutputDebugStringA(errors->GetStringPointer());
-            throw std::runtime_error("Shader compilation failed.");
+        if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr)) &&
+            errors != nullptr && errors->GetStringLength() > 0) {
+            if (FAILED(compileStatus)) {
+                LOG_ERROR("Shader compilation failed for '{}':\n{}", shaderLabel, errors->GetStringPointer());
+            } else {
+                LOG_WARN("Shader compiled with diagnostics for '{}':\n{}", shaderLabel, errors->GetStringPointer());
+            }
+        }
+
+        if (FAILED(compileStatus)) {
+            LOG_ERROR("DXC reported failure for '{}' (status {:#010x})",
+                      shaderLabel, static_cast<uint32_t>(compileStatus));
+            return false;
         }
 
         // 1. Get the clean, stripped binary for the GPU
-        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&outShader.blob), nullptr);
+        if (FAILED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&outShader.blob), nullptr)) ||
+            outShader.blob == nullptr) {
+            LOG_ERROR("DXC produced no object blob for '{}'", shaderLabel);
+            return false;
+        }
 
         // 2. [NEW] Extract the separate reflection blob!
         Microsoft::WRL::ComPtr<IDxcBlob> reflectionBlob;
@@ -103,9 +136,11 @@ namespace rhi {
     }
 
     void shaderCache::logReflection(const ShaderDesc& desc, const shaderReflector& reflector) {
-        // Convert the wstring (entryPoint) to string for output
-        std::string entry(desc.entryPoint.begin(), desc.entryPoint.end());
-        std::string path(desc.path.begin(), desc.path.end());
+        // Convert the wide entryPoint/path for logging. The iterator-pair form used
+        // here previously truncated every wchar_t to char (C4244), which silently
+        // mangled any non-ASCII path; go through a real UTF-8 conversion instead.
+        std::string entry = core::wstringToString(desc.entryPoint);
+        std::string path  = core::wstringToString(desc.path);
         
         // Extract the short file name from the path (optional, for readability)
         size_t lastSlash = path.find_last_of("/\\");

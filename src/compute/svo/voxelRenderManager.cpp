@@ -10,15 +10,18 @@
 
 namespace compute::render {
 
-    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels) {
+    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells) {
         m_cuda = cuda;
         m_svo  = svo;
-        m_meshBuilder = meshBuilder; 
+        m_meshBuilder = meshBuilder;
         m_maxTiles = maxTiles;
         m_maxShellVoxels = maxShellVoxels;
-        
-        // [FIX] Maximum vertices: 1 voxel = 5 triangles = 15 vertices!
-        m_maxSmoothVertices = maxShellVoxels * 15; 
+        m_maxMcCells     = maxMcCells;
+
+        // Worst case per MC cell: 5 triangles = 15 vertices. This must be derived from
+        // the MC cell budget, NOT from maxShellVoxels — the two are decoupled so the
+        // classic-cube capacity can grow without dragging 60-byte vertices along.
+        m_maxSmoothVertices = maxMcCells * 15;
 
         m_cuda->warmupCache({
             "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
@@ -63,7 +66,7 @@ namespace compute::render {
             }
         }
 
-        renderer::bufferDesc patchIbDesc = renderer::bufferDesc::structured(patchIndices.size(), sizeof(uint32_t), true, true);
+        renderer::bufferDesc patchIbDesc = renderer::bufferDesc::structured(static_cast<uint32_t>(patchIndices.size()), sizeof(uint32_t), true, true);
         m_dxPatchIndexBuffer = rtManager->getPersistentBuffer(patchIbDesc, "PatchIndexBuffer");
         m_dPatchIndexBuffer = m_cuda->importDx12Buffer(m_dxPatchIndexBuffer->getSharedHandle(), patchIndices.size() * sizeof(uint32_t), &m_extMemPatchIndex);
         CUDA_CHECK(cuMemcpyHtoD(m_dPatchIndexBuffer, patchIndices.data(), patchIndices.size() * sizeof(uint32_t)));
@@ -96,12 +99,14 @@ namespace compute::render {
                 CUDA_CHECK(cuMemcpyHtoD(m_dShellIndirectArgs[s][i], &shellArgsInit, sizeof(renderer::DrawIndirectArgs)));
             }
 
-            // Marching Cubes cells
+            // Marching Cubes cells — sized by the independent MC budget.
+            renderer::bufferDesc mcCellDesc = renderer::bufferDesc::structured(maxMcCells, sizeof(renderer::ShellInstance), true, true);
+
             m_dxMcArgs[i] = rtManager->getPersistentBuffer(shellArgDesc, ("McIndirectArgs_LOD" + std::to_string(i)).c_str());
-            m_dxMcCells[i] = rtManager->getPersistentBuffer(shellInstDesc, ("McCells_LOD" + std::to_string(i)).c_str());
+            m_dxMcCells[i] = rtManager->getPersistentBuffer(mcCellDesc, ("McCells_LOD" + std::to_string(i)).c_str());
 
             m_dMcIndirectArgs[i] = m_cuda->importDx12Buffer(m_dxMcArgs[i]->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemMcArgs[i]);
-            m_dMcCells[i] = m_cuda->importDx12Buffer(m_dxMcCells[i]->getSharedHandle(), maxShellVoxels * sizeof(renderer::ShellInstance), &m_extMemMcCells[i]);
+            m_dMcCells[i] = m_cuda->importDx12Buffer(m_dxMcCells[i]->getSharedHandle(), maxMcCells * sizeof(renderer::ShellInstance), &m_extMemMcCells[i]);
 
             // Buffers for the smooth mesh (DX12 + CUDA interop)
             renderer::bufferDesc vbDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, 60, true, true);
@@ -271,18 +276,18 @@ namespace compute::render {
                     gridX, gridY, gridZ, lodDim,
                     camVoxX, camVoxY, camVoxZ, minDist, maxDist,
                     startX, startY, startZ, 
-                    m_dMcIndirectArgs[lod], m_dMcCells[lod], m_maxShellVoxels
+                    m_dMcIndirectArgs[lod], m_dMcCells[lod], m_maxMcCells
                 );
-                
+
                 // [FIX] Clamp before the readback: generateMesh must not read cells
                 // beyond the actually written range of the buffer.
                 m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
-                    mcCountPtr, m_maxShellVoxels);
+                    mcCountPtr, m_maxMcCells);
 
                 uint32_t mcCellCount = 0;
                 cuMemcpyDtoHAsync(&mcCellCount, mcCountPtr, sizeof(uint32_t), stream);
                 cuStreamSynchronize(stream);
-                mcCellCount = std::min(mcCellCount, m_maxShellVoxels); // CPU-side safety net
+                mcCellCount = std::min(mcCellCount, m_maxMcCells); // CPU-side safety net
 
                 if (mcCellCount > 0) {
                     m_smoothMeshes[lod] = m_meshBuilder->generateMesh(
@@ -350,8 +355,10 @@ namespace compute::render {
                 m_cuda, m_scanGraph[s], {markNode},
                 m_dVoxelMarks, m_dVoxelOffsets, maxColumns, m_dCubTempStorage);
 
-            // 5. Packing (into slot s buffers)
-            CUgraphNode packNode = m_cuda->addGraphNode(m_scanGraph[s], {scanNode},
+            // 5. Packing (into slot s buffers).
+            // Terminal node of the graph -- nothing depends on it, so the handle is
+            // intentionally discarded.
+            [[maybe_unused]] CUgraphNode packNode = m_cuda->addGraphNode(m_scanGraph[s], {scanNode},
                 "shaders/render.ptx|pack_shell_voxels_kernel",
                 (maxColumns + 255) / 256, 1, 1,  256, 1, 1,  0,
                 m_dActiveChunkIndices, m_dActiveChunkCount,
@@ -363,7 +370,7 @@ namespace compute::render {
         }
     }
 
-    void VoxelRenderManager::extractRenderDataGraph(uint32_t lod, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream) {
+    void VoxelRenderManager::extractRenderDataGraph(uint32_t /*lod*/, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream) {
         if (!m_scanGraphExec[m_frameSlot]) return; // buildScanGraph refused (see its LOG_CRITICAL)
 
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();

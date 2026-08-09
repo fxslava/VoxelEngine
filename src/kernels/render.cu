@@ -31,6 +31,12 @@ struct alignas(8) ShellInstance {
     uint16_t x, y, z;
     uint16_t packedNormal;
 };
+// Must stay byte-for-byte identical to renderer::ShellInstance in
+// src/renderer/renderContracts.h, which the DX12 side reads this buffer through.
+static_assert(sizeof(ShellInstance) == 8,
+    "ShellInstance layout mismatch - must match src/renderer/renderContracts.h");
+static_assert(alignof(ShellInstance) == 8,
+    "ShellInstance alignment mismatch - must match src/renderer/renderContracts.h");
 
 // ===========================================================================
 // Kernel 1: mark_and_compact_2d_tiles_kernel (FALLBACK TILES)

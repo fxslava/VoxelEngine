@@ -34,7 +34,7 @@ public:
         CUgraph graph,
         const std::vector<CUgraphNode>& deps,
         const SimDataBundle& bundle,
-        float dt) override
+        float /*dt*/) override
     {
         m_maxSimParticles = bundle.particles.count;
 
@@ -81,7 +81,7 @@ public:
         return extractNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float /*dt*/) override
     {
         if (!m_graphNode || !execGraph) return;
 

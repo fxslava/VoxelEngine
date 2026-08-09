@@ -18,8 +18,11 @@ struct VoxelizeOptions {
 // Voxelizer factory: builds SVO pages from a heightmap.
 //
 // Workflow:
-//   1. Analytical kernels (analyze_mark → analyze_expand_diagonal → analyze_compact)
-//      determine the list of active chunks considering diagonal gap prevention.
+//   1. Analytical kernels (analyze_mark → analyze_compact) determine the list of
+//      active chunks. Diagonal gap prevention is folded into analyze_mark itself:
+//      it reads the min/max pyramid's gradient channels (result.z/result.w) and
+//      classifies steep or complex chunks for full voxelization in O(1), so no
+//      separate dilation pass is needed.
 //   2. CPU reads chunkCount and allocates PageHandles via SvoManager.
 //   3. Uploads the updated chunk list (with density pointers) back to the GPU.
 //   4. A single, massively parallel kernel is launched to voxelize all chunks at once.

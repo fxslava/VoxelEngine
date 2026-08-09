@@ -4,6 +4,8 @@
 #include <cuda.h>
 
 #include "scene/camera.h"
+#include "core/shaderContracts.h" // ShaderVariableInfo used by MaterialComponent
+#include "core/hash.h"           // hashString, used to key material properties
 
 namespace rhi
 {
@@ -11,22 +13,6 @@ namespace rhi
 }
 
 namespace core {
-    
-    constexpr uint32_t hashString(const char* str) {
-        uint32_t hash = 2166136261u;
-        while (*str) {
-            hash ^= static_cast<uint32_t>(*str++);
-            hash *= 16777619u;
-        }
-        return hash;
-    }
-
-    struct ShaderVariableInfo {
-        std::string name;
-        uint32_t nameHash;
-        uint32_t offset;
-        uint32_t size;
-    };
 
     enum class RenderPipeline {
         ClassicIA,

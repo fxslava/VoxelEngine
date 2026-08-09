@@ -1,6 +1,6 @@
 #pragma once
 #include "d3d12CommandList.h"
-#include "core/dxHelper.h"
+#include "rhi/dxHelper.h"
 
 namespace rhi {
     class d3d12CommandQueue {

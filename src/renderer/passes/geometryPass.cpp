@@ -1,6 +1,6 @@
 ﻿#include "renderer/passes/geometryPass.h"
 #include "renderer/vertex.h"
-#include "renderer/renderContracts.h"
+#include "core/renderContracts.h"
 #include "scene/transform.h"
 #include "core/debugVariable.h"
 #include <vector>

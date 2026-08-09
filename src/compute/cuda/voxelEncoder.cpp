@@ -60,7 +60,7 @@ void VoxelEncoder::uploadDensitiesAsync(CUdeviceptr d_dest, const void* h_src, s
     CUDA_CHECK(cuMemcpyHtoDAsync(d_dest, h_src, sizeBytes, m_stream));
 }
 
-void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount) {
+void VoxelEncoder::uploadDataForTest(CUdeviceptr /*d_inputDensities*/, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount) {
     if (chunkCount == 0 || chunkCount > m_maxBatchSize) return;
 
     // 1. SEED PREPARATION ON THE CPU
@@ -70,10 +70,10 @@ void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::ve
     
     uint32_t current_offset = 0;
     for (uint32_t i = 0; i < chunkCount; ++i) {
-        seed_counts[i] = host_seeds[i].size();
+        seed_counts[i] = static_cast<uint32_t>(host_seeds[i].size());
         seed_offsets[i] = current_offset;
         flat_seeds.insert(flat_seeds.end(), host_seeds[i].begin(), host_seeds[i].end());
-        current_offset += host_seeds[i].size();
+        current_offset += static_cast<uint32_t>(host_seeds[i].size());
     }
 
     // 2. UPLOAD TO GPU (Host-to-Device)
@@ -86,7 +86,7 @@ void VoxelEncoder::uploadDataForTest(CUdeviceptr d_inputDensities, const std::ve
     cuStreamSynchronize(0); 
 }
 
-void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr d_chunkCoords) {
+void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr /*d_chunkCoords*/) {
     // 1. CLEAN MEGA-KERNEL LAUNCH (seed and payload generation)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_encoder_kernel_256"), 

@@ -1,8 +1,8 @@
-﻿#ifndef COMMON_HLSLI
+#ifndef COMMON_HLSLI
 #define COMMON_HLSLI
 
 // ==========================================
-// 1. СТРУКТУРЫ ДАННЫХ (Общие для всех)
+// 1. DATA STRUCTURES (shared by all shaders)
 // ==========================================
 struct Vertex
 {
@@ -62,7 +62,7 @@ cbuffer MaterialData : register(b2)
     float heightScale;
 };
 
-// b3 (Чтобы не было конфликта с MaterialData в lighting.hlsl)
+// b3 (named to avoid clashing with MaterialData in lighting.hlsl)
 cbuffer LightingData : register(b3)
 {
     float4 cameraPos;
@@ -79,19 +79,19 @@ cbuffer LightingData : register(b3)
 };
 
 // ==========================================
-// [NEW] b4 - Специфичные данные воксельного мира
+// [NEW] b4 - voxel-world specific data
 // ==========================================
 cbuffer VoxelWorldData : register(b4)
 {
-    uint3 gridDimensions; // Размеры SVO сетки в макро-чанках (gridX, gridY, gridZ)
-    uint voxelPageSize; // Размер макро-чанка в вокселях (обычно 32)
+    uint3 gridDimensions; // SVO grid size in macro-chunks (gridX, gridY, gridZ)
+    uint voxelPageSize; // Macro-chunk size in voxels (normally 32)
     
-    float3 worldMin; // Глобальная стартовая позиция сетки
-    float voxelSize; // Физический размер одного вокселя (масштаб)
+    float3 worldMin; // Global origin of the grid
+    float voxelSize; // Physical size of a single voxel (world scale)
 };
 
 // ==========================================
-// 3. BINDLESS ARRAYS (Строго мапятся на Root Signature)
+// 3. BINDLESS ARRAYS (must map exactly onto the Root Signature)
 // ==========================================
 // --- SRV (t0) ---
 Texture2D<float4> Textures[] : register(t0, space0);
@@ -111,7 +111,7 @@ SamplerState linearSampler : register(s0);
 SamplerState texSampler : register(s1);
 
 // ==========================================
-// 4. УТИЛИТЫ
+// 4. UTILITIES
 // ==========================================
 float3 UnpackNormal(float3 n)
 {
@@ -123,13 +123,13 @@ float2 CalculateVelocity(float4 currentClipPos, float4 prevClipPos)
     float2 currentNDC = currentClipPos.xy / currentClipPos.w;
     float2 prevNDC = prevClipPos.xy / prevClipPos.w;
     
-    // Снимаем джиттер текущего кадра, чтобы вектор указывал на чистое геометрическое смещение
+    // Remove this frame's jitter so the vector holds pure geometric motion
     currentNDC -= jitter;
     
-    // Переводим разницу из NDC [-1, 1] в UV [0, 1]
+    // Remap the delta from NDC [-1, 1] into UV [0, 1]
     float2 velocity = (currentNDC - prevNDC) * 0.5f;
     
-    // Инвертируем Y из-за разницы систем координат DX12 (NDC Y вверх, UV Y вниз)
+    // Flip Y: in DX12 NDC Y points up while UV Y points down
     velocity.y = -velocity.y;
     
     return velocity;

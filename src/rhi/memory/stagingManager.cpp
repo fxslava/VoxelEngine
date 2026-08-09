@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <d3dx12/d3dx12.h>
 
-#include "renderer/renderContracts.h"
+#include "core/renderContracts.h"
 
 namespace rhi {
     size_t stagingManager::alignOffset(size_t offset, size_t alignment) {

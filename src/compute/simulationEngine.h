@@ -79,10 +79,18 @@ namespace compute {
 
         // SVO render-side initialization (CUDA + DX12 interop).
         // Called after renderer.initializePipelines().
+        // maxShellVoxels: classic-cube instance capacity per LOD per frame slot.
+        //   Raised to 300k because the extraction kernels silently DROP voxels past
+        //   this bound (render.cu), which showed up as holes in the near field at LOD0.
+        //   Cost is 8 bytes per slot: 3 LODs * 2 slots * 300k * 8 B = 13.7 MiB.
+        // maxMcCells: Marching Cubes cell capacity, deliberately independent of the
+        //   above. Each cell additionally reserves 15 vertices (60 B) + 15 indices,
+        //   so raising this is ~120x more expensive per element than a shell voxel.
         bool initializeSvoRenderer(rhi::graphicsDevice*           device,
                                    renderer::renderTargetManager* rtManager,
                                    uint32_t maxTiles       = 256 * 256,
-                                   uint32_t maxShellVoxels = 256 * 256);
+                                   uint32_t maxShellVoxels = 300000,
+                                   uint32_t maxMcCells     = 256 * 256);
 
         // DX12 fence registration. Called once after the renderer is up.
         bool registerSyncFence(HANDLE fenceSharedHandle);

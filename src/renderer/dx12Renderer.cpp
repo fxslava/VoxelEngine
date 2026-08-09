@@ -2,17 +2,57 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <mutex>
+#include <unordered_map>
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx12.h"
-#include "core/dxHelper.h"
+#include "rhi/dxHelper.h"
 #include "scene/components.h"
+// Needed for the AssetManager -> IAssetSource upcast: iRenderer.h only
+// forward-declares AssetManager, so the inheritance must be visible here.
+#include "assets/assetManager.h"
 #include "core/debugVariable.h"
 #include "core/debugRegistry.h"
 #include "renderer/passes/hybridPipeline.h"
 #include "compute/svo/voxelRenderManager.h"
 
 static core::DebugVariable g_showImgui("r_showImgui", true, "Toggle ImGui visibility");
+
+namespace {
+    // ImGui's DX12 backend allocates SRV descriptors through callbacks and hands
+    // them back as raw handles, while our bindlessRegistry frees by index -- so we
+    // keep the handle -> index mapping here. The ImGui context is itself a global
+    // and there is exactly one renderer, so a file-local table is sufficient.
+    std::mutex g_imguiSrvMutex;
+    std::unordered_map<SIZE_T, rhi::bindlessIndex> g_imguiSrvDescriptors;
+
+    void imguiSrvAlloc(ImGui_ImplDX12_InitInfo* info,
+                       D3D12_CPU_DESCRIPTOR_HANDLE* outCpuHandle,
+                       D3D12_GPU_DESCRIPTOR_HANDLE* outGpuHandle) {
+        auto* registry = static_cast<rhi::bindlessRegistry*>(info->UserData);
+        const rhi::bindlessIndex index = registry->allocate();
+
+        *outCpuHandle = registry->getCpuHandle(index);
+        *outGpuHandle = registry->getGpuHandle(index);
+
+        std::lock_guard<std::mutex> lock(g_imguiSrvMutex);
+        g_imguiSrvDescriptors[outCpuHandle->ptr] = index;
+    }
+
+    void imguiSrvFree(ImGui_ImplDX12_InitInfo* info,
+                      D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle,
+                      D3D12_GPU_DESCRIPTOR_HANDLE /*gpuHandle*/) {
+        auto* registry = static_cast<rhi::bindlessRegistry*>(info->UserData);
+
+        std::lock_guard<std::mutex> lock(g_imguiSrvMutex);
+        auto it = g_imguiSrvDescriptors.find(cpuHandle.ptr);
+        if (it == g_imguiSrvDescriptors.end()) return; // not ours / already released
+
+        registry->free(it->second);
+        g_imguiSrvDescriptors.erase(it);
+    }
+}
 
 namespace renderer {
     void dx12Renderer::initImGui(HWND hwnd) {
@@ -24,15 +64,21 @@ namespace renderer {
 
         if (!ImGui_ImplWin32_Init(hwnd)) throw std::runtime_error("ImGui_ImplWin32_Init failed");
 
-        bindlessIndex imguiIndex = device.getRegistry()->allocate();
-        D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = device.getRegistry()->getCpuHandle(imguiIndex);
-        D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = device.getRegistry()->getGpuHandle(imguiIndex);
+        // The backend allocates its own SRV descriptors via the callbacks below,
+        // rather than us reserving a single one up front. UserData carries the
+        // registry so the callbacks stay free functions.
+        ImGui_ImplDX12_InitInfo initInfo; // ctor zero-fills every field
+        initInfo.Device               = device.getNativeDevice();
+        initInfo.CommandQueue         = device.getMainQueue()->getNativeQueue();
+        initInfo.NumFramesInFlight    = static_cast<int>(device.getSettings().frameCount);
+        initInfo.RTVFormat            = SWAPCHAIN_FORMAT;
+        initInfo.DSVFormat            = DXGI_FORMAT_UNKNOWN; // UI draws to the backbuffer with no depth
+        initInfo.UserData             = device.getRegistry();
+        initInfo.SrvDescriptorHeap    = device.getRegistry()->getHeap();
+        initInfo.SrvDescriptorAllocFn = &imguiSrvAlloc;
+        initInfo.SrvDescriptorFreeFn  = &imguiSrvFree;
 
-        if (!ImGui_ImplDX12_Init(
-            device.getNativeDevice(), device.getSettings().frameCount, 
-            SWAPCHAIN_FORMAT, device.getRegistry()->getHeap(), 
-            cpuHandle, gpuHandle
-        )) {
+        if (!ImGui_ImplDX12_Init(&initInfo)) {
             throw std::runtime_error("ImGui_ImplDX12_Init failed");
         }
 

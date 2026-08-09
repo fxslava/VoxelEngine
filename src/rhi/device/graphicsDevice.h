@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/device/graphicsSettings.h"
+#include "core/graphicsSettings.h"
 #include "rhi/device/d3d12CommandQueue.h"
 #include "rhi/memory/poolDescriptorAllocator.h"
 #include "rhi/memory/bindlessRegistry.h"

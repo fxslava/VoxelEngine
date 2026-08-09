@@ -6,7 +6,8 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
-#include "scene/components.h"
+#include "core/shaderContracts.h"
+#include "core/hash.h"
 
 namespace rhi {
     struct shaderBinding {

@@ -6,7 +6,8 @@
         get_filename_component(_abs_source "${CMAKE_CURRENT_SOURCE_DIR}/${KERNEL_PATH}" ABSOLUTE)
         get_filename_component(_name "${KERNEL_PATH}" NAME_WE)
 
-        # 1. ГЛАВНЫЙ ФИКС: Делаем путь зависимым от конфигурации (Debug/Release)
+        # Key fix: make the output path configuration-dependent (Debug/Release),
+        # otherwise both configs fight over the same .ptx file.
         set(_out_ptx "${PTX_INTERMEDIATE_DIR}/${CMAKE_CFG_INTDIR}/${_name}.ptx")
 
         add_custom_command(
@@ -27,9 +28,9 @@
             COMMENT "Compiling CUDA Kernel for configuration: ${_name}.ptx"
         )
         
-        # 2. Убрал старые COMMAND copy_if_different, так как PostBuild.cmake 
-        #    уже и так идеально копирует их в конечную директорию программы!
-        
+        # No copy_if_different here on purpose: PostBuild.cmake already deploys the
+        # .ptx files into the final output directory.
+
         list(APPEND TMP_LIST "${_out_ptx}")
     endforeach()
     

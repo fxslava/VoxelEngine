@@ -7,8 +7,19 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
+// cgltf's implementation uses fopen/strcpy/strncpy, which MSVC deprecates via
+// C4996. Scope the suppression to this include instead of defining
+// _CRT_SECURE_NO_WARNINGS for the whole target, so our own code keeps getting
+// warned about unsafe CRT calls.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 namespace core {
 
@@ -568,7 +579,7 @@ namespace core {
         return handle;
     }
 
-    void AssetManager::workerCreateGrid(std::string uri, std::shared_ptr<AssetHandle> handle, uint32_t sizeX, uint32_t sizeZ, float width, float depth) {
+    void AssetManager::workerCreateGrid(std::string /*uri*/, std::shared_ptr<AssetHandle> handle, uint32_t sizeX, uint32_t sizeZ, float width, float depth) {
         std::vector<renderer::vertex> vertices;
         std::vector<uint32_t> indices;
 

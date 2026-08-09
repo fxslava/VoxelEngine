@@ -1,5 +1,5 @@
 #pragma once
-#include "assets/assetManager.h"
+#include "core/iAssetSource.h"
 #include "rhi/pipeline/shaderSystem.h"
 #include "rhi/pipeline/psoSystem.h"
 #include "rhi/pipeline/shaderReflector.h"
@@ -9,7 +9,7 @@
 namespace rhi {
     class PipelineManager {
     private:
-        core::AssetManager* assets = nullptr;
+        core::IAssetSource* assets = nullptr;
 
         Microsoft::WRL::ComPtr<ID3D12RootSignature> globalRootSignature;
         ID3D12Device* device = nullptr;
@@ -20,7 +20,7 @@ namespace rhi {
         void buildGlobalRootSignature();
 
     public:
-        void initialize(ID3D12Device* device, core::AssetManager* assetManager);
+        void initialize(ID3D12Device* device, core::IAssetSource* assetSource);
         void destroy();
 
         ID3D12RootSignature* getGlobalRootSignature() const { return globalRootSignature.Get(); }

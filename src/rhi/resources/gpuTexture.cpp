@@ -78,13 +78,13 @@ namespace rhi {
         D3D12_RESOURCE_STATES initialState, 
         D3D12_RESOURCE_FLAGS flags,
         const D3D12_CLEAR_VALUE* clearValue,
-        uint16_t mipLevels /*=1*/,
+        uint16_t inMipLevels /*=1*/,
         bool createShared /*=false*/
     ) {
         width = texWidth;
         height = texHeight;
         textureFormat = format;
-        this->mipLevels = mipLevels;
+        this->mipLevels = inMipLevels;
         this->isShared = createShared;
 
         D3D12_RESOURCE_DESC desc = {};
@@ -92,7 +92,7 @@ namespace rhi {
         desc.Width = width;
         desc.Height = height;
         desc.DepthOrArraySize = 1;
-        desc.MipLevels = mipLevels;
+        desc.MipLevels = inMipLevels;
         desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.Flags = flags;
@@ -168,7 +168,7 @@ namespace rhi {
         D3D12_RESOURCE_STATES initialState, 
         D3D12_RESOURCE_FLAGS flags,
         const D3D12_CLEAR_VALUE* clearValue,
-        uint16_t mipLevels /*=1*/,
+        uint16_t inMipLevels /*=1*/,
         bool createShared /*= false*/
     ) {
         registry = bindlessReg;
@@ -178,7 +178,7 @@ namespace rhi {
         if (rtvHeap) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         if (createUAV) finalFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-        if (!createTexture2D(allocator, texWidth, texHeight, format, initialState, finalFlags, clearValue, mipLevels, createShared)) return false;
+        if (!createTexture2D(allocator, texWidth, texHeight, format, initialState, finalFlags, clearValue, inMipLevels, createShared)) return false;
 
         if (rtvHeap) {
             D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};

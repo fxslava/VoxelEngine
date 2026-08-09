@@ -1,10 +1,10 @@
 ﻿#include "renderer/passes/standardPasses.h"
 #include "core/debugVariable.h"
 #include "renderer/vertex.h"
-#include "renderer/renderContracts.h"
+#include "core/renderContracts.h"
 #include <imgui.h>
 #include "imgui_impl_dx12.h"
-#include "core/dxHelper.h"
+#include "rhi/dxHelper.h"
 #include "rhi/pipeline/shaderReflector.h"
 #include <scene/transform.h>
 
@@ -20,7 +20,7 @@ core::DebugVariable g_taaEnabled("r_taa", true, "Enable Temporal Anti-Aliasing")
 namespace renderer {
 
     // === COMPUTE TESSELLATION ===
-    void ComputeTessellationPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+    void ComputeTessellationPass::initialize(graphicsDevice* /*device*/, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
         std::wstring computePath = core::getAssetFullPath(L"shaders/compute_tess.hlsl"); 
 
@@ -160,7 +160,7 @@ namespace renderer {
                     ctx.device->getRegistry()->createSrvBuffer(
                         ctx.device->getNativeDevice(),
                         allocation.resource,        // Pass the ID3D12Resource
-                        pointLights.size(),         // Light count
+                        static_cast<uint32_t>(pointLights.size()), // Light count
                         sizeof(core::PointLightGPU),// Stride
                         pointLightsSrv,             // Our persistent index
                         firstElement                // Offset (in elements)
@@ -236,7 +236,7 @@ namespace renderer {
                 // IMPORTANT: read Depth, since the Additive state disables writes (DepthWriteMask = ZERO)
                 builder.readDepthStencil(data.depth); 
             },
-            [this, ctx](const TransparentData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx](const TransparentData& /*data*/, rgExecutionContext& /*rgCtx*/, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -299,7 +299,7 @@ namespace renderer {
     }
 
     // === TAA PASS ===
-    void TAAPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+    void TAAPass::initialize(graphicsDevice* /*device*/, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
         std::wstring path = core::getAssetFullPath(L"shaders/taa.hlsl");
         pso = pManager->getComputePSO("TAAPSO", { path, L"CSMain", L"cs_6_2", {} });
@@ -365,7 +365,7 @@ namespace renderer {
     }
 
     // === OUTPUT PASS (TONEMAP + UI + PRESENT) ===
-    void OutputPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+    void OutputPass::initialize(graphicsDevice* /*device*/, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
         std::wstring path = core::getAssetFullPath(L"shaders/postprocess.hlsl");
 
@@ -426,7 +426,7 @@ namespace renderer {
                 data.target = builder.getTexture("BackBuffer");
                 builder.writeRenderTarget(data.target, false);
             },
-            [=](const UIData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [=](const UIData& /*data*/, rgExecutionContext& /*rgCtx*/, d3d12CommandList& cmdList) {
                 D3D12_CPU_DESCRIPTOR_HANDLE rtv = ctx.currentRtv;
                 cmdList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 

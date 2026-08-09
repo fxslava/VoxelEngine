@@ -1,7 +1,7 @@
 ﻿#include "renderer/passes/indirectVoxelPass.h"
 #include "renderer/vertex.h"
 #include "iRenderPipeline.h"
-#include "renderer/renderContracts.h"
+#include "core/renderContracts.h"
 #include "rhi/pipeline/commandSignatureBuilder.h"
 #include "core/logger.h"
 #include "core/debugVariable.h"

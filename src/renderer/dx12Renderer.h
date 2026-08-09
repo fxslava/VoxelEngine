@@ -12,8 +12,8 @@
 #include "renderer/graph/renderGraph.h"
 
 // Transient resource management
-#include "renderer/memory/renderTargetManager.h" 
-#include "renderer/memory/textureDesc.h"
+#include "rhi/memory/renderTargetManager.h" 
+#include "rhi/memory/textureDesc.h"
 
 // High-level abstractions
 #include "renderer/vertex.h"

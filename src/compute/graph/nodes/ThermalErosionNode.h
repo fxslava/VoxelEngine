@@ -37,7 +37,7 @@ public:
         return true;
     }
 
-    CUgraphNode buildGraphNode(CUgraph graph, const std::vector<CUgraphNode>& deps, const SimDataBundle& bundle, float dt) override {
+    CUgraphNode buildGraphNode(CUgraph graph, const std::vector<CUgraphNode>& deps, const SimDataBundle& /*bundle*/, float dt) override {
         m_currentDt = dt;
         if (!m_surface || m_width == 0 || m_height == 0) return nullptr;
 
@@ -54,7 +54,7 @@ public:
         return m_graphNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float dt) override {
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& /*bundle*/, float dt) override {
         if (!m_graphNode || !execGraph || !m_surface) return;
 
         m_currentDt = dt;

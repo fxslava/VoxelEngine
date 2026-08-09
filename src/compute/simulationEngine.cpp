@@ -115,21 +115,28 @@ namespace compute {
     bool SimulationEngine::initializeSvoRenderer(rhi::graphicsDevice*           device,
                                                   renderer::renderTargetManager* rtManager,
                                                   uint32_t maxTiles,
-                                                  uint32_t maxShellVoxels) {
+                                                  uint32_t maxShellVoxels,
+                                                  uint32_t maxMcCells) {
         if (!m_voxelRenderer || !m_svoManager) {
             LOG_ERROR("SimulationEngine: call initializeSvo() before initializeSvoRenderer()");
             return false;
         }
 
-        // [NEW] 1. Initialize the global MeshBuilder first
+        // [NEW] 1. Initialize the global MeshBuilder first.
+        // [FIX] This used to be `maxShellVoxels / 256`, which sized the MeshBuilder's
+        // per-cell scratch arrays at 256 entries. generateMesh() then clamped its input
+        // to that (meshBuilder.cpp), so the smooth mesh silently processed at most 256
+        // cells per LOD. Introduced in 96a9375 ("[draft] MC works, but with holes") and
+        // never revisited — the divisor was the cause of those holes. The MeshBuilder
+        // must be sized by the same budget as the MC cell buffer it consumes.
         m_meshBuilder = std::make_unique<svo::MeshBuilder>();
-        if (!m_meshBuilder->initialize(m_cuda, maxShellVoxels / 256)) {
+        if (!m_meshBuilder->initialize(m_cuda, maxMcCells)) {
             LOG_ERROR("SimulationEngine: MeshBuilder init failed");
             return false;
         }
 
         // [NEW] 2. Pass the MeshBuilder pointer into VoxelRenderManager
-        if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(), m_meshBuilder.get(), rtManager, maxTiles, maxShellVoxels)) {
+        if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(), m_meshBuilder.get(), rtManager, maxTiles, maxShellVoxels, maxMcCells)) {
             LOG_ERROR("SimulationEngine: VoxelRenderManager init failed");
             return false;
         }

@@ -77,10 +77,10 @@ namespace core {
     // =========================================================================
     // Regular CPU particles (unchanged)
     // =========================================================================
-    entt::entity ParticleSystemManager::spawnBoxEmitter(entt::registry& registry, uint32_t count, 
+    entt::entity ParticleSystemManager::spawnBoxEmitter(entt::registry& reg, uint32_t count, 
                                  DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, float size) {
         
-        auto entity = registry.create();
+        auto entity = reg.create();
         std::string bufferName = "ParticleSystem_" + std::to_string(static_cast<uint32_t>(entity));
 
         renderer::bufferDesc pDesc = renderer::bufferDesc::structured(count, sizeof(ParticleGPU));
@@ -98,11 +98,11 @@ namespace core {
         render.srvIndex = srvIdx.index;
         render.maxParticles = count;
         render.particleSize = size;
-        registry.emplace<ParticleRenderComponent>(entity, render);
+        reg.emplace<ParticleRenderComponent>(entity, render);
 
         CPUBoxEmitterComponent cpu{};
         cpu.boxMin = min; cpu.boxMax = max; cpu.needsUpdate = true;
-        registry.emplace<CPUBoxEmitterComponent>(entity, cpu);
+        reg.emplace<CPUBoxEmitterComponent>(entity, cpu);
 
         return entity;
     }
@@ -110,13 +110,13 @@ namespace core {
     // =========================================================================
     // Rain (regular kinematics + collisions)
     // =========================================================================
-    entt::entity ParticleSystemManager::spawnCudaEmitter(entt::registry& registry, uint32_t count, 
+    entt::entity ParticleSystemManager::spawnCudaEmitter(entt::registry& reg, uint32_t count, 
                                   DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, float size,
                                   CUtexObject heightmapCudaTex,
                                   DirectX::XMFLOAT3 terrainMin, DirectX::XMFLOAT3 terrainMax, float terrainScale)
     {
         // 1. Get the ready-made "base"
-        auto base = createCudaParticleBase(registry, count, size, "CudaRainSystem");
+        auto base = createCudaParticleBase(reg, count, size, "CudaRainSystem");
 
         // 2. Attach the nodes
         auto* kinNode       = base.graph->addNode<compute::KinematicsNode>();
@@ -143,7 +143,7 @@ namespace core {
     // =========================================================================
     // Erosion (specialized emitter + terrain modification)
     // =========================================================================
-    entt::entity ParticleSystemManager::spawnErosionSystem(entt::registry& registry, uint32_t count, 
+    entt::entity ParticleSystemManager::spawnErosionSystem(entt::registry& reg, uint32_t count, 
                                      CUtexObject heightmapTex, 
                                      CUsurfObject heightmapSurf,
                                      uint32_t mapWidth, uint32_t mapHeight, // <-- New
@@ -151,7 +151,7 @@ namespace core {
                                      float size)
     {
         // 1. Get the ready-made "base"
-        auto base = createCudaParticleBase(registry, count, size, "ErosionSystem");
+        auto base = createCudaParticleBase(reg, count, size, "ErosionSystem");
 
         // 2. Attach the erosion nodes
         auto* erosionNode = base.graph->addNode<compute::ErosionNode>();
@@ -183,8 +183,8 @@ namespace core {
     // =========================================================================
     // Update CPU particles
     // =========================================================================
-    void ParticleSystemManager::update(entt::registry& registry) {
-        auto view = registry.view<ParticleRenderComponent, CPUBoxEmitterComponent>();
+    void ParticleSystemManager::update(entt::registry& reg) {
+        auto view = reg.view<ParticleRenderComponent, CPUBoxEmitterComponent>();
 
         bool needUploadWait = false;
         for (auto entity : view) {

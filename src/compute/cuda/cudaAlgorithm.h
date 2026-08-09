@@ -92,8 +92,6 @@ namespace compute::algo {
             compute::KernelID("shaders/compact.ptx|block_exclusive_scan_popc_kernel") : 
             compute::KernelID("shaders/compact.ptx|block_exclusive_scan_kernel");
 
-        const CUgraphNode* depsPtr = dependencies.empty() ? nullptr : dependencies.data();
-
         CUgraphNode scanNode = cuda->addGraphNode(graph, dependencies,
             scanKernel,
             numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  0,

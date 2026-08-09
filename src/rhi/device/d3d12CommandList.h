@@ -1,7 +1,7 @@
 ﻿#pragma once
 #include "rhi/resources/gpuResource.h"
 #include "rhi/memory/descriptorInterfaces.h"
-#include "core/dxHelper.h"
+#include "rhi/dxHelper.h"
 #include <vector>
 
 namespace rhi {

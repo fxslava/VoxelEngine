@@ -14,8 +14,11 @@ struct RawMeshResult {
 
 class MeshBuilder {
 public:
-    // No longer allocates vertex memory during initialization
-    bool initialize(CudaManager* cuda, uint32_t maxShellVoxels);
+    // No longer allocates vertex memory during initialization.
+    // maxMcCells sizes the per-cell scratch arrays and therefore hard-caps how many
+    // cells generateMesh() will process. It must match the capacity of the MC cell
+    // buffer that gets passed in, or the mesh is silently truncated.
+    bool initialize(CudaManager* cuda, uint32_t maxMcCells);
     void destroy();
 
     // The universal method takes the OUTPUT buffers as arguments!
@@ -27,7 +30,7 @@ public:
 
 private:
     CudaManager* m_cuda = nullptr;
-    uint32_t m_maxShellVoxels = 0;
+    uint32_t m_maxMcCells = 0;
 
     // --- Scratch GPU buffers for the algorithms (owned by MeshBuilder) ---
     CUdeviceptr m_dVertexCounts   = 0;

@@ -1,0 +1,37 @@
+# Scope: engine sources only. External deps (imgui, entt, nvcomp, stb) and
+# generated build trees are excluded via HeaderFilterRegex.
+# Naming checks are intentionally OFF until the codebase converges on one style.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  performance-*,
+  -performance-avoid-endl,
+  concurrency-*,
+  modernize-use-override,
+  modernize-use-nullptr,
+  modernize-make-unique,
+  modernize-make-shared,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-pro-type-member-init,
+  misc-unused-using-decls,
+  misc-definitions-in-headers,
+  readability-misleading-indentation,
+  readability-container-size-empty
+
+WarningsAsErrors: >
+  bugprone-use-after-move,
+  bugprone-dangling-handle,
+  bugprone-infinite-loop,
+  concurrency-mt-unsafe
+
+HeaderFilterRegex: '^.*[/\\]src[/\\](core|scene|input|assets|rhi|renderer|compute)[/\\].*$'
+
+CheckOptions:
+  - key: bugprone-sizeof-expression.WarnOnSizeOfPointerToAggregate
+    value: true
+  - key: performance-move-const-arg.CheckTriviallyCopyableMove
+    value: false
+  - key: cppcoreguidelines-pro-type-member-init.IgnoreArrays
+    value: true

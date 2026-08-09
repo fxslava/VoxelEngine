@@ -1,4 +1,4 @@
-﻿#include "common.hlsli"
+#include "common.hlsli"
 
 struct VSOutput {
     float4 position  : SV_POSITION;
@@ -10,36 +10,36 @@ struct VSOutput {
 };
 
 struct TileInstance {
-    uint packedXZ; // [16 бит X] [16 бит Z]
+    uint packedXZ; // [16-bit X] [16-bit Z]
 };
 
 // Bind our new array
 StructuredBuffer<TileInstance> TileInstances[] : register(t0, space6);
 
 // ==========================================
-// ГЕНЕРАЦИЯ ПАТЧА 32x32 (Vertex Pulling)
+// 32x32 PATCH GENERATION (Vertex Pulling)
 // ==========================================
 
 VSOutput VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     VSOutput output;
 
-    // 1. Извлекаем данные инстанса макро-чанка
+    // 1. Fetch the macro-chunk instance data
     uint packedXZ = TileInstances[vbIdx][iid].packedXZ;
     uint cx = packedXZ & 0xFFFF;
     uint cz = packedXZ >> 16;
 
-    // 2. Локальные индексы вершины
-    uint lx = vid % voxelPageSize; // Используем переменную из b4 вместо хардкода 32
+    // 2. Local vertex indices
+    uint lx = vid % voxelPageSize; // Use the b4 constant instead of a hardcoded 32
     uint lz = vid / voxelPageSize;
 
-    // 3. Координаты в локальном пространстве вокселей
+    // 3. Coordinates in local voxel space
     float3 pos;
     pos.x = (float(cx) * float(voxelPageSize)) + float(lx);
     pos.y = 0.0f;
     pos.z = (float(cz) * float(voxelPageSize)) + float(lz);
 
     // ==========================================
-    // 4. ИДЕАЛЬНЫЙ РАСЧЕТ UV ЧЕРЕЗ ВОКСЕЛЬНЫЙ МИР
+    // 4. EXACT UV DERIVATION VIA THE VOXEL WORLD
     // ==========================================
     float totalVoxelsX = float(gridDimensions.x * voxelPageSize);
     float totalVoxelsZ = float(gridDimensions.z * voxelPageSize);
@@ -51,11 +51,11 @@ VSOutput VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         h = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV, 0).r;
     }
     
-    // Переводим высоту в метрах обратно в локальный скейл вокселя
+    // Convert the height (in metres) back into the local voxel scale
     pos.y = (h * heightScale) / model._22;
 
-    // 5. Расчет нормали
-    // Шаг для градиента — ровно 1 воксель!
+    // 5. Normal reconstruction.
+    // The gradient step is exactly one voxel.
     float texelSizeX = 1.0f / totalVoxelsX;
     float texelSizeZ = 1.0f / totalVoxelsZ;
     
@@ -70,13 +70,13 @@ VSOutput VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         (hD - hU) * heightScale / model._22
     ));
 
-    // 6. Трансформации
+    // 6. Transforms
     output.worldPos = mul(float4(pos, 1.0f), model).xyz;
     output.position = mul(float4(pos, 1.0f), mvp);
     output.normal   = normalize(mul(localNormal, (float3x3)model));
     output.uv       = terrainUV;
 
-    // 7. Velocity для TAA
+    // 7. Velocity for TAA
     output.currPos = output.position;
     output.prevPos = mul(float4(pos, 1.0f), prevMvp);
 
@@ -84,7 +84,7 @@ VSOutput VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 }
 
 // ==========================================
-// PIXEL SHADER (Упрощенный PBR)
+// PIXEL SHADER (simplified PBR)
 // ==========================================
 
 struct GBufferOutput {
@@ -98,10 +98,10 @@ struct GBufferOutput {
 GBufferOutput PSMain(VSOutput input) {
     GBufferOutput output;
 
-    // Для FALLBACK тайлов используем стандартный цвет ландшафта (или можно читать Albedo текстуру)
+    // FALLBACK tiles use the default terrain colour (an albedo texture could be sampled here instead)
     float3 albedo = float3(0.5f, 0.5f, 0.5f);
     
-    // Вычисляем Velocity
+    // Compute velocity
     float2 a = (input.currPos.xy / input.currPos.w) - jitter;
     float2 b = (input.prevPos.xy / input.prevPos.w);
     float2 velocity = (a - b) * 0.5f;

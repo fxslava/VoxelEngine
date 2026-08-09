@@ -1,4 +1,4 @@
-﻿#include "common.hlsli"
+#include "common.hlsli"
 
 struct VSOutput {
     float4 position  : SV_POSITION;
@@ -10,10 +10,10 @@ struct VSOutput {
 };
 
 // ==========================================
-// MESH VERTEX SHADER (Классический VB/IB)
+// MESH VERTEX SHADER (classic VB/IB path)
 // ==========================================
 
-// Структура для Input Assembler (соответствует Vertex из common.hlsli)
+// Input Assembler layout (matches Vertex in common.hlsli)
 struct VSInputMesh {
     float3 position : POSITION;
     float4 color    : COLOR;
@@ -25,17 +25,17 @@ struct VSInputMesh {
 VSOutput VSMainMesh(VSInputMesh input) {
     VSOutput output;
     
-    // Трансформация позиции
+    // Transform position
     output.worldPos = mul(float4(input.position, 1.0f), model).xyz;
     output.position = mul(float4(input.position, 1.0f), mvp);
     
-    // Трансформация нормали
+    // Transform normal
     output.normal = normalize(mul(input.normal, (float3x3)model));
     
-    // Передаем цвет
+    // Pass through colour
     output.color = input.color.rgb;
     
-    // Для расчета Velocity
+    // Inputs for the velocity computation
     output.currPos = output.position;
     output.prevPos = mul(float4(input.position, 1.0f), prevMvp);
     

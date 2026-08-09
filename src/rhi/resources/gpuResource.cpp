@@ -1,5 +1,5 @@
 #include "rhi/resources/gpuResource.h"
-#include "core/dxHelper.h"
+#include "rhi/dxHelper.h"
 
 namespace rhi {
 

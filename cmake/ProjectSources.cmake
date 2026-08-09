@@ -1,44 +1,72 @@
-﻿# --- ROOT (Main Entry) ---
+# ============================================================================
+# Source manifest, grouped by build target.
+#
+# The layering is enforced by the targets in the root CMakeLists.txt:
+#
+#     engine_core  <-  engine_rhi  <-  engine_compute  <-  engine_renderer
+#
+# Each variable below feeds exactly one target. Adding a file to the wrong group
+# is how the old monolith accumulated cycles, so keep the following rules:
+#   * engine_core must not include rhi/, renderer/, compute/ or assets/ headers.
+#   * engine_rhi must not include renderer/, compute/, assets/ or scene/ headers.
+#   * engine_compute must not include renderer/ or assets/ headers.
+# ============================================================================
+
+# --- ROOT (Main Entry) ---
 set(SOURCE_ROOT
     src/main.cpp
 )
 
-# --- CORE LAYER (Foundation, System, Utils) ---
+# ============================================================================
+# ENGINE_CORE -- foundation. No DirectX device code, no CUDA driver calls.
+# Note: scene/components.h and scene/simComponents.h embed a
+# D3D12_VERTEX_BUFFER_VIEW and a CUdeviceptr respectively, so this target needs
+# the d3d12 and CUDA *headers* even though it links neither. Replacing those two
+# fields with PODs would let engine_core drop both include paths.
+# ============================================================================
 set(SOURCE_CORE
     src/core/logger.h src/core/logger.cpp
-    src/core/debugUI.h
     src/core/window.h src/core/window.cpp
-    src/core/engine.h src/core/engine.cpp
     src/core/engineContext.h
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
-    src/core/hash.h src/core/dxHelper.h src/core/iRenderer.h
-    src/core/particleSystemManager.h src/core/particleSystemManager.cpp
+    src/core/hash.h
+    # Cross-layer contracts and interfaces (the seams between targets)
+    src/core/renderContracts.h
+    src/core/shaderContracts.h
+    src/core/graphicsSettings.h
+    src/core/iAssetSource.h
+    src/core/iRenderer.h
 )
 
-# --- SCENE LAYER (Gameplay, ECS, Math) ---
-set(SOURCE_SCENE
-    src/scene/iScene.h src/scene/scene.h
-    src/scene/camera.h src/scene/cameraController.h src/scene/transform.h
+# ECS data shared by engine_compute and engine_renderer.
+set(SOURCE_SCENE_DATA
+    src/scene/camera.h src/scene/transform.h
     src/scene/components.h
     src/scene/simComponents.h
 )
 
-# --- INPUT LAYER ---
 set(SOURCE_INPUT
     src/input/inputManager.h
 )
 
-# --- ASSETS LAYER (I/O, Loaders, Registries) ---
-set(SOURCE_ASSETS
-    src/assets/assetManager.h src/assets/assetManager.cpp
-    src/assets/systemAssetFactory.h src/assets/systemAssetFactory.cpp
+# GPU/CPU struct contracts consumed by both engine_core and engine_compute.
+set(SOURCE_COMPUTE_CONTRACTS
+    src/compute/contracts/simContracts.h
 )
 
-# --- RHI LAYER (Render Hardware Interface) ---
+set(ENGINE_CORE_SOURCES
+    ${SOURCE_CORE}
+    ${SOURCE_SCENE_DATA}
+    ${SOURCE_INPUT}
+    ${SOURCE_COMPUTE_CONTRACTS}
+)
+
+# ============================================================================
+# ENGINE_RHI -- Render Hardware Interface. Owns d3d12 and D3D12MemoryAllocator.
+# ============================================================================
 set(SOURCE_RHI_DEVICE
     src/rhi/device/displayManager.h src/rhi/device/displayManager.cpp
     src/rhi/device/graphicsDevice.h src/rhi/device/graphicsDevice.cpp
-    src/rhi/device/graphicsSettings.h
     src/rhi/device/d3d12CommandQueue.h src/rhi/device/d3d12CommandQueue.cpp
     src/rhi/device/d3d12CommandList.h src/rhi/device/d3d12CommandList.cpp
 )
@@ -49,6 +77,10 @@ set(SOURCE_RHI_MEMORY
     src/rhi/memory/dynamicBufferManager.h src/rhi/memory/dynamicBufferManager.cpp
     src/rhi/memory/stagingManager.h src/rhi/memory/stagingManager.cpp
     src/rhi/memory/bindlessRegistry.h src/rhi/memory/bindlessRegistry.cpp
+    # Moved down from renderer/: this is a GPU resource allocator, and keeping it
+    # in the renderer layer forced engine_compute to depend on engine_renderer.
+    src/rhi/memory/renderTargetManager.h src/rhi/memory/renderTargetManager.cpp
+    src/rhi/memory/textureDesc.h src/rhi/memory/bufferDesc.h
 )
 
 set(SOURCE_RHI_PIPELINE
@@ -65,29 +97,17 @@ set(SOURCE_RHI_RESOURCES
     src/rhi/resources/gpuTexture.h src/rhi/resources/gpuTexture.cpp
 )
 
-# --- RENDERER LAYER (High-level Pipeline) ---
-set(SOURCE_RENDERER_GRAPH
-    src/renderer/graph/rgBuilder.h src/renderer/graph/rgHandle.h
-    src/renderer/graph/renderGraph.h src/renderer/graph/renderGraph.cpp
+set(ENGINE_RHI_SOURCES
+    src/rhi/dxHelper.h
+    ${SOURCE_RHI_DEVICE}
+    ${SOURCE_RHI_MEMORY}
+    ${SOURCE_RHI_PIPELINE}
+    ${SOURCE_RHI_RESOURCES}
 )
 
-set(SOURCE_RENDERER_PASSES
-    src/renderer/passes/iRenderPass.h src/renderer/passes/iRenderPipeline.h
-    src/renderer/passes/renderContext.h src/renderer/passes/hybridPipeline.h
-    src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
-    src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
-    src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
-)
-
-set(SOURCE_RENDERER_CORE
-    src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
-    src/renderer/vertex.h src/renderer/renderContracts.h
-    src/renderer/memory/textureDesc.h src/renderer/memory/bufferDesc.h
-    src/renderer/memory/renderTargetManager.h src/renderer/memory/renderTargetManager.cpp
-    src/renderer/materials/materialManager.h
-)
-
-# --- COMPUTE LAYER (CUDA & GPGPU) ---
+# ============================================================================
+# ENGINE_COMPUTE -- CUDA and GPGPU. Owns the CUDA driver API.
+# ============================================================================
 set(SOURCE_COMPUTE_CORE
     src/compute/cudaHelper.h
     src/compute/cudaManager.h src/compute/cudaManager.cpp
@@ -118,7 +138,7 @@ set(SOURCE_COMPUTE_SVO
 )
 
 set(SOURCE_COMPUTE_CUDA
-    src/compute/cuda/сudaScratchAllocator.h
+    src/compute/cuda/cudaScratchAllocator.h
     src/compute/cuda/cudaAlgorithm.h
     src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
     src/compute/cuda/voxelEncoder.h src/compute/cuda/voxelEncoder.cpp
@@ -131,12 +151,96 @@ set(SOURCE_COMPUTE_DEBUG
     src/compute/debug/dumpIntermediateBuffers.cpp
 )
 
-set(SOURCE_COMPUTE
+set(ENGINE_COMPUTE_SOURCES
     ${SOURCE_COMPUTE_CORE}
     ${SOURCE_COMPUTE_GRAPH}
     ${SOURCE_COMPUTE_SVO}
     ${SOURCE_COMPUTE_CUDA}
     ${SOURCE_COMPUTE_DEBUG}
+)
+
+# ============================================================================
+# ENGINE_RENDERER -- high-level pipeline, asset I/O, app composition root.
+# ============================================================================
+set(SOURCE_RENDERER_GRAPH
+    src/renderer/graph/rgBuilder.h src/renderer/graph/rgHandle.h
+    src/renderer/graph/renderGraph.h src/renderer/graph/renderGraph.cpp
+)
+
+set(SOURCE_RENDERER_PASSES
+    src/renderer/passes/iRenderPass.h src/renderer/passes/iRenderPipeline.h
+    src/renderer/passes/renderContext.h src/renderer/passes/hybridPipeline.h
+    src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
+    src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
+    src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
+)
+
+set(SOURCE_RENDERER_CORE
+    src/renderer/dx12Renderer.h src/renderer/dx12Renderer.cpp
+    src/renderer/vertex.h
+    src/renderer/materials/materialManager.h
+)
+
+set(SOURCE_ASSETS
+    src/assets/assetManager.h src/assets/assetManager.cpp
+    src/assets/systemAssetFactory.h src/assets/systemAssetFactory.cpp
+)
+
+# Gameplay scene graph -- depends on engine_compute, so it cannot sit in engine_core.
+set(SOURCE_SCENE_RUNTIME
+    src/scene/iScene.h src/scene/scene.h
+    src/scene/cameraController.h
+)
+
+# Application composition root. Wires every layer together, so it belongs to the
+# topmost target rather than to engine_core.
+set(SOURCE_APP
+    src/core/engine.h src/core/engine.cpp
+    src/core/particleSystemManager.h src/core/particleSystemManager.cpp
+    src/core/debugUI.h
+)
+
+set(ENGINE_RENDERER_SOURCES
+    ${SOURCE_RENDERER_GRAPH}
+    ${SOURCE_RENDERER_PASSES}
+    ${SOURCE_RENDERER_CORE}
+    ${SOURCE_ASSETS}
+    ${SOURCE_SCENE_RUNTIME}
+    ${SOURCE_APP}
+)
+
+# ============================================================================
+# TESTS
+#
+# reference/ holds the CPU golden models the GPU implementations are validated
+# against -- they are the oracle, not helpers, and must stay free of GTest and of
+# any engine header so a divergence cannot be explained by shared code.
+# support/  holds shared fixtures and comparison helpers.
+# suites/   holds the GTest runners.
+# ============================================================================
+set(TEST_REFERENCE
+    tests/reference/cpu_voxel_codec_common.h
+    tests/reference/cpu_voxel_encoder.h
+    tests/reference/cpu_voxel_decoder.h
+    tests/reference/cpu_voxel_transcoder.h
+)
+
+set(TEST_SUPPORT
+    tests/support/test_utils.h
+)
+
+set(TEST_SUITES
+    tests/suites/cuda_algo_tests.cpp
+    tests/suites/test_end_to_end.cpp
+    tests/suites/test_equivalence.cpp
+    tests/suites/test_robustness.cpp
+    tests/suites/test_benchmarks.cpp
+)
+
+set(TEST_SOURCES
+    ${TEST_REFERENCE}
+    ${TEST_SUPPORT}
+    ${TEST_SUITES}
 )
 
 # --- KERNELS & SHADERS ---
@@ -170,18 +274,10 @@ set(HLSL_SHADER_SOURCES
     src/shaders/voxel_tile.hlsl
 )
 
-# --- FINAL COMBINATION ---
+# Kept for tooling that still expects the aggregate list (e.g. SourceFilters).
 set(ENGINE_SOURCES
-    ${SOURCE_CORE} 
-    ${SOURCE_SCENE} 
-    ${SOURCE_INPUT} 
-    ${SOURCE_ASSETS} 
-    ${SOURCE_COMPUTE}
-    ${SOURCE_RHI_DEVICE} 
-    ${SOURCE_RHI_MEMORY} 
-    ${SOURCE_RHI_PIPELINE} 
-    ${SOURCE_RHI_RESOURCES}
-    ${SOURCE_RENDERER_GRAPH} 
-    ${SOURCE_RENDERER_PASSES} 
-    ${SOURCE_RENDERER_CORE}
+    ${ENGINE_CORE_SOURCES}
+    ${ENGINE_RHI_SOURCES}
+    ${ENGINE_COMPUTE_SOURCES}
+    ${ENGINE_RENDERER_SOURCES}
 )

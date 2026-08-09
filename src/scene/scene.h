@@ -309,7 +309,7 @@ namespace core {
         // ==========================================
         // ANIMATION LOGIC
         // ==========================================
-        void updateAnimations(float deltaTime) {
+        void updateAnimations(float /*deltaTime*/) {
             // Cube animation
             if (g_enableRotation.asBool()) {
                 auto& tf = registry.get<transform>(myCubeEntity);

@@ -62,7 +62,8 @@ namespace rhi {
 
         // Look for an exact resolution match
         for (const auto& mode : supportedModes) {
-            if (mode.width == validSettings.width && mode.height == validSettings.height) {
+            if (mode.width == static_cast<uint32_t>(validSettings.width) &&
+                mode.height == static_cast<uint32_t>(validSettings.height)) {
                 resolutionFound = true;
                 
                 // If no refresh rate was requested, take the maximum for this resolution

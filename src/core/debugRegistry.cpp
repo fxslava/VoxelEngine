@@ -101,7 +101,7 @@ namespace core {
         json j;
         try {
             file >> j;
-        } catch (const json::parse_error& e) {
+        } catch (const json::parse_error&) {
             return false;
         }
 

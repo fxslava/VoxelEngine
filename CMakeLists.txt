@@ -280,5 +280,56 @@ set_target_properties(CudaAlgoTests   PROPERTIES FOLDER "Tests")
 # Set the nvcomp path before descending, so find_package() succeeds in the subdirectory.
 set(nvcomp_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/nvcomp/lib/cmake/nvcomp")
 
-# Pull in the isolated profiler directory
-add_subdirectory(profiler)
+# nvcomp ships as prebuilt binaries under external/nvcomp, and .gitignore's global
+# *.lib / *.dll rules keep them out of the repository -- only the headers and the
+# CMake package config are tracked. A fresh clone (CI in particular) therefore has
+# a package config whose IMPORTED_IMPLIB points at a file that does not exist,
+# which makes find_package(nvcomp REQUIRED) a hard configure error.
+#
+# Probe for the import library and skip the profiler when it is absent, so the
+# engine and its tests still configure. Set BUILD_PROFILER=ON to force it.
+set(_nvcomp_implib "${CMAKE_CURRENT_SOURCE_DIR}/external/nvcomp/lib/nvcomp.lib")
+if(EXISTS "${_nvcomp_implib}")
+    set(_nvcomp_available ON)
+else()
+    set(_nvcomp_available OFF)
+endif()
+
+option(BUILD_PROFILER "Build VoxelCodecProfiler (requires the nvcomp binaries in external/nvcomp)" ${_nvcomp_available})
+
+if(BUILD_PROFILER)
+    if(NOT _nvcomp_available)
+        message(FATAL_ERROR
+            "BUILD_PROFILER=ON but the nvcomp import library was not found at\n"
+            "  ${_nvcomp_implib}\n"
+            "Install the nvcomp redistributable into external/nvcomp, or configure with -DBUILD_PROFILER=OFF.")
+    endif()
+    add_subdirectory(profiler)
+else()
+    message(STATUS "VoxelCodecProfiler skipped: nvcomp binaries not present in external/nvcomp")
+endif()
+
+# ===========================================================================
+# IDE FOLDERS FOR IMPORTED / GENERATED TARGETS
+#
+# Must run last: these targets are created by FetchContent_MakeAvailable and by
+# add_subdirectory, so they do not exist earlier in this file. Guarded with
+# if(TARGET ...) because the set depends on ENABLE_PROFILING, BUILD_PROFILER and
+# on which googletest components the version in use defines.
+# ===========================================================================
+foreach(_vendor_target spdlog D3D12MemoryAllocator)
+    if(TARGET ${_vendor_target})
+        set_property(TARGET ${_vendor_target} PROPERTY FOLDER "Vendors")
+    endif()
+endforeach()
+
+foreach(_test_vendor gtest gtest_main gmock gmock_main)
+    if(TARGET ${_test_vendor})
+        set_property(TARGET ${_test_vendor} PROPERTY FOLDER "Vendors/Testing")
+    endif()
+endforeach()
+
+# Custom target driving nvcc -ptx over src/kernels; belongs with the engine.
+if(TARGET CompileKernels)
+    set_property(TARGET CompileKernels PROPERTY FOLDER "Engine")
+endif()

@@ -122,7 +122,19 @@ protected:
 
     void SetUp() override {
         cuda = new CudaManager();
-        ASSERT_TRUE(cuda->initialize()) << "Failed to initialize CUDA Manager";
+
+        // Every assertion in these suites compares GPU output against the CPU
+        // reference, so without a device there is nothing to verify. Skip rather
+        // than fail: GitHub-hosted Windows runners have no NVIDIA GPU, and a
+        // hard failure there would make CI permanently red for an environmental
+        // reason. CI asserts separately that tests actually ran on GPU runners.
+        if (!cuda->initialize()) {
+            delete cuda;
+            cuda = nullptr;
+            GTEST_SKIP() << "SKIPPED: no usable CUDA device "
+                            "(CudaManager::initialize() failed). GPU kernel "
+                            "validation cannot run headless.";
+        }
     }
 
     void TearDown() override {

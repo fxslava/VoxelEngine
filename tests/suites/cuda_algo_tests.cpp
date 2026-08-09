@@ -48,18 +48,31 @@ namespace TestConfig {
 // ===========================================================================
 class CudaAlgorithmTest : public ::testing::Test {
 protected:
-    CudaManager* cuda;
-    CUstream stream;
+    CudaManager* cuda = nullptr;
+    CUstream stream = nullptr;
 
     void SetUp() override {
         cuda = new CudaManager();
-        ASSERT_TRUE(cuda->initialize());
+
+        // See VoxelCodecTestBase::SetUp() in support/test_utils.h -- skip instead
+        // of failing when no CUDA device is present.
+        if (!cuda->initialize()) {
+            delete cuda;
+            cuda = nullptr;
+            GTEST_SKIP() << "SKIPPED: no usable CUDA device "
+                            "(CudaManager::initialize() failed). GPU kernel "
+                            "validation cannot run headless.";
+        }
         stream = cuda->getMainStream();
     }
 
     void TearDown() override {
-        cuda->destroy();
-        delete cuda;
+        // cuda is null when SetUp() skipped.
+        if (cuda) {
+            cuda->destroy();
+            delete cuda;
+            cuda = nullptr;
+        }
     }
 
     // Helper for allocating and copying memory to GPU

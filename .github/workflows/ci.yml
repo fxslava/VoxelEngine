@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master, develop]
+  workflow_dispatch:
+
+concurrency:
+  # A newer push to the same ref makes an in-flight run obsolete.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Bump to invalidate the FetchContent cache without touching Dependencies.cmake.
+  DEPS_CACHE_VERSION: v1
+
+jobs:
+  windows-release:
+    name: Windows / Release (build + tests)
+    runs-on: windows-latest
+
+    steps:
+      # The repository has no submodules (no .gitmodules), so a plain checkout is
+      # sufficient. nvcomp is vendored as prebuilt binaries under external/nvcomp,
+      # but .gitignore's *.lib / *.dll rules keep them out of the repo -- the root
+      # CMakeLists detects their absence and skips VoxelCodecProfiler.
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # nvcc is required: the project declares LANGUAGES CUDA and compiles
+      # src/kernels/*.cu to PTX. engine_compute also links CUDA::cuda_driver,
+      # which resolves to the driver stub lib/x64/cuda.lib -- so this must be a
+      # full toolkit install. If you trim it with `sub-packages` to speed the job
+      # up, keep whatever component provides cuda.lib or configure will fail on
+      # the CUDA::cuda_driver target.
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.18
+        id: cuda-toolkit
+        with:
+          cuda: '12.6.2'
+          method: 'network'
+          use-github-cache: true
+
+      # The "release" preset sets architecture strategy "external", meaning CMake
+      # expects the compiler environment to be supplied by the caller rather than
+      # discovered. Without this step cl.exe cannot find the CRT headers.
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # Fail here with a readable message rather than deep inside CMake if any
+      # part of the toolchain is missing from the runner image.
+      - name: Verify toolchain
+        run: |
+          cmake --version
+          ninja --version
+          nvcc --version
+          Write-Host "CUDA_PATH = $env:CUDA_PATH"
+
+      # FetchContent clones 8 repositories and downloads 2 NuGet packages on every
+      # configure; cache them against the file that pins their versions.
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: out/build/release/_deps
+          key: deps-${{ env.DEPS_CACHE_VERSION }}-${{ runner.os }}-${{ hashFiles('cmake/Dependencies.cmake') }}
+          restore-keys: |
+            deps-${{ env.DEPS_CACHE_VERSION }}-${{ runner.os }}-
+
+      # Note: the preset is "release". There is no "default" preset in
+      # CMakePresets.json (the configure presets are debug / release / retail / vs).
+      - name: Configure
+        run: cmake --preset release
+
+      # Builds every target: the four engine libraries, both vendored ImGui
+      # libraries, DX12App and CudaAlgoTests. Building only CudaAlgoTests would
+      # leave engine_renderer (d3d12, ImGui backends) uncompiled and let renderer
+      # regressions through.
+      #
+      # The project builds at /W4 and is warning-clean; the grep below enforces
+      # that, since MSVC warnings do not affect the exit code.
+      - name: Build
+        run: |
+          cmake --build --preset release 2>&1 | Out-File -Encoding utf8 build.log
+          $code = $LASTEXITCODE
+          Get-Content build.log
+          if ($code -ne 0) {
+            Write-Error "Build failed with exit code $code"
+            exit $code
+          }
+
+      - name: Enforce zero warnings
+        run: |
+          $hits = Select-String -Path build.log -Pattern 'warning [A-Z]+[0-9]+' -CaseSensitive:$false
+          if ($hits) {
+            Write-Host "::error::Build produced $($hits.Count) warning line(s); this project must stay warning-clean."
+            $hits | ForEach-Object { Write-Host "::warning::$($_.Line.Trim())" }
+            exit 1
+          }
+          Write-Host "0 compiler/linker warnings."
+
+      # GitHub-hosted Windows runners have no NVIDIA GPU. The GTest fixtures call
+      # GTEST_SKIP() when CudaManager::initialize() finds no device, so this step
+      # passes with every test skipped -- it verifies the test binary links, starts
+      # and its fixtures behave, but it does NOT validate GPU kernels.
+      # Real kernel validation happens in the gpu-tests job below.
+      - name: Run correctness tests
+        run: ctest --preset correctness --output-on-failure
+
+      - name: Summarize test outcome
+        if: always()
+        run: |
+          $env:GTEST_FILTER = '-*Benchmark*'
+          $exe = 'out/build/release/CudaAlgoTests.exe'
+          if (-not (Test-Path $exe)) { Write-Host "test binary not built"; exit 0 }
+          $out = & $exe 2>&1 | Out-String
+          $ran     = [regex]::Match($out, '(\d+) tests? from \d+ test suites? ran').Groups[1].Value
+          $passed  = [regex]::Match($out, '\[  PASSED  \] (\d+)').Groups[1].Value
+          $skipped = ([regex]::Matches($out, 'SKIPPED: no usable CUDA device')).Count
+          Write-Host "ran=$ran passed=$passed skipped(no-GPU)=$skipped"
+          Add-Content $env:GITHUB_STEP_SUMMARY "### Correctness tests"
+          if ($skipped -gt 0) {
+            Add-Content $env:GITHUB_STEP_SUMMARY "**$skipped test(s) skipped: runner has no CUDA device.**"
+            Add-Content $env:GITHUB_STEP_SUMMARY "Build and link were verified; GPU kernels were **not**."
+            Add-Content $env:GITHUB_STEP_SUMMARY "Enable the ``gpu-tests`` job on a self-hosted GPU runner for real validation."
+          } else {
+            Add-Content $env:GITHUB_STEP_SUMMARY "$passed of $ran tests passed on a real CUDA device."
+          }
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Real GPU validation.
+  #
+  # The 16 correctness tests compare GPU kernel output against the CPU reference
+  # models in tests/reference, so they only mean anything on a machine with an
+  # NVIDIA GPU. GitHub-hosted runners have none, so this job is opt-in: register
+  # a self-hosted runner with the labels below and it starts running.
+  # ---------------------------------------------------------------------------
+  gpu-tests:
+    name: Windows / Release (GPU kernel validation)
+    runs-on: [self-hosted, windows, gpu]
+    # Remove this guard once a self-hosted GPU runner is registered.
+    if: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        run: cmake --preset release
+
+      - name: Build tests
+        run: cmake --build --preset release --target CudaAlgoTests
+
+      - name: Run correctness tests
+        run: ctest --preset correctness --output-on-failure
+
+      # A skip here means the GPU runner lost its device; that must fail the job
+      # rather than pass quietly.
+      - name: Assert tests actually ran on the GPU
+        run: |
+          $env:GTEST_FILTER = '-*Benchmark*'
+          $out = & 'out/build/release/CudaAlgoTests.exe' 2>&1 | Out-String
+          if ($out -match 'SKIPPED: no usable CUDA device') {
+            Write-Host "::error::Tests skipped on a GPU runner -- no CUDA device visible."
+            exit 1
+          }
+          $passed = [regex]::Match($out, '\[  PASSED  \] (\d+)').Groups[1].Value
+          Write-Host "$passed tests passed against a real CUDA device."

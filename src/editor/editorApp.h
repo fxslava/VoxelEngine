@@ -1,6 +1,7 @@
 #pragma once
 #include "core/engineContext.h"
 #include "core/window.h"
+#include "editor/editorCamera.h"
 #include "editor/editorRenderer.h"
 #include "editor/editorUI.h"
 #include "input/inputManager.h"
@@ -43,12 +44,14 @@ namespace editor {
     private:
         void routeInput();
         void setRelativeLookMode(bool enabled);
+        void updateCamera();
 
         core::window mainWindow;
         EditorRenderer renderer;
         input::InputManager inputManager;
         core::EngineContext context;
         EditorUI editorUI;
+        EditorCamera camera;
 
         // Empty for now: the editor has no scene yet. It exists so the render
         // path already takes the shape it will keep once one is loaded.

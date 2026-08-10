@@ -6,6 +6,7 @@
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/dynamicBufferManager.h"
 #include "rhi/resources/gpuResource.h"
+#include "core/renderContracts.h"
 
 namespace renderer {
     struct RenderContext {
@@ -30,6 +31,10 @@ namespace renderer {
 
         gpuResource* currentBackBuffer;
         D3D12_CPU_DESCRIPTOR_HANDLE currentRtv;
+
+        // Authored editor-grid state, republished every frame by the renderer.
+        // Passes read it; nothing in the graph owns it.
+        GridSettings grid;
 
         template<typename T>
         inline void bindSceneData(rhi::d3d12CommandList& cmdList, const T& data) const {

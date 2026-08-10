@@ -1,10 +1,15 @@
 #pragma once
 #include "core/iRenderer.h"
+#include "core/renderContracts.h"
+#include "editor/editorAssetSource.h"
 #include "rhi/device/d3d12CommandList.h"
 #include "rhi/device/graphicsDevice.h"
+#include "rhi/memory/dynamicBufferManager.h"
 #include "rhi/memory/poolDescriptorAllocator.h"
+#include "rhi/pipeline/pipelineManager.h"
 #include "rhi/resources/gpuTexture.h"
 
+#include <DirectXMath.h>
 #include <imgui.h>
 #include <vector>
 
@@ -66,10 +71,23 @@ namespace editor {
         uint32_t getSceneHeight() const { return sceneTarget.getHeight(); }
         bool hasSceneTarget() const { return sceneTarget.isValid(); }
 
+        // Camera for the viewport, republished by EditorApp every frame. Held as
+        // matrices rather than as a camera object so the renderer stays unaware of
+        // how the editor chooses to fly.
+        void setCamera(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection) {
+            viewMatrix = view;
+            projMatrix = projection;
+        }
+
+        void setGridSettings(const renderer::GridSettings& settings) { gridSettings = settings; }
+        const renderer::GridSettings& getGridSettings() const { return gridSettings; }
+
     private:
         void initImGui(HWND hwnd);
+        void initGridPipeline();
         void attachBackBuffers();
         void renderScene(entt::registry& registry);
+        void drawGrid(rhi::d3d12CommandList& cmdList, uint32_t frameIndex);
 
         rhi::graphicsDevice device;
         rhi::poolDescriptorAllocator rtvHeap;
@@ -80,6 +98,18 @@ namespace editor {
         rhi::gpuTexture sceneTarget;
 
         rhi::d3d12CommandList frameList;
+
+        // Enough of the RHI to compile one shader and push one constant buffer.
+        // Notably absent: AssetManager, CUDA, the staging manager and the render
+        // graph -- the editor shell needs none of them to draw an analytic grid.
+        EditorAssetSource assetSource;
+        rhi::PipelineManager pipelineManager;
+        rhi::dynamicBufferManager dynamicBuffers;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> gridPso;
+
+        renderer::GridSettings gridSettings;
+        DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
+        DirectX::XMMATRIX projMatrix = DirectX::XMMatrixIdentity();
 
         bool imguiInitialized = false;
         bool deviceLost = false;

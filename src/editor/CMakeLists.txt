@@ -14,9 +14,11 @@
 
 set(EDITOR_SOURCES
     main.cpp
-    editorApp.h      editorApp.cpp
-    editorRenderer.h editorRenderer.cpp
-    editorUI.h       editorUI.cpp
+    editorApp.h         editorApp.cpp
+    editorAssetSource.h
+    editorCamera.h      editorCamera.cpp
+    editorRenderer.h    editorRenderer.cpp
+    editorUI.h          editorUI.cpp
 )
 
 # WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.

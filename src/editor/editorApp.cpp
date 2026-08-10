@@ -87,6 +87,36 @@ namespace editor {
         }
     }
 
+    // ==========================================================================
+    // CAMERA
+    //
+    // Only ever driven while sceneInputActive is true, which is the whole point
+    // of the routing above: dragging a dock splitter that happens to pass over
+    // the viewport must not spin the camera.
+    //
+    // The wheel is read from ImGui rather than from InputManager because the
+    // engine's input layer does not handle WM_MOUSEWHEEL, and ImGui's Win32
+    // backend already accumulates it correctly.
+    // ==========================================================================
+    void EditorApp::updateCamera() {
+        const ViewportState& viewport = editorUI.viewport();
+        camera.setAspectRatio(viewport.aspectRatio());
+
+        if (sceneInputActive) {
+            if (inputManager.isRightMouseDown()) {
+                camera.orbit(inputManager.getMouseDeltaX(), inputManager.getMouseDeltaY());
+            }
+
+            const float wheel = ImGui::GetIO().MouseWheel;
+            if (wheel != 0.0f) {
+                camera.zoom(wheel);
+            }
+        }
+
+        renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
+        renderer.setGridSettings(editorUI.gridSettings());
+    }
+
     void EditorApp::setRelativeLookMode(bool enabled) {
         if (enabled == relativeLookActive) return;
         relativeLookActive = enabled;
@@ -132,6 +162,7 @@ namespace editor {
             editorUI.render();
 
             routeInput();
+            updateCamera();
 
             uint32_t viewportWidth  = 0;
             uint32_t viewportHeight = 0;

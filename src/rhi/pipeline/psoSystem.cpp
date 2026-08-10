@@ -70,6 +70,43 @@ namespace rhi {
         return desc;
     }
 
+    // Straight (non-premultiplied) source-over blending with the depth test off.
+    // For full-screen overlays drawn into a target with no depth buffer attached --
+    // the editor viewport's grid takes this path.
+    RenderStateDesc RenderStateDesc::AlphaBlendNoDepth() {
+        RenderStateDesc desc = NoDepth();
+
+        desc.blend.RenderTarget[0].BlendEnable = TRUE;
+        desc.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        desc.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        desc.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        desc.blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+        desc.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        desc.blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+
+        // A full-screen triangle has no meaningful winding.
+        desc.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        return desc;
+    }
+
+    // Same blending, but the depth test stays on while depth writes stay off, so
+    // the overlay is occluded by scene geometry without ever contributing to the
+    // Z-buffer. LESS_EQUAL rather than LESS because a shader writing SV_Depth can
+    // land exactly on an existing sample.
+    //
+    // Note this deliberately leaves the depth buffer in DEPTH_WRITE rather than
+    // DEPTH_READ: the engine's depth textures only carry a writable DSV, and
+    // binding one while the resource sits in DEPTH_READ is a debug-layer error.
+    // See the audit note on readDepthStencil().
+    RenderStateDesc RenderStateDesc::AlphaBlendDepthRead() {
+        RenderStateDesc desc = AlphaBlendNoDepth();
+
+        desc.depthStencil.DepthEnable = TRUE;
+        desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        return desc;
+    }
+
     // === THE UPDATED BUILDER CONSTRUCTOR ===
     graphicsPsoBuilder::graphicsPsoBuilder() {
         desc = {};

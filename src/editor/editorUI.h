@@ -1,4 +1,6 @@
 #pragma once
+#include "core/renderContracts.h"
+
 #include <cstdint>
 #include <imgui.h>
 
@@ -41,6 +43,10 @@ namespace editor {
 
         const ViewportState& viewport() const { return viewportState; }
 
+        // Authored grid state. The UI owns it; EditorApp republishes it to the
+        // renderer each frame, so edits land on the very next frame.
+        const renderer::GridSettings& gridSettings() const { return grid; }
+
         // True exactly once after the Viewport's pixel size changed. The caller
         // is expected to apply it outside the ImGui frame -- the draw data
         // recorded this frame still references the old texture.
@@ -64,19 +70,22 @@ namespace editor {
         void drawContentBrowser();
         void drawConsole();
         void drawStatistics();
+        void drawViewportSettings();
 
         core::EngineContext* context = nullptr;
+        renderer::GridSettings grid;
 
         ViewportState viewportState;
         ImTextureID sceneTexture = 0;
         bool viewportResizePending = false;
 
-        bool showOutliner       = true;
-        bool showDetails        = true;
-        bool showContentBrowser = true;
-        bool showConsole        = true;
-        bool showStatistics     = true;
-        bool showDemoWindow     = false;
+        bool showOutliner        = true;
+        bool showDetails         = true;
+        bool showContentBrowser  = true;
+        bool showConsole         = true;
+        bool showStatistics      = true;
+        bool showViewportSettings = true;
+        bool showDemoWindow      = false;
 
         bool layoutResetRequested = false;
         bool exitRequested        = false;

@@ -92,9 +92,106 @@ namespace renderer {
         float voxelSize;
     };
 
+    // ==========================================
+    // EDITOR GRID
+    //
+    // Bound at b1 (the SceneDataCBV slot) by the grid pass. The grid shader does
+    // not include common.hlsli, so reusing that slot costs no new root-signature
+    // entry and cannot clash with SceneData -- only one of the two is ever bound
+    // by a given draw.
+    //
+    // Layout must stay byte-for-byte identical to cbuffer GridData in
+    // src/shaders/grid.hlsl. Matrices are uploaded transposed, matching the
+    // mul(vector, matrix) convention every other shader in the tree uses.
+    // ==========================================
+    struct alignas(256) GridData {
+        DirectX::XMMATRIX invViewProj;   // clip -> world, for the per-pixel ray
+        DirectX::XMMATRIX viewProj;      // world -> clip, for the SV_Depth write
+        DirectX::XMFLOAT4 cameraPos;     // xyz = eye position
+
+        DirectX::XMFLOAT4 minorColor;    // rgb + per-layer opacity
+        DirectX::XMFLOAT4 majorColor;
+        DirectX::XMFLOAT4 axisXColor;    // the world X axis line (z == 0)
+        DirectX::XMFLOAT4 axisZColor;    // the world Z axis line (x == 0)
+
+        float cellSize;                  // world units between minor lines
+        float majorEvery;                // a major line every N cells
+        float lineThickness;             // minor line width, in pixels
+        float axisThickness;             // axis line width, in pixels
+
+        float fadeStart;                 // distance where the fade begins
+        float fadeEnd;                   // distance where the grid is gone
+        float gridHeight;                // the plane's world Y
+        float opacity;                   // master multiplier
+    };
+
 #if defined(_MSC_VER)
 #pragma warning(pop) // 4324 -- end of the aligned constant-buffer block
 #endif
+
+    // ==========================================
+    // Editor grid, as the UI edits it.
+    //
+    // Deliberately separate from GridData: this is the authored state (plain
+    // colours and distances), while GridData is the per-frame GPU packing with
+    // the camera matrices folded in. The UI never has to know about either the
+    // matrices or the 256-byte CBV alignment.
+    // ==========================================
+    struct GridSettings {
+        bool enabled = true;
+
+        DirectX::XMFLOAT4 minorColor{ 0.36f, 0.38f, 0.42f, 0.55f };
+        DirectX::XMFLOAT4 majorColor{ 0.55f, 0.58f, 0.63f, 0.85f };
+        DirectX::XMFLOAT4 axisXColor{ 0.78f, 0.28f, 0.32f, 1.00f };
+        DirectX::XMFLOAT4 axisZColor{ 0.28f, 0.48f, 0.82f, 1.00f };
+
+        float cellSize      = 1.0f;
+        float majorEvery    = 10.0f;
+        float lineThickness = 1.0f;
+        float axisThickness = 1.6f;
+
+        float fadeStart = 60.0f;
+        float fadeEnd   = 400.0f;
+        float height    = 0.0f;
+        float opacity   = 1.0f;
+    };
+
+    // Packs authored settings plus this frame's camera into the GPU layout.
+    //
+    // Shared by both grid call sites -- the deferred GridPass and the editor
+    // viewport -- so the two can never drift on matrix conventions. Matrices go
+    // up transposed to match mul(vector, matrix) in the shader; the camera
+    // position falls out of the inverse view matrix's translation row.
+    inline GridData makeGridData(const GridSettings& settings,
+                                 const DirectX::XMMATRIX& view,
+                                 const DirectX::XMMATRIX& projection) {
+        const DirectX::XMMATRIX viewProjection = DirectX::XMMatrixMultiply(view, projection);
+
+        GridData data = {};
+        data.viewProj    = DirectX::XMMatrixTranspose(viewProjection);
+        data.invViewProj = DirectX::XMMatrixTranspose(
+            DirectX::XMMatrixInverse(nullptr, viewProjection));
+
+        DirectX::XMStoreFloat4(&data.cameraPos,
+            DirectX::XMMatrixInverse(nullptr, view).r[3]);
+
+        data.minorColor = settings.minorColor;
+        data.majorColor = settings.majorColor;
+        data.axisXColor = settings.axisXColor;
+        data.axisZColor = settings.axisZColor;
+
+        data.cellSize      = settings.cellSize;
+        data.majorEvery    = settings.majorEvery;
+        data.lineThickness = settings.lineThickness;
+        data.axisThickness = settings.axisThickness;
+
+        data.fadeStart  = settings.fadeStart;
+        data.fadeEnd    = settings.fadeEnd;
+        data.gridHeight = settings.height;
+        data.opacity    = settings.opacity;
+
+        return data;
+    }
 
     // --- !!! These are the new CUDA contracts that globalRootSignature must account for
 

@@ -75,6 +75,13 @@ namespace editor {
 
         frameList.initialize(device.getNativeDevice(), D3D12_COMMAND_LIST_TYPE_DIRECT, frameCount);
 
+        // 64 KiB per frame is generous: the only dynamic allocation the editor
+        // makes today is one 256-byte grid constant buffer.
+        DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 64 * 1024) ? S_OK : E_FAIL);
+
+        pipelineManager.initialize(device.getNativeDevice(), &assetSource);
+        initGridPipeline();
+
         initImGui(hwnd);
 
         // Give the Viewport something valid to sample on frame one. The panel
@@ -87,8 +94,30 @@ namespace editor {
 
     void EditorRenderer::initializePipelines(core::AssetManager* /*assetManager*/,
                                              compute::render::VoxelRenderManager* /*vManager*/) {
-        // Nothing yet. The 3D pipeline attaches to the offscreen target in
-        // renderScene(); until then the editor shell needs no shaders.
+        // Nothing yet. The engine's deferred pipeline attaches to the offscreen
+        // target in renderScene(); the grid below does not go through it.
+    }
+
+    // ==========================================================================
+    // GRID PIPELINE
+    //
+    // The same src/shaders/grid.hlsl the deferred GridPass uses, compiled in its
+    // colour-only variant: the editor target carries no depth buffer, so there is
+    // nothing to occlude against and nothing to write SV_Depth into. One shader,
+    // one GridData layout, two PSOs -- the visuals cannot drift between the game
+    // viewport and the editor viewport.
+    // ==========================================================================
+    void EditorRenderer::initGridPipeline() {
+        const std::wstring path = core::getAssetFullPath(L"shaders/grid.hlsl");
+
+        gridPso = pipelineManager.getGraphicsPSO("EditorViewportGridPSO",
+            { path, L"VSMain", L"vs_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", {} },
+            {},                        // full-screen triangle from SV_VertexID
+            { kSceneFormat },
+            DXGI_FORMAT_UNKNOWN,       // no depth attachment on the editor target
+            rhi::RenderStateDesc::AlphaBlendNoDepth()
+        );
     }
 
     void EditorRenderer::initImGui(HWND hwnd) {
@@ -199,17 +228,60 @@ namespace editor {
     }
 
     // Everything the 3D scene will eventually record goes here, against the
-    // offscreen target -- never against the back buffer. Today it is the clear
-    // that the Viewport panel displays.
+    // offscreen target -- never against the back buffer.
     void EditorRenderer::renderScene(entt::registry& /*registry*/) {
         if (!sceneTarget.isValid()) return;
+
+        const uint32_t frameIndex = device.getFrameIndex();
 
         frameList.transitionBarrier(&sceneTarget, D3D12_RESOURCE_STATE_RENDER_TARGET);
         frameList.clearRenderTarget(sceneTarget.getRtv(), kSceneClearColor);
 
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = sceneTarget.getRtv().cpuHandle;
+        frameList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+        const D3D12_VIEWPORT viewport = {
+            0.0f, 0.0f,
+            static_cast<float>(sceneTarget.getWidth()), static_cast<float>(sceneTarget.getHeight()),
+            0.0f, 1.0f
+        };
+        const D3D12_RECT scissor = {
+            0, 0,
+            static_cast<LONG>(sceneTarget.getWidth()), static_cast<LONG>(sceneTarget.getHeight())
+        };
+        frameList.getGraphicsCommandList()->RSSetViewports(1, &viewport);
+        frameList.getGraphicsCommandList()->RSSetScissorRects(1, &scissor);
+
         // <- the render graph's passes belong here
 
+        drawGrid(frameList, frameIndex);
+
         frameList.transitionBarrier(&sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+
+    void EditorRenderer::drawGrid(rhi::d3d12CommandList& cmdList, uint32_t frameIndex) {
+        if (!gridPso || !gridSettings.enabled) return;
+
+        cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(pipelineManager.getGlobalRootSignature());
+        cmdList.bindGraphicsBindlessHeaps(device.getRegistry()->getHeap());
+
+        cmdList.setPipelineState(gridPso.Get());
+        cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        const renderer::GridData gridData = renderer::makeGridData(gridSettings, viewMatrix, projMatrix);
+
+        const rhi::dynamicAllocation allocation =
+            dynamicBuffers.allocate(frameIndex, sizeof(renderer::GridData), 256);
+        std::memcpy(allocation.cpuAddress, &gridData, sizeof(renderer::GridData));
+
+        // b1 -- the SceneDataCBV slot. grid.hlsl declares GridData there instead
+        // of SceneData, which is why it must not include common.hlsli.
+        cmdList.bindGraphicsSceneData(allocation.gpuAddress);
+
+        renderer::PushConstants constants = {};
+        cmdList.pushGraphicsConstants(constants);
+
+        cmdList.drawInstanced(3, 1, 0, 0);
     }
 
     bool EditorRenderer::render(entt::registry& registry, uint64_t /*waitSimValue*/, uint64_t /*signalSimValue*/) {
@@ -219,6 +291,7 @@ namespace editor {
         if (frameIndex >= backBuffers.size()) return false;
 
         frameList.reset(frameIndex);
+        dynamicBuffers.reset(frameIndex);
 
         ID3D12GraphicsCommandList* nativeList = frameList.getGraphicsCommandList();
         ID3D12DescriptorHeap* heaps[] = { device.getRegistry()->getHeap() };
@@ -281,6 +354,10 @@ namespace editor {
             backBuffer.destroy();
         }
         backBuffers.clear();
+
+        gridPso.Reset();
+        pipelineManager.destroy();
+        dynamicBuffers.destroy();
 
         if (imguiInitialized) {
             ImGui_ImplDX12_Shutdown();

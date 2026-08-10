@@ -17,11 +17,13 @@ namespace rhi {
         // 2. For our particles! (additive blend, reads depth but does NOT write)
         static RenderStateDesc Additive();
 
-        // 3. For UI / ImGui (alpha blend, no depth)
+        // 3. For UI / full-screen overlays (straight alpha blend, no depth)
         static RenderStateDesc AlphaBlendNoDepth();
 
-        // 4. Groundwork for the future (your stencil shadows)
-        static RenderStateDesc StencilWrite();
+        // 4. Overlays that must be hidden by scene geometry: same blending, depth
+        //    test on, depth writes off. The editor grid uses this in the deferred
+        //    pipeline, where MainDepth is bound.
+        static RenderStateDesc AlphaBlendDepthRead();
 
         static RenderStateDesc NoDepth();
     };

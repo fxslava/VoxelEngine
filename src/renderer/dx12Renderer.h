@@ -55,6 +55,8 @@ namespace renderer {
         DirectX::XMMATRIX prevProjMatrix = DirectX::XMMatrixIdentity();
         uint64_t absoluteFrameCount = 0;
 
+        GridSettings gridSettings;
+
         void initImGui(HWND hwnd);
 
     public:
@@ -74,5 +76,11 @@ namespace renderer {
 
         rhi::PipelineManager* getPipelineManager() { return &pipelineManager; }
         renderTargetManager* getRtManager() { return &rtManager; }
+
+        // Editor grid state, republished into RenderContext on every frame.
+        // Owned here rather than in the graph because it outlives a single frame
+        // and because the UI that edits it lives outside the renderer entirely.
+        void setGridSettings(const GridSettings& settings) { gridSettings = settings; }
+        const GridSettings& getGridSettings() const { return gridSettings; }
     };
 }

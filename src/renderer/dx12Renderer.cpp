@@ -218,6 +218,7 @@ namespace renderer {
         ctx.displayHeight = device.getSettings().height;
         ctx.currentBackBuffer = &renderTargets[frameIndex];
         ctx.currentRtv = renderTargets[frameIndex].getRtv().cpuHandle;
+        ctx.grid = gridSettings;
 
         // Reset the graph and the CommandList
         mainList.reset(frameIndex);

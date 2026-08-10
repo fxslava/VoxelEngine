@@ -215,12 +215,13 @@ namespace editor {
 
         drawViewport();
 
-        if (showOutliner)       drawOutliner();
-        if (showDetails)        drawDetails();
-        if (showContentBrowser) drawContentBrowser();
-        if (showConsole)        drawConsole();
-        if (showStatistics)     drawStatistics();
-        if (showDemoWindow)     ImGui::ShowDemoWindow(&showDemoWindow);
+        if (showOutliner)         drawOutliner();
+        if (showDetails)          drawDetails();
+        if (showContentBrowser)   drawContentBrowser();
+        if (showConsole)          drawConsole();
+        if (showStatistics)       drawStatistics();
+        if (showViewportSettings) drawViewportSettings();
+        if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
     }
 
     // ==========================================================================
@@ -292,6 +293,7 @@ namespace editor {
 
         ImGui::DockBuilderDockWindow("Viewport", centre);
         ImGui::DockBuilderDockWindow("World Outliner", rightTop);
+        ImGui::DockBuilderDockWindow("Viewport Settings", rightTop);
         ImGui::DockBuilderDockWindow("Details", rightBottom);
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
         ImGui::DockBuilderDockWindow("Content Browser", bottom);
@@ -321,11 +323,12 @@ namespace editor {
         }
 
         if (ImGui::BeginMenu("Window")) {
-            ImGui::MenuItem("World Outliner",  nullptr, &showOutliner);
-            ImGui::MenuItem("Details",         nullptr, &showDetails);
-            ImGui::MenuItem("Content Browser", nullptr, &showContentBrowser);
-            ImGui::MenuItem("Console",         nullptr, &showConsole);
-            ImGui::MenuItem("Statistics",      nullptr, &showStatistics);
+            ImGui::MenuItem("World Outliner",    nullptr, &showOutliner);
+            ImGui::MenuItem("Details",           nullptr, &showDetails);
+            ImGui::MenuItem("Content Browser",   nullptr, &showContentBrowser);
+            ImGui::MenuItem("Console",           nullptr, &showConsole);
+            ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
+            ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();
@@ -534,6 +537,67 @@ namespace editor {
             ImGui::Spacing();
             ImGui::TextWrapped("Engine output currently goes to the spdlog sinks "
                                "configured by core::Logger.");
+        }
+        ImGui::End();
+    }
+
+    // ==========================================================================
+    // VIEWPORT SETTINGS
+    //
+    // Edits renderer::GridSettings in place. There is no apply step and no
+    // command queue: EditorApp reads this struct after the UI has been submitted
+    // and hands it to the renderer, so every drag lands on the next frame.
+    //
+    // The ranges are the interesting part. Thickness is in *pixels* because the
+    // shader derives coverage from screen-space derivatives -- asking for a
+    // world-space width would be meaningless for a grid that has to stay legible
+    // at every distance. Fade start is clamped below fade end on edit rather than
+    // in the shader, so the inspector can never express an inverted range.
+    // ==========================================================================
+    void EditorUI::drawViewportSettings() {
+        if (ImGui::Begin("Viewport Settings", &showViewportSettings)) {
+            ImGui::SeparatorText("Grid");
+            ImGui::Checkbox("Show grid", &grid.enabled);
+
+            ImGui::BeginDisabled(!grid.enabled);
+
+            constexpr ImGuiColorEditFlags colorFlags =
+                ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf;
+
+            ImGui::ColorEdit4("Minor lines", &grid.minorColor.x, colorFlags);
+            ImGui::ColorEdit4("Major lines", &grid.majorColor.x, colorFlags);
+            ImGui::ColorEdit4("X axis", &grid.axisXColor.x, colorFlags);
+            ImGui::ColorEdit4("Z axis", &grid.axisZColor.x, colorFlags);
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Layout");
+
+            ImGui::DragFloat("Cell size", &grid.cellSize, 0.01f, 0.01f, 1000.0f, "%.2f m");
+            ImGui::DragFloat("Major every", &grid.majorEvery, 0.1f, 1.0f, 100.0f, "%.0f cells");
+            ImGui::DragFloat("Plane height", &grid.height, 0.01f, -1000.0f, 1000.0f, "%.2f m");
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Lines");
+
+            ImGui::DragFloat("Thickness", &grid.lineThickness, 0.01f, 0.1f, 8.0f, "%.2f px");
+            ImGui::DragFloat("Axis thickness", &grid.axisThickness, 0.01f, 0.1f, 12.0f, "%.2f px");
+            ImGui::SliderFloat("Opacity", &grid.opacity, 0.0f, 1.0f, "%.2f");
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Distance fade");
+
+            ImGui::DragFloat("Fade start", &grid.fadeStart, 0.5f, 0.0f, 10000.0f, "%.1f m");
+            ImGui::DragFloat("Fade end", &grid.fadeEnd, 0.5f, 0.0f, 20000.0f, "%.1f m");
+            if (grid.fadeEnd < grid.fadeStart + 1.0f) {
+                grid.fadeEnd = grid.fadeStart + 1.0f;
+            }
+
+            ImGui::EndDisabled();
+
+            ImGui::Spacing();
+            if (ImGui::Button("Reset to defaults", ImVec2(-1.0f, 0.0f))) {
+                grid = renderer::GridSettings{};
+            }
         }
         ImGui::End();
     }

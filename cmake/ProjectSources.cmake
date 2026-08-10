@@ -195,6 +195,7 @@ set(SOURCE_RENDERER_PASSES
     src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
     src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
     src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
+    src/renderer/passes/gridPass.h src/renderer/passes/gridPass.cpp
 )
 
 set(SOURCE_RENDERER_CORE
@@ -294,6 +295,7 @@ set(HLSL_SHADER_SOURCES
     src/shaders/particles.hlsl
     src/shaders/voxel_shell.hlsl
     src/shaders/voxel_tile.hlsl
+    src/shaders/grid.hlsl
 )
 
 # Kept for tooling that still expects the aggregate list (e.g. SourceFilters).

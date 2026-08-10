@@ -8,8 +8,6 @@
 #include "rhi/pipeline/shaderReflector.h"
 #include <scene/transform.h>
 
-#pragma optimize("", off)
-
 static core::DebugVariable g_viewMode("r_viewMode", 
     core::EnumData{ 4, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } }, 
     "Select render target to display"
@@ -315,7 +313,14 @@ namespace renderer {
 
         graph.addPass<TAAData>("TAA_Pass",
             [&](rgBuilder& builder, TAAData& data) {
-                std::string readName  = "TAA_History_" + std::to_string(1 - ctx.frameIndex);
+                // Ping-pong over the real swap chain buffer count. The previous
+                // "1 - frameIndex" only held for frameCount == 2: with three
+                // buffers and frameIndex == 2 it underflowed to 0xFFFFFFFF and
+                // minted a new persistent history texture every single frame.
+                const uint32_t bufferCount = ctx.device->getSettings().frameCount;
+                const uint32_t previousIndex = (ctx.frameIndex + bufferCount - 1) % bufferCount;
+
+                std::string readName  = "TAA_History_" + std::to_string(previousIndex);
                 std::string writeName = "TAA_History_" + std::to_string(ctx.frameIndex);
 
                 textureDesc desc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,0);

@@ -3,6 +3,7 @@
 #include "renderer/passes/geometryPass.h"
 #include "renderer/passes/standardPasses.h"
 #include "renderer/passes/indirectVoxelPass.h"
+#include "renderer/passes/gridPass.h"
 
 namespace renderer {
     class HybridPipeline : public iRenderPipeline {
@@ -12,6 +13,9 @@ namespace renderer {
             passes.push_back(std::make_unique<GeometryPass>());
             passes.push_back(std::make_unique<IndirectVoxelPass>(vManager));
             passes.push_back(std::make_unique<LightingPass>());
+            // After the lighting resolve (SceneColor has to exist) and before the
+            // transparent pass, so particles composite over the grid.
+            passes.push_back(std::make_unique<GridPass>());
             passes.push_back(std::make_unique<TransparentPass>());
             passes.push_back(std::make_unique<TAAPass>());
             passes.push_back(std::make_unique<OutputPass>());

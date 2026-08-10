@@ -135,7 +135,30 @@ endif()
 engine_target_defaults(engine_core)
 
 # ===========================================================================
-# 2. ENGINE_RHI -- Render Hardware Interface. Owns Direct3D 12.
+# 2. ENGINE_PHYSICS -- rigid body simulation. Owns Jolt Physics.
+#
+# A sibling of engine_rhi rather than a layer above it: it sits directly on
+# engine_core and links no graphics or compute library.
+#
+# Jolt is PRIVATE, and that is not a stylistic choice. The Jolt target publishes
+# PUBLIC both /arch:AVX2 and a set of defines that change its ABI
+# (JPH_DOUBLE_PRECISION, JPH_USE_AVX2, JPH_OBJECT_LAYER_BITS, JPH_PROFILE_ENABLED,
+# ...). Linking it PUBLIC would push all of that into engine_renderer and, through
+# it, onto the nvcc command lines in engine_compute -- silently making the whole
+# engine AVX2-only and handing CUDA a flag it does not understand.
+#
+# Keeping it PRIVATE is what forces physicsEngine.h to be Jolt-free (it holds a
+# pimpl) and confines planetGravity.h to this target's .cpp files.
+# ===========================================================================
+add_library(engine_physics STATIC ${ENGINE_PHYSICS_SOURCES})
+
+target_link_libraries(engine_physics PUBLIC engine_core)
+target_link_libraries(engine_physics PRIVATE Jolt)
+
+engine_target_defaults(engine_physics)
+
+# ===========================================================================
+# 3. ENGINE_RHI -- Render Hardware Interface. Owns Direct3D 12.
 # ===========================================================================
 add_library(engine_rhi STATIC ${ENGINE_RHI_SOURCES})
 
@@ -166,7 +189,7 @@ endif()
 engine_target_defaults(engine_rhi)
 
 # ===========================================================================
-# 3. ENGINE_COMPUTE -- CUDA / GPGPU. Owns the CUDA driver API.
+# 4. ENGINE_COMPUTE -- CUDA / GPGPU. Owns the CUDA driver API.
 # ===========================================================================
 add_library(engine_compute STATIC ${ENGINE_COMPUTE_SOURCES} ${CUDA_KERNELS})
 
@@ -187,7 +210,7 @@ target_link_libraries(engine_compute PUBLIC
 engine_target_defaults(engine_compute)
 
 # ===========================================================================
-# 4. ENGINE_RENDERER -- high-level pipeline, asset I/O, app composition root.
+# 5. ENGINE_RENDERER -- high-level pipeline, asset I/O, app composition root.
 # ===========================================================================
 add_library(engine_renderer STATIC ${ENGINE_RENDERER_SOURCES})
 
@@ -199,8 +222,12 @@ target_include_directories(engine_renderer PRIVATE
     ${stb_SOURCE_DIR}
 )
 
+# PUBLIC because engine_renderer owns the app composition root (src/core/engine.h),
+# which is where a PhysicsEngine member belongs. Note that engine_physics keeps
+# Jolt PRIVATE, so nothing Jolt arrives here along with it.
 target_link_libraries(engine_renderer PUBLIC
     engine_core
+    engine_physics
     engine_rhi
     engine_compute
 )
@@ -213,7 +240,7 @@ engine_target_defaults(engine_renderer)
 
 if(MSVC)
     # Retail LTCG must be set on every target that contributes /GL objects.
-    foreach(_t engine_core engine_rhi engine_compute engine_renderer)
+    foreach(_t engine_core engine_physics engine_rhi engine_compute engine_renderer)
         target_link_options(${_t} PUBLIC $<$<CONFIG:Retail>:/LTCG /OPT:REF /OPT:ICF>)
         target_link_options(${_t} PUBLIC $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
     endforeach()
@@ -229,7 +256,7 @@ target_link_libraries(EngineCore INTERFACE engine_renderer)
 #
 # Only consumed by IDE generators (Visual Studio / Xcode); harmless under Ninja.
 # ===========================================================================
-set_target_properties(engine_core engine_rhi engine_compute engine_renderer
+set_target_properties(engine_core engine_physics engine_rhi engine_compute engine_renderer
                       PROPERTIES FOLDER "Engine")
 set_target_properties(imgui_core_vendor imgui_backends_vendor
                       PROPERTIES FOLDER "Vendors")
@@ -238,13 +265,13 @@ set_target_properties(imgui_core_vendor imgui_backends_vendor
 include(SourceFilters)
 
 # ===========================================================================
-# 5. CUDA PTX COMPILATION
+# 6. CUDA PTX COMPILATION
 # ===========================================================================
 compile_kernels_to_ptx("${CUDA_KERNELS}" GENERATED_PTX_FILES)
 add_custom_target(CompileKernels ALL DEPENDS ${GENERATED_PTX_FILES})
 
 # ===========================================================================
-# 6. MAIN APPLICATION
+# 7. MAIN APPLICATION
 # ===========================================================================
 add_executable(${PROJECT_NAME} WIN32 src/main.cpp)
 target_link_libraries(${PROJECT_NAME} PRIVATE engine_renderer)
@@ -252,7 +279,7 @@ add_dependencies(${PROJECT_NAME} CompileKernels)
 setup_runtime_environment(${PROJECT_NAME}) # Deploy runtime assets
 
 # ===========================================================================
-# 7. UNIT TESTS
+# 8. UNIT TESTS
 # ===========================================================================
 enable_testing()
 # TEST_REFERENCE / TEST_SUPPORT are headers; listing them makes them visible in
@@ -317,7 +344,7 @@ endif()
 # if(TARGET ...) because the set depends on ENABLE_PROFILING, BUILD_PROFILER and
 # on which googletest components the version in use defines.
 # ===========================================================================
-foreach(_vendor_target spdlog D3D12MemoryAllocator)
+foreach(_vendor_target spdlog D3D12MemoryAllocator Jolt)
     if(TARGET ${_vendor_target})
         set_property(TARGET ${_vendor_target} PROPERTY FOLDER "Vendors")
     endif()

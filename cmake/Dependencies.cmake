@@ -34,6 +34,67 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 declare_external_lib(googletest "https://github.com/google/googletest.git" "v1.14.0")
 
+# ---------------------------------------------------------------------------
+# JOLT PHYSICS
+#
+# Pinned to v5.5.0 rather than the newest tag: v5.6.0 added an optional GPU
+# compute backend that defaults to JPH_USE_DX12=ON and compiles HLSL with DXC as
+# part of its build. engine_physics is required to stay free of D3D12, and this
+# project already drives DXC itself (see DXC_EXE in the root CMakeLists), so
+# that machinery would be both redundant and a layering violation.
+#
+# Jolt's CMake lives in Build/, not at the repository root -- hence SOURCE_SUBDIR.
+# It is written to be used standalone and configures a number of things that are
+# wrong for an embedded build. Every option below is a correction, not a
+# preference:
+#
+#   USE_STATIC_MSVC_RUNTIME_LIBRARY  Jolt would set CMAKE_MSVC_RUNTIME_LIBRARY
+#       to /MT for its own subtree. The rest of this project is /MD (see
+#       CMAKE_MSVC_RUNTIME_LIBRARY in the root CMakeLists); mixing the two CRTs
+#       in one binary is undefined behaviour, and usually a duplicate-symbol
+#       link failure.
+#   CPP_EXCEPTIONS_ENABLED  With exceptions off, Jolt publishes
+#       _HAS_EXCEPTIONS=0 as a *PUBLIC* compile definition. That macro changes
+#       the MSVC standard library's ABI, so it would reach every engine_physics
+#       translation unit and put its std::string/std::vector at odds with the
+#       spdlog, EnTT and STL code compiled everywhere else. This one is not
+#       optional.
+#   ENABLE_ALL_WARNINGS  Appends /Wall /WX to Jolt's own flags. Upstream code is
+#       not subject to our warning policy (same reasoning as the /W0 on the
+#       ImGui targets), and a future MSVC finding one new warning inside Jolt
+#       must not break this build.
+#   INTERPROCEDURAL_OPTIMIZATION  Puts /GL on Jolt's objects in Release. Our
+#       Release link passes /DEBUG /OPT:REF /OPT:ICF but no /LTCG, so link.exe
+#       would silently restart with LTCG and emit LNK4075 -- and this build is
+#       warning-free.
+#   FLOATING_POINT_EXCEPTIONS_ENABLED  Unmasks floating point exceptions for the
+#       duration of PhysicsSystem::Update. This process also hosts the D3D12 and
+#       CUDA drivers, whose threads have no expectation that someone else edited
+#       the x87/SSE control word. Turn it back on locally if you are hunting a
+#       NaN in physics code.
+#   ENABLE_INSTALL  Adds install() and export() rules and writes a
+#       JoltConfig.cmake into our build tree. Jolt is a static dependency here
+#       and is never installed on its own.
+#
+# DOUBLE_PRECISION carries the actual requirement: it makes Jolt publish
+# JPH_DOUBLE_PRECISION and switch RVec3/RMat44 to double, so world positions stay
+# exact at planetary distances (a float's spacing is already ~0.5 m at Earth
+# radius). Note that it must be set here and not #define'd by hand -- the macro
+# changes Jolt's ABI, so the library and everything that includes its headers
+# have to agree on it, which is exactly what a PUBLIC compile definition on the
+# Jolt target guarantees.
+set(DOUBLE_PRECISION                  ON  CACHE BOOL "" FORCE)
+set(CPP_EXCEPTIONS_ENABLED            ON  CACHE BOOL "" FORCE)
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY   OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS               OFF CACHE BOOL "" FORCE)
+set(INTERPROCEDURAL_OPTIMIZATION      OFF CACHE BOOL "" FORCE)
+set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+set(ENABLE_INSTALL                    OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(JoltPhysics
+    GIT_REPOSITORY "https://github.com/jrouwe/JoltPhysics.git"
+    GIT_TAG        "v5.5.0"
+    SOURCE_SUBDIR  "Build")
+
 # Agility SDK (NuGet)
 FetchContent_Declare(AgilitySDK URL "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.614.0#.zip")
 
@@ -62,7 +123,17 @@ if(ENABLE_PROFILING)
 endif()
 
 # Materialize every library. All of them must be declared above this line.
-FetchContent_MakeAvailable(D3D12MemoryAllocator AgilitySDK imgui entt cgltf stb json spdlog googletest)
+FetchContent_MakeAvailable(D3D12MemoryAllocator AgilitySDK imgui entt cgltf stb json spdlog googletest JoltPhysics)
+
+# Jolt does not set optimisation flags for configurations it does not know about,
+# and "Retail" is ours. Without this the whole physics library would build at /Od
+# in Retail, and its asserts would stay live. Target-scoped on purpose: the same
+# gap exists for the other vendored libraries, and silently changing the global
+# CMAKE_CXX_FLAGS_RETAIL would alter how all of them are built.
+if(MSVC AND TARGET Jolt)
+    target_compile_options(Jolt PRIVATE $<$<CONFIG:Retail>:/O2 /Ob2 /Oi /Ot /Gy /GS->)
+    target_compile_definitions(Jolt PRIVATE $<$<CONFIG:Retail>:NDEBUG>)
+endif()
 
 # --- IMGUI SOURCES ---
 # Split along ImGui's own core/backend seam so the layered targets can consume it.

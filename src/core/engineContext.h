@@ -25,6 +25,16 @@ namespace compute
 	class SimulationEngine;
 }
 
+// Forward declarations only: engine_physics keeps every Jolt type behind a
+// pimpl, so the context can hand these out without engine_renderer ever seeing
+// a Jolt header.
+namespace physics
+{
+	class PhysicsEngine;
+	class VoxelCollisionBridge;
+	class CharacterController;
+}
+
 class CudaManager;
 
 namespace core {
@@ -45,6 +55,14 @@ namespace core {
         compute::svo::SvoManager* svoManager = nullptr;
         compute::svo::Voxelizer* voxelizer = nullptr;
         compute::render::VoxelRenderManager* voxelRenderer = nullptr;
+
+        physics::PhysicsEngine* physics = nullptr;
+        physics::VoxelCollisionBridge* voxelCollision = nullptr;
+        physics::CharacterController* character = nullptr;
+
+        // Fraction of a fixed physics step left unconsumed by the last frame,
+        // in [0, 1). Rendered transforms driven by physics should blend by this.
+        float physicsInterpolationAlpha = 0.0f;
 
         std::vector<std::function<void()>> commandQueue;
         std::mutex commandMutex;

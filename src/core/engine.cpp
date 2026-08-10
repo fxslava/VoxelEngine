@@ -106,8 +106,105 @@ namespace core {
         // 7. Start the scene
         currentScene = std::make_unique<TestScene>();
         currentScene->init(&context);
-        
+
+        // 8. Bring up physics (independent of CUDA and of the device)
+        initializePhysics();
+
         return true;
+    }
+
+    // ==========================================================================
+    // PHYSICS BRING-UP
+    //
+    // The planet is derived from the SVO world config rather than hard-coded, so
+    // the two stay consistent if the world bounds move. Placing the centre one
+    // world-radius below the origin puts the terrain patch on the planet surface:
+    // gravity at the world origin points along -Y, matching what the flat-world
+    // content already assumes, and curves correctly as you travel away from it.
+    //
+    // These are bring-up parameters. Once planetary terrain generation lands, the
+    // radius and centre should come from the planet definition, not from the
+    // bounds of a test heightmap.
+    // ==========================================================================
+    bool Engine::initializePhysics() {
+        if (!physicsEngine.initialize()) {
+            LOG_ERROR("[Physics] Initialisation failed — running without physics.");
+            return false;
+        }
+
+        const compute::svo::SvoWorldConfig world = simEngine.getSvoManager()
+                                                 ? simEngine.getSvoManager()->getWorldConfig()
+                                                 : compute::svo::SvoWorldConfig{};
+
+        const double planetRadius = 0.5 * static_cast<double>(world.worldMax.x - world.worldMin.x);
+
+        physics::PlanetDesc planet;
+        planet.center = { 0.0, -planetRadius, 0.0 };
+        planet.surfaceRadius = planetRadius;
+        planet.surfaceGravity = 9.81;
+        physicsEngine.setPlanet(planet);
+
+        LOG_INFO("[Physics] Planet: centre (0, {:.1f}, 0), radius {:.1f} m, surface g {:.2f} m/s^2",
+                 planet.center.y, planet.surfaceRadius, planet.surfaceGravity);
+
+        if (!voxelCollision.initialize(physicsEngine)) {
+            LOG_WARN("[Physics] Voxel collision bridge unavailable.");
+        }
+
+        physics::CharacterControllerDesc characterDesc;
+        characterDesc.position = { 0.0, 5.0, 0.0 };
+        if (!character.initialize(physicsEngine, characterDesc)) {
+            LOG_WARN("[Physics] Character controller unavailable.");
+        }
+
+        context.physics = &physicsEngine;
+        context.voxelCollision = &voxelCollision;
+        context.character = &character;
+        return true;
+    }
+
+    // ==========================================================================
+    // FIXED TIMESTEP
+    //
+    // Physics advances in whole steps of physicsEngine.getFixedTimeStep(); the
+    // renderer keeps running at whatever rate it manages. The accumulator lives
+    // here rather than inside PhysicsEngine because work has to interleave
+    // between steps -- the character resolves its up vector and velocity once per
+    // step, not once per frame.
+    // ==========================================================================
+    void Engine::stepPhysics(float frameDeltaTime) {
+        if (!physicsEngine.isInitialized() || !(frameDeltaTime > 0.0f)) {
+            return;
+        }
+
+        const float fixedDeltaTime = physicsEngine.getFixedTimeStep();
+        const uint32_t maxSteps = physicsEngine.getMaxStepsPerUpdate();
+
+        // Clamp the frame time before it enters the accumulator. A long stall --
+        // an asset load, a device reset, a breakpoint -- would otherwise bank
+        // more simulation time than maxSteps can retire, and because each
+        // catch-up step costs more than a frame the debt would only grow. This
+        // is the spiral of death; dropping the excess makes physics run briefly
+        // in slow motion instead, which recovers.
+        const float maxFrameTime = fixedDeltaTime * static_cast<float>(maxSteps);
+        physicsAccumulator += frameDeltaTime < maxFrameTime ? frameDeltaTime : maxFrameTime;
+
+        uint32_t steps = 0;
+        while (physicsAccumulator >= fixedDeltaTime && steps < maxSteps) {
+            physicsAccumulator -= fixedDeltaTime;
+            ++steps;
+
+            // The character is not tracked by PhysicsSystem, so it is swept
+            // explicitly, before the step it belongs to.
+            character.update(fixedDeltaTime);
+            physicsEngine.step(fixedDeltaTime);
+        }
+
+        // Leftover time as a fraction of a step. Rendered transforms driven by
+        // physics interpolate by this, so the visible motion is decoupled from
+        // the 60 Hz simulation rate.
+        physicsInterpolationAlpha = physicsAccumulator / fixedDeltaTime;
+        context.physicsInterpolationAlpha = physicsInterpolationAlpha;
     }
 
     void Engine::applyGraphicsSettings(const rhi::graphicsSettings& newSettings) {
@@ -162,6 +259,8 @@ namespace core {
             
             assetManager.update();
             currentScene->update(dt);
+
+            stepPhysics(dt);
 
             particleSystemManager.update(currentScene->getRegistry());
 

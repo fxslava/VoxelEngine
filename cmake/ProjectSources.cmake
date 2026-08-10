@@ -4,12 +4,15 @@
 # The layering is enforced by the targets in the root CMakeLists.txt:
 #
 #     engine_core  <-  engine_rhi  <-  engine_compute  <-  engine_renderer
+#                   \                                   /
+#                    <-  engine_physics  --------------
 #
 # Each variable below feeds exactly one target. Adding a file to the wrong group
 # is how the old monolith accumulated cycles, so keep the following rules:
-#   * engine_core must not include rhi/, renderer/, compute/ or assets/ headers.
-#   * engine_rhi must not include renderer/, compute/, assets/ or scene/ headers.
-#   * engine_compute must not include renderer/ or assets/ headers.
+#   * engine_core must not include rhi/, renderer/, compute/, physics/ or assets/ headers.
+#   * engine_rhi must not include renderer/, compute/, physics/, assets/ or scene/ headers.
+#   * engine_compute must not include renderer/, physics/ or assets/ headers.
+#   * engine_physics must not include rhi/, compute/, renderer/ or assets/ headers.
 # ============================================================================
 
 # --- ROOT (Main Entry) ---
@@ -59,6 +62,25 @@ set(ENGINE_CORE_SOURCES
     ${SOURCE_SCENE_DATA}
     ${SOURCE_INPUT}
     ${SOURCE_COMPUTE_CONTRACTS}
+)
+
+# ============================================================================
+# ENGINE_PHYSICS -- rigid body simulation. Owns Jolt Physics.
+#
+# Jolt is linked PRIVATE (see the root CMakeLists), which is what keeps its
+# /arch:AVX2 flag and its PUBLIC defines out of the rest of the engine. That
+# only holds as long as no public header of this target includes a Jolt header:
+#   * physicsTypes.h and physicsEngine.h are Jolt-free and are the public API.
+#   * planetGravity.h derives from JPH::PhysicsStepListener and is INTERNAL --
+#     it may only be included from src/physics/*.cpp.
+# ============================================================================
+set(ENGINE_PHYSICS_SOURCES
+    src/physics/physicsTypes.h
+    src/physics/physicsEngine.h src/physics/physicsEngine.cpp
+    src/physics/physicsInternal.h
+    src/physics/planetGravity.h src/physics/planetGravity.cpp
+    src/physics/voxelCollisionBridge.h src/physics/voxelCollisionBridge.cpp
+    src/physics/characterController.h src/physics/characterController.cpp
 )
 
 # ============================================================================
@@ -277,6 +299,7 @@ set(HLSL_SHADER_SOURCES
 # Kept for tooling that still expects the aggregate list (e.g. SourceFilters).
 set(ENGINE_SOURCES
     ${ENGINE_CORE_SOURCES}
+    ${ENGINE_PHYSICS_SOURCES}
     ${ENGINE_RHI_SOURCES}
     ${ENGINE_COMPUTE_SOURCES}
     ${ENGINE_RENDERER_SOURCES}

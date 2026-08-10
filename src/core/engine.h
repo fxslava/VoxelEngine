@@ -9,6 +9,9 @@
 #include "scene/iScene.h"
 #include "input/inputManager.h"
 #include "core/debugUI.h"
+#include "physics/physicsEngine.h"
+#include "physics/voxelCollisionBridge.h"
+#include "physics/characterController.h"
 
 namespace core {
     // CLI-controlled execution options (see main.cpp). Defaults = normal interactive run.
@@ -33,10 +36,24 @@ namespace core {
         DebugUI debugUI;
         rhi::graphicsSettings currentSettings;
 
+        // Physics. physicsEngine is declared first so that it is destroyed last:
+        // the bridge and the character both hold Jolt objects that belong to its
+        // PhysicsSystem, and members are destroyed in reverse declaration order.
+        physics::PhysicsEngine physicsEngine;
+        physics::VoxelCollisionBridge voxelCollision;
+        physics::CharacterController character;
+
+        // Unconsumed simulation time carried between frames, and the fraction of
+        // a step it represents (0..1) for interpolating rendered transforms.
+        float physicsAccumulator = 0.0f;
+        float physicsInterpolationAlpha = 0.0f;
+
         uint64_t currentSimFenceValue = 0;
         EngineRunOptions runOptions;
 
         void applyGraphicsSettings(const rhi::graphicsSettings& newSettings);
+        bool initializePhysics();
+        void stepPhysics(float frameDeltaTime);
 
     public:
         Engine();

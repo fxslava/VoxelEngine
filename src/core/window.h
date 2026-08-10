@@ -24,6 +24,11 @@ namespace core
         bool isMinimized = false;
         RECT windowedRect = {};
 
+        // Escape quits the game, where it is the only way out of an exclusive
+        // input grab. A tool front end wants that key for cancelling whatever it
+        // is doing, so it can opt out.
+        bool closeOnEscape = true;
+
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
     public:
@@ -41,7 +46,8 @@ namespace core
         int getHeight() const { return height; }
 
         void setFullscreen(bool state);
-        
+        void setCloseOnEscape(bool state) { closeOnEscape = state; }
+
         bool getIsResizing() const { return isResizing; }
         bool getIsMinimized() const { return isMinimized; }
     };

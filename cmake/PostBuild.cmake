@@ -1,4 +1,10 @@
-﻿function(setup_runtime_environment TARGET_NAME)
+﻿# Deploys shaders, PTX and the vendored runtime DLLs next to TARGET_NAME.
+#
+# Must be called from the directory that defines TARGET_NAME -- add_custom_command
+# (TARGET ...) cannot reach a target created elsewhere. Paths below are therefore
+# anchored to CMAKE_SOURCE_DIR rather than CMAKE_CURRENT_SOURCE_DIR, so the
+# function works from a subdirectory (src/editor) as well as from the root.
+function(setup_runtime_environment TARGET_NAME)
     # Create the runtime output folders
     add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders"
@@ -10,7 +16,7 @@
         get_filename_component(_shader_name ${_shader} NAME)
         add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/${_shader}"
+                "${CMAKE_SOURCE_DIR}/${_shader}"
                 "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders/${_shader_name}"
         )
     endforeach()

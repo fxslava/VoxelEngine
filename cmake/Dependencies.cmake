@@ -145,6 +145,11 @@ set(IMGUI_CORE_SOURCES
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    # ShowDemoWindow(), reachable from the editor's Window menu -- the reference
+    # for every widget, and the fastest way to check a style change against the
+    # whole set. /OPT:REF drops it from any binary that does not call it, so
+    # DX12App is unaffected.
+    ${imgui_SOURCE_DIR}/imgui_demo.cpp
 )
 
 set(IMGUI_BACKEND_SOURCES

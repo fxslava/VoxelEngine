@@ -279,7 +279,15 @@ add_dependencies(${PROJECT_NAME} CompileKernels)
 setup_runtime_environment(${PROJECT_NAME}) # Deploy runtime assets
 
 # ===========================================================================
-# 8. UNIT TESTS
+# 8. EDITOR APPLICATION
+#
+# Must come after the PTX target above: src/editor consumes GENERATED_PTX_FILES
+# and HLSL_SHADER_SOURCES for its own runtime deployment.
+# ===========================================================================
+add_subdirectory(src/editor)
+
+# ===========================================================================
+# 9. UNIT TESTS
 # ===========================================================================
 enable_testing()
 # TEST_REFERENCE / TEST_SUPPORT are headers; listing them makes them visible in

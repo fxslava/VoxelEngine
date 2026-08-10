@@ -1,8 +1,22 @@
 #pragma once
+// This header is included by application composition roots (core::Engine, and
+// the standalone editor) before anything else, so it has to stand on its own
+// rather than rely on whatever its includer happened to pull in first.
+#include <functional>
+#include <mutex>
+#include <vector>
 
 namespace compute::render
 {
 	class VoxelRenderManager;
+}
+
+// Handed out as opaque pointers only -- the context must not drag the CUDA
+// headers behind svoManager.h / voxelizer.h into every consumer.
+namespace compute::svo
+{
+	class SvoManager;
+	class Voxelizer;
 }
 
 namespace rhi {

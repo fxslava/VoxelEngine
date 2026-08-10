@@ -1,0 +1,54 @@
+# ==============================================================================
+# EDITORAPP -- standalone editor front end.
+#
+# Its own composition root rather than a mode of DX12App: the editor composes a
+# different frame (the swap chain carries Dear ImGui draw data only, and the 3D
+# scene goes to an offscreen target the Viewport panel samples), and it owns UI
+# state no engine target should know about.
+#
+# The dependency runs strictly one way. Everything under src/editor may include
+# engine headers; no engine target may include an editor header. There is no
+# editor entry in cmake/ProjectSources.cmake for exactly that reason -- the
+# source list lives next to the sources it names.
+# ==============================================================================
+
+set(EDITOR_SOURCES
+    main.cpp
+    editorApp.h      editorApp.cpp
+    editorRenderer.h editorRenderer.cpp
+    editorUI.h       editorUI.cpp
+)
+
+# WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.
+add_executable(EditorApp WIN32 ${EDITOR_SOURCES})
+
+# engine_renderer, engine_compute and engine_physics are linked ahead of the
+# code that uses them: the editor shell needs neither today, but the Viewport is
+# built to take the engine's scene render and every layer below it comes along
+# when it does. imgui_backends_vendor has to be named explicitly --
+# engine_renderer keeps it PRIVATE, so the Win32/DX12 backend symbols and their
+# include path do not propagate through it.
+target_link_libraries(EditorApp PRIVATE
+    engine_core
+    engine_rhi
+    engine_compute
+    engine_renderer
+    engine_physics
+    imgui_core_vendor
+    imgui_backends_vendor
+)
+
+# Same /W4 and per-configuration optimisation settings as every engine target.
+engine_target_defaults(EditorApp)
+
+set_property(TARGET EditorApp PROPERTY FOLDER "App")
+
+# Same runtime layout as DX12App. Nothing here is used by the editor shell yet,
+# but the deployment has to already be right for the frame the Viewport will
+# render, and add_custom_command(TARGET ...) only works in the defining
+# directory -- hence the call here rather than in the root CMakeLists.
+add_dependencies(EditorApp CompileKernels)
+setup_runtime_environment(EditorApp)
+
+# Mirror the on-disk layout in Solution Explorer, matching cmake/SourceFilters.
+source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${EDITOR_SOURCES})

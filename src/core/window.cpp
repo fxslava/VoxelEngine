@@ -157,7 +157,7 @@ namespace core
                 if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
             }
-            if (wParam == VK_ESCAPE) {
+            if (wParam == VK_ESCAPE && (!pThis || pThis->closeOnEscape)) {
                 PostQuitMessage(0);
                 return 0;
             }

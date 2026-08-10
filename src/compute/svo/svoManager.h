@@ -205,6 +205,15 @@ namespace compute::svo {
 
         CUdeviceptr getPageTable() const { return m_devicePageTable; }
         const uint32_t* getHostPageTable() const { return m_hostPageTable; }
+
+        /**
+         * @brief Counter bumped on every change to the CPU shadow page table.
+         *
+         * Lets consumers cache work derived from the table's topology (which
+         * macro-chunks can produce surface geometry, for instance) and rebuild it
+         * only when the world actually changes, rather than every frame.
+         */
+        uint64_t getTableVersion() const { return m_tableVersion; }
         
         /**
          * @brief Retrieves the voxel memory pool for a specific LOD level.
@@ -250,6 +259,8 @@ namespace compute::svo {
         CUdeviceptr  m_devicePageTable = 0;       
         uint32_t     m_gridX = 0, m_gridY = 0, m_gridZ = 0;
         size_t       m_tableSizeBytes  = 0;
+        // mutable: markPageSolid/markPageFallback are const but do edit the table.
+        mutable uint64_t m_tableVersion = 0;
 
         // Global Canvas Resources
         float m_globalHeightScale = 0.0f;

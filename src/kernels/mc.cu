@@ -26,6 +26,15 @@ struct alignas(8) ShellInstance {
     uint16_t packedNormal;  // (Unused by the mesher, but needed for alignment)
 };
 
+// One macro-chunk asking for smooth geometry this frame, at a specific LOD.
+// Mirror of compute::svo::McChunkRequest in compute/svo/mcContracts.h.
+struct alignas(8) McChunkRequest {
+    uint16_t cx, cy, cz;    // Macro-chunk grid coordinates
+    uint16_t lod;           // LOD the chunk is to be meshed at
+};
+static_assert(sizeof(McChunkRequest) == 8,
+    "McChunkRequest layout mismatch - must match compute/svo/mcContracts.h");
+
 // ---------------------------------------------------------------------------
 // Marching Cubes lookup tables (Lorensen-Cline, Paul Bourke standard)
 //
@@ -357,6 +366,61 @@ __device__ inline void normalize3(float& x, float& y, float& z) {
     x *= inv; y *= inv; z *= inv;
 }
 
+// ---------------------------------------------------------------------------
+// Shared cell classification
+//
+// The counting pass and the budget estimator both answer "what will this cell
+// produce", so they answer it with the same code. A private copy of the corner
+// order in either one would let the estimator promise a vertex count the mesher
+// does not deliver -- the one class of bug the VRAM governor cannot recover
+// from, because it discovers the shortfall only after the buffers are committed.
+//
+// The generation pass keeps its own sampling: it needs the eight densities
+// themselves for edge interpolation, not just their sign pattern.
+// ---------------------------------------------------------------------------
+
+/// Cube corner mask for the cell whose minimum corner is (gx, gy, gz).
+__device__ __forceinline__ uint8_t mcCubeIndex(
+    int gx, int gy, int gz,
+    const uint32_t* pageTable, const uint8_t* lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim)
+{
+    const uint8_t d[8] = {
+        getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
+        getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
+        getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim),
+        getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim),
+        getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
+        getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
+        getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim),
+        getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim)
+    };
+
+    uint8_t cubeIndex = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (d[i] > MC_ISOVALUE) cubeIndex |= (uint8_t)(1 << i);
+    }
+    return cubeIndex;
+}
+
+/// Vertices the generation pass will emit for a cube mask (3 per triangle).
+__device__ __forceinline__ uint32_t mcVertexCount(uint8_t cubeIndex) {
+    if (edgeTable[cubeIndex] == 0) return 0u;
+    uint32_t triCount = 0;
+    for (int t = 0; triTable[cubeIndex][t] != -1; t += 3) ++triCount;
+    return triCount * 3u;
+}
+
+/// Full-warp sum of two counters. Every lane of the warp must call this.
+__device__ __forceinline__ void mcWarpReduceAdd2(uint32_t& a, uint32_t& b) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        a += __shfl_down_sync(0xFFFFFFFFu, a, offset);
+        b += __shfl_down_sync(0xFFFFFFFFu, b, offset);
+    }
+}
+
 // ===========================================================================
 // PASS 1: Geometry counting (Count Pass)
 // Computes the required vertex count for every useful voxel.
@@ -373,36 +437,12 @@ extern "C" __global__ void mc_shell_count_kernel(
     if (idx >= instanceCount) return;
 
     ShellInstance shell = instances[idx];
-    int gx = shell.x;
-    int gy = shell.y;
-    int gz = shell.z;
 
-    // Sample the density at the cube's 8 corners via the seamless SVO sampler
-    float fd[8];
-    fd[0] = (float)getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[1] = (float)getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[2] = (float)getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[3] = (float)getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[4] = (float)getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[5] = (float)getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[6] = (float)getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[7] = (float)getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-
-    uint8_t cubeIndex = 0;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        if (fd[i] > (float)MC_ISOVALUE) cubeIndex |= (1 << i);
-    }
-
-    uint32_t triCount = 0;
-    if (edgeTable[cubeIndex] != 0) {
-        for (int t = 0; triTable[cubeIndex][t] != -1; t += 3) {
-            ++triCount;
-        }
-    }
+    const uint8_t cubeIndex = mcCubeIndex(shell.x, shell.y, shell.z,
+                                          pageTable, lodPool, gridX, gridY, gridZ, lodDim);
 
     // Write the vertex count (triangles * 3) for the subsequent Prefix Scan
-    out_vertexCounts[idx] = triCount * 3;
+    out_vertexCounts[idx] = mcVertexCount(cubeIndex);
 }
 
 // ===========================================================================
@@ -544,5 +584,134 @@ extern "C" __global__ void mc_shell_generate_kernel(
 	        }
         }
         localOffset += 3;
+    }
+}
+
+// ===========================================================================
+// PRE-PASS A: exact cost of an extracted cell list
+//
+// Runs over a cell list that extraction has already produced, before the
+// count/scan/generate chain commits to a vertex range. Reads eight densities per
+// cell and one lookup, reduces inside the warp and pays a single atomic per
+// warp -- no scan, no per-cell writes, so it is a small fraction of the cost of
+// the full extraction it guards.
+//
+// out_counts[0] = cells that actually cross the isosurface
+// out_counts[1] = vertices the generation pass will emit for them
+// Both must be zeroed by the caller before launch.
+// ===========================================================================
+extern "C" __global__ void mc_count_active_cells_kernel(
+    const ShellInstance* __restrict__ instances,
+    uint32_t instanceCount,
+    const uint32_t* __restrict__ pageTable,
+    const uint8_t* __restrict__ lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    uint32_t* __restrict__ out_counts)
+{
+    uint32_t activeCells = 0;
+    uint32_t vertexCount = 0;
+
+    // Grid-stride rather than one-thread-one-cell: the warp reduction below needs
+    // every lane of every launched warp to reach it, and an early return for the
+    // tail of the list would leave __shfl_down_sync reading dead lanes.
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < instanceCount; idx += stride) {
+        const ShellInstance shell = instances[idx];
+        const uint8_t cubeIndex = mcCubeIndex(shell.x, shell.y, shell.z,
+                                              pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+        const uint32_t verts = mcVertexCount(cubeIndex);
+        if (verts > 0) {
+            ++activeCells;
+            vertexCount += verts;
+        }
+    }
+
+    mcWarpReduceAdd2(activeCells, vertexCount);
+
+    if ((threadIdx.x & 31u) == 0u) {
+        atomicAdd(&out_counts[0], activeCells);
+        atomicAdd(&out_counts[1], vertexCount);
+    }
+}
+
+// ===========================================================================
+// PRE-PASS B: per-chunk cost estimate for the VRAM governor
+//
+// One block per requested macro-chunk, so the per-chunk total needs no global
+// atomic at all -- the block owns its output slot exclusively.
+//
+// The cell traversal deliberately mirrors extract_mc_cells_lod_kernel in
+// render.cu, including its uniform-chunk shortcut (an EMPTY/SOLID/FALLBACK page
+// can only contribute geometry on its +X/+Y/+Z boundary with a differing
+// neighbour). If the two ever drift apart the governor budgets for a cell set
+// that extraction does not produce.
+// ===========================================================================
+extern "C" __global__ void mc_estimate_chunk_cost_kernel(
+    const McChunkRequest* __restrict__ requests,
+    uint32_t requestOffset, uint32_t requestCount,
+    const uint32_t* __restrict__ pageTable,
+    const uint8_t* __restrict__ lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    uint32_t* __restrict__ out_activeCells,
+    uint32_t* __restrict__ out_vertices)
+{
+    __shared__ uint32_t sActiveCells;
+    __shared__ uint32_t sVertices;
+
+    const uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+    if (tid == 0) { sActiveCells = 0; sVertices = 0; }
+    __syncthreads();
+
+    // Uniform across the block, so the whole block leaves together and the warp
+    // reduction below keeps its full mask.
+    if (blockIdx.x >= requestCount) return;
+
+    const McChunkRequest req = requests[requestOffset + blockIdx.x];
+    const uint32_t cx = req.cx, cy = req.cy, cz = req.cz;
+
+    const uint32_t pageState = pageTable[(size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx];
+    const bool isUniformChunk = (pageState == SVO_PAGE_EMPTY ||
+                                 pageState == SVO_PAGE_SOLID ||
+                                 pageState == SVO_PAGE_FALLBACK);
+
+    uint32_t activeCells = 0;
+    uint32_t vertexCount = 0;
+
+    for (uint32_t lz = threadIdx.y; lz < (uint32_t)lodDim; lz += blockDim.y) {
+        for (uint32_t lx = threadIdx.x; lx < (uint32_t)lodDim; lx += blockDim.x) {
+            for (uint32_t ly = 0; ly < (uint32_t)lodDim; ++ly) {
+                if (isUniformChunk &&
+                    lx != (uint32_t)lodDim - 1 &&
+                    ly != (uint32_t)lodDim - 1 &&
+                    lz != (uint32_t)lodDim - 1) {
+                    continue;
+                }
+
+                const int gx = (int)(cx * lodDim + lx);
+                const int gy = (int)(cy * lodDim + ly);
+                const int gz = (int)(cz * lodDim + lz);
+
+                const uint8_t cubeIndex = mcCubeIndex(gx, gy, gz, pageTable, lodPool,
+                                                      gridX, gridY, gridZ, lodDim);
+                const uint32_t verts = mcVertexCount(cubeIndex);
+                if (verts > 0) {
+                    ++activeCells;
+                    vertexCount += verts;
+                }
+            }
+        }
+    }
+
+    mcWarpReduceAdd2(activeCells, vertexCount);
+
+    if ((tid & 31u) == 0u) {
+        atomicAdd(&sActiveCells, activeCells);
+        atomicAdd(&sVertices, vertexCount);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        out_activeCells[requestOffset + blockIdx.x] = sActiveCells;
+        out_vertices[requestOffset + blockIdx.x]    = sVertices;
     }
 }

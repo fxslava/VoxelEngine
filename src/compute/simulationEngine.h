@@ -83,14 +83,20 @@ namespace compute {
         //   Raised to 300k because the extraction kernels silently DROP voxels past
         //   this bound (render.cu), which showed up as holes in the near field at LOD0.
         //   Cost is 8 bytes per slot: 3 LODs * 2 slots * 300k * 8 B = 13.7 MiB.
-        // maxMcCells: Marching Cubes cell capacity, deliberately independent of the
-        //   above. Each cell additionally reserves 15 vertices (60 B) + 15 indices,
-        //   so raising this is ~120x more expensive per element than a shell voxel.
+        // maxMcCells: Marching Cubes cell capacity per LOD, deliberately independent
+        //   of the above. A cell is 8 bytes here; the vertices it produces are billed
+        //   separately against the budget below.
+        // maxTotalSmoothVertices: global ceiling on smooth-mesh geometry, shared by
+        //   every LOD and enforced by VramBudgetManager. This used to be reserved per
+        //   LOD at the worst case (maxMcCells * 15 each), which is what made the MC
+        //   budget unaffordable to raise. 0 keeps one LOD's former allocation as the
+        //   whole-world budget, i.e. a 3x reduction at the defaults.
         bool initializeSvoRenderer(rhi::graphicsDevice*           device,
                                    renderer::renderTargetManager* rtManager,
                                    uint32_t maxTiles       = 256 * 256,
                                    uint32_t maxShellVoxels = 300000,
-                                   uint32_t maxMcCells     = 256 * 256);
+                                   uint32_t maxMcCells     = 256 * 256,
+                                   uint32_t maxTotalSmoothVertices = 0);
 
         // DX12 fence registration. Called once after the renderer is up.
         bool registerSyncFence(HANDLE fenceSharedHandle);

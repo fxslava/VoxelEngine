@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "compute/cudaManager.h"
+#include "compute/memory/vramBudgetManager.h"
 #include "compute/svo/svoManager.h"
 #include "core/renderContracts.h"
 #include "rhi/memory/bindlessRegistry.h"
@@ -7,6 +8,7 @@
 #include "rhi/memory/renderTargetManager.h"
 #include "compute/svo/meshBuilder.h" // [NEW] For RawMeshResult
 #include <cuda.h>
+#include <vector>
 
 #include "scene/camera.h"
 
@@ -27,11 +29,20 @@ namespace compute::render {
     public:
         // maxShellVoxels and maxMcCells are INDEPENDENT budgets:
         //   maxShellVoxels sizes the classic-cube instance buffers only.
-        //   maxMcCells sizes the Marching Cubes cell buffer and, through it, the
-        //   smooth vertex/index buffers (maxMcCells * 15 vertices).
+        //   maxMcCells sizes the Marching Cubes cell buffer, per LOD.
         // Do not derive one from the other: a shell voxel costs 8 bytes, while an MC
-        // cell costs 8 + 15*(60+4) = 968 bytes once its vertices are accounted for.
-        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells);
+        // cell costs 8 bytes plus whatever geometry it turns out to produce.
+        //
+        // maxTotalSmoothVertices is the GLOBAL smooth-geometry budget, shared by
+        // every LOD instead of reserved per LOD. The old scheme gave each LOD its
+        // own worst case (maxMcCells * 15 vertices), so the vertex buffers alone
+        // cost SVO_MAX_LODS * maxMcCells * 15 * 64 B -- ~190 MiB at the defaults,
+        // and linear in a cell budget the near field wants to raise. Here the
+        // buffers are sized once and VramBudgetManager decides each frame which
+        // chunks may spend from them, coarsening distant chunks when the scene asks
+        // for more than the pool holds. 0 selects the default of maxMcCells * 15,
+        // i.e. one LOD's former allocation for the whole world.
+        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices = 0);
         void destroy();
 
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
@@ -82,19 +93,55 @@ namespace compute::render {
 		    return lod < svo::SVO_MAX_LODS ? m_smoothMeshes[lod].indexCount : 0; 
 		}
 
-		// The getters now return the correct DX12 GPU address!
-	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshVB(uint32_t lod) const { 
-	        return m_dxSmoothVertices[lod] ? m_dxSmoothVertices[lod]->getGpuAddress() : 0; 
+		// Every LOD draws out of the same pool, at the sub-range the budget
+		// governor granted it this frame -- hence the offset. Vertex sub-ranges are
+		// multiples of the 60-byte stride and index sub-ranges multiples of 4, so
+		// both stay within D3D12's alignment rules for buffer views.
+	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshVB(uint32_t lod) const {
+	        if (!m_dxSmoothVertexPool || lod >= svo::SVO_MAX_LODS) return 0;
+	        return m_dxSmoothVertexPool->getGpuAddress() +
+	               static_cast<uint64_t>(m_smoothPoolOffset[lod]) * kSmoothVertexStride;
 	    }
-	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshIB(uint32_t lod) const { 
-	        return m_dxSmoothIndices[lod] ? m_dxSmoothIndices[lod]->getGpuAddress() : 0; 
+	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshIB(uint32_t lod) const {
+	        if (!m_dxSmoothIndexPool || lod >= svo::SVO_MAX_LODS) return 0;
+	        return m_dxSmoothIndexPool->getGpuAddress() +
+	               static_cast<uint64_t>(m_smoothPoolOffset[lod]) * sizeof(uint32_t);
 	    }
+
+	    /// Last frame's budget decision. Cheap to poll from the debug UI.
+	    const memory::BudgetReport& getBudgetReport() const { return m_budget.lastReport(); }
+	    memory::VramBudgetManager& getBudgetManager() { return m_budget; }
 
     private:
         // Number of CUDA↔DX12 multi-buffering slots (matches the swapchain frameCount).
         static constexpr uint32_t kFrameSlots = 2;
 
+        /// Bytes per smooth-mesh vertex (renderer::vertex / McVertex).
+        static constexpr uint32_t kSmoothVertexStride = 60;
+
         void buildScanGraph(uint32_t lod);
+
+        // --- Adaptive smooth-mesh path (see extractSmoothMesh) ---------------
+
+        /// Rebuilds m_candidateChunks from the page table. Only macro-chunks that
+        /// can produce surface geometry survive; cached against the table version
+        /// because the topology changes far less often than the camera does.
+        void refreshCandidateChunks();
+
+        /// Per frame: candidates -> distance -> desired LOD -> request list,
+        /// grouped by LOD into m_chunkRequests with m_lodRequest{Offset,Count}.
+        void buildChunkRequests(float camVoxX, float camVoxY, float camVoxZ,
+                                const VoxelRenderExtractionConfig& config);
+
+        /// Rewrites m_chunkRequests to follow the governor's grants. Returns false
+        /// when nothing moved, so the caller can skip the re-upload.
+        bool applyBudgetGrants();
+
+        bool ensureRequestCapacity(uint32_t requestCount);
+
+        /// The whole estimate -> govern -> extract -> mesh chain for one frame.
+        void extractSmoothMesh(float camVoxX, float camVoxY, float camVoxZ,
+                               const VoxelRenderExtractionConfig& config, CUstream stream);
 
         CudaManager* m_cuda = nullptr;
         svo::SvoManager* m_svo  = nullptr;
@@ -144,15 +191,46 @@ namespace compute::render {
         svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Reference to the global mesher
         svo::RawMeshResult m_smoothMeshes[svo::SVO_MAX_LODS] = {}; // [NEW] Mesh cache for drawing
 
+        // Capacity of the shared smooth pool, in vertices (== indices).
         uint32_t m_maxSmoothVertices = 0;
+        // Where each LOD's slice of the pool starts this frame, in vertices.
+        uint32_t m_smoothPoolOffset[svo::SVO_MAX_LODS] = {0};
 
-	    // [NEW] Buffers for the smooth mesh (DX12 + CUDA interop)
-	    rhi::gpuBuffer* m_dxSmoothVertices[svo::SVO_MAX_LODS] = {nullptr};
-	    rhi::gpuBuffer* m_dxSmoothIndices[svo::SVO_MAX_LODS]  = {nullptr};
-	    CUdeviceptr m_dSmoothVertices[svo::SVO_MAX_LODS] = {0};
-	    CUdeviceptr m_dSmoothIndices[svo::SVO_MAX_LODS]  = {0};
-	    CUexternalMemory m_extMemSmoothVerts[svo::SVO_MAX_LODS] = {nullptr};
-	    CUexternalMemory m_extMemSmoothInds[svo::SVO_MAX_LODS]  = {nullptr};
+	    // [NEW] One shared pool for all LODs (DX12 + CUDA interop)
+	    rhi::gpuBuffer* m_dxSmoothVertexPool = nullptr;
+	    rhi::gpuBuffer* m_dxSmoothIndexPool  = nullptr;
+	    CUdeviceptr m_dSmoothVertexPool = 0;
+	    CUdeviceptr m_dSmoothIndexPool  = 0;
+	    CUexternalMemory m_extMemSmoothVerts = nullptr;
+	    CUexternalMemory m_extMemSmoothInds  = nullptr;
+
+	    // --- VRAM governor and its per-frame working set --------------------
+	    memory::VramBudgetManager m_budget;
+
+	    /// Macro-chunks that can produce surface geometry, cached by table version.
+	    std::vector<uint32_t> m_candidateChunks; // macroIdx
+	    uint64_t m_candidateTableVersion = UINT64_MAX;
+
+	    std::vector<svo::McChunkRequest> m_chunkRequests;
+	    std::vector<svo::McChunkRequest> m_requestScratch;
+	    std::vector<memory::ChunkBudgetRequest> m_budgetRequests;
+	    std::vector<memory::ChunkBudgetRequest> m_budgetScratch;
+	    std::vector<memory::ChunkBudgetGrant>   m_budgetGrants;
+	    std::vector<uint32_t> m_hostChunkVertices; // pre-pass readback
+
+	    uint32_t m_lodRequestOffset[svo::SVO_MAX_LODS] = {0};
+	    uint32_t m_lodRequestCount[svo::SVO_MAX_LODS]  = {0};
+
+	    CUdeviceptr m_dChunkRequests    = 0; // McChunkRequest[m_requestCapacity]
+	    CUdeviceptr m_dChunkActiveCells = 0; // uint32[m_requestCapacity]
+	    CUdeviceptr m_dChunkVertices    = 0; // uint32[m_requestCapacity]
+	    CUdeviceptr m_dExactCounts      = 0; // 2 x uint32 per LOD
+	    uint32_t    m_requestCapacity   = 0;
+
+	    // Being over budget is a steady state in a dense world, not an incident, so
+	    // the warnings fire on the transition into it rather than every frame.
+	    bool m_wasOverBudget  = false;
+	    bool m_wasTruncating  = false;
 
         // Additional MC buffers for the private section
         CUdeviceptr m_dMcIndirectArgs[svo::SVO_MAX_LODS] = {0};

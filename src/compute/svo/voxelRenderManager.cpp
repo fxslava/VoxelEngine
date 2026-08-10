@@ -10,7 +10,7 @@
 
 namespace compute::render {
 
-    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells) {
+    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices) {
         m_cuda = cuda;
         m_svo  = svo;
         m_meshBuilder = meshBuilder;
@@ -18,16 +18,29 @@ namespace compute::render {
         m_maxShellVoxels = maxShellVoxels;
         m_maxMcCells     = maxMcCells;
 
-        // Worst case per MC cell: 5 triangles = 15 vertices. This must be derived from
-        // the MC cell budget, NOT from maxShellVoxels — the two are decoupled so the
-        // classic-cube capacity can grow without dragging 60-byte vertices along.
-        m_maxSmoothVertices = maxMcCells * 15;
+        // One pool for every LOD instead of a worst case each. The old figure was
+        // maxMcCells * 15 PER LOD, which reserved 5 triangles for every cell of every
+        // cascade at once — a bill the scene never actually presents, and the reason
+        // raising maxMcCells for the near field was unaffordable. The governor keeps
+        // the frame inside this number; see VramBudgetManager.
+        m_maxSmoothVertices = maxTotalSmoothVertices ? maxTotalSmoothVertices : maxMcCells * 15;
+
+        memory::GeometryBudget budget;
+        budget.maxTotalVertices  = m_maxSmoothVertices;
+        budget.maxTotalIndices   = m_maxSmoothVertices; // mc.cu emits one index per vertex
+        budget.vertexStrideBytes = kSmoothVertexStride;
+        budget.indexStrideBytes  = sizeof(uint32_t);
+        m_budget.configure(budget, svo::SVO_MAX_LODS - 1);
+
+        LOG_INFO("[VoxelRenderManager] Smooth geometry budget: {} vertices ({:.1f} MiB VB + IB), shared across {} LODs",
+                 m_maxSmoothVertices, budget.totalBytes() / (1024.0 * 1024.0), svo::SVO_MAX_LODS);
 
         m_cuda->warmupCache({
             "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
             "shaders/render.ptx|extract_shell_voxels_lod_kernel",
             "shaders/render.ptx|extract_mc_cells_lod_kernel", // [NEW] Warm up the new kernel
-            "shaders/render.ptx|clamp_count_kernel"           // [FIX] Clamp for indirect counters
+            "shaders/render.ptx|clamp_count_kernel",          // [FIX] Clamp for indirect counters
+            "shaders/mc.ptx|mc_estimate_chunk_cost_kernel"    // [NEW] Budget pre-pass
         });
 
         // =========================================================
@@ -107,17 +120,31 @@ namespace compute::render {
 
             m_dMcIndirectArgs[i] = m_cuda->importDx12Buffer(m_dxMcArgs[i]->getSharedHandle(), sizeof(renderer::DrawIndirectArgs), &m_extMemMcArgs[i]);
             m_dMcCells[i] = m_cuda->importDx12Buffer(m_dxMcCells[i]->getSharedHandle(), maxMcCells * sizeof(renderer::ShellInstance), &m_extMemMcCells[i]);
-
-            // Buffers for the smooth mesh (DX12 + CUDA interop)
-            renderer::bufferDesc vbDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, 60, true, true);
-            renderer::bufferDesc ibDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, 4, true, true);
-            
-            m_dxSmoothVertices[i] = rtManager->getPersistentBuffer(vbDesc, ("SmoothMeshVB_LOD" + std::to_string(i)).c_str());
-            m_dxSmoothIndices[i]  = rtManager->getPersistentBuffer(ibDesc, ("SmoothMeshIB_LOD" + std::to_string(i)).c_str());
-
-            m_dSmoothVertices[i] = m_cuda->importDx12Buffer(m_dxSmoothVertices[i]->getSharedHandle(), m_maxSmoothVertices * 60, &m_extMemSmoothVerts[i]);
-            m_dSmoothIndices[i]  = m_cuda->importDx12Buffer(m_dxSmoothIndices[i]->getSharedHandle(), m_maxSmoothVertices * 4, &m_extMemSmoothInds[i]);
         }
+
+        // =========================================================
+        // 2.5. Shared smooth-mesh pool (DX12 + CUDA interop)
+        //
+        // Allocated once, sub-allocated per frame from the governor's grants. The
+        // LODs are laid out near-to-far, so if the prediction runs slightly hot the
+        // shortfall lands on the horizon rather than under the camera.
+        // =========================================================
+        {
+            renderer::bufferDesc vbDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, kSmoothVertexStride, true, true);
+            renderer::bufferDesc ibDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, sizeof(uint32_t), true, true);
+
+            m_dxSmoothVertexPool = rtManager->getPersistentBuffer(vbDesc, "SmoothMeshVertexPool");
+            m_dxSmoothIndexPool  = rtManager->getPersistentBuffer(ibDesc, "SmoothMeshIndexPool");
+
+            m_dSmoothVertexPool = m_cuda->importDx12Buffer(m_dxSmoothVertexPool->getSharedHandle(),
+                                                           (size_t)m_maxSmoothVertices * kSmoothVertexStride, &m_extMemSmoothVerts);
+            m_dSmoothIndexPool  = m_cuda->importDx12Buffer(m_dxSmoothIndexPool->getSharedHandle(),
+                                                           (size_t)m_maxSmoothVertices * sizeof(uint32_t), &m_extMemSmoothInds);
+        }
+
+        // Two uint32 (active cells, vertices) per LOD, so the exact-demand pre-pass
+        // for every cascade can be read back behind a single synchronisation.
+        CUDA_CHECK(cuMemAlloc(&m_dExactCounts, svo::SVO_MAX_LODS * 2 * sizeof(uint32_t)));
 
         // =========================================================
         // 3. Buffer allocation for the scan pipeline (for LOD 2 cubes)
@@ -164,12 +191,19 @@ namespace compute::render {
             if (m_extMemMcArgs[i])    { cuDestroyExternalMemory(m_extMemMcArgs[i]); m_extMemMcArgs[i] = nullptr; }
             if (m_extMemMcCells[i])   { cuDestroyExternalMemory(m_extMemMcCells[i]); m_extMemMcCells[i] = nullptr; }
 
-            if (m_extMemSmoothVerts[i]) { cuDestroyExternalMemory(m_extMemSmoothVerts[i]); m_extMemSmoothVerts[i] = nullptr; }
-            if (m_extMemSmoothInds[i])  { cuDestroyExternalMemory(m_extMemSmoothInds[i]);  m_extMemSmoothInds[i] = nullptr; }
-
             m_dMcIndirectArgs[i] = 0; m_dMcCells[i] = 0;
-            m_dSmoothVertices[i] = 0; m_dSmoothIndices[i] = 0;
         }
+
+        if (m_extMemSmoothVerts) { cuDestroyExternalMemory(m_extMemSmoothVerts); m_extMemSmoothVerts = nullptr; }
+        if (m_extMemSmoothInds)  { cuDestroyExternalMemory(m_extMemSmoothInds);  m_extMemSmoothInds  = nullptr; }
+        m_dSmoothVertexPool = 0; m_dSmoothIndexPool = 0;
+        m_dxSmoothVertexPool = nullptr; m_dxSmoothIndexPool = nullptr;
+
+        if (m_dChunkRequests)    { cuMemFree(m_dChunkRequests);    m_dChunkRequests = 0; }
+        if (m_dChunkActiveCells) { cuMemFree(m_dChunkActiveCells); m_dChunkActiveCells = 0; }
+        if (m_dChunkVertices)    { cuMemFree(m_dChunkVertices);    m_dChunkVertices = 0; }
+        if (m_dExactCounts)      { cuMemFree(m_dExactCounts);      m_dExactCounts = 0; }
+        m_requestCapacity = 0;
 
         m_dPatchIndexBuffer = 0;
     }
@@ -264,43 +298,374 @@ namespace compute::render {
                     shellCountPtr, m_maxShellVoxels);
             }
 
-            // --- PIPELINE 2: SMOOTH MESH (MARCHING CUBES) ---
-            if (m_meshBuilder && config.buildSmoothMesh) {
-                CUdeviceptr mcCountPtr = m_dMcIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
-                CUDA_CHECK(cuMemsetD32Async(mcCountPtr, 0, 1, stream));
+        }
 
-                // Always use the direct kernel (KISS). It rejects empty chunks in O(1).
-                m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
-                    launchGridX, launchGridY, launchGridZ,  blockX, blockY, 1,  stream, 
-                    m_svo->getPageTable(), m_svo->getVoxelPool(lod),
-                    gridX, gridY, gridZ, lodDim,
-                    camVoxX, camVoxY, camVoxZ, minDist, maxDist,
-                    startX, startY, startZ, 
-                    m_dMcIndirectArgs[lod], m_dMcCells[lod], m_maxMcCells
-                );
+        // =========================================================
+        // 3. Smooth mesh (Marching Cubes), governed by the VRAM budget
+        //
+        // Deliberately outside the LOD loop: which LOD a chunk ends up at is a
+        // global decision now, not a per-cascade one, so the estimate for every
+        // cascade has to be on the table before any of them is dispatched.
+        // =========================================================
+        extractSmoothMesh(camVoxX, camVoxY, camVoxZ, config, stream);
 
-                // [FIX] Clamp before the readback: generateMesh must not read cells
-                // beyond the actually written range of the buffer.
-                m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
-                    mcCountPtr, m_maxMcCells);
+        m_dataReady = true;
+    }
 
-                uint32_t mcCellCount = 0;
-                cuMemcpyDtoHAsync(&mcCellCount, mcCountPtr, sizeof(uint32_t), stream);
-                cuStreamSynchronize(stream);
-                mcCellCount = std::min(mcCellCount, m_maxMcCells); // CPU-side safety net
+    // ===========================================================================
+    // ADAPTIVE SMOOTH-MESH PATH
+    // ===========================================================================
 
-                if (mcCellCount > 0) {
-                    m_smoothMeshes[lod] = m_meshBuilder->generateMesh(
-                        m_dMcCells[lod], mcCellCount, 
-                        m_dSmoothVertices[lod], m_dSmoothIndices[lod], m_maxSmoothVertices,
-                        m_svo, lod, stream
-                    );
-                } else {
-                    m_smoothMeshes[lod] = {}; 
+    void VoxelRenderManager::refreshCandidateChunks() {
+        const uint64_t version = m_svo->getTableVersion();
+        if (version == m_candidateTableVersion) return;
+        m_candidateTableVersion = version;
+
+        m_candidateChunks.clear();
+
+        const uint32_t* table = m_svo->getHostPageTable();
+        if (!table) return;
+
+        const int gridX = static_cast<int>(m_svo->getGridX());
+        const int gridY = static_cast<int>(m_svo->getGridY());
+        const int gridZ = static_cast<int>(m_svo->getGridZ());
+
+        // Density a uniform page reads back as, per getVoxelDensityLOD():
+        // EMPTY and FALLBACK both sample as air, SOLID as 255, and a resident page
+        // as anything at all.
+        auto uniformClass = [](uint32_t state) -> int {
+            if (state == svo::SVO_PAGE_EMPTY || state == svo::SVO_PAGE_FALLBACK) return 0;
+            if (state == svo::SVO_PAGE_SOLID) return 1;
+            return -1; // resident page — must always be visited
+        };
+        auto stateAt = [&](int cx, int cy, int cz) -> uint32_t {
+            if (cx < 0 || cy < 0 || cz < 0 || cx >= gridX || cy >= gridY || cz >= gridZ) {
+                return svo::SVO_PAGE_EMPTY; // outside the grid samples as air
+            }
+            return table[(size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx];
+        };
+
+        // A uniform chunk only ever contributes cells on its +X/+Y/+Z boundary (see
+        // extract_mc_cells_lod_kernel), and those cells straddle the isosurface only
+        // if a forward neighbour reads back differently. Everything else is provably
+        // silent and is dropped here rather than costing a thread block every frame.
+        for (int cy = 0; cy < gridY; ++cy) {
+            for (int cz = 0; cz < gridZ; ++cz) {
+                for (int cx = 0; cx < gridX; ++cx) {
+                    const int self = uniformClass(stateAt(cx, cy, cz));
+                    bool contributes = (self < 0);
+
+                    for (int dz = 0; dz <= 1 && !contributes; ++dz) {
+                        for (int dy = 0; dy <= 1 && !contributes; ++dy) {
+                            for (int dx = 0; dx <= 1 && !contributes; ++dx) {
+                                if (dx == 0 && dy == 0 && dz == 0) continue;
+                                if (uniformClass(stateAt(cx + dx, cy + dy, cz + dz)) != self) {
+                                    contributes = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (contributes) {
+                        m_candidateChunks.push_back(
+                            static_cast<uint32_t>((size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx));
+                    }
                 }
             }
         }
-        m_dataReady = true;
+
+        // Trace, not info: streaming voxelisation bumps the table version on every
+        // page it allocates, so this can legitimately fire on consecutive frames.
+        LOG_TRACE("[VoxelRenderManager] Candidate chunk set rebuilt: {} of {} macro-chunks can produce surface geometry",
+                  m_candidateChunks.size(), (size_t)gridX * gridY * gridZ);
+    }
+
+    void VoxelRenderManager::buildChunkRequests(float camVoxX, float camVoxY, float camVoxZ,
+                                                const VoxelRenderExtractionConfig& config) {
+        refreshCandidateChunks();
+
+        m_requestScratch.clear();
+        m_budgetScratch.clear();
+
+        const uint32_t gridX = m_svo->getGridX();
+        const uint32_t gridZ = m_svo->getGridZ();
+
+        uint32_t perLod[svo::SVO_MAX_LODS] = {0};
+
+        for (uint32_t macroIdx : m_candidateChunks) {
+            const uint32_t cx = macroIdx % gridX;
+            const uint32_t cz = (macroIdx / gridX) % gridZ;
+            const uint32_t cy = macroIdx / (gridX * gridZ);
+
+            const float dx = cx * 32.0f + 16.0f - camVoxX;
+            const float dy = cy * 32.0f + 16.0f - camVoxY;
+            const float dz = cz * 32.0f + 16.0f - camVoxZ;
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+            // First band that accepts the chunk wins. The bands touch at their
+            // edges (lodMaxDist[n] == lodMinDist[n+1]), and the old window-driven
+            // kernel meshed a chunk sitting exactly on a seam twice, once per
+            // cascade; assigning a single LOD here makes that impossible.
+            uint32_t desiredLod = svo::SVO_MAX_LODS;
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (dist >= config.lodMinDist[lod] && dist <= config.lodMaxDist[lod]) {
+                    desiredLod = lod;
+                    break;
+                }
+            }
+            if (desiredLod >= svo::SVO_MAX_LODS) continue;
+
+            svo::McChunkRequest request{};
+            request.cx  = static_cast<uint16_t>(cx);
+            request.cy  = static_cast<uint16_t>(cy);
+            request.cz  = static_cast<uint16_t>(cz);
+            request.lod = static_cast<uint16_t>(desiredLod);
+            m_requestScratch.push_back(request);
+
+            memory::ChunkBudgetRequest budgetRequest{};
+            budgetRequest.chunkIndex = macroIdx;
+            budgetRequest.desiredLod = desiredLod;
+            budgetRequest.distance   = dist;
+            m_budgetScratch.push_back(budgetRequest);
+
+            ++perLod[desiredLod];
+        }
+
+        // Counting sort into LOD-contiguous ranges: the extraction kernel takes one
+        // [offset, count) window per cascade, so the list has to be grouped, and
+        // three buckets do not justify a comparison sort.
+        uint32_t cursor = 0;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            m_lodRequestOffset[lod] = cursor;
+            m_lodRequestCount[lod]  = perLod[lod];
+            cursor += perLod[lod];
+        }
+
+        m_chunkRequests.resize(m_requestScratch.size());
+        m_budgetRequests.resize(m_budgetScratch.size());
+
+        uint32_t writeCursor[svo::SVO_MAX_LODS];
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) writeCursor[lod] = m_lodRequestOffset[lod];
+
+        for (size_t i = 0; i < m_requestScratch.size(); ++i) {
+            const uint32_t lod = m_budgetScratch[i].desiredLod;
+            const uint32_t slot = writeCursor[lod]++;
+            m_chunkRequests[slot]  = m_requestScratch[i];
+            m_budgetRequests[slot] = m_budgetScratch[i];
+        }
+    }
+
+    bool VoxelRenderManager::applyBudgetGrants() {
+        bool changed = false;
+        uint32_t perLod[svo::SVO_MAX_LODS] = {0};
+
+        for (size_t i = 0; i < m_budgetGrants.size(); ++i) {
+            const memory::ChunkBudgetGrant& grant = m_budgetGrants[i];
+            if (grant.grantedLod == memory::VramBudgetManager::kCulledLod) {
+                changed = true;
+                continue;
+            }
+            if (grant.grantedLod != m_budgetRequests[i].desiredLod) changed = true;
+            ++perLod[grant.grantedLod];
+        }
+
+        if (!changed) return false;
+
+        uint32_t cursor = 0;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            m_lodRequestOffset[lod] = cursor;
+            m_lodRequestCount[lod]  = perLod[lod];
+            cursor += perLod[lod];
+        }
+
+        m_requestScratch.assign(cursor, svo::McChunkRequest{});
+
+        uint32_t writeCursor[svo::SVO_MAX_LODS];
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) writeCursor[lod] = m_lodRequestOffset[lod];
+
+        for (size_t i = 0; i < m_budgetGrants.size(); ++i) {
+            const uint32_t lod = m_budgetGrants[i].grantedLod;
+            if (lod == memory::VramBudgetManager::kCulledLod) continue;
+
+            svo::McChunkRequest request = m_chunkRequests[i];
+            request.lod = static_cast<uint16_t>(lod);
+            m_requestScratch[writeCursor[lod]++] = request;
+        }
+
+        m_chunkRequests.swap(m_requestScratch);
+        return true;
+    }
+
+    bool VoxelRenderManager::ensureRequestCapacity(uint32_t requestCount) {
+        if (requestCount <= m_requestCapacity) return true;
+
+        const uint32_t newCapacity = std::max(requestCount, m_requestCapacity ? m_requestCapacity * 2 : 4096u);
+
+        if (m_dChunkRequests)    cuMemFree(m_dChunkRequests);
+        if (m_dChunkActiveCells) cuMemFree(m_dChunkActiveCells);
+        if (m_dChunkVertices)    cuMemFree(m_dChunkVertices);
+        m_dChunkRequests = m_dChunkActiveCells = m_dChunkVertices = 0;
+        m_requestCapacity = 0;
+
+        if (cuMemAlloc(&m_dChunkRequests, (size_t)newCapacity * sizeof(svo::McChunkRequest)) != CUDA_SUCCESS ||
+            cuMemAlloc(&m_dChunkActiveCells, (size_t)newCapacity * sizeof(uint32_t)) != CUDA_SUCCESS ||
+            cuMemAlloc(&m_dChunkVertices, (size_t)newCapacity * sizeof(uint32_t)) != CUDA_SUCCESS) {
+            LOG_ERROR("[VoxelRenderManager] Out of VRAM growing the chunk request buffers to {} entries; "
+                      "smooth mesh disabled this frame", newCapacity);
+            return false;
+        }
+
+        m_requestCapacity = newCapacity;
+        m_hostChunkVertices.resize(newCapacity);
+        return true;
+    }
+
+    void VoxelRenderManager::extractSmoothMesh(float camVoxX, float camVoxY, float camVoxZ,
+                                               const VoxelRenderExtractionConfig& config, CUstream stream) {
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            m_smoothMeshes[lod] = {};
+            m_smoothPoolOffset[lod] = 0;
+        }
+        if (!m_meshBuilder || !config.buildSmoothMesh || m_maxSmoothVertices == 0) return;
+
+        // --- STEP A: what does the scene want, and what would it cost? -------
+        buildChunkRequests(camVoxX, camVoxY, camVoxZ, config);
+        uint32_t requestCount = static_cast<uint32_t>(m_chunkRequests.size());
+        if (requestCount == 0) return;
+        if (!ensureRequestCapacity(requestCount)) return;
+
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkRequests, m_chunkRequests.data(),
+                                     (size_t)requestCount * sizeof(svo::McChunkRequest), stream));
+        CUDA_CHECK(cuMemsetD32Async(m_dChunkVertices, 0, requestCount, stream));
+        CUDA_CHECK(cuMemsetD32Async(m_dChunkActiveCells, 0, requestCount, stream));
+
+        const uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
+
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (m_lodRequestCount[lod] == 0) continue;
+            const uint32_t lodDim = svo::SVO_LOD_DIM[lod];
+            const uint32_t blockDim = (lodDim < 16) ? lodDim : 16; // stays a multiple of the warp width
+
+            m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
+                m_lodRequestCount[lod], 1, 1,  blockDim, blockDim, 1,  stream,
+                m_dChunkRequests, m_lodRequestOffset[lod], m_lodRequestCount[lod],
+                m_svo->getPageTable(), m_svo->getVoxelPool(lod),
+                gridX, gridY, gridZ, static_cast<int>(lodDim),
+                m_dChunkActiveCells, m_dChunkVertices
+            );
+        }
+
+        cuMemcpyDtoHAsync(m_hostChunkVertices.data(), m_dChunkVertices,
+                          (size_t)requestCount * sizeof(uint32_t), stream);
+        cuStreamSynchronize(stream);
+
+        // --- STEP B: let the governor decide who pays for what ---------------
+        for (uint32_t i = 0; i < requestCount; ++i) {
+            m_budgetRequests[i].estimatedVertices = m_hostChunkVertices[i];
+        }
+
+        const memory::BudgetReport& report = m_budget.evaluateAndRedistribute(m_budgetRequests, m_budgetGrants);
+
+        if (report.overBudget && !m_wasOverBudget) {
+            LOG_WARN("[VoxelRenderManager] Smooth geometry over budget: {} vertices requested, {} granted "
+                     "({} chunks coarsened, {} culled). Quality is being traded for the budget from here on.",
+                     report.requestedVertices, report.grantedVertices,
+                     report.downgradedChunks, report.culledChunks);
+        } else if (!report.overBudget && m_wasOverBudget) {
+            LOG_INFO("[VoxelRenderManager] Smooth geometry back inside budget ({} of {} vertices)",
+                     report.grantedVertices, m_maxSmoothVertices);
+        }
+        m_wasOverBudget = report.overBudget;
+
+        if (applyBudgetGrants()) {
+            requestCount = static_cast<uint32_t>(m_chunkRequests.size());
+            if (requestCount == 0) return;
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkRequests, m_chunkRequests.data(),
+                                         (size_t)requestCount * sizeof(svo::McChunkRequest), stream));
+        }
+
+        // --- STEP C: extract the cells at the LODs that were granted ---------
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            CUdeviceptr mcCountPtr = m_dMcIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
+            CUDA_CHECK(cuMemsetD32Async(mcCountPtr, 0, 1, stream));
+
+            if (m_lodRequestCount[lod] == 0) continue;
+            const uint32_t lodDim = svo::SVO_LOD_DIM[lod];
+            const uint32_t blockDim = (lodDim < 16) ? lodDim : 16;
+
+            m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
+                m_lodRequestCount[lod], 1, 1,  blockDim, blockDim, 1,  stream,
+                m_svo->getPageTable(), m_svo->getVoxelPool(lod),
+                gridX, gridY, gridZ, static_cast<int>(lodDim),
+                m_dChunkRequests, m_lodRequestOffset[lod], m_lodRequestCount[lod],
+                m_dMcIndirectArgs[lod], m_dMcCells[lod], m_maxMcCells
+            );
+
+            // [FIX] Clamp before the readback: generateMesh must not read cells
+            // beyond the actually written range of the buffer.
+            m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
+                mcCountPtr, m_maxMcCells);
+        }
+
+        uint32_t cellCounts[svo::SVO_MAX_LODS] = {0};
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            cuMemcpyDtoHAsync(&cellCounts[lod],
+                              m_dMcIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount),
+                              sizeof(uint32_t), stream);
+        }
+        cuStreamSynchronize(stream);
+
+        // Exact demand of the cells that were actually written. The governor works
+        // from a prediction (a downgrade is modelled as a 4x saving); this is the
+        // measurement, and it is what the pool is carved up by.
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            cellCounts[lod] = std::min(cellCounts[lod], m_maxMcCells); // CPU-side safety net
+            m_meshBuilder->estimateGeometryAsync(m_dMcCells[lod], cellCounts[lod],
+                                                 m_dExactCounts + lod * 2 * sizeof(uint32_t),
+                                                 m_svo, lod, stream);
+        }
+
+        uint32_t exactCounts[svo::SVO_MAX_LODS * 2] = {0};
+        cuMemcpyDtoHAsync(exactCounts, m_dExactCounts, sizeof(exactCounts), stream);
+        cuStreamSynchronize(stream);
+
+        // --- STEP D: carve the pool and mesh, nearest cascade first ----------
+        uint32_t poolCursor = 0;
+        bool truncated = false;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (cellCounts[lod] == 0) continue;
+
+            uint32_t required = exactCounts[lod * 2 + 1];
+            if (required == 0) continue;
+
+            const uint32_t available = (poolCursor < m_maxSmoothVertices) ? (m_maxSmoothVertices - poolCursor) : 0u;
+            if (required > available) {
+                // The prediction ran hot -- a downgraded chunk turned out to cost
+                // more than a quarter of its finer self. Truncating the far cascade
+                // is ugly; overrunning the buffer is not an option at all.
+                if (!m_wasTruncating) {
+                    LOG_WARN("[VoxelRenderManager] LOD{} needs {} vertices, {} left in the pool — truncating. "
+                             "The governor's downgrade model is under-predicting this scene.",
+                             lod, required, available);
+                }
+                truncated = true;
+                required = available;
+            }
+            if (required == 0) continue;
+
+            m_smoothPoolOffset[lod] = poolCursor;
+            m_smoothMeshes[lod] = m_meshBuilder->generateMesh(
+                m_dMcCells[lod], cellCounts[lod],
+                m_dSmoothVertexPool + (size_t)poolCursor * kSmoothVertexStride,
+                m_dSmoothIndexPool  + (size_t)poolCursor * sizeof(uint32_t),
+                required,
+                m_svo, lod, stream
+            );
+
+            poolCursor += m_smoothMeshes[lod].vertexCount;
+        }
+
+        m_wasTruncating = truncated;
     }
 
     void VoxelRenderManager::buildScanGraph(uint32_t lod) {

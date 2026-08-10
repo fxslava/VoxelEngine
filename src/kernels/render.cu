@@ -38,6 +38,15 @@ static_assert(sizeof(ShellInstance) == 8,
 static_assert(alignof(ShellInstance) == 8,
     "ShellInstance alignment mismatch - must match src/renderer/renderContracts.h");
 
+// One macro-chunk asking for smooth geometry this frame, at a specific LOD.
+// Mirror of compute::svo::McChunkRequest in compute/svo/mcContracts.h.
+struct alignas(8) McChunkRequest {
+    uint16_t cx, cy, cz;
+    uint16_t lod;
+};
+static_assert(sizeof(McChunkRequest) == 8,
+    "McChunkRequest layout mismatch - must match compute/svo/mcContracts.h");
+
 // ===========================================================================
 // Kernel 1: mark_and_compact_2d_tiles_kernel (FALLBACK TILES)
 // ===========================================================================
@@ -321,26 +330,25 @@ extern "C" __global__ void pack_shell_voxels_kernel(
 // ===========================================================================
 // Kernel: extract_mc_cells_lod_kernel (direct cell extraction for MeshBuilder)
 // ===========================================================================
+// Request-driven rather than window-driven: the host hands over the exact list of
+// macro-chunks to mesh at this LOD, so a chunk's LOD is a decision the VRAM
+// governor can override (see VramBudgetManager) instead of a fixed function of
+// distance evaluated here. One block per request, so no block is spent on a
+// chunk outside the bands, and none is spent twice on a chunk that happens to sit
+// exactly on a band boundary.
 extern "C" __global__ void extract_mc_cells_lod_kernel(
     const uint32_t* pageTable, const uint8_t* lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
-    float camX, float camY, float camZ, float minDist, float maxDist,       
-    uint32_t startX, uint32_t startY, uint32_t startZ, 
-    DrawIndirectArgs* mcArgs, 
+    const McChunkRequest* requests, uint32_t requestOffset, uint32_t requestCount,
+    DrawIndirectArgs* mcArgs,
     ShellInstance* outCells, uint32_t maxCells)
 {
-    uint32_t cx = startX + blockIdx.x;
-    uint32_t cy = startY + blockIdx.y;
-    uint32_t cz = startZ + blockIdx.z;
+    if (blockIdx.x >= requestCount) return;
 
-    float chunkCenterX = cx * 32.0f + 16.0f;
-    float chunkCenterY = cy * 32.0f + 16.0f;
-    float chunkCenterZ = cz * 32.0f + 16.0f;
-
-    float dx = chunkCenterX - camX, dy = chunkCenterY - camY, dz = chunkCenterZ - camZ;
-    float dist = sqrtf(dx*dx + dy*dy + dz*dz);
-
-    if (dist < minDist || dist > maxDist) return;
+    const McChunkRequest req = requests[requestOffset + blockIdx.x];
+    uint32_t cx = req.cx;
+    uint32_t cy = req.cy;
+    uint32_t cz = req.cz;
 
     // Fast rejection of empty/solid macro-chunks
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];

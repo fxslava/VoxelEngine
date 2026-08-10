@@ -1,6 +1,7 @@
 #include "meshBuilder.h"
 #include "compute/cuda/cudaAlgorithm.h"
 #include "core/logger.h"
+#include <algorithm>
 
 static constexpr size_t kVertexSize = 60u; // Size of the McVertex struct
 
@@ -12,12 +13,14 @@ bool MeshBuilder::initialize(CudaManager* cuda, uint32_t maxMcCells) {
 
     m_cuda->warmupCache({
         "shaders/mc.ptx|mc_shell_count_kernel",
-        "shaders/mc.ptx|mc_shell_generate_kernel"
+        "shaders/mc.ptx|mc_shell_generate_kernel",
+        "shaders/mc.ptx|mc_count_active_cells_kernel"
     });
 
     CUDA_CHECK(cuMemAlloc(&m_dVertexCounts,   maxMcCells * sizeof(uint32_t)));
     CUDA_CHECK(cuMemAlloc(&m_dVertexOffsets,  maxMcCells * sizeof(uint32_t)));
-    CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 2 * 1024 * 1024)); 
+    CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 2 * 1024 * 1024));
+    CUDA_CHECK(cuMemAlloc(&m_dEstimateCounts, 2 * sizeof(uint32_t)));
 
     return true;
 }
@@ -26,6 +29,52 @@ void MeshBuilder::destroy() {
     if (m_dVertexCounts)   { cuMemFree(m_dVertexCounts);   m_dVertexCounts = 0; }
 	if (m_dVertexOffsets)  { cuMemFree(m_dVertexOffsets);  m_dVertexOffsets = 0; }
 	if (m_dCubTempStorage) { cuMemFree(m_dCubTempStorage); m_dCubTempStorage = 0; }
+	if (m_dEstimateCounts) { cuMemFree(m_dEstimateCounts); m_dEstimateCounts = 0; }
+}
+
+void MeshBuilder::estimateGeometryAsync(
+    CUdeviceptr voxelInstances, uint32_t instanceCount,
+    CUdeviceptr outCounts,
+    svo::SvoManager* svo, uint32_t lod, CUstream stream)
+{
+    if (!outCounts) return;
+    CUDA_CHECK(cuMemsetD32Async(outCounts, 0, 2, stream));
+
+    if (instanceCount == 0 || !svo || lod >= svo::SVO_MAX_LODS) return;
+
+    // Block size must stay a multiple of the warp width: the kernel reduces with
+    // a full-mask __shfl_down_sync and a partial warp would read dead lanes.
+    constexpr uint32_t kBlockSize = 256;
+
+    // Capped grid + grid-stride loop in the kernel: the launch shape is then
+    // independent of the cell count, which keeps the atomic traffic (one pair per
+    // warp) bounded no matter how large the list gets.
+    const uint32_t neededBlocks = (instanceCount + kBlockSize - 1) / kBlockSize;
+    const uint32_t gridDimX = std::min(neededBlocks, 1024u);
+
+    m_cuda->launchKernel(
+        "shaders/mc.ptx|mc_count_active_cells_kernel",
+        gridDimX, 1, 1,  kBlockSize, 1, 1,  stream,
+        voxelInstances, instanceCount,
+        svo->getPageTable(), svo->getVoxelPool(lod),
+        svo->getGridX(), svo->getGridY(), svo->getGridZ(), svo::SVO_LOD_DIM[lod],
+        outCounts
+    );
+}
+
+McGeometryEstimate MeshBuilder::estimateGeometry(
+    CUdeviceptr voxelInstances, uint32_t instanceCount,
+    svo::SvoManager* svo, uint32_t lod, CUstream stream)
+{
+    CUstream execStream = stream ? stream : m_cuda->getAsyncStream();
+
+    estimateGeometryAsync(voxelInstances, instanceCount, m_dEstimateCounts, svo, lod, execStream);
+
+    uint32_t counts[2] = { 0, 0 };
+    cuMemcpyDtoHAsync(counts, m_dEstimateCounts, sizeof(counts), execStream);
+    cuStreamSynchronize(execStream);
+
+    return { counts[0], counts[1] };
 }
 
 RawMeshResult MeshBuilder::generateMesh(

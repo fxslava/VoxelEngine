@@ -150,6 +150,10 @@ set(SOURCE_COMPUTE_GRAPH
     src/compute/graph/nodes/MarchingCubesNode.h
 )
 
+set(SOURCE_COMPUTE_MEMORY
+    src/compute/memory/vramBudgetManager.h src/compute/memory/vramBudgetManager.cpp
+)
+
 set(SOURCE_COMPUTE_SVO
     src/compute/svo/svoManager.h src/compute/svo/svoManager.cpp
     src/compute/svo/voxelizer.h src/compute/svo/voxelizer.cpp
@@ -176,6 +180,7 @@ set(SOURCE_COMPUTE_DEBUG
 set(ENGINE_COMPUTE_SOURCES
     ${SOURCE_COMPUTE_CORE}
     ${SOURCE_COMPUTE_GRAPH}
+    ${SOURCE_COMPUTE_MEMORY}
     ${SOURCE_COMPUTE_SVO}
     ${SOURCE_COMPUTE_CUDA}
     ${SOURCE_COMPUTE_DEBUG}
@@ -259,6 +264,7 @@ set(TEST_SUITES
     tests/suites/test_equivalence.cpp
     tests/suites/test_robustness.cpp
     tests/suites/test_marching_cubes.cpp
+    tests/suites/test_vram_budget.cpp
     tests/suites/test_benchmarks.cpp
 )
 

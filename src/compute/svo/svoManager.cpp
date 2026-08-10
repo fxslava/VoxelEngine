@@ -99,6 +99,7 @@ namespace compute::svo {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             
             m_hostPageTable[macroIdx] = pageIndex;
+            ++m_tableVersion;
 
             if (m_updateQueue.size() < m_maxUpdates) {
                 m_updateQueue.push_back({ macroIdx, pageIndex });
@@ -154,6 +155,7 @@ namespace compute::svo {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             m_hostPageTable[macroIdx] = SVO_PAGE_SOLID;
+            ++m_tableVersion;
         }
     }
 
@@ -161,6 +163,7 @@ namespace compute::svo {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             m_hostPageTable[macroIdx] = SVO_PAGE_FALLBACK;
+            ++m_tableVersion;
         }
     }
 

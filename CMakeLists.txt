@@ -309,6 +309,7 @@ add_test(NAME CudaAlgorithms COMMAND CudaAlgoTests)
 # addressable group is registered separately with a GTest filter. The flag wins
 # over the GTEST_FILTER environment variable set by the test presets.
 add_test(NAME MarchingCubesTopology COMMAND CudaAlgoTests --gtest_filter=MarchingCubes*)
+add_test(NAME VramBudget COMMAND CudaAlgoTests --gtest_filter=VramBudget*:McCostEstimate*)
 
 # IDE folders for the executables (the engine/vendor libs are set further up).
 set_target_properties(${PROJECT_NAME} PROPERTIES FOLDER "App")

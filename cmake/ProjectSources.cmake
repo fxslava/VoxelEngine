@@ -250,6 +250,7 @@ set(TEST_REFERENCE
 
 set(TEST_SUPPORT
     tests/support/test_utils.h
+    tests/support/mc_test_scene.h
 )
 
 set(TEST_SUITES
@@ -257,6 +258,7 @@ set(TEST_SUITES
     tests/suites/test_end_to_end.cpp
     tests/suites/test_equivalence.cpp
     tests/suites/test_robustness.cpp
+    tests/suites/test_marching_cubes.cpp
     tests/suites/test_benchmarks.cpp
 )
 

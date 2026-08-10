@@ -305,6 +305,11 @@ setup_runtime_environment(CudaAlgoTests) # Deploy the same assets for the tests
 
 add_test(NAME CudaAlgorithms COMMAND CudaAlgoTests)
 
+# The suites all live in one binary, so ctest -R can only select them if each
+# addressable group is registered separately with a GTest filter. The flag wins
+# over the GTEST_FILTER environment variable set by the test presets.
+add_test(NAME MarchingCubesTopology COMMAND CudaAlgoTests --gtest_filter=MarchingCubes*)
+
 # IDE folders for the executables (the engine/vendor libs are set further up).
 set_target_properties(${PROJECT_NAME} PROPERTIES FOLDER "App")
 set_target_properties(CudaAlgoTests   PROPERTIES FOLDER "Tests")

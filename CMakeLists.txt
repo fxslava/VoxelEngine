@@ -61,8 +61,15 @@ add_library(imgui_backends_vendor STATIC ${IMGUI_BACKEND_SOURCES})
 target_include_directories(imgui_backends_vendor PUBLIC ${imgui_SOURCE_DIR}/backends)
 target_link_libraries(imgui_backends_vendor PUBLIC imgui_core_vendor)
 
+# ImGuizmo, built from the one file the editor uses. It reaches into
+# imgui_internal.h, so it is a peer of the ImGui targets rather than a consumer
+# of them -- hence PUBLIC imgui_core_vendor, which is where that header lives.
+add_library(imguizmo_vendor STATIC ${imguizmo_SOURCE_DIR}/src/ImGuizmo.cpp)
+target_include_directories(imguizmo_vendor PUBLIC ${imguizmo_SOURCE_DIR}/src)
+target_link_libraries(imguizmo_vendor PUBLIC imgui_core_vendor)
+
 if(MSVC)
-    foreach(_v imgui_core_vendor imgui_backends_vendor)
+    foreach(_v imgui_core_vendor imgui_backends_vendor imguizmo_vendor)
         target_compile_options(${_v} PRIVATE /W0)
         target_compile_definitions(${_v} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endforeach()

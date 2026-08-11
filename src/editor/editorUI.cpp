@@ -1,8 +1,11 @@
-#include "editor/editorUI.h"
+﻿#include "editor/editorUI.h"
 
 #include "core/engineContext.h"
 #include "core/logger.h"
+#include "editor/editorScene.h"
+#include "editor/fileDialog.h"
 
+#include <ImGuizmo.h>
 #include <imgui_internal.h>   // DockBuilder*: building the default layout in code
 
 #include <windows.h>
@@ -67,10 +70,19 @@ namespace {
 
 namespace editor {
 
-    void EditorUI::initialize(core::EngineContext* ctx) {
+    void EditorUI::initialize(core::EngineContext* ctx,
+                              EditorScene* editorScene,
+                              core::AssetManager* assetManager,
+                              const std::string& contentRoot) {
         context = ctx;
+        scene   = editorScene;
+
         installEditorFont();
         applyTheme();
+
+        assetBrowser.initialize(assetManager, contentRoot);
+        sceneHierarchy.initialize(editorScene);
+        viewportPanel.initialize(editorScene);
     }
 
     // ==========================================================================
@@ -210,14 +222,22 @@ namespace editor {
     // ==========================================================================
     // FRAME
     // ==========================================================================
-    void EditorUI::render() {
+    void EditorUI::render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection) {
+        // ImGuizmo keeps per-frame state of its own and has to be told the frame
+        // started, after ImGui::NewFrame() and before any Manipulate(). It lives
+        // here rather than beside NewFrame() in EditorRenderer because the
+        // manipulator is a UI concern -- the renderer has no idea one exists.
+        ImGuizmo::BeginFrame();
+
         drawDockHost();
 
-        drawViewport();
+        // The manipulator stands down while the simulation owns the transforms.
+        viewportPanel.setManipulationEnabled(currentMode == EditorMode::Edit);
+        viewportPanel.draw(sceneTexture, view, projection);
 
-        if (showOutliner)         drawOutliner();
-        if (showDetails)          drawDetails();
-        if (showContentBrowser)   drawContentBrowser();
+        if (showOutliner)         sceneHierarchy.drawOutliner(&showOutliner);
+        if (showDetails)          sceneHierarchy.drawInspector(&showDetails);
+        if (showContentBrowser)   assetBrowser.draw(&showContentBrowser);
         if (showConsole)          drawConsole();
         if (showStatistics)       drawStatistics();
         if (showViewportSettings) drawViewportSettings();
@@ -254,12 +274,15 @@ namespace editor {
         ImGui::PopStyleVar(3);
 
         drawMenuBar();
+        drawToolbar();
 
         const ImGuiID dockspaceId = ImGui::GetID("EditorDockSpace");
 
         // The status bar is laid out as a sibling of the dock space, so the space
         // has to give back its height *plus* the item spacing between the two.
         // Miss the spacing and the host window overflows by 5 px every frame.
+        // (The toolbar above needs no such allowance -- it is drawn before the
+        // dock space and has already advanced the cursor past itself.)
         const float statusBarHeight = ImGui::GetFrameHeight();
         const float reserved = statusBarHeight + ImGui::GetStyle().ItemSpacing.y;
 
@@ -306,9 +329,10 @@ namespace editor {
         if (!ImGui::BeginMenuBar()) return;
 
         if (ImGui::BeginMenu("File")) {
-            ImGui::MenuItem("New Scene",  "Ctrl+N", false, false);
-            ImGui::MenuItem("Open Scene", "Ctrl+O", false, false);
-            ImGui::MenuItem("Save Scene", "Ctrl+S", false, false);
+            if (ImGui::MenuItem("New Scene",  "Ctrl+N")) newScene();
+            if (ImGui::MenuItem("Open Scene...", "Ctrl+O")) openScene();
+            if (ImGui::MenuItem("Save Scene", "Ctrl+S")) saveScene(/*forceDialog*/ false);
+            if (ImGui::MenuItem("Save Scene As...")) saveScene(/*forceDialog*/ true);
             ImGui::Separator();
             if (ImGui::MenuItem("Exit", "Alt+F4")) exitRequested = true;
             ImGui::EndMenu();
@@ -346,6 +370,144 @@ namespace editor {
         ImGui::EndMenuBar();
     }
 
+    // ==========================================================================
+    // TOOLBAR
+    //
+    // One row under the menu bar carrying the two things that are always
+    // relevant regardless of which panel has focus: the scene file commands and
+    // the Play/Stop transport.
+    //
+    // Play is a *request*, not a state change. EditorApp performs the transition
+    // -- it is the only thing holding the physics engine -- and calls setMode()
+    // with what actually happened, so a Play that cannot start (no physics) does
+    // not leave the button lit.
+    // ==========================================================================
+    void EditorUI::drawToolbar() {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, kShadow);
+
+        const float height = ImGui::GetFrameHeight() + 8.0f;
+        const bool visible = ImGui::BeginChild("##Toolbar", ImVec2(0.0f, height),
+                                               ImGuiChildFlags_None,
+                                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleVar();
+
+        if (visible) {
+            if (ImGui::Button("New")) newScene();
+            ImGui::SameLine();
+            if (ImGui::Button("Open")) openScene();
+            ImGui::SameLine();
+            if (ImGui::Button("Save")) saveScene(/*forceDialog*/ false);
+
+            ImGui::SameLine();
+            ImGui::TextDisabled("|");
+            ImGui::SameLine();
+
+            // Centred, because the transport is the one control whose position
+            // should not move as the file buttons change width.
+            const bool playing = (currentMode == EditorMode::Play);
+            const char* label = playing ? "Stop" : "Play";
+
+            const float buttonWidth = 90.0f;
+            const float centred = (ImGui::GetWindowWidth() - buttonWidth) * 0.5f;
+            if (centred > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(centred);
+
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                                  playing ? ImVec4(0.62f, 0.24f, 0.22f, 1.0f)
+                                          : ImVec4(0.20f, 0.46f, 0.26f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                  playing ? ImVec4(0.74f, 0.30f, 0.27f, 1.0f)
+                                          : ImVec4(0.25f, 0.56f, 0.32f, 1.0f));
+
+            if (ImGui::Button(label, ImVec2(buttonWidth, 0.0f))) {
+                modeToggleRequested = true;
+            }
+            ImGui::PopStyleColor(2);
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(playing
+                    ? "Stop the simulation and restore the scene as authored"
+                    : "Run physics from the current scene state");
+            }
+
+            if (playing) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.90f, 0.62f, 0.25f, 1.0f), "SIMULATING");
+            }
+        }
+
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    bool EditorUI::consumeModeToggleRequest() {
+        if (!modeToggleRequested) return false;
+
+        modeToggleRequested = false;
+        return true;
+    }
+
+    // ==========================================================================
+    // SCENE FILES
+    //
+    // Editing the scene while it is simulating and then saving would write the
+    // simulation's output over the authored state, so every one of these is
+    // refused in Play. Refusing with a log line rather than a modal is
+    // deliberate: the Stop button is right there, and a dialog for something the
+    // user can undo by pressing it would be noise.
+    // ==========================================================================
+    void EditorUI::newScene() {
+        if (!scene) return;
+
+        if (currentMode == EditorMode::Play) {
+            LOG_WARN("[Editor] Stop the simulation before starting a new scene.");
+            return;
+        }
+
+        scene->clear();
+        LOG_INFO("[Editor] New scene.");
+    }
+
+    void EditorUI::openScene() {
+        if (!scene) return;
+
+        if (currentMode == EditorMode::Play) {
+            LOG_WARN("[Editor] Stop the simulation before opening a scene.");
+            return;
+        }
+
+        const std::string path = openFileDialog(
+            ImGui::GetMainViewport()->PlatformHandleRaw,
+            "Open Scene",
+            "Scene files\0*.scene\0JSON\0*.json\0All files\0*.*\0");
+
+        if (path.empty()) return;   // cancelled
+        scene->loadFromFile(path);
+    }
+
+    void EditorUI::saveScene(bool forceDialog) {
+        if (!scene) return;
+
+        if (currentMode == EditorMode::Play) {
+            LOG_WARN("[Editor] Stop the simulation before saving â€” Play mode moves objects, "
+                     "and saving now would overwrite the authored scene with the simulation's output.");
+            return;
+        }
+
+        std::string path = scene->currentPath();
+        if (forceDialog || path.empty()) {
+            path = saveFileDialog(
+                ImGui::GetMainViewport()->PlatformHandleRaw,
+                "Save Scene",
+                "Scene files\0*.scene\0JSON\0*.json\0All files\0*.*\0",
+                "scene",
+                path.empty() ? std::string("Untitled.scene") : path);
+        }
+
+        if (path.empty()) return;   // cancelled
+        scene->saveToFile(path);
+    }
+
     void EditorUI::drawStatusBar() {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 2.0f));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kShadow);
@@ -357,16 +519,31 @@ namespace editor {
         ImGui::PopStyleVar();
 
         if (visible) {
-            ImGui::TextDisabled("Ready");
+            const ViewportState& view = viewportPanel.state();
+
+            ImGui::TextDisabled(currentMode == EditorMode::Play ? "Simulating" : "Ready");
+
+            ImGui::SameLine();
+            ImGui::TextDisabled("|");
+
+            // The open document, and whether it has unsaved edits. The asterisk
+            // is the whole point of EditorScene tracking a dirty flag.
+            ImGui::SameLine();
+            if (scene) {
+                const std::string& path = scene->currentPath();
+                ImGui::TextDisabled("%s%s",
+                                    path.empty() ? "Untitled" : path.c_str(),
+                                    scene->isDirty() ? " *" : "");
+            }
 
             ImGui::SameLine();
             ImGui::TextDisabled("|");
 
             ImGui::SameLine();
-            if (viewportState.isVisible()) {
+            if (view.isVisible()) {
                 ImGui::TextDisabled("Viewport %ux%u (%.2f:1)",
-                                    viewportState.width, viewportState.height,
-                                    static_cast<double>(viewportState.aspectRatio()));
+                                    view.width, view.height,
+                                    static_cast<double>(view.aspectRatio()));
             } else {
                 ImGui::TextDisabled("Viewport hidden");
             }
@@ -385,150 +562,6 @@ namespace editor {
 
         ImGui::EndChild();
         ImGui::PopStyleColor();
-    }
-
-    // ==========================================================================
-    // VIEWPORT PANEL
-    //
-    // The panel is the authority on the 3D resolution: whatever the content
-    // region measures this frame is what the offscreen target must become. It
-    // reports the change and nothing more -- reallocating a render target in the
-    // middle of an ImGui frame would free the descriptor the draw list it just
-    // recorded still points at, so EditorApp applies it after present.
-    //
-    // Zero padding on the window makes the image go edge to edge; the size is
-    // floored to whole pixels because a fractional content region would make the
-    // target thrash by one pixel as the user drags a splitter.
-    // ==========================================================================
-    void EditorUI::drawViewport() {
-        viewportState.hovered = false;
-        viewportState.focused = false;
-
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        const bool visible = ImGui::Begin("Viewport", nullptr,
-                                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        ImGui::PopStyleVar();
-
-        if (visible) {
-            const ImVec2 available = ImGui::GetContentRegionAvail();
-            const uint32_t width  = available.x > 1.0f ? static_cast<uint32_t>(available.x) : 0u;
-            const uint32_t height = available.y > 1.0f ? static_cast<uint32_t>(available.y) : 0u;
-
-            if (width != viewportState.width || height != viewportState.height) {
-                viewportState.width  = width;
-                viewportState.height = height;
-                viewportResizePending = (width != 0 && height != 0);
-            }
-
-            const ImVec2 topLeft = ImGui::GetCursorScreenPos();
-            const ImVec2 drawSize(static_cast<float>(width), static_cast<float>(height));
-
-            if (viewportState.isVisible()) {
-                if (sceneTexture != 0) {
-                    ImGui::Image(sceneTexture, drawSize);
-                } else {
-                    // Never ImGui::Image() with a null id: the DX12 backend binds
-                    // the value straight through as a descriptor table, and a
-                    // null table is a GPU fault, not a blank rectangle.
-                    drawViewportPlaceholder(topLeft, drawSize);
-                    ImGui::Dummy(drawSize);
-                }
-
-                viewportState.hovered = ImGui::IsItemHovered();
-                drawViewportOverlay(topLeft);
-            }
-
-            viewportState.focused = ImGui::IsWindowFocused();
-        } else if (viewportState.width != 0 || viewportState.height != 0) {
-            // Collapsed or tabbed away: stop claiming a size so the caller does
-            // not keep a target alive for a panel nobody can see.
-            viewportState.width  = 0;
-            viewportState.height = 0;
-        }
-
-        ImGui::End();
-    }
-
-    void EditorUI::drawViewportPlaceholder(const ImVec2& topLeft, const ImVec2& size) {
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImVec2 bottomRight(topLeft.x + size.x, topLeft.y + size.y);
-
-        drawList->AddRectFilled(topLeft, bottomRight, IM_COL32(20, 22, 26, 255));
-
-        // A faint grid so an unbound viewport still reads as a 3D surface rather
-        // than a broken panel.
-        constexpr float cell = 32.0f;
-        const ImU32 gridColor = IM_COL32(255, 255, 255, 8);
-        for (float x = topLeft.x + cell; x < bottomRight.x; x += cell) {
-            drawList->AddLine(ImVec2(x, topLeft.y), ImVec2(x, bottomRight.y), gridColor);
-        }
-        for (float y = topLeft.y + cell; y < bottomRight.y; y += cell) {
-            drawList->AddLine(ImVec2(topLeft.x, y), ImVec2(bottomRight.x, y), gridColor);
-        }
-
-        const char* label = "No render target bound";
-        const ImVec2 labelSize = ImGui::CalcTextSize(label);
-        drawList->AddText(ImVec2(topLeft.x + (size.x - labelSize.x) * 0.5f,
-                                 topLeft.y + (size.y - labelSize.y) * 0.5f),
-                          IM_COL32(110, 116, 124, 255), label);
-    }
-
-    void EditorUI::drawViewportOverlay(const ImVec2& topLeft) {
-        char line[96] = {};
-        std::snprintf(line, sizeof(line), "%ux%u   %.0f FPS",
-                      viewportState.width, viewportState.height,
-                      static_cast<double>(ImGui::GetIO().Framerate));
-
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImVec2 padding(8.0f, 4.0f);
-        const ImVec2 textSize = ImGui::CalcTextSize(line);
-        const ImVec2 boxMin(topLeft.x + 10.0f, topLeft.y + 10.0f);
-        const ImVec2 boxMax(boxMin.x + textSize.x + padding.x * 2.0f,
-                            boxMin.y + textSize.y + padding.y * 2.0f);
-
-        drawList->AddRectFilled(boxMin, boxMax, IM_COL32(10, 11, 13, 170), 3.0f);
-        drawList->AddText(ImVec2(boxMin.x + padding.x, boxMin.y + padding.y),
-                          IM_COL32(190, 196, 204, 255), line);
-    }
-
-    bool EditorUI::consumeViewportResize(uint32_t& outWidth, uint32_t& outHeight) {
-        if (!viewportResizePending) return false;
-
-        viewportResizePending = false;
-        outWidth  = viewportState.width;
-        outHeight = viewportState.height;
-        return true;
-    }
-
-    // ==========================================================================
-    // PANELS
-    //
-    // Shells only. Each one owns its dock slot and its title -- which is what the
-    // default layout keys off -- and states plainly what it is waiting to be
-    // connected to, rather than showing invented content.
-    // ==========================================================================
-    void EditorUI::drawOutliner() {
-        if (ImGui::Begin("World Outliner", &showOutliner)) {
-            ImGui::TextDisabled("No scene loaded.");
-            ImGui::Spacing();
-            ImGui::TextWrapped("Entities appear here once EditorApp opens a scene "
-                               "and its EnTT registry is bound to this panel.");
-        }
-        ImGui::End();
-    }
-
-    void EditorUI::drawDetails() {
-        if (ImGui::Begin("Details", &showDetails)) {
-            ImGui::TextDisabled("Nothing selected.");
-        }
-        ImGui::End();
-    }
-
-    void EditorUI::drawContentBrowser() {
-        if (ImGui::Begin("Content Browser", &showContentBrowser)) {
-            ImGui::TextDisabled("Asset database not mounted.");
-        }
-        ImGui::End();
     }
 
     void EditorUI::drawConsole() {
@@ -605,6 +638,17 @@ namespace editor {
     void EditorUI::drawStatistics() {
         if (ImGui::Begin("Statistics", &showStatistics)) {
             const ImGuiIO& io = ImGui::GetIO();
+            const ViewportState& view = viewportPanel.state();
+
+            // Counted by walking the entity view rather than read off the
+            // storage: entt's live count is spelled differently across versions,
+            // and an editor scene is small enough that the walk is free.
+            size_t entityCount = 0;
+            if (scene) {
+                for ([[maybe_unused]] const entt::entity entity : scene->registry().view<entt::entity>()) {
+                    ++entityCount;
+                }
+            }
 
             if (ImGui::BeginTable("##stats", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
                 const auto label = [](const char* text) {
@@ -619,7 +663,9 @@ namespace editor {
                 label("FPS");
                 ImGui::Text("%.1f", static_cast<double>(io.Framerate));
                 label("Viewport");
-                ImGui::Text("%u x %u", viewportState.width, viewportState.height);
+                ImGui::Text("%u x %u", view.width, view.height);
+                label("Entities");
+                ImGui::Text("%zu", entityCount);
                 label("UI vertices");
                 ImGui::Text("%d", io.MetricsRenderVertices);
                 label("UI indices");
@@ -632,8 +678,9 @@ namespace editor {
 
             ImGui::Spacing();
             ImGui::SeparatorText("Input routing");
-            ImGui::TextDisabled("Viewport hovered: %s", viewportState.hovered ? "yes" : "no");
-            ImGui::TextDisabled("Viewport focused: %s", viewportState.focused ? "yes" : "no");
+            ImGui::TextDisabled("Viewport hovered: %s", view.hovered ? "yes" : "no");
+            ImGui::TextDisabled("Viewport focused: %s", view.focused ? "yes" : "no");
+            ImGui::TextDisabled("Gizmo active: %s", view.gizmoActive ? "yes" : "no");
             ImGui::TextDisabled("ImGui wants mouse: %s", ImGui::GetIO().WantCaptureMouse ? "yes" : "no");
         }
         ImGui::End();

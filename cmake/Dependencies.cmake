@@ -18,6 +18,29 @@ declare_external_lib(D3D12MemoryAllocator "https://github.com/GPUOpen-LibrariesA
 # the moving "docking" branch -- tracking a branch is what silently broke this
 # build when upstream removed the legacy 6-argument overload in 1.93.
 declare_external_lib(imgui "https://github.com/ocornut/imgui.git" "v1.91.8-docking")
+
+# ---------------------------------------------------------------------------
+# IMGUIZMO -- the editor viewport's transform manipulator.
+#
+# Pinned to 1.9 rather than the newest tag, and the version has to track ImGui's
+# rather than simply move forward: tag 1.10 exists solely to adopt the
+# ImDrawList::AddPolyline signature introduced in ImGui 1.92.8, so it does not
+# compile against the 1.91.8-docking pinned above. Anyone bumping ImGui past
+# 1.92.8 has to bump this to 1.10 in the same commit, and vice versa.
+#
+# SOURCE_SUBDIR points at a directory with no CMakeLists.txt, which is the
+# documented way to make FetchContent_MakeAvailable populate the source without
+# calling add_subdirectory(). Upstream's own CMakeLists would build five files
+# this project does not use (the sequencer, the curve and gradient editors, the
+# graph editor) and would not give them ImGui's include path -- it only links
+# ImGui in its standalone example configuration. The target below is built the
+# same way the vendored ImGui targets are, for the same reason: so /W4 never
+# applies to upstream code.
+# ---------------------------------------------------------------------------
+FetchContent_Declare(ImGuizmo
+    GIT_REPOSITORY "https://github.com/CedricGuillemet/ImGuizmo.git"
+    GIT_TAG        "1.9"
+    SOURCE_SUBDIR  "src")
 declare_external_lib(entt "https://github.com/skypjack/entt.git" "v3.13.1")
 declare_external_lib(cgltf "https://github.com/jkuhlmann/cgltf.git" "v1.14")
 # stb has no release tags; pin the exact commit that the tree was last built against.
@@ -123,7 +146,7 @@ if(ENABLE_PROFILING)
 endif()
 
 # Materialize every library. All of them must be declared above this line.
-FetchContent_MakeAvailable(D3D12MemoryAllocator AgilitySDK imgui entt cgltf stb json spdlog googletest JoltPhysics)
+FetchContent_MakeAvailable(D3D12MemoryAllocator AgilitySDK imgui ImGuizmo entt cgltf stb json spdlog googletest JoltPhysics)
 
 # Jolt does not set optimisation flags for configurations it does not know about,
 # and "Retail" is ours. Without this the whole physics library would build at /Od

@@ -1,7 +1,12 @@
 #include "editor/editorRenderer.h"
 
+#include "assets/systemAssetFactory.h"
 #include "core/logger.h"
+#include "renderer/vertex.h"
 #include "rhi/dxHelper.h"
+#include "scene/components.h"
+#include "scene/sceneComponents.h"
+#include "scene/transform.h"
 
 #include <imgui_impl_dx12.h>
 #include <imgui_impl_win32.h>
@@ -20,6 +25,10 @@ namespace {
     // Offscreen scene target. Matches the swap chain so a future blit or
     // pass-through costs nothing, and is a plain UNORM target ImGui can sample.
     constexpr DXGI_FORMAT kSceneFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    // Depth for the viewport pass. Plain D32 with no stencil: the editor's
+    // forward pass tests and writes depth and nothing else reads it.
+    constexpr DXGI_FORMAT kSceneDepthFormat = DXGI_FORMAT_D32_FLOAT;
 
     // Cleared behind the UI. Never visible in a docked layout, but it is what
     // shows through while a panel is being dragged out of the dock.
@@ -69,18 +78,39 @@ namespace editor {
         // frameCount back buffers plus headroom for the scene target (and for the
         // additional offscreen targets the editor will grow: picking, thumbnails).
         rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount + 8, false);
+        dsvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 8, false);
 
         backBuffers.resize(frameCount);
         attachBackBuffers();
 
         frameList.initialize(device.getNativeDevice(), D3D12_COMMAND_LIST_TYPE_DIRECT, frameCount);
 
-        // 64 KiB per frame is generous: the only dynamic allocation the editor
-        // makes today is one 256-byte grid constant buffer.
-        DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 64 * 1024) ? S_OK : E_FAIL);
+        // One 256-byte SceneData per visible entity, plus one MaterialData, plus
+        // the grid's constants. 1 MiB per frame covers a few thousand draws --
+        // far past the point where this forward pass would need instancing
+        // anyway, and small enough to be uninteresting.
+        DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024) ? S_OK : E_FAIL);
 
         pipelineManager.initialize(device.getNativeDevice(), &assetSource);
         initGridPipeline();
+        initMeshPipeline();
+
+        // The staging manager needs the PipelineManager (it compiles the mip
+        // generation shader), so this has to follow the line above. 64 MiB is a
+        // quarter of what the game reserves: the editor streams one asset at a
+        // time as the user clicks, rather than a whole level at load.
+        DX_CHECK(staging.initialize(&device, &pipelineManager, 64ull * 1024 * 1024) ? S_OK : E_FAIL);
+
+        assets.initialize(&device, &staging, 0);
+
+        // Fallbacks first, and the fallback texture index published immediately
+        // after: every subsequent loadTextureAsync() hands its handle that index
+        // to display until the real pixels land, so a mesh is never drawn
+        // sampling descriptor 0.
+        core::SystemAssetFactory::buildFallbacks(&device, &staging, &assets);
+        if (const auto fallback = assets.getAsset("sys://textures/fallback")) {
+            assets.setFallbackTextureIndex(fallback->textureIndex.load());
+        }
 
         initImGui(hwnd);
 
@@ -110,13 +140,49 @@ namespace editor {
     void EditorRenderer::initGridPipeline() {
         const std::wstring path = core::getAssetFullPath(L"shaders/grid.hlsl");
 
+        // The depth-writing variant, the same one the deferred GridPass uses.
+        // The grid is drawn *after* the meshes and reads their depth, so a model
+        // sitting on the floor occludes the lines behind it instead of being
+        // painted over -- and its own SV_Depth is what lets it be occluded
+        // correctly in turn, since a full-screen triangle has no geometric depth
+        // of its own.
+        const std::vector<rhi::ShaderMacro> depthVariant = { { L"GRID_WRITE_DEPTH", L"1" } };
+
         gridPso = pipelineManager.getGraphicsPSO("EditorViewportGridPSO",
             { path, L"VSMain", L"vs_6_2", {} },
-            { path, L"PSMain", L"ps_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", depthVariant },
             {},                        // full-screen triangle from SV_VertexID
             { kSceneFormat },
-            DXGI_FORMAT_UNKNOWN,       // no depth attachment on the editor target
-            rhi::RenderStateDesc::AlphaBlendNoDepth()
+            kSceneDepthFormat,
+            rhi::RenderStateDesc::AlphaBlendDepthRead()
+        );
+    }
+
+    // ==========================================================================
+    // MESH PIPELINE
+    //
+    // Classic IA against renderer::vertex, so the editor draws the exact buffers
+    // AssetManager already produces for the game -- no second vertex format and
+    // no repacking on load.
+    // ==========================================================================
+    void EditorRenderer::initMeshPipeline() {
+        const std::wstring path = core::getAssetFullPath(L"shaders/editor_mesh.hlsl");
+
+        const std::vector<D3D12_INPUT_ELEMENT_DESC> inputLayout = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
+        };
+
+        meshPso = pipelineManager.getGraphicsPSO("EditorViewportMeshPSO",
+            { path, L"VSMain", L"vs_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", {} },
+            inputLayout,
+            { kSceneFormat },
+            kSceneDepthFormat,
+            rhi::RenderStateDesc::Opaque()
         );
     }
 
@@ -190,6 +256,7 @@ namespace editor {
 
         device.flush();
         sceneTarget.destroy();
+        sceneDepth.destroy();
 
         D3D12_CLEAR_VALUE clearValue = {};
         clearValue.Format = kSceneFormat;
@@ -213,6 +280,22 @@ namespace editor {
         }
 
         sceneTarget.setName("EditorSceneTarget");
+
+        if (!sceneDepth.createDepthWithViews(device.getNativeDevice(),
+                                             device.getAllocator(),
+                                             &dsvHeap,
+                                             width, height,
+                                             kSceneDepthFormat)) {
+            LOG_ERROR("[Editor] Failed to allocate the {}x{} viewport depth buffer.", width, height);
+
+            // Drop the colour target too. renderScene() keys off sceneTarget
+            // being valid, and drawing into it with no depth attachment bound is
+            // a validation error against a PSO that declares one.
+            sceneTarget.destroy();
+            return false;
+        }
+
+        sceneDepth.setName("EditorSceneDepth");
         return true;
     }
 
@@ -227,18 +310,26 @@ namespace editor {
         ImGui::NewFrame();
     }
 
-    // Everything the 3D scene will eventually record goes here, against the
-    // offscreen target -- never against the back buffer.
-    void EditorRenderer::renderScene(entt::registry& /*registry*/) {
-        if (!sceneTarget.isValid()) return;
+    // ==========================================================================
+    // SCENE
+    //
+    // A single forward pass against the offscreen target -- never against the
+    // back buffer. Opaque meshes first, then the grid: the grid blends and reads
+    // depth, so anything standing on the floor has to be in the depth buffer
+    // before the lines are drawn, or it would be painted over.
+    // ==========================================================================
+    void EditorRenderer::renderScene(entt::registry& registry) {
+        if (!sceneTarget.isValid() || !sceneDepth.isValid()) return;
 
         const uint32_t frameIndex = device.getFrameIndex();
 
         frameList.transitionBarrier(&sceneTarget, D3D12_RESOURCE_STATE_RENDER_TARGET);
         frameList.clearRenderTarget(sceneTarget.getRtv(), kSceneClearColor);
+        frameList.clearDepthStencil(sceneDepth.getDsv());
 
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = sceneTarget.getRtv().cpuHandle;
-        frameList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv = sceneDepth.getDsv().cpuHandle;
+        frameList.getGraphicsCommandList()->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
 
         const D3D12_VIEWPORT viewport = {
             0.0f, 0.0f,
@@ -252,19 +343,106 @@ namespace editor {
         frameList.getGraphicsCommandList()->RSSetViewports(1, &viewport);
         frameList.getGraphicsCommandList()->RSSetScissorRects(1, &scissor);
 
-        // <- the render graph's passes belong here
+        frameList.getGraphicsCommandList()->SetGraphicsRootSignature(pipelineManager.getGlobalRootSignature());
+        frameList.bindGraphicsBindlessHeaps(device.getRegistry()->getHeap());
 
+        drawMeshes(frameList, frameIndex, registry);
         drawGrid(frameList, frameIndex);
 
         frameList.transitionBarrier(&sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
 
+    // ==========================================================================
+    // MESHES
+    //
+    // One draw per entity, each with its own SceneData and MaterialData suballocation.
+    // No sorting, no instancing and no culling: an editor viewport shows what the
+    // user has authored, which is tens of objects, and every one of those
+    // mechanisms would be state the gizmo and the picking path then have to agree
+    // with. It is the game's deferred pipeline that has to scale, not this.
+    //
+    // MaterialData is built here from MeshAssetComponent rather than read from a
+    // MaterialComponent, because MaterialComponent's layout is produced by shader
+    // reflection through MaterialManager -- a whole subsystem the editor would
+    // otherwise have to stand up to draw a grey helmet.
+    // ==========================================================================
+    void EditorRenderer::drawMeshes(rhi::d3d12CommandList& cmdList, uint32_t frameIndex, entt::registry& registry) {
+        if (!meshPso) return;
+
+        const auto view = registry.view<core::transform, core::MeshComponent>();
+        if (view.begin() == view.end()) return;
+
+        cmdList.setPipelineState(meshPso.Get());
+        cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        const DirectX::XMMATRIX viewProj = DirectX::XMMatrixMultiply(viewMatrix, projMatrix);
+        const uint32_t fallbackTexture = [this] {
+            const auto handle = assets.getAsset("sys://textures/fallback");
+            return handle ? handle->textureIndex.load() : 0u;
+        }();
+
+        for (const entt::entity entity : view) {
+            const auto& mesh = view.get<core::MeshComponent>(entity);
+
+            // An entity whose asset is still streaming carries a MeshComponent
+            // with no geometry in it yet. Skipping on indexCount is what makes
+            // the pop-in free rather than something the loader has to signal.
+            if (mesh.indexCount == 0 || mesh.vbView.BufferLocation == 0) continue;
+
+            const auto& tf = view.get<core::transform>(entity);
+            const DirectX::XMMATRIX model = tf.getMatrix();
+
+            renderer::SceneData sceneData = {};
+            sceneData.model = DirectX::XMMatrixTranspose(model);
+            sceneData.view  = DirectX::XMMatrixTranspose(viewMatrix);
+            sceneData.proj  = DirectX::XMMatrixTranspose(projMatrix);
+            sceneData.mvp   = DirectX::XMMatrixTranspose(DirectX::XMMatrixMultiply(model, viewProj));
+            sceneData.prevMvp = sceneData.mvp;   // no TAA in the editor: no history needed
+
+            const rhi::dynamicAllocation sceneAlloc =
+                dynamicBuffers.allocate(frameIndex, sizeof(renderer::SceneData), 256);
+            std::memcpy(sceneAlloc.cpuAddress, &sceneData, sizeof(sceneData));
+            cmdList.bindGraphicsSceneData(sceneAlloc.gpuAddress);
+
+            renderer::MaterialData materialData = {};
+            materialData.albedoColor  = { 1.0f, 1.0f, 1.0f, 1.0f };
+            materialData.roughness    = 0.75f;
+            materialData.metallic     = 0.0f;
+            materialData.occlusion    = 1.0f;
+            materialData.albedoTexIdx = fallbackTexture;
+
+            if (const auto* authored = registry.try_get<core::MeshAssetComponent>(entity)) {
+                materialData.albedoColor = authored->baseColor;
+                materialData.roughness   = authored->roughness;
+                materialData.metallic    = authored->metallic;
+
+                if (!authored->albedoUri.empty()) {
+                    if (const auto texture = assets.getAsset(authored->albedoUri)) {
+                        materialData.albedoTexIdx = texture->textureIndex.load();
+                    }
+                }
+            }
+
+            const rhi::dynamicAllocation materialAlloc =
+                dynamicBuffers.allocate(frameIndex, sizeof(renderer::MaterialData), 256);
+            std::memcpy(materialAlloc.cpuAddress, &materialData, sizeof(materialData));
+            cmdList.bindGraphicsMaterialData(materialAlloc.gpuAddress);
+
+            renderer::PushConstants constants = {};
+            constants.extraData = (entity == selectedEntity) ? 1u : 0u;
+            cmdList.pushGraphicsConstants(constants);
+
+            cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &mesh.vbView);
+            cmdList.getGraphicsCommandList()->IASetIndexBuffer(&mesh.ibView);
+            cmdList.getGraphicsCommandList()->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
+        }
+    }
+
     void EditorRenderer::drawGrid(rhi::d3d12CommandList& cmdList, uint32_t frameIndex) {
         if (!gridPso || !gridSettings.enabled) return;
 
-        cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(pipelineManager.getGlobalRootSignature());
-        cmdList.bindGraphicsBindlessHeaps(device.getRegistry()->getHeap());
-
+        // The root signature and the bindless heaps are already bound for the
+        // whole pass by renderScene().
         cmdList.setPipelineState(gridPso.Get());
         cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
@@ -349,6 +527,15 @@ namespace editor {
         // Order matters: every gpuTexture has to return its D3D12MA allocation
         // before graphicsDevice::destroy() releases the allocator, and ImGui's
         // shutdown calls back into the bindless registry to free its SRVs.
+        //
+        // The asset cache goes first of all. Its handles own textures and vertex
+        // buffers carrying both an allocation and a bindless descriptor, and it
+        // is the only thing here whose contents were created after the device
+        // was already live.
+        assets.destroy();
+        staging.destroy();
+
+        sceneDepth.destroy();
         sceneTarget.destroy();
         for (auto& backBuffer : backBuffers) {
             backBuffer.destroy();
@@ -356,6 +543,7 @@ namespace editor {
         backBuffers.clear();
 
         gridPso.Reset();
+        meshPso.Reset();
         pipelineManager.destroy();
         dynamicBuffers.destroy();
 

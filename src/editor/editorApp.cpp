@@ -5,16 +5,81 @@
 #include <imgui.h>
 #include <windows.h>
 
+#include <filesystem>
+
+namespace {
+
+    // ==========================================================================
+    // CONTENT ROOT
+    //
+    // The directory that holds assets/. It is found by walking up from the
+    // executable rather than being configured, because the same binary has to
+    // work from two very different layouts: the build tree puts EditorApp under
+    // out/build/<preset>/src/editor while the content sits three levels up
+    // beside DX12App, and a deployed copy would have them side by side.
+    //
+    // The working directory is then set to it, which is what makes
+    // "file://assets/x.gltf" resolve -- AssetManager treats a file:// URI as a
+    // path relative to the process's current directory. Keeping the URIs
+    // relative is the point: they are written into .scene files, and an absolute
+    // path would make a scene unopenable on any other machine.
+    //
+    // Nothing else in the editor depends on the working directory. The log file
+    // is opened before this runs, and shaders are found through
+    // getAssetFullPath(), which is relative to the executable.
+    // ==========================================================================
+    std::string discoverContentRoot() {
+        wchar_t modulePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, modulePath, MAX_PATH) == 0) {
+            return ".";
+        }
+
+        std::error_code error;
+        std::filesystem::path directory = std::filesystem::path(modulePath).parent_path();
+
+        // Bounded rather than "until the root": an unbounded walk on a machine
+        // with an assets/ folder near the drive root would silently mount it.
+        for (int depth = 0; depth < 6; ++depth) {
+            if (std::filesystem::is_directory(directory / "assets", error)) {
+                return directory.string();
+            }
+
+            const std::filesystem::path parent = directory.parent_path();
+            if (parent.empty() || parent == directory) break;
+            directory = parent;
+        }
+
+        return std::filesystem::path(modulePath).parent_path().string();
+    }
+}
+
 namespace editor {
 
     EditorApp::EditorApp() : mainWindow(1600, 900) {}
 
     EditorApp::~EditorApp() {
-        setRelativeLookMode(false);
+        setCursorConfined(false);
+
+        // Before the renderer: shutdown() writes nothing to the GPU, but it does
+        // touch the scene, and the scene's entities reference resources the
+        // renderer is about to free.
+        physicsRuntime.shutdown();
+
         if (rendererLive) renderer.destroy();
     }
 
     bool EditorApp::initialize() {
+        contentRoot = discoverContentRoot();
+
+        std::error_code error;
+        std::filesystem::current_path(contentRoot, error);
+        if (error) {
+            LOG_WARN("[Editor] Could not enter the content root '{}' ({}) — "
+                     "assets will be resolved relative to wherever the process was started.",
+                     contentRoot, error.message());
+        }
+        LOG_INFO("[Editor] Content root: {}", contentRoot);
+
         if (!mainWindow.initialize("DX12 Voxel Engine - Editor")) {
             LOG_ERROR("[Editor] Failed to create the main window.");
             return false;
@@ -47,11 +112,72 @@ namespace editor {
 
         context.device = renderer.getDevice();
         context.input  = nullptr;   // published per frame by routeInput()
+        context.assets = renderer.getAssets();
 
-        editorUI.initialize(&context);
+        scene.initialize(renderer.getAssets());
+        editorUI.initialize(&context, &scene, renderer.getAssets(), contentRoot);
+
+        // A failure here is not fatal: everything except Play still works, and
+        // EditorPhysics has already logged why. enterPlayMode() checks again and
+        // refuses rather than half-entering the mode.
+        if (physicsRuntime.initialize()) {
+            context.physics = &physicsRuntime.physicsEngine();
+        }
+
+        // A startup scene that cannot be opened is reported and then ignored: an
+        // editor that refuses to launch over a bad --scene leaves the user with
+        // no way to open a good one.
+        if (!runOptions.startupScene.empty() && !scene.loadFromFile(runOptions.startupScene)) {
+            LOG_ERROR("[Editor] Could not open the startup scene '{}'.", runOptions.startupScene);
+        }
+
+        // Deferred to the first frame rather than run here: the scene's meshes
+        // are still streaming, and beginPlay() fits every auto-sized collider to
+        // the mesh AABB. Entering now would size them all off the fallback unit
+        // box. See the run loop.
+        playPending = runOptions.autoPlay;
 
         LOG_INFO("[Editor] EditorApp ready ({}x{}).", settings.width, settings.height);
         return true;
+    }
+
+    // ==========================================================================
+    // ASSET REQUESTS
+    //
+    // The Content Browser never touches the scene itself; it records what the
+    // user asked for and this drains it. That keeps the panel free of any
+    // knowledge of entities, and puts placement policy -- where a double-clicked
+    // asset lands -- in one place.
+    // ==========================================================================
+    void EditorApp::processAssetRequests() {
+        // Placed at the camera's pivot rather than at the world origin, so a new
+        // entity lands on screen wherever the user has navigated to. The pivot is
+        // exactly the point they are looking at.
+        const DirectX::XMFLOAT3 position = camera.getPivot();
+
+        std::string droppedUri;
+        if (editorUI.viewportControls().consumeAssetDrop(droppedUri)) {
+            const std::string name = std::filesystem::path(droppedUri).stem().string();
+            scene.select(scene.instantiateMesh(droppedUri, name, position));
+            LOG_INFO("[Editor] Dropped '{}' into the viewport.", name);
+        }
+
+        AssetEntry request;
+        if (editorUI.contentBrowser().consumeSpawnRequest(request)) {
+            scene.select(scene.instantiateMesh(request.uri, request.displayName, position));
+            LOG_INFO("[Editor] Placed '{}' at ({:.2f}, {:.2f}, {:.2f}).",
+                     request.displayName, position.x, position.y, position.z);
+        }
+
+        // "Focus the selection" is performed here because EditorApp owns the
+        // camera; the panel that offers the command does not.
+        if (editorUI.hierarchy().consumeFocusRequest() && scene.hasSelection()) {
+            DirectX::XMFLOAT3 center{};
+            float radius = 1.0f;
+            if (scene.boundingSphere(scene.selection(), center, radius)) {
+                camera.focusOn(center, radius);
+            }
+        }
     }
 
     // ==========================================================================
@@ -64,62 +190,144 @@ namespace editor {
     // controller reading the context cannot accidentally consume a drag that
     // belonged to a splitter or a text field.
     //
-    // The one exception is a look-drag already in progress. Once the right button
-    // goes down inside the Viewport the pointer is confined to the window, and
-    // the scene keeps input until the button is released -- otherwise a fast
-    // spin that crosses a panel edge would stall mid-motion.
+    // The one exception is a navigation drag already in progress. Once it starts
+    // inside the Viewport the pointer is confined to the window and the scene
+    // keeps input until the button is released -- otherwise a fast orbit that
+    // crosses a panel edge would stall mid-motion.
     // ==========================================================================
     void EditorApp::routeInput() {
         const ImGuiIO& io = ImGui::GetIO();
         const ViewportState& viewport = editorUI.viewport();
 
-        const bool dragInProgress = relativeLookActive && inputManager.isRightMouseDown();
-        sceneInputActive = (viewport.hovered || dragInProgress) && !io.WantTextInput;
+        sceneInputActive = (viewport.hovered || cameraDrag != CameraDrag::None) && !io.WantTextInput;
 
         context.input = sceneInputActive ? &inputManager : nullptr;
-
-        setRelativeLookMode(sceneInputActive && inputManager.isRightMouseDown());
-
-        if (relativeLookActive) {
-            // Let ImGui hide the cursor for us. Fighting the Win32 backend over
-            // ShowCursor()'s display counter is how that ends up stuck visible.
-            ImGui::SetMouseCursor(ImGuiMouseCursor_None);
-        }
+        setCursorConfined(cameraDrag != CameraDrag::None);
     }
 
     // ==========================================================================
-    // CAMERA
+    // CAMERA -- 3ds Max / Unity bindings
     //
-    // Only ever driven while sceneInputActive is true, which is the whole point
-    // of the routing above: dragging a dock splitter that happens to pass over
-    // the viewport must not spin the camera.
+    //   Alt + LMB drag    orbit (tumble) around the pivot
+    //   Alt + MMB drag    pan across the view plane
+    //   Wheel             dolly along local Z toward the pivot
     //
-    // The wheel is read from ImGui rather than from InputManager because the
-    // engine's input layer does not handle WM_MOUSEWHEEL, and ImGui's Win32
-    // backend already accumulates it correctly.
+    // Every one of those reads from ImGui rather than from InputManager, and that
+    // is a deliberate narrowing rather than a shortcut. The engine's input layer
+    // tracks one mouse button and no wheel, so it cannot express these gestures
+    // at all -- and it is shared with the game, where adding editor-only chords
+    // would be a layering violation. ImGui's Win32 backend already accumulates
+    // every button, the wheel and the modifier state correctly, and it is the
+    // only layer that knows whether a widget has claimed the pointer.
+    //
+    // A gesture may only *begin* over the rendered image, which is what stops a
+    // drag on a dock splitter that happens to pass over the viewport from
+    // spinning the camera. Once begun it runs to button-release wherever the
+    // cursor goes.
     // ==========================================================================
     void EditorApp::updateCamera() {
+        const ImGuiIO& io = ImGui::GetIO();
         const ViewportState& viewport = editorUI.viewport();
-        camera.setAspectRatio(viewport.aspectRatio());
 
-        if (sceneInputActive) {
-            if (inputManager.isRightMouseDown()) {
-                camera.orbit(inputManager.getMouseDeltaX(), inputManager.getMouseDeltaY());
-            }
+        camera.setViewportSize(viewport.width, viewport.height);
 
-            const float wheel = ImGui::GetIO().MouseWheel;
-            if (wheel != 0.0f) {
-                camera.zoom(wheel);
+        // --- end an in-flight gesture ----------------------------------------
+        // Keyed on the button alone: releasing Alt mid-orbit must not drop the
+        // drag, or the camera stops dead halfway through a swing.
+        if ((cameraDrag == CameraDrag::Orbit && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) ||
+            (cameraDrag == CameraDrag::Pan   && !ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
+            cameraDrag = CameraDrag::None;
+        }
+
+        // --- begin a gesture --------------------------------------------------
+        // Not while a gizmo handle has the pointer. The two do not collide today
+        // -- navigation needs Alt and ImGuizmo does not -- but a manipulator drag
+        // that also orbited the camera would be unrecoverable, so the guard is
+        // here rather than resting on that coincidence.
+        if (cameraDrag == CameraDrag::None && viewport.hovered && io.KeyAlt && !viewport.gizmoActive) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                cameraDrag = CameraDrag::Orbit;
+            } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+                cameraDrag = CameraDrag::Pan;
             }
+        }
+
+        switch (cameraDrag) {
+        case CameraDrag::Orbit: camera.orbit(io.MouseDelta.x, io.MouseDelta.y); break;
+        case CameraDrag::Pan:   camera.pan(io.MouseDelta.x, io.MouseDelta.y);   break;
+        case CameraDrag::None:  break;
+        }
+
+        // The wheel needs no gesture state -- it is instantaneous -- but it still
+        // has to be over the image, so scrolling a docked list never dollies.
+        if (viewport.hovered && io.MouseWheel != 0.0f) {
+            camera.zoom(io.MouseWheel);
         }
 
         renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
         renderer.setGridSettings(editorUI.gridSettings());
     }
 
-    void EditorApp::setRelativeLookMode(bool enabled) {
-        if (enabled == relativeLookActive) return;
-        relativeLookActive = enabled;
+    // ==========================================================================
+    // PLAY MODE
+    //
+    // The whole of the EDIT/PLAY distinction, in one place:
+    //
+    //   * Entering serialises the scene to memory and builds a Jolt body for
+    //     every RigidBodyComponent.
+    //   * Leaving destroys every body and restores that snapshot, so a session
+    //     cannot leave a mark on the document.
+    //   * Physics is stepped only while playing -- not stepped with dt = 0.
+    //     A zero step is not a pause: Jolt still runs contact resolution and
+    //     puts bodies to sleep, and an editor sitting in EDIT should be doing
+    //     none of that.
+    // ==========================================================================
+    void EditorApp::updatePlayMode(float deltaTime) {
+        if (editorUI.consumeModeToggleRequest()) {
+            if (mode == EditorMode::Edit) {
+                enterPlayMode();
+            } else {
+                leavePlayMode();
+            }
+        }
+
+        // The mode the UI shows is whatever actually happened, never what was
+        // asked for -- a Play that could not start must leave the button alone.
+        editorUI.setMode(mode);
+
+        if (mode == EditorMode::Play) {
+            physicsRuntime.step(deltaTime, scene);
+        }
+    }
+
+    void EditorApp::enterPlayMode() {
+        if (!physicsRuntime.isInitialized()) {
+            LOG_ERROR("[Editor] Cannot enter Play: the physics engine failed to initialise.");
+            return;
+        }
+
+        // Snapshot first. If body construction throws or the scene is malformed,
+        // there is still something to restore.
+        scene.captureSnapshot();
+        physicsRuntime.beginPlay(scene);
+
+        // Selection is kept: watching the object you were just editing is the
+        // point. The gizmo is what stands down, and EditorUI does that from the
+        // mode alone.
+        mode = EditorMode::Play;
+    }
+
+    void EditorApp::leavePlayMode() {
+        physicsRuntime.endPlay();
+        scene.restoreSnapshot();
+
+        mode = EditorMode::Edit;
+        LOG_INFO("[Editor] Stopped — scene restored as authored.");
+    }
+
+    void EditorApp::setCursorConfined(bool enabled) {
+        if (enabled == cursorConfined) return;
+        cursorConfined = enabled;
 
         if (!enabled) {
             ClipCursor(nullptr);
@@ -156,19 +364,48 @@ namespace editor {
                 continue;
             }
 
+            // Assets are published outside the recorded frame on purpose:
+            // AssetManager::update() submits copy work and blocks on it, which
+            // must not happen between beginFrame() and present.
+            renderer.updateAssets();
+            scene.resolveAssets();
+
+            if (playPending && !scene.hasPendingAssets()) {
+                playPending = false;
+                enterPlayMode();
+            }
+
             renderer.beginFrame();
 
             editorUI.setSceneTexture(renderer.getSceneTextureId());
-            editorUI.render();
 
-            routeInput();
+            // The UI is submitted with the camera the *previous* render used --
+            // which is the camera the image it is drawing over was rendered with.
+            // Handing it this frame's freshly-updated matrices instead would put
+            // the gizmo one frame ahead of the pixels underneath it, and it would
+            // visibly swim during an orbit.
+            editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix());
+
+            processAssetRequests();
+
+            // After the UI has been submitted, so a Play/Stop press this frame is
+            // acted on this frame. ImGui's delta is the editor's clock -- the
+            // editor has no simulation loop of its own to take one from.
+            updatePlayMode(ImGui::GetIO().DeltaTime);
+
+            // updateCamera() first: it is what starts and ends a navigation
+            // gesture, and routeInput() confines the cursor based on whether one
+            // is in flight. The other order lags that by a frame.
             updateCamera();
+            routeInput();
+
+            renderer.setSelectedEntity(scene.selection());
 
             uint32_t viewportWidth  = 0;
             uint32_t viewportHeight = 0;
             const bool viewportResized = editorUI.consumeViewportResize(viewportWidth, viewportHeight);
 
-            if (!renderer.render(registry)) {
+            if (!renderer.render(scene.registry())) {
                 LOG_ERROR("[Editor] Present failed{} — shutting down.",
                           renderer.isDeviceLost() ? " (device lost)" : "");
                 break;

@@ -168,6 +168,11 @@ namespace physics {
         float    fixedTimeStep;
         uint32_t maxStepsPerUpdate;
 
+        /// The half-space stand-in for terrain, when one was asked for. Held so
+        /// it can be destroyed the moment real collision geometry shows up --
+        /// see PhysicsEngine::removeDefaultGroundPlane().
+        BodyHandle defaultGroundPlane;
+
         explicit Impl(const PhysicsEngineDesc& desc);
     };
 

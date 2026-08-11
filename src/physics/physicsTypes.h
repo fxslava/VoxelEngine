@@ -67,7 +67,12 @@ namespace physics {
     enum class ShapeKind : uint8_t {
         Sphere,
         Box,
-        Capsule
+        Capsule,
+
+        /// A half-space: everything below the plane is solid. Only meaningful on
+        /// a static body -- Jolt cannot compute an inertia tensor for a shape of
+        /// infinite extent, so a dynamic one is rejected.
+        Plane
     };
 
     struct BodyDesc {
@@ -76,6 +81,17 @@ namespace physics {
         float  radius       = 0.5f;                     ///< Sphere, Capsule.
         float  halfHeight   = 0.5f;                     ///< Capsule: half the cylindrical section, excluding the caps.
         Float3 halfExtents  = { 0.5f, 0.5f, 0.5f };     ///< Box.
+
+        /// Plane: the outward normal, in the body's local space. The plane always
+        /// passes through the body's origin, so `position` is what places it.
+        Float3 planeNormal  = { 0.0f, 1.0f, 0.0f };
+
+        /// Plane: how far the shape's bounding box reaches from the body origin.
+        /// The surface is mathematically infinite either way; this only bounds
+        /// what the broad phase has to consider, so it should be no larger than
+        /// the region bodies can actually reach. Jolt has no representation for a
+        /// truly unbounded AABB.
+        float  planeHalfExtent = 1000.0f;
 
         Double3 position       = {};
         Float4  rotation       = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -148,6 +164,32 @@ namespace physics {
         /// past this rather than letting a stall queue work that costs more
         /// than a frame to clear.
         uint32_t maxStepsPerUpdate = 4;
+
+        // ------------------------------------------------------------------
+        // Default ground plane
+        //
+        // A static half-space created at startup so that a world with no
+        // terrain in it still has a floor. Without one the first thing anyone
+        // does -- drop a body and press play -- ends with the body falling
+        // forever, which reads as "physics is broken" rather than as "there is
+        // nothing to land on".
+        //
+        // It is not meant to coexist with real terrain, and does not have to be
+        // removed by hand: VoxelCollisionBridge drops it the moment the first
+        // voxel chunk supplies actual collision geometry. See
+        // PhysicsEngine::removeDefaultGroundPlane().
+        // ------------------------------------------------------------------
+        bool   createDefaultGroundPlane = true;
+
+        /// World Y of the plane. Zero puts it on the editor grid.
+        double groundPlaneHeight = 0.0;
+
+        /// Broad-phase bound on the plane, in metres from the origin. See
+        /// BodyDesc::planeHalfExtent.
+        float  groundPlaneHalfExtent = 2000.0f;
+
+        float  groundPlaneFriction    = 0.6f;
+        float  groundPlaneRestitution = 0.0f;
     };
 
 }

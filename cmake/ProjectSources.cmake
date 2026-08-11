@@ -42,10 +42,17 @@ set(SOURCE_CORE
 )
 
 # ECS data shared by engine_compute and engine_renderer.
+#
+# sceneComponents.h / sceneSerializer.* are the authored half of that data -- the
+# part a .scene file holds. They sit here rather than in SOURCE_SCENE_RUNTIME
+# because they depend on nothing above engine_core: the serialiser writes PODs
+# and never touches the GPU, the asset system or the editor.
 set(SOURCE_SCENE_DATA
     src/scene/camera.h src/scene/transform.h
     src/scene/components.h
     src/scene/simComponents.h
+    src/scene/sceneComponents.h
+    src/scene/sceneSerializer.h src/scene/sceneSerializer.cpp
 )
 
 set(SOURCE_INPUT
@@ -304,6 +311,7 @@ set(HLSL_SHADER_SOURCES
     src/shaders/voxel_shell.hlsl
     src/shaders/voxel_tile.hlsl
     src/shaders/grid.hlsl
+    src/shaders/editor_mesh.hlsl
 )
 
 # Kept for tooling that still expects the aggregate list (e.g. SourceFilters).

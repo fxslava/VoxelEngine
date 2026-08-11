@@ -1,4 +1,5 @@
 #pragma once
+#include "assets/assetManager.h"
 #include "core/iRenderer.h"
 #include "core/renderContracts.h"
 #include "editor/editorAssetSource.h"
@@ -6,10 +7,12 @@
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/dynamicBufferManager.h"
 #include "rhi/memory/poolDescriptorAllocator.h"
+#include "rhi/memory/stagingManager.h"
 #include "rhi/pipeline/pipelineManager.h"
 #include "rhi/resources/gpuTexture.h"
 
 #include <DirectXMath.h>
+#include <entt/entt.hpp>
 #include <imgui.h>
 #include <vector>
 
@@ -56,6 +59,20 @@ namespace editor {
         // --- editor-specific ---------------------------------------------------
         rhi::graphicsDevice* getDevice() { return &device; }
 
+        // The editor's asset database. Owned here rather than by EditorApp
+        // because its lifetime is tied to the device's: every handle it hands out
+        // holds a D3D12MA allocation and a bindless descriptor, and both have to
+        // be released before graphicsDevice tears down the allocator and the
+        // registry they came from.
+        core::AssetManager* getAssets() { return &assets; }
+
+        // Drains the GPU upload queue. Must run outside the recorded frame --
+        // AssetManager::update() submits copies and blocks on them.
+        void updateAssets() { assets.update(); }
+
+        // Entity drawn with the selection tint. entt::null for "nothing".
+        void setSelectedEntity(entt::entity entity) { selectedEntity = entity; }
+
         // (Re)allocates the offscreen scene target. Flushes the GPU first, so it
         // must not be called between beginFrame() and render() -- the frame in
         // flight is still sampling the old descriptor. EditorApp calls it after
@@ -85,31 +102,54 @@ namespace editor {
     private:
         void initImGui(HWND hwnd);
         void initGridPipeline();
+        void initMeshPipeline();
         void attachBackBuffers();
         void renderScene(entt::registry& registry);
+        void drawMeshes(rhi::d3d12CommandList& cmdList, uint32_t frameIndex, entt::registry& registry);
         void drawGrid(rhi::d3d12CommandList& cmdList, uint32_t frameIndex);
 
         rhi::graphicsDevice device;
         rhi::poolDescriptorAllocator rtvHeap;
+        rhi::poolDescriptorAllocator dsvHeap;
 
-        // Declared after rtvHeap so both are torn down before it: gpuTexture
-        // returns its RTV to the pool from its destructor.
+        // Declared after the descriptor heaps so both are torn down before them:
+        // gpuTexture returns its RTV/DSV to the pool from its destructor.
         std::vector<rhi::gpuTexture> backBuffers;
         rhi::gpuTexture sceneTarget;
 
+        // The viewport's own depth buffer. graphicsDevice already owns one, but
+        // it is sized to graphicsSettings::renderWidth/Height -- the *display*
+        // resolution -- while this target is sized to whatever the Viewport
+        // panel currently measures. Sharing the device's would mean either
+        // resizing a buffer the swap chain path depends on, or rendering the
+        // scene at the wrong resolution.
+        rhi::gpuTexture sceneDepth;
+
         rhi::d3d12CommandList frameList;
 
-        // Enough of the RHI to compile one shader and push one constant buffer.
-        // Notably absent: AssetManager, CUDA, the staging manager and the render
-        // graph -- the editor shell needs none of them to draw an analytic grid.
+        // Enough of the RHI to compile shaders, push constant buffers and stream
+        // assets in. Still notably absent: CUDA, the voxel pipeline and the
+        // render graph -- the editor viewport is a forward pass, not the game's
+        // deferred one.
         EditorAssetSource assetSource;
         rhi::PipelineManager pipelineManager;
         rhi::dynamicBufferManager dynamicBuffers;
+        rhi::stagingManager staging;
+
+        // Declared after staging and the device: every AssetHandle it owns holds
+        // a D3D12MA allocation and bindless descriptors that must be returned
+        // before either is destroyed. destroy() makes that explicit, but the
+        // member order is the backstop.
+        core::AssetManager assets;
+
         Microsoft::WRL::ComPtr<ID3D12PipelineState> gridPso;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> meshPso;
 
         renderer::GridSettings gridSettings;
         DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX projMatrix = DirectX::XMMatrixIdentity();
+
+        entt::entity selectedEntity = entt::null;
 
         bool imguiInitialized = false;
         bool deviceLost = false;

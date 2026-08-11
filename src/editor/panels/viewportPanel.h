@@ -1,0 +1,110 @@
+#pragma once
+#include <DirectXMath.h>
+#include <cstdint>
+#include <imgui.h>
+#include <string>
+
+namespace editor {
+
+    class EditorScene;
+
+    // What the Viewport panel looked like on the frame that just ran. EditorApp
+    // reads this to size the scene target and to decide who owns the mouse.
+    struct ViewportState {
+        uint32_t width  = 0;   // content region in pixels, 0 while collapsed
+        uint32_t height = 0;
+        bool hovered = false;  // pointer is over the rendered image itself
+        bool focused = false;  // panel holds keyboard focus
+
+        // True while a gizmo handle is being dragged, or merely hovered. Camera
+        // navigation has to stand down for both: a click that lands on a handle
+        // must not also start an orbit.
+        bool gizmoActive = false;
+
+        bool isVisible() const { return width != 0 && height != 0; }
+
+        float aspectRatio() const {
+            return isVisible() ? static_cast<float>(width) / static_cast<float>(height) : 1.0f;
+        }
+    };
+
+    // ==========================================================================
+    // VIEWPORT PANEL
+    //
+    // The rendered image, the manipulator drawn over it, and the drop target that
+    // puts an asset into the world where the user aimed.
+    //
+    // It is the authority on the 3D resolution: whatever the content region
+    // measures this frame is what the offscreen target must become. It reports
+    // the change and nothing more -- reallocating a render target in the middle
+    // of an ImGui frame would free the descriptor the draw list it just recorded
+    // still points at, so EditorApp applies it after present.
+    // ==========================================================================
+    class ViewportPanel {
+    public:
+        void initialize(EditorScene* editorScene) { scene = editorScene; }
+
+        /// `view` and `projection` are the camera this frame's image was rendered
+        /// with. ImGuizmo needs exactly those to place its handles on top of it.
+        void draw(ImTextureID sceneTexture,
+                  const DirectX::XMMATRIX& view,
+                  const DirectX::XMMATRIX& projection);
+
+        const ViewportState& state() const { return viewportState; }
+
+        /// True exactly once after the panel's pixel size changed. The caller is
+        /// expected to apply it outside the ImGui frame -- the draw data recorded
+        /// this frame still references the old texture.
+        bool consumeResize(uint32_t& outWidth, uint32_t& outHeight);
+
+        /// Set when an asset was dropped onto the image; EditorApp turns it into
+        /// an entity because it owns the camera the drop point is projected with.
+        bool consumeAssetDrop(std::string& outUri);
+
+        // --- gizmo state, owned here because the toolbar that sets it is drawn
+        //     as an overlay on this panel -------------------------------------
+        void setOperation(int imGuizmoOperation) { gizmoOperation = imGuizmoOperation; }
+        int  operation() const { return gizmoOperation; }
+
+        bool isLocalSpace() const { return localSpace; }
+        void setLocalSpace(bool enabled) { localSpace = enabled; }
+
+        bool snapEnabled() const { return snapping; }
+        void setSnapEnabled(bool enabled) { snapping = enabled; }
+
+        /// Play mode turns this off: while the simulation owns every transform,
+        /// a manipulator would be fighting Jolt for the same matrix and the drag
+        /// would be overwritten on the next step.
+        void setManipulationEnabled(bool enabled) { manipulationEnabled = enabled; }
+
+    private:
+        void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
+        void drawOverlay(const ImVec2& topLeft);
+        void drawGizmoToolbar();
+        void drawGizmo(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
+
+        EditorScene* scene = nullptr;
+
+        ViewportState viewportState;
+        bool resizePending = false;
+
+        // Screen-space rect of the image, recomputed every frame. ImGuizmo needs
+        // it, and so does projecting a drop point back into the world.
+        ImVec2 imageTopLeft{ 0.0f, 0.0f };
+        ImVec2 imageSize{ 0.0f, 0.0f };
+
+        // ImGuizmo::TRANSLATE, held as an int so this header does not have to
+        // include ImGuizmo.h -- which pulls in the whole ImGui internal surface.
+        int gizmoOperation = 7;   // ImGuizmo::TRANSLATE; static_assert'd in the .cpp
+        bool localSpace = false;
+        bool snapping = false;
+        bool manipulationEnabled = true;
+
+        float translateSnap = 0.25f;
+        float rotateSnap    = 15.0f;   // degrees
+        float scaleSnap     = 0.1f;
+
+        bool dropPending = false;
+        std::string droppedUri;
+    };
+}

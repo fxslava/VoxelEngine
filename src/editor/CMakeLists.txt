@@ -17,8 +17,17 @@ set(EDITOR_SOURCES
     editorApp.h         editorApp.cpp
     editorAssetSource.h
     editorCamera.h      editorCamera.cpp
+    editorPhysics.h     editorPhysics.cpp
     editorRenderer.h    editorRenderer.cpp
+    editorScene.h       editorScene.cpp
     editorUI.h          editorUI.cpp
+    fileDialog.h        fileDialog.cpp
+
+    # Panels. Each owns one dock window and the state behind it; EditorUI hosts
+    # them and decides the layout, so a panel never has to know about another.
+    panels/assetBrowser.h    panels/assetBrowser.cpp
+    panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
+    panels/viewportPanel.h   panels/viewportPanel.cpp
 )
 
 # WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.
@@ -38,6 +47,7 @@ target_link_libraries(EditorApp PRIVATE
     engine_physics
     imgui_core_vendor
     imgui_backends_vendor
+    imguizmo_vendor
 )
 
 # Same /W4 and per-configuration optimisation settings as every engine target.

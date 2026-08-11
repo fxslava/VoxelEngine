@@ -2,11 +2,12 @@
 #include "core/engineContext.h"
 #include "core/window.h"
 #include "editor/editorCamera.h"
+#include "editor/editorPhysics.h"
 #include "editor/editorRenderer.h"
+#include "editor/editorScene.h"
 #include "editor/editorUI.h"
 #include "input/inputManager.h"
 
-#include <entt/entt.hpp>
 #include <cstdint>
 #include <string>
 
@@ -16,6 +17,26 @@ namespace editor {
     // editor can be smoke-tested from CI the same way DX12App is.
     struct EditorRunOptions {
         uint64_t exitAfterFrame = 0;   // 0 = run until the window closes
+
+        // Scene to open at startup. Also what makes the editor testable without
+        // a hand on the mouse: --scene with --exit-after-frame exercises load,
+        // asset resolution and the draw path in one unattended run.
+        std::string startupScene;
+
+        // Enter Play as soon as the startup scene is open, rather than waiting
+        // for the toolbar. Extends that same unattended run to cover body
+        // construction, the fixed-step loop and the transform write-back.
+        bool autoPlay = false;
+    };
+
+    // Which navigation gesture currently owns the pointer. Held as a mode rather
+    // than re-tested per frame from the button states, so a drag that wanders out
+    // of the Viewport -- across a dock splitter, off the window -- keeps going
+    // until the button is actually released.
+    enum class CameraDrag {
+        None,
+        Orbit,   // Alt + LMB
+        Pan      // Alt + MMB
     };
 
     // ==========================================================================
@@ -43,8 +64,15 @@ namespace editor {
 
     private:
         void routeInput();
-        void setRelativeLookMode(bool enabled);
+        void setCursorConfined(bool enabled);
         void updateCamera();
+        void processAssetRequests();
+
+        /// Performs the EDIT <-> PLAY transition the toolbar asked for, and
+        /// advances the simulation while playing.
+        void updatePlayMode(float deltaTime);
+        void enterPlayMode();
+        void leavePlayMode();
 
         core::window mainWindow;
         EditorRenderer renderer;
@@ -53,9 +81,25 @@ namespace editor {
         EditorUI editorUI;
         EditorCamera camera;
 
-        // Empty for now: the editor has no scene yet. It exists so the render
-        // path already takes the shape it will keep once one is loaded.
-        entt::registry registry;
+        // The open document. Declared after the renderer so it is destroyed
+        // first: its entities hold bindless indices into buffers the renderer's
+        // AssetManager owns.
+        EditorScene scene;
+
+        // Play mode's simulation. Independent of the renderer and the scene's
+        // storage, so its order among these members does not matter -- but it
+        // must be shut down before the scene it writes transforms into.
+        EditorPhysics physicsRuntime;
+
+        EditorMode mode = EditorMode::Edit;
+
+        // --play, held until the startup scene's meshes have streamed in. Entering
+        // before then would fit every auto-sized collider to the placeholder box.
+        bool playPending = false;
+
+        // Directory holding assets/, and the process's working directory from
+        // initialize() onward. See discoverContentRoot() in the .cpp.
+        std::string contentRoot = ".";
 
         rhi::graphicsSettings settings;
         EditorRunOptions runOptions;
@@ -69,6 +113,10 @@ namespace editor {
         // only in that state, so engine-side camera code physically cannot read
         // input meant for a UI panel.
         bool sceneInputActive = false;
-        bool relativeLookActive = false;
+
+        // Navigation gesture in flight, and whether the cursor is currently
+        // clipped to the window because of it.
+        CameraDrag cameraDrag = CameraDrag::None;
+        bool cursorConfined = false;
     };
 }

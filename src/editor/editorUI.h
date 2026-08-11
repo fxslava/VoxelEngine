@@ -1,56 +1,89 @@
 #pragma once
 #include "core/renderContracts.h"
+#include "editor/panels/assetBrowser.h"
+#include "editor/panels/sceneHierarchy.h"
+#include "editor/panels/viewportPanel.h"
 
+#include <DirectXMath.h>
 #include <cstdint>
 #include <imgui.h>
+#include <string>
 
-namespace core { struct EngineContext; }
+namespace core { struct EngineContext; class AssetManager; }
 
 namespace editor {
 
-    // What the Viewport panel looked like on the frame that just ran. EditorApp
-    // reads this to size the scene target and to decide who owns the mouse.
-    struct ViewportState {
-        uint32_t width  = 0;   // content region in pixels, 0 while collapsed
-        uint32_t height = 0;
-        bool hovered = false;  // pointer is over the rendered image itself
-        bool focused = false;  // panel holds keyboard focus
+    class EditorScene;
 
-        bool isVisible() const { return width != 0 && height != 0; }
-
-        float aspectRatio() const {
-            return isVisible() ? static_cast<float>(width) / static_cast<float>(height) : 1.0f;
-        }
+    // What the editor is doing with time. EDIT is the authoring state: nothing
+    // simulates, and the scene is exactly what the user typed. PLAY runs the
+    // physics step. The distinction is owned here because the toolbar is what
+    // sets it, but EditorApp is what acts on it.
+    enum class EditorMode {
+        Edit,
+        Play
     };
 
     // ==========================================================================
     // EDITOR UI
     //
-    // Owns the whole editor layout: the theme, the full-screen dock host and
-    // every panel. Nothing outside this target knows the layout exists -- the
-    // engine sees only the small ViewportState struct that comes back out.
+    // Owns the whole editor layout: the theme, the full-screen dock host, the
+    // toolbar and every panel. Nothing outside this target knows the layout
+    // exists -- the engine sees only the small ViewportState struct that comes
+    // back out.
+    //
+    // The panels themselves live in panels/ and own their own state. This type
+    // decides where they sit and in what order they are submitted, and forwards
+    // the few things they need from outside (the scene, the asset database, this
+    // frame's camera). It never reaches into one panel on another's behalf.
     //
     // render() must be called between ImGui::NewFrame() and ImGui::Render().
     // ==========================================================================
     class EditorUI {
     public:
-        void initialize(core::EngineContext* ctx);
-        void render();
+        void initialize(core::EngineContext* ctx,
+                        EditorScene* editorScene,
+                        core::AssetManager* assetManager,
+                        const std::string& contentRoot);
+
+        /// `view` and `projection` are the matrices this frame's scene image was
+        /// rendered with; the Viewport needs them to place its manipulator.
+        void render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
 
         // Descriptor of the offscreen scene target, handed over each frame.
         // Zero means "nothing to show" and the Viewport draws its placeholder.
         void setSceneTexture(ImTextureID texture) { sceneTexture = texture; }
 
-        const ViewportState& viewport() const { return viewportState; }
+        const ViewportState& viewport() const { return viewportPanel.state(); }
+
+        // Panels EditorApp has to talk to: the browser to drain placement
+        // requests, the viewport for the gizmo mode and drops, the hierarchy for
+        // "focus the selection".
+        AssetBrowser&   contentBrowser() { return assetBrowser; }
+        ViewportPanel&  viewportControls() { return viewportPanel; }
+        SceneHierarchy& hierarchy() { return sceneHierarchy; }
 
         // Authored grid state. The UI owns it; EditorApp republishes it to the
         // renderer each frame, so edits land on the very next frame.
         const renderer::GridSettings& gridSettings() const { return grid; }
 
-        // True exactly once after the Viewport's pixel size changed. The caller
-        // is expected to apply it outside the ImGui frame -- the draw data
-        // recorded this frame still references the old texture.
-        bool consumeViewportResize(uint32_t& outWidth, uint32_t& outHeight);
+        bool consumeViewportResize(uint32_t& outWidth, uint32_t& outHeight) {
+            return viewportPanel.consumeResize(outWidth, outHeight);
+        }
+
+        // --- mode -------------------------------------------------------------
+        EditorMode mode() const { return currentMode; }
+
+        /// True for one frame when the toolbar's Play/Stop button was pressed.
+        /// EditorApp performs the transition, because entering Play means
+        /// building physics bodies and leaving it means restoring the scene --
+        /// neither of which is the UI's business.
+        bool consumeModeToggleRequest();
+
+        /// Reflects the transition EditorApp actually performed. Kept separate
+        /// from the request so a failed Play (no physics engine) cannot leave the
+        /// button showing a state the editor is not in.
+        void setMode(EditorMode newMode) { currentMode = newMode; }
 
         bool wantsExit() const { return exitRequested; }
 
@@ -59,25 +92,30 @@ namespace editor {
         void drawDockHost();
         void buildDefaultLayout(ImGuiID dockspaceId, const ImVec2& size);
         void drawMenuBar();
+        void drawToolbar();
         void drawStatusBar();
-
-        void drawViewport();
-        void drawViewportPlaceholder(const ImVec2& topLeft, const ImVec2& size);
-        void drawViewportOverlay(const ImVec2& topLeft);
-
-        void drawOutliner();
-        void drawDetails();
-        void drawContentBrowser();
         void drawConsole();
         void drawStatistics();
         void drawViewportSettings();
 
+        // --- scene file commands, driven from the File menu --------------------
+        void newScene();
+        void openScene();
+        void saveScene(bool forceDialog);
+
         core::EngineContext* context = nullptr;
+        EditorScene* scene = nullptr;
+
+        AssetBrowser   assetBrowser;
+        SceneHierarchy sceneHierarchy;
+        ViewportPanel  viewportPanel;
+
         renderer::GridSettings grid;
 
-        ViewportState viewportState;
         ImTextureID sceneTexture = 0;
-        bool viewportResizePending = false;
+
+        EditorMode currentMode = EditorMode::Edit;
+        bool modeToggleRequested = false;
 
         bool showOutliner        = true;
         bool showDetails         = true;

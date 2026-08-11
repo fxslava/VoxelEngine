@@ -1,0 +1,101 @@
+// ============================================================================
+// EDITOR VIEWPORT MESH
+//
+// The one shader the editor viewport uses to show scene geometry. It is
+// deliberately NOT pbr.hlsl: that shader writes five G-buffer targets and is
+// resolved by a separate lighting pass over a render graph the editor does not
+// build. This is a single-target forward shader against the offscreen viewport
+// texture, which is the whole reason EditorRenderer can stay a few hundred lines.
+//
+// The lighting is fixed and lives here rather than in the scene. A DCC viewport
+// has to read correctly the moment an asset is dropped in, before anyone has
+// placed a light -- so this is a three-source studio rig (key, fill, hemisphere
+// ambient) baked into the shader. It is a preview, not the game's shading.
+//
+// b1 carries SceneData and b2 MaterialData, both from common.hlsli, so the
+// editor's constant layouts are the engine's and cannot drift from them.
+// ============================================================================
+#include "common.hlsli"
+
+struct VSInput
+{
+    float3 position : POSITION;
+    float4 color    : COLOR;
+    float2 uv       : TEXCOORD;
+    float3 normal   : NORMAL;
+    float3 tangent  : TANGENT;
+};
+
+struct VSOutput
+{
+    float4 clipPos     : SV_POSITION;
+    float3 worldNormal : NORMAL;
+    float2 uv          : TEXCOORD0;
+    float4 color       : COLOR0;
+};
+
+VSOutput VSMain(VSInput input)
+{
+    VSOutput output;
+    output.clipPos = mul(float4(input.position, 1.0f), mvp);
+
+    // Normals go through `model` rather than an inverse-transpose. The editor
+    // only ever authors uniform scales through the gizmo, and normalising after
+    // the transform absorbs those exactly; a non-uniform scale would shear the
+    // normal, which is a trade this preview accepts to avoid uploading a second
+    // matrix per draw.
+    output.worldNormal = normalize(mul(float4(input.normal, 0.0f), model).xyz);
+
+    output.uv    = input.uv;
+    output.color = input.color;
+    return output;
+}
+
+// --- studio rig -------------------------------------------------------------
+static const float3 kKeyDirection  = normalize(float3(-0.45f, -0.80f, -0.40f));
+static const float3 kFillDirection = normalize(float3( 0.65f, -0.25f,  0.55f));
+
+static const float3 kKeyColor   = float3(1.00f, 0.97f, 0.92f) * 1.15f;
+static const float3 kFillColor  = float3(0.42f, 0.48f, 0.60f) * 0.55f;
+static const float3 kSkyColor   = float3(0.34f, 0.38f, 0.45f);
+static const float3 kGroundColor = float3(0.13f, 0.12f, 0.11f);
+
+float4 PSMain(VSOutput input) : SV_Target
+{
+    float3 normal = normalize(input.worldNormal);
+
+    float3 albedo = albedoColor.rgb * input.color.rgb;
+    if (albedoTexIdx != 0)
+    {
+        albedo *= Textures[albedoTexIdx].Sample(texSampler, input.uv).rgb;
+    }
+
+    // Wrapped diffuse on the key so the terminator does not fall to pure black
+    // on an unlit side -- an editor viewport has to stay readable all the way
+    // around an object, which a physically correct N.L does not do.
+    float key  = saturate(dot(normal, -kKeyDirection) * 0.5f + 0.5f);
+    float fill = saturate(dot(normal, -kFillDirection));
+
+    // Hemisphere ambient: sky above, bounced ground below.
+    float3 ambient = lerp(kGroundColor, kSkyColor, normal.y * 0.5f + 0.5f);
+
+    float3 lit = albedo * (ambient + kKeyColor * key * key + kFillColor * fill);
+
+    // A cheap rim term keeps a silhouette legible against the viewport clear
+    // colour, which is close enough in value to a mid-grey asset to lose it.
+    lit += kSkyColor * pow(1.0f - saturate(dot(normal, float3(0.0f, 0.0f, -1.0f))), 4.0f) * 0.25f;
+
+    lit += emissiveColor;
+
+    // extraData is the selection flag. Tinting in the shader rather than
+    // drawing a second outline pass keeps the editor to one PSO; it reads
+    // clearly enough at the scale a viewport selection needs.
+    if (extraData != 0)
+    {
+        lit = lerp(lit, float3(1.00f, 0.62f, 0.22f), 0.35f);
+    }
+
+    // The viewport target is UNORM and nothing downstream tone maps it, so the
+    // conversion to display space has to happen here.
+    return float4(pow(saturate(lit), 1.0f / 2.2f), 1.0f);
+}

@@ -206,6 +206,14 @@ namespace physics {
             return false;
         }
 
+        // The first chunk that actually builds retires the default ground plane.
+        // That plane is a stand-in for terrain that has not loaded; leaving it in
+        // place under a voxel world would put an invisible floor at y = 0 through
+        // the middle of it. Keyed on a successful build rather than on
+        // initialize(), because a bridge that never receives a usable chunk has
+        // contributed no collision and the fallback is still the right answer.
+        impl->physics->removeDefaultGroundPlane();
+
         JPH::BodyInterface& bodyInterface = impl->bodyInterface();
         const JPH::RVec3 origin = toJolt(mesh.origin);
 

@@ -84,6 +84,22 @@ namespace physics {
 
         void activateBody(BodyHandle body);
 
+        // --- Default ground plane -----------------------------------------
+
+        /// The half-space created by initialize() when
+        /// PhysicsEngineDesc::createDefaultGroundPlane is set. Invalid once it
+        /// has been removed, or if it was never asked for.
+        BodyHandle getDefaultGroundPlane() const;
+
+        /// Destroys the default plane. Idempotent, and safe to call when there
+        /// never was one.
+        ///
+        /// VoxelCollisionBridge calls this as soon as it registers a chunk: the
+        /// plane exists precisely to stand in for terrain that has not loaded,
+        /// and leaving it under a voxel world would put an invisible floor at
+        /// y = 0 through the middle of it.
+        void removeDefaultGroundPlane();
+
         // --- Stepping -----------------------------------------------------
 
         /// Advances the simulation by exactly one fixed step.

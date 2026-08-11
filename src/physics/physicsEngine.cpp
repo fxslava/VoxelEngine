@@ -9,6 +9,7 @@
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/PlaneShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 
 #include "core/logger.h"
@@ -127,6 +128,34 @@ namespace physics {
                 result = settings.Create();
                 break;
             }
+            case ShapeKind::Plane: {
+                // A half-space has infinite volume, so Jolt cannot derive mass
+                // or inertia for it. Refusing here rather than letting Jolt
+                // assert turns a crash in a release build into a logged, ignored
+                // body -- and the mistake is always the caller's.
+                if (desc.motion != MotionKind::Static) {
+                    LOG_ERROR("physics: a Plane shape must be static; ignoring the body");
+                    return {};
+                }
+
+                const JPH::Vec3 normal(desc.planeNormal.x, desc.planeNormal.y, desc.planeNormal.z);
+                if (normal.IsNearZero()) {
+                    LOG_ERROR("physics: Plane shape has a zero normal");
+                    return {};
+                }
+
+                // Constant zero: the plane passes through the body's own origin,
+                // so BodyDesc::position is what places it in the world. Folding
+                // the height into the constant instead would leave the body at
+                // the origin and its shape somewhere else, which every debug
+                // draw and every position query would then disagree about.
+                const JPH::Plane plane(normal.Normalized(), 0.0f);
+
+                JPH::PlaneShapeSettings settings(plane, nullptr, desc.planeHalfExtent);
+                settings.SetEmbedded();
+                result = settings.Create();
+                break;
+            }
             default:
                 LOG_ERROR("physics: unknown ShapeKind {}", static_cast<int>(desc.shape));
                 return {};
@@ -208,7 +237,47 @@ namespace physics {
                  resolveThreadCount(desc.numThreads),
                  1.0f / desc.fixedTimeStep,
                  desc.tempAllocatorBytes / (1024u * 1024u));
+
+        // The floor of last resort. Created here rather than left to each caller
+        // so that *every* world starts with somewhere to land, and dropped again
+        // automatically once voxel terrain provides real collision.
+        if (desc.createDefaultGroundPlane) {
+            BodyDesc plane;
+            plane.shape           = ShapeKind::Plane;
+            plane.motion          = MotionKind::Static;
+            plane.planeNormal     = { 0.0f, 1.0f, 0.0f };
+            plane.planeHalfExtent = desc.groundPlaneHalfExtent;
+            plane.position        = { 0.0, desc.groundPlaneHeight, 0.0 };
+            plane.friction        = desc.groundPlaneFriction;
+            plane.restitution     = desc.groundPlaneRestitution;
+
+            impl->defaultGroundPlane = createBody(plane);
+
+            if (impl->defaultGroundPlane.isValid()) {
+                LOG_INFO("physics: default ground plane at y = {:.2f} (+/- {:.0f} m broad phase bound)",
+                         desc.groundPlaneHeight, desc.groundPlaneHalfExtent);
+            } else {
+                LOG_WARN("physics: could not create the default ground plane — "
+                         "bodies will fall through an empty world.");
+            }
+        }
+
         return true;
+    }
+
+    BodyHandle PhysicsEngine::getDefaultGroundPlane() const {
+        return impl ? impl->defaultGroundPlane : BodyHandle{};
+    }
+
+    void PhysicsEngine::removeDefaultGroundPlane() {
+        if (!impl || !impl->defaultGroundPlane.isValid()) {
+            return;
+        }
+
+        destroyBody(impl->defaultGroundPlane);
+        impl->defaultGroundPlane = BodyHandle{};
+
+        LOG_INFO("physics: default ground plane removed — real collision geometry has taken over.");
     }
 
     void PhysicsEngine::shutdown() {

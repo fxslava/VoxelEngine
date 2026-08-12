@@ -1,8 +1,70 @@
 ﻿#pragma once
 #include <DirectXMath.h>
 #include <cstdint>
+#include <iterator>
 
 namespace renderer {
+
+    // ==========================================================================
+    // VIEWPORT RENDER MODE
+    //
+    // What the viewport is being asked to show -- the editor's equivalent of
+    // Unreal's View Modes. One enum drives three quite different mechanisms, so
+    // it is worth being explicit about which is which:
+    //
+    //   Lit        the pipeline as it ships. Nothing is overridden.
+    //   Wireframe  a rasteriser state, not a shader. The G-buffer passes bind a
+    //              second PSO whose FillMode is WIREFRAME and everything
+    //              downstream -- lighting, grid, TAA, tonemap -- runs untouched,
+    //              so the edges come out lit rather than as flat lines.
+    //   the rest   a *replacement* for the lighting resolve. DebugViewPass
+    //              writes SceneColor from one G-buffer channel and LightingPass
+    //              is switched off, because both write the same target and the
+    //              second one to run would simply overwrite the first.
+    //
+    // Held as uint32_t because the value is also a constant-buffer field:
+    // DebugViewData::mode below is this enum, and debug_view.hlsl switches on
+    // the same numbering. Do not renumber one without the other.
+    // ==========================================================================
+    enum class ViewportRenderMode : uint32_t {
+        Lit = 0,
+        Wireframe,
+        Albedo,
+        Normals,
+        Roughness,
+        Metallic,
+        Depth,
+
+        Count
+    };
+
+    // Labels for the viewport's mode selector, indexed by the enum. Kept beside
+    // the enum so a mode added there without a name here fails the static_assert
+    // rather than showing an empty row in the combo.
+    inline constexpr const char* kViewportRenderModeNames[] = {
+        "Lit",
+        "Wireframe",
+        "Albedo",
+        "Normals",
+        "Roughness",
+        "Metallic",
+        "Depth"
+    };
+    static_assert(std::size(kViewportRenderModeNames) == static_cast<size_t>(ViewportRenderMode::Count),
+                  "kViewportRenderModeNames is out of step with ViewportRenderMode");
+
+    // True for the modes DebugViewPass serves -- the ones that read a G-buffer
+    // channel and bypass the lighting resolve entirely.
+    //
+    // Wireframe is deliberately NOT one of them: it changes how the G-buffer is
+    // rasterised and then lets the ordinary deferred path resolve it.
+    inline constexpr bool isGBufferDebugMode(ViewportRenderMode mode) {
+        return mode >= ViewportRenderMode::Albedo && mode < ViewportRenderMode::Count;
+    }
+
+    inline constexpr bool isWireframeMode(ViewportRenderMode mode) {
+        return mode == ViewportRenderMode::Wireframe;
+    }
 
     // ==========================================
     // Register: b0 (Root Constants / Push Constants)
@@ -93,6 +155,33 @@ namespace renderer {
     };
 
     // ==========================================
+    // Register: b3 (shares the LightingData slot)
+    //
+    // Bound by DebugViewPass, which runs *instead of* the lighting resolve --
+    // so the two can never be bound by the same draw and reusing the slot costs
+    // no new root-signature entry. Same trick GridData plays with b1 below.
+    //
+    // Layout must stay byte-for-byte identical to cbuffer DebugViewData in
+    // src/shaders/debug_view.hlsl. The three rows below are 16 bytes each,
+    // which is what keeps HLSL's packing rules from splitting a field across
+    // one of them.
+    // ==========================================
+    struct alignas(256) DebugViewData {
+        uint32_t albedoTexIdx;      // rgb = albedo,   a = metallic
+        uint32_t normalTexIdx;      // rgb = normal,   a = roughness
+        uint32_t emissiveAoTexIdx;  // rgb = emissive, a = ambient occlusion
+        uint32_t depthTexIdx;       // R32_FLOAT view over the hardware depth buffer
+
+        uint32_t mode;              // a ViewportRenderMode
+        float    projZ;             // projection _33, for the depth linearisation
+        float    projW;             // projection _43
+        float    nearZ;
+
+        float    farZ;
+        float    _pad[3];
+    };
+
+    // ==========================================
     // EDITOR GRID
     //
     // Bound at b1 (the SceneDataCBV slot) by the grid pass. The grid shader does
@@ -155,6 +244,32 @@ namespace renderer {
         float height    = 0.0f;
         float opacity   = 1.0f;
     };
+
+    // ==========================================================================
+    // Recovers the near and far planes from a left-handed perspective matrix.
+    //
+    // XMMatrixPerspectiveFovLH writes
+    //
+    //     _33 =  f / (f - n)          _43 = -n * f / (f - n)
+    //
+    // and those two invert cleanly:
+    //
+    //     _43 / _33 = -n              =>  n = -_43 / _33
+    //     _33 (f - n) = f             =>  f =  n * _33 / (_33 - 1)
+    //
+    // which is why the debug view pass needs no camera object of its own -- the
+    // projection matrix it is already handed carries both planes. The guards
+    // cover an orthographic or otherwise degenerate matrix, where the algebra
+    // above divides by zero; the pass falls back to raw NDC depth there.
+    // ==========================================================================
+    inline void extractPerspectivePlanes(const DirectX::XMMATRIX& projection,
+                                         float& nearZ, float& farZ) {
+        const float p33 = DirectX::XMVectorGetZ(projection.r[2]);
+        const float p43 = DirectX::XMVectorGetZ(projection.r[3]);
+
+        nearZ = (p33 != 0.0f) ? (-p43 / p33) : 0.0f;
+        farZ  = (p33 != 1.0f) ? (nearZ * p33 / (p33 - 1.0f)) : 0.0f;
+    }
 
     // Packs authored settings plus this frame's camera into the GPU layout.
     //

@@ -63,6 +63,16 @@ namespace rhi {
         return desc;
     }
 
+    // Opaque, drawn as edges. See the note in renderState.h for why culling comes
+    // off with the fill: back-face culled wireframe hides the far half of every
+    // shape and stops reading as a wireframe at all.
+    RenderStateDesc RenderStateDesc::Wireframe() {
+        RenderStateDesc desc = Opaque();
+        desc.rasterizer.FillMode = D3D12_FILL_MODE_WIREFRAME;
+        desc.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        return desc;
+    }
+
     RenderStateDesc RenderStateDesc::NoDepth() {
         RenderStateDesc desc = Opaque();
         desc.depthStencil.DepthEnable = FALSE;

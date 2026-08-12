@@ -41,12 +41,12 @@ namespace editor {
     //
     // This class used to own a forward pass -- one RTV, a mesh PSO and a grid
     // PSO. It does not any more. It now owns a renderTargetManager and a
-    // renderGraph and runs EditorPipeline, which is the runtime's deferred
-    // pipeline composed of the runtime's passes, with the output redirected into
-    // the offscreen target instead of the swap chain. The editor viewport and the
-    // game therefore draw the same GBuffer, the same lighting, the same grid and
-    // the same voxels, because they are literally the same passes -- there is no
-    // second implementation left to drift.
+    // renderGraph and runs renderer::HybridPipeline -- the runtime's own
+    // deferred pipeline, constructed with OutputTarget::Offscreen so the image
+    // lands in the Viewport's target instead of the swap chain. The editor
+    // viewport and the game therefore draw the same GBuffer, the same lighting,
+    // the same grid and the same voxels, because they are literally the same
+    // object: not a second composition that matches, but the one composition.
     //
     // The one PSO still built here is the thumbnail cache's, which renders asset
     // previews into its own small targets. That is not the viewport and never was.
@@ -126,6 +126,12 @@ namespace editor {
         void setGridSettings(const renderer::GridSettings& settings) { gridSettings = settings; }
         const renderer::GridSettings& getGridSettings() const { return gridSettings; }
 
+        // What the viewport should draw. Republished by EditorApp from the
+        // Viewport panel's selector every frame, and handed to the graph through
+        // RenderContext::viewMode -- the passes decide what it means.
+        void setViewMode(renderer::ViewportRenderMode mode) { viewMode = mode; }
+        renderer::ViewportRenderMode getViewMode() const { return viewMode; }
+
         // The transient-target pool the voxel renderer's DX12 half allocates from.
         // Handed out for exactly that: SimulationEngine::initializeSvoRenderer()
         // needs it, and it must be the editor's, not the game's.
@@ -176,8 +182,9 @@ namespace editor {
         renderer::renderTargetManager rtManager;
         renderer::renderGraph frameGraph;
 
-        // EditorPipeline. Held by the interface so this header does not have to
-        // name the composition, which is the editor's business and changes with it.
+        // A HybridPipeline aimed at the offscreen target. Held by the interface
+        // so this header does not have to include the composition, which drags
+        // in every pass behind it.
         std::unique_ptr<renderer::iRenderPipeline> activePipeline;
 
         // Handed to the pipeline at build time and never dereferenced here. Null
@@ -204,6 +211,7 @@ namespace editor {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> thumbnailPso;
 
         renderer::GridSettings gridSettings;
+        renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Lit;
         DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX projMatrix = DirectX::XMMatrixIdentity();
 

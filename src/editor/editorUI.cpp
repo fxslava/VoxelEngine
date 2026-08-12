@@ -4,6 +4,7 @@
 #include "core/debugVariable.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
+#include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
 
@@ -74,19 +75,21 @@ namespace editor {
 
     void EditorUI::initialize(core::EngineContext* ctx,
                               EditorScene* editorScene,
+                              EditorUndo* undoHistory,
                               core::AssetManager* assetManager,
                               core::MaterialLibrary* materialLibrary,
                               ThumbnailCache* thumbnailCache,
                               const std::string& contentRoot) {
         context = ctx;
         scene   = editorScene;
+        undo    = undoHistory;
 
         installEditorFont();
         applyTheme();
 
         assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
-        sceneHierarchy.initialize(editorScene, assetManager, materialLibrary, ctx);
-        viewportPanel.initialize(editorScene);
+        sceneHierarchy.initialize(editorScene, undoHistory, assetManager, materialLibrary, ctx);
+        viewportPanel.initialize(editorScene, undoHistory);
     }
 
     // ==========================================================================
@@ -253,6 +256,56 @@ namespace editor {
         if (showStatistics)       drawStatistics();
         if (showViewportSettings) drawViewportSettings();
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
+
+        // Last, and that is load-bearing twice over. The Viewport's focus flag
+        // has to be this frame's for the manipulator's bare-letter bindings to
+        // be gated correctly, and ImGui's shortcut routing has to run after
+        // every window that might claim a route has been submitted -- otherwise
+        // a rename field that has not been drawn yet cannot take Ctrl+Z away
+        // from the scene.
+        routeShortcuts();
+    }
+
+    // ==========================================================================
+    // KEYBOARD
+    //
+    // The half of the table this type owns: the file commands, because it owns
+    // the dialogs; the manipulator modes, because it owns the Viewport panel;
+    // and the transport, because it owns the request flag EditorApp acts on.
+    //
+    // Everything else -- undo, delete, duplicate, framing the selection -- is
+    // left latched. Those need the document, the camera or the history, and none
+    // of the three belongs to the UI. EditorApp drains them in the same frame.
+    // ==========================================================================
+    void EditorUI::routeShortcuts() {
+        keyboard.poll(viewportPanel.state().focused,
+                      sceneHierarchy.isOutlinerFocused(),
+                      currentMode == EditorMode::Edit);
+
+        if (keyboard.consume(EditorAction::NewScene))    newScene();
+        if (keyboard.consume(EditorAction::OpenScene))   openScene();
+        if (keyboard.consume(EditorAction::SaveScene))   saveScene(/*forceDialog*/ false);
+        if (keyboard.consume(EditorAction::SaveSceneAs)) saveScene(/*forceDialog*/ true);
+
+#ifdef ENGINE_EDITOR
+        if (keyboard.consume(EditorAction::TogglePlay)) modeToggleRequested = true;
+
+        // The manipulator modes moved here out of ViewportPanel's toolbar,
+        // where they were three IsKeyPressed() calls with their own copy of the
+        // "not while flying, not while typing" gate. That gate is now stated once,
+        // in EditorShortcuts::poll(), and applies to every viewport-scoped binding
+        // rather than to the three that remembered it.
+        if (keyboard.consume(EditorAction::GizmoTranslate)) viewportPanel.setOperation(kGizmoTranslate);
+        if (keyboard.consume(EditorAction::GizmoRotate))    viewportPanel.setOperation(kGizmoRotate);
+        if (keyboard.consume(EditorAction::GizmoScale))     viewportPanel.setOperation(kGizmoScale);
+
+        if (keyboard.consume(EditorAction::ToggleGizmoSpace)) {
+            viewportPanel.setLocalSpace(!viewportPanel.isLocalSpace());
+        }
+        if (keyboard.consume(EditorAction::ToggleSnap)) {
+            viewportPanel.setSnapEnabled(!viewportPanel.snapEnabled());
+        }
+#endif
     }
 
     // ==========================================================================
@@ -339,19 +392,39 @@ namespace editor {
     void EditorUI::drawMenuBar() {
         if (!ImGui::BeginMenuBar()) return;
 
+        // Every shortcut hint comes out of the binding table rather than being
+        // typed here, so a rebinding cannot leave the menu advertising a key
+        // that no longer does anything.
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("New Scene",  "Ctrl+N")) newScene();
-            if (ImGui::MenuItem("Open Scene...", "Ctrl+O")) openScene();
-            if (ImGui::MenuItem("Save Scene", "Ctrl+S")) saveScene(/*forceDialog*/ false);
-            if (ImGui::MenuItem("Save Scene As...")) saveScene(/*forceDialog*/ true);
+            if (ImGui::MenuItem("New Scene", keyboard.labelFor(EditorAction::NewScene))) newScene();
+            if (ImGui::MenuItem("Open Scene...", keyboard.labelFor(EditorAction::OpenScene))) openScene();
+            if (ImGui::MenuItem("Save Scene", keyboard.labelFor(EditorAction::SaveScene))) saveScene(/*forceDialog*/ false);
+            if (ImGui::MenuItem("Save Scene As...", keyboard.labelFor(EditorAction::SaveSceneAs))) saveScene(/*forceDialog*/ true);
             ImGui::Separator();
             if (ImGui::MenuItem("Exit", "Alt+F4")) exitRequested = true;
             ImGui::EndMenu();
         }
 
         if (ImGui::BeginMenu("Edit")) {
-            ImGui::MenuItem("Undo", "Ctrl+Z", false, false);
-            ImGui::MenuItem("Redo", "Ctrl+Y", false, false);
+            // Named after what they would actually do -- "Undo Move Rock" rather
+            // than a bare "Undo" -- because the whole value of a history the user
+            // cannot see is being told what the next press will reach.
+            const bool editable = (currentMode == EditorMode::Edit);
+            const char* undoLabel = (undo && undo->undoName()) ? undo->undoName() : nullptr;
+            const char* redoLabel = (undo && undo->redoName()) ? undo->redoName() : nullptr;
+
+            const std::string undoText = undoLabel ? std::string("Undo ") + undoLabel : "Undo";
+            const std::string redoText = redoLabel ? std::string("Redo ") + redoLabel : "Redo";
+
+            if (ImGui::MenuItem(undoText.c_str(), keyboard.labelFor(EditorAction::Undo),
+                                false, editable && undo && undo->canUndo())) {
+                undo->undo();
+            }
+            if (ImGui::MenuItem(redoText.c_str(), keyboard.labelFor(EditorAction::Redo),
+                                false, editable && undo && undo->canRedo())) {
+                undo->redo();
+            }
+
             ImGui::Separator();
             ImGui::MenuItem("Preferences...", nullptr, false, false);
             ImGui::EndMenu();
@@ -483,6 +556,12 @@ namespace editor {
         }
 
         scene->clear();
+
+        // The history describes edits to entities that no longer exist. Keeping
+        // it would let one Ctrl+Z resurrect a component of a deleted document
+        // into an empty scene.
+        if (undo) undo->clear();
+
         LOG_INFO("[Editor] New scene.");
     }
 
@@ -500,6 +579,13 @@ namespace editor {
             "Scene files\0*.scene\0JSON\0*.json\0All files\0*.*\0");
 
         if (path.empty()) return;   // cancelled
+
+        // Cleared whether or not the load succeeds. fromJson() leaves the open
+        // document untouched on a parse failure, so the history would still be
+        // valid in that case -- but "did my undo survive that?" is not a
+        // question a user should have to ask, and a load is not an edit.
+        if (undo) undo->clear();
+
         scene->loadFromFile(path);
     }
 

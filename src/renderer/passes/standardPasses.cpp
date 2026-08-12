@@ -17,6 +17,16 @@ core::DebugVariable g_taaEnabled("r_taa", true, "Enable Temporal Anti-Aliasing")
 
 namespace renderer {
 
+    // The single place that decides whether TAA contributes to this frame.
+    //
+    // TAAPass::isEnabled() and the tonemap's choice of source texture have to
+    // agree exactly: the tonemap reads "TAA_History_<frame>" when TAA ran and
+    // "SceneColor" when it did not, and if the two predicates ever disagree it
+    // reads a history texture that nothing wrote this frame.
+    static bool taaRunsThisFrame(const RenderContext& ctx) {
+        return g_taaEnabled.asBool() && !isGBufferDebugMode(ctx.viewMode);
+    }
+
     // === COMPUTE TESSELLATION ===
     void ComputeTessellationPass::initialize(graphicsDevice* /*device*/, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
@@ -82,6 +92,10 @@ namespace renderer {
         );
 
         pointLightsSrv = device->getRegistry()->allocate();
+    }
+
+    bool LightingPass::isEnabled(const RenderContext& ctx) const {
+        return !isGBufferDebugMode(ctx.viewMode);
     }
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
@@ -212,6 +226,10 @@ namespace renderer {
             device->getDepthFormat(),           // Z-buffer format
             rhi::RenderStateDesc::Additive()    // [NEW] Our elegant additive preset!
         );
+    }
+
+    bool TransparentPass::isEnabled(const RenderContext& ctx) const {
+        return !isGBufferDebugMode(ctx.viewMode);
     }
 
     void TransparentPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
@@ -365,8 +383,8 @@ namespace renderer {
         );
     }
 
-    bool TAAPass::isEnabled() const {
-        return g_taaEnabled.asBool();
+    bool TAAPass::isEnabled(const RenderContext& ctx) const {
+        return taaRunsThisFrame(ctx);
     }
 
     // === OUTPUT PASS (TONEMAP + UI + PRESENT) ===
@@ -393,8 +411,8 @@ namespace renderer {
         graph.addPass<TonemapData>("Tonemap_Pass",
             [&](rgBuilder& builder, TonemapData& data) {
                 // If TAA is enabled — read its history. Otherwise — the raw light.
-                std::string srcName = g_taaEnabled.asBool() ? 
-                    "TAA_History_" + std::to_string(ctx.frameIndex) : 
+                std::string srcName = taaRunsThisFrame(ctx) ?
+                    "TAA_History_" + std::to_string(ctx.frameIndex) :
                     "SceneColor";
 
                 data.srcHDR = builder.getTexture(srcName);

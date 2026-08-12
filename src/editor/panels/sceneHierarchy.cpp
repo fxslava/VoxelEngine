@@ -3,6 +3,7 @@
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
 #include "core/engineContext.h"
+#include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/components.h"
@@ -25,6 +26,12 @@ namespace {
 
     constexpr float kRadToDeg = 57.2957795f;
     constexpr float kDegToRad = 0.01745329252f;
+
+    // Scale bounds for the Transform section. The lower one exists so the model
+    // matrix can never become singular; the upper one is a sanity rail, not a
+    // physical limit.
+    constexpr float kMinScale = 0.001f;
+    constexpr float kMaxScale = 1000.0f;
 
     // Reads the Content Browser's payload if one is being dropped. Returns an
     // empty string otherwise. The payload is a null-terminated URI, so it is
@@ -78,6 +85,12 @@ namespace editor {
     // OUTLINER
     // ==========================================================================
     void SceneHierarchy::drawOutliner(bool* open) {
+        // Cleared up front so a collapsed or closed outliner reports no focus
+        // rather than whatever it last reported: every early return below skips
+        // the assignment at the bottom, and a stale `true` would leave F and
+        // Escape live over a window that is not on screen.
+        outlinerFocused = false;
+
         if (!ImGui::Begin("World Outliner", open)) {
             ImGui::End();
             return;
@@ -100,8 +113,7 @@ namespace editor {
 
         ImGui::BeginDisabled(!scene->hasSelection());
         if (ImGui::Button("Duplicate")) {
-            const entt::entity copy = scene->duplicate(scene->selection());
-            if (copy != entt::null) scene->select(copy);
+            duplicateWithUndo(scene->selection());
         }
         ImGui::SameLine();
         if (ImGui::Button("Delete")) {
@@ -144,19 +156,22 @@ namespace editor {
             }
         }
 
-        if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Delete) && scene->hasSelection()) {
-            pendingDestroy = scene->selection();
-        }
-        if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_F) && scene->hasSelection()) {
-            focusRequested = true;
-        }
+        // Delete and F used to be tested right here, with their own copy of the
+        // "is this window focused" gate. They are entries in EditorShortcuts'
+        // table now -- Delete globally, F under the Scene scope, which covers
+        // this list as well as the Viewport -- so the answer to "what is bound
+        // to F?" is in one file and two panels cannot both claim a key.
+        //
+        // What this window still owns is whether it is the one being typed into,
+        // which is what the Scene scope is gated on.
+        outlinerFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 
         ImGui::End();
 
         // Destruction is deferred to here, past every ImGui call that named the
         // entity this frame.
         if (pendingDestroy != entt::null) {
-            scene->destroyEntity(pendingDestroy);
+            destroyWithUndo(pendingDestroy);
             pendingDestroy = entt::null;
         }
     }
@@ -172,7 +187,12 @@ namespace editor {
         if (!ImGui::BeginPopup("##addObject")) return;
 
         if (ImGui::MenuItem("Empty")) {
-            scene->select(scene->createEmpty("Empty", { 0.0f, 0.0f, 0.0f }));
+            const entt::entity created = scene->createEmpty("Empty", { 0.0f, 0.0f, 0.0f });
+            scene->select(created);
+
+            // After the entity exists, never before: the record is a
+            // serialisation of the live entity, so there has to be one.
+            if (undo) undo->recordCreate(created, "Create Empty");
         }
 
         ImGui::Separator();
@@ -188,7 +208,14 @@ namespace editor {
             // At the origin like every other Add: the Content Browser places at
             // the camera pivot because a double-click there is aimed at the view,
             // while this menu is aimed at the scene.
-            scene->select(scene->instantiateRock("Rock", { 0.0f, 0.0f, 0.0f }));
+            const entt::entity created = scene->instantiateRock("Rock", { 0.0f, 0.0f, 0.0f });
+            scene->select(created);
+
+            // Undoing this destroys the entity, and EditorVoxelWorld::syncRocks()
+            // sees a rock it had stamped disappear from the registry and clears
+            // its footprint out of the density field on the same frame. The
+            // history never touches the voxel world itself -- see iEditorCommand.h.
+            if (undo) undo->recordCreate(created, "Create Rock");
         }
         ImGui::EndDisabled();
 
@@ -219,9 +246,20 @@ namespace editor {
             // IsItemDeactivatedAfterEdit() is false on that path.
             if (committed || ImGui::IsItemDeactivatedAfterEdit()) {
                 if (renameBuffer[0] != '\0') {
-                    scene->registry().emplace_or_replace<core::NameComponent>(
-                        entity, core::NameComponent{ renameBuffer });
+                    entt::registry& world = scene->registry();
+
+                    // Captured before the write, and recorded as a finished edit
+                    // rather than a tracked interaction: the field's press and
+                    // release bracket the *typing*, and one rename is one entry
+                    // however many keystrokes went into it.
+                    const auto* existing = world.try_get<core::NameComponent>(entity);
+                    const core::NameComponent before = existing ? *existing : core::NameComponent{};
+                    const core::NameComponent after{ renameBuffer };
+
+                    world.emplace_or_replace<core::NameComponent>(entity, after);
                     scene->markDirty();
+
+                    if (undo) undo->recordChange(entity, before, after, "Rename");
                 }
                 renaming = entt::null;
             } else if (ImGui::IsItemDeactivated()) {
@@ -284,8 +322,7 @@ namespace editor {
         }
 
         if (ImGui::MenuItem("Duplicate")) {
-            const entt::entity copy = scene->duplicate(entity);
-            if (copy != entt::null) scene->select(copy);
+            duplicateWithUndo(entity);
         }
 
         if (ImGui::MenuItem("Focus", "F")) {
@@ -307,7 +344,40 @@ namespace editor {
 
         const entt::entity entity = scene->instantiateMesh(uri, nameFromUri(uri), { 0.0f, 0.0f, 0.0f });
         scene->select(entity);
+
+        if (undo) undo->recordCreate(entity, "Place Asset");
         return true;
+    }
+
+    // ==========================================================================
+    // THE TWO EDITS THAT ARE NOT COMPONENT VALUES
+    //
+    // Creating and destroying an entity cannot go through ComponentEditScope --
+    // there is no component to bracket and no widget to watch. They go through
+    // EntityLifetimeCommand instead, which records the entity the way a save
+    // would, UUID included, so an undone delete comes back as the *same* object
+    // to the voxel world and to every later command in the history.
+    //
+    // Both are methods rather than inline code at each call site because the
+    // ordering is easy to get wrong in one direction only: the record has to be
+    // taken while the entity still exists.
+    // ==========================================================================
+    void SceneHierarchy::destroyWithUndo(entt::entity entity) {
+        if (!scene || !scene->registry().valid(entity)) return;
+
+        if (undo) undo->recordDestroy(entity, "Delete");
+        scene->destroyEntity(entity);
+    }
+
+    entt::entity SceneHierarchy::duplicateWithUndo(entt::entity entity) {
+        if (!scene) return entt::null;
+
+        const entt::entity copy = scene->duplicate(entity);
+        if (copy == entt::null) return entt::null;
+
+        scene->select(copy);
+        if (undo) undo->recordCreate(copy, "Duplicate");
+        return copy;
     }
 
     bool SceneHierarchy::consumeFocusRequest() {
@@ -358,8 +428,16 @@ namespace editor {
 
         if (!ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) return;
 
+        // Opened before the first widget runs, so the value it captures is the
+        // one this frame's drag will have started from. track() after each
+        // widget reads that widget's grab and release; the entry only reaches
+        // the history on the release, so a drag across sixty frames is one
+        // Ctrl+Z rather than sixty.
+        auto edit = undo->trackComponent(entity, *tf, "Transform");
+
         bool edited = false;
         edited |= ImGui::DragFloat3("Position", &tf->position.x, 0.05f, 0.0f, 0.0f, "%.3f");
+        edit.track();
 
         // Rotation is stored in radians and shown in degrees, because that is
         // what an artist types. The conversion is done here rather than in the
@@ -372,14 +450,31 @@ namespace editor {
             tf->rotation = { degrees.x * kDegToRad, degrees.y * kDegToRad, degrees.z * kDegToRad };
             edited = true;
         }
+        edit.track();
 
-        edited |= ImGui::DragFloat3("Scale", &tf->scale.x, 0.01f, 0.0f, 0.0f, "%.3f");
+        // Position and rotation above are deliberately unbounded -- a scene is
+        // world-sized and an angle wraps -- but scale is not. A zero on any axis
+        // makes the model matrix singular, which is exactly the case
+        // XMMatrixDecompose refuses in ViewportPanel::drawGizmo(): the gizmo then
+        // silently stops responding, with nothing on screen to say why. Clamping
+        // to a lower bound is what stops the inspector expressing a transform the
+        // manipulator cannot read back.
+        edited |= ImGui::DragFloat3("Scale", &tf->scale.x, 0.01f,
+                                    kMinScale, kMaxScale, "%.3f",
+                                    ImGuiSliderFlags_AlwaysClamp);
+        edit.track();
 
         if (ImGui::Button("Reset", ImVec2(-1.0f, 0.0f))) {
             tf->position = { 0.0f, 0.0f, 0.0f };
             tf->rotation = { 0.0f, 0.0f, 0.0f };
             tf->scale    = { 1.0f, 1.0f, 1.0f };
             edited = true;
+
+            // A button has no grab and release for track() to bracket, so the
+            // edit is recorded outright. It is a single discrete change, which
+            // is what commitNow() is for.
+            tf->currentMatrix = tf->getMatrix();
+            edit.commitNow();
         }
 
         if (edited) {
@@ -431,37 +526,87 @@ namespace editor {
 
         if (!ImGui::CollapsingHeader("Voxel Rock", ImGuiTreeNodeFlags_DefaultOpen)) return;
 
+        // See drawTransformSection() for what this bracketing does. It matters
+        // more here than anywhere else in the inspector: every one of these
+        // sliders re-stamps the rock into the density field on the frame it
+        // moves, so an ungrouped drag would leave the history holding a hundred
+        // entries, each of which would re-dispatch a CUDA kernel when walked
+        // back.
+        auto edit = undo->trackComponent(entity, *rock, "Rock Shape");
+
         bool edited = false;
+
+        // ----------------------------------------------------------------------
+        // EVERY WIDGET BELOW IS A BOUNDED SLIDER, IN WORLD UNITS
+        //
+        // Radius used to be a DragFloat, which is why it read as "a slider with
+        // no handle": a drag field has no grab to show, it is a number you scrub.
+        // It is a Slider now, with kRockRadiusMin/Max as its range, so the handle
+        // says at a glance where in the usable range the rock sits.
+        //
+        // AlwaysClamp on all of them is load-bearing rather than defensive. These
+        // values leave the panel and become a dispatch footprint:
+        // rockWorldBounds() derives the affected chunk box from radius,
+        // ridgeAmplitude and warpStrength together, and a Ctrl+click typing a
+        // radius of 10000 asks the modifier to rewrite the entire page pool. The
+        // range is the contract, so the widget enforces it rather than trusting
+        // the field.
+        //
+        // Radius is logarithmic because the useful range spans three orders of
+        // magnitude -- a pebble and a cliff face are both rocks -- and a linear
+        // grab would put everything under a metre in the first two pixels.
+        // ----------------------------------------------------------------------
+        constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
 
         // Radius is in metres before core::transform::scale, which the Transform
         // section above owns. Both reach the same kernel; keeping them apart is
         // what lets a rock be stretched into a ridge without its noise stretching
         // with it.
-        edited |= ImGui::DragFloat("Radius", &rock->radius, 0.1f, 0.1f, 200.0f, "%.2f m");
-        edited |= ImGui::SliderFloat("Ridge Amplitude", &rock->ridgeAmplitude, 0.0f, 1.0f);
-        edited |= ImGui::SliderFloat("Noise Frequency", &rock->noiseFrequency, 0.01f, 3.0f,
-                                     "%.3f cyc/m");
-        edited |= ImGui::SliderFloat("Warp Strength", &rock->warpStrength, 0.0f, 10.0f, "%.2f m");
+        edited |= ImGui::SliderFloat("Radius", &rock->radius,
+                                     core::kRockRadiusMin, core::kRockRadiusMax, "%.2f m",
+                                     kClamp | ImGuiSliderFlags_Logarithmic);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Base sphere radius in metres, before the entity's scale.");
+        }
+
+        edited |= ImGui::SliderFloat("Ridge Amplitude", &rock->ridgeAmplitude,
+                                     core::kRockRidgeMin, core::kRockRidgeMax, "%.2f x radius", kClamp);
+        edit.track();
+        edited |= ImGui::SliderFloat("Noise Frequency", &rock->noiseFrequency,
+                                     core::kRockFrequencyMin, core::kRockFrequencyMax, "%.3f cyc/m", kClamp);
+        edit.track();
+        edited |= ImGui::SliderFloat("Warp Strength", &rock->warpStrength,
+                                     core::kRockWarpMin, core::kRockWarpMax, "%.2f m", kClamp);
+        edit.track();
 
         int octaves = static_cast<int>(rock->octaves);
-        if (ImGui::SliderInt("Octaves", &octaves, 1, 8)) {
+        if (ImGui::SliderInt("Octaves", &octaves,
+                             core::kRockOctavesMin, core::kRockOctavesMax, "%d", kClamp)) {
             rock->octaves = static_cast<uint32_t>(octaves);
             edited = true;
         }
+        edit.track();
 
-        edited |= ImGui::SliderFloat("Blend Radius", &rock->blendRadius, 0.0f, 8.0f, "%.2f m");
-        if (rock->blendRadius > 0.0f && ImGui::IsItemHovered()) {
+        edited |= ImGui::SliderFloat("Blend Radius", &rock->blendRadius,
+                                     core::kRockBlendMin, core::kRockBlendMax, "%.2f m", kClamp);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Smooth-union distance into the surface underneath.\n"
                               "0 leaves a hard crease where the two meet.");
         }
 
         ImGui::Separator();
 
+        // InputInt commits on Enter or on losing focus, and ImGui reports that
+        // through the same IsItemDeactivatedAfterEdit() a slider release does --
+        // so it needs no special handling here, only the same track().
         int seed = static_cast<int>(rock->seed);
         if (ImGui::InputInt("Seed", &seed)) {
             rock->seed = static_cast<uint32_t>(seed < 0 ? 0 : seed);
             edited = true;
         }
+        edit.track();
 
         if (ImGui::Button("Randomise", ImVec2(-1.0f, 0.0f))) {
             // Numerical Recipes' LCG. Any full-period generator would do; what
@@ -469,6 +614,7 @@ namespace editor {
             // seeds, which the noise hash would turn into similar rocks.
             rock->seed = rock->seed * 1664525u + 1013904223u;
             edited = true;
+            edit.commitNow();
         }
 
         // The reach, spelled out. It is the number that decides how many chunks
@@ -600,6 +746,24 @@ namespace editor {
 
         ImGui::Spacing();
 
+        // ----------------------------------------------------------------------
+        // UNDO COVERS THE INLINE CASE AND DELIBERATELY NOT THE SHARED ONE
+        //
+        // When this entity owns its material, the widgets below edit its
+        // MaterialAssetComponent and an undo is a component value like any
+        // other. When it references a .mat, they edit the library's cached copy
+        // of a *file* -- shared with every other entity naming that URI, and
+        // saved through its own button. Reverting that from the scene's history
+        // would silently move objects the user has not selected, and would
+        // disagree with a .mat on disk that was never written.
+        //
+        // Editing a shared material is therefore outside this history, which is
+        // the same line the dirty flag below already draws.
+        // ----------------------------------------------------------------------
+        const bool trackUndo = !referencesAsset;
+        auto edit = undo->trackComponent(entity, *component, "Material");
+        const auto trackIfInline = [&]() { if (trackUndo) edit.track(); };
+
         // --- maps -------------------------------------------------------------
         ImGui::TextDisabled("Maps");
 
@@ -618,9 +782,13 @@ namespace editor {
         ImGui::TextDisabled("Factors");
 
         edited |= ImGui::ColorEdit4("Base colour", &material->baseColor.x);
+        trackIfInline();
         edited |= ImGui::ColorEdit3("Emissive", &material->emissive.x);
+        trackIfInline();
         edited |= ImGui::SliderFloat("Roughness", &material->roughness, 0.0f, 1.0f, "%.2f");
+        trackIfInline();
         edited |= ImGui::SliderFloat("Metallic",  &material->metallic,  0.0f, 1.0f, "%.2f");
+        trackIfInline();
 
         if (edited) {
             // Only an inline edit dirties the scene: a change to a shared asset
@@ -683,26 +851,40 @@ namespace editor {
 
         if (!body) {
             if (ImGui::Button("Add Rigid Body", ImVec2(-1.0f, 0.0f))) {
-                world.emplace<core::RigidBodyComponent>(entity, core::RigidBodyComponent{});
+                const core::RigidBodyComponent added{};
+                world.emplace<core::RigidBodyComponent>(entity, added);
                 scene->markDirty();
+
+                // The mirror of Remove below, and the same command class with
+                // the sense flipped -- so undo takes the body away again and
+                // redo puts it back, rather than both adding it.
+                if (undo) undo->recordAddition<core::RigidBodyComponent>(entity, added, "Add Rigid Body");
             }
             return;
         }
 
         if (!ImGui::CollapsingHeader("Rigid Body", ImGuiTreeNodeFlags_DefaultOpen)) return;
 
+        auto edit = undo->trackComponent(entity, *body, "Rigid Body");
         bool edited = false;
 
+        // A combo and a checkbox change on the click that closes them, with no
+        // drag in between -- but ImGui still reports the activate/deactivate
+        // pair, so track() covers them exactly as it covers a slider. There is
+        // no third case to remember.
         const char* shapeNames[] = { "Box", "Sphere", "Capsule" };
         int shape = static_cast<int>(body->shape);
         if (ImGui::Combo("Shape", &shape, shapeNames, IM_ARRAYSIZE(shapeNames))) {
             body->shape = static_cast<core::ColliderShape>(shape);
             edited = true;
         }
+        edit.track();
 
         edited |= ImGui::Checkbox("Static", &body->isStatic);
+        edit.track();
         ImGui::SameLine();
         edited |= ImGui::Checkbox("Fit to mesh", &body->autoFitCollider);
+        edit.track();
 
         // The manual extents are meaningless while the collider is derived from
         // the mesh AABB, so they are disabled rather than hidden -- keeping them
@@ -711,31 +893,51 @@ namespace editor {
         switch (body->shape) {
         case core::ColliderShape::Box:
             edited |= ImGui::DragFloat3("Half extents", &body->halfExtents.x, 0.01f, 0.001f, 1000.0f, "%.3f");
+            edit.track();
             break;
         case core::ColliderShape::Sphere:
             edited |= ImGui::DragFloat("Radius", &body->radius, 0.01f, 0.001f, 1000.0f, "%.3f");
+            edit.track();
             break;
         case core::ColliderShape::Capsule:
             edited |= ImGui::DragFloat("Radius", &body->radius, 0.01f, 0.001f, 1000.0f, "%.3f");
+            edit.track();
             edited |= ImGui::DragFloat("Half height", &body->halfHeight, 0.01f, 0.001f, 1000.0f, "%.3f");
+            edit.track();
             break;
         }
         ImGui::EndDisabled();
 
         ImGui::BeginDisabled(body->isStatic);
         edited |= ImGui::DragFloat("Mass", &body->mass, 0.1f, 0.0f, 100000.0f, "%.2f kg");
+        edit.track();
         if (body->mass <= 0.0f) {
             ImGui::SameLine();
             ImGui::TextDisabled("(from volume)");
         }
         edited |= ImGui::DragFloat("Gravity factor", &body->gravityFactor, 0.01f, -4.0f, 4.0f, "%.2f");
+        edit.track();
         ImGui::EndDisabled();
 
         edited |= ImGui::SliderFloat("Friction", &body->friction, 0.0f, 1.0f, "%.2f");
+        edit.track();
         edited |= ImGui::SliderFloat("Restitution", &body->restitution, 0.0f, 1.0f, "%.2f");
+        edit.track();
 
         ImGui::Spacing();
         if (ImGui::Button("Remove Rigid Body", ImVec2(-1.0f, 0.0f))) {
+            // A presence command, not a value one, and the difference is visible
+            // the moment anyone presses Ctrl+Y. ComponentValueCommand::apply() is
+            // an emplace_or_replace, so recording this as a value edit would give
+            // it an undo that correctly puts the body back and a redo that puts
+            // it back a second time instead of removing it.
+            //
+            // Recorded before the removal, because the record carries the
+            // component's value and there is nothing to copy afterwards.
+            if (undo) {
+                undo->recordRemoval<core::RigidBodyComponent>(entity, *body, "Remove Rigid Body");
+            }
+
             world.remove<core::RigidBodyComponent>(entity);
             edited = true;
         }

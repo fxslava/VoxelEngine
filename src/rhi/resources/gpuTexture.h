@@ -40,11 +40,15 @@ namespace rhi {
             bool createShared = false
         );
 
+        /// `bindlessReg` is optional: pass one only for a depth buffer that will
+        /// also be *sampled*, and it gains an SRV over the depth half. The
+        /// resource is allocated typeless either way -- see gpuTexture.cpp.
         bool createDepthWithViews(
             ID3D12Device* device,
             D3D12MA::Allocator* allocator,
             poolDescriptorAllocator* dsvAllocator,
-            uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format
+            uint32_t texWidth, uint32_t texHeight, DXGI_FORMAT format,
+            bindlessRegistry* bindlessReg = nullptr
         );
 
         bool createTexture2DWithViews(

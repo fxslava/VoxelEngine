@@ -1,5 +1,6 @@
 #pragma once
 #include "core/renderContracts.h"
+#include "editor/input/editorShortcuts.h"
 #include "editor/panels/assetBrowser.h"
 #include "editor/panels/sceneHierarchy.h"
 #include "editor/panels/viewportPanel.h"
@@ -14,6 +15,7 @@ namespace core { struct EngineContext; class AssetManager; class MaterialLibrary
 namespace editor {
 
     class EditorScene;
+    class EditorUndo;
     class ThumbnailCache;
 
     // What the editor is doing with time. EDIT is the authoring state: nothing
@@ -44,6 +46,7 @@ namespace editor {
     public:
         void initialize(core::EngineContext* ctx,
                         EditorScene* editorScene,
+                        EditorUndo* undoHistory,
                         core::AssetManager* assetManager,
                         core::MaterialLibrary* materialLibrary,
                         ThumbnailCache* thumbnailCache,
@@ -90,6 +93,15 @@ namespace editor {
 
         bool wantsExit() const { return exitRequested; }
 
+        // --- keyboard ----------------------------------------------------------
+        //
+        // The table is polled at the end of render(), once the panels have been
+        // submitted and their focus is this frame's. Actions this type owns --
+        // the file commands, the manipulator modes, the transport -- are handled
+        // there and then; the rest are left latched for EditorApp, which owns the
+        // camera, the document and the undo history.
+        EditorShortcuts& shortcuts() { return keyboard; }
+
     private:
         void applyTheme();
         void drawDockHost();
@@ -109,12 +121,23 @@ namespace editor {
         void openScene();
         void saveScene(bool forceDialog);
 
+        /// Polls the shortcut table and acts on the actions this type owns.
+        void routeShortcuts();
+
         core::EngineContext* context = nullptr;
         EditorScene* scene = nullptr;
+
+        // The history, so the Edit menu can name what Ctrl+Z would undo and grey
+        // itself out when there is nothing. Owned by EditorApp -- it has to
+        // outlive a Play session, and it is cleared from the same place the
+        // document is replaced.
+        EditorUndo* undo = nullptr;
 
         AssetBrowser   assetBrowser;
         SceneHierarchy sceneHierarchy;
         ViewportPanel  viewportPanel;
+
+        EditorShortcuts keyboard;
 
         renderer::GridSettings grid;
 

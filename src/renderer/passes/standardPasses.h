@@ -25,6 +25,10 @@ namespace renderer {
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override { pso.Reset(); }
+
+        /// Off for the G-buffer debug modes: DebugViewPass writes SceneColor in
+        /// those, and running both would just have one overwrite the other.
+        bool isEnabled(const RenderContext& ctx) const override;
     };
 
     class TransparentPass : public iRenderPass {
@@ -37,6 +41,11 @@ namespace renderer {
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override { pso.Reset(); }
+
+        /// Off for the G-buffer debug modes, for the same reason GridPass is:
+        /// additive particles blended into a buffer that holds raw normals or
+        /// roughness would corrupt the channel being inspected.
+        bool isEnabled(const RenderContext& ctx) const override;
     };
 
     class TAAPass : public iRenderPass {
@@ -48,7 +57,11 @@ namespace renderer {
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override {}
-        bool isEnabled() const override;
+
+        /// Off for the G-buffer debug modes as well as when the user disables
+        /// it. Those modes want the raw channel, and resolving one against a
+        /// history accumulated from lit frames would smear it.
+        bool isEnabled(const RenderContext& ctx) const override;
     };
 
     // Where the tonemapped image ends up, and therefore what has to happen to it

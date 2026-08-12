@@ -8,12 +8,20 @@ namespace rhi {
          depthBuffer.destroy();
 
          // [NEW] Use the new method that creates and stores the DSV inside the texture itself
+         //
+         // The registry goes in too, so the buffer carries an SRV as well as its
+         // DSV: the debug view pass samples it to visualise depth, and this is
+         // the only depth buffer either pipeline has -- the editor resizes this
+         // very texture through setRenderResolution() rather than owning one of
+         // its own. destroy() above releases the previous SRV, so recreating it
+         // on every resize does not leak descriptors.
          if (!depthBuffer.createDepthWithViews(
              d3dDevice.Get(),
              allocator.Get(),
              &dsvHeap, // Pass the heap; the texture takes its descriptor from it
-             settings.renderWidth, settings.renderHeight, DXGI_FORMAT_D32_FLOAT)) {
-             
+             settings.renderWidth, settings.renderHeight, DXGI_FORMAT_D32_FLOAT,
+             &globalRegistry)) {
+
              throw std::runtime_error("Failed to create depth texture.");
          }
          depthBuffer.setName("Main_DepthStencil_Texture");

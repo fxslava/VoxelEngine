@@ -25,6 +25,21 @@ set(EDITOR_SOURCES
     fileDialog.h        fileDialog.cpp
     thumbnailCache.h    thumbnailCache.cpp
 
+    # Undo/redo. The Command pattern, one edit per object: iEditorCommand is the
+    # contract, editorCommands the concrete edits, commandHistory the two stacks,
+    # and editorUndo the face the panels see -- it is the only one of the four
+    # that knows Dear ImGui exists, because grouping a dragged slider into one
+    # entry is the only part of this that depends on the UI's input model.
+    commands/iEditorCommand.h
+    commands/editorCommands.h   commands/editorCommands.cpp
+    commands/commandHistory.h   commands/commandHistory.cpp
+    commands/editorUndo.h       commands/editorUndo.cpp
+
+    # Keyboard routing. One table of chord -> action, polled once a frame, so
+    # precedence between panels is decided in a single place rather than by
+    # whichever panel happens to test a key first.
+    input/editorShortcuts.h     input/editorShortcuts.cpp
+
     # Panels. Each owns one dock window and the state behind it; EditorUI hosts
     # them and decides the layout, so a panel never has to know about another.
     panels/assetBrowser.h    panels/assetBrowser.cpp

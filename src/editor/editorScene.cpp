@@ -9,6 +9,7 @@
 #include "scene/uuid.h"
 
 #include <filesystem>
+#include <vector>
 
 using namespace DirectX;
 
@@ -247,11 +248,11 @@ namespace editor {
         return false;
     }
 
-    void EditorScene::requestReferencedAssets() {
-        if (!assets) return;
+    void EditorScene::refreshAssetsFor(entt::entity entity) {
+        if (!assets || !world.valid(entity)) return;
 
-        for (const entt::entity entity : world.view<core::MeshAssetComponent>()) {
-            const auto& authored = world.get<core::MeshAssetComponent>(entity);
+        if (const auto* meshAsset = world.try_get<core::MeshAssetComponent>(entity)) {
+            const core::MeshAssetComponent authored = *meshAsset;
 
             if (!authored.meshUri.empty()) {
                 assets->loadMeshAsync(authored.meshUri);
@@ -286,13 +287,29 @@ namespace editor {
             }
         }
 
-        // Separate from the loop above because a material does not require a
-        // mesh: a light or a decal may carry one, and an entity that does should
-        // still have its maps streamed in.
+        // Tested separately from the mesh above because a material does not
+        // require one: a light or a decal may carry a material, and an entity
+        // that does should still have its maps streamed in.
         if (materials) {
-            for (const entt::entity entity : world.view<core::MaterialAssetComponent>()) {
-                materials->requestTextures(world.get<core::MaterialAssetComponent>(entity));
+            if (const auto* material = world.try_get<core::MaterialAssetComponent>(entity)) {
+                materials->requestTextures(*material);
             }
+        }
+    }
+
+    void EditorScene::requestReferencedAssets() {
+        if (!assets) return;
+
+        // The entity list is taken first rather than walked in place:
+        // refreshAssetsFor() emplaces components, and adding to a storage that a
+        // view is iterating is what invalidates the iterator underneath it.
+        std::vector<entt::entity> entities;
+        for (const entt::entity entity : world.view<entt::entity>()) {
+            entities.push_back(entity);
+        }
+
+        for (const entt::entity entity : entities) {
+            refreshAssetsFor(entity);
         }
     }
 

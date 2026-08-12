@@ -47,11 +47,41 @@ namespace renderer {
 
         bindlessPSO = pManager->getGraphicsPSO(
             "BindlessGeometryPSO",
-            vsDescBindless,       
-            psDesc,               
-            {},                   
+            vsDescBindless,
+            psDesc,
+            {},
             rtvFormats,
             device->getDepthFormat()
+        );
+
+        // === WIREFRAME VARIANTS ===
+        //
+        // Identical in every respect but the rasteriser state -- same shaders,
+        // same input layout, same G-buffer formats -- so the wireframe is
+        // written into the G-buffer exactly as the solid geometry would be and
+        // the deferred resolve downstream needs to know nothing about it. That
+        // is what makes the wireframe come out lit rather than as flat lines.
+        //
+        // The names are what key the PSO cache, so they have to differ from the
+        // solid pair above or the cache would hand back the solid pipeline.
+        classicWireframePSO = pManager->getGraphicsPSO(
+            "ClassicGeometryWireframePSO",
+            vsDescIA,
+            psDesc,
+            inputElementDescs,
+            rtvFormats,
+            device->getDepthFormat(),
+            rhi::RenderStateDesc::Wireframe()
+        );
+
+        bindlessWireframePSO = pManager->getGraphicsPSO(
+            "BindlessGeometryWireframePSO",
+            vsDescBindless,
+            psDesc,
+            {},
+            rtvFormats,
+            device->getDepthFormat(),
+            rhi::RenderStateDesc::Wireframe()
         );
     }
 
@@ -86,7 +116,17 @@ namespace renderer {
                 builder.writeRenderTarget(data.worldPos);
                 builder.writeRenderTarget(data.velocity);
 
-                data.depth = builder.importResource("MainDepth", ctx.device->getDepthTexture(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                // Imported at the state the resource says it is in, not at a
+                // hardcoded DEPTH_WRITE. The depth buffer does not always end a
+                // frame writable any more: DebugViewPass samples it for the
+                // Depth view mode, which leaves it in PIXEL_SHADER_RESOURCE. An
+                // import that insisted on DEPTH_WRITE would record no barrier
+                // the next frame -- the graph would believe it was already
+                // there -- and the DSV would be bound over a resource still in
+                // the read state. Same reasoning as the back buffer's import in
+                // OutputPass.
+                data.depth = builder.importResource("MainDepth", ctx.device->getDepthTexture(),
+                                                    ctx.device->getDepthTexture()->getState());
                 builder.writeDepthStencil(data.depth, true);
                 
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
@@ -148,8 +188,14 @@ namespace renderer {
                 jitteredProj.r[2].m128_f32[0] += jitter.x; 
                 jitteredProj.r[2].m128_f32[1] += jitter.y;
 
+                // Which of the two rasteriser states this frame draws with. The
+                // choice is per frame, not per draw: every G-buffer pass reads
+                // the same ctx.viewMode, so the wireframe is all-or-nothing
+                // across the scene the way a view mode should be.
+                const bool wireframe = isWireframeMode(ctx.viewMode);
+
                 // --- CLASSIC IA ---
-                cmdList.setPipelineState(classicPSO.Get());
+                cmdList.setPipelineState(wireframe ? classicWireframePSO.Get() : classicPSO.Get());
                 for (auto entity : view) {
                     auto& mesh = view.get<core::MeshComponent>(entity);
                     if (mesh.pipeline != core::RenderPipeline::ClassicIA) continue;
@@ -183,7 +229,7 @@ namespace renderer {
                 }
 
                 // --- BINDLESS TESSELLATION ---
-                cmdList.setPipelineState(bindlessPSO.Get());
+                cmdList.setPipelineState(wireframe ? bindlessWireframePSO.Get() : bindlessPSO.Get());
                 for (auto entity : view) {
                     auto& mesh = view.get<core::MeshComponent>(entity);
                     if (mesh.pipeline != core::RenderPipeline::BindlessTessellation) continue;
@@ -217,5 +263,7 @@ namespace renderer {
     void GeometryPass::destroy() {
         classicPSO.Reset();
         bindlessPSO.Reset();
+        classicWireframePSO.Reset();
+        bindlessWireframePSO.Reset();
     }
 }

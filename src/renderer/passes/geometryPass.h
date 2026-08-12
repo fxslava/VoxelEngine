@@ -8,6 +8,14 @@ namespace renderer {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> classicPSO;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> bindlessPSO;
+
+        // The same two pipelines with FillMode WIREFRAME. Built up front rather
+        // than on first use: creating a PSO stalls, and the first frame after
+        // the user picks Wireframe is exactly the frame that must not hitch.
+        // They cost two objects in the cache and nothing at all if unused.
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> classicWireframePSO;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> bindlessWireframePSO;
+
         ID3D12RootSignature* rootSignature = nullptr;
 
     public:

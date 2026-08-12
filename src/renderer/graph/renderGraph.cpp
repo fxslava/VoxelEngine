@@ -7,8 +7,7 @@ namespace renderer {
 
     renderGraph::renderGraph() : builder(this), context(this) {}
 
-    void renderGraph::initialize(graphicsDevice* dev, renderTargetManager* manager) {
-        device = dev;
+    void renderGraph::initialize(renderTargetManager* manager) {
         rtManager = manager;
     }
 
@@ -108,7 +107,7 @@ namespace renderer {
 	}
 
     void renderGraph::compile() {
-        if (!device || !rtManager) throw std::runtime_error("RenderGraph not fully initialized");
+        if (!rtManager) throw std::runtime_error("RenderGraph not fully initialized");
 
        for (auto& res : resources) {
             if (!res.isImported && res.physicalResource == nullptr) {

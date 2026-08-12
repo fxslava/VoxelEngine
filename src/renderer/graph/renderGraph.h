@@ -39,7 +39,11 @@ namespace renderer {
 
     class renderGraph {
     private:
-        graphicsDevice* device = nullptr;
+        // The graph never touched the graphicsDevice it used to be handed -- the
+        // pointer was only ever null-checked. Passes reach the device through
+        // RenderContext, which is where per-frame state belongs; dropping it here
+        // is what lets the graph be driven headlessly, with no window and no swap
+        // chain, by the descriptor-lifetime tests.
         renderTargetManager* rtManager = nullptr;
 
         std::vector<std::unique_ptr<rgPassBase>> passes;
@@ -113,7 +117,7 @@ namespace renderer {
     public:
         renderGraph();
         
-        void initialize(graphicsDevice* dev, renderTargetManager* manager);
+        void initialize(renderTargetManager* manager);
 
         template<typename PassData, typename SetupLambda, typename ExecuteLambda>
         void addPass(const std::string& name, SetupLambda setupFn, ExecuteLambda executeFn) {

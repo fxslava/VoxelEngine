@@ -26,7 +26,7 @@ namespace renderer {
 
         virtual void addToGraph(renderGraph& graph, const RenderContext& ctx) {
             for (auto& pass : passes) {
-                if (pass->isEnabled()) { 
+                if (pass->isEnabled(ctx)) {
                     pass->addToGraph(graph, ctx);
                 }
             }

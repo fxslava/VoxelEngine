@@ -212,6 +212,7 @@ set(SOURCE_RENDERER_PASSES
     src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
     src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
     src/renderer/passes/gridPass.h src/renderer/passes/gridPass.cpp
+    src/renderer/passes/debugViewPass.h src/renderer/passes/debugViewPass.cpp
 )
 
 set(SOURCE_RENDERER_CORE
@@ -270,6 +271,7 @@ set(TEST_REFERENCE
 set(TEST_SUPPORT
     tests/support/test_utils.h
     tests/support/mc_test_scene.h
+    tests/support/headless_gpu.h
 )
 
 set(TEST_SUITES
@@ -283,7 +285,27 @@ set(TEST_SUITES
     tests/suites/test_rock_modifier.cpp
     tests/suites/test_rock_kernel.cpp
     tests/suites/test_editor_rock_world.cpp
+    tests/suites/test_editor_undo.cpp
+    tests/suites/test_viewport_resize.cpp
     tests/suites/test_benchmarks.cpp
+)
+
+# Editor translation units the test executable compiles into itself.
+#
+# There is no engine library holding these -- the editor is an executable, and
+# the dependency rule says no engine target may include an editor header. A test
+# binary is not an engine target, so it may, and compiling the three files the
+# undo suite needs is cheaper and more honest than carving out a library for
+# them.
+#
+# Deliberately not editorUndo.cpp: it is the only file in the undo stack that
+# includes <imgui.h>, because it is the part that turns a widget's press and
+# release into a transaction. That boundary needs a UI frame to exercise and is
+# out of reach here; everything under it is what these three files hold.
+set(TEST_EDITOR_SOURCES
+    src/editor/editorScene.cpp
+    src/editor/commands/commandHistory.cpp
+    src/editor/commands/editorCommands.cpp
 )
 
 set(TEST_SOURCES
@@ -324,6 +346,7 @@ set(HLSL_SHADER_SOURCES
     src/shaders/voxel_tile.hlsl
     src/shaders/grid.hlsl
     src/shaders/editor_mesh.hlsl
+    src/shaders/debug_view.hlsl
 )
 
 # Kept for tooling that still expects the aggregate list (e.g. SourceFilters).

@@ -84,19 +84,27 @@ namespace {
 
 namespace core {
 
-    // ==========================================================================
-    // WRITE
-    // ==========================================================================
-    std::string SceneSerializer::toJson(const entt::registry& registry, const std::string& sceneName) {
-        json entities = json::array();
+    // Defined below, next to its writing counterpart; declared here because
+    // fromJson() is written above it and reads better in file order than in
+    // dependency order.
+    static entt::entity readEntityRecord(entt::registry& registry, const json& record);
 
-        // view<entt::entity> is every live entity, rather than a view over the
-        // components below: a multi-component view would require an entity to
-        // carry all of them at once, while the whole point is that an entity may
-        // be a bare transform, a light, or a full mesh. Walking each entity and
-        // asking what it has is what keeps the file sparse.
-        for (const entt::entity entity : registry.view<entt::entity>()) {
-            json record = json::object();
+    // ==========================================================================
+    // ONE ENTITY
+    //
+    // Split out of toJson() rather than inlined there, because there are now two
+    // callers and there must only ever be one enumeration of the components an
+    // entity can carry. The second caller is the editor's undo history: deleting
+    // an entity has to be reversible, which means capturing everything about it
+    // that a save would capture -- and a bespoke "snapshot" struct next to this
+    // list would be a copy that silently stops covering a component the day one
+    // is added here.
+    //
+    // Returns false when the entity carries nothing worth writing, in which case
+    // `record` is left as it was.
+    // ==========================================================================
+    static bool writeEntityRecord(const entt::registry& registry, entt::entity entity, json& record) {
+        {
             bool wroteAnything = false;
 
             // Written first, and on its own it is not enough to keep an entity:
@@ -201,7 +209,24 @@ namespace core {
 
             // An entity with nothing recognisable is not written. It would come
             // back as an empty row in the outliner that no one can act on.
-            if (wroteAnything) {
+            return wroteAnything;
+        }
+    }
+
+    // ==========================================================================
+    // WRITE
+    // ==========================================================================
+    std::string SceneSerializer::toJson(const entt::registry& registry, const std::string& sceneName) {
+        json entities = json::array();
+
+        // view<entt::entity> is every live entity, rather than a view over the
+        // components written above: a multi-component view would require an
+        // entity to carry all of them at once, while the whole point is that an
+        // entity may be a bare transform, a light, or a full mesh. Walking each
+        // entity and asking what it has is what keeps the file sparse.
+        for (const entt::entity entity : registry.view<entt::entity>()) {
+            json record = json::object();
+            if (writeEntityRecord(registry, entity, record)) {
                 entities.push_back(std::move(record));
             }
         }
@@ -249,10 +274,39 @@ namespace core {
 
         for (const json& record : *entitiesIt) {
             if (!record.is_object()) continue;
+            if (readEntityRecord(registry, record) == entt::null) continue;
+
+            if (uuidFromString(readString(record, "uuid")) == 0) ++mintedIdentities;
+        }
+
+        if (mintedIdentities > 0) {
+            LOG_WARN("[Scene] {} carried no stable id and {} assigned one on load — "
+                     "save the scene to make those ids permanent.",
+                     mintedIdentities == 1 ? "1 entity"
+                                           : std::to_string(mintedIdentities) + " entities",
+                     mintedIdentities == 1 ? "was" : "were");
+        }
+
+        return true;
+    }
+
+    // ==========================================================================
+    // ONE ENTITY, BACK AGAIN
+    //
+    // The mirror of writeEntityRecord(), and the same argument for existing:
+    // fromJson() and the editor's undo of a delete have to agree on what an
+    // entity is, down to the defaults a missing field takes.
+    //
+    // Returns entt::null only for a record that is not an object -- a record
+    // that is merely sparse is a valid entity with few components.
+    // ==========================================================================
+    static entt::entity readEntityRecord(entt::registry& registry, const json& record) {
+        {
+            if (!record.is_object()) return entt::null;
 
             const entt::entity entity = registry.create();
 
-            // Every entity leaves this loop with an identity, whether or not the
+            // Every entity leaves this function with an identity, whether or not the
             // file supplied one. A scene authored before UUIDs existed, or one a
             // human edited and left the field out of, still has to be selectable
             // across a Play/Stop round trip -- so a missing or malformed id is
@@ -260,10 +314,7 @@ namespace core {
             // trip over. The id is then only stable from this load onward, which
             // is the best that can be recovered and is stated in the log.
             uint64_t uuid = uuidFromString(readString(record, "uuid"));
-            if (uuid == 0) {
-                uuid = makeUUID();
-                ++mintedIdentities;
-            }
+            if (uuid == 0) uuid = makeUUID();
             registry.emplace<UUIDComponent>(entity, UUIDComponent{ uuid });
 
             registry.emplace<NameComponent>(entity, NameComponent{ readString(record, "name", "Entity") });
@@ -359,17 +410,43 @@ namespace core {
 
                 registry.emplace<VoxelRockComponent>(entity, rock);
             }
+
+            return entity;
+        }
+    }
+
+    // ==========================================================================
+    // ONE ENTITY, PUBLICLY
+    //
+    // The editor's undo history is the caller. Deleting an entity has to be
+    // reversible, and "reversible" means the same set of components a save would
+    // preserve -- so the history stores this record and hands it straight back
+    // to entityFromJson() on an undo.
+    //
+    // The UUID round trips, which is the whole point: the recreated entity is
+    // the same object as far as every other system is concerned, so the voxel
+    // world re-stamps the rock under the key it was removed from, and a redo of
+    // whatever came next still finds its target.
+    // ==========================================================================
+    std::string SceneSerializer::entityToJson(const entt::registry& registry, entt::entity entity) {
+        if (!registry.valid(entity)) return {};
+
+        json record = json::object();
+        if (!writeEntityRecord(registry, entity, record)) return {};
+
+        return record.dump();
+    }
+
+    entt::entity SceneSerializer::entityFromJson(entt::registry& registry, const std::string& text) {
+        if (text.empty()) return entt::null;
+
+        const json record = json::parse(text, nullptr, /*allow_exceptions*/ false);
+        if (record.is_discarded()) {
+            LOG_ERROR("[Scene] Entity record is not valid JSON — nothing recreated.");
+            return entt::null;
         }
 
-        if (mintedIdentities > 0) {
-            LOG_WARN("[Scene] {} carried no stable id and {} assigned one on load — "
-                     "save the scene to make those ids permanent.",
-                     mintedIdentities == 1 ? "1 entity"
-                                           : std::to_string(mintedIdentities) + " entities",
-                     mintedIdentities == 1 ? "was" : "were");
-        }
-
-        return true;
+        return readEntityRecord(registry, record);
     }
 
     // ==========================================================================

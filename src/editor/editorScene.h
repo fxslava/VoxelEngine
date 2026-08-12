@@ -82,6 +82,17 @@ namespace editor {
         /// entities waiting for it. Call once per frame.
         void resolveAssets();
 
+        /// Requests everything one entity references -- its mesh, its material's
+        /// texture maps -- and fills in the runtime components a loaded or
+        /// recreated entity does not carry (an empty MeshComponent for
+        /// resolveAssets() to complete, a MaterialAssetComponent migrated from
+        /// the legacy fields).
+        ///
+        /// Public because the undo history calls it: an entity brought back from
+        /// a serialised record has authored URIs and no handles, which is exactly
+        /// the state an entity loaded from a file is in.
+        void refreshAssetsFor(entt::entity entity);
+
         /// True while any entity is still waiting on geometry that has neither
         /// arrived nor failed. Anything that needs a mesh's bounds -- fitting a
         /// collider, framing the selection -- has to wait for this to go false or

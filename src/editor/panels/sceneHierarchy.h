@@ -13,6 +13,7 @@ namespace core {
 namespace editor {
 
     class EditorScene;
+    class EditorUndo;
 
     // ==========================================================================
     // SCENE HIERARCHY
@@ -35,10 +36,12 @@ namespace editor {
     class SceneHierarchy {
     public:
         void initialize(EditorScene* editorScene,
+                        EditorUndo* undoHistory,
                         core::AssetManager* assetManager,
                         core::MaterialLibrary* materialLibrary,
                         core::EngineContext* engineContext) {
             scene = editorScene;
+            undo = undoHistory;
             assets = assetManager;
             materials = materialLibrary;
             context = engineContext;
@@ -47,10 +50,33 @@ namespace editor {
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
 
-        /// True for one frame after the user asked to frame the selection, either
-        /// by pressing F over the outliner or through the context menu. EditorApp
-        /// owns the camera, so it performs the move.
+        /// True for one frame after the user asked to frame the selection through
+        /// the context menu. EditorApp owns the camera, so it performs the move.
+        /// The F key reaches the same place through EditorShortcuts instead.
         bool consumeFocusRequest();
+
+        /// Whether the outliner window held keyboard focus on the frame just
+        /// submitted. Read by EditorUI, which hands it to EditorShortcuts: F and
+        /// Escape are commands over the list as well as over the Viewport, and
+        /// the table is the only place allowed to decide that.
+        bool isOutlinerFocused() const { return outlinerFocused; }
+
+        /// Records the deletion in the history and then destroys the entity.
+        ///
+        /// Public because the Delete key is routed through EditorShortcuts and
+        /// acted on by EditorApp, and both paths have to record before they
+        /// destroy -- the record is taken from the live entity, and there is
+        /// nothing to take once it is gone. Stating that once is the reason this
+        /// is a method rather than two lines at each call site.
+        ///
+        /// Must not be called while the outliner is submitting rows that name
+        /// the entity; the panel's own buttons defer to it through
+        /// `pendingDestroy` for exactly that reason.
+        void destroyWithUndo(entt::entity entity);
+
+        /// Duplicates `entity`, selects the copy and records the creation.
+        /// Public for the same reason as destroyWithUndo().
+        entt::entity duplicateWithUndo(entt::entity entity);
 
     private:
         void drawAddObjectMenu();
@@ -73,6 +99,12 @@ namespace editor {
 
         EditorScene* scene = nullptr;
 
+        // Every section that edits a component brackets its widgets with a
+        // ComponentEditScope from here, which is what turns a slider drag into a
+        // single history entry instead of one per frame. Panels never talk to
+        // CommandHistory directly.
+        EditorUndo* undo = nullptr;
+
         // Needed by the Material section only: the library to resolve and save
         // .mat files, the manager to stream a newly assigned texture in.
         core::AssetManager* assets = nullptr;
@@ -88,6 +120,7 @@ namespace editor {
         entt::entity pendingDestroy = entt::null;
 
         bool focusRequested = false;
+        bool outlinerFocused = false;
 
         // Rename is modal on one entity at a time; the buffer holds the in-progress
         // text so it survives the frame the field is being edited on.

@@ -302,14 +302,17 @@ add_subdirectory(src/editor)
 enable_testing()
 # TEST_REFERENCE / TEST_SUPPORT are headers; listing them makes them visible in
 # the IDE tree alongside the suites that consume them.
-add_executable(CudaAlgoTests ${TEST_SUITES} ${TEST_SUPPORT} ${TEST_REFERENCE})
+add_executable(CudaAlgoTests ${TEST_SUITES} ${TEST_SUPPORT} ${TEST_REFERENCE} ${TEST_EDITOR_SOURCES})
 
 # Lets the suites include "support/..." and "reference/..." rather than reaching
 # across directories with relative paths.
 target_include_directories(CudaAlgoTests PRIVATE tests)
 
-# The test suite exercises the CUDA codec only -- it does not need the renderer.
-target_link_libraries(CudaAlgoTests PRIVATE engine_compute GTest::gtest)
+# engine_renderer rather than engine_compute alone: the descriptor-lifetime
+# suite drives the real renderGraph across viewport resizes rather than a
+# re-creation of it, so that a pass added to the pipeline later is covered
+# without anyone remembering to update the test. engine_compute arrives with it.
+target_link_libraries(CudaAlgoTests PRIVATE engine_renderer GTest::gtest)
 add_dependencies(CudaAlgoTests CompileKernels)
 setup_runtime_environment(CudaAlgoTests) # Deploy the same assets for the tests
 
@@ -329,6 +332,12 @@ add_test(NAME RockKernel COMMAND CudaAlgoTests --gtest_filter=RockKernel*)
 # Needs a GPU: a rock entity from the editor's registry through the modifier into
 # the global density pool, and out again through the mesher.
 add_test(NAME EditorRockWorld COMMAND CudaAlgoTests --gtest_filter=EditorRockWorld*)
+# Needs a D3D12 device (WARP is enough) but no window: descriptor lifetime across
+# internal viewport resizes, driven through the real render graph.
+add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize*:DescriptorPool*)
+# Device-free: the undo history against a real EditorScene. No GPU and no ImGui
+# -- see the header of test_editor_undo.cpp for where that boundary falls.
+add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)
 
 # IDE folders for the executables (the engine/vendor libs are set further up).
 set_target_properties(${PROJECT_NAME} PROPERTIES FOLDER "App")

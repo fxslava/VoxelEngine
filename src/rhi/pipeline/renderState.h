@@ -26,5 +26,13 @@ namespace rhi {
         static RenderStateDesc AlphaBlendDepthRead();
 
         static RenderStateDesc NoDepth();
+
+        // 5. Opaque geometry drawn as edges -- the viewport's Wireframe view
+        //    mode. Culling is off as well as the fill being lines: a wireframe
+        //    whose back faces are culled shows only the near half of a shape,
+        //    which reads as a solid object with a scribble on it rather than as
+        //    a wireframe. Depth still tests and writes, so the lines occlude
+        //    each other the way the surfaces they belong to would.
+        static RenderStateDesc Wireframe();
     };
 }

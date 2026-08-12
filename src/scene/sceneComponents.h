@@ -220,4 +220,53 @@ namespace core {
         /// where the two surfaces cross.
         float blendRadius = 0.0f;
     };
+
+    // ------------------------------------------------------------------------
+    // AUTHORING RANGE FOR VoxelRockComponent
+    //
+    // Declared beside the component rather than inside whichever panel happens
+    // to draw it, because there are two of those -- the editor's Details panel
+    // and the game's debug overlay -- and a range that lived in one of them
+    // would be a range the other disagreed with.
+    //
+    // These are real limits, not slider cosmetics. rockWorldBounds() derives the
+    // affected chunk box from radius, ridgeAmplitude and warpStrength together,
+    // so a radius outside this range does not merely look wrong: it asks
+    // RockModifierSystem to rewrite a volume the page pool cannot hold, and the
+    // dispatch is refused with nothing on screen to explain why. Both inspectors
+    // clamp to these, which is what keeps a typed value as safe as a dragged one.
+    //
+    // Units are metres, matching the component's own documentation and
+    // SvoWorldConfig::worldMin/worldMax.
+    // ------------------------------------------------------------------------
+
+    /// A quarter-metre pebble to a hundred-metre outcrop. The upper bound is a
+    /// twentieth of the default world's 2 km span, which is about the largest
+    /// single feature that still makes sense as one modifier rather than terrain.
+    inline constexpr float kRockRadiusMin = 0.25f;
+    inline constexpr float kRockRadiusMax = 100.0f;
+
+    /// Displacement as a fraction of the radius. Past 1 the ridges reach further
+    /// than the sphere they modulate and the surface self-intersects.
+    inline constexpr float kRockRidgeMin = 0.0f;
+    inline constexpr float kRockRidgeMax = 1.0f;
+
+    /// Cycles per metre of local space. Below the minimum the noise is flat over
+    /// the whole rock; above the maximum it aliases against the voxel grid.
+    inline constexpr float kRockFrequencyMin = 0.01f;
+    inline constexpr float kRockFrequencyMax = 3.0f;
+
+    /// Domain warp distance in metres, and a direct addend to the modifier's
+    /// reach -- hence a bound well below the radius maximum.
+    inline constexpr float kRockWarpMin = 0.0f;
+    inline constexpr float kRockWarpMax = 10.0f;
+
+    /// Each octave doubles the frequency and halves the amplitude, so past eight
+    /// the contribution is below the density field's quantisation step.
+    inline constexpr int kRockOctavesMin = 1;
+    inline constexpr int kRockOctavesMax = 8;
+
+    /// Smooth-union distance in metres into the surface underneath.
+    inline constexpr float kRockBlendMin = 0.0f;
+    inline constexpr float kRockBlendMax = 8.0f;
 }

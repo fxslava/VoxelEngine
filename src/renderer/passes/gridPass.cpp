@@ -31,8 +31,12 @@ namespace renderer {
         LOG_INFO("GridPass initialized (analytic grid, depth-tested overlay).");
     }
 
-    bool GridPass::isEnabled() const {
-        return g_gridEnabled.asBool();
+    bool GridPass::isEnabled(const RenderContext& ctx) const {
+        // The grid is a lighting-space overlay: it blends into SceneColor and
+        // reads MainDepth. In a G-buffer debug mode SceneColor holds a raw
+        // channel -- a normal, a roughness value -- and blending editor
+        // furniture into it would corrupt the very thing being inspected.
+        return g_gridEnabled.asBool() && !isGBufferDebugMode(ctx.viewMode);
     }
 
     void GridPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {

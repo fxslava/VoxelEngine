@@ -1,6 +1,7 @@
 #pragma once
 #include "core/engineContext.h"
 #include "core/window.h"
+#include "editor/commands/editorUndo.h"
 #include "editor/editorCamera.h"
 #include "editor/editorPhysics.h"
 #include "editor/editorRenderer.h"
@@ -89,6 +90,12 @@ namespace editor {
         /// meaning in a build with no panels to raise the requests.
         void processAssetRequests();
 
+        /// Drains the shortcuts EditorUI latched but does not own: the history,
+        /// because it lives here; the selection edits, because they are scene
+        /// edits; and framing, because the camera is here. See routeShortcuts()
+        /// in editorUI.cpp for the other half of the split.
+        void processEditorActions();
+
         void leavePlayMode();
 #endif
 
@@ -103,6 +110,15 @@ namespace editor {
         // first: its entities hold bindless indices into buffers the renderer's
         // AssetManager owns.
         EditorScene scene;
+
+        // The undo stacks. Owned here rather than by EditorUI because it has to
+        // outlive a Play session -- the UI is told the mode, the document and
+        // the history are what the mode is about -- and because this is where
+        // the document is replaced, which is the one event that invalidates it.
+        //
+        // Declared after the scene: it holds a raw pointer to it and nothing
+        // else, so it must not outlive what it points at.
+        EditorUndo undoHistory;
 
         // Play mode's simulation. Independent of the renderer and the scene's
         // storage, so its order among these members does not matter -- but it

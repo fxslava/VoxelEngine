@@ -1,4 +1,6 @@
 ﻿#pragma once
+#include "core/renderContracts.h"
+
 #include <DirectXMath.h>
 #include <cstdint>
 #include <imgui.h>
@@ -7,6 +9,16 @@
 namespace editor {
 
     class EditorScene;
+    class EditorUndo;
+
+    // ImGuizmo's three composite operations, spelled as literals so this header
+    // does not have to include ImGuizmo.h -- which drags in imgui_internal.h and
+    // would put the whole ImGui internal surface in front of every translation
+    // unit that merely wants the viewport's size. Each is static_assert'd
+    // against the real enum in the .cpp, so the two cannot drift apart.
+    inline constexpr int kGizmoTranslate = 7;     // TRANSLATE_X | _Y | _Z
+    inline constexpr int kGizmoRotate    = 120;   // ROTATE_X | _Y | _Z | _SCREEN
+    inline constexpr int kGizmoScale     = 896;   // SCALE_X | _Y | _Z
 
     // What the Viewport panel looked like on the frame that just ran. EditorApp
     // reads this to size the scene target and to decide who owns the mouse.
@@ -42,7 +54,10 @@ namespace editor {
     // ==========================================================================
     class ViewportPanel {
     public:
-        void initialize(EditorScene* editorScene) { scene = editorScene; }
+        void initialize(EditorScene* editorScene, EditorUndo* undoHistory) {
+            scene = editorScene;
+            undo  = undoHistory;
+        }
 
         /// `view` and `projection` are the camera this frame's image was rendered
         /// with. ImGuizmo needs exactly those to place its handles on top of it.
@@ -81,16 +96,41 @@ namespace editor {
         /// would be overwritten on the next step.
         void setManipulationEnabled(bool enabled) { manipulationEnabled = enabled; }
 
+        // --- view mode ---------------------------------------------------------
+        //
+        // Owned here for the same reason the gizmo state is: the selector that
+        // sets it is drawn as an overlay on this panel. EditorApp reads it every
+        // frame and republishes it to the renderer, which is what puts it in
+        // front of the render graph -- the panel itself knows nothing about
+        // passes or pipelines.
+        renderer::ViewportRenderMode renderMode() const { return viewMode; }
+        void setRenderMode(renderer::ViewportRenderMode mode) { viewMode = mode; }
+
     private:
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
+        void drawViewportToolbar();
+        void drawViewModeCombo();
 
 #ifdef ENGINE_EDITOR
-        void drawGizmoToolbar();
         void drawGizmo(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
 #endif
 
         EditorScene* scene = nullptr;
+
+        // A gizmo drag is one edit, not one per frame -- so the manipulator has
+        // to tell the history where the gesture starts and ends. See drawGizmo().
+        EditorUndo* undo = nullptr;
+
+        // True while ImGuizmo held a handle on the previous frame. The false ->
+        // true edge opens the undo transaction and true -> false closes it;
+        // ImGuizmo has no callback for either, so the edge is what there is.
+        bool gizmoWasUsing = false;
+
+        // The stable id the in-flight manipulation belongs to. Held so that a
+        // selection change mid-drag closes the transaction against the entity it
+        // was opened on rather than against whatever is selected now.
+        uint64_t gizmoTargetUuid = 0;
 
         ViewportState viewportState;
         bool resizePending = false;
@@ -111,6 +151,10 @@ namespace editor {
         bool localSpace = true;
         bool snapping = false;
         bool manipulationEnabled = true;
+
+        // Lit by default: the viewport opens showing the shipping pipeline, and
+        // a debug channel is something the user has to ask for.
+        renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Lit;
 
         float translateSnap = 0.25f;
         float rotateSnap    = 15.0f;   // degrees

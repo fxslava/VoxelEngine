@@ -154,7 +154,8 @@ namespace editor {
         }
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
-        editorUI.initialize(&context, &scene,
+        undoHistory.initialize(&scene);
+        editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
                             contentRoot);
 
@@ -206,20 +207,74 @@ namespace editor {
         std::string droppedUri;
         if (editorUI.viewportControls().consumeAssetDrop(droppedUri)) {
             const std::string name = std::filesystem::path(droppedUri).stem().string();
-            scene.select(scene.instantiateMesh(droppedUri, name, position));
+            const entt::entity placed = scene.instantiateMesh(droppedUri, name, position);
+            scene.select(placed);
+
+            // Recorded after the entity exists: the record is a serialisation of
+            // it. Every path that creates an entity records one, which is what
+            // makes Ctrl+Z after a misplaced drop mean what the user expects.
+            undoHistory.recordCreate(placed, "Drop Asset");
             LOG_INFO("[Editor] Dropped '{}' into the viewport.", name);
         }
 
         AssetEntry request;
         if (editorUI.contentBrowser().consumeSpawnRequest(request)) {
-            scene.select(scene.instantiateMesh(request.uri, request.displayName, position));
+            const entt::entity placed =
+                scene.instantiateMesh(request.uri, request.displayName, position);
+            scene.select(placed);
+
+            undoHistory.recordCreate(placed, "Place Asset");
             LOG_INFO("[Editor] Placed '{}' at ({:.2f}, {:.2f}, {:.2f}).",
                      request.displayName, position.x, position.y, position.z);
         }
+    }
 
-        // "Focus the selection" is performed here because EditorApp owns the
-        // camera; the panel that offers the command does not.
-        if (editorUI.hierarchy().consumeFocusRequest() && scene.hasSelection()) {
+    // ==========================================================================
+    // KEYBOARD, THE OTHER HALF
+    //
+    // EditorUI polls the table and acts on what it owns -- the file dialogs, the
+    // manipulator modes, the transport. What it deliberately leaves latched is
+    // everything that needs the document, the history or the camera, because
+    // none of the three belongs to a UI layer. This drains those, in the same
+    // frame the key was pressed.
+    //
+    // It runs after editorUI.render() has returned, which is what makes
+    // destroying an entity here safe: every ImGui window that could have named
+    // it has already been submitted and closed.
+    // ==========================================================================
+    void EditorApp::processEditorActions() {
+        EditorShortcuts& keys = editorUI.shortcuts();
+
+        // History first. A Ctrl+Z that arrives in the same frame as a Delete is
+        // not a combination anyone can produce deliberately, but the order still
+        // has to be fixed, and undoing before editing is the one that cannot
+        // leave a half-applied pair on the stack.
+        if (keys.consume(EditorAction::Undo)) undoHistory.undo();
+        if (keys.consume(EditorAction::Redo)) undoHistory.redo();
+
+        if (keys.consume(EditorAction::DuplicateSelection) && scene.hasSelection()) {
+            editorUI.hierarchy().duplicateWithUndo(scene.selection());
+        }
+
+        if (keys.consume(EditorAction::DeleteSelection) && scene.hasSelection()) {
+            // Through the panel rather than through EditorScene directly: the
+            // panel is where "record, then destroy" is stated, and a second
+            // spelling of it here is a second one to get wrong.
+            editorUI.hierarchy().destroyWithUndo(scene.selection());
+            scene.clearSelection();
+        }
+
+        if (keys.consume(EditorAction::ClearSelection)) {
+            scene.clearSelection();
+        }
+
+        // "Frame the selection" reaches here two ways -- the F key and the
+        // outliner's context menu -- and both mean the same thing. The camera is
+        // owned here, so this is where either of them is performed.
+        const bool framePressed = keys.consume(EditorAction::FocusSelection);
+        const bool frameRequested = editorUI.hierarchy().consumeFocusRequest();
+
+        if ((framePressed || frameRequested) && scene.hasSelection()) {
             DirectX::XMFLOAT3 center{};
             float radius = 1.0f;
             if (scene.boundingSphere(scene.selection(), center, radius)) {
@@ -342,6 +397,11 @@ namespace editor {
 
         renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
         renderer.setGridSettings(editorUI.gridSettings());
+
+        // The Viewport panel owns the selector; the renderer owns the graph.
+        // Republished every frame alongside the camera and the grid, so the mode
+        // the user picked this frame is the one the next frame is built with.
+        renderer.setViewMode(editorUI.viewportControls().renderMode());
     }
 
     // ==========================================================================
@@ -480,6 +540,12 @@ namespace editor {
 
 #ifdef ENGINE_EDITOR
             processAssetRequests();
+
+            // After processAssetRequests(), so a Delete pressed on the same
+            // frame an asset was dropped acts on the drop rather than on
+            // whatever was selected before it. Both run after the UI has been
+            // submitted, which is what makes destroying an entity here safe.
+            processEditorActions();
 #endif
 
             // After the UI has been submitted, so a Play/Stop press this frame is

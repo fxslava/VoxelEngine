@@ -34,12 +34,20 @@ namespace renderer {
     private:
 
         graphicsDevice device;
-        stagingManager stager; 
+        stagingManager stager;
         d3d12CommandList mainList;
-        
+
+        // --- SwapChain (Presentation) ---
+        //
+        // Declared before the graph and the target pool, so both are torn down
+        // while this heap is still alive: every target either owns holds an RTV
+        // from it and returns that descriptor from its destructor.
+        poolDescriptorAllocator rtvHeap;
+        std::vector<gpuTexture> renderTargets;
+
         // High-level rendering architecture
         renderGraph frameGraph;
-        renderTargetManager rtManager; 
+        renderTargetManager rtManager;
         rhi::PipelineManager pipelineManager;
         std::unique_ptr<iRenderPipeline> activePipeline;
 
@@ -48,10 +56,6 @@ namespace renderer {
         // keyed by URI), while the AssetManager whose descriptors it names is
         // owned by the application and handed over in initializePipelines().
         core::MaterialLibrary materialLibrary;
-        
-        // --- SwapChain (Presentation) ---
-        poolDescriptorAllocator rtvHeap;
-        std::vector<gpuTexture> renderTargets;
 
         dynamicBufferManager dynamicBuffers;
         

@@ -13,7 +13,7 @@ namespace renderer {
 
     IndirectVoxelPass::IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer) : iRenderPass("IndirectVoxelPass"), voxelManager(voxelRenderer) {}
 
-    bool IndirectVoxelPass::isEnabled() const {
+    bool IndirectVoxelPass::isEnabled(const RenderContext& /*ctx*/) const {
         return voxelManager != nullptr && voxelManager->isDataReady();
     }
 
@@ -62,6 +62,57 @@ namespace renderer {
                 DXGI_FORMAT_R16G16_FLOAT       
             }, 
             device->getDepthFormat()
+        );
+
+        // === WIREFRAME VARIANTS ===
+        //
+        // Same shaders, same formats, same command signatures -- only the
+        // rasteriser state differs, so these still fill the G-buffer and the
+        // deferred resolve treats them like any other geometry.
+        //
+        // gbufferFormats is spelled once here rather than a fourth and fifth
+        // time: the three solid PSOs above each repeat the list, and a wireframe
+        // variant whose formats drifted from its solid twin would fail PSO
+        // creation at startup rather than draw wrongly, but it is still a list
+        // worth not copying again.
+        const std::vector<DXGI_FORMAT> gbufferFormats = {
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R16G16_FLOAT
+        };
+
+        tileWireframePSO = pManager->getGraphicsPSO("VoxelTileWireframePSO",
+            { shaderPath, L"VSMain", L"vs_6_2", {} },
+            { shaderPath, L"PSMain", L"ps_6_2", {} },
+            {},
+            gbufferFormats,
+            device->getDepthFormat(),
+            rhi::RenderStateDesc::Wireframe()
+        );
+
+        // Back to the shell shader: shaderPath was reassigned to voxel_tile.hlsl
+        // above, and the two shell pipelines below are compiled from
+        // voxel_shell.hlsl.
+        shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl");
+
+        shellWireframePSO = pManager->getGraphicsPSO("VoxelShellWireframePSO",
+            { shaderPath, L"VSMain", L"vs_6_2", {} },
+            { shaderPath, L"PSMain", L"ps_6_2", {} },
+            {},
+            gbufferFormats,
+            device->getDepthFormat(),
+            rhi::RenderStateDesc::Wireframe()
+        );
+
+        shellMeshWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshWireframePSO",
+            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"PSMain", L"ps_6_2", {} },
+            meshInputLayout,
+            gbufferFormats,
+            device->getDepthFormat(),
+            rhi::RenderStateDesc::Wireframe()
         );
 
         cmdSigDrawInstanced = rhi::commandSignatureBuilder()
@@ -157,10 +208,14 @@ namespace renderer {
                 voxelData.voxelSize       = config.getVoxelSizeX();
                 ctx.bindVoxelWorldData(cmdList, voxelData);
 
+                // Per frame, from the same ctx.viewMode every other G-buffer
+                // pass reads -- see the note in GeometryPass.
+                const bool wireframe = isWireframeMode(ctx.viewMode);
+
                 // ==========================================
                 // STAGE 1: TILE RENDERING (32x32 PATCHES)
                 // ==========================================
-                cmdList.setPipelineState(tilePSO.Get());
+                cmdList.setPipelineState(wireframe ? tileWireframePSO.Get() : tilePSO.Get());
                 
                 // 1. Material binding for the tiles (b2)
                 MaterialData tileMat = {};
@@ -230,7 +285,7 @@ namespace renderer {
 
                     if (drawSmoothMesh) {
 
-                        cmdList.setPipelineState(shellMeshPSO.Get());
+                        cmdList.setPipelineState(wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get());
 
                         // Prepare the Vertex Buffer View
                         D3D12_VERTEX_BUFFER_VIEW vbView = {};
@@ -252,7 +307,7 @@ namespace renderer {
 
                     } else {
                         // ORIGINAL VOXEL INSTANCE RENDERING
-                        cmdList.setPipelineState(shellPSO.Get());
+                        cmdList.setPipelineState(wireframe ? shellWireframePSO.Get() : shellPSO.Get());
                         cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
 
                         PushConstants constants = {};
@@ -273,6 +328,9 @@ namespace renderer {
         shellPSO.Reset();
         shellMeshPSO.Reset(); // Don't forget to clean up
         tilePSO.Reset();
+        shellWireframePSO.Reset();
+        shellMeshWireframePSO.Reset();
+        tileWireframePSO.Reset();
         cmdSigDrawInstanced.Reset();
         cmdSigDrawIndexedInstanced.Reset();
         LOG_INFO("IndirectVoxelPass destroyed.");

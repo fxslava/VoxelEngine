@@ -96,7 +96,16 @@ namespace renderer {
         uint32_t frameCount = settings.frameCount;
         DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024) ? S_OK : E_FAIL);
 
-        rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount + 10, false);
+        // The back buffers plus everything the frame graph can have alive at
+        // once. HybridPipeline declares six RTV-bearing transients (five GBuffer
+        // targets and SceneColor) and two persistent TAA histories; the pool
+        // keeps a couple of generations of those warm so a resolution change
+        // does not thrash, so the heap has to be sized for the generations, not
+        // for one frame's worth. The previous budget was frameCount + 10, which
+        // covered exactly one generation and left a resize with nowhere to go.
+        constexpr uint32_t kRtvsPerFrame = 8;
+        const uint32_t rtvCount = frameCount + renderTargetManager::suggestedRtvBudget(kRtvsPerFrame);
+        rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rtvCount, false);
         renderTargets.resize(frameCount);
 
         for (uint32_t i = 0; i < frameCount; i++) {
@@ -114,8 +123,12 @@ namespace renderer {
 
         initImGui(hwnd);
 
-        rtManager.initialize(&device, &rtvHeap, device.getRegistry());
-        frameGraph.initialize(&device, &rtManager);
+        // The pool is handed the pieces it actually uses rather than the whole
+        // device: the allocator it creates resources from, and the queue whose
+        // fence tells it when a retired resource has stopped being read.
+        rtManager.initialize(device.getNativeDevice(), device.getAllocator(),
+                             device.getMainQueue(), &rtvHeap, device.getRegistry());
+        frameGraph.initialize(&rtManager);
 
         device.flush();
     }
@@ -143,8 +156,13 @@ namespace renderer {
 
         device.flush();
 
-        frameGraph.clear(); 
-        rtManager.garbageCollect(0, 0);
+        frameGraph.clear();
+
+        // Every transient is sized to the old back buffer, so none of them will
+        // ever be matched again. Retiring them here rather than waiting for the
+        // retention window keeps a window drag -- which delivers one of these per
+        // mouse-move -- from stacking a generation per event.
+        rtManager.retireAllTransients();
 
         for (uint32_t i = 0; i < renderTargets.size(); i++) {
             renderTargets[i].destroy();
@@ -170,7 +188,19 @@ namespace renderer {
         device.flush();
         device.setRenderResolution(width, height);
         frameGraph.clear();
-        rtManager.clearAll();
+
+        // NOT clearAll(). That drops persistent entries too, and the persistent
+        // entries in this pool include VoxelRenderManager's indirect args,
+        // instance buffers and smooth-mesh pools -- buffers CUDA has mapped and
+        // the voxel pass imports by pointer. Freeing those here left the next
+        // frame building barriers against released memory.
+        //
+        // The transients are all that need to go: they are sized to the old
+        // render resolution and will never be matched again. The persistent
+        // targets that *are* resolution-dependent (the TAA histories) are
+        // rebuilt in place by getPersistentTarget() when their description stops
+        // matching, which is the next time the graph asks for them.
+        rtManager.retireAllTransients();
     }
 
     void dx12Renderer::beginFrame() {
@@ -255,7 +285,12 @@ namespace renderer {
         }
         
         frameGraph.clear();
-        rtManager.garbageCollect(frameIndex);
+
+        // After executeCommandList(), and that is load-bearing: endFrame() takes
+        // a fence value to retire against, and a value taken before submission
+        // would not cover the command list that still references the resources
+        // being retired.
+        rtManager.endFrame();
 
         this->prevViewMatrix = viewMat;
         this->prevProjMatrix = projMat;

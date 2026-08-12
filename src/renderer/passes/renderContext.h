@@ -13,10 +13,27 @@ namespace core {
 }
 
 namespace renderer {
+    // ==========================================================================
+    // RENDER CONTEXT
+    //
+    // Everything a pass may read about the frame it is being asked to record.
+    // Built fresh by whichever renderer is driving -- dx12Renderer for the game,
+    // EditorRenderer for the viewport -- and handed to every pass unchanged.
+    //
+    // EVERY FIELD HAS AN INITIALISER, and that is not tidiness. Both renderers
+    // declare this on the stack and then assign the fields one at a time; a field
+    // one of them forgets is indeterminate, and reading it is undefined behaviour
+    // that a debug build usually survives (the stack slot happens to be zero, or
+    // /RTC catches it) and an optimised build usually does not. A pass added
+    // later that consults a field only one renderer sets is the exact shape of a
+    // bug that reproduces in Release and nowhere else -- so the defaults below
+    // make "forgot to set it" mean identity matrices and zero sizes, which is
+    // visibly wrong rather than randomly wrong.
+    // ==========================================================================
     struct RenderContext {
-        graphicsDevice* device;
-        dynamicBufferManager* dynamicBuffers;
-        entt::registry* registry;
+        graphicsDevice* device = nullptr;
+        dynamicBufferManager* dynamicBuffers = nullptr;
+        entt::registry* registry = nullptr;
 
         // Resolves a MaterialAssetComponent's texture URIs into the bindless
         // indices MaterialData carries. Forward declared rather than included:
@@ -29,27 +46,36 @@ namespace renderer {
         // reflected MaterialComponent when it is.
         core::MaterialLibrary* materials = nullptr;
 
-        DirectX::XMMATRIX viewMatrix;
-        DirectX::XMMATRIX projMatrix;
+        DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
+        DirectX::XMMATRIX projMatrix = DirectX::XMMatrixIdentity();
 
         DirectX::XMMATRIX prevViewMatrix = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX prevProjMatrix = DirectX::XMMatrixIdentity();
-        
-        uint32_t frameIndex;
-        uint64_t absoluteFrameCount;
 
-        uint32_t renderWidth;
-        uint32_t renderHeight;
-        
-        uint32_t displayWidth;
-        uint32_t displayHeight;
+        uint32_t frameIndex = 0;
+        uint64_t absoluteFrameCount = 0;
 
-        gpuResource* currentBackBuffer;
-        D3D12_CPU_DESCRIPTOR_HANDLE currentRtv;
+        uint32_t renderWidth = 0;
+        uint32_t renderHeight = 0;
+
+        uint32_t displayWidth = 0;
+        uint32_t displayHeight = 0;
+
+        gpuResource* currentBackBuffer = nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE currentRtv{ 0 };
 
         // Authored editor-grid state, republished every frame by the renderer.
         // Passes read it; nothing in the graph owns it.
         GridSettings grid;
+
+        // What the viewport is being asked to show. Read in three places: the
+        // G-buffer passes pick a wireframe PSO off it, DebugViewPass and
+        // LightingPass use it to decide which of the two resolves SceneColor,
+        // and TAAPass stands down for the debug modes.
+        //
+        // Lit by default, so a renderer that never sets it draws the shipping
+        // pipeline rather than something surprising.
+        ViewportRenderMode viewMode = ViewportRenderMode::Lit;
 
         template<typename T>
         inline void bindSceneData(rhi::d3d12CommandList& cmdList, const T& data) const {

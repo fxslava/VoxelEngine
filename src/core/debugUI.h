@@ -87,14 +87,27 @@ namespace core {
             }
 
             if (ImGui::CollapsingHeader("Shape", ImGuiTreeNodeFlags_DefaultOpen)) {
-                edited |= ImGui::DragFloat("Radius", &rock.radius, 0.1f, 0.1f, 200.0f, "%.2f m");
-                edited |= ImGui::SliderFloat("Ridge Amplitude", &rock.ridgeAmplitude, 0.0f, 1.0f);
-                edited |= ImGui::SliderFloat("Noise Frequency", &rock.noiseFrequency, 0.01f, 3.0f,
-                                             "%.3f cyc/m");
-                edited |= ImGui::SliderFloat("Warp Strength", &rock.warpStrength, 0.0f, 10.0f, "%.2f m");
+                // The same widgets, ranges and flags the editor's Details panel
+                // uses -- the limits themselves live next to the component (see
+                // sceneComponents.h) so the two inspectors cannot drift apart.
+                // AlwaysClamp matters here for the reason it matters there: these
+                // numbers become a dispatch footprint, and an out-of-range radius
+                // asks the modifier for a volume the page pool cannot hold.
+                constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
+
+                edited |= ImGui::SliderFloat("Radius", &rock.radius,
+                                             kRockRadiusMin, kRockRadiusMax, "%.2f m",
+                                             kClamp | ImGuiSliderFlags_Logarithmic);
+                edited |= ImGui::SliderFloat("Ridge Amplitude", &rock.ridgeAmplitude,
+                                             kRockRidgeMin, kRockRidgeMax, "%.2f x radius", kClamp);
+                edited |= ImGui::SliderFloat("Noise Frequency", &rock.noiseFrequency,
+                                             kRockFrequencyMin, kRockFrequencyMax, "%.3f cyc/m", kClamp);
+                edited |= ImGui::SliderFloat("Warp Strength", &rock.warpStrength,
+                                             kRockWarpMin, kRockWarpMax, "%.2f m", kClamp);
 
                 int octaves = static_cast<int>(rock.octaves);
-                if (ImGui::SliderInt("Octaves", &octaves, 1, 8)) {
+                if (ImGui::SliderInt("Octaves", &octaves,
+                                     kRockOctavesMin, kRockOctavesMax, "%d", kClamp)) {
                     rock.octaves = static_cast<uint32_t>(octaves);
                     edited = true;
                 }
@@ -111,7 +124,9 @@ namespace core {
                     edited = true;
                 }
 
-                edited |= ImGui::SliderFloat("Blend Radius", &rock.blendRadius, 0.0f, 8.0f, "%.2f m");
+                edited |= ImGui::SliderFloat("Blend Radius", &rock.blendRadius,
+                                             kRockBlendMin, kRockBlendMax, "%.2f m",
+                                             ImGuiSliderFlags_AlwaysClamp);
                 if (rock.blendRadius > 0.0f) {
                     ImGui::TextDisabled("Smooth union with the terrain.");
                 } else {

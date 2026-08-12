@@ -1,6 +1,6 @@
 #include "editor/editorRenderer.h"
 
-#include "editor/editorPipeline.h"
+#include "renderer/passes/hybridPipeline.h"
 
 #include "assets/systemAssetFactory.h"
 #include "core/logger.h"
@@ -78,16 +78,18 @@ namespace editor {
         const uint32_t frameCount = settings.frameCount;
 
         // The back buffers, the Viewport target, one RTV per asset preview, and
-        // -- since the migration -- every transient the render graph acquires:
-        // five GBuffer targets, SceneColor, two TAA histories, and whatever a
-        // pass added later asks for. The old budget was frameCount + 8, which the
-        // deferred pipeline exhausts exactly: renderTargetManager then hands back
-        // a null and the graph dereferences it while binding RTVs, which presents
-        // as a crash on the second frame rather than as an allocation failure.
+        // every transient the render graph acquires: five GBuffer targets,
+        // SceneColor, and two persistent TAA histories.
         //
-        // 32 is deliberate slack rather than a measured figure. An RTV descriptor
-        // costs nothing to reserve and the alternative to slack here is a crash.
-        const uint32_t rtvCount = frameCount + 32 + ThumbnailCache::kMaxTargets;
+        // The graph's share is a budget rather than slack. Dragging a dock
+        // splitter delivers a new viewport size per mouse-move, and each size
+        // mints a fresh generation of those eight targets while the previous one
+        // is still inside the pool's retention window -- so the heap has to hold
+        // several generations at once by design. suggestedRtvBudget() is where
+        // that arithmetic lives, next to the retention policy it depends on.
+        constexpr uint32_t kRtvsPerGraphFrame = 8;
+        const uint32_t rtvCount = frameCount + 1 + ThumbnailCache::kMaxTargets
+                                + renderer::renderTargetManager::suggestedRtvBudget(kRtvsPerGraphFrame);
         rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rtvCount, false);
 
         // Likewise: the graph's depth buffer, the thumbnail cache's shared depth,
@@ -113,8 +115,9 @@ namespace editor {
         // ordering identical to dx12Renderer's, which is the point of the
         // exercise -- an editor that initialised these in a different order would
         // be a second frame architecture again, just a better disguised one.
-        rtManager.initialize(&device, &rtvHeap, device.getRegistry());
-        frameGraph.initialize(&device, &rtManager);
+        rtManager.initialize(device.getNativeDevice(), device.getAllocator(),
+                             device.getMainQueue(), &rtvHeap, device.getRegistry());
+        frameGraph.initialize(&rtManager);
 
         // The staging manager needs the PipelineManager (it compiles the mip
         // generation shader), so this has to follow the line above. 64 MiB is a
@@ -170,7 +173,12 @@ namespace editor {
                                              compute::render::VoxelRenderManager* vManager) {
         voxelRenderer = vManager;
 
-        activePipeline = std::make_unique<EditorPipeline>();
+        // The engine's composition, told where to put the image. There is no
+        // editor-side pipeline type any more: the list of passes was identical
+        // to HybridPipeline's in every entry but this one, and keeping a second
+        // copy of it meant a pass could be added to the game and not to the
+        // viewport. See the note in hybridPipeline.h.
+        activePipeline = std::make_unique<renderer::HybridPipeline>(renderer::OutputTarget::Offscreen);
         activePipeline->buildPipeline(vManager);
         activePipeline->initialize(&device, pipelineManager.getGlobalRootSignature(), &pipelineManager);
 
@@ -295,11 +303,19 @@ namespace editor {
         // voxel pass still imports them by pointer, and the next frame builds
         // barriers against freed memory.
         //
-        // Nothing needs freeing anyway: acquire() matches pooled targets by
-        // description, so a resized viewport simply stops matching the old
-        // entries and gets new ones, and the per-frame garbageCollect() in
-        // render() retires the orphans a few frames later.
+        // retireAllTransients() is the call that is correct here, and leaving it
+        // out is what made a splitter drag fatal. acquire() matches pooled
+        // targets by description, so the moment the viewport changes size the
+        // whole previous generation -- five GBuffer targets and SceneColor --
+        // stops matching and is replaced. Left in the pool they are dead weight
+        // holding six RTVs each, and a drag delivers one of these per mouse-move:
+        // the heap ran dry in well under a second of dragging, and the throw came
+        // out of the middle of a render pass.
+        //
+        // The GPU is idle at this point (the flush above), so the retirement
+        // queue drains on the spot rather than a few frames from now.
         frameGraph.clear();
+        rtManager.retireAllTransients();
 
         // THE DEPTH BUFFER IS NOT ONE OF THOSE TRANSIENTS.
         //
@@ -401,18 +417,17 @@ namespace editor {
         ctx.currentBackBuffer = &sceneTarget;
         ctx.currentRtv        = sceneTarget.getRtv().cpuHandle;
         ctx.grid              = gridSettings;
+        ctx.viewMode          = viewMode;
 
         activePipeline->addToGraph(frameGraph, ctx);
         frameGraph.compile();
         frameGraph.execute(&frameList);
-        frameGraph.clear();
 
-        // Retires the transients this frame stopped using. Not optional: the
-        // graph re-acquires every target by description each frame, and without
-        // the reclaim the pool keeps handing out entries it believes are still in
-        // flight -- which survives frame one and falls over on frame two, when
-        // the frame index flips and the second set is asked for.
-        rtManager.garbageCollect(frameIndex);
+        // Returns this frame's transients to the pool. Retiring them is NOT done
+        // here: the command list they were just recorded into has not been closed
+        // yet, let alone submitted, so there is no fence value that could make
+        // destroying them safe. That happens in render(), after the submit.
+        frameGraph.clear();
 
         prevViewMatrix = viewMatrix;
         prevProjMatrix = projMatrix;
@@ -472,6 +487,11 @@ namespace editor {
         if (signalSimValue > 0) {
             device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue);
         }
+
+        // After the submit, for the reason spelled out in renderScene(): the
+        // fence endFrame() takes has to be one the GPU reaches only once it is
+        // done with the command list that referenced these targets.
+        rtManager.endFrame();
 
         // graphicsDevice::present() flushes the queue before returning, so by the
         // time this call is done the frame is fully retired and the caller may

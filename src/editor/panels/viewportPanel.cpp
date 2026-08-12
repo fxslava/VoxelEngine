@@ -1,5 +1,6 @@
 ﻿#include "editor/panels/viewportPanel.h"
 
+#include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
@@ -13,11 +14,12 @@ using namespace DirectX;
 
 namespace editor {
 
-    // ImGuizmo's composite operations, asserted against the header's default so
-    // the two cannot drift apart. They are spelled as literals there to keep
-    // ImGuizmo.h -- which drags in imgui_internal.h -- out of every translation
-    // unit that merely wants the viewport's size.
-    static_assert(ImGuizmo::TRANSLATE == 7, "ImGuizmo::TRANSLATE changed; update ViewportPanel::gizmoOperation's default");
+    // The literals in the header, checked against the real enum. They are
+    // spelled out there to keep ImGuizmo.h -- which drags in imgui_internal.h --
+    // out of every translation unit that merely wants the viewport's size.
+    static_assert(kGizmoTranslate == ImGuizmo::TRANSLATE, "ImGuizmo::TRANSLATE changed; update kGizmoTranslate");
+    static_assert(kGizmoRotate    == ImGuizmo::ROTATE,    "ImGuizmo::ROTATE changed; update kGizmoRotate");
+    static_assert(kGizmoScale     == ImGuizmo::SCALE,     "ImGuizmo::SCALE changed; update kGizmoScale");
 
 #ifdef ENGINE_EDITOR
     // ==========================================================================
@@ -152,15 +154,15 @@ namespace editor {
 
                 drawOverlay(imageTopLeft);
 
-#ifdef ENGINE_EDITOR
                 // Toolbar before the manipulator, so a mode change applies on the
                 // frame it is clicked rather than the next one -- and so that the
-                // toolbar's buttons are already submitted when ImGuizmo tests
+                // toolbar's controls are already submitted when ImGuizmo tests
                 // CanActivate(), which refuses to grab a handle while an ImGui
                 // item is hovered. Clicking "Rotate" therefore cannot also grab
                 // whatever handle happens to sit under the button.
-                drawGizmoToolbar();
+                drawViewportToolbar();
 
+#ifdef ENGINE_EDITOR
                 drawGizmo(view, projection);
 #else
                 // No manipulator without the authoring surface, so the camera
@@ -260,10 +262,33 @@ namespace editor {
     // inspector's numbers would flip around while the object visibly did nothing.
     // ==========================================================================
     void ViewportPanel::drawGizmo(const XMMATRIX& view, const XMMATRIX& projection) {
-        if (!scene || !scene->hasSelection() || !manipulationEnabled) return;
+        // The gesture has to be closed even when the handle disappears -- the
+        // selection was cleared mid-drag, Play was entered, the panel lost its
+        // target. Every early return below therefore goes through this rather
+        // than leaving a transaction open on the history forever.
+        const auto closeGesture = [this]() {
+            if (gizmoWasUsing && undo && gizmoTargetUuid != 0) {
+                undo->endGesture<core::transform>(gizmoTargetUuid);
+            }
+            gizmoWasUsing = false;
+            gizmoTargetUuid = 0;
+        };
+
+        if (!scene || !scene->hasSelection() || !manipulationEnabled) {
+            closeGesture();
+            return;
+        }
 
         auto* tf = scene->registry().try_get<core::transform>(scene->selection());
-        if (!tf) return;
+        if (!tf) {
+            closeGesture();
+            return;
+        }
+
+        // Captured before Manipulate() writes into the matrix: on the frame a
+        // drag begins this is still the pre-drag transform, which is exactly
+        // what an undo has to restore.
+        const core::transform beforeThisFrame = *tf;
 
         ImGuizmo::SetOrthographic(false);
         ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
@@ -315,6 +340,36 @@ namespace editor {
         // orbit.
         viewportState.gizmoActive = ImGuizmo::IsOver() || ImGuizmo::IsUsing();
 
+        // ----------------------------------------------------------------------
+        // ONE DRAG, ONE UNDO ENTRY
+        //
+        // ImGuizmo reports a new matrix on every frame a handle is held, exactly
+        // as a Dear ImGui slider reports a new value -- and for the same reason,
+        // recording each of them would make Ctrl+Z replay the drag frame by
+        // frame instead of undoing it. So the transaction is opened on the edge
+        // where IsUsing() first goes true, carrying the transform as it was
+        // *before* Manipulate() ran this frame, and closed on the edge back to
+        // false, where the history reads off where the drag ended.
+        //
+        // ImGuizmo offers no callbacks for either edge; tracking IsUsing()
+        // across frames is what there is.
+        // ----------------------------------------------------------------------
+        const bool usingNow = ImGuizmo::IsUsing();
+
+        if (usingNow && !gizmoWasUsing && undo) {
+            gizmoTargetUuid = undo->uuidOf(scene->selection());
+            if (gizmoTargetUuid != 0) {
+                const char* label = (gizmoOperation == kGizmoRotate) ? "Rotate"
+                                  : (gizmoOperation == kGizmoScale)  ? "Scale"
+                                                                     : "Move";
+                undo->beginGesture<core::transform>(gizmoTargetUuid, beforeThisFrame, label);
+            }
+        } else if (!usingNow && gizmoWasUsing) {
+            closeGesture();
+        }
+
+        gizmoWasUsing = usingNow;
+
         if (!manipulated) return;
 
         XMVECTOR scale, rotation, translation;
@@ -344,33 +399,43 @@ namespace editor {
         scene->markDirty();
     }
 
+#endif // ENGINE_EDITOR
+
     // ==========================================================================
-    // GIZMO TOOLBAR
+    // VIEWPORT TOOLBAR
     //
     // Drawn as a child window pinned inside the image rather than as a separate
-    // dock panel, so the mode is where the hands already are. It has to be a real
-    // ImGui window and not a draw-list overlay: these are buttons, and they must
-    // take the click away from the viewport underneath them -- otherwise pressing
-    // "Rotate" would also start an orbit.
+    // dock panel, so the controls are where the hands already are. It has to be a
+    // real ImGui window and not a draw-list overlay: these are buttons, and they
+    // must take the click away from the viewport underneath them -- otherwise
+    // pressing "Rotate" would also start an orbit.
+    //
+    // The view mode selector leads the row, and deliberately sits OUTSIDE the
+    // ENGINE_EDITOR guard that wraps the manipulator: what the viewport draws is
+    // not an authoring gesture, and a build without ImGuizmo should still be able
+    // to inspect its own G-buffer.
     // ==========================================================================
-    void ViewportPanel::drawGizmoToolbar() {
-        constexpr int kTranslate = ImGuizmo::TRANSLATE;
-        constexpr int kRotate    = ImGuizmo::ROTATE;
-        constexpr int kScale     = ImGuizmo::SCALE;
-
+    void ViewportPanel::drawViewportToolbar() {
         ImGui::SetCursorScreenPos(ImVec2(imageTopLeft.x + 10.0f, imageTopLeft.y + 40.0f));
 
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.04f, 0.045f, 0.05f, 0.78f));
 
         const float buttonHeight = ImGui::GetFrameHeight();
-        const bool open = ImGui::BeginChild("##gizmoToolbar",
+        const bool open = ImGui::BeginChild("##viewportToolbar",
                                             ImVec2(0.0f, buttonHeight + 12.0f),
                                             ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_Border,
                                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         ImGui::PopStyleVar();
 
         if (open) {
+            drawViewModeCombo();
+
+#ifdef ENGINE_EDITOR
+            ImGui::SameLine();
+            ImGui::TextDisabled("|");
+            ImGui::SameLine();
+
             const auto modeButton = [this](const char* label, int operation, const char* tooltip) {
                 const bool active = (gizmoOperation == operation);
                 if (active) {
@@ -385,9 +450,9 @@ namespace editor {
                 ImGui::SameLine();
             };
 
-            modeButton("Move",   kTranslate, "Translate  (W)");
-            modeButton("Rotate", kRotate,    "Rotate  (E)");
-            modeButton("Scale",  kScale,     "Scale  (R)");
+            modeButton("Move",   kGizmoTranslate, "Translate  (W)");
+            modeButton("Rotate", kGizmoRotate,    "Rotate  (E)");
+            modeButton("Scale",  kGizmoScale,     "Scale  (R)");
 
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -395,32 +460,59 @@ namespace editor {
             // Scale is meaningless in world space -- ImGuizmo ignores the flag and
             // always manipulates local axes -- so the toggle is disabled there
             // rather than silently doing nothing.
-            ImGui::BeginDisabled(gizmoOperation == kScale);
+            ImGui::BeginDisabled(gizmoOperation == kGizmoScale);
             if (ImGui::Button(localSpace ? "Local" : "World")) {
                 localSpace = !localSpace;
             }
             ImGui::EndDisabled();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Manipulate in local or world axes");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Manipulate in local or world axes  (X)");
 
             ImGui::SameLine();
             ImGui::Checkbox("Snap", &snapping);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments  (V)");
+
+            // The W/E/R keys used to be tested here, with their own copy of the
+            // "not while typing, not while flying" gate. They are entries in
+            // EditorShortcuts' table now: the gate is stated once, applies to
+            // every viewport-scoped binding rather than to the three that
+            // remembered it, and the answer to "what is bound to R?" is in one
+            // file.
+#endif // ENGINE_EDITOR
         }
 
         ImGui::EndChild();
         ImGui::PopStyleColor();
+    }
 
-        // Keyboard shortcuts, only while the panel has focus and no text field is
-        // taking the keys -- and never while the right button is held, because
-        // that is fly mode and W/E are movement then, not gizmo modes. Same rule
-        // Unity uses, and without it flying forward silently switches the
-        // manipulator out from under the user.
-        if (viewportState.focused &&
-            !ImGui::GetIO().WantTextInput &&
-            !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-            if (ImGui::IsKeyPressed(ImGuiKey_W)) gizmoOperation = kTranslate;
-            if (ImGui::IsKeyPressed(ImGuiKey_E)) gizmoOperation = kRotate;
-            if (ImGui::IsKeyPressed(ImGuiKey_R)) gizmoOperation = kScale;
+    // ==========================================================================
+    // VIEW MODE
+    //
+    // The engine's own enum drives the combo directly -- the labels come from
+    // kViewportRenderModeNames, which lives next to the enum in renderContracts.h
+    // precisely so a mode added there cannot be missing here.
+    //
+    // The width is pinned because the entries have very different lengths, and a
+    // combo that resized itself between "Lit" and "Wireframe" would shuffle the
+    // gizmo buttons sideways every time the mode changed.
+    // ==========================================================================
+    void ViewportPanel::drawViewModeCombo() {
+        const auto current = static_cast<size_t>(viewMode);
+        const char* label = renderer::kViewportRenderModeNames[current];
+
+        ImGui::SetNextItemWidth(110.0f);
+        if (ImGui::BeginCombo("##viewMode", label)) {
+            for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
+                const bool selected = (i == current);
+                if (ImGui::Selectable(renderer::kViewportRenderModeNames[i], selected)) {
+                    viewMode = static_cast<renderer::ViewportRenderMode>(i);
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("View mode: lit, wireframe, or a single G-buffer channel");
         }
     }
-#endif // ENGINE_EDITOR
 }

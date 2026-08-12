@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include "assets/gltfMaterialImport.h"
 #include "scene/sceneComponents.h"
 #include "scene/sceneSerializer.h"
 #include "scene/transform.h"
@@ -22,6 +23,7 @@
 
 #include <entt/entt.hpp>
 
+#include <filesystem>
 #include <set>
 #include <string>
 #include <vector>
@@ -211,6 +213,12 @@ TEST(SceneIdentity, MaterialComponentRoundTripsBothHalves) {
     owning.inlineMaterial.emissive     = { 1.0f, 2.0f, 3.0f };
     owning.inlineMaterial.roughness    = 0.125f;
     owning.inlineMaterial.metallic     = 0.875f;
+
+    // glTF's packing, which is the case that matters: both scalars come from one
+    // map and the file is the only record of which channel each took. A round
+    // trip that dropped these would reshade the surface off R twice.
+    owning.inlineMaterial.roughnessChannel = core::TextureChannel::G;
+    owning.inlineMaterial.metallicChannel  = core::TextureChannel::B;
     authored.emplace<MaterialAssetComponent>(inlined, owning);
 
     const uint64_t sharedUuid  = authored.get<UUIDComponent>(shared).value;
@@ -236,4 +244,68 @@ TEST(SceneIdentity, MaterialComponentRoundTripsBothHalves) {
     EXPECT_FLOAT_EQ(inlineMaterial.emissive.y,  2.0f);
     EXPECT_FLOAT_EQ(inlineMaterial.roughness,   0.125f);
     EXPECT_FLOAT_EQ(inlineMaterial.metallic,    0.875f);
+    EXPECT_EQ(inlineMaterial.roughnessChannel, core::TextureChannel::G);
+    EXPECT_EQ(inlineMaterial.metallicChannel,  core::TextureChannel::B);
+
+    // The default is R at both ends, so the entity that never set a routing must
+    // not pick one up from the file -- which is what a writer that emitted an
+    // index and a reader that defaulted differently would do.
+    EXPECT_EQ(sharedMaterial.inlineMaterial.roughnessChannel, core::TextureChannel::R);
+    EXPECT_EQ(sharedMaterial.inlineMaterial.metallicChannel,  core::TextureChannel::R);
+}
+
+// ============================================================================
+// GLTF IMPORT
+//
+// The routing has to come from somewhere, and asking an artist to know that glTF
+// packs roughness in G is asking them to reproduce a spec from memory. The
+// importer reads it off the document instead, and this pins that against the
+// shipped Damaged Helmet -- the asset the whole feature exists to shade
+// correctly.
+//
+// Data only: the document's JSON is parsed, its .bin is not, so this stays in
+// the GPU-less group with everything else here.
+// ============================================================================
+TEST(SceneIdentity, GltfImportRoutesThePackedMapPerTheSpec) {
+    // Deployed beside the test binary by setup_runtime_environment(). Skipped
+    // rather than failed when it is absent, so running the binary from a
+    // different working directory reports "not exercised" instead of "broken".
+    const std::string uri = "file://assets/DamagedHelmet.gltf";
+    if (!std::filesystem::exists("assets/DamagedHelmet.gltf")) {
+        GTEST_SKIP() << "assets/DamagedHelmet.gltf is not next to the test binary";
+    }
+
+    core::MaterialAsset material;
+    ASSERT_TRUE(core::importGltfMaterial(uri, material));
+
+    // The helmet's own five maps, resolved against the document's directory.
+    // Only the three the MaterialData contract carries a slot for are read.
+    EXPECT_EQ(material.albedoUri,    "file://assets/Default_albedo.jpg");
+    EXPECT_EQ(material.normalUri,    "file://assets/Default_normal.jpg");
+    EXPECT_EQ(material.roughnessUri, "file://assets/Default_metalRoughness.jpg");
+
+    // What the bug was: both scalars sampling one packed image, and the format
+    // says which channel each takes.
+    EXPECT_EQ(material.roughnessChannel, core::TextureChannel::G);
+    EXPECT_EQ(material.metallicChannel,  core::TextureChannel::B);
+
+    // glTF defaults both factors to 1 when the document omits them, which this
+    // one does -- so the texture passes through unscaled rather than being
+    // multiplied by MaterialAsset's untextured defaults of 0.75 and 0.
+    EXPECT_FLOAT_EQ(material.roughness, 1.0f);
+    EXPECT_FLOAT_EQ(material.metallic,  1.0f);
+}
+
+// A model with no material at all must leave the caller's default in place, which
+// is what lets instantiateMesh() call the importer unconditionally.
+TEST(SceneIdentity, GltfImportLeavesTheMaterialAloneWhenThereIsNothingToRead) {
+    core::MaterialAsset material;
+    material.roughnessUri     = "file://assets/keep-me.png";
+    material.roughnessChannel = core::TextureChannel::A;
+
+    EXPECT_FALSE(core::importGltfMaterial("file://assets/does-not-exist.gltf", material));
+    EXPECT_FALSE(core::importGltfMaterial("file://assets/DamagedHelmet.bin", material));
+
+    EXPECT_EQ(material.roughnessUri, "file://assets/keep-me.png");
+    EXPECT_EQ(material.roughnessChannel, core::TextureChannel::A);
 }

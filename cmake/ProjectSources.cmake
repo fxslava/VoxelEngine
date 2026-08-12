@@ -227,6 +227,9 @@ set(SOURCE_ASSETS
     # The authored-material half of the asset system: reads .mat files and
     # resolves their texture URIs into the bindless indices MaterialData carries.
     src/assets/materialLibrary.h src/assets/materialLibrary.cpp
+    # Recovers a MaterialAsset from a .gltf document, including the channel
+    # routing the format fixes for its packed metallic-roughness map.
+    src/assets/gltfMaterialImport.h src/assets/gltfMaterialImport.cpp
 )
 
 # Gameplay scene graph -- depends on engine_compute, so it cannot sit in engine_core.

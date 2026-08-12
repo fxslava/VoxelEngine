@@ -28,6 +28,7 @@
 
 * **`v0.8.0`** — *PBR Pipeline, TAA, Postprocessing & Terrain*
     * **[NEW] PBR Lighting Model:** Full Physically Based Rendering pipeline (`pbr.hlsl`, `lighting.hlsl`). Cook-Torrance BRDF with GGX distribution. Albedo, Normal, MetalRoughness, AO, Emissive texture maps resolved via Bindless indices from `MaterialComponent`.
+    * **[NEW] Per-Channel Scalar Routing:** Roughness and metallic each name which channel of the packed MetalRoughness map they sample (`roughnessChannel`, `metallicChannel`; 0=R, 1=G, 2=B, 3=A), so glTF's G/B packing, an ORM pack, or a single shared greyscale mask are all describable without a shader change. Resolved by `SelectChannel()` in `common.hlsli` and set from the document by `core::importGltfMaterial`.
     * **[NEW] Point Light System:** `PointLightComponent` (`color`, `intensity`, `radius`) stored on scene entities. `PointLightGPU` (aligned 32-byte struct) packed into a structured buffer uploaded each frame via `dynamicBufferManager`.
     * **[NEW] Temporal Anti-Aliasing (TAA):** History buffer accumulation pass (`taa.hlsl`) in HDR space with jittered projection matrix. Debug toggle via `DebugVariable`.
     * **[NEW] Postprocessing Pass:** HDR-to-LDR tonemapping and gamma correction (`postprocess.hlsl`). Operates as a Compute pass reading from the HDR render target.
@@ -111,7 +112,7 @@
     * `setSpeed(float)`, `setPosition(XMFLOAT3)`.
 * **ECS Components** (pure POD structs, `scene::` or `core::` namespace):
     * `MeshComponent`: `vbSrvIndex`, `ibSrvIndex`, `vbView`, `ibView`, `indexCount`, `pipeline (RenderPipeline enum)`.
-    * `MaterialComponent`: CPU constant buffer blob. `setFloat/Float3/Float4/Texture(propertyHash, value)`. `getData()`, `getSize()`.
+    * `MaterialComponent`: CPU constant buffer blob. `setFloat/Float3/Float4/Uint/Texture(propertyHash, value)`. `getData()`, `getSize()`.
     * `transform`: `position (XMFLOAT3)`, `rotation (XMFLOAT3)`, `scale (XMFLOAT3)`. `updateHistory()` for TAA motion vectors.
     * `CameraComponent`: wraps `camera`, `isMain`, `isActive`.
     * `PointLightComponent`: `color (XMFLOAT3)`, `intensity (float)`, `radius (float)`.

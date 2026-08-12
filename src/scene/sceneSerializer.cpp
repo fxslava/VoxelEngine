@@ -160,7 +160,12 @@ namespace core {
                     { "baseColor",    writeFloat4(material->inlineMaterial.baseColor) },
                     { "emissive",     writeFloat3(material->inlineMaterial.emissive) },
                     { "roughness",    material->inlineMaterial.roughness },
-                    { "metallic",     material->inlineMaterial.metallic }
+                    { "metallic",     material->inlineMaterial.metallic },
+
+                    // Channel routing for the packed map above, as indices --
+                    // 0=R, 1=G, 2=B, 3=A. glTF's packing is 1 and 2.
+                    { "roughnessChannel", static_cast<uint32_t>(material->inlineMaterial.roughnessChannel) },
+                    { "metallicChannel",  static_cast<uint32_t>(material->inlineMaterial.metallicChannel) }
                 };
                 wroteAnything = true;
             }
@@ -355,6 +360,17 @@ namespace core {
                 material.inlineMaterial.emissive     = readFloat3(*it, "emissive",  material.inlineMaterial.emissive);
                 material.inlineMaterial.roughness    = readFloat(*it, "roughness",  material.inlineMaterial.roughness);
                 material.inlineMaterial.metallic     = readFloat(*it, "metallic",   material.inlineMaterial.metallic);
+
+                // toTextureChannel() clamps, so a hand-edited index outside
+                // 0..3 lands on R rather than reaching the shader as a mask
+                // that selects nothing. readUint has already defaulted a value
+                // that is not an unsigned number at all.
+                material.inlineMaterial.roughnessChannel = toTextureChannel(
+                    readUint(*it, "roughnessChannel",
+                             static_cast<uint32_t>(material.inlineMaterial.roughnessChannel)));
+                material.inlineMaterial.metallicChannel = toTextureChannel(
+                    readUint(*it, "metallicChannel",
+                             static_cast<uint32_t>(material.inlineMaterial.metallicChannel)));
 
                 registry.emplace<MaterialAssetComponent>(entity, std::move(material));
             }

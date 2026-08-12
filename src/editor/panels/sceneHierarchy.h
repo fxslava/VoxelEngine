@@ -1,6 +1,7 @@
 #pragma once
 #include <entt/entt.hpp>
 
+#include <cstdint>
 #include <string>
 
 namespace core {
@@ -8,6 +9,7 @@ namespace core {
     class MaterialLibrary;
     struct MaterialAsset;
     struct EngineContext;
+    enum class TextureChannel : uint32_t;
 }
 
 namespace editor {
@@ -92,6 +94,11 @@ namespace editor {
         /// the Content Browser, and a button to clear it. True when the slot
         /// changed, which is the caller's cue to stream the new map in.
         bool drawTextureSlot(const char* label, std::string& uri, const char* tooltip);
+
+        /// An R/G/B/A selector for one scalar's routing through a packed map,
+        /// laid out like drawTextureSlot above -- widget first, name after -- so
+        /// the two read as one block. True on the frame the choice changed.
+        bool drawChannelCombo(const char* label, core::TextureChannel& channel, const char* tooltip);
 
         /// Accepts an asset URI dropped onto the most recent item or window and
         /// instantiates it. Returns true when something was placed.

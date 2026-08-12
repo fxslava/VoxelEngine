@@ -46,6 +46,11 @@ cbuffer SceneData : register(b1)
 };
 
 // b2
+//
+// Layout must stay byte-for-byte identical to struct MaterialData in
+// src/core/renderContracts.h. The field *names* are a contract too: the reflected
+// MaterialComponent path keys its properties by hashed name, so renaming one here
+// silently stops src/scene/scene.h from being able to set it.
 cbuffer MaterialData : register(b2)
 {
     float4 albedoColor;
@@ -60,6 +65,13 @@ cbuffer MaterialData : register(b2)
     uint emissiveTexIdx;
     uint heightTexIdx;
     float heightScale;
+
+    // Which channel of metalRoughTexIdx feeds each scalar: 0=R, 1=G, 2=B, 3=A,
+    // a core::TextureChannel. glTF packs roughness in G and metallic in B; an
+    // ORM map adds occlusion in R; other authoring tools differ, which is why
+    // this is data and not a convention baked into the sampling below.
+    uint roughnessChannel;
+    uint metallicChannel;
 };
 
 // b3 (named to avoid clashing with MaterialData in lighting.hlsl)
@@ -116,6 +128,32 @@ SamplerState texSampler : register(s1);
 float3 UnpackNormal(float3 n)
 {
     return normalize(n * 2.0 - 1.0);
+}
+
+// ==========================================
+// One channel of a packed map, by index.
+//
+// Written as a mask and a dot product rather than the obvious `value[channel]`,
+// which is legal HLSL but not free: a float4 indexed by a value the compiler
+// cannot fold is not addressable in a register, so DXC materialises the vector
+// into an `alloca [4 x float]` -- an indexable temp -- and reads it back. That is
+// visible in the DXIL for `-T ps_6_2` and is the classic cause of scratch-memory
+// traffic in an otherwise ALU-bound pixel shader.
+//
+// The mask compiles to four compares and a dot, stays entirely in registers, and
+// costs two DXIL instructions more than the indexed form. It is also immune to
+// the divergence question: channel comes from a constant buffer, so it is
+// wave-uniform today, but nothing about this helper depends on that remaining
+// true.
+//
+// `channel` is a core::TextureChannel (0=R, 1=G, 2=B, 3=A). An out-of-range
+// value yields a zero mask and therefore 0.0 -- C++ side clamps it long before
+// here (core::toTextureChannel), so this is the floor and not the guard.
+// ==========================================
+float SelectChannel(float4 value, uint channel)
+{
+    const float4 mask = float4(channel == 0, channel == 1, channel == 2, channel == 3);
+    return dot(value, mask);
 }
 
 float2 CalculateVelocity(float4 currentClipPos, float4 prevClipPos)

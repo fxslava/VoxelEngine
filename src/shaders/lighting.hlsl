@@ -49,7 +49,18 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 albedo = albedoMetal.rgb;
     float metallic = albedoMetal.a;
     float3 N = normalRough.rgb * 2.0 - 1.0;
-    float roughness = normalRough.a;
+
+    // The G-buffer carries the authored roughness verbatim -- the debug view mode
+    // shows exactly what the material asked for -- and the floor is applied here,
+    // where it is consumed.
+    //
+    // It has to exist: DistributionGGX squares roughness twice, so a polished
+    // texel at 0 makes a2 zero and the specular lobe evaluates to *nothing*
+    // rather than to a mirror. That was survivable while every surface was
+    // sampled off one hardcoded channel with a 1.0 factor; now that a packed map
+    // can legitimately hand this pass a 0.0, the shiniest parts of a helmet would
+    // be the only ones with no highlight at all.
+    float roughness = max(normalRough.a, 0.045);
     float3 emissive = emissiveAo.rgb;
     float ao = emissiveAo.a;
     

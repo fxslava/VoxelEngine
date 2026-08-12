@@ -69,12 +69,21 @@ namespace core {
             }
         }
 
-        void setTexture(uint32_t propertyHash, uint32_t bindlessIndex) {
+        void setUint(uint32_t propertyHash, uint32_t value) {
             if (!propertyLayout) return;
             auto it = propertyLayout->find(propertyHash);
             if (it != propertyLayout->end() && it->second.size == sizeof(uint32_t)) {
-                memcpy(&constantBufferData[it->second.offset], &bindlessIndex, sizeof(uint32_t));
+                memcpy(&constantBufferData[it->second.offset], &value, sizeof(uint32_t));
             }
+        }
+
+        // A bindless descriptor index is a uint like any other; the name is what
+        // makes a call site readable. Kept as a distinct entry point rather than
+        // asking every caller to say setUint, because "set this texture" and "set
+        // this channel index" are different intentions on the same machinery --
+        // see PBR_ROUGHNESS_CHANNEL in scene/scene.h for the other one.
+        void setTexture(uint32_t propertyHash, uint32_t bindlessIndex) {
+            setUint(propertyHash, bindlessIndex);
         }
 
         const void* getData() const { return constantBufferData.data(); }

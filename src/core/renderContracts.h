@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include <DirectXMath.h>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 
@@ -125,6 +126,11 @@ namespace renderer {
 
 	// ==========================================
     // Register: b2 (Material Data)
+    //
+    // Layout must stay byte-for-byte identical to cbuffer MaterialData in
+    // src/shaders/common.hlsli. Every field here is a scalar or a float4 on a
+    // 16-byte boundary, which is what keeps HLSL's packing rules from splitting
+    // one across a row -- append scalars at the end and both stay in step.
     // ==========================================
     struct alignas(256) MaterialData {
         DirectX::XMFLOAT4 albedoColor;
@@ -139,7 +145,32 @@ namespace renderer {
         uint32_t emissiveTexIdx;
         uint32_t heightTexIdx;
         float heightScale;
+
+        // Which channel of metalRoughTexIdx feeds each scalar -- a
+        // core::TextureChannel, as an index the shader turns into a mask.
+        //
+        // Zero (= R) is a meaningful default and not merely a filler: the
+        // reflected MaterialComponent path zero-fills this buffer and only writes
+        // the properties a scene sets, so an unset routing has to shade the same
+        // way through both paths.
+        uint32_t roughnessChannel;
+        uint32_t metallicChannel;
     };
+
+    // The whole struct is memcpy'd into the b2 CBV by MaterialLibrary::bake(), so
+    // C++'s idea of where a field sits has to be HLSL's. These two numbers are
+    // read straight off the packing DXC reports for cbuffer MaterialData:
+    //
+    //     dxc -T ps_6_2 -E PSMain -I src/shaders src/shaders/pbr.hlsl -Fc -
+    //
+    // which lists roughnessChannel at 68 and metallicChannel at 72 for a total of
+    // 76 bytes. A field inserted above them rather than appended moves one side
+    // and not the other, and the symptom is a material that samples a texture
+    // index as a channel index -- so it fails here instead.
+    static_assert(offsetof(MaterialData, roughnessChannel) == 68,
+                  "MaterialData::roughnessChannel has drifted from cbuffer MaterialData in common.hlsli");
+    static_assert(offsetof(MaterialData, metallicChannel) == 72,
+                  "MaterialData::metallicChannel has drifted from cbuffer MaterialData in common.hlsli");
 
     // ==========================================
     // [NEW] Register: b4 (Voxel World Config)

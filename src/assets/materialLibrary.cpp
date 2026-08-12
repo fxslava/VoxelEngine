@@ -35,6 +35,19 @@ namespace {
         return (it != node.end() && it->is_string()) ? it->get<std::string>() : std::string();
     }
 
+    // Channel routing, read as an index and clamped into the enum. A hand-edited
+    // "3.5" or "-1" defaults rather than reaching the shader as a mask that
+    // selects nothing -- same rule as every other reader here.
+    core::TextureChannel readChannel(const json& node, const char* key, core::TextureChannel fallback) {
+        const auto it = node.find(key);
+        if (it == node.end() || !it->is_number_unsigned()) return fallback;
+
+        const uint32_t index = it->get<uint32_t>();
+        if (index >= static_cast<uint32_t>(core::TextureChannel::Count)) return fallback;
+
+        return static_cast<core::TextureChannel>(index);
+    }
+
     DirectX::XMFLOAT3 readFloat3(const json& node, const char* key, const DirectX::XMFLOAT3& fallback) {
         const auto it = node.find(key);
         if (it == node.end() || !it->is_array() || it->size() != 3) return fallback;
@@ -77,7 +90,14 @@ namespace core {
             { "emissive",  json::array({ material.emissive.x, material.emissive.y,
                                          material.emissive.z }) },
             { "roughness", material.roughness },
-            { "metallic",  material.metallic }
+            { "metallic",  material.metallic },
+
+            // Written as plain indices rather than "G"/"B" strings: the value is
+            // a channel index everywhere else in the pipeline -- component,
+            // constant buffer, shader mask -- and a second spelling of it would
+            // be one more place for the two to disagree.
+            { "roughnessChannel", static_cast<uint32_t>(material.roughnessChannel) },
+            { "metallicChannel",  static_cast<uint32_t>(material.metallicChannel) }
         };
 
         return document.dump(2);
@@ -99,6 +119,9 @@ namespace core {
         material.emissive     = readFloat3(document, "emissive",  material.emissive);
         material.roughness    = readFloat(document, "roughness",  material.roughness);
         material.metallic     = readFloat(document, "metallic",   material.metallic);
+
+        material.roughnessChannel = readChannel(document, "roughnessChannel", material.roughnessChannel);
+        material.metallicChannel  = readChannel(document, "metallicChannel",  material.metallicChannel);
 
         outMaterial = std::move(material);
         return true;
@@ -226,6 +249,12 @@ namespace core {
         data.roughness     = material.roughness;
         data.metallic      = material.metallic;
         data.occlusion     = 1.0f;
+
+        // Uploaded unconditionally. Both shaders read the routing only inside the
+        // `metalRoughTexIdx != 0` branch, so a material with no packed map pays
+        // nothing for carrying it.
+        data.roughnessChannel = static_cast<uint32_t>(material.roughnessChannel);
+        data.metallicChannel  = static_cast<uint32_t>(material.metallicChannel);
 
         // Albedo falls back to the system fallback texture, because every shader
         // multiplies by it unconditionally once the index is non-zero and a

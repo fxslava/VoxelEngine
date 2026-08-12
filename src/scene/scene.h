@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "scene/iScene.h"
 #include "scene/components.h"
+#include "scene/sceneComponents.h"   // TextureChannel, for the packed-map routing
 #include "scene/transform.h"
 #include "scene/camera.h"
 #include "scene/cameraController.h"
@@ -40,6 +41,13 @@ namespace core {
     constexpr uint32_t PBR_OCCLUSION      = core::hashString("occlusion");
     constexpr uint32_t PBR_HEIGHT_TEX     = core::hashString("heightTexIdx");
     constexpr uint32_t PBR_HEIGHT_SCALE   = core::hashString("heightScale");
+
+    // Which channel of the packed metallic-roughness map each scalar reads. The
+    // names have to match cbuffer MaterialData in src/shaders/common.hlsli
+    // exactly -- these hashes are looked up in a layout recovered by reflecting
+    // that shader, so a typo here is a set() that silently does nothing.
+    constexpr uint32_t PBR_ROUGHNESS_CHANNEL = core::hashString("roughnessChannel");
+    constexpr uint32_t PBR_METALLIC_CHANNEL  = core::hashString("metallicChannel");
 
     class TestScene : public iScene {
     private:
@@ -129,6 +137,19 @@ namespace core {
             helmetMat.setFloat(PBR_ROUGHNESS, 1.0f);
             helmetMat.setFloat(PBR_METALLIC, 1.0f);
             helmetMat.setFloat(PBR_OCCLUSION, 1.0f);
+
+            // Default_metalRoughness.jpg is a glTF packed map: roughness in G,
+            // metallic in B. Both scalars sample the one texture bound above --
+            // PBR_METALROUGH_TEX -- and these two say which channel each takes.
+            //
+            // Set explicitly rather than left at the buffer's zeroes, which mean R
+            // for both -- and R in this particular image is empty (its occlusion
+            // ships separately as Default_AO.jpg, so the channel peaks at 3/255).
+            // Routing both scalars there would hand the lighting pass roughness 0
+            // and metallic 0 for every texel: a uniform polished dielectric, with
+            // the scratches and the steel reading identically.
+            helmetMat.setUint(PBR_ROUGHNESS_CHANNEL, static_cast<uint32_t>(TextureChannel::G));
+            helmetMat.setUint(PBR_METALLIC_CHANNEL,  static_cast<uint32_t>(TextureChannel::B));
             helmetMat.setFloat3(PBR_EMISSIVE_COL, white);
             helmetMat.setTexture(PBR_AO_TEX, 0);
             helmetMat.setTexture(PBR_EMISSIVE_TEX, 0);

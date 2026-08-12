@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <string>
 
 using namespace DirectX;
@@ -772,9 +773,28 @@ namespace editor {
                                   "Base colour. Multiplied by the tint below.");
         edited |= drawTextureSlot("Normal", material->normalUri,
                                   "Tangent-space normal map.");
-        edited |= drawTextureSlot("Roughness", material->roughnessUri,
-                                  "Packed metallic-roughness: roughness in G, metallic in B "
-                                  "(the glTF convention).");
+        edited |= drawTextureSlot("Metal-Rough", material->roughnessUri,
+                                  "One packed map feeding both scalars. Which channel each of "
+                                  "them reads is set below -- glTF packs roughness in G and "
+                                  "metallic in B, an ORM map adds occlusion in R.");
+
+        // The routing, indented under the map it applies to and disabled without
+        // one: the combos do nothing at all while the slot is empty, and a live
+        // widget that cannot affect the picture is worse than a greyed one.
+        ImGui::BeginDisabled(material->roughnessUri.empty());
+        ImGui::Indent();
+
+        edited |= drawChannelCombo("Roughness channel", material->roughnessChannel,
+                                   "Channel of the packed map multiplied into Roughness below. "
+                                   "G for a glTF metallic-roughness map.");
+        trackIfInline();
+        edited |= drawChannelCombo("Metallic channel", material->metallicChannel,
+                                   "Channel of the packed map multiplied into Metallic below. "
+                                   "B for a glTF metallic-roughness map.");
+        trackIfInline();
+
+        ImGui::Unindent();
+        ImGui::EndDisabled();
 
         ImGui::Spacing();
 
@@ -837,6 +857,44 @@ namespace editor {
             changed = true;
         }
         ImGui::EndDisabled();
+
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::TextUnformatted(label);
+
+        ImGui::PopID();
+        return changed;
+    }
+
+    bool SceneHierarchy::drawChannelCombo(const char* label, core::TextureChannel& channel,
+                                          const char* tooltip) {
+        ImGui::PushID(label);
+
+        // Sized to the four one-letter options rather than to the panel: this is
+        // a four-way choice, and a combo stretched across the inspector reads as
+        // though it might hold a texture name.
+        const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+        ImGui::SetNextItemWidth(ImGui::GetFrameHeight() * 2.5f);
+
+        // Round-tripped through int because that is what ImGui::Combo writes, and
+        // through toTextureChannel() on the way back so the component can only
+        // ever hold a value the enum names -- the same clamp the serialiser
+        // applies to a hand-edited file.
+        int current = static_cast<int>(channel);
+        bool changed = false;
+
+        if (ImGui::Combo("##channel", &current,
+                         core::kTextureChannelNames,
+                         static_cast<int>(std::size(core::kTextureChannelNames)))) {
+            channel = core::toTextureChannel(static_cast<uint32_t>(current));
+            changed = true;
+        }
+
+        // AllowWhenDisabled, because the greyed case is exactly the one that needs
+        // explaining: the combo is inert until a packed map is assigned, and the
+        // tooltip is where that is said.
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", tooltip);
+        }
 
         ImGui::SameLine(0.0f, spacing);
         ImGui::TextUnformatted(label);

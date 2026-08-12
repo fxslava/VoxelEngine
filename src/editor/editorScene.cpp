@@ -1,6 +1,7 @@
 #include "editor/editorScene.h"
 
 #include "assets/assetManager.h"
+#include "assets/gltfMaterialImport.h"
 #include "assets/materialLibrary.h"
 #include "core/logger.h"
 #include "scene/components.h"
@@ -78,7 +79,26 @@ namespace editor {
         // what a dropped texture lands on, so creating it here is the difference
         // between "drop a normal map on this" working immediately and requiring
         // an Add Material click first.
-        world.emplace<core::MaterialAssetComponent>(entity, core::MaterialAssetComponent{});
+        //
+        // Inline and not a .mat reference even when the model brought a full
+        // material with it: importing writes a per-entity material, so a second
+        // copy of the same asset can be tweaked without moving the first. Saving
+        // it out as a shared .mat is the Material section's job, on request.
+        core::MaterialAssetComponent material;
+
+        // A glTF carries its own surface description, including -- crucially --
+        // the channel packing of its metallic-roughness map, which the format
+        // fixes as G and B. Reading it here is what makes a dropped helmet arrive
+        // with correct reflections instead of arriving grey and needing an artist
+        // to reproduce five texture assignments and two channel choices by hand.
+        //
+        // A model with no materials leaves the defaults untouched -- importing
+        // reports that by returning false and writing nothing.
+        if (core::isGltfUri(meshUri)) {
+            core::importGltfMaterial(meshUri, material.inlineMaterial);
+        }
+
+        world.emplace<core::MaterialAssetComponent>(entity, std::move(material));
 
         // An empty MeshComponent from the start. The renderer skips a zero index
         // count, so the entity is simply invisible until the load lands -- which
@@ -96,6 +116,14 @@ namespace editor {
 
         if (assets) {
             assets->loadMeshAsync(meshUri);
+        }
+
+        // The maps an import just named have to be asked for, or the entity
+        // renders untextured until something else happens to request them --
+        // resolveAssets() only streams geometry, and requestReferencedAssets()
+        // runs on load, not on create.
+        if (materials) {
+            materials->requestTextures(world.get<core::MaterialAssetComponent>(entity));
         }
 
         dirty = true;

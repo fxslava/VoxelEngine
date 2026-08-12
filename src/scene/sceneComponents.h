@@ -1,6 +1,7 @@
 #pragma once
 #include <DirectXMath.h>
 #include <cstdint>
+#include <iterator>
 #include <string>
 
 // ============================================================================
@@ -73,6 +74,54 @@ namespace core {
     };
 
     // ------------------------------------------------------------------------
+    // WHICH CHANNEL OF A MAP A SCALAR COMES FROM
+    //
+    // A greyscale material input -- roughness, metallic -- is almost never
+    // authored as its own texture. It arrives packed into one channel of a
+    // shared map: glTF puts roughness in G and metallic in B of a single
+    // metallic-roughness image, Unreal's ORM convention adds occlusion in R, and
+    // plenty of assets in the wild pack them the other way round. Without a
+    // selector the engine has to guess one convention and mis-shade everything
+    // authored against another, which is exactly the bug this enum closes.
+    //
+    // The numbering is the channel index and is a GPU contract: it is uploaded
+    // verbatim in renderer::MaterialData and turned into a mask by
+    // SelectChannel() in src/shaders/common.hlsli. Do not renumber it.
+    //
+    // R is the default rather than glTF's G/B because a zeroed material has to
+    // mean something: the reflected MaterialComponent path fills its constant
+    // buffer with zeroes, so any other default would have the authored materials
+    // and the reflected ones disagree about an unset field. Materials that carry
+    // a packed glTF map therefore say so explicitly -- see the importer in
+    // assets/gltfMaterialImport.h, which sets G/B on the way in.
+    // ------------------------------------------------------------------------
+    enum class TextureChannel : uint32_t {
+        R = 0,
+        G = 1,
+        B = 2,
+        A = 3,
+
+        Count
+    };
+
+    // Labels for the inspector's channel combos, indexed by the enum -- the same
+    // arrangement kViewportRenderModeNames uses, and for the same reason: a
+    // channel added without a name here fails the static_assert instead of
+    // showing an empty row.
+    inline constexpr const char* kTextureChannelNames[] = { "R", "G", "B", "A" };
+    static_assert(std::size(kTextureChannelNames) == static_cast<size_t>(TextureChannel::Count),
+                  "kTextureChannelNames is out of step with TextureChannel");
+
+    /// Clamps an authored or hand-edited index into the enum. A .scene or .mat
+    /// file is user-editable text, so a 7 has to land somewhere defined rather
+    /// than reach the shader as a mask that selects nothing.
+    inline constexpr TextureChannel toTextureChannel(uint32_t index) {
+        return (index < static_cast<uint32_t>(TextureChannel::Count))
+             ? static_cast<TextureChannel>(index)
+             : TextureChannel::R;
+    }
+
+    // ------------------------------------------------------------------------
     // MATERIAL ASSET
     //
     // The surface description an artist authors: three texture URIs and the
@@ -89,13 +138,20 @@ namespace core {
     //
     // The three maps are the ones the engine's shared MaterialData contract
     // already carries a slot for and both shaders already sample: base colour,
-    // tangent-space normal, and a packed metallic-roughness map (glTF's
-    // convention -- roughness in G, metallic in B).
+    // tangent-space normal, and a packed scalar map that feeds both roughness
+    // and metallic.
+    //
+    // That third map is one texture rather than two on purpose, and the channel
+    // selectors below are what make it general: glTF ships roughness and
+    // metallic packed into one image, so a material that named them separately
+    // would bind the same texture twice and sample it twice for no gain. Routing
+    // is per-scalar, so the same map can serve G to roughness and B to metallic
+    // -- or R to both, for an asset that really does carry one greyscale mask.
     // ------------------------------------------------------------------------
     struct MaterialAsset {
         std::string albedoUri;
         std::string normalUri;
-        std::string roughnessUri;   // packed metallic-roughness
+        std::string roughnessUri;   // packed scalar map: see the channels below
 
         DirectX::XMFLOAT4 baseColor{ 0.82f, 0.82f, 0.84f, 1.0f };
         DirectX::XMFLOAT3 emissive { 0.0f, 0.0f, 0.0f };
@@ -105,6 +161,12 @@ namespace core {
         // work, so an untextured material is still fully describable.
         float roughness = 0.75f;
         float metallic  = 0.0f;
+
+        // Which channel of roughnessUri each of the two scalars above is
+        // multiplied by. Ignored entirely when the map is absent, so an
+        // untextured material is unaffected by them.
+        TextureChannel roughnessChannel = TextureChannel::R;
+        TextureChannel metallicChannel  = TextureChannel::R;
     };
 
     // ------------------------------------------------------------------------

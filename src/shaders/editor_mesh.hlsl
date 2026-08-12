@@ -98,13 +98,20 @@ float4 PSMain(VSOutput input) : SV_Target
         }
     }
 
-    // The packed metallic-roughness map is sampled purely so the viewport shows
-    // that the slot is bound and doing something -- this preview's studio rig is
-    // not a BRDF, so roughness can only modulate how tight the highlight reads.
+    // The packed map is sampled through the same routing the deferred pass uses,
+    // which is the point: this is where an artist picks the channels, so what the
+    // combos do has to be visible here and not only after pressing Play.
+    //
+    // The rig is not a BRDF, so these two only steer how tight the highlight
+    // reads and how much it takes the base colour's tint -- but they steer it off
+    // the same scalars pbr.hlsl resolves, so a wrong channel looks wrong here too.
     float surfaceRoughness = roughness;
+    float surfaceMetallic  = metallic;
     if (metalRoughTexIdx != 0)
     {
-        surfaceRoughness *= Textures[metalRoughTexIdx].Sample(texSampler, input.uv).g;
+        float4 packed = Textures[metalRoughTexIdx].Sample(texSampler, input.uv);
+        surfaceRoughness *= SelectChannel(packed, roughnessChannel);
+        surfaceMetallic  *= SelectChannel(packed, metallicChannel);
     }
 
     // Wrapped diffuse on the key so the terminator does not fall to pure black
@@ -133,8 +140,10 @@ float4 PSMain(VSOutput input) : SV_Target
     float  gloss   = exp2(1.0f + 10.0f * (1.0f - saturate(surfaceRoughness)));
     float  spec    = pow(saturate(dot(normal, halfway)), gloss) * (1.0f - saturate(surfaceRoughness));
 
-    // Metals tint their highlight with the base colour; dielectrics do not.
-    lit += lerp(float3(1.0f, 1.0f, 1.0f), albedo, saturate(metallic)) * spec * 0.6f;
+    // Metals tint their highlight with the base colour; dielectrics do not. Off
+    // the routed per-texel value, so a packed map's metal mask reads in the
+    // viewport rather than only its roughness half.
+    lit += lerp(float3(1.0f, 1.0f, 1.0f), albedo, saturate(surfaceMetallic)) * spec * 0.6f;
 
     // A cheap rim term keeps a silhouette legible against the viewport clear
     // colour, which is close enough in value to a mid-grey asset to lose it.

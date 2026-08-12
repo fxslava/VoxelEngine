@@ -89,12 +89,21 @@ GBufferOutput PSMain(PSInput input) {
     }
     
     // 2. Metallic & Roughness
+    //
+    // One sample, two channels, routed by the material rather than fixed at
+    // glTF's G/B. The convention used to live here, which meant any other packing
+    // -- an ORM map, a single greyscale mask reused for both scalars, a tool that
+    // swaps the two -- was unshadeable without editing this line, and the
+    // material had no way to say which one it was authored against.
+    //
+    // The factors still multiply in, so an untextured material is described by
+    // them alone and a textured one is scaled by them -- glTF's own semantics.
     float r = roughness;
     float m = metallic;
     if (metalRoughTexIdx != 0) {
         float4 mr = Textures[metalRoughTexIdx].Sample(texSampler, input.uv);
-        r *= mr.g; 
-        m *= mr.b; 
+        r *= SelectChannel(mr, roughnessChannel);
+        m *= SelectChannel(mr, metallicChannel);
     }
 
     // 3. Normal Mapping

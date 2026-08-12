@@ -1,6 +1,8 @@
 ﻿#include "renderer/passes/geometryPass.h"
 #include "renderer/vertex.h"
+#include "assets/materialLibrary.h"
 #include "core/renderContracts.h"
+#include "scene/sceneComponents.h"
 #include "scene/transform.h"
 #include "core/debugVariable.h"
 #include <vector>
@@ -104,7 +106,38 @@ namespace renderer {
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-                auto view = ctx.registry->view<core::transform, core::MeshComponent, core::MaterialComponent>();
+                // No MaterialComponent in the view any more: an entity may now
+                // describe its surface either way, and requiring the reflected
+                // component would exclude every entity authored in the editor.
+                // Which one an entity has is decided per draw, below.
+                auto view = ctx.registry->view<core::transform, core::MeshComponent>();
+
+                // Binds b2 and reports whether the entity described a surface at
+                // all. The authored material wins where both are present: it is
+                // the one a .scene file can name, and an entity that carries it
+                // was authored against it.
+                //
+                // False means "draw nothing", which is what the old
+                // <..., MaterialComponent> view did implicitly. Drawing anyway
+                // would sample whatever the previous entity left bound at b2.
+                const auto bindEntityMaterial =
+                    [&ctx](d3d12CommandList& list, entt::entity entity) -> bool {
+                        if (ctx.materials) {
+                            if (const auto* authored =
+                                    ctx.registry->try_get<core::MaterialAssetComponent>(entity)) {
+                                ctx.bindMaterialData(list, ctx.materials->bake(*authored));
+                                return true;
+                            }
+                        }
+
+                        if (const auto* reflected =
+                                ctx.registry->try_get<core::MaterialComponent>(entity)) {
+                            ctx.bindMaterial(list, *reflected);
+                            return true;
+                        }
+
+                        return false;
+                    };
 
                 DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
                 if (g_taaEnabled.asBool()) {
@@ -122,7 +155,6 @@ namespace renderer {
                     if (mesh.pipeline != core::RenderPipeline::ClassicIA) continue;
 
                     auto& tf = view.get<core::transform>(entity);
-                    auto& mat = view.get<core::MaterialComponent>(entity);
 
                     // 1. Build the system data (a clean C++ struct)
                     SceneData sceneData;
@@ -137,11 +169,11 @@ namespace renderer {
 
                     // [MAGIC HERE] Delegate all the low-level dirt to the context!
                     ctx.bindSceneData(cmdList, sceneData);
-                    ctx.bindMaterial(cmdList, mat);
+                    if (!bindEntityMaterial(cmdList, entity)) continue;
 
                     // 2. Submit the push constants
                     PushConstants constants = {};
-                    constants.vbIdx = 0; 
+                    constants.vbIdx = 0;
                     cmdList.pushGraphicsConstants(constants);
 
                     // 3. Draw
@@ -157,7 +189,6 @@ namespace renderer {
                     if (mesh.pipeline != core::RenderPipeline::BindlessTessellation) continue;
 
                     auto& tf = view.get<core::transform>(entity);
-                    auto& mat = view.get<core::MaterialComponent>(entity);
 
                     SceneData sceneData;
                     sceneData.model = DirectX::XMMatrixTranspose(tf.currentMatrix);
@@ -171,7 +202,7 @@ namespace renderer {
 
                     // [MAGIC AGAIN]
                     ctx.bindSceneData(cmdList, sceneData);
-                    ctx.bindMaterial(cmdList, mat);
+                    if (!bindEntityMaterial(cmdList, entity)) continue;
 
                     PushConstants constants = {};
                     constants.vbIdx = rgCtx.getSrvIndex(data.tessellatedVerts);

@@ -28,10 +28,11 @@ struct VSInput
 
 struct VSOutput
 {
-    float4 clipPos     : SV_POSITION;
-    float3 worldNormal : NORMAL;
-    float2 uv          : TEXCOORD0;
-    float4 color       : COLOR0;
+    float4 clipPos      : SV_POSITION;
+    float3 worldNormal  : NORMAL;
+    float3 worldTangent : TANGENT;
+    float2 uv           : TEXCOORD0;
+    float4 color        : COLOR0;
 };
 
 VSOutput VSMain(VSInput input)
@@ -44,7 +45,8 @@ VSOutput VSMain(VSInput input)
     // the transform absorbs those exactly; a non-uniform scale would shear the
     // normal, which is a trade this preview accepts to avoid uploading a second
     // matrix per draw.
-    output.worldNormal = normalize(mul(float4(input.normal, 0.0f), model).xyz);
+    output.worldNormal  = normalize(mul(float4(input.normal, 0.0f), model).xyz);
+    output.worldTangent = normalize(mul(float4(input.tangent, 0.0f), model).xyz);
 
     output.uv    = input.uv;
     output.color = input.color;
@@ -70,6 +72,41 @@ float4 PSMain(VSOutput input) : SV_Target
         albedo *= Textures[albedoTexIdx].Sample(texSampler, input.uv).rgb;
     }
 
+    // Normal mapping, on the same MaterialData slot and with the same zero
+    // sentinel pbr.hlsl uses, so a map dropped onto an entity in the Details
+    // panel reads identically here and in the game's deferred pass.
+    //
+    // Gram-Schmidt against the interpolated normal before building the frame:
+    // interpolation across a triangle leaves the two very slightly non-
+    // perpendicular, and skipping the re-orthogonalisation shows up as a faint
+    // gradient across large flat faces.
+    if (normalTexIdx != 0)
+    {
+        float3 tangent = normalize(input.worldTangent - normal * dot(normal, input.worldTangent));
+
+        // A mesh with no authored tangents arrives here with a zero vector, which
+        // normalize() turns into NaN and would paint the surface black. Falling
+        // back to the geometric normal costs the detail, not the pixel.
+        if (dot(tangent, tangent) > 0.5f)
+        {
+            float3 bitangent = cross(normal, tangent);
+            float3 tangentNormal = Textures[normalTexIdx].Sample(texSampler, input.uv).xyz * 2.0f - 1.0f;
+
+            normal = normalize(tangentNormal.x * tangent +
+                               tangentNormal.y * bitangent +
+                               tangentNormal.z * normal);
+        }
+    }
+
+    // The packed metallic-roughness map is sampled purely so the viewport shows
+    // that the slot is bound and doing something -- this preview's studio rig is
+    // not a BRDF, so roughness can only modulate how tight the highlight reads.
+    float surfaceRoughness = roughness;
+    if (metalRoughTexIdx != 0)
+    {
+        surfaceRoughness *= Textures[metalRoughTexIdx].Sample(texSampler, input.uv).g;
+    }
+
     // Wrapped diffuse on the key so the terminator does not fall to pure black
     // on an unlit side -- an editor viewport has to stay readable all the way
     // around an object, which a physically correct N.L does not do.
@@ -80,6 +117,24 @@ float4 PSMain(VSOutput input) : SV_Target
     float3 ambient = lerp(kGroundColor, kSkyColor, normal.y * 0.5f + 0.5f);
 
     float3 lit = albedo * (ambient + kKeyColor * key * key + kFillColor * fill);
+
+    // A Blinn-Phong lobe on the key light, with the exponent driven off the
+    // material. It is the cheapest thing that makes roughness and metallic
+    // visible in the viewport at all: without it a mirror and a chalk cube are
+    // the same picture, and an artist tuning a material has no feedback.
+    //
+    // The view direction is the same fixed -Z the rim term below uses, not the
+    // real one: this pass binds SceneData and MaterialData and nothing else, so
+    // the camera position -- which lives in LightingData at b3 -- is not
+    // available to it. Reading an unbound constant buffer would be a garbage
+    // highlight rather than no highlight, and the rig is view-independent by
+    // design anyway.
+    float3 halfway = normalize(-kKeyDirection + float3(0.0f, 0.0f, -1.0f));
+    float  gloss   = exp2(1.0f + 10.0f * (1.0f - saturate(surfaceRoughness)));
+    float  spec    = pow(saturate(dot(normal, halfway)), gloss) * (1.0f - saturate(surfaceRoughness));
+
+    // Metals tint their highlight with the base colour; dielectrics do not.
+    lit += lerp(float3(1.0f, 1.0f, 1.0f), albedo, saturate(metallic)) * spec * 0.6f;
 
     // A cheap rim term keeps a silhouette legible against the viewport clear
     // colour, which is close enough in value to a mid-grey asset to lose it.

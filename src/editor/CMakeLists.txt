@@ -22,6 +22,7 @@ set(EDITOR_SOURCES
     editorScene.h       editorScene.cpp
     editorUI.h          editorUI.cpp
     fileDialog.h        fileDialog.cpp
+    thumbnailCache.h    thumbnailCache.cpp
 
     # Panels. Each owns one dock window and the state behind it; EditorUI hosts
     # them and decides the layout, so a panel never has to know about another.
@@ -49,6 +50,27 @@ target_link_libraries(EditorApp PRIVATE
     imgui_backends_vendor
     imguizmo_vendor
 )
+
+# ==============================================================================
+# ENGINE_EDITOR -- the authoring surface, compiled in or compiled out.
+#
+# It gates the parts of this binary that only make sense with a person driving
+# it: the EDIT/PLAY state machine and its scene snapshot, the ImGuizmo
+# manipulator, and the ticking that turns UI intent (a drop, a focus request, a
+# selection highlight) into scene edits.
+#
+# Absent, what is left is a runtime: the scene loads, physics starts as soon as
+# the meshes have streamed in, and it never stops. That is the shape a shipped
+# game runs in, and Retail is where it is exercised -- so the define is switched
+# off there rather than being tied to whether this target is built at all. A
+# macro nothing ever compiles without is a macro whose other branch has already
+# rotted; wiring it to the configuration means both paths are built by CI.
+#
+# PRIVATE, and it must stay that way. No engine target may be compiled twice
+# with different definitions of a shared header -- the components below the
+# editor are identical either way, and this is what keeps that true.
+# ==============================================================================
+target_compile_definitions(EditorApp PRIVATE $<$<NOT:$<CONFIG:Retail>>:ENGINE_EDITOR>)
 
 # Same /W4 and per-configuration optimisation settings as every engine target.
 engine_target_defaults(EditorApp)

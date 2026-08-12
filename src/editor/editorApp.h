@@ -35,8 +35,8 @@ namespace editor {
     // until the button is actually released.
     enum class CameraDrag {
         None,
-        Orbit,   // Alt + LMB
-        Pan      // Alt + MMB
+        Look,    // RMB -- turn in place, and the gate for WASD/EQ flight
+        Pan      // MMB -- slide across the view plane
     };
 
     // ==========================================================================
@@ -66,13 +66,25 @@ namespace editor {
         void routeInput();
         void setCursorConfined(bool enabled);
         void updateCamera();
+
+        /// Advances the simulation while playing. Under ENGINE_EDITOR it also
+        /// performs the EDIT <-> PLAY transition the toolbar asked for; without
+        /// it there is no transition to perform, only a simulation to step.
+        void updatePlayMode(float deltaTime);
+
+        /// Builds a Jolt body for every RigidBodyComponent and starts
+        /// simulating. Present in both configurations -- it is how a runtime
+        /// starts too, it just never has a button attached to it.
+        void enterPlayMode();
+
+#ifdef ENGINE_EDITOR
+        /// Turns UI intent -- a dropped asset, a placement request, "frame the
+        /// selection" -- into scene edits. Authoring only: nothing here has a
+        /// meaning in a build with no panels to raise the requests.
         void processAssetRequests();
 
-        /// Performs the EDIT <-> PLAY transition the toolbar asked for, and
-        /// advances the simulation while playing.
-        void updatePlayMode(float deltaTime);
-        void enterPlayMode();
         void leavePlayMode();
+#endif
 
         core::window mainWindow;
         EditorRenderer renderer;
@@ -91,10 +103,16 @@ namespace editor {
         // must be shut down before the scene it writes transforms into.
         EditorPhysics physicsRuntime;
 
+        // Held as real state in both configurations rather than as a compile-time
+        // constant, so the "are we simulating?" test below reads the same either
+        // way. Without ENGINE_EDITOR it starts at Edit, flips to Play once the
+        // scene has streamed in, and never comes back.
         EditorMode mode = EditorMode::Edit;
 
-        // --play, held until the startup scene's meshes have streamed in. Entering
-        // before then would fit every auto-sized collider to the placeholder box.
+        // Entry into Play, held until the startup scene's meshes have arrived.
+        // Entering before then would fit every auto-sized collider to the
+        // placeholder box. Under ENGINE_EDITOR this is what --play sets; without
+        // it, it is set unconditionally, because there is no toolbar to press.
         bool playPending = false;
 
         // Directory holding assets/, and the process's working directory from

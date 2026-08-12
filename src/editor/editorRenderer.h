@@ -1,8 +1,10 @@
 #pragma once
 #include "assets/assetManager.h"
+#include "assets/materialLibrary.h"
 #include "core/iRenderer.h"
 #include "core/renderContracts.h"
 #include "editor/editorAssetSource.h"
+#include "editor/thumbnailCache.h"
 #include "rhi/device/d3d12CommandList.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/dynamicBufferManager.h"
@@ -65,6 +67,15 @@ namespace editor {
         // be released before graphicsDevice tears down the allocator and the
         // registry they came from.
         core::AssetManager* getAssets() { return &assets; }
+
+        // The .mat cache, owned here for the same reason: every index it resolves
+        // is a descriptor in the AssetManager above, so it must not outlive it.
+        core::MaterialLibrary* getMaterials() { return &materials; }
+
+        // Asset previews. Owned here because generating one is a render: it needs
+        // this class's RTV heap, dynamic buffers and mesh PSO. The Content
+        // Browser only ever asks it for an ImTextureID.
+        ThumbnailCache* getThumbnails() { return &thumbnails; }
 
         // Drains the GPU upload queue. Must run outside the recorded frame --
         // AssetManager::update() submits copies and blocks on them.
@@ -141,6 +152,15 @@ namespace editor {
         // before either is destroyed. destroy() makes that explicit, but the
         // member order is the backstop.
         core::AssetManager assets;
+
+        // After `assets`: it holds no GPU resource of its own, only URIs it
+        // resolves through the manager, so it must be torn down while that is
+        // still alive.
+        core::MaterialLibrary materials;
+
+        // After the descriptor heaps and the asset manager: its targets hold RTVs
+        // from rtvHeap and bindless SRVs, and it reads geometry through `assets`.
+        ThumbnailCache thumbnails;
 
         Microsoft::WRL::ComPtr<ID3D12PipelineState> gridPso;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> meshPso;

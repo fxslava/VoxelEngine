@@ -1,11 +1,14 @@
 #pragma once
 #include <cstdint>
+#include <imgui.h>
 #include <string>
 #include <vector>
 
-namespace core { class AssetManager; }
+namespace core { class AssetManager; class MaterialLibrary; }
 
 namespace editor {
+
+    class ThumbnailCache;
 
     // Drag-and-drop payload type shared by every panel that can hand an asset to
     // another. The payload itself is the asset's URI as a null-terminated string,
@@ -17,6 +20,7 @@ namespace editor {
     // AssetManager entry point -- which is the only decision this drives.
     enum class AssetKind : uint8_t {
         Mesh,        // .gltf / .glb
+        Material,    // .mat -- authored core::MaterialAsset, see materialLibrary.h
         Texture,     // .png / .jpg / .jpeg / .tga / .bmp
         Heightmap,   // .r32 -- raw float grid, needs its dimensions supplied
         Other        // catalogued and shown, but not loadable from here
@@ -51,7 +55,10 @@ namespace editor {
     public:
         /// `contentRoot` is the directory that contains assets/; the editor sets
         /// its working directory to it, so this is normally ".".
-        void initialize(core::AssetManager* assetManager, std::string contentRoot);
+        void initialize(core::AssetManager* assetManager,
+                        core::MaterialLibrary* materialLibrary,
+                        ThumbnailCache* thumbnailCache,
+                        std::string contentRoot);
 
         /// Rebuilds the catalogue from disk. Cheap enough to be a button rather
         /// than a file watcher -- a few hundred directory entries.
@@ -76,7 +83,23 @@ namespace editor {
         void drawGrid();
         bool matchesFilter(const AssetEntry& entry) const;
 
+        /// The tile image for `entry`, or 0 when there is nothing to show yet --
+        /// the caller falls back to the flat kind-coloured block. `hovered` is
+        /// passed through to the cache, where it is what licenses loading an
+        /// asset that is not already resident.
+        ImTextureID previewFor(const AssetEntry& entry, bool hovered);
+
+        /// Writes a default .mat into assets/materials/ and rescans.
+        ///
+        /// The browser is where this belongs rather than the inspector: creating
+        /// an asset is a content operation, and this is the only panel that knows
+        /// the content root and can therefore produce the project-relative URI a
+        /// .scene file needs.
+        void createMaterial();
+
         core::AssetManager* assets = nullptr;
+        core::MaterialLibrary* materials = nullptr;
+        ThumbnailCache* thumbnails = nullptr;
         std::string root = ".";
 
         std::vector<AssetEntry> catalogue;

@@ -52,6 +52,7 @@ set(SOURCE_SCENE_DATA
     src/scene/components.h
     src/scene/simComponents.h
     src/scene/sceneComponents.h
+    src/scene/uuid.h src/scene/uuid.cpp
     src/scene/sceneSerializer.h src/scene/sceneSerializer.cpp
 )
 
@@ -219,6 +220,9 @@ set(SOURCE_RENDERER_CORE
 set(SOURCE_ASSETS
     src/assets/assetManager.h src/assets/assetManager.cpp
     src/assets/systemAssetFactory.h src/assets/systemAssetFactory.cpp
+    # The authored-material half of the asset system: reads .mat files and
+    # resolves their texture URIs into the bindless indices MaterialData carries.
+    src/assets/materialLibrary.h src/assets/materialLibrary.cpp
 )
 
 # Gameplay scene graph -- depends on engine_compute, so it cannot sit in engine_core.
@@ -271,6 +275,7 @@ set(TEST_SUITES
     tests/suites/test_equivalence.cpp
     tests/suites/test_robustness.cpp
     tests/suites/test_marching_cubes.cpp
+    tests/suites/test_scene_identity.cpp
     tests/suites/test_vram_budget.cpp
     tests/suites/test_benchmarks.cpp
 )

@@ -8,7 +8,18 @@ using namespace DirectX;
 namespace {
     // Radians per pixel of drag. Tuned so a drag across a 1080p viewport is a
     // little under a full revolution.
-    constexpr float kOrbitSpeed = 0.006f;
+    constexpr float kLookSpeed = 0.006f;
+
+    // Fly speed bounds, and the factor one wheel notch applies. Multiplicative
+    // for the same reason the old dolly was: a fixed increment is unusable at
+    // both ends of a range this wide.
+    constexpr float kMinFlySpeed  = 0.05f;
+    constexpr float kMaxFlySpeed  = 500.0f;
+    constexpr float kSpeedNotch   = 1.15f;
+
+    /// Shift multiplier. Every engine's fly mode has one; without it the wheel
+    /// has to be spun to cross a level and spun back to place anything.
+    constexpr float kBoostFactor = 4.0f;
 
     // Pitch stops a hair short of the poles. The basis itself stays valid there
     // -- that is the point of deriving it from a quaternion -- but letting the
@@ -16,11 +27,11 @@ namespace {
     // roll, which is disorienting rather than wrong.
     constexpr float kPitchLimit = XM_PIDIV2 - 0.001f;
 
-    constexpr float kMinDistance = 0.05f;
-    constexpr float kMaxDistance = 4000.0f;
+    constexpr float kMinFocusDistance = 0.05f;
+    constexpr float kMaxFocusDistance = 4000.0f;
 
-    // Floor on the distance a pan is scaled by. Without it, panning stalls
-    // completely once you have dollied right up against the pivot.
+    // Floor on the depth a pan is scaled by. Without it, panning stalls
+    // completely once the focus point is right up against the camera.
     constexpr float kMinPanScaleDistance = 0.25f;
 }
 
@@ -47,29 +58,53 @@ namespace editor {
     // ==========================================================================
     // NAVIGATION
     // ==========================================================================
-    void EditorCamera::orbit(float deltaXPixels, float deltaYPixels) {
-        // Both signs are positive, and that is the correction rather than an
-        // oversight. Under the quaternion convention the eye sits at
-        // pivot - forward * distance, so a *rising* yaw walks the eye toward the
-        // viewer's left and a rising pitch lifts it -- which is the DCC feel:
-        // drag right and the face you are looking at travels right with the
-        // cursor, drag down and you end up looking at the top of the object.
-        yaw += deltaXPixels * kOrbitSpeed;
+    void EditorCamera::look(float deltaXPixels, float deltaYPixels) {
+        // Both signs positive, and unchanged from the orbit camera this replaces:
+        // under the quaternion convention a rising yaw turns `forward` toward the
+        // viewer's right and a rising pitch tips it down. What changed is only
+        // which point is held fixed -- the eye now, the pivot before -- so the
+        // same signs that made the *scene* follow the cursor now make the *view*
+        // follow it, which is the non-inverted first-person feel.
+        yaw += deltaXPixels * kLookSpeed;
 
         // Keep yaw in [-pi, pi] so it cannot drift into the range where a float
-        // no longer resolves a single pixel of drag.
+        // no longer resolves a single pixel of drag. A fly camera can spin for a
+        // long time without anything recentring it.
         if (yaw > XM_PI || yaw < -XM_PI) {
             yaw -= XM_2PI * std::floor((yaw + XM_PI) / XM_2PI);
         }
 
-        pitch = std::clamp(pitch + deltaYPixels * kOrbitSpeed, -kPitchLimit, kPitchLimit);
+        pitch = std::clamp(pitch + deltaYPixels * kLookSpeed, -kPitchLimit, kPitchLimit);
+    }
+
+    void EditorCamera::fly(float right, float up, float forward, float deltaSeconds, bool boost) {
+        if (!(deltaSeconds > 0.0f)) return;
+        if (right == 0.0f && up == 0.0f && forward == 0.0f) return;
+
+        XMVECTOR rightAxis, upAxis, forwardAxis;
+        basis(rightAxis, upAxis, forwardAxis);
+
+        // Horizontal travel is camera-relative; vertical is world-relative. E and
+        // Q are "gain and lose altitude", and running them along the camera's own
+        // up would make them drift sideways whenever the view is pitched.
+        XMVECTOR direction = XMVectorScale(forwardAxis, forward);
+        direction = XMVectorAdd(direction, XMVectorScale(rightAxis, right));
+        direction = XMVectorAdd(direction, XMVectorScale(g_XMIdentityR1, up));
+
+        // Normalised, so holding W+D is not 1.41x faster than W alone.
+        direction = XMVector3Normalize(direction);
+
+        const float distance = flySpeed * (boost ? kBoostFactor : 1.0f) * deltaSeconds;
+
+        XMStoreFloat3(&position, XMVectorAdd(XMLoadFloat3(&position),
+                                             XMVectorScale(direction, distance)));
     }
 
     void EditorCamera::pan(float deltaXPixels, float deltaYPixels) {
-        // World units per pixel at the pivot's depth. Derived from the frustum
+        // World units per pixel at the focus depth. Derived from the frustum
         // rather than from a tuning constant, so the point under the cursor stays
         // under the cursor for the whole drag at any distance or field of view.
-        const float depth = std::max(distance, kMinPanScaleDistance);
+        const float depth = std::max(focusDistance, kMinPanScaleDistance);
         const float worldPerPixel =
             2.0f * depth * std::tan(fovY * 0.5f) / static_cast<float>(std::max(viewportHeight, 1u));
 
@@ -81,18 +116,15 @@ namespace editor {
         XMVECTOR offset = XMVectorScale(right, -deltaXPixels * worldPerPixel);
         offset = XMVectorAdd(offset, XMVectorScale(up, deltaYPixels * worldPerPixel));
 
-        XMStoreFloat3(&pivot, XMVectorAdd(XMLoadFloat3(&pivot), offset));
+        XMStoreFloat3(&position, XMVectorAdd(XMLoadFloat3(&position), offset));
     }
 
-    void EditorCamera::zoom(float wheelDelta) {
-        // Multiplicative, so one wheel notch covers the same visual fraction at
-        // every scale. Linear zoom crawls when far out and overshoots when close.
-        distance = std::clamp(distance * std::pow(0.88f, wheelDelta), kMinDistance, kMaxDistance);
+    void EditorCamera::adjustSpeed(float wheelDelta) {
+        flySpeed = std::clamp(flySpeed * std::pow(kSpeedNotch, wheelDelta),
+                              kMinFlySpeed, kMaxFlySpeed);
     }
 
     void EditorCamera::focusOn(const XMFLOAT3& center, float radius) {
-        pivot = center;
-
         // Pull back far enough that a sphere of this radius fits the *narrower*
         // of the two field-of-view angles. Fitting only the vertical one lets a
         // wide object spill out of the sides of a letterboxed viewport.
@@ -101,7 +133,20 @@ namespace editor {
         const float halfFovX = std::atan(std::tan(halfFovY) * std::max(aspectRatio, 0.001f));
 
         const float fit = safeRadius / std::sin(std::min(halfFovY, halfFovX));
-        distance = std::clamp(fit * 1.25f, kMinDistance, kMaxDistance);
+        focusDistance = std::clamp(fit * 1.25f, kMinFocusDistance, kMaxFocusDistance);
+
+        // Placed along the current view direction, so framing something does not
+        // also swing the camera to a canned angle -- the user keeps whatever
+        // vantage they had flown to.
+        XMVECTOR right, up, forward;
+        basis(right, up, forward);
+
+        XMStoreFloat3(&position, XMVectorSubtract(XMLoadFloat3(&center),
+                                                  XMVectorScale(forward, focusDistance)));
+
+        // The fly speed should suit the thing being looked at: focusing on a
+        // crate and on a mountain should both leave W feeling usable.
+        flySpeed = std::clamp(focusDistance * 0.5f, kMinFlySpeed, kMaxFlySpeed);
     }
 
     void EditorCamera::setViewportSize(uint32_t width, uint32_t height) {
@@ -114,21 +159,21 @@ namespace editor {
     // ==========================================================================
     // MATRICES
     // ==========================================================================
-    XMFLOAT3 EditorCamera::getPosition() const {
+    XMFLOAT3 EditorCamera::getPivot() const {
         XMVECTOR right, up, forward;
         basis(right, up, forward);
 
-        XMFLOAT3 position;
-        XMStoreFloat3(&position,
-                      XMVectorSubtract(XMLoadFloat3(&pivot), XMVectorScale(forward, distance)));
-        return position;
+        XMFLOAT3 focus;
+        XMStoreFloat3(&focus, XMVectorAdd(XMLoadFloat3(&position),
+                                          XMVectorScale(forward, focusDistance)));
+        return focus;
     }
 
     XMMATRIX EditorCamera::getViewMatrix() const {
         XMVECTOR right, up, forward;
         basis(right, up, forward);
 
-        const XMVECTOR eye = XMVectorSubtract(XMLoadFloat3(&pivot), XMVectorScale(forward, distance));
+        const XMVECTOR eye = XMLoadFloat3(&position);
 
         // Assembled by hand instead of through XMMatrixLookToLH. That helper
         // re-derives the basis with cross products and normalises, which is the

@@ -4,11 +4,13 @@
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
+#include "scene/uuid.h"
 
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
 #include <fstream>
+#include <string>
 
 using json = nlohmann::json;
 
@@ -88,6 +90,17 @@ namespace core {
             json record = json::object();
             bool wroteAnything = false;
 
+            // Written first, and on its own it is not enough to keep an entity:
+            // wroteAnything stays false here deliberately. An identity with
+            // nothing attached to it describes no object, and letting it hold a
+            // record alive would resurrect the empty outliner rows the
+            // wroteAnything test exists to suppress.
+            if (const auto* uuid = registry.try_get<UUIDComponent>(entity)) {
+                if (uuid->value != 0) {
+                    record["uuid"] = uuidToString(uuid->value);
+                }
+            }
+
             if (const auto* name = registry.try_get<NameComponent>(entity)) {
                 record["name"] = name->name;
                 wroteAnything = true;
@@ -112,6 +125,25 @@ namespace core {
                     { "baseColor", writeFloat4(mesh->baseColor) },
                     { "roughness", mesh->roughness },
                     { "metallic",  mesh->metallic }
+                };
+                wroteAnything = true;
+            }
+
+            // Both halves are written every time, not just the active one. Which
+            // is active is decided by whether materialUri is empty, and keeping
+            // the inline values alongside a URI means detaching a material in the
+            // editor -- clearing the URI -- has something to fall back to that is
+            // not the default grey.
+            if (const auto* material = registry.try_get<MaterialAssetComponent>(entity)) {
+                record["material"] = {
+                    { "materialUri",  material->materialUri },
+                    { "albedoUri",    material->inlineMaterial.albedoUri },
+                    { "normalUri",    material->inlineMaterial.normalUri },
+                    { "roughnessUri", material->inlineMaterial.roughnessUri },
+                    { "baseColor",    writeFloat4(material->inlineMaterial.baseColor) },
+                    { "emissive",     writeFloat3(material->inlineMaterial.emissive) },
+                    { "roughness",    material->inlineMaterial.roughness },
+                    { "metallic",     material->inlineMaterial.metallic }
                 };
                 wroteAnything = true;
             }
@@ -187,10 +219,26 @@ namespace core {
 
         registry.clear();
 
+        size_t mintedIdentities = 0;
+
         for (const json& record : *entitiesIt) {
             if (!record.is_object()) continue;
 
             const entt::entity entity = registry.create();
+
+            // Every entity leaves this loop with an identity, whether or not the
+            // file supplied one. A scene authored before UUIDs existed, or one a
+            // human edited and left the field out of, still has to be selectable
+            // across a Play/Stop round trip -- so a missing or malformed id is
+            // minted here rather than left at zero for someone downstream to
+            // trip over. The id is then only stable from this load onward, which
+            // is the best that can be recovered and is stated in the log.
+            uint64_t uuid = uuidFromString(readString(record, "uuid"));
+            if (uuid == 0) {
+                uuid = makeUUID();
+                ++mintedIdentities;
+            }
+            registry.emplace<UUIDComponent>(entity, UUIDComponent{ uuid });
 
             registry.emplace<NameComponent>(entity, NameComponent{ readString(record, "name", "Entity") });
 
@@ -217,6 +265,21 @@ namespace core {
                 mesh.roughness = readFloat(*it, "roughness", mesh.roughness);
                 mesh.metallic  = readFloat(*it, "metallic",  mesh.metallic);
                 registry.emplace<MeshAssetComponent>(entity, std::move(mesh));
+            }
+
+            if (const auto it = record.find("material"); it != record.end() && it->is_object()) {
+                MaterialAssetComponent material;
+                material.materialUri = readString(*it, "materialUri");
+
+                material.inlineMaterial.albedoUri    = readString(*it, "albedoUri");
+                material.inlineMaterial.normalUri    = readString(*it, "normalUri");
+                material.inlineMaterial.roughnessUri = readString(*it, "roughnessUri");
+                material.inlineMaterial.baseColor    = readFloat4(*it, "baseColor", material.inlineMaterial.baseColor);
+                material.inlineMaterial.emissive     = readFloat3(*it, "emissive",  material.inlineMaterial.emissive);
+                material.inlineMaterial.roughness    = readFloat(*it, "roughness",  material.inlineMaterial.roughness);
+                material.inlineMaterial.metallic     = readFloat(*it, "metallic",   material.inlineMaterial.metallic);
+
+                registry.emplace<MaterialAssetComponent>(entity, std::move(material));
             }
 
             if (const auto it = record.find("rigidBody"); it != record.end() && it->is_object()) {
@@ -253,6 +316,14 @@ namespace core {
                 light.radius    = readFloat(*it, "radius", light.radius);
                 registry.emplace<PointLightComponent>(entity, light);
             }
+        }
+
+        if (mintedIdentities > 0) {
+            LOG_WARN("[Scene] {} carried no stable id and {} assigned one on load — "
+                     "save the scene to make those ids permanent.",
+                     mintedIdentities == 1 ? "1 entity"
+                                           : std::to_string(mintedIdentities) + " entities",
+                     mintedIdentities == 1 ? "was" : "were");
         }
 
         return true;

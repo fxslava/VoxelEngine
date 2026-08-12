@@ -1,7 +1,9 @@
 #include "editor/panels/assetBrowser.h"
 
 #include "assets/assetManager.h"
+#include "assets/materialLibrary.h"
 #include "core/logger.h"
+#include "editor/thumbnailCache.h"
 
 #include <imgui.h>
 
@@ -23,6 +25,7 @@ namespace {
 
     editor::AssetKind classify(const std::string& extension) {
         if (extension == ".gltf" || extension == ".glb")  return editor::AssetKind::Mesh;
+        if (extension == ".mat")                          return editor::AssetKind::Material;
         if (extension == ".png"  || extension == ".jpg"  ||
             extension == ".jpeg" || extension == ".tga"  ||
             extension == ".bmp")                          return editor::AssetKind::Texture;
@@ -33,6 +36,7 @@ namespace {
     const char* kindLabel(editor::AssetKind kind) {
         switch (kind) {
         case editor::AssetKind::Mesh:      return "MESH";
+        case editor::AssetKind::Material:  return "MAT";
         case editor::AssetKind::Texture:   return "TEX";
         case editor::AssetKind::Heightmap: return "HGT";
         case editor::AssetKind::Other:     break;
@@ -40,12 +44,14 @@ namespace {
         return "FILE";
     }
 
-    // One hue per kind. The tile is the icon -- there are no thumbnails yet, and
-    // a flat colour block that is honest about that reads better than a generic
-    // file glyph repeated forty times.
+    // One hue per kind, and the tile's fallback face: a texture that has streamed
+    // in replaces it with the real image (see ThumbnailCache), and everything
+    // else keeps the flat block, which is honest about there being nothing to
+    // preview and reads better than a generic file glyph repeated forty times.
     ImU32 kindColor(editor::AssetKind kind) {
         switch (kind) {
         case editor::AssetKind::Mesh:      return IM_COL32( 62, 116, 168, 255);
+        case editor::AssetKind::Material:  return IM_COL32(168, 122,  62, 255);
         case editor::AssetKind::Texture:   return IM_COL32(140,  98, 168, 255);
         case editor::AssetKind::Heightmap: return IM_COL32( 84, 140,  96, 255);
         case editor::AssetKind::Other:     break;
@@ -91,8 +97,13 @@ namespace {
 
 namespace editor {
 
-    void AssetBrowser::initialize(core::AssetManager* assetManager, std::string contentRoot) {
+    void AssetBrowser::initialize(core::AssetManager* assetManager,
+                                  core::MaterialLibrary* materialLibrary,
+                                  ThumbnailCache* thumbnailCache,
+                                  std::string contentRoot) {
         assets = assetManager;
+        materials = materialLibrary;
+        thumbnails = thumbnailCache;
         root = std::move(contentRoot);
         rescan();
     }
@@ -190,6 +201,12 @@ namespace editor {
         case AssetKind::Mesh:
             assets->loadMeshAsync(entry.uri);
             break;
+        case AssetKind::Material:
+            // Not an AssetManager asset: a .mat holds no GPU resource of its own,
+            // only the URIs of the textures that do. MaterialLibrary reads it and
+            // requests those, which is the load that matters.
+            if (materials) materials->find(entry.uri);
+            break;
         case AssetKind::Texture:
             assets->loadTextureAsync(entry.uri);
             break;
@@ -243,9 +260,59 @@ namespace editor {
         ImGui::End();
     }
 
+    // ==========================================================================
+    // AUTHORING
+    //
+    // The one asset the editor can create from nothing. A material has no source
+    // file to import -- it *is* its own authored data -- so without this there is
+    // no way to get the first .mat into a project, and the Details panel's
+    // material section would only ever have inline materials to show.
+    // ==========================================================================
+    void AssetBrowser::createMaterial() {
+        if (!materials) return;
+
+        const fs::path directory = fs::path(root) / "assets" / "materials";
+
+        // Numbered rather than overwriting: "New Material" is a name people press
+        // the button for twice, and silently replacing the first one is data loss.
+        std::error_code error;
+        fs::path target;
+        for (int index = 0; index < 1000; ++index) {
+            const std::string name = index == 0 ? "NewMaterial"
+                                                : "NewMaterial" + std::to_string(index);
+            target = directory / (name + ".mat");
+            if (!fs::exists(target, error)) break;
+        }
+
+        // The URI is built from the same relative path the scanner would produce,
+        // so the entry this creates is indistinguishable from one found on disk.
+        const std::string uri = "file://" +
+            fs::relative(target, fs::path(root), error).generic_string();
+
+        if (error || !materials->save(uri, core::MaterialAsset{})) {
+            LOG_ERROR("[Editor] Could not create a new material under '{}'.",
+                      directory.generic_string());
+            return;
+        }
+
+        LOG_INFO("[Editor] Created material '{}'.", uri);
+
+        rescan();
+        selectedUri = uri;
+    }
+
     void AssetBrowser::drawToolbar() {
         if (ImGui::Button("Rescan")) {
             rescan();
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("New Material")) {
+            createMaterial();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Create a default material under assets/materials/, "
+                              "then drag it onto an entity.");
         }
 
         ImGui::SameLine();
@@ -260,6 +327,33 @@ namespace editor {
         ImGui::TextDisabled("|");
         ImGui::SameLine();
         ImGui::TextDisabled("%zu asset%s", catalogue.size(), catalogue.size() == 1 ? "" : "s");
+    }
+
+    // ==========================================================================
+    // PREVIEWS
+    //
+    // The browser decides which assets are previewable and the cache decides how
+    // to draw them; this function is the whole of the seam between the two.
+    //
+    // A heightmap gets no preview even though it is an image: a .r32 is a bare
+    // float grid with no header, so AssetManager cannot load it without being
+    // told its dimensions (see requestLoad), and there is nothing to sample.
+    // ==========================================================================
+    ImTextureID AssetBrowser::previewFor(const AssetEntry& entry, bool hovered) {
+        if (!thumbnails) return 0;
+
+        switch (entry.kind) {
+        case AssetKind::Texture:
+            return thumbnails->request(entry.uri, ThumbnailKind::Texture, hovered);
+        case AssetKind::Mesh:
+            return thumbnails->request(entry.uri, ThumbnailKind::Mesh, hovered);
+        case AssetKind::Material:
+            return thumbnails->request(entry.uri, ThumbnailKind::Material, hovered);
+        case AssetKind::Heightmap:
+        case AssetKind::Other:
+            break;
+        }
+        return 0;
     }
 
     void AssetBrowser::drawGrid() {
@@ -295,16 +389,24 @@ namespace editor {
                 spawnPending = (entry.kind == AssetKind::Mesh);
             }
 
-            // Dragging a mesh is how it gets into the scene. The payload is the
-            // URI rather than an index into the catalogue, so a rescan between
-            // the drag starting and the drop landing cannot invalidate it.
-            if (entry.kind == AssetKind::Mesh &&
-                ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+            // Dragging is how an asset reaches the scene. The payload is the URI
+            // rather than an index into the catalogue, so a rescan between the
+            // drag starting and the drop landing cannot invalidate it -- and it
+            // is one payload type for every kind, so a drop target decides what
+            // it will accept by looking at the extension rather than by having
+            // been told in advance which kinds exist.
+            const bool draggable = entry.kind == AssetKind::Mesh
+                                || entry.kind == AssetKind::Material
+                                || entry.kind == AssetKind::Texture;
+
+            if (draggable && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
                 ImGui::SetDragDropPayload(kAssetDragDropId,
                                           entry.uri.c_str(),
                                           entry.uri.size() + 1);
                 ImGui::Text("%s", entry.displayName.c_str());
-                ImGui::TextDisabled("Drop into the viewport or the outliner");
+                ImGui::TextDisabled("%s", entry.kind == AssetKind::Mesh
+                                        ? "Drop into the viewport or the outliner"
+                                        : "Drop onto an entity's Material section");
                 ImGui::EndDragDropSource();
             }
 
@@ -312,7 +414,22 @@ namespace editor {
             const ImVec2 iconMin = tileTopLeft;
             const ImVec2 iconMax(tileTopLeft.x + tileSize, tileTopLeft.y + tileSize);
 
-            drawList->AddRectFilled(iconMin, iconMax, kindColor(entry.kind), 3.0f);
+            // The preview, if there is one. Drawn through the window's draw list
+            // rather than ImGui::Image() because the tile's interaction is
+            // already carried by the InvisibleButton above -- an Image here would
+            // advance the cursor and lay a second item over the same rectangle.
+            //
+            // AddImage takes the descriptor as an ImTextureID exactly as
+            // ImGui::Image() does, so a texture's own SRV and a rendered mesh
+            // preview arrive here indistinguishable, which is the whole point of
+            // routing both through ThumbnailCache.
+            const ImTextureID preview = previewFor(entry, hovered);
+
+            if (preview != 0) {
+                drawList->AddImage(preview, iconMin, iconMax);
+            } else {
+                drawList->AddRectFilled(iconMin, iconMax, kindColor(entry.kind), 3.0f);
+            }
 
             if (selected || hovered) {
                 drawList->AddRect(ImVec2(iconMin.x - 1.0f, iconMin.y - 1.0f),
@@ -321,11 +438,24 @@ namespace editor {
                                   3.0f, 0, 2.0f);
             }
 
+            // The kind tag is the icon when there is no preview, and a corner
+            // label when there is -- over a rendered image it still has to say
+            // what the file is, but it must not sit across the middle of it.
             const char* kindText = kindLabel(entry.kind);
             const ImVec2 kindSize = ImGui::CalcTextSize(kindText);
-            drawList->AddText(ImVec2(iconMin.x + (tileSize - kindSize.x) * 0.5f,
-                                     iconMin.y + (tileSize - kindSize.y) * 0.5f),
-                              IM_COL32(255, 255, 255, 210), kindText);
+
+            if (preview != 0) {
+                const ImVec2 tagMin(iconMin.x + 4.0f, iconMax.y - kindSize.y - 6.0f);
+                const ImVec2 tagMax(tagMin.x + kindSize.x + 8.0f, iconMax.y - 2.0f);
+
+                drawList->AddRectFilled(tagMin, tagMax, IM_COL32(10, 11, 13, 170), 2.0f);
+                drawList->AddText(ImVec2(tagMin.x + 4.0f, tagMin.y + 1.0f),
+                                  IM_COL32(255, 255, 255, 210), kindText);
+            } else {
+                drawList->AddText(ImVec2(iconMin.x + (tileSize - kindSize.x) * 0.5f,
+                                         iconMin.y + (tileSize - kindSize.y) * 0.5f),
+                                  IM_COL32(255, 255, 255, 210), kindText);
+            }
 
             // --- state dot ----------------------------------------------------
             const StateBadge badge = stateBadge(assets, entry.uri);
@@ -360,6 +490,12 @@ namespace editor {
                 if (entry.kind == AssetKind::Mesh) {
                     ImGui::Separator();
                     ImGui::TextDisabled("Double-click to load and place, or drag into the scene.");
+                } else if (entry.kind == AssetKind::Material) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Drag onto an entity to use this material.");
+                } else if (entry.kind == AssetKind::Texture) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Drag onto a map slot in the Details panel.");
                 }
                 ImGui::EndTooltip();
             }

@@ -5,7 +5,7 @@
 #include <entt/entt.hpp>
 #include <string>
 
-namespace core { class AssetManager; }
+namespace core { class AssetManager; class MaterialLibrary; }
 
 namespace editor {
 
@@ -30,7 +30,7 @@ namespace editor {
     // ==========================================================================
     class EditorScene {
     public:
-        void initialize(core::AssetManager* assetManager);
+        void initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary);
 
         entt::registry& registry() { return world; }
         const entt::registry& registry() const { return world; }
@@ -40,6 +40,18 @@ namespace editor {
         void select(entt::entity entity) { selected = entity; }
         void clearSelection() { selected = entt::null; }
         bool hasSelection() const { return selected != entt::null && world.valid(selected); }
+
+        // --- identity ---------------------------------------------------------
+
+        /// Stable id of `entity`, or 0 if it has none (which only happens for an
+        /// entity created outside this class).
+        uint64_t uuidOf(entt::entity entity) const;
+
+        /// The entity carrying `uuid`, or entt::null. Linear, which is the right
+        /// shape here: it is called once per Play/Stop transition over a scene of
+        /// tens of entities, and an index would be one more thing to keep in step
+        /// with every create and destroy.
+        entt::entity findByUUID(uint64_t uuid) const;
 
         // --- editing ----------------------------------------------------------
 
@@ -83,8 +95,9 @@ namespace editor {
         /// silently edits the document is a data-loss bug.
         void captureSnapshot();
 
-        /// Restores the snapshot taken by captureSnapshot(). Selection is
-        /// preserved by index where it still resolves.
+        /// Restores the snapshot taken by captureSnapshot(). The selection is
+        /// re-established through its UUID -- see the .cpp for why nothing else
+        /// would survive the round trip.
         void restoreSnapshot();
 
         // --- queries ----------------------------------------------------------
@@ -108,10 +121,21 @@ namespace editor {
         entt::registry world;
         core::AssetManager* assets = nullptr;
 
+        // Needed only to stream a material's maps in when a scene is opened or a
+        // Play session is rolled back. The scene never bakes a MaterialData --
+        // that is the renderer's job, once per draw.
+        core::MaterialLibrary* materials = nullptr;
+
         entt::entity selected = entt::null;
 
         std::string scenePath;
         std::string snapshot;
+
+        // The selection at the moment captureSnapshot() ran, held as an id
+        // rather than as a handle: restoring rebuilds the registry, and every
+        // handle taken before that names a different entity afterwards.
+        uint64_t snapshotSelectionUuid = 0;
+
         bool dirty = false;
     };
 }

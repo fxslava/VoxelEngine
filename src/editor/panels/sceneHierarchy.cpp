@@ -1,13 +1,18 @@
 #include "editor/panels/sceneHierarchy.h"
 
+#include "assets/assetManager.h"
+#include "assets/materialLibrary.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
 
+#include "core/logger.h"
+
 #include <imgui.h>
 
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -32,6 +37,36 @@ namespace {
 
     std::string nameFromUri(const std::string& uri) {
         return std::filesystem::path(uri).stem().string();
+    }
+
+    // Case-insensitive, because the extension comes from a file name the user
+    // chose and ".Mat" is the same asset as ".mat".
+    bool hasExtension(const std::string& uri, const std::string& extension) {
+        std::string found = std::filesystem::path(uri).extension().string();
+        if (found.size() != extension.size()) return false;
+
+        for (size_t i = 0; i < found.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(found[i])) !=
+                std::tolower(static_cast<unsigned char>(extension[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Last two path components, or the whole thing when it is short. A material
+    // URI is "file://assets/materials/brass.mat" and the row it goes in is a
+    // couple of hundred pixels wide; the leading directories are the part nobody
+    // is reading, and the full URI is one hover away in the tooltip.
+    std::string shortenUri(const std::string& uri) {
+        if (uri.size() <= 34) return uri;
+
+        const std::filesystem::path path(uri);
+        const std::filesystem::path parent = path.parent_path().filename();
+
+        return ".../" + (parent.empty() ? std::string()
+                                        : parent.generic_string() + "/")
+                      + path.filename().generic_string();
     }
 }
 
@@ -266,6 +301,7 @@ namespace editor {
 
         drawTransformSection(entity);
         drawMeshSection(entity);
+        drawMaterialSection(entity);
         drawRigidBodySection(entity);
 
         ImGui::End();
@@ -323,14 +359,204 @@ namespace editor {
             ImGui::TextDisabled("Loading...");
         }
 
+        // The surface used to be edited here, from MeshAssetComponent's four
+        // legacy fields. It now lives in the Material section below, which can
+        // express texture maps and can be shared between entities as a .mat.
+        // Those fields are still written to the file, and are what a scene
+        // authored before materials existed is migrated from on load.
+    }
+
+    // ==========================================================================
+    // MATERIAL
+    //
+    // Two states, and the panel is explicit about which one it is in, because
+    // the consequence of an edit differs completely between them:
+    //
+    //   * Referencing a .mat -- the sliders move the shared asset, so every
+    //     entity using it moves too, and the change is in memory until Save.
+    //   * Inline -- the sliders move this entity and nothing else, and the edit
+    //     is saved with the scene.
+    //
+    // Assigning a .mat is a drop on the source row; Detach copies the resolved
+    // values back inline, which is the only way to make a per-entity tweak
+    // without writing through to something another entity is using.
+    // ==========================================================================
+    void SceneHierarchy::drawMaterialSection(entt::entity entity) {
+        entt::registry& world = scene->registry();
+        auto* component = world.try_get<core::MaterialAssetComponent>(entity);
+
+        if (!component) {
+            if (ImGui::Button("Add Material", ImVec2(-1.0f, 0.0f))) {
+                world.emplace<core::MaterialAssetComponent>(entity, core::MaterialAssetComponent{});
+                scene->markDirty();
+            }
+            return;
+        }
+
+        if (!ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        const bool referencesAsset = !component->materialUri.empty();
+
+        // --- source ----------------------------------------------------------
+        ImGui::TextDisabled("Source");
+
+        const std::string sourceLabel = referencesAsset
+                                      ? shortenUri(component->materialUri)
+                                      : std::string("Inline (this entity only)");
+
+        ImGui::Button(sourceLabel.c_str(), ImVec2(-1.0f, 0.0f));
+
+        if (ImGui::BeginDragDropTarget()) {
+            const std::string dropped = acceptAssetPayload();
+            if (!dropped.empty()) {
+                if (hasExtension(dropped, ".mat")) {
+                    component->materialUri = dropped;
+                    if (materials) materials->requestTextures(*component);
+                    scene->markDirty();
+                } else {
+                    // A texture dropped on the source row is unambiguous enough
+                    // to act on -- there is only one map anyone means by "drop
+                    // this image on the material" -- but it is an edit, so it
+                    // detaches first for the same reason every other edit does.
+                    if (referencesAsset && materials) {
+                        component->inlineMaterial = materials->resolve(*component);
+                        component->materialUri.clear();
+                    }
+                    component->inlineMaterial.albedoUri = dropped;
+                    if (assets) assets->loadTextureAsync(dropped);
+                    scene->markDirty();
+                }
+            }
+            ImGui::EndDragDropTarget();
+        }
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s\n\nDrop a .mat here to use it, or a texture to set the base colour map.",
+                              referencesAsset ? component->materialUri.c_str()
+                                              : "This entity owns its material outright.");
+        }
+
+        // Whichever half is live is the one every widget below edits. For a
+        // referenced asset that is the library's cached copy, deliberately
+        // shared with every other entity naming the same URI.
+        core::MaterialAsset* material = &component->inlineMaterial;
+        if (referencesAsset && materials) {
+            if (core::MaterialAsset* shared = materials->edit(component->materialUri)) {
+                material = shared;
+            } else {
+                // The file is missing. resolve() falls back to the inline values
+                // for rendering, so editing them here is consistent with what is
+                // on screen -- and the warning says why they are not the asset's.
+                ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.34f, 1.0f),
+                                   "Material file could not be read.");
+            }
+        }
+
+        if (referencesAsset) {
+            if (ImGui::Button("Detach")) {
+                component->inlineMaterial = *material;
+                component->materialUri.clear();
+                scene->markDirty();
+
+                // Repointed immediately, not left until next frame: the widgets
+                // below are still to be drawn this frame, and they must not be
+                // bound to the shared asset the user has just stopped using.
+                material = &component->inlineMaterial;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Copy these values onto this entity so they can be edited "
+                                  "without changing every other user of the asset.");
+            }
+
+            ImGui::SameLine();
+            if (ImGui::Button("Save Asset") && materials) {
+                if (materials->save(component->materialUri, *material)) {
+                    LOG_INFO("[Editor] Saved material '{}'.", component->materialUri);
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Write the values below back to the .mat file. "
+                                  "Until then they are only in memory.");
+            }
+        }
+
         ImGui::Spacing();
 
-        bool edited = false;
-        edited |= ImGui::ColorEdit4("Base colour", &authored->baseColor.x);
-        edited |= ImGui::SliderFloat("Roughness", &authored->roughness, 0.0f, 1.0f, "%.2f");
-        edited |= ImGui::SliderFloat("Metallic",  &authored->metallic,  0.0f, 1.0f, "%.2f");
+        // --- maps -------------------------------------------------------------
+        ImGui::TextDisabled("Maps");
 
-        if (edited) scene->markDirty();
+        bool edited = false;
+        edited |= drawTextureSlot("Albedo", material->albedoUri,
+                                  "Base colour. Multiplied by the tint below.");
+        edited |= drawTextureSlot("Normal", material->normalUri,
+                                  "Tangent-space normal map.");
+        edited |= drawTextureSlot("Roughness", material->roughnessUri,
+                                  "Packed metallic-roughness: roughness in G, metallic in B "
+                                  "(the glTF convention).");
+
+        ImGui::Spacing();
+
+        // --- factors ------------------------------------------------------------
+        ImGui::TextDisabled("Factors");
+
+        edited |= ImGui::ColorEdit4("Base colour", &material->baseColor.x);
+        edited |= ImGui::ColorEdit3("Emissive", &material->emissive.x);
+        edited |= ImGui::SliderFloat("Roughness", &material->roughness, 0.0f, 1.0f, "%.2f");
+        edited |= ImGui::SliderFloat("Metallic",  &material->metallic,  0.0f, 1.0f, "%.2f");
+
+        if (edited) {
+            // Only an inline edit dirties the scene: a change to a shared asset
+            // belongs to the .mat file, and marking the *scene* unsaved over it
+            // would point the user at the wrong Save button.
+            if (!referencesAsset) scene->markDirty();
+        }
+    }
+
+    bool SceneHierarchy::drawTextureSlot(const char* label, std::string& uri, const char* tooltip) {
+        ImGui::PushID(label);
+
+        bool changed = false;
+
+        // Reserved so the clear button has somewhere to sit that does not move
+        // as the panel is resized.
+        const float clearWidth = ImGui::GetFrameHeight();
+        const float spacing    = ImGui::GetStyle().ItemInnerSpacing.x;
+
+        const std::string value = uri.empty() ? std::string("Drop a texture") : shortenUri(uri);
+        ImGui::Button(value.c_str(), ImVec2(-(clearWidth + spacing), 0.0f));
+
+        if (ImGui::BeginDragDropTarget()) {
+            const std::string dropped = acceptAssetPayload();
+
+            // .mat is rejected here rather than silently accepted as a path: a
+            // material is not a texture, and assigning one to a map slot would
+            // produce a load failure the user would have to go and read a log to
+            // understand.
+            if (!dropped.empty() && !hasExtension(dropped, ".mat")) {
+                uri = dropped;
+                if (assets) assets->loadTextureAsync(uri);
+                changed = true;
+            }
+            ImGui::EndDragDropTarget();
+        }
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s\n\n%s", tooltip, uri.empty() ? "(none)" : uri.c_str());
+        }
+
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::BeginDisabled(uri.empty());
+        if (ImGui::Button("x", ImVec2(clearWidth, 0.0f))) {
+            uri.clear();
+            changed = true;
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::TextUnformatted(label);
+
+        ImGui::PopID();
+        return changed;
     }
 
     void SceneHierarchy::drawRigidBodySection(entt::entity entity) {

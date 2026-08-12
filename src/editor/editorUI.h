@@ -9,11 +9,12 @@
 #include <imgui.h>
 #include <string>
 
-namespace core { struct EngineContext; class AssetManager; }
+namespace core { struct EngineContext; class AssetManager; class MaterialLibrary; }
 
 namespace editor {
 
     class EditorScene;
+    class ThumbnailCache;
 
     // What the editor is doing with time. EDIT is the authoring state: nothing
     // simulates, and the scene is exactly what the user typed. PLAY runs the
@@ -44,6 +45,8 @@ namespace editor {
         void initialize(core::EngineContext* ctx,
                         EditorScene* editorScene,
                         core::AssetManager* assetManager,
+                        core::MaterialLibrary* materialLibrary,
+                        ThumbnailCache* thumbnailCache,
                         const std::string& contentRoot);
 
         /// `view` and `projection` are the matrices this frame's scene image was

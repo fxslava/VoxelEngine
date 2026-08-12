@@ -1,4 +1,4 @@
-#include "editor/panels/viewportPanel.h"
+﻿#include "editor/panels/viewportPanel.h"
 
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
@@ -18,6 +18,74 @@ namespace editor {
     // ImGuizmo.h -- which drags in imgui_internal.h -- out of every translation
     // unit that merely wants the viewport's size.
     static_assert(ImGuizmo::TRANSLATE == 7, "ImGuizmo::TRANSLATE changed; update ViewportPanel::gizmoOperation's default");
+
+#ifdef ENGINE_EDITOR
+    // ==========================================================================
+    // HANDEDNESS
+    //
+    // ImGuizmo is written against the right-handed convention -- the camera looks
+    // down -Z in view space -- and this engine is left-handed throughout
+    // (XMMatrixPerspectiveFovLH, and a view matrix whose third basis row is the
+    // forward axis). Feeding it the engine's matrices unchanged puts one specific
+    // quantity the wrong way round:
+    //
+    //     ComputeContext():  mCameraDir = inverse(view).v.dir
+    //
+    // that is, the third row of the inverse view matrix. Right-handed, that row
+    // points from the scene *back toward* the camera. Left-handed it points the
+    // other way, into the scene.
+    //
+    // Which matters because ImGui has no depth buffer, so ImGuizmo resolves the
+    // rotation rings' occlusion analytically: DrawRotationGizmo() draws each ring
+    // as a *half* circle, and picks which half from mCameraDir rotated into model
+    // space --
+    //
+    //     angleStart = atan2(viewDir[(4-axis)%3], viewDir[(3-axis)%3]) - pi/2
+    //
+    // -- then sweeps pi radians from there. A flipped mCameraDir shifts angleStart
+    // by exactly pi, so the arc drawn is the far half of the ring instead of the
+    // near half. That is the "inside-out" ring: the back of the torus is painted
+    // over the front, because the front is the half that was never drawn.
+    //
+    // The fix is a similarity transform through S = diag(1, 1, -1, 1), the matrix
+    // that mirrors view space along Z and so maps one handedness onto the other:
+    //
+    //     V_rh = V_lh * S     (negates the third COLUMN of the view matrix)
+    //     P_rh = S * P_lh     (negates the third ROW of the projection matrix)
+    //
+    // Both are needed, and applying either alone would be a bug rather than half a
+    // fix. S is an involution (S * S = I), so the pair leaves the product intact:
+    //
+    //     V_rh * P_rh = V_lh * S * S * P_lh = V_lh * P_lh
+    //
+    // and mViewProjection -- hence mMVP, every worldToPos() call, the screen-space
+    // scale factor and the whole hit-test -- is bit-for-bit what it was. Nothing
+    // moves on screen. What does change is the part ImGuizmo derives from the view
+    // matrix *alone*: inverse(V_rh) = S * inverse(V_lh) negates that third row, so
+    // mCameraDir now points scene-to-camera, and the rings pick the near half.
+    //
+    // The camera's right, up and eye position come out of rows 0, 1 and 3 and are
+    // untouched, which is exactly right -- only the forward axis was ever wrong.
+    //
+    // Negating the projection row also flips the sign of w in ImGuizmo's own
+    // reverse-Z probe, so mReversed lands on the same value a genuine RH
+    // projection produces and the picking ray is unprojected the way upstream
+    // tested it.
+    // ==========================================================================
+    static void toRightHanded(XMFLOAT4X4& view, XMFLOAT4X4& projection) {
+        // V * S -- third column.
+        view._13 = -view._13;
+        view._23 = -view._23;
+        view._33 = -view._33;
+        view._43 = -view._43;
+
+        // S * P -- third row.
+        projection._31 = -projection._31;
+        projection._32 = -projection._32;
+        projection._33 = -projection._33;
+        projection._34 = -projection._34;
+    }
+#endif // ENGINE_EDITOR
 
     // ==========================================================================
     // FRAME
@@ -82,14 +150,24 @@ namespace editor {
                     ImGui::EndDragDropTarget();
                 }
 
-                // Before the overlays: the manipulator has to be tested against
-                // the pointer while the toolbar's child window has not yet
-                // claimed it, and it draws into the image rather than over the
-                // chrome.
-                drawGizmo(view, projection);
-
                 drawOverlay(imageTopLeft);
+
+#ifdef ENGINE_EDITOR
+                // Toolbar before the manipulator, so a mode change applies on the
+                // frame it is clicked rather than the next one -- and so that the
+                // toolbar's buttons are already submitted when ImGuizmo tests
+                // CanActivate(), which refuses to grab a handle while an ImGui
+                // item is hovered. Clicking "Rotate" therefore cannot also grab
+                // whatever handle happens to sit under the button.
                 drawGizmoToolbar();
+
+                drawGizmo(view, projection);
+#else
+                // No manipulator without the authoring surface, so the camera
+                // this frame was rendered with has no second reader.
+                (void)view;
+                (void)projection;
+#endif
             }
         } else if (viewportState.width != 0 || viewportState.height != 0) {
             // Collapsed or tabbed away: stop claiming a size so the caller does
@@ -147,10 +225,11 @@ namespace editor {
     }
 
     void ViewportPanel::drawOverlay(const ImVec2& topLeft) {
-        char line[96] = {};
-        std::snprintf(line, sizeof(line), "%ux%u   %.0f FPS",
+        char line[128] = {};
+        std::snprintf(line, sizeof(line), "%ux%u   %.0f FPS   %.2f m/s",
                       viewportState.width, viewportState.height,
-                      static_cast<double>(ImGui::GetIO().Framerate));
+                      static_cast<double>(ImGui::GetIO().Framerate),
+                      static_cast<double>(flySpeed));
 
         ImDrawList* drawList = ImGui::GetWindowDrawList();
         const ImVec2 padding(8.0f, 4.0f);
@@ -164,15 +243,16 @@ namespace editor {
                           IM_COL32(190, 196, 204, 255), line);
     }
 
+#ifdef ENGINE_EDITOR
     // ==========================================================================
     // MANIPULATOR
     //
-    // ImGuizmo is fed the editor camera's matrices unchanged. DirectXMath's
-    // row-vector, row-major-storage convention is the one ImGuizmo's own vector
-    // and matrix maths uses -- translation at m[3][0..2], v' = v * M -- so no
-    // transpose belongs anywhere in here. A left-handed projection is likewise
-    // fine: ImGuizmo only needs w to be positive in front of the camera, which
-    // holds for XMMatrixPerspectiveFovLH.
+    // DirectXMath's row-vector, row-major-storage convention is the one ImGuizmo's
+    // own vector and matrix maths uses -- translation at m[3][0..2], v' = v * M --
+    // so no transpose belongs anywhere in here.
+    //
+    // The handedness does have to be converted, though; see toRightHanded() above
+    // for why and for the proof that it costs nothing on screen.
     //
     // The result is written back per operation rather than wholesale. Decomposing
     // all three channels on every frame of a translate drag would re-derive the
@@ -194,10 +274,22 @@ namespace editor {
         XMStoreFloat4x4(&projectionMatrix, projection);
         XMStoreFloat4x4(&model, tf->getMatrix());
 
+        // The model matrix is deliberately NOT converted: it is world space, which
+        // both conventions share, and ImGuizmo writes the drag result back into it.
+        toRightHanded(viewMatrix, projectionMatrix);
+
         const auto operation = static_cast<ImGuizmo::OPERATION>(gizmoOperation);
 
         // Scale is always local -- ImGuizmo ignores MODE for it, because scaling
         // along world axes is not expressible as a TRS the transform could hold.
+        //
+        // Everything else follows the toggle, which now defaults to local. In
+        // WORLD mode ImGuizmo reduces the model matrix to its translation
+        // (ComputeContext), so the rotation rings are drawn -- and hit-tested --
+        // on the world axes with the object's own orientation discarded. That is
+        // correct behaviour for a world-space manipulator, but on a rotated
+        // object the rings visibly disagree with the mesh, and aiming at the axis
+        // you can see misses the ring that is actually there.
         const ImGuizmo::MODE mode =
             (localSpace || operation == ImGuizmo::SCALE) ? ImGuizmo::LOCAL : ImGuizmo::WORLD;
 
@@ -318,11 +410,17 @@ namespace editor {
         ImGui::PopStyleColor();
 
         // Keyboard shortcuts, only while the panel has focus and no text field is
-        // taking the keys.
-        if (viewportState.focused && !ImGui::GetIO().WantTextInput) {
+        // taking the keys -- and never while the right button is held, because
+        // that is fly mode and W/E are movement then, not gizmo modes. Same rule
+        // Unity uses, and without it flying forward silently switches the
+        // manipulator out from under the user.
+        if (viewportState.focused &&
+            !ImGui::GetIO().WantTextInput &&
+            !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
             if (ImGui::IsKeyPressed(ImGuiKey_W)) gizmoOperation = kTranslate;
             if (ImGui::IsKeyPressed(ImGuiKey_E)) gizmoOperation = kRotate;
             if (ImGui::IsKeyPressed(ImGuiKey_R)) gizmoOperation = kScale;
         }
     }
+#endif // ENGINE_EDITOR
 }

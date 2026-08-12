@@ -238,9 +238,12 @@ target_link_libraries(engine_renderer PUBLIC
     engine_rhi
     engine_compute
 )
-# PRIVATE: only dx12Renderer.cpp talks to the ImGui DX12/Win32 backends.
+# PRIVATE: only dx12Renderer.cpp talks to the ImGui DX12/Win32 backends, and
+# only materialLibrary.cpp parses JSON (.mat files). Neither appears in a public
+# header of this target, so neither propagates to the editor or the app.
 target_link_libraries(engine_renderer PRIVATE
     imgui_backends_vendor
+    nlohmann_json::nlohmann_json
 )
 
 engine_target_defaults(engine_renderer)
@@ -316,6 +319,8 @@ add_test(NAME CudaAlgorithms COMMAND CudaAlgoTests)
 # addressable group is registered separately with a GTest filter. The flag wins
 # over the GTEST_FILTER environment variable set by the test presets.
 add_test(NAME MarchingCubesTopology COMMAND CudaAlgoTests --gtest_filter=MarchingCubes*)
+# Pure data, no device: this is the group a GPU-less runner can still execute.
+add_test(NAME SceneIdentity COMMAND CudaAlgoTests --gtest_filter=SceneIdentity*)
 add_test(NAME VramBudget COMMAND CudaAlgoTests --gtest_filter=VramBudget*:McCostEstimate*)
 
 # IDE folders for the executables (the engine/vendor libs are set further up).

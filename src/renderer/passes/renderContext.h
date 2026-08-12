@@ -8,12 +8,27 @@
 #include "rhi/resources/gpuResource.h"
 #include "core/renderContracts.h"
 
+namespace core {
+    class MaterialLibrary;
+}
+
 namespace renderer {
     struct RenderContext {
         graphicsDevice* device;
         dynamicBufferManager* dynamicBuffers;
         entt::registry* registry;
-        
+
+        // Resolves a MaterialAssetComponent's texture URIs into the bindless
+        // indices MaterialData carries. Forward declared rather than included:
+        // only the passes that draw geometry need the definition, and pulling
+        // assetManager.h in through this header would put it in front of every
+        // pass in the graph.
+        //
+        // May be null -- a pipeline can be driven without an asset system at all
+        // (the tests do exactly that), and the geometry pass falls back to the
+        // reflected MaterialComponent when it is.
+        core::MaterialLibrary* materials = nullptr;
+
         DirectX::XMMATRIX viewMatrix;
         DirectX::XMMATRIX projMatrix;
 

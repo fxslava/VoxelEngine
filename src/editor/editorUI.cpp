@@ -73,6 +73,8 @@ namespace editor {
     void EditorUI::initialize(core::EngineContext* ctx,
                               EditorScene* editorScene,
                               core::AssetManager* assetManager,
+                              core::MaterialLibrary* materialLibrary,
+                              ThumbnailCache* thumbnailCache,
                               const std::string& contentRoot) {
         context = ctx;
         scene   = editorScene;
@@ -80,8 +82,8 @@ namespace editor {
         installEditorFont();
         applyTheme();
 
-        assetBrowser.initialize(assetManager, contentRoot);
-        sceneHierarchy.initialize(editorScene);
+        assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
+        sceneHierarchy.initialize(editorScene, assetManager, materialLibrary);
         viewportPanel.initialize(editorScene);
     }
 
@@ -223,16 +225,23 @@ namespace editor {
     // FRAME
     // ==========================================================================
     void EditorUI::render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection) {
+#ifdef ENGINE_EDITOR
         // ImGuizmo keeps per-frame state of its own and has to be told the frame
         // started, after ImGui::NewFrame() and before any Manipulate(). It lives
         // here rather than beside NewFrame() in EditorRenderer because the
         // manipulator is a UI concern -- the renderer has no idea one exists.
         ImGuizmo::BeginFrame();
+#endif
 
         drawDockHost();
 
-        // The manipulator stands down while the simulation owns the transforms.
+        // The manipulator stands down while the simulation owns the transforms --
+        // and, without the authoring surface, permanently.
+#ifdef ENGINE_EDITOR
         viewportPanel.setManipulationEnabled(currentMode == EditorMode::Edit);
+#else
+        viewportPanel.setManipulationEnabled(false);
+#endif
         viewportPanel.draw(sceneTexture, view, projection);
 
         if (showOutliner)         sceneHierarchy.drawOutliner(&showOutliner);
@@ -403,6 +412,7 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
+#ifdef ENGINE_EDITOR
             // Centred, because the transport is the one control whose position
             // should not move as the file buttons change width.
             const bool playing = (currentMode == EditorMode::Play);
@@ -434,6 +444,12 @@ namespace editor {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(0.90f, 0.62f, 0.25f, 1.0f), "SIMULATING");
             }
+#else
+            // No transport without the authoring surface: the scene is
+            // simulating from the moment it has streamed in, and a Stop the app
+            // would refuse to honour is worse than no button at all.
+            ImGui::TextColored(ImVec4(0.90f, 0.62f, 0.25f, 1.0f), "RUNTIME");
+#endif
         }
 
         ImGui::EndChild();

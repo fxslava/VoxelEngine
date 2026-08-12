@@ -1,6 +1,14 @@
 #pragma once
 #include <entt/entt.hpp>
 
+#include <string>
+
+namespace core {
+    class AssetManager;
+    class MaterialLibrary;
+    struct MaterialAsset;
+}
+
 namespace editor {
 
     class EditorScene;
@@ -25,7 +33,13 @@ namespace editor {
     // ==========================================================================
     class SceneHierarchy {
     public:
-        void initialize(EditorScene* editorScene) { scene = editorScene; }
+        void initialize(EditorScene* editorScene,
+                        core::AssetManager* assetManager,
+                        core::MaterialLibrary* materialLibrary) {
+            scene = editorScene;
+            assets = assetManager;
+            materials = materialLibrary;
+        }
 
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
@@ -40,13 +54,24 @@ namespace editor {
         void drawContextMenu(entt::entity entity);
         void drawTransformSection(entt::entity entity);
         void drawMeshSection(entt::entity entity);
+        void drawMaterialSection(entt::entity entity);
         void drawRigidBodySection(entt::entity entity);
+
+        /// One texture slot: its current URI, a drop target for a texture from
+        /// the Content Browser, and a button to clear it. True when the slot
+        /// changed, which is the caller's cue to stream the new map in.
+        bool drawTextureSlot(const char* label, std::string& uri, const char* tooltip);
 
         /// Accepts an asset URI dropped onto the most recent item or window and
         /// instantiates it. Returns true when something was placed.
         bool acceptAssetDrop(bool onWindow);
 
         EditorScene* scene = nullptr;
+
+        // Needed by the Material section only: the library to resolve and save
+        // .mat files, the manager to stream a newly assigned texture in.
+        core::AssetManager* assets = nullptr;
+        core::MaterialLibrary* materials = nullptr;
 
         // Deferred so the entity is not destroyed while the list that names it is
         // still being walked -- ImGui's row for it would then read freed storage.

@@ -103,8 +103,16 @@ namespace core {
         void initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, uint32_t fallbackTexIdx);
         void destroy();
 
-        void setFallbackTextureIndex(uint32_t index) { 
-            fallbackTextureIndex = index; 
+        void setFallbackTextureIndex(uint32_t index) {
+            fallbackTextureIndex = index;
+        }
+
+        // What to sample while a texture is still streaming, and for a material
+        // slot that names no texture at all. MaterialLibrary needs it to bake a
+        // MaterialData without going back through getAsset("sys://...") on every
+        // draw.
+        uint32_t getFallbackTextureIndex() const {
+            return fallbackTextureIndex;
         }
         
         void update(); 

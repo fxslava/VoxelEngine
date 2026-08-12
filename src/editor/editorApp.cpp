@@ -1,4 +1,4 @@
-#include "editor/editorApp.h"
+﻿#include "editor/editorApp.h"
 
 #include "core/logger.h"
 
@@ -74,7 +74,7 @@ namespace editor {
         std::error_code error;
         std::filesystem::current_path(contentRoot, error);
         if (error) {
-            LOG_WARN("[Editor] Could not enter the content root '{}' ({}) — "
+            LOG_WARN("[Editor] Could not enter the content root '{}' ({}) â€” "
                      "assets will be resolved relative to wherever the process was started.",
                      contentRoot, error.message());
         }
@@ -114,8 +114,10 @@ namespace editor {
         context.input  = nullptr;   // published per frame by routeInput()
         context.assets = renderer.getAssets();
 
-        scene.initialize(renderer.getAssets());
-        editorUI.initialize(&context, &scene, renderer.getAssets(), contentRoot);
+        scene.initialize(renderer.getAssets(), renderer.getMaterials());
+        editorUI.initialize(&context, &scene,
+                            renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
+                            contentRoot);
 
         // A failure here is not fatal: everything except Play still works, and
         // EditorPhysics has already logged why. enterPlayMode() checks again and
@@ -135,12 +137,19 @@ namespace editor {
         // are still streaming, and beginPlay() fits every auto-sized collider to
         // the mesh AABB. Entering now would size them all off the fallback unit
         // box. See the run loop.
+#ifdef ENGINE_EDITOR
         playPending = runOptions.autoPlay;
+#else
+        // No toolbar, no authoring state: a runtime build simulates the scene it
+        // was given, so --play is implied rather than offered.
+        playPending = true;
+#endif
 
         LOG_INFO("[Editor] EditorApp ready ({}x{}).", settings.width, settings.height);
         return true;
     }
 
+#ifdef ENGINE_EDITOR
     // ==========================================================================
     // ASSET REQUESTS
     //
@@ -179,6 +188,7 @@ namespace editor {
             }
         }
     }
+#endif // ENGINE_EDITOR
 
     // ==========================================================================
     // INPUT ROUTING
@@ -206,13 +216,23 @@ namespace editor {
     }
 
     // ==========================================================================
-    // CAMERA -- 3ds Max / Unity bindings
+    // CAMERA -- fly bindings (Unity / Unreal)
     //
-    //   Alt + LMB drag    orbit (tumble) around the pivot
-    //   Alt + MMB drag    pan across the view plane
-    //   Wheel             dolly along local Z toward the pivot
+    //   RMB drag          look: turn yaw and pitch in place
+    //   RMB + W/A/S/D     fly along the view's forward and right axes
+    //   RMB + E/Q         gain and lose altitude, along world up
+    //   RMB + Shift       speed boost while held
+    //   Wheel             fly speed, multiplicative
+    //   MMB drag          pan across the view plane
     //
-    // Every one of those reads from ImGui rather than from InputManager, and that
+    // WASD is gated on the right button rather than being live whenever the
+    // viewport has focus, and that gate is the whole reason the scheme composes
+    // with the rest of the editor: W, E and R are also the gizmo mode shortcuts,
+    // and the outliner wants Delete and F. Holding a button to fly is what makes
+    // "is this a camera key or a UI key" answerable without a modal state anyone
+    // has to track.
+    //
+    // Every one of these reads from ImGui rather than from InputManager, and that
     // is a deliberate narrowing rather than a shortcut. The engine's input layer
     // tracks one mouse button and no wheel, so it cannot express these gestures
     // at all -- and it is shared with the game, where adding editor-only chords
@@ -222,7 +242,7 @@ namespace editor {
     //
     // A gesture may only *begin* over the rendered image, which is what stops a
     // drag on a dock splitter that happens to pass over the viewport from
-    // spinning the camera. Once begun it runs to button-release wherever the
+    // turning the camera. Once begun it runs to button-release wherever the
     // cursor goes.
     // ==========================================================================
     void EditorApp::updateCamera() {
@@ -232,37 +252,54 @@ namespace editor {
         camera.setViewportSize(viewport.width, viewport.height);
 
         // --- end an in-flight gesture ----------------------------------------
-        // Keyed on the button alone: releasing Alt mid-orbit must not drop the
-        // drag, or the camera stops dead halfway through a swing.
-        if ((cameraDrag == CameraDrag::Orbit && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) ||
-            (cameraDrag == CameraDrag::Pan   && !ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
+        if ((cameraDrag == CameraDrag::Look && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) ||
+            (cameraDrag == CameraDrag::Pan  && !ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
             cameraDrag = CameraDrag::None;
         }
 
         // --- begin a gesture --------------------------------------------------
-        // Not while a gizmo handle has the pointer. The two do not collide today
-        // -- navigation needs Alt and ImGuizmo does not -- but a manipulator drag
-        // that also orbited the camera would be unrecoverable, so the guard is
-        // here rather than resting on that coincidence.
-        if (cameraDrag == CameraDrag::None && viewport.hovered && io.KeyAlt && !viewport.gizmoActive) {
-            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                cameraDrag = CameraDrag::Orbit;
+        // Not while a gizmo handle has the pointer: ImGuizmo grabs on the left
+        // button, so a right-drag cannot steal an active manipulation, but
+        // starting to fly while a handle is held would leave the drag resolving
+        // against a camera that is no longer where it started.
+        if (cameraDrag == CameraDrag::None && viewport.hovered && !viewport.gizmoActive) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                cameraDrag = CameraDrag::Look;
             } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
                 cameraDrag = CameraDrag::Pan;
             }
         }
 
         switch (cameraDrag) {
-        case CameraDrag::Orbit: camera.orbit(io.MouseDelta.x, io.MouseDelta.y); break;
-        case CameraDrag::Pan:   camera.pan(io.MouseDelta.x, io.MouseDelta.y);   break;
-        case CameraDrag::None:  break;
+        case CameraDrag::Look: camera.look(io.MouseDelta.x, io.MouseDelta.y); break;
+        case CameraDrag::Pan:  camera.pan(io.MouseDelta.x, io.MouseDelta.y);  break;
+        case CameraDrag::None: break;
+        }
+
+        // --- flight -----------------------------------------------------------
+        if (cameraDrag == CameraDrag::Look && !io.WantTextInput) {
+            float right = 0.0f;
+            float up = 0.0f;
+            float forward = 0.0f;
+
+            if (ImGui::IsKeyDown(ImGuiKey_W)) forward += 1.0f;
+            if (ImGui::IsKeyDown(ImGuiKey_S)) forward -= 1.0f;
+            if (ImGui::IsKeyDown(ImGuiKey_D)) right   += 1.0f;
+            if (ImGui::IsKeyDown(ImGuiKey_A)) right   -= 1.0f;
+            if (ImGui::IsKeyDown(ImGuiKey_E)) up      += 1.0f;
+            if (ImGui::IsKeyDown(ImGuiKey_Q)) up      -= 1.0f;
+
+            camera.fly(right, up, forward, io.DeltaTime, io.KeyShift);
         }
 
         // The wheel needs no gesture state -- it is instantaneous -- but it still
-        // has to be over the image, so scrolling a docked list never dollies.
+        // has to be over the image, so scrolling a docked list never touches the
+        // camera. The resulting speed is shown in the viewport overlay, because a
+        // setting the wheel changes silently is one nobody discovers.
         if (viewport.hovered && io.MouseWheel != 0.0f) {
-            camera.zoom(io.MouseWheel);
+            camera.adjustSpeed(io.MouseWheel);
         }
+        editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
 
         renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
         renderer.setGridSettings(editorUI.gridSettings());
@@ -283,6 +320,7 @@ namespace editor {
     //     none of that.
     // ==========================================================================
     void EditorApp::updatePlayMode(float deltaTime) {
+#ifdef ENGINE_EDITOR
         if (editorUI.consumeModeToggleRequest()) {
             if (mode == EditorMode::Edit) {
                 enterPlayMode();
@@ -290,9 +328,13 @@ namespace editor {
                 leavePlayMode();
             }
         }
+#endif
 
-        // The mode the UI shows is whatever actually happened, never what was
-        // asked for -- a Play that could not start must leave the button alone.
+        // Outside the guard: this reports what actually happened, never what was
+        // asked for -- a Play that could not start must leave the button alone --
+        // and the UI needs it in both configurations. It is what makes the File
+        // menu refuse to save a scene that physics is currently moving, which is
+        // just as true of a runtime build as of an authoring one.
         editorUI.setMode(mode);
 
         if (mode == EditorMode::Play) {
@@ -306,9 +348,14 @@ namespace editor {
             return;
         }
 
+#ifdef ENGINE_EDITOR
         // Snapshot first. If body construction throws or the scene is malformed,
-        // there is still something to restore.
+        // there is still something to restore. Skipped without the editor, where
+        // nothing can ever ask for the authored state back -- taking one would be
+        // a JSON serialisation of the whole scene at startup for no reader.
         scene.captureSnapshot();
+#endif
+
         physicsRuntime.beginPlay(scene);
 
         // Selection is kept: watching the object you were just editing is the
@@ -317,13 +364,19 @@ namespace editor {
         mode = EditorMode::Play;
     }
 
+#ifdef ENGINE_EDITOR
     void EditorApp::leavePlayMode() {
         physicsRuntime.endPlay();
+
+        // Restores the pre-Play scene *and* the selection, which is re-found by
+        // UUID -- the registry was rebuilt, so the handle held before Play now
+        // names a different entity. See EditorScene::restoreSnapshot().
         scene.restoreSnapshot();
 
         mode = EditorMode::Edit;
-        LOG_INFO("[Editor] Stopped — scene restored as authored.");
+        LOG_INFO("[Editor] Stopped â€” scene restored as authored.");
     }
+#endif
 
     void EditorApp::setCursorConfined(bool enabled) {
         if (enabled == cursorConfined) return;
@@ -386,7 +439,9 @@ namespace editor {
             // visibly swim during an orbit.
             editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix());
 
+#ifdef ENGINE_EDITOR
             processAssetRequests();
+#endif
 
             // After the UI has been submitted, so a Play/Stop press this frame is
             // acted on this frame. ImGui's delta is the editor's clock -- the
@@ -399,14 +454,19 @@ namespace editor {
             updateCamera();
             routeInput();
 
+            // The selection tint is an authoring affordance; a runtime has no
+            // selection to show, and leaving the renderer's handle at entt::null
+            // is what keeps the tint out of the shipped frame.
+#ifdef ENGINE_EDITOR
             renderer.setSelectedEntity(scene.selection());
+#endif
 
             uint32_t viewportWidth  = 0;
             uint32_t viewportHeight = 0;
             const bool viewportResized = editorUI.consumeViewportResize(viewportWidth, viewportHeight);
 
             if (!renderer.render(scene.registry())) {
-                LOG_ERROR("[Editor] Present failed{} — shutting down.",
+                LOG_ERROR("[Editor] Present failed{} â€” shutting down.",
                           renderer.isDeviceLost() ? " (device lost)" : "");
                 break;
             }
@@ -423,7 +483,7 @@ namespace editor {
 
             ++frameCount;
             if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame) {
-                LOG_INFO("[Editor] Frame limit reached ({}) — shutting down.", frameCount);
+                LOG_INFO("[Editor] Frame limit reached ({}) â€” shutting down.", frameCount);
                 break;
             }
         }

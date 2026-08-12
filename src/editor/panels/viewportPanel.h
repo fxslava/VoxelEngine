@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <DirectXMath.h>
 #include <cstdint>
 #include <imgui.h>
@@ -72,6 +72,10 @@ namespace editor {
         bool snapEnabled() const { return snapping; }
         void setSnapEnabled(bool enabled) { snapping = enabled; }
 
+        /// Current fly speed, shown in the overlay. The wheel changes it and
+        /// nothing else would tell the user it had moved.
+        void setFlySpeed(float metresPerSecond) { flySpeed = metresPerSecond; }
+
         /// Play mode turns this off: while the simulation owns every transform,
         /// a manipulator would be fighting Jolt for the same matrix and the drag
         /// would be overwritten on the next step.
@@ -80,8 +84,11 @@ namespace editor {
     private:
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
+
+#ifdef ENGINE_EDITOR
         void drawGizmoToolbar();
         void drawGizmo(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
+#endif
 
         EditorScene* scene = nullptr;
 
@@ -96,13 +103,20 @@ namespace editor {
         // ImGuizmo::TRANSLATE, held as an int so this header does not have to
         // include ImGuizmo.h -- which pulls in the whole ImGui internal surface.
         int gizmoOperation = 7;   // ImGuizmo::TRANSLATE; static_assert'd in the .cpp
-        bool localSpace = false;
+
+        // Local by default. World mode discards the object's orientation before
+        // building the handles, so a rotated object gets rings on the world axes
+        // that do not line up with anything visible on it -- correct, but not what
+        // you reach for when you want to spin the thing you are looking at.
+        bool localSpace = true;
         bool snapping = false;
         bool manipulationEnabled = true;
 
         float translateSnap = 0.25f;
         float rotateSnap    = 15.0f;   // degrees
         float scaleSnap     = 0.1f;
+
+        float flySpeed = 6.0f;
 
         bool dropPending = false;
         std::string droppedUri;

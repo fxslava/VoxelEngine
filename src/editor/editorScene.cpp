@@ -1,10 +1,12 @@
 #include "editor/editorScene.h"
 
 #include "assets/assetManager.h"
+#include "assets/materialLibrary.h"
 #include "core/logger.h"
 #include "scene/components.h"
 #include "scene/sceneSerializer.h"
 #include "scene/transform.h"
+#include "scene/uuid.h"
 
 #include <filesystem>
 
@@ -12,8 +14,9 @@ using namespace DirectX;
 
 namespace editor {
 
-    void EditorScene::initialize(core::AssetManager* assetManager) {
+    void EditorScene::initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary) {
         assets = assetManager;
+        materials = materialLibrary;
     }
 
     // ==========================================================================
@@ -21,6 +24,11 @@ namespace editor {
     // ==========================================================================
     entt::entity EditorScene::createEmpty(const std::string& displayName, const XMFLOAT3& position) {
         const entt::entity entity = world.create();
+
+        // Identity first, and unconditionally: every path that makes an entity
+        // in this class goes through here, which is what lets everything
+        // downstream assume the component is present rather than test for it.
+        world.emplace<core::UUIDComponent>(entity, core::UUIDComponent{ core::makeUUID() });
 
         world.emplace<core::NameComponent>(entity, core::NameComponent{ displayName });
 
@@ -42,6 +50,13 @@ namespace editor {
         core::MeshAssetComponent authored;
         authored.meshUri = meshUri;
         world.emplace<core::MeshAssetComponent>(entity, std::move(authored));
+
+        // An inline material from the start, rather than none until someone
+        // assigns one. It is what the Details panel's Material section edits and
+        // what a dropped texture lands on, so creating it here is the difference
+        // between "drop a normal map on this" working immediately and requiring
+        // an Add Material click first.
+        world.emplace<core::MaterialAssetComponent>(entity, core::MaterialAssetComponent{});
 
         // An empty MeshComponent from the start. The renderer skips a zero index
         // count, so the entity is simply invisible until the load lands -- which
@@ -70,6 +85,12 @@ namespace editor {
 
         const entt::entity copy = world.create();
 
+        // A fresh identity, never the source's. The point of a UUID is that it
+        // names one object; copying it would give two entities the same name and
+        // make findByUUID() -- and so the Play/Stop selection restore -- pick
+        // whichever happened to be walked first.
+        world.emplace<core::UUIDComponent>(copy, core::UUIDComponent{ core::makeUUID() });
+
         if (const auto* name = world.try_get<core::NameComponent>(source)) {
             world.emplace<core::NameComponent>(copy, core::NameComponent{ name->name + " Copy" });
         }
@@ -78,6 +99,14 @@ namespace editor {
         }
         if (const auto* authored = world.try_get<core::MeshAssetComponent>(source)) {
             world.emplace<core::MeshAssetComponent>(copy, *authored);
+        }
+
+        // Copied by value, including the inline half. A duplicate of an entity
+        // with an inline material gets its own copy to edit; one that references
+        // a .mat keeps referencing the same file, so editing that file still
+        // moves both -- which is what sharing an asset is supposed to mean.
+        if (const auto* material = world.try_get<core::MaterialAssetComponent>(source)) {
+            world.emplace<core::MaterialAssetComponent>(copy, *material);
         }
         if (const auto* body = world.try_get<core::RigidBodyComponent>(source)) {
             world.emplace<core::RigidBodyComponent>(copy, *body);
@@ -112,6 +141,27 @@ namespace editor {
         selected = entt::null;
         scenePath.clear();
         dirty = false;
+    }
+
+    // ==========================================================================
+    // IDENTITY
+    // ==========================================================================
+    uint64_t EditorScene::uuidOf(entt::entity entity) const {
+        if (!world.valid(entity)) return 0;
+
+        const auto* uuid = world.try_get<core::UUIDComponent>(entity);
+        return uuid ? uuid->value : 0;
+    }
+
+    entt::entity EditorScene::findByUUID(uint64_t uuid) const {
+        if (uuid == 0) return entt::null;   // "no identity" matches nothing
+
+        for (const entt::entity entity : world.view<const core::UUIDComponent>()) {
+            if (world.get<const core::UUIDComponent>(entity).value == uuid) {
+                return entity;
+            }
+        }
+        return entt::null;
     }
 
     // ==========================================================================
@@ -189,6 +239,31 @@ namespace editor {
                 mesh.pipeline = core::RenderPipeline::ClassicIA;
                 world.emplace<core::MeshComponent>(entity, mesh);
             }
+
+            // A scene written before materials existed describes its surface in
+            // MeshAssetComponent's four legacy fields. Promoting them here rather
+            // than teaching every reader to check both places means the rest of
+            // the editor -- inspector, renderer, drop targets -- only ever sees a
+            // MaterialAssetComponent, and the old file still opens looking the
+            // way its author left it.
+            if (!world.all_of<core::MaterialAssetComponent>(entity)) {
+                core::MaterialAssetComponent material;
+                material.inlineMaterial.albedoUri = authored.albedoUri;
+                material.inlineMaterial.baseColor = authored.baseColor;
+                material.inlineMaterial.roughness = authored.roughness;
+                material.inlineMaterial.metallic  = authored.metallic;
+
+                world.emplace<core::MaterialAssetComponent>(entity, std::move(material));
+            }
+        }
+
+        // Separate from the loop above because a material does not require a
+        // mesh: a light or a decal may carry one, and an entity that does should
+        // still have its maps streamed in.
+        if (materials) {
+            for (const entt::entity entity : world.view<core::MaterialAssetComponent>()) {
+                materials->requestTextures(world.get<core::MaterialAssetComponent>(entity));
+            }
         }
     }
 
@@ -232,9 +307,22 @@ namespace editor {
     // silently stops covering the case the day a component is added -- and the
     // scenes an editor holds are kilobytes, so the cost is not measurable next to
     // a frame.
+    //
+    // The price of reusing it is that restoring calls registry.clear() and builds
+    // every entity again, so the selection cannot be carried across as a handle:
+    // an entt::entity is a registry slot plus a recycle counter, and after the
+    // rebuild the same numeric handle names a different object -- or, if the
+    // scene shrank, no object at all. Silently reselecting whatever now sits in
+    // that slot is worse than losing the selection, because the gizmo would then
+    // be attached to something the user never picked.
+    //
+    // Hence the UUID: minted at create time, written into the snapshot JSON,
+    // read back out, and looked up afterwards. It is the only thing about an
+    // entity that survives its own destruction and recreation.
     // ==========================================================================
     void EditorScene::captureSnapshot() {
         snapshot = core::SceneSerializer::toJson(world, "PlayModeSnapshot");
+        snapshotSelectionUuid = uuidOf(selected);
     }
 
     void EditorScene::restoreSnapshot() {
@@ -245,8 +333,14 @@ namespace editor {
             return;
         }
 
-        selected = entt::null;
         requestReferencedAssets();
+
+        // findByUUID returns entt::null when the entity is gone, which is the
+        // correct outcome and needs no branch: nothing was selected, rather than
+        // something arbitrary was.
+        selected = findByUUID(snapshotSelectionUuid);
+
+        snapshotSelectionUuid = 0;
         snapshot.clear();
     }
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "assets/materialLibrary.h"
 #include "core/iRenderer.h"
 #include "scene/components.h"
 #include "rhi/device/graphicsDevice.h" 
@@ -41,6 +42,12 @@ namespace renderer {
         renderTargetManager rtManager; 
         rhi::PipelineManager pipelineManager;
         std::unique_ptr<iRenderPipeline> activePipeline;
+
+        // Authored materials, resolved to bindless indices for the geometry pass.
+        // The library is owned here because it is per-renderer state (a cache
+        // keyed by URI), while the AssetManager whose descriptors it names is
+        // owned by the application and handed over in initializePipelines().
+        core::MaterialLibrary materialLibrary;
         
         // --- SwapChain (Presentation) ---
         poolDescriptorAllocator rtvHeap;

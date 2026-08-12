@@ -75,9 +75,13 @@ namespace editor {
 
         const uint32_t frameCount = settings.frameCount;
 
-        // frameCount back buffers plus headroom for the scene target (and for the
-        // additional offscreen targets the editor will grow: picking, thumbnails).
-        rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, frameCount + 8, false);
+        // frameCount back buffers, the scene target, one RTV per asset preview,
+        // and headroom for the offscreen targets the editor will grow (picking).
+        // The thumbnail budget is a hard cap for exactly this reason: the RTV
+        // heap is a fixed allocation, and a cache that grew without one would
+        // exhaust it rather than degrade.
+        const uint32_t rtvCount = frameCount + 8 + ThumbnailCache::kMaxTargets;
+        rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rtvCount, false);
         dsvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 8, false);
 
         backBuffers.resize(frameCount);
@@ -111,6 +115,17 @@ namespace editor {
         if (const auto fallback = assets.getAsset("sys://textures/fallback")) {
             assets.setFallbackTextureIndex(fallback->textureIndex.load());
         }
+
+        // After the fallback index is published: MaterialLibrary::bake() reads it
+        // straight off the manager for every slot that has nothing loaded yet.
+        materials.initialize(&assets);
+
+        // After initMeshPipeline() and the fallbacks both: previews are drawn
+        // with the viewport's own PSO, and a material with no albedo map falls
+        // back to the checker the factory above just registered.
+        thumbnails.initialize(&device, &rtvHeap, &dsvHeap, &dynamicBuffers,
+                              &assets, &materials,
+                              meshPso.Get(), pipelineManager.getGlobalRootSignature());
 
         initImGui(hwnd);
 
@@ -361,10 +376,16 @@ namespace editor {
     // mechanisms would be state the gizmo and the picking path then have to agree
     // with. It is the game's deferred pipeline that has to scale, not this.
     //
-    // MaterialData is built here from MeshAssetComponent rather than read from a
-    // MaterialComponent, because MaterialComponent's layout is produced by shader
-    // reflection through MaterialManager -- a whole subsystem the editor would
-    // otherwise have to stand up to draw a grey helmet.
+    // MaterialData comes from MaterialAssetComponent through MaterialLibrary --
+    // authored URIs and factors, resolved to bindless indices once per draw. Not
+    // from core::MaterialComponent, whose layout is produced by shader reflection
+    // through MaterialManager: that is a whole subsystem the editor would have to
+    // stand up to draw a grey helmet, and its byte offsets could not be written
+    // into a .scene file even once it had.
+    //
+    // MeshAssetComponent's four legacy material fields remain the last resort,
+    // for an entity that arrived without a MaterialAssetComponent -- a registry
+    // populated by the runtime rather than by EditorScene, which promotes them.
     // ==========================================================================
     void EditorRenderer::drawMeshes(rhi::d3d12CommandList& cmdList, uint32_t frameIndex, entt::registry& registry) {
         if (!meshPso) return;
@@ -405,22 +426,26 @@ namespace editor {
             cmdList.bindGraphicsSceneData(sceneAlloc.gpuAddress);
 
             renderer::MaterialData materialData = {};
-            materialData.albedoColor  = { 1.0f, 1.0f, 1.0f, 1.0f };
-            materialData.roughness    = 0.75f;
-            materialData.metallic     = 0.0f;
-            materialData.occlusion    = 1.0f;
-            materialData.albedoTexIdx = fallbackTexture;
 
-            if (const auto* authored = registry.try_get<core::MeshAssetComponent>(entity)) {
-                materialData.albedoColor = authored->baseColor;
-                materialData.roughness   = authored->roughness;
-                materialData.metallic    = authored->metallic;
+            if (const auto* material = registry.try_get<core::MaterialAssetComponent>(entity)) {
+                materialData = materials.bake(*material);
+            } else if (const auto* authored = registry.try_get<core::MeshAssetComponent>(entity)) {
+                materialData.albedoColor  = authored->baseColor;
+                materialData.roughness    = authored->roughness;
+                materialData.metallic     = authored->metallic;
+                materialData.occlusion    = 1.0f;
+                materialData.albedoTexIdx = fallbackTexture;
 
                 if (!authored->albedoUri.empty()) {
                     if (const auto texture = assets.getAsset(authored->albedoUri)) {
                         materialData.albedoTexIdx = texture->textureIndex.load();
                     }
                 }
+            } else {
+                materialData.albedoColor  = { 1.0f, 1.0f, 1.0f, 1.0f };
+                materialData.roughness    = 0.75f;
+                materialData.occlusion    = 1.0f;
+                materialData.albedoTexIdx = fallbackTexture;
             }
 
             const rhi::dynamicAllocation materialAlloc =
@@ -474,6 +499,13 @@ namespace editor {
         ID3D12GraphicsCommandList* nativeList = frameList.getGraphicsCommandList();
         ID3D12DescriptorHeap* heaps[] = { device.getRegistry()->getHeap() };
         nativeList->SetDescriptorHeaps(1, heaps);
+
+        // Before the scene, and well before the UI that samples the results:
+        // each preview target ends this call back in PIXEL_SHADER_RESOURCE, so
+        // ImGui_ImplDX12_RenderDrawData below can bind it with no barrier of its
+        // own. Putting it after renderScene() would work equally well; putting
+        // it after the UI draw would not.
+        thumbnails.render(frameList, frameIndex);
 
         renderScene(registry);
 
@@ -532,6 +564,11 @@ namespace editor {
         // buffers carrying both an allocation and a bindless descriptor, and it
         // is the only thing here whose contents were created after the device
         // was already live.
+        // Before the asset cache: a preview target holds an RTV from rtvHeap and
+        // a bindless SRV, and the cache's shared depth holds a DSV. All three
+        // outlive nothing.
+        thumbnails.destroy();
+
         assets.destroy();
         staging.destroy();
 

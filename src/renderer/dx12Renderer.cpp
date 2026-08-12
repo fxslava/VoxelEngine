@@ -123,6 +123,12 @@ namespace renderer {
     void dx12Renderer::initializePipelines(core::AssetManager* assetManager, compute::render::VoxelRenderManager* vManager) {
         pipelineManager.initialize(device.getNativeDevice(), assetManager);
 
+        // The library only ever reads through this pointer, so handing it the
+        // same manager the pipelines were built against is all the wiring it
+        // needs. A null manager leaves it inert and the geometry pass falls back
+        // to the reflected MaterialComponent.
+        materialLibrary.initialize(assetManager);
+
         stager.initialize(&device, &pipelineManager);
 
         activePipeline = std::make_unique<HybridPipeline>();
@@ -201,6 +207,7 @@ namespace renderer {
         ctx.device = &device;
         ctx.dynamicBuffers = &dynamicBuffers;
         ctx.registry = &registry;
+        ctx.materials = &materialLibrary;
         
         // Current matrices
         ctx.viewMatrix = viewMat;

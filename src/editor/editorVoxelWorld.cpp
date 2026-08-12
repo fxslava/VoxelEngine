@@ -2,7 +2,9 @@
 
 #include "assets/assetManager.h"
 #include "compute/svo/svoManager.h"
+#include "compute/svo/voxelRenderManager.h"
 #include "compute/svo/voxelizer.h"
+#include "scene/camera.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
 #include "scene/components.h"
@@ -60,7 +62,7 @@ namespace {
 
 namespace editor {
 
-    bool EditorVoxelWorld::initialize(core::EngineContext* context, core::AssetManager* assetManager) {
+    bool EditorVoxelWorld::initializeCompute(core::EngineContext* context, core::AssetManager* assetManager) {
         ctx    = context;
         assets = assetManager;
 
@@ -114,16 +116,107 @@ namespace editor {
             };
         }
 
-        // Requested here rather than on first use: it is a 67 MB read off disk on
-        // a worker thread, and starting it during boot means it is usually there
-        // by the time the first scene has finished streaming its meshes.
+        LOG_INFO("[Editor] Voxel world up: {}x{}x{} chunks over [{}, {}] m.",
+                 kGridX, kGridY, kGridZ, kWorldMinX, kWorldMaxX);
+        return true;
+    }
+
+    compute::render::VoxelRenderManager* EditorVoxelWorld::voxelRenderer() {
+        return available ? simEngine.getVoxelRenderer() : nullptr;
+    }
+
+    bool EditorVoxelWorld::initializeRenderer(rhi::graphicsDevice* device,
+                                              renderer::renderTargetManager* rtManager,
+                                              HANDLE simFenceSharedHandle) {
+        if (!available) return false;
+
+        if (!simEngine.initializeSvoRenderer(device, rtManager)) {
+            LOG_ERROR("[Editor] The voxel renderer's DX12 half failed to initialise; "
+                      "editing still works but the viewport will not show the voxels.");
+            return false;
+        }
+
+        // The shared fence. Without it the queue has nothing to wait on and the
+        // voxel draw races the extraction that fills its buffers.
+        if (simFenceSharedHandle) {
+            simEngine.registerSyncFence(simFenceSharedHandle);
+        }
+
+        // Requested here rather than in the compute phase: it is a 65 MB read off
+        // disk that finishes as a DX12 texture, so the device has to be up and
+        // the AssetManager's upload path live before it is worth starting.
         if (assets) {
             heightmapHandle = assets->loadHeightmapAsync(kHeightmapUri, kHeightmapWidth, kHeightmapHeight);
         }
 
-        LOG_INFO("[Editor] Voxel world up: {}x{}x{} chunks over [{}, {}] m.",
-                 kGridX, kGridY, kGridZ, kWorldMinX, kWorldMaxX);
+        rendererReady = true;
         return true;
+    }
+
+    // ==========================================================================
+    // EXTRACTION
+    //
+    // What turns the density pool into something drawable. It is the engine's own
+    // VoxelRenderManager doing all of it -- shell cubes or the Marching Cubes
+    // surface, chosen by r_voxelSmoothMesh, budgeted by VramBudgetManager, at the
+    // LOD the camera distance selects.
+    //
+    // Not routed through SimulationEngine::update(): that finds its camera by
+    // scanning the registry for a CameraComponent marked isMain, and the editor's
+    // camera is not in the document. Putting one there would serialise it into
+    // every .scene file and list it in the outliner. The fence bridging it also
+    // does is reproduced here rather than skipped.
+    // ==========================================================================
+    void EditorVoxelWorld::extractForCamera(const XMFLOAT3& eye, const XMFLOAT3& focus,
+                                            float fovY, float aspect, float nearZ, float farZ,
+                                            uint64_t waitValue, uint64_t signalValue) {
+        if (!available || !rendererReady) return;
+
+        compute::render::VoxelRenderManager* renderManager = simEngine.getVoxelRenderer();
+        if (!renderManager) return;
+
+        core::camera camera;
+        camera.setPosition(eye.x, eye.y, eye.z);
+        camera.lookAt(focus.x, focus.y, focus.z);
+        camera.setPerspective(fovY, aspect, nearZ, farZ);
+
+        CUstream mainStream    = cuda.getMainStream();
+        CUstream extractStream = cuda.getAsyncStream();
+
+        // 1. Wait for DX12 to be done with the shared buffers before overwriting
+        //    them. Both streams: the edit runs on the main one, extraction on the
+        //    async one, and both write memory D3D12 reads.
+        if (waitValue > 0) {
+            simEngine.waitOnSyncFence(waitValue, mainStream);
+            simEngine.waitOnSyncFence(waitValue, extractStream);
+        }
+
+        renderManager->extractRenderData(camera, extractStream);
+
+        // A periodic account of what the voxel pass will actually have to draw.
+        // Cheap (three CPU-side counters), and the only way to tell "the pass ran
+        // and drew the world" apart from "the pass ran" without a frame capture.
+        if ((extractCount++ % 120u) == 0u) {
+            const bool smooth = renderManager->isSmoothMeshEnabled();
+            if (smooth) {
+                LOG_INFO("[Editor] Voxel view: smooth mesh, indices per LOD {}/{}/{}",
+                         renderManager->getSmoothMeshIndexCount(0),
+                         renderManager->getSmoothMeshIndexCount(1),
+                         renderManager->getSmoothMeshIndexCount(2));
+            } else {
+                LOG_INFO("[Editor] Voxel view: discrete cubes, extraction {}",
+                         renderManager->isDataReady() ? "ready" : "not ready yet");
+            }
+        }
+
+        // 2. The signal below runs on the main stream, so it has to be ordered
+        //    after the extraction that runs on the async one -- otherwise DX12 is
+        //    told the buffers are ready while they are still being filled.
+        simEngine.bridgeExtractionToMainStream();
+
+        if (signalValue > 0) {
+            simEngine.signalSyncFence(signalValue, mainStream);
+        }
     }
 
     void EditorVoxelWorld::destroy() {

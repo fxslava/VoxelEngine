@@ -398,9 +398,16 @@ namespace renderer {
                     "SceneColor";
 
                 data.srcHDR = builder.getTexture(srcName);
-                // Import the BackBuffer as a render target
-                data.dstLDR = builder.importResource("BackBuffer", ctx.currentBackBuffer, D3D12_RESOURCE_STATE_PRESENT);
-                
+
+                // The output surface, whatever it is: the swap chain's back
+                // buffer for the runtime, the Viewport's offscreen target for the
+                // editor. Imported at the state the resource says it is in rather
+                // than at a hardcoded PRESENT -- an offscreen target arrives here
+                // in PIXEL_SHADER_RESOURCE, and a barrier claiming otherwise
+                // names a StateBefore the resource was never in.
+                data.dstLDR = builder.importResource("BackBuffer", ctx.currentBackBuffer,
+                                                     ctx.currentBackBuffer->getState());
+
                 builder.read(data.srcHDR);
                 builder.writeRenderTarget(data.dstLDR);
             },
@@ -424,6 +431,22 @@ namespace renderer {
                 cmdList.drawInstanced(3, 1, 0, 0);
             }
         );
+
+        // An offscreen consumer composes its own frame: it draws its own UI, to
+        // its own swap chain, and presents it. All this graph owes it is an image
+        // it can sample, so the two passes below are skipped and the target is
+        // left readable instead of presentable.
+        if (outputTarget == OutputTarget::Offscreen) {
+            struct HandoffData { rgResourceHandle target; };
+            graph.addPass<HandoffData>("Output_Handoff",
+                [&](rgBuilder& builder, HandoffData& data) {
+                    data.target = builder.getTexture("BackBuffer");
+                    builder.setShaderResourceState(data.target);
+                },
+                [](const HandoffData&, rgExecutionContext&, d3d12CommandList&) {}
+            );
+            return;
+        }
 
         struct UIData { rgResourceHandle target; };
         graph.addPass<UIData>("UI_Pass",

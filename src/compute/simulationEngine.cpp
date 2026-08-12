@@ -190,6 +190,31 @@ namespace compute {
         m_particlePool.destroy();
     }
 
+    // ── Fence primitives ───────────────────────────────────────────────────────
+
+    void SimulationEngine::waitOnSyncFence(uint64_t value, CUstream stream) {
+        if (!m_sharedFence || value == 0) return;
+
+        CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
+        waitParams.params.fence.value = value;
+        cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, stream);
+    }
+
+    void SimulationEngine::signalSyncFence(uint64_t value, CUstream stream) {
+        if (!m_sharedFence || value == 0) return;
+
+        CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sigParams = {};
+        sigParams.params.fence.value = value;
+        cuSignalExternalSemaphoresAsync(&m_sharedFence, &sigParams, 1, stream);
+    }
+
+    void SimulationEngine::bridgeExtractionToMainStream() {
+        if (!m_extractDoneEvent || !m_cuda) return;
+
+        cuEventRecord(m_extractDoneEvent, m_cuda->getAsyncStream());
+        cuStreamWaitEvent(m_cuda->getMainStream(), m_extractDoneEvent, 0);
+    }
+
     // ── Voxel modifiers ────────────────────────────────────────────────────────
 
     bool SimulationEngine::applyRockModifier(uint64_t key,

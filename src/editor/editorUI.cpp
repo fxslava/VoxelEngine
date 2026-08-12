@@ -1,5 +1,7 @@
 ﻿#include "editor/editorUI.h"
 
+#include "core/debugRegistry.h"
+#include "core/debugVariable.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
 #include "editor/editorScene.h"
@@ -603,8 +605,47 @@ namespace editor {
     // at every distance. Fade start is clamped below fade end on edit rather than
     // in the shader, so the inspector can never express an inverted range.
     // ==========================================================================
+    // ==========================================================================
+    // VOXEL REPRESENTATION
+    //
+    // The two the engine can draw, exposed as a choice rather than as a debug
+    // console command. They are mutually exclusive by construction: the flag
+    // gates EXTRACTION, not just drawing, so whichever is off was never built
+    // this frame and there is nothing of it to show.
+    //
+    // The state lives in the engine's debug registry (r_voxelSmoothMesh) rather
+    // than in this panel, because VoxelRenderManager reads it when deciding what
+    // to extract and IndirectVoxelPass reads it when deciding what to draw. A
+    // copy here would be a third opinion for those two to disagree with.
+    // ==========================================================================
+    void EditorUI::drawVoxelSettings() {
+        core::DebugVariable* smoothMesh = core::DebugRegistry::get().find("r_voxelSmoothMesh");
+        if (!smoothMesh) return;   // no voxel renderer in this build
+
+        ImGui::SeparatorText("Voxels");
+
+        const bool voxelsLive = (context && context->voxelRenderer != nullptr);
+        if (!voxelsLive) {
+            ImGui::TextDisabled("No voxel world (CUDA unavailable).");
+            return;
+        }
+
+        int mode = smoothMesh->asBool() ? 1 : 0;
+
+        if (ImGui::RadioButton("Cubes", &mode, 0) ||
+            ImGui::RadioButton("Smooth mesh", &mode, 1)) {
+            smoothMesh->set(mode == 1);
+        }
+
+        ImGui::TextDisabled(mode == 1
+            ? "Marching Cubes surface, LOD-banded and VRAM-budgeted."
+            : "Discrete shell voxels, drawn indirectly per LOD.");
+    }
+
     void EditorUI::drawViewportSettings() {
         if (ImGui::Begin("Viewport Settings", &showViewportSettings)) {
+            drawVoxelSettings();
+
             ImGui::SeparatorText("Grid");
             ImGui::Checkbox("Show grid", &grid.enabled);
 

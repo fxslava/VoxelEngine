@@ -51,12 +51,30 @@ namespace renderer {
         bool isEnabled() const override;
     };
 
+    // Where the tonemapped image ends up, and therefore what has to happen to it
+    // afterwards.
+    //
+    //   SwapChain  -- the shipping runtime. Tonemap into the back buffer, draw
+    //                 the UI over it, and leave it in PRESENT.
+    //   Offscreen  -- a host application that composes its own frame. Tonemap and
+    //                 stop, leaving the target in PIXEL_SHADER_RESOURCE so it can
+    //                 be sampled. The editor uses this to put the runtime's own
+    //                 image inside its Viewport panel; drawing ImGui here would
+    //                 paint the editor's entire UI into that panel, and setting
+    //                 PRESENT would name a resource that is not a back buffer.
+    enum class OutputTarget {
+        SwapChain,
+        Offscreen
+    };
+
     class OutputPass : public iRenderPass {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         ID3D12RootSignature* globalRootSignature = nullptr;
+        OutputTarget outputTarget = OutputTarget::SwapChain;
     public:
-        OutputPass() : iRenderPass("OutputPass") {}
+        explicit OutputPass(OutputTarget target = OutputTarget::SwapChain)
+            : iRenderPass("OutputPass"), outputTarget(target) {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override {}

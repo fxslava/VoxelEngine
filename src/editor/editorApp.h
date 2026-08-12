@@ -28,6 +28,11 @@ namespace editor {
         // for the toolbar. Extends that same unattended run to cover body
         // construction, the fixed-step loop and the transform write-back.
         bool autoPlay = false;
+
+        // Start with the Marching Cubes surface selected instead of discrete
+        // cubes. Only the initial state -- the Viewport Settings panel owns it
+        // from the first frame on.
+        bool smoothVoxels = false;
     };
 
     // Which navigation gesture currently owns the pointer. Held as a mode rather

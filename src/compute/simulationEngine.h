@@ -117,6 +117,27 @@ namespace compute {
         // DX12 fence registration. Called once after the renderer is up.
         bool registerSyncFence(HANDLE fenceSharedHandle);
 
+        // ── Fence primitives ──────────────────────────────────────────────────
+        //
+        // update() uses these internally. They are public so a host that drives
+        // extraction itself -- the editor, whose camera is not an entity in the
+        // document and so cannot be found by update()'s registry scan -- can
+        // reproduce the same synchronisation instead of going without it.
+        //
+        // All three are no-ops when no shared fence has been registered.
+
+        // Makes `stream` wait until DX12 has signalled `value`, i.e. until it has
+        // finished reading the buffers this frame is about to overwrite.
+        void waitOnSyncFence(uint64_t value, CUstream stream);
+
+        // Tells DX12 that everything queued on `stream` up to here is done.
+        void signalSyncFence(uint64_t value, CUstream stream);
+
+        // Orders the main stream after the extraction that runs on the async one.
+        // Must be called between extractRenderData() and signalSyncFence(), or
+        // the signal can outrun the writes it is meant to be reporting.
+        void bridgeExtractionToMainStream();
+
         void destroy();
 
         // ── Particle Graphs ───────────────────────────────────────────────────

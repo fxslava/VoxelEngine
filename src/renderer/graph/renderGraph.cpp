@@ -90,6 +90,10 @@ namespace renderer {
     void renderGraph::BuilderImpl::readCopySrc(rgResourceHandle handle) {
         if (graph->currentBuildingPass) graph->currentBuildingPass->readsCopySrc.push_back(handle);
     }
+    void renderGraph::BuilderImpl::setShaderResourceState(rgResourceHandle handle) {
+        if (graph->currentBuildingPass) graph->currentBuildingPass->shaderResourceOuts.push_back(handle);
+    }
+
     void renderGraph::BuilderImpl::setPresentState(rgResourceHandle handle) {
         if (graph->currentBuildingPass) graph->currentBuildingPass->presents.push_back(handle);
     }
@@ -150,6 +154,7 @@ namespace renderer {
             for (auto handle : record.readsCopySrc) transition(handle, D3D12_RESOURCE_STATE_COPY_SOURCE);
             for (auto handle : record.writesCopyDst) transition(handle, D3D12_RESOURCE_STATE_COPY_DEST);
             for (auto handle : record.presents) transition(handle, D3D12_RESOURCE_STATE_PRESENT);
+            for (auto handle : record.shaderResourceOuts) transition(handle, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             for (auto handle : record.readsCompute) transition(handle, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             for (auto handle : record.writesCompute) transition(handle, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             for (auto handle : record.readsIndirect) transition(handle, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);

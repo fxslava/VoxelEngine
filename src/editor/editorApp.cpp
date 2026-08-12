@@ -1,5 +1,7 @@
 ﻿#include "editor/editorApp.h"
 
+#include "core/debugRegistry.h"
+#include "core/debugVariable.h"
 #include "core/logger.h"
 
 #include <imgui.h>
@@ -120,12 +122,36 @@ namespace editor {
         context.input  = nullptr;   // published per frame by routeInput()
         context.assets = renderer.getAssets();
 
-        // Before the UI, which asks the context whether voxel editing is
-        // available in order to decide whether to offer it. A false return is
-        // not a failure: the editor is fully usable without a voxel world, and
-        // EditorVoxelWorld has already logged which of CUDA, the SVO or the
-        // heightmap was missing.
-        voxelWorld.initialize(&context, renderer.getAssets());
+        // ----------------------------------------------------------------------
+        // VOXEL BRING-UP, IN THREE STEPS THAT MUST STAY IN THIS ORDER
+        //
+        // The same sequence core::Engine uses. IndirectVoxelPass captures the
+        // VoxelRenderManager pointer when the pipeline is built, and the shared
+        // buffers behind it are created afterwards -- so the pipeline has to be
+        // built between the compute half and the DX12 half, not before either.
+        //
+        // A false return from any of these is not a failure: the editor is fully
+        // usable without a voxel world, the pass disables itself on a null
+        // manager, and EditorVoxelWorld has already logged what was missing.
+        // ----------------------------------------------------------------------
+        voxelWorld.initializeCompute(&context, renderer.getAssets());
+
+        renderer.initializePipelines(renderer.getAssets(), voxelWorld.voxelRenderer());
+
+        voxelWorld.initializeRenderer(renderer.getDevice(),
+                                      renderer.getRtManager(),
+                                      renderer.getDevice()->getSimFenceHandle());
+
+        // After the voxel renderer has registered r_voxelSmoothMesh, and before
+        // the first frame extracts anything: the flag selects which
+        // representation is BUILT, so setting it later would waste a frame
+        // extracting the one that was not asked for.
+        if (runOptions.smoothVoxels) {
+            if (core::DebugVariable* smooth = core::DebugRegistry::get().find("r_voxelSmoothMesh")) {
+                smooth->set(true);
+                LOG_INFO("[Editor] Voxel representation: smooth mesh (--voxel-smooth).");
+            }
+        }
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         editorUI.initialize(&context, &scene,
@@ -473,6 +499,33 @@ namespace editor {
             // the result. The dispatch inside blocks on the CUDA stream, so by
             // the time this returns the density pool is already correct.
             voxelWorld.update(scene.registry());
+
+            // ------------------------------------------------------------------
+            // VOXEL EXTRACTION
+            //
+            // Reads the density pool the line above just wrote and fills the
+            // buffers IndirectVoxelPass draws from. It has to be here, between
+            // the edit and the render, for the same reason the edit is
+            // synchronous: a gizmo drag has to show its result on the frame the
+            // user is looking at, not on the next one.
+            //
+            // The fence values alternate with the frame so CUDA and DX12 each
+            // wait on the other's previous frame rather than deadlocking on the
+            // current one.
+            // ------------------------------------------------------------------
+            const uint64_t waitValue   = frameCount;              // DX12 finished frame N-1
+            const uint64_t signalValue = frameCount + 1;          // CUDA finishes frame N
+
+            voxelWorld.extractForCamera(camera.getPosition(), camera.getPivot(),
+                                        camera.getFovY(),
+                                        renderer.hasSceneTarget() && renderer.getSceneHeight() > 0
+                                            ? static_cast<float>(renderer.getSceneWidth())
+                                              / static_cast<float>(renderer.getSceneHeight())
+                                            : 16.0f / 9.0f,
+                                        camera.getNearPlane(), camera.getFarPlane(),
+                                        waitValue, signalValue);
+
+            renderer.setSimFenceValues(waitValue, signalValue);
 
             // The selection tint is an authoring affordance; a runtime has no
             // selection to show, and leaving the renderer's handle at entt::null

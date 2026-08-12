@@ -26,7 +26,14 @@ namespace renderer {
         virtual void writeDepthStencil(rgResourceHandle handle, bool clear = true) = 0;
         virtual void writeCopyDest(rgResourceHandle handle) = 0;
         virtual void readCopySrc(rgResourceHandle handle) = 0;
-        virtual void setPresentState(rgResourceHandle handle) = 0; 
+        virtual void setPresentState(rgResourceHandle handle) = 0;
+
+        /// Leaves @p handle in PIXEL_SHADER_RESOURCE when the graph is done with
+        /// it. The counterpart to setPresentState() for a graph whose final image
+        /// is sampled rather than presented -- the editor's viewport hands its
+        /// target straight to ImGui::Image(), which binds it with no barrier of
+        /// its own and would read a resource still in RENDER_TARGET.
+        virtual void setShaderResourceState(rgResourceHandle handle) = 0;
 
         virtual void readCompute(rgResourceHandle handle) = 0;
         virtual void writeCompute(rgResourceHandle handle) = 0;

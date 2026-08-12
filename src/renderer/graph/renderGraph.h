@@ -65,6 +65,7 @@ namespace renderer {
             std::vector<rgResourceHandle> writesCopyDst;
             std::vector<rgResourceHandle> readsCopySrc;
             std::vector<rgResourceHandle> presents;
+            std::vector<rgResourceHandle> shaderResourceOuts;
             std::vector<rgResourceHandle> readsCompute; 
             std::vector<rgResourceHandle> writesCompute;
             std::vector<rgResourceHandle> readsIndirect;
@@ -92,6 +93,7 @@ namespace renderer {
             void writeCopyDest(rgResourceHandle handle) override;
             void readCopySrc(rgResourceHandle handle) override;
             void setPresentState(rgResourceHandle handle) override;
+            void setShaderResourceState(rgResourceHandle handle) override;
             void readCompute(rgResourceHandle handle) override;
             void writeCompute(rgResourceHandle handle) override;
             void readIndirect(rgResourceHandle handle) override;

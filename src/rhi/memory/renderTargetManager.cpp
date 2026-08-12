@@ -115,9 +115,20 @@ namespace renderer {
 
     gpuTexture* renderTargetManager::getPersistentTarget(const textureDesc& desc, const std::string& name) {
         for (auto& pt : texturePool) {
-            if (pt.isPersistent && pt.texture->getName() == name) {
-                return pt.texture.get();
-            }
+            if (!pt.isPersistent || pt.texture->getName() != name) continue;
+
+            // Matched by name, but a persistent target is still sized. The TAA
+            // histories are looked up this way and are sized to the render
+            // resolution, so returning the existing one after that resolution
+            // changed hands back a target of the wrong size -- which is bound
+            // alongside correctly sized ones and removes the device. Rebuilding
+            // in place keeps the name stable for the next lookup.
+            if (pt.desc == desc) return pt.texture.get();
+
+            PooledTexture rebuilt = createTextureInternal(desc, name);
+            rebuilt.isPersistent = true;
+            pt = std::move(rebuilt);
+            return pt.texture.get();
         }
 
         PooledTexture newPt = createTextureInternal(desc, name);

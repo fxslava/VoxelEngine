@@ -101,6 +101,9 @@ namespace editor {
         void drawStatistics();
         void drawViewportSettings();
 
+        /// Cubes vs. smooth mesh. Drawn inside Viewport Settings.
+        void drawVoxelSettings();
+
         // --- scene file commands, driven from the File menu --------------------
         void newScene();
         void openScene();

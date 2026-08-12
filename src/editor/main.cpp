@@ -24,6 +24,11 @@ namespace {
     //                          smoke-tested unattended.
     // --scene <path>         : open this .scene at startup.
     // --play                 : enter Play mode immediately after opening it.
+    // --voxel-smooth         : draw the voxel world as the Marching Cubes
+    //                          surface rather than as discrete cubes. The same
+    //                          switch the Viewport Settings panel flips, exposed
+    //                          on the command line so an unattended run can
+    //                          exercise both representations.
     editor::EditorRunOptions parseCommandLine() {
         editor::EditorRunOptions options;
 
@@ -38,6 +43,8 @@ namespace {
                 options.startupScene = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--play") == 0) {
                 options.autoPlay = true;
+            } else if (wcscmp(argv[i], L"--voxel-smooth") == 0) {
+                options.smoothVoxels = true;
             }
         }
 

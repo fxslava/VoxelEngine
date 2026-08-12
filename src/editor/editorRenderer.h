@@ -8,7 +8,10 @@
 #include "rhi/device/d3d12CommandList.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/dynamicBufferManager.h"
+#include "renderer/graph/renderGraph.h"
+#include "renderer/passes/iRenderPipeline.h"
 #include "rhi/memory/poolDescriptorAllocator.h"
+#include "rhi/memory/renderTargetManager.h"
 #include "rhi/memory/stagingManager.h"
 #include "rhi/pipeline/pipelineManager.h"
 #include "rhi/resources/gpuTexture.h"
@@ -16,6 +19,7 @@
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
 #include <imgui.h>
+#include <memory>
 #include <vector>
 
 namespace editor {
@@ -33,10 +37,22 @@ namespace editor {
     //     same shader-visible heap ImGui samples from, so the Viewport panel can
     //     hand its descriptor straight to ImGui::Image().
     //
+    // WHAT DRAWS THAT SCENE IS THE ENGINE'S OWN RENDER GRAPH.
+    //
+    // This class used to own a forward pass -- one RTV, a mesh PSO and a grid
+    // PSO. It does not any more. It now owns a renderTargetManager and a
+    // renderGraph and runs EditorPipeline, which is the runtime's deferred
+    // pipeline composed of the runtime's passes, with the output redirected into
+    // the offscreen target instead of the swap chain. The editor viewport and the
+    // game therefore draw the same GBuffer, the same lighting, the same grid and
+    // the same voxels, because they are literally the same passes -- there is no
+    // second implementation left to drift.
+    //
+    // The one PSO still built here is the thumbnail cache's, which renders asset
+    // previews into its own small targets. That is not the viewport and never was.
+    //
     // It still implements core::iRenderer, purely so core::window can drive
-    // resize() through the existing iRenderer* hook. The pipeline-shaped members
-    // of that interface are no-ops until the 3D pipeline is wired into
-    // renderScene() below.
+    // resize() through the existing iRenderer* hook.
     // ==========================================================================
     class EditorRenderer final : public core::iRenderer {
     public:
@@ -110,14 +126,31 @@ namespace editor {
         void setGridSettings(const renderer::GridSettings& settings) { gridSettings = settings; }
         const renderer::GridSettings& getGridSettings() const { return gridSettings; }
 
+        // The transient-target pool the voxel renderer's DX12 half allocates from.
+        // Handed out for exactly that: SimulationEngine::initializeSvoRenderer()
+        // needs it, and it must be the editor's, not the game's.
+        renderer::renderTargetManager* getRtManager() { return &rtManager; }
+
+        // Fence values for the frame about to be recorded. The queue waits on
+        // `wait` before executing and signals `signal` after, which is what stops
+        // DX12 reading the extraction buffers while CUDA is still writing them.
+        void setSimFenceValues(uint64_t wait, uint64_t signal) {
+            waitSimValue   = wait;
+            signalSimValue = signal;
+        }
+
     private:
         void initImGui(HWND hwnd);
-        void initGridPipeline();
-        void initMeshPipeline();
+
+        /// The PSO the ThumbnailCache draws asset previews with. Not part of the
+        /// viewport: previews are rendered into the cache's own targets, at its
+        /// own format, outside the graph entirely.
+        void initThumbnailPipeline();
+
         void attachBackBuffers();
+
+        /// Builds and executes the frame graph into the offscreen scene target.
         void renderScene(entt::registry& registry);
-        void drawMeshes(rhi::d3d12CommandList& cmdList, uint32_t frameIndex, entt::registry& registry);
-        void drawGrid(rhi::d3d12CommandList& cmdList, uint32_t frameIndex);
 
         rhi::graphicsDevice device;
         rhi::poolDescriptorAllocator rtvHeap;
@@ -128,24 +161,29 @@ namespace editor {
         std::vector<rhi::gpuTexture> backBuffers;
         rhi::gpuTexture sceneTarget;
 
-        // The viewport's own depth buffer. graphicsDevice already owns one, but
-        // it is sized to graphicsSettings::renderWidth/Height -- the *display*
-        // resolution -- while this target is sized to whatever the Viewport
-        // panel currently measures. Sharing the device's would mean either
-        // resizing a buffer the swap chain path depends on, or rendering the
-        // scene at the wrong resolution.
-        rhi::gpuTexture sceneDepth;
-
         rhi::d3d12CommandList frameList;
 
-        // Enough of the RHI to compile shaders, push constant buffers and stream
-        // assets in. Still notably absent: CUDA, the voxel pipeline and the
-        // render graph -- the editor viewport is a forward pass, not the game's
-        // deferred one.
         EditorAssetSource assetSource;
         rhi::PipelineManager pipelineManager;
         rhi::dynamicBufferManager dynamicBuffers;
         rhi::stagingManager staging;
+
+        // The engine's frame architecture, brought over wholesale. rtManager owns
+        // the transient GBuffer, SceneColor and TAA history; frameGraph orders the
+        // passes and inserts the barriers between them. Declared after rtvHeap and
+        // the device because every target it hands out holds an RTV from that heap
+        // and a D3D12MA allocation from that device.
+        renderer::renderTargetManager rtManager;
+        renderer::renderGraph frameGraph;
+
+        // EditorPipeline. Held by the interface so this header does not have to
+        // name the composition, which is the editor's business and changes with it.
+        std::unique_ptr<renderer::iRenderPipeline> activePipeline;
+
+        // Handed to the pipeline at build time and never dereferenced here. Null
+        // on a machine with no CUDA, which leaves IndirectVoxelPass disabled and
+        // everything else drawing normally.
+        compute::render::VoxelRenderManager* voxelRenderer = nullptr;
 
         // Declared after staging and the device: every AssetHandle it owns holds
         // a D3D12MA allocation and bindless descriptors that must be returned
@@ -162,12 +200,24 @@ namespace editor {
         // from rtvHeap and bindless SRVs, and it reads geometry through `assets`.
         ThumbnailCache thumbnails;
 
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> gridPso;
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> meshPso;
+        // Previews only -- see initThumbnailPipeline().
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> thumbnailPso;
 
         renderer::GridSettings gridSettings;
         DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX projMatrix = DirectX::XMMatrixIdentity();
+
+        // TAA reprojects through these, so they have to be the matrices the
+        // PREVIOUS frame was actually drawn with, not the previous values the
+        // editor happened to publish.
+        DirectX::XMMATRIX prevViewMatrix = DirectX::XMMatrixIdentity();
+        DirectX::XMMATRIX prevProjMatrix = DirectX::XMMatrixIdentity();
+        uint64_t absoluteFrameCount = 0;
+
+        // Fence values bridging CUDA and DX12, republished each frame by
+        // EditorApp. Zero means "no simulation to synchronise with".
+        uint64_t waitSimValue   = 0;
+        uint64_t signalSimValue = 0;
 
         entt::entity selectedEntity = entt::null;
 

@@ -14,7 +14,9 @@
 #include <memory>
 #include <unordered_map>
 
-namespace core { struct EngineContext; class transform; }
+namespace core     { struct EngineContext; class transform; }
+namespace rhi      { class graphicsDevice; }
+namespace renderer { class renderTargetManager; }
 
 namespace editor {
 
@@ -42,10 +44,50 @@ namespace editor {
     // ==========================================================================
     class EditorVoxelWorld {
     public:
+        // ----------------------------------------------------------------------
+        // TWO-PHASE BRING-UP
+        //
+        // The split is not cosmetic; it is the ordering core::Engine already
+        // obeys, for a reason that only shows up as an empty viewport:
+        //
+        //   initializeCompute()  CUDA, the SVO and the modifier. No DX12 at all.
+        //   -- the renderer builds its pipeline here, capturing voxelRenderer() --
+        //   initializeRenderer() the voxel renderer's DX12 half: the shared
+        //                        buffers CUDA and D3D12 both map.
+        //
+        // IndirectVoxelPass takes the VoxelRenderManager pointer at construction
+        // and the buffers behind it are created afterwards, so the pipeline has
+        // to be built between the two calls -- not before, or the pass gets a
+        // null and stays disabled forever.
+        // ----------------------------------------------------------------------
+
         /// Brings up CUDA and the SVO, and publishes the rock commands onto
         /// `context`. Never throws and never fails the caller: a false return
         /// means the editor runs without voxels, which is a supported state.
-        bool initialize(core::EngineContext* context, core::AssetManager* assetManager);
+        bool initializeCompute(core::EngineContext* context, core::AssetManager* assetManager);
+
+        /// Brings up the DX12 interop half and starts the terrain load. `device`
+        /// and `rtManager` must be the editor's own.
+        bool initializeRenderer(rhi::graphicsDevice* device,
+                                renderer::renderTargetManager* rtManager,
+                                HANDLE simFenceSharedHandle);
+
+        /// The manager the render pipeline draws voxels from. Null until
+        /// initializeCompute() has succeeded -- which is exactly what leaves
+        /// IndirectVoxelPass disabled on a machine with no CUDA.
+        compute::render::VoxelRenderManager* voxelRenderer();
+
+        /// Runs the per-frame extraction that fills the buffers the voxel pass
+        /// draws from: LOD selection, shell-cube extraction and the Marching
+        /// Cubes surface, all from the engine's own VoxelRenderManager.
+        ///
+        /// `view`/`projection` are the editor camera's, so the LOD bands and the
+        /// VRAM governor measure distance from where the user is actually
+        /// looking rather than from the origin.
+        void extractForCamera(const DirectX::XMFLOAT3& eye,
+                              const DirectX::XMFLOAT3& focus,
+                              float fovY, float aspect, float nearZ, float farZ,
+                              uint64_t waitValue, uint64_t signalValue);
 
         void destroy();
 
@@ -129,6 +171,10 @@ namespace editor {
 
         bool available = false;
 
+        /// True once the DX12 interop half is up. Extraction before that would
+        /// write into buffers that do not exist yet.
+        bool rendererReady = false;
+
         /// Set from voxelizeHeightmap()'s completion callback, which runs on the
         /// voxeliser's worker thread -- hence the atomic. It must NOT be set when
         /// the voxelisation is merely dispatched: the terrain source the modifier
@@ -145,6 +191,9 @@ namespace editor {
 
         /// True while the terrain-not-ready message has been reported once.
         bool loggedWaitingForTerrain = false;
+
+        /// Frames extracted, for the periodic geometry readout.
+        uint32_t extractCount = 0;
 
         /// One complaint per condition rather than one per frame.
         bool warnedNoHeightmap = false;

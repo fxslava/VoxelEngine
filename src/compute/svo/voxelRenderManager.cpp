@@ -1,6 +1,7 @@
 ﻿#include "voxelRenderManager.h"
+#include "core/debugVariable.h"
 #include "core/logger.h"
-#include <cstddef> 
+#include <cstddef>
 #include <vector>
 #include <cmath>
 #include <algorithm>
@@ -8,7 +9,19 @@
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/debug/dumpIntermediateBuffers.h"
 
+// Which of the two voxel surface representations the frame is built from. It
+// lives here rather than next to the draw call because it now decides what gets
+// EXTRACTED, not just what gets drawn -- see extractRenderData() for why the two
+// pipelines can no longer be allowed to run side by side.
+static core::DebugVariable g_renderSmoothMesh("r_voxelSmoothMesh", false,
+    "Render the voxel surface as a Marching Cubes mesh instead of shell cubes");
+
 namespace compute::render {
+
+    bool VoxelRenderManager::isSmoothMeshEnabled() const {
+        return g_renderSmoothMesh.asBool();
+    }
+
 
     bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices) {
         m_cuda = cuda;
@@ -239,7 +252,26 @@ namespace compute::render {
 
         // =========================================================
         // 2. Walk all LODs
+        //
+        // The two surface representations are mutually exclusive, and that is now
+        // enforced here rather than left to the draw call to sort out per cascade.
+        //
+        // It used to be safe to build both: a chunk's LOD was a pure function of
+        // its distance, evaluated identically by the shell extraction and the MC
+        // extraction, so cascade n's smooth mesh covered exactly cascade n's shell
+        // region and the draw pass could pick one or the other per cascade. The
+        // VRAM governor broke that symmetry -- it assigns LODs per chunk, so a
+        // chunk coarsened out of band 0 now contributes to band 1's mesh while
+        // band 0's shell extraction still emits its cubes. Drawing both put cubes
+        // and smooth surface in the same space, z-fighting along every face.
+        //
+        // Ownership is therefore all-or-nothing: when the mesh is on, no shell
+        // instance is extracted for any cascade, so InstanceCount is zero for all
+        // of them and there is nothing left to draw on top.
         // =========================================================
+        const bool smoothEnabled = isSmoothMeshEnabled();
+        const bool wantClassicVoxels = config.buildClassicVoxels && !smoothEnabled;
+
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             uint32_t lodDim = svo::SVO_LOD_DIM[lod];
             float maxDist = config.lodMaxDist[lod];
@@ -276,10 +308,14 @@ namespace compute::render {
             uint32_t blockY = (lodDim < 16) ? lodDim : 16;
 
             // --- PIPELINE 1: CLASSIC VOXELS (CUBES) ---
-            if (config.buildClassicVoxels) {
-                CUdeviceptr shellCountPtr = m_dShellIndirectArgs[m_frameSlot][lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
-                CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
+            // The counter is reset whether or not anything is extracted into it.
+            // Skipping the reset along with the extraction would leave the count
+            // from the last frame that did extract, and the indirect draw would
+            // happily render that stale instance set over the smooth mesh.
+            CUdeviceptr shellCountPtr = m_dShellIndirectArgs[m_frameSlot][lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
+            CUDA_CHECK(cuMemsetD32Async(shellCountPtr, 0, 1, stream));
 
+            if (wantClassicVoxels) {
                 if (lod == 2) {
                     extractRenderDataGraph(lod, camVoxX, camVoxY, camVoxZ, minDist, maxDist, stream);
                 } else {
@@ -526,7 +562,9 @@ namespace compute::render {
             m_smoothMeshes[lod] = {};
             m_smoothPoolOffset[lod] = 0;
         }
-        if (!m_meshBuilder || !config.buildSmoothMesh || m_maxSmoothVertices == 0) return;
+        // Mirror of the shell path's gate in extractRenderData: exactly one of the
+        // two representations is built, so they can never end up drawn together.
+        if (!m_meshBuilder || !config.buildSmoothMesh || !isSmoothMeshEnabled() || m_maxSmoothVertices == 0) return;
 
         // --- STEP A: what does the scene want, and what would it cost? -------
         buildChunkRequests(camVoxX, camVoxY, camVoxZ, config);
@@ -567,10 +605,14 @@ namespace compute::render {
         const memory::BudgetReport& report = m_budget.evaluateAndRedistribute(m_budgetRequests, m_budgetGrants);
 
         if (report.overBudget && !m_wasOverBudget) {
+            // The per-cascade split is worth printing: a cascade granted 0 vertices
+            // draws nothing at all, and that is the visible symptom of a deficit
+            // deep enough to have coarsened an entire band into the next one.
             LOG_WARN("[VoxelRenderManager] Smooth geometry over budget: {} vertices requested, {} granted "
-                     "({} chunks coarsened, {} culled). Quality is being traded for the budget from here on.",
+                     "({} chunks coarsened, {} culled). Per-LOD grant: {} / {} / {}",
                      report.requestedVertices, report.grantedVertices,
-                     report.downgradedChunks, report.culledChunks);
+                     report.downgradedChunks, report.culledChunks,
+                     report.grantedPerLod[0], report.grantedPerLod[1], report.grantedPerLod[2]);
         } else if (!report.overBudget && m_wasOverBudget) {
             LOG_INFO("[VoxelRenderManager] Smooth geometry back inside budget ({} of {} vertices)",
                      report.grantedVertices, m_maxSmoothVertices);

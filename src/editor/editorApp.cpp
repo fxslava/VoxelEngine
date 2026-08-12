@@ -65,6 +65,12 @@ namespace editor {
         // renderer is about to free.
         physicsRuntime.shutdown();
 
+        // Before the renderer: the heightmap it imported into CUDA is a view onto
+        // a DX12 texture the AssetManager owns, and the AssetManager belongs to
+        // the renderer. Releasing the texture first would leave CUDA holding a
+        // mapping of freed memory for as long as the context lives.
+        voxelWorld.destroy();
+
         if (rendererLive) renderer.destroy();
     }
 
@@ -113,6 +119,13 @@ namespace editor {
         context.device = renderer.getDevice();
         context.input  = nullptr;   // published per frame by routeInput()
         context.assets = renderer.getAssets();
+
+        // Before the UI, which asks the context whether voxel editing is
+        // available in order to decide whether to offer it. A false return is
+        // not a failure: the editor is fully usable without a voxel world, and
+        // EditorVoxelWorld has already logged which of CUDA, the SVO or the
+        // heightmap was missing.
+        voxelWorld.initialize(&context, renderer.getAssets());
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         editorUI.initialize(&context, &scene,
@@ -453,6 +466,13 @@ namespace editor {
             // is in flight. The other order lags that by a frame.
             updateCamera();
             routeInput();
+
+            // After every path that can edit a rock this frame -- the inspector
+            // and the gizmo during editorUI.render(), a create or delete during
+            // processAssetRequests() -- and before the render that has to show
+            // the result. The dispatch inside blocks on the CUDA stream, so by
+            // the time this returns the density pool is already correct.
+            voxelWorld.update(scene.registry());
 
             // The selection tint is an authoring affordance; a runtime has no
             // selection to show, and leaving the renderer's handle at entt::null

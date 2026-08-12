@@ -26,6 +26,24 @@ namespace rhi {
 
         size_t alignOffset(size_t offset, size_t alignment);
 
+        /// Uploads a texture that does not fit the pool at all, through an
+        /// upload buffer allocated for that one copy and released straight
+        /// after.
+        ///
+        /// The pool is a throughput optimisation -- batch many small uploads,
+        /// flush once -- and it should not also be a ceiling on what the engine
+        /// can load. A single 8K texture is ~258 MB with row pitch alignment,
+        /// which is larger than the editor's whole pool and close to the game's;
+        /// refusing it made the size of an artist's PNG a load-bearing build
+        /// setting.
+        ///
+        /// Slow by construction: it allocates, copies, submits and blocks. That
+        /// is the right trade for the exceptional case, and it keeps the fast
+        /// path free of any branch on size.
+        bool uploadOversizedTexture(gpuTexture* destResource,
+                                    const D3D12_SUBRESOURCE_DATA& source,
+                                    uint64_t requiredSize);
+
     public:
         bool initialize(graphicsDevice* dev, PipelineManager* pm, size_t poolSizeInBytes = 512 * 1024 * 1024);
         void destroy();

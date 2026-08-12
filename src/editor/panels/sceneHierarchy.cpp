@@ -2,6 +2,7 @@
 
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
+#include "core/engineContext.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/components.h"
@@ -13,6 +14,7 @@
 #include <imgui.h>
 
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -88,10 +90,12 @@ namespace editor {
         }
 
         // --- toolbar ----------------------------------------------------------
-        if (ImGui::Button("Add Empty")) {
-            const entt::entity entity = scene->createEmpty("Empty", { 0.0f, 0.0f, 0.0f });
-            scene->select(entity);
+        // A menu rather than one button per type: everything that can be created
+        // without an asset behind it belongs here, and the list only grows.
+        if (ImGui::Button("Add Object")) {
+            ImGui::OpenPopup("##addObject");
         }
+        drawAddObjectMenu();
         ImGui::SameLine();
 
         ImGui::BeginDisabled(!scene->hasSelection());
@@ -157,6 +161,45 @@ namespace editor {
         }
     }
 
+    // ==========================================================================
+    // ADD OBJECT
+    //
+    // Types that exist without an asset behind them. Anything with geometry to
+    // stream comes in through the Content Browser instead, which is why there is
+    // no "Add Mesh" here -- there would be nothing to put in it.
+    // ==========================================================================
+    void SceneHierarchy::drawAddObjectMenu() {
+        if (!ImGui::BeginPopup("##addObject")) return;
+
+        if (ImGui::MenuItem("Empty")) {
+            scene->select(scene->createEmpty("Empty", { 0.0f, 0.0f, 0.0f }));
+        }
+
+        ImGui::Separator();
+
+        // Disabled rather than hidden when there is no voxel world: the entity
+        // would be created and serialised correctly, but nothing would ever
+        // dispatch it, and a rock that silently does nothing is worse than one
+        // the menu explains it cannot make.
+        const bool voxelsAvailable = (context && context->cmdApplyRock != nullptr);
+
+        ImGui::BeginDisabled(!voxelsAvailable);
+        if (ImGui::MenuItem("Procedural Rock")) {
+            // At the origin like every other Add: the Content Browser places at
+            // the camera pivot because a double-click there is aimed at the view,
+            // while this menu is aimed at the scene.
+            scene->select(scene->instantiateRock("Rock", { 0.0f, 0.0f, 0.0f }));
+        }
+        ImGui::EndDisabled();
+
+        if (!voxelsAvailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Voxel editing is unavailable: CUDA is not running, "
+                              "or the world has no terrain to edit.");
+        }
+
+        ImGui::EndPopup();
+    }
+
     void SceneHierarchy::drawEntityRow(entt::entity entity) {
         ImGui::PushID(static_cast<int>(entt::to_integral(entity)));
 
@@ -213,6 +256,7 @@ namespace editor {
         const char* tag = nullptr;
         if (world.all_of<core::MeshAssetComponent>(entity))       tag = "mesh";
         else if (world.all_of<core::PointLightComponent>(entity)) tag = "light";
+        else if (world.all_of<core::VoxelRockComponent>(entity))  tag = "rock";
 
         if (tag) {
             ImGui::SameLine();
@@ -301,6 +345,7 @@ namespace editor {
 
         drawTransformSection(entity);
         drawMeshSection(entity);
+        drawVoxelRockSection(entity);
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
 
@@ -364,6 +409,79 @@ namespace editor {
         // express texture maps and can be shared between entities as a .mat.
         // Those fields are still written to the file, and are what a scene
         // authored before materials existed is migrated from on load.
+    }
+
+    // ==========================================================================
+    // VOXEL ROCK
+    //
+    // Every widget here is an edit to the world, not to a preview of one: the
+    // component is the authored state and EditorVoxelWorld re-stamps the density
+    // field the moment any of these values differs from what it last wrote.
+    // There is no Apply button for the same reason the Transform section has
+    // none -- the scene *is* the document.
+    //
+    // The widgets themselves do not dispatch. They only move the component, and
+    // the reconciliation at the end of the frame notices. That is what lets the
+    // gizmo, this panel and a loaded scene file all drive the same one path
+    // rather than three that have to agree.
+    // ==========================================================================
+    void SceneHierarchy::drawVoxelRockSection(entt::entity entity) {
+        auto* rock = scene->registry().try_get<core::VoxelRockComponent>(entity);
+        if (!rock) return;
+
+        if (!ImGui::CollapsingHeader("Voxel Rock", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        bool edited = false;
+
+        // Radius is in metres before core::transform::scale, which the Transform
+        // section above owns. Both reach the same kernel; keeping them apart is
+        // what lets a rock be stretched into a ridge without its noise stretching
+        // with it.
+        edited |= ImGui::DragFloat("Radius", &rock->radius, 0.1f, 0.1f, 200.0f, "%.2f m");
+        edited |= ImGui::SliderFloat("Ridge Amplitude", &rock->ridgeAmplitude, 0.0f, 1.0f);
+        edited |= ImGui::SliderFloat("Noise Frequency", &rock->noiseFrequency, 0.01f, 3.0f,
+                                     "%.3f cyc/m");
+        edited |= ImGui::SliderFloat("Warp Strength", &rock->warpStrength, 0.0f, 10.0f, "%.2f m");
+
+        int octaves = static_cast<int>(rock->octaves);
+        if (ImGui::SliderInt("Octaves", &octaves, 1, 8)) {
+            rock->octaves = static_cast<uint32_t>(octaves);
+            edited = true;
+        }
+
+        edited |= ImGui::SliderFloat("Blend Radius", &rock->blendRadius, 0.0f, 8.0f, "%.2f m");
+        if (rock->blendRadius > 0.0f && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Smooth-union distance into the surface underneath.\n"
+                              "0 leaves a hard crease where the two meet.");
+        }
+
+        ImGui::Separator();
+
+        int seed = static_cast<int>(rock->seed);
+        if (ImGui::InputInt("Seed", &seed)) {
+            rock->seed = static_cast<uint32_t>(seed < 0 ? 0 : seed);
+            edited = true;
+        }
+
+        if (ImGui::Button("Randomise", ImVec2(-1.0f, 0.0f))) {
+            // Numerical Recipes' LCG. Any full-period generator would do; what
+            // matters is that consecutive presses do not land on neighbouring
+            // seeds, which the noise hash would turn into similar rocks.
+            rock->seed = rock->seed * 1664525u + 1013904223u;
+            edited = true;
+        }
+
+        // The reach, spelled out. It is the number that decides how many chunks
+        // an edit rewrites, and it is not `radius` -- which surprises everyone
+        // exactly once, so the panel says it rather than leaving it to be
+        // rediscovered.
+        const float reach = std::abs(rock->radius) * (1.0f + std::abs(rock->ridgeAmplitude))
+                          + std::abs(rock->warpStrength);
+        ImGui::TextDisabled("Reaches %.2f m from centre, before scale.", reach);
+
+        if (edited) {
+            scene->markDirty();
+        }
     }
 
     // ==========================================================================

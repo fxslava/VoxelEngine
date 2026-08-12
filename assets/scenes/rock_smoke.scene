@@ -1,0 +1,43 @@
+{
+  "format": "dx12engine.scene",
+  "version": 1,
+  "name": "Rock smoke test",
+  "entities": [
+    {
+      "uuid": "00000000aaaa0001",
+      "name": "Rock A",
+      "transform": {
+        "position": [ 0.0, 40.0, 0.0 ],
+        "rotation": [ 0.0, 0.0, 0.0 ],
+        "scale": [ 1.0, 1.0, 1.0 ]
+      },
+      "voxelRock": {
+        "radius": 12.0,
+        "ridgeAmplitude": 0.35,
+        "noiseFrequency": 0.35,
+        "warpStrength": 0.4,
+        "octaves": 4,
+        "seed": 1337,
+        "blendRadius": 0.0
+      }
+    },
+    {
+      "uuid": "00000000aaaa0002",
+      "name": "Rock B",
+      "transform": {
+        "position": [ 30.0, 40.0, 10.0 ],
+        "rotation": [ 0.0, 0.5, 0.0 ],
+        "scale": [ 2.0, 1.0, 1.5 ]
+      },
+      "voxelRock": {
+        "radius": 8.0,
+        "ridgeAmplitude": 0.5,
+        "noiseFrequency": 0.6,
+        "warpStrength": 1.2,
+        "octaves": 5,
+        "seed": 90210,
+        "blendRadius": 2.0
+      }
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 ﻿#include "rhi/memory/stagingManager.h"
 #include "rhi/pipeline/pipelineManager.h"
-#include <stdexcept>
 #include <d3dx12/d3dx12.h>
 
+#include "core/logger.h"
 #include "core/renderContracts.h"
 
 namespace rhi {
@@ -32,12 +32,34 @@ namespace rhi {
     }
 
     bool stagingManager::uploadBuffer(gpuBuffer* dest, const void* data, size_t size) {
+        if (!dest || !data || size == 0) return false;
+
+        // Bounds first. Without this the memcpy below writes past the end of the
+        // mapped upload heap whenever the pool is nearly full -- silent heap
+        // corruption whose symptom is a wrong mesh somewhere else entirely.
+        if (size > capacity) {
+            LOG_ERROR("[Staging] Buffer upload of {} MiB exceeds the {} MiB staging pool; "
+                      "the resource will be left empty.",
+                      size / (1024ull * 1024ull), capacity / (1024ull * 1024ull));
+            return false;
+        }
+
         if (currentOffset == 0) {
             commandAllocator->Reset();
             commandList->Reset(commandAllocator.Get(), nullptr);
         }
 
         currentOffset = alignOffset(currentOffset, 256);
+
+        if (currentOffset + size > capacity) {
+            submitAndWait();
+
+            // submit() closed the list and zeroed the offset; reopen it, since
+            // this upload still has to be recorded.
+            commandAllocator->Reset();
+            commandList->Reset(commandAllocator.Get(), nullptr);
+        }
+
         memcpy(mappedPtr + currentOffset, data, size);
 
         // Explicit barriers to prevent data corruption
@@ -67,6 +89,17 @@ namespace rhi {
 
         UINT64 requiredSize = GetRequiredIntermediateSize(nativeTex, 0, 1);
 
+        D3D12_SUBRESOURCE_DATA texData = {};
+        texData.pData = data;
+        texData.RowPitch = static_cast<LONG_PTR>(width) * bytesPerPixel;
+        texData.SlicePitch = texData.RowPitch * height;
+
+        // Larger than the pool will ever be able to hold, so no amount of
+        // flushing helps. Handled rather than refused -- see the header.
+        if (requiredSize > capacity) {
+            return uploadOversizedTexture(destResource, texData, requiredSize);
+        }
+
         if (currentOffset == 0) {
             commandAllocator->Reset();
             commandList->Reset(commandAllocator.Get(), nullptr);
@@ -74,17 +107,15 @@ namespace rhi {
 
         currentOffset = alignOffset(currentOffset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
 
+        // Fits, but not alongside what is already staged: flush and start over
+        // at offset zero. submit() waits, so the pool is free afterwards.
         if (currentOffset + requiredSize > capacity) {
             submitAndWait();
-            if (requiredSize > capacity) {
-                throw std::runtime_error("Texture is too large for the current Staging Buffer pool size!");
-            }
-        }
 
-        D3D12_SUBRESOURCE_DATA texData = {};
-        texData.pData = data;
-        texData.RowPitch = static_cast<LONG_PTR>(width * bytesPerPixel); 
-        texData.SlicePitch = texData.RowPitch * height;                  
+            // The flush left the list closed; reopen it for this copy.
+            commandAllocator->Reset();
+            commandList->Reset(commandAllocator.Get(), nullptr);
+        }
 
         D3D12_RESOURCE_BARRIER barrier = {};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -113,6 +144,78 @@ namespace rhi {
 
         currentOffset += requiredSize;
 
+        return true;
+    }
+
+    // ==========================================================================
+    // OVERSIZED TEXTURES
+    //
+    // Leaves the manager exactly as submit() would: pool empty, command list
+    // closed, GPU idle. That is what lets generateMips() -- which the caller
+    // runs straight afterwards -- reopen the list through its own
+    // `currentOffset == 0` guard and carry on as if nothing unusual happened.
+    // ==========================================================================
+    bool stagingManager::uploadOversizedTexture(gpuTexture* destResource,
+                                                const D3D12_SUBRESOURCE_DATA& source,
+                                                uint64_t requiredSize) {
+        // Anything already staged goes out first, so uploads still complete in
+        // the order they were requested, and so the list is closed and the
+        // allocator is free for us to reset below.
+        submit();
+
+        gpuBuffer oneShot;
+        if (!oneShot.create(device->getAllocator(),
+                            static_cast<size_t>(requiredSize),
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            D3D12_RESOURCE_STATE_GENERIC_READ)) {
+            // Reported rather than thrown. This is reachable from a UI action --
+            // hovering an asset tile is enough -- and a std::terminate is not an
+            // acceptable answer to "that texture is bigger than your free VRAM".
+            LOG_ERROR("[Staging] Could not allocate a {} MiB upload buffer for an oversized texture; "
+                      "the asset will not be uploaded.", requiredSize / (1024ull * 1024ull));
+            return false;
+        }
+
+        LOG_WARN("[Staging] Texture needs {} MiB, larger than the {} MiB staging pool — uploading it "
+                 "through a dedicated buffer. This blocks; consider downsizing the source asset.",
+                 requiredSize / (1024ull * 1024ull), capacity / (1024ull * 1024ull));
+
+        commandAllocator->Reset();
+        commandList->Reset(commandAllocator.Get(), nullptr);
+
+        ID3D12Resource* nativeTex = destResource->getNative();
+
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = nativeTex;
+        barrier.Transition.StateBefore = destResource->getState();
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+        if (barrier.Transition.StateBefore != barrier.Transition.StateAfter) {
+            commandList->ResourceBarrier(1, &barrier);
+            destResource->setState(D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+
+        UpdateSubresources(commandList.Get(), nativeTex, oneShot.getNative(), 0, 0, 1, &source);
+
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        commandList->ResourceBarrier(1, &barrier);
+        destResource->setState(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+        // Submitted here rather than through submit(), which early-returns while
+        // currentOffset is zero -- the pool was deliberately not used.
+        commandList->Close();
+        ID3D12CommandList* lists[] = { commandList.Get() };
+        device->getMainQueue()->getNativeQueue()->ExecuteCommandLists(1, lists);
+
+        lastSubmittedFence = device->getMainQueue()->signal();
+        device->getMainQueue()->waitForFence(lastSubmittedFence);
+
+        // Only safe because of the wait above: the copy source cannot be freed
+        // while the GPU may still be reading it.
+        oneShot.destroy();
         return true;
     }
 

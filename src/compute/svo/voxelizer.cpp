@@ -52,6 +52,25 @@ namespace compute::svo {
         if (m_chunkListBuf)  { CUDA_CHECK(cuMemFree(m_chunkListBuf));  m_chunkListBuf  = 0; }
     }
 
+    bool Voxelizer::rebuildChunksFromHeightmap(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream) {
+        if (!m_terrainSource.valid || chunkCount == 0) return false;
+
+        // Identical launch shape to the bulk path in voxelizeHeightmapSync: one
+        // block per chunk, a 32x32 thread sheet walking the column in y.
+        m_cuda->launchKernel("shaders/voxelize.ptx|voxelize_chunk_kernel",
+            chunkCount, 1, 1,
+            32, 32, 1,
+            stream,
+            m_terrainSource.tex,
+            m_terrainSource.width, m_terrainSource.height,
+            m_terrainSource.maxVoxelY,
+            dChunkList, chunkCount,
+            m_svo->getVoxelPool(0)
+        );
+
+        return true;
+    }
+
     void Voxelizer::voxelizeHeightmap(
         CUtexObject           tex,
         const VoxelizeOptions& opts,
@@ -111,6 +130,14 @@ namespace compute::svo {
 
         uint32_t totalChunks = gridX * gridY * gridZ;
         LOG_INFO("Discrete Grid: {}x{}x{} (Total: {}). MaxVoxelY: {:.1f}", gridX, gridY, gridZ, totalChunks, maxVoxelY);
+
+        // Record the source before the early-outs below: a later per-chunk
+        // rebuild needs these numbers even if this particular run bails out.
+        m_terrainSource.tex       = tex;
+        m_terrainSource.width     = opts.heightmapWidth;
+        m_terrainSource.height    = opts.heightmapHeight;
+        m_terrainSource.maxVoxelY = maxVoxelY;
+        m_terrainSource.valid     = true;
 
         if (totalChunks > m_maxChunks) {
             LOG_CRITICAL("OOM! totalChunks ({}) exceeds maxChunks ({}).", totalChunks, m_maxChunks);

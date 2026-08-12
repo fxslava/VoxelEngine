@@ -83,7 +83,7 @@ namespace editor {
         applyTheme();
 
         assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
-        sceneHierarchy.initialize(editorScene, assetManager, materialLibrary);
+        sceneHierarchy.initialize(editorScene, assetManager, materialLibrary, ctx);
         viewportPanel.initialize(editorScene);
     }
 

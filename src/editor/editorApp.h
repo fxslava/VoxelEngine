@@ -6,6 +6,7 @@
 #include "editor/editorRenderer.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
+#include "editor/editorVoxelWorld.h"
 #include "input/inputManager.h"
 
 #include <cstdint>
@@ -102,6 +103,12 @@ namespace editor {
         // storage, so its order among these members does not matter -- but it
         // must be shut down before the scene it writes transforms into.
         EditorPhysics physicsRuntime;
+
+        // CUDA, the SVO and the rock modifier. After the scene because it reads
+        // the registry every frame, and its command hooks are published into
+        // `context`, which both outlive it only if it is torn down first --
+        // destroy() is called explicitly from the destructor for that reason.
+        EditorVoxelWorld voxelWorld;
 
         // Held as real state in both configurations rather than as a compile-time
         // constant, so the "are we simulating?" test below reads the same either

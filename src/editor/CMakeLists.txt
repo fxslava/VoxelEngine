@@ -21,6 +21,7 @@ set(EDITOR_SOURCES
     editorRenderer.h    editorRenderer.cpp
     editorScene.h       editorScene.cpp
     editorUI.h          editorUI.cpp
+    editorVoxelWorld.h  editorVoxelWorld.cpp
     fileDialog.h        fileDialog.cpp
     thumbnailCache.h    thumbnailCache.cpp
 

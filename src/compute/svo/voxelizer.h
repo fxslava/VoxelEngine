@@ -39,6 +39,47 @@ public:
         std::function<void()>         onComplete = nullptr
     );
 
+    // ------------------------------------------------------------------------
+    // What the last voxelizeHeightmap() run built the world from.
+    //
+    // Recorded so individual chunks can be rebuilt later against exactly the
+    // same heightmap and the same voxel-height scale. Re-deriving those numbers
+    // at the call site is the obvious alternative and the wrong one: maxVoxelY
+    // comes out of the *heightmap's* width rather than the SVO grid (see
+    // voxelizeHeightmapSync), so a second copy of that arithmetic drifts from
+    // this one the moment either changes, and the symptom is terrain that
+    // rebuilds a few voxels higher than it originally generated.
+    // ------------------------------------------------------------------------
+    struct TerrainSource {
+        CUtexObject tex       = 0;
+        uint32_t    width     = 0;
+        uint32_t    height    = 0;
+        float       maxVoxelY = 0.0f;
+        bool        valid     = false;
+    };
+
+    const TerrainSource& getTerrainSource() const { return m_terrainSource; }
+
+    // ------------------------------------------------------------------------
+    // Rebuilds the given chunks' LOD0 density straight from the heightmap,
+    // discarding whatever was there.
+    //
+    // This is the "undo" half of any destructive edit: it restores a chunk to
+    // the terrain it would have had if nothing had ever been applied to it, and
+    // is what lets a modifier be moved rather than merely stamped. It covers
+    // every page state uniformly -- a chunk far above the surface comes back all
+    // air, one far below all solid -- because voxelize_chunk_kernel derives both
+    // from the sampled height, so no per-state special casing is needed.
+    //
+    // @param dChunkList Device pointer to RockChunkParams/VoxelizeChunkParams
+    //                   with pageIndex already resolved by the caller. Taking
+    //                   the caller's buffer rather than reusing m_chunkListBuf
+    //                   keeps this safe to call while a voxelizeHeightmap()
+    //                   worker thread is still using that scratch.
+    // @return false if no terrain source has been recorded yet.
+    // ------------------------------------------------------------------------
+    bool rebuildChunksFromHeightmap(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream);
+
 private:
     void voxelizeHeightmapSync(
         CUtexObject            tex,
@@ -48,6 +89,8 @@ private:
 
     CudaManager* m_cuda = nullptr;
     SvoManager* m_svo  = nullptr;
+
+    TerrainSource m_terrainSource;
 
     // Scratch buffers (allocated once in initialize)
     CUdeviceptr m_isActiveBuf    = 0; // uint8_t[maxChunks], padded to 4-byte boundary

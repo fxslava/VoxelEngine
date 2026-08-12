@@ -370,8 +370,23 @@ namespace core {
                 );
                 
                 // 3. Upload mip zero from system memory
-                stager->uploadTexture(task.handle->texture.get(), task.rawData.data(), task.width, task.height, task.channels);
-                
+                const bool uploaded = stager->uploadTexture(
+                    task.handle->texture.get(), task.rawData.data(),
+                    task.width, task.height, task.channels);
+
+                // A refused upload leaves the texture allocated but never
+                // written, so publishing its index would hand every material
+                // that references it a view onto uninitialised VRAM. Failing the
+                // asset instead is what makes the fallback texture appear -- and
+                // what stops resolveAssets() waiting on it forever.
+                if (!uploaded) {
+                    LOG_ERROR("[AssetManager] Upload of '{}' failed; the asset is marked failed.",
+                              task.handle->uri);
+                    task.handle->texture.reset();
+                    task.handle->state = AssetState::Failed;
+                    continue;
+                }
+
                 // [NEW] 4. Generate the remaining mips on the GPU
                 stager->generateMips(task.handle->texture.get());
 

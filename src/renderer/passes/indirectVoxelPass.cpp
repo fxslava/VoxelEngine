@@ -4,9 +4,10 @@
 #include "core/renderContracts.h"
 #include "rhi/pipeline/commandSignatureBuilder.h"
 #include "core/logger.h"
-#include "core/debugVariable.h"
 
-static core::DebugVariable g_renderSmoothMesh("r_voxelSmoothMesh", false, "Toggle between smooth mesh and voxel shells");
+// r_voxelSmoothMesh is owned by VoxelRenderManager: it decides which
+// representation gets extracted, so the draw side must read it from there rather
+// than hold a second copy that could disagree.
 
 namespace renderer {
 
@@ -203,9 +204,20 @@ namespace renderer {
                 shellMat.metallic = 0.0f;
                 ctx.bindMaterialData(cmdList, shellMat);
 
+                // Exactly one representation exists this frame; the other was never
+                // extracted, so there is nothing of it to draw. Deciding once, up
+                // front, keeps this loop from reintroducing the per-cascade guess
+                // that the VRAM governor's per-chunk LODs invalidated.
+                const bool drawSmoothMesh = voxelManager->isSmoothMeshEnabled();
+
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                    DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod); 
-                    
+                    // A cascade the governor granted nothing to draws nothing: its
+                    // chunks are in another cascade's mesh, or were dropped to stay
+                    // inside the budget.
+                    if (drawSmoothMesh && !voxelManager->hasSmoothMesh(lod)) continue;
+
+                    DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod);
+
                     SceneData sceneData = {};
                     sceneData.model = DirectX::XMMatrixTranspose(modelMat);
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
@@ -216,9 +228,8 @@ namespace renderer {
 
                     ctx.bindSceneData(cmdList, sceneData);
 
-                    // CHECK THE FLAG: if mesh rendering is enabled and the mesh is available
-                    if (g_renderSmoothMesh.asBool() && voxelManager->hasSmoothMesh(lod)) {
-                        
+                    if (drawSmoothMesh) {
+
                         cmdList.setPipelineState(shellMeshPSO.Get());
 
                         // Prepare the Vertex Buffer View

@@ -1,0 +1,243 @@
+/**
+ * @file rockModifierSystem.h
+ * @brief Applies a procedural rock into the voxel world and keeps the LODs honest.
+ *
+ * The dispatch half of the modifier: page materialisation, kernel launches and
+ * mip regeneration. The geometry it acts on comes from rockModifier.h, which
+ * stays free of CUDA so it can be tested on a GPU-less machine.
+ *
+ * WHY THIS IS NOT JUST "LAUNCH A KERNEL"
+ *
+ * Three things about this engine make a naive apply() wrong in ways that only
+ * show up on the second edit:
+ *
+ *   1. A modifier that can move has to clean up after itself. The field is
+ *      destructive -- there is no layer stack -- so writing a rock at B after
+ *      writing it at A leaves the rock at A too. Every apply() therefore
+ *      rebuilds the union of (chunks touched last time, chunks touched now)
+ *      back to bare terrain first, and only then stamps the rock.
+ *
+ *   1b. Once there is more than one rock, that rebuild is destructive to the
+ *      OTHER rocks as well. Restoring a chunk to bare terrain does not know or
+ *      care which modifier put the density there, so dragging rock A through a
+ *      chunk that rock B also occupies erases B. This is why the system keeps a
+ *      registry of every placement rather than one previous footprint: after the
+ *      terrain restore, every rock whose footprint meets the rebuilt set is
+ *      stamped again. See rebuildAndRestamp().
+ *
+ *   2. Chunks are frequently not there. EMPTY, SOLID and FALLBACK are states in
+ *      the page table, not pages -- there is no memory behind them. A rock in
+ *      mid-air, or over the smooth terrain that the heightmap fallback draws,
+ *      resolves to a page index that does not exist, and the kernel would write
+ *      into whatever page 0xFFFFFFFF happens to alias. They have to be
+ *      materialised first.
+ *
+ *   3. Nothing regenerates the LODs. LOD1 and LOD2 are box-filtered copies of
+ *      LOD0 produced once at voxelisation time. Editing LOD0 alone leaves a
+ *      rock that exists close up and vanishes as the camera pulls back into the
+ *      next distance band.
+ *
+ * WHAT IT DOES NOT DO
+ *
+ * Nothing here flags anything for re-meshing, because nothing needs to: the
+ * smooth mesh is rebuilt from scratch every frame in
+ * VoxelRenderManager::extractSmoothMesh(), driven by the camera and the VRAM
+ * governor. Writing the density pool IS the notification. (PageHandle::isDirty
+ * exists but is written once by the voxeliser and never read.)
+ */
+
+#pragma once
+
+#include "compute/cudaManager.h"
+#include "compute/svo/rockContracts.h"
+#include "compute/svo/rockModifier.h"
+#include "compute/svo/svoManager.h"
+#include "compute/svo/voxelizer.h"
+
+#include "scene/transform.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace compute::svo {
+
+    /**
+     * @brief Identifies one placed rock for the lifetime of its placement.
+     *
+     * The editor passes the entity's UUID, so a rock keeps its identity across
+     * a save/load and across the Play/Stop snapshot round trip -- an entt handle
+     * would not, and the placement it named would be orphaned in the world with
+     * nothing left able to move or delete it.
+     */
+    using RockKey = uint64_t;
+
+    /**
+     * @brief The key the runtime debug panel's single rock is placed under.
+     *
+     * Zero is safe to reserve because core::makeUUID() never returns it.
+     */
+    inline constexpr RockKey kSingletonRockKey = 0;
+
+    /**
+     * @brief Resolves the authored rock plus its transform into kernel parameters.
+     *
+     * Free function rather than a private member so the conversion can be tested
+     * directly. It is worth testing on its own: it inverts the transform and
+     * transposes it into the kernel's row-major affine, and getting either wrong
+     * yields a rock that is merely mis-oriented -- no crash, no assert, and
+     * indistinguishable from a badly authored transform unless you go looking.
+     *
+     * @param voxelSize World size of one LOD0 voxel, from
+     *                  SvoWorldConfig::getVoxelSizeX(). Sets the density band.
+     * @param outSingular Set true when the transform has a zeroed scale axis and
+     *                    cannot be inverted; the returned params are unusable.
+     */
+    RockGpuParams makeRockGpuParams(const core::VoxelRockComponent& rock,
+                                    const core::transform& xf,
+                                    float voxelSize,
+                                    bool* outSingular = nullptr);
+
+    class RockModifierSystem {
+    public:
+        bool initialize(CudaManager* cuda, SvoManager* svo, Voxelizer* voxelizer);
+        void destroy();
+
+        /**
+         * @brief Writes the rock identified by @p key at @p xf, moving it if it
+         *        was already placed.
+         *
+         * Safe to call every frame while a gizmo or a slider is being dragged:
+         * the work is proportional to the chunks the rock covers plus the rocks
+         * that share them, not to the world.
+         *
+         * A singular transform (a zeroed scale axis) is treated as a removal
+         * rather than an error -- the rock genuinely has no volume at that
+         * transform, and leaving the previous placement behind would strand it
+         * in the world while the gizmo says otherwise.
+         *
+         * @return false if nothing is in the world for this key afterwards (no
+         *         CUDA, no terrain source, degenerate rock, or a rock that lies
+         *         entirely outside the world grid).
+         */
+        bool apply(RockKey key, const core::VoxelRockComponent& rock,
+                   const core::transform& xf, CUstream stream);
+
+        /**
+         * @brief Removes one rock, restoring the terrain and any rock under it.
+         *
+         * The same path as apply() with this key's stamp step skipped.
+         */
+        bool remove(RockKey key, CUstream stream);
+
+        /**
+         * @brief Removes every placement. What closing or reloading a scene does.
+         */
+        bool clearAll(CUstream stream);
+
+        /// The single-rock entry points the runtime debug panel uses. Kept as
+        /// wrappers rather than as a second code path so the panel and the
+        /// editor cannot diverge in how an edit reaches the world.
+        bool apply(const core::VoxelRockComponent& rock, const core::transform& xf,
+                   CUstream stream) {
+            return apply(kSingletonRockKey, rock, xf, stream);
+        }
+        bool clear(CUstream stream) { return remove(kSingletonRockKey, stream); }
+
+        /// Chunks rebuilt by the last edit. Diagnostics for the debug panel.
+        uint32_t lastChunkCount() const { return m_lastChunkCount; }
+
+        /// Rocks currently in the world.
+        uint32_t placementCount() const { return static_cast<uint32_t>(m_placements.size()); }
+
+        /// True when @p key names a rock that is currently in the world.
+        bool isPlaced(RockKey key) const { return findPlacement(key) != nullptr; }
+
+        /// True once a terrain source exists, i.e. once the world has been
+        /// voxelised. Edits before that would have nothing to restore to.
+        bool isReady() const;
+
+    private:
+        /**
+         * @brief One rock currently in the world, and where it reaches.
+         *
+         * The authored parameters are kept, not just the footprint, because a
+         * rock has to be re-stamped whenever a neighbour's edit rebuilds a chunk
+         * it shares -- and by then the caller that authored it is long gone.
+         */
+        struct Placement {
+            RockKey                  key = kSingletonRockKey;
+            core::VoxelRockComponent rock;
+            core::transform          xf;
+
+            /// Footprint at this placement, sorted-unique by macro index.
+            std::vector<ChunkRef>    chunks;
+        };
+
+        /// Grows the device chunk list to hold at least @p count entries.
+        bool ensureCapacity(uint32_t count);
+
+        /// Resolves pages for every chunk in @p chunks, allocating where the
+        /// page table holds a state rather than an index. Fills @p outParams
+        /// with kernel-ready entries; chunks that could not be materialised are
+        /// dropped rather than passed through with a poison index.
+        ///
+        /// @return true if any page was newly allocated, which obliges the
+        ///         caller to fence against the async stream -- see the call site.
+        bool materialise(const std::vector<ChunkRef>& chunks,
+                         std::vector<RockChunkParams>& outParams);
+
+        /// Waits out the page-clearing memsets allocPage() issues on the async
+        /// stream, so they cannot land on top of this edit. No-op when nothing
+        /// was allocated.
+        void fenceAgainstPageClears(bool pagesAllocated);
+
+        /// LOD0 -> LOD1 -> LOD2 box filter over an already-uploaded chunk list.
+        void regenerateMips(uint32_t chunkCount, CUstream stream);
+
+        /**
+         * @brief Restores @p affected to bare terrain, then re-stamps every rock
+         *        that reaches into it.
+         *
+         * The whole write path; apply() and remove() differ only in which
+         * placements exist by the time they call this. Callers must have updated
+         * m_placements first -- a rock that is meant to end up in the world has
+         * to be in the registry before this runs, or it will not be stamped.
+         */
+        bool rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream);
+
+        Placement*       findPlacement(RockKey key);
+        const Placement* findPlacement(RockKey key) const;
+
+        /// Drops @p key from the registry. False when it was not there.
+        bool erasePlacement(RockKey key);
+
+        /// True when two sorted-unique chunk lists share a macro index. A linear
+        /// merge rather than a set intersection: both sides are already ordered
+        /// by macroIdx, and this runs once per placement per edit.
+        static bool overlaps(const std::vector<ChunkRef>& a, const std::vector<ChunkRef>& b);
+
+        CudaManager* m_cuda      = nullptr;
+        SvoManager*  m_svo       = nullptr;
+        Voxelizer*   m_voxelizer = nullptr;
+
+        /// Every rock in the world. A vector rather than a map: a scene holds
+        /// tens of these, every edit walks the whole list anyway to find the
+        /// overlaps, and contiguous storage is what that walk wants.
+        std::vector<Placement> m_placements;
+
+        // Scratch, reused across edits so dragging a gizmo does not allocate.
+        std::vector<ChunkRef>        m_current;
+        std::vector<ChunkRef>        m_affected;
+        std::vector<RockChunkParams> m_chunkParams;
+
+        /// Chunks rebuilt by the last edit, for the debug readout.
+        uint32_t m_lastChunkCount = 0;
+
+        CUdeviceptr m_dChunkList = 0;
+        uint32_t    m_capacity   = 0;
+
+        /// Warn once rather than every frame of a drag.
+        bool m_warnedNoTerrain = false;
+    };
+
+} // namespace compute::svo

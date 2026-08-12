@@ -94,6 +94,19 @@ namespace core {
             this->applyGraphicsSettings(s);
         };
 
+        // Voxel rock modifier. The debug panel holds the parameters; this is the
+        // only place that knows they end up in the simulation engine.
+        context.cmdApplyRock = [this](uint64_t key, const core::VoxelRockComponent& rock,
+                                      const core::transform& xf) {
+            simEngine.applyRockModifier(key, rock, xf);
+        };
+        context.cmdRemoveRock = [this](uint64_t key) {
+            simEngine.removeRockModifier(key);
+        };
+        context.cmdClearAllRocks = [this]() {
+            simEngine.clearAllRockModifiers();
+        };
+
         debugUI.initialize(&context);
 
         // 8. Register the material template

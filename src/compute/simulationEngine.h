@@ -10,8 +10,10 @@
 // Forward declarations — keeps the compute layer free of DX12/SVO headers
 namespace rhi                { class graphicsDevice; }
 namespace renderer           { class renderTargetManager; }
-namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig; }
+namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig;
+                               class RockModifierSystem; }
 namespace compute::render    { class VoxelRenderManager; }
+namespace core               { struct VoxelRockComponent; class transform; }
 
 namespace compute {
 
@@ -64,9 +66,23 @@ namespace compute {
         std::unique_ptr<svo::Voxelizer>             m_voxelizer;
         std::unique_ptr<svo::MeshBuilder>           m_meshBuilder;
         std::unique_ptr<render::VoxelRenderManager> m_voxelRenderer;
+        std::unique_ptr<svo::RockModifierSystem>    m_rockSystem;
 
     public:
         // ── Lifecycle ─────────────────────────────────────────────────────────
+
+        // Declared here and defined in the .cpp because every member above is a
+        // unique_ptr to a forward-declared type: the implicit destructor would
+        // be instantiated in whichever translation unit happens to construct a
+        // SimulationEngine, and can only delete a complete type. This used to
+        // compile only because the includers pulled the SVO headers in by
+        // another route -- an accident that broke the moment a member was added
+        // whose header they did not already include.
+        SimulationEngine();
+        ~SimulationEngine();
+
+        SimulationEngine(const SimulationEngine&)            = delete;
+        SimulationEngine& operator=(const SimulationEngine&) = delete;
 
         // Particle pool initialization. Called right after cuda.initialize().
         bool initialize(CudaManager* cudaManager, uint32_t maxTotalParticles = 10'000'000);
@@ -123,6 +139,37 @@ namespace compute {
         svo::Voxelizer*             getVoxelizer()     const { return m_voxelizer.get(); }
         svo::MeshBuilder*           getMeshBuilder()   const { return m_meshBuilder.get(); }
         render::VoxelRenderManager* getVoxelRenderer() const { return m_voxelRenderer.get(); }
+        svo::RockModifierSystem*    getRockSystem()    const { return m_rockSystem.get(); }
+
+        // ── Voxel modifiers ───────────────────────────────────────────────────
+
+        // Writes the rock identified by `key` into the world at `xf`, removing
+        // its previous placement first and re-stamping any other rock that
+        // shares the rebuilt chunks. Runs on the main stream, synchronously with
+        // respect to the caller's frame: the edit has to be visible to the
+        // extraction pass that runs later in the same frame, and it is an
+        // interactive operation measured in a handful of chunks, not a per-frame
+        // cost.
+        //
+        // `key` is the authoring tool's identity for the rock -- the editor
+        // passes the entity's UUID. Two rocks sharing a key are one rock that
+        // teleports.
+        //
+        // Returns false when nothing ended up in the world -- no CUDA, no
+        // voxelised terrain to restore against, or a rock that lies outside the
+        // world.
+        bool applyRockModifier(uint64_t key, const core::VoxelRockComponent& rock,
+                               const core::transform& xf);
+
+        // Removes one rock and restores the terrain (and any other rock) beneath it.
+        bool removeRockModifier(uint64_t key);
+
+        // Removes every rock. What closing or reloading a scene does.
+        bool clearAllRockModifiers();
+
+        // The single-rock entry points the runtime debug panel uses.
+        bool applyRockModifier(const core::VoxelRockComponent& rock, const core::transform& xf);
+        bool clearRockModifier();
     };
 
 } // namespace compute

@@ -65,6 +65,15 @@ namespace editor {
         entt::entity createEmpty(const std::string& displayName,
                                  const DirectX::XMFLOAT3& position);
 
+        /// Creates a procedural rock: a spatial modifier over the voxel world
+        /// rather than a mesh. It has no geometry of its own -- what appears in
+        /// the viewport is the voxel field it edits, drawn by the voxel
+        /// pipeline -- so it carries no MeshComponent and no material, and
+        /// nothing about it is streamed. It is visible one dispatch after this
+        /// returns.
+        entt::entity instantiateRock(const std::string& displayName,
+                                     const DirectX::XMFLOAT3& position);
+
         entt::entity duplicate(entt::entity source);
         void destroyEntity(entt::entity entity);
         void clear();

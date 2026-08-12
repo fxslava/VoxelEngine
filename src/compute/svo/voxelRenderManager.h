@@ -17,12 +17,14 @@ namespace compute::render {
     struct VoxelRenderExtractionConfig {
         float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 256.0f,  512.0f };
         float lodMaxDist[svo::SVO_MAX_LODS] = { 256,  512.0f, 2048.0f };
-        
-        // [NEW] Geometry control flags
-        // Must match the default of r_voxelSmoothMesh (indirectVoxelPass.cpp):
-        // the renderer draws classic cubes by default — extract them as well.
-        bool buildClassicVoxels = true; // For drawing Minecraft-style cubes
-        bool buildSmoothMesh    = true; // For Marching Cubes generation
+
+        // Permission, not intent: these say which representations the caller is
+        // willing to pay for. Which one is actually built is the AND of these with
+        // r_voxelSmoothMesh, and the two are mutually exclusive -- see
+        // extractRenderData(). Both default to true so a caller that does not care
+        // simply gets whatever the toggle selects.
+        bool buildClassicVoxels = true; // Minecraft-style cubes
+        bool buildSmoothMesh    = true; // Marching Cubes surface
     };
 
     class VoxelRenderManager {
@@ -64,6 +66,17 @@ namespace compute::render {
         rhi::gpuBuffer* getDxShellInstances(uint32_t lod = 0) const { return m_dxShellInstances[m_frameSlot][lod]; }
 
         bool isDataReady() const { return m_dataReady; }
+
+        /**
+         * @brief True when the voxel surface is represented by the Marching Cubes
+         *        mesh rather than by shell cubes (r_voxelSmoothMesh).
+         *
+         * The single source of truth for the choice. The draw pass must consult
+         * this rather than keep its own copy: the flag now gates extraction, so a
+         * pass that disagreed with it would draw a representation nothing filled
+         * in, or two representations of the same surface at once.
+         */
+        bool isSmoothMeshEnabled() const;
 
         uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[m_frameSlot][lod].index; }
 

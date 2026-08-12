@@ -18,6 +18,130 @@ namespace core {
         bool showStatsWindow = false;
         bool showSettingsWindow = false;
         bool showRegistryWindow = false;
+        bool showRockWindow = false;
+
+        // ====================================================================
+        // PROCEDURAL ROCK
+        //
+        // The authored state of the one rock the runtime can place. It lives
+        // here rather than in the ECS because this is the Option B path: there
+        // is no editor viewport to select an entity in and no gizmo to drag, so
+        // the panel *is* the entity. The component type is the real one, so the
+        // day the modifier moves into the editor's registry nothing about the
+        // parameters or the dispatch below changes.
+        // ====================================================================
+        VoxelRockComponent rock;
+        transform rockTransform;
+
+        /// Set when the rock has been stamped at least once, so Remove knows it
+        /// has something to undo and the status line can say what happened.
+        bool rockApplied = false;
+        bool rockLastDispatchFailed = false;
+
+        void applyRock() {
+            if (!engine || !engine->cmdApplyRock) return;
+            rockTransform.currentMatrix = rockTransform.getMatrix();
+            engine->cmdApplyRock(EngineContext::kDebugRockKey, rock, rockTransform);
+            rockApplied = true;
+        }
+
+        void drawRockWindow() {
+            ImGui::SetNextWindowSize(ImVec2(360, 520), ImGuiCond_FirstUseEver);
+            if (!ImGui::Begin("Procedural Rock", &showRockWindow)) {
+                ImGui::End();
+                return;
+            }
+
+            if (!engine || !engine->cmdApplyRock) {
+                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
+                                   "Voxel editing unavailable.");
+                ImGui::TextWrapped("CUDA is not running, or the world has not been voxelised yet.");
+                ImGui::End();
+                return;
+            }
+
+            // Every widget feeds one flag, and the dispatch happens once at the
+            // bottom. Dispatching per-widget would re-stamp the rock up to a
+            // dozen times in a frame that edited several fields.
+            bool edited = false;
+
+            if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
+                edited |= ImGui::DragFloat3("Position", &rockTransform.position.x, 0.25f);
+
+                // Radians in the component, degrees in the UI -- the same split
+                // the editor's inspector makes, so the two cannot disagree about
+                // what a number on screen means.
+                float degrees[3] = {
+                    rockTransform.rotation.x * 57.2957795f,
+                    rockTransform.rotation.y * 57.2957795f,
+                    rockTransform.rotation.z * 57.2957795f,
+                };
+                if (ImGui::DragFloat3("Rotation", degrees, 1.0f, 0.0f, 0.0f, "%.1f deg")) {
+                    rockTransform.rotation = { degrees[0] * 0.01745329f,
+                                               degrees[1] * 0.01745329f,
+                                               degrees[2] * 0.01745329f };
+                    edited = true;
+                }
+
+                edited |= ImGui::DragFloat3("Scale", &rockTransform.scale.x, 0.01f, 0.01f, 20.0f);
+            }
+
+            if (ImGui::CollapsingHeader("Shape", ImGuiTreeNodeFlags_DefaultOpen)) {
+                edited |= ImGui::DragFloat("Radius", &rock.radius, 0.1f, 0.1f, 200.0f, "%.2f m");
+                edited |= ImGui::SliderFloat("Ridge Amplitude", &rock.ridgeAmplitude, 0.0f, 1.0f);
+                edited |= ImGui::SliderFloat("Noise Frequency", &rock.noiseFrequency, 0.01f, 3.0f,
+                                             "%.3f cyc/m");
+                edited |= ImGui::SliderFloat("Warp Strength", &rock.warpStrength, 0.0f, 10.0f, "%.2f m");
+
+                int octaves = static_cast<int>(rock.octaves);
+                if (ImGui::SliderInt("Octaves", &octaves, 1, 8)) {
+                    rock.octaves = static_cast<uint32_t>(octaves);
+                    edited = true;
+                }
+
+                int seed = static_cast<int>(rock.seed);
+                if (ImGui::InputInt("Seed", &seed)) {
+                    rock.seed = static_cast<uint32_t>(seed < 0 ? 0 : seed);
+                    edited = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Randomise")) {
+                    // Cheap LCG step; the kernel hashes it thoroughly anyway.
+                    rock.seed = rock.seed * 1664525u + 1013904223u;
+                    edited = true;
+                }
+
+                edited |= ImGui::SliderFloat("Blend Radius", &rock.blendRadius, 0.0f, 8.0f, "%.2f m");
+                if (rock.blendRadius > 0.0f) {
+                    ImGui::TextDisabled("Smooth union with the terrain.");
+                } else {
+                    ImGui::TextDisabled("Hard union: a crease where the surfaces cross.");
+                }
+            }
+
+            ImGui::Separator();
+
+            if (ImGui::Button("Apply", ImVec2(-1, 28))) edited = true;
+
+            if (ImGui::Button("Remove", ImVec2(-1, 0))) {
+                if (engine->cmdRemoveRock) engine->cmdRemoveRock(EngineContext::kDebugRockKey);
+                rockApplied = false;
+            }
+
+            ImGui::Spacing();
+            if (rockApplied) {
+                ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Rock is in the world.");
+            } else {
+                ImGui::TextDisabled("Not placed.");
+            }
+            ImGui::TextDisabled("Editing rebuilds the affected chunks and their LODs.");
+
+            // The single dispatch point. Held to the end of the frame's UI so a
+            // drag across several fields costs one rebuild, not one per field.
+            if (edited) applyRock();
+
+            ImGui::End();
+        }
 
         std::string getAspectRatioStr(uint32_t w, uint32_t h) const {
             if (w == 1366 && h == 768) return "16:9"; // Hack for the popular laptop resolution
@@ -61,6 +185,12 @@ namespace core {
                 // Menu item: Debug
                 if (ImGui::BeginMenu("Debug")) {
                     ImGui::MenuItem("Debug Registry", nullptr, &showRegistryWindow);
+                    ImGui::EndMenu();
+                }
+
+                // Menu item: Voxel
+                if (ImGui::BeginMenu("Voxel")) {
+                    ImGui::MenuItem("Procedural Rock", nullptr, &showRockWindow);
                     ImGui::EndMenu();
                 }
 
@@ -233,6 +363,8 @@ namespace core {
                 }
                 ImGui::End();
             }
+
+            if (showRockWindow) drawRockWindow();
         }
         
         void toggle() { showMainMenuBar = !showMainMenuBar; }

@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -34,6 +35,14 @@ namespace {
     bool readBool(const json& node, const char* key, bool fallback) {
         const auto it = node.find(key);
         return (it != node.end() && it->is_boolean()) ? it->get<bool>() : fallback;
+    }
+
+    // is_number_unsigned() rather than is_number_integer(): a hand-edited "-1"
+    // would otherwise wrap to 4294967295 and reach the kernel as an octave count
+    // it will happily loop on.
+    uint32_t readUint(const json& node, const char* key, uint32_t fallback) {
+        const auto it = node.find(key);
+        return (it != node.end() && it->is_number_unsigned()) ? it->get<uint32_t>() : fallback;
     }
 
     std::string readString(const json& node, const char* key, const std::string& fallback = {}) {
@@ -169,6 +178,23 @@ namespace core {
                     { "color",     writeFloat3(light->color) },
                     { "intensity", light->intensity },
                     { "radius",    light->radius }
+                };
+                wroteAnything = true;
+            }
+
+            // The rock is authored data, not a cache of one: the density it
+            // writes into the world is rebuilt from these numbers plus the
+            // transform every time the scene is opened, so this record is the
+            // only place the edit survives.
+            if (const auto* rock = registry.try_get<VoxelRockComponent>(entity)) {
+                record["voxelRock"] = {
+                    { "radius",         rock->radius },
+                    { "ridgeAmplitude", rock->ridgeAmplitude },
+                    { "noiseFrequency", rock->noiseFrequency },
+                    { "warpStrength",   rock->warpStrength },
+                    { "octaves",        rock->octaves },
+                    { "seed",           rock->seed },
+                    { "blendRadius",    rock->blendRadius }
                 };
                 wroteAnything = true;
             }
@@ -315,6 +341,23 @@ namespace core {
                 light.intensity = readFloat(*it, "intensity", light.intensity);
                 light.radius    = readFloat(*it, "radius", light.radius);
                 registry.emplace<PointLightComponent>(entity, light);
+            }
+
+            if (const auto it = record.find("voxelRock"); it != record.end() && it->is_object()) {
+                VoxelRockComponent rock;
+                rock.radius         = readFloat(*it, "radius",         rock.radius);
+                rock.ridgeAmplitude = readFloat(*it, "ridgeAmplitude", rock.ridgeAmplitude);
+                rock.noiseFrequency = readFloat(*it, "noiseFrequency", rock.noiseFrequency);
+                rock.warpStrength   = readFloat(*it, "warpStrength",   rock.warpStrength);
+                rock.blendRadius    = readFloat(*it, "blendRadius",    rock.blendRadius);
+                rock.seed           = readUint(*it, "seed",    rock.seed);
+
+                // Clamped to the same range the kernel is built for. An authored
+                // 64 would not crash it, but it would spend a frame's budget on
+                // octaves whose amplitude is below the 8-bit density's precision.
+                rock.octaves = std::clamp(readUint(*it, "octaves", rock.octaves), 1u, 8u);
+
+                registry.emplace<VoxelRockComponent>(entity, rock);
             }
         }
 

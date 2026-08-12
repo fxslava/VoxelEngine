@@ -169,6 +169,9 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/mcContracts.h
     src/compute/svo/voxelRenderManager.h src/compute/svo/voxelRenderManager.cpp
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
+    src/compute/svo/rockModifier.h src/compute/svo/rockModifier.cpp
+    src/compute/svo/rockContracts.h
+    src/compute/svo/rockModifierSystem.h src/compute/svo/rockModifierSystem.cpp
 )
 
 set(SOURCE_COMPUTE_CUDA
@@ -277,6 +280,9 @@ set(TEST_SUITES
     tests/suites/test_marching_cubes.cpp
     tests/suites/test_scene_identity.cpp
     tests/suites/test_vram_budget.cpp
+    tests/suites/test_rock_modifier.cpp
+    tests/suites/test_rock_kernel.cpp
+    tests/suites/test_editor_rock_world.cpp
     tests/suites/test_benchmarks.cpp
 )
 
@@ -302,6 +308,7 @@ set(CUDA_KERNELS
     "src/kernels/erosion_emitter.cu"
     "src/kernels/thermal_erosion.cu"
     "src/kernels/voxel_encoder.cu"
+    "src/kernels/rock.cu"
 )
 
 set(HLSL_SHADER_SOURCES

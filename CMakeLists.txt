@@ -322,6 +322,13 @@ add_test(NAME MarchingCubesTopology COMMAND CudaAlgoTests --gtest_filter=Marchin
 # Pure data, no device: this is the group a GPU-less runner can still execute.
 add_test(NAME SceneIdentity COMMAND CudaAlgoTests --gtest_filter=SceneIdentity*)
 add_test(NAME VramBudget COMMAND CudaAlgoTests --gtest_filter=VramBudget*:McCostEstimate*)
+# Device-free: the rock modifier's bounds and chunk coverage are CPU maths.
+add_test(NAME RockModifier COMMAND CudaAlgoTests --gtest_filter=RockBounds*:RockChunk*)
+# Needs a GPU: the SDF, its quantisation and the CSG union in rock.cu.
+add_test(NAME RockKernel COMMAND CudaAlgoTests --gtest_filter=RockKernel*)
+# Needs a GPU: a rock entity from the editor's registry through the modifier into
+# the global density pool, and out again through the mesher.
+add_test(NAME EditorRockWorld COMMAND CudaAlgoTests --gtest_filter=EditorRockWorld*)
 
 # IDE folders for the executables (the engine/vendor libs are set further up).
 set_target_properties(${PROJECT_NAME} PROPERTIES FOLDER "App")

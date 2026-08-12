@@ -2,6 +2,10 @@
 // This header is included by application composition roots (core::Engine, and
 // the standalone editor) before anything else, so it has to stand on its own
 // rather than rely on whatever its includer happened to pull in first.
+#include "scene/sceneComponents.h"
+#include "scene/transform.h"
+
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <vector>
@@ -95,5 +99,32 @@ namespace core {
         }
 
         std::function<void(const rhi::graphicsSettings&)> cmdApplyGraphics;
+
+        // ------------------------------------------------------------------------
+        // Voxel rock modifier, wired by core::Engine and by the editor to their
+        // SimulationEngine.
+        //
+        // A std::function rather than a call through `sim` for the same reason
+        // cmdApplyGraphics is one: engine_core may not include compute/ headers,
+        // and SimulationEngine is only forward-declared above. Every parameter is
+        // an engine_core type, so the signature costs the callers nothing.
+        //
+        // Called straight from the ImGui panel rather than through
+        // enqueueCommand(): an edit has to land before the frame's extraction
+        // pass reads the voxel pools, and the command queue is drained at the
+        // top of the *next* frame. Deferring would show the previous edit's
+        // result against the current slider position -- a one-frame lag that
+        // reads as the UI fighting the user during a drag.
+        //
+        // The uint64_t is the caller's identity for the rock, so several can be
+        // in the world at once and each can be moved without disturbing the
+        // others. The editor passes the entity's UUID; the runtime debug panel
+        // owns exactly one rock and passes 0, which makeUUID() never returns.
+        // ------------------------------------------------------------------------
+        static constexpr uint64_t kDebugRockKey = 0;
+
+        std::function<void(uint64_t, const VoxelRockComponent&, const transform&)> cmdApplyRock;
+        std::function<void(uint64_t)> cmdRemoveRock;
+        std::function<void()> cmdClearAllRocks;
     };
 }

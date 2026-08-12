@@ -42,6 +42,27 @@ namespace editor {
         return entity;
     }
 
+    entt::entity EditorScene::instantiateRock(const std::string& displayName,
+                                              const XMFLOAT3& position) {
+        const entt::entity entity = createEmpty(displayName, position);
+
+        // Defaults from the component, with one exception: the seed is derived
+        // from the entity's own stable id. Two rocks dropped in a row with the
+        // shared default seed would be the same rock twice, and the first thing
+        // anyone would do is reach for Randomise -- so it is done here instead.
+        core::VoxelRockComponent rock;
+        rock.seed = static_cast<uint32_t>(world.get<core::UUIDComponent>(entity).value);
+
+        world.emplace<core::VoxelRockComponent>(entity, rock);
+
+        // No RigidBodyComponent. A rock is terrain, not a body: the voxel world
+        // it writes into is what the collision bridge reads, so giving it a
+        // second, mesh-shaped collider would have it collide with itself.
+
+        dirty = true;
+        return entity;
+    }
+
     entt::entity EditorScene::instantiateMesh(const std::string& meshUri,
                                               const std::string& displayName,
                                               const XMFLOAT3& position) {
@@ -113,6 +134,14 @@ namespace editor {
         }
         if (const auto* light = world.try_get<core::PointLightComponent>(source)) {
             world.emplace<core::PointLightComponent>(copy, *light);
+        }
+
+        // The copy keeps the source's noise seed, so it is recognisably the same
+        // rock rather than an unrelated one. It gets its own placement in the
+        // voxel world regardless, because the modifier keys on the UUID above
+        // and this entity was given a fresh one.
+        if (const auto* rock = world.try_get<core::VoxelRockComponent>(source)) {
+            world.emplace<core::VoxelRockComponent>(copy, *rock);
         }
 
         // MeshComponent is copied too, not re-requested: it holds bindless indices
@@ -363,6 +392,17 @@ namespace editor {
                 localMin = mesh->aabbMin;
                 localMax = mesh->aabbMax;
             }
+        }
+
+        // A rock has no mesh to measure, so its extents come from the field it
+        // writes. This is the same reach compute::svo::rockWorldBounds() uses --
+        // the noise pushes the surface past `radius`, and framing on `radius`
+        // alone puts the camera inside a large rock's ridges.
+        if (const auto* rock = world.try_get<core::VoxelRockComponent>(entity)) {
+            const float reach = std::abs(rock->radius) * (1.0f + std::abs(rock->ridgeAmplitude))
+                              + std::abs(rock->warpStrength);
+            localMin = { -reach, -reach, -reach };
+            localMax = {  reach,  reach,  reach };
         }
 
         const XMVECTOR minVec = XMLoadFloat3(&localMin);

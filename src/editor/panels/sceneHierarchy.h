@@ -7,6 +7,7 @@ namespace core {
     class AssetManager;
     class MaterialLibrary;
     struct MaterialAsset;
+    struct EngineContext;
 }
 
 namespace editor {
@@ -35,10 +36,12 @@ namespace editor {
     public:
         void initialize(EditorScene* editorScene,
                         core::AssetManager* assetManager,
-                        core::MaterialLibrary* materialLibrary) {
+                        core::MaterialLibrary* materialLibrary,
+                        core::EngineContext* engineContext) {
             scene = editorScene;
             assets = assetManager;
             materials = materialLibrary;
+            context = engineContext;
         }
 
         void drawOutliner(bool* open);
@@ -50,10 +53,12 @@ namespace editor {
         bool consumeFocusRequest();
 
     private:
+        void drawAddObjectMenu();
         void drawEntityRow(entt::entity entity);
         void drawContextMenu(entt::entity entity);
         void drawTransformSection(entt::entity entity);
         void drawMeshSection(entt::entity entity);
+        void drawVoxelRockSection(entt::entity entity);
         void drawMaterialSection(entt::entity entity);
         void drawRigidBodySection(entt::entity entity);
 
@@ -72,6 +77,11 @@ namespace editor {
         // .mat files, the manager to stream a newly assigned texture in.
         core::AssetManager* assets = nullptr;
         core::MaterialLibrary* materials = nullptr;
+
+        // Read for one question only: is voxel editing available? The panel does
+        // not dispatch through it -- EditorVoxelWorld reconciles the registry at
+        // the end of the frame -- it only decides whether to offer the type.
+        core::EngineContext* context = nullptr;
 
         // Deferred so the entity is not destroyed while the list that names it is
         // still being walked -- ImGui's row for it would then read freed storage.

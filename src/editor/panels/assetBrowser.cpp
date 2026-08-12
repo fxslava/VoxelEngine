@@ -342,12 +342,27 @@ namespace editor {
     ImTextureID AssetBrowser::previewFor(const AssetEntry& entry, bool hovered) {
         if (!thumbnails) return 0;
 
+        // Hovering is what licenses a load -- but only for an asset small enough
+        // that loading it is a reasonable thing to do by accident. This project
+        // ships 8193x8193 PNGs: ~280 MB on disk, ~258 MB of upload once
+        // decoded, and several seconds of blocking I/O. Sweeping the cursor
+        // across the grid must not start that.
+        //
+        // The gate is on the *preview*, not on the asset: double-clicking still
+        // loads it, and once anything else has, the preview appears from the
+        // resident copy at no extra cost.
+        constexpr uintmax_t kPreviewLoadLimitBytes = 32ull * 1024 * 1024;
+        const bool mayLoad = hovered && entry.sizeBytes <= kPreviewLoadLimitBytes;
+
         switch (entry.kind) {
         case AssetKind::Texture:
-            return thumbnails->request(entry.uri, ThumbnailKind::Texture, hovered);
+            return thumbnails->request(entry.uri, ThumbnailKind::Texture, mayLoad);
         case AssetKind::Mesh:
-            return thumbnails->request(entry.uri, ThumbnailKind::Mesh, hovered);
+            return thumbnails->request(entry.uri, ThumbnailKind::Mesh, mayLoad);
         case AssetKind::Material:
+            // Not gated: a .mat is a few hundred bytes. Its maps go through
+            // MaterialLibrary, which requests them because the material is in
+            // use, not because a tile is being drawn.
             return thumbnails->request(entry.uri, ThumbnailKind::Material, hovered);
         case AssetKind::Heightmap:
         case AssetKind::Other:

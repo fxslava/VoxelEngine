@@ -2,6 +2,7 @@
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelizer.h"
 #include "compute/svo/voxelRenderManager.h"
+#include "compute/svo/rockModifierSystem.h"
 #include "core/debugVariable.h"
 #include "core/logger.h"
 #include "scene/components.h"
@@ -84,6 +85,11 @@ namespace compute {
         return true;
     }
 
+    // Out of line: this is the only translation unit where every unique_ptr
+    // member's type is complete. See the declaration for why that matters.
+    SimulationEngine::SimulationEngine()  = default;
+    SimulationEngine::~SimulationEngine() = default;
+
     bool SimulationEngine::initializeSvo(const svo::SvoWorldConfig& config,
                                          uint32_t maxPages,
                                          uint32_t maxChunks) {
@@ -102,6 +108,16 @@ namespace compute {
             m_svoManager.reset();
             LOG_ERROR("SimulationEngine: Voxelizer init failed");
             return false;
+        }
+
+        // Voxel-field modifiers. Depends on the voxeliser rather than the
+        // renderer, because what it needs is the terrain source to restore
+        // against -- not anything about how the result is drawn.
+        m_rockSystem = std::make_unique<svo::RockModifierSystem>();
+        if (!m_rockSystem->initialize(m_cuda, m_svoManager.get(), m_voxelizer.get())) {
+            // Non-fatal: the world still renders, it just cannot be edited.
+            LOG_WARN("SimulationEngine: RockModifierSystem init failed; voxel editing disabled");
+            m_rockSystem.reset();
         }
 
         // Create the object up front so getVoxelRenderer() returns a valid pointer
@@ -151,6 +167,9 @@ namespace compute {
     }
 
     void SimulationEngine::destroy() {
+        // Before the voxeliser and the SVO: it holds a device buffer of its own
+        // and borrows both of theirs.
+        if (m_rockSystem)    { m_rockSystem->destroy();    m_rockSystem.reset(); }
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
         if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }
         if (m_svoManager)    { m_svoManager->destroy();    m_svoManager.reset(); }
@@ -169,6 +188,53 @@ namespace compute {
         }
         m_activeGraphs.clear();
         m_particlePool.destroy();
+    }
+
+    // ── Voxel modifiers ────────────────────────────────────────────────────────
+
+    bool SimulationEngine::applyRockModifier(uint64_t key,
+                                             const core::VoxelRockComponent& rock,
+                                             const core::transform& xf) {
+        if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
+
+        CUstream stream = m_cuda->getMainStream();
+        if (!m_rockSystem->apply(key, rock, xf, stream)) return false;
+
+        // The extraction pass reads these pools later in the same frame and does
+        // not wait on anything this call queued, so the edit has to be complete
+        // before we return. Interactive-rate work on a handful of chunks -- the
+        // stall is the point, not a cost to be avoided.
+        CUDA_CHECK(cuStreamSynchronize(stream));
+        return true;
+    }
+
+    bool SimulationEngine::removeRockModifier(uint64_t key) {
+        if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
+
+        CUstream stream = m_cuda->getMainStream();
+        if (!m_rockSystem->remove(key, stream)) return false;
+
+        CUDA_CHECK(cuStreamSynchronize(stream));
+        return true;
+    }
+
+    bool SimulationEngine::clearAllRockModifiers() {
+        if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
+
+        CUstream stream = m_cuda->getMainStream();
+        if (!m_rockSystem->clearAll(stream)) return false;
+
+        CUDA_CHECK(cuStreamSynchronize(stream));
+        return true;
+    }
+
+    bool SimulationEngine::applyRockModifier(const core::VoxelRockComponent& rock,
+                                             const core::transform& xf) {
+        return applyRockModifier(svo::kSingletonRockKey, rock, xf);
+    }
+
+    bool SimulationEngine::clearRockModifier() {
+        return removeRockModifier(svo::kSingletonRockKey);
     }
 
     // ── Particle Graphs ────────────────────────────────────────────────────────

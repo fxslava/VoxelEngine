@@ -36,7 +36,8 @@ struct alignas(16) RockGpuParams {
 
     uint32_t octaves;
     uint32_t seed;
-    uint32_t _pad[3];
+    uint32_t blendMode;
+    uint32_t _pad[2];
 };
 
 // ---------------------------------------------------------------------------
@@ -246,13 +247,22 @@ extern "C" __global__ void rock_apply_kernel(
     const float wx = worldMinX + (float)gx * voxelSize;
     const float wz = worldMinZ + (float)gz * voxelSize;
 
-    // How far outside the surface the quantised band still carries a value.
-    // Beyond it the rock contributes density 0 and the union is a no-op, so the
-    // whole expensive fbm can be skipped -- which is most of the chunk, since
-    // the selection box necessarily includes the corners of a round object.
+    // How far outside the surface the operator still changes the field. Beyond
+    // it the rock's contribution is the identity, so the whole expensive fbm can
+    // be skipped -- which is most of the chunk, since the selection box
+    // necessarily includes the corners of a round object.
+    //
+    // The band term is operator-dependent: a smooth blend keeps pulling the
+    // surface for blendRadius past it. See densityCsgReach().
+    const float bandReach = densityCsgReach(params.blendMode, params.bandMetres, params.blendRadius);
     const float reach = params.radius * (1.0f + fabsf(params.ridgeAmplitude))
                       + fabsf(params.warpStrength);
-    const float skipRadius = reach + (params.bandMetres / fmaxf(params.lipschitz, 1e-6f));
+    const float skipRadius = reach + (bandReach / fmaxf(params.lipschitz, 1e-6f));
+
+    // Intersection clears everything the rock does not contain, so it has no
+    // skippable region at all -- and it pays the fbm on every voxel of the
+    // chunk to find out. That cost is the operation, not an oversight.
+    const bool visitAll = densityCsgVisitsWholeChunk(params.blendMode);
 
     const float* m = params.worldToLocal;
 
@@ -266,14 +276,15 @@ extern "C" __global__ void rock_apply_kernel(
 
         // Cheap reject before any noise is evaluated.
         const float lenSq = px * px + py * py + pz * pz;
-        if (lenSq > skipRadius * skipRadius) continue;
+        if (!visitAll && lenSq > skipRadius * skipRadius) continue;
 
         const float dLocal = rockSdfLocal(px, py, pz, params);
         const float dWorld = dLocal * params.lipschitz;
 
-        if (dWorld > params.bandMetres) continue; // outside the band: density 0
+        if (!visitAll && dWorld > bandReach) continue; // beyond reach: the identity
 
         uint8_t* addr = chunkBase + ly * (lodDim * lodDim) + lz * lodDim + lx;
-        densityAtomicBlendU8(addr, dWorld, params.blendRadius, params.bandMetres);
+        densityAtomicCsgU8(addr, dWorld, params.blendMode,
+                           params.blendRadius, params.bandMetres);
     }
 }

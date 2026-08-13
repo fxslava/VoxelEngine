@@ -358,6 +358,7 @@ namespace compute::render {
         // UINT64_MAX rather than a real version so the next refresh cannot match
         // whatever the table happens to bump to.
         m_candidateChunks.clear();
+        m_seamColumns.clear();
         m_candidateTableVersion = UINT64_MAX;
         m_chunkRequests.clear();
         m_budgetRequests.clear();
@@ -565,6 +566,72 @@ namespace compute::render {
             }
         }
 
+        // ===================================================================
+        // THE 2.5D <-> 3D SEAM, AS A PER-COLUMN FLAG
+        //
+        // A column is drawn one way or the other, never both: the tile kernel
+        // suppresses its fallback tile the moment the column holds a resident
+        // page (see mark_and_compact_2d_tiles_kernel). So the boundary between a
+        // promoted column and its un-promoted neighbour is a boundary between
+        // two different renderers, and the two have to agree on the surface
+        // along it.
+        //
+        // They cannot agree if the 3D side is meshing at LOD1 or LOD2. The
+        // fallback tile is drawn from the canvas at full canvas resolution; a
+        // half- or quarter-resolution marching-cubes surface next to it meets it
+        // at a different height everywhere except the shared corners, and the
+        // gap between them is a crack you can see the sky through. It is worst
+        // exactly where it is most noticeable -- a cave mouth is a promoted
+        // column surrounded by fallback, and it is a feature the camera goes and
+        // looks at.
+        //
+        // So the promoted columns ON the boundary are pinned to LOD0. Only those:
+        // pinning the whole promoted region would put every cave interior at full
+        // resolution regardless of distance, which is the VRAM budget the LOD
+        // cascade exists to protect.
+        // ===================================================================
+        const size_t columns = (size_t)gridX * gridZ;
+        m_seamColumns.assign(columns, 0u);
+
+        // Pass 1: which columns are promoted at all. SOLID does not count --
+        // it is the normal state of everything under a heightfield, and
+        // treating it as promotion would flag the entire world.
+        std::vector<uint8_t> promoted(columns, 0u);
+        for (int cz = 0; cz < gridZ; ++cz) {
+            for (int cx = 0; cx < gridX; ++cx) {
+                for (int cy = 0; cy < gridY; ++cy) {
+                    if (uniformClass(stateAt(cx, cy, cz)) < 0) {
+                        promoted[(size_t)cz * gridX + cx] = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: a promoted column with an un-promoted 4-neighbour is on the
+        // seam. Four-connected rather than eight: a diagonal neighbour shares
+        // only a corner, and a corner is where the two surfaces already agree.
+        for (int cz = 0; cz < gridZ; ++cz) {
+            for (int cx = 0; cx < gridX; ++cx) {
+                const size_t here = (size_t)cz * gridX + cx;
+                if (!promoted[here]) continue;
+
+                auto promotedAt = [&](int nx, int nz) -> bool {
+                    // Outside the grid counts as UN-promoted, so the world's rim
+                    // pins too. There is no tile out there to crack against, but
+                    // there is nothing to be gained by a low-resolution edge on
+                    // the one silhouette that is always against the sky.
+                    if (nx < 0 || nz < 0 || nx >= gridX || nz >= gridZ) return false;
+                    return promoted[(size_t)nz * gridX + nx] != 0u;
+                };
+
+                if (!promotedAt(cx - 1, cz) || !promotedAt(cx + 1, cz) ||
+                    !promotedAt(cx, cz - 1) || !promotedAt(cx, cz + 1)) {
+                    m_seamColumns[here] = 1u;
+                }
+            }
+        }
+
         // Trace, not info: streaming voxelisation bumps the table version on every
         // page it allocates, so this can legitimately fire on consecutive frames.
         LOG_TRACE("[VoxelRenderManager] Candidate chunk set rebuilt: {} of {} macro-chunks can produce surface geometry",
@@ -623,6 +690,16 @@ namespace compute::render {
                 }
             }
             if (desiredLod >= svo::SVO_MAX_LODS) continue;
+
+            // Pinned to LOD0 on the 2.5D/3D seam, whatever the distance band
+            // said. A chunk whose column borders an un-promoted one is meeting a
+            // fallback tile drawn at canvas resolution, and a half-resolution
+            // marching-cubes surface does not meet it -- it leaves a crack along
+            // every cave mouth. See refreshCandidateChunks() for why this is a
+            // per-column property and why only the boundary is pinned.
+            if (!m_seamColumns.empty() && m_seamColumns[(size_t)cz * gridX + cx]) {
+                desiredLod = 0;
+            }
 
             svo::McChunkRequest request{};
             request.cx  = static_cast<uint16_t>(cx);

@@ -129,6 +129,16 @@ namespace core {
                 outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
                 outNumChannels = 1;
                 return true;
+            // The terrain canvas's cover/material channel. Two bytes rather than
+            // four because they are always fetched together and never
+            // separately: R is a coverage mask, G a material index. See
+            // compute::svo::TerrainCanvas -- and note that anything sampling G
+            // must point-filter, since a material index interpolated between 3
+            // and 7 is 5, which is a different material.
+            case DXGI_FORMAT_R8G8_UNORM:
+                outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
+                outNumChannels = 2;
+                return true;
             case DXGI_FORMAT_R8G8B8A8_UNORM:
             case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
                 outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;

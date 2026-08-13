@@ -232,6 +232,21 @@ namespace editor {
             ImGui::SetTooltip("An exact sphere SDF, with no noise.\n"
                               "Ground truth for spotting meshing seams and normal artefacts.");
         }
+
+        // The subtractive one. Same dispatch path and the same capability gate,
+        // listed third because it is the only primitive that REMOVES density --
+        // and the only one that turns 2.5D canvas into real 3D voxels.
+        if (ImGui::MenuItem("Cave (subtractive)")) {
+            const entt::entity created = scene->instantiateCave("Cave", { 0.0f, 0.0f, 0.0f });
+            scene->select(created);
+            if (undo) undo->recordCreate(created, "Create Cave");
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Carves a void out of the density beneath it.\n"
+                              "Invisible until dragged into ground -- subtracting\n"
+                              "from air leaves air.");
+        }
+
         ImGui::EndDisabled();
 
         if (!voxelsAvailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -432,6 +447,7 @@ namespace editor {
         drawMeshSection(entity);
         drawVoxelRockSection(entity);
         drawVoxelSphereSection(entity);
+        drawVoxelCaveSection(entity);
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
 
@@ -604,13 +620,11 @@ namespace editor {
         }
         edit.track();
 
-        edited |= ImGui::SliderFloat("Blend Radius", &rock->blendRadius,
-                                     core::kRockBlendMin, core::kRockBlendMax, "%.2f m", kClamp);
+        // Was a bare "Blend Radius" slider; it is now the Smoothing control
+        // inside the CSG block, gated on a mode that says whether it is read.
+        edited |= drawCsgControls(rock->blendMode, rock->blendRadius, rock->layerOrder,
+                                  core::kRockBlendMin, core::kRockBlendMax);
         edit.track();
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Smooth-union distance into the surface underneath.\n"
-                              "0 leaves a hard crease where the two meet.");
-        }
 
         ImGui::Separator();
 
@@ -708,20 +722,143 @@ namespace editor {
                               "Use it to park the surface across a chunk plane on purpose.");
         }
 
-        edited |= ImGui::SliderFloat("Blend Radius", &sphere->blendRadius,
-                                     core::kSphereBlendMin, core::kSphereBlendMax, "%.2f m", kClamp);
+        // The CSG block replaces what used to be a bare "Blend Radius" slider.
+        // The slider is still here -- as Smoothing, inside the block -- but it is
+        // now gated on a mode that says whether anything reads it.
+        //
+        // Worth repeating the sphere's standing warning: every mode but Union
+        // bends the result away from the analytic |p - c| - r that makes this
+        // shape a measuring instrument. Leave it on Union while debugging.
+        edited |= drawCsgControls(sphere->blendMode, sphere->blendRadius, sphere->layerOrder,
+                                  core::kSphereBlendMin, core::kSphereBlendMax);
         edit.track();
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Smooth-union distance into the surface underneath.\n"
-                              "Leave at 0 while debugging: a blend bends the surface away\n"
-                              "from the analytic sphere, which is the thing being measured.");
-        }
 
         // The reach, as the rock section prints it -- but here it is just the
         // radius, which is the entire point of the shape. Saying so where the
         // rock says something more complicated is what makes the contrast
         // visible at the moment someone is comparing the two.
         ImGui::TextDisabled("Reaches %.3f m from centre, before scale.", std::abs(sphere->radius));
+
+        if (edited) {
+            scene->markDirty();
+        }
+    }
+
+    // ==========================================================================
+    // CSG CONTROLS
+    //
+    // Shared by the rock, the sphere and the cave. Three things, and the third
+    // is the one people miss:
+    //
+    //   Blend mode    which CSG operator composites this shape into the field.
+    //   Smoothing     the fillet width -- greyed out, not hidden, when the mode
+    //                 does not read it. Hiding it would make the row jump as the
+    //                 combo changes and leave the user unsure whether the value
+    //                 was kept; greying it says "still there, not in play".
+    //   Stack order   WHEN this shape is evaluated relative to the others.
+    //
+    // Stack order matters as much as the operator and is far less obvious. CSG
+    // is not commutative: a cave subtracted before a boulder is unioned is a
+    // solid boulder, and the same two the other way round is a boulder with a
+    // hole in it. Without a control for this the user can author both shapes
+    // correctly and get whichever result the evaluation order happened to give.
+    // ==========================================================================
+    bool SceneHierarchy::drawCsgControls(core::VoxelBlendMode& blendMode,
+                                         float& blendRadius,
+                                         int32_t& layerOrder,
+                                         float smoothMin,
+                                         float smoothMax) {
+        bool edited = false;
+
+        int current = static_cast<int>(blendMode);
+        if (ImGui::Combo("Blend Mode", &current,
+                         core::kVoxelBlendModeNames,
+                         static_cast<int>(core::VoxelBlendMode::Count))) {
+            // Through the clamping converter rather than a raw cast. ImGui
+            // cannot return an out-of-range index from a Combo it was handed the
+            // count for, but this value reaches a switch in a kernel and the
+            // cost of saying so is one call.
+            blendMode = core::toVoxelBlendMode(static_cast<uint32_t>(current));
+            edited = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("How this shape combines with the density already there.\n"
+                              "Union adds, Subtract carves, Intersect keeps only the overlap.\n"
+                              "Intersect clears everything the shape does not cover, within\n"
+                              "the chunks it reaches.");
+        }
+
+        // The smoothing width. Disabled on the hard operators, which do not read
+        // it -- a live slider that changes nothing is worse than no slider.
+        const bool smooth = core::voxelBlendModeIsSmooth(blendMode);
+
+        ImGui::BeginDisabled(!smooth);
+        edited |= ImGui::SliderFloat("Smoothing", &blendRadius, smoothMin, smoothMax,
+                                     "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::EndDisabled();
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(smooth
+                ? "Fillet width where this shape meets the surface beneath it."
+                : "Only read by the Smooth blend modes. The value is kept, not\n"
+                  "cleared, so switching back to Smooth restores it.");
+        }
+
+        edited |= ImGui::DragInt("Stack Order", &layerOrder, 0.1f, -999, 999);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Lower evaluates FIRST, so a higher number carves into\n"
+                              "what is below it. CSG is order-dependent: a cave cut\n"
+                              "before a boulder is unioned is a solid boulder.\n\n"
+                              "Ties break on the entity's stable id, so two shapes at\n"
+                              "the same order still evaluate the same way every run.");
+        }
+
+        return edited;
+    }
+
+    // ==========================================================================
+    // CAVE
+    //
+    // The subtractive modifier, and the one whose blend mode is worth checking
+    // first when a cave has stopped being a hole: it defaults to SmoothSubtract
+    // but is not restricted to it, and a cave set to Union is a boulder.
+    // ==========================================================================
+    void SceneHierarchy::drawVoxelCaveSection(entt::entity entity) {
+        auto* cave = scene->registry().try_get<core::VoxelCaveComponent>(entity);
+        if (!cave) return;
+
+        if (!ImGui::CollapsingHeader("Voxel Cave", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        // One drag is one history entry, not one per frame the mouse moved --
+        // the same bracketing the rock and sphere sections use.
+        auto edit = undo->trackComponent(entity, *cave, "Cave Shape");
+
+        bool edited = false;
+        constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
+
+        edited |= ImGui::SliderFloat("Radius", &cave->radius,
+                                     core::kCaveRadiusMin, core::kCaveRadiusMax, "%.3f m",
+                                     kClamp | ImGuiSliderFlags_Logarithmic);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Void radius in metres, before the entity's scale.\n"
+                              "A non-uniform scale stretches it into a tunnel.");
+        }
+
+        edited |= ImGui::DragFloat3("Centre Offset", &cave->centreOffset.x, 0.01f,
+                                    -core::kCaveOffsetLimit, core::kCaveOffsetLimit,
+                                    "%.3f m", kClamp);
+        edit.track();
+
+        edited |= drawCsgControls(cave->blendMode, cave->blendRadius, cave->layerOrder,
+                                  core::kCaveBlendMin, core::kCaveBlendMax);
+        edit.track();
+
+        // The cost of the shape, in the resource it actually spends. A cave is
+        // the only thing that promotes 2.5D canvas to real voxels, and the page
+        // pool is what runs out -- so saying how many chunks this one claims is
+        // more useful here than restating its radius.
+        ImGui::TextDisabled("Promotes the macro-chunks its bounds cover to 3D voxels.");
 
         if (edited) {
             scene->markDirty();

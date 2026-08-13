@@ -21,15 +21,55 @@ function(setup_runtime_environment TARGET_NAME)
         )
     endforeach()
 
+    # ==========================================================================
     # Deploy compiled CUDA PTX
-    foreach(_ptx ${GENERATED_PTX_FILES})
-        get_filename_component(_ptx_name "${_ptx}" NAME)
-        add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${_ptx}"
-                "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders/${_ptx_name}"
+    #
+    # A DEDICATED ALWAYS-RUN TARGET, not a POST_BUILD step, and the difference is
+    # the whole point of this block.
+    #
+    # POST_BUILD commands run only when the target itself RELINKS. Editing a
+    # kernel changes a .ptx and nothing else -- no C++ translation unit is
+    # touched, so the executable is still up to date and never relinks, so the
+    # copy never fires and the freshly compiled PTX is left sitting in
+    # ptx_intermediate/ while the runtime keeps loading the previous one out of
+    # shaders/. The kernel edit then appears to have no effect whatsoever, and
+    # every subsequent attempt to "fix" it is measured against stale code. This
+    # was observed: a deliberately broken CSG operator went on passing its own
+    # tests because the PTX under test was sixteen minutes old.
+    #
+    # A custom target is always considered out of date, so its command runs on
+    # every build. copy_if_different then makes it a no-op stat when nothing
+    # changed, which is the right cost for a guarantee of freshness.
+    #
+    # DEPENDS on the intermediates orders it after the compile and ALL puts it in
+    # the default build, which together are sufficient. Note there is NO
+    # add_dependencies(${TARGET_NAME} ...) here: $<TARGET_FILE_DIR> already makes
+    # this target depend on TARGET_NAME, so adding the reverse edge closes a
+    # cycle CMake refuses to generate. The deploy therefore runs AFTER the
+    # executable is linked, which is fine -- PTX is loaded at run time, not at
+    # link time.
+    # ==========================================================================
+    if(GENERATED_PTX_FILES)
+        set(_deploy_target "deploy_ptx_${TARGET_NAME}")
+
+        set(_copy_commands "")
+        foreach(_ptx ${GENERATED_PTX_FILES})
+            get_filename_component(_ptx_name "${_ptx}" NAME)
+            list(APPEND _copy_commands
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_ptx}"
+                    "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders/${_ptx_name}")
+        endforeach()
+
+        add_custom_target(${_deploy_target} ALL
+            COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders"
+            ${_copy_commands}
+            DEPENDS ${GENERATED_PTX_FILES}
+            COMMENT "Deploying CUDA PTX next to ${TARGET_NAME}"
+            VERBATIM
         )
-    endforeach()
+    endif()
 
     # Agility SDK
     add_custom_command(TARGET ${TARGET_NAME} POST_BUILD

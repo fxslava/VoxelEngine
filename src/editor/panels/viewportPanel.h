@@ -20,6 +20,43 @@ namespace editor {
     inline constexpr int kGizmoRotate    = 120;   // ROTATE_X | _Y | _Z | _SCREEN
     inline constexpr int kGizmoScale     = 896;   // SCALE_X | _Y | _Z
 
+    // ==========================================================================
+    // THE SCULPT BRUSH, as the panel sees it.
+    //
+    // The panel owns the PARAMETERS and the GESTURE and nothing else. It has no
+    // idea what a terrain canvas is, cannot raycast, and never calls CUDA -- it
+    // reports "the user is dragging at this point on the image with these
+    // settings" and EditorApp, which owns the camera, turns that into a world
+    // ray. That split is why the brush works without the panel including a
+    // single compute header.
+    // ==========================================================================
+    struct SculptBrush {
+        /// Metres. The rim of the falloff, not its half-width.
+        float radius = 25.0f;
+
+        /// Metres added at the centre per dab, before the sign below.
+        float strength = 1.5f;
+
+        /// Digs instead of raising. A separate flag rather than a negative
+        /// strength so the magnitude survives toggling the direction -- a user
+        /// who flips to Subtract and back expects the same brush.
+        bool subtract = false;
+    };
+
+    /// One dab the panel is asking for, in NORMALISED DEVICE COORDINATES so the
+    /// consumer does not need the image rect. x and y are both in [-1, 1] with
+    /// y up, which is what an inverse projection expects.
+    struct SculptDabRequest {
+        bool  wanted = false;
+        float ndcX = 0.0f;
+        float ndcY = 0.0f;
+        float radius = 0.0f;
+
+        /// Signed: the panel has already folded `subtract` in, so the consumer
+        /// applies it without re-deriving the direction.
+        float strength = 0.0f;
+    };
+
     // What the Viewport panel looked like on the frame that just ran. EditorApp
     // reads this to size the scene target and to decide who owns the mouse.
     struct ViewportState {
@@ -76,6 +113,30 @@ namespace editor {
         /// an entity because it owns the camera the drop point is projected with.
         bool consumeAssetDrop(std::string& outUri);
 
+        // --- sculpt tool -------------------------------------------------------
+        //
+        // Owned here alongside the gizmo state, and for the same reason: the
+        // toolbar that sets it is drawn as an overlay on this panel.
+
+        bool isSculptMode() const { return sculptMode; }
+        void setSculptMode(bool enabled) { sculptMode = enabled; }
+
+        SculptBrush&       brush()       { return sculptBrush; }
+        const SculptBrush& brush() const { return sculptBrush; }
+
+        /// EditorApp greys the tool out when there is no canvas to paint on. The
+        /// panel cannot work that out for itself -- it would need the voxel
+        /// world -- so it is told.
+        void setSculptAvailable(bool available) { sculptAvailable = available; }
+
+        /**
+         * @brief Takes this frame's dab request, if the user made one.
+         *
+         * Consumed rather than merely read, so a caller that skips a frame does
+         * not replay a stale dab into the same spot and dig twice as deep there.
+         */
+        bool consumeSculptDab(SculptDabRequest& outRequest);
+
         // --- gizmo state, owned here because the toolbar that sets it is drawn
         //     as an overlay on this panel -------------------------------------
         void setOperation(int imGuizmoOperation) { gizmoOperation = imGuizmoOperation; }
@@ -111,6 +172,10 @@ namespace editor {
         void drawOverlay(const ImVec2& topLeft);
         void drawViewportToolbar();
         void drawViewModeCombo();
+
+        /// Reads the drag and fills `pendingDab`. Also draws the brush ring, so
+        /// the cursor shows what it is about to do.
+        void updateSculptGesture();
 
 #ifdef ENGINE_EDITOR
         void drawGizmo(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
@@ -164,5 +229,17 @@ namespace editor {
 
         bool dropPending = false;
         std::string droppedUri;
+
+        // --- sculpt ------------------------------------------------------------
+        bool sculptMode = false;
+        bool sculptAvailable = false;
+        SculptBrush sculptBrush;
+        SculptDabRequest pendingDab;
+
+        /// Seconds since the last dab was emitted. The brush is THROTTLED rather
+        /// than one-dab-per-frame: dabs accumulate, so at 300 fps an unthrottled
+        /// drag would dig five times deeper than the same gesture at 60 fps and
+        /// the tool would feel different on different machines.
+        float sinceLastDab = 0.0f;
     };
 }

@@ -82,6 +82,25 @@ namespace editor {
         return entity;
     }
 
+    entt::entity EditorScene::instantiateCave(const std::string& displayName,
+                                              const XMFLOAT3& position) {
+        const entt::entity entity = createEmpty(displayName, position);
+
+        // Straight component defaults, like the sphere: SmoothSubtract at a 2 m
+        // fillet, which is a cave rather than a drilled hole.
+        //
+        // A cave placed in empty air does nothing visible, and that is correct
+        // rather than broken -- subtracting from nothing leaves nothing. It has
+        // to be dragged into ground before it carves anything, which is also
+        // when it promotes those macro-chunks from 2.5D canvas to real voxels.
+        world.emplace<core::VoxelCaveComponent>(entity, core::VoxelCaveComponent{});
+
+        // No RigidBodyComponent, for the reason given in instantiateRock().
+
+        dirty = true;
+        return entity;
+    }
+
     entt::entity EditorScene::instantiateMesh(const std::string& meshUri,
                                               const std::string& displayName,
                                               const XMFLOAT3& position) {
@@ -377,6 +396,10 @@ namespace editor {
     // ==========================================================================
     bool EditorScene::saveToFile(const std::string& path) {
         const std::string name = std::filesystem::path(path).stem().string();
+
+        // Before the serialise, so out-of-registry state -- the terrain canvas's
+        // sculpt layer -- is folded into the context the serialiser reads.
+        if (preSave) preSave(world);
 
         if (!core::SceneSerializer::saveToFile(world, path, name)) {
             return false;

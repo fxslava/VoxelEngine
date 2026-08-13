@@ -49,6 +49,8 @@
 #pragma once
 
 #include "compute/cudaManager.h"
+#include "compute/svo/caveContracts.h"
+#include "compute/svo/caveModifier.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sphereContracts.h"
@@ -115,6 +117,22 @@ namespace compute::svo {
                                         bool* outSingular = nullptr);
 
     /**
+     * @brief Resolves the authored cave plus its transform into kernel
+     *        parameters.
+     *
+     * Arithmetically identical to makeSphereGpuParams() -- the shapes are the
+     * same ellipsoid -- and deliberately a separate function returning a
+     * separate type, because the params it produces are consumed by a kernel
+     * applying the OPPOSITE CSG operator. A shared conversion would make "does
+     * this add or subtract" a property of which launch happened to receive the
+     * struct. See caveContracts.h.
+     */
+    CaveGpuParams makeCaveGpuParams(const core::VoxelCaveComponent& cave,
+                                    const core::transform& xf,
+                                    float voxelSize,
+                                    bool* outSingular = nullptr);
+
+    /**
      * @brief Which SDF a placement evaluates.
      *
      * The registry below is deliberately shared across shapes rather than split
@@ -124,10 +142,29 @@ namespace compute::svo {
      * them. Two systems with two registries would each know only its own, and
      * dragging a rock through a sphere would erase the sphere (and the reverse) --
      * silently, and only in the chunks the two happened to share.
+     *
+     * TERRAIN IS NOT IN THIS ENUM ANY MORE, and its absence is the shape of the
+     * hybrid rework. A Heightmap member used to sit here and voxelise a
+     * heightfield into every macro-chunk of its footprint AABB -- 327,680 chunks
+     * against a 32,768-page pool, so it only ever applied itself to whatever
+     * happened to be resident. Terrain now lives on the 2D canvas
+     * (terrainCanvas.h) and this registry holds only the things that genuinely
+     * need three dimensions.
      */
     enum class ModifierShape : uint32_t {
-        Rock   = 0,
-        Sphere = 1
+        Rock      = 0,
+        Sphere    = 1,
+
+        /// The SUBTRACTIVE one, and the only member that removes density rather
+        /// than adding it. Its presence in this registry is what keeps a cave
+        /// alive across a neighbour's edit: the restore wipes the chunk back to
+        /// the canvas surface, and the restamp pass has to re-cut the void or
+        /// the cave silently fills in whenever a rock is dragged past it.
+        ///
+        /// ORDER MATTERS IN THE RESTAMP LOOP, and this being last in the enum is
+        /// not what guarantees it -- see stampPlacementsInto(), which runs the
+        /// additive shapes before the subtractive ones explicitly.
+        Cave      = 2
     };
 
     class RockModifierSystem {
@@ -165,6 +202,28 @@ namespace compute::svo {
          * shape-agnostic: a placement is removed by key, whatever shape it was.
          */
         bool apply(RockKey key, const core::VoxelSphereComponent& sphere,
+                   const core::transform& xf, CUstream stream);
+
+        /**
+         * @brief The same, for a subtractive cave -- and the call that PROMOTES
+         *        2.5D terrain to 3D voxels.
+         *
+         * Shares the placement registry with the two additive overloads, which
+         * is not an optimisation but a correctness requirement: restoring a
+         * chunk wipes every modifier in it, so a cave that were not in this
+         * registry would be filled back in the first time a rock beside it was
+         * dragged.
+         *
+         * The footprint it registers is a PROMOTION SET rather than a plain
+         * overlap -- every chunk in it is materialised and seeded from the
+         * terrain canvas before the void is cut, which is what gives the cave
+         * ground to be a cave in. See collectCaveChunks() and restoreBaseField().
+         *
+         * @return false if nothing is in the world for this key afterwards: no
+         *         CUDA, a degenerate transform, a cave entirely outside the
+         *         world grid, or a promotion set too large to materialise.
+         */
+        bool apply(RockKey key, const core::VoxelCaveComponent& cave,
                    const core::transform& xf, CUstream stream);
 
         /**
@@ -266,13 +325,53 @@ namespace compute::svo {
             /// the registry holds tens of entries, and the restamp loop reads
             /// whichever one the tag names -- so the storage saved would buy
             /// nothing and cost the serialiser-free copyability this relies on.
-            core::VoxelRockComponent   rock;
-            core::VoxelSphereComponent sphere;
+            core::VoxelRockComponent      rock;
+            core::VoxelSphereComponent    sphere;
+            core::VoxelCaveComponent      cave;
+
+            /**
+             * @brief Position in the CSG stack, copied out of whichever
+             *        component above is the authored one.
+             *
+             * Hoisted out of the components rather than read through the shape
+             * tag at sort time, because the sort comparator runs O(n log n)
+             * times per edit and a switch on `shape` inside it would be three
+             * branches deep for a single integer. It is written once, where the
+             * placement is built.
+             */
+            int32_t layerOrder = 0;
 
             core::transform          xf;
 
             /// Footprint at this placement, sorted-unique by macro index.
             std::vector<ChunkRef>    chunks;
+
+            /**
+             * @brief The promotion RANGE, for shapes whose footprint is a solid
+             *        box of chunks rather than a scattered set.
+             *
+             * Empty for the additive shapes, which answer reaches() by merging
+             * two sorted lists. Non-empty for a cave, whose footprint is by
+             * construction an inclusive chunk range -- and a range answers
+             * containment in six integer comparisons against each candidate
+             * without touching `chunks` at all.
+             *
+             * `chunks` is still populated for a cave, because materialisation
+             * needs the enumeration. The range is what makes the OVERLAP test
+             * cheap, which is the one that runs per placement per rebuilt chunk
+             * list -- the quadratic-ish inner loop of every edit in the scene.
+             */
+            ChunkBounds              promotion;
+
+            /**
+             * @brief Does this placement reach into any chunk in @p list?
+             *
+             * The one question the restamp loop and the streamer's candidate
+             * filter both ask, and the hot one: it runs once per placement per
+             * edit. Two implementations, chosen by whether this placement has a
+             * range -- see `promotion`.
+             */
+            bool reaches(const std::vector<ChunkRef>& list) const;
         };
 
         /**
@@ -387,6 +486,11 @@ namespace compute::svo {
         std::vector<ChunkRef>        m_current;
         std::vector<ChunkRef>        m_affected;
         std::vector<RockChunkParams> m_chunkParams;
+
+        /// Indices into m_placements, sorted into CSG evaluation order. A member
+        /// rather than a local so the allocation is reused across edits -- this
+        /// is rebuilt on every stamp, including every streaming tick.
+        std::vector<size_t>          m_stackOrder;
 
         /// Chunks rebuilt by the last edit, for the debug readout.
         uint32_t m_lastChunkCount = 0;

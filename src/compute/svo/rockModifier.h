@@ -91,6 +91,34 @@ namespace compute::svo {
                                 const core::transform& xf);
 
     /**
+     * @brief World bounds of a local-space sphere of @p radius centred at
+     *        @p centreOffset, carried through @p xf.
+     *
+     * Shape-agnostic on purpose, and it lives HERE rather than beside either
+     * caller for the reason this file's other free functions do: the analytic
+     * sphere and the subtractive cave are the same ellipsoid under a transform,
+     * and the two subtleties below are exactly the kind that get fixed in one
+     * copy and not the other.
+     *
+     *   * centreOffset is a LOCAL displacement, so it goes through the FULL
+     *     matrix -- scale and rotation included. xf.position + centreOffset is
+     *     the same thing only for an unrotated, unscaled entity, and drifts
+     *     apart from where the kernel puts the surface for every other one.
+     *
+     *   * A non-uniform scale turns the sphere into an ellipsoid whose support
+     *     along world axis i is sqrt(sum_k (semi_k * R[k][i])^2), by
+     *     Cauchy-Schwarz. Taking the largest semi-axis instead would be
+     *     conservative but wildly loose on a stretched, tilted object -- and the
+     *     bound decides how many chunks an edit rewrites.
+     *
+     * A non-positive or NaN radius yields the default empty box, which overlaps
+     * nothing.
+     */
+    WorldBounds ellipsoidWorldBounds(float radius,
+                                     const DirectX::XMFLOAT3& centreOffset,
+                                     const core::transform& xf);
+
+    /**
      * @brief Macro-chunks overlapping @p bounds, appended to @p outChunks.
      *
      * The box is dilated by one voxel per side first. That is not slack for the

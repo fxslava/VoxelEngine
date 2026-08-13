@@ -170,6 +170,12 @@ namespace editor {
                 (void)view;
                 (void)projection;
 #endif
+
+                // AFTER the manipulator, because it stands down when a gizmo
+                // handle is engaged and viewportState.gizmoActive is not known
+                // until drawGizmo() has run. Reading it beforehand would let a
+                // click that grabs a translate handle also dig a hole under it.
+                updateSculptGesture();
             }
         } else if (viewportState.width != 0 || viewportState.height != 0) {
             // Collapsed or tabbed away: stop claiming a size so the caller does
@@ -197,6 +203,84 @@ namespace editor {
         outUri = droppedUri;
         droppedUri.clear();
         return true;
+    }
+
+    bool ViewportPanel::consumeSculptDab(SculptDabRequest& outRequest) {
+        if (!pendingDab.wanted) return false;
+
+        outRequest = pendingDab;
+        pendingDab = SculptDabRequest{};
+        return true;
+    }
+
+    // ==========================================================================
+    // THE SCULPT GESTURE
+    //
+    // Reads the drag and turns it into at most one dab per throttle interval.
+    //
+    // WHY THROTTLED RATHER THAN ONE DAB PER FRAME
+    //
+    // TerrainCanvas::sculpt() ACCUMULATES: each dab adds its falloff into the
+    // persistent delta, which is what makes a held brush deepen the way a user
+    // expects. That also means the depth reached by a gesture is proportional to
+    // how many dabs it emitted -- so at 300 fps an unthrottled drag digs five
+    // times deeper than the identical gesture at 60 fps, and the tool has a
+    // different feel on every machine. Fixing the rate in SECONDS makes the
+    // stroke a function of how long the user held the button, which is the thing
+    // they are actually controlling.
+    //
+    // The ring is drawn in screen space at a fixed pixel radius rather than
+    // projected from the brush's world radius. Projecting it properly needs the
+    // hit point, which lives on the other side of a GPU raycast this panel
+    // deliberately cannot do -- and a ring that is merely indicative is better
+    // than a panel that has to know about CUDA to draw a circle.
+    // ==========================================================================
+    void ViewportPanel::updateSculptGesture() {
+        if (!sculptMode || !sculptAvailable) return;
+        if (!viewportState.hovered) return;
+
+        // A gizmo handle under the cursor wins. Sculpting and manipulating are
+        // both left-drag gestures, and the manipulator was there first.
+        if (viewportState.gizmoActive) return;
+
+        const ImGuiIO& io = ImGui::GetIO();
+
+        // The ring follows the cursor whether or not the button is down, so the
+        // tool is legible before it is used.
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const ImU32 ringColour = sculptBrush.subtract ? IM_COL32(235, 130, 110, 200)
+                                                      : IM_COL32(120, 200, 255, 200);
+        drawList->AddCircle(io.MousePos, 34.0f, ringColour, 48, 1.6f);
+        drawList->AddCircle(io.MousePos, 34.0f * 0.35f, ringColour, 32, 1.0f);
+
+        constexpr float kDabInterval = 1.0f / 45.0f;   // seconds
+
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            // Reset on release, so the NEXT press stamps immediately instead of
+            // waiting out whatever remained of the interval. A brush that
+            // ignores a quick click feels broken.
+            sinceLastDab = kDabInterval;
+            return;
+        }
+
+        sinceLastDab += io.DeltaTime;
+        if (sinceLastDab < kDabInterval) return;
+        sinceLastDab = 0.0f;
+
+        if (imageSize.x <= 0.0f || imageSize.y <= 0.0f) return;
+
+        // Image-relative pixels -> NDC, y up. The consumer unprojects this, and
+        // doing the conversion here is what keeps the image rect -- which only
+        // this panel knows -- out of EditorApp.
+        const float px = (io.MousePos.x - imageTopLeft.x) / imageSize.x;
+        const float py = (io.MousePos.y - imageTopLeft.y) / imageSize.y;
+
+        pendingDab.wanted   = true;
+        pendingDab.ndcX     = px * 2.0f - 1.0f;
+        pendingDab.ndcY     = 1.0f - py * 2.0f;
+        pendingDab.radius   = sculptBrush.radius;
+        pendingDab.strength = sculptBrush.subtract ? -sculptBrush.strength
+                                                   :  sculptBrush.strength;
     }
 
     // ==========================================================================
@@ -470,6 +554,55 @@ namespace editor {
             ImGui::SameLine();
             ImGui::Checkbox("Snap", &snapping);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments  (V)");
+
+            // --- Sculpt ---------------------------------------------------
+            ImGui::SameLine();
+            ImGui::TextDisabled("|");
+            ImGui::SameLine();
+
+            // Disabled rather than hidden when there is no canvas. A tool that
+            // vanishes leaves the user wondering whether the build has it; one
+            // that is greyed out with a reason attached answers the question.
+            ImGui::BeginDisabled(!sculptAvailable);
+
+            if (sculptMode) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+            }
+            if (ImGui::Button("Sculpt")) {
+                sculptMode = !sculptMode;
+            }
+            if (sculptMode) ImGui::PopStyleColor();
+
+            ImGui::EndDisabled();
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(sculptAvailable
+                    ? "Sculpt the terrain canvas. Left-drag raises, Subtract digs."
+                    : "No terrain canvas in this world -- nothing to sculpt.");
+            }
+
+            if (sculptMode && sculptAvailable) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(110.0f);
+                ImGui::DragFloat("##brushRadius", &sculptBrush.radius,
+                                 0.5f, 1.0f, 500.0f, "R %.0f m");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brush radius, metres");
+
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(110.0f);
+                ImGui::DragFloat("##brushStrength", &sculptBrush.strength,
+                                 0.05f, 0.05f, 40.0f, "S %.2f m");
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Metres per dab at the centre. Dabs accumulate "
+                                      "while the button is held.");
+                }
+
+                ImGui::SameLine();
+                if (ImGui::Button(sculptBrush.subtract ? "Subtract" : "Add")) {
+                    sculptBrush.subtract = !sculptBrush.subtract;
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Raise or lower the ground");
+            }
 
             // The W/E/R keys used to be tested here, with their own copy of the
             // "not while typing, not while flying" gate. They are entries in

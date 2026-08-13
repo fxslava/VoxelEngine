@@ -74,6 +74,66 @@ WorldBounds rockWorldBounds(const core::VoxelRockComponent& rock,
 }
 
 // ============================================================================
+// THE SHARED ELLIPSOID
+//
+// Extracted from sphereWorldBounds() when the subtractive cave was added. It is
+// shared rather than copied for the same reason density_csg.cuh is: the two
+// shapes are the same ellipsoid under a transform, and a second copy would
+// drift on precisely the two subtleties documented in the header -- the local
+// centre going through the full matrix, and the Cauchy-Schwarz support. Both
+// are silent when wrong. The cave version would put the promotion set somewhere
+// slightly different from the void it is promoting for, which reads as a cave
+// that carves through the edge of a chunk nobody allocated.
+// ============================================================================
+WorldBounds ellipsoidWorldBounds(float radius,
+                                 const XMFLOAT3& centreOffset,
+                                 const core::transform& xf) {
+    WorldBounds bounds;
+
+    const float reach = std::fabs(radius);
+    if (!(reach > 0.0f)) {
+        return bounds; // empty; also catches NaN, which would poison the grid math
+    }
+
+    const float semi[3] = {
+        reach * std::fabs(xf.scale.x),
+        reach * std::fabs(xf.scale.y),
+        reach * std::fabs(xf.scale.z),
+    };
+
+    const XMMATRIX localToWorld = xf.getMatrix();
+    const XMVECTOR localCentre  = XMVectorSet(centreOffset.x, centreOffset.y,
+                                              centreOffset.z, 1.0f);
+    XMFLOAT3 worldCentre;
+    XMStoreFloat3(&worldCentre, XMVector3Transform(localCentre, localToWorld));
+
+    // Rotation only, built the same way core::transform::getMatrix() builds it,
+    // so the box can never disagree with the orientation the shape is sampled
+    // at. See rockWorldBounds() for the row-vector convention.
+    XMFLOAT4X4 r;
+    XMStoreFloat4x4(&r, XMMatrixRotationRollPitchYaw(xf.rotation.x,
+                                                     xf.rotation.y,
+                                                     xf.rotation.z));
+
+    const float centre[3] = { worldCentre.x, worldCentre.y, worldCentre.z };
+    float lo[3], hi[3];
+
+    for (int axis = 0; axis < 3; ++axis) {
+        const float e0 = semi[0] * r.m[0][axis];
+        const float e1 = semi[1] * r.m[1][axis];
+        const float e2 = semi[2] * r.m[2][axis];
+
+        const float extent = std::sqrt(e0 * e0 + e1 * e1 + e2 * e2);
+        lo[axis] = centre[axis] - extent;
+        hi[axis] = centre[axis] + extent;
+    }
+
+    bounds.min = { lo[0], lo[1], lo[2] };
+    bounds.max = { hi[0], hi[1], hi[2] };
+    return bounds;
+}
+
+// ============================================================================
 // CHUNK INTERSECTION
 // ============================================================================
 uint32_t collectOverlappedChunks(const SvoWorldConfig& config,

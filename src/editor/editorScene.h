@@ -3,6 +3,7 @@
 
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
+#include <functional>
 #include <string>
 
 namespace core { class AssetManager; class MaterialLibrary; }
@@ -81,6 +82,15 @@ namespace editor {
         entt::entity instantiateSphere(const std::string& displayName,
                                        const DirectX::XMFLOAT3& position);
 
+        /// Creates a SUBTRACTIVE cave modifier -- the only primitive that
+        /// removes density rather than adding it, and therefore the only one
+        /// that promotes macro-chunks from the 2.5D canvas to real 3D voxels.
+        ///
+        /// Placed in open air it does nothing visible, which is correct:
+        /// subtracting from nothing leaves nothing. Drag it into ground to carve.
+        entt::entity instantiateCave(const std::string& displayName,
+                                     const DirectX::XMFLOAT3& position);
+
         entt::entity duplicate(entt::entity source);
         void destroyEntity(entt::entity entity);
         void clear();
@@ -107,6 +117,23 @@ namespace editor {
         bool hasPendingAssets() const;
 
         // --- files ------------------------------------------------------------
+
+        /**
+         * @brief Runs immediately before the registry is serialised.
+         *
+         * For state that lives OUTSIDE the registry and has to be folded into it
+         * to be saved -- the terrain canvas's sculpt layer is the case this
+         * exists for: the strokes live in VRAM, and reading them back on every
+         * frame just in case the user saves is not affordable.
+         *
+         * A hook rather than a direct call because the save is triggered from
+         * EditorUI, which owns neither the voxel world nor any other subsystem
+         * that might need one. EditorApp, which owns both, installs it.
+         */
+        void setPreSaveHook(std::function<void(entt::registry&)> hook) {
+            preSave = std::move(hook);
+        }
+
         bool saveToFile(const std::string& path);
         bool loadFromFile(const std::string& path);
 
@@ -154,6 +181,11 @@ namespace editor {
         core::MaterialLibrary* materials = nullptr;
 
         entt::entity selected = entt::null;
+
+        /// Installed by EditorApp; see setPreSaveHook(). Null in any host that
+        /// has no out-of-registry state to fold in, which is every host but the
+        /// editor.
+        std::function<void(entt::registry&)> preSave;
 
         std::string scenePath;
         std::string snapshot;

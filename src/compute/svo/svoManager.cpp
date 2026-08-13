@@ -1,6 +1,11 @@
 #include "compute/svo/svoManager.h"
 #include "compute/svo/meshBuilder.h"
+#include "compute/svo/terrainCanvas.h"
+#include "compute/svo/terrainFootprint.h"
 #include "core/logger.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace compute::svo {
 
@@ -45,6 +50,17 @@ namespace compute::svo {
     }
 
     void SvoManager::destroy() {
+        // Before the pools: the canvas holds CUDA mappings of DX12 textures and
+        // its teardown talks to the driver, which is a thing to do while the
+        // context is still whole.
+        if (m_canvas) {
+            m_canvas->destroy();
+            m_canvas.reset();
+        }
+        m_globalTexture = 0;
+        m_globalSurface = 0;
+        m_globalSrvIdx  = 0;
+
         for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
             if (m_lodPools[i]) { cuMemFree(m_lodPools[i]); m_lodPools[i] = 0; }
         }
@@ -220,6 +236,24 @@ namespace compute::svo {
         return m_nextFreePageIndex - static_cast<uint32_t>(m_freePages.size());
     }
 
+    void SvoManager::collectResidentChunks(std::vector<PageHandle>& out) const {
+        std::lock_guard<std::mutex> lk(m_mutex);
+
+        out.clear();
+        out.reserve(m_pages.size());
+        for (const auto& [key, page] : m_pages) out.push_back(page);
+
+        // Sorted by macro index, because every consumer of a chunk list in this
+        // subsystem relies on that ordering for its merge-based overlap tests --
+        // and m_pages is an unordered_map, whose iteration order is neither
+        // sorted nor stable across insertions.
+        std::sort(out.begin(), out.end(), [this](const PageHandle& a, const PageHandle& b) {
+            const uint32_t ia = (a.cy * m_gridX * m_gridZ) + (a.cz * m_gridX) + a.cx;
+            const uint32_t ib = (b.cy * m_gridX * m_gridZ) + (b.cz * m_gridX) + b.cx;
+            return ia < ib;
+        });
+    }
+
     bool SvoManager::pageExists(int32_t cx, int32_t cy, int32_t cz) const {
         std::lock_guard<std::mutex> lk(m_mutex);
         return m_pages.count(encodeKey(cx, cy, cz)) != 0;
@@ -311,55 +345,136 @@ namespace compute::svo {
     // Global Terrain Canvas (Fallback System)
     // ===========================================================================
 
-    void SvoManager::setGlobalFallback(CUtexObject texObject, CUsurfObject surfObject, uint32_t srvIdx, float heightScale) {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    
-    // If the old surface was created by us it should be cleaned up (in our case the Scene owns that)
-    m_globalTexture = texObject;
-    m_globalSurface = surfObject;
-    m_globalSrvIdx = srvIdx;
-    m_globalHeightScale = heightScale;
-    
-    LOG_INFO("[SvoManager] Global terrain resources mapped (SRV: {}, Scale: {}, Surface: {})", 
-             srvIdx, heightScale, (void*)surfObject);
-}
+    bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution) {
+        if (!m_cuda || !rtManager) {
+            LOG_ERROR("[SvoManager] initGlobalCanvas needs CUDA and a render-target manager");
+            return false;
+        }
 
-    bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* /*rtManager*/, uint32_t /*resolution*/) {
-        // Groundwork for the future:
-        // 1. Create a DX12 texture via rtManager (R32_FLOAT format, UAV flag)
-        // 2. Import it via m_cuda->importDx12Surface(...)
-        // 3. Store m_globalSurface, m_globalTexture and m_globalSrvIdx
-        
-        LOG_WARN("[SvoManager] initGlobalCanvas is not fully implemented yet.");
-        return false;
+        if (resolution == 0) resolution = kDefaultCanvasResolution;
+
+        auto canvas = std::make_unique<TerrainCanvas>();
+        if (!canvas->initialize(m_cuda, rtManager, m_config, resolution)) {
+            LOG_ERROR("[SvoManager] Global canvas init failed; the world stays 3D-only "
+                      "and the 2.5D fallback will draw nothing.");
+            return false;
+        }
+
+        // Fill it once from whatever stack is registered. An empty stack gives a
+        // canvas cleared to the world floor, which is a flat plane rather than
+        // the uninitialised garbage a freshly created DX12 texture holds -- and
+        // a flat plane is a thing a user can see and reason about.
+        canvas->recompositeAll(m_cuda->getMainStream());
+
+        // Published through the pre-existing accessors rather than through new
+        // ones, so every consumer of the fallback -- the tile renderer, particle
+        // collision, the erosion sim -- picks the canvas up without knowing it
+        // changed. They were all reading zero handles before this.
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_globalTexture = canvas->heightTexture();
+            m_globalSurface = canvas->heightSurface();
+            m_globalSrvIdx  = canvas->heightSrv();
+
+            // ONE, and it is not a placeholder. The old fallback was a
+            // normalised 0..1 heightfield whose metres lived in this scalar, so
+            // every consumer multiplied by it. Canvas texels ARE world Y in
+            // metres -- the compositing stack's Add/Sub/Max/Min only mean
+            // anything in a common absolute unit -- so the multiply has to
+            // become the identity rather than be removed at each of the four
+            // call sites, one of which is a shader.
+            //
+            // voxel_tile.hlsl no longer reads it at all and offsets by
+            // worldMin.y instead; this keeps the remaining CPU-side consumers
+            // (particle collision, the erosion sim) arithmetically correct
+            // until they are moved onto the same convention.
+            m_globalHeightScale = 1.0f;
+        }
+
+        m_canvas = std::move(canvas);
+
+        // ---- Make it visible -------------------------------------------------
+        // FALLBACK is the page-table state the 2.5D tile path draws from, and a
+        // table full of EMPTY draws nothing however good the canvas is. Marking
+        // the columns here rather than leaving it to a later pass is what turns
+        // "the canvas exists" into "there is ground under the camera".
+        //
+        // The whole column is marked, not just the surface chunk: the tile
+        // kernel scans a column for FALLBACK and mark/suppress is a per-column
+        // decision, so a partially marked column is a column whose tile appears
+        // and disappears with the streaming radius.
+        //
+        // Promotion takes columns back OUT of this state by allocating pages
+        // into them; it is not this function's business.
+        for (uint32_t cz = 0; cz < m_gridZ; ++cz) {
+            for (uint32_t cx = 0; cx < m_gridX; ++cx) {
+                for (uint32_t cy = 0; cy < m_gridY; ++cy) {
+                    markPageFallback((int32_t)cx, (int32_t)cy, (int32_t)cz);
+                }
+            }
+        }
+        flushTableToGPU(m_cuda->getMainStream());
+
+        LOG_INFO("[SvoManager] Global canvas up at {}x{}; {} columns marked FALLBACK.",
+                 resolution, resolution, m_gridX * m_gridZ);
+        return true;
     }
 
     void SvoManager::bakeHeightmap(CUtexObject localHeightmap, const DirectX::XMFLOAT3& localMin, const DirectX::XMFLOAT3& localMax, CUstream stream) {
-        if (!m_globalSurface) {
-            LOG_ERROR("[SvoManager] Cannot bake heightmap: Global Canvas Surface is not initialized!");
+        if (!m_globalSurface || !m_canvas) {
+            LOG_ERROR("[SvoManager] Cannot bake heightmap: the global canvas is not initialised");
             return;
         }
 
-        // The resolution will come from m_globalHeightmap's properties in the future
-        uint32_t canvasRes = 8192; 
-        
-        uint32_t blockX = 16;
-        uint32_t blockY = 16;
-        uint32_t gridX = (canvasRes + blockX - 1) / blockX;
-        uint32_t gridY = (canvasRes + blockY - 1) / blockY;
+        const uint32_t canvasRes = m_canvas->resolution();
+
+        // ---- The dispatch is the PATCH, not the canvas -----------------------
+        // This used to launch (canvasRes/16)^2 blocks unconditionally: 67.1
+        // million threads at an 8192 canvas to bake a patch that might be 200 m
+        // across, every one of them outside it doing two divides to find out.
+        const float texelsPerMetreX = (float)canvasRes / m_config.getSizeX();
+        const float texelsPerMetreZ = (float)canvasRes / m_config.getSizeZ();
+
+        BakeRect rect;
+        rect.minX = (int32_t)std::floor((localMin.x - m_config.worldMin.x) * texelsPerMetreX);
+        rect.minZ = (int32_t)std::floor((localMin.z - m_config.worldMin.z) * texelsPerMetreZ);
+        rect.maxX = (int32_t)std::ceil ((localMax.x - m_config.worldMin.x) * texelsPerMetreX);
+        rect.maxZ = (int32_t)std::ceil ((localMax.z - m_config.worldMin.z) * texelsPerMetreZ);
+        rect.clipToCanvas(canvasRes);
+
+        if (rect.isEmpty()) {
+            LOG_WARN("[SvoManager] Heightmap patch lies entirely outside the world; nothing baked.");
+            return;
+        }
+
+        // Through bakeRectToWorld() rather than recomputed here: the kernel
+        // resolves a texel back to world metres and the two ends of that affine
+        // have to be one definition, or terrain drifts half a texel against the
+        // geometry standing on it.
+        float worldMinX = 0.0f, worldMinZ = 0.0f, stepX = 0.0f, stepZ = 0.0f;
+        bakeRectToWorld(m_config, canvasRes, rect, &worldMinX, &worldMinZ, &stepX, &stepZ);
+
+        const uint32_t blockX = 16;
+        const uint32_t blockY = 16;
+        const uint32_t gridX = (rect.width()  + blockX - 1) / blockX;
+        const uint32_t gridY = (rect.height() + blockY - 1) / blockY;
 
         m_cuda->launchKernel(
             "shaders/svo.ptx|bake_local_to_global_kernel",
             gridX, gridY, 1,  blockX, blockY, 1,  stream,
-            m_globalSurface, 
+            m_globalSurface,
             localHeightmap,
-            m_config.getSizeX(), m_config.getSizeZ(), // globalWorldSizeX, globalWorldSizeZ
-            localMin.x, localMin.z,                   // localMinX, localMinZ
-            localMax.x, localMax.z,                   // localMaxX, localMaxZ
+            (uint32_t)rect.minX, (uint32_t)rect.minZ,
+            rect.width(), rect.height(),
+            worldMinX, worldMinZ, stepX, stepZ,
+            localMin.x, localMin.z,
+            localMax.x, localMax.z,
             canvasRes
         );
 
-        LOG_INFO("[SvoManager] Dispatched heightmap bake to Global Canvas.");
+        LOG_INFO("[SvoManager] Baked a heightmap patch into {}x{} texels ({:.2f}% of the canvas).",
+                 rect.width(), rect.height(),
+                 100.0 * (double)rect.count() / ((double)canvasRes * canvasRes));
     }
 
 } // namespace compute::svo

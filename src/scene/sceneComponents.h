@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iterator>
 #include <string>
+#include <vector>
 
 // ============================================================================
 // AUTHORED SCENE DATA
@@ -229,6 +230,115 @@ namespace core {
         float gravityFactor = 1.0f;
     };
 
+    // ========================================================================
+    // CSG -- HOW ONE VOLUMETRIC MODIFIER COMBINES WITH THE FIELD BENEATH IT.
+    //
+    // Shared by every 3D modifier (rock, sphere, cave). The 2D terrain layers
+    // have their own operator set (TerrainBlendOp, further down) and the two are
+    // deliberately NOT the same enum: a canvas layer combines HEIGHTS, this
+    // combines SIGNED DISTANCES, and "Sub" means something different in each.
+    // One enum would make that difference invisible at the call site.
+    //
+    // THE FIELD IS DENSITY, WHICH IS AN INVERTED DISTANCE.
+    //
+    // Every operator below is stated in the usual SDF form -- distance, negative
+    // inside -- and then flipped, because this engine stores uint8 DENSITY where
+    // solid is the HIGH value:
+    //
+    //     union      min(dA, dB)      ->  max(densA, densB)
+    //     subtract   max(dA, -dB)     ->  min(densA, invert(densB))
+    //     intersect  max(dA, dB)      ->  min(densA, densB)
+    //
+    // Getting a flip wrong does not crash or fail to mesh -- it produces a
+    // plausible solid where a hole was asked for. See density_csg.cuh, which
+    // spends considerable space on exactly this.
+    //
+    // THE SMOOTH VARIANTS take their k from the modifier's existing
+    // `blendRadius` field rather than from a second "smoothness" one. The two
+    // would mean the same thing, and a pair of fields that must agree is a pair
+    // that silently disagrees -- a user who sets one and not the other gets a
+    // hard edge from a mode named Smooth, with nothing to explain it.
+    //
+    // The numbering is written into the .scene file. Do not renumber; append.
+    // ========================================================================
+    enum class VoxelBlendMode : uint32_t {
+        /// max(density). The default, and what every modifier did before this
+        /// enum existed.
+        Union = 0,
+
+        /// min(density, inverted). Carves this shape out of what is beneath.
+        Subtract = 1,
+
+        /// min(density). Keeps only what BOTH contain.
+        ///
+        /// SCOPED TO THIS MODIFIER'S OWN CHUNKS -- see the note in
+        /// stampPlacementsInto(). A literal global intersect would delete every
+        /// chunk the shape does not reach, which is the entire rest of the
+        /// world, and is never what a local modifier is reached for.
+        Intersect = 2,
+
+        /// Union with a polynomial smooth-min of width `blendRadius`, so the
+        /// two surfaces meet in a fillet rather than a crease.
+        SmoothUnion = 3,
+
+        /// Subtract with the same fillet. What makes a cave mouth read as a cave
+        /// rather than as a drilled hole.
+        SmoothSubtract = 4,
+
+        Count
+    };
+
+    inline constexpr const char* kVoxelBlendModeNames[] = {
+        "Union", "Subtract", "Intersect", "Smooth Union", "Smooth Subtract"
+    };
+    static_assert(std::size(kVoxelBlendModeNames) == static_cast<size_t>(VoxelBlendMode::Count),
+                  "kVoxelBlendModeNames is out of step with VoxelBlendMode");
+
+    /// True when the mode reads `blendRadius`. The inspector greys the slider
+    /// out on a false, rather than leaving a control that visibly does nothing.
+    inline constexpr bool voxelBlendModeIsSmooth(VoxelBlendMode mode) {
+        return mode == VoxelBlendMode::SmoothUnion
+            || mode == VoxelBlendMode::SmoothSubtract;
+    }
+
+    /// Clamps an authored or hand-edited index into the enum, exactly as
+    /// toTerrainBlendOp() does and for the same reason: a .scene file is
+    /// user-editable text, and this value reaches a switch in a kernel.
+    inline constexpr VoxelBlendMode toVoxelBlendMode(uint32_t index) {
+        return (index < static_cast<uint32_t>(VoxelBlendMode::Count))
+             ? static_cast<VoxelBlendMode>(index)
+             : VoxelBlendMode::Union;
+    }
+
+    // ------------------------------------------------------------------------
+    // WHERE A MODIFIER SITS IN THE CSG STACK.
+    //
+    // CSG IS ORDER-DEPENDENT AND THE ORDER MUST NOT COME FROM entt.
+    //
+    // Subtracting a cave and then unioning a boulder is not the same world as
+    // unioning the boulder and then subtracting the cave. So the evaluation
+    // order is authored, exactly as the 2D canvas stack's is -- and for exactly
+    // the same reason spelled out on VoxelHeightmapComponent::layerOrder:
+    // entt's iteration order is an implementation detail that changes when a
+    // component is added, when one is removed, and when a pool is compacted.
+    //
+    // That also rules out "the order the Outliner shows", which today is a plain
+    // registry::view walk and inherits every one of those properties. A stack
+    // keyed off it would produce terrain that differs between one run and the
+    // next and between a scene and the same scene reloaded -- silently, and
+    // worst on the scenes with the most modifiers in them.
+    //
+    // Ties break on the entity UUID, which survives a save/load and the
+    // Play/Stop snapshot round trip where an entt handle would not.
+    //
+    // The two fields this implies -- layerOrder and blendMode -- are repeated
+    // flat on each modifier rather than nested in a shared sub-struct. That
+    // follows the rest of this file: every component here is a flat POD the
+    // serialiser writes field by field, and a nested member would make the
+    // access path (sphere->csg.blendMode) disagree with the heightmap layer's
+    // equivalent (heightmap->layerOrder) for no gain.
+    // ------------------------------------------------------------------------
+
     // ------------------------------------------------------------------------
     // PROCEDURAL ROCK -- a volumetric modifier, not a mesh.
     //
@@ -280,7 +390,20 @@ namespace core {
         /// Smooth-union radius in metres, blending the rock into whatever
         /// surface it meets. 0 is a hard union, which leaves a visible crease
         /// where the two surfaces cross.
+        ///
+        /// This is also the `k` the SmoothUnion/SmoothSubtract blend modes use.
+        /// One field rather than a separate `smoothness`: the two would mean the
+        /// same number, and a pair that must agree is a pair that eventually
+        /// disagrees.
         float blendRadius = 0.0f;
+
+        /// How this rock combines with the field beneath it. See VoxelBlendMode.
+        VoxelBlendMode blendMode = VoxelBlendMode::Union;
+
+        /// Position in the CSG stack; lower evaluates first. See the block above
+        /// VoxelBlendMode for why this is authored rather than taken from entt
+        /// or from the Outliner.
+        int32_t layerOrder = 0;
     };
 
     // ------------------------------------------------------------------------
@@ -374,7 +497,19 @@ namespace core {
         /// to a hard union, unlike the rock: a blend is a second thing that can
         /// bend the surface, and the reference shape should be the sphere the
         /// user asked for until they ask otherwise.
+        ///
+        /// Doubles as the `k` for the smooth blend modes; see the rock's note.
         float blendRadius = 0.0f;
+
+        /// How this sphere combines with the field beneath it.
+        ///
+        /// Union by default, and worth leaving there while the sphere is being
+        /// used as the pipeline's ground truth: every mode but Union bends the
+        /// result away from the analytic |p - c| - r this shape exists to state.
+        VoxelBlendMode blendMode = VoxelBlendMode::Union;
+
+        /// Position in the CSG stack; lower evaluates first.
+        int32_t layerOrder = 0;
     };
 
     // ------------------------------------------------------------------------
@@ -399,6 +534,318 @@ namespace core {
     /// Smooth-union distance in metres into the surface underneath.
     inline constexpr float kSphereBlendMin = 0.0f;
     inline constexpr float kSphereBlendMax = 8.0f;
+
+    // ------------------------------------------------------------------------
+    // CAVE -- the subtractive modifier, and the reason the world is hybrid.
+    //
+    // Every other voxel component ADDS to the density field, and everything a
+    // purely additive world contains can be expressed as a height: for each
+    // column, where does the solid stop. That is why terrain lives on a 2D
+    // canvas now (compute::svo::TerrainCanvas) and costs no pages at all.
+    //
+    // This component is the exception, and it is the ONLY kind of exception
+    // there is. A void carved below a surface makes that column's occupancy
+    // stop being a single number -- solid, then air, then solid again -- and no
+    // heightfield can say that. So a cave is what PROMOTES a macro-chunk from
+    // 2.5D to real 3D voxels:
+    //
+    //   1. Its world AABB becomes a macro-chunk range (collectPromotionBounds).
+    //   2. Every chunk in that range gets a real page allocated.
+    //   3. Those pages are seeded from the canvas height, so there is ground.
+    //   4. This shape is subtracted out of them.
+    //
+    // Steps 2-4 fall out of the existing rebuild-and-restamp path; only the
+    // seeding in step 3 is new. The tile renderer suppresses the 2.5D tile for
+    // any column holding a real page, and the boundary chunks are pinned to
+    // LOD0, so the mouth of the cave meets the surrounding ground without a
+    // crack. See voxelRenderManager.cpp and render.cu.
+    //
+    // WHY IT IS A SEPARATE COMPONENT FROM THE SPHERE, given the fields match:
+    // the two reach kernels applying opposite CSG operators. Sharing a struct
+    // would make "does this add or remove" a property of which system happened
+    // to pick the entity up, which is exactly the sort of thing that produces a
+    // cave welded shut into a boulder.
+    // ------------------------------------------------------------------------
+    struct VoxelCaveComponent {
+        /// Void radius in metres, before core::transform::scale. A non-uniform
+        /// scale stretches it into an ellipsoid, which is how a tunnel rather
+        /// than a bubble is authored.
+        float radius = 12.0f;
+
+        /// Centre in local metres, applied before the transform. Non-zero pushes
+        /// the void off the entity's own origin.
+        DirectX::XMFLOAT3 centreOffset{ 0.0f, 0.0f, 0.0f };
+
+        /// Smooth-SUBTRACTION distance in metres. Rounds the fillet where the
+        /// void meets rock; zero gives a hard cut, which reads as a drilled hole
+        /// rather than a cave. Defaults non-zero for that reason -- unlike the
+        /// additive modifiers, whose default is a hard union because a blend
+        /// there would be a surprise.
+        float blendRadius = 2.0f;
+
+        /// SmoothSubtract by default, which is what this component did before
+        /// the mode was authorable -- the default has to preserve the behaviour
+        /// of every cave already in a saved scene, not inherit the enum's zero.
+        /// Setting it to Union turns the cave into a solid blob, which is a
+        /// legitimate thing to want and a very confusing thing to get by
+        /// accident.
+        VoxelBlendMode blendMode = VoxelBlendMode::SmoothSubtract;
+
+        /// Position in the CSG stack; lower evaluates first. A cave usually
+        /// wants to sit ABOVE the shapes it carves, which is what a higher
+        /// number means here.
+        int32_t layerOrder = 0;
+    };
+
+    // --- Authoring range for VoxelCaveComponent ------------------------------
+
+    /// A cave smaller than a voxel cannot be meshed and a cave larger than a
+    /// hundred metres promotes more chunks than the page pool wants to hold --
+    /// at the default grid a 100 m sphere is already ~343 chunks.
+    inline constexpr float kCaveRadiusMin = 0.5f;
+    inline constexpr float kCaveRadiusMax = 100.0f;
+
+    /// Local-space centre offset, metres. Bounded like a radius because it moves
+    /// the field the same way and enters the same promotion box.
+    inline constexpr float kCaveOffsetLimit = 100.0f;
+
+    inline constexpr float kCaveBlendMin = 0.0f;
+    inline constexpr float kCaveBlendMax = 8.0f;
+
+    // ------------------------------------------------------------------------
+    // THE SCULPT LAYER, as the scene file carries it.
+    //
+    // Manual brush strokes are not entities and not components -- they are a
+    // per-texel height delta over the whole terrain canvas, owned by
+    // compute::svo::PersistentSculptLayer. This is the serialisable form: a POD
+    // in engine_core, so the serialiser (which sits below the compute layer and
+    // may not name a type from it) can write it.
+    //
+    // WHY ONLY A RECT AND NOT THE WHOLE BUFFER
+    //
+    // The delta buffer is 256 MB at the default 8192 canvas. Writing that into a
+    // .scene file for four brush strokes is not a thing to do, so what is stored
+    // is the smallest rect known to contain every non-zero delta -- the sculpt
+    // layer's touchedExtent(). A scene nobody has sculpted stores nothing at all
+    // and this block is absent from the file.
+    //
+    // WHY THE RESOLUTION IS STORED WITH IT
+    //
+    // The deltas are indexed by canvas texel. Replaying them into a canvas of a
+    // different resolution would smear every stroke by however much the grids
+    // disagree, and there is no meaningful resampling of "the user pushed this
+    // point down by 3 m" onto a different grid. So the resolution is recorded
+    // and a mismatch refuses the replay rather than corrupting the terrain --
+    // the same stance PersistentSculptLayer::ensureAllocated() takes when the
+    // resolution changes underneath a live buffer.
+    // ------------------------------------------------------------------------
+    struct SculptLayerData {
+        /// Half-open canvas-texel rect: [minX, maxX) x [minZ, maxZ).
+        int32_t minX = 0, minZ = 0;
+        int32_t maxX = 0, maxZ = 0;
+
+        /// Canvas edge the deltas were captured against.
+        uint32_t resolution = 0;
+
+        /// (maxX - minX) * (maxZ - minZ) floats, row-major in Z then X. World
+        /// metres, added on top of whatever the procedural stack composited.
+        std::vector<float> deltas;
+
+        /// Set once the strokes have been pushed back into a live canvas. False
+        /// is what a freshly loaded scene carries, and is the signal to replay;
+        /// it lives in the struct rather than beside it precisely so that
+        /// loading a scene -- which rebuilds the whole registry context -- resets
+        /// it for free.
+        bool replayed = false;
+
+        bool isEmpty() const {
+            return deltas.empty() || maxX <= minX || maxZ <= minZ;
+        }
+
+        uint32_t width()  const { return isEmpty() ? 0u : static_cast<uint32_t>(maxX - minX); }
+        uint32_t height() const { return isEmpty() ? 0u : static_cast<uint32_t>(maxZ - minZ); }
+    };
+
+    // ------------------------------------------------------------------------
+    // TERRAIN -- a layer on a 2D canvas, not a modifier in the density field.
+    //
+    // NOT the same class of object as VoxelRockComponent and
+    // VoxelSphereComponent, and the previous two attempts at this both failed by
+    // assuming it was.
+    //
+    // Attempt one made terrain the world's BASE FIELD, voxelised once at startup
+    // by a separate pipeline. Every edit then had to be restored against it, so
+    // a world with no heightmap could not be edited at all; nothing could move,
+    // remove, undo or serialise it; and it was dispatched over the whole grid, so
+    // it could not stream.
+    //
+    // Attempt two made it a modifier like the others -- registered, movable,
+    // removable, restamped. That fixed the authoring, and could not fix the
+    // arithmetic: the default world is 128 x 20 x 128 = 327,680 macro-chunks, a
+    // heightmap covers all of them, and the page pool holds 32,768. So it
+    // applied itself only to chunks that were already resident, which meant
+    // terrain existed exactly where something else had already paid for a page
+    // and nowhere else.
+    //
+    // The mistake both share is spending a third dimension on a function of two.
+    // A heightfield IS a function of world X and Z; voxelising it stores
+    // "solid, all the way down" one voxel at a time. So terrain now composites
+    // onto a 2D G-buffer -- an R32F height and an R8G8 cover/material, see
+    // compute::svo::TerrainCanvas -- and a macro-chunk is PROMOTED to real
+    // voxels only where something genuinely non-heightfield lives in it: a cave,
+    // an overhang, an arch. A pure heightfield costs zero pages.
+    //
+    // WHAT THIS COMPONENT IS, THEN
+    //
+    // One layer in a sorted compositing stack. It carries where it reaches
+    // (the footprint AABB), what it is (a texture URI, an amplitude, a base
+    // height), where it sits in the stack (layerOrder) and how it merges with
+    // what is beneath (blendOp).
+    //
+    // The transform is deliberately NOT consulted. Rotating a heightfield out of
+    // the XZ plane stops it being one; the footprint and baseHeight place it.
+    // ------------------------------------------------------------------------
+
+    // ------------------------------------------------------------------------
+    // HOW A TERRAIN LAYER MERGES INTO THE ONE BENEATH IT.
+    //
+    // Lives here rather than beside the compositor for the same reason
+    // VoxelRenderMode and TextureChannel do: it is an AUTHORED value that ends
+    // up in a .scene file, and engine_core -- which owns the serialiser -- sits
+    // below the compute layer and may not name a type from it. The kernel-side
+    // numbering in src/kernels/terrain_canvas.cu is pinned to this one by
+    // static_assert in compute/svo/canvasContracts.h.
+    //
+    // ALL FOUR EVALUATE THE SAME FIELD and differ only in the merge:
+    //
+    //     layerH = baseHeight + amplitude * sample(u, v)
+    //
+    // so an author who wants a pure additive delta sets baseHeight to 0, and one
+    // who wants an absolute surface sets it to where the surface sits. Making
+    // the ops differ in the merge alone is what lets the stack be REORDERED
+    // without every layer's authored numbers meaning something different
+    // afterwards -- which matters, because layerOrder is an integer a user drags
+    // around in the inspector.
+    //
+    // The numbering is written into the .scene file. Do not renumber it; append.
+    // ------------------------------------------------------------------------
+    enum class TerrainBlendOp : uint32_t {
+        /// h += layerH. The bottom of a stack over a canvas cleared to its
+        /// floor, and the natural op for detail stacked on a base.
+        Add = 0,
+
+        /// h -= layerH. Carves valleys, riverbeds and quarries. Drive the result
+        /// below the world floor and the texel becomes a HOLE -- which is the 2D
+        /// half of how a cave mouth is punched through the canvas before the 3D
+        /// promotion takes over inside it.
+        Sub = 1,
+
+        /// h = max(h, layerH), smoothed by blendRadius. Plateaus and mesas: the
+        /// layer raises ground below it and leaves higher ground alone.
+        Max = 2,
+
+        /// h = min(h, layerH), smoothed by blendRadius. Ceilings and cuts.
+        Min = 3,
+
+        Count
+    };
+
+    inline constexpr const char* kTerrainBlendOpNames[] = { "Add", "Subtract", "Max", "Min" };
+    static_assert(std::size(kTerrainBlendOpNames) == static_cast<size_t>(TerrainBlendOp::Count),
+                  "kTerrainBlendOpNames is out of step with TerrainBlendOp");
+
+    /// Clamps an authored or hand-edited index into the enum, exactly as
+    /// toTextureChannel() and toVoxelRenderMode() do, and for the same reason:
+    /// a .scene file is user-editable text and a 7 has to land somewhere
+    /// defined. This one reaches a switch in a kernel, where "somewhere defined"
+    /// is not something to leave to chance.
+    inline constexpr TerrainBlendOp toTerrainBlendOp(uint32_t index) {
+        return (index < static_cast<uint32_t>(TerrainBlendOp::Count))
+             ? static_cast<TerrainBlendOp>(index)
+             : TerrainBlendOp::Add;
+    }
+
+    struct VoxelHeightmapComponent {
+        /// The height texture, by URI, resolved through AssetManager exactly as
+        /// MeshAssetComponent's mesh is. Empty means the component contributes
+        /// nothing -- it is authored but not yet pointed at anything.
+        std::string heightmapUri;
+
+        /// Texture dimensions. Needed by the loader before the file is read, so
+        /// they are authored rather than discovered; a raw .r32 heightfield
+        /// carries no header to read them from.
+        uint32_t heightmapWidth  = 4097;
+        uint32_t heightmapHeight = 4097;
+
+        /// Metres of vertical range the texture's full 0..1 sample maps onto.
+        float amplitude = 300.0f;
+
+        /// World Y, in metres, that a sample of 0 sits at. The surface is
+        /// baseHeight + amplitude * sample, so these two together place the
+        /// terrain in the world without reference to the grid's extent -- which
+        /// is what lets the world be resized without moving the ground.
+        float baseHeight = -50.0f;
+
+        /// World-space AABB the stamp is confined to. Voxels outside it are not
+        /// touched, so several heightmaps can tile a world, or one can cover a
+        /// valley floor while the rest of the scene stays empty.
+        DirectX::XMFLOAT3 footprintMin{ -1000.0f,  -50.0f, -1000.0f };
+        DirectX::XMFLOAT3 footprintMax{  1000.0f,  250.0f,  1000.0f };
+
+        /// Smooth-union distance in metres into whatever is already there.
+        /// Defaults to a hard union like the sphere's: terrain that blended into
+        /// every rock sitting on it by default would be surprising.
+        float blendRadius = 0.0f;
+
+        // --- Compositing stack -------------------------------------------
+        //
+        // A heightmap is no longer a thing that is voxelised. It is a LAYER in
+        // a 2D compositing stack painted onto the terrain canvas, and the two
+        // fields below are what make a stack out of a set.
+        //
+        // WHY layerOrder EXISTS AT ALL
+        //
+        // The layers are found by walking an entt registry, and entt's iteration
+        // order is an implementation detail: it changes when a component is
+        // added, when one is removed, and when the pool is compacted. A
+        // destructive stack composited in that order produces terrain that
+        // differs between one run and the next, and -- worse, because it is the
+        // one a user reports -- between a scene and the same scene reloaded.
+        //
+        // So the stack is sorted by (layerOrder, entity UUID) before any
+        // dispatch, and this integer is the authored half of that key. Ties
+        // break on the UUID, which is stable across a save/load and across the
+        // Play/Stop snapshot round trip; the entity handle would not be.
+
+        /// Position in the compositing stack. Lower composites FIRST, so a
+        /// higher number sits on top and can carve into what is underneath.
+        /// Signed so a layer can be pushed below an existing base without
+        /// renumbering everything above it.
+        int32_t layerOrder = 0;
+
+        /// TerrainBlendOp, as its underlying type. Stored as the raw integer
+        /// rather than the enum so the struct stays a POD of plain scalars, and
+        /// clamped through toTerrainBlendOp() on load.
+        uint32_t blendOp = static_cast<uint32_t>(TerrainBlendOp::Add);
+
+        /// Written into the canvas material channel by every texel this layer
+        /// touches. Last writer in STACK order wins, which is well defined
+        /// precisely because the stack is sorted.
+        uint32_t materialId = 0;
+    };
+
+
+    // --- Authoring range for VoxelHeightmapComponent -------------------------
+
+    /// Metres of vertical range. The upper bound is the default world's full
+    /// height; past it the terrain is clipped by the grid rather than shaped by
+    /// the texture.
+    inline constexpr float kHeightmapAmplitudeMin = 0.0f;
+    inline constexpr float kHeightmapAmplitudeMax = 4000.0f;
+
+    /// Smooth-union distance in metres, matching the other two modifiers.
+    inline constexpr float kHeightmapBlendMin = 0.0f;
+    inline constexpr float kHeightmapBlendMax = 8.0f;
 
     // ------------------------------------------------------------------------
     // HOW THE VOXEL SURFACE IS BUILT AND DRAWN.

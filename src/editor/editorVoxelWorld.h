@@ -9,6 +9,9 @@
 #include "compute/cudaManager.h"
 #include "compute/simulationEngine.h"
 #include "compute/svo/rockModifierSystem.h" // ModifierShape, for the applied-state cache
+// BakeRect by value in the applied-layer cache below, so the complete type is
+// needed rather than a forward declaration.
+#include "compute/svo/terrainFootprint.h"
 #include "scene/sceneComponents.h"
 
 #include <DirectXMath.h>
@@ -17,6 +20,7 @@
 #include <entt/entt.hpp>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 
 namespace core     { struct EngineContext; class transform; }
@@ -197,6 +201,48 @@ namespace editor {
         /// Rocks currently stamped into the world. For the status bar.
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
+        /**
+         * @brief Stamps one brush dab where @p dir from @p origin meets the
+         *        ground.
+         *
+         * The whole of the sculpt tool's contract with the voxel world: the
+         * editor hands over a camera ray and a brush, and gets back whether
+         * anything was hit. Raycasting HERE rather than in the panel is what
+         * keeps the UI layer free of the canvas, CUDA and the world config --
+         * the panel knows a mouse position and a radius, and nothing else.
+         *
+         * @param strength Metres added at the centre. Negative digs.
+         * @return False when the ray missed the ground, which is the normal
+         *         result of brushing against the sky and not an error.
+         */
+        bool sculptAlongRay(const DirectX::XMFLOAT3& origin,
+                            const DirectX::XMFLOAT3& dir,
+                            float radius, float strength);
+
+        /// True when there is a canvas to sculpt. What the tool button greys
+        /// itself out on.
+        bool canSculpt() const;
+
+        /**
+         * @brief Reads the sculpt layer out of VRAM into @p registry's context,
+         *        ready for the serialiser.
+         *
+         * EditorApp installs this as EditorScene's pre-save hook. It is a
+         * device-to-host copy of the touched rect and is deliberately NOT done
+         * per frame: a long sculpting session's extent can be tens of megabytes,
+         * and paying that continuously to be ready for a save that may never
+         * come is the wrong trade.
+         */
+        void captureSculptInto(entt::registry& registry);
+
+    private:
+        /// Pushes a freshly loaded scene's serialised strokes into the live
+        /// canvas, once. Driven from update(); see the .cpp for why it needs no
+        /// load hook of its own.
+        void replaySculptFrom(entt::registry& registry);
+
+    public:
+
     private:
         /// True when the open settings name a heightmap. False is the default
         /// and means a pristine, all-air world.
@@ -230,6 +276,53 @@ namespace editor {
         /// Rebuilds SvoWorldConfig from `settings`. The one place the authored
         /// metres-and-chunks become the compute layer's world description.
         compute::svo::SvoWorldConfig makeWorldConfig() const;
+
+        // ----------------------------------------------------------------------
+        // THE 2.5D TERRAIN CANVAS
+        // ----------------------------------------------------------------------
+
+        /**
+         * @brief Brings the global canvas up if it is not already, and reports
+         *        whether one is available to composite into.
+         *
+         * Idempotent and cheap once it has succeeded, because it is also the
+         * RECOVERY path: SimulationEngine::reconfigureVoxelWorld() destroys and
+         * re-creates the SvoManager in place on any grid change, and the canvas
+         * goes with it. Something has to notice that and rebuild, and a flag set
+         * once at boot would not -- it would leave the world after a resize
+         * drawing nothing, with no error anywhere to explain it.
+         */
+        bool ensureGlobalCanvas();
+
+        /**
+         * @brief Reconciles the canvas layer stack with the
+         *        VoxelHeightmapComponents in `registry`.
+         *
+         * The terrain counterpart of syncRocks(), and deliberately the same
+         * shape: compare against what was last COMPOSITED rather than against
+         * last frame's registry, dispatch only what changed, and bound the
+         * dispatch by the union of the old and new footprints so dragging one
+         * hill does not cost an 8192^2 launch.
+         *
+         * Layer resolution is asynchronous. A component whose texture is still
+         * loading resolves to a null handle and contributes a flat plane; the
+         * transition to resolved is itself a change this notices, so the layer
+         * appears when the asset lands without anything having to poll.
+         */
+        void syncTerrainLayers(entt::registry& registry);
+
+        /**
+         * @brief Resolves a layer's URI to a CUDA texture, loading it if this is
+         *        the first component to ask for it.
+         *
+         * Returns 0 while the load is in flight or after it has failed -- both
+         * of which are states the caller composites through rather than around.
+         */
+        CUtexObject resolveLayerTexture(const core::VoxelHeightmapComponent& layer);
+
+        /// Releases every imported layer texture. Called at teardown and
+        /// whenever the world is reconfigured under the cache.
+        void releaseLayerTextures();
 
         /// Reconciles the density field with the rock entities in `registry`:
         /// dispatches the ones whose transform or parameters changed, and
@@ -279,6 +372,7 @@ namespace editor {
 
             core::VoxelRockComponent   rock;
             core::VoxelSphereComponent sphere;
+            core::VoxelCaveComponent   cave;
 
             DirectX::XMFLOAT3 position{};
             DirectX::XMFLOAT3 rotation{};
@@ -289,8 +383,60 @@ namespace editor {
             bool seen = false;
         };
 
+        // ----------------------------------------------------------------------
+        // TERRAIN LAYER STATE
+        // ----------------------------------------------------------------------
+
+        /**
+         * @brief One heightmap texture, imported once and shared by every layer
+         *        naming it.
+         *
+         * KEYED BY URI, NOT BY ENTITY, because two layers pointing at the same
+         * file are the normal way to tile a world -- and importing a 65 MB
+         * heightfield once per entity would spend VRAM linearly in a count the
+         * user thinks is free.
+         */
+        struct ResolvedHeightmap {
+            std::shared_ptr<core::AssetHandle> handle;
+
+            CUexternalMemory extMem   = nullptr;
+            CUmipmappedArray mipArray = nullptr;
+            CUtexObject      tex      = 0;
+            CUsurfObject     surface  = 0;
+
+            /// The load or the import failed. Sticky, so a missing file is
+            /// complained about once rather than retried every frame forever.
+            bool failed = false;
+
+            /// Swept the same way `placed` is: what no live component named
+            /// this frame is released.
+            bool seen = false;
+        };
+        std::unordered_map<std::string, ResolvedHeightmap> layerTextures;
+
+        /**
+         * @brief The authored state of one terrain layer as it was last
+         *        composited into the canvas.
+         *
+         * Holds the RECT as well as the parameters, and that is the part worth
+         * keeping: when a layer moves or is deleted, the canvas has to be
+         * rebuilt over where it USED to be as well as where it is now, and by
+         * then the component no longer says where that was.
+         */
+        struct AppliedTerrainLayer {
+            core::VoxelHeightmapComponent authored;
+            CUtexObject                   tex = 0;
+            compute::svo::BakeRect        rect;
+            bool                          seen = false;
+        };
+        std::unordered_map<uint64_t, AppliedTerrainLayer> appliedLayers;
+
         core::EngineContext* ctx = nullptr;
         core::AssetManager*  assets = nullptr;
+
+        /// Held past initializeRenderer() because the canvas has to be rebuilt
+        /// after a grid change, and that happens long after boot.
+        renderer::renderTargetManager* targets = nullptr;
 
         /// The authored description of the world. Defaults are an empty grid
         /// with no terrain, which is what the editor now boots into.

@@ -61,7 +61,7 @@ struct alignas(16) SphereGpuParams {
     float lipschitz;
     float bandMetres;
 
-    uint32_t _pad;
+    uint32_t blendMode;
 };
 
 // ---------------------------------------------------------------------------
@@ -115,13 +115,22 @@ extern "C" __global__ void sphere_apply_kernel(
     const float wx = worldMinX + (float)gx * voxelSize;
     const float wz = worldMinZ + (float)gz * voxelSize;
 
-    // Outside this local radius the sphere's density quantises to 0 and the
-    // union is a no-op, so the whole voxel can be skipped. Unlike the rock's
-    // equivalent there is no noise term to be conservative about: the surface is
-    // at exactly `radius`, and the band converted back into local units is the
-    // only slack needed.
-    const float skipRadius = params.radius + (params.bandMetres / fmaxf(params.lipschitz, 1e-6f));
+    // Outside this local radius the sphere's contribution is the identity, so
+    // the whole voxel can be skipped. Unlike the rock's equivalent there is no
+    // noise term to be conservative about: the surface is at exactly `radius`,
+    // and the reach converted back into local units is the only slack needed.
+    //
+    // THE REACH IS OPERATOR-DEPENDENT. A smooth blend keeps pulling the surface
+    // for `blendRadius` past the band, so the cutoff has to include it or the
+    // fillet is truncated exactly where it was widest. See densityCsgReach().
+    const float reach = densityCsgReach(params.blendMode, params.bandMetres, params.blendRadius);
+    const float skipRadius = params.radius + (reach / fmaxf(params.lipschitz, 1e-6f));
     const float skipRadiusSq = skipRadius * skipRadius;
+
+    // ...and INTERSECTION has no reach at all: it is min(current, air) far from
+    // the shape, which is the operation, not an optimisation to skip. A voxel
+    // the sphere does not contain must be cleared, so every voxel is visited.
+    const bool visitAll = densityCsgVisitsWholeChunk(params.blendMode);
 
     const float* m = params.worldToLocal;
 
@@ -140,7 +149,7 @@ extern "C" __global__ void sphere_apply_kernel(
         const float oz = pz - params.centreZ;
 
         const float lenSq = ox * ox + oy * oy + oz * oz;
-        if (lenSq > skipRadiusSq) continue; // cheap reject, no sqrt
+        if (!visitAll && lenSq > skipRadiusSq) continue; // cheap reject, no sqrt
 
         // The entire shape, in one line. sqrtf rather than a fast reciprocal
         // approximation: __frsqrt_rn and friends carry a couple of ULP of error,
@@ -149,9 +158,10 @@ extern "C" __global__ void sphere_apply_kernel(
         const float dLocal = sqrtf(lenSq) - params.radius;
         const float dWorld = dLocal * params.lipschitz;
 
-        if (dWorld > params.bandMetres) continue; // outside the band: density 0
+        if (!visitAll && dWorld > reach) continue; // beyond reach: the identity
 
         uint8_t* addr = chunkBase + ly * (lodDim * lodDim) + lz * lodDim + lx;
-        densityAtomicBlendU8(addr, dWorld, params.blendRadius, params.bandMetres);
+        densityAtomicCsgU8(addr, dWorld, params.blendMode,
+                           params.blendRadius, params.bandMetres);
     }
 }

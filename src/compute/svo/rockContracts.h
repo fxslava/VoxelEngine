@@ -11,9 +11,36 @@
 
 #pragma once
 
+#include "scene/sceneComponents.h"
+
 #include <cstdint>
 
 namespace compute::svo {
+
+    // ========================================================================
+    // The CSG operator numbering, pinned across the language boundary.
+    //
+    // core::VoxelBlendMode is the authored enum and ends up in a .scene file;
+    // CSG_* in src/kernels/density_csg.cuh is what the kernels switch on. The
+    // two are separate declarations because a .cu cannot include a C++ header,
+    // so nothing but these asserts stops them drifting -- and drift here is
+    // silent: renumbering the enum alone turns every Subtract into an Intersect,
+    // which does not crash, does not fail to mesh, and deletes the world.
+    //
+    // Kept beside the struct contracts rather than in a header of its own for
+    // the same reason those live here: one place to look when a kernel and its
+    // host side disagree.
+    // ========================================================================
+    static_assert(static_cast<uint32_t>(core::VoxelBlendMode::Union) == 0u,
+                  "CSG_UNION drift - see src/kernels/density_csg.cuh");
+    static_assert(static_cast<uint32_t>(core::VoxelBlendMode::Subtract) == 1u,
+                  "CSG_SUBTRACT drift - see src/kernels/density_csg.cuh");
+    static_assert(static_cast<uint32_t>(core::VoxelBlendMode::Intersect) == 2u,
+                  "CSG_INTERSECT drift - see src/kernels/density_csg.cuh");
+    static_assert(static_cast<uint32_t>(core::VoxelBlendMode::SmoothUnion) == 3u,
+                  "CSG_SMOOTH_UNION drift - see src/kernels/density_csg.cuh");
+    static_assert(static_cast<uint32_t>(core::VoxelBlendMode::SmoothSubtract) == 4u,
+                  "CSG_SMOOTH_SUBTRACT drift - see src/kernels/density_csg.cuh");
 
     /**
      * @brief One chunk the rock kernel should visit.
@@ -59,7 +86,13 @@ namespace compute::svo {
 
         uint32_t octaves;
         uint32_t seed;
-        uint32_t _pad[3];
+
+        /// core::VoxelBlendMode as its underlying type -- which CSG operator
+        /// composites this shape into the field already in the chunk. Takes one
+        /// of the three padding words, so the struct size is unchanged.
+        uint32_t blendMode;
+
+        uint32_t _pad[2];
     };
     static_assert(sizeof(RockGpuParams) == 96,
                   "RockGpuParams layout mismatch - must match rock.cu byte for byte");

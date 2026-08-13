@@ -2,6 +2,8 @@
 
 #include "assets/assetManager.h"
 #include "compute/svo/svoManager.h"
+#include "compute/svo/terrainCanvas.h"
+#include "compute/svo/terrainFootprint.h"
 #include "compute/svo/voxelRenderManager.h"
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/voxelizer.h"
@@ -92,14 +94,50 @@ namespace {
             && a.warpStrength   == b.warpStrength
             && a.octaves        == b.octaves
             && a.seed           == b.seed
-            && a.blendRadius    == b.blendRadius;
+            && a.blendRadius    == b.blendRadius
+            && a.blendMode      == b.blendMode
+            && a.layerOrder     == b.layerOrder;
     }
 
     /// Exact, for the same reason sameRock() is.
     bool sameSphere(const core::VoxelSphereComponent& a, const core::VoxelSphereComponent& b) {
         return a.radius      == b.radius
             && a.blendRadius == b.blendRadius
+            && a.blendMode   == b.blendMode
+            && a.layerOrder  == b.layerOrder
             && sameFloat3(a.centreOffset, b.centreOffset);
+    }
+
+    /// Exact, for the same reason. A cave's fields match the sphere's but the
+    /// comparison is its own function rather than a shared one taking two
+    /// radii -- the two components reach opposite CSG operators, and a shared
+    /// comparator is the first step towards a shared dispatch.
+    bool sameCave(const core::VoxelCaveComponent& a, const core::VoxelCaveComponent& b) {
+        return a.radius      == b.radius
+            && a.blendRadius == b.blendRadius
+            && a.blendMode   == b.blendMode
+            && a.layerOrder  == b.layerOrder
+            && sameFloat3(a.centreOffset, b.centreOffset);
+    }
+
+    /// Exact, for the same reason the two above are -- and EVERY authored field
+    /// is compared, including the two that only affect ordering. layerOrder
+    /// changes nothing about this layer's own contribution but changes when it
+    /// is composited relative to the ones it carves into, so a stack whose
+    /// orders were edited without any footprint moving still has to be replayed.
+    bool sameHeightmapLayer(const core::VoxelHeightmapComponent& a,
+                            const core::VoxelHeightmapComponent& b) {
+        return a.heightmapUri    == b.heightmapUri
+            && a.heightmapWidth  == b.heightmapWidth
+            && a.heightmapHeight == b.heightmapHeight
+            && a.amplitude       == b.amplitude
+            && a.baseHeight      == b.baseHeight
+            && a.blendRadius     == b.blendRadius
+            && a.layerOrder      == b.layerOrder
+            && a.blendOp         == b.blendOp
+            && a.materialId      == b.materialId
+            && sameFloat3(a.footprintMin, b.footprintMin)
+            && sameFloat3(a.footprintMax, b.footprintMax);
     }
 }
 
@@ -179,6 +217,10 @@ namespace editor {
                                               HANDLE simFenceSharedHandle) {
         if (!available) return false;
 
+        // Held for the session. The canvas has to be rebuilt after every grid
+        // change and those happen long after boot -- see ensureGlobalCanvas().
+        targets = rtManager;
+
         if (!simEngine.initializeSvoRenderer(device, rtManager)) {
             LOG_ERROR("[Editor] The voxel renderer's DX12 half failed to initialise; "
                       "editing still works but the viewport will not show the voxels.");
@@ -199,6 +241,16 @@ namespace editor {
         // asked for rather than a frame of the default one.
         if (compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer()) {
             renderer->setRenderMode(settings.renderMode, cuda.getMainStream());
+        }
+
+        // THE GROUND. Brought up here, before the first frame, so the editor
+        // opens onto a world with a floor in it rather than onto empty space
+        // that acquires one a frame later. A failure is reported and stepped
+        // over like every other failure in this file: the 3D path still works,
+        // the world simply has no 2.5D fallback under it.
+        if (!ensureGlobalCanvas()) {
+            LOG_WARN("[Editor] The global terrain canvas could not be created; the world will "
+                     "show only what is promoted to 3D voxels.");
         }
 
         // NOTHING IS LOADED HERE.
@@ -376,13 +428,14 @@ namespace editor {
         if (heightmapMipArray) { cuMipmappedArrayDestroy(heightmapMipArray);  heightmapMipArray = nullptr; }
         if (heightmapExtMem)   { cuDestroyExternalMemory(heightmapExtMem);    heightmapExtMem   = nullptr; }
 
-        // The SVO holds the same texture object as the world's fallback surface
-        // and the tile pass samples it every frame. Clearing it here rather than
-        // letting it dangle is the difference between an empty world and one
-        // that draws a 2.5D landscape out of freed memory.
-        if (compute::svo::SvoManager* svo = simEngine.getSvoManager()) {
-            svo->setGlobalFallback(0, 0, 0, 0.0f);
-        }
+        // NOTHING TO CLEAR ON THE SVO ANY MORE.
+        //
+        // This used to call setGlobalFallback(0, 0, 0, 0) because the imported
+        // heightmap WAS the world's fallback surface, so releasing it here left
+        // the tile pass sampling freed memory. The fallback is now the
+        // TerrainCanvas, which the SvoManager owns outright and which has no
+        // relationship to this texture -- so releasing the legacy terrain must
+        // NOT disturb it. Zeroing the handles here would blank the ground.
 
         terrainReady            = false;
         voxelisationStarted     = false;
@@ -486,6 +539,11 @@ namespace editor {
         placed.clear();
         releaseTerrain();
 
+        // Before SimulationEngine::destroy(): these are CUDA mappings of DX12
+        // textures and tearing them down talks to the driver, which is a thing
+        // to do while the context is still whole.
+        releaseLayerTextures();
+
         simEngine.destroy();
         cuda.destroy();
 
@@ -497,6 +555,19 @@ namespace editor {
         if (!available) return;
 
         updateTerrain();
+
+        // Before the rocks, not after. A rock's restore reads the terrain field
+        // it is being carved out of, so compositing first means an edit made in
+        // the same frame as a terrain change is stamped against the new ground
+        // rather than against last frame's.
+        syncTerrainLayers(registry);
+
+        // And after the layers, because restoring strokes recomposites the whole
+        // canvas -- doing it before syncTerrainLayers() would have this frame's
+        // layer edits composited on top of a canvas that was about to be
+        // rebuilt anyway, which is one wasted full-canvas pass per load.
+        replaySculptFrom(registry);
+
         syncRocks(registry);
     }
 
@@ -584,10 +655,14 @@ namespace editor {
             return;
         }
 
-        if (compute::svo::SvoManager* svo = simEngine.getSvoManager()) {
-            svo->setGlobalFallback(heightmapTex, heightmapSurface,
-                                   heightmapHandle->textureIndex.load(), settings.terrainHeightMetres);
-        }
+        // The fallback is NOT published from here any more. This handed the
+        // imported heightmap to the SvoManager as the world's 2.5D surface,
+        // which is precisely the arrangement the hybrid rework replaced: the
+        // fallback is now the composited TerrainCanvas, and a scene's terrain
+        // reaches it as a VoxelHeightmapComponent layer rather than as this
+        // one privileged texture. Publishing here would overwrite the canvas
+        // handles with a normalised heightfield, and the tile shader -- which
+        // now reads absolute metres -- would draw it at 1/300th of its height.
 
         dispatchVoxelisation(texture->getWidth(), texture->getHeight());
 
@@ -751,6 +826,18 @@ namespace editor {
             },
             [](AppliedRock& a, const core::VoxelSphereComponent& c) { a.sphere = c; });
 
+        // The subtractive one. Through the same cache and the same key space as
+        // the two above, so the sweep below removes a cave without knowing it is
+        // one -- and so swapping a Sphere component for a Cave on the same
+        // entity re-dispatches rather than reading the wrong parameter block.
+        reconcileModifier<core::VoxelCaveComponent>(
+            registry, compute::svo::ModifierShape::Cave,
+            [](const AppliedRock& a, const core::VoxelCaveComponent& c) { return sameCave(a.cave, c); },
+            [this](uint64_t key, const core::VoxelCaveComponent& c, const core::transform& xf) {
+                return simEngine.applyCaveModifier(key, c, xf);
+            },
+            [](AppliedRock& a, const core::VoxelCaveComponent& c) { a.cave = c; });
+
         // Whatever was not seen is an entity that was deleted, or one whose
         // modifier component was removed. Either way its density has to come out
         // of the world -- nothing else will ever mention that key again.
@@ -771,6 +858,357 @@ namespace editor {
 
         simEngine.clearAllRockModifiers();
         placed.clear();
+    }
+
+    // ==========================================================================
+    // THE 2.5D TERRAIN CANVAS
+    //
+    // Terrain is no longer voxelised. A heightfield is a function of world X and
+    // Z, and storing it as voxels spends a whole third dimension representing
+    // "solid, all the way down" -- which is where the page budget went. It is
+    // now composited into a 2D G-buffer (compute::svo::TerrainCanvas) and a
+    // macro-chunk is promoted to real voxels only where something genuinely
+    // non-heightfield lives in it.
+    //
+    // Everything below is the editor's half of that: bringing the canvas up, and
+    // keeping its layer stack in step with the document.
+    // ==========================================================================
+
+    bool EditorVoxelWorld::ensureGlobalCanvas() {
+        if (!available || !rendererReady || !targets) return false;
+
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (!svo) return false;
+
+        // Already up. The common path by an enormous margin -- this is called
+        // once per frame from update().
+        if (svo->getTerrainCanvas()) return true;
+
+        // Not a flag, because the canvas can go away underneath us: a grid
+        // change routes through SimulationEngine::reconfigureVoxelWorld(), which
+        // destroys and rebuilds the SvoManager IN PLACE to preserve the address
+        // three other systems hold -- and the canvas is owned by the object
+        // whose contents were just replaced. Asking the SvoManager whether it
+        // has one, every frame, is what makes the recovery automatic instead of
+        // something applyWorldSettings() has to remember to trigger.
+        if (!svo->initGlobalCanvas(targets, compute::svo::kDefaultCanvasResolution)) {
+            return false;
+        }
+
+        // Every layer in the document now describes a composite into a canvas
+        // that no longer holds it. Dropping the cache is what makes the next
+        // sync replay the whole stack, exactly as dropping `placed` replays
+        // every rock.
+        appliedLayers.clear();
+        return true;
+    }
+
+    bool EditorVoxelWorld::canSculpt() const {
+        if (!available) return false;
+        const compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (!svo) return false;
+
+        const compute::svo::TerrainCanvas* canvas = svo->getTerrainCanvas();
+        return canvas && canvas->isReady();
+    }
+
+    bool EditorVoxelWorld::sculptAlongRay(const DirectX::XMFLOAT3& origin,
+                                          const DirectX::XMFLOAT3& dir,
+                                          float radius, float strength) {
+        if (!available) return false;
+
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        compute::svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
+        if (!canvas || !canvas->isReady()) return false;
+
+        DirectX::XMFLOAT3 hit{};
+        if (!canvas->raycast(origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, &hit)) {
+            return false;   // brushed against the sky
+        }
+
+        // The dab goes into the PERSISTENT SCULPT LAYER, not onto the canvas.
+        // TerrainCanvas::sculpt() accumulates the delta and then recomposites the
+        // brush rect from the layer stack with the sculpt layer applied last, so
+        // the stroke rides on top of the procedural result and survives the next
+        // recomposite of it. See PersistentSculptLayer.
+        return canvas->sculpt(hit.x, hit.z, radius, strength, cuda.getMainStream());
+    }
+
+    void EditorVoxelWorld::captureSculptInto(entt::registry& registry) {
+        if (!available) return;
+
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        compute::svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
+        if (!canvas) return;
+
+        core::SculptLayerData data;
+        if (!canvas->captureSculpt(data)) {
+            // Nothing sculpted. An EMPTY block is still stored rather than the
+            // key simply being left alone: the context survives a registry
+            // clear, so a stale block from a previously loaded scene would
+            // otherwise be written into this file as if it were this scene's.
+            registry.ctx().insert_or_assign(core::SculptLayerData{});
+            return;
+        }
+
+        registry.ctx().insert_or_assign(std::move(data));
+    }
+
+    // ==========================================================================
+    // REPLAYING SERIALISED STROKES
+    //
+    // Driven from update() rather than from a load hook, and the `replayed` flag
+    // is what makes that work: loading a scene rebuilds the registry context, so
+    // a freshly parsed block arrives with the flag false and the next frame
+    // pushes it into the canvas. Nothing has to know when a load happened.
+    //
+    // The flag also handles the case the canvas is not up yet. A scene can be
+    // loaded before initializeRenderer() has run, so this may find no canvas for
+    // several frames; it simply leaves the block unreplayed and tries again.
+    // ==========================================================================
+    void EditorVoxelWorld::replaySculptFrom(entt::registry& registry) {
+        core::SculptLayerData* data = registry.ctx().find<core::SculptLayerData>();
+        if (!data || data->replayed) return;
+
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        compute::svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
+        if (!canvas || !canvas->isReady()) return;   // no canvas yet; try next frame
+
+        // Marked BEFORE the call, not after. restoreSculpt() legitimately
+        // returns false for a resolution mismatch or a malformed block, and
+        // retrying that every frame would log the same complaint at the frame
+        // rate for as long as the scene is open. One attempt per load is the
+        // right number.
+        data->replayed = true;
+
+        canvas->restoreSculpt(*data, cuda.getMainStream());
+    }
+
+    CUtexObject EditorVoxelWorld::resolveLayerTexture(const core::VoxelHeightmapComponent& layer) {
+        // A layer with no URI is authored but not yet pointed at anything. It
+        // composites as a flat plane rather than as nothing, which is what lets
+        // a user add the component and then find the file.
+        if (layer.heightmapUri.empty() || !assets || !rendererReady) return 0;
+
+        ResolvedHeightmap& entry = layerTextures[layer.heightmapUri];
+        entry.seen = true;
+
+        if (entry.tex)    return entry.tex;
+        if (entry.failed) return 0;
+
+        if (!entry.handle) {
+            entry.handle = assets->loadHeightmapAsync(layer.heightmapUri,
+                                                      layer.heightmapWidth,
+                                                      layer.heightmapHeight);
+            if (!entry.handle) {
+                entry.failed = true;
+                LOG_ERROR("[Editor] Terrain layer '{}' could not be requested; it composites "
+                          "as a flat plane.", layer.heightmapUri);
+                return 0;
+            }
+        }
+
+        if (entry.handle->state == core::AssetState::Failed) {
+            LOG_ERROR("[Editor] Terrain layer '{}' failed to load; it composites as a flat plane.",
+                      layer.heightmapUri);
+            entry.failed = true;
+            entry.handle.reset();
+            return 0;
+        }
+
+        if (entry.handle->state != core::AssetState::Ready) return 0;   // still streaming
+
+        rhi::gpuTexture* texture = entry.handle->texture.get();
+        if (!texture) {
+            LOG_ERROR("[Editor] Terrain layer '{}' reported Ready with no texture.",
+                      layer.heightmapUri);
+            entry.failed = true;
+            entry.handle.reset();
+            return 0;
+        }
+
+        // NO EXPLICIT BARRIER HERE, and that is not an oversight. AssetManager
+        // does not publish AssetState::Ready until its upload has been submitted
+        // and the copy queue drained, so the texture is already in a shader-read
+        // state by the time this line can run; the CUDA import maps the
+        // allocation rather than reading it through the graphics pipeline, and
+        // the first kernel to sample it is ordered behind the same stream the
+        // canvas composites on. This is the identical contract updateTerrain()
+        // has always relied on for the legacy heightmap import.
+        const bool imported = cuda.importDx12TextureAndSurface(
+            texture->getSharedHandle(),
+            texture->getAllocationSize(),
+            texture->getWidth(),
+            texture->getHeight(),
+            texture->getMipLevels(),
+            texture->getFormat(),
+            &entry.extMem,
+            &entry.mipArray,
+            &entry.tex,
+            &entry.surface);
+
+        if (!imported) {
+            LOG_ERROR("[Editor] CUDA import of terrain layer '{}' failed; it composites as a "
+                      "flat plane.", layer.heightmapUri);
+            entry.failed = true;
+            entry.handle.reset();
+            entry.tex = 0;
+            return 0;
+        }
+
+        LOG_INFO("[Editor] Terrain layer '{}' resolved ({}x{}).",
+                 layer.heightmapUri, texture->getWidth(), texture->getHeight());
+        return entry.tex;
+    }
+
+    void EditorVoxelWorld::releaseLayerTextures() {
+        for (auto& [uri, entry] : layerTextures) {
+            // Views before the external memory that owns their mapping, exactly
+            // as releaseTerrain() does.
+            if (entry.tex)      { cuTexObjectDestroy(entry.tex);            entry.tex      = 0; }
+            if (entry.surface)  { cuSurfObjectDestroy(entry.surface);       entry.surface  = 0; }
+            if (entry.mipArray) { cuMipmappedArrayDestroy(entry.mipArray);  entry.mipArray = nullptr; }
+            if (entry.extMem)   { cuDestroyExternalMemory(entry.extMem);    entry.extMem   = nullptr; }
+            entry.handle.reset();
+        }
+        layerTextures.clear();
+        appliedLayers.clear();
+    }
+
+    // ==========================================================================
+    // LAYER RECONCILIATION
+    //
+    // Same shape as syncRocks(), and for the same reasons -- compare against
+    // what was last written into the WORLD rather than against last frame's
+    // registry, and never cache a dispatch that was refused.
+    //
+    // THE DIRTY RECT IS THE UNION OF OLD AND NEW.
+    //
+    // Compositing is destructive over the rect it runs on: the only way to take
+    // a layer back out of a stack with no per-layer storage is to clear the rect
+    // and replay everything into it. So a layer that MOVED has dirtied two
+    // places -- where it is now, and where it no longer is -- and rebuilding
+    // only the former leaves a copy of the hill stamped at the old position,
+    // with nothing in the document that mentions it. Same for a layer that was
+    // deleted, which is why the sweep below unions before it erases.
+    // ==========================================================================
+    void EditorVoxelWorld::syncTerrainLayers(entt::registry& registry) {
+        if (!ensureGlobalCanvas()) return;
+
+        compute::svo::SvoManager*   svo    = simEngine.getSvoManager();
+        compute::svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
+        if (!canvas) return;
+
+        const compute::svo::SvoWorldConfig config = svo->getWorldConfig();
+        const uint32_t canvasRes = canvas->resolution();
+
+        for (auto& [uri, entry] : layerTextures)  entry.seen = false;
+        for (auto& [key, applied] : appliedLayers) applied.seen = false;
+
+        std::vector<compute::svo::TerrainLayer> stack;
+        compute::svo::BakeRect dirty;   // empty is the identity for unionWith()
+        bool changed = false;
+
+        auto view = registry.view<core::VoxelHeightmapComponent, core::UUIDComponent>();
+        for (const entt::entity entity : view) {
+            const auto&    component = view.get<core::VoxelHeightmapComponent>(entity);
+            const uint64_t key       = view.get<core::UUIDComponent>(entity).value;
+
+            const CUtexObject tex = resolveLayerTexture(component);
+            const compute::svo::BakeRect rect =
+                compute::svo::collectHeightmapBakeRect(config, canvasRes, component);
+
+            compute::svo::TerrainLayer layer;
+            layer.stableId   = key;
+            layer.layerOrder = component.layerOrder;
+            layer.tex        = tex;
+            layer.rect       = rect;
+
+            layer.params.minX        = component.footprintMin.x;
+            layer.params.minZ        = component.footprintMin.z;
+            layer.params.maxX        = component.footprintMax.x;
+            layer.params.maxZ        = component.footprintMax.z;
+            layer.params.amplitude   = component.amplitude;
+            layer.params.baseHeight  = component.baseHeight;
+            layer.params.blendRadius = component.blendRadius;
+            layer.params.blendOp     = component.blendOp;
+            layer.params.hasTexture  = (tex != 0) ? 1u : 0u;
+            layer.params.materialId  = component.materialId;
+
+            stack.push_back(layer);
+
+            auto it = appliedLayers.find(key);
+            const bool isNew = (it == appliedLayers.end());
+
+            // The texture handle is compared as well as the parameters, because
+            // resolving is ASYNCHRONOUS: a layer composites as a flat plane
+            // while its file streams in, and the arrival of the texture changes
+            // nothing a user typed. Without this test the layer would stay flat
+            // until something else happened to dirty it.
+            const bool layerChanged = isNew
+                                   || it->second.tex != tex
+                                   || !sameHeightmapLayer(it->second.authored, component);
+
+            if (layerChanged) {
+                if (!isNew) dirty.unionWith(it->second.rect);   // where it was
+                dirty.unionWith(rect);                          // where it is
+                changed = true;
+            }
+
+            AppliedTerrainLayer& applied = appliedLayers[key];
+            applied.authored = component;
+            applied.tex      = tex;
+            applied.rect     = rect;
+            applied.seen     = true;
+        }
+
+        // Deleted layers, and layers whose component was removed. Their ground
+        // has to be rebuilt without them; nothing else will ever name that key.
+        for (auto it = appliedLayers.begin(); it != appliedLayers.end(); ) {
+            if (it->second.seen) { ++it; continue; }
+            dirty.unionWith(it->second.rect);
+            changed = true;
+            it = appliedLayers.erase(it);
+        }
+
+        // Heightmaps no live layer names any more. Released here rather than
+        // left resident because these are the largest single textures the editor
+        // imports, and a user retyping a URI would otherwise accumulate every
+        // spelling of it in VRAM for the session.
+        for (auto it = layerTextures.begin(); it != layerTextures.end(); ) {
+            if (it->second.seen) { ++it; continue; }
+
+            ResolvedHeightmap& entry = it->second;
+            if (entry.tex)      cuTexObjectDestroy(entry.tex);
+            if (entry.surface)  cuSurfObjectDestroy(entry.surface);
+            if (entry.mipArray) cuMipmappedArrayDestroy(entry.mipArray);
+            if (entry.extMem)   cuDestroyExternalMemory(entry.extMem);
+            it = layerTextures.erase(it);
+        }
+
+        if (!changed) return;
+
+        // SORTED INSIDE setLayers(), not here. The stack was built by walking an
+        // entt view and that order is an implementation detail which changes as
+        // components are added and removed; TerrainCanvas sorts by
+        // (layerOrder, stableId) before any dispatch so the determinism is a
+        // property of the system rather than of this call site.
+        canvas->setLayers(std::move(stack));
+
+        // One texel of skirt. The compositor writes exactly the texels a layer
+        // covers, which leaves the canvas correct but its DERIVATIVES wrong on
+        // the boundary -- and the tile shader reconstructs its normal from
+        // neighbouring texels, so the first row outside an un-dilated rect would
+        // light as if the edit had not happened.
+        compute::svo::BakeRect rebuild = dirty;
+        rebuild.dilate(1);
+        rebuild.clipToCanvas(canvasRes);
+
+        canvas->recomposite(rebuild, cuda.getMainStream());
+
+        LOG_TRACE("[Editor] Terrain canvas recomposited over {}x{} texels ({} layer(s)).",
+                  rebuild.width(), rebuild.height(),
+                  static_cast<uint32_t>(canvas->layers().size()));
     }
 
     // ==========================================================================

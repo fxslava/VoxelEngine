@@ -346,6 +346,14 @@ namespace compute::render {
 	    std::vector<uint32_t> m_candidateChunks; // macroIdx
 	    uint64_t m_candidateTableVersion = UINT64_MAX;
 
+	    /// One byte per (cx, cz) column: non-zero where the column has been
+	    /// promoted to 3D voxels AND borders a column that has not. Those are the
+	    /// columns whose 3D surface meets a 2.5D fallback tile, and they are
+	    /// pinned to LOD0 -- see buildChunkRequests(). Rebuilt alongside
+	    /// m_candidateChunks and cached against the same table version, because
+	    /// it is derived from exactly the same scan.
+	    std::vector<uint8_t> m_seamColumns;
+
 	    std::vector<svo::McChunkRequest> m_chunkRequests;
 	    std::vector<svo::McChunkRequest> m_requestScratch;
 	    std::vector<memory::ChunkBudgetRequest> m_budgetRequests;

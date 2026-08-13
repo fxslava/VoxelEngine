@@ -50,7 +50,9 @@ namespace compute::svo {
         /// isosurface. Sets how sharp the quantised surface is.
         float bandMetres;
 
-        uint32_t _pad;
+        /// core::VoxelBlendMode as its underlying type. Replaces the former
+        /// padding word, so the layout is unchanged in size and alignment.
+        uint32_t blendMode;
     };
     static_assert(sizeof(SphereGpuParams) == 80,
                   "SphereGpuParams layout mismatch - must match sphere.cu byte for byte");

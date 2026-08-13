@@ -146,6 +146,14 @@ namespace editor {
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
 
+        // The sculpt layer lives in VRAM, not in the registry, so it has to be
+        // folded into the context just before the scene is serialised. EditorUI
+        // triggers the save and owns neither subsystem; this is the only place
+        // that has both.
+        scene.setPreSaveHook([this](entt::registry& registry) {
+            voxelWorld.captureSculptInto(registry);
+        });
+
         // ----------------------------------------------------------------------
         // WORLD-LEVEL VOXEL COMMANDS
         //
@@ -264,6 +272,58 @@ namespace editor {
             LOG_INFO("[Editor] Placed '{}' at ({:.2f}, {:.2f}, {:.2f}).",
                      request.displayName, position.x, position.y, position.z);
         }
+    }
+
+    // ==========================================================================
+    // THE SCULPT BRUSH
+    //
+    // The panel reported a point on the image; this turns it into a world ray
+    // and lets the canvas find the ground under it.
+    //
+    // WHY THE UNPROJECTION IS HERE. The Viewport panel knows the image rect and
+    // the brush settings; EditorApp knows the camera. Splitting it this way is
+    // what keeps a UI panel from having to include the camera, the voxel world
+    // and CUDA in order to let someone paint a hill -- and it is the same split
+    // the asset drop above uses, for the same reason.
+    // ==========================================================================
+    void EditorApp::processSculptInput() {
+        // Republished every frame: a world can gain or lose its canvas at any
+        // time (a grid change tears it down and rebuilds it), and a tool button
+        // that latched its enabled state at boot would be wrong ever after.
+        editorUI.viewportControls().setSculptAvailable(voxelWorld.canSculpt());
+
+        SculptDabRequest dab;
+        if (!editorUI.viewportControls().consumeSculptDab(dab)) return;
+
+        const DirectX::XMMATRIX view = camera.getViewMatrix();
+        const DirectX::XMMATRIX proj = camera.getProjectionMatrix();
+
+        DirectX::XMVECTOR determinant{};
+        const DirectX::XMMATRIX invViewProj =
+            DirectX::XMMatrixInverse(&determinant, DirectX::XMMatrixMultiply(view, proj));
+
+        // A camera with a degenerate projection -- a zero-sized viewport, most
+        // likely -- has no ray to offer. Silently, because this runs per dab and
+        // the condition resolves itself the moment the panel has a size.
+        if (DirectX::XMVectorGetX(DirectX::XMVectorAbs(determinant)) < 1e-12f) return;
+
+        // z = 0 is the near plane and z = 1 the far one: D3D's NDC depth range,
+        // not OpenGL's [-1, 1]. Using -1 here would put the near point behind
+        // the camera and flip the ray on a reversed-Z projection.
+        const DirectX::XMVECTOR nearPoint = DirectX::XMVector3TransformCoord(
+            DirectX::XMVectorSet(dab.ndcX, dab.ndcY, 0.0f, 1.0f), invViewProj);
+        const DirectX::XMVECTOR farPoint = DirectX::XMVector3TransformCoord(
+            DirectX::XMVectorSet(dab.ndcX, dab.ndcY, 1.0f, 1.0f), invViewProj);
+
+        DirectX::XMFLOAT3 origin{};
+        DirectX::XMFLOAT3 direction{};
+        DirectX::XMStoreFloat3(&origin, nearPoint);
+        DirectX::XMStoreFloat3(&direction, DirectX::XMVectorSubtract(farPoint, nearPoint));
+
+        // Normalisation is TerrainCanvas::raycast()'s job -- it needs a unit
+        // direction to march in metres, and doing it there rather than here
+        // means every future caller gets it right by default.
+        voxelWorld.sculptAlongRay(origin, direction, dab.radius, dab.strength);
     }
 
     // ==========================================================================
@@ -577,6 +637,12 @@ namespace editor {
 
 #ifdef ENGINE_EDITOR
             processAssetRequests();
+
+            // The brush, on the frame the drag was reported. It writes the
+            // canvas and recomposites synchronously, so the viewport drawn next
+            // shows the stroke the user is still making -- which is the whole
+            // difference between a sculpt tool and a form.
+            processSculptInput();
 
             // After processAssetRequests(), so a Delete pressed on the same
             // frame an asset was dropped acts on the drop rather than on

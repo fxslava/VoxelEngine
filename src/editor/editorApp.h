@@ -90,6 +90,11 @@ namespace editor {
         /// meaning in a build with no panels to raise the requests.
         void processAssetRequests();
 
+        /// Turns the Viewport panel's dab request into a world-space ray and
+        /// hands it to the terrain canvas. Lives here rather than in the panel
+        /// because unprojecting needs the camera, and the camera is EditorApp's.
+        void processSculptInput();
+
         /// Drains the shortcuts EditorUI latched but does not own: the history,
         /// because it lives here; the selection edits, because they are scene
         /// edits; and framing, because the camera is here. See routeShortcuts()

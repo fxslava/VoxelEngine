@@ -28,7 +28,9 @@ namespace renderer {
                 desc.allowUAV,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_FLAG_NONE,
-                &clearVal
+                &clearVal,
+                desc.mipLevels,
+                desc.shared
             );
         } else {
             newPt.texture->createDepthWithViews(

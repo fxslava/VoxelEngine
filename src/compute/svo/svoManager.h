@@ -26,6 +26,13 @@ namespace compute::svo {
 
     class MeshBuilder;
 
+    // Forward-declared rather than included: terrainCanvas.h needs
+    // SvoWorldConfig from this header, so including it here would close a
+    // cycle. The unique_ptr member below is why ~SvoManager() has to stay
+    // out-of-line in the .cpp -- an implicit destructor here could not see the
+    // complete type.
+    class TerrainCanvas;
+
     /** @brief Represents an empty voxel space (Air). */
     static constexpr uint32_t SVO_PAGE_EMPTY    = 0xFFFFFFFF; 
     /** @brief Represents a fully solid voxel space (Underground). */
@@ -116,26 +123,55 @@ namespace compute::svo {
          * @{
          */
 
-        /**
-		 * @brief Sets global resources for the landscape.
-		 * @param texObject Texture for reading (filtering, particle collisions).
-		 * @param surfObject Surface for writing (erosion simulation).
-		 * @param srvIdx Index in DX12 for rendering.
-		 * @param heightScale Mountain height scale.
-		 */
-        void setGlobalFallback(CUtexObject texObject, CUsurfObject surfObject, uint32_t srvIdx, float heightScale);
+        // setGlobalFallback() IS GONE, and its absence is load-bearing.
+        //
+        // It let any caller install an arbitrary texture as the world's 2.5D
+        // surface, which is how the imported heightmap used to become the
+        // ground. The fallback is now the TerrainCanvas this class owns and
+        // publishes itself, in ABSOLUTE world metres; a survivor of the old
+        // signature could still overwrite those handles with a normalised
+        // heightfield, and the result -- terrain drawn flat at the world floor,
+        // no error anywhere -- is not a failure mode worth keeping a dead
+        // setter around for. Layers reach the canvas through setLayers().
+
+        /// Metres per unit of the fallback's stored height. ONE, always, since
+        /// the canvas stores absolute metres; kept because the particle and
+        /// erosion paths still multiply by it. See initGlobalCanvas().
 		float getGlobalHeightScale() const { return m_globalHeightScale; }
 
         /**
-         * @brief Initializes the persistent global heightmap canvas.
-         * @param rtManager RenderTargetManager to allocate the DX12 texture.
-         * @param resolution The resolution of the global canvas (e.g., 8192).
-         * @return True if canvas was created and mapped to CUDA successfully.
+         * @brief Brings up the persistent 2D fallback terrain.
+         *
+         * Creates the TerrainCanvas G-buffer, shares it with CUDA, fills it from
+         * whatever layer stack is registered, and publishes its height channel
+         * through the getGlobalHeightmap*() accessors below -- so every existing
+         * consumer of the fallback (the tile renderer, particle collision, the
+         * erosion sim) sees a real canvas instead of the zero handles this used
+         * to leave behind.
+         *
+         * MARKS EVERY COLUMN FALLBACK. That is what makes the canvas visible:
+         * FALLBACK is the page-table state the 2.5D tile path draws from, and a
+         * world whose table is all EMPTY draws nothing however good its canvas
+         * is. Columns are taken back out of that state by promotion, not here.
+         *
+         * @param rtManager Where the DX12 textures come from.
+         * @param resolution Canvas edge in texels; 0 means the default.
+         * @return True if the canvas was created and mapped successfully.
          */
         bool initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution);
 
+        /// The compositing stack behind the fallback. Null until
+        /// initGlobalCanvas() has succeeded.
+        TerrainCanvas* getTerrainCanvas() const { return m_canvas.get(); }
+
         /**
          * @brief Bakes a local heightmap patch into the global terrain canvas.
+         *
+         * BOUNDED BY THE PATCH, not by the canvas. The dispatch used to be
+         * canvasRes^2 whatever was being baked; it is now the patch's own texel
+         * rect, so a 200 m patch costs a 200 m launch rather than 67 million
+         * threads that mostly return immediately.
+         *
          * @param localHeightmap The CUDA texture object of the loaded local heightmap.
          * @param localMin Minimum world coordinates of the local patch.
          * @param localMax Maximum world coordinates of the local patch.
@@ -199,6 +235,19 @@ namespace compute::svo {
         /// Pages handed out and not yet returned. pageCount() is the same figure
         /// counted from the other side; they must agree.
         uint32_t pagesInUse() const;
+
+        /**
+         * @brief Appends every resident macro-chunk to @p out, sorted by macro
+         *        index.
+         *
+         * What a modifier with an unbounded footprint is applied to. A heightmap
+         * covers more chunks than the pool can hold, so "rebuild everything it
+         * touches" is not expressible -- but "rebuild everything it touches that
+         * is REAL" is, and is bounded by the pool. Whatever is not resident is
+         * stamped by VoxelStreamer when it brings the chunk in.
+         *
+         */
+        void collectResidentChunks(std::vector<PageHandle>& out) const;
 
         /**
          * @brief Detaches a page from the grid WITHOUT returning its index to
@@ -358,6 +407,7 @@ namespace compute::svo {
         mutable uint64_t m_tableVersion = 0;
 
         // Global Canvas Resources
+        std::unique_ptr<TerrainCanvas> m_canvas;
         float m_globalHeightScale = 0.0f;
         rhi::gpuTexture* m_globalHeightmap = nullptr;
         CUexternalMemory m_extMemHeightmap = nullptr;

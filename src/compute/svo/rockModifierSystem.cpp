@@ -1,5 +1,6 @@
 #include "compute/svo/rockModifierSystem.h"
 
+#include "compute/svo/terrainCanvas.h"   // restoreBaseField() seeds from it
 #include "core/logger.h"
 
 #include <DirectXMath.h>
@@ -93,6 +94,7 @@ RockGpuParams makeRockGpuParams(const core::VoxelRockComponent& rock,
     if (!(params.lipschitz > 0.0f)) params.lipschitz = 1.0f;
 
     params.bandMetres = kBandVoxels * voxelSize;
+    params.blendMode  = static_cast<uint32_t>(rock.blendMode);
     return params;
 }
 
@@ -140,6 +142,55 @@ SphereGpuParams makeSphereGpuParams(const core::VoxelSphereComponent& sphere,
     if (!(params.lipschitz > 0.0f)) params.lipschitz = 1.0f;
 
     params.bandMetres = kBandVoxels * voxelSize;
+    params.blendMode  = static_cast<uint32_t>(sphere.blendMode);
+    return params;
+}
+
+CaveGpuParams makeCaveGpuParams(const core::VoxelCaveComponent& cave,
+                                const core::transform& xf,
+                                float voxelSize,
+                                bool* outSingular) {
+    if (outSingular) *outSingular = false;
+
+    CaveGpuParams params{};
+
+    const XMMATRIX localToWorld = xf.getMatrix();
+    XMVECTOR determinant{};
+    const XMMATRIX worldToLocal = XMMatrixInverse(&determinant, localToWorld);
+
+    if (XMVectorGetX(XMVectorAbs(determinant)) < 1e-12f) {
+        if (outSingular) *outSingular = true;
+        return params;
+    }
+
+    XMFLOAT4X4 wl;
+    XMStoreFloat4x4(&wl, worldToLocal);
+
+    // Columns, not rows -- see makeRockGpuParams() for why, and for what the
+    // transpose looks like when it is got wrong. On a cave the symptom is worse
+    // than a mis-oriented rock: the void is cut somewhere the promotion set does
+    // not cover, so the chunks that were materialised come back solid and the
+    // ones that were carved were never allocated.
+    params.worldToLocal[0]  = wl._11; params.worldToLocal[1]  = wl._21;
+    params.worldToLocal[2]  = wl._31; params.worldToLocal[3]  = wl._41;
+    params.worldToLocal[4]  = wl._12; params.worldToLocal[5]  = wl._22;
+    params.worldToLocal[6]  = wl._32; params.worldToLocal[7]  = wl._42;
+    params.worldToLocal[8]  = wl._13; params.worldToLocal[9]  = wl._23;
+    params.worldToLocal[10] = wl._33; params.worldToLocal[11] = wl._43;
+
+    params.radius      = std::fabs(cave.radius);
+    params.centreX     = cave.centreOffset.x;
+    params.centreY     = cave.centreOffset.y;
+    params.centreZ     = cave.centreOffset.z;
+    params.blendRadius = cave.blendRadius;
+
+    params.lipschitz = std::min({ std::fabs(xf.scale.x),
+                                  std::fabs(xf.scale.y),
+                                  std::fabs(xf.scale.z) });
+    if (!(params.lipschitz > 0.0f)) params.lipschitz = 1.0f;
+
+    params.bandMetres = kBandVoxels * voxelSize;
+    params.blendMode  = static_cast<uint32_t>(cave.blendMode);
     return params;
 }
 
@@ -156,6 +207,8 @@ bool RockModifierSystem::initialize(CudaManager* cuda, SvoManager* svo, Voxelize
     m_cuda->warmupCache({
         "shaders/rock.ptx|rock_apply_kernel",
         "shaders/sphere.ptx|sphere_apply_kernel",
+        "shaders/cave.ptx|cave_apply_kernel",
+        "shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
         "shaders/voxelize.ptx|voxelize_chunk_kernel",
         "shaders/svo.ptx|generate_brick_mip_kernel"
     });
@@ -174,6 +227,7 @@ void RockModifierSystem::destroy() {
     m_current.clear();
     m_affected.clear();
     m_chunkParams.clear();
+    m_stackOrder.clear();
     m_lastChunkCount = 0;
 }
 
@@ -199,6 +253,26 @@ bool RockModifierSystem::erasePlacement(RockKey key) {
         }
     }
     return false;
+}
+
+bool RockModifierSystem::Placement::reaches(const std::vector<ChunkRef>& list) const {
+    // --- Range placements: containment, no enumeration ----------------------
+    // A promotion set is an inclusive chunk box, so membership is six integer
+    // comparisons and needs nothing read from `chunks`. That matters because
+    // this runs once per placement per rebuilt chunk list -- the inner loop of
+    // every edit in the scene -- and because a promotion range can legitimately
+    // be far larger than the resident set it is being tested against. Merging
+    // two sorted lists is O(n + m) in the SIZE OF THE RANGE; this is O(m) in the
+    // size of the candidate list alone.
+    if (!promotion.isEmpty()) {
+        for (const ChunkRef& chunk : list) {
+            if (promotion.contains(chunk.cx, chunk.cy, chunk.cz)) return true;
+        }
+        return false;
+    }
+
+    // --- Everything else: merge two sorted lists ----------------------------
+    return RockModifierSystem::overlaps(chunks, list);
 }
 
 bool RockModifierSystem::overlaps(const std::vector<ChunkRef>& a, const std::vector<ChunkRef>& b) {
@@ -356,8 +430,57 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t ch
     const SvoWorldConfig config = m_svo->getWorldConfig();
     const float voxelSize = config.getVoxelSizeX();
 
-    for (const Placement& placement : m_placements) {
-        if (!overlaps(placement.chunks, chunks)) continue;
+    // ======================================================================
+    // ONE PASS, IN AUTHORED STACK ORDER.
+    //
+    // This used to be two passes -- every additive shape, then every
+    // subtractive one -- which is a special case of a CSG stack with the order
+    // hardcoded into the dispatcher rather than authored. It gave the right
+    // answer for "boulders, then caves" and could not express anything else: a
+    // rock inside a cave, a cave inside a rock, or an intersection anywhere.
+    //
+    // Each launch is now one CSG step against whatever the previous launches
+    // left in the chunk. The GPU ordering is free -- every launch goes on the
+    // same stream, so they serialise -- and the atomics remain because two
+    // modifiers can still meet within a single launch's footprint.
+    //
+    // WHY THE ORDER IS SORTED HERE AND NOT SIMPLY ITERATED.
+    //
+    // m_placements is in insertion order, which is the order the editor's
+    // reconciliation happened to walk an entt view in. That is an entt
+    // implementation detail: it changes when a component is added, when one is
+    // removed, and when a pool is compacted. CSG is order-dependent, so
+    // iterating it directly gives a world that differs between one run and the
+    // next and between a scene and the same scene reloaded -- and the symptom
+    // is a cave that is sometimes filled in, which reads as a corruption bug
+    // rather than as an ordering one.
+    //
+    // So the stack is sorted by (layerOrder, key). layerOrder is authored and
+    // exposed in the inspector; the key is the entity UUID, which survives a
+    // save/load and the Play/Stop snapshot round trip and therefore breaks ties
+    // the same way every time.
+    //
+    // The sort is over INDICES, not the placements themselves: m_placements is
+    // the registry every other method resolves keys against, and reordering it
+    // under them to serve one dispatcher would be a poor trade.
+    // ======================================================================
+    m_stackOrder.clear();
+    m_stackOrder.reserve(m_placements.size());
+
+    for (size_t i = 0; i < m_placements.size(); ++i) {
+        if (m_placements[i].reaches(chunks)) m_stackOrder.push_back(i);
+    }
+
+    std::sort(m_stackOrder.begin(), m_stackOrder.end(),
+              [this](size_t a, size_t b) {
+                  const Placement& pa = m_placements[a];
+                  const Placement& pb = m_placements[b];
+                  if (pa.layerOrder != pb.layerOrder) return pa.layerOrder < pb.layerOrder;
+                  return pa.key < pb.key;
+              });
+
+    for (const size_t index : m_stackOrder) {
+        const Placement& placement = m_placements[index];
 
         bool singular = false;
 
@@ -397,6 +520,24 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t ch
                 );
                 break;
             }
+
+            case ModifierShape::Cave: {
+                const CaveGpuParams params = makeCaveGpuParams(placement.cave, placement.xf,
+                                                               voxelSize, &singular);
+                if (singular) continue;
+
+                m_cuda->launchKernel("shaders/cave.ptx|cave_apply_kernel",
+                    chunkCount, 1, 1,
+                    SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+                    stream,
+                    dChunkList, chunkCount,
+                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    config.worldMin.x, config.worldMin.y, config.worldMin.z,
+                    voxelSize,
+                    params
+                );
+                break;
+            }
         }
     }
 
@@ -423,6 +564,42 @@ std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
 
 bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) {
     if (chunkCount == 0) return false;
+
+    // --- The hybrid world: the base field IS the 2D canvas ------------------
+    //
+    // FIRST, ahead of the legacy heightmap branch, because in a hybrid world the
+    // canvas is the definition of the terrain surface -- the composited result
+    // of the whole layer stack plus the sculpt layer, which is strictly more
+    // than any single imported heightmap ever said.
+    //
+    // This is also the step that makes PROMOTION work. A chunk being rebuilt
+    // here may never have held voxels at all: it was 2.5D canvas until a cave
+    // asked for it a few microseconds ago, and materialise() has just handed it
+    // a freshly zeroed page. Seeding from the canvas is what puts ground in it
+    // for the cave to be carved out of; without this the cave would be cut from
+    // air and the player would see a hole in the world with nothing around it.
+    //
+    // The seam closes because this kernel and voxel_tile.hlsl sample the SAME
+    // canvas through the SAME UV parameterisation -- see the comment on
+    // canvas_seed_chunks_kernel for why the half-texel convention has to match.
+    if (TerrainCanvas* canvas = m_svo->getTerrainCanvas()) {
+        if (canvas->isReady()) {
+            const SvoWorldConfig config = m_svo->getWorldConfig();
+
+            m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
+                chunkCount, 1, 1,
+                SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+                stream,
+                canvas->heightTexture(),
+                m_dChunkList, chunkCount,
+                m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                config.worldMin.y,
+                config.getVoxelSizeX(),   // uniform: see collectOverlappedChunks()
+                config.gridX, config.gridZ
+            );
+            return true;
+        }
+    }
 
     // --- The world was built from a heightmap ------------------------------
     // Uniform across every page state: a chunk above the surface comes back all
@@ -575,6 +752,7 @@ bool RockModifierSystem::apply(RockKey key,
     incoming.key    = key;
     incoming.shape  = ModifierShape::Rock;
     incoming.rock   = rock;
+    incoming.layerOrder = rock.layerOrder;
     incoming.xf     = xf;
     incoming.chunks = m_current;
 
@@ -606,8 +784,58 @@ bool RockModifierSystem::apply(RockKey key,
     incoming.key    = key;
     incoming.shape  = ModifierShape::Sphere;
     incoming.sphere = sphere;
+    incoming.layerOrder = sphere.layerOrder;
     incoming.xf     = xf;
     incoming.chunks = m_current;
+
+    return applyResolved(key, std::move(incoming), stream);
+}
+
+bool RockModifierSystem::apply(RockKey key,
+                               const core::VoxelCaveComponent& cave,
+                               const core::transform& xf,
+                               CUstream stream) {
+    if (!m_cuda || !m_svo || !m_voxelizer) return false;
+
+    const SvoWorldConfig config = m_svo->getWorldConfig();
+
+    // Same treatment as the two additive shapes: a zeroed scale axis is a state
+    // a gizmo drag passes through, and the cave comes out of the world -- which
+    // for a subtractive shape means the ground it was carving FILLS BACK IN,
+    // because remove() rebuilds its footprint from the canvas with this
+    // placement no longer in the registry. That is the correct behaviour and
+    // worth stating: a cave is not a thing in the world, it is the absence of
+    // one, so "removing" it restores solid.
+    bool singular = false;
+    makeCaveGpuParams(cave, xf, config.getVoxelSizeX(), &singular);
+    if (singular) {
+        return remove(key, stream);
+    }
+
+    // --- The promotion set --------------------------------------------------
+    // Not collectOverlappedChunks(). The chunks a cave touches are chunks that
+    // must STOP BEING 2.5D, and collectCaveChunks() goes through
+    // collectPromotionBounds() to say so -- refusing outright, rather than
+    // truncating, if the void is large enough to promote more than the pool can
+    // hold. See caveModifier.cpp.
+    m_current.clear();
+    collectCaveChunks(config, cave, xf, m_current);
+    sortUnique(m_current);
+
+    Placement incoming;
+    incoming.key   = key;
+    incoming.shape = ModifierShape::Cave;
+    incoming.cave  = cave;
+    incoming.layerOrder = cave.layerOrder;
+    incoming.xf    = xf;
+    incoming.chunks = m_current;
+
+    // The RANGE as well as the enumeration. Both are needed and they answer
+    // different questions: `chunks` is what gets materialised and uploaded,
+    // `promotion` is what reaches() tests without walking anything. Storing the
+    // range here rather than recomputing it in reaches() keeps it in step with
+    // the enumeration by construction -- the two are derived from the same call.
+    incoming.promotion = cavePromotionBounds(config, cave, xf);
 
     return applyResolved(key, std::move(incoming), stream);
 }
@@ -622,24 +850,32 @@ bool RockModifierSystem::applyResolved(RockKey key, Placement&& incoming, CUstre
     // driven by the stored footprint rather than by any dirty flag.
     Placement* existing = findPlacement(key);
 
+    auto contribute = [this](const Placement& placement) {
+        m_affected.insert(m_affected.end(), placement.chunks.begin(), placement.chunks.end());
+    };
+
     m_affected.clear();
-    m_affected.insert(m_affected.end(), incoming.chunks.begin(), incoming.chunks.end());
-    if (existing) {
-        m_affected.insert(m_affected.end(), existing->chunks.begin(), existing->chunks.end());
-    }
+    contribute(incoming);
+    if (existing) contribute(*existing);
     sortUnique(m_affected);
 
-    if (m_affected.empty()) {
+    // --- 2. Commit the new placement BEFORE the write ----------------------
+    // rebuildAndRestamp() stamps from the registry, so a shape that is not in it
+    // by this point is a shape that gets erased by its own edit.
+    //
+    // "Leaves the world" is asked of the FOOTPRINT, not of the affected set --
+    // they are the same thing for every shape now that terrain has gone, but
+    // keeping them distinct is what will let a promotion set, whose footprint is
+    // a range and whose affected set is the resident subset of it, come back
+    // through this same path.
+    const bool leavesWorld = incoming.chunks.empty();
+
+    if (m_affected.empty() && leavesWorld) {
         // Never was anywhere and is nowhere now -- authored outside the world
         // grid. Nothing to rebuild and nothing to record.
         erasePlacement(key);
         return false;
     }
-
-    // --- 2. Commit the new placement BEFORE the write ----------------------
-    // rebuildAndRestamp() stamps from the registry, so a shape that is not in it
-    // by this point is a shape that gets erased by its own edit.
-    const bool leavesWorld = incoming.chunks.empty();
     if (leavesWorld) {
         erasePlacement(key);
     } else if (existing) {
@@ -652,7 +888,12 @@ bool RockModifierSystem::applyResolved(RockKey key, Placement&& incoming, CUstre
         m_placements.push_back(std::move(incoming));
     }
 
-    if (!rebuildAndRestamp(m_affected, stream)) return false;
+    // An empty affected set is success for a registered placement, not failure:
+    // there is simply nothing resident to write into yet. rebuildAndRestamp()
+    // would return false on a zero chunk count and make a correctly registered
+    // heightmap look like a refused edit to the caller -- which the editor
+    // caches as "do not retry".
+    if (!m_affected.empty() && !rebuildAndRestamp(m_affected, stream)) return false;
 
     return !leavesWorld;
 }

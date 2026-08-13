@@ -381,6 +381,23 @@ namespace compute {
         return true;
     }
 
+    bool SimulationEngine::applyCaveModifier(uint64_t key,
+                                             const core::VoxelCaveComponent& cave,
+                                             const core::transform& xf) {
+        if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
+
+        CUstream stream = m_cuda->getMainStream();
+        orderEditAfterStreaming(stream);
+        if (!m_rockSystem->apply(key, cave, xf, stream)) return false;
+
+        // Synchronous for the same reason applyRockModifier() is -- see there.
+        // It matters slightly more here: a cave's apply() may have allocated
+        // pages for chunks that had none, and the extraction pass later in this
+        // frame reads the page table those allocations rewrote.
+        CUDA_CHECK(cuStreamSynchronize(stream));
+        return true;
+    }
+
     bool SimulationEngine::removeRockModifier(uint64_t key) {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 

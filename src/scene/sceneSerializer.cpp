@@ -9,9 +9,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using json = nlohmann::json;
 
@@ -43,6 +45,16 @@ namespace {
     uint32_t readUint(const json& node, const char* key, uint32_t fallback) {
         const auto it = node.find(key);
         return (it != node.end() && it->is_number_unsigned()) ? it->get<uint32_t>() : fallback;
+    }
+
+    // is_number_integer() rather than is_number_unsigned(), unlike readUint
+    // above: the one field that uses this -- a layer's position in the
+    // compositing stack -- is signed ON PURPOSE, so a layer can be pushed
+    // beneath an existing base without renumbering everything above it. A "-1"
+    // here is authored intent, not the hand-edit typo readUint guards against.
+    int32_t readInt(const json& node, const char* key, int32_t fallback) {
+        const auto it = node.find(key);
+        return (it != node.end() && it->is_number_integer()) ? it->get<int32_t>() : fallback;
     }
 
     std::string readString(const json& node, const char* key, const std::string& fallback = {}) {
@@ -207,7 +219,9 @@ namespace core {
                     { "warpStrength",   rock->warpStrength },
                     { "octaves",        rock->octaves },
                     { "seed",           rock->seed },
-                    { "blendRadius",    rock->blendRadius }
+                    { "blendRadius",    rock->blendRadius },
+                    { "blendMode",      static_cast<uint32_t>(rock->blendMode) },
+                    { "layerOrder",     rock->layerOrder }
                 };
                 wroteAnything = true;
             }
@@ -218,7 +232,46 @@ namespace core {
                 record["voxelSphere"] = {
                     { "radius",       sphere->radius },
                     { "centreOffset", writeFloat3(sphere->centreOffset) },
-                    { "blendRadius",  sphere->blendRadius }
+                    { "blendRadius",  sphere->blendRadius },
+                    { "blendMode",    static_cast<uint32_t>(sphere->blendMode) },
+                    { "layerOrder",   sphere->layerOrder }
+                };
+                wroteAnything = true;
+            }
+
+            // The subtractive one. Written under its OWN key rather than as a
+            // flag on voxelSphere, even though the fields match: the two reach
+            // opposite CSG operators, and a scene whose caves were stored as
+            // spheres-with-a-bit-set would silently become a scene full of
+            // boulders the moment anything failed to read the bit.
+            if (const auto* cave = registry.try_get<VoxelCaveComponent>(entity)) {
+                record["voxelCave"] = {
+                    { "radius",       cave->radius },
+                    { "centreOffset", writeFloat3(cave->centreOffset) },
+                    { "blendRadius",  cave->blendRadius },
+                    { "blendMode",    static_cast<uint32_t>(cave->blendMode) },
+                    { "layerOrder",   cave->layerOrder }
+                };
+                wroteAnything = true;
+            }
+
+            // Terrain, authored exactly like the two modifiers above it -- which
+            // is the whole point of it being a component. The URI is written,
+            // not the texture: the density is re-stamped from the asset on every
+            // open, so nothing about the reconstructed field is cached here.
+            if (const auto* heightmap = registry.try_get<VoxelHeightmapComponent>(entity)) {
+                record["voxelHeightmap"] = {
+                    { "uri",          heightmap->heightmapUri },
+                    { "width",        heightmap->heightmapWidth },
+                    { "height",       heightmap->heightmapHeight },
+                    { "amplitude",    heightmap->amplitude },
+                    { "baseHeight",   heightmap->baseHeight },
+                    { "footprintMin", writeFloat3(heightmap->footprintMin) },
+                    { "footprintMax", writeFloat3(heightmap->footprintMax) },
+                    { "blendRadius",  heightmap->blendRadius },
+                    { "layerOrder",   heightmap->layerOrder },
+                    { "blendOp",      heightmap->blendOp },
+                    { "materialId",   heightmap->materialId }
                 };
                 wroteAnything = true;
             }
@@ -302,6 +355,151 @@ namespace core {
         return settings;
     }
 
+    // ==========================================================================
+    // THE SCULPT LAYER
+    //
+    // BASE64, not a JSON array of numbers. A modest stroke covers a few hundred
+    // thousand texels, and "-0.42314157" plus a comma is eleven bytes against
+    // four -- so the array form is roughly three times the size AND loses the
+    // low bits of every float to decimal round-tripping. The blob is the raw
+    // IEEE-754 bytes, which are exact and which nlohmann never has to parse as
+    // numbers.
+    //
+    // Little-endian is assumed, as it is everywhere else in this file that
+    // writes a float. The engine is x86-64 and D3D12-only; a big-endian port
+    // would have to revisit far more than this.
+    // ==========================================================================
+    constexpr char kBase64Alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    std::string encodeBase64(const uint8_t* data, size_t bytes) {
+        std::string out;
+        out.reserve(((bytes + 2) / 3) * 4);
+
+        size_t i = 0;
+        for (; i + 2 < bytes; i += 3) {
+            const uint32_t triple = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | data[i + 2];
+            out += kBase64Alphabet[(triple >> 18) & 0x3F];
+            out += kBase64Alphabet[(triple >> 12) & 0x3F];
+            out += kBase64Alphabet[(triple >>  6) & 0x3F];
+            out += kBase64Alphabet[ triple        & 0x3F];
+        }
+
+        if (i < bytes) {
+            const size_t remaining = bytes - i;   // 1 or 2
+            uint32_t triple = uint32_t(data[i]) << 16;
+            if (remaining == 2) triple |= uint32_t(data[i + 1]) << 8;
+
+            out += kBase64Alphabet[(triple >> 18) & 0x3F];
+            out += kBase64Alphabet[(triple >> 12) & 0x3F];
+            out += (remaining == 2) ? kBase64Alphabet[(triple >> 6) & 0x3F] : '=';
+            out += '=';
+        }
+
+        return out;
+    }
+
+    /// Returns false on any character outside the alphabet. A hand-edited or
+    /// truncated blob is rejected wholesale rather than decoded into a
+    /// half-length delta field, which would replay as a cliff.
+    bool decodeBase64(const std::string& text, std::vector<uint8_t>& out) {
+        auto valueOf = [](char c) -> int {
+            if (c >= 'A' && c <= 'Z') return c - 'A';
+            if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+            if (c >= '0' && c <= '9') return c - '0' + 52;
+            if (c == '+') return 62;
+            if (c == '/') return 63;
+            return -1;
+        };
+
+        out.clear();
+        if (text.size() % 4 != 0) return false;
+        out.reserve((text.size() / 4) * 3);
+
+        for (size_t i = 0; i < text.size(); i += 4) {
+            const bool pad2 = (text[i + 2] == '=');
+            const bool pad3 = (text[i + 3] == '=');
+
+            // '=' is legal only in the final quantum, and only as the last one
+            // or two characters.
+            if ((pad2 || pad3) && i + 4 != text.size()) return false;
+            if (pad2 && !pad3) return false;
+
+            const int v0 = valueOf(text[i]);
+            const int v1 = valueOf(text[i + 1]);
+            const int v2 = pad2 ? 0 : valueOf(text[i + 2]);
+            const int v3 = pad3 ? 0 : valueOf(text[i + 3]);
+            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return false;
+
+            const uint32_t triple = (uint32_t(v0) << 18) | (uint32_t(v1) << 12)
+                                  | (uint32_t(v2) <<  6) |  uint32_t(v3);
+
+            out.push_back(uint8_t((triple >> 16) & 0xFF));
+            if (!pad2) out.push_back(uint8_t((triple >> 8) & 0xFF));
+            if (!pad3) out.push_back(uint8_t(triple & 0xFF));
+        }
+
+        return true;
+    }
+
+    static json writeSculptLayer(const SculptLayerData& sculpt) {
+        return json::object({
+            { "minX",       sculpt.minX },
+            { "minZ",       sculpt.minZ },
+            { "maxX",       sculpt.maxX },
+            { "maxZ",       sculpt.maxZ },
+            { "resolution", sculpt.resolution },
+            { "deltas",     encodeBase64(reinterpret_cast<const uint8_t*>(sculpt.deltas.data()),
+                                         sculpt.deltas.size() * sizeof(float)) }
+        });
+    }
+
+    static SculptLayerData readSculptLayer(const json& node) {
+        SculptLayerData sculpt;
+        if (!node.is_object()) return sculpt;
+
+        sculpt.minX       = readInt (node, "minX", 0);
+        sculpt.minZ       = readInt (node, "minZ", 0);
+        sculpt.maxX       = readInt (node, "maxX", 0);
+        sculpt.maxZ       = readInt (node, "maxZ", 0);
+        sculpt.resolution = readUint(node, "resolution", 0u);
+
+        std::vector<uint8_t> bytes;
+        if (!decodeBase64(readString(node, "deltas"), bytes)) {
+            LOG_ERROR("[SceneSerializer] The sculpt layer blob is malformed; the strokes are "
+                      "dropped and the terrain loads from its procedural layers alone.");
+            return SculptLayerData{};
+        }
+
+        if (bytes.size() % sizeof(float) != 0) {
+            LOG_ERROR("[SceneSerializer] The sculpt layer blob is {} bytes, not a whole number "
+                      "of floats; the strokes are dropped.", bytes.size());
+            return SculptLayerData{};
+        }
+
+        // Cross-checked against the rect rather than trusted. The two are
+        // written together but a .scene file is user-editable text, and a blob
+        // that disagrees with its own extent would be uploaded row by row
+        // straight past the end of the delta buffer.
+        const size_t expected = static_cast<size_t>(sculpt.width()) * sculpt.height();
+        const size_t actual   = bytes.size() / sizeof(float);
+
+        if (expected == 0 || actual != expected) {
+            LOG_ERROR("[SceneSerializer] The sculpt layer claims a {}x{} rect but carries {} "
+                      "floats; the strokes are dropped.",
+                      sculpt.width(), sculpt.height(), actual);
+            return SculptLayerData{};
+        }
+
+        sculpt.deltas.resize(actual);
+        std::memcpy(sculpt.deltas.data(), bytes.data(), bytes.size());
+
+        // Deliberately left false: this is exactly the state that tells the
+        // voxel world there are strokes waiting to be pushed into a live canvas.
+        sculpt.replayed = false;
+        return sculpt;
+    }
+
     GlobalVoxelSettings SceneSerializer::voxelSettingsOf(const entt::registry& registry) {
         const GlobalVoxelSettings* stored = registry.ctx().find<GlobalVoxelSettings>();
         return stored ? *stored : GlobalVoxelSettings{};
@@ -329,13 +527,23 @@ namespace core {
             }
         }
 
-        const json document = {
+        json document = {
             { "format",     "dx12engine.scene" },
             { "version",    kFormatVersion },
             { "name",       sceneName },
             { "voxelWorld", writeVoxelWorld(voxelSettingsOf(registry)) },
             { "entities",   std::move(entities) }
         };
+
+        // Only when there is something to write. A scene nobody has sculpted
+        // gets no "sculptLayer" key at all rather than an empty one, which keeps
+        // the common file identical to what it was before this existed -- and
+        // makes the block's presence a reliable signal that strokes exist.
+        if (const SculptLayerData* sculpt = registry.ctx().find<SculptLayerData>()) {
+            if (!sculpt->isEmpty()) {
+                document["sculptLayer"] = writeSculptLayer(*sculpt);
+            }
+        }
 
         return document.dump(2);
     }
@@ -376,6 +584,16 @@ namespace core {
         // stamped into a world it was not authored against.
         const auto voxelIt = document.find("voxelWorld");
         setVoxelSettings(registry, readVoxelWorld(voxelIt != document.end() ? *voxelIt : json{}));
+
+        // Also unconditionally, and for exactly the same reason: registry.clear()
+        // leaves the context alone, so a scene with no strokes loaded over one
+        // that had some would otherwise inherit them. Storing a DEFAULT (empty,
+        // replayed == false) block is what makes the voxel world clear the live
+        // sculpt layer rather than leave the previous scene's hills in the new
+        // one -- which is why this is not guarded on the key being present.
+        const auto sculptIt = document.find("sculptLayer");
+        registry.ctx().insert_or_assign(
+            readSculptLayer(sculptIt != document.end() ? *sculptIt : json{}));
 
         size_t mintedIdentities = 0;
 
@@ -526,6 +744,16 @@ namespace core {
                 // octaves whose amplitude is below the 8-bit density's precision.
                 rock.octaves = std::clamp(readUint(*it, "octaves", rock.octaves), 1u, 8u);
 
+                // Through the enum's own converter, never a raw cast: the file
+                // is user-editable text and this value reaches a switch in a
+                // kernel. Defaulting to the COMPONENT's current value rather
+                // than to zero is what makes a scene written before blend modes
+                // existed load with each modifier's historical behaviour --
+                // Union for the rock and the sphere, SmoothSubtract for a cave.
+                rock.blendMode  = toVoxelBlendMode(
+                    readUint(*it, "blendMode", static_cast<uint32_t>(rock.blendMode)));
+                rock.layerOrder = readInt(*it, "layerOrder", rock.layerOrder);
+
                 registry.emplace<VoxelRockComponent>(entity, rock);
             }
 
@@ -534,7 +762,44 @@ namespace core {
                 sphere.radius       = readFloat(*it, "radius", sphere.radius);
                 sphere.centreOffset = readFloat3(*it, "centreOffset", sphere.centreOffset);
                 sphere.blendRadius  = readFloat(*it, "blendRadius", sphere.blendRadius);
+                sphere.blendMode    = toVoxelBlendMode(
+                    readUint(*it, "blendMode", static_cast<uint32_t>(sphere.blendMode)));
+                sphere.layerOrder   = readInt(*it, "layerOrder", sphere.layerOrder);
                 registry.emplace<VoxelSphereComponent>(entity, sphere);
+            }
+
+            if (const auto it = record.find("voxelCave"); it != record.end() && it->is_object()) {
+                VoxelCaveComponent cave;
+                cave.radius       = readFloat(*it, "radius", cave.radius);
+                cave.centreOffset = readFloat3(*it, "centreOffset", cave.centreOffset);
+                cave.blendRadius  = readFloat(*it, "blendRadius", cave.blendRadius);
+                cave.blendMode    = toVoxelBlendMode(
+                    readUint(*it, "blendMode", static_cast<uint32_t>(cave.blendMode)));
+                cave.layerOrder   = readInt(*it, "layerOrder", cave.layerOrder);
+                registry.emplace<VoxelCaveComponent>(entity, cave);
+            }
+
+            if (const auto it = record.find("voxelHeightmap"); it != record.end() && it->is_object()) {
+                VoxelHeightmapComponent heightmap;
+                heightmap.heightmapUri    = readString(*it, "uri");
+                heightmap.heightmapWidth  = readUint(*it, "width",  heightmap.heightmapWidth);
+                heightmap.heightmapHeight = readUint(*it, "height", heightmap.heightmapHeight);
+                heightmap.amplitude       = readFloat(*it, "amplitude",  heightmap.amplitude);
+                heightmap.baseHeight      = readFloat(*it, "baseHeight", heightmap.baseHeight);
+                heightmap.footprintMin    = readFloat3(*it, "footprintMin", heightmap.footprintMin);
+                heightmap.footprintMax    = readFloat3(*it, "footprintMax", heightmap.footprintMax);
+                heightmap.blendRadius     = readFloat(*it, "blendRadius", heightmap.blendRadius);
+                heightmap.layerOrder      = readInt (*it, "layerOrder",  heightmap.layerOrder);
+                heightmap.materialId      = readUint(*it, "materialId",  heightmap.materialId);
+
+                // Clamped through the enum's own converter rather than stored
+                // raw. A .scene file is user-editable text and a 7 has to land
+                // somewhere defined -- and this one reaches a switch in a kernel,
+                // where "somewhere defined" is not something to leave to chance.
+                heightmap.blendOp = static_cast<uint32_t>(
+                    toTerrainBlendOp(readUint(*it, "blendOp", heightmap.blendOp)));
+
+                registry.emplace<VoxelHeightmapComponent>(entity, heightmap);
             }
 
             return entity;

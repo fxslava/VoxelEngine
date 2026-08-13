@@ -60,6 +60,27 @@ Thumbs.db
 docs/dumps/
 imgui.ini
 
+# Editor window layout. Local UI state, same class of thing as imgui.ini above:
+# it changes whenever a panel is dragged and carries nothing another machine
+# wants.
+editorLayout.ini
+
+# =========================================
+# Large local working files
+# =========================================
+# Source heightfields and archived research material. These are inputs and
+# scratch, not deliverables, and git keeps every byte of them forever -- the two
+# below alone are 125 MB, which every future clone would pay for. Keep them out
+# of the repo and distribute them alongside it.
+*.r32
+*.rar
+
+# Per-iteration frame dumps from the wave-CA encoder experiments (~2 MB each,
+# 32 of them). The findings live in docs/voxelEncoder/waveca_audit.md; the
+# images are the working-out.
+docs/voxelEncoder/waveca_iter_*.png
+docs/voxelEncoder/photo_*.jpg
+
 
 .claude/
 desktop.ini

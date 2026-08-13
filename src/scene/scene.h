@@ -247,14 +247,22 @@ namespace core {
                 );
 
                 if (success) {
-                    // 2. Hand it to SvoManager
-                    engine->svoManager->setGlobalFallback(
-                        m_cudaTexObject, 
-                        m_cudaSurface,
-                        mountainHeightmapHandle->textureIndex.load(), 
-                        TARGET_MOUNTAIN_HEIGHT_METERS
-                    );
-                    
+                    // 2. NOT published as the global fallback any more.
+                    //
+                    // This used to call setGlobalFallback() with the imported
+                    // heightmap, making this one texture the world's 2.5D
+                    // surface. That is the arrangement the hybrid terrain
+                    // rework replaced: the fallback is now the composited
+                    // TerrainCanvas the SvoManager owns, whose texels are
+                    // ABSOLUTE world metres rather than a normalised sample.
+                    // Publishing a 0..1 heightfield through the same handles
+                    // would leave voxel_tile.hlsl -- which no longer applies
+                    // heightScale -- drawing the terrain flat at the world
+                    // floor.
+                    //
+                    // The voxelisation below is untouched: it reads the CUDA
+                    // texture directly and does not go through the SvoManager.
+
                     // 3. Launch the voxelizer
                     auto worldConfig = engine->svoManager->getWorldConfig();
                     compute::svo::VoxelizeOptions opts{};

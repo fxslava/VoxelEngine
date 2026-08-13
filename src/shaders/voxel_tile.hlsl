@@ -46,28 +46,45 @@ VSOutput VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 
     float2 terrainUV = float2(pos.x / totalVoxelsX, pos.z / totalVoxelsZ);
 
-    float h = 0.0f;
+    // ==========================================
+    // THE CANVAS STORES ABSOLUTE WORLD METRES.
+    //
+    // This used to read a 0..1 sample and scale it by heightScale, which was
+    // right for the old imported heightmap: that texture was a normalised
+    // heightfield and the metres lived in a separate uniform. The 2.5D fallback
+    // is now composited by TerrainCanvas into an R32_FLOAT canvas whose texels
+    // ARE world Y in metres -- because the compositing stack has to Add, Sub,
+    // Max and Min layers against each other, and those four ops only mean
+    // anything in a common absolute unit.
+    //
+    // So the conversion is world metres -> local voxel space, which is an
+    // OFFSET by the world floor and a divide by the Y voxel size, not a
+    // multiply. Keeping the old multiply would put terrain at heightScale times
+    // its authored altitude -- with heightScale now 1.0, flat at y = 0.
+    // ==========================================
+    float h = worldMin.y;
     if (heightTexIdx != 0) {
         h = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV, 0).r;
     }
-    
-    // Convert the height (in metres) back into the local voxel scale
-    pos.y = (h * heightScale) / model._22;
+
+    pos.y = (h - worldMin.y) / model._22;
 
     // 5. Normal reconstruction.
     // The gradient step is exactly one voxel.
     float texelSizeX = 1.0f / totalVoxelsX;
     float texelSizeZ = 1.0f / totalVoxelsZ;
-    
+
     float hL = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV - float2(texelSizeX, 0), 0).r;
     float hR = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV + float2(texelSizeX, 0), 0).r;
     float hD = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV - float2(0, texelSizeZ), 0).r;
     float hU = Textures[heightTexIdx].SampleLevel(texSampler, terrainUV + float2(0, texelSizeZ), 0).r;
-    
+
+    // No heightScale here either: the differences are already in metres, and the
+    // world floor cancels out of a difference.
     float3 localNormal = normalize(float3(
-        (hL - hR) * heightScale / model._22, 
-        2.0f, 
-        (hD - hU) * heightScale / model._22
+        (hL - hR) / model._22,
+        2.0f,
+        (hD - hU) / model._22
     ));
 
     // 6. Transforms

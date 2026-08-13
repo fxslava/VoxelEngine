@@ -49,6 +49,27 @@ static_assert(sizeof(McChunkRequest) == 8,
 
 // ===========================================================================
 // Kernel 1: mark_and_compact_2d_tiles_kernel (FALLBACK TILES)
+//
+// TILE SUPPRESSION -- why the loop cannot break early any more.
+//
+// This used to stop at the first FALLBACK it found in a column and emit a tile.
+// That is correct only while the world is PURELY 2.5D, and it is exactly wrong
+// the moment a column is promoted to real voxels: a cave mouth is a column that
+// has both a FALLBACK chunk (the ground either side of it) and a resident page
+// (the cave itself). Emitting the tile there draws the 2.5D ground surface AND
+// the 3D mesh over the same square metres -- two surfaces a few centimetres
+// apart, which reads as z-fighting along every cave mouth and every overhang,
+// i.e. along precisely the features the hybrid world exists to allow.
+//
+// So a column is 2.5D or it is 3D, never both. The whole column has to be
+// scanned to know which, because the resident page may sit anywhere in it and
+// the FALLBACK may come first.
+//
+// SOLID DOES NOT COUNT AS PROMOTION, and this is the trap in the obvious
+// implementation. SOLID means "fully underground", which is the normal state of
+// every chunk beneath a heightfield -- suppressing on it would suppress every
+// tile in the world. Only a RESIDENT page (a real index, not one of the three
+// sentinels) means voxels the 3D path will actually mesh.
 // ===========================================================================
 extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
     uint32_t gridX, uint32_t gridY, uint32_t gridZ,
@@ -63,15 +84,21 @@ extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
     if (cx >= gridX || cz >= gridZ) return;
 
     bool hasFallback = false;
+    bool isPromoted  = false;
+
     for (uint32_t cy = 0; cy < gridY; ++cy) {
         uint32_t state = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
+
         if (state == SVO_PAGE_FALLBACK) {
             hasFallback = true;
-            break; 
+        } else if (state != SVO_PAGE_EMPTY && state != SVO_PAGE_SOLID) {
+            // A real page index. The 3D mesher owns this column from here on.
+            isPromoted = true;
+            break;
         }
     }
 
-    if (hasFallback) {
+    if (hasFallback && !isPromoted) {
         uint32_t slot = atomicAdd(&tileArgs->InstanceCount, 1u);
         if (slot < maxTiles) {
             outTiles[slot].packedXZ = (cx & 0xFFFF) | ((cz & 0xFFFF) << 16);

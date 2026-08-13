@@ -10,6 +10,13 @@ namespace core {
     struct MaterialAsset;
     struct EngineContext;
     enum class TextureChannel : uint32_t;
+
+    // Forward-declared with its underlying type rather than included, matching
+    // TextureChannel above: drawCsgControls() takes it by reference, which needs
+    // only the declaration, and this header is included by every panel. Pulling
+    // sceneComponents.h in here to name one enum would put the whole component
+    // set in front of all of them.
+    enum class VoxelBlendMode : uint32_t;
 }
 
 namespace editor {
@@ -88,7 +95,29 @@ namespace editor {
         void drawMeshSection(entt::entity entity);
         void drawVoxelRockSection(entt::entity entity);
         void drawVoxelSphereSection(entt::entity entity);
+        void drawVoxelCaveSection(entt::entity entity);
         void drawMaterialSection(entt::entity entity);
+
+        /**
+         * @brief The CSG controls every volumetric modifier shares: blend mode,
+         *        its smoothing width, and where it sits in the stack.
+         *
+         * One function over references rather than three copies, because the
+         * three components carry the same three fields and the interesting part
+         * -- greying the smoothing slider out when the mode does not read it --
+         * is exactly what a copy would get right twice and wrong once.
+         *
+         * @param blendRadius The modifier's existing smooth-k. There is no
+         *                    separate "smoothness": see VoxelBlendMode.
+         * @param smoothMax   Per-shape upper bound; the rock and the sphere
+         *                    already publish different ones.
+         * @return true if anything was edited this frame.
+         */
+        bool drawCsgControls(core::VoxelBlendMode& blendMode,
+                             float& blendRadius,
+                             int32_t& layerOrder,
+                             float smoothMin,
+                             float smoothMax);
         void drawRigidBodySection(entt::entity entity);
 
         /// One texture slot: its current URI, a drop target for a texture from

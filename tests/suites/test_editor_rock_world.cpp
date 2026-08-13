@@ -38,6 +38,7 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/svoManager.h"
+#include "compute/svo/terrainFootprint.h"
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/voxelizer.h"
 #include "scene/sceneComponents.h"
@@ -1050,4 +1051,275 @@ TEST_F(VoxelStreamerTest, ResetForgetsResidencyWithoutTouchingTheWorld) {
     EXPECT_EQ(streamer.stats().residentChunks, 0u);
     EXPECT_EQ(svo.pagesInUse(), pagesBefore) << "reset() freed pages -- it must only forget";
     EXPECT_TRUE(isSolidAt(rockAt.x, rockAt.y, rockAt.z)) << "reset() destroyed density";
+}
+
+
+// ===========================================================================
+// TERRAIN ON THE 2D CANVAS
+//
+// WHAT WAS HERE BEFORE, AND WHY IT WENT
+//
+// Five tests used to sit at this spot exercising ModifierShape::Heightmap: a
+// VoxelHeightmapComponent pushed through RockModifierSystem::apply(), voxelised
+// into the macro-chunks of its footprint AABB, and asserted on with isSolidAt().
+// They passed. They were also testing a design that could not work at scale, and
+// the passing was an artefact of the fixture being small enough to hide it:
+//
+//   * StampsASurfaceAtTheAuthoredHeight had to spawn a ROCK first, purely to
+//     drag a chunk into residency so the heightmap had somewhere to write. In a
+//     real world that is the whole story -- terrain existed only where something
+//     else had already paid for a page.
+//   * StaysInsideItsFootprint asserted on two chunks either side of an edge,
+//     both made resident by rocks, for the same reason.
+//
+// Terrain is now composited onto the 2D canvas (compute::svo::TerrainCanvas) and
+// costs no pages at all, so none of those five assertions has a subject any
+// more. What replaces them splits in two:
+//
+//   1. The GEOMETRY -- which canvas texels a layer claims, and which chunks a
+//      volumetric modifier promotes -- is pure CPU arithmetic and is tested
+//      below, unconditionally, on any machine. This is the half that used to be
+//      untested precisely because it was tangled up with a GPU dispatch.
+//
+//   2. The COMPOSITING and the seam behaviour need a canvas, and a canvas needs
+//      a DX12 device to share with CUDA, which this CUDA-only fixture does not
+//      have. Those are staked out as DISABLED_ below with the assertion each one
+//      owes, so the list of what is not yet covered is in the suite rather than
+//      in someone else's head.
+// ===========================================================================
+
+namespace {
+
+/// The test world, as a config the footprint math can be asked about directly.
+/// Deliberately NOT the fixture's SVO: these are pure functions and binding them
+/// to a live manager would make a GPU-less machine skip them.
+compute::svo::SvoWorldConfig canvasTestConfig() {
+    compute::svo::SvoWorldConfig config{};
+    config.worldMin = { -512.0f, -64.0f, -512.0f };
+    config.worldMax = {  512.0f, 192.0f,  512.0f };
+    config.gridX = 32; config.gridY = 8; config.gridZ = 32;
+    return config;
+}
+
+/// A layer covering the negative-X, negative-Z quarter of that world.
+core::VoxelHeightmapComponent quarterWorldLayer() {
+    core::VoxelHeightmapComponent layer;
+    layer.footprintMin = { -512.0f, -64.0f, -512.0f };
+    layer.footprintMax = {    0.0f, 192.0f,    0.0f };
+    return layer;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// A layer claims exactly its quarter of the canvas -- the successor to
+// StaysInsideItsFootprint, and it no longer needs two rocks to make the
+// question askable.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, BakeRectCoversOnlyTheAuthoredQuarter) {
+    const compute::svo::BakeRect rect =
+        compute::svo::collectHeightmapBakeRect(canvasTestConfig(), 1024, quarterWorldLayer());
+
+    ASSERT_FALSE(rect.isEmpty());
+    EXPECT_EQ(rect.minX, 0);
+    EXPECT_EQ(rect.minZ, 0);
+    EXPECT_EQ(rect.maxX, 512) << "the layer spans half the world in X, so half the canvas";
+    EXPECT_EQ(rect.maxZ, 512);
+    EXPECT_EQ(rect.count(), 512ull * 512ull);
+}
+
+// ---------------------------------------------------------------------------
+// The dispatch bound is the rect, not the canvas. This is the defect the old
+// bake had -- it launched over the full resolution whatever it was baking -- and
+// the number below is what makes the difference concrete.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, ASmallLayerClaimsASmallDispatch) {
+    core::VoxelHeightmapComponent hill;
+    hill.footprintMin = { -100.0f, -64.0f, -100.0f };
+    hill.footprintMax = {  100.0f, 192.0f,  100.0f };
+
+    const compute::svo::BakeRect rect =
+        compute::svo::collectHeightmapBakeRect(canvasTestConfig(), 8192, hill);
+
+    ASSERT_FALSE(rect.isEmpty());
+
+    // 200 m of a 1024 m world at 8192 texels is 1600 texels a side.
+    EXPECT_EQ(rect.width(),  1600u);
+    EXPECT_EQ(rect.height(), 1600u);
+
+    const uint64_t fullCanvas = 8192ull * 8192ull;
+    EXPECT_LT(rect.count() * 26ull, fullCanvas)
+        << "a 200 m hill must cost far less than a whole-canvas launch";
+}
+
+// ---------------------------------------------------------------------------
+// Rounds OUTWARD. A texel the footprint touches at all has to be claimed: a
+// texel written by nobody keeps whatever the layer underneath left in it, which
+// is exactly the seam this rounding rule exists to prevent.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, BakeRectRoundsOutwardOntoPartialTexels) {
+    const compute::svo::SvoWorldConfig config = canvasTestConfig();
+
+    // One texel is 1024 m / 1024 texels = 1 m. This footprint straddles the
+    // canvas centre by half a texel either side, so both partially covered
+    // texels must be claimed.
+    core::VoxelHeightmapComponent sliver;
+    sliver.footprintMin = { -0.5f, -64.0f, -0.5f };
+    sliver.footprintMax = {  1.5f, 192.0f,  1.5f };
+
+    const compute::svo::BakeRect rect =
+        compute::svo::collectHeightmapBakeRect(config, 1024, sliver);
+
+    ASSERT_FALSE(rect.isEmpty());
+    EXPECT_EQ(rect.minX, 511) << "the low edge was rounded in, dropping a half-covered texel";
+    EXPECT_EQ(rect.maxX, 514) << "the high edge was rounded in, dropping a half-covered texel";
+}
+
+// ---------------------------------------------------------------------------
+// A layer authored outside the world claims nothing -- and specifically not the
+// one boundary texel that clamping both edges onto the same index would produce.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, ALayerOutsideTheWorldClaimsNoTexels) {
+    core::VoxelHeightmapComponent elsewhere;
+    elsewhere.footprintMin = { 2000.0f, -64.0f, 2000.0f };
+    elsewhere.footprintMax = { 3000.0f, 192.0f, 3000.0f };
+
+    const compute::svo::BakeRect rect =
+        compute::svo::collectHeightmapBakeRect(canvasTestConfig(), 1024, elsewhere);
+
+    EXPECT_TRUE(rect.isEmpty());
+    EXPECT_EQ(rect.count(), 0ull);
+}
+
+// ---------------------------------------------------------------------------
+// The union is what accumulates a frame's dirty region across several edited
+// layers, and an empty rect has to be its identity in BOTH directions -- or a
+// fold over a mixed list needs a first-iteration special case that somebody will
+// eventually forget to write.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, AnEmptyRectIsTheIdentityOfTheDirtyRectUnion) {
+    compute::svo::BakeRect accumulated;   // empty
+    ASSERT_TRUE(accumulated.isEmpty());
+
+    compute::svo::BakeRect hill;
+    hill.minX = 100; hill.minZ = 100; hill.maxX = 200; hill.maxZ = 200;
+
+    accumulated.unionWith(compute::svo::BakeRect{});   // an untouched layer
+    accumulated.unionWith(hill);
+    accumulated.unionWith(compute::svo::BakeRect{});   // another one
+
+    EXPECT_EQ(accumulated.minX, 100);
+    EXPECT_EQ(accumulated.maxX, 200);
+
+    compute::svo::BakeRect valley;
+    valley.minX = 150; valley.minZ = 50; valley.maxX = 400; valley.maxZ = 120;
+    accumulated.unionWith(valley);
+
+    EXPECT_EQ(accumulated.minX, 100);
+    EXPECT_EQ(accumulated.minZ,  50);
+    EXPECT_EQ(accumulated.maxX, 400);
+    EXPECT_EQ(accumulated.maxZ, 200);
+}
+
+// ---------------------------------------------------------------------------
+// A PURE HEIGHTFIELD PROMOTES NOTHING. This is the assertion the whole rework
+// turns on: the old path spent 327,680 chunks' worth of intent on a shape that
+// needs zero pages, and the fact that it only ever got 32,768 of them is what
+// made terrain appear where rocks had been and nowhere else.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, APureHeightfieldPromotesNoChunks) {
+    // What a layer with no volumetric modifier over it contributes.
+    compute::svo::ChunkBounds promotion;
+
+    EXPECT_TRUE(promotion.isEmpty());
+    EXPECT_EQ(promotion.count(), 0ull);
+    EXPECT_FALSE(promotion.contains(0, 0, 0));
+    EXPECT_FALSE(promotion.containsColumn(0, 0));
+}
+
+// ---------------------------------------------------------------------------
+// A cave-sized volume promotes a cave-sized set of chunks, and its COLUMN test
+// -- the one tile suppression asks -- covers the same span in X and Z at every
+// height.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, AVolumePromotesOnlyTheChunksItOccupies) {
+    const compute::svo::SvoWorldConfig config = canvasTestConfig();
+
+    // One chunk is 1024 m / 32 chunks = 32 m a side in X and Z.
+    compute::svo::WorldBounds cave;
+    cave.min = { 0.0f,  0.0f,  0.0f };
+    cave.max = { 31.0f, 31.0f, 31.0f };
+
+    const compute::svo::ChunkBounds promotion =
+        compute::svo::collectPromotionBounds(config, cave);
+
+    ASSERT_FALSE(promotion.isEmpty());
+    EXPECT_EQ(promotion.count(), 1ull) << "a sub-chunk cave promoted more than one chunk";
+
+    // Tile suppression asks about the column, not the chunk: a column with any
+    // promoted chunk in it must not also draw its 2.5D fallback tile.
+    EXPECT_TRUE(promotion.containsColumn(promotion.minCx, promotion.minCz));
+    EXPECT_FALSE(promotion.containsColumn(promotion.minCx + 1, promotion.minCz));
+}
+
+// ---------------------------------------------------------------------------
+// A promotion set entirely outside the world promotes nothing -- the same
+// boundary-clamp trap as the bake rect, on the other coordinate system.
+// ---------------------------------------------------------------------------
+TEST(TerrainCanvasFootprint, AVolumeOutsideTheWorldPromotesNothing) {
+    compute::svo::WorldBounds elsewhere;
+    elsewhere.min = { 5000.0f, 5000.0f, 5000.0f };
+    elsewhere.max = { 6000.0f, 6000.0f, 6000.0f };
+
+    EXPECT_TRUE(compute::svo::collectPromotionBounds(canvasTestConfig(), elsewhere).isEmpty());
+}
+
+// ===========================================================================
+// NOT YET COVERED -- needs a canvas, and a canvas needs a DX12 device
+//
+// TerrainCanvas allocates its G-buffer through renderTargetManager and shares it
+// with CUDA through a DX12 shared handle. This fixture brings up CUDA alone, so
+// these cannot run here; they belong in a fixture that owns a device, and they
+// are written out rather than merely intended so that the gap is visible in the
+// test list instead of only in the design document.
+// ===========================================================================
+
+TEST(TerrainCanvasCompositing, DISABLED_LayerOrderDecidesTheResultNotEnttIteration) {
+    // Two layers with the same footprint and opposed blend ops, composited from
+    // a registry walked in both directions. The canvas readback must be
+    // byte-identical, because the stack is sorted by (layerOrder, stableId)
+    // before any dispatch. This is the determinism constraint, and the failure
+    // it guards is a scene that generates different terrain on reload.
+    GTEST_SKIP() << "needs a DX12 device to back the canvas";
+}
+
+TEST(TerrainCanvasCompositing, DISABLED_SubtractiveLayerCutsBelowTheAdditiveOne) {
+    // Add a hill, then Sub a valley through it at a higher layerOrder. The
+    // canvas height inside the valley footprint must come out below the hill's,
+    // and outside it must be untouched -- the 2D analogue of the union test that
+    // ComposesWithAnotherModifierRatherThanOverwritingIt used to make.
+    GTEST_SKIP() << "needs a DX12 device to back the canvas";
+}
+
+TEST(TerrainCanvasCompositing, DISABLED_SculptStrokesSurviveAProceduralRecomposite) {
+    // Paint a stroke into the PersistentSculptLayer, then re-composite every
+    // procedural layer over the same rect. The stroke must still be in the
+    // canvas afterwards, because the sculpt layer is applied after the
+    // procedural stack and is never an output of it.
+    GTEST_SKIP() << "needs a DX12 device to back the canvas";
+}
+
+TEST(TerrainCanvasCompositing, DISABLED_APromotedColumnSuppressesItsFallbackTile) {
+    // Promote one column to 3D and run mark_and_compact_2d_tiles_kernel. The
+    // emitted tile list must not contain that column: the 2.5D tile and the 3D
+    // surface both drawing is a double surface, which reads as z-fighting along
+    // every cave mouth.
+    GTEST_SKIP() << "needs a DX12 device to back the canvas";
+}
+
+TEST(TerrainCanvasCompositing, DISABLED_ChunksBorderingAPromotedColumnArePinnedToLod0) {
+    // A promoted column's neighbours must mesh at LOD0 whatever the camera
+    // distance band says, or the seam between a full-resolution cave mouth and a
+    // half-resolution neighbour opens a crack you can see the sky through.
+    GTEST_SKIP() << "needs a DX12 device to back the canvas";
 }

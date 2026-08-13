@@ -14,7 +14,9 @@ namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuil
                                class RockModifierSystem; class VoxelStreamer;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
-namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent; class transform; }
+namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent;
+                               struct VoxelCaveComponent;
+                               struct VoxelHeightmapComponent; class transform; }
 
 namespace compute {
 
@@ -243,6 +245,24 @@ namespace compute {
         // why there is no removeSphereModifier(): removal is by key, not shape.
         bool applySphereModifier(uint64_t key, const core::VoxelSphereComponent& sphere,
                                  const core::transform& xf);
+
+        // Carves a subtractive cave, PROMOTING the macro-chunks it covers from
+        // 2.5D canvas to real 3D voxels on the way: every chunk in its range is
+        // given a page, seeded from the terrain canvas, and then cut.
+        //
+        // Shares the registry and the key space with the two above, which is a
+        // correctness requirement rather than a convenience -- restoring a chunk
+        // wipes every modifier in it, so a cave outside the registry would fill
+        // back in the first time a neighbouring rock was dragged.
+        bool applyCaveModifier(uint64_t key, const core::VoxelCaveComponent& cave,
+                               const core::transform& xf);
+
+        // Terrain has NO entry point here any more. applyHeightmapModifier()
+        // used to sit at this spot and push a VoxelHeightmapComponent into the
+        // 3D modifier registry, which voxelised a heightfield into every
+        // macro-chunk of its AABB. Terrain is composited onto the 2D canvas
+        // instead -- see compute::svo::TerrainCanvas -- and reaches the world
+        // through the fallback tiles rather than through the page pool.
 
         // Removes one modifier of any shape and restores the terrain (and any
         // other modifier) beneath it.

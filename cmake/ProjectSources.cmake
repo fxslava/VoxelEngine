@@ -173,8 +173,11 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/rockContracts.h
     src/compute/svo/sphereContracts.h
     src/compute/svo/sphereModifier.h src/compute/svo/sphereModifier.cpp
-    src/compute/svo/heightmapContracts.h
-    src/compute/svo/heightmapModifier.h src/compute/svo/heightmapModifier.cpp
+    src/compute/svo/caveContracts.h
+    src/compute/svo/caveModifier.h src/compute/svo/caveModifier.cpp
+    src/compute/svo/terrainFootprint.h src/compute/svo/terrainFootprint.cpp
+    src/compute/svo/canvasContracts.h
+    src/compute/svo/terrainCanvas.h src/compute/svo/terrainCanvas.cpp
     src/compute/svo/rockModifierSystem.h src/compute/svo/rockModifierSystem.cpp
     src/compute/svo/voxelStreamer.h src/compute/svo/voxelStreamer.cpp
 )
@@ -294,6 +297,7 @@ set(TEST_SUITES
     tests/suites/test_vram_budget.cpp
     tests/suites/test_rock_modifier.cpp
     tests/suites/test_rock_kernel.cpp
+    tests/suites/test_cave_kernel.cpp
     tests/suites/test_editor_rock_world.cpp
     tests/suites/test_editor_undo.cpp
     tests/suites/test_viewport_resize.cpp
@@ -342,7 +346,8 @@ set(CUDA_KERNELS
     "src/kernels/voxel_encoder.cu"
     "src/kernels/rock.cu"
     "src/kernels/sphere.cu"
-    "src/kernels/heightmap.cu"
+    "src/kernels/cave.cu"
+    "src/kernels/terrain_canvas.cu"
 )
 
 set(HLSL_SHADER_SOURCES

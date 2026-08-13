@@ -8,11 +8,50 @@
 #include "rhi/memory/renderTargetManager.h"
 #include "compute/svo/meshBuilder.h" // [NEW] For RawMeshResult
 #include <cuda.h>
+#include <optional>
 #include <vector>
 
 #include "scene/camera.h"
 
 namespace compute::render {
+
+    // ==========================================================================
+    // A REGION OF THE WORLD, IN MACRO-CHUNKS.
+    //
+    // Inclusive on both bounds, in page-table coordinates -- the same cx/cy/cz a
+    // McChunkRequest carries, so a caller that has a chunk already has a region
+    // of one. Metres are deliberately not accepted here: the mesher's unit of
+    // work IS the macro-chunk, and a world-space box would have to be rounded
+    // out to chunk bounds anyway, at a call site that has no business knowing
+    // how that rounding goes.
+    //
+    // A default-constructed region is empty (min > max) and, per contains(),
+    // matches nothing -- which is why VoxelRenderExtractionConfig holds this
+    // behind an optional rather than relying on a "whole world" sentinel that
+    // every caller would have to remember to write.
+    // ==========================================================================
+    struct ChunkRegion {
+        uint32_t minCx = 1, minCy = 1, minCz = 1;
+        uint32_t maxCx = 0, maxCy = 0, maxCz = 0;
+
+        static ChunkRegion fromBounds(uint32_t minX, uint32_t minY, uint32_t minZ,
+                                      uint32_t maxX, uint32_t maxY, uint32_t maxZ) {
+            return ChunkRegion{ minX, minY, minZ, maxX, maxY, maxZ };
+        }
+
+        /// The region covering exactly one macro-chunk.
+        static ChunkRegion single(uint32_t cx, uint32_t cy, uint32_t cz) {
+            return ChunkRegion{ cx, cy, cz, cx, cy, cz };
+        }
+
+        bool empty() const { return minCx > maxCx || minCy > maxCy || minCz > maxCz; }
+
+        bool contains(uint32_t cx, uint32_t cy, uint32_t cz) const {
+            return cx >= minCx && cx <= maxCx
+                && cy >= minCy && cy <= maxCy
+                && cz >= minCz && cz <= maxCz;
+        }
+    };
 
     struct VoxelRenderExtractionConfig {
         float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 256.0f,  512.0f };
@@ -25,6 +64,37 @@ namespace compute::render {
         // simply gets whatever the toggle selects.
         bool buildClassicVoxels = true; // Minecraft-style cubes
         bool buildSmoothMesh    = true; // Marching Cubes surface
+
+        // ----------------------------------------------------------------------
+        // MESH ONLY THIS REGION.
+        //
+        // Unset -- the default, and what the editor and the runtime both use --
+        // means the whole world, at whatever LOD the distance bands and the VRAM
+        // governor between them decide. That is the right default because the
+        // smooth mesh is rebuilt from the density pool every frame: there is no
+        // per-chunk geometry allocation to preserve, so "re-mesh everything
+        // visible" is already the cheap option and a region would only ever
+        // subtract from it.
+        //
+        // Set, it restricts the request list to chunks inside the region, and it
+        // exists for the cases where that subtraction is the point:
+        //
+        //   - measuring what one chunk costs, in isolation, without the rest of
+        //     the world's geometry in the pool confusing the figure;
+        //   - meshing a region at a fixed LOD for something that is not the
+        //     camera -- a collision proxy, a thumbnail, an export;
+        //   - bisecting a meshing artefact down to the chunk that produces it.
+        //
+        // WHAT IT DOES NOT DO, and must not be used for: it is not an
+        // incremental-update mechanism. Restricting extraction to an edited
+        // region does not leave the rest of the world's geometry standing --
+        // extractSmoothMesh() re-packs the shared vertex pool from scratch every
+        // frame, so a region-restricted frame draws THAT REGION AND NOTHING ELSE.
+        // Making it incremental means giving each chunk a stable sub-allocation
+        // in the pool, which is a different design; see the note in
+        // extractSmoothMesh().
+        // ----------------------------------------------------------------------
+        std::optional<ChunkRegion> region;
     };
 
     class VoxelRenderManager {
@@ -46,6 +116,33 @@ namespace compute::render {
         // i.e. one LOD's former allocation for the whole world.
         bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices = 0);
         void destroy();
+
+        /**
+         * @brief THE NUKE, render side: every buffer DX12 can draw from is
+         *        zeroed and every count the draw pass reads is set to 0.
+         *
+         * The SVO half of the wipe (SvoManager::clearAll) removes the density.
+         * This removes what was already extracted FROM that density and is still
+         * sitting in buffers the command list will read: the indirect argument
+         * blocks for both frame slots, the shell and tile instance data, the
+         * shared smooth vertex/index pool, and the CPU-side mesh counts the
+         * draw pass consults through hasSmoothMesh().
+         *
+         * BOTH FRAME SLOTS, not just the current one. The extraction path only
+         * ever resets the slot it is about to write, on the sound assumption
+         * that the other one is being drawn from and will be reset in its turn.
+         * A wipe cannot make that assumption -- the whole point is that no
+         * further extraction may resurrect what was cleared -- so a slot left
+         * alone here is one full frame of ghost instances.
+         *
+         * It also drops the candidate-chunk cache. That cache is keyed on the
+         * page table's version and the page table is about to be emptied, so
+         * keeping it would have the next frame mesh a list of chunks that no
+         * longer have pages behind them.
+         *
+         * SYNCHRONISATION IS THE CALLER'S -- see SvoManager::clearAll().
+         */
+        void clearAll(CUstream stream);
 
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
         void extractRenderDataGraph(uint32_t lod, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream);

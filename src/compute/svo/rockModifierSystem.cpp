@@ -96,6 +96,53 @@ RockGpuParams makeRockGpuParams(const core::VoxelRockComponent& rock,
     return params;
 }
 
+SphereGpuParams makeSphereGpuParams(const core::VoxelSphereComponent& sphere,
+                                    const core::transform& xf,
+                                    float voxelSize,
+                                    bool* outSingular) {
+    if (outSingular) *outSingular = false;
+
+    SphereGpuParams params{};
+
+    const XMMATRIX localToWorld = xf.getMatrix();
+    XMVECTOR determinant{};
+    const XMMATRIX worldToLocal = XMMatrixInverse(&determinant, localToWorld);
+
+    if (XMVectorGetX(XMVectorAbs(determinant)) < 1e-12f) {
+        if (outSingular) *outSingular = true;
+        return params;
+    }
+
+    XMFLOAT4X4 wl;
+    XMStoreFloat4x4(&wl, worldToLocal);
+
+    // Columns, not rows -- see makeRockGpuParams() for why, and for what the
+    // transpose looks like when it is got wrong.
+    params.worldToLocal[0]  = wl._11; params.worldToLocal[1]  = wl._21;
+    params.worldToLocal[2]  = wl._31; params.worldToLocal[3]  = wl._41;
+    params.worldToLocal[4]  = wl._12; params.worldToLocal[5]  = wl._22;
+    params.worldToLocal[6]  = wl._32; params.worldToLocal[7]  = wl._42;
+    params.worldToLocal[8]  = wl._13; params.worldToLocal[9]  = wl._23;
+    params.worldToLocal[10] = wl._33; params.worldToLocal[11] = wl._43;
+
+    params.radius      = std::fabs(sphere.radius);
+    params.centreX     = sphere.centreOffset.x;
+    params.centreY     = sphere.centreOffset.y;
+    params.centreZ     = sphere.centreOffset.z;
+    params.blendRadius = sphere.blendRadius;
+
+    // Exact under uniform scale, conservative otherwise. The sphere is the
+    // shape whose exactness is the point, so this is the one number that decides
+    // whether the "ground truth" is actually ground truth -- see sphere.cu.
+    params.lipschitz = std::min({ std::fabs(xf.scale.x),
+                                  std::fabs(xf.scale.y),
+                                  std::fabs(xf.scale.z) });
+    if (!(params.lipschitz > 0.0f)) params.lipschitz = 1.0f;
+
+    params.bandMetres = kBandVoxels * voxelSize;
+    return params;
+}
+
 bool RockModifierSystem::initialize(CudaManager* cuda, SvoManager* svo, Voxelizer* voxelizer) {
     m_cuda      = cuda;
     m_svo       = svo;
@@ -108,6 +155,7 @@ bool RockModifierSystem::initialize(CudaManager* cuda, SvoManager* svo, Voxelize
 
     m_cuda->warmupCache({
         "shaders/rock.ptx|rock_apply_kernel",
+        "shaders/sphere.ptx|sphere_apply_kernel",
         "shaders/voxelize.ptx|voxelize_chunk_kernel",
         "shaders/svo.ptx|generate_brick_mip_kernel"
     });
@@ -164,7 +212,12 @@ bool RockModifierSystem::overlaps(const std::vector<ChunkRef>& a, const std::vec
 }
 
 bool RockModifierSystem::isReady() const {
-    return m_cuda && m_svo && m_voxelizer && m_voxelizer->getTerrainSource().valid;
+    // No terrain test. An empty world -- one with no heightmap at all -- is a
+    // fully editable world now that restoreBaseField() can restore a chunk to
+    // air; requiring a voxelised terrain here is what used to make a pristine
+    // scene silently refuse every edit, including the edits that would have
+    // cleared it.
+    return m_cuda && m_svo && m_voxelizer;
 }
 
 bool RockModifierSystem::ensureCapacity(uint32_t count) {
@@ -280,6 +333,40 @@ void RockModifierSystem::regenerateMips(uint32_t chunkCount, CUstream stream) {
     );
 }
 
+bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) {
+    if (chunkCount == 0) return false;
+
+    // --- The world was built from a heightmap ------------------------------
+    // Uniform across every page state: a chunk above the surface comes back all
+    // air, one below all solid, one straddling it gets the interpolated skin.
+    if (m_voxelizer->getTerrainSource().valid) {
+        return m_voxelizer->rebuildChunksFromHeightmap(m_dChunkList, chunkCount, stream);
+    }
+
+    // --- The world is empty ------------------------------------------------
+    //
+    // There is no terrain to restore to, so the base field is air and the
+    // restore is a zero-fill. This is the branch that makes a pristine scene
+    // editable at all: without it the whole write path -- apply, remove and
+    // clearAll alike -- refused to run, which is precisely why an edit made in
+    // an empty world could never be taken back out of it.
+    //
+    // Driven from the HOST-side m_chunkParams rather than from m_dChunkList,
+    // because a memset needs the page index as a number and the device copy has
+    // it only as bytes. The two are the same list -- rebuildAndRestamp() uploads
+    // one from the other immediately before calling this -- and the host copy is
+    // the one that is already in registers.
+    //
+    // LOD0 only, matching the heightmap branch exactly: regenerateMips() runs
+    // over the same chunk list afterwards and is what brings LOD1 and LOD2 back
+    // into step. Zeroing them here as well would be correct but redundant, and a
+    // second place for the two paths to drift.
+    for (const RockChunkParams& chunk : m_chunkParams) {
+        m_svo->clearPage(chunk.pageIndex, 0, stream);
+    }
+    return true;
+}
+
 bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream) {
     m_lastChunkCount = 0;
 
@@ -300,12 +387,10 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkList, m_chunkParams.data(),
                                  (size_t)chunkCount * sizeof(RockChunkParams), stream));
 
-    // --- 2. Restore the base terrain ---------------------------------------
-    // Uniform across every page state: a chunk above the surface comes back all
-    // air, one below all solid, one straddling it gets the interpolated skin.
-    // It also wipes every rock in these chunks, which is what step 3 repairs.
-    if (!m_voxelizer->rebuildChunksFromHeightmap(m_dChunkList, chunkCount, stream)) {
-        LOG_ERROR("[RockModifier] terrain rebuild failed; aborting to avoid a half-applied edit");
+    // --- 2. Restore the base field -----------------------------------------
+    // It also wipes every modifier in these chunks, which is what step 3 repairs.
+    if (!restoreBaseField(chunkCount, stream)) {
+        LOG_ERROR("[RockModifier] base-field restore failed; aborting to avoid a half-applied edit");
         return false;
     }
 
@@ -323,27 +408,105 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
         if (!overlaps(placement.chunks, affected)) continue;
 
         bool singular = false;
-        const RockGpuParams params = makeRockGpuParams(placement.rock, placement.xf,
-                                                       voxelSize, &singular);
-        if (singular) continue; // registered placements are non-singular; belt and braces
 
-        m_cuda->launchKernel("shaders/rock.ptx|rock_apply_kernel",
-            chunkCount, 1, 1,
-            SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
-            stream,
-            m_dChunkList, chunkCount,
-            m_svo->getVoxelPool(0), SVO_PAGE_DIM,
-            config.worldMin.x, config.worldMin.y, config.worldMin.z,
-            voxelSize,
-            params
-        );
+        // One launch per placement, whatever its shape. The two kernels take the
+        // same leading arguments and differ only in the params struct, because
+        // they are dispatched over the same chunk list against the same pool --
+        // and because a sphere that could not be stamped in the same pass as a
+        // rock would be a sphere that vanished whenever a rock was dragged past.
+        switch (placement.shape) {
+            case ModifierShape::Rock: {
+                const RockGpuParams params = makeRockGpuParams(placement.rock, placement.xf,
+                                                               voxelSize, &singular);
+                if (singular) continue; // registered placements are non-singular; belt and braces
+
+                m_cuda->launchKernel("shaders/rock.ptx|rock_apply_kernel",
+                    chunkCount, 1, 1,
+                    SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+                    stream,
+                    m_dChunkList, chunkCount,
+                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    config.worldMin.x, config.worldMin.y, config.worldMin.z,
+                    voxelSize,
+                    params
+                );
+                break;
+            }
+
+            case ModifierShape::Sphere: {
+                const SphereGpuParams params = makeSphereGpuParams(placement.sphere, placement.xf,
+                                                                   voxelSize, &singular);
+                if (singular) continue;
+
+                m_cuda->launchKernel("shaders/sphere.ptx|sphere_apply_kernel",
+                    chunkCount, 1, 1,
+                    SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+                    stream,
+                    m_dChunkList, chunkCount,
+                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    config.worldMin.x, config.worldMin.y, config.worldMin.z,
+                    voxelSize,
+                    params
+                );
+                break;
+            }
+        }
     }
 
     // --- 4. Bring LOD1 and LOD2 back in step -------------------------------
     regenerateMips(chunkCount, stream);
 
+    // --- 5. Give back the chunks this edit emptied -------------------------
+    releaseEmptiedChunks(affected, stream);
+
     m_lastChunkCount = chunkCount;
     return true;
+}
+
+void RockModifierSystem::releaseEmptiedChunks(const std::vector<ChunkRef>& affected, CUstream stream) {
+    // Only in an empty world. Where a heightmap exists, a rebuilt chunk holds
+    // whatever terrain the heightmap put there -- which may be a full surface --
+    // and there is no way to know it is air without reading the density back.
+    // Here there is: the chunk was zeroed by restoreBaseField() and then written
+    // only by the placements that overlap it, so a chunk no placement overlaps
+    // is provably all air.
+    if (m_voxelizer->getTerrainSource().valid) return;
+
+    // The kernels above are queued on `stream` and write through the page table
+    // and pool indices these chunks own. Freeing an index makes it available to
+    // the very next allocPage(), whose zeroing memset would then land on top of
+    // a restamp that has not run yet. Cheap here in absolute terms -- this path
+    // already synchronises the async stream when it materialises pages -- and it
+    // is the difference between a correct edit and an intermittently blank one.
+    CUDA_CHECK(cuStreamSynchronize(stream));
+
+    uint32_t released = 0;
+
+    for (const ChunkRef& chunk : affected) {
+        bool occupied = false;
+        for (const Placement& placement : m_placements) {
+            // A linear scan of a sorted-unique list per chunk. The registry holds
+            // tens of entries and `affected` is the footprint of one edit, so
+            // this is bounded by what the user can author in one drag.
+            for (const ChunkRef& owned : placement.chunks) {
+                if (owned.macroIdx == chunk.macroIdx) { occupied = true; break; }
+            }
+            if (occupied) break;
+        }
+        if (occupied) continue;
+
+        if (m_svo->freePage(chunk.cx, chunk.cy, chunk.cz)) ++released;
+    }
+
+    if (released > 0) {
+        // The page table changed, so the GPU copy has to catch up -- otherwise
+        // the extraction kernels keep resolving these chunks to pool indices
+        // that have been handed back and may already belong to someone else.
+        m_svo->flushTableToGPU(stream);
+
+        LOG_TRACE("[RockModifier] released {} emptied chunk(s) back to the page pool ({} in use)",
+                  released, m_svo->pagesInUse());
+    }
 }
 
 bool RockModifierSystem::apply(RockKey key,
@@ -351,15 +514,6 @@ bool RockModifierSystem::apply(RockKey key,
                                const core::transform& xf,
                                CUstream stream) {
     if (!m_cuda || !m_svo || !m_voxelizer) return false;
-
-    if (!m_voxelizer->getTerrainSource().valid) {
-        if (!m_warnedNoTerrain) {
-            LOG_WARN("[RockModifier] no terrain source yet -- the world has not been voxelised, "
-                     "so there is nothing to restore edits against. Ignoring until it is.");
-            m_warnedNoTerrain = true;
-        }
-        return false;
-    }
 
     const SvoWorldConfig config = m_svo->getWorldConfig();
 
@@ -378,43 +532,85 @@ bool RockModifierSystem::apply(RockKey key,
     collectRockChunks(config, rock, xf, m_current);
     sortUnique(m_current);
 
-    // --- 2. Everything that has to be rebuilt -------------------------------
-    // The union with this rock's previous placement is what makes the modifier
-    // movable: chunks it has just left must go back to bare terrain, or the rock
-    // smears across the world as it is dragged.
+    Placement incoming;
+    incoming.key    = key;
+    incoming.shape  = ModifierShape::Rock;
+    incoming.rock   = rock;
+    incoming.xf     = xf;
+    incoming.chunks = m_current;
+
+    return applyResolved(key, std::move(incoming), stream);
+}
+
+bool RockModifierSystem::apply(RockKey key,
+                               const core::VoxelSphereComponent& sphere,
+                               const core::transform& xf,
+                               CUstream stream) {
+    if (!m_cuda || !m_svo || !m_voxelizer) return false;
+
+    const SvoWorldConfig config = m_svo->getWorldConfig();
+
+    // Same treatment as the rock: a zeroed scale axis is a state a gizmo drag
+    // passes through, and the sphere comes out of the world for as long as it
+    // lasts rather than being stranded at its last good transform.
+    bool singular = false;
+    makeSphereGpuParams(sphere, xf, config.getVoxelSizeX(), &singular);
+    if (singular) {
+        return remove(key, stream);
+    }
+
+    m_current.clear();
+    collectSphereChunks(config, sphere, xf, m_current);
+    sortUnique(m_current);
+
+    Placement incoming;
+    incoming.key    = key;
+    incoming.shape  = ModifierShape::Sphere;
+    incoming.sphere = sphere;
+    incoming.xf     = xf;
+    incoming.chunks = m_current;
+
+    return applyResolved(key, std::move(incoming), stream);
+}
+
+bool RockModifierSystem::applyResolved(RockKey key, Placement&& incoming, CUstream stream) {
+    // --- 1. Everything that has to be rebuilt -------------------------------
+    // The union with this key's PREVIOUS footprint is what makes a modifier
+    // movable and shrinkable: chunks it has just left -- because it moved, or
+    // because its radius came down -- must go back to bare terrain, or the shape
+    // smears across the world as it is dragged. This is the entire mechanism by
+    // which a shrinking sphere stops leaving its old shell behind, and it is
+    // driven by the stored footprint rather than by any dirty flag.
     Placement* existing = findPlacement(key);
 
     m_affected.clear();
-    m_affected.insert(m_affected.end(), m_current.begin(), m_current.end());
+    m_affected.insert(m_affected.end(), incoming.chunks.begin(), incoming.chunks.end());
     if (existing) {
         m_affected.insert(m_affected.end(), existing->chunks.begin(), existing->chunks.end());
     }
     sortUnique(m_affected);
 
     if (m_affected.empty()) {
-        // Never was anywhere and is nowhere now -- a rock authored outside the
-        // world grid. Nothing to rebuild and nothing to record.
+        // Never was anywhere and is nowhere now -- authored outside the world
+        // grid. Nothing to rebuild and nothing to record.
         erasePlacement(key);
         return false;
     }
 
-    // --- 3. Commit the new placement BEFORE the write ----------------------
-    // rebuildAndRestamp() stamps from the registry, so a rock that is not in it
-    // by this point is a rock that gets erased by its own edit.
-    const bool leavesWorld = m_current.empty();
+    // --- 2. Commit the new placement BEFORE the write ----------------------
+    // rebuildAndRestamp() stamps from the registry, so a shape that is not in it
+    // by this point is a shape that gets erased by its own edit.
+    const bool leavesWorld = incoming.chunks.empty();
     if (leavesWorld) {
         erasePlacement(key);
     } else if (existing) {
-        existing->rock   = rock;
-        existing->xf     = xf;
-        existing->chunks = m_current;
+        // Assigned wholesale, so a key that changes shape -- which is what
+        // swapping the component on an entity does -- replaces the tag and both
+        // parameter blocks together rather than leaving the old shape's numbers
+        // behind for the restamp loop to read.
+        *existing = std::move(incoming);
     } else {
-        Placement placed;
-        placed.key    = key;
-        placed.rock   = rock;
-        placed.xf     = xf;
-        placed.chunks = m_current;
-        m_placements.push_back(std::move(placed));
+        m_placements.push_back(std::move(incoming));
     }
 
     if (!rebuildAndRestamp(m_affected, stream)) return false;
@@ -434,7 +630,6 @@ bool RockModifierSystem::remove(RockKey key, CUstream stream) {
     erasePlacement(key);
 
     if (m_affected.empty()) return false;
-    if (!m_voxelizer->getTerrainSource().valid) return false;
 
     return rebuildAndRestamp(m_affected, stream);
 }
@@ -452,11 +647,29 @@ bool RockModifierSystem::clearAll(CUstream stream) {
     m_placements.clear();
 
     if (m_affected.empty()) return false;
-    if (!m_voxelizer->getTerrainSource().valid) return false;
 
     // With the registry empty the restamp loop does nothing, so this is a pure
-    // terrain restore over everything the rocks used to occupy.
+    // base-field restore over everything the modifiers used to occupy -- the
+    // terrain surface where there is one, and air where there is not.
     return rebuildAndRestamp(m_affected, stream);
+}
+
+void RockModifierSystem::forgetPlacements() {
+    // Registry only. The density these placements wrote is NOT restored, because
+    // the one caller -- SimulationEngine::clearVoxelWorld() -- is about to zero
+    // the entire pool and drop every page behind it. Restoring chunk by chunk
+    // first would be work whose result is overwritten a microsecond later, and
+    // worse, it would resolve pages through a page table that is about to stop
+    // describing them.
+    //
+    // Separate from clearAll() rather than a flag on it for that reason: the two
+    // differ in whether the world is left standing, and a bool argument named
+    // something like `restore` reads identically at both call sites.
+    m_placements.clear();
+    m_affected.clear();
+    m_current.clear();
+    m_chunkParams.clear();
+    m_lastChunkCount = 0;
 }
 
 } // namespace compute::svo

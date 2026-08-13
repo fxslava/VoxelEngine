@@ -126,5 +126,32 @@ namespace core {
         std::function<void(uint64_t, const VoxelRockComponent&, const transform&)> cmdApplyRock;
         std::function<void(uint64_t)> cmdRemoveRock;
         std::function<void()> cmdClearAllRocks;
+
+        // ------------------------------------------------------------------------
+        // The voxel world itself, as opposed to the modifiers written into it.
+        //
+        // Published by the same host that publishes the three above, through the
+        // same std::function indirection and for the same reason. Null on a host
+        // that has no voxel world -- a machine without CUDA -- which is what the
+        // panels test before drawing the controls.
+        //
+        // cmdClearVoxelWorld is THE NUKE: it zeroes the density pools, the page
+        // table, every extracted mesh pool and every indirect draw argument, and
+        // then re-dispatches whatever the open document still says should be in
+        // the world. Unlike cmdClearAllRocks it does not consult the modifier
+        // registry, so it also removes density that registry never knew about.
+        //
+        // cmdApplyVoxelSettings reconfigures the grid. It may rebuild the SVO
+        // storage outright, so it is expensive and is driven by an explicit
+        // Apply button rather than by a slider's every frame.
+        // ------------------------------------------------------------------------
+        std::function<void()> cmdClearVoxelWorld;
+        std::function<void(const GlobalVoxelSettings&)> cmdApplyVoxelSettings;
+
+        /// The settings the voxel world is currently RUNNING on, which is not
+        /// necessarily what the open scene has authored -- the two differ
+        /// exactly while the user has edited the panel and not yet applied it.
+        /// Null when there is no voxel world.
+        std::function<GlobalVoxelSettings()> queryVoxelSettings;
     };
 }

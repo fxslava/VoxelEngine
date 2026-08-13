@@ -1,4 +1,6 @@
 #pragma once
+#include "scene/sceneComponents.h"
+
 #include <entt/entt.hpp>
 
 #include <string>
@@ -70,6 +72,21 @@ namespace core {
         /// entt::null on a parse failure. A merely sparse record is not a
         /// failure -- it is an entity with few components.
         static entt::entity entityFromJson(entt::registry& registry, const std::string& json);
+
+        // ----------------------------------------------------------------------
+        // THE VOXEL WORLD
+        //
+        // Scene-level state, held in the registry's context rather than on an
+        // entity -- there is exactly one voxel grid and it is not an object the
+        // user should be able to select and delete. These two accessors are the
+        // only supported way to reach it, so nothing outside this file has to
+        // know it lives in ctx().
+        //
+        // A registry that has never been told otherwise reports the defaults,
+        // which describe an EMPTY world with no terrain. See GlobalVoxelSettings.
+        // ----------------------------------------------------------------------
+        static GlobalVoxelSettings voxelSettingsOf(const entt::registry& registry);
+        static void setVoxelSettings(entt::registry& registry, const GlobalVoxelSettings& settings);
 
         /// Both create parent directories as needed and log their own failures.
         static bool saveToFile(const entt::registry& registry,

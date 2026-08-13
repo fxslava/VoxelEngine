@@ -212,10 +212,80 @@ namespace core {
                 wroteAnything = true;
             }
 
+            // Same reasoning as the rock above: authored data, not a cache. The
+            // density is re-stamped from these numbers on every open.
+            if (const auto* sphere = registry.try_get<VoxelSphereComponent>(entity)) {
+                record["voxelSphere"] = {
+                    { "radius",       sphere->radius },
+                    { "centreOffset", writeFloat3(sphere->centreOffset) },
+                    { "blendRadius",  sphere->blendRadius }
+                };
+                wroteAnything = true;
+            }
+
             // An entity with nothing recognisable is not written. It would come
             // back as an empty row in the outliner that no one can act on.
             return wroteAnything;
         }
+    }
+
+    // ==========================================================================
+    // THE VOXEL WORLD
+    //
+    // Scene-level state rather than an entity's, and stored in the registry's
+    // context for exactly that reason: there is one grid, every voxel modifier
+    // in the document addresses it in world metres, and an entity holding it
+    // would show up in the outliner as an object the user can delete.
+    //
+    // Absent from the file is a valid and meaningful state -- it is what every
+    // scene authored before this existed looks like -- and it loads as the
+    // defaults, which are an EMPTY world. That is deliberate: a scene that never
+    // said it wanted terrain does not get terrain.
+    // ==========================================================================
+    static json writeVoxelWorld(const GlobalVoxelSettings& settings) {
+        return json::object({
+            { "worldMin",        writeFloat3(settings.worldMin) },
+            { "worldMax",        writeFloat3(settings.worldMax) },
+            { "gridX",           settings.gridX },
+            { "gridY",           settings.gridY },
+            { "gridZ",           settings.gridZ },
+            { "heightmapUri",    settings.heightmapUri },
+            { "heightmapWidth",  settings.heightmapWidth },
+            { "heightmapHeight", settings.heightmapHeight },
+            { "terrainHeight",   settings.terrainHeightMetres }
+        });
+    }
+
+    static GlobalVoxelSettings readVoxelWorld(const json& node) {
+        const GlobalVoxelSettings defaults;
+        if (!node.is_object()) return defaults;
+
+        GlobalVoxelSettings settings;
+        settings.worldMin = readFloat3(node, "worldMin", defaults.worldMin);
+        settings.worldMax = readFloat3(node, "worldMax", defaults.worldMax);
+
+        // Clamped on the way in, not merely defaulted: these size a GPU
+        // allocation, and a hand-edited 0 or 100000 reaches cuMemAlloc as a
+        // request that fails at a point where the only symptom is a world that
+        // never appears.
+        settings.gridX = std::clamp(readUint(node, "gridX", defaults.gridX), kVoxelGridMin, kVoxelGridMax);
+        settings.gridY = std::clamp(readUint(node, "gridY", defaults.gridY), kVoxelGridMin, kVoxelGridMax);
+        settings.gridZ = std::clamp(readUint(node, "gridZ", defaults.gridZ), kVoxelGridMin, kVoxelGridMax);
+
+        settings.heightmapUri        = readString(node, "heightmapUri");
+        settings.heightmapWidth      = readUint(node, "heightmapWidth",  defaults.heightmapWidth);
+        settings.heightmapHeight     = readUint(node, "heightmapHeight", defaults.heightmapHeight);
+        settings.terrainHeightMetres = readFloat(node, "terrainHeight",  defaults.terrainHeightMetres);
+        return settings;
+    }
+
+    GlobalVoxelSettings SceneSerializer::voxelSettingsOf(const entt::registry& registry) {
+        const GlobalVoxelSettings* stored = registry.ctx().find<GlobalVoxelSettings>();
+        return stored ? *stored : GlobalVoxelSettings{};
+    }
+
+    void SceneSerializer::setVoxelSettings(entt::registry& registry, const GlobalVoxelSettings& settings) {
+        registry.ctx().insert_or_assign(settings);
     }
 
     // ==========================================================================
@@ -237,10 +307,11 @@ namespace core {
         }
 
         const json document = {
-            { "format",   "dx12engine.scene" },
-            { "version",  kFormatVersion },
-            { "name",     sceneName },
-            { "entities", std::move(entities) }
+            { "format",     "dx12engine.scene" },
+            { "version",    kFormatVersion },
+            { "name",       sceneName },
+            { "voxelWorld", writeVoxelWorld(voxelSettingsOf(registry)) },
+            { "entities",   std::move(entities) }
         };
 
         return document.dump(2);
@@ -274,6 +345,14 @@ namespace core {
         }
 
         registry.clear();
+
+        // Unconditionally, whether or not the file carried a "voxelWorld" block:
+        // registry.clear() does not touch the context, so an absent block that
+        // was merely skipped here would leave the PREVIOUS document's grid in
+        // place -- and every voxel modifier in the newly loaded scene would be
+        // stamped into a world it was not authored against.
+        const auto voxelIt = document.find("voxelWorld");
+        setVoxelSettings(registry, readVoxelWorld(voxelIt != document.end() ? *voxelIt : json{}));
 
         size_t mintedIdentities = 0;
 
@@ -425,6 +504,14 @@ namespace core {
                 rock.octaves = std::clamp(readUint(*it, "octaves", rock.octaves), 1u, 8u);
 
                 registry.emplace<VoxelRockComponent>(entity, rock);
+            }
+
+            if (const auto it = record.find("voxelSphere"); it != record.end() && it->is_object()) {
+                VoxelSphereComponent sphere;
+                sphere.radius       = readFloat(*it, "radius", sphere.radius);
+                sphere.centreOffset = readFloat3(*it, "centreOffset", sphere.centreOffset);
+                sphere.blendRadius  = readFloat(*it, "blendRadius", sphere.blendRadius);
+                registry.emplace<VoxelSphereComponent>(entity, sphere);
             }
 
             return entity;

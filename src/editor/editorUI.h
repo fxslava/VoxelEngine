@@ -1,5 +1,6 @@
 #pragma once
 #include "core/renderContracts.h"
+#include "scene/sceneComponents.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/assetBrowser.h"
 #include "editor/panels/sceneHierarchy.h"
@@ -116,6 +117,13 @@ namespace editor {
         /// Cubes vs. smooth mesh. Drawn inside Viewport Settings.
         void drawVoxelSettings();
 
+        /// The voxel grid the scene is authored against, plus the destructive
+        /// world operations. Its own panel rather than another section of
+        /// Viewport Settings: everything in there is a per-user view preference
+        /// that is never saved, and everything in here is authored document
+        /// state that is.
+        void drawWorldSettings();
+
         // --- scene file commands, driven from the File menu --------------------
         void newScene();
         void openScene();
@@ -152,7 +160,30 @@ namespace editor {
         bool showConsole         = true;
         bool showStatistics      = true;
         bool showViewportSettings = true;
+        bool showWorldSettings   = true;
         bool showDemoWindow      = false;
+
+        // ----------------------------------------------------------------------
+        // THE WORLD SETTINGS PANEL'S WORKING COPY
+        //
+        // Edited freely and pushed to the world only on Apply. A live-applied
+        // grid would rebuild the SVO on every frame of a drag -- each rebuild a
+        // full reallocation of the page pool and a re-voxelisation -- so this is
+        // one of the few places in the editor where a deliberate commit step is
+        // the right answer rather than a missing one.
+        //
+        // Seeded from the running world the first time the panel draws, and
+        // re-seeded whenever the world changes underneath it (a scene load), so
+        // it never shows a grid nothing is running.
+        // ----------------------------------------------------------------------
+        core::GlobalVoxelSettings worldDraft;
+
+        /// The live settings the draft was taken from. Comparing the world
+        /// against THIS is what distinguishes "the user edited the draft" from
+        /// "the world changed underneath it"; see the seeding block in the .cpp.
+        core::GlobalVoxelSettings worldDraftBase;
+
+        bool worldDraftSeeded = false;
 
         bool layoutResetRequested = false;
         bool exitRequested        = false;

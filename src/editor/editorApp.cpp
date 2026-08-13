@@ -3,6 +3,7 @@
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
 #include "core/logger.h"
+#include "scene/sceneSerializer.h"
 
 #include <imgui.h>
 #include <windows.h>
@@ -155,6 +156,39 @@ namespace editor {
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
+
+        // ----------------------------------------------------------------------
+        // WORLD-LEVEL VOXEL COMMANDS
+        //
+        // Published here rather than inside EditorVoxelWorld::initializeCompute()
+        // alongside the modifier hooks, because both of these need the open
+        // DOCUMENT as well as the world: the wipe re-dispatches the scene's
+        // components into the emptied result, and applying settings has to write
+        // them back so a save records what the user actually built.
+        //
+        // The scene outlives the context here (both are members of this type, and
+        // `scene` is declared first), so capturing it by pointer is safe for as
+        // long as anything can call these.
+        // ----------------------------------------------------------------------
+        if (voxelWorld.isAvailable()) {
+            context.cmdClearVoxelWorld = [this]() {
+                voxelWorld.clearVoxelWorld(scene.registry());
+            };
+
+            context.cmdApplyVoxelSettings = [this](const core::GlobalVoxelSettings& settings) {
+                voxelWorld.applyWorldSettings(settings);
+
+                // Written back into the document, not just into the world.
+                // Applying a grid the scene does not record is a change that
+                // silently reverts the next time the file is opened.
+                core::SceneSerializer::setVoxelSettings(scene.registry(),
+                                                        voxelWorld.worldSettings());
+                scene.markDirty();
+            };
+
+            context.queryVoxelSettings = [this]() { return voxelWorld.worldSettings(); };
+        }
+
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
                             contentRoot);
@@ -558,6 +592,22 @@ namespace editor {
             // is in flight. The other order lags that by a frame.
             updateCamera();
             routeInput();
+
+            // The world the document asks for, before the modifiers that go into
+            // it. Reconciled here every frame rather than hooked onto the load
+            // and new-scene paths, for the same reason the rocks below are: a
+            // load is not the only thing that can change it. An undo, a Play/Stop
+            // snapshot restore and the settings panel's Apply all rewrite the
+            // authored settings, and a hook on one of them is a hook the other
+            // three do not have.
+            //
+            // Cheap when nothing changed -- it is a struct comparison against
+            // what the world is running on, and applyWorldSettings() returns
+            // immediately on a match.
+            if (voxelWorld.isAvailable()) {
+                voxelWorld.applyWorldSettings(
+                    core::SceneSerializer::voxelSettingsOf(scene.registry()));
+            }
 
             // After every path that can edit a rock this frame -- the inspector
             // and the gizmo during editorUI.render(), a create or delete during

@@ -51,6 +51,8 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/rockModifier.h"
+#include "compute/svo/sphereContracts.h"
+#include "compute/svo/sphereModifier.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelizer.h"
 
@@ -97,6 +99,37 @@ namespace compute::svo {
                                     float voxelSize,
                                     bool* outSingular = nullptr);
 
+    /**
+     * @brief Resolves the authored sphere plus its transform into kernel
+     *        parameters. The sphere's counterpart to makeRockGpuParams().
+     *
+     * Same inversion and the same row/column transposition trap; see that
+     * function. The one addition is centreOffset, which is passed through to the
+     * kernel in local space rather than folded into the matrix -- keeping it a
+     * separate term is what lets the offset be edited without rebuilding the
+     * affine, and matches how the component documents it.
+     */
+    SphereGpuParams makeSphereGpuParams(const core::VoxelSphereComponent& sphere,
+                                        const core::transform& xf,
+                                        float voxelSize,
+                                        bool* outSingular = nullptr);
+
+    /**
+     * @brief Which SDF a placement evaluates.
+     *
+     * The registry below is deliberately shared across shapes rather than split
+     * one-system-per-shape, and this tag is what makes that possible. The reason
+     * is point 1b in the file header: restoring a chunk to bare terrain wipes
+     * every modifier in it, so the restamp pass has to be able to re-apply ALL of
+     * them. Two systems with two registries would each know only its own, and
+     * dragging a rock through a sphere would erase the sphere (and the reverse) --
+     * silently, and only in the chunks the two happened to share.
+     */
+    enum class ModifierShape : uint32_t {
+        Rock   = 0,
+        Sphere = 1
+    };
+
     class RockModifierSystem {
     public:
         bool initialize(CudaManager* cuda, SvoManager* svo, Voxelizer* voxelizer);
@@ -116,10 +149,22 @@ namespace compute::svo {
          * in the world while the gizmo says otherwise.
          *
          * @return false if nothing is in the world for this key afterwards (no
-         *         CUDA, no terrain source, degenerate rock, or a rock that lies
-         *         entirely outside the world grid).
+         *         CUDA, degenerate rock, or a rock that lies entirely outside
+         *         the world grid). A world with no terrain is NOT a refusal --
+         *         see restoreBaseField().
          */
         bool apply(RockKey key, const core::VoxelRockComponent& rock,
+                   const core::transform& xf, CUstream stream);
+
+        /**
+         * @brief The same, for an analytic sphere.
+         *
+         * Shares the placement registry with the rock overload, so a sphere and
+         * a rock in the same chunk survive each other's edits. Keys come from the
+         * same UUID space, which is what lets remove() and clearAll() stay
+         * shape-agnostic: a placement is removed by key, whatever shape it was.
+         */
+        bool apply(RockKey key, const core::VoxelSphereComponent& sphere,
                    const core::transform& xf, CUstream stream);
 
         /**
@@ -133,6 +178,20 @@ namespace compute::svo {
          * @brief Removes every placement. What closing or reloading a scene does.
          */
         bool clearAll(CUstream stream);
+
+        /**
+         * @brief Drops the placement registry WITHOUT restoring anything.
+         *
+         * The registry half of the world-wide wipe. Its only caller is
+         * SimulationEngine::clearVoxelWorld(), which zeroes the density pools and
+         * the page table itself; see the .cpp for why restoring first would be
+         * both wasted and unsafe.
+         *
+         * After this the system holds no opinion about the world, so the next
+         * apply() for any key is treated as a first placement -- which is exactly
+         * what re-dispatching the scene's live components needs.
+         */
+        void forgetPlacements();
 
         /// The single-rock entry points the runtime debug panel uses. Kept as
         /// wrappers rather than as a second code path so the panel and the
@@ -152,8 +211,9 @@ namespace compute::svo {
         /// True when @p key names a rock that is currently in the world.
         bool isPlaced(RockKey key) const { return findPlacement(key) != nullptr; }
 
-        /// True once a terrain source exists, i.e. once the world has been
-        /// voxelised. Edits before that would have nothing to restore to.
+        /// True once the system can accept edits, which is as soon as CUDA and
+        /// the SVO are up. Deliberately NOT a test for voxelised terrain: an
+        /// empty world restores to air and is fully editable.
         bool isReady() const;
 
     private:
@@ -165,13 +225,38 @@ namespace compute::svo {
          * it shares -- and by then the caller that authored it is long gone.
          */
         struct Placement {
-            RockKey                  key = kSingletonRockKey;
-            core::VoxelRockComponent rock;
+            RockKey                  key   = kSingletonRockKey;
+            ModifierShape            shape = ModifierShape::Rock;
+
+            /// Only the member matching `shape` is meaningful. Kept as two plain
+            /// members rather than a union or a variant: both are small PODs,
+            /// the registry holds tens of entries, and the restamp loop reads
+            /// whichever one the tag names -- so the storage saved would buy
+            /// nothing and cost the serialiser-free copyability this relies on.
+            core::VoxelRockComponent   rock;
+            core::VoxelSphereComponent sphere;
+
             core::transform          xf;
 
             /// Footprint at this placement, sorted-unique by macro index.
             std::vector<ChunkRef>    chunks;
         };
+
+        /**
+         * @brief The shape-independent half of apply(): diff the footprint
+         *        against the previous placement, commit, rebuild and restamp.
+         *
+         * Both apply() overloads resolve their component into @p incoming --
+         * shape tag, parameters, transform and new footprint -- and hand it here.
+         * Everything after that point is identical between the two, and the
+         * identical part is the part that must not be got subtly differently
+         * twice: it is what makes a modifier movable without smearing.
+         *
+         * @param incoming Fully resolved placement. `chunks` empty means the
+         *                 shape has left the world, which is a removal.
+         * @return false if nothing is in the world for this key afterwards.
+         */
+        bool applyResolved(RockKey key, Placement&& incoming, CUstream stream);
 
         /// Grows the device chunk list to hold at least @p count entries.
         bool ensureCapacity(uint32_t count);
@@ -195,6 +280,28 @@ namespace compute::svo {
         void regenerateMips(uint32_t chunkCount, CUstream stream);
 
         /**
+         * @brief Restores the already-uploaded chunk list to the world's base
+         *        field: the heightmap surface where one was voxelised, and air
+         *        where none was.
+         *
+         * The second branch is what makes an empty world editable. Everything
+         * here is destructive with no layer stack, so "take a modifier back out"
+         * can only mean "rewrite the chunk from something that is not a
+         * modifier" -- and until this existed the only such something was a
+         * terrain surface. A world with no heightmap therefore had no way to
+         * express the removal, and every write path refused rather than leave a
+         * chunk half-edited.
+         *
+         * LOD0 only in both branches; regenerateMips() follows.
+         *
+         * @param chunkCount Entries already uploaded to m_dChunkList, and the
+         *                   size of m_chunkParams -- the two must agree, which
+         *                   rebuildAndRestamp() guarantees by uploading one from
+         *                   the other immediately before calling this.
+         */
+        bool restoreBaseField(uint32_t chunkCount, CUstream stream);
+
+        /**
          * @brief Restores @p affected to bare terrain, then re-stamps every rock
          *        that reaches into it.
          *
@@ -204,6 +311,24 @@ namespace compute::svo {
          * to be in the registry before this runs, or it will not be stamped.
          */
         bool rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream);
+
+        /**
+         * @brief Returns to the pool every chunk in @p affected that no
+         *        placement occupies any more.
+         *
+         * The reclamation half of an edit, and it is about far more than memory.
+         * A page with storage behind it is RESIDENT in the page table, and
+         * VoxelRenderManager::refreshCandidateChunks() treats every resident
+         * page as one that must be visited by the meshing pre-pass -- it cannot
+         * know the page is empty without reading it. So before this existed,
+         * every chunk a modifier had ever been dragged through went on costing a
+         * thread block per frame for the rest of the session, to rediscover that
+         * there is nothing in it.
+         *
+         * Only runs in a world with no terrain, where "no placement covers this
+         * chunk" is a proof that the chunk is air; see the .cpp.
+         */
+        void releaseEmptiedChunks(const std::vector<ChunkRef>& affected, CUstream stream);
 
         Placement*       findPlacement(RockKey key);
         const Placement* findPlacement(RockKey key) const;
@@ -235,9 +360,6 @@ namespace compute::svo {
 
         CUdeviceptr m_dChunkList = 0;
         uint32_t    m_capacity   = 0;
-
-        /// Warn once rather than every frame of a drag.
-        bool m_warnedNoTerrain = false;
     };
 
 } // namespace compute::svo

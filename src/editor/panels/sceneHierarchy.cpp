@@ -218,6 +218,20 @@ namespace editor {
             // history never touches the voxel world itself -- see iEditorCommand.h.
             if (undo) undo->recordCreate(created, "Create Rock");
         }
+
+        // Gated on the same capability as the rock -- it is the same dispatch
+        // path -- but listed separately because it is used for something else
+        // entirely: this is the shape you place when you are debugging the voxel
+        // pipeline rather than authoring a scene.
+        if (ImGui::MenuItem("Analytic Sphere")) {
+            const entt::entity created = scene->instantiateSphere("Sphere", { 0.0f, 0.0f, 0.0f });
+            scene->select(created);
+            if (undo) undo->recordCreate(created, "Create Sphere");
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("An exact sphere SDF, with no noise.\n"
+                              "Ground truth for spotting meshing seams and normal artefacts.");
+        }
         ImGui::EndDisabled();
 
         if (!voxelsAvailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -417,6 +431,7 @@ namespace editor {
         drawTransformSection(entity);
         drawMeshSection(entity);
         drawVoxelRockSection(entity);
+        drawVoxelSphereSection(entity);
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
 
@@ -646,6 +661,73 @@ namespace editor {
     // values back inline, which is the only way to make a per-entity tweak
     // without writing through to something another entity is using.
     // ==========================================================================
+    // ==========================================================================
+    // ANALYTIC SPHERE
+    //
+    // The same three-part shape as the rock section above -- undo bracketing,
+    // clamped widgets, markDirty() at the end -- over a component with almost
+    // nothing in it. The commentary here is only about what differs.
+    // ==========================================================================
+    void SceneHierarchy::drawVoxelSphereSection(entt::entity entity) {
+        auto* sphere = scene->registry().try_get<core::VoxelSphereComponent>(entity);
+        if (!sphere) return;
+
+        if (!ImGui::CollapsingHeader("Voxel Sphere", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        // Same grouping as the rock: one drag is one history entry, not one per
+        // frame the mouse moved. See drawVoxelRockSection().
+        auto edit = undo->trackComponent(entity, *sphere, "Sphere Shape");
+
+        bool edited = false;
+
+        constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
+
+        // Logarithmic for the same reason the rock's is: the range spans from
+        // sub-voxel to a hundred metres, and the interesting debugging cases are
+        // clustered at the bottom of it -- a sphere near the voxel size is where
+        // the mesher's behaviour is worth watching.
+        edited |= ImGui::SliderFloat("Radius", &sphere->radius,
+                                     core::kSphereRadiusMin, core::kSphereRadiusMax, "%.3f m",
+                                     kClamp | ImGuiSliderFlags_Logarithmic);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Exact sphere radius in metres, before the entity's scale.\n"
+                              "The surface is |p - c| - r with no displacement of any kind.");
+        }
+
+        // DragFloat3 rather than sliders: unlike the radius there is no useful
+        // "range" to show a handle within, and the reason to touch this field at
+        // all is usually to type an exact number that puts the surface on a
+        // chunk boundary.
+        edited |= ImGui::DragFloat3("Centre Offset", &sphere->centreOffset.x, 0.01f,
+                                    -core::kSphereOffsetLimit, core::kSphereOffsetLimit,
+                                    "%.3f m", kClamp);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Centre in local metres, applied before the transform.\n"
+                              "Use it to park the surface across a chunk plane on purpose.");
+        }
+
+        edited |= ImGui::SliderFloat("Blend Radius", &sphere->blendRadius,
+                                     core::kSphereBlendMin, core::kSphereBlendMax, "%.2f m", kClamp);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Smooth-union distance into the surface underneath.\n"
+                              "Leave at 0 while debugging: a blend bends the surface away\n"
+                              "from the analytic sphere, which is the thing being measured.");
+        }
+
+        // The reach, as the rock section prints it -- but here it is just the
+        // radius, which is the entire point of the shape. Saying so where the
+        // rock says something more complicated is what makes the contrast
+        // visible at the moment someone is comparing the two.
+        ImGui::TextDisabled("Reaches %.3f m from centre, before scale.", std::abs(sphere->radius));
+
+        if (edited) {
+            scene->markDirty();
+        }
+    }
+
     void SceneHierarchy::drawMaterialSection(entt::entity entity) {
         entt::registry& world = scene->registry();
         auto* component = world.try_get<core::MaterialAssetComponent>(entity);

@@ -194,8 +194,16 @@ protected:
         // sequence the real pipeline ever produces.
         ASSERT_TRUE(mesher.initialize(cuda, kMaxMcCells));
 
-        ASSERT_NO_FATAL_FAILURE(buildTerrain());
+        if (wantsTerrain()) {
+            ASSERT_NO_FATAL_FAILURE(buildTerrain());
+        }
     }
+
+    /// Whether SetUp() voxelises the synthetic heightmap. False in
+    /// EmptyVoxelWorldTest below, which is the whole point of that suite: an
+    /// empty world is a supported and now DEFAULT state, and every write path
+    /// has to work in it.
+    virtual bool wantsTerrain() const { return true; }
 
     void TearDown() override {
         if (heightmapTex)   { cuTexObjectDestroy(heightmapTex); heightmapTex = 0; }
@@ -638,3 +646,199 @@ TEST_F(EditorRockWorldTest, TheMesherProducesGeometryFromTheEditedChunk) {
 // in a test, and changing it blind would be guessing at which of several
 // candidates is the real one.
 // ===========================================================================
+
+// ===========================================================================
+// THE EMPTY WORLD
+//
+// Same fixture, same helpers, no terrain -- which until recently was not a
+// testable state because it was not a working one. Every write path in
+// RockModifierSystem was gated on a voxelised heightmap, on the reasoning that
+// a destructive field with no layer stack needs something to restore a chunk
+// TO. The conclusion was right and the premise too narrow: the thing to restore
+// to can be air, and now is (see RockModifierSystem::restoreBaseField).
+//
+// Why this suite matters more than its size suggests: the editor now boots into
+// exactly this state. A regression here is not an edge case, it is every new
+// scene -- and the symptom is not a crash but silence, because the old gate
+// refused edits by returning false and dispatching nothing.
+// ===========================================================================
+class EmptyVoxelWorldTest : public EditorRockWorldTest {
+protected:
+    bool wantsTerrain() const override { return false; }
+};
+
+// ---------------------------------------------------------------------------
+// The world really is empty, and the modifier is willing to work in it anyway.
+// ---------------------------------------------------------------------------
+TEST_F(EmptyVoxelWorldTest, StartsEmptyButAcceptsEdits) {
+    EXPECT_FALSE(voxelizer.getTerrainSource().valid)
+        << "no heightmap was voxelised, so no terrain source should have been recorded";
+    EXPECT_EQ(svo.pageCount(), 0u) << "an empty world must not have allocated any page";
+
+    // The old gate was isReady() == "a terrain source exists", so this one line
+    // is the whole change.
+    EXPECT_TRUE(rocks.isReady())
+        << "an empty world must accept edits -- restoring to air is a valid base field";
+
+    // Sampled well away from the origin, so a mapping error cannot make this
+    // pass by reading an unallocated corner.
+    EXPECT_FALSE(isSolidAt(40.0f, 20.0f, -60.0f));
+}
+
+// ---------------------------------------------------------------------------
+// An edit lands in mid-air, with nothing underneath it.
+// ---------------------------------------------------------------------------
+TEST_F(EmptyVoxelWorldTest, RockWritesDensityWithNoTerrainBeneathIt) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+    const uint64_t key = spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 4242);
+    dispatch(key);
+
+    EXPECT_TRUE(isSolidAt(centre.x, centre.y, centre.z))
+        << "the rock's centre is not solid: the edit was refused, or written elsewhere";
+
+    // Outside the radius, inside the same chunk. This is what distinguishes "the
+    // rock was stamped" from "the chunk was filled": a materialised page starts
+    // zeroed, and a restore that filled rather than cleared would pass the
+    // assertion above and fail this one.
+    EXPECT_FALSE(isSolidAt(centre.x + 20.0f, centre.y, centre.z))
+        << "density outside the rock's radius: the chunk was filled, not stamped";
+
+    EXPECT_GT(svo.pageCount(), 0u) << "the edit materialised no page";
+}
+
+// ---------------------------------------------------------------------------
+// THE ONE THAT WAS BROKEN.
+//
+// Removing an edit from an empty world used to be a silent no-op: remove()
+// returned false without dispatching, so the density stayed and the mesher went
+// on drawing it. This is the "ghost geometry that refuses to clear".
+// ---------------------------------------------------------------------------
+TEST_F(EmptyVoxelWorldTest, RemovingARockRestoresTheChunkToAir) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+    const uint64_t key = spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 7);
+    dispatch(key);
+    ASSERT_TRUE(isSolidAt(centre.x, centre.y, centre.z)) << "precondition: the rock is in the world";
+
+    ASSERT_TRUE(rocks.remove(key, cuda->getMainStream()))
+        << "remove() refused -- an empty world has no terrain, which used to be fatal here";
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    EXPECT_FALSE(isSolidAt(centre.x, centre.y, centre.z)) << "the rock survived its own removal";
+    EXPECT_EQ(rocks.placementCount(), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Moving smears in an empty world exactly as it would in a terrain one, so the
+// vacated chunks have to be restored to air rather than merely overwritten.
+// ---------------------------------------------------------------------------
+TEST_F(EmptyVoxelWorldTest, MovingARockLeavesNothingBehind) {
+    const DirectX::XMFLOAT3 from{ -60.0f, 20.0f, -60.0f };
+    const DirectX::XMFLOAT3 to  {  60.0f, 20.0f,  60.0f };   // a different chunk entirely
+
+    const uint64_t key = spawnRock(from, /*radius*/ 8.0f, /*seed*/ 11);
+    dispatch(key);
+    ASSERT_TRUE(isSolidAt(from.x, from.y, from.z));
+
+    moveRock(key, to);
+    dispatch(key);
+
+    EXPECT_TRUE(isSolidAt(to.x, to.y, to.z)) << "the rock did not arrive";
+    EXPECT_FALSE(isSolidAt(from.x, from.y, from.z))
+        << "the rock smeared: the chunk it left was never restored to air";
+}
+
+// ---------------------------------------------------------------------------
+// clearAll() over an empty world -- the path EditorVoxelWorld::clearRocks()
+// takes, and the second thing the old terrain gate silently refused.
+// ---------------------------------------------------------------------------
+TEST_F(EmptyVoxelWorldTest, ClearAllEmptiesEveryPlacement) {
+    const DirectX::XMFLOAT3 a{ -60.0f, 20.0f, -60.0f };
+    const DirectX::XMFLOAT3 b{  60.0f, 20.0f,  60.0f };
+
+    dispatch(spawnRock(a, 8.0f, 1));
+    dispatch(spawnRock(b, 8.0f, 2));
+    ASSERT_EQ(rocks.placementCount(), 2u);
+
+    ASSERT_TRUE(rocks.clearAll(cuda->getMainStream()));
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    EXPECT_EQ(rocks.placementCount(), 0u);
+    EXPECT_FALSE(isSolidAt(a.x, a.y, a.z));
+    EXPECT_FALSE(isSolidAt(b.x, b.y, b.z));
+}
+
+// ---------------------------------------------------------------------------
+// Page reclamation. Not a memory-accounting nicety: a page with storage behind
+// it stays RESIDENT in the page table, and a resident page is one the meshing
+// pre-pass must visit every frame forever -- so a chunk a rock was merely
+// dragged through went on costing a thread block for the rest of the session.
+// ---------------------------------------------------------------------------
+TEST_F(EmptyVoxelWorldTest, EmptiedChunksAreReturnedToThePagePool) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+
+    const uint64_t key = spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 99);
+    dispatch(key);
+
+    const uint32_t occupied = svo.pagesInUse();
+    ASSERT_GT(occupied, 0u) << "precondition: the edit materialised at least one page";
+    EXPECT_EQ(svo.pageCount(), occupied) << "the two ways of counting live pages disagree";
+
+    ASSERT_TRUE(rocks.remove(key, cuda->getMainStream()));
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    EXPECT_EQ(svo.pagesInUse(), 0u) << "the chunks the rock vacated were not returned to the pool";
+    EXPECT_EQ(svo.pageCount(), 0u)  << "pages were freed but the page map still lists them";
+
+    // And the pool is genuinely reusable rather than merely counted down: a
+    // second rock in the same place must not exhaust anything, and must not read
+    // the first one's leftovers out of a recycled page.
+    const uint64_t second = spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 100);
+    dispatch(second);
+
+    EXPECT_TRUE(isSolidAt(centre.x, centre.y, centre.z));
+    EXPECT_LE(svo.pagesInUse(), occupied) << "reusing a freed index should not have grown the pool";
+}
+
+// ---------------------------------------------------------------------------
+// THE NUKE, storage side. SvoManager::clearAll() is the only thing that can
+// remove density no placement claims -- which is the density that survives
+// every clearRocks() and looks, from the viewport, like geometry that refuses
+// to go away.
+// ---------------------------------------------------------------------------
+TEST_F(EmptyVoxelWorldTest, SvoClearAllZeroesEverythingIncludingUnclaimedDensity) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+    dispatch(spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 5));
+    ASSERT_TRUE(isSolidAt(centre.x, centre.y, centre.z));
+
+    // The placement is dropped WITHOUT restoring, which is exactly the state a
+    // failed dispatch or a stale registry leaves behind: density in the pool
+    // that nothing on the CPU admits to having written. clearRocks() cannot
+    // reach it -- clearAll() over an empty registry returns without dispatching.
+    rocks.forgetPlacements();
+    ASSERT_EQ(rocks.placementCount(), 0u);
+    ASSERT_TRUE(isSolidAt(centre.x, centre.y, centre.z))
+        << "precondition: the orphaned density is still there";
+
+    svo.clearAll(cuda->getMainStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    EXPECT_EQ(svo.pageCount(), 0u)  << "the page map survived the wipe";
+    EXPECT_EQ(svo.pagesInUse(), 0u) << "the pool was not rewound";
+    EXPECT_FALSE(isSolidAt(centre.x, centre.y, centre.z))
+        << "orphaned density survived the wipe -- this is the ghost geometry case";
+
+    // EMPTY rather than merely unreferenced, or the meshing candidate scan keeps
+    // every wiped chunk on its list for the rest of the session.
+    const uint32_t* table = svo.getHostPageTable();
+    ASSERT_NE(table, nullptr);
+    for (uint32_t i = 0; i < kGridX * kGridY * kGridZ; ++i) {
+        ASSERT_EQ(table[i], compute::svo::SVO_PAGE_EMPTY)
+            << "page table entry " << i << " was not reset";
+    }
+
+    // Usable afterwards, not merely empty. A wipe that left the allocator unable
+    // to hand out another page would pass every assertion above.
+    dispatch(spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 6));
+    EXPECT_TRUE(isSolidAt(centre.x, centre.y, centre.z))
+        << "the world could not be rebuilt after being cleared";
+}

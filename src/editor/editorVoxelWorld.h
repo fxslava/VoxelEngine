@@ -5,6 +5,7 @@
 #include "assets/assetManager.h"
 #include "compute/cudaManager.h"
 #include "compute/simulationEngine.h"
+#include "compute/svo/rockModifierSystem.h" // ModifierShape, for the applied-state cache
 #include "scene/sceneComponents.h"
 
 #include <DirectXMath.h>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <entt/entt.hpp>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 namespace core     { struct EngineContext; class transform; }
@@ -64,6 +66,10 @@ namespace editor {
         /// Brings up CUDA and the SVO, and publishes the rock commands onto
         /// `context`. Never throws and never fails the caller: a false return
         /// means the editor runs without voxels, which is a supported state.
+        ///
+        /// The world comes up EMPTY, at core::GlobalVoxelSettings' defaults.
+        /// Nothing is generated and no asset is requested; a scene that wants
+        /// terrain says so through applyWorldSettings() once it is open.
         bool initializeCompute(core::EngineContext* context, core::AssetManager* assetManager);
 
         /// Brings up the DX12 interop half and starts the terrain load. `device`
@@ -95,16 +101,80 @@ namespace editor {
         /// terrain -- see hasTerrain().
         bool isAvailable() const { return available; }
 
-        /// True once the heightmap has been voxelised. Until then an edit has no
-        /// base field to be restored against and RockModifierSystem refuses it,
-        /// so rocks authored before this are held and replayed when it flips.
+        /// True once the heightmap has been voxelised. False forever in a world
+        /// that has no heightmap, which is the default -- so this is a question
+        /// about the terrain and NOT about whether editing works. See
+        /// isWorldReady() for that.
         bool hasTerrain() const { return terrainReady; }
+
+        /// True when modifiers may be dispatched: immediately in an empty world,
+        /// and once the terrain has finished voxelising in one that asked for
+        /// terrain.
+        ///
+        /// The distinction matters because it used to not exist. Every edit was
+        /// gated on a voxelised heightmap, so a world with none refused all of
+        /// them -- silently, and including the edits that would have cleared it.
+        ///
+        /// terrainFailed counts as ready, deliberately. A scene naming a
+        /// heightmap that cannot be loaded gets an empty world rather than a
+        /// frozen one: the restore target falls back to air, which works, and
+        /// the alternative is an editor that silently refuses every edit because
+        /// of a missing file it already reported in the log.
+        bool isWorldReady() const {
+            return available && (!terrainRequested() || terrainReady || terrainFailed);
+        }
 
         /// True once the voxeliser has been handed the heightmap, whether or not
         /// it has finished. Distinct from hasTerrain() on purpose -- see the
         /// .cpp: conflating the two is what makes a scene's rocks silently never
         /// appear.
         bool isVoxelising() const { return voxelisationStarted && !terrainReady; }
+
+        // ----------------------------------------------------------------------
+        // WORLD SETTINGS
+        // ----------------------------------------------------------------------
+
+        /// The grid and terrain the world is currently running on.
+        const core::GlobalVoxelSettings& worldSettings() const { return settings; }
+
+        /**
+         * @brief Reconfigures the world to `next`, rebuilding whatever the
+         *        change invalidates.
+         *
+         * Three tiers of cost, decided here rather than by the caller:
+         *
+         *   - grid or extent changed  -> the SVO storage is torn down and
+         *                                re-created, because the page table is
+         *                                sized by the grid and every page index
+         *                                in flight names a cell of the old one.
+         *   - heightmap changed       -> the world is wiped and the new terrain
+         *                                (or no terrain) is loaded.
+         *   - nothing changed         -> returns immediately.
+         *
+         * In every case that does work, the placement cache is dropped so the
+         * next update() re-dispatches every voxel modifier in the document
+         * against the new world. That is what makes a resize non-destructive to
+         * the scene: the entities are the source of truth, the density is not.
+         */
+        void applyWorldSettings(const core::GlobalVoxelSettings& next);
+
+        /**
+         * @brief THE NUKE. Zeroes the entire voxel world -- density pools, page
+         *        table, extracted mesh pools, indirect draw arguments -- and
+         *        then re-dispatches the scene's live modifier components into
+         *        the empty result.
+         *
+         * Unlike clearRocks() this does not depend on the modifier registry
+         * being an accurate account of what is in the world. It is a brute-force
+         * wipe of the storage itself, which is the only thing that can remove
+         * density nothing on the CPU remembers writing -- a voxelised terrain, a
+         * placement dropped by a failed dispatch, or a page leaked before this
+         * existed.
+         *
+         * `registry` is re-scanned afterwards, so procedural components survive
+         * the wipe and reappear on the next frame. Pass the document's registry.
+         */
+        void clearVoxelWorld(entt::registry& registry);
 
         /// Per frame, outside the recorded frame. Drives the terrain hand-off and
         /// then reconciles the world with the registry.
@@ -121,9 +191,33 @@ namespace editor {
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
     private:
+        /// True when the open settings name a heightmap. False is the default
+        /// and means a pristine, all-air world.
+        bool terrainRequested() const { return !settings.heightmapUri.empty(); }
+
         /// Polls the heightmap load, imports it into CUDA and voxelises the
-        /// world. A no-op once terrainReady is set.
+        /// world. A no-op in an empty world, and once terrainReady is set.
         void updateTerrain();
+
+        /// Starts the async load of the heightmap the settings name. Requires
+        /// the renderer half to be up -- it finishes as a DX12 texture.
+        void requestTerrainLoad();
+
+        /// Launches the voxelisation of the ALREADY IMPORTED heightmap.
+        ///
+        /// Split out of updateTerrain() so a world that has been wiped can be
+        /// rebuilt without going back to the asset system: the texture stays
+        /// mapped into CUDA across a clearVoxelWorld(), and only the density it
+        /// produced is gone.
+        void dispatchVoxelisation(uint32_t width, uint32_t height);
+
+        /// Releases the imported heightmap texture and the state derived from
+        /// it, so a different one -- or none -- can be loaded over the top.
+        void releaseTerrain();
+
+        /// Rebuilds SvoWorldConfig from `settings`. The one place the authored
+        /// metres-and-chunks become the compute layer's world description.
+        compute::svo::SvoWorldConfig makeWorldConfig() const;
 
         /// Reconciles the density field with the rock entities in `registry`:
         /// dispatches the ones whose transform or parameters changed, and
@@ -133,13 +227,47 @@ namespace editor {
         /// every frame. Writing the pool IS the notification.
         void syncRocks(entt::registry& registry);
 
+        /**
+         * @brief The per-shape half of syncRocks(), instantiated once per
+         *        modifier component type.
+         *
+         * A template rather than one loop per shape because the two would be
+         * line-for-line identical apart from three expressions, and the parts
+         * that would be duplicated are the subtle ones: refreshing
+         * currentMatrix before the dispatch, not caching a refused dispatch, and
+         * marking `seen` on both the changed and unchanged paths. A second copy
+         * that drifted on any of those would produce a shape that stops
+         * following its gizmo, or one that is silently never retried -- neither
+         * of which looks like a reconciliation bug from the outside.
+         *
+         * @param same     (const AppliedRock&, const Component&) -> bool. Tests
+         *                 only the authored parameters; the transform and the
+         *                 shape tag are compared here for every shape alike.
+         * @param dispatch (uint64_t, const Component&, const core::transform&)
+         *                 -> bool. False means the write was refused and must
+         *                 not be cached.
+         * @param store    (AppliedRock&, const Component&) -> void. Writes the
+         *                 component into the matching member of the cache entry.
+         */
+        template <typename Component, typename SameFn, typename DispatchFn, typename StoreFn>
+        void reconcileModifier(entt::registry& registry,
+                               compute::svo::ModifierShape shape,
+                               SameFn&& same, DispatchFn&& dispatch, StoreFn&& store);
+
         /// The authored state of one rock as it was last written into the world.
         /// Compared field by field rather than through a dirty flag on the
         /// component: the gizmo, the inspector and the serialiser all write the
         /// transform directly, and a flag only one of them sets is a rock that
         /// silently stops following two of its three editors.
         struct AppliedRock {
-            core::VoxelRockComponent rock;
+            /// Which of the two parameter blocks below is the authored one.
+            /// Compared along with everything else, so swapping the component on
+            /// an entity re-dispatches rather than being mistaken for no change.
+            compute::svo::ModifierShape shape = compute::svo::ModifierShape::Rock;
+
+            core::VoxelRockComponent   rock;
+            core::VoxelSphereComponent sphere;
+
             DirectX::XMFLOAT3 position{};
             DirectX::XMFLOAT3 rotation{};
             DirectX::XMFLOAT3 scale{};
@@ -151,6 +279,15 @@ namespace editor {
 
         core::EngineContext* ctx = nullptr;
         core::AssetManager*  assets = nullptr;
+
+        /// The authored description of the world. Defaults are an empty grid
+        /// with no terrain, which is what the editor now boots into.
+        core::GlobalVoxelSettings settings;
+
+        /// The last settings that failed validation, so the per-frame
+        /// reconciliation complains once about a bad scene file rather than
+        /// once per frame for as long as it is open.
+        std::optional<core::GlobalVoxelSettings> rejectedSettings;
 
         CudaManager               cuda;
         compute::SimulationEngine simEngine;
@@ -184,6 +321,12 @@ namespace editor {
 
         /// Guards against requesting the voxelisation twice.
         bool voxelisationStarted = false;
+
+        /// The scene asked for terrain and it could not be produced -- the file
+        /// is missing, or the CUDA import failed. The world then behaves as an
+        /// empty one rather than as one that is still loading; see
+        /// isWorldReady().
+        bool terrainFailed = false;
 
         /// Set when the terrain arrives, so the next sync re-dispatches every
         /// rock that was authored while there was nothing to stamp it against.

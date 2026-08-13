@@ -87,6 +87,7 @@ namespace editor {
         void drawTransformSection(entt::entity entity);
         void drawMeshSection(entt::entity entity);
         void drawVoxelRockSection(entt::entity entity);
+        void drawVoxelSphereSection(entt::entity entity);
         void drawMaterialSection(entt::entity entity);
         void drawRigidBodySection(entt::entity entity);
 

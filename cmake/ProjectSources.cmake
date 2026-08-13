@@ -171,6 +171,8 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
     src/compute/svo/rockModifier.h src/compute/svo/rockModifier.cpp
     src/compute/svo/rockContracts.h
+    src/compute/svo/sphereContracts.h
+    src/compute/svo/sphereModifier.h src/compute/svo/sphereModifier.cpp
     src/compute/svo/rockModifierSystem.h src/compute/svo/rockModifierSystem.cpp
 )
 
@@ -334,6 +336,7 @@ set(CUDA_KERNELS
     "src/kernels/thermal_erosion.cu"
     "src/kernels/voxel_encoder.cu"
     "src/kernels/rock.cu"
+    "src/kernels/sphere.cu"
 )
 
 set(HLSL_SHADER_SOURCES

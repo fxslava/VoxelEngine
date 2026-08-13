@@ -20,25 +20,51 @@ namespace {
     // ==========================================================================
     // WORLD LAYOUT
     //
-    // Identical to core::Engine's, and it has to stay that way. A scene authored
-    // in the editor stores rock transforms in world metres; opening it in the
-    // game maps those metres onto whatever grid the game booted with. Two
-    // different configs would put the same rock in two different chunks -- the
-    // authored file would be correct and both views of it wrong.
+    // Authored, not hardcoded. It used to be six constants and a heightmap URI
+    // right here, dispatched unconditionally at startup -- so every scene opened
+    // onto the same mountain whether or not it wanted one, and there was no way
+    // to express a world that did not. The description now travels with the
+    // document (core::GlobalVoxelSettings, written into the .scene file) and the
+    // defaults describe an EMPTY world.
+    //
+    // The grid still has to agree between the editor and the game for a given
+    // scene: rock transforms are stored in world metres, and two different
+    // configs put the same rock in two different chunks -- the authored file
+    // correct and both views of it wrong. Carrying the config in the file rather
+    // than in two sets of constants is what now makes them agree by construction.
     // ==========================================================================
-    constexpr uint32_t kGridX = 128;
-    constexpr uint32_t kGridY = 20;
-    constexpr uint32_t kGridZ = 128;
 
-    constexpr float kWorldMinX = -1000.0f, kWorldMinY = -50.0f, kWorldMinZ = -1000.0f;
-    constexpr float kWorldMaxX =  1000.0f, kWorldMaxY =  250.0f, kWorldMaxZ =  1000.0f;
+    /// The scene grid must be at least this many chunks bigger than nothing, and
+    /// its extent non-degenerate, before the SVO is asked to allocate for it.
+    bool settingsAreSane(const core::GlobalVoxelSettings& s) {
+        const bool gridOk = s.gridX >= core::kVoxelGridMin && s.gridX <= core::kVoxelGridMax
+                         && s.gridY >= core::kVoxelGridMin && s.gridY <= core::kVoxelGridMax
+                         && s.gridZ >= core::kVoxelGridMin && s.gridZ <= core::kVoxelGridMax;
 
-    // The terrain the editor opens onto. Same asset, dimensions and height scale
-    // the game's scene uses, for the reason above.
-    constexpr const char* kHeightmapUri    = "file://assets/mountain_raw.r32";
-    constexpr uint32_t    kHeightmapWidth  = 4097;
-    constexpr uint32_t    kHeightmapHeight = 4097;
-    constexpr float       kTerrainHeightMetres = 300.0f;
+        const bool spanOk = (s.worldMax.x - s.worldMin.x) >= core::kVoxelWorldSpanMin
+                         && (s.worldMax.y - s.worldMin.y) >= core::kVoxelWorldSpanMin
+                         && (s.worldMax.z - s.worldMin.z) >= core::kVoxelWorldSpanMin;
+
+        return gridOk && spanOk;
+    }
+
+    /// True when the two describe the same GRID -- the part a change to which
+    /// invalidates every page index in flight and forces the storage to be
+    /// rebuilt. The heightmap fields are deliberately not compared here; they
+    /// are a cheaper kind of change.
+    bool sameGrid(const core::GlobalVoxelSettings& a, const core::GlobalVoxelSettings& b) {
+        return a.gridX == b.gridX && a.gridY == b.gridY && a.gridZ == b.gridZ
+            && a.worldMin.x == b.worldMin.x && a.worldMin.y == b.worldMin.y && a.worldMin.z == b.worldMin.z
+            && a.worldMax.x == b.worldMax.x && a.worldMax.y == b.worldMax.y && a.worldMax.z == b.worldMax.z;
+    }
+
+    /// True when both name the same terrain -- including "neither names any".
+    bool sameTerrain(const core::GlobalVoxelSettings& a, const core::GlobalVoxelSettings& b) {
+        return a.heightmapUri        == b.heightmapUri
+            && a.heightmapWidth      == b.heightmapWidth
+            && a.heightmapHeight     == b.heightmapHeight
+            && a.terrainHeightMetres == b.terrainHeightMetres;
+    }
 
     bool sameFloat3(const XMFLOAT3& a, const XMFLOAT3& b) {
         return a.x == b.x && a.y == b.y && a.z == b.z;
@@ -58,9 +84,26 @@ namespace {
             && a.seed           == b.seed
             && a.blendRadius    == b.blendRadius;
     }
+
+    /// Exact, for the same reason sameRock() is.
+    bool sameSphere(const core::VoxelSphereComponent& a, const core::VoxelSphereComponent& b) {
+        return a.radius      == b.radius
+            && a.blendRadius == b.blendRadius
+            && sameFloat3(a.centreOffset, b.centreOffset);
+    }
 }
 
 namespace editor {
+
+    compute::svo::SvoWorldConfig EditorVoxelWorld::makeWorldConfig() const {
+        compute::svo::SvoWorldConfig config;
+        config.gridX    = settings.gridX;
+        config.gridY    = settings.gridY;
+        config.gridZ    = settings.gridZ;
+        config.worldMin = settings.worldMin;
+        config.worldMax = settings.worldMax;
+        return config;
+    }
 
     bool EditorVoxelWorld::initializeCompute(core::EngineContext* context, core::AssetManager* assetManager) {
         ctx    = context;
@@ -78,14 +121,7 @@ namespace editor {
             return false;
         }
 
-        compute::svo::SvoWorldConfig worldConfig;
-        worldConfig.gridX = kGridX;
-        worldConfig.gridY = kGridY;
-        worldConfig.gridZ = kGridZ;
-        worldConfig.worldMin = XMFLOAT3(kWorldMinX, kWorldMinY, kWorldMinZ);
-        worldConfig.worldMax = XMFLOAT3(kWorldMaxX, kWorldMaxY, kWorldMaxZ);
-
-        if (!simEngine.initializeSvo(worldConfig)) {
+        if (!simEngine.initializeSvo(makeWorldConfig())) {
             LOG_ERROR("[Editor] SVO storage failed to initialise; voxel editing is disabled.");
             simEngine.destroy();
             cuda.destroy();
@@ -116,8 +152,11 @@ namespace editor {
             };
         }
 
-        LOG_INFO("[Editor] Voxel world up: {}x{}x{} chunks over [{}, {}] m.",
-                 kGridX, kGridY, kGridZ, kWorldMinX, kWorldMaxX);
+        LOG_INFO("[Editor] Voxel world up (empty): {}x{}x{} chunks over [{}, {}] m. "
+                 "No terrain is generated at startup -- a scene asks for one through its "
+                 "world settings.",
+                 settings.gridX, settings.gridY, settings.gridZ,
+                 settings.worldMin.x, settings.worldMax.x);
         return true;
     }
 
@@ -142,15 +181,141 @@ namespace editor {
             simEngine.registerSyncFence(simFenceSharedHandle);
         }
 
-        // Requested here rather than in the compute phase: it is a 65 MB read off
-        // disk that finishes as a DX12 texture, so the device has to be up and
-        // the AssetManager's upload path live before it is worth starting.
-        if (assets) {
-            heightmapHandle = assets->loadHeightmapAsync(kHeightmapUri, kHeightmapWidth, kHeightmapHeight);
+        rendererReady = true;
+
+        // NOTHING IS LOADED HERE.
+        //
+        // This is where a 65 MB heightmap used to be requested unconditionally,
+        // which is what made "a new scene" and "the mountain" the same thing.
+        // The editor now comes up on an empty world and requests terrain only
+        // when a scene's settings name one -- see updateTerrain(), which is
+        // driven by settings.heightmapUri and does nothing while it is empty.
+        if (terrainRequested()) {
+            requestTerrainLoad();
+        }
+        return true;
+    }
+
+    // ==========================================================================
+    // WORLD SETTINGS
+    // ==========================================================================
+
+    void EditorVoxelWorld::applyWorldSettings(const core::GlobalVoxelSettings& next) {
+        if (!settingsAreSane(next)) {
+            // Once per distinct bad value, not once per frame. This is
+            // reconciled every frame against the open document, so a scene file
+            // with a degenerate grid would otherwise fill the console at the
+            // frame rate and bury whatever the user was actually reading.
+            if (!rejectedSettings || !sameGrid(*rejectedSettings, next)) {
+                LOG_ERROR("[Editor] Rejected voxel world settings: grid {}x{}x{} over "
+                          "[{}, {}] x [{}, {}] x [{}, {}] m is outside the supported range. "
+                          "The world is unchanged.",
+                          next.gridX, next.gridY, next.gridZ,
+                          next.worldMin.x, next.worldMax.x,
+                          next.worldMin.y, next.worldMax.y,
+                          next.worldMin.z, next.worldMax.z);
+                rejectedSettings = next;
+            }
+            return;
+        }
+        rejectedSettings.reset();
+
+        const bool gridChanged    = !sameGrid(settings, next);
+        const bool terrainChanged = !sameTerrain(settings, next);
+
+        if (!gridChanged && !terrainChanged) return;
+
+        settings = next;
+
+        if (!available) return;   // settings recorded; nothing to rebuild yet
+
+        // Anything below reallocates or zeroes memory the GPU may still be
+        // reading. Both the CUDA side and the DX12 side have to be idle first --
+        // see the note in SimulationEngine::clearVoxelWorld(), which does the
+        // same for the same reason.
+        simEngine.waitForVoxelWorkIdle();
+
+        // The terrain always goes, whichever changed. A grid change invalidates
+        // the voxelisation it produced just as surely as pointing at a different
+        // heightmap does.
+        releaseTerrain();
+
+        if (gridChanged) {
+            // The page table is sized by the grid and every page index in flight
+            // names a cell of the OLD one, so this is a rebuild rather than a
+            // reconfigure. The modifier registry goes with it: its footprints
+            // are macro indices into a grid that no longer exists.
+            if (!simEngine.reconfigureVoxelWorld(makeWorldConfig())) {
+                LOG_ERROR("[Editor] Failed to rebuild the SVO at {}x{}x{}; voxel editing is now "
+                          "disabled for this session.", settings.gridX, settings.gridY, settings.gridZ);
+                available = false;
+                return;
+            }
+        } else {
+            // Same grid, different terrain: the storage stands, its contents do
+            // not.
+            simEngine.clearVoxelWorld();
         }
 
-        rendererReady = true;
-        return true;
+        // Forget what was written where. Every entry here describes a dispatch
+        // into a world that no longer exists, and leaving one behind is a
+        // modifier whose next sync finds "nothing changed" and never re-stamps
+        // it -- an entity in the outliner with nothing in the viewport.
+        placed.clear();
+        replayPending = true;
+
+        if (terrainRequested() && rendererReady) {
+            requestTerrainLoad();
+        }
+
+        LOG_INFO("[Editor] Voxel world reconfigured: {}x{}x{} chunks over [{}, {}] m, terrain '{}'.",
+                 settings.gridX, settings.gridY, settings.gridZ,
+                 settings.worldMin.x, settings.worldMax.x,
+                 terrainRequested() ? settings.heightmapUri : std::string("(none - empty world)"));
+    }
+
+    void EditorVoxelWorld::requestTerrainLoad() {
+        if (!assets || !terrainRequested()) return;
+
+        // Requested here rather than in the compute phase: it is a large read off
+        // disk that finishes as a DX12 texture, so the device has to be up and
+        // the AssetManager's upload path live before it is worth starting.
+        heightmapHandle = assets->loadHeightmapAsync(settings.heightmapUri,
+                                                     settings.heightmapWidth,
+                                                     settings.heightmapHeight);
+        warnedNoHeightmap = false;
+    }
+
+    void EditorVoxelWorld::releaseTerrain() {
+        heightmapHandle.reset();
+
+        // BEFORE the texture object is destroyed, not after. The voxeliser holds
+        // it as the source every per-chunk restore is dispatched against, and a
+        // restore against a destroyed texture does not fault -- it samples freed
+        // memory and writes terrain-shaped garbage into the chunk.
+        if (compute::svo::Voxelizer* voxelizer = simEngine.getVoxelizer()) {
+            voxelizer->invalidateTerrainSource();
+        }
+
+        // Views onto the imported memory go first; the external memory handle
+        // owns the mapping and must outlive them.
+        if (heightmapTex)      { cuTexObjectDestroy(heightmapTex);            heightmapTex      = 0; }
+        if (heightmapSurface)  { cuSurfObjectDestroy(heightmapSurface);       heightmapSurface  = 0; }
+        if (heightmapMipArray) { cuMipmappedArrayDestroy(heightmapMipArray);  heightmapMipArray = nullptr; }
+        if (heightmapExtMem)   { cuDestroyExternalMemory(heightmapExtMem);    heightmapExtMem   = nullptr; }
+
+        // The SVO holds the same texture object as the world's fallback surface
+        // and the tile pass samples it every frame. Clearing it here rather than
+        // letting it dangle is the difference between an empty world and one
+        // that draws a 2.5D landscape out of freed memory.
+        if (compute::svo::SvoManager* svo = simEngine.getSvoManager()) {
+            svo->setGlobalFallback(0, 0, 0, 0.0f);
+        }
+
+        terrainReady            = false;
+        voxelisationStarted     = false;
+        loggedWaitingForTerrain = false;
+        terrainFailed           = false;   // the next terrain gets a clean verdict
     }
 
     // ==========================================================================
@@ -235,15 +400,7 @@ namespace editor {
         }
 
         placed.clear();
-        heightmapHandle.reset();
-
-        // The texture and surface objects are views onto the imported memory, so
-        // they go first; the external memory handle owns the mapping and must
-        // outlive them.
-        if (heightmapTex)      { cuTexObjectDestroy(heightmapTex);        heightmapTex = 0; }
-        if (heightmapSurface)  { cuSurfObjectDestroy(heightmapSurface);   heightmapSurface = 0; }
-        if (heightmapMipArray) { cuMipmappedArrayDestroy(heightmapMipArray); heightmapMipArray = nullptr; }
-        if (heightmapExtMem)   { cuDestroyExternalMemory(heightmapExtMem);   heightmapExtMem = nullptr; }
+        releaseTerrain();
 
         simEngine.destroy();
         cuda.destroy();
@@ -262,11 +419,18 @@ namespace editor {
     // ==========================================================================
     // TERRAIN
     //
-    // The base field every edit is restored against. Without it
-    // RockModifierSystem refuses to dispatch, because a destructive modifier
-    // with nothing to restore to can only ever add.
+    // OPTIONAL. An empty world has none, and that is now a fully supported and
+    // default state rather than a broken one: RockModifierSystem restores a
+    // chunk to air when there is no heightmap to restore it to (see
+    // restoreBaseField()), so an edit in an empty world lands and can be taken
+    // back out again.
+    //
+    // Everything below is therefore a no-op until a scene's settings name a
+    // heightmap.
     // ==========================================================================
     void EditorVoxelWorld::updateTerrain() {
+        if (!terrainRequested()) return;
+
         // The completion callback below is what flips terrainReady, and it runs
         // on the voxeliser's worker thread. Picking that up here, on the frame
         // after it happens, is what schedules the replay.
@@ -279,14 +443,28 @@ namespace editor {
             return;
         }
 
-        if (voxelisationStarted || !heightmapHandle) return;
+        if (voxelisationStarted) return;
+
+        // Already imported, and the world was wiped out from under it -- a
+        // "Clear Voxel World" on a scene that does want terrain. The texture is
+        // still mapped into CUDA, so the whole asset load is skipped and the
+        // voxelisation is simply dispatched again. Without this branch the
+        // asset handle has long since been released (see the end of
+        // dispatchVoxelisation) and the terrain would never come back.
+        if (heightmapTex) {
+            dispatchVoxelisation(settings.heightmapWidth, settings.heightmapHeight);
+            return;
+        }
+
+        if (!heightmapHandle) return;
 
         if (heightmapHandle->state == core::AssetState::Failed) {
             if (!warnedNoHeightmap) {
-                LOG_ERROR("[Editor] Heightmap '{}' could not be loaded. The voxel world stays empty "
-                          "and rock edits will be ignored.", kHeightmapUri);
+                LOG_ERROR("[Editor] Heightmap '{}' could not be loaded. The world stays empty; "
+                          "edits still work and restore to air.", settings.heightmapUri);
                 warnedNoHeightmap = true;
             }
+            terrainFailed = true;
             heightmapHandle.reset();
             return;
         }
@@ -295,7 +473,9 @@ namespace editor {
 
         rhi::gpuTexture* texture = heightmapHandle->texture.get();
         if (!texture) {
-            LOG_ERROR("[Editor] Heightmap reported Ready with no texture; voxelisation skipped.");
+            LOG_ERROR("[Editor] Heightmap reported Ready with no texture; voxelisation skipped. "
+                      "The world stays empty and remains editable.");
+            terrainFailed = true;
             heightmapHandle.reset();
             return;
         }
@@ -313,20 +493,30 @@ namespace editor {
             &heightmapSurface);
 
         if (!imported) {
-            LOG_ERROR("[Editor] CUDA import of the heightmap failed; the voxel world stays empty.");
+            LOG_ERROR("[Editor] CUDA import of the heightmap failed; the voxel world stays empty "
+                      "and remains editable.");
+            terrainFailed = true;
             heightmapHandle.reset();
             return;
         }
 
-        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (compute::svo::SvoManager* svo = simEngine.getSvoManager()) {
+            svo->setGlobalFallback(heightmapTex, heightmapSurface,
+                                   heightmapHandle->textureIndex.load(), settings.terrainHeightMetres);
+        }
+
+        dispatchVoxelisation(texture->getWidth(), texture->getHeight());
+
+        // Released once the import has succeeded: CUDA now holds its own
+        // mapping of the texture and a re-voxelisation goes through the
+        // heightmapTex branch above rather than through the asset system again.
+        heightmapHandle.reset();
+    }
+
+    void EditorVoxelWorld::dispatchVoxelisation(uint32_t width, uint32_t height) {
+        compute::svo::SvoManager* svo       = simEngine.getSvoManager();
         compute::svo::Voxelizer*  voxelizer = simEngine.getVoxelizer();
-        if (!svo || !voxelizer) {
-            heightmapHandle.reset();
-            return;
-        }
-
-        svo->setGlobalFallback(heightmapTex, heightmapSurface,
-                               heightmapHandle->textureIndex.load(), kTerrainHeightMetres);
+        if (!svo || !voxelizer || !heightmapTex) return;
 
         const compute::svo::SvoWorldConfig config = svo->getWorldConfig();
 
@@ -338,23 +528,22 @@ namespace editor {
         opts.worldMaxZ = config.worldMax.z;
 
         // Not config.worldMax.y: the heightmap's full range maps onto
-        // kTerrainHeightMetres above the world floor, and the space above that is
-        // headroom for the editor to build in. Passing the grid's ceiling instead
-        // would stretch the terrain to fill it.
-        opts.worldMaxY = config.worldMin.y + kTerrainHeightMetres;
-        opts.heightmapWidth  = texture->getWidth();
-        opts.heightmapHeight = texture->getHeight();
+        // settings.terrainHeightMetres above the world floor, and the space above
+        // that is headroom for the editor to build in. Passing the grid's ceiling
+        // instead would stretch the terrain to fill it.
+        opts.worldMaxY = config.worldMin.y + settings.terrainHeightMetres;
+        opts.heightmapWidth  = width;
+        opts.heightmapHeight = height;
 
         LOG_INFO("[Editor] Voxelising the terrain...");
 
         // terrainReady is set HERE, from the worker, and not next to the call.
         // voxelizeHeightmap() is asynchronous, and the terrain source the
-        // modifier tests for is recorded by that worker -- so treating the
+        // per-chunk restore reads is recorded by that worker -- so treating the
         // dispatch as completion opens a window in which every rock edit is
-        // refused. That window is exactly where a scene's rocks land when the
-        // editor opens one at startup, and because a refused edit still looks
-        // "already applied" to the next frame's comparison, they would never be
-        // retried and the scene would come up empty.
+        // restored against air instead of against the terrain that is about to
+        // exist. That window is exactly where a scene's rocks land when the
+        // editor opens one at startup.
         voxelizer->voxelizeHeightmap(heightmapTex, opts, [this]() {
             CUDA_CHECK(cuStreamSynchronize(cuda.getAsyncStream()));
             replayPending = true;   // rocks authored while there was no terrain
@@ -363,7 +552,6 @@ namespace editor {
         });
 
         voxelisationStarted = true;
-        heightmapHandle.reset();
     }
 
     // ==========================================================================
@@ -375,16 +563,83 @@ namespace editor {
     // started costs one dispatch out and one back rather than one per frame in
     // between.
     // ==========================================================================
+    template <typename Component, typename SameFn, typename DispatchFn, typename StoreFn>
+    void EditorVoxelWorld::reconcileModifier(entt::registry& registry,
+                                             compute::svo::ModifierShape shape,
+                                             SameFn&& same, DispatchFn&& dispatch, StoreFn&& store) {
+        auto view = registry.view<Component, core::transform, core::UUIDComponent>();
+
+        for (const entt::entity entity : view) {
+            const auto& component = view.get<Component>(entity);
+            auto&       xf        = view.get<core::transform>(entity);
+            const uint64_t key    = view.get<core::UUIDComponent>(entity).value;
+
+            // Zero is the debug panel's reserved key; an entity carrying it would
+            // fight that rock for the same placement.
+            if (key == core::EngineContext::kDebugRockKey) continue;
+
+            auto it = placed.find(key);
+            const bool isNew = (it == placed.end());
+
+            // The shape test is what makes swapping the component on an entity
+            // work: the key is unchanged and the transform is unchanged, so
+            // without it the parameters of the *other* shape would be compared,
+            // find nothing different, and leave the old shape in the world.
+            const bool changed = isNew || replayPending
+                              || it->second.shape != shape
+                              || !same(it->second, component)
+                              || !sameFloat3(it->second.position, xf.position)
+                              || !sameFloat3(it->second.rotation, xf.rotation)
+                              || !sameFloat3(it->second.scale,    xf.scale);
+
+            if (changed) {
+                // The modifier inverts this matrix to build its world -> local
+                // affine, so a stale one puts the shape where the gizmo was last
+                // frame. The panels edit the TRS fields and leave the matrix to
+                // whoever consumes it, which here is us.
+                xf.currentMatrix = xf.getMatrix();
+
+                // Only a dispatch that actually landed is recorded. A refused one
+                // -- the page pool is full, the shape is outside the world, the
+                // terrain went away -- must stay uncached, or the next frame's
+                // comparison finds nothing changed and it is never retried.
+                // Silence, permanently, is the worst possible response to a
+                // transient failure.
+                if (!dispatch(key, component, xf)) {
+                    if (it != placed.end()) it->second.seen = true;
+                    continue;
+                }
+
+                AppliedRock& applied = placed[key];
+                applied.shape    = shape;
+                store(applied, component);
+                applied.position = xf.position;
+                applied.rotation = xf.rotation;
+                applied.scale    = xf.scale;
+                applied.seen     = true;
+            } else {
+                it->second.seen = true;
+            }
+        }
+    }
+
     void EditorVoxelWorld::syncRocks(entt::registry& registry) {
-        // Held, not attempted, until the terrain is up. The modifier would refuse
-        // the edit anyway, and holding here keeps the log quiet during the second
-        // or two a world takes to voxelise -- which is precisely when a startup
-        // scene's rocks are first seen.
-        if (!terrainReady) {
+        // Held only while a terrain the scene ASKED for is still voxelising. In
+        // an empty world isWorldReady() is true immediately and this falls
+        // straight through -- which is the whole point of the distinction: the
+        // old test was `!terrainReady`, so a world with no heightmap held its
+        // modifiers forever and looked, from the outliner, exactly like a world
+        // whose modifiers had silently failed.
+        //
+        // Where the scene does want terrain, holding here keeps the log quiet
+        // during the second or two a world takes to voxelise -- which is
+        // precisely when a startup scene's rocks are first seen.
+        if (!isWorldReady()) {
             if (!loggedWaitingForTerrain) {
-                const auto pending = registry.view<core::VoxelRockComponent>().size();
+                const auto pending = registry.view<core::VoxelRockComponent>().size()
+                                   + registry.view<core::VoxelSphereComponent>().size();
                 if (pending > 0) {
-                    LOG_INFO("[Editor] {} rock(s) are waiting for the terrain to finish voxelising.",
+                    LOG_INFO("[Editor] {} voxel modifier(s) are waiting for the terrain to finish voxelising.",
                              static_cast<uint32_t>(pending));
                     loggedWaitingForTerrain = true;
                 }
@@ -394,58 +649,27 @@ namespace editor {
 
         for (auto& entry : placed) entry.second.seen = false;
 
-        auto view = registry.view<core::VoxelRockComponent, core::transform, core::UUIDComponent>();
+        // Both shapes, against one cache and one key space -- which is what lets
+        // the sweep below remove either without knowing which it is removing.
+        reconcileModifier<core::VoxelRockComponent>(
+            registry, compute::svo::ModifierShape::Rock,
+            [](const AppliedRock& a, const core::VoxelRockComponent& c) { return sameRock(a.rock, c); },
+            [this](uint64_t key, const core::VoxelRockComponent& c, const core::transform& xf) {
+                return simEngine.applyRockModifier(key, c, xf);
+            },
+            [](AppliedRock& a, const core::VoxelRockComponent& c) { a.rock = c; });
 
-        for (const entt::entity entity : view) {
-            const auto& rock = view.get<core::VoxelRockComponent>(entity);
-            auto&       xf   = view.get<core::transform>(entity);
-            const uint64_t key = view.get<core::UUIDComponent>(entity).value;
+        reconcileModifier<core::VoxelSphereComponent>(
+            registry, compute::svo::ModifierShape::Sphere,
+            [](const AppliedRock& a, const core::VoxelSphereComponent& c) { return sameSphere(a.sphere, c); },
+            [this](uint64_t key, const core::VoxelSphereComponent& c, const core::transform& xf) {
+                return simEngine.applySphereModifier(key, c, xf);
+            },
+            [](AppliedRock& a, const core::VoxelSphereComponent& c) { a.sphere = c; });
 
-            // Zero is the debug panel's reserved key; an entity carrying it would
-            // fight that rock for the same placement.
-            if (key == core::EngineContext::kDebugRockKey) continue;
-
-            auto it = placed.find(key);
-            const bool isNew = (it == placed.end());
-
-            const bool changed = isNew || replayPending
-                              || !sameRock(it->second.rock, rock)
-                              || !sameFloat3(it->second.position, xf.position)
-                              || !sameFloat3(it->second.rotation, xf.rotation)
-                              || !sameFloat3(it->second.scale,    xf.scale);
-
-            if (changed) {
-                // The modifier inverts this matrix to build its world -> local
-                // affine, so a stale one puts the rock where the gizmo was last
-                // frame. The panels edit the TRS fields and leave the matrix to
-                // whoever consumes it, which here is us.
-                xf.currentMatrix = xf.getMatrix();
-
-                // Only a dispatch that actually landed is recorded. A refused one
-                // -- the page pool is full, the rock is outside the world, the
-                // terrain went away -- must stay uncached, or the next frame's
-                // comparison finds nothing changed and the rock is never retried.
-                // Silence, permanently, is the worst possible response to a
-                // transient failure.
-                if (!simEngine.applyRockModifier(key, rock, xf)) {
-                    if (it != placed.end()) it->second.seen = true;
-                    continue;
-                }
-
-                AppliedRock& applied = placed[key];
-                applied.rock     = rock;
-                applied.position = xf.position;
-                applied.rotation = xf.rotation;
-                applied.scale    = xf.scale;
-                applied.seen     = true;
-            } else {
-                it->second.seen = true;
-            }
-        }
-
-        // Whatever was not seen is an entity that was deleted, or one whose rock
-        // component was removed. Either way its density has to come out of the
-        // world -- nothing else will ever mention that key again.
+        // Whatever was not seen is an entity that was deleted, or one whose
+        // modifier component was removed. Either way its density has to come out
+        // of the world -- nothing else will ever mention that key again.
         for (auto it = placed.begin(); it != placed.end(); ) {
             if (it->second.seen) {
                 ++it;
@@ -463,5 +687,49 @@ namespace editor {
 
         simEngine.clearAllRockModifiers();
         placed.clear();
+    }
+
+    // ==========================================================================
+    // THE NUKE
+    //
+    // clearRocks() above asks the modifier registry to take its placements back
+    // out, chunk by chunk, and is correct exactly as far as that registry is an
+    // accurate account of the world. This does not ask: it zeroes the storage.
+    //
+    // The difference is what the user sees. Density that no placement claims --
+    // a voxelised terrain, a dispatch that failed after its chunks were
+    // materialised, a page leaked before SvoManager could reclaim one -- is
+    // invisible to the registry and survives every clearRocks() ever issued.
+    // That is the geometry that "refuses to clear".
+    //
+    // The re-dispatch afterwards is not a separate step: dropping `placed` is
+    // all it takes. syncRocks() compares the registry against that cache, so an
+    // empty cache means every modifier in the document reads as new and is
+    // stamped again on the very next update() -- against the freshly emptied
+    // world, in the same order it would have been built in from a file.
+    // ==========================================================================
+    void EditorVoxelWorld::clearVoxelWorld(entt::registry& registry) {
+        if (!available) return;
+
+        simEngine.clearVoxelWorld();
+
+        // The terrain survives a wipe of the density it produced -- the imported
+        // texture is still mapped and the settings still name it -- so it has to
+        // be voxelised again, exactly as on a fresh load.
+        if (terrainRequested() && heightmapTex) {
+            voxelisationStarted = false;
+            terrainReady        = false;
+        }
+
+        placed.clear();
+        replayPending = true;
+
+        LOG_INFO("[Editor] Voxel world cleared. Re-dispatching {} modifier(s) from the scene.",
+                 static_cast<uint32_t>(registry.view<core::VoxelRockComponent>().size()
+                                     + registry.view<core::VoxelSphereComponent>().size()));
+
+        // Immediately rather than next frame, so the viewport the user is
+        // looking at when they press the button shows the result of pressing it.
+        update(registry);
     }
 }

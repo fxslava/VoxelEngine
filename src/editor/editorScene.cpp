@@ -65,6 +65,23 @@ namespace editor {
         return entity;
     }
 
+    entt::entity EditorScene::instantiateSphere(const std::string& displayName,
+                                                const XMFLOAT3& position) {
+        const entt::entity entity = createEmpty(displayName, position);
+
+        // Straight component defaults, with no per-entity variation at all --
+        // deliberately unlike instantiateRock() above, which derives a seed. Two
+        // spheres dropped in a row SHOULD be identical: comparing a known-good
+        // one against one that has been dragged is how the pipeline gets
+        // debugged, and that comparison needs the control to be reproducible.
+        world.emplace<core::VoxelSphereComponent>(entity, core::VoxelSphereComponent{});
+
+        // No RigidBodyComponent, for the reason given in instantiateRock().
+
+        dirty = true;
+        return entity;
+    }
+
     entt::entity EditorScene::instantiateMesh(const std::string& meshUri,
                                               const std::string& displayName,
                                               const XMFLOAT3& position) {
@@ -173,6 +190,12 @@ namespace editor {
             world.emplace<core::VoxelRockComponent>(copy, *rock);
         }
 
+        // Same as the rock: a fresh UUID means a fresh placement, so the copy is
+        // a second sphere in the world rather than a second reference to the one.
+        if (const auto* sphere = world.try_get<core::VoxelSphereComponent>(source)) {
+            world.emplace<core::VoxelSphereComponent>(copy, *sphere);
+        }
+
         // MeshComponent is copied too, not re-requested: it holds bindless indices
         // into buffers the AssetManager keeps alive for as long as the URI is
         // cached, so the duplicate can share them and appear on the same frame.
@@ -196,6 +219,14 @@ namespace editor {
 
     void EditorScene::clear() {
         world.clear();
+
+        // registry.clear() destroys entities and components; it does NOT touch
+        // the context, where the voxel world's settings live. Left alone, a new
+        // scene would inherit the previous document's grid and terrain -- so
+        // "New Scene" on a scene with a heightmap would come up with that
+        // heightmap, which is most of what "empty by default" was meant to fix.
+        core::SceneSerializer::setVoxelSettings(world, core::GlobalVoxelSettings{});
+
         selected = entt::null;
         scenePath.clear();
         dirty = false;

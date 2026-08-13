@@ -54,6 +54,7 @@ namespace compute::svo {
         
         m_nextFreePageIndex = 0;
         m_pages.clear();
+        m_freePages.clear();
     }
 
     PageHandle* SvoManager::allocPage(int32_t cx, int32_t cy, int32_t cz) {
@@ -73,13 +74,20 @@ namespace compute::svo {
             return nullptr;
         }
 
-        // Check whether free pages remain
-        if (m_nextFreePageIndex >= m_maxPages) {
-            LOG_ERROR("[SvoManager] Out of pool memory at chunk ({}, {}, {})", cx, cy, cz);
+        // Reuse before growing. Without the free list this was a pure bump
+        // allocator and a long editing session exhausted the pool with pages
+        // whose chunks had been empty for minutes.
+        uint32_t pageIndex;
+        if (!m_freePages.empty()) {
+            pageIndex = m_freePages.back();
+            m_freePages.pop_back();
+        } else if (m_nextFreePageIndex < m_maxPages) {
+            pageIndex = m_nextFreePageIndex++;
+        } else {
+            LOG_ERROR("[SvoManager] Out of pool memory at chunk ({}, {}, {}): all {} pages are in use",
+                      cx, cy, cz, m_maxPages);
             return nullptr;
         }
-
-        uint32_t pageIndex = m_nextFreePageIndex++;
 
         // Asynchronously clear this page's memory in ALL LOD pools
         for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
@@ -141,6 +149,40 @@ namespace compute::svo {
         return (it != m_pages.end()) ? &it->second : nullptr;
     }
 
+    bool SvoManager::freePage(int32_t cx, int32_t cy, int32_t cz) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+
+        const uint64_t key = encodeKey(cx, cy, cz);
+        auto it = m_pages.find(key);
+        if (it == m_pages.end()) return false;
+
+        const uint32_t pageIndex = it->second.pageIndex;
+        m_pages.erase(it);
+        m_freePages.push_back(pageIndex);
+
+        // The page's memory is NOT cleared here. allocPage() zeroes every page
+        // it hands out, in all three LOD pools, so a reused index arrives clean
+        // either way -- and doing it there rather than here means the cost is
+        // paid by the chunk that is about to be written rather than added to the
+        // edit that happened to empty a chunk.
+        if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
+            const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
+            ++m_tableVersion;
+
+            if (m_updateQueue.size() < m_maxUpdates) {
+                m_updateQueue.push_back({ macroIdx, SVO_PAGE_EMPTY });
+            }
+        }
+
+        return true;
+    }
+
+    uint32_t SvoManager::pagesInUse() const {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        return m_nextFreePageIndex - static_cast<uint32_t>(m_freePages.size());
+    }
+
     bool SvoManager::pageExists(int32_t cx, int32_t cy, int32_t cz) const {
         std::lock_guard<std::mutex> lk(m_mutex);
         return m_pages.count(encodeKey(cx, cy, cz)) != 0;
@@ -149,6 +191,67 @@ namespace compute::svo {
     uint32_t SvoManager::pageCount() const {
         std::lock_guard<std::mutex> lk(m_mutex);
         return static_cast<uint32_t>(m_pages.size());
+    }
+
+    void SvoManager::clearPage(uint32_t pageIndex, uint32_t lod, CUstream stream) const {
+        if (lod >= SVO_MAX_LODS || !m_lodPools[lod]) return;
+
+        // A page-table STATE (0xFFFFFFFE and friends) arriving here as an index
+        // would land the memset gigabytes past the pool. The states are all near
+        // UINT32_MAX and m_maxPages is in the thousands, so this rejects them
+        // along with any genuine overflow.
+        if (pageIndex >= m_maxPages) {
+            LOG_WARN("[SvoManager] clearPage rejected: page index {} is outside the pool of {}",
+                     pageIndex, m_maxPages);
+            return;
+        }
+
+        const size_t bytes = getLodPageBytes(lod);
+        CUDA_CHECK(cuMemsetD8Async(m_lodPools[lod] + (size_t)pageIndex * bytes, 0, bytes, stream));
+    }
+
+    void SvoManager::clearAll(CUstream stream) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+
+        // 1. The density itself. Whole pools rather than the pages that happen to
+        //    be live: a page freed by a previous clearAll and handed out again by
+        //    allocPage() is zeroed on allocation anyway, but a page that was
+        //    never in m_pages -- one leaked by an earlier failure -- would keep
+        //    its density and reappear the moment its index was reused.
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (m_lodPools[lod]) {
+                CUDA_CHECK(cuMemsetD8Async(m_lodPools[lod], 0, m_lodCapacities[lod], stream));
+            }
+        }
+
+        // 2. The indirection. Both copies, and the device one directly rather
+        //    than through the update queue: the queue is a delta and there is no
+        //    delta that expresses "all of it".
+        if (m_devicePageTable && m_tableSizeBytes) {
+            CUDA_CHECK(cuMemsetD32Async(m_devicePageTable, SVO_PAGE_EMPTY,
+                                        m_tableSizeBytes / sizeof(uint32_t), stream));
+        }
+        if (m_hostPageTable) {
+            std::fill_n(m_hostPageTable, (size_t)m_gridX * m_gridY * m_gridZ, SVO_PAGE_EMPTY);
+        }
+
+        // 3. Queued updates describe pages that no longer exist. Flushing them
+        //    after this would write live indices back into a table that has just
+        //    been emptied -- the exact ghost this function exists to remove.
+        m_updateQueue.clear();
+
+        // 4. Reclaim the pool. This is the only place m_nextFreePageIndex ever
+        //    goes down.
+        m_pages.clear();
+        m_freePages.clear();
+        m_nextFreePageIndex = 0;
+
+        // Consumers cache work derived from the table's topology against this,
+        // and the topology has just changed as much as it can.
+        ++m_tableVersion;
+
+        LOG_INFO("[SvoManager] Voxel storage cleared: {} LOD pools zeroed, page table reset to EMPTY, "
+                 "page pool rewound to 0 of {}.", SVO_MAX_LODS, m_maxPages);
     }
 
     void SvoManager::markPageSolid(int32_t cx, int32_t cy, int32_t cz) const {

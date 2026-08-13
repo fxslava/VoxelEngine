@@ -8,14 +8,35 @@
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
 
+#include "compute/svo/svoManager.h"   // SVO_PAGE_DIM / SVO_MAX_LODS, reported read-only
+
 #include <ImGuizmo.h>
 #include <imgui_internal.h>   // DockBuilder*: building the default layout in code
 
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
+
+    /// Field-by-field, because GlobalVoxelSettings holds a std::string and is
+    /// therefore not memcmp-able as a whole -- a padding byte or the string's
+    /// internal buffer pointer would make two identical settings compare
+    /// different, and the World Settings panel would show "unapplied changes"
+    /// forever with Apply armed to rebuild the world on a no-op.
+    bool sameVoxelSettings(const core::GlobalVoxelSettings& a,
+                           const core::GlobalVoxelSettings& b) {
+        return a.worldMin.x == b.worldMin.x && a.worldMin.y == b.worldMin.y && a.worldMin.z == b.worldMin.z
+            && a.worldMax.x == b.worldMax.x && a.worldMax.y == b.worldMax.y && a.worldMax.z == b.worldMax.z
+            && a.gridX == b.gridX && a.gridY == b.gridY && a.gridZ == b.gridZ
+            && a.heightmapUri        == b.heightmapUri
+            && a.heightmapWidth      == b.heightmapWidth
+            && a.heightmapHeight     == b.heightmapHeight
+            && a.terrainHeightMetres == b.terrainHeightMetres;
+    }
+
     // ======================================================================
     // PALETTE
     //
@@ -255,6 +276,7 @@ namespace editor {
         if (showConsole)          drawConsole();
         if (showStatistics)       drawStatistics();
         if (showViewportSettings) drawViewportSettings();
+        if (showWorldSettings)    drawWorldSettings();
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         // Last, and that is load-bearing twice over. The Viewport's focus flag
@@ -381,6 +403,7 @@ namespace editor {
         ImGui::DockBuilderDockWindow("Viewport", centre);
         ImGui::DockBuilderDockWindow("World Outliner", rightTop);
         ImGui::DockBuilderDockWindow("Viewport Settings", rightTop);
+        ImGui::DockBuilderDockWindow("World Settings", rightTop);
         ImGui::DockBuilderDockWindow("Details", rightBottom);
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
         ImGui::DockBuilderDockWindow("Content Browser", bottom);
@@ -437,6 +460,7 @@ namespace editor {
             ImGui::MenuItem("Console",           nullptr, &showConsole);
             ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
+            ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();
@@ -726,6 +750,180 @@ namespace editor {
         ImGui::TextDisabled(mode == 1
             ? "Marching Cubes surface, LOD-banded and VRAM-budgeted."
             : "Discrete shell voxels, drawn indirectly per LOD.");
+    }
+
+    // ==========================================================================
+    // WORLD SETTINGS
+    //
+    // The voxel grid the scene is authored against, and the two destructive
+    // operations on it.
+    //
+    // Everything here is DOCUMENT state -- it is written into the .scene file
+    // and travels with it -- which is why it is not another section of Viewport
+    // Settings next door, where everything is a per-user view preference that is
+    // never saved. Getting that wrong would put "how big is the world" and "what
+    // colour are the grid lines" in the same box.
+    //
+    // The panel edits a working copy and commits on Apply. See worldDraft.
+    // ==========================================================================
+    void EditorUI::drawWorldSettings() {
+        if (!ImGui::Begin("World Settings", &showWorldSettings)) {
+            ImGui::End();
+            return;
+        }
+
+        if (!context || !context->queryVoxelSettings) {
+            ImGui::TextDisabled("No voxel world (CUDA unavailable).");
+            ImGui::End();
+            return;
+        }
+
+        const core::GlobalVoxelSettings live = context->queryVoxelSettings();
+
+        // Re-seeded whenever the running world stops matching what the draft was
+        // taken from -- a scene load, an undo, a Stop that restored a snapshot.
+        //
+        // Detected by comparing against the snapshot the draft was taken FROM
+        // rather than against the draft itself, which is the whole reason
+        // worldDraftBase exists: comparing against the draft cannot tell "the
+        // user edited this" from "the world changed underneath it", and reading
+        // it the wrong way round leaves a stale draft sitting over a freshly
+        // loaded scene with Apply armed to overwrite it.
+        if (!worldDraftSeeded || !sameVoxelSettings(worldDraftBase, live)) {
+            worldDraft       = live;
+            worldDraftBase   = live;
+            worldDraftSeeded = true;
+        }
+
+        ImGui::SeparatorText("Grid");
+
+        // Not `grid` -- that is this type's viewport grid settings, and shadowing
+        // it here would compile into something that looks like it edits them.
+        int chunks[3] = { static_cast<int>(worldDraft.gridX),
+                          static_cast<int>(worldDraft.gridY),
+                          static_cast<int>(worldDraft.gridZ) };
+        if (ImGui::DragInt3("Chunks (X/Y/Z)", chunks, 1.0f,
+                            static_cast<int>(core::kVoxelGridMin),
+                            static_cast<int>(core::kVoxelGridMax))) {
+            worldDraft.gridX = static_cast<uint32_t>(std::clamp(chunks[0], (int)core::kVoxelGridMin, (int)core::kVoxelGridMax));
+            worldDraft.gridY = static_cast<uint32_t>(std::clamp(chunks[1], (int)core::kVoxelGridMin, (int)core::kVoxelGridMax));
+            worldDraft.gridZ = static_cast<uint32_t>(std::clamp(chunks[2], (int)core::kVoxelGridMin, (int)core::kVoxelGridMax));
+        }
+
+        ImGui::DragFloat3("World min (m)", &worldDraft.worldMin.x, 1.0f, -100000.0f, 100000.0f, "%.1f");
+        ImGui::DragFloat3("World max (m)", &worldDraft.worldMax.x, 1.0f, -100000.0f, 100000.0f, "%.1f");
+
+        // --- Derived, read-only ------------------------------------------------
+        //
+        // The page dimension and the LOD count are compile-time contracts shared
+        // with the PTX kernels, not authored numbers, so they are reported rather
+        // than offered. A scene that could ask for a 64-voxel page would be a
+        // scene the kernels cannot address.
+        ImGui::Spacing();
+        ImGui::SeparatorText("Resolution");
+
+        const uint32_t pageDim = compute::svo::SVO_PAGE_DIM;
+        const float spanX = worldDraft.worldMax.x - worldDraft.worldMin.x;
+        const float spanY = worldDraft.worldMax.y - worldDraft.worldMin.y;
+        const float spanZ = worldDraft.worldMax.z - worldDraft.worldMin.z;
+
+        const uint32_t voxelsX = worldDraft.gridX * pageDim;
+        const uint32_t voxelsY = worldDraft.gridY * pageDim;
+        const uint32_t voxelsZ = worldDraft.gridZ * pageDim;
+
+        ImGui::Text("LOD0 voxels: %u x %u x %u", voxelsX, voxelsY, voxelsZ);
+        ImGui::Text("Voxel size:  %.3f x %.3f x %.3f m",
+                    voxelsX ? spanX / voxelsX : 0.0f,
+                    voxelsY ? spanY / voxelsY : 0.0f,
+                    voxelsZ ? spanZ / voxelsZ : 0.0f);
+        ImGui::TextDisabled("Page %u^3, %u LOD cascades - fixed by the compute kernels.",
+                            pageDim, compute::svo::SVO_MAX_LODS);
+
+        // --- Terrain -----------------------------------------------------------
+        ImGui::Spacing();
+        ImGui::SeparatorText("Base terrain");
+
+        // Empty is the default and is a real answer, not a missing one, so the
+        // hint says so rather than leaving a blank box looking unconfigured.
+        char uriBuffer[512];
+        const size_t uriLength = std::min(worldDraft.heightmapUri.size(), sizeof(uriBuffer) - 1);
+        std::memcpy(uriBuffer, worldDraft.heightmapUri.c_str(), uriLength);
+        uriBuffer[uriLength] = '\0';
+
+        if (ImGui::InputTextWithHint("Heightmap", "(empty - pristine, all-air world)",
+                                     uriBuffer, sizeof(uriBuffer))) {
+            worldDraft.heightmapUri = uriBuffer;
+        }
+
+        ImGui::BeginDisabled(worldDraft.heightmapUri.empty());
+        {
+            int size[2] = { static_cast<int>(worldDraft.heightmapWidth),
+                            static_cast<int>(worldDraft.heightmapHeight) };
+            if (ImGui::DragInt2("Heightmap size", size, 1.0f, 1, 16384)) {
+                worldDraft.heightmapWidth  = static_cast<uint32_t>(std::max(1, size[0]));
+                worldDraft.heightmapHeight = static_cast<uint32_t>(std::max(1, size[1]));
+            }
+            ImGui::DragFloat("Terrain height", &worldDraft.terrainHeightMetres,
+                             1.0f, 1.0f, 10000.0f, "%.0f m");
+            ImGui::TextDisabled("Metres of world height the heightmap's full range maps onto,\n"
+                                "measured up from World min Y. The space above is build headroom.");
+        }
+        ImGui::EndDisabled();
+
+        // --- Commit ------------------------------------------------------------
+        ImGui::Spacing();
+        ImGui::Separator();
+
+        const bool dirtyDraft = !sameVoxelSettings(worldDraft, live);
+
+        ImGui::BeginDisabled(!dirtyDraft || !context->cmdApplyVoxelSettings);
+        if (ImGui::Button("Apply", ImVec2(120.0f, 0.0f))) {
+            context->cmdApplyVoxelSettings(worldDraft);
+            worldDraftSeeded = false;   // re-read whatever the world actually took
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!dirtyDraft);
+        if (ImGui::Button("Revert", ImVec2(120.0f, 0.0f))) {
+            worldDraftSeeded = false;
+        }
+        ImGui::EndDisabled();
+
+        if (dirtyDraft) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.25f, 1.0f),
+                               "Unapplied changes. Applying rebuilds the world.");
+        }
+
+        // --- Destructive operations --------------------------------------------
+        //
+        // Deliberately at the bottom, deliberately red, and deliberately spelling
+        // out what survives. "Clear" that silently also deleted the user's rock
+        // entities would be a data-loss bug; this one does not touch the
+        // document, which is exactly why the entities come straight back.
+        ImGui::Spacing();
+        ImGui::SeparatorText("Danger zone");
+
+        ImGui::BeginDisabled(!context->cmdClearVoxelWorld);
+
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.55f, 0.18f, 0.18f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.70f, 0.22f, 0.22f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.45f, 0.14f, 0.14f, 1.0f));
+
+        if (ImGui::Button("Clear Voxel World", ImVec2(-1.0f, 0.0f))) {
+            context->cmdClearVoxelWorld();
+            LOG_INFO("[Editor] Voxel world cleared from the World Settings panel.");
+        }
+
+        ImGui::PopStyleColor(3);
+        ImGui::EndDisabled();
+
+        ImGui::TextDisabled("Zeroes the density pools, the page table, every extracted\n"
+                            "mesh pool and every indirect draw count -- then re-dispatches\n"
+                            "the scene's voxel modifiers into the empty result.\n"
+                            "No entity is deleted; the outliner is untouched.");
+
+        ImGui::End();
     }
 
     void EditorUI::drawViewportSettings() {

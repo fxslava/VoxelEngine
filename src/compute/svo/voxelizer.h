@@ -60,6 +60,15 @@ public:
 
     const TerrainSource& getTerrainSource() const { return m_terrainSource; }
 
+    // Forgets the recorded source, so the world falls back to being EMPTY and
+    // per-chunk restores go to air rather than to a surface.
+    //
+    // Must be called before the CUtexObject above is destroyed. It is a handle
+    // to memory the caller owns, this type only borrows it, and a rebuild
+    // dispatched against a destroyed texture is a kernel sampling freed memory
+    // -- which does not fault, it produces terrain-shaped garbage.
+    void invalidateTerrainSource() { m_terrainSource = TerrainSource{}; }
+
     // ------------------------------------------------------------------------
     // Rebuilds the given chunks' LOD0 density straight from the heightmap,
     // discarding whatever was there.

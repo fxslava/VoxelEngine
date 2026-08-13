@@ -13,7 +13,7 @@ namespace renderer           { class renderTargetManager; }
 namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig;
                                class RockModifierSystem; }
 namespace compute::render    { class VoxelRenderManager; }
-namespace core               { struct VoxelRockComponent; class transform; }
+namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent; class transform; }
 
 namespace compute {
 
@@ -117,6 +117,51 @@ namespace compute {
         // DX12 fence registration. Called once after the renderer is up.
         bool registerSyncFence(HANDLE fenceSharedHandle);
 
+        // ── The nuke ──────────────────────────────────────────────────────────
+        //
+        // A brutal, guaranteed wipe of the voxel world: the density pools and
+        // page table are zeroed, every extracted mesh pool and indirect draw
+        // argument is reset to 0, and the modifier registry is dropped.
+        //
+        // Distinct from clearAllRockModifiers() below, and the distinction is
+        // the point. That one asks the registry to take its own placements back
+        // out chunk by chunk, and is only ever as complete as the registry is
+        // accurate. This does not consult the registry at all, so it also
+        // removes density nothing on the CPU remembers writing -- a voxelised
+        // terrain, a dispatch that failed after materialising its chunks, a page
+        // leaked before the pool could reclaim one. That density is what
+        // survives every "clear" and looks, from the viewport, like geometry
+        // that refuses to go away.
+        //
+        // The world is left EMPTY. Re-dispatching whatever should still be in it
+        // is the caller's, because only the caller knows what that is -- the
+        // editor simply drops its applied-state cache and lets the next
+        // reconciliation pass stamp the scene's components in again.
+        //
+        // Blocking. It makes the GPU idle before it writes anything and does not
+        // return until the wipe has landed; both are necessary, see the .cpp.
+        void clearVoxelWorld();
+
+        // Rebuilds the SVO storage at a new world configuration, in place.
+        //
+        // The page table is sized by the grid and every page index in existence
+        // names a cell of the old one, so a grid change cannot be applied to
+        // live storage -- this tears it down and brings it back up while
+        // preserving the SvoManager's ADDRESS, which three other systems hold.
+        //
+        // Leaves the world empty and the terrain source invalidated: whatever
+        // filled the old grid was built against dimensions that no longer apply.
+        // Returns false if the new configuration could not be allocated, in
+        // which case the voxel world is unusable and the caller should disable
+        // it rather than carry on.
+        bool reconfigureVoxelWorld(const svo::SvoWorldConfig& config);
+
+        // Blocks until no voxel work is in flight anywhere in the CUDA context.
+        // Public because a host that drives its own frame -- the editor -- has
+        // to be able to fence before it reconfigures resources the render graph
+        // has already been handed.
+        void waitForVoxelWorkIdle();
+
         // ── Fence primitives ──────────────────────────────────────────────────
         //
         // update() uses these internally. They are public so a host that drives
@@ -182,7 +227,15 @@ namespace compute {
         bool applyRockModifier(uint64_t key, const core::VoxelRockComponent& rock,
                                const core::transform& xf);
 
-        // Removes one rock and restores the terrain (and any other rock) beneath it.
+        // Stamps an analytic sphere. Shares the modifier registry -- and so the
+        // key space -- with applyRockModifier() above, which is what keeps a
+        // sphere and a rock in the same chunks from erasing one another, and is
+        // why there is no removeSphereModifier(): removal is by key, not shape.
+        bool applySphereModifier(uint64_t key, const core::VoxelSphereComponent& sphere,
+                                 const core::transform& xf);
+
+        // Removes one modifier of any shape and restores the terrain (and any
+        // other modifier) beneath it.
         bool removeRockModifier(uint64_t key);
 
         // Removes every rock. What closing or reloading a scene does.

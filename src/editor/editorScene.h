@@ -74,6 +74,13 @@ namespace editor {
         entt::entity instantiateRock(const std::string& displayName,
                                      const DirectX::XMFLOAT3& position);
 
+        /// Creates an analytic sphere modifier. Same kind of object as the rock
+        /// above -- no mesh, no material, visible one dispatch later -- but its
+        /// surface is exact, which is what makes it the reference shape for
+        /// debugging the voxelisation and meshing pipeline.
+        entt::entity instantiateSphere(const std::string& displayName,
+                                       const DirectX::XMFLOAT3& position);
+
         entt::entity duplicate(entt::entity source);
         void destroyEntity(entt::entity entity);
         void clear();

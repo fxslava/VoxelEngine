@@ -3,18 +3,9 @@
 // Procedural rock modifier: evaluates a domain-warped ridged-noise SDF and
 // unions it into the global uint8 density field that Marching Cubes reads.
 //
-// Three things about this field drive every decision below, and all three are
-// the opposite of what a float SDF volume would want:
-//
-//   * The field is DENSITY, not distance. Solid is the HIGH value -- mc.cu tests
-//     `d > MC_ISOVALUE` with MC_ISOVALUE = 127 -- so a CSG union is max(), not
-//     min(). Using min() here would carve the rock out of the terrain.
-//
-//   * It is 8-bit, and CUDA has no 8-bit atomics. Every read-modify-write goes
-//     through a 32-bit CAS loop on the containing word (see atomicBlendU8).
-//
-//   * mc.cu interpolates its vertices at exactly 127.0, so the quantisation
-//     below is built to put the zero-crossing there and nowhere else.
+// The quantisation and the CSG union it writes through live in
+// density_csg.cuh, shared with sphere.cu -- see that header for why the field
+// behaves the way it does (density not distance, 8-bit, iso at 127).
 //
 // Mirrors compute::svo::RockChunkParams / RockGpuParams in
 // src/compute/svo/rockContracts.h. Both sides are static_asserted.
@@ -24,10 +15,7 @@
 #include <device_launch_parameters.h>
 #include <stdint.h>
 
-// Must agree with MC_ISOVALUE in mc.cu. Not shared via a header because the
-// kernels are compiled to PTX independently; the static_assert lives on the C++
-// side, in rockModifierSystem.cpp.
-#define ROCK_ISOVALUE 127.0f
+#include "density_csg.cuh" // Shared density quantisation and CSG union
 
 struct alignas(16) ChunkParams {
     uint16_t cx, cy, cz, _pad;
@@ -211,101 +199,6 @@ __device__ __forceinline__ float rockSdfLocal(float px, float py, float pz,
 }
 
 // ---------------------------------------------------------------------------
-// Density quantisation
-//
-// d = 0 maps to exactly 127.0, which is where mc.cu interpolates its vertices,
-// so the meshed surface lands on the analytic surface rather than half a voxel
-// off it. Inside (d < 0) goes above 127 and is therefore solid under mc.cu's
-// `> MC_ISOVALUE` test; outside goes below.
-// ---------------------------------------------------------------------------
-__device__ __forceinline__ uint8_t quantise(float dWorld, float band) {
-    const float t = ROCK_ISOVALUE - (dWorld / band) * ROCK_ISOVALUE;
-    return (uint8_t)fminf(255.0f, fmaxf(0.0f, t + 0.5f));
-}
-
-/// The inverse, used to recover a pseudo-distance for the terrain already in the
-/// field. Only meaningful inside the band: the terrain voxeliser writes hard 0
-/// and 255 with a single fractional voxel at the surface, so anything saturated
-/// comes back clamped at +/-band. That is precisely the region where a smooth
-/// blend has nothing to do anyway, which is why the approximation is safe here
-/// and would not be if the field were a real distance volume.
-__device__ __forceinline__ float dequantise(uint8_t density, float band) {
-    return -(((float)density - ROCK_ISOVALUE) / ROCK_ISOVALUE) * band;
-}
-
-/// Polynomial smooth minimum. Standard quadratic form: exact min outside the
-/// blend width, and C1 across it.
-__device__ __forceinline__ float smoothMin(float a, float b, float k) {
-    if (k <= 0.0f) return fminf(a, b);
-    const float h = fmaxf(k - fabsf(a - b), 0.0f) / k;
-    return fminf(a, b) - h * h * k * 0.25f;
-}
-
-/// The union itself: what this voxel's density becomes given what is already there.
-__device__ __forceinline__ uint8_t unionDensity(uint8_t current, float dRockWorld,
-                                                const RockGpuParams& p) {
-    const uint8_t rockDensity = quantise(dRockWorld, p.bandMetres);
-
-    if (p.blendRadius <= 0.0f) {
-        // Hard union. max(), because solid is the high value in this field.
-        return current > rockDensity ? current : rockDensity;
-    }
-
-    const float dTerrain = dequantise(current, p.bandMetres);
-    const float blended  = smoothMin(dTerrain, dRockWorld, p.blendRadius);
-    const uint8_t out    = quantise(blended, p.bandMetres);
-
-    // smoothMin can only pull the distance down (more solid), so this max is a
-    // guard rather than a correction: it keeps a saturated terrain voxel, whose
-    // dequantised distance was clamped and therefore lossy, from being written
-    // back as something less solid than it started.
-    const uint8_t keep = current > rockDensity ? current : rockDensity;
-    return out > keep ? out : keep;
-}
-
-// ---------------------------------------------------------------------------
-// 8-bit atomic blend, built on 32-bit CAS
-//
-// CUDA has no atomicMax for uint8_t, so the byte is updated inside its
-// containing 32-bit word: read the word, splice the new byte in, CAS, and retry
-// if another thread got there first. Re-deriving the result from the *observed*
-// value on every attempt is what makes this correct rather than merely
-// thread-safe -- the smooth-union branch is a genuine read-modify-write, and a
-// loop that computed the result once outside would silently drop a concurrent
-// modifier's contribution.
-//
-// For a single rock no two threads address the same byte (one thread per voxel,
-// chunks de-duplicated on the host), so the loop resolves on the first attempt.
-// It earns its cost the moment a second modifier is dispatched over an
-// overlapping volume, which is the case a plain store would corrupt.
-//
-// Alignment: the pools come from cuMemAlloc (256-byte aligned) and page offsets
-// are whole multiples of the page size, so masking the low two bits always lands
-// inside the same page.
-// ---------------------------------------------------------------------------
-__device__ __forceinline__ void atomicBlendU8(uint8_t* addr, float dRockWorld,
-                                              const RockGpuParams& p) {
-    uint32_t* word = (uint32_t*)((uintptr_t)addr & ~(uintptr_t)3u);
-    const uint32_t shift = (uint32_t)((uintptr_t)addr & 3u) * 8u;
-    const uint32_t mask  = 0xFFu << shift;
-
-    uint32_t old = *word;
-    uint32_t assumed;
-
-    do {
-        assumed = old;
-
-        const uint8_t current = (uint8_t)((assumed >> shift) & 0xFFu);
-        const uint8_t updated = unionDensity(current, dRockWorld, p);
-
-        if (updated == current) return; // nothing to write; skip the traffic
-
-        const uint32_t desired = (assumed & ~mask) | ((uint32_t)updated << shift);
-        old = atomicCAS(word, assumed, desired);
-    } while (assumed != old);
-}
-
-// ---------------------------------------------------------------------------
 // rock_apply_kernel
 //
 // One block per chunk, one thread per (x, z) column, marching y -- the same
@@ -381,6 +274,6 @@ extern "C" __global__ void rock_apply_kernel(
         if (dWorld > params.bandMetres) continue; // outside the band: density 0
 
         uint8_t* addr = chunkBase + ly * (lodDim * lodDim) + lz * lodDim + lx;
-        atomicBlendU8(addr, dWorld, params);
+        densityAtomicBlendU8(addr, dWorld, params.blendRadius, params.bandMetres);
     }
 }

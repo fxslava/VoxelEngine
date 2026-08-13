@@ -170,6 +170,37 @@ namespace compute::svo {
         PageHandle* getPage(int32_t cx, int32_t cy, int32_t cz);
 
         /**
+         * @brief Returns one macro-chunk's page to the pool and marks the cell
+         *        EMPTY in the page table.
+         *
+         * The counterpart allocPage() never had. Without it the pool was a pure
+         * bump allocator -- m_nextFreePageIndex only ever went up -- so a world
+         * edited for long enough simply ran out, and, more visibly, a chunk that
+         * had been emptied stayed RESIDENT in the page table forever.
+         *
+         * That second consequence is the one users see. A resident page is one
+         * that "must always be visited" as far as
+         * VoxelRenderManager::refreshCandidateChunks() is concerned, because a
+         * page with memory behind it could contain anything -- so every chunk a
+         * modifier had ever passed through went on costing a thread block per
+         * frame in the meshing pre-pass, for the rest of the session, to
+         * rediscover that it is empty.
+         *
+         * ONLY CALL THIS FOR A CHUNK KNOWN TO BE ALL AIR. The page table cannot
+         * express "resident but empty"; EMPTY means the sampler returns air
+         * without reading memory, so freeing a page that still holds density
+         * makes that density invisible to every kernel while leaving it in the
+         * pool to reappear under the next chunk that reuses the index.
+         *
+         * @return false when no page was allocated for these coordinates.
+         */
+        bool freePage(int32_t cx, int32_t cy, int32_t cz);
+
+        /// Pages handed out and not yet returned. pageCount() is the same figure
+        /// counted from the other side; they must agree.
+        uint32_t pagesInUse() const;
+
+        /**
          * @brief Marks a macro-chunk as completely solid (underground).
          */
         void markPageSolid(int32_t cx, int32_t cy, int32_t cz) const;
@@ -178,6 +209,42 @@ namespace compute::svo {
          * @brief Marks a macro-chunk to fallback to the 2.5D heightmap.
          */
         void markPageFallback(int32_t cx, int32_t cy, int32_t cz) const;
+
+        /**
+         * @brief Zeroes one already-allocated page's density in @p lod's pool.
+         *
+         * The counterpart to Voxelizer::rebuildChunksFromHeightmap(): it is what
+         * restores a chunk to bare *nothing* in a world that has no heightmap to
+         * restore it to. Before this existed the only base field was a terrain
+         * surface, which is why every write path refused to run without one --
+         * see RockModifierSystem::rebuildAndRestamp().
+         *
+         * @param pageIndex Physical pool index from PageHandle, NOT a page-table
+         *                  state. Passing SVO_PAGE_EMPTY/SOLID/FALLBACK here
+         *                  would compute an offset far outside the pool, so the
+         *                  bound is checked rather than assumed.
+         */
+        void clearPage(uint32_t pageIndex, uint32_t lod, CUstream stream) const;
+
+        /**
+         * @brief THE NUKE. Returns the storage to the state initialize() left it
+         *        in: every LOD pool zeroed, every page-table entry EMPTY, every
+         *        page handle dropped and the pool's bump allocator rewound.
+         *
+         * This is the only path that reclaims pages. allocPage() bumps
+         * m_nextFreePageIndex and nothing ever gives an index back, so without
+         * this a world that has been edited enough simply runs out -- and a
+         * chunk that was allocated once stays a meshing candidate forever, which
+         * is what leaves geometry on screen after the thing that put it there is
+         * gone (see VoxelRenderManager::refreshCandidateChunks).
+         *
+         * SYNCHRONISATION IS THE CALLER'S. The pools are read by extraction
+         * kernels and, through them, by DX12. This issues its memsets on
+         * @p stream and does not fence: call it from an orchestrator that has
+         * already made the GPU idle. compute::SimulationEngine::clearVoxelWorld()
+         * is that orchestrator.
+         */
+        void clearAll(CUstream stream);
 
         /** @} */
 
@@ -251,8 +318,14 @@ namespace compute::svo {
         CUdeviceptr  m_lodPools[SVO_MAX_LODS] = { 0 };
         size_t       m_lodCapacities[SVO_MAX_LODS] = { 0 };
         
-        uint32_t     m_nextFreePageIndex = 0; 
+        uint32_t     m_nextFreePageIndex = 0;
         uint32_t     m_maxPages = 128 * 128;
+
+        // Indices returned by freePage(), reused before m_nextFreePageIndex is
+        // bumped again. A vector used as a stack rather than a queue on purpose:
+        // the most recently freed page is the one most likely to still be in
+        // cache, and nothing here cares about fairness between indices.
+        std::vector<uint32_t> m_freePages;
 
         // Indirection Table
         uint32_t* m_hostPageTable   = nullptr; 

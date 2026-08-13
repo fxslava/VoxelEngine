@@ -331,4 +331,137 @@ namespace core {
     /// Smooth-union distance in metres into the surface underneath.
     inline constexpr float kRockBlendMin = 0.0f;
     inline constexpr float kRockBlendMax = 8.0f;
+
+    // ------------------------------------------------------------------------
+    // ANALYTIC SPHERE -- the pipeline's ground truth.
+    //
+    // Same class of object as VoxelRockComponent above: a volumetric modifier
+    // that edits the density field rather than drawing anything itself. The
+    // difference is the whole point of it -- there is no noise, no domain warp
+    // and no fractal, so the surface it asks for is known in closed form at
+    // every point in space.
+    //
+    // That is what makes it a debugging instrument. When a rock shows a seam at
+    // a chunk plane or a facet in its normals, there is no way to tell a meshing
+    // bug from noise that genuinely does that; the reference surface is not
+    // known independently of the code under test. A sphere of radius r about c
+    // is exactly |p - c| - r, so every artefact on it -- a seam, a terrace, a
+    // pinched normal, a chunk that meshed one voxel out of step -- is a defect
+    // in the SVO, the quantisation or the mesher, and can be measured against
+    // the analytic answer rather than eyeballed.
+    //
+    // Consequently: do not add noise, jitter or displacement to this component.
+    // Its value is precisely that it has none.
+    //
+    // centreOffset is in LOCAL metres, applied before the entity's transform, so
+    // the sphere can be pushed off the origin of its own space to sit a surface
+    // deliberately across a chunk boundary -- which is the seam case one wants
+    // to put under a microscope. Moving the entity moves the whole local frame
+    // and would carry the boundary along with it, so the offset has to be a
+    // separate authored field rather than just "use the transform".
+    // ------------------------------------------------------------------------
+    struct VoxelSphereComponent {
+        /// Radius in metres, before core::transform::scale. A non-uniform scale
+        /// turns it into an ellipsoid -- still analytic, and still a useful test,
+        /// but the exact-distance property below only holds under uniform scale.
+        float radius = 10.0f;
+
+        /// Centre in local metres, applied before the transform. Non-zero pushes
+        /// the surface off the entity's own origin.
+        DirectX::XMFLOAT3 centreOffset{ 0.0f, 0.0f, 0.0f };
+
+        /// Smooth-union distance in metres into the surface underneath. Defaults
+        /// to a hard union, unlike the rock: a blend is a second thing that can
+        /// bend the surface, and the reference shape should be the sphere the
+        /// user asked for until they ask otherwise.
+        float blendRadius = 0.0f;
+    };
+
+    // ------------------------------------------------------------------------
+    // AUTHORING RANGE FOR VoxelSphereComponent
+    //
+    // Same contract as the rock's, for the same reason -- see the block above
+    // kRockRadiusMin. The reach here is just `radius` (plus scale), with no
+    // noise term inflating it, so the radius bound alone decides how many chunks
+    // an edit rewrites.
+    // ------------------------------------------------------------------------
+
+    /// Sub-voxel to a hundred metres. The minimum is deliberately far below the
+    /// rock's: a sphere smaller than a voxel is a legitimate test -- it is how
+    /// one checks what the mesher does with a feature it cannot resolve.
+    inline constexpr float kSphereRadiusMin = 0.05f;
+    inline constexpr float kSphereRadiusMax = 100.0f;
+
+    /// Local-space centre offset, metres. Bounded like a radius because it moves
+    /// the field the same way and enters the same chunk-selection box.
+    inline constexpr float kSphereOffsetLimit = 100.0f;
+
+    /// Smooth-union distance in metres into the surface underneath.
+    inline constexpr float kSphereBlendMin = 0.0f;
+    inline constexpr float kSphereBlendMax = 8.0f;
+
+    // ------------------------------------------------------------------------
+    // GLOBAL VOXEL SETTINGS -- the world every modifier above is written into.
+    //
+    // Scene-level rather than per-entity: there is exactly one voxel grid, and
+    // every VoxelRockComponent/VoxelSphereComponent in the document addresses it
+    // in world metres. It is stored in the registry's context (entt ctx()) and
+    // written into the .scene file alongside the entity array, so a scene that
+    // authored a 2 km world does not silently open onto a 500 m one.
+    //
+    // WHY THE TERRAIN IS A FIELD HERE AND NOT A CONSTANT
+    //
+    // It used to be neither -- the editor hardcoded one heightmap URI and
+    // voxelised it on every startup, so a "new scene" was never empty and there
+    // was no way to author one that was. An empty `heightmapUri` is now the
+    // default and means exactly what it says: a pristine, all-air world. See
+    // EditorVoxelWorld::updateTerrain().
+    //
+    // WHAT IS NOT HERE
+    //
+    // Page dimension (32) and LOD count (3) are compile-time contracts shared
+    // with the kernels -- SVO_PAGE_DIM and SVO_MAX_LODS are baked into the PTX
+    // for voxelize, rock, sphere, mc, render and svo. Exposing them as authored
+    // numbers would let a scene ask for a world the kernels cannot address. The
+    // inspector shows them read-only, derived from the compute layer.
+    // ------------------------------------------------------------------------
+    struct GlobalVoxelSettings {
+        /// World-space extent of the whole grid, in metres.
+        DirectX::XMFLOAT3 worldMin{ -1000.0f,  -50.0f, -1000.0f };
+        DirectX::XMFLOAT3 worldMax{  1000.0f,  250.0f,  1000.0f };
+
+        /// Macro-chunks along each axis. Each is SVO_PAGE_DIM (32) voxels, so
+        /// the LOD0 voxel resolution is gridN * 32 and the voxel size falls out
+        /// of that against the extent above.
+        uint32_t gridX = 128;
+        uint32_t gridY = 20;
+        uint32_t gridZ = 128;
+
+        /// Base terrain to voxelise on load. EMPTY IS THE DEFAULT AND MEANS AN
+        /// EMPTY WORLD -- nothing is generated, and the modifiers' restore
+        /// target is air rather than a heightmap surface.
+        std::string heightmapUri;
+        uint32_t heightmapWidth  = 4097;
+        uint32_t heightmapHeight = 4097;
+
+        /// Metres of world height the heightmap's full 0..1 range maps onto,
+        /// measured up from worldMin.y. Deliberately independent of worldMax.y:
+        /// the space above it is headroom to build in, and stretching the
+        /// terrain to fill the grid ceiling is not the same thing.
+        float terrainHeightMetres = 300.0f;
+    };
+
+    // --- Authoring range for GlobalVoxelSettings -----------------------------
+    //
+    // Real limits, like the rock's. The page pool is sized maxPages * 32^3
+    // bytes at LOD0 alone, and the page table is gridX*gridY*gridZ uint32 --
+    // so a grid typed past these does not merely look wrong, it fails to
+    // allocate at a point where the only symptom is a world that never appears.
+
+    inline constexpr uint32_t kVoxelGridMin = 1;
+    inline constexpr uint32_t kVoxelGridMax = 512;
+
+    /// Smallest world span, metres. Below this a macro-chunk is sub-millimetre
+    /// and the quantised density band degenerates.
+    inline constexpr float kVoxelWorldSpanMin = 1.0f;
 }

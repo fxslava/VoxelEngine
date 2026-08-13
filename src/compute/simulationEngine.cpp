@@ -160,6 +160,104 @@ namespace compute {
         return true;
     }
 
+    // ===========================================================================
+    // THE NUKE
+    //
+    // Three pieces of state describe the voxel world, and a wipe that leaves any
+    // one of them standing is the bug it was written to fix:
+    //
+    //   the density pools + page table    SvoManager::clearAll()
+    //   what was extracted from them      VoxelRenderManager::clearAll()
+    //   who the CPU thinks put it there   RockModifierSystem::forgetPlacements()
+    //
+    // Order matters only in that the registry must be dropped before anything
+    // asks it to restamp; the two GPU wipes are independent.
+    //
+    // SYNCHRONISATION
+    //
+    // Everything below writes memory that is either in a CUDA stream's queue or
+    // mapped into D3D12 and referenced by a command list that may still be
+    // executing. waitForVoxelWorkIdle() below is what makes both false first,
+    // and it is not optional: zeroing an instance buffer that a live
+    // ExecuteIndirect is reading is a race whose good outcome is a flicker and
+    // whose bad one is a device removal.
+    // ===========================================================================
+
+    void SimulationEngine::waitForVoxelWorkIdle() {
+        if (!m_cuda || !m_cuda->isAvailable()) return;
+
+        // The whole context, not just the two streams this engine drives. The
+        // voxeliser runs on a detached worker with its own view of the async
+        // stream, and a page-clearing memset issued by allocPage() is queued
+        // from wherever the caller happened to be.
+        CUDA_CHECK(cuCtxSynchronize());
+    }
+
+    void SimulationEngine::clearVoxelWorld() {
+        if (!m_cuda || !m_cuda->isAvailable()) return;
+
+        waitForVoxelWorkIdle();
+
+        CUstream stream = m_cuda->getMainStream();
+
+        // Registry first, and without restoring: see forgetPlacements(). The
+        // pools it would restore into are zeroed two lines below.
+        if (m_rockSystem)    m_rockSystem->forgetPlacements();
+        if (m_svoManager)    m_svoManager->clearAll(stream);
+        if (m_voxelRenderer) m_voxelRenderer->clearAll(stream);
+
+        // The memsets above are async. Returning before they land would let the
+        // caller's very next act -- re-dispatching the scene's modifiers, which
+        // is exactly what the editor does -- queue writes that the clear then
+        // lands on top of, erasing the geometry the wipe was supposed to be
+        // making room for.
+        CUDA_CHECK(cuStreamSynchronize(stream));
+
+        LOG_INFO("[SimulationEngine] Voxel world cleared.");
+    }
+
+    bool SimulationEngine::reconfigureVoxelWorld(const svo::SvoWorldConfig& config) {
+        if (!m_cuda || !m_cuda->isAvailable() || !m_svoManager) return false;
+
+        waitForVoxelWorkIdle();
+
+        const uint32_t maxPages = m_svoManager->getMaxPages();
+
+        // Torn down and rebuilt IN PLACE. The object's address is what
+        // VoxelRenderManager, Voxelizer and RockModifierSystem all hold, and
+        // every one of them was handed that pointer at initialisation -- so a
+        // fresh unique_ptr here would leave three systems pointing at freed
+        // storage. Only the memory behind it changes.
+        m_svoManager->destroy();
+        if (!m_svoManager->initialize(m_cuda, maxPages, config)) {
+            LOG_ERROR("[SimulationEngine] SVO re-initialisation failed at grid {}x{}x{}; "
+                      "the voxel world is now unusable.", config.gridX, config.gridY, config.gridZ);
+            return false;
+        }
+
+        // Placements are footprints of macro indices into the grid that has just
+        // been replaced, and the terrain was voxelised against its dimensions.
+        if (m_rockSystem) m_rockSystem->forgetPlacements();
+        if (m_voxelizer)  m_voxelizer->invalidateTerrainSource();
+
+        // The render side survives a grid change -- its buffers are sized by the
+        // instance and vertex budgets, not by the world -- but everything it has
+        // extracted and everything it has cached about the table's topology
+        // describes the old grid.
+        if (m_voxelRenderer) {
+            m_voxelRenderer->clearAll(m_cuda->getMainStream());
+            CUDA_CHECK(cuStreamSynchronize(m_cuda->getMainStream()));
+        }
+
+        LOG_INFO("[SimulationEngine] Voxel world reconfigured to {}x{}x{} chunks over "
+                 "[{}, {}] x [{}, {}] x [{}, {}] m.",
+                 config.gridX, config.gridY, config.gridZ,
+                 config.worldMin.x, config.worldMax.x,
+                 config.worldMin.y, config.worldMax.y,
+                 config.worldMin.z, config.worldMax.z);
+        return true;
+    }
+
     bool SimulationEngine::registerSyncFence(HANDLE fenceSharedHandle) {
         if (!m_cuda) return false;
         m_sharedFence = m_cuda->importDx12Fence(fenceSharedHandle);
@@ -229,6 +327,19 @@ namespace compute {
         // not wait on anything this call queued, so the edit has to be complete
         // before we return. Interactive-rate work on a handful of chunks -- the
         // stall is the point, not a cost to be avoided.
+        CUDA_CHECK(cuStreamSynchronize(stream));
+        return true;
+    }
+
+    bool SimulationEngine::applySphereModifier(uint64_t key,
+                                               const core::VoxelSphereComponent& sphere,
+                                               const core::transform& xf) {
+        if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
+
+        CUstream stream = m_cuda->getMainStream();
+        if (!m_rockSystem->apply(key, sphere, xf, stream)) return false;
+
+        // Synchronous for the same reason applyRockModifier() is -- see there.
         CUDA_CHECK(cuStreamSynchronize(stream));
         return true;
     }

@@ -221,6 +221,106 @@ namespace compute::render {
         m_dPatchIndexBuffer = 0;
     }
 
+    // ===========================================================================
+    // THE NUKE, RENDER SIDE
+    //
+    // Everything the command list can read is zeroed, in both frame slots. See
+    // the header for why both, and for what one left behind looks like.
+    // ===========================================================================
+    void VoxelRenderManager::clearAll(CUstream stream) {
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            // Tiles. InstanceCount only -- IndexCountPerInstance is the patch's
+            // 5766 indices and is a property of the mesh topology, not of the
+            // scene; zeroing the whole struct would leave a draw that is
+            // correctly empty this frame and silently draws nothing forever
+            // after, because nothing ever writes that field again.
+            if (m_dTileIndirectArgs[s]) {
+                CUDA_CHECK(cuMemsetD32Async(
+                    m_dTileIndirectArgs[s] + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount),
+                    0, 1, stream));
+            }
+            if (m_dTileInstances[s] && m_maxTiles) {
+                CUDA_CHECK(cuMemsetD8Async(m_dTileInstances[s], 0,
+                                           (size_t)m_maxTiles * sizeof(renderer::TileInstance), stream));
+            }
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                // Shell cubes. Same reasoning: VertexCountPerInstance is the
+                // cube's 36 vertices and stays.
+                if (m_dShellIndirectArgs[s][lod]) {
+                    CUDA_CHECK(cuMemsetD32Async(
+                        m_dShellIndirectArgs[s][lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount),
+                        0, 1, stream));
+                }
+                if (m_dShellInstances[s][lod] && m_maxShellVoxels) {
+                    CUDA_CHECK(cuMemsetD8Async(m_dShellInstances[s][lod], 0,
+                                               (size_t)m_maxShellVoxels * sizeof(renderer::ShellInstance), stream));
+                }
+            }
+        }
+
+        // MC cells are single-buffered -- they are scratch between two CUDA
+        // passes and DX12 never reads them -- so one pass over the LODs is enough.
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (m_dMcIndirectArgs[lod]) {
+                CUDA_CHECK(cuMemsetD32Async(
+                    m_dMcIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount),
+                    0, 1, stream));
+            }
+            if (m_dMcCells[lod] && m_maxMcCells) {
+                CUDA_CHECK(cuMemsetD8Async(m_dMcCells[lod], 0,
+                                           (size_t)m_maxMcCells * sizeof(renderer::ShellInstance), stream));
+            }
+        }
+
+        // The shared smooth pool. The counts below are what actually stop it
+        // being drawn, but the memory is zeroed too: the pool is NOT
+        // double-buffered, so a DrawIndexedInstanced already recorded against
+        // last frame's counts reads this memory, and zeroed vertices collapse to
+        // a degenerate triangle rather than to whatever the last scene left.
+        if (m_dSmoothVertexPool && m_maxSmoothVertices) {
+            CUDA_CHECK(cuMemsetD8Async(m_dSmoothVertexPool, 0,
+                                       (size_t)m_maxSmoothVertices * kSmoothVertexStride, stream));
+        }
+        if (m_dSmoothIndexPool && m_maxSmoothVertices) {
+            CUDA_CHECK(cuMemsetD8Async(m_dSmoothIndexPool, 0,
+                                       (size_t)m_maxSmoothVertices * sizeof(uint32_t), stream));
+        }
+
+        // The CPU-side counts the draw pass reads through hasSmoothMesh() and
+        // getSmoothMeshIndexCount(). These are the authoritative "draw nothing":
+        // the smooth path issues a direct DrawIndexedInstanced from them rather
+        // than an ExecuteIndirect, so a stale count here draws stale geometry no
+        // matter what is in the buffers.
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            m_smoothMeshes[lod]     = {};
+            m_smoothPoolOffset[lod] = 0;
+            m_lodRequestOffset[lod] = 0;
+            m_lodRequestCount[lod]  = 0;
+        }
+
+        // Derived from a page table that is being emptied in the same wipe.
+        // UINT64_MAX rather than a real version so the next refresh cannot match
+        // whatever the table happens to bump to.
+        m_candidateChunks.clear();
+        m_candidateTableVersion = UINT64_MAX;
+        m_chunkRequests.clear();
+        m_budgetRequests.clear();
+        m_budgetGrants.clear();
+
+        // Nothing has been extracted since the wipe, so the pass that draws
+        // voxels stays disabled until the next extractRenderData() says
+        // otherwise. Without this the very next frame draws from buffers whose
+        // contents are correct (empty) but whose enable flag is a leftover.
+        m_dataReady     = false;
+        m_wasOverBudget = false;
+        m_wasTruncating = false;
+
+        LOG_INFO("[VoxelRenderManager] Render state cleared: indirect args and instance data zeroed "
+                 "in {} frame slots, smooth pool ({} vertices) zeroed, candidate cache dropped.",
+                 kFrameSlots, m_maxSmoothVertices);
+    }
+
     void VoxelRenderManager::extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config) {
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
         if (gridX == 0 || gridY == 0 || gridZ == 0) return;
@@ -428,10 +528,28 @@ namespace compute::render {
 
         uint32_t perLod[svo::SVO_MAX_LODS] = {0};
 
+        // An explicitly empty region is a caller asking for nothing, and is
+        // honoured as such rather than quietly widened to the whole world -- see
+        // ChunkRegion. The whole-world case is `region` being unset.
+        if (config.region && config.region->empty()) {
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                m_lodRequestOffset[lod] = 0;
+                m_lodRequestCount[lod]  = 0;
+            }
+            m_chunkRequests.clear();
+            m_budgetRequests.clear();
+            return;
+        }
+
         for (uint32_t macroIdx : m_candidateChunks) {
             const uint32_t cx = macroIdx % gridX;
             const uint32_t cz = (macroIdx / gridX) % gridZ;
             const uint32_t cy = macroIdx / (gridX * gridZ);
+
+            // Before the distance test, not after: a chunk outside the requested
+            // region costs nothing further, and the LOD it would have been
+            // assigned is of no interest to anyone.
+            if (config.region && !config.region->contains(cx, cy, cz)) continue;
 
             const float dx = cx * 32.0f + 16.0f - camVoxX;
             const float dy = cy * 32.0f + 16.0f - camVoxY;
@@ -672,6 +790,27 @@ namespace compute::render {
         cuStreamSynchronize(stream);
 
         // --- STEP D: carve the pool and mesh, nearest cascade first ----------
+        //
+        // WHY THERE IS NO PER-CHUNK INVALIDATION TO DO
+        //
+        // The pool is re-carved from zero every frame: poolCursor starts at 0,
+        // each cascade is granted a contiguous slice of exactly the vertices it
+        // was measured to need, and m_smoothMeshes was reset at the top of this
+        // function. A chunk's geometry from last frame is therefore not
+        // "invalidated" -- it is never referenced again. Nothing indexes into the
+        // pool by chunk, no allocation outlives the frame that made it, and the
+        // counts the draw pass reads are whatever generateMesh() returned this
+        // frame or zero.
+        //
+        // That is what makes an orphaned mesh structurally impossible here, and
+        // it is why re-meshing a single edited chunk cannot be made cheaper by
+        // "only re-meshing that chunk": a frame that extracted one chunk would
+        // draw one chunk. Doing it incrementally means giving each chunk a stable
+        // sub-allocation in the pool and a free list to go with it -- at which
+        // point the invalidation this comment says is unnecessary becomes
+        // necessary, along with fragmentation handling and a per-chunk draw
+        // instead of three. VoxelRenderExtractionConfig::region exists to scope
+        // extraction for measurement and debugging, NOT as a step toward that.
         uint32_t poolCursor = 0;
         bool truncated = false;
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {

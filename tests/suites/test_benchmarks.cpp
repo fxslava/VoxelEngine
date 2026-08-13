@@ -1,4 +1,5 @@
 ﻿#include "support/test_utils.h"
+#include <functional>
 #include <iomanip>
 
 using namespace test_utils;
@@ -211,4 +212,113 @@ TEST_F(BenchmarkTest, TranscoderStress) {
     std::cout << "=======================================================\n\n";
 
     cuMemFree(d_densities);
+}
+// ===========================================================================
+// BENCHMARK: VOLUME SEEDS vs. THE PURE CA
+//
+// The volumetric path buys its compression with a classification-and-labelling
+// pass the pure CA does not run, and pays for it out of the CA steps it no
+// longer has to take. Measured on the two shapes that bracket the codec: solid
+// chunks, which are all interior and were its worst case, and heightmap terrain,
+// which is all shell and must not regress.
+// ===========================================================================
+class VolumetricBenchmarkTest : public VoxelCodecTestBase {
+protected:
+    static constexpr uint32_t CHUNK_COUNT = 512;
+    static constexpr size_t TOTAL_VOXELS = static_cast<size_t>(CHUNK_COUNT) * 32768;
+
+    /// Mean milliseconds for @p iterations of @p run, after one warm-up.
+    float timeGpu(const std::function<void()>& run, int iterations = 20) {
+        run();
+        cuStreamSynchronize(cuda->getMainStream());
+
+        CUevent start, stop;
+        cuEventCreate(&start, CU_EVENT_DEFAULT);
+        cuEventCreate(&stop, CU_EVENT_DEFAULT);
+
+        cuEventRecord(start, cuda->getMainStream());
+        for (int i = 0; i < iterations; ++i) run();
+        cuEventRecord(stop, cuda->getMainStream());
+        cuStreamSynchronize(cuda->getMainStream());
+
+        float ms = 0.0f;
+        cuEventElapsedTime(&ms, start, stop);
+        cuEventDestroy(start);
+        cuEventDestroy(stop);
+        return ms / iterations;
+    }
+
+    void report(const char* what, const std::vector<uint8_t>& densities) {
+        compute::VoxelEncoder encoder;
+        compute::VoxelDecoder decoder;
+        ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+        ASSERT_TRUE(decoder.initialize(cuda));
+
+        CUdeviceptr d_densities = allocAndCopy(densities);
+        CUdeviceptr d_out = 0;
+        cuMemAlloc(&d_out, TOTAL_VOXELS);
+
+        const float caMs = timeGpu([&] {
+            encoder.generateSeedsOnGpu(d_densities, CHUNK_COUNT);
+            encoder.executeKernelsForTest(d_densities, CHUNK_COUNT);
+        });
+        const uint32_t caBytes = encoder.getCompressedSizeBytes();
+        const float caDecodeMs = timeGpu([&] {
+            decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_out, CHUNK_COUNT);
+        });
+
+        const float volMs = timeGpu([&] { encoder.encodeVolumetric(d_densities, CHUNK_COUNT); });
+        const uint32_t volBytes = encoder.getCompressedSizeBytes();
+        const float volDecodeMs = timeGpu([&] {
+            decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_out, CHUNK_COUNT);
+        });
+
+        // The measurement is worthless if the volumetric stream is not lossless.
+        cuMemsetD8(d_out, 0, TOTAL_VOXELS);
+        decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_out, CHUNK_COUNT);
+        cuStreamSynchronize(cuda->getMainStream());
+        expectVoxelsMatch(densities, downloadFromGpu(d_out, TOTAL_VOXELS), what);
+
+        std::cout << "\n=======================================================\n";
+        std::cout << " [ BENCHMARK ] VOLUME SEEDS -- " << what << "\n";
+        std::cout << "=======================================================\n";
+        std::cout << " Chunks:           " << CHUNK_COUNT << " (" << TOTAL_VOXELS << " voxels)\n";
+        std::cout << " Encode  pure CA:  " << caMs  << " ms -> " << caBytes / (1024.0f * 1024.0f) << " MB ("
+                  << static_cast<float>(TOTAL_VOXELS) / caBytes << "x)\n";
+        std::cout << " Encode  volumes:  " << volMs << " ms -> " << volBytes / (1024.0f * 1024.0f) << " MB ("
+                  << static_cast<float>(TOTAL_VOXELS) / volBytes << "x)\n";
+        // Not the classifier's cost in isolation: the volumetric encode also hands
+        // the CA far fewer voxels to walk, so on solid input this delta is negative.
+        std::cout << " Net encode delta: " << (volMs - caMs) << " ms\n";
+        std::cout << " Decode  pure CA:  " << caDecodeMs << " ms\n";
+        std::cout << " Decode  volumes:  " << volDecodeMs << " ms\n";
+        std::cout << " Size ratio:       " << static_cast<float>(caBytes) / volBytes << "x smaller\n";
+        std::cout << "=======================================================\n\n";
+
+        cuMemFree(d_densities);
+        cuMemFree(d_out);
+    }
+};
+
+TEST_F(VolumetricBenchmarkTest, SolidChunks) {
+    std::vector<uint8_t> densities(TOTAL_VOXELS, 0);
+    std::vector<uint8_t> chunk;
+    std::vector<uint16_t> unusedSeeds;
+    generateSolidChunk(chunk, unusedSeeds);
+    for (uint32_t c = 0; c < CHUNK_COUNT; ++c)
+        std::copy(chunk.begin(), chunk.end(), densities.begin() + static_cast<size_t>(c) * 32768);
+
+    report("solid chunks (all interior)", densities);
+}
+
+TEST_F(VolumetricBenchmarkTest, HeightmapTerrain) {
+    std::vector<uint8_t> densities(TOTAL_VOXELS, 0);
+    std::vector<uint16_t> unusedSeeds;
+    for (uint32_t c = 0; c < CHUNK_COUNT; ++c) {
+        std::vector<uint8_t> chunk;
+        generateHeightmapChunk(static_cast<int>(c % 32), static_cast<int>(c / 32), chunk, unusedSeeds);
+        std::copy(chunk.begin(), chunk.end(), densities.begin() + static_cast<size_t>(c) * 32768);
+    }
+
+    report("heightmap terrain (all shell)", densities);
 }

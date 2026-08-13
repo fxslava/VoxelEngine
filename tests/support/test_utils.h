@@ -266,6 +266,42 @@ inline void interiorDensityRange(const std::vector<uint8_t>& densities,
 }
 
 // ===========================================================================
+// VOLUME SECTION READERS
+//
+// The volumetric stream reuses two TOC words that were dead placeholders:
+// chunkY carries the volume count and chunkZ the section's byte offset from the
+// chunk's own dataOffset. Records are two uint16 words so they never need more
+// than the 2-byte alignment the rest of the format guarantees.
+// ===========================================================================
+
+struct VolumeSeedRecord {
+    uint16_t voxelIndex = 0;   ///< low 15 bits; bit 15 marks it as a volume seed
+    uint8_t density = 0;
+    uint8_t flags = 0;
+};
+
+inline const compute::VoxelChunkTOCEntry& chunkTOC(const std::vector<uint8_t>& stream, uint32_t chunkIdx) {
+    const auto* toc = reinterpret_cast<const compute::VoxelChunkTOCEntry*>(
+        stream.data() + sizeof(compute::VoxelBitstreamHeader));
+    return toc[chunkIdx];
+}
+
+inline std::vector<VolumeSeedRecord> readVolumeRecords(const std::vector<uint8_t>& stream, uint32_t chunkIdx) {
+    const compute::VoxelChunkTOCEntry& e = chunkTOC(stream, chunkIdx);
+
+    std::vector<VolumeSeedRecord> out;
+    const uint16_t* words = reinterpret_cast<const uint16_t*>(stream.data() + e.dataOffset + e.chunkZ);
+    for (uint32_t i = 0; i < e.chunkY; ++i) {
+        VolumeSeedRecord r;
+        r.voxelIndex = words[i * 2 + 0];
+        r.density    = static_cast<uint8_t>(words[i * 2 + 1] & 0xFF);
+        r.flags      = static_cast<uint8_t>(words[i * 2 + 1] >> 8);
+        out.push_back(r);
+    }
+    return out;
+}
+
+// ===========================================================================
 // BASE FIXTURE (the universal foundation for all tests)
 // ===========================================================================
 
@@ -300,10 +336,21 @@ protected:
 
     // --- GPU Memory Helpers ---
     
+    /// Uploads @p hostData and returns a device pointer the kernels can read
+    /// immediately.
+    ///
+    /// The copy goes on the stream the kernels run on, and the stream is drained
+    /// before returning. Neither half is optional: cuMemcpyHtoD from pageable
+    /// memory only guarantees the source buffer has been staged when it returns,
+    /// leaving the DMA in flight on the legacy default stream -- and
+    /// CudaManager's main stream is CU_STREAM_NON_BLOCKING, so it does not order
+    /// against that. Under ~64 KB the DMA wins the race and the bug hides; above
+    /// it the first kernel reads zeros.
     CUdeviceptr allocAndCopy(const std::vector<uint8_t>& hostData) {
         CUdeviceptr ptr;
         cuMemAlloc(&ptr, hostData.size());
-        cuMemcpyHtoD(ptr, hostData.data(), hostData.size());
+        cuMemcpyHtoDAsync(ptr, hostData.data(), hostData.size(), cuda->getMainStream());
+        cuStreamSynchronize(cuda->getMainStream());
         return ptr;
     }
 
@@ -311,6 +358,14 @@ protected:
         std::vector<uint8_t> hostData(sizeBytes);
         cuMemcpyDtoH(hostData.data(), ptr, sizeBytes);
         return hostData;
+    }
+
+    /// The finished bitstream, sized by its own header.
+    std::vector<uint8_t> downloadBitstream(compute::VoxelEncoder& encoder) {
+        const uint32_t size = encoder.getCompressedSizeBytes();
+        std::vector<uint8_t> stream(size);
+        encoder.copyBitstreamToHost(stream.data(), size);
+        return stream;
     }
     
     // --- Validation Helper ---

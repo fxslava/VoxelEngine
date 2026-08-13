@@ -553,7 +553,27 @@ amplify.
 4. ✅ **Size the payload buffer with headroom** (F6) and **bounds-check the decoder** (F7). Payload stride is now a
    kernel parameter with 1024 slots of slack, clamped and reported; both decode loops refuse to read past
    `payload_count`.
-5. ⬜ **Then** land classification + interior CCL on the encoder, and Phase B on the decoder, behind the version word.
+5. ✅ **Then** land classification + interior CCL on the encoder, and Phase B on the decoder, behind the version word.
+   `classify_and_seed_volumes_kernel` splits shell from interior, labels both with the run-based bitplane CCL
+   (§3.2), demotes non-homogeneous components, and emits volume records; `VoxelEncoder::encodeVolumetric()` drives
+   it, and the CA megakernel now takes the shell as its geometry set. The decoder and the uint4 transcoder share
+   one `volume_flood_phase_b()` after their CA loop. A stream without records is byte-identical to before, so the
+   pure-CA path — and `EquivalenceTest`'s byte-for-byte CPU/GPU comparison — is untouched.
+
+   Two deviations from the sketch above, both deliberate:
+   - **Labels are per run, not per voxel.** A run of set bits in a column is 6-connected by construction, so
+     1024 columns × 16 slots (the most runs a 32-bit column can hold) is the whole state at 32 KB, and a run's
+     slot is its rank among the column's runs — derivable by any thread from the column mask, so no lookup table
+     is needed to reach a neighbour's label. The kernel stays inside static shared memory (~45 KB) rather than
+     asking for the 64 KB the per-voxel form would need.
+   - **Homogeneity is tested against the root's density**, not with per-component `atomicMin`/`atomicMax`. It is
+     the same predicate as min == max, and it costs one shared bit per component instead of a pair of
+     accumulators keyed by root.
+
+   One case the sketch did not cover: if the interior labelling does not converge inside its cap, the chunk gives
+   its **whole** interior back to the CA. Partial labels would split one component into several records, and two
+   records of different densities flooding the same region is a race with no right answer. Over-seeding is only
+   safe for the shell, where a second seed re-lights cells the first already reached.
 
 > **Tests worth writing first** — all landed in `tests/suites/test_volumetric_prep.cpp`:
 > - ✅ Carry-chain Z-fill vs. naive shift loop: every single-run and two-run pattern exhaustively, plus ~2.45M
@@ -563,6 +583,14 @@ amplify.
 > - ✅ Hollow shell: the cavity is asserted to stay air, and no interior voxel may touch air.
 > - ✅ Two disjoint interiors at different densities — each homogeneous alone, so two records, not one.
 > - ✅ Plus the repaired GPU seed path end to end, which is what proves F1–F3 are actually fixed.
+>
+> **Landed with the upgrade** — `VolumetricCodec.*` in the same file, each demanding an exact round trip:
+> - Solid chunk: 1 seed, 5 768 shell payloads, 1 record, **11 578 B** (5.67× against the pure CA's 65 574).
+> - Hollow shell: the flood stops at the inner surface and the cavity decodes as air.
+> - Disjoint interiors: one record each at 111 and 222, not one merged fill.
+> - Gradient block: zero records, every voxel back in the shell, same bytes as before the upgrade.
+> - Mixed batch: three chunks with different section sizes, which is what exercises the packer's offsets.
+> - The uint4 tile transcoder rebuilds a flooded interior too, so the render path sees the same voxels.
 
 ---
 

@@ -39,6 +39,19 @@ public:
     static constexpr uint32_t PAYLOAD_HEADROOM      = 1024;
     static constexpr uint32_t PAYLOAD_CAPACITY      = VOXELS_PER_CHUNK + PAYLOAD_HEADROOM;
 
+    /**
+     * @brief Volume records reserved per chunk in the volumetric path.
+     *
+     * One record per homogeneous interior component. Real geometry produces a
+     * handful -- a solid chunk produces exactly one -- and a component that
+     * arrives after the buffer is full is demoted back into the shell and coded
+     * per-voxel, so exceeding this costs compression, never correctness.
+     */
+    static constexpr uint32_t MAX_VOLUMES_PER_CHUNK = 2048;
+
+    /// uint32 columns per chunk in the shell mask the classifier hands the CA.
+    static constexpr uint32_t COLUMNS_PER_CHUNK = 1024;
+
 private:
     // --- Buffers for the Mega-Kernel ---
     CUdeviceptr d_inSeeds = 0;           // Flattened array of all seeds (packed)
@@ -48,6 +61,13 @@ private:
     // --- Buffers for GPU-side seed discovery ---
     CUdeviceptr d_stridedSeeds = 0;      // Finder output (stride MAX_SEEDS_PER_CHUNK)
     CUdeviceptr d_seedOverflow = 0;      // Per chunk: roots the finder could not store
+
+    // --- Buffers for the volumetric (Volume Seeds) path ---
+    CUdeviceptr d_shellMasks = 0;        // Per chunk: 1024 uint32 columns the CA must cover
+    CUdeviceptr d_volumeRecords = 0;     // Per chunk: MAX_VOLUMES_PER_CHUNK uint32 records
+    CUdeviceptr d_volumeCounts = 0;      // Records written per chunk
+    CUdeviceptr d_volumeOverflow = 0;    // Per chunk: components demoted for want of a slot
+    CUdeviceptr d_cclFallback = 0;       // Per chunk: 1 = interior CCL did not converge
 
     CUdeviceptr d_outTempPayloads = 0;   // Raw payloads (stride PAYLOAD_CAPACITY per chunk)
     CUdeviceptr d_outPayloadCounts = 0;  // Payload count per chunk
@@ -61,6 +81,19 @@ private:
 
     /// Downloads a per-chunk counter array and returns its sum. Synchronizes.
     uint32_t sumCounters(CUdeviceptr d_counters, uint32_t chunkCount);
+
+    /// Scans the per-chunk seed counts and gathers the strided finder output into
+    /// the packed layout the encoder megakernel indexes.
+    void compactSeeds(uint32_t chunkCount);
+
+    /// CA, chunk sizing, scan and pack. @p d_geometryMasks restricts the CA to a
+    /// voxel set (the shell) when non-null; the volume pointers add a volume
+    /// section to each chunk when non-null. All three null is the pure-CA stream.
+    void encodeAndPack(CUdeviceptr d_inputDensities,
+                       uint32_t chunkCount,
+                       CUdeviceptr d_geometryMasks,
+                       CUdeviceptr d_volRecords,
+                       CUdeviceptr d_volCounts);
 
 public:
     VoxelEncoder() = default;
@@ -97,6 +130,44 @@ public:
     bool generateSeedsOnGpu(CUdeviceptr d_inputDensities, uint32_t chunkCount);
 
     /**
+     * @brief Encodes a batch with Volume Seeds: shell by CA, interior by flood-fill.
+     *
+     * Classifies each chunk into shell (solid touching air) and interior (solid
+     * with all six neighbours solid), labels both sets, collapses every
+     * homogeneous interior component into a single 4-byte volume record, and runs
+     * the CA over the shell alone. A component whose voxels disagree on density is
+     * demoted back into the shell and coded exactly as the pure-CA path would, so
+     * the result is lossless for every input -- thin terrain shells are unaffected
+     * because they have almost no interior.
+     *
+     * Runs the whole pipeline: classification, seed compaction, CA, sizing, scan
+     * and packing. Leaves a finished bitstream in getBitstreamBufferPtr().
+     *
+     * @return false if the batch does not fit, or the device rejects the launch.
+     * @note Streams carrying volume records need a decoder with Phase B. The
+     *       uint4 tile transcoder does not have one yet, so a stream produced here
+     *       must not be fed to VoxelTranscoderToUint4 until it does.
+     */
+    bool encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunkCount);
+
+    /**
+     * @brief Total interior components the encoder could not turn into records, across the batch.
+     * @return 0 in normal operation. Non-zero means MAX_VOLUMES_PER_CHUNK was too
+     *         small and those components fell back to per-voxel CA coding -- a
+     *         compression loss, never a correctness one.
+     * @note Synchronizes the stream.
+     */
+    uint32_t getVolumeOverflowCount(uint32_t chunkCount);
+
+    /**
+     * @brief Chunks whose interior labelling did not converge, across the batch.
+     * @return 0 in normal operation. Such a chunk gives its whole interior back to
+     *         the CA, which is lossless but costs the volumetric win.
+     * @note Synchronizes the stream.
+     */
+    uint32_t getCclFallbackCount(uint32_t chunkCount);
+
+    /**
      * @brief Total seeds the finder had to drop for want of capacity, across the batch.
      * @return 0 when every chunk was fully seeded. Non-zero means the stream is lossy.
      * @note Synchronizes the stream.
@@ -117,6 +188,9 @@ public:
     CUdeviceptr getBitstreamBufferPtr() const { return d_bitstreamBuffer; }
     CUdeviceptr getSeedBufferPtr() const { return d_inSeeds; }
     CUdeviceptr getSeedCountsPtr() const { return d_inSeedCounts; }
+    CUdeviceptr getVolumeRecordsPtr() const { return d_volumeRecords; }
+    CUdeviceptr getVolumeCountsPtr() const { return d_volumeCounts; }
+    CUdeviceptr getShellMasksPtr() const { return d_shellMasks; }
 };
 
 } // namespace compute

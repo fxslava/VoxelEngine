@@ -193,6 +193,45 @@ extern "C" __global__ void compact_seeds_kernel(
 }
 
 // ===========================================================================
+// Z-AXIS CARRY-CHAIN FILL
+//
+// A chunk stores each Z-column of 32 voxels as one uint32, so flooding along Z
+// is flooding through the set bits of a word. Adding the seed bit into the word
+// lets the carry chain ripple through the contiguous run and stop dead at the
+// first clear bit; XOR against the original recovers exactly the bits the carry
+// passed through. Four instructions instead of up to 32 shift-and-mask steps.
+//
+// tests/support/z_fill.h is the host twin of this, checked exhaustively against
+// a naive shift loop over every single-run and two-run pattern in
+// ZFillIdentity.* -- keep the two in step.
+// ===========================================================================
+
+/// The complete run of set bits in @p valid containing @p seedBit (0 if clear).
+__device__ __forceinline__ uint32_t z_fill_from(uint32_t valid, int seedBit) {
+    const uint32_t s  = 1u << seedBit;
+    const uint32_t up = ((valid + s) ^ valid) & valid;   // overflow past bit 31 is harmless
+    const uint32_t vr = __brev(valid);
+    const uint32_t sr = __brev(s);
+    const uint32_t dn = __brev(((vr + sr) ^ vr) & vr);
+    return up | dn;
+}
+
+/// Lowest bit of every contiguous run in @p v.
+__device__ __forceinline__ uint32_t z_run_starts(uint32_t v) { return v & ~(v << 1); }
+
+/// Rank of the run based at @p base among the runs of @p v. The canonical slot
+/// index for that run, derivable by any thread from the column mask alone, which
+/// is what lets the labeller address a neighbour's run without a lookup table.
+__device__ __forceinline__ int z_run_slot(uint32_t v, int base) {
+    return __popc(z_run_starts(v) & ((1u << base) - 1u));
+}
+
+/// The label a run currently carries: the voxel index of its component's root.
+__device__ __forceinline__ unsigned int labels_root(const uint16_t* labels, int cx, int cy, int slot) {
+    return labels[((cy * 32 + cx) << 4) + slot];
+}
+
+// ===========================================================================
 // PTX INTRINSICS
 // ===========================================================================
 
@@ -216,6 +255,341 @@ __device__ __forceinline__ uint32_t eval_4b(uint32_t val, int z_base) {
 }
 
 // ===========================================================================
+// BITPLANE LABEL PROPAGATION (CCL over a 32x32 grid of uint32 columns)
+//
+// One label per *run*, not per voxel: a contiguous run of set bits in a column
+// is 6-connected by construction, so Z is resolved for free by z_fill_from and
+// the iteration count is bounded by the XY spread of the component rather than
+// by its 3D path length. A run's slot is its rank among the column's runs, which
+// every thread can derive from the column mask, so 1024 columns x 16 slots (the
+// most runs a 32-bit column can hold) is the whole state: 32 KB, against the
+// 64 KB a uint16 label per voxel would cost.
+//
+// Labels are voxel indices and only ever decrease, so the racy neighbour reads
+// are benign: a stale read costs an iteration, never a wrong fixed point.
+//
+// @param set    the working plane -- interior on the first pass, shell on the second
+// @param labels [((y*32 + x) << 4) + slot]
+// @return 1 if the pass reached a fixed point inside @p maxIters.
+// @note Even without convergence the minimum-labelled run of each component is
+//       always a root (nothing smaller can reach it), so every component still
+//       gets at least one seed. Non-convergence over-seeds; it never under-seeds.
+// ===========================================================================
+__device__ int bitplane_ccl_labels(uint32_t (*set)[33], uint16_t* labels, int tid, int maxIters)
+{
+    const int TILE_X[4] = {0, 16,  0, 16};
+    const int TILE_Y[4] = {0,  0, 16, 16};
+    const int tx = tid % 16;
+    const int ty = tid / 16;
+
+    // --- INIT: every run starts labelled with its own base voxel index ---
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+        const uint32_t S = set[cy][cx];
+
+        uint32_t starts = z_run_starts(S);
+        int slot = 0;
+        while (starts) {
+            const int b = __ffs(starts) - 1;
+            starts &= (starts - 1u);
+            labels[((cy * 32 + cx) << 4) + slot] = (uint16_t)(b + cx * 32 + cy * 1024);
+            ++slot;
+        }
+    }
+    __syncthreads();
+
+    int converged = 0;
+    for (int iter = 0; iter < maxIters; ++iter) {
+        int changed = 0;
+
+        for (int t = 0; t < 4; ++t) {
+            const int cx = tx + TILE_X[t];
+            const int cy = ty + TILE_Y[t];
+            const uint32_t S = set[cy][cx];
+            if (!S) continue;
+
+            uint32_t starts = z_run_starts(S);
+            int slot = 0;
+            while (starts) {
+                const int b = __ffs(starts) - 1;
+                starts &= (starts - 1u);
+
+                const uint32_t run = z_fill_from(S, b);
+                const int myIdx = ((cy * 32 + cx) << 4) + slot;
+                const uint16_t mine = labels[myIdx];
+                uint16_t best = mine;
+
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const int nx = cx + ((n == 0) ? -1 : (n == 1) ? 1 : 0);
+                    const int ny = cy + ((n == 2) ? -1 : (n == 3) ? 1 : 0);
+                    if (nx < 0 || nx > 31 || ny < 0 || ny > 31) continue;
+
+                    const uint32_t N = set[ny][nx];
+                    uint32_t overlap = N & run;   // neighbour runs sharing a Z with mine
+                    while (overlap) {
+                        const int z = __ffs(overlap) - 1;
+                        const uint32_t nrun = z_fill_from(N, z);
+                        overlap &= ~nrun;         // one visit per neighbour run, not per voxel
+
+                        const int nslot = z_run_slot(N, __ffs(nrun) - 1);
+                        const uint16_t nl = labels[((ny * 32 + nx) << 4) + nslot];
+                        if (nl < best) best = nl;
+                    }
+                }
+
+                if (best < mine) {
+                    labels[myIdx] = best;
+                    changed = 1;
+                }
+                ++slot;
+            }
+        }
+
+        __syncthreads();
+        if (__syncthreads_count(changed) == 0) { converged = 1; break; }
+    }
+
+    return converged;
+}
+
+// ===========================================================================
+// CLASSIFICATION + VOLUME SEED EXTRACTION
+//
+// Splits a chunk into shell (solid touching air) and interior (solid with all
+// six neighbours solid), labels the interior, collapses every homogeneous
+// interior component into one 4-byte volume record, and hands the CA megakernel
+// a shell-only geometry mask to encode. Components that fail the homogeneity
+// test -- or that arrive after the record buffer is full -- are demoted back
+// into the shell and coded per-voxel exactly as before, so the fallback is
+// lossless in every case.
+//
+// Grid(chunkCount), Block(256). ~45 KB of static shared memory.
+// ===========================================================================
+extern "C" __global__ void classify_and_seed_volumes_kernel(
+    const uint8_t* in_densities,
+    uint32_t* out_shell_masks,        // 1024 uint32 per chunk: the CA's geometry set
+    uint16_t* out_shell_seeds,        // stride seed_capacity
+    unsigned int* out_seed_counts,
+    unsigned int* out_seed_overflow,  // shell roots that did not fit. 0 = complete.
+    uint32_t* out_volume_records,     // stride volume_capacity
+    unsigned int* out_volume_counts,
+    unsigned int* out_volume_overflow,// components demoted for want of a record slot
+    unsigned int* out_ccl_fallback,   // 1 = interior labelling did not converge, chunk is pure CA
+    unsigned int seed_capacity,
+    unsigned int volume_capacity,
+    unsigned int chunkCount)
+{
+    const unsigned int chunkIdx = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (chunkIdx >= chunkCount) return;   // uniform across the block, safe before the barriers
+
+    const int TILE_X[4] = {0, 16,  0, 16};
+    const int TILE_Y[4] = {0,  0, 16, 16};
+    const int tx = tid % 16;
+    const int ty = tid / 16;
+
+    __shared__ uint32_t smem_geom[32][33];
+    __shared__ uint32_t smem_set[32][33];   // interior first, then shell
+    __shared__ uint32_t smem_bad[32][33];   // bit z set = component rooted at this voxel is demoted
+    __shared__ uint16_t smem_label[1024 * 16];
+    __shared__ unsigned int smem_seed_count;
+    __shared__ unsigned int smem_vol_count;
+
+    if (tid == 0) { smem_seed_count = 0; smem_vol_count = 0; }
+
+    const unsigned int density_base = chunkIdx * 32768u;
+
+    // --- 1. GEOMETRY ---
+    uint32_t reg_geom[4];
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+
+        uint32_t g = 0;
+        const unsigned int base = density_base + cy * 1024 + cx * 32;
+        for (int z = 0; z < 32; ++z) {
+            if (in_densities[base + z] > 0) g |= (1u << z);
+        }
+
+        reg_geom[t] = g;
+        smem_geom[cy][cx] = g;
+        smem_bad[cy][cx] = 0;
+    }
+    __syncthreads();
+
+    // --- 2. CLASSIFY ---
+    // The (g << 1) / (g >> 1) terms shift zeros in at the column ends, so a voxel
+    // on a chunk face is shell -- which is what keeps a flood inside its chunk.
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+        const uint32_t g = reg_geom[t];
+
+        smem_set[cy][cx] = g & (g << 1) & (g >> 1)
+                             & ((cx > 0)  ? smem_geom[cy][cx - 1] : 0u)
+                             & ((cx < 31) ? smem_geom[cy][cx + 1] : 0u)
+                             & ((cy > 0)  ? smem_geom[cy - 1][cx] : 0u)
+                             & ((cy < 31) ? smem_geom[cy + 1][cx] : 0u);
+    }
+    __syncthreads();
+
+    // --- 3. LABEL THE INTERIOR ---
+    const int converged = bitplane_ccl_labels(smem_set, smem_label, tid, 128);
+
+    if (!converged) {
+        // Partial labels would split one component into several records, and two
+        // records of different densities flooding the same region is a data race
+        // with no right answer. Give the whole interior back to the CA instead.
+        for (int t = 0; t < 4; ++t) smem_set[ty + TILE_Y[t]][tx + TILE_X[t]] = 0;
+    }
+    __syncthreads();
+
+    // --- 4. HOMOGENEITY ---
+    // A volume record carries one density for the whole component, so every voxel
+    // must agree with the root's. Testing against the root's density is the same
+    // predicate as min == max over the component, and costs one shared bit per
+    // component instead of a pair of per-component accumulators.
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+        const uint32_t S = smem_set[cy][cx];
+        if (!S) continue;
+
+        uint32_t starts = z_run_starts(S);
+        int slot = 0;
+        while (starts) {
+            const int b = __ffs(starts) - 1;
+            starts &= (starts - 1u);
+
+            const unsigned int lbl = labels_root(smem_label, cx, cy, slot);
+            const uint8_t rootD = in_densities[density_base + lbl];
+
+            uint32_t run = z_fill_from(S, b);
+            while (run) {
+                const int z = __ffs(run) - 1;
+                run &= (run - 1u);
+                if (in_densities[density_base + cy * 1024 + cx * 32 + z] != rootD) {
+                    atomicOr(&smem_bad[lbl / 1024][(lbl / 32) % 32], 1u << (lbl % 32));
+                    break;
+                }
+            }
+            ++slot;
+        }
+    }
+    __syncthreads();
+
+    // --- 5. ROOTS -> VOLUME RECORDS ---
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+        const uint32_t S = smem_set[cy][cx];
+        if (!S) continue;
+
+        uint32_t starts = z_run_starts(S);
+        int slot = 0;
+        while (starts) {
+            const int b = __ffs(starts) - 1;
+            starts &= (starts - 1u);
+
+            const unsigned int myIdx = (unsigned int)(b + cx * 32 + cy * 1024);
+            const bool isRoot = (labels_root(smem_label, cx, cy, slot) == myIdx);
+            // A root's component flag lives at the root's own voxel, i.e. in this column.
+            const bool demoted = ((smem_bad[cy][cx] >> b) & 1u) != 0u;
+
+            if (isRoot && !demoted) {
+                const unsigned int s = atomicAdd(&smem_vol_count, 1u);
+                if (s < volume_capacity) {
+                    const uint32_t d = in_densities[density_base + myIdx];
+                    // seedIndex (bit 15 marks a volume) | density | flags(0)
+                    out_volume_records[chunkIdx * volume_capacity + s] = (myIdx | 0x8000u) | (d << 16);
+                } else {
+                    atomicOr(&smem_bad[cy][cx], 1u << b);  // no room: stays shell, still lossless
+                }
+            }
+            ++slot;
+        }
+    }
+    __syncthreads();
+
+    // --- 6. DEMOTE, THEN PUBLISH THE SHELL ---
+    uint32_t reg_interior[4];
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+        const uint32_t S = smem_set[cy][cx];
+
+        uint32_t keep = S;
+        uint32_t starts = z_run_starts(S);
+        int slot = 0;
+        while (starts) {
+            const int b = __ffs(starts) - 1;
+            starts &= (starts - 1u);
+
+            const unsigned int lbl = labels_root(smem_label, cx, cy, slot);
+            if ((smem_bad[lbl / 1024][(lbl / 32) % 32] >> (lbl % 32)) & 1u) {
+                keep &= ~z_fill_from(S, b);
+            }
+            ++slot;
+        }
+        reg_interior[t] = keep;
+    }
+    __syncthreads();
+
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+        const uint32_t shell = reg_geom[t] & ~reg_interior[t];
+
+        smem_set[cy][cx] = shell;
+        out_shell_masks[chunkIdx * 1024u + cy * 32 + cx] = shell;
+    }
+    __syncthreads();
+
+    // --- 7. LABEL THE SHELL, EXTRACT ITS SEEDS ---
+    // Removing the interior can split one solid body's surface into several shell
+    // components -- a hollow box has an outer and an inner one -- so the shell
+    // needs its own pass, exactly as it does today.
+    bitplane_ccl_labels(smem_set, smem_label, tid, 256);
+
+    for (int t = 0; t < 4; ++t) {
+        const int cx = tx + TILE_X[t];
+        const int cy = ty + TILE_Y[t];
+        const uint32_t S = smem_set[cy][cx];
+        if (!S) continue;
+
+        uint32_t starts = z_run_starts(S);
+        int slot = 0;
+        while (starts) {
+            const int b = __ffs(starts) - 1;
+            starts &= (starts - 1u);
+
+            const unsigned int myIdx = (unsigned int)(b + cx * 32 + cy * 1024);
+            if (labels_root(smem_label, cx, cy, slot) == myIdx) {
+                const unsigned int s = atomicAdd(&smem_seed_count, 1u);
+                if (s < seed_capacity) {
+                    out_shell_seeds[chunkIdx * seed_capacity + s] = (uint16_t)myIdx;
+                }
+            }
+            ++slot;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const unsigned int seeds = smem_seed_count;
+        const unsigned int vols  = smem_vol_count;
+
+        out_seed_counts[chunkIdx]     = (seeds < seed_capacity) ? seeds : seed_capacity;
+        out_seed_overflow[chunkIdx]   = (seeds > seed_capacity) ? (seeds - seed_capacity) : 0u;
+        out_volume_counts[chunkIdx]   = (vols < volume_capacity) ? vols : volume_capacity;
+        out_volume_overflow[chunkIdx] = (vols > volume_capacity) ? (vols - volume_capacity) : 0u;
+        out_ccl_fallback[chunkIdx]    = converged ? 0u : 1u;
+    }
+}
+
+// ===========================================================================
 // COMPRESSION MEGAKERNEL (Tiled 256 + Halo Padding + Branchless + No BFE/BFI)
 // Grid: Grid(chunkCount), Block(256)
 // ===========================================================================
@@ -228,7 +602,11 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     unsigned int* out_payload_counts,
     unsigned int payload_capacity,   // Elements reserved per chunk in out_temp_payloads
     unsigned int* out_overflow,      // Per chunk: payloads that did NOT fit. 0 = complete.
-    unsigned int chunkCount)
+    unsigned int chunkCount,
+    // Optional (may be null): the set of voxels the CA must cover, 1024 uint32 per
+    // chunk. The volumetric path passes the shell here so the interior is skipped;
+    // with null the geometry is every solid voxel, which is the original behaviour.
+    const uint32_t* in_geometry_masks)
 {
     unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
@@ -294,14 +672,18 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         int cx = tx + TILE_X[t];
         int cy = ty + TILE_Y[t];
         uint32_t my_geometry = 0;
-        
-        unsigned int base_idx = density_base + cy * 1024 + cx * 32;
-        for (int z = 0; z < 32; ++z) {
-            if (in_densities[base_idx + z] > 0) {
-                my_geometry |= (1u << z);
+
+        if (in_geometry_masks) {
+            my_geometry = in_geometry_masks[chunkIdx * 1024u + cy * 32 + cx];
+        } else {
+            unsigned int base_idx = density_base + cy * 1024 + cx * 32;
+            for (int z = 0; z < 32; ++z) {
+                if (in_densities[base_idx + z] > 0) {
+                    my_geometry |= (1u << z);
+                }
             }
         }
-        
+
         int sx = cx + 2;
         int sy = cy + 2;
 
@@ -471,15 +853,19 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
 extern "C" __global__ void compute_chunk_sizes_kernel(
     const unsigned int* in_seed_counts,
     const unsigned int* in_payload_counts,
+    const unsigned int* in_volume_counts,   // optional (may be null)
     unsigned int* out_chunk_sizes,
     unsigned int chunkCount)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    
+
     if (i < chunkCount) {
-        out_chunk_sizes[i] = in_seed_counts[i] + in_payload_counts[i];
+        // Sizes are counted in uint16 elements: a seed is one, a payload is one
+        // (mask byte + density byte), and a 4-byte volume record is two.
+        const unsigned int volumes = in_volume_counts ? in_volume_counts[i] : 0u;
+        out_chunk_sizes[i] = in_seed_counts[i] + in_payload_counts[i] + 2u * volumes;
     } else if (i == chunkCount) {
-        out_chunk_sizes[i] = 0; 
+        out_chunk_sizes[i] = 0;
     }
 }
 
@@ -495,7 +881,11 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
     const unsigned int* in_payload_counts,
     const unsigned int* in_global_offsets,
     unsigned int payload_capacity,   // Must match the encoder kernel's stride
-    unsigned int chunkCount)
+    unsigned int chunkCount,
+    // Optional (may be null): one 4-byte record per volume seed, strided per chunk.
+    const uint32_t* in_volume_records,
+    const unsigned int* in_volume_counts,
+    unsigned int volume_capacity)
 {
     unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
@@ -504,7 +894,8 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
 
     uint32_t s_count = in_seed_counts[chunkIdx];
     uint32_t p_count = in_payload_counts[chunkIdx];
-    
+    uint32_t v_count = in_volume_counts ? in_volume_counts[chunkIdx] : 0u;
+
     uint32_t global_offset = in_global_offsets[chunkIdx];
 
     size_t headerSize = 16; 
@@ -524,12 +915,18 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         header[3] = 0;
     }
 
+    // The volume section trails the densities inside the chunk's own data block.
+    // Its offset is relative to dataOffset, so a reader needs no arithmetic over
+    // the counts to find it -- and 4-byte records land on a 2-byte boundary, so
+    // they are written and read as two uint16 words rather than one uint32.
+    const uint32_t volume_offset_bytes = 2u * s_count + 2u * p_count;
+
     if (tid == 0) {
         uint32_t* toc_ptr = (uint32_t*)(out_bitstream + headerSize + chunkIdx * 20);
-        toc_ptr[0] = chunkIdx; 
-        toc_ptr[1] = 0;        
-        toc_ptr[2] = 0;        
-        
+        toc_ptr[0] = chunkIdx;
+        toc_ptr[1] = v_count;                                       // was a dead placeholder
+        toc_ptr[2] = v_count ? volume_offset_bytes : 0u;            // ditto
+
         uint32_t data_words_start = (headerSize + tocSize) / 2;
         toc_ptr[3] = (data_words_start + global_offset) * 2; // Offset in bytes
         
@@ -560,6 +957,148 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         final_masks[i]     = (uint8_t)(temp_payload & 0x3F);
         final_densities[i] = (uint8_t)(temp_payload >> 6);
     }
+
+    // Volume records, as two uint16 words each: [seedIndex | 0x8000][density | flags<<8]
+    if (v_count) {
+        uint16_t* final_volumes = (uint16_t*)(chunk_base + volume_offset_bytes);
+        uint32_t v_src_base = chunkIdx * volume_capacity;
+        for (uint32_t i = tid; i < v_count; i += blockDim.x) {
+            uint32_t rec = in_volume_records[v_src_base + i];
+            final_volumes[i * 2 + 0] = (uint16_t)(rec & 0xFFFFu);
+            final_volumes[i * 2 + 1] = (uint16_t)(rec >> 16);
+        }
+    }
+}
+
+// ===========================================================================
+// PHASE B: VOLUMETRIC FLOOD
+//
+// Runs after a CA pass has rebuilt the shell, and rebuilds the interiors the
+// encoder dropped. Shared by the decoder and the tile transcoder so there is one
+// implementation of the flood, not two that can drift.
+//
+// Why this is safe without any geometry: an interior voxel has six solid
+// neighbours by definition, so every path from one out to air crosses a shell
+// voxel -- and the shell is already in @p final_mask. A flood that refuses to
+// enter marked cells therefore cannot reach air and cannot leave the chunk. Its
+// entire input is one 4-byte record per volume.
+//
+// @param volumes      the chunk's volume section, two uint16 words per record
+// @param wave         scratch front plane; must be all zeros on entry, and is
+//                     left all zeros on exit
+// @param final_mask   every voxel written so far, updated with what this fills
+// @param out_chunk    base of this chunk's 32768 output density bytes
+// @param next_density one shared word, used to pick each pass's density
+// ===========================================================================
+__device__ void volume_flood_phase_b(
+    const uint16_t* volumes,
+    uint32_t volume_count,
+    uint32_t (*wave)[33],
+    uint32_t (*final_mask)[33],
+    uint8_t* out_chunk,
+    uint32_t* next_density,
+    int tid)
+{
+    const int TILE_X[4] = {0, 16,  0, 16};
+    const int TILE_Y[4] = {0,  0, 16, 16};
+    const int tx = tid % 16;
+    const int ty = tid / 16;
+
+    // A thread owns its four columns outright, so the boundary lives in registers
+    // for the duration and only goes back to shared memory at the end.
+    uint32_t written[4];
+    for (int t = 0; t < 4; ++t) written[t] = final_mask[ty + TILE_Y[t]][tx + TILE_X[t]];
+
+    // A front carries no identity, so components of different densities cannot be
+    // flooded together: one pass per distinct density, ascending. Components that
+    // share a density are separated by shell and can never merge, so they all go
+    // in one pass -- and eroded interiors are a single saturated value, which
+    // makes this one pass in practice.
+    uint32_t lastDensity = 0;
+    for (;;) {
+        if (tid == 0) *next_density = 0xFFFFFFFFu;
+        __syncthreads();
+
+        for (uint32_t i = tid; i < volume_count; i += 256) {
+            const uint32_t d = volumes[i * 2 + 1] & 0xFFu;
+            if (d > lastDensity) atomicMin(next_density, d);
+        }
+        __syncthreads();
+
+        const uint32_t passDensity = *next_density;   // uniform: read after the barrier
+        if (passDensity == 0xFFFFFFFFu) break;
+
+        for (uint32_t i = tid; i < volume_count; i += 256) {
+            const uint32_t w0 = volumes[i * 2 + 0];
+            if ((w0 & 0x8000u) == 0u) continue;                       // not a volume seed
+            if ((volumes[i * 2 + 1] & 0xFFu) != passDensity) continue;
+
+            const uint32_t s = w0 & 0x7FFFu;
+            atomicOr(&wave[s / 1024][(s / 32) % 32], 1u << (s % 32));
+        }
+        __syncthreads();
+
+        int active = 1;
+        while (active) {
+            uint32_t added[4];
+
+            for (int t = 0; t < 4; ++t) {
+                const int cx = tx + TILE_X[t];
+                const int cy = ty + TILE_Y[t];
+
+                // XY: whatever the four neighbours lit last step, plus my own seeds.
+                uint32_t front = wave[cy][cx];
+                if (cx > 0)  front |= wave[cy][cx - 1];
+                if (cx < 31) front |= wave[cy][cx + 1];
+                if (cy > 0)  front |= wave[cy - 1][cx];
+                if (cy < 31) front |= wave[cy + 1][cx];
+
+                // Z: resolved completely, not one voxel at a time. Each arriving bit
+                // pulls in its whole run of unwritten cells through the carry chain,
+                // and that run is bounded by shell at both ends.
+                const uint32_t valid = ~written[t];
+                uint32_t entries = front & valid;
+                uint32_t fill = 0;
+                while (entries) {
+                    const uint32_t run = z_fill_from(valid, __ffs(entries) - 1);
+                    fill |= run;
+                    entries &= ~run;    // the rest of that run came with it
+                }
+
+                added[t] = fill;
+                written[t] |= fill;
+            }
+            __syncthreads();   // every read of the front plane has happened
+
+            int my_active = 0;
+            for (int t = 0; t < 4; ++t) {
+                const int cx = tx + TILE_X[t];
+                const int cy = ty + TILE_Y[t];
+
+                wave[cy][cx] = added[t];
+
+                uint32_t m = added[t];
+                if (m) my_active = 1;
+
+                const int base = cy * 1024 + cx * 32;
+                while (m) {
+                    const int z = __ffs(m) - 1;
+                    m &= (m - 1u);
+                    out_chunk[base + z] = (uint8_t)passDensity;
+                }
+            }
+
+            // Terminates when a whole step adds nothing: the fill only ever grows,
+            // and it is bounded by the chunk.
+            active = __syncthreads_count(my_active);
+        }
+        // That last step published zeros everywhere, so the plane is already clean
+        // for the next density pass.
+        lastDensity = passDensity;
+    }
+
+    for (int t = 0; t < 4; ++t) final_mask[ty + TILE_Y[t]][tx + TILE_X[t]] = written[t];
+    __syncthreads();
 }
 
 // ===========================================================================
@@ -582,15 +1121,21 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     const int TILE_Y[4] = {0,  0, 16, 16};
 
     // SMEM with padding of 33 to guard against bank conflicts
-    __shared__ uint32_t smem_wave_in[32][33];  
-    __shared__ uint32_t smem_wave_out[32][33]; 
-    __shared__ uint32_t smem_warp_sums[32]; 
-    __shared__ uint32_t smem_chunk_head; 
+    __shared__ uint32_t smem_wave_in[32][33];
+    __shared__ uint32_t smem_wave_out[32][33];
+    // Every voxel Phase A writes, accumulated per column: the boundary Phase B
+    // floods against. A thread owns its four columns and nobody else writes them,
+    // so this needs no atomics.
+    __shared__ uint32_t smem_final_mask[32][33];
+    __shared__ uint32_t smem_warp_sums[32];
+    __shared__ uint32_t smem_chunk_head;
     __shared__ uint32_t smem_block_payload_count;
+    __shared__ uint32_t smem_next_density;   // Phase B: the density this pass floods
 
     for (int t = 0; t < 4; ++t) {
         smem_wave_in[ty + TILE_Y[t]][tx + TILE_X[t]] = 0;
         smem_wave_out[ty + TILE_Y[t]][tx + TILE_X[t]] = 0;
+        smem_final_mask[ty + TILE_Y[t]][tx + TILE_X[t]] = 0;
     }
     if (tid < 32) smem_warp_sums[tid] = 0;
     __syncthreads();
@@ -601,17 +1146,20 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
 
     const uint32_t* toc = (const uint32_t*)(in_bitstream + 16 + chunkIdx * 20);
     uint32_t data_offset_bytes = toc[3];
-    uint32_t counts = toc[4]; 
-    uint32_t seed_count = counts & 0xFFFF;       
-    uint32_t payload_count = counts >> 16;       
+    uint32_t volume_count  = toc[1];
+    uint32_t volume_offset = toc[2];
+    uint32_t counts = toc[4];
+    uint32_t seed_count = counts & 0xFFFF;
+    uint32_t payload_count = counts >> 16;
 
-    if (seed_count == 0 && payload_count == 0) return;
+    if (seed_count == 0 && payload_count == 0 && volume_count == 0) return;
 
     // Keep the split pointers to the contiguous arrays from our first rework
     const uint8_t* chunk_base = in_bitstream + data_offset_bytes;
     const uint16_t* seeds     = (const uint16_t*)chunk_base;
     const uint8_t* masks      = chunk_base + (seed_count * 2);
     const uint8_t* densities  = masks + payload_count;
+    const uint16_t* volumes   = (const uint16_t*)(chunk_base + volume_offset);
 
     // --- 1. SEED LOADING ---
     for (int i = tid; i < seed_count; i += 256) {
@@ -634,7 +1182,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     int active_wave = 1;
     int chunk_base_1d = chunkIdx * 32768;
 
-    // --- 2. MAIN RECONSTRUCTION LOOP ---
+    // --- 2. MAIN RECONSTRUCTION LOOP (PHASE A: SHELLS) ---
     while (active_wave > 0) 
     {
         // === PASS 1: Optimized prefix sum ===
@@ -677,6 +1225,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
         // === PASS 2: SCATTER (L1-efficient distribution via atomics) ===
         for (int t = 0; t < 4; ++t) {
             uint32_t w = reg_wave_in[t];
+            smem_final_mask[ty + TILE_Y[t]][tx + TILE_X[t]] |= w;
 
             if (w > 0) {
                 int cx = tx + TILE_X[t];
@@ -735,6 +1284,18 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
 
         active_wave = __syncthreads_count(my_active > 0);
     }
+
+    // --- 3. PHASE B: VOLUMETRIC FLOOD ---
+    // Shells first, then volumes: the flood needs a complete boundary before it
+    // starts, and the shell is the only record of where that boundary is. The
+    // barrier between the two phases is what makes the ordering real -- running
+    // them together would race a flood front against the wavefront that is still
+    // drawing the wall in front of it.
+    if (volume_count == 0) return;
+    __syncthreads();
+
+    volume_flood_phase_b(volumes, volume_count, smem_wave_in, smem_final_mask,
+                         out_densities + chunk_base_1d, &smem_next_density, tid);
 }
 
 // ===========================================================================
@@ -764,6 +1325,7 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
     __shared__ uint32_t smem_warp_sums[8]; 
     __shared__ uint32_t smem_chunk_head; 
     __shared__ uint32_t smem_block_payload_count;
+    __shared__ uint32_t smem_next_density;   // Phase B: the density this pass floods
 
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
@@ -780,11 +1342,13 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
 
     const uint32_t* toc = (const uint32_t*)(in_bitstream + 16 + chunkIdx * 20);
     uint32_t data_offset_bytes = toc[3];
-    uint32_t counts = toc[4]; 
-    uint32_t seed_count = counts & 0xFFFF;       
-    uint32_t payload_count = counts >> 16;       
+    uint32_t volume_count  = toc[1];
+    uint32_t volume_offset = toc[2];
+    uint32_t counts = toc[4];
+    uint32_t seed_count = counts & 0xFFFF;
+    uint32_t payload_count = counts >> 16;
 
-    if (seed_count == 0 && payload_count == 0) {
+    if (seed_count == 0 && payload_count == 0 && volume_count == 0) {
         if (tid == 0) out_chunk_density_counts[chunkIdx] = 0;
         // Fill the staging with zeros for an empty chunk
         staging_tile_masks[chunkIdx * 256 + tid] = make_uint4(0, 0, 0, 0);
@@ -796,6 +1360,7 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
     const uint16_t* seeds     = (const uint16_t*)chunk_base_ptr;
     const uint8_t* masks      = chunk_base_ptr + (seed_count * 2);
     const uint8_t* densities  = masks + payload_count;
+    const uint16_t* volumes   = (const uint16_t*)(chunk_base_ptr + volume_offset);
 
     uint8_t* my_staging_densities = staging_densities_global + (chunkIdx * 32768);
 
@@ -900,6 +1465,16 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
         if (tid == 0) smem_chunk_head += smem_block_payload_count;
         __syncthreads();
         active_wave = __syncthreads_count(my_active > 0);
+    }
+
+    // --- PHASE B: VOLUMETRIC FLOOD ---
+    // Same shells-first ordering the decoder uses, against the same accumulated
+    // mask. Flooded voxels land in the staging densities and in smem_final_mask,
+    // so the tile reduction below picks them up without knowing they came from a
+    // volume record rather than from the CA.
+    if (volume_count) {
+        volume_flood_phase_b(volumes, volume_count, smem_wave_in, smem_final_mask,
+                             my_staging_densities, &smem_next_density, tid);
     }
 
     // --- 2x2 TILE REDUCTION ---

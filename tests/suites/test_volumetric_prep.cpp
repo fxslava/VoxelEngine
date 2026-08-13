@@ -509,3 +509,264 @@ TEST_F(VolumetricTopology, DisjointInteriorsAreTwoDistinctComponents) {
     EXPECT_EQ(bMin, bMax);
     EXPECT_NE(aMin, bMin);
 }
+
+// ===========================================================================
+// 4. VOLUMETRIC CODEC
+//
+// The upgrade itself, end to end: the encoder splits shell from interior and
+// replaces each homogeneous interior component with one 4-byte record; the
+// decoder rebuilds the shell first and only then floods the interiors, using the
+// completed shell as its boundary. Every test here demands an exact round trip,
+// because the whole point is that dropping 2 bytes per interior voxel is free.
+// ===========================================================================
+
+class VolumetricCodec : public VoxelCodecTestBase {
+protected:
+    compute::VoxelEncoder encoder;
+    compute::VoxelDecoder decoder;
+    CUdeviceptr d_densities = 0;
+    CUdeviceptr d_out = 0;
+
+    void TearDown() override {
+        if (d_densities) cuMemFree(d_densities);
+        if (d_out) cuMemFree(d_out);
+        VoxelCodecTestBase::TearDown();
+    }
+
+    /// Encodes with Volume Seeds and decodes straight back. Leaves the stream in
+    /// @p outStream so a test can inspect the TOC and the volume section.
+    std::vector<uint8_t> roundTrip(const std::vector<uint8_t>& densities,
+                                   uint32_t chunkCount,
+                                   std::vector<uint8_t>& outStream) {
+        EXPECT_TRUE(encoder.initialize(cuda, chunkCount));
+        EXPECT_TRUE(decoder.initialize(cuda));
+
+        d_densities = allocAndCopy(densities);
+        EXPECT_TRUE(encoder.encodeVolumetric(d_densities, chunkCount));
+
+        // Nothing here may be lossy: a dropped seed loses a shell component, and a
+        // dropped record costs compression, so both are pinned at zero.
+        EXPECT_EQ(encoder.getSeedOverflowCount(chunkCount), 0u);
+        EXPECT_EQ(encoder.getPayloadOverflowCount(chunkCount), 0u);
+        EXPECT_EQ(encoder.getVolumeOverflowCount(chunkCount), 0u);
+        EXPECT_EQ(encoder.getCclFallbackCount(chunkCount), 0u)
+            << "Interior labelling did not converge; the chunk fell back to pure CA.";
+
+        outStream = downloadBitstream(encoder);
+
+        const size_t total = static_cast<size_t>(chunkCount) * 32768;
+        cuMemAlloc(&d_out, total);
+        cuMemsetD8(d_out, 0, total);
+        decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_out, chunkCount);
+        cuStreamSynchronize(cuda->getMainStream());
+
+        return downloadFromGpu(d_out, total);
+    }
+};
+
+// The motivating case, and the one the whole upgrade is measured on: 32768 solid
+// voxels cost 65574 bytes under the pure CA and must now cost under 12 KB.
+TEST_F(VolumetricCodec, SolidChunkCollapsesToOneVolumeRecord) {
+    std::vector<uint8_t> densities;
+    std::vector<uint16_t> unusedSeeds;
+    generateSolidChunk(densities, unusedSeeds);
+
+    std::vector<uint8_t> stream;
+    const std::vector<uint8_t> reconstructed = roundTrip(densities, 1, stream);
+
+    const auto& toc = chunkTOC(stream, 0);
+    EXPECT_EQ(toc.seedCount, 1u)       << "The shell of a solid cube is one component.";
+    EXPECT_EQ(toc.payloadCount, 5768u) << "Only the six faces should still be paid for.";
+    EXPECT_EQ(toc.chunkY, 1u)          << "The 30x30x30 core is one homogeneous component.";
+
+    const auto records = readVolumeRecords(stream, 0);
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(records[0].density, 255u);
+    EXPECT_EQ(records[0].flags, 0u);
+    EXPECT_NE(records[0].voxelIndex & 0x8000u, 0u) << "Bit 15 marks a volume seed.";
+
+    // header 16 + TOC 20 + seed 2 + 5768 shell payloads x 2 + one 4-byte record.
+    EXPECT_EQ(stream.size(), 16u + 20u + 2u + 2u * 5768u + 4u);
+    EXPECT_LT(stream.size(), 12u * 1024u);
+
+    expectVoxelsMatch(densities, reconstructed, "Solid chunk, volumetric");
+
+    std::cout << "[ volumes ] solid chunk: 65574 B -> " << stream.size() << " B ("
+              << (32768.0 / stream.size()) << "x against raw, "
+              << (65574.0 / stream.size()) << "x against the pure CA)\n";
+}
+
+// The leak case. The cavity is sealed, so the flood has to stop at the inner
+// surface -- which exists in the stream only as shell voxels Phase A wrote.
+TEST_F(VolumetricCodec, HollowShellFloodStopsAtTheCavity) {
+    std::vector<uint8_t> densities;
+    std::vector<uint16_t> unusedSeeds;
+    generateHollowShellChunk(densities, unusedSeeds);
+
+    std::vector<uint8_t> stream;
+    const std::vector<uint8_t> reconstructed = roundTrip(densities, 1, stream);
+
+    const auto& toc = chunkTOC(stream, 0);
+    EXPECT_EQ(toc.chunkY, 1u) << "The wall's interior is one closed component.";
+    EXPECT_GE(toc.seedCount, 2u)
+        << "Outer and inner surfaces are disjoint shell components once the wall's "
+           "interior is removed, so each needs its own seed.";
+
+    const auto records = readVolumeRecords(stream, 0);
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(records[0].density, 180u);
+
+    expectVoxelsMatch(densities, reconstructed, "Hollow shell, volumetric");
+
+    // Stated separately from the whole-chunk compare so a leak names itself.
+    for (int y = 10; y <= 21; ++y)
+        for (int x = 10; x <= 21; ++x)
+            for (int z = 10; z <= 21; ++z)
+                ASSERT_EQ(reconstructed[voxelIndex(x, y, z)], 0u)
+                    << "Cavity voxel (" << x << "," << y << "," << z
+                    << ") was filled -- the flood escaped its component.";
+}
+
+// Two bodies at two densities: one record each, and neither flood may spill into
+// the other's body or into the air between them.
+TEST_F(VolumetricCodec, DisjointInteriorsGetOneRecordEach) {
+    std::vector<uint8_t> densities;
+    std::vector<uint16_t> unusedSeeds;
+    generateDisjointInteriorsChunk(densities, unusedSeeds);
+
+    std::vector<uint8_t> stream;
+    const std::vector<uint8_t> reconstructed = roundTrip(densities, 1, stream);
+
+    auto records = readVolumeRecords(stream, 0);
+    ASSERT_EQ(records.size(), 2u) << "One record per interior component, not one for the pair.";
+
+    std::sort(records.begin(), records.end(),
+              [](const VolumeSeedRecord& a, const VolumeSeedRecord& b) { return a.density < b.density; });
+    EXPECT_EQ(records[0].density, 111u);
+    EXPECT_EQ(records[1].density, 222u);
+
+    expectVoxelsMatch(densities, reconstructed, "Disjoint interiors, volumetric");
+}
+
+// The fallback. A component whose voxels disagree on density cannot be one
+// record, so the encoder has to hand the whole interior back to the CA.
+TEST_F(VolumetricCodec, GradientBlockFallsBackToShellCoding) {
+    std::vector<uint8_t> densities;
+    std::vector<uint16_t> unusedSeeds;
+    generateGradientBlockChunk(densities, unusedSeeds);
+
+    std::vector<uint8_t> stream;
+    const std::vector<uint8_t> reconstructed = roundTrip(densities, 1, stream);
+
+    const auto& toc = chunkTOC(stream, 0);
+    EXPECT_EQ(toc.chunkY, 0u) << "No component of this block is homogeneous.";
+    EXPECT_EQ(toc.chunkZ, 0u) << "No volume section, so no offset to point at one.";
+    EXPECT_EQ(toc.payloadCount, 24u * 24u * 24u)
+        << "Every solid voxel is back in the shell set, exactly as before the upgrade.";
+
+    expectVoxelsMatch(densities, reconstructed, "Gradient block, volumetric");
+}
+
+// Thin terrain: almost no interior, so the volumetric path must neither help nor
+// hurt. This is the shape the codec was designed for and must not regress.
+TEST_F(VolumetricCodec, HeightmapTerrainRoundTripsExactly) {
+    std::vector<uint8_t> densities;
+    std::vector<uint16_t> unusedSeeds;
+    generateHeightmapChunk(0, 0, densities, unusedSeeds);
+
+    std::vector<uint8_t> stream;
+    const std::vector<uint8_t> reconstructed = roundTrip(densities, 1, stream);
+
+    expectVoxelsMatch(densities, reconstructed, "Heightmap, volumetric");
+
+    std::cout << "[ volumes ] heightmap chunk: " << stream.size() << " B, "
+              << chunkTOC(stream, 0).chunkY << " volume record(s), "
+              << chunkTOC(stream, 0).payloadCount << " shell payloads\n";
+}
+
+// The renderer does not read the CA stream directly -- it reads the uint4 tile
+// form. That transcoder runs the same two phases, so a volumetric stream has to
+// survive the trip into the render format as well as into raw densities.
+TEST_F(VolumetricCodec, TileTranscoderRebuildsFloodedInteriors) {
+    std::vector<uint8_t> densities;
+    std::vector<uint16_t> unusedSeeds;
+    generateSolidChunk(densities, unusedSeeds);
+
+    ASSERT_TRUE(encoder.initialize(cuda, 1));
+    d_densities = allocAndCopy(densities);
+    ASSERT_TRUE(encoder.encodeVolumetric(d_densities, 1));
+
+    compute::VoxelTranscoderToUint4 transcoder;
+    ASSERT_TRUE(transcoder.initialize(cuda, 1));
+    transcoder.transcodeBatchAsync(encoder.getBitstreamBufferPtr(), 1);
+    cuStreamSynchronize(cuda->getMainStream());
+
+    const uint32_t size = transcoder.getCompactedSizeBytes();
+    const std::vector<uint8_t> tiles = downloadFromGpu(transcoder.getBitstreamBufferPtr(), size);
+
+    const auto& toc = chunkTOC(tiles, 0);
+    EXPECT_EQ(toc.dataOffset % 16u, 0u) << "The uint4 masks need a 16-byte-aligned base.";
+    ASSERT_EQ(toc.dataOffset, tiles.size() - ((4608u + 32768u + 15u) & ~15u))
+        << "A solid chunk must carry one density for every voxel.";
+
+    // Expand the tile form back to voxels: 256 threads' worth of 2x2 column
+    // tiles, each with four column masks and one base offset into the densities.
+    const uint8_t* chunkBase = tiles.data() + toc.dataOffset;
+    const uint32_t* masks    = reinterpret_cast<const uint32_t*>(chunkBase);
+    const uint16_t* offsets  = reinterpret_cast<const uint16_t*>(chunkBase + 4096);
+    const uint8_t* dense     = chunkBase + 4608;
+
+    std::vector<uint8_t> rebuilt(32768, 0);
+    for (int t = 0; t < 256; ++t) {
+        const int tileX = t % 16, tileY = t / 16;
+        const int cx[4] = { tileX * 2, tileX * 2 + 1, tileX * 2,     tileX * 2 + 1 };
+        const int cy[4] = { tileY * 2, tileY * 2,     tileY * 2 + 1, tileY * 2 + 1 };
+
+        uint32_t cursor = offsets[t];
+        for (int c = 0; c < 4; ++c) {
+            uint32_t m = masks[t * 4 + c];
+            while (m) {
+                const int z = zfill::countrZero(m);
+                m &= ~(1u << z);
+                rebuilt[voxelIndex(cx[c], cy[c], z)] = dense[cursor++];
+            }
+        }
+    }
+
+    expectVoxelsMatch(densities, rebuilt, "Solid chunk through the tile transcoder");
+}
+
+// A batch mixes chunks whose volume sections are different sizes, which is what
+// exercises the packer's offsets: a chunk's data has to start after the previous
+// chunk's records, and its own section offset is relative to its own dataOffset.
+TEST_F(VolumetricCodec, MixedBatchPacksEveryChunksVolumeSection) {
+    const uint32_t CHUNK_COUNT = 3;
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+
+    std::vector<uint8_t> solid, terrain, disjoint;
+    generateSolidChunk(solid, unusedSeeds);
+    generateHeightmapChunk(0, 0, terrain, unusedSeeds);
+    generateDisjointInteriorsChunk(disjoint, unusedSeeds);
+
+    std::copy(solid.begin(),    solid.end(),    densities.begin());
+    std::copy(terrain.begin(),  terrain.end(),  densities.begin() + 32768);
+    std::copy(disjoint.begin(), disjoint.end(), densities.begin() + 65536);
+
+    std::vector<uint8_t> stream;
+    const std::vector<uint8_t> reconstructed = roundTrip(densities, CHUNK_COUNT, stream);
+
+    EXPECT_EQ(chunkTOC(stream, 0).chunkY, 1u);
+    EXPECT_EQ(chunkTOC(stream, 2).chunkY, 2u);
+
+    // Every section must land inside its own chunk's data, or a reader walking the
+    // TOC would step into its neighbour.
+    for (uint32_t c = 0; c < CHUNK_COUNT; ++c) {
+        const auto& e = chunkTOC(stream, c);
+        EXPECT_EQ(e.chunkZ, e.chunkY ? (2u * e.seedCount + 2u * e.payloadCount) : 0u)
+            << "Chunk " << c << "'s volume section is not where the layout says.";
+        EXPECT_LE(e.dataOffset + e.chunkZ + 4u * e.chunkY, stream.size());
+    }
+
+    expectVoxelsMatch(densities, reconstructed, "Mixed batch, volumetric");
+}

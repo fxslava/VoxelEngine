@@ -2,18 +2,28 @@
 #include <device_launch_parameters.h>
 #include <stdint.h>
 
+// Wire-format constants shared with the host. CudaPTX.cmake puts <repo>/src on
+// nvcc's include path, so the packers below tag their output with exactly the
+// value the engine and the CPU references validate against.
+#include "compute/cuda/voxelCodec.h"
+
 // ===========================================================================
 // CCL SEED FINDER (Fixed 32 Iterations Gather Segmentation)
 // ===========================================================================
 extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
     const uint8_t* in_densities,
-    uint16_t* out_temp_seeds,       // Output seed buffer (stride 1024)
-    unsigned int* out_seed_counts,  // Number of seeds found per chunk
+    uint16_t* out_temp_seeds,        // Output seed buffer (stride seed_capacity)
+    unsigned int* out_seed_counts,   // Seeds actually written per chunk (never > seed_capacity)
+    unsigned int* out_overflow,      // Per chunk: how many roots did NOT fit. 0 = complete.
+    unsigned int seed_capacity,      // Elements reserved per chunk in out_temp_seeds
     unsigned int chunkCount)
 {
     unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
-    
+
+    // Uniform across the block, so it is safe ahead of the barriers below.
+    if (chunkIdx >= chunkCount) return;
+
     // Dynamic shared memory of exactly 64 KB (32768 uint16_t elements)
     // Holds the current minimum segment labels
     extern __shared__ uint16_t smem_labels_flat[]; 
@@ -115,8 +125,8 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
     }
     
     // --- 3. SEED EXTRACTION (segment roots) ---
-    int seed_out_base = chunkIdx * 1024;
-    
+    unsigned int seed_out_base = chunkIdx * seed_capacity;
+
     for (int t = 0; t < 4; ++t) {
         uint32_t geom = reg_geometry[t];
         if (!geom) continue;
@@ -134,16 +144,51 @@ extern "C" __global__ void find_ca_seeds_ccl_fixed_kernel(
             // If my label still equals my ID after all iterations — I am a segment root!
             if (smem_labels_flat[my_1d_id] == my_1d_id) {
                 unsigned int s_idx = atomicAdd(&smem_seed_count, 1);
-                if (s_idx < 1024) {
+                if (s_idx < seed_capacity) {
                     out_temp_seeds[seed_out_base + s_idx] = my_1d_id;
                 }
             }
         }
     }
     __syncthreads();
-    
+
     if (tid == 0) {
-        out_seed_counts[chunkIdx] = smem_seed_count;
+        // smem_seed_count counts every root found, including the ones the store
+        // above dropped. Publishing it raw made the encoder read past the seeds
+        // that actually exist, so publish the written count and surface the
+        // shortfall separately -- dropping seeds under-seeds the CA, which loses
+        // geometry, and that must never be silent.
+        unsigned int found = smem_seed_count;
+        out_seed_counts[chunkIdx] = (found < seed_capacity) ? found : seed_capacity;
+        out_overflow[chunkIdx]    = (found > seed_capacity) ? (found - seed_capacity) : 0u;
+    }
+}
+
+// ===========================================================================
+// SEED COMPACTION: strided finder output -> packed encoder input
+//
+// The finder writes each chunk's roots at a fixed stride so its blocks stay
+// independent; the encoder reads them from a densely packed array addressed by
+// an exclusive scan of the counts. This kernel is the bridge between the two.
+// Grid(chunkCount), Block(256)
+// ===========================================================================
+extern "C" __global__ void compact_seeds_kernel(
+    const uint16_t* in_strided_seeds,
+    const unsigned int* in_seed_counts,
+    const unsigned int* in_seed_offsets,
+    uint16_t* out_packed_seeds,
+    unsigned int seed_capacity,
+    unsigned int chunkCount)
+{
+    unsigned int chunkIdx = blockIdx.x;
+    if (chunkIdx >= chunkCount) return;
+
+    unsigned int count = in_seed_counts[chunkIdx];
+    unsigned int src_base = chunkIdx * seed_capacity;
+    unsigned int dst_base = in_seed_offsets[chunkIdx];
+
+    for (unsigned int i = threadIdx.x; i < count; i += blockDim.x) {
+        out_packed_seeds[dst_base + i] = in_strided_seeds[src_base + i];
     }
 }
 
@@ -179,12 +224,17 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     const uint16_t* in_seeds,            
     const unsigned int* in_seed_counts, 
     const unsigned int* in_seed_offsets,
-    uint16_t* out_temp_payloads,      
-    unsigned int* out_payload_counts, 
+    uint16_t* out_temp_payloads,
+    unsigned int* out_payload_counts,
+    unsigned int payload_capacity,   // Elements reserved per chunk in out_temp_payloads
+    unsigned int* out_overflow,      // Per chunk: payloads that did NOT fit. 0 = complete.
     unsigned int chunkCount)
 {
     unsigned int chunkIdx = blockIdx.x;
-    int tid = threadIdx.x; 
+    int tid = threadIdx.x;
+
+    if (chunkIdx >= chunkCount) return;
+
     
     int tx = tid % 16; 
     int ty = tid / 16; 
@@ -216,7 +266,13 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
     // --- 1. SEED INJECTION WITH CENTERING (+2) ---
     int my_seed_count = in_seed_counts[chunkIdx];
     int seed_base = in_seed_offsets[chunkIdx];
-    int chunk_base_1d = chunkIdx * 32768;
+
+    // Two different strides that used to share one variable: the density input is
+    // always one byte per voxel, while the payload staging buffer now carries
+    // headroom past 32768 so an unexpected overshoot is caught instead of
+    // scribbling into the next chunk's slot.
+    unsigned int density_base = chunkIdx * 32768u;
+    unsigned int payload_base = chunkIdx * payload_capacity;
 
     for (int i = tid; i < my_seed_count; i += 256) {
         uint16_t s = in_seeds[seed_base + i];
@@ -239,7 +295,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         int cy = ty + TILE_Y[t];
         uint32_t my_geometry = 0;
         
-        int base_idx = chunk_base_1d + cy * 1024 + cx * 32;
+        unsigned int base_idx = density_base + cy * 1024 + cx * 32;
         for (int z = 0; z < 32; ++z) {
             if (in_densities[base_idx + z] > 0) {
                 my_geometry |= (1u << z);
@@ -302,7 +358,7 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         __syncthreads();
 
         int read_warp_offset = smem_warp_sums[warp_id]; 
-        int write_ptr = chunk_base_1d + smem_chunk_head + read_warp_offset + my_warp_offset;
+        unsigned int write_ptr = payload_base + smem_chunk_head + read_warp_offset + my_warp_offset;
 
         // === PASS 2: SENDER + GATHER (ABSOLUTELY BRANCHLESS) ===
         for (int t = 0; t < 4; ++t) {
@@ -361,8 +417,8 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
                         ( (m4 & mask_z) ? 16 : 0) |
                         ( (m5 & mask_z) ? 32 : 0);
 
-                    if (write_ptr < chunk_base_1d + 32768) {
-                        uint32_t d = in_densities[chunk_base_1d + cy * 1024 + cx * 32 + z];
+                    if (write_ptr < payload_base + payload_capacity) {
+                        uint32_t d = in_densities[density_base + cy * 1024 + cx * 32 + z];
                         // [CLEAN] No ptx_bfi! Simple OR with density shift
                         uint16_t payload = (uint16_t)(child_mask | (d << 6));
                         out_temp_payloads[write_ptr++] = payload;
@@ -399,7 +455,14 @@ extern "C" __global__ void mega_cellular_encoder_kernel_256(
         active_wave = __syncthreads_count(my_active > 0);
     }
 
-    if (tid == 0) out_payload_counts[chunkIdx] = smem_chunk_head;
+    if (tid == 0) {
+        // The arbitration guarantees one payload per solid voxel, so this can only
+        // exceed the capacity if that invariant is ever broken. Clamp rather than
+        // publish a count the buffer does not back, and report the shortfall.
+        unsigned int produced = smem_chunk_head;
+        out_payload_counts[chunkIdx] = (produced < payload_capacity) ? produced : payload_capacity;
+        out_overflow[chunkIdx]       = (produced > payload_capacity) ? (produced - payload_capacity) : 0u;
+    }
 }
 
 // ===========================================================================
@@ -430,11 +493,14 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
     const unsigned int* in_seed_offsets,
     const uint16_t* in_temp_payloads,
     const unsigned int* in_payload_counts,
-    const unsigned int* in_global_offsets, 
+    const unsigned int* in_global_offsets,
+    unsigned int payload_capacity,   // Must match the encoder kernel's stride
     unsigned int chunkCount)
 {
-    int chunkIdx = blockIdx.x;
+    unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
+
+    if (chunkIdx >= chunkCount) return;
 
     uint32_t s_count = in_seed_counts[chunkIdx];
     uint32_t p_count = in_payload_counts[chunkIdx];
@@ -447,10 +513,15 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
     if (chunkIdx == 0 && tid == 0) {
         uint32_t* header = (uint32_t*)out_bitstream;
         header[0] = chunkCount;
-        
-        uint32_t total_elements = in_global_offsets[chunkCount]; 
+
+        uint32_t total_elements = in_global_offsets[chunkCount];
         // The final size in bytes stays the same (total_elements * 2 bytes)
-        header[1] = headerSize + tocSize + (total_elements * sizeof(uint16_t));
+        header[1] = (uint32_t)(headerSize + tocSize + (total_elements * sizeof(uint16_t)));
+
+        // reserved[0..1]. Previously left untouched, which shipped whatever was
+        // in the device allocation to anyone reading the stream.
+        header[2] = compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_CA);
+        header[3] = 0;
     }
 
     if (tid == 0) {
@@ -483,8 +554,8 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
     }
     
     // Read from the temporary 16-bit buffer and distribute into the 8-bit arrays
-    uint32_t p_src_base = chunkIdx * 32768;
-    for (int i = tid; i < p_count; i += blockDim.x) {
+    uint32_t p_src_base = chunkIdx * payload_capacity;
+    for (uint32_t i = tid; i < p_count; i += blockDim.x) {
         uint16_t temp_payload = in_temp_payloads[p_src_base + i];
         final_masks[i]     = (uint8_t)(temp_payload & 0x3F);
         final_densities[i] = (uint8_t)(temp_payload >> 6);
@@ -600,36 +671,43 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
         }
         __syncthreads();
 
-        int read_warp_offset = smem_warp_sums[warp_id];
-        int read_ptr = smem_chunk_head + read_warp_offset + my_warp_offset;
+        unsigned int read_warp_offset = smem_warp_sums[warp_id];
+        unsigned int read_ptr = smem_chunk_head + read_warp_offset + my_warp_offset;
 
         // === PASS 2: SCATTER (L1-efficient distribution via atomics) ===
         for (int t = 0; t < 4; ++t) {
             uint32_t w = reg_wave_in[t];
-            
+
             if (w > 0) {
                 int cx = tx + TILE_X[t];
                 int cy = ty + TILE_Y[t];
-                
+
                 while (w > 0) {
                     uint32_t z = __ffs(w) - 1;
-                    w &= ~(1u << z); 
+                    w &= ~(1u << z);
 
-                    // Read from the new split arrays
-                    uint8_t child_mask = masks[read_ptr];
-                    uint8_t density    = densities[read_ptr];
+                    // A well-formed stream can never run the cursor past the count the
+                    // TOC declares, because the decoder walks the same wave the encoder
+                    // did. A truncated or corrupt one can, so stop reading rather than
+                    // running off the end of the mapping. With no mask there are no
+                    // children, the wave dies, and the loop terminates on its own.
+                    if (read_ptr < payload_count) {
+                        // Read from the new split arrays
+                        uint8_t child_mask = masks[read_ptr];
+                        uint8_t density    = densities[read_ptr];
+
+                        out_densities[chunk_base_1d + cy * 1024 + cx * 32 + z] = density;
+
+                        // Local atomics straight into SMEM
+                        if ((child_mask & (1 << 0)) && cx < 31) atomicOr(&smem_wave_out[cy][cx + 1], 1u << z);
+                        if ((child_mask & (1 << 1)) && cx > 0)  atomicOr(&smem_wave_out[cy][cx - 1], 1u << z);
+                        if ((child_mask & (1 << 2)) && cy < 31) atomicOr(&smem_wave_out[cy + 1][cx], 1u << z);
+                        if ((child_mask & (1 << 3)) && cy > 0)  atomicOr(&smem_wave_out[cy - 1][cx], 1u << z);
+
+                        if ((child_mask & (1 << 4)) && z < 31)  reg_z_out[t] |= (1u << (z + 1));
+                        if ((child_mask & (1 << 5)) && z > 0)   reg_z_out[t] |= (1u << (z - 1));
+                    }
                     read_ptr++;
-
-                    out_densities[chunk_base_1d + cy * 1024 + cx * 32 + z] = density;
-
-                    // Local atomics straight into SMEM
-                    if ((child_mask & (1 << 0)) && cx < 31) atomicOr(&smem_wave_out[cy][cx + 1], 1u << z);
-                    if ((child_mask & (1 << 1)) && cx > 0)  atomicOr(&smem_wave_out[cy][cx - 1], 1u << z);
-                    if ((child_mask & (1 << 2)) && cy < 31) atomicOr(&smem_wave_out[cy + 1][cx], 1u << z);
-                    if ((child_mask & (1 << 3)) && cy > 0)  atomicOr(&smem_wave_out[cy - 1][cx], 1u << z);
-                    
-                    if ((child_mask & (1 << 4)) && z < 31)  reg_z_out[t] |= (1u << (z + 1));
-                    if ((child_mask & (1 << 5)) && z > 0)   reg_z_out[t] |= (1u << (z - 1));
                 }
             }
         }
@@ -772,7 +850,7 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
         }
         __syncthreads();
 
-        int read_ptr = smem_chunk_head + smem_warp_sums[warp_id] + my_warp_offset;
+        unsigned int read_ptr = smem_chunk_head + smem_warp_sums[warp_id] + my_warp_offset;
 
         #pragma unroll
         for (int t = 0; t < 4; ++t) {
@@ -782,19 +860,23 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
                 int cy = ty + TILE_Y[t];
                 while (w > 0) {
                     uint32_t z = __ffs(w) - 1;
-                    w &= ~(1u << z); 
-                    uint8_t child_mask = masks[read_ptr];
-                    uint8_t density    = densities[read_ptr];
+                    w &= ~(1u << z);
+
+                    // Same guard as the decoder: never read past the declared count.
+                    if (read_ptr < payload_count) {
+                        uint8_t child_mask = masks[read_ptr];
+                        uint8_t density    = densities[read_ptr];
+
+                        my_staging_densities[cy * 1024 + cx * 32 + z] = density;
+
+                        if ((child_mask & (1 << 0)) && cx < 31) atomicOr(&smem_wave_out[cy][cx + 1], 1u << z);
+                        if ((child_mask & (1 << 1)) && cx > 0)  atomicOr(&smem_wave_out[cy][cx - 1], 1u << z);
+                        if ((child_mask & (1 << 2)) && cy < 31) atomicOr(&smem_wave_out[cy + 1][cx], 1u << z);
+                        if ((child_mask & (1 << 3)) && cy > 0)  atomicOr(&smem_wave_out[cy - 1][cx], 1u << z);
+                        if ((child_mask & (1 << 4)) && z < 31)  reg_z_out[t] |= (1u << (z + 1));
+                        if ((child_mask & (1 << 5)) && z > 0)   reg_z_out[t] |= (1u << (z - 1));
+                    }
                     read_ptr++;
-
-                    my_staging_densities[cy * 1024 + cx * 32 + z] = density;
-
-                    if ((child_mask & (1 << 0)) && cx < 31) atomicOr(&smem_wave_out[cy][cx + 1], 1u << z);
-                    if ((child_mask & (1 << 1)) && cx > 0)  atomicOr(&smem_wave_out[cy][cx - 1], 1u << z);
-                    if ((child_mask & (1 << 2)) && cy < 31) atomicOr(&smem_wave_out[cy + 1][cx], 1u << z);
-                    if ((child_mask & (1 << 3)) && cy > 0)  atomicOr(&smem_wave_out[cy - 1][cx], 1u << z);
-                    if ((child_mask & (1 << 4)) && z < 31)  reg_z_out[t] |= (1u << (z + 1));
-                    if ((child_mask & (1 << 5)) && z > 0)   reg_z_out[t] |= (1u << (z - 1));
                 }
             }
         }
@@ -916,7 +998,12 @@ extern "C" __global__ void pack_transcoded_bitstream_uint4_kernel(
         uint32_t* header = (uint32_t*)out_compacted_bitstream;
         header[0] = chunkCount;
         uint32_t total_data_bytes = in_global_offsets_bytes[chunkCount];
-        header[1] = dataSectionStart + total_data_bytes; // totalSizeBytes
+        header[1] = (uint32_t)(dataSectionStart + total_data_bytes); // totalSizeBytes
+
+        // Tagged as the tile format: same header and TOC shape as the CA stream,
+        // but toc[4] means something else entirely (see voxelCodec.h).
+        header[2] = compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_UINT4_TILE);
+        header[3] = 0;
     }
 
     if (tid == 0) {

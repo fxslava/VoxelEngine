@@ -173,6 +173,8 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/rockContracts.h
     src/compute/svo/sphereContracts.h
     src/compute/svo/sphereModifier.h src/compute/svo/sphereModifier.cpp
+    src/compute/svo/heightmapContracts.h
+    src/compute/svo/heightmapModifier.h src/compute/svo/heightmapModifier.cpp
     src/compute/svo/rockModifierSystem.h src/compute/svo/rockModifierSystem.cpp
     src/compute/svo/voxelStreamer.h src/compute/svo/voxelStreamer.cpp
 )
@@ -278,6 +280,7 @@ set(TEST_SUPPORT
     tests/support/test_utils.h
     tests/support/mc_test_scene.h
     tests/support/headless_gpu.h
+    tests/support/z_fill.h
 )
 
 set(TEST_SUITES
@@ -285,6 +288,7 @@ set(TEST_SUITES
     tests/suites/test_end_to_end.cpp
     tests/suites/test_equivalence.cpp
     tests/suites/test_robustness.cpp
+    tests/suites/test_volumetric_prep.cpp
     tests/suites/test_marching_cubes.cpp
     tests/suites/test_scene_identity.cpp
     tests/suites/test_vram_budget.cpp
@@ -338,6 +342,7 @@ set(CUDA_KERNELS
     "src/kernels/voxel_encoder.cu"
     "src/kernels/rock.cu"
     "src/kernels/sphere.cu"
+    "src/kernels/heightmap.cu"
 )
 
 set(HLSL_SHADER_SOURCES

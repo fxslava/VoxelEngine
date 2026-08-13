@@ -176,7 +176,9 @@ public:
 
         VoxelBitstreamHeader* header = reinterpret_cast<VoxelBitstreamHeader*>(outBitstream.data());
         header->chunkCount = chunkCount;
-        header->totalSizeBytes = totalBytes;
+        header->totalSizeBytes = static_cast<uint32_t>(totalBytes);
+        header->reserved[0] = makeVoxelStreamTag(VOXEL_FORMAT_CA);
+        header->reserved[1] = 0;
 
         VoxelChunkTOCEntry* toc = reinterpret_cast<VoxelChunkTOCEntry*>(outBitstream.data() + headerSize);
         uint8_t* dataPtr = outBitstream.data() + headerSize + tocSize;
@@ -186,7 +188,7 @@ public:
             toc[c].chunkX = c; toc[c].chunkY = 0; toc[c].chunkZ = 0;
             toc[c].dataOffset = headerSize + tocSize + currentOffsetBytes;
             toc[c].seedCount = all_seeds[c].size(); 
-            toc[c].totalElements = all_masks[c].size(); // Payload element count
+            toc[c].payloadCount = all_masks[c].size(); // Payload element count
 
             uint8_t* chunkBase = dataPtr + currentOffsetBytes;
             

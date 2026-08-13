@@ -67,12 +67,12 @@ public:
             const uint8_t* masks = chunk_data_bytes + (toc[c].seedCount * sizeof(uint16_t));
             
             // 3. Densities follow immediately after the masks
-            const uint8_t* payload_densities = masks + toc[c].totalElements;
+            const uint8_t* payload_densities = masks + toc[c].payloadCount;
             
             std::cout << "[DECODER] Chunk " << c << " -> Seeds: " << toc[c].seedCount 
-                      << ", Payloads: " << toc[c].totalElements << "\n";
+                      << ", Payloads: " << toc[c].payloadCount << "\n";
 
-            if (toc[c].totalElements == 0) {
+            if (toc[c].payloadCount == 0) {
                 std::cout << "[WARNING] Chunk " << c << " is empty (0 payloads). Skipping wave propagation.\n";
                 continue; 
             }
@@ -106,7 +106,7 @@ public:
                             int z = countr_zero(w);
                             w &= ~(1u << z);
 
-                            if (payload_idx >= toc[c].totalElements) {
+                            if (payload_idx >= toc[c].payloadCount) {
                                 throw std::runtime_error("Payload out of bounds!");
                             }
 

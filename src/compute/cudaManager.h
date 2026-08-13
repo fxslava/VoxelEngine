@@ -35,12 +35,26 @@ private:
     std::unordered_map<std::string, CUmodule> m_modules;
     std::unordered_map<uint64_t, CUfunction>  m_kernels;
 
+    /// Highest dynamic shared-memory opt-in already granted per kernel, so the
+    /// attribute is raised once rather than on every launch.
+    std::unordered_map<CUfunction, uint32_t> m_dynamicSmemOptIn;
+
     /**
      * @brief Resolves a kernel function from cache or loads the module if necessary.
      * @param id The KernelID containing the module path and kernel name.
      * @return CUfunction handle, or nullptr if resolution fails.
      */
     CUfunction resolveKernel(compute::KernelID id);
+
+    /**
+     * @brief Grants a kernel the dynamic shared memory it asked for, opting in past
+     *        the 48 KB default when necessary.
+     * @param kernel The resolved function about to be launched.
+     * @param bytes The requested dynamic shared memory size.
+     * @return true if the launch may proceed; false if the device cannot satisfy the
+     *         request, in which case the caller must not launch.
+     */
+    bool prepareDynamicSmem(CUfunction kernel, uint32_t bytes);
 
 public:
     /**
@@ -229,6 +243,65 @@ public:
         void* kernel_args[] = { (void*)&args... };
         CUDA_CHECK(cuLaunchKernel(kernel, gridX, gridY, gridZ, blockX, blockY, blockZ, 0, stream, kernel_args, nullptr));
     }
+
+    /**
+     * @brief Dispatches a raw CUDA function that needs dynamic shared memory.
+     * @tparam Args Variadic template for kernel arguments.
+     * @param kernel The loaded CUfunction.
+     * @param gridX,gridY,gridZ The dimensions of the grid in blocks.
+     * @param blockX,blockY,blockZ The dimensions of each block in threads.
+     * @param stream The execution stream.
+     * @param smem The dynamic shared memory request; sizes above 48 KB are opted into
+     *             automatically, and the launch is skipped if the device cannot serve them.
+     * @param args The arguments to pass to the kernel.
+     */
+    template<typename... Args>
+    inline void launchKernel(CUfunction kernel,
+                             uint32_t gridX, uint32_t gridY, uint32_t gridZ,
+                             uint32_t blockX, uint32_t blockY, uint32_t blockZ,
+                             CUstream stream,
+                             compute::DynamicSharedMem smem,
+                             Args... args)
+    {
+        if (!kernel || !prepareDynamicSmem(kernel, smem.bytes)) return;
+
+        void* kernel_args[] = { (void*)&args... };
+        CUDA_CHECK(cuLaunchKernel(kernel, gridX, gridY, gridZ, blockX, blockY, blockZ, smem.bytes, stream, kernel_args, nullptr));
+    }
+
+    /**
+     * @brief Dispatches a kernel that needs dynamic shared memory, by KernelID.
+     * @tparam Args Variadic template for kernel arguments.
+     * @param id The KernelID containing the module and entry point.
+     * @param gridX,gridY,gridZ The dimensions of the grid in blocks.
+     * @param blockX,blockY,blockZ The dimensions of each block in threads.
+     * @param stream The execution stream.
+     * @param smem The dynamic shared memory request; sizes above 48 KB are opted into
+     *             automatically, and the launch is skipped if the device cannot serve them.
+     * @param args The arguments to pass to the kernel.
+     */
+    template<typename... Args>
+    inline void launchKernel(compute::KernelID id,
+                             uint32_t gridX, uint32_t gridY, uint32_t gridZ,
+                             uint32_t blockX, uint32_t blockY, uint32_t blockZ,
+                             CUstream stream,
+                             compute::DynamicSharedMem smem,
+                             Args... args)
+    {
+        CUfunction kernel = resolveKernel(id);
+        if (!kernel || !prepareDynamicSmem(kernel, smem.bytes)) return;
+
+        void* kernel_args[] = { (void*)&args... };
+        CUDA_CHECK(cuLaunchKernel(kernel, gridX, gridY, gridZ, blockX, blockY, blockZ, smem.bytes, stream, kernel_args, nullptr));
+    }
+
+    /**
+     * @brief Largest dynamic shared memory a single block may request on this device.
+     * @return The opt-in ceiling in bytes, or 0 if no device is initialized.
+     * @note Callers sizing a kernel's shared memory from a runtime parameter should
+     *       check against this rather than assuming the 48 KB default limit.
+     */
+    uint32_t getMaxDynamicSmemBytes() const;
 
     /** @} */
 

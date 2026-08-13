@@ -53,6 +53,8 @@ void CudaManager::destroy() {
     }
     m_modules.clear();
     m_kernels.clear();
+    // The CUfunction handles keyed here belong to the modules just unloaded.
+    m_dynamicSmemOptIn.clear();
 
     if (asyncStream) {
         cuStreamDestroy(asyncStream);
@@ -111,6 +113,47 @@ CUfunction CudaManager::resolveKernel(compute::KernelID id) {
     LOG_INFO("Lazy-loaded and cached kernel: {}", fullPath);
 
     return kernel;
+}
+
+uint32_t CudaManager::getMaxDynamicSmemBytes() const {
+    if (currentDevice < 0) return 0;
+
+    int maxOptin = 0;
+    if (cuDeviceGetAttribute(&maxOptin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, currentDevice) != CUDA_SUCCESS) {
+        return compute::kDefaultDynamicSmemLimit;
+    }
+    return static_cast<uint32_t>(maxOptin);
+}
+
+bool CudaManager::prepareDynamicSmem(CUfunction kernel, uint32_t bytes) {
+    // Up to 48 KB the driver serves the request with no ceremony. Only past that
+    // does a kernel have to declare itself, and only once per function.
+    if (bytes <= compute::kDefaultDynamicSmemLimit) return true;
+
+    auto it = m_dynamicSmemOptIn.find(kernel);
+    if (it != m_dynamicSmemOptIn.end() && it->second >= bytes) return true;
+
+    const uint32_t maxOptin = getMaxDynamicSmemBytes();
+    if (bytes > maxOptin) {
+        // Launching anyway would either fail with a bare INVALID_VALUE or, worse,
+        // run with less memory than the kernel indexes into. Refuse instead.
+        LOG_ERROR("Kernel requested {} bytes of dynamic shared memory, device ceiling is {}. Launch skipped.",
+                  bytes, maxOptin);
+        return false;
+    }
+
+    CUresult res = cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(bytes));
+    if (res != CUDA_SUCCESS) {
+        const char* errName = nullptr;
+        cuGetErrorName(res, &errName);
+        LOG_ERROR("Failed to opt into {} bytes of dynamic shared memory (Error: {}). Launch skipped.",
+                  bytes, (errName ? errName : "Unknown"));
+        return false;
+    }
+
+    m_dynamicSmemOptIn[kernel] = bytes;
+    LOG_INFO("Dynamic shared memory opt-in granted: {} bytes (device ceiling {})", bytes, maxOptin);
+    return true;
 }
 
 

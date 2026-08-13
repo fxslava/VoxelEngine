@@ -76,9 +76,9 @@ public:
             const uint8_t* chunk_data_bytes = inBitstream.data() + toc[c].dataOffset;
             const uint16_t* seeds = reinterpret_cast<const uint16_t*>(chunk_data_bytes);
             const uint8_t* masks = chunk_data_bytes + (toc[c].seedCount * sizeof(uint16_t));
-            const uint8_t* payload_densities = masks + toc[c].totalElements;
+            const uint8_t* payload_densities = masks + toc[c].payloadCount;
 
-            if (toc[c].totalElements == 0) {
+            if (toc[c].payloadCount == 0) {
                 // Empty chunk: 256 empty masks and offsets, 0 densities
                 all_tile_masks[c].assign(256, Uint4{0, 0, 0, 0});
                 all_tile_offsets[c].assign(256, 0);
@@ -115,7 +115,7 @@ public:
                             int z = countr_zero(w);
                             w &= ~(1u << z);
 
-                            if (payload_idx >= toc[c].totalElements) {
+                            if (payload_idx >= toc[c].payloadCount) {
                                 throw std::runtime_error("Payload out of bounds during transcode!");
                             }
 
@@ -212,6 +212,8 @@ public:
         uint32_t* out_header = reinterpret_cast<uint32_t*>(outCompactedBitstream.data());
         out_header[0] = expectedChunkCount;
         out_header[1] = static_cast<uint32_t>(total_bitstream_bytes);
+        out_header[2] = makeVoxelStreamTag(VOXEL_FORMAT_UINT4_TILE);
+        out_header[3] = 0;
 
         uint8_t* toc_base = outCompactedBitstream.data() + headerSize;
         uint8_t* data_base = outCompactedBitstream.data() + dataSectionStart;

@@ -5,6 +5,7 @@
 #include "compute/cuda/voxelEncoder.h"
 #include "compute/cuda/voxelDecoder.h"
 #include "compute/cuda/voxelTranscoderToUint4.h"
+#include "support/z_fill.h"
 #include "reference/cpu_voxel_encoder.h"
 #include "reference/cpu_voxel_decoder.h"
 #include "reference/cpu_voxel_transcoder.h"
@@ -110,6 +111,158 @@ inline void generateComplexTopologyChunk(std::vector<uint8_t>& densities, std::v
 
     out_seeds.push_back(static_cast<uint16_t>(seed1));
     out_seeds.push_back(static_cast<uint16_t>(seed2));
+}
+
+// ===========================================================================
+// VOLUMETRIC TOPOLOGY GENERATORS
+//
+// The four shapes the Volume Seeds upgrade has to get right. Today's codec pays
+// two bytes for every solid voxel including the ones buried inside a body, so
+// these are precisely the chunks it handles worst -- which makes them the
+// fixtures the volumetric encoder will be measured against.
+// ===========================================================================
+
+inline int voxelIndex(int x, int y, int z) { return z + x * 32 + y * 1024; }
+
+/// Solid block spanning [lo, hi] on every axis, with density varying along Z.
+/// Its interior is deliberately NOT homogeneous, so a single per-component
+/// density cannot represent it and the encoder must fall back to shell coding.
+inline void generateGradientBlockChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
+    densities.assign(32768, 0);
+    constexpr int lo = 4, hi = 27;
+
+    for (int y = lo; y <= hi; ++y) {
+        for (int x = lo; x <= hi; ++x) {
+            for (int z = lo; z <= hi; ++z) {
+                // 100..215 across the block: always solid, never uniform.
+                densities[voxelIndex(x, y, z)] = static_cast<uint8_t>(100 + (z - lo) * 5);
+            }
+        }
+    }
+
+    out_seeds.push_back(static_cast<uint16_t>(voxelIndex(lo, lo, lo)));
+}
+
+/// Solid box with a sealed air cavity. The cavity is the case a volumetric flood
+/// must never leak into: it is enclosed, so a 6-connected fill from the
+/// surrounding solid has to stop at the inner surface.
+inline void generateHollowShellChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
+    densities.assign(32768, 0);
+    constexpr int lo = 4,  hi = 27;   // outer box
+    constexpr int clo = 10, chi = 21; // cavity
+
+    for (int y = lo; y <= hi; ++y) {
+        for (int x = lo; x <= hi; ++x) {
+            for (int z = lo; z <= hi; ++z) {
+                const bool inCavity = (x >= clo && x <= chi) &&
+                                      (y >= clo && y <= chi) &&
+                                      (z >= clo && z <= chi);
+                if (!inCavity) densities[voxelIndex(x, y, z)] = 180;
+            }
+        }
+    }
+
+    out_seeds.push_back(static_cast<uint16_t>(voxelIndex(lo, lo, lo)));
+}
+
+/// Two solid cubes at different densities, separated by air. Two interior
+/// components, so the volumetric encoder must emit two volume records rather
+/// than merging them.
+inline void generateDisjointInteriorsChunk(std::vector<uint8_t>& densities, std::vector<uint16_t>& out_seeds) {
+    densities.assign(32768, 0);
+
+    auto fillCube = [&](int lo, int hi, uint8_t d) {
+        for (int y = lo; y <= hi; ++y)
+            for (int x = lo; x <= hi; ++x)
+                for (int z = lo; z <= hi; ++z)
+                    densities[voxelIndex(x, y, z)] = d;
+    };
+
+    // Gap at x = 14..17 keeps the two bodies 6-disconnected.
+    fillCube(2, 13, 111);
+    fillCube(18, 29, 222);
+
+    out_seeds.push_back(static_cast<uint16_t>(voxelIndex(2, 2, 2)));
+    out_seeds.push_back(static_cast<uint16_t>(voxelIndex(18, 18, 18)));
+}
+
+// ===========================================================================
+// SHELL / INTERIOR CLASSIFICATION
+//
+// The CPU twin of the bitwise classifier the volumetric encoder will run: a
+// solid voxel is interior when all six of its 6-neighbours are solid, with
+// out-of-chunk counting as air. Everything else solid is shell. This is what
+// makes a flood self-limiting -- any path from an interior voxel out to air has
+// to cross a shell voxel.
+// ===========================================================================
+
+struct ChunkClassification {
+    uint32_t geometry[32][32] = {};  // [y][x], bit z
+    uint32_t interior[32][32] = {};
+    uint32_t shell[32][32]    = {};
+    uint32_t solidCount    = 0;
+    uint32_t interiorCount = 0;
+    uint32_t shellCount    = 0;
+};
+
+inline ChunkClassification classifyChunk(const std::vector<uint8_t>& densities, size_t chunkOffset = 0) {
+    ChunkClassification c;
+
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            uint32_t column = 0;
+            for (int z = 0; z < 32; ++z) {
+                if (densities[chunkOffset + voxelIndex(x, y, z)] > 0) column |= (1u << z);
+            }
+            c.geometry[y][x] = column;
+        }
+    }
+
+    auto at = [&](int y, int x) -> uint32_t {
+        return (x >= 0 && x < 32 && y >= 0 && y < 32) ? c.geometry[y][x] : 0u;
+    };
+
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            const uint32_t g = c.geometry[y][x];
+            // The shifts feed zeros in at z=0 and z=31, which is what we want:
+            // a voxel on a chunk face has an out-of-chunk neighbour, so it is shell.
+            const uint32_t interior = g & (g << 1) & (g >> 1)
+                                        & at(y, x - 1) & at(y, x + 1)
+                                        & at(y - 1, x) & at(y + 1, x);
+
+            c.interior[y][x] = interior;
+            c.shell[y][x]    = g & ~interior;
+
+            c.solidCount    += static_cast<uint32_t>(zfill::popCount(g));
+            c.interiorCount += static_cast<uint32_t>(zfill::popCount(interior));
+            c.shellCount    += static_cast<uint32_t>(zfill::popCount(g & ~interior));
+        }
+    }
+
+    return c;
+}
+
+/// Min and max density over the classified interior. A volume record carries one
+/// density for a whole component, so a component only qualifies when these agree.
+inline void interiorDensityRange(const std::vector<uint8_t>& densities,
+                                 const ChunkClassification& c,
+                                 uint8_t& outMin, uint8_t& outMax,
+                                 size_t chunkOffset = 0) {
+    outMin = 255;
+    outMax = 0;
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            uint32_t m = c.interior[y][x];
+            while (m) {
+                const int z = zfill::countrZero(m);
+                m &= ~(1u << z);
+                const uint8_t d = densities[chunkOffset + voxelIndex(x, y, z)];
+                if (d < outMin) outMin = d;
+                if (d > outMax) outMax = d;
+            }
+        }
+    }
 }
 
 // ===========================================================================

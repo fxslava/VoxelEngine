@@ -143,17 +143,6 @@ namespace editor {
                                       renderer.getRtManager(),
                                       renderer.getDevice()->getSimFenceHandle());
 
-        // After the voxel renderer has registered r_voxelSmoothMesh, and before
-        // the first frame extracts anything: the flag selects which
-        // representation is BUILT, so setting it later would waste a frame
-        // extracting the one that was not asked for.
-        if (runOptions.smoothVoxels) {
-            if (core::DebugVariable* smooth = core::DebugRegistry::get().find("r_voxelSmoothMesh")) {
-                smooth->set(true);
-                LOG_INFO("[Editor] Voxel representation: smooth mesh (--voxel-smooth).");
-            }
-        }
-
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
 
@@ -187,6 +176,7 @@ namespace editor {
             };
 
             context.queryVoxelSettings = [this]() { return voxelWorld.worldSettings(); };
+            context.queryStreamingStats = [this]() { return voxelWorld.streamingStatus(); };
         }
 
         editorUI.initialize(&context, &scene, &undoHistory,
@@ -205,6 +195,19 @@ namespace editor {
         // no way to open a good one.
         if (!runOptions.startupScene.empty() && !scene.loadFromFile(runOptions.startupScene)) {
             LOG_ERROR("[Editor] Could not open the startup scene '{}'.", runOptions.startupScene);
+        }
+
+        // AFTER the startup scene, deliberately. The render mode is authored
+        // state now, so a loaded scene carries its own -- and a command-line
+        // override that the file silently undid would be a flag that works only
+        // when you do not pass --scene. The reconciliation in the run loop picks
+        // this up and pushes it into the render manager before the first
+        // extraction, so no frame is spent building the other representation.
+        if (runOptions.smoothVoxels) {
+            core::GlobalVoxelSettings startup = core::SceneSerializer::voxelSettingsOf(scene.registry());
+            startup.renderMode = core::VoxelRenderMode::SmoothMesh;
+            core::SceneSerializer::setVoxelSettings(scene.registry(), startup);
+            LOG_INFO("[Editor] Voxel representation: smooth mesh (--voxel-smooth).");
         }
 
         // Deferred to the first frame rather than run here: the scene's meshes

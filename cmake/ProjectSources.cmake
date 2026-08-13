@@ -174,6 +174,7 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/sphereContracts.h
     src/compute/svo/sphereModifier.h src/compute/svo/sphereModifier.cpp
     src/compute/svo/rockModifierSystem.h src/compute/svo/rockModifierSystem.cpp
+    src/compute/svo/voxelStreamer.h src/compute/svo/voxelStreamer.cpp
 )
 
 set(SOURCE_COMPUTE_CUDA

@@ -26,6 +26,12 @@ namespace {
     /// internal buffer pointer would make two identical settings compare
     /// different, and the World Settings panel would show "unapplied changes"
     /// forever with Apply armed to rebuild the world on a no-op.
+    ///
+    /// renderMode is DELIBERATELY EXCLUDED. It is the one setting that applies
+    /// instantly rather than through Apply, so it is never part of the draft's
+    /// pending state. Including it would make changing the view mode read as
+    /// "the world changed underneath the draft", which re-seeds the panel and
+    /// silently discards whatever grid edit the user had half-typed.
     bool sameVoxelSettings(const core::GlobalVoxelSettings& a,
                            const core::GlobalVoxelSettings& b) {
         return a.worldMin.x == b.worldMin.x && a.worldMin.y == b.worldMin.y && a.worldMin.z == b.worldMin.z
@@ -729,27 +735,13 @@ namespace editor {
     // copy here would be a third opinion for those two to disagree with.
     // ==========================================================================
     void EditorUI::drawVoxelSettings() {
-        core::DebugVariable* smoothMesh = core::DebugRegistry::get().find("r_voxelSmoothMesh");
-        if (!smoothMesh) return;   // no voxel renderer in this build
-
+        // The representation toggle moved to the World Settings panel when it
+        // stopped being a debug console variable and became authored scene
+        // state: it is written into the .scene file, and everything else in
+        // Viewport Settings is a per-user view preference that is not. Leaving a
+        // second copy here would be two controls for one value.
         ImGui::SeparatorText("Voxels");
-
-        const bool voxelsLive = (context && context->voxelRenderer != nullptr);
-        if (!voxelsLive) {
-            ImGui::TextDisabled("No voxel world (CUDA unavailable).");
-            return;
-        }
-
-        int mode = smoothMesh->asBool() ? 1 : 0;
-
-        if (ImGui::RadioButton("Cubes", &mode, 0) ||
-            ImGui::RadioButton("Smooth mesh", &mode, 1)) {
-            smoothMesh->set(mode == 1);
-        }
-
-        ImGui::TextDisabled(mode == 1
-            ? "Marching Cubes surface, LOD-banded and VRAM-budgeted."
-            : "Discrete shell voxels, drawn indirectly per LOD.");
+        ImGui::TextDisabled("Render mode has moved to World Settings.");
     }
 
     // ==========================================================================
@@ -795,6 +787,39 @@ namespace editor {
             worldDraftSeeded = true;
         }
 
+        // --- Representation ----------------------------------------------------
+        //
+        // First, because it is the control the user reaches for most and the only
+        // one here that costs nothing to change: it reallocates no memory and
+        // rebuilds no density, so unlike the grid below it applies INSTANTLY
+        // rather than through the Apply button.
+        ImGui::SeparatorText("Representation");
+
+        int renderMode = static_cast<int>(live.renderMode);
+        if (ImGui::Combo("Render mode", &renderMode,
+                         core::kVoxelRenderModeNames,
+                         static_cast<int>(core::VoxelRenderMode::Count))) {
+            if (context->cmdApplyVoxelSettings) {
+                // Applied against `live` rather than against worldDraft: this
+                // control is not part of the draft, so a pending grid edit must
+                // not be committed as a side effect of changing the view.
+                core::GlobalVoxelSettings updated = live;
+                updated.renderMode = core::toVoxelRenderMode(static_cast<uint32_t>(renderMode));
+                context->cmdApplyVoxelSettings(updated);
+
+                // The draft tracks the change so the panel does not immediately
+                // report the mode as an unapplied difference.
+                worldDraft.renderMode = updated.renderMode;
+            }
+        }
+
+        ImGui::TextDisabled(live.renderMode == core::VoxelRenderMode::SmoothMesh
+            ? "Marching Cubes surface, LOD-banded and VRAM-budgeted.\n"
+              "Shell-cube extraction is skipped entirely."
+            : "Discrete shell voxels, drawn indirectly per LOD.\n"
+              "Marching Cubes extraction and meshing are skipped entirely.");
+
+        ImGui::Spacing();
         ImGui::SeparatorText("Grid");
 
         // Not `grid` -- that is this type's viewport grid settings, and shadowing
@@ -838,6 +863,57 @@ namespace editor {
                     voxelsZ ? spanZ / voxelsZ : 0.0f);
         ImGui::TextDisabled("Page %u^3, %u LOD cascades - fixed by the compute kernels.",
                             pageDim, compute::svo::SVO_MAX_LODS);
+
+        // --- Streaming ---------------------------------------------------------
+        //
+        // Applied instantly like the render mode, not through Apply: the
+        // streamer reads the radii on its next tick and there is nothing to
+        // reallocate. Dragging the slider and watching the resident count move
+        // is how you find the right value, and that only works live.
+        ImGui::Spacing();
+        ImGui::SeparatorText("Streaming");
+
+        core::GlobalVoxelSettings streaming = live;
+        bool streamingEdited = false;
+
+        streamingEdited |= ImGui::Checkbox("Stream by distance", &streaming.streamingEnabled);
+
+        ImGui::BeginDisabled(!streaming.streamingEnabled);
+        streamingEdited |= ImGui::SliderFloat("Radius", &streaming.streamingRadius,
+                                              core::kStreamingRadiusMin, core::kStreamingRadiusMax,
+                                              "%.0f m");
+        streamingEdited |= ImGui::SliderFloat("Evict margin", &streaming.streamingEvictMargin,
+                                              core::kStreamingEvictMarginMin, core::kStreamingEvictMarginMax,
+                                              "%.0f m");
+        ImGui::EndDisabled();
+
+        if (streamingEdited && context->cmdApplyVoxelSettings) {
+            // Against `live`, like the render mode above, so a pending grid edit
+            // is not committed as a side effect of moving a slider.
+            context->cmdApplyVoxelSettings(streaming);
+
+            worldDraft.streamingEnabled     = streaming.streamingEnabled;
+            worldDraft.streamingRadius      = streaming.streamingRadius;
+            worldDraft.streamingEvictMargin = streaming.streamingEvictMargin;
+        }
+
+        if (context->queryStreamingStats) {
+            const core::VoxelStreamingStatus status = context->queryStreamingStats();
+
+            ImGui::Spacing();
+            ImGui::Text("Resident chunks: %u  (want %u)", status.residentChunks, status.desiredChunks);
+            ImGui::Text("Pages in use:    %u / %u", status.pagesInUse, status.maxPages);
+
+            // A queue that never drains means the budget is below the rate the
+            // camera is generating work at, which is the number to look at when
+            // the world is visibly filling in behind you.
+            ImGui::Text("Queued: %u in, %u out", status.pendingLoads, status.pendingEvicts);
+
+            if (status.pagesInUse >= status.maxPages && status.maxPages > 0) {
+                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f),
+                                   "Page pool full - reduce the radius.");
+            }
+        }
 
         // --- Terrain -----------------------------------------------------------
         ImGui::Spacing();

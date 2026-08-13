@@ -3,6 +3,7 @@
 #include "compute/svo/voxelizer.h"
 #include "compute/svo/voxelRenderManager.h"
 #include "compute/svo/rockModifierSystem.h"
+#include "compute/svo/voxelStreamer.h"
 #include "core/debugVariable.h"
 #include "core/logger.h"
 #include "scene/components.h"
@@ -120,6 +121,19 @@ namespace compute {
             m_rockSystem.reset();
         }
 
+        // Keeps a window of the world resident around the camera. Depends on the
+        // modifier system rather than on the renderer, because what it needs is
+        // something that can fill a chunk -- not anything about how the result
+        // is drawn. Non-fatal: without it the world simply does not stream, and
+        // a scene that fits in the page pool never notices.
+        if (m_rockSystem) {
+            m_streamer = std::make_unique<svo::VoxelStreamer>();
+            if (!m_streamer->initialize(m_cuda, m_svoManager.get(), m_rockSystem.get())) {
+                LOG_WARN("SimulationEngine: VoxelStreamer init failed; the world will not stream");
+                m_streamer.reset();
+            }
+        }
+
         // Create the object up front so getVoxelRenderer() returns a valid pointer
         // before initializeSvoRenderer() is called — this lets us pass it into
         // renderer.initializePipelines() before the DX12 resources are actually initialized.
@@ -202,6 +216,12 @@ namespace compute {
 
         // Registry first, and without restoring: see forgetPlacements(). The
         // pools it would restore into are zeroed two lines below.
+        //
+        // The streamer goes with it. Every macro index it holds as "resident"
+        // describes a page that is about to stop existing, and a retired index
+        // still waiting out its reuse delay would be handed back into a free
+        // list the wipe has already emptied -- so it would be given out twice.
+        if (m_streamer)      m_streamer->reset();
         if (m_rockSystem)    m_rockSystem->forgetPlacements();
         if (m_svoManager)    m_svoManager->clearAll(stream);
         if (m_voxelRenderer) m_voxelRenderer->clearAll(stream);
@@ -237,6 +257,8 @@ namespace compute {
 
         // Placements are footprints of macro indices into the grid that has just
         // been replaced, and the terrain was voxelised against its dimensions.
+        // The streamer's resident set is the same kind of stale.
+        if (m_streamer)   m_streamer->reset();
         if (m_rockSystem) m_rockSystem->forgetPlacements();
         if (m_voxelizer)  m_voxelizer->invalidateTerrainSource();
 
@@ -267,6 +289,7 @@ namespace compute {
     void SimulationEngine::destroy() {
         // Before the voxeliser and the SVO: it holds a device buffer of its own
         // and borrows both of theirs.
+        if (m_streamer)      { m_streamer->destroy();      m_streamer.reset(); }
         if (m_rockSystem)    { m_rockSystem->destroy();    m_rockSystem.reset(); }
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
         if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }
@@ -315,12 +338,25 @@ namespace compute {
 
     // ── Voxel modifiers ────────────────────────────────────────────────────────
 
+    // Every edit below orders itself after the streamer first.
+    //
+    // Both write the same pages, on different streams. An edit is synchronous
+    // within its own frame, but a streaming tick issued LAST frame was never
+    // waited on by anybody and can still be running when this one dispatches --
+    // and the two interleaving inside one page is a chunk half stamped by the
+    // gizmo and half by the streamer. The fence is device-side, so it costs
+    // nothing when the streamer is idle, which is most of the time.
+    void SimulationEngine::orderEditAfterStreaming(CUstream stream) {
+        if (m_streamer) m_streamer->fenceAgainst(stream);
+    }
+
     bool SimulationEngine::applyRockModifier(uint64_t key,
                                              const core::VoxelRockComponent& rock,
                                              const core::transform& xf) {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
+        orderEditAfterStreaming(stream);
         if (!m_rockSystem->apply(key, rock, xf, stream)) return false;
 
         // The extraction pass reads these pools later in the same frame and does
@@ -337,6 +373,7 @@ namespace compute {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
+        orderEditAfterStreaming(stream);
         if (!m_rockSystem->apply(key, sphere, xf, stream)) return false;
 
         // Synchronous for the same reason applyRockModifier() is -- see there.
@@ -348,6 +385,7 @@ namespace compute {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
+        orderEditAfterStreaming(stream);
         if (!m_rockSystem->remove(key, stream)) return false;
 
         CUDA_CHECK(cuStreamSynchronize(stream));
@@ -358,6 +396,7 @@ namespace compute {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
+        orderEditAfterStreaming(stream);
         if (!m_rockSystem->clearAll(stream)) return false;
 
         CUDA_CHECK(cuStreamSynchronize(stream));

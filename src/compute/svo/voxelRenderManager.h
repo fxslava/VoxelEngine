@@ -7,6 +7,7 @@
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/renderTargetManager.h"
 #include "compute/svo/meshBuilder.h" // [NEW] For RawMeshResult
+#include "scene/sceneComponents.h"   // core::VoxelRenderMode
 #include <cuda.h>
 #include <optional>
 #include <vector>
@@ -166,14 +167,30 @@ namespace compute::render {
 
         /**
          * @brief True when the voxel surface is represented by the Marching Cubes
-         *        mesh rather than by shell cubes (r_voxelSmoothMesh).
+         *        mesh rather than by shell cubes.
          *
          * The single source of truth for the choice. The draw pass must consult
-         * this rather than keep its own copy: the flag now gates extraction, so a
+         * this rather than keep its own copy: the mode gates extraction, so a
          * pass that disagreed with it would draw a representation nothing filled
          * in, or two representations of the same surface at once.
          */
-        bool isSmoothMeshEnabled() const;
+        bool isSmoothMeshEnabled() const { return m_renderMode == core::VoxelRenderMode::SmoothMesh; }
+
+        core::VoxelRenderMode renderMode() const { return m_renderMode; }
+
+        /**
+         * @brief Switches which representation is extracted and drawn.
+         *
+         * A no-op when the mode is unchanged. When it does change, the
+         * representation being LEFT is cleared immediately rather than being
+         * left to expire: see the .cpp. Safe to call every frame, which is what
+         * lets it be driven straight from the authored scene settings.
+         *
+         * @param stream Where the clearing memsets are issued. They are ordered
+         *               against the extraction that follows on the same stream,
+         *               so no explicit fence is needed at the call site.
+         */
+        void setRenderMode(core::VoxelRenderMode mode, CUstream stream);
 
         uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[m_frameSlot][lod].index; }
 
@@ -253,8 +270,16 @@ namespace compute::render {
         void extractSmoothMesh(float camVoxX, float camVoxY, float camVoxZ,
                                const VoxelRenderExtractionConfig& config, CUstream stream);
 
+        /// Zeroes the buffers belonging to whichever representation is not
+        /// `m_renderMode`. Called on a mode change; see setRenderMode().
+        void clearInactiveRepresentation(CUstream stream);
+
         CudaManager* m_cuda = nullptr;
         svo::SvoManager* m_svo  = nullptr;
+
+        /// Cubes unless a scene says otherwise -- the same default the debug
+        /// variable this replaced carried.
+        core::VoxelRenderMode m_renderMode = core::VoxelRenderMode::Cubes;
 
         uint32_t m_maxTiles = 0;
         uint32_t m_maxShellVoxels = 0; // Capacity of the classic-cube instance buffers

@@ -60,6 +60,23 @@ namespace core {
     class MaterialManager;
     class ParticleSystemManager;
 
+    // ------------------------------------------------------------------------
+    // What the voxel streamer is currently doing, flattened for the UI.
+    //
+    // A plain struct here rather than a reference to compute::svo's own stats
+    // type, for the same reason the command hooks below are std::functions:
+    // engine_core must not include compute/ headers, and the panel that reads
+    // this must not need CUDA to compile.
+    // ------------------------------------------------------------------------
+    struct VoxelStreamingStatus {
+        uint32_t residentChunks = 0;
+        uint32_t desiredChunks  = 0;
+        uint32_t pendingLoads   = 0;
+        uint32_t pendingEvicts  = 0;
+        uint32_t pagesInUse     = 0;
+        uint32_t maxPages       = 0;
+    };
+
     struct EngineContext {
         rhi::graphicsDevice* device = nullptr;
         renderer::dx12Renderer* renderer = nullptr;
@@ -153,5 +170,9 @@ namespace core {
         /// exactly while the user has edited the panel and not yet applied it.
         /// Null when there is no voxel world.
         std::function<GlobalVoxelSettings()> queryVoxelSettings;
+
+        /// Live streaming figures for the World Settings readout. Null when
+        /// there is no voxel world or no streamer.
+        std::function<VoxelStreamingStatus()> queryStreamingStats;
     };
 }

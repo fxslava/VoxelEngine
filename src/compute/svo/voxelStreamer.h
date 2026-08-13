@@ -1,0 +1,224 @@
+/**
+ * @file voxelStreamer.h
+ * @brief Keeps a window of the voxel world resident around the camera.
+ *
+ * WHY THERE HAS TO BE ONE
+ *
+ * The page pool is finite and the world is not. At the editor's defaults the
+ * grid is 128x20x128 = 327,680 macro-chunks and the pool holds 32,768 pages, so
+ * at most a tenth of the world can have memory behind it at any moment. Before
+ * this existed nothing chose which tenth: pages were handed out in whatever
+ * order edits arrived and never came back, so a large world simply ran out and
+ * the chunks that lost the race were invisible with no indication why.
+ *
+ * This chooses. Chunks within `loadRadius` of the camera are materialised and
+ * stamped from the placement registry; chunks beyond `evictRadius` are handed
+ * back. What is resident is therefore a function of where the camera is, and
+ * the pool is sized by the radius rather than by the scene.
+ *
+ * WHAT MAKES IT NOT STUTTER
+ *
+ * Three separate things, and all three are needed -- dropping any one of them
+ * puts a hitch back into the camera:
+ *
+ *   1. THE DESIRED SET IS NOT RECOMPUTED PER FRAME. It is a function of which
+ *      macro-chunk the camera is in, so it is rebuilt only when the camera
+ *      crosses a chunk boundary. Flying down the middle of a chunk costs one
+ *      integer comparison per frame.
+ *
+ *   2. WORK IS BUDGETED PER TICK. At most `maxChunkOpsPerTick` chunks are
+ *      materialised or evicted in one update(), however far the camera moved.
+ *      A teleport across the world therefore streams in over several frames
+ *      instead of allocating 30,000 pages inside one.
+ *
+ *   3. NOTHING SYNCHRONISES. Every kernel goes on a dedicated streaming stream,
+ *      page materialisation is ordered against the allocator's zeroing memsets
+ *      with a CUDA event rather than a cuStreamSynchronize, and eviction defers
+ *      the reuse of a page index by a fixed number of ticks instead of waiting
+ *      for the GPU to confirm it is done. update() issues work and returns; it
+ *      never blocks on the device.
+ *
+ * WHAT IT DOES NOT DO
+ *
+ * It does not read the voxel codec. VoxelDecoder can reconstruct a chunk from a
+ * CA bitstream, but nothing in the engine produces one -- there is no bake step
+ * and no on-disk format -- so the only source of truth for what is in a chunk is
+ * the placement registry, and stamping from it is what loadChunks() does. Wiring
+ * the decoder in additionally needs page indirection in
+ * mega_cellular_decoder_kernel_256 (it writes to blockIdx.x * 32768, not to a
+ * page index), a fix for the XZ transpose between the codec's voxel order and
+ * the pool's, and a per-call stream. See the audit notes in that kernel.
+ */
+
+#pragma once
+
+#include "compute/cudaManager.h"
+#include "compute/svo/rockContracts.h"
+#include "compute/svo/rockModifier.h"
+#include "compute/svo/svoManager.h"
+
+#include <DirectXMath.h>
+#include <cstdint>
+#include <deque>
+#include <unordered_set>
+#include <vector>
+
+namespace compute::svo {
+
+    class RockModifierSystem;
+
+    struct VoxelStreamingConfig {
+        /// Chunks whose centre is within this many metres of the camera are
+        /// made resident.
+        float loadRadius = 512.0f;
+
+        /// ...and are evicted once they pass this. Strictly greater than
+        /// loadRadius: with one radius, a camera hovering exactly on the
+        /// boundary would load and evict the same chunk on alternate frames
+        /// forever, which is the most expensive thing a streamer can do.
+        float evictRadius = 640.0f;
+
+        /// Ceiling on chunks materialised or evicted in one update(). The
+        /// budget is what turns a teleport into a few frames of streaming
+        /// rather than one frame of stall.
+        uint32_t maxChunkOpsPerTick = 48;
+
+        /// Ticks a retired page index is held before it may be handed out
+        /// again. Must exceed the number of frames of GPU work that can be in
+        /// flight: extraction launched two frames ago still holds the index, and
+        /// reusing it early means the new chunk's zeroing memset lands inside
+        /// that read. Four is the swapchain's two slots plus margin.
+        uint32_t pageReuseDelayTicks = 4;
+
+        bool enabled = true;
+    };
+
+    /// What the last tick did. For the World Settings readout -- streaming is
+    /// invisible when it works, so there has to be some way to see it working.
+    struct VoxelStreamingStats {
+        uint32_t residentChunks = 0;
+        uint32_t desiredChunks  = 0;
+        uint32_t pendingLoads   = 0;
+        uint32_t pendingEvicts  = 0;
+        uint32_t loadedThisTick = 0;
+        uint32_t evictedThisTick = 0;
+        uint32_t retiredHeld    = 0;  ///< indices waiting out pageReuseDelayTicks
+    };
+
+    class VoxelStreamer {
+    public:
+        bool initialize(CudaManager* cuda, SvoManager* svo, RockModifierSystem* modifiers);
+        void destroy();
+
+        void setConfig(const VoxelStreamingConfig& config) { m_config = config; }
+        const VoxelStreamingConfig& config() const { return m_config; }
+
+        /**
+         * @brief One streaming tick. Call once per frame with the camera's world
+         *        position, outside the recorded frame.
+         *
+         * Never blocks on the GPU and never allocates more than the tick budget
+         * allows. Cheap enough to call unconditionally: when the camera has not
+         * changed macro-chunk and no work is queued, it returns after a handful
+         * of integer comparisons.
+         */
+        void update(const DirectX::XMFLOAT3& cameraWorldPos);
+
+        /**
+         * @brief Drops all streaming state without touching the world.
+         *
+         * For a wipe or a grid change, both of which invalidate every macro
+         * index this holds. The pages themselves are the SVO's to release --
+         * this only forgets that it was tracking them.
+         */
+        void reset();
+
+        const VoxelStreamingStats& stats() const { return m_stats; }
+
+        /**
+         * @brief Makes @p target wait until everything this streamer has queued
+         *        has finished.
+         *
+         * The edit path has to call this before it writes. Both write the same
+         * pages, and the two run on different streams: an edit is synchronous
+         * within its own frame, but a tick issued LAST frame was not waited on
+         * by anybody and can still be running when this frame's edit dispatches.
+         * The two interleaving in one page is torn density -- a chunk that is
+         * half stamped by the streamer and half by the gizmo.
+         *
+         * Device-side: it records an event and queues a wait. The CPU does not
+         * block, so this costs the edit nothing when the streamer is idle.
+         */
+        void fenceAgainst(CUstream target);
+
+    private:
+        /// Recomputes m_desired from the camera's macro-chunk. Only called when
+        /// that chunk changes; see the header comment.
+        void rebuildDesiredSet(int32_t camCx, int32_t camCy, int32_t camCz);
+
+        /// Materialises and stamps up to `budget` chunks from m_loadQueue.
+        /// Returns how many it did.
+        uint32_t loadChunks(uint32_t budget);
+
+        /// Retires up to `budget` chunks from m_evictQueue.
+        uint32_t evictChunks(uint32_t budget);
+
+        /// Hands back page indices whose hold has expired.
+        void drainRetired();
+
+        bool ensureChunkCapacity(uint32_t count);
+
+        CudaManager*        m_cuda      = nullptr;
+        SvoManager*         m_svo       = nullptr;
+        RockModifierSystem* m_modifiers = nullptr;
+
+        VoxelStreamingConfig m_config;
+        VoxelStreamingStats  m_stats;
+
+        /// The streaming stream. Separate from both the main stream (edits) and
+        /// the async stream (extraction) so a large load cannot delay either --
+        /// the whole design rests on this work being off the critical path.
+        CUstream m_stream = nullptr;
+
+        /// Records the allocator's zeroing memsets on the async stream so the
+        /// streaming stream can wait on them without the CPU waiting on anything.
+        CUevent m_pageClearEvent = nullptr;
+
+        /// Recorded on the streaming stream so other streams can order
+        /// themselves after this streamer's work. See fenceAgainst().
+        CUevent m_tickDoneEvent = nullptr;
+
+        /// Macro index -> resident. The authoritative record of what this type
+        /// has made real, as distinct from what SvoManager happens to hold: an
+        /// edit outside the radius can still materialise a page, and evicting
+        /// one this did not load would delete an edit the user just made.
+        std::unordered_set<uint32_t> m_resident;
+        std::unordered_set<uint32_t> m_desired;
+
+        std::vector<ChunkRef> m_loadQueue;
+        std::vector<ChunkRef> m_evictQueue;
+
+        /// Host and device scratch for one tick's chunk list.
+        std::vector<ChunkRef>        m_tickChunks;
+        std::vector<RockChunkParams> m_tickParams;
+        CUdeviceptr m_dChunkList = 0;
+        uint32_t    m_capacity   = 0;
+
+        struct RetiredPage {
+            uint32_t pageIndex;
+            uint64_t releaseTick;
+        };
+        std::deque<RetiredPage> m_retired;
+
+        uint64_t m_tick = 0;
+
+        /// The camera's macro-chunk last tick. INT32_MIN means "no tick yet", so
+        /// the first update() always rebuilds.
+        int32_t m_lastCamCx = INT32_MIN;
+        int32_t m_lastCamCy = INT32_MIN;
+        int32_t m_lastCamCz = INT32_MIN;
+
+        bool m_warnedPoolExhausted = false;
+    };
+
+} // namespace compute::svo

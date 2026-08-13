@@ -201,6 +201,28 @@ namespace compute::svo {
         uint32_t pagesInUse() const;
 
         /**
+         * @brief Detaches a page from the grid WITHOUT returning its index to
+         *        the free list. Returns the orphaned index, or UINT32_MAX.
+         *
+         * The eviction half of streaming, and the split is the whole point.
+         * freePage() does two things at once -- marks the cell EMPTY and makes
+         * the index reusable -- and the second is unsafe the moment anything is
+         * in flight: extraction kernels launched one or two frames ago still
+         * hold that index, and allocPage() handing it straight back means the
+         * new chunk's zeroing memset lands in the middle of them.
+         *
+         * Marking the cell EMPTY is safe immediately, because no LAUNCH ISSUED
+         * FROM NOW ON can resolve to the page. So the streamer retires here, and
+         * calls releasePageIndex() once enough frames have passed for the
+         * launches that predate the retirement to have finished.
+         */
+        uint32_t retirePage(int32_t cx, int32_t cy, int32_t cz);
+
+        /// Returns an index from retirePage() to the free list. Only call once
+        /// no in-flight work can still be reading it.
+        void releasePageIndex(uint32_t pageIndex);
+
+        /**
          * @brief Marks a macro-chunk as completely solid (underground).
          */
         void markPageSolid(int32_t cx, int32_t cy, int32_t cz) const;

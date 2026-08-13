@@ -3,6 +3,9 @@
 // the applied-state cache below stores a VoxelRockComponent and an AssetHandle
 // handle, and neither is a pointer this could hold incomplete.
 #include "assets/assetManager.h"
+// By value rather than forward-declared: streamingStatus() RETURNS a
+// core::VoxelStreamingStatus, and a return type has to be complete.
+#include "core/engineContext.h"
 #include "compute/cudaManager.h"
 #include "compute/simulationEngine.h"
 #include "compute/svo/rockModifierSystem.h" // ModifierShape, for the applied-state cache
@@ -137,6 +140,10 @@ namespace editor {
         /// The grid and terrain the world is currently running on.
         const core::GlobalVoxelSettings& worldSettings() const { return settings; }
 
+        /// Live streaming figures, flattened for the World Settings readout.
+        /// All zeroes when there is no streamer.
+        core::VoxelStreamingStatus streamingStatus() const;
+
         /**
          * @brief Reconfigures the world to `next`, rebuilding whatever the
          *        change invalidates.
@@ -198,6 +205,11 @@ namespace editor {
         /// Polls the heightmap load, imports it into CUDA and voxelises the
         /// world. A no-op in an empty world, and once terrainReady is set.
         void updateTerrain();
+
+        /// Pushes the authored streaming window into the streamer. Cheap and
+        /// idempotent: the streamer reads the radii on its next tick and there
+        /// is nothing to rebuild.
+        void applyStreamingConfig();
 
         /// Starts the async load of the heightmap the settings name. Requires
         /// the renderer half to be up -- it finishes as a DX12 texture.

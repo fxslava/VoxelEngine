@@ -193,6 +193,39 @@ namespace compute::svo {
          */
         void forgetPlacements();
 
+        /**
+         * @brief Stamps every placement reaching into @p chunks, then rebuilds
+         *        their mips, on a chunk list the CALLER has materialised and
+         *        uploaded.
+         *
+         * The reusable half of an edit, for VoxelStreamer: a chunk that flies
+         * into the streaming radius has to be filled with whatever the scene
+         * says is there, which is exactly the question this loop already
+         * answers when a neighbouring edit rebuilds a shared chunk.
+         *
+         * NEVER SYNCHRONISES, which is what makes it usable from a streaming
+         * tick. Ordering, page materialisation and the upload of @p dChunkList
+         * are all the caller's.
+         *
+         * @param dChunkList RockChunkParams[chunkCount] on the device, page
+         *                   indices already resolved.
+         * @param chunks     The same list host-side, sorted-unique by macro
+         *                   index -- it is what the overlap test reads.
+         */
+        void stampPlacementsInto(CUdeviceptr dChunkList, uint32_t chunkCount,
+                                 const std::vector<ChunkRef>& chunks, CUstream stream);
+
+        /**
+         * @brief The subset of @p candidates that at least one placement reaches
+         *        into.
+         *
+         * Lets the streamer skip materialising a page for a chunk nothing would
+         * write to. In a world built from modifiers most of space is empty, so
+         * this is the difference between a page pool sized by the streaming
+         * radius and one sized by the scene.
+         */
+        std::vector<ChunkRef> chunksCoveredByPlacements(const std::vector<ChunkRef>& candidates) const;
+
         /// The single-rock entry points the runtime debug panel uses. Kept as
         /// wrappers rather than as a second code path so the panel and the
         /// editor cannot diverge in how an edit reaches the world.
@@ -277,7 +310,7 @@ namespace compute::svo {
         void fenceAgainstPageClears(bool pagesAllocated);
 
         /// LOD0 -> LOD1 -> LOD2 box filter over an already-uploaded chunk list.
-        void regenerateMips(uint32_t chunkCount, CUstream stream);
+        void regenerateMips(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream);
 
         /**
          * @brief Restores the already-uploaded chunk list to the world's base

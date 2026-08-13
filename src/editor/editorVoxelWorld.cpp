@@ -3,6 +3,7 @@
 #include "assets/assetManager.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelRenderManager.h"
+#include "compute/svo/voxelStreamer.h"
 #include "compute/svo/voxelizer.h"
 #include "scene/camera.h"
 #include "core/engineContext.h"
@@ -56,6 +57,15 @@ namespace {
         return a.gridX == b.gridX && a.gridY == b.gridY && a.gridZ == b.gridZ
             && a.worldMin.x == b.worldMin.x && a.worldMin.y == b.worldMin.y && a.worldMin.z == b.worldMin.z
             && a.worldMax.x == b.worldMax.x && a.worldMax.y == b.worldMax.y && a.worldMax.z == b.worldMax.z;
+    }
+
+    /// True when both ask for the same streaming window. Its own comparison
+    /// because a change to it is the cheapest kind there is: the streamer picks
+    /// new radii up on its next tick, with no reallocation and no rebuild.
+    bool sameStreaming(const core::GlobalVoxelSettings& a, const core::GlobalVoxelSettings& b) {
+        return a.streamingRadius      == b.streamingRadius
+            && a.streamingEvictMargin == b.streamingEvictMargin
+            && a.streamingEnabled     == b.streamingEnabled;
     }
 
     /// True when both name the same terrain -- including "neither names any".
@@ -183,6 +193,14 @@ namespace editor {
 
         rendererReady = true;
 
+        // The render manager's buffers exist only now, so this is the earliest
+        // point the authored mode can be pushed into it. Before the first
+        // extraction, so the opening frame builds the representation the scene
+        // asked for rather than a frame of the default one.
+        if (compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer()) {
+            renderer->setRenderMode(settings.renderMode, cuda.getMainStream());
+        }
+
         // NOTHING IS LOADED HERE.
         //
         // This is where a 65 MB heightmap used to be requested unconditionally,
@@ -220,14 +238,30 @@ namespace editor {
         }
         rejectedSettings.reset();
 
-        const bool gridChanged    = !sameGrid(settings, next);
-        const bool terrainChanged = !sameTerrain(settings, next);
+        const bool gridChanged      = !sameGrid(settings, next);
+        const bool terrainChanged   = !sameTerrain(settings, next);
+        const bool modeChanged      = settings.renderMode != next.renderMode;
+        const bool streamingChanged = !sameStreaming(settings, next);
 
-        if (!gridChanged && !terrainChanged) return;
+        if (!gridChanged && !terrainChanged && !modeChanged && !streamingChanged) return;
 
         settings = next;
 
         if (!available) return;   // settings recorded; nothing to rebuild yet
+
+        // The render mode is the cheap one: it reallocates nothing and rebuilds
+        // no density, it only changes which extraction pass runs next frame. So
+        // it is applied on its own, before the two expensive branches below, and
+        // a mode switch on its own returns without touching the world.
+        if (modeChanged) {
+            if (compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer()) {
+                renderer->setRenderMode(settings.renderMode, cuda.getMainStream());
+            }
+        }
+
+        applyStreamingConfig();
+
+        if (!gridChanged && !terrainChanged) return;
 
         // Anything below reallocates or zeroes memory the GPU may still be
         // reading. Both the CUDA side and the DX12 side have to be idle first --
@@ -272,6 +306,44 @@ namespace editor {
                  settings.gridX, settings.gridY, settings.gridZ,
                  settings.worldMin.x, settings.worldMax.x,
                  terrainRequested() ? settings.heightmapUri : std::string("(none - empty world)"));
+    }
+
+    core::VoxelStreamingStatus EditorVoxelWorld::streamingStatus() const {
+        core::VoxelStreamingStatus status{};
+        if (!available) return status;
+
+        if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+            const compute::svo::VoxelStreamingStats& stats = streamer->stats();
+            status.residentChunks = stats.residentChunks;
+            status.desiredChunks  = stats.desiredChunks;
+            status.pendingLoads   = stats.pendingLoads;
+            status.pendingEvicts  = stats.pendingEvicts;
+        }
+
+        if (const compute::svo::SvoManager* svo = simEngine.getSvoManager()) {
+            status.pagesInUse = svo->pagesInUse();
+            status.maxPages   = svo->getMaxPages();
+        }
+
+        return status;
+    }
+
+    void EditorVoxelWorld::applyStreamingConfig() {
+        compute::svo::VoxelStreamer* streamer = simEngine.getStreamer();
+        if (!streamer) return;
+
+        compute::svo::VoxelStreamingConfig streaming = streamer->config();
+        streaming.loadRadius  = settings.streamingRadius;
+
+        // Stored as a MARGIN in the authored settings and as an absolute radius
+        // here, so the two can never be edited into the wrong order. A UI that
+        // exposed both as absolutes would let the user set evict < load, and the
+        // symptom is a chunk that is simultaneously wanted and unwanted --
+        // loaded and evicted on alternate ticks, forever.
+        streaming.evictRadius = settings.streamingRadius + settings.streamingEvictMargin;
+        streaming.enabled     = settings.streamingEnabled;
+
+        streamer->setConfig(streaming);
     }
 
     void EditorVoxelWorld::requestTerrainLoad() {
@@ -344,6 +416,18 @@ namespace editor {
         camera.setPosition(eye.x, eye.y, eye.z);
         camera.lookAt(focus.x, focus.y, focus.z);
         camera.setPerspective(fovY, aspect, nearZ, farZ);
+
+        // One streaming tick, from the same eye position the extraction below
+        // measures its LOD bands against. Before the extraction, so a chunk that
+        // arrives this tick is meshed on this frame rather than the next.
+        //
+        // It issues its work on its own low-priority stream and returns without
+        // touching the device, so the cost here is a few integer comparisons in
+        // the common case -- see VoxelStreamer's header for the three separate
+        // mechanisms that keep it that way.
+        if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+            streamer->update(eye);
+        }
 
         CUstream mainStream    = cuda.getMainStream();
         CUstream extractStream = cuda.getAsyncStream();

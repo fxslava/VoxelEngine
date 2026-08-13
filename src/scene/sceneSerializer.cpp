@@ -252,7 +252,11 @@ namespace core {
             { "heightmapUri",    settings.heightmapUri },
             { "heightmapWidth",  settings.heightmapWidth },
             { "heightmapHeight", settings.heightmapHeight },
-            { "terrainHeight",   settings.terrainHeightMetres }
+            { "terrainHeight",   settings.terrainHeightMetres },
+            { "renderMode",           static_cast<uint32_t>(settings.renderMode) },
+            { "streamingRadius",      settings.streamingRadius },
+            { "streamingEvictMargin", settings.streamingEvictMargin },
+            { "streamingEnabled",     settings.streamingEnabled }
         });
     }
 
@@ -276,6 +280,25 @@ namespace core {
         settings.heightmapWidth      = readUint(node, "heightmapWidth",  defaults.heightmapWidth);
         settings.heightmapHeight     = readUint(node, "heightmapHeight", defaults.heightmapHeight);
         settings.terrainHeightMetres = readFloat(node, "terrainHeight",  defaults.terrainHeightMetres);
+
+        // Through toVoxelRenderMode() rather than a raw cast: the file is
+        // user-editable text, and an out-of-range value must land on a defined
+        // mode rather than reach the extraction gate as a number that matches
+        // neither branch and builds nothing at all.
+        settings.renderMode = toVoxelRenderMode(
+            readUint(node, "renderMode", static_cast<uint32_t>(defaults.renderMode)));
+
+        // Clamped like the grid, and for the same reason: these size how much of
+        // the world the page pool is asked to hold, and a hand-edited 0 leaves
+        // the camera outrunning its own resident set with nothing on screen.
+        settings.streamingRadius = std::clamp(
+            readFloat(node, "streamingRadius", defaults.streamingRadius),
+            kStreamingRadiusMin, kStreamingRadiusMax);
+        settings.streamingEvictMargin = std::clamp(
+            readFloat(node, "streamingEvictMargin", defaults.streamingEvictMargin),
+            kStreamingEvictMarginMin, kStreamingEvictMarginMax);
+        settings.streamingEnabled = readBool(node, "streamingEnabled", defaults.streamingEnabled);
+
         return settings;
     }
 

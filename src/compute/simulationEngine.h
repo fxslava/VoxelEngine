@@ -11,7 +11,8 @@
 namespace rhi                { class graphicsDevice; }
 namespace renderer           { class renderTargetManager; }
 namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig;
-                               class RockModifierSystem; }
+                               class RockModifierSystem; class VoxelStreamer;
+                               struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
 namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent; class transform; }
 
@@ -67,6 +68,7 @@ namespace compute {
         std::unique_ptr<svo::MeshBuilder>           m_meshBuilder;
         std::unique_ptr<render::VoxelRenderManager> m_voxelRenderer;
         std::unique_ptr<svo::RockModifierSystem>    m_rockSystem;
+        std::unique_ptr<svo::VoxelStreamer>         m_streamer;
 
     public:
         // ── Lifecycle ─────────────────────────────────────────────────────────
@@ -162,6 +164,13 @@ namespace compute {
         // has already been handed.
         void waitForVoxelWorkIdle();
 
+    private:
+        /// Orders an edit on `stream` after anything the streamer has queued.
+        /// Device-side; see the .cpp for the race it closes.
+        void orderEditAfterStreaming(CUstream stream);
+
+    public:
+
         // ── Fence primitives ──────────────────────────────────────────────────
         //
         // update() uses these internally. They are public so a host that drives
@@ -206,6 +215,7 @@ namespace compute {
         svo::MeshBuilder*           getMeshBuilder()   const { return m_meshBuilder.get(); }
         render::VoxelRenderManager* getVoxelRenderer() const { return m_voxelRenderer.get(); }
         svo::RockModifierSystem*    getRockSystem()    const { return m_rockSystem.get(); }
+        svo::VoxelStreamer*         getStreamer()      const { return m_streamer.get(); }
 
         // ── Voxel modifiers ───────────────────────────────────────────────────
 

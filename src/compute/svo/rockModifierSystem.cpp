@@ -308,8 +308,8 @@ void RockModifierSystem::fenceAgainstPageClears(bool pagesAllocated) {
     CUDA_CHECK(cuStreamSynchronize(m_cuda->getAsyncStream()));
 }
 
-void RockModifierSystem::regenerateMips(uint32_t chunkCount, CUstream stream) {
-    if (chunkCount == 0) return;
+void RockModifierSystem::regenerateMips(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream) {
+    if (chunkCount == 0 || !dChunkList) return;
 
     // LOD0 (32) -> LOD1 (16). Block sizes copied from the voxeliser's bulk pass:
     // the kernel indexes a 3D thread grid and loops internally, so these are
@@ -319,7 +319,7 @@ void RockModifierSystem::regenerateMips(uint32_t chunkCount, CUstream stream) {
         chunkCount, 1, 1,
         16, 8, 8,
         stream,
-        m_dChunkList, chunkCount,
+        dChunkList, chunkCount,
         m_svo->getVoxelPool(0), m_svo->getVoxelPool(1), 16u
     );
 
@@ -328,9 +328,97 @@ void RockModifierSystem::regenerateMips(uint32_t chunkCount, CUstream stream) {
         chunkCount, 1, 1,
         8, 8, 8,
         stream,
-        m_dChunkList, chunkCount,
+        dChunkList, chunkCount,
         m_svo->getVoxelPool(1), m_svo->getVoxelPool(2), 8u
     );
+}
+
+// ===========================================================================
+// THE STAMP STEP, ON SOMEBODY ELSE'S BUFFER AND SOMEBODY ELSE'S STREAM
+//
+// Steps 3 and 4 of rebuildAndRestamp(), extracted so VoxelStreamer can reuse
+// them verbatim. It has to be the same code rather than a second copy: which
+// placements reach into a chunk list, and the fact that the mips have to follow
+// in the same launch sequence, are precisely the things a divergent copy would
+// get subtly differently -- and the symptom would be geometry that is correct
+// when you edit it and wrong when you fly back to it.
+//
+// NOTHING HERE SYNCHRONISES. That is the contract the streamer needs: it is
+// called once per streaming tick from the frame loop, and a cuStreamSynchronize
+// anywhere in it would put the whole point of the streamer -- not stalling the
+// camera -- on the wrong side of the ledger. The caller owns the ordering, and
+// owns having materialised the pages and uploaded @p dChunkList first.
+// ===========================================================================
+void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t chunkCount,
+                                             const std::vector<ChunkRef>& chunks, CUstream stream) {
+    if (!m_cuda || !m_svo || chunkCount == 0 || !dChunkList) return;
+
+    const SvoWorldConfig config = m_svo->getWorldConfig();
+    const float voxelSize = config.getVoxelSizeX();
+
+    for (const Placement& placement : m_placements) {
+        if (!overlaps(placement.chunks, chunks)) continue;
+
+        bool singular = false;
+
+        switch (placement.shape) {
+            case ModifierShape::Rock: {
+                const RockGpuParams params = makeRockGpuParams(placement.rock, placement.xf,
+                                                               voxelSize, &singular);
+                if (singular) continue;
+
+                m_cuda->launchKernel("shaders/rock.ptx|rock_apply_kernel",
+                    chunkCount, 1, 1,
+                    SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+                    stream,
+                    dChunkList, chunkCount,
+                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    config.worldMin.x, config.worldMin.y, config.worldMin.z,
+                    voxelSize,
+                    params
+                );
+                break;
+            }
+
+            case ModifierShape::Sphere: {
+                const SphereGpuParams params = makeSphereGpuParams(placement.sphere, placement.xf,
+                                                                   voxelSize, &singular);
+                if (singular) continue;
+
+                m_cuda->launchKernel("shaders/sphere.ptx|sphere_apply_kernel",
+                    chunkCount, 1, 1,
+                    SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+                    stream,
+                    dChunkList, chunkCount,
+                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    config.worldMin.x, config.worldMin.y, config.worldMin.z,
+                    voxelSize,
+                    params
+                );
+                break;
+            }
+        }
+    }
+
+    regenerateMips(dChunkList, chunkCount, stream);
+}
+
+std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
+        const std::vector<ChunkRef>& candidates) const {
+    std::vector<ChunkRef> covered;
+    for (const ChunkRef& chunk : candidates) {
+        for (const Placement& placement : m_placements) {
+            const auto it = std::lower_bound(
+                placement.chunks.begin(), placement.chunks.end(), chunk.macroIdx,
+                [](const ChunkRef& a, uint32_t idx) { return a.macroIdx < idx; });
+
+            if (it != placement.chunks.end() && it->macroIdx == chunk.macroIdx) {
+                covered.push_back(chunk);
+                break;
+            }
+        }
+    }
+    return covered;
 }
 
 bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) {
@@ -401,60 +489,11 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     // test per voxel column -- cheaper than the second upload the alternative
     // needs, and it is what lets the vacated chunks of a moving rock be cleaned
     // by the same launch that stamps its new position.
-    const SvoWorldConfig config = m_svo->getWorldConfig();
-    const float voxelSize = config.getVoxelSizeX();
-
-    for (const Placement& placement : m_placements) {
-        if (!overlaps(placement.chunks, affected)) continue;
-
-        bool singular = false;
-
-        // One launch per placement, whatever its shape. The two kernels take the
-        // same leading arguments and differ only in the params struct, because
-        // they are dispatched over the same chunk list against the same pool --
-        // and because a sphere that could not be stamped in the same pass as a
-        // rock would be a sphere that vanished whenever a rock was dragged past.
-        switch (placement.shape) {
-            case ModifierShape::Rock: {
-                const RockGpuParams params = makeRockGpuParams(placement.rock, placement.xf,
-                                                               voxelSize, &singular);
-                if (singular) continue; // registered placements are non-singular; belt and braces
-
-                m_cuda->launchKernel("shaders/rock.ptx|rock_apply_kernel",
-                    chunkCount, 1, 1,
-                    SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
-                    stream,
-                    m_dChunkList, chunkCount,
-                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
-                    config.worldMin.x, config.worldMin.y, config.worldMin.z,
-                    voxelSize,
-                    params
-                );
-                break;
-            }
-
-            case ModifierShape::Sphere: {
-                const SphereGpuParams params = makeSphereGpuParams(placement.sphere, placement.xf,
-                                                                   voxelSize, &singular);
-                if (singular) continue;
-
-                m_cuda->launchKernel("shaders/sphere.ptx|sphere_apply_kernel",
-                    chunkCount, 1, 1,
-                    SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
-                    stream,
-                    m_dChunkList, chunkCount,
-                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
-                    config.worldMin.x, config.worldMin.y, config.worldMin.z,
-                    voxelSize,
-                    params
-                );
-                break;
-            }
-        }
-    }
-
-    // --- 4. Bring LOD1 and LOD2 back in step -------------------------------
-    regenerateMips(chunkCount, stream);
+    // One launch per placement, whatever its shape, followed by the mips. The
+    // same call the streamer makes when a chunk flies into range -- see
+    // stampPlacementsInto(), and see its header comment for why this must not
+    // become two copies of the same loop.
+    stampPlacementsInto(m_dChunkList, chunkCount, affected, stream);
 
     // --- 5. Give back the chunks this edit emptied -------------------------
     releaseEmptiedChunks(affected, stream);

@@ -178,6 +178,43 @@ namespace compute::svo {
         return true;
     }
 
+    uint32_t SvoManager::retirePage(int32_t cx, int32_t cy, int32_t cz) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+
+        const uint64_t key = encodeKey(cx, cy, cz);
+        auto it = m_pages.find(key);
+        if (it == m_pages.end()) return UINT32_MAX;
+
+        const uint32_t pageIndex = it->second.pageIndex;
+        m_pages.erase(it);
+
+        // Note what is NOT here: m_freePages.push_back(). The index is orphaned
+        // on purpose -- the caller holds it until nothing in flight can still be
+        // reading it, then hands it back through releasePageIndex().
+        if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
+            const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
+            ++m_tableVersion;
+
+            if (m_updateQueue.size() < m_maxUpdates) {
+                m_updateQueue.push_back({ macroIdx, SVO_PAGE_EMPTY });
+            }
+        }
+
+        return pageIndex;
+    }
+
+    void SvoManager::releasePageIndex(uint32_t pageIndex) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+
+        // A clearAll() between the retire and the release rewinds the allocator,
+        // and an index handed back into a free list that has already been
+        // emptied would be given out twice.
+        if (pageIndex >= m_nextFreePageIndex) return;
+
+        m_freePages.push_back(pageIndex);
+    }
+
     uint32_t SvoManager::pagesInUse() const {
         std::lock_guard<std::mutex> lk(m_mutex);
         return m_nextFreePageIndex - static_cast<uint32_t>(m_freePages.size());

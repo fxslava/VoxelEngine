@@ -9,17 +9,72 @@
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/debug/dumpIntermediateBuffers.h"
 
-// Which of the two voxel surface representations the frame is built from. It
-// lives here rather than next to the draw call because it now decides what gets
-// EXTRACTED, not just what gets drawn -- see extractRenderData() for why the two
-// pipelines can no longer be allowed to run side by side.
-static core::DebugVariable g_renderSmoothMesh("r_voxelSmoothMesh", false,
-    "Render the voxel surface as a Marching Cubes mesh instead of shell cubes");
-
 namespace compute::render {
 
-    bool VoxelRenderManager::isSmoothMeshEnabled() const {
-        return g_renderSmoothMesh.asBool();
+    // =======================================================================
+    // RENDER MODE
+    //
+    // Which of the two surface representations the frame is built from. It
+    // decides what gets EXTRACTED, not merely what gets drawn -- see
+    // extractRenderData() for why the two pipelines cannot be allowed to run
+    // side by side.
+    //
+    // Held as a member fed from the authored scene settings, rather than as the
+    // debug console variable it used to be. The console variable was fine while
+    // this was a diagnostic; it stopped being fine once the choice became
+    // something a scene carries, because the settings and the variable were then
+    // two sources of truth for one decision and nothing reconciled them.
+    // =======================================================================
+    void VoxelRenderManager::setRenderMode(core::VoxelRenderMode mode, CUstream stream) {
+        if (mode == m_renderMode) return;
+
+        LOG_INFO("[VoxelRenderManager] Voxel render mode: {} -> {}",
+                 core::kVoxelRenderModeNames[static_cast<uint32_t>(m_renderMode)],
+                 core::kVoxelRenderModeNames[static_cast<uint32_t>(mode)]);
+
+        m_renderMode = mode;
+
+        // The representation just switched away from is cleared NOW rather than
+        // left to expire on its own.
+        //
+        // It would expire: extractRenderData() zeroes the shell counters every
+        // frame whether or not it extracts into them, and extractSmoothMesh()
+        // resets the mesh counts before its own early-out. But "would expire"
+        // depends on extraction continuing to run, and on it running for both
+        // frame slots before either is drawn again -- two conditions that hold
+        // today and neither of which the mode switch itself guarantees. A user
+        // toggling a combo box and seeing one frame of the old representation
+        // would be reported as ghost geometry, and they would be right.
+        clearInactiveRepresentation(stream);
+    }
+
+    void VoxelRenderManager::clearInactiveRepresentation(CUstream stream) {
+        const bool smooth = isSmoothMeshEnabled();
+
+        if (smooth) {
+            // Leaving Cubes: zero the shell instance counts in EVERY frame slot,
+            // not just the current one. Extraction only ever resets the slot it
+            // is about to write, on the assumption that the other is mid-flight
+            // and gets its turn next frame -- an assumption a mode switch is
+            // exactly the event that breaks.
+            for (uint32_t s = 0; s < kFrameSlots; ++s) {
+                for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                    if (!m_dShellIndirectArgs[s][lod]) continue;
+                    CUDA_CHECK(cuMemsetD32Async(
+                        m_dShellIndirectArgs[s][lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount),
+                        0, 1, stream));
+                }
+            }
+        } else {
+            // Leaving SmoothMesh. The CPU-side counts are what actually stop the
+            // draw -- the smooth path issues a direct DrawIndexedInstanced from
+            // them rather than an ExecuteIndirect, so a stale count here draws
+            // stale geometry regardless of what the buffers hold.
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                m_smoothMeshes[lod]     = {};
+                m_smoothPoolOffset[lod] = 0;
+            }
+        }
     }
 
 

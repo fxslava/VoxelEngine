@@ -38,6 +38,7 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/svoManager.h"
+#include "compute/svo/voxelStreamer.h"
 #include "compute/svo/voxelizer.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
@@ -841,4 +842,212 @@ TEST_F(EmptyVoxelWorldTest, SvoClearAllZeroesEverythingIncludingUnclaimedDensity
     dispatch(spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 6));
     EXPECT_TRUE(isSolidAt(centre.x, centre.y, centre.z))
         << "the world could not be rebuilt after being cleared";
+}
+
+// ===========================================================================
+// STREAMING
+//
+// The streamer keeps a window of the world resident around the camera, which is
+// what makes a world larger than the page pool possible at all. The property
+// that makes it safe is that the PLACEMENT REGISTRY is the source of truth and
+// the density is a cache of it: a chunk may be evicted and rebuilt any number of
+// times and must come back identical, because it is re-stamped from the same
+// placements that built it the first time.
+//
+// That round trip is what these tests are really about. Everything else --
+// budgets, hysteresis, deferred page reuse -- exists to keep it from stuttering,
+// and is checked here only where it is observable from the outside.
+// ===========================================================================
+class VoxelStreamerTest : public EmptyVoxelWorldTest {
+protected:
+    compute::svo::VoxelStreamer streamer;
+
+    void SetUp() override {
+        EmptyVoxelWorldTest::SetUp();
+        if (::testing::Test::IsSkipped()) return;
+
+        ASSERT_TRUE(streamer.initialize(cuda, &svo, &rocks));
+
+        // Radii scaled to the 256 m test world, whose macro-chunks are 32 m. The
+        // load radius takes in the chunk the camera is in plus its neighbours;
+        // the evict radius is another chunk out, which is enough hysteresis to
+        // be meaningful and small enough that the far corner is unambiguously
+        // outside it.
+        compute::svo::VoxelStreamingConfig config;
+        config.loadRadius          = 64.0f;
+        config.evictRadius         = 96.0f;
+        config.maxChunkOpsPerTick  = 64;
+        config.pageReuseDelayTicks = 1;   // ticks are driven by hand here
+        streamer.setConfig(config);
+    }
+
+    void TearDown() override {
+        streamer.destroy();
+        EmptyVoxelWorldTest::TearDown();
+    }
+
+    /// One streaming tick, then a full device wait. The wait belongs to the test
+    /// harness, not to the streamer -- the streamer deliberately never
+    /// synchronises, so reading the density it just wrote is only safe here
+    /// because this stands in for the frames that would otherwise have passed.
+    void tick(const DirectX::XMFLOAT3& cameraPos) {
+        streamer.update(cameraPos);
+        ASSERT_EQ(cuCtxSynchronize(), CUDA_SUCCESS);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// A chunk covered by a placement and near the camera becomes resident; the same
+// placement seen from far away does not.
+// ---------------------------------------------------------------------------
+TEST_F(VoxelStreamerTest, LoadsOnlyWhatIsNearTheCamera) {
+    const DirectX::XMFLOAT3 rockAt{ 40.0f, 20.0f, -60.0f };
+    dispatch(spawnRock(rockAt, /*radius*/ 8.0f, /*seed*/ 21));
+
+    // Far corner of the world, well outside evictRadius of the rock.
+    tick(DirectX::XMFLOAT3{ -120.0f, -24.0f, 120.0f });
+    EXPECT_EQ(streamer.stats().residentChunks, 0u)
+        << "chunks were made resident for a camera nowhere near them";
+
+    tick(rockAt);
+    EXPECT_GT(streamer.stats().residentChunks, 0u)
+        << "the chunk under the camera was never made resident";
+    EXPECT_GT(streamer.stats().desiredChunks, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Empty space costs nothing. A page is materialised only for chunks a placement
+// actually reaches into -- otherwise the radius, not the scene, would decide how
+// much of the pool is spent, and most of it would go on air.
+// ---------------------------------------------------------------------------
+TEST_F(VoxelStreamerTest, DoesNotMaterialisePagesForEmptySpace) {
+    // No placements at all: every chunk in range is provably air.
+    tick(DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+
+    EXPECT_EQ(streamer.stats().residentChunks, 0u);
+    EXPECT_EQ(svo.pagesInUse(), 0u) << "pages were spent on chunks no placement covers";
+}
+
+// ---------------------------------------------------------------------------
+// THE ROUND TRIP. Fly away, fly back, and the density must be exactly what it
+// was -- because it is re-stamped from the registry rather than restored from
+// anything the eviction saved.
+// ---------------------------------------------------------------------------
+TEST_F(VoxelStreamerTest, EvictedChunksComeBackIdentical) {
+    const DirectX::XMFLOAT3 rockAt{ 40.0f, 20.0f, -60.0f };
+    dispatch(spawnRock(rockAt, /*radius*/ 8.0f, /*seed*/ 33));
+
+    ASSERT_TRUE(isSolidAt(rockAt.x, rockAt.y, rockAt.z)) << "precondition: the rock is in the world";
+    const uint8_t densityBefore = densityAt(rockAt.x, rockAt.y, rockAt.z);
+
+    // Adopt the chunk into the streamer's resident set.
+    tick(rockAt);
+    ASSERT_GT(streamer.stats().residentChunks, 0u);
+
+    // Fly to the far corner. Two ticks: one to cross the boundary and issue the
+    // eviction, one for the retired page index to clear its reuse delay.
+    const DirectX::XMFLOAT3 farAway{ -120.0f, -24.0f, 120.0f };
+    tick(farAway);
+    tick(farAway);
+
+    EXPECT_EQ(streamer.stats().residentChunks, 0u) << "the distant chunk was never evicted";
+    EXPECT_FALSE(isSolidAt(rockAt.x, rockAt.y, rockAt.z))
+        << "the evicted chunk still reads as solid -- the page was not actually released";
+    EXPECT_EQ(svo.pagesInUse(), 0u) << "the evicted page was not returned to the pool";
+
+    // ...and back again.
+    tick(rockAt);
+
+    EXPECT_TRUE(isSolidAt(rockAt.x, rockAt.y, rockAt.z))
+        << "the rock did not come back: the chunk was not re-stamped from the registry";
+    EXPECT_EQ(densityAt(rockAt.x, rockAt.y, rockAt.z), densityBefore)
+        << "the rock came back DIFFERENT -- the rebuild is not reproducing the original stamp";
+}
+
+// ---------------------------------------------------------------------------
+// Hysteresis. A chunk that has drifted out of the load radius but not past the
+// evict radius stays put. Without the gap, a camera sitting on the boundary
+// loads and evicts the same chunk on alternate ticks forever.
+// ---------------------------------------------------------------------------
+TEST_F(VoxelStreamerTest, HysteresisKeepsBoundaryChunksResident) {
+    const DirectX::XMFLOAT3 rockAt{ 0.0f, 0.0f, 0.0f };
+    dispatch(spawnRock(rockAt, /*radius*/ 8.0f, /*seed*/ 44));
+
+    tick(rockAt);
+    const uint32_t resident = streamer.stats().residentChunks;
+    ASSERT_GT(resident, 0u);
+
+    // The camera position here is derived, and the derivation turns on something
+    // easy to get wrong: distances are measured from the camera's CHUNK CENTRE
+    // (the anchor), not from the camera itself. That quantisation is deliberate
+    // -- it is what keeps the desired set stable while the camera moves inside
+    // one chunk -- but it means a position picked by eye lands its anchor up to
+    // half a chunk away in each axis from where you meant.
+    //
+    // A rock at the origin straddles a chunk corner, so its footprint is the
+    // eight chunks whose centres sit at (+/-16, +/-16, +/-16). Anchoring at
+    // (48, 16, 16), which is the centre of chunk (5, 1, 4):
+    //
+    //   nearest  ( 16,  16,  16) -> 32.0 m
+    //   farthest (-16, -16, -16) -> sqrt(64^2 + 32^2 + 32^2) = 78.4 m
+    //
+    // So every chunk clears loadRadius (64 m) or sits just inside it, and all
+    // eight stay within evictRadius (96 m) -- the whole footprint is in the
+    // hysteresis band. Chunk (5,1,4) also differs from the origin's (4,1,4), so
+    // the desired set is genuinely recomputed rather than skipped by the
+    // boundary test.
+    tick(DirectX::XMFLOAT3{ 48.0f, 16.0f, 16.0f });
+
+    EXPECT_EQ(streamer.stats().residentChunks, resident)
+        << "a chunk inside the hysteresis band was evicted -- the camera will thrash on the boundary";
+
+    // ...and they are being RETAINED rather than merely still wanted. Nothing in
+    // the footprint is inside the load radius any more, so a policy with a
+    // single radius would have dropped every one of them here.
+    EXPECT_LT(streamer.stats().desiredChunks, resident)
+        << "the footprint is still within the load radius, so this did not test hysteresis at all";
+}
+
+// ---------------------------------------------------------------------------
+// The per-tick budget is a hard ceiling. It is what turns a teleport across the
+// world into several frames of streaming rather than one frame of stall, so it
+// has to hold however much work one camera move generates.
+// ---------------------------------------------------------------------------
+TEST_F(VoxelStreamerTest, RespectsThePerTickBudget) {
+    // Enough placements to generate more chunk work than one tick may serve.
+    for (int i = 0; i < 8; ++i) {
+        dispatch(spawnRock(DirectX::XMFLOAT3{ -60.0f + i * 16.0f, 0.0f, 0.0f },
+                           /*radius*/ 10.0f, /*seed*/ static_cast<uint32_t>(500 + i)));
+    }
+
+    compute::svo::VoxelStreamingConfig tight = streamer.config();
+    tight.maxChunkOpsPerTick = 2;
+    streamer.setConfig(tight);
+
+    tick(DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+
+    EXPECT_LE(streamer.stats().loadedThisTick, 2u)
+        << "the streamer served more chunks in one tick than its budget allows";
+    EXPECT_GT(streamer.stats().pendingLoads, 0u)
+        << "nothing was left queued, so the budget was not actually the limit here";
+}
+
+// ---------------------------------------------------------------------------
+// reset() forgets everything without touching the world. It is what a wipe or a
+// grid change calls, and a retired index surviving it would be handed back into
+// a free list the wipe has already emptied -- i.e. given out twice.
+// ---------------------------------------------------------------------------
+TEST_F(VoxelStreamerTest, ResetForgetsResidencyWithoutTouchingTheWorld) {
+    const DirectX::XMFLOAT3 rockAt{ 40.0f, 20.0f, -60.0f };
+    dispatch(spawnRock(rockAt, /*radius*/ 8.0f, /*seed*/ 55));
+
+    tick(rockAt);
+    ASSERT_GT(streamer.stats().residentChunks, 0u);
+
+    const uint32_t pagesBefore = svo.pagesInUse();
+    streamer.reset();
+
+    EXPECT_EQ(streamer.stats().residentChunks, 0u);
+    EXPECT_EQ(svo.pagesInUse(), pagesBefore) << "reset() freed pages -- it must only forget";
+    EXPECT_TRUE(isSolidAt(rockAt.x, rockAt.y, rockAt.z)) << "reset() destroyed density";
 }

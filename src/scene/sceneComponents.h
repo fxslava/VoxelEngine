@@ -401,6 +401,45 @@ namespace core {
     inline constexpr float kSphereBlendMax = 8.0f;
 
     // ------------------------------------------------------------------------
+    // HOW THE VOXEL SURFACE IS BUILT AND DRAWN.
+    //
+    // The two are ONE choice, not two, and that is the whole reason this is a
+    // single enum rather than a pair of bools. The mode gates EXTRACTION as well
+    // as drawing: whichever representation is off is never built, so there is
+    // nothing of it in any buffer to be drawn by mistake. Two independent flags
+    // would permit "extract cubes, draw mesh", which draws nothing, and "extract
+    // both, draw both", which z-fights along every face.
+    //
+    // The numbering is written into the .scene file. Do not renumber it; append.
+    // ------------------------------------------------------------------------
+    enum class VoxelRenderMode : uint32_t {
+        /// Discrete shell voxels, one instanced cube per surface voxel, drawn
+        /// indirectly per LOD cascade. What the raw density field actually
+        /// contains, with no interpolation -- so it is also the mode to read
+        /// when the question is "what is in the pool" rather than "how does it
+        /// look".
+        Cubes = 0,
+
+        /// Marching Cubes surface, LOD-banded and VRAM-budgeted.
+        SmoothMesh = 1,
+
+        Count
+    };
+
+    inline constexpr const char* kVoxelRenderModeNames[] = { "Cubes", "Smooth Mesh" };
+    static_assert(std::size(kVoxelRenderModeNames) == static_cast<size_t>(VoxelRenderMode::Count),
+                  "kVoxelRenderModeNames is out of step with VoxelRenderMode");
+
+    /// Clamps an authored or hand-edited index into the enum, exactly as
+    /// toTextureChannel() does and for the same reason: a .scene file is
+    /// user-editable text and a 7 has to land somewhere defined.
+    inline constexpr VoxelRenderMode toVoxelRenderMode(uint32_t index) {
+        return (index < static_cast<uint32_t>(VoxelRenderMode::Count))
+             ? static_cast<VoxelRenderMode>(index)
+             : VoxelRenderMode::Cubes;
+    }
+
+    // ------------------------------------------------------------------------
     // GLOBAL VOXEL SETTINGS -- the world every modifier above is written into.
     //
     // Scene-level rather than per-entity: there is exactly one voxel grid, and
@@ -449,6 +488,33 @@ namespace core {
         /// the space above it is headroom to build in, and stretching the
         /// terrain to fill the grid ceiling is not the same thing.
         float terrainHeightMetres = 300.0f;
+
+        /// Which surface representation is extracted and drawn. Authored rather
+        /// than a debug console variable because it is a property of how the
+        /// scene is meant to look, not of one session's diagnostics.
+        VoxelRenderMode renderMode = VoxelRenderMode::Cubes;
+
+        // --- Streaming --------------------------------------------------------
+        //
+        // How much of the world has memory behind it at once. The page pool is
+        // finite and the world is not: at the defaults the grid is 327,680
+        // macro-chunks and the pool holds 32,768 pages, so something has to
+        // choose which tenth is real. This is that choice, expressed as a
+        // distance from the camera.
+
+        /// Chunks within this many metres of the camera are made resident.
+        float streamingRadius = 512.0f;
+
+        /// Extra distance a chunk must drift before it is evicted, on top of
+        /// streamingRadius. Hysteresis, and not optional: with a single radius a
+        /// camera hovering on the boundary loads and evicts the same chunk on
+        /// alternate frames, which is the most expensive thing streaming can do.
+        float streamingEvictMargin = 128.0f;
+
+        /// False pins everything a placement covers, ignoring distance. Correct
+        /// for a scene small enough to fit in the pool, and the honest way to
+        /// take streaming out of the picture when diagnosing something else.
+        bool streamingEnabled = true;
     };
 
     // --- Authoring range for GlobalVoxelSettings -----------------------------
@@ -464,4 +530,17 @@ namespace core {
     /// Smallest world span, metres. Below this a macro-chunk is sub-millimetre
     /// and the quantised density band degenerates.
     inline constexpr float kVoxelWorldSpanMin = 1.0f;
+
+    /// Streaming radius, metres. The lower bound is roughly one macro-chunk at
+    /// the default world scale -- below it the camera outruns its own resident
+    /// set. The upper bound is past the diagonal of the default world, i.e.
+    /// "stream nothing out", which is a legitimate thing to ask for on a small
+    /// scene and is what streamingEnabled = false expresses more directly.
+    inline constexpr float kStreamingRadiusMin = 32.0f;
+    inline constexpr float kStreamingRadiusMax = 4096.0f;
+
+    /// Hysteresis band, metres. Zero is permitted and is a boundary-thrash bug
+    /// waiting to happen, so the minimum is one macro-chunk's worth.
+    inline constexpr float kStreamingEvictMarginMin = 16.0f;
+    inline constexpr float kStreamingEvictMarginMax = 2048.0f;
 }

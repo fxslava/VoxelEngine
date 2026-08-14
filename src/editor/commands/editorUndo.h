@@ -183,6 +183,48 @@ namespace editor {
          */
         void recordCreateWrapped(entt::entity node, entt::entity layer, const char* label);
 
+        /// One entry in a batch edit: the entity's stable id, and the component
+        /// on either side of the change.
+        template <typename Component>
+        struct BatchEntry {
+            uint64_t  uuid = 0;
+            Component before;
+            Component after;
+        };
+
+        /**
+         * @brief Several component-value edits, already applied, as ONE history
+         *        entry.
+         *
+         * For an edit whose unit is a SET of entities rather than one. Dragging
+         * a layer up the stack renumbers every layer it passed, and recording
+         * those separately would mean one Ctrl+Z put the dragged layer back and
+         * left the others renumbered around a gap -- a state the document was
+         * never in, reached by undoing exactly once.
+         *
+         * Entries whose before and after are identical are dropped rather than
+         * recorded, so a drag that changed nothing costs no history at all.
+         */
+        template <typename Component>
+        void recordBatchChange(const std::vector<BatchEntry<Component>>& entries,
+                               const char* label) {
+            std::vector<std::unique_ptr<IEditorCommand>> steps;
+            uint64_t primary = 0;
+
+            for (const BatchEntry<Component>& entry : entries) {
+                if (entry.uuid == 0) continue;
+                if (primary == 0) primary = entry.uuid;
+
+                steps.push_back(std::make_unique<ComponentValueCommand<Component>>(
+                    label, entry.uuid, entry.before, entry.after));
+            }
+
+            if (steps.empty()) return;
+
+            history.push(std::make_unique<CsgCompositeCommand>(label, primary, std::move(steps)),
+                         /*allowMerge*/ false);
+        }
+
         // --- interaction tracking ---------------------------------------------
 
         /// Opens a scope around a run of widgets that all edit one component of

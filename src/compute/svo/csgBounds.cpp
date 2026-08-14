@@ -93,6 +93,18 @@ Affine3x4 affineFromTransform(const core::transform& xf) {
     return out;
 }
 
+XMMATRIX affineToMatrix(const Affine3x4& affine) {
+    // linear(row, col) is stored._(col+1)(row+1) -- see affineFromTransform(),
+    // which is where that relationship is established. XMMatrixSet takes its
+    // arguments in storage order, row by row, so each row below reads DOWN a
+    // column of the affine.
+    return XMMatrixSet(
+        affine.linear(0, 0), affine.linear(1, 0), affine.linear(2, 0), 0.0f,
+        affine.linear(0, 1), affine.linear(1, 1), affine.linear(2, 1), 0.0f,
+        affine.linear(0, 2), affine.linear(1, 2), affine.linear(2, 2), 0.0f,
+        affine.translation(0), affine.translation(1), affine.translation(2), 1.0f);
+}
+
 Affine3x4 affineCompose(const Affine3x4& parent, const Affine3x4& local) {
     Affine3x4 out;
 

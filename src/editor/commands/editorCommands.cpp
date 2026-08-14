@@ -1,10 +1,27 @@
 #include "editor/commands/editorCommands.h"
 
+#include "compute/svo/csgTree.h"
 #include "core/logger.h"
 #include "scene/sceneComponents.h"
 #include "scene/sceneSerializer.h"
 
 namespace editor {
+
+    namespace {
+
+        /// The composed object-to-world of `uuid`, or identity for a root.
+        /// Identity is the right answer rather than a fallback: a root's frame IS
+        /// the world.
+        DirectX::XMMATRIX frameOf(const compute::svo::CsgTree& tree, uint64_t uuid) {
+            if (uuid == 0) return DirectX::XMMatrixIdentity();
+
+            const auto* resolved = tree.globalTransform(uuid);
+            if (!resolved || resolved->singular) return DirectX::XMMatrixIdentity();
+
+            return compute::svo::affineToMatrix(resolved->objectToWorld);
+        }
+
+    } // namespace
 
     std::unique_ptr<EntityLifetimeCommand> EntityLifetimeCommand::capture(const char* label,
                                                                           Sense sense,
@@ -192,6 +209,48 @@ namespace editor {
 
         if (command->editCount == 0) return nullptr;
 
+        // --- keep the node where it looks like it is -------------------------
+        //
+        // The tree is refreshed first because this runs at the END of the
+        // outliner's draw, after rows that may have created entities -- and a
+        // frame taken from a stale tree would re-express the transform against a
+        // parent that has since moved.
+        //
+        // Both frames are read BEFORE the slot edits are applied, which is
+        // correct for each: the node's current world needs its OLD parent, and
+        // the new parent's own global does not depend on what is in its slots.
+        if (auto* xf = world.try_get<core::transform>(nodeEntity)) {
+            scene.refreshCsgTree();
+            const compute::svo::CsgTree& tree = scene.csgTree();
+
+            const DirectX::XMMATRIX worldMatrix =
+                DirectX::XMMatrixMultiply(xf->getMatrix(), frameOf(tree, oldParent));
+
+            DirectX::XMVECTOR determinant{};
+            const DirectX::XMMATRIX newFrameInverse =
+                DirectX::XMMatrixInverse(&determinant, frameOf(tree, newParent));
+
+            DirectX::XMVECTOR scale, rotation, translation;
+
+            // A new parent with a collapsed axis has no invertible frame, so
+            // there is no honest local transform to express the pose in. The
+            // move still happens; the transform is simply left alone, which
+            // leaves the node authored where it was rather than at NaN.
+            if (DirectX::XMVectorGetX(DirectX::XMVectorAbs(determinant)) >= 1e-12f &&
+                DirectX::XMMatrixDecompose(&scale, &rotation, &translation,
+                                           DirectX::XMMatrixMultiply(worldMatrix, newFrameInverse))) {
+
+                command->rewritesTransform = true;
+                command->xfBefore = *xf;
+                command->xfAfter  = *xf;
+
+                DirectX::XMStoreFloat3(&command->xfAfter.position, translation);
+                DirectX::XMStoreFloat3(&command->xfAfter.scale, scale);
+                command->xfAfter.setRotationFromQuaternion(rotation);
+                command->xfAfter.currentMatrix = command->xfAfter.getMatrix();
+            }
+        }
+
         // Performed here rather than left to the caller, matching how the
         // history is fed elsewhere: push() takes a command whose effect has
         // already happened. Checked rather than assumed -- the alternative is a
@@ -224,6 +283,24 @@ namespace editor {
             }
 
             wroteAnything = true;
+        }
+
+        // The moved node's own transform, re-expressed in whichever frame this
+        // direction of the command puts it in.
+        if (rewritesTransform) {
+            const entt::entity entity = ctx.scene->findByUUID(movedNode);
+            if (entity != entt::null) {
+                // The cached matrices are rebuilt rather than copied, matching
+                // ComponentValueCommand<core::transform>: a restored cache that
+                // disagrees with the TRS beside it is one frame of smear in the
+                // motion vectors TAA reprojects through.
+                core::transform restored = after ? xfAfter : xfBefore;
+                restored.currentMatrix  = restored.getMatrix();
+                restored.previousMatrix = restored.currentMatrix;
+
+                ctx.scene->registry().emplace_or_replace<core::transform>(entity, restored);
+                wroteAnything = true;
+            }
         }
 
         if (wroteAnything) ctx.scene->markDirty();

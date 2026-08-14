@@ -109,6 +109,23 @@ namespace compute::svo {
     Affine3x4 affineCompose(const Affine3x4& parent, const Affine3x4& local);
 
     /**
+     * @brief Back to DirectXMath's row-vector, row-major-storage convention.
+     *
+     * The exact inverse of affineFromTransform()'s transposition, and it exists
+     * for ONE caller: the editor's gizmo, which draws and edits in world space
+     * while a CSG node's authored transform is local to its parent operator's
+     * frame. The manipulator therefore needs the composed matrix on the way in
+     * and the inverse composition on the way out.
+     *
+     * It lives here rather than in the panel because the transposition is the
+     * part that is wrong silently: written out in storage order instead, it
+     * produces a matrix that is correct for a pure translation and shears the
+     * moment anything is rotated -- which is a gizmo that tracks the shape until
+     * the first time somebody rotates an operator.
+     */
+    DirectX::XMMATRIX affineToMatrix(const Affine3x4& affine);
+
+    /**
      * @brief The inverse affine -- what a kernel consumes, and what the gizmo
      *        needs to turn a world drag back into a local transform.
      *

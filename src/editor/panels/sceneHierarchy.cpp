@@ -2,6 +2,8 @@
 
 #include "editor/thumbnailCache.h"
 
+#include <algorithm>
+
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
 #include "compute/svo/csgTree.h"
@@ -129,8 +131,7 @@ namespace editor {
 
     // Both out of line, so the unique_ptr to a forward-declared CsgTree only
     // needs the definition in this one translation unit.
-    SceneHierarchy::SceneHierarchy()
-        : csgTree(std::make_unique<compute::svo::CsgTree>()) {}
+    SceneHierarchy::SceneHierarchy() = default;
 
     SceneHierarchy::~SceneHierarchy() = default;
 
@@ -174,7 +175,9 @@ namespace editor {
         // The tree's derived state, taken once and read by every row below.
         // Rebuilding per row would let a reparent performed halfway through the
         // walk change the list ImGui is already submitting.
-        refreshCsgTree();
+        scene->refreshCsgTree();
+        csgTree = &scene->csgTree();
+
         drawCsgSection();
 
         // --- list -------------------------------------------------------------
@@ -226,6 +229,15 @@ namespace editor {
 
         drawEmptySpaceContextMenu();
 
+        // F2 renames the selection, which is what every outliner in every DCC
+        // binds it to. Tested against the WINDOW rather than globally: F2 in the
+        // viewport is not a rename, and the panel that owns the list is the one
+        // allowed to claim the key.
+        if (outlinerFocused && scene->hasSelection() && renaming == entt::null &&
+            ImGui::IsKeyPressed(ImGuiKey_F2, /*repeat*/ false)) {
+            beginRename(scene->selection());
+        }
+
         // Delete and F used to be tested right here, with their own copy of the
         // "is this window focused" gate. They are entries in EditorShortcuts'
         // table now -- Delete globally, F under the Scene scope, which covers
@@ -256,6 +268,14 @@ namespace editor {
                                       pendingReparent.slot);
             }
             pendingReparent = PendingReparent{};
+        }
+
+        // A layer reorder, which rewrites layerOrder across the whole stack.
+        // Before the create below for the same reason the reparent is: both are
+        // structural, and the create is the one that invalidates the most.
+        if (pendingReorder.layer != 0) {
+            applyLayerReorder(pendingReorder.layer, pendingReorder.insert);
+            pendingReorder = PendingReorder{};
         }
 
         // Create-and-assign, last, because it does both of the above: it adds an
@@ -539,13 +559,6 @@ namespace editor {
     // re-deriving any of that per row would be a second implementation for the
     // first to disagree with.
     // ==========================================================================
-    void SceneHierarchy::refreshCsgTree() {
-        if (!scene || !csgTree) return;
-
-        const auto settings = core::SceneSerializer::voxelSettingsOf(scene->registry());
-        csgTree->rebuild(scene->registry(), compute::svo::csgContextFromSettings(settings));
-    }
-
     bool SceneHierarchy::isCsgNode(entt::entity entity) const {
         return scene && scene->registry().all_of<core::VoxelNodeComponent>(entity);
     }
@@ -568,6 +581,141 @@ namespace editor {
     // returned while hovering, so the legality test runs every frame of the drag
     // and only a legal target is ever delivered.
     // ==========================================================================
+    // ==========================================================================
+    // REORDERING THE STACK
+    //
+    // layerOrder decides which layer composites first, and for Subtract and
+    // Intersect that is not a preference -- "caves carve rock" and "rock fills
+    // caves" are different worlds. It was authorable only as a number in the
+    // Inspector, which is an odd way to express "put this one above that one".
+    // ==========================================================================
+    void SceneHierarchy::drawLayerReorderGap(int insertIndex) {
+        // A full-width, deliberately thin strip. Thin because it sits between
+        // two rows that are themselves drop targets meaning something else, and
+        // a fat gap would steal drops aimed at the row.
+        const float width = ImGui::GetContentRegionAvail().x;
+        if (width <= 0.0f) return;
+
+        const ImVec2 cursor = ImGui::GetCursorScreenPos();
+
+        ImGui::PushID(insertIndex);
+        ImGui::InvisibleButton("##layerGap", ImVec2(width, 5.0f));
+        ImGui::PopID();
+
+        if (!ImGui::BeginDragDropTarget()) return;
+
+        // AcceptBeforeDelivery so the line can be drawn while the pointer is
+        // merely over the gap; the drop itself is taken on IsDelivery().
+        const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(
+            kCsgNodeDragDropId,
+            ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+
+        if (payload && payload->Data) {
+            uint64_t dragged = 0;
+            std::memcpy(&dragged, payload->Data, sizeof(dragged));
+
+            // ONLY A PROCEDURAL LAYER HAS A POSITION IN THE STACK. Dropping a
+            // primitive here would be asking to order something that has no
+            // order -- so the line simply does not appear, and the drag falls
+            // through to whatever else is under the pointer.
+            const compute::svo::CsgNode* node = csgTree->find(dragged);
+            const bool reorderable = node && node->isProceduralLayer;
+
+            if (reorderable) {
+                // The insertion line, drawn where the layer would land. An
+                // accent colour rather than the drop-target rectangle: a
+                // rectangle says "into this", and this is "between these".
+                ImGui::GetWindowDrawList()->AddLine(
+                    ImVec2(cursor.x, cursor.y + 2.0f),
+                    ImVec2(cursor.x + width, cursor.y + 2.0f),
+                    ImGui::GetColorU32(ImVec4(0.35f, 0.72f, 0.42f, 1.0f)), 2.5f);
+
+                if (payload->IsDelivery()) {
+                    pendingReorder = PendingReorder{ dragged, insertIndex };
+                }
+            }
+        }
+
+        ImGui::EndDragDropTarget();
+    }
+
+    void SceneHierarchy::applyLayerReorder(uint64_t layer, int insertIndex) {
+        if (!scene || layer == 0) return;
+
+        // Refreshed first. This runs at the end of the frame, after the deferred
+        // reparent above may already have restructured the registry -- and
+        // renumbering against a stack that no longer exists would write orders
+        // onto the wrong layers. The two cannot both fire from one drag, but
+        // "cannot happen today" is not a thing to leave load-bearing.
+        scene->refreshCsgTree();
+        csgTree = &scene->csgTree();
+
+        entt::registry& world = scene->registry();
+
+        // The stack as it stands, procedural layers only. Taken from the TREE
+        // rather than from a registry view, because the tree is what defines the
+        // order the compiler folds them in -- and reordering against a different
+        // sequence from the one on screen is how a drag lands somewhere the user
+        // did not aim.
+        std::vector<uint64_t> order;
+        for (const uint64_t uuid : csgTree->layerStack()) {
+            const compute::svo::CsgNode* node = csgTree->find(uuid);
+            if (node && node->isProceduralLayer) order.push_back(uuid);
+        }
+
+        const auto found = std::find(order.begin(), order.end(), layer);
+        if (found == order.end()) return;
+
+        const int from = static_cast<int>(std::distance(order.begin(), found));
+
+        // Removing before inserting shifts every later index down by one, so a
+        // drop BELOW the dragged layer's own position has to compensate. Without
+        // this, dragging a layer one place down does nothing at all -- the
+        // classic off-by-one of every list reorder.
+        int to = insertIndex;
+        if (to > from) --to;
+
+        to = std::clamp(to, 0, static_cast<int>(order.size()) - 1);
+        if (to == from) return;
+
+        order.erase(found);
+        order.insert(order.begin() + to, layer);
+
+        // --- renumber densely -------------------------------------------------
+        //
+        // 0..N-1 over the whole stack rather than picking a value between two
+        // neighbours. Fractional or gapped orders drift toward collisions after
+        // enough drags, and a collision is resolved by UUID -- which is random,
+        // so two layers would swap for no reason the user could see.
+        std::vector<EditorUndo::BatchEntry<core::ProceduralLayerComponent>> edits;
+        edits.reserve(order.size());
+
+        for (size_t i = 0; i < order.size(); ++i) {
+            const entt::entity entity = scene->findByUUID(order[i]);
+            if (entity == entt::null) continue;
+
+            auto* component = world.try_get<core::ProceduralLayerComponent>(entity);
+            if (!component) continue;
+
+            const int32_t next = static_cast<int32_t>(i);
+            if (component->layerOrder == next) continue;   // unmoved; nothing to record
+
+            EditorUndo::BatchEntry<core::ProceduralLayerComponent> edit;
+            edit.uuid   = order[i];
+            edit.before = *component;
+
+            component->layerOrder = next;
+            edit.after = *component;
+
+            edits.push_back(edit);
+        }
+
+        if (edits.empty()) return;
+
+        if (undo) undo->recordBatchChange(edits, "Reorder Layer");
+        scene->markDirty();
+    }
+
     void SceneHierarchy::csgDragSource(uint64_t uuid, const char* label) {
         if (uuid == 0) return;
 
@@ -693,11 +841,21 @@ namespace editor {
         // Showing the id order instead would put a carve layer above the thing
         // it carves as often as not, which is a picture of an expression the
         // engine is not evaluating.
+        // A gap above every procedural layer and one below the last, so every
+        // position in the stack is reachable. The substrate gets none: it is
+        // layer zero by construction and there is no position above it.
+        int layerIndex = 0;
+
         for (const uint64_t rootUuid : csgTree->layerStack()) {
-            if (const compute::svo::CsgNode* root = csgTree->find(rootUuid)) {
-                drawCsgNodeRow(*root);
-            }
+            const compute::svo::CsgNode* root = csgTree->find(rootUuid);
+            if (!root) continue;
+
+            if (root->isProceduralLayer) drawLayerReorderGap(layerIndex++);
+
+            drawCsgNodeRow(*root);
         }
+
+        if (layerIndex > 0) drawLayerReorderGap(layerIndex);
 
         ImGui::PopStyleVar(3);
 
@@ -736,9 +894,20 @@ namespace editor {
     // wait on I/O.
     // ==========================================================================
     void SceneHierarchy::drawCsgNodeIcon(const compute::svo::CsgNode& node) {
-        // Square, and matched to the row height so the text sits centred against
-        // it rather than riding above or below.
-        const float size = ImGui::GetTextLineHeight();
+        // ====================================================================
+        // SIZE
+        //
+        // Matched to the text line height, this came out at roughly thirteen
+        // pixels -- enough to say "there is a picture here" and not enough to
+        // say what of, which is the entire job.
+        //
+        // 1.6x line height lands at 22-24 px at the default font and scales with
+        // it, so the icons stay proportionate if the editor font changes rather
+        // than being pinned to a magic 24. The rows were already given extra
+        // vertical spacing when the tree got its own metrics (see
+        // drawCsgSection), so this costs no additional row height.
+        // ====================================================================
+        const float size = ImGui::GetTextLineHeight() * 1.6f;
 
         const char* uri = nullptr;
 
@@ -770,14 +939,31 @@ namespace editor {
                                ? thumbnails->request(uri, ThumbnailKind::Mesh, /*hovered*/ false)
                                : 0;
 
+        // The icon is now taller than a line of text, so the row's baseline has
+        // to be nudged down by half the difference or the label rides along the
+        // icon's top edge.
+        const float textOffset = (size - ImGui::GetTextLineHeight()) * 0.5f;
+
         if (icon) ImGui::Image(icon, ImVec2(size, size));
         else      ImGui::Dummy(ImVec2(size, size));   // reserved, so nothing reflows
 
         ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+        if (textOffset > 0.0f) {
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + textOffset);
+        }
     }
 
     void SceneHierarchy::drawCsgNodeRow(const compute::svo::CsgNode& node) {
         ImGui::PushID(static_cast<int>(entt::to_integral(node.entity)));
+
+        // The rename field replaces the whole row while it is open, exactly as
+        // it does in the flat list. Returning here skips the icon, the eye and
+        // the drag handlers, which is what stops a click aimed at the text field
+        // from starting a drag of the node it belongs to.
+        if (drawInlineRename(node.entity)) {
+            ImGui::PopID();
+            return;
+        }
 
         entt::registry& world = scene->registry();
 
@@ -1087,14 +1273,8 @@ namespace editor {
 
         scene->select(node.entity);
 
-        if (ImGui::MenuItem("Rename")) {
-            renaming = node.entity;
-
-            const std::string current = scene->displayName(node.entity);
-            const size_t length = (current.size() < sizeof(renameBuffer) - 1)
-                                ? current.size() : sizeof(renameBuffer) - 1;
-            std::memcpy(renameBuffer, current.data(), length);
-            renameBuffer[length] = '\0';
+        if (ImGui::MenuItem("Rename", "F2")) {
+            beginRename(node.entity);
         }
 
         // Duplicate and Delete live HERE now rather than in a toolbar across the
@@ -1194,45 +1374,70 @@ namespace editor {
         ImGui::EndPopup();
     }
 
+    // ==========================================================================
+    // RENAMING
+    //
+    // One field, shared by the flat list and the CSG tree. It used to be written
+    // out inside drawEntityRow(), which is why a CSG row's "Rename" menu item set
+    // `renaming` and then nothing happened: no row in that section ever looked at
+    // it. Extracting it is what makes the menu item true.
+    // ==========================================================================
+    void SceneHierarchy::beginRename(entt::entity entity) {
+        renaming = entity;
+
+        const std::string current = scene->displayName(entity);
+        const size_t length = (current.size() < sizeof(renameBuffer) - 1)
+                            ? current.size() : sizeof(renameBuffer) - 1;
+
+        std::memcpy(renameBuffer, current.data(), length);
+        renameBuffer[length] = '\0';
+    }
+
+    bool SceneHierarchy::drawInlineRename(entt::entity entity) {
+        if (renaming != entity) return false;
+
+        ImGui::SetNextItemWidth(-1.0f);
+
+        // Focus has to be requested every frame the field is open: clicking the
+        // row that spawned it steals focus back on the very next one.
+        if (!ImGui::IsAnyItemActive()) ImGui::SetKeyboardFocusHere();
+
+        const bool committed = ImGui::InputText("##rename", renameBuffer, sizeof(renameBuffer),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+
+        // Enter commits, and so does clicking away -- that is what every outliner
+        // does. Escape does not, and needs no branch here: ImGui restores the
+        // field's original text before deactivating it, so
+        // IsItemDeactivatedAfterEdit() is false on that path.
+        if (committed || ImGui::IsItemDeactivatedAfterEdit()) {
+            if (renameBuffer[0] != '\0') {
+                entt::registry& world = scene->registry();
+
+                // Captured before the write, and recorded as a finished edit
+                // rather than a tracked interaction: the field's press and
+                // release bracket the *typing*, and one rename is one entry
+                // however many keystrokes went into it.
+                const auto* existing = world.try_get<core::NameComponent>(entity);
+                const core::NameComponent before = existing ? *existing : core::NameComponent{};
+                const core::NameComponent after{ renameBuffer };
+
+                world.emplace_or_replace<core::NameComponent>(entity, after);
+                scene->markDirty();
+
+                if (undo) undo->recordChange(entity, before, after, "Rename");
+            }
+            renaming = entt::null;
+        } else if (ImGui::IsItemDeactivated()) {
+            renaming = entt::null;
+        }
+
+        return true;
+    }
+
     void SceneHierarchy::drawEntityRow(entt::entity entity) {
         ImGui::PushID(static_cast<int>(entt::to_integral(entity)));
 
-        if (renaming == entity) {
-            ImGui::SetNextItemWidth(-1.0f);
-
-            // Focus has to be requested every frame the field is open: clicking
-            // the row that spawned it steals focus back on the very next one.
-            if (!ImGui::IsAnyItemActive()) ImGui::SetKeyboardFocusHere();
-
-            const bool committed = ImGui::InputText("##rename", renameBuffer, sizeof(renameBuffer),
-                                                    ImGuiInputTextFlags_EnterReturnsTrue);
-
-            // Enter commits, and so does clicking away -- that is what every
-            // outliner does. Escape does not, and needs no branch here: ImGui
-            // restores the field's original text before deactivating it, so
-            // IsItemDeactivatedAfterEdit() is false on that path.
-            if (committed || ImGui::IsItemDeactivatedAfterEdit()) {
-                if (renameBuffer[0] != '\0') {
-                    entt::registry& world = scene->registry();
-
-                    // Captured before the write, and recorded as a finished edit
-                    // rather than a tracked interaction: the field's press and
-                    // release bracket the *typing*, and one rename is one entry
-                    // however many keystrokes went into it.
-                    const auto* existing = world.try_get<core::NameComponent>(entity);
-                    const core::NameComponent before = existing ? *existing : core::NameComponent{};
-                    const core::NameComponent after{ renameBuffer };
-
-                    world.emplace_or_replace<core::NameComponent>(entity, after);
-                    scene->markDirty();
-
-                    if (undo) undo->recordChange(entity, before, after, "Rename");
-                }
-                renaming = entt::null;
-            } else if (ImGui::IsItemDeactivated()) {
-                renaming = entt::null;
-            }
-
+        if (drawInlineRename(entity)) {
             ImGui::PopID();
             return;
         }
@@ -1278,14 +1483,8 @@ namespace editor {
 
         scene->select(entity);
 
-        if (ImGui::MenuItem("Rename")) {
-            renaming = entity;
-
-            const std::string current = scene->displayName(entity);
-            const size_t length = (current.size() < sizeof(renameBuffer) - 1)
-                                ? current.size() : sizeof(renameBuffer) - 1;
-            std::memcpy(renameBuffer, current.data(), length);
-            renameBuffer[length] = '\0';
+        if (ImGui::MenuItem("Rename", "F2")) {
+            beginRename(entity);
         }
 
         if (ImGui::MenuItem("Duplicate")) {
@@ -1375,17 +1574,55 @@ namespace editor {
 
         const entt::entity entity = scene->selection();
 
-        // Taken again rather than reused from drawOutliner(). The two windows
+        // Refreshed again rather than reused from drawOutliner(). The two windows
         // are submitted independently and in whichever order the dock layout
         // dictates, and the outliner applies a deferred reparent at the END of
         // its own draw -- so a shared snapshot would be a frame stale exactly
-        // when it had just changed. It is three linear passes over tens of
+        // when it had just changed. It is a few linear passes over tens of
         // nodes; the correctness is worth more than the microsecond.
-        refreshCsgTree();
+        scene->refreshCsgTree();
+        csgTree = &scene->csgTree();
 
-        ImGui::TextUnformatted(scene->displayName(entity).c_str());
-        ImGui::SameLine();
-        ImGui::TextDisabled("(id %u)", static_cast<uint32_t>(entt::to_entity(entity)));
+        // ====================================================================
+        // THE NAME, AT THE TOP, EDITABLE.
+        //
+        // It used to be static text, which meant renaming was reachable only by
+        // finding the row in the Outliner and opening its context menu -- from a
+        // panel whose entire job is editing the properties of the thing you have
+        // selected, and whose first line was the one property you could not
+        // touch.
+        //
+        // A live InputText over the component rather than a buffer plus a commit
+        // step: the field IS the name, and ComponentEditScope brackets the
+        // typing into one history entry the same way it brackets a slider drag.
+        // ====================================================================
+        {
+            auto& name = scene->registry().get_or_emplace<core::NameComponent>(
+                entity, core::NameComponent{ scene->displayName(entity) });
+
+            char buffer[128];
+            const size_t length = (name.name.size() < sizeof(buffer) - 1)
+                                ? name.name.size() : sizeof(buffer) - 1;
+            std::memcpy(buffer, name.name.data(), length);
+            buffer[length] = '\0';
+
+            auto edit = undo->trackComponent(entity, name, "Rename");
+
+            ImGui::SetNextItemWidth(-64.0f);
+            if (ImGui::InputText("##name", buffer, sizeof(buffer))) {
+                // An empty name is refused rather than stored: displayName()
+                // would fall back to something else and the field would appear
+                // to reject the keystroke that emptied it.
+                if (buffer[0] != '\0') {
+                    name.name = buffer;
+                    scene->markDirty();
+                }
+            }
+            edit.track();
+
+            ImGui::SameLine();
+            ImGui::TextDisabled("(id %u)", static_cast<uint32_t>(entt::to_entity(entity)));
+        }
         ImGui::Separator();
 
         drawTransformSection(entity);

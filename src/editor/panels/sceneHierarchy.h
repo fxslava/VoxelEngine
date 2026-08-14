@@ -123,6 +123,17 @@ namespace editor {
 
         void drawAddCsgMenu();
         void drawEntityRow(entt::entity entity);
+
+        /// Opens the inline rename field on `entity`, seeded with its current
+        /// name. One entry point so the two context menus cannot seed the buffer
+        /// two slightly different ways.
+        void beginRename(entt::entity entity);
+
+        /// Draws the rename field IF `entity` is the one being renamed, and
+        /// returns true when it did -- in which case the caller must not submit
+        /// its row, or a click aimed at the text field starts a drag instead.
+        /// Shared by the flat list and the CSG tree.
+        bool drawInlineRename(entt::entity entity);
         void drawContextMenu(entt::entity entity);
         void drawTransformSection(entt::entity entity);
         void drawMeshSection(entt::entity entity);
@@ -137,12 +148,6 @@ namespace editor {
         // its position in the expression is the whole of what there is to say
         // about it, and a row in two places would be a row a user can select
         // twice and reparent from one of them.
-
-        /// Re-derives the tree from the registry. Once per frame at the top of
-        /// drawOutliner(), not per row: every row below reads the same snapshot,
-        /// which is what stops a reparent mid-walk from changing the shape of a
-        /// list that is already half submitted.
-        void refreshCsgTree();
 
         /// The whole "CSG Tree" section: every root, then its subtree.
         void drawCsgSection();
@@ -172,6 +177,25 @@ namespace editor {
          * queued, so a row never changes height when its preview arrives.
          */
         void drawCsgNodeIcon(const compute::svo::CsgNode& node);
+
+        /**
+         * @brief A thin drop target BETWEEN two layer rows.
+         *
+         * The stack is an ordered list, and the gesture for reordering a list is
+         * dropping into the gaps, not onto the items -- dropping ONTO a layer
+         * already means something else here (adopt into its content slot), and
+         * one gesture cannot mean two things.
+         *
+         * @param insertIndex Position in the procedural-layer sequence the
+         *                    dragged layer would take: 0 is above the first, N
+         *                    is below the last.
+         */
+        void drawLayerReorderGap(int insertIndex);
+
+        /// Renumbers the procedural layers so `layer` sits at `insertIndex`,
+        /// as one history entry. Deferred to the end of the frame like every
+        /// other structural edit -- see `pendingReorder`.
+        void applyLayerReorder(uint64_t layer, int insertIndex);
 
         /// Makes the most recently submitted row a drag SOURCE carrying `uuid`.
         void csgDragSource(uint64_t uuid, const char* label);
@@ -276,12 +300,13 @@ namespace editor {
         // still being walked -- ImGui's row for it would then read freed storage.
         entt::entity pendingDestroy = entt::null;
 
-        // The tree's derived state, rebuilt once per frame. Owned here rather
-        // than by EditorScene because it is a view concern for now: nothing else
-        // in the editor consumes it yet, and the evaluator that will is not
-        // written. Moving it down to the scene is a one-line change when there
-        // is a second reader.
-        std::unique_ptr<compute::svo::CsgTree> csgTree;
+        // The tree's derived state, borrowed from the document. EditorScene owns
+        // it now that the Viewport reads it too -- see EditorScene::csgTree().
+        // Refreshed once per frame at the top of drawOutliner(), never per row:
+        // every row below reads the same snapshot, which is what stops a
+        // reparent performed mid-walk from changing the shape of a list ImGui is
+        // already half way through submitting.
+        const compute::svo::CsgTree* csgTree = nullptr;
 
         // A reparent asked for while the tree rows were being submitted.
         // Deferred to the end of the frame for the same reason pendingDestroy
@@ -294,6 +319,16 @@ namespace editor {
             int      slot   = 0;
         };
         PendingReparent pendingReparent;
+
+        // A layer reorder asked for while the rows were being submitted.
+        // Deferred for the reason pendingReparent is, and one more: it rewrites
+        // layerOrder on several entities at once, which changes the order the
+        // remaining rows would be drawn in.
+        struct PendingReorder {
+            uint64_t layer  = 0;
+            int      insert = 0;
+        };
+        PendingReorder pendingReorder;
 
         // ...and a create-and-assign, deferred for the same reason and one more:
         // it adds an entity to the registry, which invalidates the tree snapshot

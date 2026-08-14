@@ -19,17 +19,29 @@ namespace core {
         // ask for a preview of "a sphere" through exactly the same path the
         // Content Browser asks for a preview of a glTF.
         //
-        // Deliberately COARSE. They are displayed at about eighteen pixels, and
-        // every ring costs VRAM in a bindless slot that a real asset could have
-        // had. Sixteen segments is past the point where the silhouette stops
-        // improving at that size.
+        // ---- RESOLUTION -----------------------------------------------------
+        //
+        // These are rendered at ThumbnailCache::kResolution (256 px) and then
+        // downsampled into the row, so the tessellation has to hold up at 256,
+        // not at the icon's final size -- at 12x16 the silhouette of a sphere
+        // was visibly a polygon.
+        //
+        // 32x48 is where the outline stops reading as faceted at that render
+        // size. The cost is nothing worth counting: the whole icon set is a few
+        // thousand triangles once, at startup, against meshes that are drawn a
+        // handful of times each and then cached as images.
+        //
+        // Note this is a plain triangle mesh drawn by the viewport's PSO. No
+        // voxel grid and no mesher are involved, so scaling the shapes up buys
+        // nothing -- ThumbnailCache frames by the measured AABB, which means a
+        // shape twice the size is drawn from twice the distance and lands on
+        // exactly the same pixels.
         //
         // Every generator writes the same vertex layout the cube does -- the
-        // preview PSO is the viewport's, and the viewport's input layout is not
-        // negotiable.
+        // preview PSO is the viewport's, and its input layout is not negotiable.
         // ====================================================================
-        constexpr uint32_t kRings    = 12;
-        constexpr uint32_t kSegments = 16;
+        constexpr uint32_t kRings    = 32;
+        constexpr uint32_t kSegments = 48;
 
         renderer::vertex makeVertex(const DirectX::XMFLOAT3& position,
                                     const DirectX::XMFLOAT3& normal,
@@ -142,7 +154,10 @@ namespace core {
         /// anything.
         void appendTerrain(std::vector<renderer::vertex>& vertices,
                            std::vector<uint32_t>& indices) {
-            constexpr uint32_t kCells = 10;
+            // Denser than the shapes need, because this one is READ as a
+            // surface rather than as a silhouette: the wave has to be smooth
+            // shading, and a coarse grid facets straight through it.
+            constexpr uint32_t kCells = 32;
             const uint32_t base = static_cast<uint32_t>(vertices.size());
 
             for (uint32_t z = 0; z <= kCells; ++z) {

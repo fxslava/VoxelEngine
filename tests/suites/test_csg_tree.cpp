@@ -18,7 +18,9 @@
 
 #include "compute/svo/csgTree.h"
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 using compute::svo::Affine3x4;
 using compute::svo::CsgNode;
@@ -1022,4 +1024,322 @@ TEST(CsgTreeCoverage, HasCanvasLayerIsFalseWithoutOne) {
     world.rebuild(tree);
 
     EXPECT_FALSE(tree.hasCanvasLayer());
+}
+
+// ============================================================================
+// THE GIZMO'S ROUND TRIP
+//
+// A CSG node's core::transform is LOCAL, in its parent operator's frame. The
+// viewport manipulator draws and edits in WORLD. So the editor composes on the
+// way in and divides the parent frame back out on the way home:
+//
+//     world := local * parentFrame
+//     local := world * inverse(parentFrame)
+//
+// Everything below is that identity, because the failure it guards against is
+// silent: a gizmo sitting at the node's LOCAL offset while the GPU draws the
+// shape at its COMPOSED one looks like a small, growing misalignment rather
+// than like a convention error, and it is invisible until an operator is moved.
+// ============================================================================
+namespace {
+
+/// The composition the viewport performs, spelled out here rather than shared,
+/// so a change to the panel's arithmetic fails this test instead of silently
+/// agreeing with itself.
+XMMATRIX gizmoWorldOf(const CsgTree& tree, const core::transform& local, uint64_t parent) {
+    XMMATRIX parentFrame = XMMatrixIdentity();
+
+    if (parent != 0) {
+        const auto* resolved = tree.globalTransform(parent);
+        EXPECT_NE(resolved, nullptr);
+        if (resolved) parentFrame = compute::svo::affineToMatrix(resolved->objectToWorld);
+    }
+    return XMMatrixMultiply(local.getMatrix(), parentFrame);
+}
+
+void expectMatricesNear(const XMMATRIX& a, const XMMATRIX& b, const char* what) {
+    XMFLOAT4X4 fa, fb;
+    XMStoreFloat4x4(&fa, a);
+    XMStoreFloat4x4(&fb, b);
+
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            EXPECT_NEAR(fa.m[row][col], fb.m[row][col], 1e-4f)
+                << what << " at (" << row << ", " << col << ")";
+        }
+    }
+}
+
+} // namespace
+
+// affineToMatrix() must be the exact inverse of affineFromTransform()'s
+// transposition. Written out in storage order instead it is correct for a pure
+// translation and shears the moment anything is rotated -- so the case here
+// carries rotation on all three axes AND a non-uniform scale.
+TEST(CsgGizmoFrame, AffineToMatrixInvertsAffineFromTransform) {
+    core::transform xf;
+    xf.position = { 3.0f, -4.0f, 5.0f };
+    xf.rotation = { 0.4f, -0.9f, 1.3f };
+    xf.scale    = { 2.0f, 0.5f, 1.75f };
+
+    expectMatricesNear(compute::svo::affineToMatrix(compute::svo::affineFromTransform(xf)),
+                       xf.getMatrix(),
+                       "affineToMatrix(affineFromTransform(x)) != x");
+}
+
+// THE HEADLINE. What the gizmo draws must be what the interpreter evaluates:
+// the node's composed object-to-world, not its authored local.
+TEST(CsgGizmoFrame, GizmoWorldMatchesTheTreesComposedTransform) {
+    TreeFixture world;
+
+    const uint64_t op   = world.addOperator(VoxelBlendMode::Union);
+    const uint64_t leaf = world.addSphere(1.0f, { 1.0f, 2.0f, 3.0f });
+    world.setSlot(op, 0, leaf);
+
+    // A parent that is genuinely somewhere else, and rotated -- which is the
+    // case where "local, treated as world" stops looking like a small offset.
+    world.transformOf(op).position = { 10.0f, -5.0f, 2.0f };
+    world.transformOf(op).rotation = { 0.0f, 1.1f, 0.0f };
+    world.transformOf(op).scale    = { 2.0f, 2.0f, 2.0f };
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    const auto* resolved = tree.globalTransform(leaf);
+    ASSERT_NE(resolved, nullptr);
+
+    expectMatricesNear(gizmoWorldOf(tree, world.transformOf(leaf), tree.parentOf(leaf)),
+                       compute::svo::affineToMatrix(resolved->objectToWorld),
+                       "the gizmo is not where the interpreter evaluates the node");
+}
+
+// ...and it must NOT be the authored local, or the test above would pass on a
+// tree where the composition happened to be identity.
+TEST(CsgGizmoFrame, TheComposedWorldDiffersFromTheAuthoredLocal) {
+    TreeFixture world;
+
+    const uint64_t op   = world.addOperator(VoxelBlendMode::Union);
+    const uint64_t leaf = world.addSphere(1.0f, { 1.0f, 2.0f, 3.0f });
+    world.setSlot(op, 0, leaf);
+    world.transformOf(op).position = { 10.0f, -5.0f, 2.0f };
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    const auto* resolved = tree.globalTransform(leaf);
+    ASSERT_NE(resolved, nullptr);
+
+    // 1 + 10 = 11, and the old code showed 1.
+    EXPECT_NEAR(resolved->objectToWorld.translation(0), 11.0f, 1e-4f);
+    EXPECT_NEAR(resolved->objectToWorld.translation(1), -3.0f, 1e-4f);
+    EXPECT_NEAR(resolved->objectToWorld.translation(2),  5.0f, 1e-4f);
+}
+
+// The write-back half. Dragging the gizmo produces a world matrix; dividing the
+// parent frame out of it has to recover a local transform that composes back to
+// exactly where the drag left it.
+TEST(CsgGizmoFrame, WorldToLocalRoundTripsThroughAParentFrame) {
+    TreeFixture world;
+
+    const uint64_t op   = world.addOperator(VoxelBlendMode::Union);
+    const uint64_t leaf = world.addSphere(1.0f, { 1.0f, 2.0f, 3.0f });
+    world.setSlot(op, 0, leaf);
+
+    world.transformOf(op).position = { -7.0f, 3.0f, 11.0f };
+    world.transformOf(op).rotation = { 0.3f, 0.7f, -0.2f };
+    world.transformOf(op).scale    = { 1.5f, 1.5f, 1.5f };
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    const auto* parentResolved = tree.globalTransform(op);
+    ASSERT_NE(parentResolved, nullptr);
+    const XMMATRIX parentFrame = compute::svo::affineToMatrix(parentResolved->objectToWorld);
+
+    // Where a drag left the node, in world space.
+    core::transform dragged;
+    dragged.position = { 4.0f, 9.0f, -2.0f };
+    dragged.rotation = { -0.5f, 0.25f, 0.8f };
+    dragged.scale    = { 1.0f, 1.0f, 1.0f };
+    const XMMATRIX draggedWorld = dragged.getMatrix();
+
+    // What the panel writes back into the component.
+    XMVECTOR determinant{};
+    const XMMATRIX localMatrix =
+        XMMatrixMultiply(draggedWorld, XMMatrixInverse(&determinant, parentFrame));
+
+    XMVECTOR scale, rotation, translation;
+    ASSERT_TRUE(XMMatrixDecompose(&scale, &rotation, &translation, localMatrix));
+
+    core::transform recovered;
+    XMStoreFloat3(&recovered.position, translation);
+    XMStoreFloat3(&recovered.scale, scale);
+    recovered.setRotationFromQuaternion(rotation);
+
+    // Composing the recovered local back through the same parent must land the
+    // node exactly where the drag put it. This is what makes the manipulator
+    // stable across frames: the value written is one the next frame reads back
+    // as the same world position.
+    expectMatricesNear(XMMatrixMultiply(recovered.getMatrix(), parentFrame),
+                       draggedWorld,
+                       "a drag did not survive the world->local->world round trip");
+}
+
+// A root has no parent frame, so the round trip is the identity and the
+// manipulator behaves exactly as it did before any of this existed.
+TEST(CsgGizmoFrame, ARootNodeIsUnaffected) {
+    TreeFixture world;
+    const uint64_t leaf = world.addSphere(1.0f, { 1.0f, 2.0f, 3.0f });
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    ASSERT_EQ(tree.parentOf(leaf), 0u);
+
+    const auto* resolved = tree.globalTransform(leaf);
+    ASSERT_NE(resolved, nullptr);
+
+    expectMatricesNear(compute::svo::affineToMatrix(resolved->objectToWorld),
+                       world.transformOf(leaf).getMatrix(),
+                       "a root's composed transform is its authored one");
+}
+
+// ============================================================================
+// THE STACK ORDER THE OUTLINER DRAWS AND REORDERS AGAINST
+//
+// layerStack() is the sequence the Outliner lists and the sequence a drag
+// renumbers. Both of those are only correct if it is the same sequence the
+// COMPILER folds -- otherwise a drop lands somewhere other than where the
+// insertion line was drawn.
+// ============================================================================
+TEST(CsgLayerOrdering, TheStackIsSortedByAuthoredOrderNotById) {
+    TreeFixture world;
+
+    // Created in one order, authored in another. The fixture hands out
+    // sequential ids, so sorting by id would produce the creation order and
+    // this test would pass for the wrong reason -- hence the reversal.
+    const uint64_t last   = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}),  10);
+    const uint64_t middle = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}),   0);
+    const uint64_t first  = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}), -10);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    ASSERT_EQ(tree.layerStack().size(), 3u);
+    EXPECT_EQ(tree.layerStack()[0], first);
+    EXPECT_EQ(tree.layerStack()[1], middle);
+    EXPECT_EQ(tree.layerStack()[2], last);
+}
+
+// Ties break on the id, so two layers at the same order still fold the same way
+// every run rather than swapping when a pool is compacted.
+TEST(CsgLayerOrdering, EqualOrdersBreakOnTheStableId) {
+    TreeFixture world;
+
+    const uint64_t a = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}), 5);
+    const uint64_t b = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}), 5);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    ASSERT_EQ(tree.layerStack().size(), 2u);
+    EXPECT_LT(tree.layerStack()[0], tree.layerStack()[1]);
+    EXPECT_EQ(tree.layerStack()[0], (std::min)(a, b));
+}
+
+// The substrate is pinned to the bottom whatever the procedural layers claim,
+// so a drag can never put anything underneath the ground.
+TEST(CsgLayerOrdering, NoDropCanPutALayerBeneathTheSubstrate) {
+    TreeFixture world;
+
+    world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}), INT32_MIN);
+    const uint64_t canvas = world.addCanvas();
+
+    CsgTreeContext context;
+    context.bandMetres = 0.5f;
+    context.canvasBounds.min = { -100.0f, -100.0f, -100.0f };
+    context.canvasBounds.max = {  100.0f,  100.0f,  100.0f };
+
+    CsgTree tree;
+    tree.rebuild(world.registry, context);
+
+    ASSERT_GE(tree.layerStack().size(), 2u);
+    EXPECT_EQ(tree.layerStack().front(), canvas);
+}
+
+// ============================================================================
+// THE REORDER ARITHMETIC
+//
+// Mirrors SceneHierarchy::applyLayerReorder(). The compensation when dropping
+// BELOW the dragged item's own position is the off-by-one every list reorder
+// gets wrong once: without it, dragging an item one place down does nothing at
+// all, because removing it first has already shifted the target up by one.
+// ============================================================================
+namespace {
+
+std::vector<uint64_t> reorderedBy(std::vector<uint64_t> order, uint64_t moved, int insertIndex) {
+    const auto found = std::find(order.begin(), order.end(), moved);
+    if (found == order.end()) return order;
+
+    const int from = static_cast<int>(std::distance(order.begin(), found));
+
+    int to = insertIndex;
+    if (to > from) --to;
+    to = std::clamp(to, 0, static_cast<int>(order.size()) - 1);
+
+    if (to == from) return order;
+
+    order.erase(found);
+    order.insert(order.begin() + to, moved);
+    return order;
+}
+
+} // namespace
+
+TEST(CsgLayerReorder, DroppingOneSlotDownActuallyMoves) {
+    // The case the compensation exists for. Gap index 2 is "below B", and B is
+    // at index 1 -- so the naive answer inserts at 2 after an erase that already
+    // shifted everything down, landing B back at 1.
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 2, /*insertIndex*/ 2),
+              (std::vector<uint64_t>{ 1, 2, 3 }))
+        << "dropping into the gap it already occupies must be a no-op";
+
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 2, /*insertIndex*/ 3),
+              (std::vector<uint64_t>{ 1, 3, 2 }))
+        << "dropping below the last layer must move it to the end";
+}
+
+TEST(CsgLayerReorder, DroppingUpwardsNeedsNoCompensation) {
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 3, /*insertIndex*/ 0),
+              (std::vector<uint64_t>{ 3, 1, 2 }));
+
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 3, /*insertIndex*/ 1),
+              (std::vector<uint64_t>{ 1, 3, 2 }));
+}
+
+TEST(CsgLayerReorder, DroppingIntoItsOwnGapsChangesNothing) {
+    // Both gaps that touch the dragged layer resolve to its current position,
+    // which is what stops a stray drag from costing a history entry.
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, 2, 1), (std::vector<uint64_t>{ 1, 2, 3 }));
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, 2, 2), (std::vector<uint64_t>{ 1, 2, 3 }));
+}
+
+// Renumbering is dense, 0..N-1, rather than picking a value between two
+// neighbours: gapped or fractional orders drift toward collisions, and a
+// collision is resolved by UUID -- which is random, so two layers would swap for
+// no reason the user could see.
+TEST(CsgLayerReorder, DenseRenumberingSurvivesRepeatedDrags) {
+    std::vector<uint64_t> order{ 10, 20, 30, 40 };
+
+    order = reorderedBy(order, 40, 0);   // 40 10 20 30
+    order = reorderedBy(order, 10, 4);   // 40 20 30 10
+    order = reorderedBy(order, 30, 1);   // 40 30 20 10
+
+    EXPECT_EQ(order, (std::vector<uint64_t>{ 40, 30, 20, 10 }));
+
+    // Dense: every position is occupied exactly once, so the next drag has an
+    // unambiguous index for every gap.
+    std::vector<uint64_t> sorted = order;
+    std::sort(sorted.begin(), sorted.end());
+    EXPECT_EQ(sorted, (std::vector<uint64_t>{ 10, 20, 30, 40 }));
 }

@@ -267,6 +267,30 @@ namespace editor {
         uint64_t movedNode = 0;
         SlotEdit edits[2];
         int editCount = 0;
+
+        // ====================================================================
+        // THE MOVED NODE'S OWN TRANSFORM, REWRITTEN TO PRESERVE ITS WORLD POSE.
+        //
+        // A CSG node's core::transform is LOCAL, in its parent operator's frame.
+        // So dropping a node into an operator that sits ten metres away, without
+        // touching its transform, teleports the geometry ten metres -- the
+        // authored numbers did not change, but the frame they are relative to
+        // did. What the user did was file a shape under a different parent; what
+        // they saw was it fly across the level.
+        //
+        // The local transform is therefore re-expressed in the new frame:
+        //
+        //     world    := local * oldParentFrame
+        //     newLocal := world * inverse(newParentFrame)
+        //
+        // Recorded as part of THIS command rather than as a separate history
+        // entry, because it is not a separate edit: undoing the move has to put
+        // the transform back in the same breath, or the node returns to its old
+        // parent carrying coordinates meant for the new one.
+        // ====================================================================
+        bool rewritesTransform = false;
+        core::transform xfBefore;
+        core::transform xfAfter;
     };
 
     // ==========================================================================

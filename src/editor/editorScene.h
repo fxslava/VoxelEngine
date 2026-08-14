@@ -4,9 +4,17 @@
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace core { class AssetManager; class MaterialLibrary; }
+
+namespace compute::svo {
+    // Held by pointer rather than by value: csgTree.h reaches svoManager.h and
+    // therefore <cuda.h>, and this header is included by every panel. The
+    // definition stays in one .cpp.
+    class CsgTree;
+}
 
 namespace editor {
 
@@ -31,7 +39,37 @@ namespace editor {
     // ==========================================================================
     class EditorScene {
     public:
+        EditorScene();
+
+        /// Out of line because `csgTreeState` is a unique_ptr to a
+        /// forward-declared type: the implicit destructor would need the
+        /// definition here, which is exactly what holding it by pointer avoids.
+        ~EditorScene();
+
+        EditorScene(const EditorScene&) = delete;
+        EditorScene& operator=(const EditorScene&) = delete;
+
         void initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary);
+
+        // --- the CSG tree -----------------------------------------------------
+        //
+        // WHY THIS LIVES ON THE DOCUMENT AND NOT ON A PANEL. It used to belong to
+        // SceneHierarchy, as a view concern, with a note that moving it down was
+        // a one-line change once there was a second reader. There is one now: the
+        // VIEWPORT needs it, because a CSG node's core::transform is LOCAL, in its
+        // parent operator's frame, and the gizmo has to draw and write WORLD.
+        //
+        // Two panels deriving it independently would be two snapshots taken at
+        // different points in the frame, and the failure mode is a gizmo that
+        // tracks the shape everywhere except on the frame something moved.
+
+        /// Re-derives the tree from the registry. Cheap -- a few linear passes
+        /// over tens of nodes -- so it runs unconditionally near the top of the
+        /// frame rather than behind a dirty flag.
+        void refreshCsgTree();
+
+        /// The tree as of the last refreshCsgTree(). Never null.
+        const compute::svo::CsgTree& csgTree() const { return *csgTreeState; }
 
         entt::registry& registry() { return world; }
         const entt::registry& registry() const { return world; }
@@ -267,6 +305,10 @@ namespace editor {
         core::MaterialLibrary* materials = nullptr;
 
         entt::entity selected = entt::null;
+
+        /// See refreshCsgTree(). Owned here so the Outliner and the Viewport read
+        /// the same snapshot.
+        std::unique_ptr<compute::svo::CsgTree> csgTreeState;
 
         /// Installed by EditorApp; see setPreSaveHook(). Null in any host that
         /// has no out-of-registry state to fold in, which is every host but the

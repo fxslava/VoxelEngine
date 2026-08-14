@@ -1,6 +1,7 @@
 ﻿#include "editor/panels/viewportPanel.h"
 
 #include "editor/commands/editorUndo.h"
+#include "compute/svo/csgTree.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
@@ -13,6 +14,53 @@
 using namespace DirectX;
 
 namespace editor {
+
+    namespace {
+
+        // ====================================================================
+        // THE CSG FRAME
+        //
+        // On an entity carrying VoxelNodeComponent, core::transform is the LOCAL
+        // transform, expressed in its parent operator's frame. Every other
+        // entity's is world. That reinterpretation is stated in
+        // sceneComponents.h and honoured by the tree, the compiler and the
+        // kernel -- and it was NOT honoured here, which is the whole of the
+        // gizmo drift.
+        //
+        // The manipulator draws and edits in world space, so a CSG node needs
+        // its composed matrix on the way in and the inverse composition on the
+        // way out. Both are below, and both go through CsgTree rather than
+        // walking the slots here: the tree is the one writer of composed
+        // transforms, and a second implementation of the cascade is a second
+        // thing that can be a frame stale.
+        // ====================================================================
+
+        /// The frame `entity`'s authored transform is expressed in: its parent's
+        /// composed object-to-world, or identity when it is a root or not a CSG
+        /// node at all.
+        ///
+        /// Identity for a non-node is not a special case being tolerated -- it
+        /// is the correct answer. A mesh entity's transform IS world, which is
+        /// the same thing as being local to an identity parent, so both kinds of
+        /// entity go through one path below.
+        XMMATRIX parentFrameOf(const EditorScene& scene, entt::entity entity) {
+            if (!scene.registry().all_of<core::VoxelNodeComponent>(entity)) {
+                return XMMatrixIdentity();
+            }
+
+            const uint64_t uuid = scene.uuidOf(entity);
+            if (uuid == 0) return XMMatrixIdentity();
+
+            const uint64_t parent = scene.csgTree().parentOf(uuid);
+            if (parent == 0) return XMMatrixIdentity();
+
+            const auto* resolved = scene.csgTree().globalTransform(parent);
+            if (!resolved || resolved->singular) return XMMatrixIdentity();
+
+            return compute::svo::affineToMatrix(resolved->objectToWorld);
+        }
+
+    } // namespace
 
     // The literals in the header, checked against the real enum. They are
     // spelled out there to keep ImGuizmo.h -- which drags in imgui_internal.h --
@@ -378,10 +426,27 @@ namespace editor {
         ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
         ImGuizmo::SetRect(imageTopLeft.x, imageTopLeft.y, imageSize.x, imageSize.y);
 
+        // ----------------------------------------------------------------------
+        // THE MATRIX THE MANIPULATOR SEES IS THE WORLD ONE.
+        //
+        // It used to be tf->getMatrix() -- the authored transform, handed over
+        // as though it were world. On a mesh entity those are the same matrix
+        // and it was right by accident. On a CSG node in an operator's slot they
+        // differ by the parent's whole composed transform, so the gizmo sat at
+        // the node's local offset while the GPU drew the shape at its composed
+        // one, and the two drifted further apart with every operator nested
+        // above it or moved beneath it.
+        //
+        // `parentFrame` is the composition the tree derived. Multiplying the
+        // authored local by it here, and dividing it back out below, is the
+        // round trip csgBounds.h documents affineInverse() as existing for.
+        // ----------------------------------------------------------------------
+        const XMMATRIX parentFrame = parentFrameOf(*scene, scene->selection());
+
         XMFLOAT4X4 viewMatrix, projectionMatrix, model;
         XMStoreFloat4x4(&viewMatrix, view);
         XMStoreFloat4x4(&projectionMatrix, projection);
-        XMStoreFloat4x4(&model, tf->getMatrix());
+        XMStoreFloat4x4(&model, XMMatrixMultiply(tf->getMatrix(), parentFrame));
 
         // The model matrix is deliberately NOT converted: it is world space, which
         // both conventions share, and ImGuizmo writes the drag result back into it.
@@ -456,8 +521,31 @@ namespace editor {
 
         if (!manipulated) return;
 
+        // ----------------------------------------------------------------------
+        // WORLD BACK TO LOCAL.
+        //
+        //     newLocal = newWorld * inverse(parentFrame)
+        //
+        // Row-vector convention, so the parent's inverse goes on the RIGHT --
+        // the mirror of the multiply above. On a root or a non-node the parent
+        // frame is identity and this is the identity operation, which is why
+        // there is no branch here: the case that used to be the only case is
+        // now the degenerate one.
+        XMVECTOR parentDeterminant{};
+        const XMMATRIX parentInverse = XMMatrixInverse(&parentDeterminant, parentFrame);
+
+        if (XMVectorGetX(XMVectorAbs(parentDeterminant)) < 1e-12f) {
+            // A parent operator scaled flat on some axis. The node still has a
+            // position but no invertible frame to express it in, so the drag is
+            // dropped rather than resolved into NaNs -- which would propagate
+            // into the bounds and out to every chunk the node touches.
+            return;
+        }
+
+        const XMMATRIX localMatrix = XMMatrixMultiply(XMLoadFloat4x4(&model), parentInverse);
+
         XMVECTOR scale, rotation, translation;
-        if (!XMMatrixDecompose(&scale, &rotation, &translation, XMLoadFloat4x4(&model))) {
+        if (!XMMatrixDecompose(&scale, &rotation, &translation, localMatrix)) {
             // Only reachable if the matrix became singular, which a gizmo drag
             // can do by scaling an axis to zero. Dropping the frame leaves the
             // last good transform in place rather than writing NaNs into it.

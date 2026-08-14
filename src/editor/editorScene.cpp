@@ -1,5 +1,7 @@
 #include "editor/editorScene.h"
 
+#include "compute/svo/csgTree.h"
+
 #include "assets/assetManager.h"
 #include "assets/gltfMaterialImport.h"
 #include "assets/materialLibrary.h"
@@ -15,6 +17,16 @@
 using namespace DirectX;
 
 namespace editor {
+
+    EditorScene::EditorScene()
+        : csgTreeState(std::make_unique<compute::svo::CsgTree>()) {}
+
+    EditorScene::~EditorScene() = default;
+
+    void EditorScene::refreshCsgTree() {
+        const auto settings = core::SceneSerializer::voxelSettingsOf(world);
+        csgTreeState->rebuild(world, compute::svo::csgContextFromSettings(settings));
+    }
 
     void EditorScene::initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary) {
         assets = assetManager;
@@ -170,11 +182,17 @@ namespace editor {
         const uint64_t nodeUuid = uuidOf(node);
         if (nodeUuid == 0) return entt::null;
 
-        // Named after what it holds, so the Outliner reads "Sphere" over
-        // "Sphere" rather than "Procedural Layer" over everything. The layer is
-        // scaffolding; it should not be the loudest row in the panel.
+        // "Layer: Sphere" over "Sphere". Named after what it holds so the pair
+        // reads as one thing rather than as two unrelated objects, and PREFIXED
+        // so the two rows are still tellable apart -- naming both of them
+        // "Sphere" was worse than naming the layer nothing at all, because the
+        // Outliner then showed two identical rows and only the indent said which
+        // was which.
+        //
+        // The prefix is a starting point, not a scheme. Renaming either half is
+        // a rename like any other, and nothing downstream parses this string.
         return instantiateProceduralLayer(core::VoxelBlendMode::Union,
-                                          displayName(node), nodeUuid);
+                                          "Layer: " + displayName(node), nodeUuid);
     }
 
     entt::entity EditorScene::instantiateCsgPrimitive(core::VoxelPrimitiveKind kind,

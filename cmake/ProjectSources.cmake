@@ -224,6 +224,10 @@ set(SOURCE_COMPUTE_DEBUG
 set(SOURCE_COMPUTE_STREAMING
     src/compute/streaming/packetSpace.h        src/compute/streaming/packetSpace.cpp
     src/compute/streaming/voxelPacket.h        src/compute/streaming/voxelPacket.cpp
+    # The joint to the codec: pairs a container's chunks with destination pages.
+    # Sits at this level because it needs the packet vocabulary and the codec's
+    # wire format and nothing else -- notably no CUDA, so it is testable headless.
+    src/compute/streaming/packetDecodePlan.h   src/compute/streaming/packetDecodePlan.cpp
     src/compute/streaming/packetStore.h        src/compute/streaming/packetStore.cpp
     src/compute/streaming/packetIoThread.h     src/compute/streaming/packetIoThread.cpp
     src/compute/streaming/ramStagingCache.h    src/compute/streaming/ramStagingCache.cpp

@@ -10,7 +10,27 @@ namespace compute {
 class VoxelEncoder {
 private:
     CudaManager* m_cuda = nullptr;
+
+    /// The stream an encode goes on when the caller does not name one. Fixed at
+    /// initialize() and never changed after.
     CUstream m_stream = nullptr;
+
+    /// The stream the encode CURRENTLY RUNNING is on, and what every launch,
+    /// memset and readback inside this class actually uses.
+    ///
+    /// A field rather than an argument threaded through eight private helpers,
+    /// and that is safe for one specific reason: THIS CLASS IS NOT REENTRANT AND
+    /// IS NOT MEANT TO BE. There is one d_bitstreamBuffer and one set of scratch
+    /// buffers, so two concurrent encodes already corrupt each other's output --
+    /// docs/virtualVoxelPaging/design.md R4 calls this out and says to serialise
+    /// or instance. Given only one encode may be in flight, the stream it is on
+    /// is unambiguous, and a caller that violated that has a far worse problem
+    /// than a misrouted launch.
+    ///
+    /// Set by every public entry point that issues work; equal to m_stream until
+    /// one does.
+    CUstream m_activeStream = nullptr;
+
     uint32_t m_maxBatchSize = 0;
 
 public:
@@ -147,8 +167,22 @@ public:
      * @note Streams carrying volume records need a decoder with Phase B. The
      *       uint4 tile transcoder does not have one yet, so a stream produced here
      *       must not be fed to VoxelTranscoderToUint4 until it does.
+     *
+     * @param stream optional. An encode is one stage of a bake job, and the bake
+     *        pipeline owns its own streams so its work stays off the main
+     *        stream's critical path; an encoder pinned to the stream it was
+     *        initialised with would serialise every job against the editor's own
+     *        work, invisibly, as a frame-time regression with no failing test.
+     *        Omit it and the stream from initialize() is used. Mirrors
+     *        VoxelDecoder::decodeBatchAsync.
      */
-    bool encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunkCount);
+    bool encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunkCount,
+                          CUstream stream = nullptr);
+
+    /// The stream the last encode was issued on -- what a caller records its
+    /// completion event against. Equal to the initialize() stream until an
+    /// encode names another.
+    CUstream activeStream() const { return m_activeStream; }
 
     /**
      * @brief Total interior components the encoder could not turn into records, across the batch.

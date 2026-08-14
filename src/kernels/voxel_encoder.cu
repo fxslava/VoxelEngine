@@ -1104,10 +1104,41 @@ __device__ void volume_flood_phase_b(
 // ===========================================================================
 // DECOMPRESSION MEGAKERNEL (GPU Decoder - Scatter + Optimized Reduction)
 // ===========================================================================
+//
+// AXIS CONVENTION -- READ THIS BEFORE TREATING A BITSTREAM COORDINATE AS A
+// WORLD COORDINATE.
+//
+// This kernel writes `cy * 1024 + cx * 32 + z`, i.e. y-major then X then Z.
+// The page pool reads `y * 1024 + z * 32 + x` (svo_sampler.cuh:42), i.e. y-major
+// then Z then X. The two disagree by a transposition of X and Z.
+//
+// The ROUND TRIP is nevertheless lossless, and that is not luck: the CA's
+// 6-neighbourhood is symmetric under relabelling X<->Z, so encode(buffer) then
+// decode() reproduces `buffer` byte for byte whatever the caller believed the
+// axes meant. Every existing test asserts the round trip and so none of them
+// can see the transpose.
+//
+// What is NOT safe is reading a decoded buffer as if its axes were the pool's,
+// or seeding the encoder from pool-ordered density and then interpreting seed
+// indices as world positions. Anything that does either gets a chunk mirrored
+// about the X=Z diagonal -- geometry that is plausible, self-consistent and
+// wrong. `VoxelTranscoderToUint4` feeding the renderer is the case to watch.
+//
+// The convention is pinned by CodecAxisConvention.* in test_volumetric_prep.cpp;
+// if you change either side, that test fails rather than the picture.
+//
+// @param page_indices  optional, one entry per chunk. When null the output is
+//                      dense -- chunk i occupies bytes [i*32768, (i+1)*32768) --
+//                      which is what the batch benchmarks and the density arena
+//                      both want. When non-null, chunk i is written to page
+//                      page_indices[i] instead, so a decode can scatter straight
+//                      into the SVO page pool without a gather pass afterwards.
+// ===========================================================================
 extern "C" __global__ void mega_cellular_decoder_kernel_256(
     const uint8_t* in_bitstream,
     uint8_t* out_densities,
-    unsigned int expectedChunkCount)
+    unsigned int expectedChunkCount,
+    const unsigned int* page_indices)
 {
     unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x; 
@@ -1180,7 +1211,11 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     }
 
     int active_wave = 1;
-    int chunk_base_1d = chunkIdx * 32768;
+
+    // The one line page indirection costs. Resolved after the early-outs above so
+    // an empty or out-of-range chunk never touches the table.
+    const unsigned int destPage = page_indices ? page_indices[chunkIdx] : chunkIdx;
+    const size_t chunk_base_1d = (size_t)destPage * 32768;
 
     // --- 2. MAIN RECONSTRUCTION LOOP (PHASE A: SHELLS) ---
     while (active_wave > 0) 

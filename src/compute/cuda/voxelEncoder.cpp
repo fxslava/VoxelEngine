@@ -8,7 +8,8 @@ bool VoxelEncoder::initialize(CudaManager* cuda, uint32_t maxBatchSize) {
     if (!cuda || !cuda->isAvailable()) return false;
     
     m_cuda = cuda; 
-    m_stream = cuda->getMainStream(); 
+    m_stream       = cuda->getMainStream();
+    m_activeStream = m_stream;   // until an encode names another
     m_maxBatchSize = maxBatchSize;
 
     // Staging payloads carry headroom past one-entry-per-voxel; see PAYLOAD_CAPACITY.
@@ -80,10 +81,15 @@ void VoxelEncoder::destroy() {
     safeFree(d_volumeOverflow); safeFree(d_cclFallback);
     safeFree(d_chunkSizes); safeFree(d_globalOffsets);
     safeFree(d_scanTempBuf); safeFree(d_bitstreamBuffer);
+
+    // Neither stream is owned here -- both belong to CudaManager or to the
+    // caller -- so this forgets them rather than destroying them.
+    m_stream = m_activeStream = nullptr;
+    m_cuda = nullptr;
 }
 
 void VoxelEncoder::uploadDensitiesAsync(CUdeviceptr d_dest, const void* h_src, size_t sizeBytes) {
-    CUDA_CHECK(cuMemcpyHtoDAsync(d_dest, h_src, sizeBytes, m_stream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_dest, h_src, sizeBytes, m_activeStream));
 }
 
 void VoxelEncoder::uploadDataForTest(CUdeviceptr /*d_inputDensities*/, const std::vector<std::vector<uint16_t>>& host_seeds, uint32_t chunkCount) {
@@ -103,12 +109,12 @@ void VoxelEncoder::uploadDataForTest(CUdeviceptr /*d_inputDensities*/, const std
     }
 
     // 2. UPLOAD TO GPU (Host-to-Device)
-    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeeds, flat_seeds.data(), flat_seeds.size() * sizeof(uint16_t), m_stream));
-    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedCounts, seed_counts.data(), chunkCount * sizeof(uint32_t), m_stream));
-    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_stream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeeds, flat_seeds.data(), flat_seeds.size() * sizeof(uint16_t), m_activeStream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedCounts, seed_counts.data(), chunkCount * sizeof(uint32_t), m_activeStream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_activeStream));
 
     // Sync the bus so benchmark timers don't capture leftover copies
-    cuStreamSynchronize(m_stream);
+    cuStreamSynchronize(m_activeStream);
     cuStreamSynchronize(0); 
 }
 
@@ -128,7 +134,7 @@ bool VoxelEncoder::generateSeedsOnGpu(CUdeviceptr d_inputDensities, uint32_t chu
     // 1. FIND SEGMENT ROOTS (strided output, one slot block per chunk)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|find_ca_seeds_ccl_fixed_kernel"),
-        chunkCount, 1, 1, 256, 1, 1, m_stream,
+        chunkCount, 1, 1, 256, 1, 1, m_activeStream,
         compute::DynamicSharedMem(labelSmemBytes),
         d_inputDensities, d_stridedSeeds, d_inSeedCounts, d_seedOverflow,
         MAX_SEEDS_PER_CHUNK, chunkCount
@@ -142,11 +148,11 @@ void VoxelEncoder::compactSeeds(uint32_t chunkCount) {
     // The scan reads one element past the batch to land the grand total, and no
     // seed finder ever writes there.
     CUDA_CHECK(cuMemsetD8Async(d_inSeedCounts + static_cast<size_t>(chunkCount) * sizeof(uint32_t),
-                               0, sizeof(uint32_t), m_stream));
+                               0, sizeof(uint32_t), m_activeStream));
 
     // EXCLUSIVE SCAN of the per-chunk counts -> packed destination offsets
     compute::algo::exclusiveScan(
-        m_cuda, m_stream,
+        m_cuda, m_activeStream,
         d_inSeedCounts, d_inSeedOffsets,
         chunkCount + 1, d_scanTempBuf
     );
@@ -154,31 +160,37 @@ void VoxelEncoder::compactSeeds(uint32_t chunkCount) {
     // GATHER strided -> packed, which is the layout the megakernel indexes
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|compact_seeds_kernel"),
-        chunkCount, 1, 1, 256, 1, 1, m_stream,
+        chunkCount, 1, 1, 256, 1, 1, m_activeStream,
         d_stridedSeeds, d_inSeedCounts, d_inSeedOffsets, d_inSeeds,
         MAX_SEEDS_PER_CHUNK, chunkCount
     );
 }
 
-bool VoxelEncoder::encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunkCount) {
+bool VoxelEncoder::encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunkCount,
+                                    CUstream stream) {
     if (!m_cuda || chunkCount == 0 || chunkCount > m_maxBatchSize) return false;
+
+    // Bind the stream for the whole encode, before anything is issued. Every
+    // private helper below reads m_activeStream; see the field's comment for why
+    // that is a field and not an argument.
+    m_activeStream = stream ? stream : m_stream;
 
     // Counters are per-chunk outputs of a single launch, so clear them first: a
     // launch that never happens must read as "nothing found", not as whatever the
     // previous owner of this allocation left behind.
     const size_t countsBytes = (static_cast<size_t>(chunkCount) + 1) * sizeof(uint32_t);
-    CUDA_CHECK(cuMemsetD8Async(d_inSeedCounts, 0, countsBytes, m_stream));
-    CUDA_CHECK(cuMemsetD8Async(d_seedOverflow, 0, countsBytes, m_stream));
-    CUDA_CHECK(cuMemsetD8Async(d_volumeCounts, 0, countsBytes, m_stream));
-    CUDA_CHECK(cuMemsetD8Async(d_volumeOverflow, 0, countsBytes, m_stream));
-    CUDA_CHECK(cuMemsetD8Async(d_cclFallback, 0, countsBytes, m_stream));
+    CUDA_CHECK(cuMemsetD8Async(d_inSeedCounts, 0, countsBytes, m_activeStream));
+    CUDA_CHECK(cuMemsetD8Async(d_seedOverflow, 0, countsBytes, m_activeStream));
+    CUDA_CHECK(cuMemsetD8Async(d_volumeCounts, 0, countsBytes, m_activeStream));
+    CUDA_CHECK(cuMemsetD8Async(d_volumeOverflow, 0, countsBytes, m_activeStream));
+    CUDA_CHECK(cuMemsetD8Async(d_cclFallback, 0, countsBytes, m_activeStream));
 
     // 1. CLASSIFY: shell mask for the CA, shell seeds (strided), volume records.
     //    All static shared memory -- the run-based labeller fits the whole chunk
     //    in 32 KB of labels, where a uint16 per voxel would need 64 KB.
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|classify_and_seed_volumes_kernel"),
-        chunkCount, 1, 1, 256, 1, 1, m_stream,
+        chunkCount, 1, 1, 256, 1, 1, m_activeStream,
         d_inputDensities, d_shellMasks,
         d_stridedSeeds, d_inSeedCounts, d_seedOverflow,
         d_volumeRecords, d_volumeCounts, d_volumeOverflow, d_cclFallback,
@@ -212,7 +224,7 @@ uint32_t VoxelEncoder::getCclFallbackCount(uint32_t chunkCount) {
 uint32_t VoxelEncoder::sumCounters(CUdeviceptr d_counters, uint32_t chunkCount) {
     if (!d_counters || chunkCount == 0) return 0;
 
-    cuStreamSynchronize(m_stream);
+    cuStreamSynchronize(m_activeStream);
     std::vector<uint32_t> host(chunkCount, 0);
     cuMemcpyDtoH(host.data(), d_counters, chunkCount * sizeof(uint32_t));
 
@@ -234,7 +246,7 @@ void VoxelEncoder::encodeAndPack(CUdeviceptr d_inputDensities,
     // 1. CLEAN MEGA-KERNEL LAUNCH (payload generation)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_encoder_kernel_256"),
-        chunkCount, 1, 1, 256, 1, 1, m_stream,
+        chunkCount, 1, 1, 256, 1, 1, m_activeStream,
         d_inputDensities, d_inSeeds, d_inSeedCounts, d_inSeedOffsets,
         d_outTempPayloads, d_outPayloadCounts, PAYLOAD_CAPACITY, d_payloadOverflow, chunkCount,
         d_geometryMasks
@@ -244,14 +256,14 @@ void VoxelEncoder::encodeAndPack(CUdeviceptr d_inputDensities,
     int gridSizeSizes = (chunkCount + 1 + 255) / 256;
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|compute_chunk_sizes_kernel"),
-        gridSizeSizes, 1, 1, 256, 1, 1, m_stream,
+        gridSizeSizes, 1, 1, 256, 1, 1, m_activeStream,
         d_inSeedCounts, d_outPayloadCounts, d_volCounts, d_chunkSizes, chunkCount
     );
 
     // 3. EXCLUSIVE SCAN (compaction algorithm)
     // Scan chunkCount + 1 elements so the total size lands at the end of the array!
     compute::algo::exclusiveScan(
-        m_cuda, m_stream,
+        m_cuda, m_activeStream,
         d_chunkSizes, d_globalOffsets,
         chunkCount + 1, d_scanTempBuf
     );
@@ -259,7 +271,7 @@ void VoxelEncoder::encodeAndPack(CUdeviceptr d_inputDensities,
     // 4. INSTANT O(1) PACKING
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|pack_bitstream_kernel_optimized"),
-        chunkCount, 1, 1, 256, 1, 1, m_stream,
+        chunkCount, 1, 1, 256, 1, 1, m_activeStream,
         d_bitstreamBuffer, d_inSeeds, d_inSeedCounts, d_inSeedOffsets,
         d_outTempPayloads, d_outPayloadCounts, d_globalOffsets, PAYLOAD_CAPACITY, chunkCount,
         d_volRecords, d_volCounts, MAX_VOLUMES_PER_CHUNK
@@ -278,7 +290,7 @@ void VoxelEncoder::compressBatchForTest(
 }
 
 uint32_t VoxelEncoder::getCompressedSizeBytes() {
-    cuStreamSynchronize(m_stream); 
+    cuStreamSynchronize(m_activeStream); 
     VoxelBitstreamHeader h_header;
     cuMemcpyDtoH(&h_header, d_bitstreamBuffer, sizeof(VoxelBitstreamHeader));
     return h_header.totalSizeBytes;
@@ -286,8 +298,8 @@ uint32_t VoxelEncoder::getCompressedSizeBytes() {
 
 void VoxelEncoder::copyBitstreamToHost(void* h_destArray, uint32_t bufferSizeBytes) {
     if (bufferSizeBytes == 0 || !h_destArray) return;
-    cuMemcpyDtoHAsync(h_destArray, d_bitstreamBuffer, bufferSizeBytes, m_stream);
-    cuStreamSynchronize(m_stream);
+    cuMemcpyDtoHAsync(h_destArray, d_bitstreamBuffer, bufferSizeBytes, m_activeStream);
+    cuStreamSynchronize(m_activeStream);
 }
 
 } // namespace compute

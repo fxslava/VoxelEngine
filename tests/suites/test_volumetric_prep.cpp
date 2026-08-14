@@ -770,3 +770,268 @@ TEST_F(VolumetricCodec, MixedBatchPacksEveryChunksVolumeSection) {
 
     expectVoxelsMatch(densities, reconstructed, "Mixed batch, volumetric");
 }
+
+// ===========================================================================
+// 5. THE DECODER AS A DENSITY SOURCE
+//
+// What the codec needs before a bake job can page density in through it rather
+// than restamping it from the CSG registry: a decode that can land in an
+// arbitrary page instead of at chunkIdx * 32768, and a written-down answer to
+// "whose axes are these bytes in".
+//
+// Both are documented in docs/virtualVoxelPaging/design.md 3.3 as the concrete
+// blockers. These are the tests that keep the answers true.
+// ===========================================================================
+
+namespace {
+
+/// The codec's split of a linear voxel index: y-major, then X, then Z.
+/// Mirrors mega_cellular_decoder_kernel_256's seed loading exactly.
+struct CodecCoord { uint32_t x, y, z; };
+CodecCoord codecOrder(uint32_t linear) {
+    return { (linear / 32u) % 32u, linear / 1024u, linear % 32u };
+}
+
+/// The page pool's split of the same index: y-major, then Z, then X.
+/// Mirrors getVoxelDensityLOD in svo_sampler.cuh.
+CodecCoord poolOrder(uint32_t linear) {
+    return { linear % 32u, linear / 1024u, (linear / 32u) % 32u };
+}
+
+uint32_t poolLinear(uint32_t x, uint32_t y, uint32_t z) { return y * 1024u + z * 32u + x; }
+
+/// The seed section of a chunk: seedCount uint16 words at the chunk's dataOffset.
+std::vector<uint16_t> readSeeds(const std::vector<uint8_t>& stream, uint32_t chunkIdx) {
+    const compute::VoxelChunkTOCEntry& e = chunkTOC(stream, chunkIdx);
+    const uint16_t* words = reinterpret_cast<const uint16_t*>(stream.data() + e.dataOffset);
+    return std::vector<uint16_t>(words, words + e.seedCount);
+}
+
+} // namespace
+
+class CodecAxisConvention : public VolumetricCodec {};
+
+// THE TRAP, STATED AS AN ASSERTION.
+//
+// The encoder records a seed as the voxel's linear index in the buffer it was
+// given. The decoder splits that index as (y, x, z). The pool splits the same
+// index as (y, z, x). So one linear index names two different voxels depending
+// on who is reading, and the two differ by a transposition of X and Z.
+//
+// This is invisible to every round-trip test in this file, because the CA's
+// 6-neighbourhood is symmetric under that relabelling -- which is exactly what
+// makes it dangerous. It surfaces only when somebody reads a bitstream
+// coordinate as a world coordinate.
+TEST_F(CodecAxisConvention, SeedIndicesAreCodecOrderNotPoolOrder) {
+    // Deliberately asymmetric in X and Z, so a transpose cannot hide.
+    constexpr uint32_t VX = 3, VY = 5, VZ = 7;
+    const uint32_t linear = poolLinear(VX, VY, VZ);
+
+    std::vector<uint8_t> densities(32768, 0);
+    densities[linear] = 255;   // one isolated voxel: one shell component, one seed
+
+    std::vector<uint8_t> stream;
+    const std::vector<uint8_t> reconstructed = roundTrip(densities, 1, stream);
+
+    // 1. The encoder emits linear buffer indices, not coordinates. This is the
+    //    empirical half -- everything below is arithmetic on top of it.
+    const std::vector<uint16_t> seeds = readSeeds(stream, 0);
+    ASSERT_EQ(seeds.size(), 1u) << "One isolated voxel is exactly one shell component.";
+    EXPECT_EQ(seeds[0], linear)
+        << "A seed is the voxel's linear index in the buffer the encoder was handed.";
+
+    // 2. The same index, read by each side, names a different voxel.
+    const CodecCoord asCodec = codecOrder(seeds[0]);
+    const CodecCoord asPool  = poolOrder(seeds[0]);
+
+    EXPECT_EQ(asPool.x, VX);
+    EXPECT_EQ(asPool.y, VY);
+    EXPECT_EQ(asPool.z, VZ);
+
+    EXPECT_EQ(asCodec.y, VY) << "Y is the one axis the two conventions agree on.";
+    EXPECT_EQ(asCodec.x, VZ) << "The codec's X is the pool's Z.";
+    EXPECT_EQ(asCodec.z, VX) << "The codec's Z is the pool's X.";
+    EXPECT_NE(asCodec.x, asCodec.z) << "The fixture must stay asymmetric to prove anything.";
+
+    // 3. And yet the round trip is byte-exact, which is why no other test here
+    //    can catch this. Scattering into the page pool inherits the caveat.
+    expectVoxelsMatch(densities, reconstructed, "Single voxel, axis convention");
+}
+
+class DecoderScatter : public VoxelCodecTestBase {
+protected:
+    compute::VoxelEncoder encoder;
+    compute::VoxelDecoder decoder;
+    CUdeviceptr d_densities = 0, d_pool = 0, d_pageIndices = 0;
+
+    void TearDown() override {
+        if (d_densities)   cuMemFree(d_densities);
+        if (d_pool)        cuMemFree(d_pool);
+        if (d_pageIndices) cuMemFree(d_pageIndices);
+        VoxelCodecTestBase::TearDown();
+    }
+};
+
+// The blocker from design.md 3.3.1. Without this a decode can only ever write a
+// dense run starting at page zero, so it cannot target the pages a streamer
+// actually allocated -- which are whatever the free list handed out, in no
+// order and not contiguous.
+//
+// The permutation below is deliberately neither identity nor a rotation, and it
+// leaves holes: a decode that ignored the indices, or that scattered by block
+// rather than by chunk, lands somewhere this notices.
+TEST_F(DecoderScatter, ChunksLandInTheirPagesAndNowhereElse) {
+    constexpr uint32_t CHUNK_COUNT = 3;
+    constexpr uint32_t POOL_PAGES  = 8;
+    const uint32_t pages[CHUNK_COUNT] = { 5, 0, 2 };
+
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+    std::vector<uint8_t> solid, terrain, disjoint;
+    generateSolidChunk(solid, unusedSeeds);
+    generateHeightmapChunk(0, 0, terrain, unusedSeeds);
+    generateDisjointInteriorsChunk(disjoint, unusedSeeds);
+    std::copy(solid.begin(),    solid.end(),    densities.begin());
+    std::copy(terrain.begin(),  terrain.end(),  densities.begin() + 32768);
+    std::copy(disjoint.begin(), disjoint.end(), densities.begin() + 65536);
+
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    ASSERT_TRUE(decoder.initialize(cuda));
+
+    d_densities = allocAndCopy(densities);
+    ASSERT_TRUE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT));
+
+    // A pool bigger than the batch, poisoned with a value that is neither a
+    // plausible density nor zero, so an untouched page is distinguishable from
+    // one that was cleared and from one that was written with air.
+    const size_t poolBytes = static_cast<size_t>(POOL_PAGES) * 32768;
+    ASSERT_EQ(cuMemAlloc(&d_pool, poolBytes), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemsetD8(d_pool, 0xCD, poolBytes), CUDA_SUCCESS);
+
+    // THE DESTINATION PAGES ARE ZEROED AND THE OTHERS ARE NOT, AND THAT
+    // ASYMMETRY IS THE POINT.
+    //
+    // The decoder writes only the voxels it reconstructs. Air is not written --
+    // it is *absence*, and the reconstruction is complete only against a page
+    // that was already zero. So a caller must clear a page before decoding into
+    // it, exactly as SvoManager's allocator already does with its zeroing
+    // memsets. Poisoning the destination pages instead makes this test fail on
+    // every air voxel, which is how the contract was found.
+    for (uint32_t c = 0; c < CHUNK_COUNT; ++c) {
+        ASSERT_EQ(cuMemsetD8(d_pool + static_cast<size_t>(pages[c]) * 32768, 0, 32768),
+                  CUDA_SUCCESS);
+    }
+
+    ASSERT_EQ(cuMemAlloc(&d_pageIndices, sizeof(pages)), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemcpyHtoD(d_pageIndices, pages, sizeof(pages)), CUDA_SUCCESS);
+
+    decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_pool, CHUNK_COUNT,
+                             d_pageIndices, cuda->getMainStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    const std::vector<uint8_t> pool = downloadFromGpu(d_pool, poolBytes);
+
+    // Every chunk in its own page, byte for byte.
+    for (uint32_t c = 0; c < CHUNK_COUNT; ++c) {
+        const std::vector<uint8_t> got(pool.begin() + pages[c] * 32768,
+                                       pool.begin() + (pages[c] + 1) * 32768);
+        const std::vector<uint8_t> want(densities.begin() + c * 32768,
+                                        densities.begin() + (c + 1) * 32768);
+        expectVoxelsMatch(want, got, "Chunk " + std::to_string(c) +
+                                     " scattered to page " + std::to_string(pages[c]));
+    }
+
+    // ...and nothing outside them touched. This is the half that catches a
+    // decode that wrote the right bytes to the right page AND a dense copy
+    // somewhere else as well.
+    for (uint32_t p = 0; p < POOL_PAGES; ++p) {
+        if (p == pages[0] || p == pages[1] || p == pages[2]) continue;
+        for (size_t i = 0; i < 32768; ++i) {
+            ASSERT_EQ(pool[p * 32768 + i], 0xCD)
+                << "Page " << p << " was written at byte " << i
+                << ", but no chunk was addressed to it.";
+        }
+    }
+}
+
+// A bake job owns its streams, so both halves of the codec have to accept one.
+// An encoder or decoder pinned to the stream it was initialised with serialises
+// every job against the editor's own work -- invisibly, as a frame-time
+// regression that no test fails on.
+//
+// What this proves: the binding is real (activeStream() reports what was passed)
+// and the whole round trip is correct with ONLY the caller's stream ever
+// synchronised. What it does not prove is the absence of a stray
+// cuStreamSynchronize on the default stream inside the encode; the waterfall
+// suite's "non-blocking asserted from the side" trick is what covers that shape,
+// and it needs latency injection this path has no hook for yet.
+TEST_F(DecoderScatter, EncodeAndDecodeRunOnACallerSuppliedStream) {
+    constexpr uint32_t CHUNK_COUNT = 2;
+
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+    std::vector<uint8_t> solid, terrain;
+    generateSolidChunk(solid, unusedSeeds);
+    generateHeightmapChunk(0, 0, terrain, unusedSeeds);
+    std::copy(solid.begin(),   solid.end(),   densities.begin());
+    std::copy(terrain.begin(), terrain.end(), densities.begin() + 32768);
+
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    ASSERT_TRUE(decoder.initialize(cuda));
+
+    // Non-blocking, exactly as the bake pipeline's streams are: it must not
+    // order itself against the legacy default stream.
+    CUstream jobStream = nullptr;
+    ASSERT_EQ(cuStreamCreate(&jobStream, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
+
+    EXPECT_EQ(encoder.activeStream(), decoder.defaultStream())
+        << "Before an encode names a stream, both sides sit on the main stream.";
+
+    d_densities = allocAndCopy(densities);
+    ASSERT_TRUE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT, jobStream));
+    EXPECT_EQ(encoder.activeStream(), jobStream) << "The encode did not take the stream.";
+
+    const size_t total = static_cast<size_t>(CHUNK_COUNT) * 32768;
+    ASSERT_EQ(cuMemAlloc(&d_pool, total), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemsetD8Async(d_pool, 0, total, jobStream), CUDA_SUCCESS);
+
+    decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_pool, CHUNK_COUNT, 0, jobStream);
+
+    // Only the job's stream is waited on. The encode, the clear and the decode
+    // are all ordered by being on it, which is the property the bake chain needs.
+    ASSERT_EQ(cuStreamSynchronize(jobStream), CUDA_SUCCESS);
+
+    expectVoxelsMatch(densities, downloadFromGpu(d_pool, total), "Round trip on a job stream");
+
+    cuStreamDestroy(jobStream);
+}
+
+// The dense path is what the arena and the benchmarks use, and it has to keep
+// working unchanged when the indices are omitted -- the parameter is an
+// addition, not a migration.
+TEST_F(DecoderScatter, NullPageIndicesKeepTheDenseLayout) {
+    constexpr uint32_t CHUNK_COUNT = 2;
+
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+    std::vector<uint8_t> solid, terrain;
+    generateSolidChunk(solid, unusedSeeds);
+    generateHeightmapChunk(0, 0, terrain, unusedSeeds);
+    std::copy(solid.begin(),   solid.end(),   densities.begin());
+    std::copy(terrain.begin(), terrain.end(), densities.begin() + 32768);
+
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    ASSERT_TRUE(decoder.initialize(cuda));
+
+    d_densities = allocAndCopy(densities);
+    ASSERT_TRUE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT));
+
+    const size_t total = static_cast<size_t>(CHUNK_COUNT) * 32768;
+    ASSERT_EQ(cuMemAlloc(&d_pool, total), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemsetD8(d_pool, 0, total), CUDA_SUCCESS);
+
+    decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_pool, CHUNK_COUNT);
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    expectVoxelsMatch(densities, downloadFromGpu(d_pool, total), "Dense decode, no indices");
+}

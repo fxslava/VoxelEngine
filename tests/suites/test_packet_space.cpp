@@ -23,10 +23,16 @@
 
 #include <gtest/gtest.h>
 
+// The decode-plan tests synthesise codec containers by hand, so they need the
+// wire format directly. packetDecodePlan.h deliberately does not pull it in --
+// the codec appears nowhere in that interface, only in its implementation.
+#include "compute/cuda/voxelCodec.h"
+#include "compute/streaming/packetDecodePlan.h"
 #include "compute/streaming/packetSpace.h"
 #include "compute/streaming/voxelPacket.h"
 
 #include <algorithm>
+#include <array>
 #include <set>
 #include <vector>
 
@@ -653,4 +659,199 @@ TEST(PacketBlob, DirtyIsAGenerationComparison) {
     // case a boolean flag cleared on completion would get wrong.
     packet.generation = 2;
     EXPECT_TRUE(packet.dirty());
+}
+
+// ===========================================================================
+// THE DECODE PLAN
+//
+// The joint between the tiers and the codec: a packet's payload is a codec
+// batch container, and turning it into a decode needs the one thing the
+// container does not carry -- which page each of its chunks belongs in.
+//
+// The correctness argument is an ordering one (see packetDecodePlan.h) and its
+// failure mode is silent: pairing the right chunks with the wrong pages yields
+// real geometry in the wrong cells. So the fixtures below use SPARSE occupancy
+// throughout. With a full or prefix-shaped occupancy word, container index and
+// slot number coincide, and a plan that confused the two would pass.
+// ===========================================================================
+
+namespace {
+
+    /// A minimal but well-formed CA container for @p chunkCount chunks. Only the
+    /// fields the plan reads are meaningful; the bytes past the TOC are filler,
+    /// because the plan never looks at them.
+    std::vector<uint8_t> makeContainer(uint32_t chunkCount, uint32_t trailingBytes = 64) {
+        const size_t tocBytes = static_cast<size_t>(chunkCount) * compute::kVoxelTOCEntrySize;
+        std::vector<uint8_t> buf(compute::kVoxelBitstreamHeaderSize + tocBytes + trailingBytes, 0);
+
+        auto* header = reinterpret_cast<compute::VoxelBitstreamHeader*>(buf.data());
+        header->chunkCount     = chunkCount;
+        header->totalSizeBytes = static_cast<uint32_t>(buf.size());
+        header->reserved[0]    = compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_CA);
+
+        auto* toc = reinterpret_cast<compute::VoxelChunkTOCEntry*>(
+            buf.data() + compute::kVoxelBitstreamHeaderSize);
+        for (uint32_t i = 0; i < chunkCount; ++i) {
+            toc[i].dataOffset =
+                static_cast<uint32_t>(compute::kVoxelBitstreamHeaderSize + tocBytes);
+        }
+        return buf;
+    }
+
+    /// pageForSlot with every slot unresolved, for a test to fill selectively.
+    std::array<uint32_t, kChunksPerPacket> noPages() {
+        std::array<uint32_t, kChunksPerPacket> pages{};
+        pages.fill(kNoPage);
+        return pages;
+    }
+
+} // namespace
+
+class PacketDecodePlanTest : public ::testing::Test {};
+
+// THE ORDERING CLAIM ITSELF. Container index is a RANK among set bits, not a
+// slot number, and this occupancy makes the two disagree at every entry.
+TEST_F(PacketDecodePlanTest, ContainerOrderIsRankAmongSetBitsNotSlotNumber) {
+    const uint64_t occupancy = (1ull << 3) | (1ull << 17) | (1ull << 40) | (1ull << 63);
+
+    std::vector<uint32_t> slots;
+    packetSlotsInContainerOrder(occupancy, slots);
+    ASSERT_EQ(slots.size(), 4u);
+    EXPECT_EQ(slots[0],  3u);
+    EXPECT_EQ(slots[1], 17u);
+    EXPECT_EQ(slots[2], 40u);
+    EXPECT_EQ(slots[3], 63u);
+
+    // Deliberately unordered pages, so a plan that returned slot numbers, or the
+    // caller's array unpermuted, is visibly wrong.
+    auto pages = noPages();
+    pages[3]  = 900;
+    pages[17] = 12;
+    pages[40] = 0;      // page 0 is a real page and must not read as "no page"
+    pages[63] = 77;
+
+    const std::vector<uint8_t> container = makeContainer(4);
+    std::vector<uint32_t> plan;
+    ASSERT_EQ(buildPacketDecodePlan(occupancy, container.data(), container.size(),
+                                    pages.data(), plan),
+              DecodePlanStatus::Ok);
+
+    ASSERT_EQ(plan.size(), 4u);
+    EXPECT_EQ(plan[0], 900u);
+    EXPECT_EQ(plan[1],  12u);
+    EXPECT_EQ(plan[2],   0u);
+    EXPECT_EQ(plan[3],  77u);
+}
+
+// A full packet is the case that hides the bug above, so it is worth asserting
+// that it still works rather than only testing the sparse one.
+TEST_F(PacketDecodePlanTest, FullPacketMapsEverySlotInOrder) {
+    auto pages = noPages();
+    for (uint32_t s = 0; s < kChunksPerPacket; ++s) pages[s] = 1000 + s;
+
+    const std::vector<uint8_t> container = makeContainer(kChunksPerPacket);
+    std::vector<uint32_t> plan;
+    ASSERT_EQ(buildPacketDecodePlan(~0ull, container.data(), container.size(),
+                                    pages.data(), plan),
+              DecodePlanStatus::Ok);
+
+    ASSERT_EQ(plan.size(), kChunksPerPacket);
+    for (uint32_t s = 0; s < kChunksPerPacket; ++s) EXPECT_EQ(plan[s], 1000u + s);
+}
+
+// An empty packet is legal -- the world is mostly air, and a packet with no
+// geometry is never uploaded at all. It must plan to nothing rather than fail.
+TEST_F(PacketDecodePlanTest, EmptyOccupancyPlansNothing) {
+    const std::vector<uint8_t> container = makeContainer(0);
+    const auto pages = noPages();
+    std::vector<uint32_t> plan;
+
+    EXPECT_EQ(buildPacketDecodePlan(0ull, container.data(), container.size(),
+                                    pages.data(), plan),
+              DecodePlanStatus::Ok);
+    EXPECT_TRUE(plan.empty());
+}
+
+// The index and the payload disagreeing is the case that would decode a
+// neighbour's chunks into this packet's cells. It has to be caught here,
+// because on the device there is nothing left to check it against.
+TEST_F(PacketDecodePlanTest, RejectsAContainerThatDisagreesWithTheOccupancy) {
+    const uint64_t occupancy = (1ull << 1) | (1ull << 2) | (1ull << 9);  // 3 chunks
+    const std::vector<uint8_t> container = makeContainer(2);             // ...but 2 here
+
+    auto pages = noPages();
+    pages[1] = 4; pages[2] = 5; pages[9] = 6;
+
+    std::vector<uint32_t> plan;
+    EXPECT_EQ(buildPacketDecodePlan(occupancy, container.data(), container.size(),
+                                    pages.data(), plan),
+              DecodePlanStatus::ChunkCountMismatch);
+    EXPECT_TRUE(plan.empty());
+}
+
+// Damage and misidentification, distinguished. Each is a different operational
+// problem and collapsing them into one bool would lose that.
+TEST_F(PacketDecodePlanTest, DistinguishesEveryRejectionReason) {
+    const uint64_t occupancy = (1ull << 0) | (1ull << 5);
+    auto pages = noPages();
+    pages[0] = 11; pages[5] = 12;
+    std::vector<uint32_t> plan;
+
+    // Nothing at all, and less than a header.
+    EXPECT_EQ(buildPacketDecodePlan(occupancy, nullptr, 0, pages.data(), plan),
+              DecodePlanStatus::PayloadTooShort);
+    const std::vector<uint8_t> runt(8, 0);
+    EXPECT_EQ(buildPacketDecodePlan(occupancy, runt.data(), runt.size(), pages.data(), plan),
+              DecodePlanStatus::PayloadTooShort);
+
+    // A header whose tag is not ours. Checked BEFORE the count, so a payload
+    // that is not a container at all cannot size a TOC walk.
+    {
+        std::vector<uint8_t> bad = makeContainer(2);
+        reinterpret_cast<compute::VoxelBitstreamHeader*>(bad.data())->reserved[0] = 0xDEADBEEFu;
+        EXPECT_EQ(buildPacketDecodePlan(occupancy, bad.data(), bad.size(), pages.data(), plan),
+                  DecodePlanStatus::BadStreamTag);
+    }
+
+    // The right codec, the wrong format: a tile stream is not a CA stream, and
+    // the two are indistinguishable without the tag.
+    {
+        std::vector<uint8_t> tiles = makeContainer(2);
+        reinterpret_cast<compute::VoxelBitstreamHeader*>(tiles.data())->reserved[0] =
+            compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_UINT4_TILE);
+        EXPECT_EQ(buildPacketDecodePlan(occupancy, tiles.data(), tiles.size(),
+                                        pages.data(), plan),
+                  DecodePlanStatus::BadStreamTag);
+    }
+
+    // A container truncated inside its own TOC: the count is plausible, the
+    // entries are not all there.
+    {
+        std::vector<uint8_t> cut = makeContainer(2);
+        cut.resize(compute::kVoxelBitstreamHeaderSize + compute::kVoxelTOCEntrySize);
+        EXPECT_EQ(buildPacketDecodePlan(occupancy, cut.data(), cut.size(), pages.data(), plan),
+                  DecodePlanStatus::PayloadTooShort);
+    }
+
+    // A TOC entry pointing past the end. The decoder would follow it into
+    // whatever the allocator handed out next.
+    {
+        std::vector<uint8_t> bad = makeContainer(2);
+        auto* toc = reinterpret_cast<compute::VoxelChunkTOCEntry*>(
+            bad.data() + compute::kVoxelBitstreamHeaderSize);
+        toc[1].dataOffset = static_cast<uint32_t>(bad.size()) + 1;
+        EXPECT_EQ(buildPacketDecodePlan(occupancy, bad.data(), bad.size(), pages.data(), plan),
+                  DecodePlanStatus::TocOutOfRange);
+    }
+
+    // The caller's own bookkeeping being incomplete -- the one recoverable
+    // failure, and the only one worth retrying rather than reporting.
+    {
+        const std::vector<uint8_t> ok = makeContainer(2);
+        auto missing = noPages();
+        missing[0] = 11;  // slot 5 left unresolved
+        EXPECT_EQ(buildPacketDecodePlan(occupancy, ok.data(), ok.size(), missing.data(), plan),
+                  DecodePlanStatus::UnresolvedPage);
+        EXPECT_TRUE(plan.empty()) << "A refused plan must not leave a partial one behind.";
+    }
 }

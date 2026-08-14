@@ -23,9 +23,11 @@ void VoxelDecoder::destroy() {
 }
 
 void VoxelDecoder::decodeBatchAsync(
-    CUdeviceptr d_bitstream, 
-    CUdeviceptr d_outDensities, 
-    uint32_t expectedChunkCount) 
+    CUdeviceptr d_bitstream,
+    CUdeviceptr d_outDensities,
+    uint32_t expectedChunkCount,
+    CUdeviceptr d_pageIndices,
+    CUstream stream)
 {
     if (!m_cuda || expectedChunkCount == 0) return;
 
@@ -34,12 +36,13 @@ void VoxelDecoder::decodeBatchAsync(
     // Block: 256 threads (same 2x2 tiling logic as the encoder)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_decoder_kernel_256"),
-        expectedChunkCount, 1, 1,  // Grid
-        256, 1, 1,                // Block
-        m_stream,                 // Stream
+        expectedChunkCount, 1, 1,      // Grid
+        256, 1, 1,                     // Block
+        stream ? stream : m_stream,    // Stream
         d_bitstream,
         d_outDensities,
-        expectedChunkCount
+        expectedChunkCount,
+        d_pageIndices                  // 0 -> dense output; see the header
     );
 }
 

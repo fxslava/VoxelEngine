@@ -124,6 +124,20 @@ namespace editor {
         /// state that is.
         void drawWorldSettings();
 
+        /**
+         * @brief Live counters for the tiered packet streamer.
+         *
+         * A diagnostic panel, not an authoring one -- there is nothing to edit
+         * in it, and the streaming radii it reports are set from World
+         * Settings. It exists because tiered streaming is invisible when it
+         * works: the only evidence that anything is happening is that the
+         * viewport never stalls, and the only way to tell a healthy stream from
+         * one that is quietly thrashing is to watch the traffic.
+         *
+         * Off by default for the same reason.
+         */
+        void drawStreamingMetrics();
+
         // --- scene file commands, driven from the File menu --------------------
         void newScene();
         void openScene();
@@ -161,6 +175,8 @@ namespace editor {
         bool showStatistics      = true;
         bool showViewportSettings = true;
         bool showWorldSettings   = true;
+        /// Diagnostic, so off until asked for. See drawStreamingMetrics().
+        bool showStreamingMetrics = false;
         bool showDemoWindow      = false;
 
         // ----------------------------------------------------------------------

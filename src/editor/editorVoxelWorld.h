@@ -12,6 +12,18 @@
 // BakeRect by value in the applied-layer cache below, so the complete type is
 // needed rather than a forward declaration.
 #include "compute/svo/terrainFootprint.h"
+// The tiered packet streamer, by value. Every member below is owned outright
+// rather than held behind a pointer, because their lifetimes are exactly this
+// object's and the bring-up order between them is fixed -- store, then I/O
+// pool, then RAM cache, then VRAM, then the coordinator on top. Declaring them
+// in that order here is what makes the destructor tear them down in reverse,
+// which matters: the I/O pool's workers must be joined before the store they
+// are reading goes away.
+#include "compute/streaming/packetIoThread.h"
+#include "compute/streaming/packetStore.h"
+#include "compute/streaming/ramStagingCache.h"
+#include "compute/streaming/vramPacketManager.h"
+#include "compute/streaming/waterfallStreamer.h"
 #include "scene/sceneComponents.h"
 
 #include <DirectXMath.h>
@@ -148,6 +160,12 @@ namespace editor {
         /// All zeroes when there is no streamer.
         core::VoxelStreamingStatus streamingStatus() const;
 
+        /// Live figures for the tiered packet streamer, flattened for the
+        /// Streaming Metrics window. `available` is false when the waterfall
+        /// could not be brought up, which is a supported state -- the editor
+        /// runs without it exactly as it runs without CUDA.
+        core::WaterfallMetrics waterfallMetrics() const;
+
         /**
          * @brief Reconfigures the world to `next`, rebuilding whatever the
          *        change invalidates.
@@ -256,6 +274,22 @@ namespace editor {
         /// idempotent: the streamer reads the radii on its next tick and there
         /// is nothing to rebuild.
         void applyStreamingConfig();
+
+        /**
+         * @brief Brings the tiered packet streamer up against the CURRENT world
+         *        grid, tearing down whatever was there.
+         *
+         * Called once at boot and again on every grid change, because the packet
+         * space is derived from the grid and every packet index the coordinator
+         * holds names a cell of the old one. Failure is recorded and stepped
+         * over -- the editor runs without the waterfall exactly as it runs
+         * without CUDA.
+         */
+        void bringUpWaterfall();
+
+        /// Flushes dirty packets, joins the I/O workers and drops the tiers.
+        /// Safe to call when nothing was ever brought up.
+        void shutdownWaterfall();
 
         /// Starts the async load of the heightmap the settings name. Requires
         /// the renderer half to be up -- it finishes as a DX12 texture.
@@ -449,6 +483,28 @@ namespace editor {
 
         CudaManager               cuda;
         compute::SimulationEngine simEngine;
+
+        // ----------------------------------------------------------------------
+        // THE WATERFALL
+        //
+        // Declared bottom-up so destruction runs top-down: the coordinator goes
+        // first, then the VRAM tier, then the RAM cache, then the I/O pool --
+        // whose worker threads must be joined before the store they are reading
+        // is destroyed. Reordering these members is a use-after-free at exit.
+        // ----------------------------------------------------------------------
+        compute::streaming::FilePacketStore       packetStore;
+        compute::streaming::PacketIoThreadPool    packetIo;
+        compute::streaming::RamStagingCache       packetRam;
+        compute::streaming::VramPacketManager     packetVram;
+        compute::streaming::WaterfallStreamerSystem waterfall;
+
+        /// True once every tier came up. False is a supported state and means
+        /// the editor simply does not page packets -- the density path is
+        /// unaffected, because VoxelStreamer is still what fills the page pool.
+        bool waterfallReady = false;
+
+        /// Complained about once rather than once per frame.
+        bool warnedWaterfallUnavailable = false;
 
         // Keyed by the entity's UUID, which is what the modifier keys placements
         // by. An entt handle would not survive the Play/Stop snapshot rebuild.

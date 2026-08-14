@@ -565,7 +565,12 @@ is the precedent for the fix — but it will be reported as a regression the day
 | 2c | **Per-chunk `ExecuteIndirect` draw path** in `IndirectVoxelPass`, fed from `buildDrawLists()`. | **Not started** — see below |
 | 3 | **Bake-on-edit**: `VoxelBakePipeline`, job queue, halo, coalescing, event chain. Density still fully resident. | **Done**, 7 integration tests |
 | 4 | **Density arena + `SVO_PAGE_COMPRESSED`**, plus the cached Cubes representation from R2. | Not started |
-| 5 | **Codec in**: decoder stream/scatter fixes, encoder stream parameter, host arena, hot-chunk pinning, debounced encode. | Not started |
+| 5a | **The tiered store for L2/L3** — `compute::streaming`, packet space, disk store, async I/O pool, RAM staging cache, VRAM ring, waterfall coordinator. Live in the editor with a metrics panel. | **Done**, 83 unit tests — see [packetStreaming/design.md](../packetStreaming/design.md) |
+| 5b | **Codec in**: decoder stream/scatter fixes, encoder stream parameter, hot-chunk pinning, debounced encode — feeding 5a's packets into `SvoManager`'s pages. | Not started |
+
+**Step 5 split, and what changed about §3.1.** The memory hierarchy in §3.1 assumed a per-chunk host arena keyed by `macroIdx`. It is now a **packet** hierarchy: chunks are grouped 4×4×4 and the packet is the unit of encode, store, transfer and eviction, because the encoder is a batch codec and per-chunk containers waste 36 B/chunk and forbid batched decode (§3.3.5 predicted exactly this). The `CompressedChunk` record in §3.1 is superseded by `VoxelPacket`; the "VRAM hot ring" §3.1 defers as a later optimisation is implemented as `VramPacketManager`.
+
+What 5a does **not** do is decode. It moves opaque payloads between tiers and nothing consumes them yet, which is deliberate: the residency machinery is worth having correct and observable before the density path depends on it.
 
 **Why 2c is deliberately last of the built pieces.** Everything above it is verifiable headless:
 the allocator's invariants are arithmetic, and the pipeline's output is checked against the

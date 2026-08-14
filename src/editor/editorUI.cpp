@@ -284,6 +284,7 @@ namespace editor {
         if (showStatistics)       drawStatistics();
         if (showViewportSettings) drawViewportSettings();
         if (showWorldSettings)    drawWorldSettings();
+        if (showStreamingMetrics) drawStreamingMetrics();
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         // Last, and that is load-bearing twice over. The Viewport's focus flag
@@ -468,6 +469,7 @@ namespace editor {
             ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
             ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
+            ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();
@@ -1103,6 +1105,155 @@ namespace editor {
                 grid = renderer::GridSettings{};
             }
         }
+        ImGui::End();
+    }
+
+    // ==========================================================================
+    // STREAMING METRICS
+    //
+    // Read-only. Every number here is produced by the tiered packet streamer and
+    // every control that changes them lives in World Settings, which is
+    // deliberate: this panel is for answering "is it working", and a panel that
+    // both diagnoses and adjusts invites the reflex of turning a knob before
+    // understanding the reading.
+    //
+    // The layout follows the data's path rather than its structure -- disk at
+    // the bottom, VRAM at the top -- because the question this panel exists to
+    // answer is where a packet is stuck, and that is a question about the path.
+    // ==========================================================================
+    void EditorUI::drawStreamingMetrics() {
+        ImGui::SetNextWindowSize(ImVec2(390, 470), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Streaming Metrics", &showStreamingMetrics)) {
+            ImGui::End();
+            return;
+        }
+
+        if (!context || !context->queryWaterfallMetrics) {
+            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "No voxel world.");
+            ImGui::TextWrapped("CUDA is not running, so there is nothing to stream.");
+            ImGui::End();
+            return;
+        }
+
+        const core::WaterfallMetrics m = context->queryWaterfallMetrics();
+        if (!m.available) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "Packet streaming is off.");
+            ImGui::TextWrapped("The packet cache directory could not be opened, or the packet "
+                               "space could not be built for this grid. The density path is "
+                               "unaffected -- see the console for the reason.");
+            ImGui::End();
+            return;
+        }
+
+        const auto mib = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+
+        // --- Tier 1: VRAM ------------------------------------------------------
+        ImGui::SeparatorText("Tier 1 - VRAM");
+        if (!m.hasVram) {
+            ImGui::TextDisabled("No VRAM ring; packets stage in RAM only.");
+        } else {
+            ImGui::Text("Packets:  %u resident  (want %u)", m.packetsInVram, m.desiredVram);
+            ImGui::Text("Memory:   %.1f / %.1f MiB", mib(m.vramBytesUsed), mib(m.vramBytesPool));
+            const float fill = m.vramBytesPool
+                ? static_cast<float>(m.vramBytesUsed) / static_cast<float>(m.vramBytesPool) : 0.0f;
+            ImGui::ProgressBar(fill, ImVec2(-1.0f, 0.0f));
+
+            // Pressure is not an error -- it is the governor doing its job --
+            // but a number that climbs every frame means the ring is smaller
+            // than the radius is asking for, and that IS worth acting on.
+            if (m.vramPressure > 0) {
+                ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                                   "Pool pressure: %llu refusals",
+                                   static_cast<unsigned long long>(m.vramPressure));
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Uploads refused for want of pool space. The governor evicts "
+                                      "the farthest resident packet to make room. Climbing steadily "
+                                      "means the streaming radius wants more than the ring holds.");
+            }
+        }
+
+        // --- Transfers ---------------------------------------------------------
+        ImGui::Spacing();
+        ImGui::Text("  ^ up %u    v down %u", m.uploadsInFlight, m.downloadsInFlight);
+        ImGui::TextDisabled("     %.1f MiB up, %.1f MiB down this session",
+                            mib(m.uploadBytes), mib(m.downloadBytes));
+
+        // --- Tier 2: RAM -------------------------------------------------------
+        ImGui::Spacing();
+        ImGui::SeparatorText("Tier 2 - RAM staging");
+        ImGui::Text("Packets:  %u resident  (want %u)", m.packetsInRam, m.desiredRam);
+        ImGui::Text("Memory:   %.1f / %.1f MiB", mib(m.ramBytesUsed), mib(m.ramBytesBudget));
+        {
+            const float fill = m.ramBytesBudget
+                ? static_cast<float>(m.ramBytesUsed) / static_cast<float>(m.ramBytesBudget) : 0.0f;
+            ImGui::ProgressBar(fill, ImVec2(-1.0f, 0.0f));
+        }
+
+        const uint64_t lookups = m.ramCacheHits + m.ramCacheMisses;
+        ImGui::Text("Hit rate: %.1f%%  (%llu hits, %llu misses)",
+                    lookups ? 100.0 * static_cast<double>(m.ramCacheHits) / static_cast<double>(lookups) : 0.0,
+                    static_cast<unsigned long long>(m.ramCacheHits),
+                    static_cast<unsigned long long>(m.ramCacheMisses));
+
+        // --- Transfers ---------------------------------------------------------
+        ImGui::Spacing();
+        ImGui::Text("  ^ reads %u    v writes %u", m.diskReadsInFlight, m.diskWritesInFlight);
+        ImGui::TextDisabled("     %.1f MiB read, %.1f MiB written this session",
+                            mib(m.diskBytesRead), mib(m.diskBytesWritten));
+
+        // --- Tier 3: Disk ------------------------------------------------------
+        ImGui::Spacing();
+        ImGui::SeparatorText("Tier 3 - Disk");
+        ImGui::Text("Tracked packets: %u", m.packetsTracked);
+
+        // Unsaved work. Not an error and not a warning -- it is the normal state
+        // of an edited world -- but it is the number that says what a crash
+        // would cost right now.
+        if (m.dirtyPackets > 0) {
+            ImGui::TextColored(ImVec4(0.55f, 0.80f, 0.95f, 1.0f),
+                               "Dirty (unsaved): %u", m.dirtyPackets);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Packets whose contents differ from what is on disk. "
+                                  "They are written back as they leave the streaming radius, "
+                                  "and all at once on save.");
+        } else {
+            ImGui::TextDisabled("Dirty (unsaved): 0");
+        }
+
+        // --- Health ------------------------------------------------------------
+        ImGui::Spacing();
+        ImGui::SeparatorText("Health");
+        ImGui::Text("Pending I/O: %u", m.pendingIo());
+
+        if (m.failedPackets > 0) {
+            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f),
+                               "Failed packets: %u", m.failedPackets);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("A packet on disk did not validate, or could not be read. "
+                                  "It is retried on a backoff rather than every frame. "
+                                  "See the console.");
+        }
+
+        // The one number that should never move. It is the composed state
+        // machine checking the tiers against each other, and a non-zero value
+        // means one of them published a residency the other could not have
+        // produced -- in practice, memory freed under a transfer.
+        if (m.illegalTransitions > 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f),
+                               "ILLEGAL TRANSITIONS: %llu",
+                               static_cast<unsigned long long>(m.illegalTransitions));
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("This must always be zero. A packet moved between tiers by a "
+                                  "route the state machine forbids. Report it with the console log.");
+        } else {
+            ImGui::TextDisabled("State machine: consistent");
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Window: VRAM %.0f m, RAM %.0f m", m.vramRadius, m.ramRadius);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Both follow the streaming radius in World Settings.");
+
         ImGui::End();
     }
 

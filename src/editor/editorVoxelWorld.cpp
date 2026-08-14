@@ -200,7 +200,12 @@ namespace editor {
             ctx->cmdClearAllRocks = [this]() {
                 simEngine.clearAllRockModifiers();
             };
+            ctx->queryWaterfallMetrics = [this]() { return waterfallMetrics(); };
         }
+
+        // After the SVO, because the packet space is derived from the same grid
+        // and there is no point building one for a world that failed to come up.
+        bringUpWaterfall();
 
         LOG_INFO("[Editor] Voxel world up (empty): {}x{}x{} chunks over [{}, {}] m. "
                  "No terrain is generated at startup -- a scene asks for one through its "
@@ -352,6 +357,19 @@ namespace editor {
         placed.clear();
         replayPending = true;
 
+        if (gridChanged) {
+            // Same argument as `placed` above, one tier down: every packet
+            // index the coordinator holds addresses a cell of the old packet
+            // grid. bringUpWaterfall() flushes the dirty ones on the way past
+            // and rebuilds the space from the new settings.
+            bringUpWaterfall();
+        } else {
+            // The grid stands, so the packet indices still mean what they said;
+            // but the density behind them is gone, so the resident set is
+            // describing content that no longer exists.
+            if (waterfallReady) waterfall.reset();
+        }
+
         if (terrainRequested() && rendererReady) {
             requestTerrainLoad();
         }
@@ -382,6 +400,169 @@ namespace editor {
         return status;
     }
 
+    // ==========================================================================
+    // THE WATERFALL
+    //
+    // A second streaming system alongside VoxelStreamer, and the division of
+    // labour between them is worth stating because it is not obvious from the
+    // names. VoxelStreamer decides which macro-chunks have DENSITY PAGES behind
+    // them; this decides which PACKETS of compressed bitstream are in RAM and in
+    // VRAM. The first is a VRAM budget over the working set, the second is the
+    // storage hierarchy underneath it -- and the second is what will feed the
+    // first once the decoder is wired in (step 5 of
+    // docs/virtualVoxelPaging/design.md). Until then it streams the packets and
+    // nothing consumes them, which is deliberate: the residency machinery is
+    // worth having correct and observable before anything depends on it.
+    // ==========================================================================
+    void EditorVoxelWorld::bringUpWaterfall() {
+        shutdownWaterfall();
+        if (!available) return;
+
+        const compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (!svo) return;
+
+        compute::streaming::PacketSpace space;
+        compute::streaming::WorldBounds bounds{};
+        bounds.min = { settings.worldMin.x, settings.worldMin.y, settings.worldMin.z };
+        bounds.max = { settings.worldMax.x, settings.worldMax.y, settings.worldMax.z };
+
+        if (!space.initialize(settings.gridX, settings.gridY, settings.gridZ, bounds)) {
+            LOG_WARN("[Editor] Packet space could not be built for this grid; packet streaming is off.");
+            return;
+        }
+
+        // Relative to the content root, which EditorApp has already made the
+        // working directory. One directory per world would be better once
+        // several scenes can be open at once; today there is exactly one.
+        if (!packetStore.open("cache/voxelPackets")) {
+            if (!warnedWaterfallUnavailable) {
+                LOG_WARN("[Editor] No writable packet cache directory; packet streaming is off.");
+                warnedWaterfallUnavailable = true;
+            }
+            return;
+        }
+
+        // Four workers. Enough to keep an NVMe busy and few enough that the
+        // queue, rather than the disk, is what limits a burst -- which is the
+        // side the budget knobs are on.
+        if (!packetIo.start(&packetStore, 4)) {
+            LOG_WARN("[Editor] Packet I/O workers failed to start; packet streaming is off.");
+            packetStore.close();
+            return;
+        }
+
+        compute::streaming::RamCacheConfig ramConfig;   // defaults: 384 MiB, farthest-first
+        if (!packetRam.initialize(&packetIo, ramConfig)) {
+            LOG_WARN("[Editor] Packet RAM cache failed to start; packet streaming is off.");
+            packetIo.stop();
+            packetStore.close();
+            return;
+        }
+
+        // The VRAM tier is OPTIONAL and its absence is not an error: without it
+        // packets simply top out in RAM, which is a complete and useful system.
+        compute::streaming::IVramPacketTier* vramTier = nullptr;
+        if (packetVram.initialize(&cuda, compute::streaming::VramPacketConfig{})) {
+            vramTier = &packetVram;
+        } else {
+            LOG_WARN("[Editor] The compressed VRAM ring could not be allocated; "
+                     "packets will stage in RAM only.");
+        }
+
+        compute::streaming::WaterfallConfig config;
+        // Derived from the authored density radii rather than invented, so one
+        // slider moves the whole hierarchy: VRAM holds roughly what has pages,
+        // and RAM pre-fetches a good way beyond it.
+        config.vramRadius      = settings.streamingRadius;
+        config.vramEvictMargin = settings.streamingEvictMargin;
+        config.ramRadius       = settings.streamingRadius * 2.5f;
+        config.ramEvictMargin  = settings.streamingEvictMargin * 2.0f;
+        config.enabled         = settings.streamingEnabled;
+
+        if (!waterfall.initialize(space, &packetRam, vramTier, config)) {
+            LOG_WARN("[Editor] The packet streamer failed to start; packet streaming is off.");
+            packetVram.destroy();
+            packetRam.shutdown();
+            packetIo.stop();
+            packetStore.close();
+            return;
+        }
+
+        waterfallReady = true;
+        warnedWaterfallUnavailable = false;
+
+        LOG_INFO("[Editor] Packet streaming up: {}x{}x{} packets of {}^3 chunks, "
+                 "VRAM within {:.0f} m, RAM within {:.0f} m{}.",
+                 space.packetGridX(), space.packetGridY(), space.packetGridZ(),
+                 compute::streaming::kChunksPerPacketEdge,
+                 config.vramRadius, config.ramRadius,
+                 vramTier ? "" : " (no VRAM tier)");
+    }
+
+    void EditorVoxelWorld::shutdownWaterfall() {
+        if (waterfallReady) {
+            // Dirty packets are user data. A grid change invalidates the
+            // COORDINATES they are filed under, so this has to happen before
+            // the space is rebuilt -- afterwards there is nothing to write them
+            // against.
+            const uint32_t written = waterfall.flush();
+            if (written) LOG_INFO("[Editor] Flushed {} dirty packet(s) to disk.", written);
+        }
+
+        // Unconditionally, and in this order. Each step is safe on something
+        // that was never brought up, which is what lets the failure paths in
+        // bringUpWaterfall() call this instead of unwinding by hand.
+        waterfall.shutdown();
+        packetVram.destroy();
+        packetRam.shutdown();
+        packetIo.stop();          // joins the workers BEFORE the store goes
+        packetStore.close();
+
+        waterfallReady = false;
+    }
+
+    core::WaterfallMetrics EditorVoxelWorld::waterfallMetrics() const {
+        core::WaterfallMetrics metrics{};
+        if (!waterfallReady) return metrics;
+
+        const compute::streaming::WaterfallStats& s = waterfall.stats();
+
+        metrics.available = true;
+        metrics.hasVram   = packetVram.isReady();
+
+        metrics.packetsTracked = s.packetsTracked;
+        metrics.packetsInRam   = s.inRam;
+        metrics.packetsInVram  = s.inVram;
+        metrics.desiredRam     = s.desiredRam;
+        metrics.desiredVram    = s.desiredVram;
+
+        metrics.diskReadsInFlight  = s.ram.readsInFlight;
+        metrics.diskWritesInFlight = s.ram.writesInFlight;
+        metrics.uploadsInFlight    = s.vram.uploadsInFlight;
+        metrics.downloadsInFlight  = s.vram.downloadsInFlight;
+
+        metrics.ramBytesUsed   = s.ram.bytesResident;
+        metrics.ramBytesBudget = s.ram.bytesBudget;
+        metrics.vramBytesUsed  = s.vram.bytesReserved;
+        metrics.vramBytesPool  = s.vram.bytesPool;
+
+        metrics.dirtyPackets  = s.ram.dirtyPackets;
+        metrics.failedPackets = s.failed;
+        metrics.ramCacheHits   = s.ram.hits;
+        metrics.ramCacheMisses = s.ram.misses;
+        metrics.vramPressure   = s.vram.allocFailures;
+        metrics.illegalTransitions = s.illegalTransitions;
+
+        metrics.diskBytesRead    = packetStore.bytesRead();
+        metrics.diskBytesWritten = packetStore.bytesWritten();
+        metrics.uploadBytes      = s.vram.uploadBytes;
+        metrics.downloadBytes    = s.vram.downloadBytes;
+
+        metrics.vramRadius = waterfall.config().vramRadius;
+        metrics.ramRadius  = waterfall.config().ramRadius;
+        return metrics;
+    }
+
     void EditorVoxelWorld::applyStreamingConfig() {
         compute::svo::VoxelStreamer* streamer = simEngine.getStreamer();
         if (!streamer) return;
@@ -398,6 +579,20 @@ namespace editor {
         streaming.enabled     = settings.streamingEnabled;
 
         streamer->setConfig(streaming);
+
+        // The packet hierarchy tracks the same slider, so one control moves the
+        // whole thing. Live, like the density radii above and for the same
+        // reason: the radii are found by dragging and watching the counters,
+        // and that only works when the counters move.
+        if (waterfallReady) {
+            compute::streaming::WaterfallConfig config = waterfall.config();
+            config.vramRadius      = settings.streamingRadius;
+            config.vramEvictMargin = settings.streamingEvictMargin;
+            config.ramRadius       = settings.streamingRadius * 2.5f;
+            config.ramEvictMargin  = settings.streamingEvictMargin * 2.0f;
+            config.enabled         = settings.streamingEnabled;
+            waterfall.setConfig(config);
+        }
     }
 
     void EditorVoxelWorld::requestTerrainLoad() {
@@ -484,6 +679,15 @@ namespace editor {
             streamer->update(eye);
         }
 
+        // ...and one packet-streaming tick, from the same eye. It harvests
+        // whatever the I/O workers and the transfer queue finished, decides what
+        // should be where, and issues a budgeted amount of work. Like the tick
+        // above it never blocks: no file handle is touched on this thread and
+        // the only CUDA calls are cuEventQuery and an async memcpy.
+        if (waterfallReady) {
+            waterfall.update(compute::streaming::Float3{ eye.x, eye.y, eye.z });
+        }
+
         CUstream mainStream    = cuda.getMainStream();
         CUstream extractStream = cuda.getAsyncStream();
 
@@ -532,6 +736,7 @@ namespace editor {
             ctx->cmdApplyRock     = nullptr;
             ctx->cmdRemoveRock    = nullptr;
             ctx->cmdClearAllRocks = nullptr;
+            ctx->queryWaterfallMetrics = nullptr;
             ctx->cuda       = nullptr;
             ctx->sim        = nullptr;
             ctx->svoManager = nullptr;
@@ -540,6 +745,13 @@ namespace editor {
 
         placed.clear();
         releaseTerrain();
+
+        // Before SimulationEngine::destroy() and before cuda.destroy(): the
+        // VRAM tier holds a device allocation, a pinned host allocation and a
+        // stream, and freeing those after the context is gone is a driver error
+        // at exit that looks like a CUDA bug and is not one. It also flushes
+        // dirty packets, which is the last chance to save them.
+        shutdownWaterfall();
 
         // Before SimulationEngine::destroy(): these are CUDA mappings of DX12
         // textures and tearing them down talks to the driver, which is a thing

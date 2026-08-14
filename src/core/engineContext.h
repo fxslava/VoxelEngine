@@ -77,6 +77,67 @@ namespace core {
         uint32_t maxPages       = 0;
     };
 
+    // ------------------------------------------------------------------------
+    // THE TIERED PACKET STREAMER ("the waterfall"), flattened for the UI.
+    //
+    // A separate struct from VoxelStreamingStatus above rather than an
+    // extension of it, because the two count DIFFERENT THINGS and conflating
+    // them is how a readout becomes misleading: that one counts macro-chunks
+    // with density pages behind them, this one counts 4x4x4 packets of
+    // compressed bitstream moving between disk, RAM and VRAM. A world can
+    // legitimately have thousands of packets resident and very few pages.
+    //
+    // Plain scalars for the same reason as above: engine_core must not include
+    // compute/ headers, and the panel that draws this must compile without CUDA.
+    // ------------------------------------------------------------------------
+    struct WaterfallMetrics {
+        bool available = false;   ///< False when there is no streamer at all.
+        bool hasVram   = false;   ///< False on a host with no CUDA; RAM is then the top tier.
+
+        // Residency, by tier.
+        uint32_t packetsTracked = 0;
+        uint32_t packetsInRam   = 0;
+        uint32_t packetsInVram  = 0;
+        uint32_t desiredRam     = 0;
+        uint32_t desiredVram    = 0;
+
+        // In flight, by direction.
+        uint32_t diskReadsInFlight  = 0;
+        uint32_t diskWritesInFlight = 0;
+        uint32_t uploadsInFlight    = 0;
+        uint32_t downloadsInFlight  = 0;
+
+        // Memory.
+        uint64_t ramBytesUsed   = 0;
+        uint64_t ramBytesBudget = 0;
+        uint64_t vramBytesUsed  = 0;
+        uint64_t vramBytesPool  = 0;
+
+        // Health. dirtyPackets is unsaved user data; the other three should all
+        // be zero in a healthy session and each means something specific.
+        uint32_t dirtyPackets      = 0;
+        uint32_t failedPackets     = 0;
+        uint64_t ramCacheMisses    = 0;
+        uint64_t ramCacheHits      = 0;
+        uint64_t vramPressure      = 0;  ///< Uploads refused for want of pool space.
+        uint64_t illegalTransitions = 0; ///< MUST be zero. See WaterfallStats.
+
+        // Cumulative traffic, for spotting a streamer that never settles.
+        uint64_t diskBytesRead    = 0;
+        uint64_t diskBytesWritten = 0;
+        uint64_t uploadBytes      = 0;
+        uint64_t downloadBytes    = 0;
+
+        // The authored window, echoed back so the panel can show what the
+        // numbers above are a consequence of.
+        float vramRadius = 0.0f;
+        float ramRadius  = 0.0f;
+
+        uint32_t pendingIo() const {
+            return diskReadsInFlight + diskWritesInFlight + uploadsInFlight + downloadsInFlight;
+        }
+    };
+
     struct EngineContext {
         rhi::graphicsDevice* device = nullptr;
         renderer::dx12Renderer* renderer = nullptr;
@@ -174,5 +235,11 @@ namespace core {
         /// Live streaming figures for the World Settings readout. Null when
         /// there is no voxel world or no streamer.
         std::function<VoxelStreamingStatus()> queryStreamingStats;
+
+        /// Live figures for the tiered packet streamer, for the Streaming
+        /// Metrics window. Null when there is no voxel world; the returned
+        /// struct's `available` flag covers the case where there is one but the
+        /// waterfall could not be brought up (no writable cache directory, say).
+        std::function<WaterfallMetrics()> queryWaterfallMetrics;
     };
 }

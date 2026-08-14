@@ -358,6 +358,27 @@ add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize
 # Device-free: the undo history against a real EditorScene. No GPU and no ImGui
 # -- see the header of test_editor_undo.cpp for where that boundary falls.
 add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)
+# ---------------------------------------------------------------------------
+# THE WATERFALL -- tiered packet streaming, Disk <-> RAM <-> VRAM.
+#
+# Split by what each tier needs, because three of the four need nothing. The
+# coordinate algebra, the state graph, the disk store and the RAM cache are all
+# CPU bookkeeping and run on a machine with no GPU at all; only the VRAM tier
+# and its transfer queue need a device.
+# ---------------------------------------------------------------------------
+# Device-free: packet-space arithmetic, the state machine, the blob container.
+add_test(NAME PacketSpace COMMAND CudaAlgoTests --gtest_filter=PacketSpace*:PacketState*:PacketBlob*)
+# Device-free but genuinely concurrent: real worker threads against a mock disk
+# with injected latency and faults. The assertions are about what the CALLING
+# thread did not wait for, which is the property the whole design rests on.
+add_test(NAME PacketIo COMMAND CudaAlgoTests --gtest_filter=PacketStore*:PacketIoTest*:RamCacheTest*)
+# Needs CUDA but NOT D3D12: the compressed ring is a plain device allocation,
+# because nothing in the rasteriser reads a bitstream.
+add_test(NAME PacketVram COMMAND CudaAlgoTests --gtest_filter=VramPacketTest*)
+# Device-free: the coordinator drives a MOCK VRAM tier, so the cascade a camera
+# produces is a property of the test rather than of the runner's card. This is
+# the group that asserts the whole Disk -> RAM -> VRAM -> RAM -> Disk path.
+add_test(NAME Waterfall COMMAND CudaAlgoTests --gtest_filter=WaterfallTest*:PacketStateComposition*)
 
 # IDE folders for the executables (the engine/vendor libs are set further up).
 set_target_properties(${PROJECT_NAME} PROPERTIES FOLDER "App")

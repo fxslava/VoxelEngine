@@ -216,12 +216,28 @@ set(SOURCE_COMPUTE_DEBUG
     src/compute/debug/dumpIntermediateBuffers.cpp
 )
 
+# The tiered streaming pipeline ("the waterfall"): Disk <-> RAM <-> VRAM over a
+# macro-grid of packets. Layered strictly bottom-up -- packetSpace has no engine
+# dependency at all, the store and the cache have no CUDA, and only
+# vramPacketManager and waterfallStreamer touch the device. That ordering is
+# what lets three of the four suites run on a machine with no GPU.
+set(SOURCE_COMPUTE_STREAMING
+    src/compute/streaming/packetSpace.h        src/compute/streaming/packetSpace.cpp
+    src/compute/streaming/voxelPacket.h        src/compute/streaming/voxelPacket.cpp
+    src/compute/streaming/packetStore.h        src/compute/streaming/packetStore.cpp
+    src/compute/streaming/packetIoThread.h     src/compute/streaming/packetIoThread.cpp
+    src/compute/streaming/ramStagingCache.h    src/compute/streaming/ramStagingCache.cpp
+    src/compute/streaming/vramPacketManager.h  src/compute/streaming/vramPacketManager.cpp
+    src/compute/streaming/waterfallStreamer.h  src/compute/streaming/waterfallStreamer.cpp
+)
+
 set(ENGINE_COMPUTE_SOURCES
     ${SOURCE_COMPUTE_CORE}
     ${SOURCE_COMPUTE_GRAPH}
     ${SOURCE_COMPUTE_MEMORY}
     ${SOURCE_COMPUTE_SVO}
     ${SOURCE_COMPUTE_CUDA}
+    ${SOURCE_COMPUTE_STREAMING}
     ${SOURCE_COMPUTE_DEBUG}
 )
 
@@ -328,6 +344,12 @@ set(TEST_SUITES
     tests/suites/test_editor_undo.cpp
     tests/suites/test_viewport_resize.cpp
     tests/suites/test_benchmarks.cpp
+    # The waterfall, one suite per tier. See the file headers for which of them
+    # need a device: only test_packet_vram.cpp does.
+    tests/suites/test_packet_space.cpp
+    tests/suites/test_packet_io.cpp
+    tests/suites/test_packet_vram.cpp
+    tests/suites/test_waterfall.cpp
 )
 
 # Editor translation units the test executable compiles into itself.

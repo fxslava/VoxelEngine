@@ -1,0 +1,116 @@
+/**
+ * @file csgCompiler.h
+ * @brief Turns the global CSG tree into one chunk's postfix program.
+ *
+ * CPU-side, non-CUDA, and beside the other geometry code so it is testable
+ * without a GPU (tests/suites/test_csg_compiler.cpp).
+ *
+ * ============================================================================
+ * WHAT THE COMPILER IS FOR, AND IT IS NOT CODE GENERATION
+ * ============================================================================
+ *
+ * The bytecode is the easy half. The valuable half is the PRUNE: one post-order
+ * pass per chunk that folds away every node the chunk cannot see, so the
+ * program the interpreter runs is the subtree that survives rather than every
+ * modifier whose AABB happens to overlap.
+ *
+ * That is what replaces per-placement chunk culling. There is no runtime test
+ * of "does this modifier reach this chunk?" because a modifier that does not is
+ * NOT IN THE PROGRAM -- the chunk's program *is* the cull, decided once on the
+ * CPU instead of per voxel on the GPU.
+ *
+ * Two folds are worth naming because they are what make it more than a filter:
+ *
+ *   * A chunk whose program folds to nothing but the base needs no launch at
+ *     all. In open terrain that is almost every chunk.
+ *   * A chunk whose program folds to EMPTY is provably air, which generalises
+ *     page reclamation from "no placement covers this" to a statement that
+ *     holds in a world with terrain in it.
+ *
+ * ============================================================================
+ * THE ASYMMETRY THAT MUST NOT BE SMOOTHED OVER
+ * ============================================================================
+ *
+ * For Union and Subtract, a chunk that misses operand B simplifies to A.
+ * For INTERSECT, a chunk that misses operand B simplifies to EMPTY.
+ *
+ * Getting that backwards produces a world that is solid everywhere the
+ * intersection is not, which reads as "the CSG deleted itself" rather than as a
+ * pruning bug. The lattice below is written as one table for exactly that
+ * reason, and tests/suites/test_csg_compiler.cpp is that table as a test matrix.
+ *
+ * @see docs/astCsg/design.md §3.
+ */
+
+#pragma once
+
+#include "compute/svo/csgContracts.h"
+#include "compute/svo/csgTree.h"
+
+#include <cstdint>
+
+namespace compute::svo {
+
+    /// One chunk's compiled program, plus what the dispatcher needs to decide
+    /// whether to launch anything at all.
+    struct CsgProgramBuild {
+        /// Only the first `program.header.programBytes` are meaningful.
+        CsgProgram program{};
+
+        /**
+         * @brief The whole expression folded to air.
+         *
+         * A PROOF that the chunk is empty, not an observation: every node that
+         * could have written to it was pruned or muted. That is stronger than
+         * the old "no placement covers this chunk", which was only a proof of
+         * air in a world with no terrain -- so page reclamation can act on it in
+         * every world.
+         */
+        bool isEmpty = false;
+
+        /**
+         * @brief The expression folded to nothing but the base field.
+         *
+         * The common case by an enormous margin: open terrain far from every
+         * modifier. Nothing has to be launched -- the chunk already holds
+         * exactly what the program would write.
+         */
+        bool isBaseOnly = false;
+
+        /// The tree overflowed a fixed capacity (leaves, ops or stack). The
+        /// program is still valid and still conservative -- the overflowing
+        /// subtree compiles to EMPTY -- but it is not the authored expression,
+        /// so the caller logs once per tree version rather than per chunk.
+        bool overflowed = false;
+
+        /// Distinct leaves emitted. Zero for an empty or base-only program.
+        uint32_t leafCount() const { return program.header.leafCount; }
+    };
+
+    /**
+     * @brief Compiles the tree against one chunk's world box.
+     *
+     * @param tree        Rebuilt and current. The compiler reads its resolved
+     *                    globals and bounds and never touches the registry.
+     * @param chunkQuery  The chunk's world AABB, ALREADY DILATED by one voxel.
+     *
+     * THE DILATION IS THE CALLER'S JOB and it is not slack. Marching Cubes reads
+     * the eight corners of each cell, so a surface sitting exactly on a chunk's
+     * last voxel plane is reconstructed from densities one voxel into the NEXT
+     * chunk. Compiling against an undilated box prunes the node that owns those
+     * densities and the shape develops a seam precisely at the chunk boundary --
+     * which looks like a mesher bug and is not one. collectOverlappedChunks()
+     * applies the same dilation on the other side of this contract.
+     */
+    CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQuery);
+
+    /**
+     * @brief The chunk's world AABB, dilated for the Marching Cubes stencil.
+     *
+     * The query box compileCsgProgram() expects. Here rather than at each call
+     * site so the dilation cannot be applied twice or forgotten once.
+     */
+    WorldBounds csgChunkQueryBounds(const SvoWorldConfig& config,
+                                    int32_t cx, int32_t cy, int32_t cz);
+
+} // namespace compute::svo

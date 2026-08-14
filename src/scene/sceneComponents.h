@@ -612,6 +612,396 @@ namespace core {
     inline constexpr float kCaveBlendMin = 0.0f;
     inline constexpr float kCaveBlendMax = 8.0f;
 
+    // ========================================================================
+    // THE CSG EXPRESSION TREE
+    //
+    // Everything from here to kMaxCsgDepth is the AST model: an expression
+    // *tree* of operator and primitive nodes, replacing the flat, order-sorted
+    // stack that layerOrder above describes.
+    //
+    // WHY A TREE AT ALL. The sorted list can express exactly one shape of
+    // expression -- (((base o S1) o S2) o S3), left-deep, one operand per
+    // operator. It cannot say Subtract(Union(A,B), Union(C,D)); it cannot say
+    // "these two caves, smooth-unioned with each other, then subtracted as one
+    // void"; and because the operator lives on the SHAPE (a cave is inherently
+    // subtractive), form and operation cannot be separated.
+    //
+    // THE OLD FIELDS ARE STILL HERE AND STILL AUTHORITATIVE. blendMode and
+    // layerOrder on the shape components above are what RockModifierSystem
+    // dispatches from today, and they stay until the bytecode evaluator lands
+    // and the old path is deleted wholesale. An entity may carry both: the
+    // node components below are inert with respect to the current dispatch, and
+    // a scene with no VoxelNodeComponent anywhere is a scene with no tree.
+    // Deleting the flat fields before there is something to evaluate the tree
+    // WITH would leave the world unbuildable, which is why the two coexist
+    // rather than one replacing the other in a single step.
+    //
+    // See docs/astCsg/design.md for the full derivation. The three headline
+    // consequences, because they explain the field choices below:
+    //
+    //   * Evaluation moves from uint8 density into float distance, so a tree
+    //     can be composed without requantising at every interior node.
+    //   * The operator becomes its own node, so a shape is no longer inherently
+    //     additive or subtractive.
+    //   * Parent-child transforms are cascaded ON THE CPU into absolute
+    //     matrices; the GPU never sees a hierarchy. See compute/svo/csgTree.h.
+    // ========================================================================
+
+    // ------------------------------------------------------------------------
+    // Present on EVERY node in a CSG tree, primitive or operator or layer. Its
+    // presence is what makes an entity part of the voxel expression at all --
+    // an entity with a VoxelSphereComponent and no VoxelNodeComponent is a
+    // modifier on the old flat stack and nothing more.
+    //
+    // THE TRANSFORM REINTERPRETATION LIVES HERE, and it is the one thing in
+    // this file that changes the meaning of a component it does not name: on an
+    // entity carrying this, core::transform is the LOCAL transform, expressed
+    // in the parent operator's frame. On a root the parent frame is identity,
+    // so local and global coincide. A mesh entity's transform is still world;
+    // nothing in the renderer, the physics or the gizmo changes for anything
+    // that is not a CSG node.
+    //
+    // The composed global is NOT stored here. It is derived state with one
+    // writer -- CsgTree -- for the reason parentOf is derived rather than
+    // authored: a cached global on the component is a second copy that goes
+    // stale silently, and a stale global is self-consistently wrong (§12.1 R8).
+    // ------------------------------------------------------------------------
+    // THERE IS NO ROOT JOIN. rootOrder, rootOp and rootBlendRadius used to live
+    // here, and their removal is the whole of what makes the tree an ABSOLUTE
+    // expression rather than a layer stack with extra steps.
+    //
+    // They existed because the compiler seeded every program with the chunk's
+    // existing density and folded each root onto it, so "how does this root meet
+    // what is beneath it" was a real question with an authorable answer. Nothing
+    // is beneath a root any more -- the root IS the density (see
+    // csgCompiler.cpp) -- so the three fields had exactly one remaining meaning
+    // between them: which of several roots is written first. Union is
+    // commutative under min, so that is not a meaning at all.
+    //
+    // Anything a root join could express, an operator expresses better and
+    // visibly: a carve layer is a Subtract node with the carved thing in slot B,
+    // which is a row in the Outliner rather than a combo box three panels away.
+    struct VoxelNodeComponent {
+        /// Nodes produce no geometry on their own and are evaluated bottom-up,
+        /// so muting one mutes its whole subtree without unparenting it. A muted
+        /// node compiles to EMPTY, which costs nothing -- hiding a 400 MiB
+        /// frozen layer is a recompile, not a deallocation.
+        bool enabled = true;
+
+        /// Editor-only; the compiler does not read it. Serialised so a tree does
+        /// not come back from a save fully expanded.
+        bool expandedInOutliner = true;
+    };
+
+    // ------------------------------------------------------------------------
+    // A PROCEDURAL LAYER -- the ONLY thing in the voxel world that has a blend
+    // mode.
+    //
+    // ============================ WHY THIS EXISTS ===========================
+    //
+    // An AST is an ABSOLUTE expression: its root is the density, full stop.
+    // That is what makes it composable and what makes the interpreter a pure
+    // function of position. It also means two independent trees have nothing to
+    // say to each other -- "sphere" and "cave system" are both absolute, and
+    // there is no operator between them because neither is beneath the other.
+    //
+    // The old answer was a root join on every node, which put a blend mode on
+    // things that are not joins (a Sphere is a shape, not a relationship) and
+    // made the composition invisible: three roots whose Outliner rows looked
+    // identical could be a union, a carve and an intersection depending on a
+    // combo box in another panel.
+    //
+    // The layer is the answer instead. It is the one place a blend mode belongs,
+    // because it is the one thing that IS a relationship: "this whole evaluated
+    // tree, joined onto everything beneath it, like so". Its subtree stays pure;
+    // nothing inside it knows it is in a layer.
+    //
+    //     world := substrate                                (canvas, frozen)
+    //     for each layer in order:  world := blend(world, eval(layer.content))
+    //
+    // THE SUBSTRATE IS NOT ONE OF THESE. VoxelLayerComponent (Canvas, Frozen) is
+    // the base of the world and has no blend mode at all -- there is nothing
+    // beneath it to blend WITH. It is layer zero by construction, not by
+    // ordering.
+    // ------------------------------------------------------------------------
+    struct ProceduralLayerComponent {
+        /// How the whole evaluated subtree meets everything beneath it. The one
+        /// surviving blend mode in the voxel world.
+        VoxelBlendMode blendMode = VoxelBlendMode::Union;
+
+        /// Fillet width in WORLD metres, read only by the smooth modes. Kept
+        /// rather than cleared when the mode changes, so flipping to Union and
+        /// back does not lose it.
+        float blendRadius = 0.0f;
+
+        /// THE AST THIS LAYER OWNS, by entity UUID. 0 is an empty layer, which
+        /// is legal and compiles to nothing -- a layer is created before its
+        /// contents exist, exactly as an operator is.
+        ///
+        /// A UUID and not an entt handle, for the reason every other edge in
+        /// this file is: it goes in the .scene file and must survive the
+        /// Play/Stop snapshot round trip, where a registry index would name a
+        /// different object afterwards.
+        uint64_t content = 0;
+
+        /// Position in the layer stack; lower composites first. Ties break on
+        /// the entity UUID.
+        ///
+        /// NOT A BLEND SETTING, which is why it survives the purge that took
+        /// layerOrder off the shapes. Subtract and Intersect are order-dependent
+        /// -- "cave layer carves rock layer" and "rock layer carves cave layer"
+        /// are different worlds -- and UUIDs are random, so without an authored
+        /// order which one happens would be arbitrary. Stable-but-arbitrary is
+        /// the failure this codebase already refuses everywhere it sorts.
+        int32_t layerOrder = 0;
+    };
+
+    // ------------------------------------------------------------------------
+    // An entity that COMBINES two operands. Carries no shape of its own.
+    //
+    // SLOTS ARE UUIDs, NOT entt HANDLES, and that is the same argument
+    // RockKey already makes: a tree edge goes in the .scene file and must
+    // survive the Play/Stop snapshot round trip, where an entt::entity is a
+    // registry index that names a different object afterwards.
+    //
+    // SLOTS ARE ORDERED AND NAMED, not a child list. A and B are asymmetric for
+    // Subtract -- which is the whole point -- and an operator with an empty slot
+    // is legal and compiles as if that operand were EMPTY, so the Outliner can
+    // create the operator before either operand is dropped in.
+    //
+    // ARITY IS FIXED AT TWO. An n-ary union node duplicates what the tree
+    // already says (Union(A, Union(B,C))), and it makes smooth blending
+    // ambiguous: smooth-min is not associative, so smin(a, smin(b,c,k), k) is a
+    // genuinely different surface from smin(smin(a,b,k), c, k). The Outliner may
+    // still PRESENT a right-leaning chain as a flat list; that is a view
+    // concern and not a data one.
+    // ------------------------------------------------------------------------
+    struct VoxelOperatorComponent {
+        /// Which operator joins the two operands. Reuses the authored enum
+        /// unchanged, so the numbering pinned by rockContracts.h's static_asserts
+        /// covers the tree as well as the stack.
+        VoxelBlendMode op = VoxelBlendMode::Union;
+
+        /// Operand slots, by entity UUID. 0 is an empty slot.
+        uint64_t operandA = 0;
+        uint64_t operandB = 0;
+
+        /// Smooth-min/max k in WORLD metres. It moves here from the shapes
+        /// because it is a property of the JOIN and not of either operand: two
+        /// shapes cannot disagree about how wide the fillet between them is.
+        float blendRadius = 0.0f;
+    };
+
+    // ------------------------------------------------------------------------
+    // A LEAF. Names which shape component holds this node's parameters.
+    //
+    // Redundant with "which shape component is present", and deliberately so.
+    // Two things fall out of stating it once, explicitly:
+    //
+    //   * The tree service dispatches bounds off one enum instead of probing
+    //     five component pools per node per rebuild, and a primitive added
+    //     later fails to compile in the one switch rather than silently
+    //     bounding to nothing in whichever probe chain forgot it.
+    //   * It is the type-level home for the scale asymmetry. A LEAF MAY BE
+    //     SCALED NON-UNIFORMLY -- that is literally how a tunnel is authored,
+    //     by stretching an ellipsoid -- because a leaf has no children beneath
+    //     it to shear. An OPERATOR may not, because TRS o TRS is not TRS the
+    //     moment a non-uniform scale sits above a rotation, and the composed
+    //     matrix then carries shear that (position, rotation, scale) has
+    //     nowhere to put. See csgTree.h, which clamps it.
+    // ------------------------------------------------------------------------
+    enum class VoxelPrimitiveKind : uint32_t {
+        Sphere   = 0,   ///< VoxelSphereComponent -- exact, the ground truth shape
+        Rock     = 1,   ///< VoxelRockComponent -- the noisy one
+        Box      = 2,   ///< VoxelBoxComponent
+        Cylinder = 3,   ///< VoxelCylinderComponent
+        Capsule  = 4,   ///< VoxelCapsuleComponent
+        Count
+    };
+
+    inline constexpr const char* kVoxelPrimitiveKindNames[] = {
+        "Sphere", "Rock", "Box", "Cylinder", "Capsule"
+    };
+    static_assert(std::size(kVoxelPrimitiveKindNames) == static_cast<size_t>(VoxelPrimitiveKind::Count),
+                  "kVoxelPrimitiveKindNames is out of step with VoxelPrimitiveKind");
+
+    /// Clamps a hand-edited index into the enum, exactly as toVoxelBlendMode()
+    /// does and for the same reason: a .scene file is user-editable text and
+    /// this value selects which support function bounds the node.
+    inline constexpr VoxelPrimitiveKind toVoxelPrimitiveKind(uint32_t index) {
+        return (index < static_cast<uint32_t>(VoxelPrimitiveKind::Count))
+             ? static_cast<VoxelPrimitiveKind>(index)
+             : VoxelPrimitiveKind::Sphere;
+    }
+
+    struct VoxelPrimitiveComponent {
+        VoxelPrimitiveKind kind = VoxelPrimitiveKind::Sphere;
+    };
+
+    // ------------------------------------------------------------------------
+    // THE NEW PRIMITIVES.
+    //
+    // Three more flat PODs beside the existing ones, following the same
+    // conventions: metres and not voxels, local space with the transform
+    // applied afterwards, authoring ranges declared adjacent.
+    //
+    // All three are exact SDFs (the standard closed forms), which matters for
+    // the reason VoxelSphereComponent documents at length: they are
+    // 1-Lipschitz, so the narrow-band quantisation and every bound in the
+    // design's §2 are valid without a fudge factor. DO NOT ADD NOISE TO ANY OF
+    // THEM -- the rock is the engine's noisy primitive and already exists.
+    // ------------------------------------------------------------------------
+    // ------------------------------------------------------------------------
+    // AUTHORED SIZES ARE FULL SIZES. THE SDFs WANT HALVES.
+    //
+    // `extents` is the whole span of the box and `height` the whole height of
+    // the cylinder -- what an artist means by "a four-metre pillar", and what
+    // the inspector shows. Every closed-form SDF takes half of those instead,
+    // because the standard forms are written about the origin.
+    //
+    // THE HALVING HAPPENS IN EXACTLY ONE PLACE: where a leaf's GPU parameters
+    // are built, in compute/svo/csgCompiler.cpp. Doing it at each point of use
+    // would put a `* 0.5f` in the bounds code, in the compiler and in the
+    // kernel -- and the copy that got left out would be a shape twice the size
+    // in whichever field forgot it, which reads as a bounds bug from one side
+    // and a maths bug from the other.
+    // ------------------------------------------------------------------------
+    struct VoxelBoxComponent {
+        /// FULL size in local metres, pre-transform: the box spans this, not
+        /// twice it.
+        DirectX::XMFLOAT3 extents{ 8.0f, 8.0f, 8.0f };
+
+        /// Rounds the corners and edges INWARD; 0 is a hard box.
+        ///
+        /// The rounded form is sdBox(p, half - r) - r, which keeps the outer
+        /// size at `extents` -- so raising this does not grow the shape, it
+        /// carves the corners off it. Clamped to half the smallest extent, past
+        /// which the box would turn inside out.
+        float cornerRadius = 0.0f;
+
+        /// Centre in local metres, applied before the transform. Same role as
+        /// the sphere's: it parks a face on a chunk plane on purpose.
+        DirectX::XMFLOAT3 centreOffset{ 0.0f, 0.0f, 0.0f };
+    };
+
+    struct VoxelCylinderComponent {
+        float radius = 4.0f;
+
+        /// FULL height, along LOCAL +Y -- the engine's up axis. Rotate the
+        /// entity to lay it on its side.
+        float height = 16.0f;
+
+        /// Rounds the rim inward exactly as the box's does: the cylinder stays
+        /// `radius` wide and `height` tall.
+        float cornerRadius = 0.0f;
+
+        DirectX::XMFLOAT3 centreOffset{ 0.0f, 0.0f, 0.0f };
+    };
+
+    struct VoxelCapsuleComponent {
+        float radius = 2.0f;
+
+        /// FULL length of the STRAIGHT SECTION, along local +/-Y, not counting
+        /// the hemispherical caps. The whole capsule is therefore
+        /// `height + 2 * radius` long -- and a height of 0 is exactly a sphere
+        /// rather than a degenerate shape, which is what makes the straight
+        /// section the useful measure rather than the overall length.
+        float height = 12.0f;
+
+        DirectX::XMFLOAT3 centreOffset{ 0.0f, 0.0f, 0.0f };
+    };
+
+    // --- Authoring ranges for the new primitives -----------------------------
+    //
+    // Same contract as the rock's and the sphere's: real limits, not slider
+    // cosmetics, because these numbers become a chunk footprint. FULL sizes,
+    // matching the fields above.
+
+    inline constexpr float kBoxExtentMin = 0.1f;
+    inline constexpr float kBoxExtentMax = 200.0f;
+    inline constexpr float kBoxCornerMin = 0.0f;
+    inline constexpr float kBoxCornerMax = 50.0f;
+
+    inline constexpr float kCylinderRadiusMin = 0.05f;
+    inline constexpr float kCylinderRadiusMax = 100.0f;
+    inline constexpr float kCylinderHeightMin = 0.1f;
+    inline constexpr float kCylinderHeightMax = 400.0f;
+
+    inline constexpr float kCapsuleRadiusMin = 0.05f;
+    inline constexpr float kCapsuleRadiusMax = 100.0f;
+
+    /// Zero is legal and meaningful: it is exactly a sphere.
+    inline constexpr float kCapsuleHeightMin = 0.0f;
+    inline constexpr float kCapsuleHeightMax = 400.0f;
+
+    /// Local-space centre offset for all three, metres. Bounded like a radius
+    /// because it moves the field the same way and enters the same box.
+    inline constexpr float kPrimitiveOffsetLimit = 100.0f;
+
+    // ------------------------------------------------------------------------
+    // A STATIC VOXEL LAYER -- a leaf that reads voxels instead of evaluating an
+    // SDF.
+    //
+    // There is no layer *system*. The entity also carries VoxelNodeComponent,
+    // so a layer has `enabled` and can sit in an operator's slot
+    // like anything else; reparenting, cycle checks, pruning and the
+    // simplification lattice all apply to it without a single special case.
+    //
+    // Two sources exist today and they are not the same kind of thing, which is
+    // why Source is a field rather than two components:
+    //
+    //   Canvas  the 2.5D terrain heightfield. It compiles to a heightfield
+    //           sample, not a voxel read. Promoting it to an entity is what
+    //           makes "turn the terrain off" an eye toggle and what makes
+    //           Subtract(Sphere, Canvas) -- a shape with the ground bitten out
+    //           of it -- expressible at all. Today it is not, at any price.
+    //   Frozen  an AST branch collapsed into stored density. Not yet produced;
+    //           the freeze pipeline is a later stage. See design.md §10.
+    //
+    // Two opcodes, one Outliner concept, which is the correct place for that
+    // seam to sit.
+    // ------------------------------------------------------------------------
+    enum class VoxelLayerSource : uint32_t {
+        Canvas   = 0,
+        Frozen   = 1,
+        Imported = 2,
+        Count
+    };
+
+    inline constexpr const char* kVoxelLayerSourceNames[] = { "Canvas", "Frozen", "Imported" };
+    static_assert(std::size(kVoxelLayerSourceNames) == static_cast<size_t>(VoxelLayerSource::Count),
+                  "kVoxelLayerSourceNames is out of step with VoxelLayerSource");
+
+    inline constexpr VoxelLayerSource toVoxelLayerSource(uint32_t index) {
+        return (index < static_cast<uint32_t>(VoxelLayerSource::Count))
+             ? static_cast<VoxelLayerSource>(index)
+             : VoxelLayerSource::Canvas;
+    }
+
+    struct VoxelLayerComponent {
+        VoxelLayerSource source = VoxelLayerSource::Frozen;
+
+        /// The layer's OWN quantisation half-width, metres. Zero means "use the
+        /// world's". It is per layer rather than global because a freeze is the
+        /// one place the float-domain evaluation is forced back through a lossy
+        /// uint8 round trip, and the band is what buys back the reach a parent
+        /// smooth operator needs. 0 until a freeze sets it.
+        float bandMetres = 0.0f;
+
+        /// Which LODs the layer stores. The mesher reads all three.
+        uint32_t lodMask = 0x7;
+
+        /// Bumped by a re-freeze, so a consumer can tell "the same layer, new
+        /// contents" from "a different layer".
+        uint64_t contentGeneration = 0;
+    };
+
+    /// Maximum depth of an authored CSG tree. Below this the interpreter's
+    /// stack budget is provable; above it a reparent is refused with a message.
+    /// Far past any authored tree: a BALANCED tree of depth 32 has four billion
+    /// leaves, and a left-deep one of any depth needs a stack of two.
+    inline constexpr int kMaxCsgDepth = 32;
+
     // ------------------------------------------------------------------------
     // THE SCULPT LAYER, as the scene file carries it.
     //
@@ -962,7 +1352,53 @@ namespace core {
         /// for a scene small enough to fit in the pool, and the honest way to
         /// take streaming out of the picture when diagnosing something else.
         bool streamingEnabled = true;
+
+        // --- Cached mesh budget -----------------------------------------------
+        //
+        // The density pool above decides how much of the world is REAL. These
+        // decide how much of it has baked geometry standing by, which is a
+        // separate and larger cost: a surface chunk measures ~7,700 vertices at
+        // LOD0 and 1.31x that across all three LODs, at 60 bytes each.
+        //
+        // Two mechanisms, and they are not interchangeable:
+        //
+        //   The RINGS are a quality policy. Past lod0MaxDistance a chunk has no
+        //   business holding LOD0 geometry, whatever the budget says, because
+        //   nothing on screen can resolve it.
+        //
+        //   The BUDGET is a hard ceiling. When the rings alone do not fit, whole
+        //   chunks are evicted furthest-first until they do.
+        //
+        // Authored rather than derived from the adapter's VRAM, because the
+        // mesh pool is one tenant among several and how much of the card it
+        // should claim is a project decision, not a query.
+
+        /// Ceiling on the shared mesh pool, in MiB. Turned into a vertex count
+        /// at 60 bytes each when the pool is sized.
+        uint32_t meshCacheBudgetMB = 1024;
+
+        /// Metres past which a chunk stops keeping LOD0 geometry.
+        float lod0MaxDistance = 256.0f;
+
+        /// ...and LOD1. Beyond this a chunk keeps LOD2 only, and past the
+        /// streaming radius it is not resident at all.
+        float lod1MaxDistance = 512.0f;
     };
+
+    // --- Authoring range for the mesh budget ---------------------------------
+
+    /// 256 MiB is roughly 4.5 million vertices -- about 580 fully-surfaced
+    /// chunks at LOD0, which is a small world or a close camera. 8 GiB is past
+    /// what any single tenant should claim on a consumer card and exists as a
+    /// rail rather than a recommendation.
+    inline constexpr uint32_t kMeshCacheBudgetMinMB = 256;
+    inline constexpr uint32_t kMeshCacheBudgetMaxMB = 8192;
+
+    /// LOD ring radii, metres. The lower bound is about one macro-chunk at the
+    /// default world scale: below it the camera stands outside its own LOD0
+    /// ring and the nearest geometry is already coarsened.
+    inline constexpr float kLodRingDistanceMin = 16.0f;
+    inline constexpr float kLodRingDistanceMax = 8192.0f;
 
     // --- Authoring range for GlobalVoxelSettings -----------------------------
     //

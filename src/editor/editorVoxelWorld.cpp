@@ -1,6 +1,7 @@
 #include "editor/editorVoxelWorld.h"
 
 #include "assets/assetManager.h"
+#include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/terrainCanvas.h"
 #include "compute/svo/terrainFootprint.h"
@@ -10,6 +11,7 @@
 #include "scene/camera.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
+#include "scene/sceneSerializer.h"
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
@@ -737,6 +739,25 @@ namespace editor {
             // fight that rock for the same placement.
             if (key == core::EngineContext::kDebugRockKey) continue;
 
+            // ==============================================================
+            // A TREE NODE IS NOT A PLACEMENT.
+            //
+            // An entity carrying VoxelNodeComponent is dispatched by the AST
+            // interpreter, which evaluates the whole expression for a chunk in
+            // one pass. Leaving it in the flat registry as well would apply it
+            // TWICE per chunk -- once by the interpreter and once by the legacy
+            // per-placement launch that follows it -- and the second
+            // application would compose against a field that already contains
+            // the first. For a union that is nearly invisible; for a subtract
+            // it carves the void out of itself and the shape reads as
+            // corrupted rather than as doubled.
+            //
+            // The sweep at the end of syncRocks() then removes any placement
+            // this entity used to own, so promoting an existing modifier into
+            // the tree takes its old density out of the world on the same frame.
+            // ==============================================================
+            if (registry.all_of<core::VoxelNodeComponent>(entity)) continue;
+
             auto it = placed.find(key);
             const bool isNew = (it == placed.end());
 
@@ -804,6 +825,33 @@ namespace editor {
                 }
             }
             return;
+        }
+
+        // ------------------------------------------------------------------
+        // THE CSG TREE, RE-DERIVED ONCE PER FRAME.
+        //
+        // Ahead of the per-modifier reconciliation below, and unconditionally.
+        // The dispatcher reads the tree when it writes a chunk, so a tree that
+        // is one frame stale puts a shape where the gizmo was last frame -- and
+        // the reconciliation below is exactly what triggers those writes.
+        //
+        // Cheap enough to do every frame rather than behind a dirty flag: three
+        // linear passes over tens of nodes. An incremental version would be the
+        // sort of optimisation whose bug is a stale global transform, which is
+        // self-consistently wrong and fires no assert.
+        // ------------------------------------------------------------------
+        if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
+            const auto worldSettings = core::SceneSerializer::voxelSettingsOf(registry);
+            rocks->setCsgTree(registry, compute::svo::csgContextFromSettings(worldSettings));
+
+            // ...and then act on whatever that rebuild found had moved. A node
+            // is not a placement, so nothing in the reconciliation below will
+            // ever dispatch one: the tree drives itself off its own dirty
+            // rects, which is the whole reason CsgTree accumulates them.
+            //
+            // A no-op on the frames where nothing changed, which is almost all
+            // of them -- it costs one empty-vector test.
+            rocks->applyCsgEdits(cuda.getAsyncStream());
         }
 
         for (auto& entry : placed) entry.second.seen = false;

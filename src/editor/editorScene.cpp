@@ -101,6 +101,165 @@ namespace editor {
         return entity;
     }
 
+    // ==========================================================================
+    // CSG TREE NODES
+    //
+    // The three factories below differ from the three above them in exactly one
+    // component: VoxelNodeComponent, whose presence is what makes an entity part
+    // of the voxel expression. Everything else -- the identity, the transform,
+    // the absence of a rigid body -- is the same object.
+    // ==========================================================================
+    entt::entity EditorScene::instantiateCsgOperator(core::VoxelBlendMode op,
+                                                     const std::string& displayName,
+                                                     const XMFLOAT3& position) {
+        const entt::entity entity = createEmpty(displayName, position);
+
+        world.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
+
+        core::VoxelOperatorComponent combiner;
+        combiner.op = op;
+
+        // Both slots empty, and that is the useful state rather than an
+        // incomplete one: an operator with an empty slot compiles as if that
+        // operand were EMPTY, so a freshly created node is inert rather than an
+        // error, and the Outliner can show the shape of the expression before
+        // the operands are dropped in.
+        //
+        // A default fillet on the smooth variants, for the reason the cave's
+        // blendRadius defaults non-zero: a mode named Smooth that produces a
+        // hard crease has nothing on screen to explain itself.
+        if (core::voxelBlendModeIsSmooth(op)) combiner.blendRadius = 2.0f;
+
+        world.emplace<core::VoxelOperatorComponent>(entity, combiner);
+
+        dirty = true;
+        return entity;
+    }
+
+    entt::entity EditorScene::instantiateProceduralLayer(core::VoxelBlendMode blend,
+                                                         const std::string& displayName,
+                                                         uint64_t content) {
+        // At the origin and with an identity transform. A layer is a
+        // COMPOSITOR, not geometry: its transform would compose onto everything
+        // in it, so a layer that had been dragged somewhere would silently move
+        // an entire subtree. Nothing in the editor offers to move one.
+        const entt::entity entity = createEmpty(displayName, { 0.0f, 0.0f, 0.0f });
+
+        world.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
+
+        core::ProceduralLayerComponent layer;
+        layer.blendMode = blend;
+        layer.content   = content;
+
+        // A default fillet on the smooth variants, for the reason the operator's
+        // does: a mode named Smooth that produces a hard crease has nothing on
+        // screen to explain itself.
+        if (core::voxelBlendModeIsSmooth(blend)) layer.blendRadius = 2.0f;
+
+        world.emplace<core::ProceduralLayerComponent>(entity, layer);
+
+        dirty = true;
+        return entity;
+    }
+
+    entt::entity EditorScene::wrapInProceduralLayer(entt::entity node) {
+        if (!world.valid(node) || !world.all_of<core::VoxelNodeComponent>(node)) {
+            return entt::null;
+        }
+
+        const uint64_t nodeUuid = uuidOf(node);
+        if (nodeUuid == 0) return entt::null;
+
+        // Named after what it holds, so the Outliner reads "Sphere" over
+        // "Sphere" rather than "Procedural Layer" over everything. The layer is
+        // scaffolding; it should not be the loudest row in the panel.
+        return instantiateProceduralLayer(core::VoxelBlendMode::Union,
+                                          displayName(node), nodeUuid);
+    }
+
+    entt::entity EditorScene::instantiateCsgPrimitive(core::VoxelPrimitiveKind kind,
+                                                      const std::string& displayName,
+                                                      const XMFLOAT3& position) {
+        const entt::entity entity = createEmpty(displayName, position);
+
+        world.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
+        world.emplace<core::VoxelPrimitiveComponent>(entity, core::VoxelPrimitiveComponent{ kind });
+
+        // The shape component the kind names. Straight defaults, with the rock's
+        // one exception carried over: its seed comes from the entity's own
+        // stable id, because two rocks dropped in a row with the shared default
+        // seed would be the same rock twice.
+        switch (kind) {
+        case core::VoxelPrimitiveKind::Sphere:
+            world.emplace<core::VoxelSphereComponent>(entity, core::VoxelSphereComponent{});
+            break;
+
+        case core::VoxelPrimitiveKind::Rock: {
+            core::VoxelRockComponent rock;
+            rock.seed = static_cast<uint32_t>(world.get<core::UUIDComponent>(entity).value);
+            world.emplace<core::VoxelRockComponent>(entity, rock);
+            break;
+        }
+
+        case core::VoxelPrimitiveKind::Box:
+            world.emplace<core::VoxelBoxComponent>(entity, core::VoxelBoxComponent{});
+            break;
+
+        case core::VoxelPrimitiveKind::Cylinder:
+            world.emplace<core::VoxelCylinderComponent>(entity, core::VoxelCylinderComponent{});
+            break;
+
+        case core::VoxelPrimitiveKind::Capsule:
+            world.emplace<core::VoxelCapsuleComponent>(entity, core::VoxelCapsuleComponent{});
+            break;
+
+        case core::VoxelPrimitiveKind::Count:
+        default:
+            // Unreachable through toVoxelPrimitiveKind(). A node with no shape
+            // bounds to nothing and compiles to EMPTY, which is the safe
+            // outcome, so this is not an error to report.
+            break;
+        }
+
+        dirty = true;
+        return entity;
+    }
+
+    entt::entity EditorScene::terrainCanvasNode() const {
+        const auto view = world.view<core::VoxelLayerComponent, core::VoxelNodeComponent>();
+        for (const entt::entity entity : view) {
+            if (view.get<core::VoxelLayerComponent>(entity).source == core::VoxelLayerSource::Canvas) {
+                return entity;
+            }
+        }
+        return entt::null;
+    }
+
+    entt::entity EditorScene::ensureTerrainCanvasNode() {
+        if (const entt::entity existing = terrainCanvasNode(); existing != entt::null) {
+            return existing;
+        }
+
+        const entt::entity entity = createEmpty("Terrain Canvas", { 0.0f, 0.0f, 0.0f });
+
+        // Nothing to order it by and nothing to order it against: the canvas is
+        // a root like any other and roots are implicitly unioned. It used to
+        // take rootOrder INT32_MIN to sit beneath everything, which mattered
+        // only while roots folded onto each other by an authored operator.
+        world.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
+
+        core::VoxelLayerComponent layer;
+        layer.source = core::VoxelLayerSource::Canvas;
+        world.emplace<core::VoxelLayerComponent>(entity, layer);
+
+        // No shape component and no primitive kind. The canvas is a leaf that
+        // samples a heightfield rather than evaluating an SDF, and it keeps its
+        // own opcode for that reason -- two opcodes, one Outliner concept.
+
+        dirty = true;
+        return entity;
+    }
+
     entt::entity EditorScene::instantiateMesh(const std::string& meshUri,
                                               const std::string& displayName,
                                               const XMFLOAT3& position) {
@@ -221,6 +380,63 @@ namespace editor {
         if (const auto* mesh = world.try_get<core::MeshComponent>(source)) {
             world.emplace<core::MeshComponent>(copy, *mesh);
         }
+
+        // ====================================================================
+        // THE CSG NODE, AND THE EDGES THAT MUST NOT COME WITH IT
+        //
+        // Everything about WHAT a node is copies; everything about WHERE it sits
+        // does not. Copying an operator's operand slots would give those
+        // children a second parent, and a node claimed twice is dropped by the
+        // tree's first-claimant rule -- so a duplicated Subtract would silently
+        // steal its original's operands or silently lose its own, depending on
+        // which entity the sorted sweep reached first.
+        //
+        // The copy therefore lands as an EMPTY-slotted root. That is also what
+        // the Outliner's tooltip promises.
+        // ====================================================================
+        if (const auto* node = world.try_get<core::VoxelNodeComponent>(source)) {
+            world.emplace<core::VoxelNodeComponent>(copy, *node);
+        }
+        if (const auto* primitive = world.try_get<core::VoxelPrimitiveComponent>(source)) {
+            world.emplace<core::VoxelPrimitiveComponent>(copy, *primitive);
+        }
+
+        if (const auto* op = world.try_get<core::VoxelOperatorComponent>(source)) {
+            core::VoxelOperatorComponent combiner = *op;
+            combiner.operandA = 0;
+            combiner.operandB = 0;
+            world.emplace<core::VoxelOperatorComponent>(copy, combiner);
+        }
+
+        // Same rule for the layer's single content edge, and the same reason.
+        // The blend mode and the stack position DO copy: they are what the layer
+        // is, and a duplicate that composited differently from its original
+        // would not be a duplicate.
+        if (const auto* layer = world.try_get<core::ProceduralLayerComponent>(source)) {
+            core::ProceduralLayerComponent copied = *layer;
+            copied.content = 0;
+            world.emplace<core::ProceduralLayerComponent>(copy, copied);
+        }
+
+        // The remaining shape components. The three above (rock, sphere, and the
+        // cave below) predate the tree and are handled separately only because
+        // they carry the flat path's blend fields as well.
+        if (const auto* cave = world.try_get<core::VoxelCaveComponent>(source)) {
+            world.emplace<core::VoxelCaveComponent>(copy, *cave);
+        }
+        if (const auto* box = world.try_get<core::VoxelBoxComponent>(source)) {
+            world.emplace<core::VoxelBoxComponent>(copy, *box);
+        }
+        if (const auto* cylinder = world.try_get<core::VoxelCylinderComponent>(source)) {
+            world.emplace<core::VoxelCylinderComponent>(copy, *cylinder);
+        }
+        if (const auto* capsule = world.try_get<core::VoxelCapsuleComponent>(source)) {
+            world.emplace<core::VoxelCapsuleComponent>(copy, *capsule);
+        }
+
+        // NOT VoxelLayerComponent. The canvas is a singleton -- there is one
+        // terrain -- and a second canvas node would be a second claim on the
+        // same heightfield with no way to tell them apart.
 
         dirty = true;
         return copy;

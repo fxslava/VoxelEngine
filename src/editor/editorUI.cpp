@@ -115,7 +115,8 @@ namespace editor {
         applyTheme();
 
         assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
-        sceneHierarchy.initialize(editorScene, undoHistory, assetManager, materialLibrary, ctx);
+        sceneHierarchy.initialize(editorScene, undoHistory, assetManager, materialLibrary, ctx,
+                                  thumbnailCache);
         viewportPanel.initialize(editorScene, undoHistory);
     }
 
@@ -914,6 +915,59 @@ namespace editor {
                                    "Page pool full - reduce the radius.");
             }
         }
+
+        // --- Cached geometry ---------------------------------------------------
+        //
+        // Separate from the streaming radius above, and the distinction is worth
+        // the words: the radius decides how much of the world has DENSITY behind
+        // it, and these decide how much of that has baked GEOMETRY standing by.
+        // The second is the larger number -- a surface chunk is ~7,700 vertices
+        // at LOD0 and 1.31x that across all three LODs, at 60 bytes each -- and
+        // it is the one that runs a card out of memory first.
+        ImGui::Spacing();
+        ImGui::SeparatorText("Mesh cache");
+
+        int budgetMB = static_cast<int>(worldDraft.meshCacheBudgetMB);
+        if (ImGui::SliderInt("VRAM limit", &budgetMB,
+                             static_cast<int>(core::kMeshCacheBudgetMinMB),
+                             static_cast<int>(core::kMeshCacheBudgetMaxMB),
+                             "%d MB",
+                             ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic)) {
+            worldDraft.meshCacheBudgetMB = static_cast<uint32_t>(budgetMB);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Hard ceiling on cached mesh geometry.\n\n"
+                              "When the LOD rings below are not enough to fit under it,\n"
+                              "whole chunks are evicted furthest-first -- which is a hole\n"
+                              "on the horizon, so the rings are the knob to reach for\n"
+                              "before this one.");
+        }
+
+        // Logarithmic, like the radius: the useful range spans two orders of
+        // magnitude and a linear grab would put every near-field value in the
+        // first few pixels.
+        ImGui::SliderFloat("LOD0 distance", &worldDraft.lod0MaxDistance,
+                           core::kLodRingDistanceMin, core::kLodRingDistanceMax, "%.0f m",
+                           ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Past this, a chunk stops keeping its finest geometry.\n"
+                              "Unconditional -- it happens whether or not there is room,\n"
+                              "because nothing on screen can resolve it at that range.");
+        }
+
+        ImGui::SliderFloat("LOD1 distance", &worldDraft.lod1MaxDistance,
+                           core::kLodRingDistanceMin, core::kLodRingDistanceMax, "%.0f m",
+                           ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Past this, a chunk keeps LOD2 only.");
+        }
+
+        // Enforced here as well as in the serialiser, because the two entry
+        // points are independent: a slider drag can invert the rings just as a
+        // hand-edited file can, and an inverted pair makes every chunk in the
+        // gap collapse to LOD2 with nothing on screen to say why.
+        worldDraft.lod1MaxDistance = std::max(worldDraft.lod1MaxDistance,
+                                              worldDraft.lod0MaxDistance);
 
         // --- Terrain -----------------------------------------------------------
         ImGui::Spacing();

@@ -95,6 +95,87 @@ namespace editor {
         }
     }
 
+    bool EditorUndo::reparentCsgNode(uint64_t node, uint64_t newParent, int newSlot) {
+        if (!scene) return false;
+
+        auto command = ReparentCsgNodeCommand::capture(*scene, node, newParent, newSlot);
+        if (!command) return false;
+
+        // No merging. Two consecutive moves of the same node are two decisions,
+        // and collapsing them would make Ctrl+Z skip past a slot the user
+        // deliberately parked something in.
+        history.push(std::move(command), /*allowMerge*/ false);
+        return true;
+    }
+
+    void EditorUndo::recordCreateInSlot(entt::entity created, uint64_t parent, int slot,
+                                        const char* label) {
+        if (!scene) return;
+
+        const uint64_t uuid = scene->uuidOf(created);
+
+        // Captured BEFORE the reparent, because the record is a serialisation of
+        // the entity and the reparent writes the PARENT -- so the order does not
+        // affect what is captured, but the composite's replay order does, and
+        // building the vector in apply-order is what makes revert() correct by
+        // reversing it.
+        auto lifetime = EntityLifetimeCommand::capture(
+            label, EntityLifetimeCommand::Sense::Create, *scene, created);
+
+        auto reparent = ReparentCsgNodeCommand::capture(*scene, uuid, parent, slot);
+
+        if (!reparent) {
+            // The slot could not be filled -- the parent went away, or it is not
+            // an operator. The entity still exists and still has to be
+            // undoable, so the creation is recorded on its own.
+            if (lifetime) history.push(std::move(lifetime), /*allowMerge*/ false);
+            return;
+        }
+        if (!lifetime) {
+            // Nothing serialisable about the entity, which EntityLifetimeCommand
+            // has already logged. The slot assignment happened and is worth
+            // keeping on its own.
+            history.push(std::move(reparent), /*allowMerge*/ false);
+            return;
+        }
+
+        std::vector<std::unique_ptr<IEditorCommand>> steps;
+        steps.push_back(std::move(lifetime));
+        steps.push_back(std::move(reparent));
+
+        history.push(std::make_unique<CsgCompositeCommand>(label, uuid, std::move(steps)),
+                     /*allowMerge*/ false);
+    }
+
+    void EditorUndo::recordCreateWrapped(entt::entity node, entt::entity layer,
+                                         const char* label) {
+        if (!scene) return;
+
+        auto layerStep = EntityLifetimeCommand::capture(
+            label, EntityLifetimeCommand::Sense::Create, *scene, layer);
+        auto nodeStep = EntityLifetimeCommand::capture(
+            label, EntityLifetimeCommand::Sense::Create, *scene, node);
+
+        // Either half failing leaves the other one undoable on its own rather
+        // than leaving an entity the history has never heard of. Same stance
+        // recordCreateInSlot() takes when its reparent cannot be built.
+        if (!layerStep || !nodeStep) {
+            if (layerStep) history.push(std::move(layerStep), /*allowMerge*/ false);
+            if (nodeStep)  history.push(std::move(nodeStep),  /*allowMerge*/ false);
+            return;
+        }
+
+        // Layer first, node second. Revert runs backwards, so the node goes
+        // before the layer that names it.
+        std::vector<std::unique_ptr<IEditorCommand>> steps;
+        steps.push_back(std::move(layerStep));
+        steps.push_back(std::move(nodeStep));
+
+        history.push(std::make_unique<CsgCompositeCommand>(label, scene->uuidOf(node),
+                                                           std::move(steps)),
+                     /*allowMerge*/ false);
+    }
+
     void EditorUndo::beginInteraction(uint64_t key, std::unique_ptr<IEditorCommand> command) {
         // A different interaction starting while one is live means the previous
         // one never got its release -- the widget went away under an active

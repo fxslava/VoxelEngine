@@ -2,6 +2,7 @@
 #include <entt/entt.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace core {
@@ -17,12 +18,23 @@ namespace core {
     // sceneComponents.h in here to name one enum would put the whole component
     // set in front of all of them.
     enum class VoxelBlendMode : uint32_t;
+    enum class VoxelPrimitiveKind : uint32_t;
+}
+
+namespace compute::svo {
+    // Held by pointer for the reason the enums above are forward-declared, and
+    // more so: csgTree.h reaches svoManager.h and therefore <cuda.h>, and this
+    // header is included by every panel and by EditorUI. The panel is the only
+    // thing that needs the tree, so the CUDA include stays in one .cpp.
+    class CsgTree;
+    struct CsgNode;
 }
 
 namespace editor {
 
     class EditorScene;
     class EditorUndo;
+    class ThumbnailCache;
 
     // ==========================================================================
     // SCENE HIERARCHY
@@ -44,16 +56,28 @@ namespace editor {
     // ==========================================================================
     class SceneHierarchy {
     public:
+        SceneHierarchy();
+
+        /// Out of line because `csgTree` is a unique_ptr to a forward-declared
+        /// type: the implicit destructor would need the definition here, which
+        /// is exactly what holding it by pointer avoids.
+        ~SceneHierarchy();
+
+        SceneHierarchy(const SceneHierarchy&) = delete;
+        SceneHierarchy& operator=(const SceneHierarchy&) = delete;
+
         void initialize(EditorScene* editorScene,
                         EditorUndo* undoHistory,
                         core::AssetManager* assetManager,
                         core::MaterialLibrary* materialLibrary,
-                        core::EngineContext* engineContext) {
+                        core::EngineContext* engineContext,
+                        ThumbnailCache* thumbnailCache = nullptr) {
             scene = editorScene;
             undo = undoHistory;
             assets = assetManager;
             materials = materialLibrary;
             context = engineContext;
+            thumbnails = thumbnailCache;
         }
 
         void drawOutliner(bool* open);
@@ -88,7 +112,16 @@ namespace editor {
         entt::entity duplicateWithUndo(entt::entity entity);
 
     private:
+        /// The creation menu's body. Called from the empty-space context menu;
+        /// there is no toolbar button any more.
         void drawAddObjectMenu();
+
+        /// Right-clicking the empty area below the last row. The one outliner
+        /// action with no row to hang off, so it is the one thing the empty
+        /// space is for.
+        void drawEmptySpaceContextMenu();
+
+        void drawAddCsgMenu();
         void drawEntityRow(entt::entity entity);
         void drawContextMenu(entt::entity entity);
         void drawTransformSection(entt::entity entity);
@@ -97,6 +130,88 @@ namespace editor {
         void drawVoxelSphereSection(entt::entity entity);
         void drawVoxelCaveSection(entt::entity entity);
         void drawMaterialSection(entt::entity entity);
+
+        // --- the CSG tree view -------------------------------------------------
+        //
+        // The outliner's second mode. A CSG node is NOT drawn in the flat list:
+        // its position in the expression is the whole of what there is to say
+        // about it, and a row in two places would be a row a user can select
+        // twice and reparent from one of them.
+
+        /// Re-derives the tree from the registry. Once per frame at the top of
+        /// drawOutliner(), not per row: every row below reads the same snapshot,
+        /// which is what stops a reparent mid-walk from changing the shape of a
+        /// list that is already half submitted.
+        void refreshCsgTree();
+
+        /// The whole "CSG Tree" section: every root, then its subtree.
+        void drawCsgSection();
+
+        /// One node and, when it is an operator, its two slot rows beneath it.
+        /// Recursive over the tree rather than over the registry -- the tree is
+        /// the only thing that knows the order.
+        void drawCsgNodeRow(const compute::svo::CsgNode& node);
+
+        /// The `(empty)` placeholder for an unfilled slot. Drawn rather than
+        /// omitted, because the shape of an expression should be visible before
+        /// it is complete -- and it is the primary place a tree is built, both
+        /// as a drop target and as the click-to-create menu.
+        void drawCsgEmptySlotRow(uint64_t parentUuid, int slot);
+
+        /**
+         * @brief Draws the 3D preview for a CSG node and leaves the cursor on
+         *        the same line.
+         *
+         * Through the SAME ThumbnailCache the Content Browser uses, against
+         * procedural meshes registered at startup (sys://meshes/sphere and
+         * friends). Not a second preview system and not a font glyph: a node's
+         * icon is an off-screen render of the shape, shaded by the viewport's
+         * own PSO, so it reads as the thing it names.
+         *
+         * Draws a reserved blank of the same size while the render is still
+         * queued, so a row never changes height when its preview arrives.
+         */
+        void drawCsgNodeIcon(const compute::svo::CsgNode& node);
+
+        /// Makes the most recently submitted row a drag SOURCE carrying `uuid`.
+        void csgDragSource(uint64_t uuid, const char* label);
+
+        /**
+         * @brief Makes the most recently submitted row a drop TARGET.
+         *
+         * Draws its own highlight -- green for a legal drop, red for one that
+         * would form a cycle or overflow the depth cap -- rather than ImGui's
+         * default rectangle, which says only "something can land here" and not
+         * whether it may.
+         *
+         * @param parentUuid The operator that would adopt the dragged node.
+         * @param slot       Which slot to fill, or -1 for "the first empty one".
+         */
+        void csgDropTarget(uint64_t parentUuid, int slot);
+
+        /// The create-and-assign menu's body: every primitive and operator, each
+        /// of which lands directly in `slot` of `parentUuid`.
+        void drawCsgSlotCreateMenu(uint64_t parentUuid, int slot);
+
+        /// Right-click menu for a CSG row: the shared entity actions, plus the
+        /// slot assignment and the freeze stub.
+        void drawCsgContextMenu(const compute::svo::CsgNode& node);
+
+        /// Inspector sections for the node components.
+        void drawVoxelNodeSection(entt::entity entity);
+
+        /// The one section with a blend mode on it. See the .cpp.
+        void drawProceduralLayerSection(entt::entity entity);
+        void drawVoxelOperatorSection(entt::entity entity);
+        void drawVoxelPrimitiveSection(entt::entity entity);
+        void drawVoxelLayerSection(entt::entity entity);
+        void drawVoxelBoxSection(entt::entity entity);
+        void drawVoxelCylinderSection(entt::entity entity);
+        void drawVoxelCapsuleSection(entt::entity entity);
+
+        /// True when `entity` belongs to the CSG tree, and is therefore drawn in
+        /// the section above rather than in the flat list.
+        bool isCsgNode(entt::entity entity) const;
 
         /**
          * @brief The CSG controls every volumetric modifier shares: blend mode,
@@ -152,9 +267,52 @@ namespace editor {
         // the end of the frame -- it only decides whether to offer the type.
         core::EngineContext* context = nullptr;
 
+        // The Content Browser's preview renderer, borrowed for the CSG rows.
+        // Null in any host that has not built one -- the tests, and the runtime
+        // debug UI -- in which case the rows fall back to their text tags.
+        ThumbnailCache* thumbnails = nullptr;
+
         // Deferred so the entity is not destroyed while the list that names it is
         // still being walked -- ImGui's row for it would then read freed storage.
         entt::entity pendingDestroy = entt::null;
+
+        // The tree's derived state, rebuilt once per frame. Owned here rather
+        // than by EditorScene because it is a view concern for now: nothing else
+        // in the editor consumes it yet, and the evaluator that will is not
+        // written. Moving it down to the scene is a one-line change when there
+        // is a second reader.
+        std::unique_ptr<compute::svo::CsgTree> csgTree;
+
+        // A reparent asked for while the tree rows were being submitted.
+        // Deferred to the end of the frame for the same reason pendingDestroy
+        // is: performing it mid-walk would change the list ImGui is halfway
+        // through, and the remaining rows would be drawn against a shape that no
+        // longer exists.
+        struct PendingReparent {
+            uint64_t node   = 0;
+            uint64_t parent = 0;
+            int      slot   = 0;
+        };
+        PendingReparent pendingReparent;
+
+        // ...and a create-and-assign, deferred for the same reason and one more:
+        // it adds an entity to the registry, which invalidates the tree snapshot
+        // every remaining row is being drawn from.
+        //
+        // `isOperator` selects which of the two kind fields is read. A tagged
+        // pair rather than a variant: both are plain enums, this struct is
+        // cleared every frame, and the branch is one `if` at the single point of
+        // use.
+        struct PendingCreate {
+            uint64_t parent     = 0;
+            int      slot       = 0;
+            bool     active     = false;
+            bool     isOperator = false;
+
+            core::VoxelPrimitiveKind primitiveKind{};
+            core::VoxelBlendMode     operatorMode{};
+        };
+        PendingCreate pendingCreate;
 
         bool focusRequested = false;
         bool outlinerFocused = false;

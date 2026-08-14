@@ -100,6 +100,7 @@ namespace core {
     // fromJson() is written above it and reads better in file order than in
     // dependency order.
     static entt::entity readEntityRecord(entt::registry& registry, const json& record);
+    static size_t migrateLegacyCsgStack(entt::registry& registry);
 
     // ==========================================================================
     // ONE ENTITY
@@ -255,6 +256,106 @@ namespace core {
                 wroteAnything = true;
             }
 
+            // ------------------------------------------------------------------
+            // THE CSG TREE
+            //
+            // Node membership, the operator's slots, and the leaf shapes the
+            // tree adds. Nothing derived is written: the composed global
+            // transform, the bounds and the parentage index are all rebuilt by
+            // CsgTree from these fields plus core::transform, and writing a
+            // cached copy would be a second source of truth that a hand-edited
+            // file could contradict.
+            //
+            // SLOTS GO OUT AS UUID STRINGS, matching the "uuid" field above, so
+            // the file is greppable and an id is never mangled by a JSON reader
+            // that treats large integers as doubles.
+            // ------------------------------------------------------------------
+            if (const auto* node = registry.try_get<VoxelNodeComponent>(entity)) {
+                // No rootOrder, no rootOp, no rootBlendRadius. Roots are an
+                // unordered set that is implicitly unioned, so there is nothing
+                // left about a root to record -- see VoxelNodeComponent. A file
+                // written before this still carries the three keys and they are
+                // simply not read, which is what makes an old scene load as the
+                // same expression rather than as a parse error.
+                record["voxelNode"] = {
+                    { "enabled",  node->enabled },
+                    { "expanded", node->expandedInOutliner }
+                };
+                wroteAnything = true;
+            }
+
+            // THE ONE COMPONENT WITH A BLEND MODE. `content` goes out as a UUID
+            // string for the same reason the operand slots below do.
+            if (const auto* layer = registry.try_get<ProceduralLayerComponent>(entity)) {
+                record["proceduralLayer"] = {
+                    { "blendMode",   static_cast<uint32_t>(layer->blendMode) },
+                    { "blendRadius", layer->blendRadius },
+                    { "content",     uuidToString(layer->content) },
+                    { "layerOrder",  layer->layerOrder }
+                };
+                wroteAnything = true;
+            }
+
+            if (const auto* op = registry.try_get<VoxelOperatorComponent>(entity)) {
+                record["voxelOperator"] = {
+                    { "op",          static_cast<uint32_t>(op->op) },
+                    { "operandA",    uuidToString(op->operandA) },
+                    { "operandB",    uuidToString(op->operandB) },
+                    { "blendRadius", op->blendRadius }
+                };
+                wroteAnything = true;
+            }
+
+            if (const auto* primitive = registry.try_get<VoxelPrimitiveComponent>(entity)) {
+                record["voxelPrimitive"] = {
+                    { "kind", static_cast<uint32_t>(primitive->kind) }
+                };
+                wroteAnything = true;
+            }
+
+            if (const auto* box = registry.try_get<VoxelBoxComponent>(entity)) {
+                record["voxelBox"] = {
+                    { "extents",      writeFloat3(box->extents) },
+                    { "cornerRadius", box->cornerRadius },
+                    { "centreOffset", writeFloat3(box->centreOffset) }
+                };
+                wroteAnything = true;
+            }
+
+            if (const auto* cylinder = registry.try_get<VoxelCylinderComponent>(entity)) {
+                record["voxelCylinder"] = {
+                    { "radius",       cylinder->radius },
+                    { "height",       cylinder->height },
+                    { "cornerRadius", cylinder->cornerRadius },
+                    { "centreOffset", writeFloat3(cylinder->centreOffset) }
+                };
+                wroteAnything = true;
+            }
+
+            if (const auto* capsule = registry.try_get<VoxelCapsuleComponent>(entity)) {
+                record["voxelCapsule"] = {
+                    { "radius",       capsule->radius },
+                    { "height",       capsule->height },
+                    { "centreOffset", writeFloat3(capsule->centreOffset) }
+                };
+                wroteAnything = true;
+            }
+
+            // The layer's CONTENTS are deliberately not here. A canvas layer has
+            // none -- it is a view of the heightmap stack below -- and a frozen
+            // layer's density is a compressed volume payload that belongs beside
+            // the scene rather than inside it. What is written is the identity
+            // and the parameters a reader needs to interpret those contents.
+            if (const auto* layer = registry.try_get<VoxelLayerComponent>(entity)) {
+                record["voxelLayer"] = {
+                    { "source",            static_cast<uint32_t>(layer->source) },
+                    { "bandMetres",        layer->bandMetres },
+                    { "lodMask",           layer->lodMask },
+                    { "contentGeneration", layer->contentGeneration }
+                };
+                wroteAnything = true;
+            }
+
             // Terrain, authored exactly like the two modifiers above it -- which
             // is the whole point of it being a component. The URI is written,
             // not the texture: the density is re-stamped from the asset on every
@@ -309,7 +410,15 @@ namespace core {
             { "renderMode",           static_cast<uint32_t>(settings.renderMode) },
             { "streamingRadius",      settings.streamingRadius },
             { "streamingEvictMargin", settings.streamingEvictMargin },
-            { "streamingEnabled",     settings.streamingEnabled }
+            { "streamingEnabled",     settings.streamingEnabled },
+
+            // The cached-geometry budget. Authored rather than derived from the
+            // adapter, so it belongs in the document with the rest of the world
+            // layout -- a scene opened on a smaller card should look the same
+            // and merely evict more, not silently rescale its LOD rings.
+            { "meshCacheBudgetMB",    settings.meshCacheBudgetMB },
+            { "lod0MaxDistance",      settings.lod0MaxDistance },
+            { "lod1MaxDistance",      settings.lod1MaxDistance }
         });
     }
 
@@ -351,6 +460,26 @@ namespace core {
             readFloat(node, "streamingEvictMargin", defaults.streamingEvictMargin),
             kStreamingEvictMarginMin, kStreamingEvictMarginMax);
         settings.streamingEnabled = readBool(node, "streamingEnabled", defaults.streamingEnabled);
+
+        // Clamped like everything else that sizes an allocation. A budget of 0
+        // would make the governor evict the whole world every frame, which looks
+        // exactly like a meshing failure.
+        settings.meshCacheBudgetMB = std::clamp(
+            readUint(node, "meshCacheBudgetMB", defaults.meshCacheBudgetMB),
+            kMeshCacheBudgetMinMB, kMeshCacheBudgetMaxMB);
+
+        settings.lod0MaxDistance = std::clamp(
+            readFloat(node, "lod0MaxDistance", defaults.lod0MaxDistance),
+            kLodRingDistanceMin, kLodRingDistanceMax);
+        settings.lod1MaxDistance = std::clamp(
+            readFloat(node, "lod1MaxDistance", defaults.lod1MaxDistance),
+            kLodRingDistanceMin, kLodRingDistanceMax);
+
+        // The rings have to nest. A hand-edited file with LOD1 inside LOD0 would
+        // give finestPermittedLod() a band of negative width, and every chunk in
+        // it would be demoted straight to LOD2 -- a world that is uniformly
+        // blurry for a reason nothing on screen explains.
+        settings.lod1MaxDistance = std::max(settings.lod1MaxDistance, settings.lod0MaxDistance);
 
         return settings;
     }
@@ -612,7 +741,178 @@ namespace core {
                      mintedIdentities == 1 ? "was" : "were");
         }
 
+        // Last, after every entity exists: the migration reads the whole
+        // document's modifiers as one ordered stack, so it cannot run per record.
+        if (const size_t migrated = migrateLegacyCsgStack(registry); migrated > 0) {
+            LOG_INFO("[Scene] Migrated {} modifier(s) from the flat CSG stack into the "
+                     "expression tree. Save the scene to make that permanent.", migrated);
+        }
+
         return true;
+    }
+
+    // ==========================================================================
+    // MIGRATION: THE FLAT STACK BECOMES A TREE
+    //
+    // A scene authored before the tree existed is a list of modifiers evaluated
+    // in (layerOrder, uuid) order against a base field:
+    //
+    //     acc = BASE
+    //     for each S in sort(modifiers):  acc = S.blendMode(acc, S)
+    //
+    // That IS a tree -- the left-deep one -- so the conversion is exact rather
+    // than approximate, and the loop above is literally the old dispatch loop.
+    //
+    // WHY OPERATOR ENTITIES ARE SYNTHESISED, AND WHY THEY DID NOT USED TO BE.
+    //
+    // An earlier version of this made each modifier a ROOT, carrying its old
+    // blendMode as its root operator: roots folded left to right onto the base
+    // field, each joined by its own operator, so the expression came across with
+    // no entity churn at all. That relied on the root join, which no longer
+    // exists -- roots are now implicitly unioned (see VoxelNodeComponent) -- and
+    // migrating a cave onto a Union root would fill in every cave in the scene
+    // on the first load. Silent, destructive, and saved over the original.
+    //
+    // So the chain is built for real: one operator entity per modifier after the
+    // first, left-deep, carrying the modifier's authored blendMode and radius.
+    //
+    //     acc = S0;  for i in 1..n:  acc = Operator(B_i)(acc, S_i)
+    //
+    // Still left-deep, so its Ershov number is 2 and every migrated scene runs
+    // on the interpreter's accumulator fast path.
+    //
+    // S0's OWN blendMode IS DROPPED, and it is the one thing the conversion
+    // cannot carry. It described how the first modifier met the base field, and
+    // there is no base field to meet -- the first modifier IS the density. For
+    // the additive shapes that is exactly what Union meant anyway; a scene whose
+    // lowest-ordered modifier was a cave migrates to a cave carved out of
+    // nothing, which is empty, which is what subtracting from air always was.
+    //
+    // A CAVE MIGRATES AS A SPHERE, which is what it always meant: the two
+    // components are documented as byte-identical and separate only because the
+    // two reached kernels applying opposite operators. The subtraction survives
+    // on the synthesised operator above it and the component is left alone --
+    // the compiler reads a cave through the Sphere primitive kind.
+    //
+    // Runs ONLY on a scene with no VoxelNodeComponent anywhere. A document that
+    // already has a tree is left exactly as it is, which is what keeps this from
+    // firing a second time on a scene that was migrated and saved.
+    // ==========================================================================
+    static size_t migrateLegacyCsgStack(entt::registry& registry) {
+        // Already a tree. Note this tests the whole registry rather than each
+        // entity: a scene where SOME modifiers are nodes and some are not is a
+        // scene mid-authoring, and migrating the remainder would silently
+        // reorder the user's expression.
+        if (registry.view<VoxelNodeComponent>().begin() != registry.view<VoxelNodeComponent>().end()) {
+            return 0;
+        }
+
+        struct Legacy {
+            entt::entity          entity;
+            uint64_t              uuid;
+            int32_t               layerOrder;
+            VoxelBlendMode        blendMode;
+            float                 blendRadius;
+            VoxelPrimitiveKind    kind;
+        };
+
+        std::vector<Legacy> stack;
+
+        for (const entt::entity entity : registry.view<VoxelRockComponent, UUIDComponent>()) {
+            const auto& rock = registry.get<VoxelRockComponent>(entity);
+            stack.push_back({ entity, registry.get<UUIDComponent>(entity).value,
+                              rock.layerOrder, rock.blendMode, rock.blendRadius,
+                              VoxelPrimitiveKind::Rock });
+        }
+        for (const entt::entity entity : registry.view<VoxelSphereComponent, UUIDComponent>()) {
+            const auto& sphere = registry.get<VoxelSphereComponent>(entity);
+            stack.push_back({ entity, registry.get<UUIDComponent>(entity).value,
+                              sphere.layerOrder, sphere.blendMode, sphere.blendRadius,
+                              VoxelPrimitiveKind::Sphere });
+        }
+        for (const entt::entity entity : registry.view<VoxelCaveComponent, UUIDComponent>()) {
+            const auto& cave = registry.get<VoxelCaveComponent>(entity);
+            stack.push_back({ entity, registry.get<UUIDComponent>(entity).value,
+                              cave.layerOrder, cave.blendMode, cave.blendRadius,
+                              VoxelPrimitiveKind::Sphere });
+        }
+
+        if (stack.empty()) return 0;
+
+        // The old dispatch order, reproduced exactly. Ties break on the UUID for
+        // the reason they always did: it survives a save/load and the Play/Stop
+        // round trip, so two modifiers at the same layerOrder evaluate the same
+        // way every run.
+        std::sort(stack.begin(), stack.end(), [](const Legacy& a, const Legacy& b) {
+            if (a.layerOrder != b.layerOrder) return a.layerOrder < b.layerOrder;
+            return a.uuid < b.uuid;
+        });
+
+        // Every modifier becomes a leaf node first, whatever it ends up hanging
+        // under. Doing this in its own pass rather than inside the chain loop
+        // keeps the two concerns apart: what a modifier IS, and where it sits.
+        for (const Legacy& legacy : stack) {
+            registry.emplace_or_replace<VoxelNodeComponent>(legacy.entity, VoxelNodeComponent{});
+            registry.emplace_or_replace<VoxelPrimitiveComponent>(
+                legacy.entity, VoxelPrimitiveComponent{ legacy.kind });
+        }
+
+        // The left-deep chain. `accumulator` is the UUID of the expression built
+        // so far, which starts as the first modifier itself -- there is no base
+        // to seed it with, which is the whole point of the tree being absolute.
+        uint64_t accumulator = stack.front().uuid;
+
+        for (size_t i = 1; i < stack.size(); ++i) {
+            const Legacy& legacy = stack[i];
+
+            const entt::entity combiner = registry.create();
+            const uint64_t combinerUuid = makeUUID();
+
+            registry.emplace<UUIDComponent>(combiner, UUIDComponent{ combinerUuid });
+            registry.emplace<NameComponent>(combiner, NameComponent{
+                kVoxelBlendModeNames[static_cast<size_t>(legacy.blendMode)] });
+
+            // Identity. A synthesised operator must not move its subtree, and
+            // an operator's transform composes onto everything beneath it.
+            registry.emplace<transform>(combiner, transform{});
+            registry.emplace<VoxelNodeComponent>(combiner, VoxelNodeComponent{});
+
+            VoxelOperatorComponent op;
+            op.op          = legacy.blendMode;
+            op.blendRadius = legacy.blendRadius;
+            op.operandA    = accumulator;   // everything below, in order
+            op.operandB    = legacy.uuid;   // this modifier
+            registry.emplace<VoxelOperatorComponent>(combiner, op);
+
+            accumulator = combinerUuid;
+        }
+
+        // --------------------------------------------------------------------
+        // AND THE WHOLE CHAIN GOES INTO A PROCEDURAL LAYER.
+        //
+        // Without this the migrated tree would be a bare root, which the
+        // compiler folds by an implicit Union -- correct for the shape, and it
+        // would leave the scene with no layer at all, so the first thing the
+        // user did in the Outliner would sit beside the migrated world rather
+        // than on top of it. A layer is what the rest of the editor now expects
+        // a root to be.
+        //
+        // Union, because that is how the old flat stack met the base field it
+        // was composited onto.
+        // --------------------------------------------------------------------
+        const entt::entity layerEntity = registry.create();
+
+        registry.emplace<UUIDComponent>(layerEntity, UUIDComponent{ makeUUID() });
+        registry.emplace<NameComponent>(layerEntity, NameComponent{ "Procedural Layer" });
+        registry.emplace<transform>(layerEntity, transform{});
+        registry.emplace<VoxelNodeComponent>(layerEntity, VoxelNodeComponent{});
+
+        ProceduralLayerComponent layer;
+        layer.blendMode = VoxelBlendMode::Union;
+        layer.content   = accumulator;
+        registry.emplace<ProceduralLayerComponent>(layerEntity, layer);
+
+        return stack.size();
     }
 
     // ==========================================================================
@@ -777,6 +1077,112 @@ namespace core {
                     readUint(*it, "blendMode", static_cast<uint32_t>(cave.blendMode)));
                 cave.layerOrder   = readInt(*it, "layerOrder", cave.layerOrder);
                 registry.emplace<VoxelCaveComponent>(entity, cave);
+            }
+
+            // --- the CSG tree ---------------------------------------------
+            //
+            // ONE-PASS AND STILL CORRECT, which is worth stating because the
+            // obvious worry is the opposite. An operator can be serialised
+            // before its operands, so a reader that resolved slots to entity
+            // handles here would need a second patching pass. It does not: the
+            // slots stay UUIDs all the way into the component, and CsgTree
+            // resolves them once per tree version against an index it builds
+            // itself. Order in the file is irrelevant, and a slot naming an
+            // entity that no longer exists is inert rather than dangling.
+            if (const auto it = record.find("voxelNode"); it != record.end() && it->is_object()) {
+                VoxelNodeComponent node;
+                node.enabled            = readBool(*it, "enabled",  node.enabled);
+                node.expandedInOutliner = readBool(*it, "expanded", node.expandedInOutliner);
+
+                // "rootOrder", "rootOp" and "rootBlendRadius" may still be in
+                // the file and are deliberately ignored. A root has no join any
+                // more, so reading them would be reading a question the
+                // evaluator no longer asks.
+                registry.emplace<VoxelNodeComponent>(entity, node);
+            }
+
+            if (const auto it = record.find("proceduralLayer"); it != record.end() && it->is_object()) {
+                ProceduralLayerComponent layer;
+
+                // Through the enum's own clamping converter, like every other
+                // mode in this file: the value selects an operator that will
+                // reach a switch in a kernel.
+                layer.blendMode = toVoxelBlendMode(
+                    readUint(*it, "blendMode", static_cast<uint32_t>(layer.blendMode)));
+                layer.blendRadius = readFloat(*it, "blendRadius", layer.blendRadius);
+
+                // A malformed id parses to 0, which is an EMPTY layer -- inert,
+                // and visible in the Outliner as such -- rather than an edge
+                // pointing somewhere arbitrary.
+                layer.content    = uuidFromString(readString(*it, "content"));
+                layer.layerOrder = readInt(*it, "layerOrder", layer.layerOrder);
+
+                registry.emplace<ProceduralLayerComponent>(entity, layer);
+            }
+
+            if (const auto it = record.find("voxelOperator"); it != record.end() && it->is_object()) {
+                VoxelOperatorComponent op;
+                op.op = toVoxelBlendMode(readUint(*it, "op", static_cast<uint32_t>(op.op)));
+
+                // A malformed id parses to 0, which is the empty slot -- so a
+                // corrupted edge produces an operator with a missing operand
+                // (inert, and visible in the Outliner as "(empty)") rather than
+                // an edge pointing somewhere arbitrary.
+                op.operandA = uuidFromString(readString(*it, "operandA"));
+                op.operandB = uuidFromString(readString(*it, "operandB"));
+
+                op.blendRadius = readFloat(*it, "blendRadius", op.blendRadius);
+                registry.emplace<VoxelOperatorComponent>(entity, op);
+            }
+
+            if (const auto it = record.find("voxelPrimitive"); it != record.end() && it->is_object()) {
+                VoxelPrimitiveComponent primitive;
+                primitive.kind = toVoxelPrimitiveKind(
+                    readUint(*it, "kind", static_cast<uint32_t>(primitive.kind)));
+                registry.emplace<VoxelPrimitiveComponent>(entity, primitive);
+            }
+
+            if (const auto it = record.find("voxelBox"); it != record.end() && it->is_object()) {
+                VoxelBoxComponent box;
+                box.extents      = readFloat3(*it, "extents",      box.extents);
+                box.cornerRadius = readFloat (*it, "cornerRadius", box.cornerRadius);
+                box.centreOffset = readFloat3(*it, "centreOffset", box.centreOffset);
+                registry.emplace<VoxelBoxComponent>(entity, box);
+            }
+
+            if (const auto it = record.find("voxelCylinder"); it != record.end() && it->is_object()) {
+                VoxelCylinderComponent cylinder;
+                cylinder.radius       = readFloat (*it, "radius",       cylinder.radius);
+                cylinder.height       = readFloat (*it, "height",       cylinder.height);
+                cylinder.cornerRadius = readFloat (*it, "cornerRadius", cylinder.cornerRadius);
+                cylinder.centreOffset = readFloat3(*it, "centreOffset", cylinder.centreOffset);
+                registry.emplace<VoxelCylinderComponent>(entity, cylinder);
+            }
+
+            if (const auto it = record.find("voxelCapsule"); it != record.end() && it->is_object()) {
+                VoxelCapsuleComponent capsule;
+                capsule.radius       = readFloat (*it, "radius",       capsule.radius);
+                capsule.height       = readFloat (*it, "height",       capsule.height);
+                capsule.centreOffset = readFloat3(*it, "centreOffset", capsule.centreOffset);
+                registry.emplace<VoxelCapsuleComponent>(entity, capsule);
+            }
+
+            if (const auto it = record.find("voxelLayer"); it != record.end() && it->is_object()) {
+                VoxelLayerComponent layer;
+                layer.source = toVoxelLayerSource(
+                    readUint(*it, "source", static_cast<uint32_t>(layer.source)));
+                layer.bandMetres = readFloat(*it, "bandMetres", layer.bandMetres);
+                layer.lodMask    = readUint (*it, "lodMask",    layer.lodMask);
+
+                // 64 bits through the JSON reader, which is why this is not
+                // readUint: a generation counter past 2^32 would silently
+                // truncate and make a re-frozen layer look unchanged.
+                if (const auto generation = it->find("contentGeneration");
+                    generation != it->end() && generation->is_number_unsigned()) {
+                    layer.contentGeneration = generation->get<uint64_t>();
+                }
+
+                registry.emplace<VoxelLayerComponent>(entity, layer);
             }
 
             if (const auto it = record.find("voxelHeightmap"); it != record.end() && it->is_object()) {

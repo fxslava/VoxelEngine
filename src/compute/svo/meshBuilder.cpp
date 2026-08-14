@@ -77,6 +77,41 @@ McGeometryEstimate MeshBuilder::estimateGeometry(
     return { counts[0], counts[1] };
 }
 
+void MeshBuilder::generateMeshAsync(
+    CUdeviceptr voxelInstances, uint32_t cellCount,
+    CUdeviceptr outVertices, uint32_t maxOutVertices,
+    svo::SvoManager* svo, uint32_t lod, CUstream stream)
+{
+    if (cellCount == 0 || maxOutVertices == 0 || lod >= svo::SVO_MAX_LODS || !svo) return;
+    if (cellCount > m_maxMcCells) cellCount = m_maxMcCells;
+
+    const uint32_t blockSize = 256;
+    const uint32_t gridDimX  = (cellCount + blockSize - 1) / blockSize;
+    const int lodDim = svo::SVO_LOD_DIM[lod];
+
+    m_cuda->launchKernel(
+        "shaders/mc.ptx|mc_shell_count_kernel",
+        gridDimX, 1, 1,  blockSize, 1, 1,  stream,
+        voxelInstances, cellCount,
+        svo->getPageTable(), svo->getVoxelPool(lod),
+        svo->getGridX(), svo->getGridY(), svo->getGridZ(), lodDim,
+        m_dVertexCounts
+    );
+
+    compute::algo::exclusiveScan(m_cuda, stream, m_dVertexCounts, m_dVertexOffsets, cellCount, m_dCubTempStorage);
+
+    // Null index buffer: the cache's blocks are drawn with DrawInstanced.
+    const CUdeviceptr noIndices = 0;
+    m_cuda->launchKernel(
+        "shaders/mc.ptx|mc_shell_generate_kernel",
+        gridDimX, 1, 1,  blockSize, 1, 1,  stream,
+        voxelInstances, cellCount,
+        m_dVertexOffsets, svo->getPageTable(), svo->getVoxelPool(lod),
+        svo->getGridX(), svo->getGridY(), svo->getGridZ(), lodDim,
+        outVertices, noIndices, maxOutVertices
+    );
+}
+
 RawMeshResult MeshBuilder::generateMesh(
     CUdeviceptr voxelInstances, uint32_t instanceCount,
     CUdeviceptr outVertices, CUdeviceptr outIndices, uint32_t maxOutVertices, // [NEW]

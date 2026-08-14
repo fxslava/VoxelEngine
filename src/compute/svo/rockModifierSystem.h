@@ -52,6 +52,7 @@
 #include "compute/svo/caveContracts.h"
 #include "compute/svo/caveModifier.h"
 #include "compute/svo/rockContracts.h"
+#include "compute/svo/csgEvaluator.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sphereContracts.h"
 #include "compute/svo/sphereModifier.h"
@@ -303,6 +304,52 @@ namespace compute::svo {
         /// True when @p key names a rock that is currently in the world.
         bool isPlaced(RockKey key) const { return findPlacement(key) != nullptr; }
 
+        /**
+         * @brief Re-derives the CSG tree from the scene registry.
+         *
+         * Call whenever the document may have changed -- once per frame is the
+         * intended cadence, and is what the editor does. Cheap: three linear
+         * passes over tens of nodes.
+         *
+         * Separate from apply() because the tree is not a per-modifier fact.
+         * One rebuild covers every node in the scene, and the alternative --
+         * re-deriving it inside each apply() -- would rebuild it once per
+         * modifier per frame during a drag.
+         */
+        void setCsgTree(const entt::registry& registry, const CsgTreeContext& context) {
+            m_csg.setTree(registry, context);
+        }
+
+        /// The tree as the dispatcher last saw it. Read by the editor for its
+        /// statistics readout, and by nothing that writes.
+        const CsgTree& csgTree() const { return m_csg.tree(); }
+
+        /**
+         * @brief Rebuilds every chunk the tree's outstanding edits touched.
+         *
+         * THE TRIGGER FOR THE AST PATH, and it exists because tree nodes are
+         * deliberately not placements. The legacy path is driven by apply() --
+         * the editor notices a component changed and dispatches that one
+         * modifier. Nothing does that for a node, because a node is not
+         * dispatched on its own: the whole expression is compiled per chunk.
+         *
+         * So the tree drives itself. CsgTree accumulates a dirty rect per node
+         * that moved, changed shape, or was added, removed or restructured;
+         * this turns those into a chunk list and rebuilds it, which is the same
+         * restore-then-evaluate path an edit to a placement takes.
+         *
+         * Call once per frame, after setCsgTree(). Does nothing and costs a
+         * vector check when nothing changed, which is the common case.
+         *
+         * @return Chunks rebuilt.
+         */
+        uint32_t applyCsgEdits(CUstream stream);
+
+        /// What the last AST dispatch did -- launches issued, chunks skipped,
+        /// distinct programs. The number that matters is `skipped`: it is the
+        /// chunks that needed no launch at all.
+        const CsgEvaluator::DispatchStats& csgStats() const { return m_csg.lastStats(); }
+
         /// True once the system can accept edits, which is as soon as CUDA and
         /// the SVO are up. Deliberately NOT a test for voxelised terrain: an
         /// empty world restores to air and is fully editable.
@@ -486,6 +533,24 @@ namespace compute::svo {
         std::vector<ChunkRef>        m_current;
         std::vector<ChunkRef>        m_affected;
         std::vector<RockChunkParams> m_chunkParams;
+
+        /// Chunks the CSG tree's layers can write into, sorted-unique by macro
+        /// index. Rebuilt per reclamation pass; a member so the allocation is
+        /// reused across a drag. See releaseEmptiedChunks(), which is the reason
+        /// it exists.
+        std::vector<ChunkRef>        m_treeCoverage;
+
+        // ------------------------------------------------------------------
+        // THE AST HALF OF THE DISPATCHER.
+        //
+        // Owns the CSG tree's derived state and the per-chunk program cache,
+        // and issues the single-pass evaluation that replaces the N-launch
+        // stamping loop. It sits BESIDE the placement registry rather than
+        // inside it because the two answer different questions: the registry
+        // says which chunks an edit touches, and this says what to write into
+        // them.
+        // ------------------------------------------------------------------
+        CsgEvaluator m_csg;
 
         /// Indices into m_placements, sorted into CSG evaluation order. A member
         /// rather than a local so the allocation is reused across edits -- this

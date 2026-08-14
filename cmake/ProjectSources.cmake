@@ -160,6 +160,10 @@ set(SOURCE_COMPUTE_GRAPH
 
 set(SOURCE_COMPUTE_MEMORY
     src/compute/memory/vramBudgetManager.h src/compute/memory/vramBudgetManager.cpp
+    src/compute/memory/meshBlockAllocator.h src/compute/memory/meshBlockAllocator.cpp
+    # The eviction POLICY, split from the cache that carries it out so the
+    # decision can be exercised without a device. See the header.
+    src/compute/memory/meshBudget.h src/compute/memory/meshBudget.cpp
 )
 
 set(SOURCE_COMPUTE_SVO
@@ -168,9 +172,25 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/voxelRenderManager.h src/compute/svo/voxelRenderManager.cpp
+    src/compute/svo/voxelMeshCache.h src/compute/svo/voxelMeshCache.cpp
+    src/compute/svo/voxelBakePipeline.h src/compute/svo/voxelBakePipeline.cpp
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
     src/compute/svo/rockModifier.h src/compute/svo/rockModifier.cpp
     src/compute/svo/rockContracts.h
+    # The AST CSG tree's CPU half: the bounds algebra every prune is tested
+    # against, and the service that owns parentage, ordering, the composed
+    # global transforms and the dirty rects. No CUDA in either -- see the
+    # headers for why that is load-bearing rather than incidental.
+    src/compute/svo/csgBounds.h src/compute/svo/csgBounds.cpp
+    src/compute/svo/csgTree.h src/compute/svo/csgTree.cpp
+    # The ISA, and the per-chunk compiler that emits it. csgContracts.h is the
+    # host half of a layout written twice -- keep it adjacent to
+    # src/kernels/csg_eval.cu in review.
+    src/compute/svo/csgContracts.h
+    src/compute/svo/csgCompiler.h src/compute/svo/csgCompiler.cpp
+    # Compile -> dedupe -> one launch per distinct program. The replacement for
+    # the old N-launch stamping loop.
+    src/compute/svo/csgEvaluator.h src/compute/svo/csgEvaluator.cpp
     src/compute/svo/sphereContracts.h
     src/compute/svo/sphereModifier.h src/compute/svo/sphereModifier.cpp
     src/compute/svo/caveContracts.h
@@ -295,7 +315,13 @@ set(TEST_SUITES
     tests/suites/test_marching_cubes.cpp
     tests/suites/test_scene_identity.cpp
     tests/suites/test_vram_budget.cpp
+    tests/suites/test_mesh_cache_sizing.cpp
+    tests/suites/test_mesh_cache.cpp
     tests/suites/test_rock_modifier.cpp
+    tests/suites/test_csg_bounds.cpp
+    tests/suites/test_csg_tree.cpp
+    tests/suites/test_csg_compiler.cpp
+    tests/suites/test_mesh_budget.cpp
     tests/suites/test_rock_kernel.cpp
     tests/suites/test_cave_kernel.cpp
     tests/suites/test_editor_rock_world.cpp
@@ -345,6 +371,9 @@ set(CUDA_KERNELS
     "src/kernels/thermal_erosion.cu"
     "src/kernels/voxel_encoder.cu"
     "src/kernels/rock.cu"
+    # The AST interpreter. Mirrors src/compute/svo/csgContracts.h -- keep the
+    # two adjacent in review; nothing but the static_asserts stops them drifting.
+    "src/kernels/csg_eval.cu"
     "src/kernels/sphere.cu"
     "src/kernels/cave.cu"
     "src/kernels/terrain_canvas.cu"

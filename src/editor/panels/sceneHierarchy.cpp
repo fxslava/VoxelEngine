@@ -1,13 +1,17 @@
 #include "editor/panels/sceneHierarchy.h"
 
+#include "editor/thumbnailCache.h"
+
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
+#include "compute/svo/csgTree.h"
 #include "core/engineContext.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
+#include "scene/sceneSerializer.h"
 #include "scene/transform.h"
 
 #include "core/logger.h"
@@ -78,9 +82,57 @@ namespace {
                                         : parent.generic_string() + "/")
                       + path.filename().generic_string();
     }
+
+    // A short glyph per operator, so a deep tree reads at a glance rather than
+    // by comparing five words that all start with "S". ASCII rather than the
+    // set-theory symbols the design sketches with: the editor's font atlas is
+    // the default one, and a missing glyph draws as a box.
+    const char* blendModeGlyph(core::VoxelBlendMode mode) {
+        switch (mode) {
+        case core::VoxelBlendMode::Union:          return "(+)";
+        case core::VoxelBlendMode::Subtract:       return "(-)";
+        case core::VoxelBlendMode::Intersect:      return "(&)";
+        case core::VoxelBlendMode::SmoothUnion:    return "(~+)";
+        case core::VoxelBlendMode::SmoothSubtract: return "(~-)";
+        default:                                   return "(?)";
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // THE DRAG PAYLOAD
+    //
+    // A UUID, not an entt::entity and not a pointer. The drag survives across
+    // frames and the drop is handled after the walk that started it, by which
+    // point a handle may name a different object -- and ImGui copies the payload
+    // bytes, so anything with a lifetime would be a dangling one.
+    //
+    // Deliberately a different id from kAssetDragDropId: the outliner is a drop
+    // target for both, and one id would let a .gltf land in an operand slot.
+    // ------------------------------------------------------------------------
+    constexpr const char* kCsgNodeDragDropId = "DND_CSG_NODE";
+
+    // Green accepts, red refuses. Drawn instead of ImGui's default rectangle,
+    // which says only "something can land here" and not whether it may -- and
+    // "may" is the whole question when the drop could form a cycle.
+    constexpr ImU32 kDropLegalColour   = IM_COL32(120, 200, 120, 255);
+    constexpr ImU32 kDropRefusedColour = IM_COL32(220,  90,  90, 255);
+
+    const char* primitiveKindName(core::VoxelPrimitiveKind kind) {
+        const auto index = static_cast<size_t>(kind);
+        return (index < static_cast<size_t>(core::VoxelPrimitiveKind::Count))
+             ? core::kVoxelPrimitiveKindNames[index]
+             : "shape";
+    }
 }
 
 namespace editor {
+
+    // Both out of line, so the unique_ptr to a forward-declared CsgTree only
+    // needs the definition in this one translation unit.
+    SceneHierarchy::SceneHierarchy()
+        : csgTree(std::make_unique<compute::svo::CsgTree>()) {}
+
+    SceneHierarchy::~SceneHierarchy() = default;
 
     // ==========================================================================
     // OUTLINER
@@ -103,32 +155,41 @@ namespace editor {
             return;
         }
 
-        // --- toolbar ----------------------------------------------------------
-        // A menu rather than one button per type: everything that can be created
-        // without an asset behind it belongs here, and the list only grows.
-        if (ImGui::Button("Add Object")) {
-            ImGui::OpenPopup("##addObject");
-        }
-        drawAddObjectMenu();
-        ImGui::SameLine();
+        // ====================================================================
+        // NO TOOLBAR.
+        //
+        // Add Object, Duplicate and Delete used to sit in a row of buttons
+        // across the top. Two of the three acted on the SELECTION, which meant a
+        // permanently visible control that is disabled most of the time and,
+        // when it is not, is nowhere near the row it acts on -- the user picks a
+        // row, travels to the top of the panel, and reads a label to confirm
+        // what it will hit. Every outliner worth copying puts those on the row
+        // itself.
+        //
+        // They are all in the right-click menus now: on a row for the things
+        // that act on a row, and on empty space for creation. See
+        // drawEmptySpaceContextMenu().
+        // ====================================================================
 
-        ImGui::BeginDisabled(!scene->hasSelection());
-        if (ImGui::Button("Duplicate")) {
-            duplicateWithUndo(scene->selection());
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Delete")) {
-            pendingDestroy = scene->selection();
-        }
-        ImGui::EndDisabled();
-
-        ImGui::Separator();
+        // The tree's derived state, taken once and read by every row below.
+        // Rebuilding per row would let a reparent performed halfway through the
+        // walk change the list ImGui is already submitting.
+        refreshCsgTree();
+        drawCsgSection();
 
         // --- list -------------------------------------------------------------
         const entt::registry& world = scene->registry();
 
         size_t count = 0;
         for (const entt::entity entity : world.view<entt::entity>()) {
+            // A CSG node's row belongs to the section above. Drawing it here as
+            // well would give it two rows -- two places to select it from, two
+            // context menus, and a reparent whose source row is ambiguous.
+            if (isCsgNode(entity)) {
+                ++count;
+                continue;
+            }
+
             drawEntityRow(entity);
             ++count;
         }
@@ -155,7 +216,15 @@ namespace editor {
                 acceptAssetDrop(/*onWindow*/ true);
                 ImGui::EndDragDropTarget();
             }
+
+            // Right-clicking the empty area is CREATION, which is the only
+            // outliner action with no row to hang off. Registered on the
+            // invisible item rather than on the window, so it cannot fire on top
+            // of a row's own menu.
+            ImGui::OpenPopupOnItemClick("##emptySpaceMenu", ImGuiPopupFlags_MouseButtonRight);
         }
+
+        drawEmptySpaceContextMenu();
 
         // Delete and F used to be tested right here, with their own copy of the
         // "is this window focused" gate. They are entries in EditorShortcuts'
@@ -175,18 +244,81 @@ namespace editor {
             destroyWithUndo(pendingDestroy);
             pendingDestroy = entt::null;
         }
+
+        // ...and so is a reparent, for the same reason plus one: the move edits
+        // two operator components, so performing it mid-walk would leave the
+        // remaining rows drawn from a tree snapshot that no longer describes the
+        // registry.
+        if (pendingReparent.node != 0) {
+            if (undo) {
+                undo->reparentCsgNode(pendingReparent.node,
+                                      pendingReparent.parent,
+                                      pendingReparent.slot);
+            }
+            pendingReparent = PendingReparent{};
+        }
+
+        // Create-and-assign, last, because it does both of the above: it adds an
+        // entity AND writes a slot. Deferring it is what keeps the tree snapshot
+        // every row above was drawn from valid for the whole of the walk.
+        if (pendingCreate.active) {
+            // At the origin, like every other Add. The node is about to be given
+            // a place in the expression, which is the position that matters --
+            // and its transform is LOCAL to the operator adopting it, so an
+            // origin-relative offset would put it somewhere the user did not
+            // click.
+            const entt::entity created = pendingCreate.isOperator
+                ? scene->instantiateCsgOperator(
+                      pendingCreate.operatorMode,
+                      core::kVoxelBlendModeNames[static_cast<size_t>(pendingCreate.operatorMode)],
+                      { 0.0f, 0.0f, 0.0f })
+                : scene->instantiateCsgPrimitive(
+                      pendingCreate.primitiveKind,
+                      core::kVoxelPrimitiveKindNames[static_cast<size_t>(pendingCreate.primitiveKind)],
+                      { 0.0f, 0.0f, 0.0f });
+
+            if (created != entt::null) {
+                if (undo) {
+                    undo->recordCreateInSlot(created, pendingCreate.parent, pendingCreate.slot,
+                                             "Create CSG Node");
+                } else {
+                    // No history in this host. The assignment still has to
+                    // happen, or the node is created loose and the click did
+                    // something other than what it said.
+                    const entt::entity parent = scene->findByUUID(pendingCreate.parent);
+                    entt::registry& registry = scene->registry();
+
+                    if (parent != entt::null && registry.valid(parent)) {
+                        if (auto* op = registry.try_get<core::VoxelOperatorComponent>(parent)) {
+                            const uint64_t uuid = scene->uuidOf(created);
+                            (pendingCreate.slot == 0 ? op->operandA : op->operandB) = uuid;
+                        }
+                    }
+                }
+                scene->select(created);
+            }
+
+            pendingCreate = PendingCreate{};
+        }
     }
 
     // ==========================================================================
-    // ADD OBJECT
+    // CREATION
     //
-    // Types that exist without an asset behind them. Anything with geometry to
-    // stream comes in through the Content Browser instead, which is why there is
-    // no "Add Mesh" here -- there would be nothing to put in it.
+    // Reached by right-clicking empty space in the outliner -- there is no
+    // toolbar button any more, see drawOutliner(). Types that exist without an
+    // asset behind them; anything with geometry to stream comes in through the
+    // Content Browser, which is why there is no "Add Mesh" here.
     // ==========================================================================
-    void SceneHierarchy::drawAddObjectMenu() {
-        if (!ImGui::BeginPopup("##addObject")) return;
+    void SceneHierarchy::drawEmptySpaceContextMenu() {
+        if (!ImGui::BeginPopup("##emptySpaceMenu")) return;
 
+        drawAddObjectMenu();
+
+        ImGui::EndPopup();
+    }
+
+    void SceneHierarchy::drawAddObjectMenu() {
         if (ImGui::MenuItem("Empty")) {
             const entt::entity created = scene->createEmpty("Empty", { 0.0f, 0.0f, 0.0f });
             scene->select(created);
@@ -200,58 +332,863 @@ namespace editor {
 
         // Disabled rather than hidden when there is no voxel world: the entity
         // would be created and serialised correctly, but nothing would ever
-        // dispatch it, and a rock that silently does nothing is worse than one
+        // dispatch it, and a shape that silently does nothing is worse than one
         // the menu explains it cannot make.
         const bool voxelsAvailable = (context && context->cmdApplyRock != nullptr);
 
         ImGui::BeginDisabled(!voxelsAvailable);
-        if (ImGui::MenuItem("Procedural Rock")) {
-            // At the origin like every other Add: the Content Browser places at
-            // the camera pivot because a double-click there is aimed at the view,
-            // while this menu is aimed at the scene.
-            const entt::entity created = scene->instantiateRock("Rock", { 0.0f, 0.0f, 0.0f });
-            scene->select(created);
 
-            // Undoing this destroys the entity, and EditorVoxelWorld::syncRocks()
-            // sees a rock it had stamped disappear from the registry and clears
-            // its footprint out of the density field on the same frame. The
-            // history never touches the voxel world itself -- see iEditorCommand.h.
-            if (undo) undo->recordCreate(created, "Create Rock");
-        }
-
-        // Gated on the same capability as the rock -- it is the same dispatch
-        // path -- but listed separately because it is used for something else
-        // entirely: this is the shape you place when you are debugging the voxel
-        // pipeline rather than authoring a scene.
-        if (ImGui::MenuItem("Analytic Sphere")) {
-            const entt::entity created = scene->instantiateSphere("Sphere", { 0.0f, 0.0f, 0.0f });
-            scene->select(created);
-            if (undo) undo->recordCreate(created, "Create Sphere");
-        }
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("An exact sphere SDF, with no noise.\n"
-                              "Ground truth for spotting meshing seams and normal artefacts.");
-        }
-
-        // The subtractive one. Same dispatch path and the same capability gate,
-        // listed third because it is the only primitive that REMOVES density --
-        // and the only one that turns 2.5D canvas into real 3D voxels.
-        if (ImGui::MenuItem("Cave (subtractive)")) {
-            const entt::entity created = scene->instantiateCave("Cave", { 0.0f, 0.0f, 0.0f });
-            scene->select(created);
-            if (undo) undo->recordCreate(created, "Create Cave");
-        }
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("Carves a void out of the density beneath it.\n"
-                              "Invisible until dragged into ground -- subtracting\n"
-                              "from air leaves air.");
-        }
+        // The CSG roster, INLINE rather than behind a "CSG Node" submenu. It
+        // used to be nested below three flat-stack modifiers, which put the
+        // things this editor is actually for one level deeper than the things it
+        // is migrating away from.
+        drawAddCsgMenu();
 
         ImGui::EndDisabled();
 
         if (!voxelsAvailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("Voxel editing is unavailable: CUDA is not running, "
-                              "or the world has no terrain to edit.");
+            ImGui::SetTooltip("Voxel editing is unavailable: CUDA is not running.");
+        }
+    }
+
+    // ==========================================================================
+    // THE CSG ROSTER
+    //
+    // ---- WHAT IS NOT HERE ANY MORE -------------------------------------------
+    //
+    // "Analytic Sphere" is gone. It was a flat-stack modifier that drew an exact
+    // sphere SDF, which is precisely what the CSG Sphere primitive is -- two menu
+    // entries, two dispatch paths and two inspectors for one shape, distinguished
+    // only by which era of the engine had made it. The CSG one is the survivor:
+    // it can go in an operator slot, and the other could not.
+    //
+    // ---- AUTO-WRAPPING -------------------------------------------------------
+    //
+    // Everything created HERE lands at the root, and a root gets wrapped in a
+    // Procedural Layer on the way. An AST node has no blend mode, so a primitive
+    // sitting loose at the root has nothing to say about how it meets the world;
+    // wrapping it means the first thing a user makes is already something they
+    // can turn into a carve, reorder or mute as a unit.
+    //
+    // Creation into a SLOT does not wrap -- see drawCsgSlotCreateMenu(). A node
+    // in a slot is part of an expression that already has a layer above it, and
+    // a compositor in the middle of a tree is a category error.
+    // ==========================================================================
+    void SceneHierarchy::drawAddCsgMenu() {
+        // Creates `node`, wraps it in a layer, selects it, and records the pair
+        // as ONE history entry. The selection lands on the NODE rather than the
+        // layer: the node is what the user asked for and what the gizmo should
+        // grab, and the layer is scaffolding they can click when they want it.
+        const auto createWrapped = [&](entt::entity node, const char* label) {
+            if (node == entt::null) return;
+
+            const entt::entity layer = scene->wrapInProceduralLayer(node);
+            scene->select(node);
+
+            if (!undo) return;
+
+            if (layer == entt::null) undo->recordCreate(node, label);
+            else                     undo->recordCreateWrapped(node, layer, label);
+        };
+
+        // --- the pure primitives ---------------------------------------------
+        //
+        // Rock is deliberately NOT in this list. It is a CSG primitive like any
+        // other and evaluates through the same interpreter, but it is the only
+        // one whose surface is noise rather than a closed form -- five extra
+        // parameters, a seed, and a shape you tune rather than specify. Mixed in
+        // with Sphere and Box it is the loudest entry in a menu of exact shapes.
+        for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Count); ++index) {
+            const auto kind = core::toVoxelPrimitiveKind(index);
+            if (kind == core::VoxelPrimitiveKind::Rock) continue;
+
+            if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index])) {
+                createWrapped(scene->instantiateCsgPrimitive(
+                                  kind, core::kVoxelPrimitiveKindNames[index], { 0.0f, 0.0f, 0.0f }),
+                              "Create CSG Primitive");
+            }
+        }
+
+        ImGui::Separator();
+
+        // --- operators --------------------------------------------------------
+        //
+        // An operator is what makes the tree a tree: a scene full of primitives
+        // with nothing joining them is the flat stack with extra steps.
+        if (ImGui::BeginMenu("Operator")) {
+            static constexpr struct { core::VoxelBlendMode mode; const char* tooltip; } kOperators[] = {
+                { core::VoxelBlendMode::Union,
+                  "Keeps everything either operand covers." },
+                { core::VoxelBlendMode::Subtract,
+                  "Carves B out of A. B can never enlarge the result --\n"
+                  "a chunk that misses A misses the whole node." },
+                { core::VoxelBlendMode::Intersect,
+                  "Keeps only what BOTH operands cover.\n\n"
+                  "Powerful and easy to use catastrophically: an intersect\n"
+                  "near the root deletes almost everything." },
+                { core::VoxelBlendMode::SmoothUnion,
+                  "Union with a fillet of width Smoothing where the two meet." },
+                { core::VoxelBlendMode::SmoothSubtract,
+                  "Subtract with a fillet. What makes a cave mouth read as\n"
+                  "a cave rather than as a drilled hole." },
+            };
+
+            for (const auto& entry : kOperators) {
+                const char* label = core::kVoxelBlendModeNames[static_cast<size_t>(entry.mode)];
+
+                if (ImGui::MenuItem(label)) {
+                    createWrapped(scene->instantiateCsgOperator(entry.mode, label, { 0.0f, 0.0f, 0.0f }),
+                                  "Create CSG Operator");
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", entry.tooltip);
+            }
+            ImGui::EndMenu();
+        }
+
+        // --- the noisy one, in its own category -------------------------------
+        if (ImGui::BeginMenu("Procedural")) {
+            if (ImGui::MenuItem("Rock")) {
+                createWrapped(scene->instantiateCsgPrimitive(
+                                  core::VoxelPrimitiveKind::Rock, "Rock", { 0.0f, 0.0f, 0.0f }),
+                              "Create Procedural Rock");
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("A sphere displaced by ridged multi-fractal noise.\n"
+                                  "Tuned rather than specified -- amplitude, frequency,\n"
+                                  "warp, octaves and a seed.");
+            }
+            ImGui::EndMenu();
+        }
+
+        ImGui::Separator();
+
+        // --- the base substrate ----------------------------------------------
+        //
+        // A singleton, so the item is disabled once it exists rather than hidden:
+        // hiding it would leave a user who is looking for terrain with nothing to
+        // find and no explanation.
+        const bool haveCanvas = scene->terrainCanvasNode() != entt::null;
+
+        ImGui::BeginDisabled(haveCanvas);
+        if (ImGui::MenuItem("Terrain Canvas")) {
+            // NOT wrapped. The canvas is the base substrate -- layer zero by
+            // construction -- and has no blend mode because there is nothing
+            // beneath it to blend with. Putting it in a procedural layer would
+            // be claiming otherwise.
+            const entt::entity created = scene->ensureTerrainCanvasNode();
+            scene->select(created);
+            if (undo) undo->recordCreate(created, "Promote Terrain Canvas");
+        }
+        ImGui::EndDisabled();
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(haveCanvas
+                ? "The scene already has a canvas node."
+                : "Promotes the terrain to a node in the tree, so it can be\n"
+                  "turned off or used as an operand -- Subtract the canvas\n"
+                  "from a sphere to bite the ground out of it.");
+        }
+
+        // --- what is left of the flat stack -----------------------------------
+        //
+        // Tucked away rather than deleted. These dispatch through the legacy
+        // per-modifier path, not through the tree, and they exist so a scene
+        // authored before the AST can still be extended in the terms it was
+        // written in. Nothing new should be built out of them -- the CSG
+        // primitives above do everything these do and compose as well.
+        ImGui::Separator();
+
+        if (ImGui::BeginMenu("Legacy (flat stack)")) {
+            if (ImGui::MenuItem("Procedural Rock")) {
+                const entt::entity created = scene->instantiateRock("Rock", { 0.0f, 0.0f, 0.0f });
+                scene->select(created);
+                if (undo) undo->recordCreate(created, "Create Rock");
+            }
+
+            if (ImGui::MenuItem("Cave (subtractive)")) {
+                const entt::entity created = scene->instantiateCave("Cave", { 0.0f, 0.0f, 0.0f });
+                scene->select(created);
+                if (undo) undo->recordCreate(created, "Create Cave");
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Carves a void out of the density beneath it.\n"
+                                  "Invisible until dragged into ground -- subtracting\n"
+                                  "from air leaves air.");
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Modifiers on the pre-AST dispatch path. Kept so an older\n"
+                              "scene can still be extended; use the CSG primitives above\n"
+                              "for anything new.");
+        }
+    }
+
+    // ==========================================================================
+    // THE CSG TREE VIEW
+    //
+    // The outliner's second mode, and the first place in this editor where a
+    // row's position carries meaning. In the flat list a row's index says
+    // nothing; here, a row's INDENTATION is the expression -- which operand of
+    // which operator this shape is -- and its slot label is the difference
+    // between Subtract(A,B) and Subtract(B,A).
+    //
+    // Consequently the rows are driven off CsgTree rather than off the registry.
+    // The registry knows which entities carry which components; only the tree
+    // knows the order, the parentage and which slot each child sits in, and
+    // re-deriving any of that per row would be a second implementation for the
+    // first to disagree with.
+    // ==========================================================================
+    void SceneHierarchy::refreshCsgTree() {
+        if (!scene || !csgTree) return;
+
+        const auto settings = core::SceneSerializer::voxelSettingsOf(scene->registry());
+        csgTree->rebuild(scene->registry(), compute::svo::csgContextFromSettings(settings));
+    }
+
+    bool SceneHierarchy::isCsgNode(entt::entity entity) const {
+        return scene && scene->registry().all_of<core::VoxelNodeComponent>(entity);
+    }
+
+    // ==========================================================================
+    // DRAG AND DROP
+    //
+    // The tree is built by dragging, so these two functions are the feature. Two
+    // properties they have to hold, and the second is the one that is easy to
+    // get wrong:
+    //
+    //   1. A drop must not be able to form a cycle. canParent() answers that in
+    //      O(depth), which is cheap enough to call per hovered row per frame.
+    //   2. An illegal drop must be VISIBLY illegal while the mouse is still
+    //      down. Accepting it and then refusing on release leaves the user with
+    //      a drag that did nothing and no statement of why, which reads as the
+    //      editor having dropped the input.
+    //
+    // ImGuiDragDropFlags_AcceptBeforeDelivery is what buys (2): the payload is
+    // returned while hovering, so the legality test runs every frame of the drag
+    // and only a legal target is ever delivered.
+    // ==========================================================================
+    void SceneHierarchy::csgDragSource(uint64_t uuid, const char* label) {
+        if (uuid == 0) return;
+
+        if (!ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) return;
+
+        // By value. ImGui memcpy's the payload and hands it back at the drop,
+        // which may be several frames later and after the registry has changed.
+        ImGui::SetDragDropPayload(kCsgNodeDragDropId, &uuid, sizeof(uuid));
+
+        // The tooltip is the whole of the drag's feedback until a target is
+        // hovered, so it names what is moving rather than showing a generic
+        // marker.
+        ImGui::TextUnformatted(label);
+
+        ImGui::EndDragDropSource();
+    }
+
+    void SceneHierarchy::csgDropTarget(uint64_t parentUuid, int slot) {
+        if (!csgTree || parentUuid == 0) return;
+        if (!ImGui::BeginDragDropTarget()) return;
+
+        // AcceptNoDrawDefaultRect as well, because the rectangle is drawn below
+        // in a colour that carries the verdict.
+        const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(
+            kCsgNodeDragDropId,
+            ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+
+        if (payload && payload->Data != nullptr && payload->DataSize == sizeof(uint64_t)) {
+            uint64_t dragged = 0;
+            std::memcpy(&dragged, payload->Data, sizeof(dragged));
+
+            const compute::svo::CsgNode* target = csgTree->find(parentUuid);
+
+            // -1 means "wherever there is room", which is what dropping onto an
+            // operator's own row asks for. A is tried first, so a half-built
+            // Subtract fills its minuend before its subtrahend -- the order the
+            // rows are read in.
+            int resolvedSlot = slot;
+            if (target && target->isOperator && resolvedSlot < 0) {
+                if (target->operandA == 0)      resolvedSlot = 0;
+                else if (target->operandB == 0) resolvedSlot = 1;
+            }
+
+            // Every reason a drop can be refused, in one expression:
+            //   * the target has no such slot (it is not an operator, or both of
+            //     its slots are full and none was named),
+            //   * the node is already sitting there, so the move is a no-op that
+            //     would still cost a history entry,
+            //   * canParent() says it would put a node inside its own subtree or
+            //     push the tree past the depth cap.
+            const bool haveSlot = target && target->isOperator
+                               && resolvedSlot >= 0 && resolvedSlot <= 1;
+
+            const bool alreadyThere = haveSlot
+                && ((resolvedSlot == 0 ? target->operandA : target->operandB) == dragged);
+
+            const bool legal = haveSlot && !alreadyThere
+                            && csgTree->canParent(dragged, parentUuid);
+
+            ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                                legal ? kDropLegalColour : kDropRefusedColour,
+                                                0.0f, 0, 2.0f);
+
+            if (!legal) {
+                // Said in words as well as in colour. A refused drop onto a
+                // descendant is the case a user will hit while learning the
+                // tree, and "it went red" is not an explanation.
+                ImGui::BeginTooltip();
+                if (!haveSlot)          ImGui::TextUnformatted("Both operands are full - drop on a slot row to replace one.");
+                else if (alreadyThere)  ImGui::TextUnformatted("Already in this slot.");
+                else                    ImGui::TextUnformatted("A node cannot be placed inside its own subtree.");
+                ImGui::EndTooltip();
+            }
+
+            if (legal && payload->IsDelivery()) {
+                pendingReparent = PendingReparent{ dragged, parentUuid, resolvedSlot };
+            }
+        }
+
+        ImGui::EndDragDropTarget();
+    }
+
+    void SceneHierarchy::drawCsgSection() {
+        if (!csgTree) return;
+
+        const bool haveNodes = csgTree->nodeCount() != 0 || !csgTree->rejected().empty();
+        if (!haveNodes) return;
+
+        if (!ImGui::CollapsingHeader("CSG Tree", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        // ====================================================================
+        // THE TREE'S OWN METRICS, for the length of this section only.
+        //
+        // Three changes, and each is doing one job:
+        //
+        //   IndentSpacing   wider than the default. Indentation IS the
+        //                   expression here -- which operand of which operator a
+        //                   shape is -- so it has to survive being scanned down
+        //                   a column at a glance rather than being measured.
+        //   ItemSpacing.y   a little air between rows. Every row now carries a
+        //                   rendered icon at text height, and icons packed at
+        //                   the default two pixels read as a contact sheet.
+        //   FramePadding.y  the same air inside the eye toggle, so the checkbox
+        //                   stays vertically centred against the taller row
+        //                   instead of pinning itself to the top.
+        //
+        // Scoped rather than global: the flat entity list below is a list, not a
+        // tree, and does not want any of this.
+        // ====================================================================
+        const ImGuiStyle& style = ImGui::GetStyle();
+
+        ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, style.IndentSpacing * 1.35f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                            ImVec2(style.ItemSpacing.x, style.ItemSpacing.y + 3.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(style.FramePadding.x, style.FramePadding.y + 1.0f));
+
+        // THE LAYER STACK, not roots(). The two have identical membership and
+        // different meanings: roots() is "whatever has no parent", in id order,
+        // and this is the order the compiler actually folds them in -- substrate
+        // first, then each procedural layer at its authored position.
+        //
+        // Showing the id order instead would put a carve layer above the thing
+        // it carves as often as not, which is a picture of an expression the
+        // engine is not evaluating.
+        for (const uint64_t rootUuid : csgTree->layerStack()) {
+            if (const compute::svo::CsgNode* root = csgTree->find(rootUuid)) {
+                drawCsgNodeRow(*root);
+            }
+        }
+
+        ImGui::PopStyleVar(3);
+
+        // Nodes no root reaches: a cycle in the slots, or a subtree past the
+        // depth cap. Shown rather than silently dropped -- they are still in the
+        // scene file, and a node that has vanished from the outliner with no
+        // explanation is worse than one labelled as unreachable.
+        if (!csgTree->rejected().empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.34f, 1.0f),
+                               "%zu node(s) unreachable", csgTree->rejected().size());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("These sit in a cycle of operand slots, or below the\n"
+                                  "%d-level depth cap. They compile to empty and produce\n"
+                                  "no geometry.", core::kMaxCsgDepth);
+            }
+        }
+
+        ImGui::Separator();
+    }
+
+    // ==========================================================================
+    // THE ROW ICON
+    //
+    // WHY A RENDER AND NOT A GLYPH. The Outliner's job is to let someone find a
+    // shape in a tree of twenty of them, and the fastest way to recognise a
+    // capsule is to see a capsule. A font icon would need a character that
+    // already means "capsule" -- there is not one -- and a text tag makes every
+    // row the same shape, which is what the right-hand column is already for.
+    //
+    // It goes through ThumbnailCache rather than a second renderer, so the
+    // budget, the two-renders-per-frame throttle and the descriptor lifetime are
+    // the ones the Content Browser has already had to get right. The meshes are
+    // procedural and always resident (SystemAssetFactory), so unlike an asset
+    // preview these appear within a frame or two of the panel opening and never
+    // wait on I/O.
+    // ==========================================================================
+    void SceneHierarchy::drawCsgNodeIcon(const compute::svo::CsgNode& node) {
+        // Square, and matched to the row height so the text sits centred against
+        // it rather than riding above or below.
+        const float size = ImGui::GetTextLineHeight();
+
+        const char* uri = nullptr;
+
+        if (node.isProceduralLayer)  uri = "sys://meshes/layer";
+        else if (node.isOperator)    uri = "sys://meshes/operator";
+        else if (node.isLayer)       uri = "sys://meshes/terrain";
+        else if (node.isPrimitive) {
+            switch (node.kind) {
+            case core::VoxelPrimitiveKind::Sphere:   uri = "sys://meshes/sphere";   break;
+            case core::VoxelPrimitiveKind::Box:      uri = "sys://meshes/cube";     break;
+            case core::VoxelPrimitiveKind::Cylinder: uri = "sys://meshes/cylinder"; break;
+            case core::VoxelPrimitiveKind::Capsule:  uri = "sys://meshes/capsule";  break;
+
+            // The rock has no icon mesh of its own: a noisy blob at this size is
+            // a sphere with worse edges, and generating one would spend a
+            // bindless slot to be indistinguishable.
+            case core::VoxelPrimitiveKind::Rock:     uri = "sys://meshes/sphere";   break;
+
+            case core::VoxelPrimitiveKind::Count:
+            default: break;
+            }
+        }
+
+        // `hovered` is false throughout. It is what licenses a STREAMING LOAD in
+        // the Content Browser, and these meshes are procedural and already
+        // resident -- asking would only invite a file read for a URI with no
+        // file behind it.
+        const ImTextureID icon = (thumbnails && uri)
+                               ? thumbnails->request(uri, ThumbnailKind::Mesh, /*hovered*/ false)
+                               : 0;
+
+        if (icon) ImGui::Image(icon, ImVec2(size, size));
+        else      ImGui::Dummy(ImVec2(size, size));   // reserved, so nothing reflows
+
+        ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+    }
+
+    void SceneHierarchy::drawCsgNodeRow(const compute::svo::CsgNode& node) {
+        ImGui::PushID(static_cast<int>(entt::to_integral(node.entity)));
+
+        entt::registry& world = scene->registry();
+
+        // --- the eye toggle ---------------------------------------------------
+        //
+        // `enabled` mutes the whole subtree without unparenting it: a muted node
+        // compiles to EMPTY, which costs nothing. Hiding a branch is therefore a
+        // recompile rather than a deallocation, and reversible in one click.
+        if (auto* nodeComponent = world.try_get<core::VoxelNodeComponent>(node.entity)) {
+            bool enabled = nodeComponent->enabled;
+            if (ImGui::Checkbox("##enabled", &enabled)) {
+                const core::VoxelNodeComponent before = *nodeComponent;
+                nodeComponent->enabled = enabled;
+
+                if (undo) undo->recordChange(node.entity, before, *nodeComponent, "Toggle CSG Node");
+                scene->markDirty();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Mutes this node and everything under it.\n"
+                                  "The subtree stays in the scene and compiles to nothing.");
+            }
+            ImGui::SameLine();
+        }
+
+        // --- the icon ---------------------------------------------------------
+        drawCsgNodeIcon(node);
+
+        // --- the label --------------------------------------------------------
+        std::string label;
+
+        // The slot this node occupies, first, because it is the part that is not
+        // recoverable from the name: two children of a Subtract look identical
+        // and mean opposite things.
+        //
+        // A procedural layer has ONE slot, so there is no A to distinguish from
+        // a B and the letter would be noise -- worse than noise, it would imply
+        // a second slot that does not exist.
+        const compute::svo::CsgNode* parentNode =
+            node.parent != 0 ? csgTree->find(node.parent) : nullptr;
+        const bool parentIsLayer = parentNode && parentNode->isProceduralLayer;
+
+        if (!parentIsLayer) {
+            if (node.slot == 0)      label += "A: ";
+            else if (node.slot == 1) label += "B: ";
+        }
+
+        label += scene->displayName(node.entity);
+
+        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow
+                                 | ImGuiTreeNodeFlags_SpanAvailWidth
+                                 | ImGuiTreeNodeFlags_DefaultOpen;
+
+        if (scene->selection() == node.entity) flags |= ImGuiTreeNodeFlags_Selected;
+
+        // Only an operator has children. Everything else is a leaf -- including
+        // a layer, which reads voxels rather than evaluating a shape but is a
+        // leaf in exactly the same sense.
+        // An operator has two slots and a procedural layer has one. Everything
+        // else is a leaf -- including a substrate layer, which reads a
+        // heightfield rather than evaluating a shape but is a leaf in exactly
+        // the same sense.
+        const bool hasChildren = node.isOperator || node.isProceduralLayer;
+        if (!hasChildren) flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+
+        // A muted node is greyed, ancestors included: effectiveEnabled is the
+        // one that has the parent chain folded in, so a child of a muted
+        // operator reads as muted even though its own flag is set.
+        if (!node.effectiveEnabled) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
+
+        const bool open = ImGui::TreeNodeEx("##row", flags, "%s", label.c_str());
+
+        if (!node.effectiveEnabled) ImGui::PopStyleVar();
+
+        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+            scene->select(node.entity);
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            focusRequested = true;
+        }
+
+        // --- drag and drop ----------------------------------------------------
+        //
+        // Every node is a source: a subtree moves by its root, and the children
+        // come along because the children ARE its slots' contents.
+        csgDragSource(node.uuid, label.c_str());
+
+        // ...and what it means to drop ONTO this row depends on what the row is,
+        // which is the one piece of policy here:
+        //
+        //   an operator  -> adopt into its first empty slot. The useful and
+        //                   discoverable action, and the reason an operator is a
+        //                   target at all.
+        //   a leaf in a  -> REPLACE it. The evicted node becomes a root rather
+        //   slot           than being deleted, so a mis-drop costs one drag back.
+        //
+        // Splitting on isOperator rather than offering both keeps the gesture
+        // unambiguous: there is exactly one thing a drop on a given row can do.
+        if (hasChildren) {
+            csgDropTarget(node.uuid, /*slot*/ -1);
+        } else if (node.parent != 0) {
+            csgDropTarget(node.parent, node.slot);
+        }
+
+        drawCsgContextMenu(node);
+
+        // --- the right-hand tag -----------------------------------------------
+        //
+        // What this node IS, and for an operator which operator it applies. The
+        // glyph rather than the word, because at this indentation the name would
+        // wrap and the operator is the one thing worth reading down a column.
+        {
+            std::string tag;
+            if (node.isProceduralLayer) {
+                // The blend GLYPH, same as an operator's, because it is the same
+                // question -- how does this meet what is beneath it -- and a
+                // user scanning the column should not have to know that one of
+                // them is spelled differently.
+                tag = std::string("layer ") + blendModeGlyph(node.op);
+                if (core::voxelBlendModeIsSmooth(node.op)) {
+                    tag += " k=" + std::to_string(node.blendRadius).substr(0, 4);
+                }
+            } else if (node.isOperator) {
+                tag = blendModeGlyph(node.op);
+                if (core::voxelBlendModeIsSmooth(node.op)) {
+                    tag += " k=" + std::to_string(node.blendRadius).substr(0, 4);
+                }
+            } else if (node.isLayer) {
+                tag = "base";
+            } else if (node.isPrimitive) {
+                tag = primitiveKindName(node.kind);
+            } else {
+                // A node component with no shape and no operator. Legal, inert,
+                // and worth naming: it is what an "Empty" looks like after
+                // someone has made it part of the tree.
+                tag = "no shape";
+            }
+
+            ImGui::SameLine();
+            const float rightAligned = ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(tag.c_str()).x;
+            if (rightAligned > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(rightAligned);
+            ImGui::TextDisabled("%s", tag.c_str());
+        }
+
+        // A hand-edited scene can carry a non-uniform scale on an operator,
+        // which the tree clamps rather than refuses. Said out loud, because the
+        // clamp changes the shape of everything underneath and the inspector
+        // will show the authored value rather than the used one.
+        if (node.scaleWasClamped) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.34f, 1.0f), "!");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Operators are restricted to uniform scale: a non-uniform one\n"
+                                  "above a rotated child composes to a matrix with shear, which\n"
+                                  "a position/rotation/scale triple cannot express.\n\n"
+                                  "The largest axis is being used for all three.");
+            }
+        }
+
+        if (open && hasChildren) {
+            // Both slots for an operator, one for a layer -- always, filled or
+            // not. An empty slot is drawn rather than omitted because a
+            // half-built expression should not look like a complete one.
+            const int slotCount = node.isOperator ? 2 : 1;
+            const uint64_t operands[2] = {
+                node.isOperator ? node.operandA : node.layerContent,
+                node.operandB
+            };
+
+            for (int slot = 0; slot < slotCount; ++slot) {
+                const compute::svo::CsgNode* child =
+                    operands[slot] != 0 ? csgTree->find(operands[slot]) : nullptr;
+
+                if (child) drawCsgNodeRow(*child);
+                else       drawCsgEmptySlotRow(node.uuid, slot);
+            }
+            ImGui::TreePop();
+        }
+
+        ImGui::PopID();
+    }
+
+    // ==========================================================================
+    // THE EMPTY SLOT
+    //
+    // Where a tree is actually built, so it carries all three ways to fill one:
+    //
+    //   drop      drag an existing node onto it
+    //   click     open the create menu and make a new node directly here
+    //   menu      put the current selection here
+    //
+    // The click path is the one that makes authoring fast. Building
+    // Subtract(Union(A,B), C) by creating four entities at the origin and then
+    // dragging each into place is twelve gestures; created straight into the
+    // slot it is four, and the tree is never in a state where a half-made node
+    // is sitting loose at the world origin waiting to be filed.
+    // ==========================================================================
+    void SceneHierarchy::drawCsgEmptySlotRow(uint64_t parentUuid, int slot) {
+        ImGui::PushID(slot);
+
+        // A real row rather than a gap. An operator's arity is fixed at two, and
+        // showing only the filled half would make a half-built expression look
+        // like a complete one -- which for Subtract is the difference between
+        // "carves nothing yet" and "carves everything".
+        const compute::svo::CsgNode* parent = csgTree->find(parentUuid);
+        const bool intoLayer = parent && parent->isProceduralLayer;
+
+        // "Content" for a layer's single slot; "A"/"B" for an operator's pair.
+        const char* slotName = intoLayer ? "Content" : (slot == 0 ? "A" : "B");
+
+        ImGui::TreeNodeEx("##emptySlot",
+                          ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen
+                          | ImGuiTreeNodeFlags_SpanAvailWidth,
+                          "%s: (empty)  +", slotName);
+
+        // A LEFT click opens the same menu the right button does. Unusual, and
+        // deliberate: an empty slot has no selection to make and no state to
+        // toggle, so a plain click on it has exactly one sensible meaning, and
+        // making the user find the context menu to discover that is a step for
+        // nothing. The trailing "+" in the label is what advertises it.
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+            ImGui::OpenPopup("##slotMenu");
+        }
+
+        csgDropTarget(parentUuid, slot);
+
+        const uint64_t selected = scene->hasSelection() ? scene->uuidOf(scene->selection()) : 0;
+        const bool canFill = selected != 0 && csgTree->canParent(selected, parentUuid);
+
+        // One popup for both buttons. OpenPopupOnItemClick registers the right
+        // button; the left is opened by hand above, and both land here.
+        ImGui::OpenPopupOnItemClick("##slotMenu", ImGuiPopupFlags_MouseButtonRight);
+
+        if (ImGui::BeginPopup("##slotMenu")) {
+            if (intoLayer) ImGui::TextDisabled("Layer content");
+            else           ImGui::TextDisabled("Operand %s", slot == 0 ? "A" : "B");
+            ImGui::Separator();
+
+            drawCsgSlotCreateMenu(parentUuid, slot);
+
+            ImGui::Separator();
+
+            ImGui::BeginDisabled(!canFill);
+            if (ImGui::MenuItem("Put Selection Here")) {
+                pendingReparent = PendingReparent{ selected, parentUuid, slot };
+            }
+            ImGui::EndDisabled();
+
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !canFill) {
+                // Named rather than merely greyed, because the three reasons are
+                // genuinely different and only one of them is the user's mistake.
+                ImGui::SetTooltip("Select a CSG node first. A node cannot be put inside\n"
+                                  "its own subtree, and the tree is capped at %d levels.",
+                                  core::kMaxCsgDepth);
+            }
+
+            ImGui::EndPopup();
+        } else if (ImGui::IsItemHovered()) {
+            // Suppressed while the popup is up, or it draws over its own menu.
+            ImGui::SetTooltip("Empty operand -- compiles as empty space, so the operator\n"
+                              "is inert rather than an error.\n\n"
+                              "Click to create a node here, or drag one in.");
+        }
+
+        ImGui::PopID();
+    }
+
+    void SceneHierarchy::drawCsgSlotCreateMenu(uint64_t parentUuid, int slot) {
+        const auto queue = [&](bool isOperator,
+                               core::VoxelPrimitiveKind kind,
+                               core::VoxelBlendMode mode) {
+            pendingCreate = PendingCreate{};
+            pendingCreate.parent        = parentUuid;
+            pendingCreate.slot          = slot;
+            pendingCreate.active        = true;
+            pendingCreate.isOperator    = isOperator;
+            pendingCreate.primitiveKind = kind;
+            pendingCreate.operatorMode  = mode;
+        };
+
+        // Primitives first. They are what a slot most often wants -- an operator
+        // dropped into an operand slot is a deepening of the expression, which
+        // is the rarer and more deliberate act.
+        for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Count); ++index) {
+            const auto kind = core::toVoxelPrimitiveKind(index);
+
+            if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index])) {
+                queue(/*isOperator*/ false, kind, core::VoxelBlendMode::Union);
+            }
+        }
+
+        ImGui::Separator();
+
+        if (ImGui::BeginMenu("Operator")) {
+            for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelBlendMode::Count); ++index) {
+                const auto mode = core::toVoxelBlendMode(index);
+
+                if (ImGui::MenuItem(core::kVoxelBlendModeNames[index])) {
+                    queue(/*isOperator*/ true, core::VoxelPrimitiveKind::Sphere, mode);
+                }
+            }
+            ImGui::EndMenu();
+        }
+    }
+
+    void SceneHierarchy::drawCsgContextMenu(const compute::svo::CsgNode& node) {
+        if (!ImGui::BeginPopupContextItem("##csgContext")) return;
+
+        scene->select(node.entity);
+
+        if (ImGui::MenuItem("Rename")) {
+            renaming = node.entity;
+
+            const std::string current = scene->displayName(node.entity);
+            const size_t length = (current.size() < sizeof(renameBuffer) - 1)
+                                ? current.size() : sizeof(renameBuffer) - 1;
+            std::memcpy(renameBuffer, current.data(), length);
+            renameBuffer[length] = '\0';
+        }
+
+        // Duplicate and Delete live HERE now rather than in a toolbar across the
+        // top of the panel. Both act on a row, so both belong on the row: the
+        // toolbar versions acted on the selection from a fixed position, which
+        // meant reading a label to find out what they were about to hit.
+        //
+        // The copy lands as a ROOT, not beside this node in its parent's other
+        // slot -- a slot already holds something, and evicting it to make room
+        // for a duplicate is not what "duplicate" means.
+        if (ImGui::MenuItem("Duplicate", "Ctrl+D")) {
+            duplicateWithUndo(node.entity);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Copies this node alone, as a root. Its slots' contents are\n"
+                              "not copied -- they are separate entities, and the copy would\n"
+                              "be claiming nodes that already have a parent.");
+        }
+
+        if (ImGui::MenuItem("Focus", "F")) {
+            focusRequested = true;
+        }
+
+        // --- structure --------------------------------------------------------
+        ImGui::Separator();
+
+        ImGui::BeginDisabled(node.parent == 0);
+        if (ImGui::MenuItem("Unparent to Root")) {
+            // Slot 0 is ignored when the new parent is 0; passing it keeps the
+            // one entry point for every move rather than a second path that
+            // clears a slot directly and forgets to record it.
+            pendingReparent = PendingReparent{ node.uuid, 0, 0 };
+        }
+        ImGui::EndDisabled();
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Takes this node out of its operator and makes it a root,\n"
+                              "carrying its own subtree with it.");
+        }
+
+        // --- freeze -----------------------------------------------------------
+        //
+        // ============================ TODO ==================================
+        // NOT IMPLEMENTED. The item is here, disabled, because the shape of the
+        // action is decided and the dialog it opens is what the design specifies
+        // must be in front of the user BEFORE anything runs -- a freeze is the
+        // largest single memory commitment in the engine (a 10,000-chunk cave
+        // system is ~410 MiB of pages), and that must never be a surprise.
+        //
+        // When it lands it is: evaluate the subtree against an EMPTY base --
+        // never against the canvas -- into a layer's own page pool, then swap
+        // the branch for a VoxelLayerComponent node in one undoable command.
+        //
+        // THE OUTPUT IS QUANTISED BACK TO STANDARD 8-BIT DENSITY. The float SDF
+        // precision the AST evaluation carries is required only DURING live
+        // evaluation, where a tree composes through interior nodes; a frozen
+        // layer is a leaf, so it is read once and never composed through in
+        // float. Preserving float precision in the frozen layer would multiply
+        // the largest consumer of memory in the engine by four to buy nothing.
+        // The layer records its own bandMetres so a parent smooth operator still
+        // has the reach it needs -- that is the knob, not the bit depth.
+        //
+        // There is no unfreeze: density -> AST is not invertible. The dialog
+        // therefore defaults to KEEPING the source subtree, disabled, which
+        // costs nothing (it compiles to empty) and is the only way back.
+        // ====================================================================
+        ImGui::Separator();
+
+        ImGui::BeginDisabled(true);
+        ImGui::MenuItem("Freeze to Static Layer...");
+        ImGui::EndDisabled();
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(node.isOperator
+                ? "Not yet implemented.\n\n"
+                  "Will collapse this branch into a static voxel layer: evaluated\n"
+                  "once against empty space, stored as standard 8-bit density, and\n"
+                  "swapped in as a leaf. Cannot be undone by re-authoring -- the\n"
+                  "source subtree is kept, disabled, as the way back."
+                : "Not yet implemented. Freezing collapses an OPERATOR's whole\n"
+                  "branch; there is nothing to gain from freezing a single leaf.");
+        }
+
+        ImGui::Separator();
+
+        if (ImGui::MenuItem("Delete", "Del")) {
+            // The subtree is NOT deleted with it. Its children simply become
+            // roots on the next rebuild, because their slots' owner is gone --
+            // which is recoverable, where cascading the delete would silently
+            // take geometry the user could not see from this row.
+            pendingDestroy = node.entity;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Deletes this node only. Anything in its slots becomes a root.");
         }
 
         ImGui::EndPopup();
@@ -438,6 +1375,14 @@ namespace editor {
 
         const entt::entity entity = scene->selection();
 
+        // Taken again rather than reused from drawOutliner(). The two windows
+        // are submitted independently and in whichever order the dock layout
+        // dictates, and the outliner applies a deferred reparent at the END of
+        // its own draw -- so a shared snapshot would be a frame stale exactly
+        // when it had just changed. It is three linear passes over tens of
+        // nodes; the correctness is worth more than the microsecond.
+        refreshCsgTree();
+
         ImGui::TextUnformatted(scene->displayName(entity).c_str());
         ImGui::SameLine();
         ImGui::TextDisabled("(id %u)", static_cast<uint32_t>(entt::to_entity(entity)));
@@ -445,9 +1390,22 @@ namespace editor {
 
         drawTransformSection(entity);
         drawMeshSection(entity);
+
+        // The tree sections first among the voxel ones: on a CSG node they are
+        // what the row was selected for, and the shape below is a parameter of
+        // the node rather than the other way round.
+        drawVoxelNodeSection(entity);
+        drawProceduralLayerSection(entity);
+        drawVoxelOperatorSection(entity);
+        drawVoxelLayerSection(entity);
+        drawVoxelPrimitiveSection(entity);
+
         drawVoxelRockSection(entity);
         drawVoxelSphereSection(entity);
         drawVoxelCaveSection(entity);
+        drawVoxelBoxSection(entity);
+        drawVoxelCylinderSection(entity);
+        drawVoxelCapsuleSection(entity);
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
 
@@ -459,6 +1417,28 @@ namespace editor {
         if (!tf) return;
 
         if (!ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        entt::registry& world = scene->registry();
+
+        // ON A CSG NODE THIS IS THE LOCAL TRANSFORM, in its parent operator's
+        // frame -- not the world one. Said in the panel rather than left to be
+        // inferred, because it is the same three widgets showing a different
+        // space, and a position of (0,0,0) on a child of a translated operator
+        // is not the origin.
+        //
+        // The reinterpretation is scoped to CSG nodes. A mesh entity's transform
+        // is still world, and nothing in the renderer, the physics or the gizmo
+        // changes for anything that is not a node.
+        const bool isNode     = world.all_of<core::VoxelNodeComponent>(entity);
+        const bool isOperator = world.all_of<core::VoxelOperatorComponent>(entity);
+
+        if (isNode) {
+            const bool parented = isCsgNode(entity) && csgTree && csgTree->parentOf(
+                scene->uuidOf(entity)) != 0;
+
+            ImGui::TextDisabled(parented ? "Local, in the parent operator's frame"
+                                         : "Local (this node is a root, so local is world)");
+        }
 
         // Opened before the first widget runs, so the value it captures is the
         // one this frame's drag will have started from. track() after each
@@ -491,10 +1471,45 @@ namespace editor {
         // silently stops responding, with nothing on screen to say why. Clamping
         // to a lower bound is what stops the inspector expressing a transform the
         // manipulator cannot read back.
-        edited |= ImGui::DragFloat3("Scale", &tf->scale.x, 0.01f,
-                                    kMinScale, kMaxScale, "%.3f",
-                                    ImGuiSliderFlags_AlwaysClamp);
-        edit.track();
+        // ----------------------------------------------------------------------
+        // AN OPERATOR GETS ONE SCALE FIELD, NOT THREE.
+        //
+        // TRS composed with TRS is not TRS: a non-uniform scale above a rotated
+        // child produces a matrix with SHEAR, and (position, rotation, scale)
+        // has nowhere to put it. The gizmo has to decompose a composed world
+        // transform back into this triple, so shear anywhere in the tree is a
+        // child that is silently the wrong shape.
+        //
+        // Rather than detect it and refuse, the possibility is removed here.
+        // It costs no expressive power: non-uniform stretching is what
+        // PRIMITIVES are for -- it is literally how a tunnel is authored, by
+        // scaling an ellipsoid -- and a primitive is a leaf, so its non-uniform
+        // scale never has a rotated child beneath it to shear.
+        //
+        // CsgTree clamps the same constraint on load, because a .scene file is
+        // user-editable text and this widget is not the only way in.
+        // ----------------------------------------------------------------------
+        if (isOperator) {
+            float uniform = tf->scale.x;
+            if (ImGui::DragFloat("Scale", &uniform, 0.01f, kMinScale, kMaxScale, "%.3f",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                tf->scale = { uniform, uniform, uniform };
+                edited = true;
+            }
+            edit.track();
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Operators scale uniformly. A non-uniform scale above a\n"
+                                  "rotated child composes to a matrix with shear, which the\n"
+                                  "gizmo cannot decompose back into a transform.\n\n"
+                                  "Stretch the primitives underneath instead.");
+            }
+        } else {
+            edited |= ImGui::DragFloat3("Scale", &tf->scale.x, 0.01f,
+                                        kMinScale, kMaxScale, "%.3f",
+                                        ImGuiSliderFlags_AlwaysClamp);
+            edit.track();
+        }
 
         if (ImGui::Button("Reset", ImVec2(-1.0f, 0.0f))) {
             tf->position = { 0.0f, 0.0f, 0.0f };
@@ -622,9 +1637,15 @@ namespace editor {
 
         // Was a bare "Blend Radius" slider; it is now the Smoothing control
         // inside the CSG block, gated on a mode that says whether it is read.
-        edited |= drawCsgControls(rock->blendMode, rock->blendRadius, rock->layerOrder,
-                                  core::kRockBlendMin, core::kRockBlendMax);
-        edit.track();
+        // ONLY ON THE FLAT PATH. On a tree node these three fields are dead
+        // storage -- the blend lives on the Procedural Layer above it and the
+        // order lives on the layer stack -- and showing them would offer an
+        // edit that changes nothing, which is worse than showing nothing.
+        if (!isCsgNode(entity)) {
+            edited |= drawCsgControls(rock->blendMode, rock->blendRadius, rock->layerOrder,
+                                      core::kRockBlendMin, core::kRockBlendMax);
+            edit.track();
+        }
 
         ImGui::Separator();
 
@@ -729,9 +1750,15 @@ namespace editor {
         // Worth repeating the sphere's standing warning: every mode but Union
         // bends the result away from the analytic |p - c| - r that makes this
         // shape a measuring instrument. Leave it on Union while debugging.
-        edited |= drawCsgControls(sphere->blendMode, sphere->blendRadius, sphere->layerOrder,
-                                  core::kSphereBlendMin, core::kSphereBlendMax);
-        edit.track();
+        // ONLY ON THE FLAT PATH. On a tree node these three fields are dead
+        // storage -- the blend lives on the Procedural Layer above it and the
+        // order lives on the layer stack -- and showing them would offer an
+        // edit that changes nothing, which is worse than showing nothing.
+        if (!isCsgNode(entity)) {
+            edited |= drawCsgControls(sphere->blendMode, sphere->blendRadius, sphere->layerOrder,
+                                      core::kSphereBlendMin, core::kSphereBlendMax);
+            edit.track();
+        }
 
         // The reach, as the rock section prints it -- but here it is just the
         // radius, which is the entire point of the shape. Saying so where the
@@ -769,6 +1796,35 @@ namespace editor {
                                          float smoothMin,
                                          float smoothMax) {
         bool edited = false;
+
+        // ====================================================================
+        // A TREE NODE HAS NO BLEND MODE AND NO STACK ORDER.
+        //
+        // Both belong to the OPERATOR above the shape now -- that is the
+        // separation of form and operation the tree exists for, and the reason a
+        // primitive can no longer be inherently subtractive. The fields are
+        // still on the component, because a scene that has not been migrated
+        // still dispatches from them, but on a node they are dead storage.
+        //
+        // Shown-and-disabled rather than hidden, with the explanation attached:
+        // a user who set a cave's mode yesterday and finds the control gone
+        // today needs to be told where it went, not left to conclude the feature
+        // was removed.
+        // ====================================================================
+        const bool isNode = scene->hasSelection()
+                         && scene->registry().all_of<core::VoxelNodeComponent>(scene->selection());
+
+        if (isNode) {
+            ImGui::TextDisabled("Operator and order come from the CSG tree.");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("This shape is an operand. Which operator combines it, how wide\n"
+                                  "the fillet is, and when it evaluates are properties of the node\n"
+                                  "above it -- edit them there, or on the root join if this shape\n"
+                                  "is itself a root.");
+            }
+        }
+
+        ImGui::BeginDisabled(isNode);
 
         int current = static_cast<int>(blendMode);
         if (ImGui::Combo("Blend Mode", &current,
@@ -813,7 +1869,12 @@ namespace editor {
                               "the same order still evaluate the same way every run.");
         }
 
-        return edited;
+        ImGui::EndDisabled();
+
+        // Belt as well as braces. A disabled widget cannot report an edit, so
+        // this changes nothing today -- and it means a later refactor that
+        // re-enables the controls still cannot write through them on a node.
+        return isNode ? false : edited;
     }
 
     // ==========================================================================
@@ -850,9 +1911,15 @@ namespace editor {
                                     "%.3f m", kClamp);
         edit.track();
 
-        edited |= drawCsgControls(cave->blendMode, cave->blendRadius, cave->layerOrder,
-                                  core::kCaveBlendMin, core::kCaveBlendMax);
-        edit.track();
+        // ONLY ON THE FLAT PATH. On a tree node these three fields are dead
+        // storage -- the blend lives on the Procedural Layer above it and the
+        // order lives on the layer stack -- and showing them would offer an
+        // edit that changes nothing, which is worse than showing nothing.
+        if (!isCsgNode(entity)) {
+            edited |= drawCsgControls(cave->blendMode, cave->blendRadius, cave->layerOrder,
+                                      core::kCaveBlendMin, core::kCaveBlendMax);
+            edit.track();
+        }
 
         // The cost of the shape, in the resource it actually spends. A cave is
         // the only thing that promotes 2.5D canvas to real voxels, and the page
@@ -863,6 +1930,419 @@ namespace editor {
         if (edited) {
             scene->markDirty();
         }
+    }
+
+    // ==========================================================================
+    // THE CSG NODE SECTIONS
+    //
+    // Four small sections rather than one, matching how the components split:
+    // membership, the operator, the leaf's kind, and the layer. An entity
+    // carries the node component plus exactly one of the other three, so at most
+    // two of these ever draw at once.
+    // ==========================================================================
+    void SceneHierarchy::drawVoxelNodeSection(entt::entity entity) {
+        auto* node = scene->registry().try_get<core::VoxelNodeComponent>(entity);
+        if (!node) return;
+
+        if (!ImGui::CollapsingHeader("CSG Node", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        auto edit = undo->trackComponent(entity, *node, "CSG Node");
+        bool edited = false;
+
+        edited |= ImGui::Checkbox("Enabled", &node->enabled);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Mutes this node and its whole subtree. A muted node compiles\n"
+                              "to empty space, so hiding a branch costs nothing at all.");
+        }
+
+        // THERE IS NO ROOT JOIN SECTION, and its absence is the point. Root
+        // Order, Root Operator and Root Smoothing used to sit here and were the
+        // one part of the tree that could not be seen in the Outliner: three
+        // roots whose rows looked identical could be a union, a carve and an
+        // intersection depending on a combo box in this panel. Roots are now
+        // implicitly unioned, and anything else is an operator node -- a row
+        // with an indent, which is a thing you can look at.
+        const uint64_t uuid = scene->uuidOf(entity);
+
+        // --- what the tree derived from it ------------------------------------
+        //
+        // Read-only, and worth showing: these are the numbers the pruning and
+        // the dirty rects are decided by, and they are not visible anywhere else.
+        if (csgTree) {
+            if (const compute::svo::CsgNode* resolved = csgTree->find(uuid)) {
+                ImGui::Spacing();
+                ImGui::TextDisabled("Derived");
+                ImGui::TextDisabled("Depth %d, %s", resolved->depth,
+                                    resolved->parent == 0 ? "root" :
+                                    (resolved->slot == 0 ? "in slot A" : "in slot B"));
+
+                const auto solid = csgTree->solidBounds(uuid);
+                if (solid.isEmpty()) {
+                    ImGui::TextDisabled("Bounds: empty (compiles to nothing)");
+                } else {
+                    ImGui::TextDisabled("Bounds: %.1f x %.1f x %.1f m",
+                                        solid.max.x - solid.min.x,
+                                        solid.max.y - solid.min.y,
+                                        solid.max.z - solid.min.z);
+                }
+
+                // The influence box is the solid one plus the reach of the
+                // operator ABOVE this node. Shown as the difference rather than
+                // as a second set of numbers, because the difference is the
+                // whole of what it says: how far past its own surface this node
+                // can still bend its parent's result.
+                const auto influence = csgTree->influenceBounds(uuid);
+                if (!influence.isEmpty() && !solid.isEmpty()) {
+                    const float reach = solid.min.x - influence.min.x;
+                    if (reach > 0.0f) {
+                        ImGui::TextDisabled("Influence reaches %.2f m further (smooth join)", reach);
+                    }
+                }
+            }
+        }
+
+        if (edited) scene->markDirty();
+    }
+
+    void SceneHierarchy::drawVoxelOperatorSection(entt::entity entity) {
+        auto* op = scene->registry().try_get<core::VoxelOperatorComponent>(entity);
+        if (!op) return;
+
+        if (!ImGui::CollapsingHeader("CSG Operator", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        auto edit = undo->trackComponent(entity, *op, "CSG Operator");
+        bool edited = false;
+
+        int current = static_cast<int>(op->op);
+        if (ImGui::Combo("Operator", &current,
+                         core::kVoxelBlendModeNames,
+                         static_cast<int>(core::VoxelBlendMode::Count))) {
+            op->op = core::toVoxelBlendMode(static_cast<uint32_t>(current));
+            edited = true;
+        }
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("How the two operands combine. Order matters for Subtract:\n"
+                              "A is what is carved, B is what carves it.");
+        }
+
+        // The fillet width, greyed rather than hidden on the hard operators --
+        // the value is kept, so switching back to a smooth mode restores it.
+        const bool smooth = core::voxelBlendModeIsSmooth(op->op);
+
+        ImGui::BeginDisabled(!smooth);
+        edited |= ImGui::SliderFloat("Smoothing", &op->blendRadius, 0.0f, 8.0f,
+                                     "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::EndDisabled();
+        edit.track();
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(smooth
+                ? "Fillet width where the two operands meet. It lives on the JOIN\n"
+                  "rather than on either shape, because two shapes cannot disagree\n"
+                  "about how wide the blend between them is.\n\n"
+                  "It also widens both operands' influence boxes by this much, so a\n"
+                  "large value costs chunks."
+                : "Only read by the Smooth operators. The value is kept, not cleared.");
+        }
+
+        // --- the slots --------------------------------------------------------
+        //
+        // Read-only here. The place to change them is the outliner, where the
+        // move can be shown as what it is -- a node leaving one slot and
+        // arriving in another -- rather than as two id fields that can be typed
+        // into an inconsistent state.
+        ImGui::Spacing();
+        ImGui::TextDisabled("Operands");
+
+        const auto slotLabel = [&](uint64_t operand) -> std::string {
+            if (operand == 0) return "(empty)";
+
+            const entt::entity child = scene->findByUUID(operand);
+            return (child == entt::null) ? "(missing)" : scene->displayName(child);
+        };
+
+        ImGui::TextDisabled("A: %s", slotLabel(op->operandA).c_str());
+        ImGui::TextDisabled("B: %s", slotLabel(op->operandB).c_str());
+
+        if (op->operandA == 0 || op->operandB == 0) {
+            ImGui::TextDisabled("An empty operand compiles as empty space.");
+        }
+
+        if (edited) scene->markDirty();
+    }
+
+    void SceneHierarchy::drawVoxelPrimitiveSection(entt::entity entity) {
+        auto* primitive = scene->registry().try_get<core::VoxelPrimitiveComponent>(entity);
+        if (!primitive) return;
+
+        if (!ImGui::CollapsingHeader("CSG Primitive", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        // The kind is shown, not edited. Changing it would have to add the new
+        // shape component and remove the old one -- a presence edit on two
+        // components, which is a different command from a value edit, and a
+        // conversion nobody has asked for. Delete and re-add instead.
+        ImGui::TextDisabled("Shape: %s", primitiveKindName(primitive->kind));
+        ImGui::TextWrapped("A leaf may be scaled non-uniformly -- stretching a sphere into a "
+                           "tunnel is how the engine has always authored one. Only operators "
+                           "are constrained to uniform scale.");
+    }
+
+    // ==========================================================================
+    // THE PROCEDURAL LAYER
+    //
+    // The ONE inspector section in the voxel world with a blend mode on it. An
+    // operator's mode says how its two operands combine; this says how a whole
+    // evaluated tree meets everything beneath it in the stack. Two different
+    // edges, and the reason the shapes themselves carry neither.
+    // ==========================================================================
+    void SceneHierarchy::drawProceduralLayerSection(entt::entity entity) {
+        auto* layer = scene->registry().try_get<core::ProceduralLayerComponent>(entity);
+        if (!layer) return;
+
+        if (!ImGui::CollapsingHeader("Procedural Layer", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        auto edit = undo->trackComponent(entity, *layer, "Procedural Layer");
+        bool edited = false;
+
+        int current = static_cast<int>(layer->blendMode);
+        if (ImGui::Combo("Blend", &current,
+                         core::kVoxelBlendModeNames,
+                         static_cast<int>(core::VoxelBlendMode::Count))) {
+            layer->blendMode = core::toVoxelBlendMode(static_cast<uint32_t>(current));
+            edited = true;
+        }
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("How everything in this layer meets the world beneath it.\n\n"
+                              "Subtract makes the whole layer a carve -- the natural thing\n"
+                              "to want from a cave system, and the reason this lives on the\n"
+                              "layer rather than on each shape inside it.");
+        }
+
+        // Greyed rather than hidden on the hard modes: the value is kept, so
+        // switching back to a smooth one restores it.
+        const bool smooth = core::voxelBlendModeIsSmooth(layer->blendMode);
+
+        ImGui::BeginDisabled(!smooth);
+        edited |= ImGui::SliderFloat("Smoothing", &layer->blendRadius, 0.0f, 8.0f,
+                                     "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::EndDisabled();
+        edit.track();
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(smooth
+                ? "Fillet width where this layer meets what is beneath it.\n\n"
+                  "It widens the layer's influence box by this much, so a large\n"
+                  "value costs chunks."
+                : "Only read by the Smooth modes. The value is kept, not cleared.");
+        }
+
+        edited |= ImGui::DragInt("Order", &layer->layerOrder, 0.1f);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Lower composites first. Subtract and Intersect are\n"
+                              "order-dependent -- which layer carves which is exactly\n"
+                              "this number -- so it is authored rather than left to the\n"
+                              "entity ids.\n\n"
+                              "The base canvas is beneath every value, including this one.");
+        }
+
+        // --- the content ------------------------------------------------------
+        //
+        // Read-only here. The place to change it is the outliner, where the move
+        // can be shown as what it is.
+        ImGui::Spacing();
+        ImGui::TextDisabled("Content");
+
+        if (layer->content == 0) {
+            ImGui::TextDisabled("(empty -- this layer compiles to nothing)");
+        } else {
+            const entt::entity child = scene->findByUUID(layer->content);
+            ImGui::TextDisabled("%s", child == entt::null ? "(missing)"
+                                                          : scene->displayName(child).c_str());
+        }
+
+        if (edited) scene->markDirty();
+    }
+
+    void SceneHierarchy::drawVoxelLayerSection(entt::entity entity) {
+        auto* layer = scene->registry().try_get<core::VoxelLayerComponent>(entity);
+        if (!layer) return;
+
+        if (!ImGui::CollapsingHeader("Voxel Layer", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        // ====================================================================
+        // NO BLEND SETTINGS HERE, AND THE LABEL IS WHY.
+        //
+        // This is the base substrate: layer zero, by construction rather than
+        // by an order field. There is nothing beneath it, so "how does it meet
+        // what is beneath it" has no answer -- and a greyed-out blend combo
+        // would be claiming the question is merely unavailable rather than
+        // meaningless.
+        //
+        // Everything that composites ONTO it is a ProceduralLayerComponent,
+        // which is the one place in the voxel world a blend mode lives.
+        // ====================================================================
+        ImGui::TextColored(ImVec4(0.55f, 0.72f, 0.95f, 1.0f), "Base Canvas");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("The bottom of the world. It has no blend mode because there\n"
+                              "is nothing beneath it to blend with -- procedural layers\n"
+                              "composite on top of this.");
+        }
+
+        const size_t source = static_cast<size_t>(layer->source);
+        ImGui::TextDisabled("Source: %s",
+                            source < static_cast<size_t>(core::VoxelLayerSource::Count)
+                                ? core::kVoxelLayerSourceNames[source] : "unknown");
+
+        if (layer->source == core::VoxelLayerSource::Canvas) {
+            ImGui::TextWrapped("The terrain canvas as a node in the tree. It samples the "
+                               "heightfield rather than stored voxels, so it has no memory "
+                               "cost of its own and no transform -- moving the ground means "
+                               "editing the canvas, not this entity.");
+            ImGui::Spacing();
+            ImGui::TextWrapped("Disable it to turn the terrain off. Put it in an operator's B "
+                               "slot under a Subtract to bite the ground out of a shape.");
+            return;
+        }
+
+        // A frozen layer, which nothing produces yet. The fields are shown so
+        // that a scene authored by a later build is legible in this one rather
+        // than appearing to have an empty component.
+        ImGui::TextDisabled("Band: %.3f m", layer->bandMetres);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("The layer's own quantisation half-width, chosen when it was\n"
+                              "frozen. A wider band trades near-surface precision for reach,\n"
+                              "which is what a parent smooth operator needs -- and the\n"
+                              "near-surface precision that matters is the mesher's, which\n"
+                              "reads the composited field rather than this layer.");
+        }
+
+        ImGui::TextDisabled("LOD mask: 0x%X", layer->lodMask);
+        ImGui::TextDisabled("Content generation: %llu",
+                            static_cast<unsigned long long>(layer->contentGeneration));
+
+        ImGui::Spacing();
+        ImGui::TextWrapped("A frozen layer is world-locked: freezing collapses the transform "
+                           "into the data. Moving it means re-freezing from the source subtree.");
+    }
+
+    // ==========================================================================
+    // THE NEW PRIMITIVES
+    //
+    // The same three-part shape as the rock and sphere sections -- undo
+    // bracketing, clamped widgets, markDirty() at the end -- over three exact
+    // SDFs. No blend mode and no stack order on any of them: those are
+    // properties of the operator above the shape now, which is the whole point
+    // of the split.
+    // ==========================================================================
+    void SceneHierarchy::drawVoxelBoxSection(entt::entity entity) {
+        auto* box = scene->registry().try_get<core::VoxelBoxComponent>(entity);
+        if (!box) return;
+
+        if (!ImGui::CollapsingHeader("Voxel Box", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        auto edit = undo->trackComponent(entity, *box, "Box Shape");
+        bool edited = false;
+        constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
+
+        edited |= ImGui::DragFloat3("Extents", &box->extents.x, 0.05f,
+                                    core::kBoxExtentMin, core::kBoxExtentMax, "%.3f m", kClamp);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Half the box's span on each axis, in local metres before the\n"
+                              "entity's scale. The box is twice this in each direction.");
+        }
+
+        edited |= ImGui::SliderFloat("Corner Radius", &box->cornerRadius,
+                                     core::kBoxCornerMin, core::kBoxCornerMax, "%.2f m", kClamp);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Rounds the corners and the edges. Note it INFLATES the box\n"
+                              "rather than chamfering it, so the shape grows by this much\n"
+                              "in every direction.");
+        }
+
+        edited |= ImGui::DragFloat3("Centre Offset", &box->centreOffset.x, 0.01f,
+                                    -core::kPrimitiveOffsetLimit, core::kPrimitiveOffsetLimit,
+                                    "%.3f m", kClamp);
+        edit.track();
+
+        if (edited) scene->markDirty();
+    }
+
+    void SceneHierarchy::drawVoxelCylinderSection(entt::entity entity) {
+        auto* cylinder = scene->registry().try_get<core::VoxelCylinderComponent>(entity);
+        if (!cylinder) return;
+
+        if (!ImGui::CollapsingHeader("Voxel Cylinder", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        auto edit = undo->trackComponent(entity, *cylinder, "Cylinder Shape");
+        bool edited = false;
+        constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
+
+        edited |= ImGui::SliderFloat("Radius", &cylinder->radius,
+                                     core::kCylinderRadiusMin, core::kCylinderRadiusMax,
+                                     "%.3f m", kClamp | ImGuiSliderFlags_Logarithmic);
+        edit.track();
+
+        edited |= ImGui::SliderFloat("Height", &cylinder->height,
+                                     core::kCylinderHeightMin, core::kCylinderHeightMax,
+                                     "%.3f m", kClamp | ImGuiSliderFlags_Logarithmic);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Half the span along the entity's local +Y, which is the\n"
+                              "engine's up axis. Rotate the entity to lay it on its side.");
+        }
+
+        edited |= ImGui::SliderFloat("Corner Radius", &cylinder->cornerRadius, 0.0f, 25.0f,
+                                     "%.2f m", kClamp);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Rounds the rim where the cap meets the wall.");
+        }
+
+        edited |= ImGui::DragFloat3("Centre Offset", &cylinder->centreOffset.x, 0.01f,
+                                    -core::kPrimitiveOffsetLimit, core::kPrimitiveOffsetLimit,
+                                    "%.3f m", kClamp);
+        edit.track();
+
+        if (edited) scene->markDirty();
+    }
+
+    void SceneHierarchy::drawVoxelCapsuleSection(entt::entity entity) {
+        auto* capsule = scene->registry().try_get<core::VoxelCapsuleComponent>(entity);
+        if (!capsule) return;
+
+        if (!ImGui::CollapsingHeader("Voxel Capsule", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        auto edit = undo->trackComponent(entity, *capsule, "Capsule Shape");
+        bool edited = false;
+        constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
+
+        edited |= ImGui::SliderFloat("Radius", &capsule->radius,
+                                     core::kCapsuleRadiusMin, core::kCapsuleRadiusMax,
+                                     "%.3f m", kClamp | ImGuiSliderFlags_Logarithmic);
+        edit.track();
+
+        edited |= ImGui::SliderFloat("Height", &capsule->height,
+                                     core::kCapsuleHeightMin, core::kCapsuleHeightMax,
+                                     "%.3f m", kClamp);
+        edit.track();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Half the SEGMENT length, not counting the caps -- so the whole\n"
+                              "capsule is 2 x (this + radius) long, and a half height of zero\n"
+                              "is a sphere rather than a degenerate shape.");
+        }
+
+        edited |= ImGui::DragFloat3("Centre Offset", &capsule->centreOffset.x, 0.01f,
+                                    -core::kPrimitiveOffsetLimit, core::kPrimitiveOffsetLimit,
+                                    "%.3f m", kClamp);
+        edit.track();
+
+        if (edited) scene->markDirty();
     }
 
     void SceneHierarchy::drawMaterialSection(entt::entity entity) {

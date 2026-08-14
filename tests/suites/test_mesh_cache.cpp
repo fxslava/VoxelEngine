@@ -1,0 +1,491 @@
+/**
+ * @file test_mesh_cache.cpp
+ * @brief The persistent mesh allocator, and the asynchronous bake pipeline
+ *        driving it.
+ *
+ * Two suites, split by what they need:
+ *
+ *   MeshBlockAllocator -- pure bookkeeping, no device at all. The accounting
+ *   invariants are what everything else rests on: a block that comes back to the
+ *   wrong free list silently hands a short allocation to a later caller, and
+ *   nothing downstream would notice until geometry from one chunk appeared
+ *   inside another's draw.
+ *
+ *   VoxelBakePipeline -- needs both a CUDA device and a D3D12 one, because the
+ *   pool is a shared buffer. Covers the three rules the pipeline exists to
+ *   enforce: the dependency halo, generation-based coalescing, and never
+ *   blocking the calling thread.
+ */
+
+#include <gtest/gtest.h>
+
+#include "compute/memory/meshBlockAllocator.h"
+#include "compute/svo/voxelBakePipeline.h"
+#include "compute/svo/rockContracts.h"
+#include "compute/svo/voxelMeshCache.h"
+#include "support/headless_gpu.h"
+#include "support/mc_test_scene.h"
+
+#include <chrono>
+#include <set>
+#include <thread>
+#include <vector>
+
+using compute::memory::MeshBlockAlloc;
+using compute::memory::MeshBlockAllocator;
+
+// ===========================================================================
+// THE ALLOCATOR
+// ===========================================================================
+
+TEST(MeshBlockAllocator, ClassTableIsStrictlyIncreasingAndCovers) {
+    const auto& classes = MeshBlockAllocator::sizeClasses();
+    ASSERT_EQ(classes.size(), MeshBlockAllocator::kClassCount);
+
+    for (size_t i = 1; i < classes.size(); ++i) {
+        EXPECT_GT(classes[i], classes[i - 1]) << "class table must be strictly increasing at " << i;
+        // Four steps per octave means no gap wider than 1.34x. A gap larger than
+        // that is a typo in the progression, and it would show up as a jump in
+        // internal fragmentation that the sizing test would blame on the scene.
+        EXPECT_LE(static_cast<double>(classes[i]) / classes[i - 1], 1.34)
+            << "gap between class " << (i - 1) << " and " << i << " is too wide";
+    }
+}
+
+TEST(MeshBlockAllocator, RoundsUpToTheFirstClassThatFits) {
+    EXPECT_EQ(MeshBlockAllocator::classCapacity(MeshBlockAllocator::classIndexFor(1)), 64u);
+    EXPECT_EQ(MeshBlockAllocator::classCapacity(MeshBlockAllocator::classIndexFor(64)), 64u);
+    EXPECT_EQ(MeshBlockAllocator::classCapacity(MeshBlockAllocator::classIndexFor(65)), 80u);
+    EXPECT_EQ(MeshBlockAllocator::classCapacity(MeshBlockAllocator::classIndexFor(7716)), 8192u);
+
+    // Zero is not a request, and anything past the table is a refusal rather
+    // than a silent promotion to something that would not hold it.
+    EXPECT_EQ(MeshBlockAllocator::classIndexFor(0), MeshBlockAllocator::kNoClass);
+    EXPECT_EQ(MeshBlockAllocator::classIndexFor(131073), MeshBlockAllocator::kNoClass);
+}
+
+TEST(MeshBlockAllocator, BlocksDoNotOverlap) {
+    MeshBlockAllocator allocator;
+    allocator.initialize(1 << 20);
+
+    std::vector<MeshBlockAlloc> blocks;
+    for (uint32_t i = 0; i < 200; ++i) {
+        // A spread that crosses several classes, so the tail is carved into
+        // blocks of many different sizes.
+        blocks.push_back(allocator.allocate(50 + (i * 137) % 9000));
+        ASSERT_TRUE(blocks.back().valid()) << "allocation " << i << " failed with a fresh pool";
+    }
+
+    for (size_t a = 0; a < blocks.size(); ++a) {
+        for (size_t b = a + 1; b < blocks.size(); ++b) {
+            const uint32_t aStart = blocks[a].firstVertex, aEnd = aStart + blocks[a].capacity;
+            const uint32_t bStart = blocks[b].firstVertex, bEnd = bStart + blocks[b].capacity;
+            ASSERT_TRUE(aEnd <= bStart || bEnd <= aStart)
+                << "blocks " << a << " and " << b << " overlap";
+        }
+    }
+}
+
+TEST(MeshBlockAllocator, FreeingReturnsCapacityAndReusesIt) {
+    MeshBlockAllocator allocator;
+    allocator.initialize(1 << 16);
+
+    const MeshBlockAlloc first = allocator.allocate(1000);
+    ASSERT_TRUE(first.valid());
+    const uint32_t offset = first.firstVertex;
+
+    allocator.free(first);
+    EXPECT_EQ(allocator.stats().liveBlocks, 0u);
+    EXPECT_EQ(allocator.stats().liveVertices, 0u);
+    EXPECT_EQ(allocator.stats().reservedVertices, 0u);
+
+    // Same class, so the exact block comes back rather than fresh tail.
+    const MeshBlockAlloc second = allocator.allocate(1000);
+    EXPECT_EQ(second.firstVertex, offset) << "a recycled block of the right class must be preferred over the tail";
+}
+
+TEST(MeshBlockAllocator, AccountingIsLeakFreeAcrossChurn) {
+    MeshBlockAllocator allocator;
+    allocator.initialize(1 << 20);
+
+    std::vector<MeshBlockAlloc> live;
+    for (uint32_t round = 0; round < 40; ++round) {
+        for (uint32_t i = 0; i < 20; ++i) {
+            MeshBlockAlloc block = allocator.allocate(100 + (round * 31 + i * 617) % 12000);
+            if (block.valid()) live.push_back(block);
+        }
+        // Free half, oldest first -- the pattern an edit-heavy session produces.
+        for (uint32_t i = 0; i < 10 && !live.empty(); ++i) {
+            allocator.free(live.front());
+            live.erase(live.begin());
+        }
+    }
+
+    for (const MeshBlockAlloc& block : live) allocator.free(block);
+    live.clear();
+
+    const auto& stats = allocator.stats();
+    EXPECT_EQ(stats.liveBlocks, 0u);
+    EXPECT_EQ(stats.liveVertices, 0u);
+    EXPECT_EQ(stats.reservedVertices, 0u);
+
+    // Everything handed out is now either in a free list or still in the tail.
+    EXPECT_EQ(stats.freeListVertices + stats.tailVertices, stats.poolVertices)
+        << "capacity went missing: the pool leaks across allocate/free cycles";
+}
+
+TEST(MeshBlockAllocator, ExhaustedPoolFailsRatherThanOverlapping) {
+    MeshBlockAllocator allocator;
+    allocator.initialize(4096);
+
+    std::vector<MeshBlockAlloc> blocks;
+    while (true) {
+        MeshBlockAlloc block = allocator.allocate(1000); // rounds to 1024
+        if (!block.valid()) break;
+        blocks.push_back(block);
+        ASSERT_LE(block.firstVertex + block.capacity, 4096u) << "allocation ran past the end of the pool";
+    }
+
+    EXPECT_EQ(blocks.size(), 4u);
+    EXPECT_GT(allocator.stats().failedRequests, 0u);
+}
+
+TEST(MeshBlockAllocator, FallsBackToALargerClassWhenTheTailIsGone) {
+    MeshBlockAllocator allocator;
+    allocator.initialize(2048);
+
+    // Consume the pool as one large block, then give it back.
+    const MeshBlockAlloc large = allocator.allocate(2048);
+    ASSERT_TRUE(large.valid());
+    allocator.free(large);
+
+    // The tail is exhausted and only a 2048 block is free. A small request must
+    // be served out of it rather than failing -- at the cost of internal waste,
+    // which is exactly the trade documented on allocate().
+    const MeshBlockAlloc tiny = allocator.allocate(100);
+    ASSERT_TRUE(tiny.valid());
+    EXPECT_EQ(tiny.capacity, 2048u);
+    EXPECT_EQ(tiny.vertexCount, 100u);
+
+    // ...and it goes back to the list it came from, not to the 128 list.
+    allocator.free(tiny);
+    const MeshBlockAlloc again = allocator.allocate(2000);
+    EXPECT_TRUE(again.valid()) << "the large block was returned to the wrong free list";
+}
+
+// ===========================================================================
+// THE BAKE PIPELINE
+// ===========================================================================
+
+namespace {
+
+constexpr uint32_t kGrid = 4;   // 4x4x4 macro-chunks
+constexpr uint32_t kDim  = 32;
+
+/// A sphere of rock in the middle of the world, so several chunks have surface.
+uint8_t densityAt(uint32_t wx, uint32_t wy, uint32_t wz) {
+    const float cx = kGrid * kDim * 0.5f;
+    const float dx = wx - cx, dy = wy - cx, dz = wz - cx;
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return mc_test_scene::encodeDensity(40.0f - dist);
+}
+
+} // namespace
+
+class VoxelBakePipelineTest : public test_gpu::HeadlessGraphicsTest {
+protected:
+    CudaManager* cuda = nullptr;
+    compute::svo::SvoManager svo;
+    compute::render::VoxelMeshCache cache;
+    compute::svo::VoxelBakePipeline pipeline;
+    CUdeviceptr dMipChunkList = 0;
+
+    void SetUp() override {
+        test_gpu::HeadlessGraphicsTest::SetUp();
+        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+
+        cuda = new CudaManager();
+        if (!cuda->initialize()) {
+            delete cuda;
+            cuda = nullptr;
+            GTEST_SKIP() << "SKIPPED: no usable CUDA device.";
+        }
+
+        compute::svo::SvoWorldConfig config{};
+        config.worldMin = { 0.0f, 0.0f, 0.0f };
+        config.worldMax = { (float)(kGrid * kDim), (float)(kGrid * kDim), (float)(kGrid * kDim) };
+        config.gridX = config.gridY = config.gridZ = kGrid;
+        ASSERT_TRUE(svo.initialize(cuda, kGrid * kGrid * kGrid, config));
+
+        CUstream stream = cuda->getAsyncStream();
+        std::vector<uint8_t> page((size_t)kDim * kDim * kDim);
+        std::vector<compute::svo::RockChunkParams> chunkList;
+
+        for (uint32_t cy = 0; cy < kGrid; ++cy) {
+            for (uint32_t cz = 0; cz < kGrid; ++cz) {
+                for (uint32_t cx = 0; cx < kGrid; ++cx) {
+                    for (uint32_t ly = 0; ly < kDim; ++ly)
+                        for (uint32_t lz = 0; lz < kDim; ++lz)
+                            for (uint32_t lx = 0; lx < kDim; ++lx)
+                                page[mc_test_scene::voxelIndex(lx, ly, lz)] =
+                                    densityAt(cx * kDim + lx, cy * kDim + ly, cz * kDim + lz);
+
+                    compute::svo::PageHandle* handle = svo.allocPage(cx, cy, cz);
+                    ASSERT_NE(handle, nullptr);
+                    const CUdeviceptr dst = svo.getVoxelPool(0) +
+                        (size_t)handle->pageIndex * compute::svo::getLodPageBytes(0);
+                    ASSERT_EQ(cuMemcpyHtoDAsync(dst, page.data(), page.size(), stream), CUDA_SUCCESS);
+
+                    chunkList.push_back({ (uint16_t)cx, (uint16_t)cy, (uint16_t)cz, 0u, handle->pageIndex, 0u });
+                }
+            }
+        }
+        svo.flushTableToGPU(stream);
+
+        // LOD1 and LOD2 by the same box filter the edit path runs. Without this
+        // the coarse pools stay zeroed and every coarse bake produces nothing --
+        // which is a property of the fixture, not of the pipeline, and is exactly
+        // the kind of thing an "AllThreeLodsAreBaked" test would otherwise blame
+        // on the code under test.
+        const uint32_t count = (uint32_t)chunkList.size();
+        const uint32_t listBytes = count * (uint32_t)sizeof(compute::svo::RockChunkParams);
+        ASSERT_EQ(cuMemAlloc(&dMipChunkList, listBytes), CUDA_SUCCESS);
+        ASSERT_EQ(cuMemcpyHtoDAsync(dMipChunkList, chunkList.data(), listBytes, stream), CUDA_SUCCESS);
+
+        cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+            count, 1, 1,  16, 8, 8,  stream,
+            dMipChunkList, count, svo.getVoxelPool(0), svo.getVoxelPool(1), 16u);
+        cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+            count, 1, 1,  8, 8, 8,  stream,
+            dMipChunkList, count, svo.getVoxelPool(1), svo.getVoxelPool(2), 8u);
+
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+        if (!cache.initialize(cuda, &targets, 1 << 20)) {
+            GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
+        }
+
+        compute::svo::VoxelBakeConfig bakeConfig;
+        bakeConfig.maxChunksPerJob = 8;
+        bakeConfig.maxJobsInFlight = 2;
+        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
+    }
+
+    void TearDown() override {
+        if (cuda) {
+            if (dMipChunkList) { cuMemFree(dMipChunkList); dMipChunkList = 0; }
+            pipeline.destroy();
+            cache.destroy();
+            svo.destroy();
+            cuda->destroy();
+            delete cuda;
+            cuda = nullptr;
+        }
+        test_gpu::HeadlessGraphicsTest::TearDown();
+    }
+
+    /// Ticks until nothing is queued or in flight, or the deadline passes.
+    ///
+    /// Deliberately NOT a cuStreamSynchronize: this is how the editor drives the
+    /// pipeline, and a test that drained it differently would not be testing the
+    /// path that ships. The sleep matters as much as the loop -- polling flat out
+    /// burns through hundreds of ticks in well under a millisecond and would
+    /// "prove" the pipeline never drains when all it did was outrun the GPU.
+    ///
+    /// @return ticks spent, or 0 if the deadline passed first.
+    uint32_t pumpUntilIdle(uint32_t timeoutMs = 5000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        uint64_t frame = 1;
+        uint32_t ticks = 0;
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            // completedFence lags by one, as it does in a real frame.
+            pipeline.update(frame, frame - 1);
+            ++frame;
+            ++ticks;
+            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) return ticks;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        return 0;
+    }
+
+    /// The same, against a fixed pair of fence values -- for the tests that care
+    /// about what the deferred-free queue is holding, where letting the completed
+    /// fence advance would drain the queue out from under the assertion.
+    uint32_t pumpUntilIdleAt(uint64_t frameFence, uint64_t completedFence, uint32_t timeoutMs = 5000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        uint32_t ticks = 0;
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            pipeline.update(frameFence, completedFence);
+            ++ticks;
+            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) return ticks;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        return 0;
+    }
+};
+
+// Rule 1. An interior chunk drags in its seven negative-direction neighbours,
+// because their cells sample forward into it.
+TEST_F(VoxelBakePipelineTest, InvalidationPullsInTheSevenNegativeNeighbours) {
+    pipeline.invalidateChunk(2, 2, 2);
+    EXPECT_EQ(pipeline.stats().dirtyChunks, 8u);
+    EXPECT_EQ(pipeline.stats().haloChunks, 7u);
+}
+
+// ...and the halo is clipped at the world edge rather than wrapping or
+// addressing outside the grid.
+TEST_F(VoxelBakePipelineTest, HaloIsClippedAtTheGridBoundary) {
+    pipeline.invalidateChunk(0, 0, 0);
+    EXPECT_EQ(pipeline.stats().dirtyChunks, 1u) << "a corner chunk has no negative neighbours inside the grid";
+}
+
+// The headline property: update() issues work and returns. If the first tick
+// after an invalidation had already produced geometry, the pipeline would be
+// synchronous and the editor would stall for it.
+TEST_F(VoxelBakePipelineTest, TheFirstTickDoesNotBlockForTheBake) {
+    pipeline.invalidateChunk(2, 2, 2);
+
+    pipeline.update(/*frameFence*/ 1, /*completed*/ 0);
+    EXPECT_EQ(pipeline.stats().jobsInFlight, 1u);
+    EXPECT_EQ(pipeline.stats().chunksBaked, 0u) << "the bake completed inside update() -- it is not asynchronous";
+
+    const uint32_t ticks = pumpUntilIdle();
+    EXPECT_GT(ticks, 0u) << "the pipeline never drained";
+    EXPECT_GT(pipeline.stats().chunksBaked, 0u);
+    EXPECT_GT(cache.residentChunks(), 0u);
+}
+
+// Rule 2. A drag re-dirties the same chunks every frame. The dirty set must
+// coalesce them rather than queue one job per call, and the work must still
+// converge once the edits stop.
+TEST_F(VoxelBakePipelineTest, RepeatedInvalidationCoalescesRatherThanQueueing) {
+    for (uint32_t frame = 0; frame < 60; ++frame) {
+        pipeline.invalidateChunk(2, 2, 2);
+        pipeline.update(frame + 1, frame);
+        ASSERT_LE(pipeline.stats().jobsInFlight, 2u) << "jobs accumulated during a simulated drag";
+    }
+
+    // Every job launched during the drag measured a world that was re-dirtied
+    // before it landed, so those chunks are discarded rather than published.
+    // That is the mechanism, and it should have fired.
+    EXPECT_GT(pipeline.stats().chunksSuperseded, 0u)
+        << "no job was superseded during 60 frames of re-invalidation -- coalescing is not engaging";
+
+    pumpUntilIdle();
+    EXPECT_GT(pipeline.stats().chunksBaked, 0u) << "the drag never converged to a published bake";
+    EXPECT_EQ(pipeline.stats().dirtyChunks, 0u);
+}
+
+// The geometry that lands in the cache has to be the geometry the mesher would
+// have produced -- same chunk, same LOD, same vertex count.
+TEST_F(VoxelBakePipelineTest, PublishedBlocksMatchTheMeshersOwnCount) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    ASSERT_GT(cache.residentChunks(), 0u);
+
+    // Re-measure one resident chunk independently and compare.
+    compute::svo::MeshBuilder reference;
+    ASSERT_TRUE(reference.initialize(cuda, 32768));
+
+    uint32_t checked = 0;
+    for (uint32_t cy = 0; cy < kGrid && checked < 4; ++cy) {
+        for (uint32_t cz = 0; cz < kGrid && checked < 4; ++cz) {
+            for (uint32_t cx = 0; cx < kGrid && checked < 4; ++cx) {
+                const uint32_t macroIdx = cy * kGrid * kGrid + cz * kGrid + cx;
+                const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+                if (!record || !record->lod[0].valid()) continue;
+
+                // Extract this chunk's LOD0 cells the way the render path does,
+                // then count them with the mesher's own pre-pass.
+                CUdeviceptr dRequest = 0, dArgs = 0, dCells = 0;
+                ASSERT_EQ(cuMemAlloc(&dRequest, sizeof(compute::svo::McChunkRequest)), CUDA_SUCCESS);
+                ASSERT_EQ(cuMemAlloc(&dArgs, 4 * sizeof(uint32_t)), CUDA_SUCCESS);
+                ASSERT_EQ(cuMemAlloc(&dCells, 32768 * sizeof(uint64_t)), CUDA_SUCCESS);
+
+                const compute::svo::McChunkRequest request{
+                    (uint16_t)cx, (uint16_t)cy, (uint16_t)cz, 0u };
+                ASSERT_EQ(cuMemcpyHtoD(dRequest, &request, sizeof(request)), CUDA_SUCCESS);
+                ASSERT_EQ(cuMemsetD32(dArgs, 0, 4), CUDA_SUCCESS);
+
+                CUstream stream = cuda->getAsyncStream();
+                cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
+                    1, 1, 1,  16, 16, 1,  stream,
+                    svo.getPageTable(), svo.getVoxelPool(0),
+                    kGrid, kGrid, kGrid, 32,
+                    dRequest, 0u, 1u,
+                    dArgs, dCells, 32768u);
+
+                uint32_t cellCount = 0;
+                ASSERT_EQ(cuMemcpyDtoHAsync(&cellCount, dArgs + sizeof(uint32_t), sizeof(uint32_t), stream), CUDA_SUCCESS);
+                ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+                const compute::svo::McGeometryEstimate estimate =
+                    reference.estimateGeometry(dCells, cellCount, &svo, 0, stream);
+
+                EXPECT_EQ(record->lod[0].vertexCount, estimate.requiredVertices)
+                    << "cached LOD0 block for chunk " << cx << "," << cy << "," << cz
+                    << " disagrees with the mesher";
+                EXPECT_GE(record->lod[0].capacity, record->lod[0].vertexCount)
+                    << "block capacity is smaller than the geometry written into it";
+
+                cuMemFree(dRequest);
+                cuMemFree(dArgs);
+                cuMemFree(dCells);
+                ++checked;
+            }
+        }
+    }
+
+    reference.destroy();
+    EXPECT_GT(checked, 0u) << "no resident chunk had LOD0 geometry to verify";
+}
+
+// The coarser LODs must be cached too, or a chunk vanishes the moment the camera
+// pulls back into the next distance band.
+TEST_F(VoxelBakePipelineTest, AllThreeLodsAreBaked) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    uint32_t withLod[compute::svo::SVO_MAX_LODS] = {0};
+    for (uint32_t macroIdx = 0; macroIdx < kGrid * kGrid * kGrid; ++macroIdx) {
+        const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+        if (!record) continue;
+        for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+            if (record->lod[lod].valid()) ++withLod[lod];
+        }
+    }
+
+    EXPECT_GT(withLod[0], 0u);
+    EXPECT_GT(withLod[1], 0u) << "LOD1 was never baked -- chunks will vanish at the first band change";
+    EXPECT_GT(withLod[2], 0u) << "LOD2 was never baked";
+}
+
+// A freed block must not be reusable until D3D12 says it is done with the frame
+// that could still be drawing it. This is the rule the whole publication
+// protocol exists to enforce.
+TEST_F(VoxelBakePipelineTest, RepublishingHoldsTheOldBlockUntilTheFencePasses) {
+    pipeline.invalidateChunk(2, 2, 2);
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    const compute::render::ChunkMeshRecord* record = cache.find(2 * kGrid * kGrid + 2 * kGrid + 2);
+    ASSERT_NE(record, nullptr);
+    ASSERT_TRUE(record->lod[0].valid());
+
+    const uint64_t liveBefore = cache.allocatorStats().liveBlocks;
+
+    // Bake it again against a frame fence D3D12 has not reached yet.
+    pipeline.invalidateChunk(2, 2, 2);
+    ASSERT_GT(pumpUntilIdleAt(/*frameFence*/ 1000, /*completed*/ 999), 0u);
+
+    EXPECT_GT(cache.deferredBlocks(), 0u)
+        << "the superseded blocks were freed immediately -- a command list could still be reading them";
+
+    // Once the fence passes, they come back.
+    cache.retire(1000);
+    EXPECT_EQ(cache.deferredBlocks(), 0u);
+    EXPECT_EQ(cache.allocatorStats().liveBlocks, liveBefore)
+        << "re-baking a chunk changed the number of live blocks";
+}

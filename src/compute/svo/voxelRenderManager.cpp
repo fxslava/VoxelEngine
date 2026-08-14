@@ -392,19 +392,37 @@ namespace compute::render {
         float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
 
         // =========================================================
-        // 1. Extract the tiles (2.5D landscape)
+        // 1. THE 2.5D TILE PATH IS OFF.
+        //
+        // The count is zeroed and the extraction is not issued, so the draw call
+        // that consumes these args runs with InstanceCount 0 and the whole
+        // dedicated terrain renderer costs one memset per frame.
+        //
+        // ---- WHY IT IS GONE --------------------------------------------------
+        //
+        // It was a SECOND renderer for a second representation of the ground:
+        // its own kernel, its own instance buffer, its own shader reading the
+        // canvas at canvas resolution, drawn beside a marching-cubes surface
+        // that read the same heightfield through a different parameterisation at
+        // a different resolution. The two met along every promoted column, and
+        // "the two surfaces have to agree to within nothing at all" is not a
+        // property two independent rasterisations of the same field have. The
+        // seam machinery below -- m_seamColumns, the LOD0 pin along every
+        // boundary -- existed entirely to make the disagreement small enough to
+        // live with, and it cost full-resolution meshing around every cave mouth
+        // regardless of distance.
+        //
+        // The terrain is now a leaf in the CSG expression (CSG_OP_PUSH_CANVAS),
+        // so it is voxelised and meshed by the same pipeline as everything else.
+        // One representation, one renderer, and no seam to close: a chunk of
+        // ground and a chunk of sphere are the same kind of thing.
+        //
+        // The buffers, the SRV and the kernel are all kept rather than deleted.
+        // Turning this back on is uncommenting a launch, which is what a change
+        // this size should cost while the unified path is being shaken out.
         // =========================================================
         CUdeviceptr tileCountPtr = m_dTileIndirectArgs[m_frameSlot] + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount);
         CUDA_CHECK(cuMemsetD32Async(tileCountPtr, 0, 1, stream));
-        uint32_t tileGridX = (gridX + 15) / 16;
-        uint32_t tileGridZ = (gridZ + 15) / 16;
-        m_cuda->launchKernel("shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
-            tileGridX, tileGridZ, 1,  16, 16, 1,  stream,
-            gridX, gridY, gridZ,
-            m_svo->getPageTable(), m_dTileIndirectArgs[m_frameSlot], m_dTileInstances[m_frameSlot], m_maxTiles
-        );
-        m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
-            tileCountPtr, m_maxTiles);
 
         // =========================================================
         // 2. Walk all LODs

@@ -339,4 +339,127 @@ __device__ __forceinline__ void densityAtomicSubtractU8(uint8_t* addr, float dWo
     } while (assumed != old);
 }
 
+// ===========================================================================
+// EXACT PRIMITIVE SDFs, IN LOCAL SPACE
+//
+// Inigo Quilez's standard closed forms. All of them are EXACT signed Euclidean
+// distances -- not bounds, not approximations -- which is what the whole design
+// rests on: the narrow-band quantisation, every bound in csgBounds.h and the
+// per-leaf early-out are all valid without a fudge factor precisely because
+// these functions are 1-Lipschitz.
+//
+// DO NOT REPLACE ANY OF THESE WITH A CHEAPER BOUND. The classic "optimisation"
+// is to drop the interior term of sdBox and return only length(max(q,0)), which
+// is correct outside the box and returns ZERO everywhere inside it. Nothing
+// crashes; the surface still meshes; and every smooth blend against that box
+// silently loses its fillet because the field it is blending with is flat.
+//
+// EVERY LENGTH ARGUMENT IS A HALF-LENGTH. The authored components carry full
+// sizes and the conversion happens once, on the host, in csgCompiler.cpp.
+//
+// These take plain floats rather than a params struct for the same reason the
+// helpers above do: they are shape-specific but field-agnostic, and the
+// interpreter calls them from a switch that has already unpacked a leaf.
+// ===========================================================================
+
+/// |p - c| - r. The reference shape, and the one every artefact is measured
+/// against -- see the header comment in sphere.cu.
+__device__ __forceinline__ float sdSphere(float px, float py, float pz, float radius) {
+    return sqrtf(px * px + py * py + pz * pz) - radius;
+}
+
+/**
+ * Exact box, half-extents (ex, ey, ez).
+ *
+ *     q = |p| - e
+ *     d = |max(q, 0)| + min(max(q.x, q.y, q.z), 0)
+ *
+ * The two terms cover disjoint regions and both are load-bearing:
+ *
+ *   OUTSIDE, at least one component of q is positive, and |max(q,0)| is the
+ *   exact distance to the nearest face, edge or corner -- the max() is what
+ *   collapses the calculation onto whichever of those three it is.
+ *
+ *   INSIDE, every component is negative, the first term is 0, and the second
+ *   returns the largest (i.e. least negative) component -- the distance to the
+ *   NEAREST face, negated. Dropping it gives a field that is zero throughout the
+ *   interior, which is the failure described above.
+ */
+__device__ __forceinline__ float sdBox(float px, float py, float pz,
+                                       float ex, float ey, float ez) {
+    const float qx = fabsf(px) - ex;
+    const float qy = fabsf(py) - ey;
+    const float qz = fabsf(pz) - ez;
+
+    const float ox = fmaxf(qx, 0.0f);
+    const float oy = fmaxf(qy, 0.0f);
+    const float oz = fmaxf(qz, 0.0f);
+
+    const float outside = sqrtf(ox * ox + oy * oy + oz * oz);
+    const float inside  = fminf(fmaxf(qx, fmaxf(qy, qz)), 0.0f);
+    return outside + inside;
+}
+
+/// Rounded box. Shrinking the half-extents by `r` and then offsetting by it
+/// rounds INWARD: the outer size is unchanged, so raising the corner radius
+/// carves the corners off rather than growing the shape. csgCompiler.cpp clamps
+/// r to the smallest half-extent, past which (e - r) goes negative and the box
+/// turns inside out.
+__device__ __forceinline__ float sdRoundBox(float px, float py, float pz,
+                                            float ex, float ey, float ez, float r) {
+    return sdBox(px, py, pz, ex - r, ey - r, ez - r) - r;
+}
+
+/**
+ * Exact capped cylinder about the LOCAL +/-Y axis -- the engine's up axis --
+ * with radius `radius` and half-height `halfHeight`.
+ *
+ * The 3D problem reduces to a 2D one in (radial, axial): the shape is a
+ * rectangle of (radius, halfHeight) in that half-plane, so this is sdBox in two
+ * dimensions with the radial coordinate standing in for x.
+ *
+ * MIXED NORMS, and they are not interchangeable. The radial term is an L2 length
+ * over local x and z because the cross-section is a disc; the axial term is a
+ * plain absolute value because the extent along Y is a segment. Using one for
+ * both gives a box or a sphere, either of which meshes without complaint.
+ */
+__device__ __forceinline__ float sdCylinder(float px, float py, float pz,
+                                            float radius, float halfHeight) {
+    const float radial = sqrtf(px * px + pz * pz) - radius;
+    const float axial  = fabsf(py) - halfHeight;
+
+    const float ox = fmaxf(radial, 0.0f);
+    const float oy = fmaxf(axial,  0.0f);
+
+    // Same two-term structure as sdBox, in 2D: the outside distance to the rim
+    // or the cap, plus the interior distance to whichever is nearer.
+    return fminf(fmaxf(radial, axial), 0.0f) + sqrtf(ox * ox + oy * oy);
+}
+
+/// Rounded cylinder. Rounds the rim inward exactly as sdRoundBox does, so the
+/// cylinder keeps its authored radius and height.
+__device__ __forceinline__ float sdRoundCylinder(float px, float py, float pz,
+                                                 float radius, float halfHeight, float r) {
+    return sdCylinder(px, py, pz, radius - r, halfHeight - r) - r;
+}
+
+/**
+ * Exact capsule about the LOCAL +/-Y segment: radius `radius`, half-segment
+ * `halfHeight`, NOT counting the caps. Total length is 2*(halfHeight + radius).
+ *
+ * The whole shape is the Minkowski sum of a segment and a sphere, so its
+ * distance field is the distance to the segment minus the radius -- which is
+ * what makes this the cheapest of the four and exactly why it is written as a
+ * clamp rather than as a special case of the cylinder.
+ *
+ * halfHeight == 0 degenerates to sdSphere with no branch, which is why the
+ * component documents a height of zero as "exactly a sphere".
+ */
+__device__ __forceinline__ float sdCapsule(float px, float py, float pz,
+                                           float radius, float halfHeight) {
+    const float clampedY = fminf(fmaxf(py, -halfHeight), halfHeight);
+    const float dy = py - clampedY;
+    return sqrtf(px * px + dy * dy + pz * pz) - radius;
+}
+
 #endif // DENSITY_CSG_CUH

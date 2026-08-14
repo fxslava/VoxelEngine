@@ -42,6 +42,27 @@ namespace compute::svo {
     static_assert(static_cast<uint32_t>(core::VoxelBlendMode::SmoothSubtract) == 4u,
                   "CSG_SMOOTH_SUBTRACT drift - see src/kernels/density_csg.cuh");
 
+    // ========================================================================
+    // THE QUANTISATION BAND, in voxels.
+    //
+    // World metres either side of the isosurface that map onto the full density
+    // swing; multiply by the voxel size for `bandMetres`. It sets how sharp the
+    // quantised surface is, and -- the reason it is here rather than beside one
+    // caller -- it is ALSO the dilation every CSG bound carries.
+    //
+    // Two consumers that must not disagree:
+    //
+    //   makeRockGpuParams() and friends   what the kernel quantises with
+    //   CsgTree / csgBounds.h             what the compiler prunes with
+    //
+    // A compiler that dilates by less than the kernel writes prunes a node the
+    // kernel would have evaluated, and the shape loses a shell exactly one band
+    // thick at the chunk boundary -- a hairline crack on chunk planes and on no
+    // other geometry. Two spellings of "2.0f" in two files is precisely how that
+    // arrives, so there is one.
+    // ========================================================================
+    inline constexpr float kDensityBandVoxels = 2.0f;
+
     /**
      * @brief One chunk the rock kernel should visit.
      *

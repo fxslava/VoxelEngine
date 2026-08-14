@@ -325,8 +325,28 @@ add_test(NAME MarchingCubesTopology COMMAND CudaAlgoTests --gtest_filter=Marchin
 # Pure data, no device: this is the group a GPU-less runner can still execute.
 add_test(NAME SceneIdentity COMMAND CudaAlgoTests --gtest_filter=SceneIdentity*)
 add_test(NAME VramBudget COMMAND CudaAlgoTests --gtest_filter=VramBudget*:McCostEstimate*)
+# Device-free: the mesh pool's segregated free lists are pure bookkeeping.
+add_test(NAME MeshBlockAllocator COMMAND CudaAlgoTests --gtest_filter=MeshBlockAllocator*)
+# Needs CUDA and a D3D12 device: the asynchronous bake pipeline end to end --
+# dependency halo, coalescing, and the deferred-free protocol.
+add_test(NAME VoxelBake COMMAND CudaAlgoTests --gtest_filter=VoxelBakePipeline*)
+# Needs CUDA. Not a pass/fail on the engine so much as the measurement the mesh
+# cache's size-class table is derived from; it prints the distribution and fails
+# only if the table can no longer serve it.
+add_test(NAME MeshCacheSizing COMMAND CudaAlgoTests --gtest_filter=MeshCacheSizing*)
 # Device-free: the rock modifier's bounds and chunk coverage are CPU maths.
 add_test(NAME RockModifier COMMAND CudaAlgoTests --gtest_filter=RockBounds*:RockChunk*)
+# Device-free: the CSG bounds algebra, the composed affine and the reach mirror.
+# The property test here is the only thing standing between a support function
+# that under-estimates and a world with pieces missing on chunk planes.
+add_test(NAME CsgBounds COMMAND CudaAlgoTests --gtest_filter=Csg*Bounds*:CsgAffine*:CsgReach*)
+# Device-free: the transform cascade, tree safety and the dirty rects.
+add_test(NAME CsgTree COMMAND CudaAlgoTests --gtest_filter=CsgTransform*:CsgTree*:CsgDirty*)
+# Device-free: the per-chunk prune, the simplification lattice and the bytecode.
+# The lattice matrix is the test matrix -- see the file header.
+add_test(NAME CsgCompiler COMMAND CudaAlgoTests --gtest_filter=CsgCompiler*)
+# Device-free: the mesh cache's LOD rings and its hard VRAM ceiling.
+add_test(NAME MeshBudget COMMAND CudaAlgoTests --gtest_filter=MeshBudget*)
 # Needs a GPU: the SDF, its quantisation and the CSG union in rock.cu.
 add_test(NAME RockKernel COMMAND CudaAlgoTests --gtest_filter=RockKernel*)
 # Needs a GPU: a rock entity from the editor's registry through the modifier into

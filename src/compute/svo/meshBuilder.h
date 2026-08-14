@@ -55,6 +55,34 @@ public:
         svo::SvoManager* svo, uint32_t lod, CUstream stream
     );
 
+    /**
+     * @brief generateMesh() with no readback, no index output and no
+     *        synchronisation whatsoever.
+     *
+     * What the asynchronous bake pipeline uses. The difference from
+     * generateMesh() is not an optimisation detail -- it is the whole point:
+     * generateMesh() has to stop the stream to learn how many vertices the scan
+     * produced, and a pipeline that stalls once per chunk per LOD is not a
+     * pipeline. Here the caller already knows the figure, because the estimate
+     * pre-pass measured it with the same cell classification the counting pass
+     * uses (see estimateGeometry()), so there is nothing left to wait for.
+     *
+     * @param cellCount        Cells in @p voxelInstances. Must be the count the
+     *                         estimate reported for this chunk and LOD.
+     * @param maxOutVertices   Capacity of @p outVertices, in vertices. The
+     *                         generation kernel bounds-checks every write
+     *                         against it, so an under-estimate truncates rather
+     *                         than corrupting the neighbouring block.
+     *
+     * No index buffer is written: blocks are drawn non-indexed. See
+     * mc_shell_generate_kernel.
+     */
+    void generateMeshAsync(
+        CUdeviceptr voxelInstances, uint32_t cellCount,
+        CUdeviceptr outVertices, uint32_t maxOutVertices,
+        svo::SvoManager* svo, uint32_t lod, CUstream stream
+    );
+
 private:
     CudaManager* m_cuda = nullptr;
     uint32_t m_maxMcCells = 0;

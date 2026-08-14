@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace editor {
 
@@ -188,6 +189,133 @@ namespace editor {
         Sense sense;
         uint64_t uuid;
         Component captured;
+    };
+
+    // ==========================================================================
+    // MOVING A NODE IN THE CSG TREE
+    //
+    // A drop into an operator's slot is a MOVE, not a link: each node has at
+    // most one parent, so filling a slot with a node that already sits in
+    // another one has to clear the old slot in the same breath. That is two
+    // component writes on two different entities, and they have to be one
+    // history entry -- an undo that put the node back in its new slot while also
+    // restoring the old one would duplicate it, which is the one state the
+    // single-parent invariant forbids.
+    //
+    // WHY NOT TWO ComponentValueCommands. Because the history is a stack of
+    // independent entries: Ctrl+Z between the two would leave the node in both
+    // slots (or in neither), and the tree would have to cope with a state the
+    // editor is supposed to make unreachable. Recording the affected operators
+    // together is what keeps every point in the undo history a valid tree.
+    //
+    // Up to two operators are touched -- the one losing the node and the one
+    // gaining it -- and either may be absent (unparenting to a root has no new
+    // parent; adopting a fresh node has no old one). A node evicted from the
+    // target slot simply becomes a root, which needs no record of its own: it is
+    // already captured in the target operator's before-value.
+    // ==========================================================================
+    class ReparentCsgNodeCommand final : public IEditorCommand {
+    public:
+        /**
+         * @brief Records the move and performs it.
+         *
+         * @param node       UUID of the node being moved.
+         * @param newParent  UUID of the operator to drop it into; 0 unparents it
+         *                   to a root.
+         * @param newSlot    0 for A, 1 for B. Ignored when newParent is 0.
+         * @return nullptr when the move is not expressible -- an unknown node, a
+         *         target that is not an operator, or a move that would put the
+         *         node inside its own subtree. The caller has already disabled
+         *         those rows; this is the second line of defence.
+         */
+        static std::unique_ptr<ReparentCsgNodeCommand> capture(EditorScene& scene,
+                                                               uint64_t node,
+                                                               uint64_t newParent,
+                                                               int newSlot);
+
+        const char* name() const override { return "Move CSG Node"; }
+        uint64_t targetUuid() const override { return movedNode; }
+
+        bool apply(CommandContext& ctx) override { return write(ctx, /*after*/ true); }
+        bool revert(CommandContext& ctx) override { return write(ctx, /*after*/ false); }
+
+    private:
+        /**
+         * @brief One slot holder, before and after.
+         *
+         * TWO KINDS OF PARENT HOLD SLOTS: an operator (two) and a procedural
+         * layer (one). Both are recorded here rather than in two parallel
+         * arrays, because a single move can span them -- dragging a subtree out
+         * of a layer and into an operator touches one of each -- and two arrays
+         * would need the "clear then set" ordering below to be got right across
+         * both.
+         *
+         * Only the member matching `isLayer` is meaningful. Two plain members
+         * rather than a variant: both are small PODs, there are at most two
+         * edits, and the storage saved would buy nothing.
+         */
+        struct SlotEdit {
+            uint64_t uuid    = 0;
+            bool     isLayer = false;
+
+            core::VoxelOperatorComponent   opBefore,    opAfter;
+            core::ProceduralLayerComponent layerBefore, layerAfter;
+        };
+
+        bool write(CommandContext& ctx, bool after);
+
+        uint64_t movedNode = 0;
+        SlotEdit edits[2];
+        int editCount = 0;
+    };
+
+    // ==========================================================================
+    // SEVERAL EDITS, ONE PRESS OF CTRL+Z
+    //
+    // Creating a node directly into an operand slot is two edits that have no
+    // meaning apart: the entity exists, and the parent's slot names it. Left as
+    // two history entries, one Ctrl+Z leaves a node the user never asked for
+    // sitting loose at the world origin -- and a second one is needed to make it
+    // go away, which is not what "undo that" means.
+    //
+    // Reverted in REVERSE order, which is the whole content of this class and
+    // the part that is wrong if it is written the obvious way: the reparent
+    // records the parent's slots and the lifetime record destroys the entity, so
+    // undoing the destroy first would restore slots that point at a node which
+    // does not exist yet.
+    // ==========================================================================
+    class CsgCompositeCommand final : public IEditorCommand {
+    public:
+        CsgCompositeCommand(const char* label,
+                            uint64_t primaryUuid,
+                            std::vector<std::unique_ptr<IEditorCommand>> parts)
+            : label(label), uuid(primaryUuid), steps(std::move(parts)) {}
+
+        const char* name() const override { return label; }
+
+        /// The entity the composite is ABOUT, so an undo re-selects it. Not the
+        /// last part's target, which for a create-into-slot is the parent
+        /// operator rather than the node the user just made.
+        uint64_t targetUuid() const override { return uuid; }
+
+        bool apply(CommandContext& ctx) override {
+            bool ok = true;
+            for (auto& step : steps) ok = step->apply(ctx) && ok;
+            return ok;
+        }
+
+        bool revert(CommandContext& ctx) override {
+            bool ok = true;
+            for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
+                ok = (*it)->revert(ctx) && ok;
+            }
+            return ok;
+        }
+
+    private:
+        const char* label;
+        uint64_t uuid;
+        std::vector<std::unique_ptr<IEditorCommand>> steps;
     };
 
     // ==========================================================================

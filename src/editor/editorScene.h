@@ -91,6 +91,92 @@ namespace editor {
         entt::entity instantiateCave(const std::string& displayName,
                                      const DirectX::XMFLOAT3& position);
 
+        // --- CSG tree nodes ---------------------------------------------------
+        //
+        // Everything below creates an entity carrying VoxelNodeComponent, which
+        // is what makes it part of the voxel EXPRESSION rather than one more
+        // entry on the flat modifier stack. The two coexist: an entity with a
+        // VoxelSphereComponent and no node component is still dispatched by the
+        // old path, unchanged.
+
+        /// Creates an operator node -- a combiner with two empty slots and no
+        /// shape of its own. Inert until something is dropped into a slot, which
+        /// is deliberate: the Outliner can show the shape of an expression
+        /// before it is complete.
+        entt::entity instantiateCsgOperator(core::VoxelBlendMode op,
+                                            const std::string& displayName,
+                                            const DirectX::XMFLOAT3& position);
+
+        /**
+         * @brief Creates a PROCEDURAL LAYER: the wrapper that owns one AST and
+         *        says how it composites with everything beneath it.
+         *
+         * The only entity in the scene with a blend mode. Everything inside it
+         * is a pure expression that knows nothing about the layer -- which is
+         * what lets a subtree be dragged from one layer to another and mean the
+         * same thing in both.
+         *
+         * @param content The AST this layer owns, by UUID. 0 makes an empty
+         *                layer, which is legal and compiles to nothing.
+         */
+        entt::entity instantiateProceduralLayer(core::VoxelBlendMode blend,
+                                                const std::string& displayName,
+                                                uint64_t content = 0);
+
+        /**
+         * @brief Wraps `node` in a fresh procedural layer and returns the layer.
+         *
+         * WHY ROOT-LEVEL CREATION AUTO-WRAPS. An AST node has no blend mode, so
+         * a primitive sitting loose at the root has nothing to say about how it
+         * meets the world -- it is folded by an implicit Union and there is
+         * nowhere to change that. Wrapping it means the very first thing a user
+         * makes is already a thing they can turn into a carve, reorder, or mute
+         * as a unit, without having to know that "layer" is a concept first.
+         *
+         * Only for creation AT THE ROOT. A node created into an operator's slot
+         * is part of an expression that already has a layer above it somewhere,
+         * and wrapping it there would put a compositor in the middle of a tree.
+         *
+         * @return The layer, or entt::null when `node` is not a valid CSG node.
+         */
+        entt::entity wrapInProceduralLayer(entt::entity node);
+
+        /// Creates a leaf node of `kind`, with the matching shape component at
+        /// its defaults. Unlike an operator, a leaf may be scaled non-uniformly
+        /// -- stretching an ellipsoid into a tunnel is how the engine has always
+        /// authored one.
+        entt::entity instantiateCsgPrimitive(core::VoxelPrimitiveKind kind,
+                                             const std::string& displayName,
+                                             const DirectX::XMFLOAT3& position);
+
+        /**
+         * @brief The terrain canvas as a first-class node, created on demand.
+         *
+         * The canvas is implicit today: a global heightfield with a stack of
+         * VoxelHeightmapComponents behind it and no node in the tree at all.
+         * Promoting it to one entity is worth the churn for three reasons, and
+         * the second is the one that cannot be worked around:
+         *
+         *   1. The base becomes visible, disableable and reorderable. "Turn the
+         *      terrain off" is currently not expressible; it becomes a toggle.
+         *   2. Subtract(Sphere, Canvas) -- a shape with the ground bitten out of
+         *      it -- becomes expressible the moment the canvas can sit in a
+         *      slot. Today it is not, at any price.
+         *   3. One list, not two. A separate layer panel beside a CSG tree
+         *      would have to be kept in sync by hand, and the first thing a user
+         *      would ask for is to drag between them.
+         *
+         * A plain root, unioned with the others like anything else -- there is
+         * no ordering to give it and nothing beneath it to be beneath.
+         * Idempotent: returns the existing canvas node if there is one.
+         */
+        entt::entity ensureTerrainCanvasNode();
+
+        /// The canvas node, or entt::null when the scene has none. Does not
+        /// create one -- the Outliner uses this to decide whether to offer the
+        /// action rather than to perform it as a side effect of drawing.
+        entt::entity terrainCanvasNode() const;
+
         entt::entity duplicate(entt::entity source);
         void destroyEntity(entt::entity entity);
         void clear();

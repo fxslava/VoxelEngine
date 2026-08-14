@@ -133,6 +133,56 @@ namespace editor {
         /// take once it is gone.
         void recordDestroy(entt::entity entity, const char* label);
 
+        /**
+         * @brief Moves a CSG node into an operator's slot, or out to a root,
+         *        and records it as ONE history entry.
+         *
+         * Unlike every other record* above, this one PERFORMS the edit rather
+         * than merely recording an edit the caller has already made: the move
+         * touches two operators on two entities, and doing it here is what stops
+         * a caller from getting the clear-then-set order wrong. See
+         * ReparentCsgNodeCommand for why the two halves cannot be separate
+         * entries.
+         *
+         * @return true when the move happened.
+         */
+        bool reparentCsgNode(uint64_t node, uint64_t newParent, int newSlot);
+
+        /**
+         * @brief Records an entity that has just been created AND drops it into
+         *        an operator's slot, as ONE history entry.
+         *
+         * Call after creating the entity and before anything else touches the
+         * parent: the slot assignment is performed here.
+         *
+         * One entry rather than two because the two edits have no meaning apart.
+         * A create-into-slot that undid in halves would leave a node the user
+         * never asked for sitting loose at the world origin, needing a second
+         * Ctrl+Z to remove -- see CsgCompositeCommand.
+         *
+         * Falls back to recording the creation alone if the slot cannot be
+         * filled, so a failed assignment still leaves an undoable create rather
+         * than an entity the history has never heard of.
+         */
+        void recordCreateInSlot(entt::entity created, uint64_t parent, int slot, const char* label);
+
+        /**
+         * @brief Records a node and the procedural layer wrapping it as ONE
+         *        history entry.
+         *
+         * The auto-wrap path: creating a CSG node at the root makes two
+         * entities, and the layer exists only to hold the node. Recording them
+         * separately would mean the first Ctrl+Z after "add a sphere" leaves an
+         * empty layer behind -- an object the user never asked for, needing a
+         * second Ctrl+Z to be rid of.
+         *
+         * The layer must ALREADY name the node in its `content` slot; this only
+         * records. Order matters on revert: the steps are reverted in reverse,
+         * so the node is captured second and destroyed first, leaving no moment
+         * where a layer points at an entity that is gone.
+         */
+        void recordCreateWrapped(entt::entity node, entt::entity layer, const char* label);
+
         // --- interaction tracking ---------------------------------------------
 
         /// Opens a scope around a run of widgets that all edit one component of

@@ -26,7 +26,10 @@ namespace {
     /// a single voxel gives it only two distinct values to interpolate between
     /// and the surface quantises into visible terraces. Much wider and the rock
     /// starts dissolving into the terrain it should be sitting on.
-    constexpr float kBandVoxels = 2.0f;
+    // The one definition lives in rockContracts.h, beside the struct
+    // contracts, because the CSG bounds algebra has to dilate by exactly what
+    // this quantises with. Aliased rather than re-spelled.
+    constexpr float kBandVoxels = kDensityBandVoxels;
 
     /// Sorted-unique by macro index. The chunk list drives three kernels in a
     /// row, and a duplicate would have the rock kernel's CAS loop contend with
@@ -210,14 +213,25 @@ bool RockModifierSystem::initialize(CudaManager* cuda, SvoManager* svo, Voxelize
         "shaders/cave.ptx|cave_apply_kernel",
         "shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
         "shaders/voxelize.ptx|voxelize_chunk_kernel",
-        "shaders/svo.ptx|generate_brick_mip_kernel"
+        "shaders/svo.ptx|generate_brick_mip_kernel",
+
+        // The AST interpreter. Warmed with the rest so the first edit does not
+        // pay a module load in the middle of an interactive drag.
+        "shaders/csg_eval.ptx|csg_eval_chunk_kernel"
     });
+
+    if (!m_csg.initialize(m_cuda, m_svo)) {
+        LOG_ERROR("[RockModifier] the CSG evaluator could not be brought up");
+        return false;
+    }
 
     LOG_INFO("[RockModifier] initialized");
     return true;
 }
 
 void RockModifierSystem::destroy() {
+    m_csg.destroy();
+
     if (m_dChunkList) {
         CUDA_CHECK(cuMemFree(m_dChunkList));
         m_dChunkList = 0;
@@ -423,6 +437,31 @@ void RockModifierSystem::regenerateMips(CUdeviceptr dChunkList, uint32_t chunkCo
 // camera -- on the wrong side of the ledger. The caller owns the ordering, and
 // owns having materialised the pages and uploaded @p dChunkList first.
 // ===========================================================================
+uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
+    if (!isReady()) return 0;
+
+    CsgTree& tree = m_csg.tree();
+    if (tree.dirtyRects().empty()) return 0;
+
+    // Per rect rather than over their hull. Two edits at opposite corners of the
+    // world have a hull covering everything between them, and rebuilding from
+    // that would rewrite the whole world for two moved pebbles.
+    std::vector<ChunkRef> dirty;
+    tree.collectDirtyChunks(m_svo->getWorldConfig(), dirty);
+
+    // Cleared BEFORE the dispatch, not after. rebuildAndRestamp() can fail --
+    // the page pool is full, the chunks fall outside the grid -- and leaving the
+    // rects standing would retry the same failing region every frame for the
+    // rest of the session. The next real edit produces new rects.
+    tree.clearDirty();
+
+    if (dirty.empty()) return 0;
+
+    if (!rebuildAndRestamp(dirty, stream)) return 0;
+
+    return static_cast<uint32_t>(dirty.size());
+}
+
 void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t chunkCount,
                                              const std::vector<ChunkRef>& chunks, CUstream stream) {
     if (!m_cuda || !m_svo || chunkCount == 0 || !dChunkList) return;
@@ -463,6 +502,39 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t ch
     // The sort is over INDICES, not the placements themselves: m_placements is
     // the registry every other method resolves keys against, and reordering it
     // under them to serve one dispatcher would be a poor trade.
+    // ======================================================================
+    // ======================================================================
+    // THE AST PATH: ONE LAUNCH PER DISTINCT PROGRAM.
+    //
+    // What used to be N launches -- one per placement whose AABB overlapped the
+    // list, sorted by (layerOrder, uuid), each read-modify-writing the byte the
+    // last one left -- is now a compile per chunk followed by one launch per
+    // DISTINCT program. For the common edit that is one or two launches for the
+    // whole job, with the pruning decided on the CPU rather than per voxel.
+    //
+    // The chunks that fold to nothing but the base field are not dispatched at
+    // all, which in open terrain is almost all of them.
+    // ======================================================================
+    const float bandMetres = kBandVoxels * voxelSize;
+
+    if (m_csg.hasWork()) {
+        m_csg.evaluateInto(m_chunkParams, chunks, bandMetres, stream);
+    }
+
+    // ======================================================================
+    // THE LEGACY PATH, for entities that are NOT part of the tree.
+    //
+    // An entity carrying a shape component and no VoxelNodeComponent is still a
+    // modifier on the flat stack, and still dispatched here. That is what keeps
+    // a scene authored before the tree existed rendering identically while the
+    // migration (sceneSerializer.cpp) converts it on the next load.
+    //
+    // Sorted by (layerOrder, key) for the reason it always was: m_placements is
+    // in insertion order, which is the order the editor's reconciliation
+    // happened to walk an entt view in -- an implementation detail that changes
+    // when a component is added, when one is removed, and when a pool is
+    // compacted. CSG is order-dependent, so iterating it directly gives a world
+    // that differs between one run and the next.
     // ======================================================================
     m_stackOrder.clear();
     m_stackOrder.reserve(m_placements.size());
@@ -547,7 +619,28 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t ch
 std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
         const std::vector<ChunkRef>& candidates) const {
     std::vector<ChunkRef> covered;
+
+    // THE TREE COUNTS AS COVERAGE. Same argument as releaseEmptiedChunks(): a
+    // CSG node is not a Placement, so a streamer filtering on placements alone
+    // would refuse to materialise a page for a chunk the tree is about to write
+    // geometry into -- and the shape would appear only where a legacy modifier
+    // or the terrain had already paid for the page.
+    //
+    // Bounds-derived, so a chunk of open air inside a layer's box is covered
+    // before anything has ever been written there. That is the point.
+    std::vector<ChunkRef> treeCoverage;
+    m_csg.tree().collectCoveredChunks(m_svo->getWorldConfig(), treeCoverage);
+
     for (const ChunkRef& chunk : candidates) {
+        const auto inTree = std::lower_bound(
+            treeCoverage.begin(), treeCoverage.end(), chunk.macroIdx,
+            [](const ChunkRef& a, uint32_t idx) { return a.macroIdx < idx; });
+
+        if (inTree != treeCoverage.end() && inTree->macroIdx == chunk.macroIdx) {
+            covered.push_back(chunk);
+            continue;
+        }
+
         for (const Placement& placement : m_placements) {
             const auto it = std::lower_bound(
                 placement.chunks.begin(), placement.chunks.end(), chunk.macroIdx,
@@ -564,6 +657,29 @@ std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
 
 bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) {
     if (chunkCount == 0) return false;
+
+    // ========================================================================
+    // FIRST: DOES THE TREE OWN THE TERRAIN?
+    //
+    // With a canvas node in the expression the heightfield is a LEAF
+    // (CSG_OP_PUSH_CANVAS), so the evaluator writes the ground itself, out of
+    // the same texture through the same UV. Seeding it here as well would be the
+    // same surface computed twice -- indistinguishable while the two agree, and
+    // a guaranteed divergence the first time one of them changes.
+    //
+    // It also has to be air rather than terrain for the deletion case to work at
+    // all: turning the canvas node off must actually turn the terrain off, and
+    // it cannot while this pass keeps putting it back underneath.
+    //
+    // The chunks are NOT stranded as air. The canvas leaf's bounds are the
+    // world's, so every chunk within terrain range compiles a program and has
+    // its ground written a few microseconds later in the same dispatch; chunks
+    // above the terrain ceiling prune to nothing, and air is what they should be.
+    //
+    // Falls through to the zero-fill at the bottom, which is exactly the base an
+    // absolute expression wants to be written over.
+    // ========================================================================
+    const bool treeOwnsTerrain = m_csg.tree().hasCanvasLayer();
 
     // --- The hybrid world: the base field IS the 2D canvas ------------------
     //
@@ -582,29 +698,29 @@ bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) 
     // The seam closes because this kernel and voxel_tile.hlsl sample the SAME
     // canvas through the SAME UV parameterisation -- see the comment on
     // canvas_seed_chunks_kernel for why the half-texel convention has to match.
-    if (TerrainCanvas* canvas = m_svo->getTerrainCanvas()) {
-        if (canvas->isReady()) {
-            const SvoWorldConfig config = m_svo->getWorldConfig();
+    TerrainCanvas* canvas = m_svo->getTerrainCanvas();
 
-            m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
-                chunkCount, 1, 1,
-                SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
-                stream,
-                canvas->heightTexture(),
-                m_dChunkList, chunkCount,
-                m_svo->getVoxelPool(0), SVO_PAGE_DIM,
-                config.worldMin.y,
-                config.getVoxelSizeX(),   // uniform: see collectOverlappedChunks()
-                config.gridX, config.gridZ
-            );
-            return true;
-        }
+    if (!treeOwnsTerrain && canvas && canvas->isReady()) {
+        const SvoWorldConfig config = m_svo->getWorldConfig();
+
+        m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
+            chunkCount, 1, 1,
+            SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+            stream,
+            canvas->heightTexture(),
+            m_dChunkList, chunkCount,
+            m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+            config.worldMin.y,
+            config.getVoxelSizeX(),   // uniform: see collectOverlappedChunks()
+            config.gridX, config.gridZ
+        );
+        return true;
     }
 
     // --- The world was built from a heightmap ------------------------------
     // Uniform across every page state: a chunk above the surface comes back all
     // air, one below all solid, one straddling it gets the interpolated skin.
-    if (m_voxelizer->getTerrainSource().valid) {
+    if (!treeOwnsTerrain && m_voxelizer->getTerrainSource().valid) {
         return m_voxelizer->rebuildChunksFromHeightmap(m_dChunkList, chunkCount, stream);
     }
 
@@ -688,6 +804,26 @@ void RockModifierSystem::releaseEmptiedChunks(const std::vector<ChunkRef>& affec
     // is provably all air.
     if (m_voxelizer->getTerrainSource().valid) return;
 
+    // ========================================================================
+    // ...AND ONLY WHERE THE CSG TREE DOES NOT REACH EITHER.
+    //
+    // THIS IS THE CLIPPING BUG. A tree node is not a Placement -- placements are
+    // the legacy flat-stack registry -- so the loop below looked at a chunk the
+    // AST evaluator had just filled with geometry, found no placement covering
+    // it, concluded "provably all air", and handed the page back. The very next
+    // frame the mesher had nothing to mesh there.
+    //
+    // What survived was whatever happened to sit in a chunk some legacy
+    // placement or the terrain also occupied, which is why the symptom was a
+    // shape that rendered only inside certain chunk boundaries -- and why it
+    // looked like a voxelisation limit rather than a page being freed.
+    //
+    // The tree's coverage is derived from the layers' influence bounds, so it
+    // includes chunks that hold nothing yet: a page allocated for a shape in
+    // open air is exactly the case this must not reclaim.
+    m_treeCoverage.clear();
+    m_csg.tree().collectCoveredChunks(m_svo->getWorldConfig(), m_treeCoverage);
+
     // The kernels above are queued on `stream` and write through the page table
     // and pool indices these chunks own. Freeing an index makes it available to
     // the very next allocPage(), whose zeroing memset would then land on top of
@@ -699,6 +835,14 @@ void RockModifierSystem::releaseEmptiedChunks(const std::vector<ChunkRef>& affec
     uint32_t released = 0;
 
     for (const ChunkRef& chunk : affected) {
+        // The tree first: its coverage is sorted-unique by macro index, so this
+        // is a binary search rather than the linear scan the placements need.
+        const auto covered = std::lower_bound(
+            m_treeCoverage.begin(), m_treeCoverage.end(), chunk.macroIdx,
+            [](const ChunkRef& a, uint32_t idx) { return a.macroIdx < idx; });
+
+        if (covered != m_treeCoverage.end() && covered->macroIdx == chunk.macroIdx) continue;
+
         bool occupied = false;
         for (const Placement& placement : m_placements) {
             // A linear scan of a sorted-unique list per chunk. The registry holds

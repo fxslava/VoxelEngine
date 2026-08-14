@@ -1,0 +1,20 @@
+{
+  "albedoUri": "",
+  "baseColor": [
+    0.8199999928474426,
+    0.8199999928474426,
+    0.8399999737739563,
+    1.0
+  ],
+  "emissive": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "format": "dx12engine.material",
+  "metallic": 0.0,
+  "normalUri": "",
+  "roughness": 0.75,
+  "roughnessUri": "",
+  "version": 1
+}

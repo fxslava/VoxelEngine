@@ -580,7 +580,13 @@ extern "C" __global__ void mc_shell_generate_kernel(
             uint32_t writeIdx = baseVertIdx + localOffset + vi;
             if (writeIdx < maxOutVertices) {
 	            out_vertices[writeIdx] = vtx;
-	            out_indices[writeIdx] = writeIdx; 
+	            // OPTIONAL, and null is the path that matters now. The index it
+	            // would write is writeIdx itself -- identity indices over an
+	            // unwelded triangle soup, 4 bytes per 60-byte vertex for nothing.
+	            // The mesh cache draws non-indexed and passes null here; the
+	            // legacy per-frame path still passes a buffer because its draw is
+	            // DrawIndexedInstanced.
+	            if (out_indices) out_indices[writeIdx] = writeIdx;
 	        }
         }
         localOffset += 3;

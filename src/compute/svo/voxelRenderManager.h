@@ -12,6 +12,7 @@
 #include "compute/svo/voxelBakePipeline.h" // the persistent cache and its bake
 #include "scene/sceneComponents.h"   // core::VoxelRenderMode
 #include <cuda.h>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -60,6 +61,25 @@ namespace compute::render {
     struct VoxelRenderExtractionConfig {
         float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 256.0f,  512.0f };
         float lodMaxDist[svo::SVO_MAX_LODS] = { 256,  512.0f, 2048.0f };
+
+        /// ══ THE DITHERED LOD CROSS-FADE, IN LOD0 VOXELS ════════════════════
+        ///
+        /// Half-width of the zone either side of a band edge over which a chunk
+        /// is drawn at BOTH cascades and the pixel shader screen-doors between
+        /// them. Zero switches hard, which is what this did before it existed.
+        ///
+        /// 24 voxels against a 256-voxel first band: wide enough that the fade
+        /// takes a second or two of walking rather than a frame, narrow enough
+        /// that the doubled draw covers a thin shell of the world rather than a
+        /// tenth of it. Every chunk in the zone costs one extra draw and its
+        /// coarse block's vertices -- which, being the coarse block, is a few
+        /// per cent of the fine one.
+        ///
+        /// ⚠️ A chunk only fades if BOTH cascades are cached. That is now the
+        /// normal case rather than a lucky one, because the bake builds the
+        /// coarse world first -- which is the other half of why this shift can
+        /// have a cross-fade at all.
+        float lodBlendVoxels = 24.0f;
 
         // Permission, not intent: these say which representations the caller is
         // willing to pay for. Which one is actually built is the AND of these with
@@ -170,6 +190,34 @@ namespace compute::render {
 
         bool isDataReady() const { return m_dataReady; }
 
+        // ── SCREEN-SPACE PAGE VISIBILITY ──────────────────────────────────────
+        //
+        // A relay, and deliberately nothing more. PageIdFeedbackPass reads which
+        // macro-chunks were on screen; DensityArena wants that as eviction heat.
+        // Neither has any business knowing the other exists -- the pass is a
+        // D3D12 compute dispatch and the arena is device-free bookkeeping that a
+        // headless test drives -- and this is the one object both sides already
+        // hold a pointer to.
+        //
+        // The same shape as RockModifierSystem's chunks-changed callback, for the
+        // same reason: the wiring belongs to whoever owns both ends, which is
+        // SimulationEngine.
+
+        /// @param macroIds every tile's answer, INCLUDING UINT32_MAX for tiles
+        ///        that saw sky or geometry outside the grid. Not filtered here:
+        ///        the sink knows which ids it is holding and this does not.
+        using PageVisibilityFn = std::function<void(const uint32_t* macroIds, uint32_t count)>;
+
+        void setPageVisibilitySink(PageVisibilityFn fn) { m_onPageVisibility = std::move(fn); }
+
+        /// Whether anything is listening. The feedback pass gates on this, so a
+        /// build with no pager pays neither the dispatch nor the readback.
+        bool wantsPageVisibility() const { return static_cast<bool>(m_onPageVisibility); }
+
+        void submitPageVisibility(const uint32_t* macroIds, uint32_t count) const {
+            if (m_onPageVisibility) m_onPageVisibility(macroIds, count);
+        }
+
         /**
          * @brief True when the voxel surface is represented by the Marching Cubes
          *        mesh rather than by shell cubes.
@@ -243,6 +291,20 @@ namespace compute::render {
 
         const VoxelMeshCache* geometryCache() const { return m_cacheEnabled ? &m_meshCache : nullptr; }
         const svo::VoxelBakeStats& bakeStats() const { return m_bakePipeline.stats(); }
+
+        /// How LOD @p lod's mesh command buffer is grouped this frame, and the
+        /// band edges the dither fades across. Resolved during
+        /// extractRenderData(), from the same camera and the same bands the
+        /// draw lists were built with -- reading them again in the pass is how
+        /// a fade ends up one frame behind the geometry it is fading.
+        MeshLodBlend meshLodBlend(uint32_t lod) const {
+            return lod < svo::SVO_MAX_LODS ? m_meshLodBlend[lod] : MeshLodBlend{};
+        }
+
+        /// The bake, so SimulationEngine can hand it the density pager. Exposed
+        /// rather than forwarded because attaching a pager is a one-time wiring
+        /// decision made by whoever owns both, not a service this class offers.
+        svo::VoxelBakePipeline* bakePipeline() { return &m_bakePipeline; }
 
         /// True when the cache is on AND has cubes to draw this frame. The draw
         /// pass switches on this, not on the cvar: a cache that is enabled but
@@ -481,10 +543,22 @@ namespace compute::render {
         /// Serviced from updateGeometryCache() for the same reason the cache's
         /// rebuild is.
         void rebuildSmoothPool();
-        /// Page-table version the cache was last reconciled against. See the
-        /// scan in updateGeometryCache(): UINT64_MAX rather than 0 so a world
-        /// whose table is still at version 0 is scanned once.
-        uint64_t              m_cachePrimedVersion = UINT64_MAX;
+
+        /// Queues a bake for every chunk that has gained density since the last
+        /// tick and does not already have geometry or a bake owed. See the
+        /// definition for why this replaced a whole-grid scan keyed on
+        /// SvoManager::getTableVersion().
+        void primeCacheFromNewDensity();
+
+        /// Per-LOD command grouping and fade edges for the frame being recorded.
+        /// Filled beside buildDrawLists() so the two cannot describe different
+        /// frames.
+        MeshLodBlend m_meshLodBlend[svo::SVO_MAX_LODS];
+
+        /// The drained list, held so the per-frame prime does not allocate. It
+        /// is O(chunks that changed) on a normal frame and O(grid) only on the
+        /// resync path, which is a world wipe.
+        std::vector<uint32_t> m_newDensityScratch;
 
         /// Per-chunk indirect commands, rebuilt every frame from the cache's
         /// draw lists. Multi-buffered like every other buffer DX12 reads while
@@ -557,6 +631,10 @@ namespace compute::render {
         // outright, along with the graph that drove them.
 
         bool m_dataReady = false;
+
+        /// Installed by SimulationEngine when a pager exists. See
+        /// setPageVisibilitySink().
+        PageVisibilityFn m_onPageVisibility;
 
         svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Reference to the global mesher
         svo::RawMeshResult m_smoothMeshes[svo::SVO_MAX_LODS] = {}; // [NEW] Mesh cache for drawing

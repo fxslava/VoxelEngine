@@ -1,10 +1,12 @@
 #include "compute/svo/voxelStreamer.h"
 
+#include "compute/svo/densityPager.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "core/logger.h"
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace compute::svo {
 
@@ -83,6 +85,13 @@ void VoxelStreamer::fenceAgainst(CUstream target) {
 }
 
 void VoxelStreamer::destroy() {
+    // The tick issues stamps that read m_dChunkList and never waits on them --
+    // that is the whole design (point 3 in the header). So at teardown there is
+    // almost always a launch in flight naming the buffer freed below, and on the
+    // streamer's own low-priority stream, which is the one nobody else has any
+    // reason to have synchronised.
+    if (m_stream) cuStreamSynchronize(m_stream);
+
     if (m_tickDoneEvent)  { cuEventDestroy(m_tickDoneEvent);  m_tickDoneEvent = nullptr; }
     if (m_pageClearEvent) { cuEventDestroy(m_pageClearEvent); m_pageClearEvent = nullptr; }
     if (m_stream)         { cuStreamDestroy(m_stream);        m_stream = nullptr; }
@@ -99,6 +108,12 @@ void VoxelStreamer::reset() {
     m_evictQueue.clear();
     m_retired.clear();
     m_stats = {};
+
+    // Not unpinned, because there is nothing to unpin: the list is empty
+    // outside loadChunksPaged(), whose scope guard drains it before returning.
+    // Cleared anyway so that a reset() called from inside a pathological
+    // teardown cannot leave a stale ref behind for the next tick to unpin twice.
+    m_pinnedThisTick.clear();
 
     m_lastCamCx = m_lastCamCy = m_lastCamCz = INT32_MIN;
     m_warnedPoolExhausted = false;
@@ -120,6 +135,17 @@ bool VoxelStreamer::ensureChunkCapacity(uint32_t count) {
 
     m_capacity = newCapacity;
     return true;
+}
+
+bool VoxelStreamer::isChunkResident(uint32_t macroIdx) const {
+    // The arena, not m_resident, whenever there is one. A chunk this streamer
+    // asked for can be evicted by the arena for capacity at any moment, and
+    // there is no callback saying so -- reading our own set here would mean a
+    // chunk that flew out of the arena and back into the load radius was never
+    // asked for again, and the world would grow a hole exactly where the user
+    // had been.
+    if (m_pager) return m_pager->arena().isResident(macroIdx);
+    return m_resident.find(macroIdx) != m_resident.end();
 }
 
 // ===========================================================================
@@ -163,10 +189,15 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     // is nearly full.
     uint32_t budget = m_config.maxChunkOpsPerTick;
 
+    // Under the pager evictChunks() returns 0 because the evict queue is never
+    // built -- see rebuildDesiredSet(). The whole budget therefore goes to
+    // loading, which is the right shape for a prefetcher: what it can spend the
+    // budget on is asking for chunks, and giving chunks back is not its call.
     const uint32_t evicted = evictChunks(budget);
     budget -= std::min(budget, evicted);
 
-    const uint32_t loaded = loadChunks(budget);
+    m_stats.deferredThisTick = 0;
+    const uint32_t loaded = m_pager ? loadChunksPaged(budget) : loadChunks(budget);
 
     m_stats.residentChunks  = static_cast<uint32_t>(m_resident.size());
     m_stats.desiredChunks   = static_cast<uint32_t>(m_desired.size());
@@ -243,20 +274,48 @@ void VoxelStreamer::rebuildDesiredSet(int32_t camCx, int32_t camCy, int32_t camC
                        < distanceSqToChunkCentre(config, b.cx, b.cy, b.cz, anchor);
               });
 
+    // The mirror is trued up against the arena before it is consulted. An arena
+    // eviction is silent by design -- it happens inside somebody else's
+    // makeResident() -- so this is the one place that can notice a chunk left.
+    if (m_pager) {
+        for (auto it = m_resident.begin(); it != m_resident.end(); ) {
+            it = m_pager->arena().isResident(*it) ? std::next(it) : m_resident.erase(it);
+        }
+    }
+
     m_loadQueue.clear();
     for (const ChunkRef& ref : wanted) {
         m_desired.insert(ref.macroIdx);
-        if (m_resident.find(ref.macroIdx) == m_resident.end()) {
+        if (!isChunkResident(ref.macroIdx)) {
             m_loadQueue.push_back(ref);
         }
     }
+
+    // ========================================================================
+    // DISTANCE DOES NOT EVICT ANYTHING WHEN THE ARENA OWNS THE PAGES.
+    //
+    // The band below is hysteresis around a guess, and the guess is "far away
+    // means not needed". With a bounded arena and a visibility heatmap behind
+    // it, that guess is strictly worse than the truth: a chunk past evictRadius
+    // that nothing needs the slot for costs nothing to keep and a decode or a
+    // full CSG re-evaluation to get back. Capacity is what should evict, and
+    // the coldest chunk is what it should take -- neither of which is a
+    // question this type is in a position to answer.
+    //
+    // So the queue stays empty and evictChunks() has nothing to do. Note this
+    // is not merely "skip the retirePage call": leaving the queue populated and
+    // guarding the call site would still have the streamer drop chunks out of
+    // m_resident and re-request them on the next boundary crossing, which is the
+    // same churn wearing a different hat.
+    // ========================================================================
+    m_evictQueue.clear();
+    if (m_pager) return;
 
     // Eviction is against evictRadius, NOT against the desired set. The gap
     // between the two radii is the hysteresis band: a chunk that has drifted out
     // of loadRadius but not yet past evictRadius stays resident, so a camera
     // hovering on the boundary does not load and evict the same chunk on
     // alternate frames.
-    m_evictQueue.clear();
     for (uint32_t macroIdx : m_resident) {
         const int32_t cy = static_cast<int32_t>(macroIdx / (gridX * gridZ));
         const int32_t cz = static_cast<int32_t>((macroIdx / gridX) % gridZ);
@@ -393,6 +452,156 @@ uint32_t VoxelStreamer::loadChunks(uint32_t budget) {
     for (const ChunkRef& ref : m_tickChunks) m_resident.insert(ref.macroIdx);
 
     return chunkCount;
+}
+
+// ===========================================================================
+// LOADING, THROUGH THE PAGER
+//
+// The same queue and the same budget, and almost nothing else in common with
+// the function above. Three things are different and each of them is the point:
+//
+//   1. NOTHING ALLOCATES. makeResident() moves the chunk into an arena slot
+//      whose page was reserved at startup, so there is no allocPage(), no
+//      zeroing memset on somebody else's stream, and therefore no page-clear
+//      event to fence against -- the memset the pager does issue is on OUR
+//      stream, ordered ahead of everything below by construction.
+//
+//   2. ONLY THE CHUNKS THE PAGER LEFT EMPTY GET STAMPED. A chunk that came back
+//      Decoded holds a user's sculpt, restored from its bitstream; one that came
+//      back Regenerated has already had the identical restore-and-stamp run over
+//      it from inside the pager. Stamping either again is at best redundant work
+//      and at worst a second application of a subtractive placement over density
+//      that already had it taken out. `Cleared` is the only status that means
+//      "this page is zero and somebody has to fill it".
+//
+//   3. A REFUSAL IS NOT A DROP. The detached path erases served entries whether
+//      or not they materialised, because a chunk that lost the race for a page
+//      would be picked up by the next rebuildDesiredSet(). Under the pager
+//      ArenaFull is ordinary back-pressure that clears within a tick or two, and
+//      the next rebuild only happens when the camera crosses a chunk boundary --
+//      which it may never do again. So the queue keeps them.
+//
+// EVERY CHUNK THIS TICK TOUCHES IS PINNED UNTIL THE STAMP IS ISSUED. Without
+// that, the makeResident() for the fortieth chunk is free to evict the third one
+// -- whose page index is already sitting in m_tickParams, and whose stamp would
+// then be written into a page the arena has given to somebody else. That is the
+// same class of bug as shift 14's, and it is invisible: the geometry lands in a
+// real page, for a real chunk, that nothing ever authored.
+// ===========================================================================
+uint32_t VoxelStreamer::loadChunksPaged(uint32_t budget) {
+    if (budget == 0 || m_loadQueue.empty()) return 0;
+
+    const uint32_t take = std::min<uint32_t>(budget, static_cast<uint32_t>(m_loadQueue.size()));
+
+    m_tickChunks.clear();
+    m_tickParams.clear();
+    m_pinnedThisTick.clear();
+
+    // Released on every path out, including the two early returns below. A pin
+    // leaked here strands an arena slot for the rest of the session, and the
+    // symptom is chunks that stop streaming in some minutes later.
+    struct PinScope {
+        VoxelStreamer* self;
+        ~PinScope() {
+            for (const ChunkRef& ref : self->m_pinnedThisTick) {
+                self->m_pager->unpin(ref.cx, ref.cy, ref.cz);
+            }
+            self->m_pinnedThisTick.clear();
+        }
+    } pinScope{ this };
+
+    uint32_t served = 0;      ///< entries that leave the queue
+    uint32_t deferred = 0;
+    uint32_t residentNow = 0; ///< chunks that have density behind them after this
+
+    for (uint32_t i = 0; i < take; ++i) {
+        const ChunkRef& ref = m_loadQueue[i];
+
+        uint32_t pageIndex = UINT32_MAX;
+        const ResidencyStatus st = m_pager->makeResident(
+            ref.cx, ref.cy, ref.cz, pageIndex, m_stream, DensityPager::ResidencyMode::NonBlocking);
+
+        if (st == ResidencyStatus::ArenaFull) {
+            // Stop rather than skip. Every later entry in the queue is further
+            // from the camera, so if the nearest one cannot be served none of
+            // them should be, and asking anyway would spend the rest of the
+            // budget collecting the same answer.
+            deferred = take - i;
+            break;
+        }
+
+        ++served;
+
+        if (st == ResidencyStatus::Invalid) continue;   // outside the grid; never loadable
+
+        m_pager->pin(ref.cx, ref.cy, ref.cz);
+        m_pinnedThisTick.push_back(ref);
+
+        m_resident.insert(ref.macroIdx);
+        ++residentNow;
+
+        // Already filled, by the decoder or by the regenerator. See point 2.
+        if (st != ResidencyStatus::Cleared) continue;
+
+        RockChunkParams params{};
+        params.cx        = static_cast<uint16_t>(ref.cx);
+        params.cy        = static_cast<uint16_t>(ref.cy);
+        params.cz        = static_cast<uint16_t>(ref.cz);
+        params._pad      = 0;
+        params.pageIndex = pageIndex;
+        params._pad2     = 0;
+
+        m_tickParams.push_back(params);
+        m_tickChunks.push_back(ref);
+    }
+
+    m_loadQueue.erase(m_loadQueue.begin(), m_loadQueue.begin() + served);
+    m_stats.deferredThisTick = deferred;
+
+    const uint32_t chunkCount = static_cast<uint32_t>(m_tickParams.size());
+    if (chunkCount == 0) return residentNow;
+    if (!ensureChunkCapacity(chunkCount)) return residentNow;
+
+    // Both lists together, for the reason spelled out in loadChunks(): the AST
+    // evaluator compiles chunk i's program from the ref and runs it over the
+    // param's page, so a permutation applied to one and not the other writes
+    // every chunk's field into some other chunk.
+    {
+        std::vector<uint32_t> order(chunkCount);
+        for (uint32_t i = 0; i < chunkCount; ++i) order[i] = i;
+
+        std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
+            return m_tickChunks[a].macroIdx < m_tickChunks[b].macroIdx;
+        });
+
+        std::vector<RockChunkParams> params(chunkCount);
+        std::vector<ChunkRef>        refs(chunkCount);
+        for (uint32_t i = 0; i < chunkCount; ++i) {
+            params[i] = m_tickParams[order[i]];
+            refs[i]   = m_tickChunks[order[i]];
+        }
+        m_tickParams.swap(params);
+        m_tickChunks.swap(refs);
+    }
+
+    // No page-clear fence and no separate table flush: makeResident() issued
+    // both the zeroing memset and the table upload on m_stream, ahead of this.
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkList, m_tickParams.data(),
+                                 (size_t)chunkCount * sizeof(RockChunkParams), m_stream));
+
+    m_modifiers->stampPlacementsInto(m_dChunkList, m_tickParams, m_tickChunks, m_stream);
+
+    // AFTER the stamp is issued, and tagged Procedural because it is: every byte
+    // of it came from re-evaluating placements the registry already holds. The
+    // arena needs telling or it thinks these slots still match a bitstream that
+    // does not exist, and evicts one without arranging for anything to put it
+    // back. The tag is only believed when a regenerator is installed to make
+    // good on it -- see DensityPager::markWritten.
+    for (const ChunkRef& ref : m_tickChunks) {
+        m_pager->markWritten(ref.cx, ref.cy, ref.cz, WriteSource::Procedural);
+    }
+
+    return residentNow;
 }
 
 // ===========================================================================

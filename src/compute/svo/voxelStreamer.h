@@ -48,6 +48,37 @@
  * mega_cellular_decoder_kernel_256 (it writes to blockIdx.x * 32768, not to a
  * page index), a fix for the XZ transpose between the codec's voxel order and
  * the pool's, and a per-call stream. See the audit notes in that kernel.
+ *
+ * ══ WITH A PAGER ATTACHED THIS BECOMES A PREFETCHER ══════════════════════════
+ *
+ * The paragraph above describes the streamer that OWNS pages. It cannot own them
+ * once `DensityPager` exists, and the reason is not a layering preference: the
+ * arena reserves one SvoManager page per slot at startup and holds it for life,
+ * so `allocPage()` here would hand out a page some slot is already using. Two
+ * allocators over one pool is the shape of bug that surfaces as another chunk's
+ * geometry, minutes later, in a chunk nothing was authored in.
+ *
+ * So under a pager, setDensityPager() changes what this type IS:
+ *
+ *   | | detached (the historical behaviour) | attached |
+ *   |---|---|---|
+ *   | a chunk comes in | allocPage() + stamp placements | makeResident(), and the PAGER fills it |
+ *   | a chunk goes out | retirePage() past evictRadius   | **nothing** -- the arena evicts, by capacity |
+ *   | who is resident   | m_resident, this type's own record | the arena, which this only mirrors |
+ *
+ * THE SECOND ROW IS THE ONE THAT IS A BEHAVIOUR CHANGE AND NOT PLUMBING.
+ * Distance-based eviction is a *guess* that a far chunk is not needed, and it is
+ * exactly the class of guess this shift was asked to remove: a chunk that has
+ * drifted past evictRadius but that nothing else needs the room for should stay
+ * resident, because throwing it away costs a decode or a re-evaluation to get
+ * back and buys a free slot nobody wanted. Under the pager, capacity is the only
+ * thing that evicts anything, and what it evicts is the coldest chunk rather
+ * than the furthest one -- see DensityArena's lastSeenFrame.
+ *
+ * What survives is the useful half: the load radius, the per-tick budget, and
+ * the fact that the desired set is only recomputed on a boundary crossing. Those
+ * decide what is *asked for* and how fast, which is prefetching, and prefetching
+ * is what a streamer is for once it is not also an allocator.
  */
 
 #pragma once
@@ -66,6 +97,7 @@
 namespace compute::svo {
 
     class RockModifierSystem;
+    class DensityPager;
 
     struct VoxelStreamingConfig {
         /// Chunks whose centre is within this many metres of the camera are
@@ -88,6 +120,11 @@ namespace compute::svo {
         /// flight: extraction launched two frames ago still holds the index, and
         /// reusing it early means the new chunk's zeroing memset lands inside
         /// that read. Four is the swapchain's two slots plus margin.
+        ///
+        /// DEAD UNDER A PAGER, and not by oversight: an arena slot's page is
+        /// never retired at all, so there is no index whose reuse could be
+        /// early. That is the whole reason the pager reserves pages for life
+        /// rather than churning them -- see densityPager.h.
         uint32_t pageReuseDelayTicks = 4;
 
         bool enabled = true;
@@ -103,6 +140,12 @@ namespace compute::svo {
         uint32_t loadedThisTick = 0;
         uint32_t evictedThisTick = 0;
         uint32_t retiredHeld    = 0;  ///< indices waiting out pageReuseDelayTicks
+
+        /// Loads the pager refused this tick because the arena was full. Not an
+        /// error: the chunks stay in the queue and are asked for again. A figure
+        /// that stays high means the arena is smaller than the load radius wants,
+        /// which is a budget to raise rather than a bug to fix.
+        uint32_t deferredThisTick = 0;
     };
 
     class VoxelStreamer {
@@ -112,6 +155,23 @@ namespace compute::svo {
 
         void setConfig(const VoxelStreamingConfig& config) { m_config = config; }
         const VoxelStreamingConfig& config() const { return m_config; }
+
+        /**
+         * @brief Hands page ownership to the arena, and with it this type's job.
+         *
+         * ⚠️ THIS IS NOT AN OPTIONAL EXTRA CALL -- IT IS THE SWITCH BETWEEN TWO
+         * DIFFERENT TYPES. See the table in this file's header. With a pager
+         * attached nothing here allocates, retires or frees a page, and nothing
+         * here evicts anything; the streamer only decides what to ASK for and
+         * how fast. Passing null restores the historical behaviour exactly.
+         *
+         * It must be set before the first update() that could load anything.
+         * Switching mid-session would leave pages this type allocated inside a
+         * pool the arena believes it owns entirely, which is the half-migrated
+         * page table the design notes warn is unrecoverable.
+         */
+        void setDensityPager(DensityPager* pager) { m_pager = pager; }
+        DensityPager* densityPager() const { return m_pager; }
 
         /**
          * @brief One streaming tick. Call once per frame with the camera's world
@@ -160,6 +220,12 @@ namespace compute::svo {
         /// Returns how many it did.
         uint32_t loadChunks(uint32_t budget);
 
+        /// The pager-attached half of loadChunks(). Split out rather than
+        /// branched inside, because the two share only the queue: one allocates
+        /// pages and stamps every chunk, the other asks for residency and stamps
+        /// only the chunks the pager left empty.
+        uint32_t loadChunksPaged(uint32_t budget);
+
         /// Retires up to `budget` chunks from m_evictQueue.
         uint32_t evictChunks(uint32_t budget);
 
@@ -168,9 +234,20 @@ namespace compute::svo {
 
         bool ensureChunkCapacity(uint32_t count);
 
+        /// Whether the chunk has density behind it right now. Under a pager the
+        /// arena is the authority and m_resident is only a mirror -- the arena
+        /// can drop a chunk for capacity at any time, and a streamer that
+        /// believed its own copy would never ask for it back.
+        bool isChunkResident(uint32_t macroIdx) const;
+
         CudaManager*        m_cuda      = nullptr;
         SvoManager*         m_svo       = nullptr;
         RockModifierSystem* m_modifiers = nullptr;
+
+        /// Optional. See setDensityPager() -- and note that its presence changes
+        /// eviction from "past evictRadius" to "never", not merely where pages
+        /// come from.
+        DensityPager*       m_pager     = nullptr;
 
         VoxelStreamingConfig m_config;
         VoxelStreamingStats  m_stats;
@@ -201,6 +278,12 @@ namespace compute::svo {
         /// Host and device scratch for one tick's chunk list.
         std::vector<ChunkRef>        m_tickChunks;
         std::vector<RockChunkParams> m_tickParams;
+
+        /// Arena pins this tick holds. Not the same list as m_tickChunks: a
+        /// chunk the pager decoded or regenerated is pinned (nothing may take
+        /// its slot while the tick still names it) but is not stamped, so it is
+        /// in this and not in that. See loadChunksPaged().
+        std::vector<ChunkRef>        m_pinnedThisTick;
         CUdeviceptr m_dChunkList = 0;
         uint32_t    m_capacity   = 0;
 

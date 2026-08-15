@@ -5,6 +5,8 @@
 #include "rhi/pipeline/commandSignatureBuilder.h"
 #include "core/logger.h"
 
+#include <cstring>
+
 // r_voxelSmoothMesh is owned by VoxelRenderManager: it decides which
 // representation gets extracted, so the draw side must read it from there rather
 // than hold a second copy that could disagree.
@@ -40,9 +42,12 @@ namespace renderer {
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
+        // PSMainMesh, not PSMain: the mesh path is the only one that cross-fades
+        // between two cached cascades, and the Cubes path must keep a pixel
+        // shader with no discard in it. See the header comment on PSMainMesh.
         shellMeshPSO = pManager->getGraphicsPSO("VoxelShellMeshPSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
-            { shaderPath, L"PSMain", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
             meshInputLayout, 
             { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT }, 
             device->getDepthFormat()
@@ -108,7 +113,7 @@ namespace renderer {
 
         shellMeshWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshWireframePSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
-            { shaderPath, L"PSMain", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
             meshInputLayout,
             gbufferFormats,
             device->getDepthFormat(),
@@ -346,7 +351,46 @@ namespace renderer {
                         cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
 
                         gpuResource* cmdBuf = rgCtx.getResource(data.meshChunkCmds[lod]);
-                        cmdList.executeIndirect(cmdSigDrawInstanced.Get(), cmdCount, cmdBuf, 0);
+
+                        // ══ THREE GROUPS, ONE COMMAND BUFFER ══════════════════
+                        //
+                        // The LOD's commands are ordered [SOLID | FADING OUT |
+                        // FADING IN] by VoxelMeshCache::buildDrawLists(), so each
+                        // group is a contiguous run reachable by a byte offset.
+                        // They differ only in the push constants that tell
+                        // PSMainMesh which half of the dither to keep -- so this
+                        // is three ExecuteIndirects and no PSO change, no
+                        // rebinding and no second buffer.
+                        //
+                        // The whole LOD is ONE group whenever nothing is fading,
+                        // which is the overwhelmingly common case: the two
+                        // trailing counts are zero and the loop issues one call,
+                        // exactly as it did before the fade existed.
+                        const compute::render::MeshLodBlend blend = voxelManager->meshLodBlend(lod);
+
+                        struct Group { uint32_t first, count, side; float boundary; };
+                        const Group groups[3] = {
+                            { 0,                                    blend.solidCount,   0u, 0.0f },
+                            { blend.solidCount,                     blend.fadeOutCount, 1u, blend.fadeOutBoundary },
+                            { blend.solidCount + blend.fadeOutCount, blend.fadeInCount,  2u, blend.fadeInBoundary  },
+                        };
+
+                        for (const Group& group : groups) {
+                            if (group.count == 0) continue;
+
+                            PushConstants meshConstants = {};
+                            meshConstants.vbIdx = group.side;
+                            // Reinterpreted by the shader's asfloat(). memcpy
+                            // rather than a cast because the two are different
+                            // types of the same width, and this is the spelling
+                            // that is not undefined.
+                            std::memcpy(&meshConstants.chunkId,    &group.boundary,  sizeof(float));
+                            std::memcpy(&meshConstants.materialId, &blend.halfWidth, sizeof(float));
+                            cmdList.pushGraphicsConstants(meshConstants);
+
+                            cmdList.executeIndirect(cmdSigDrawInstanced.Get(), group.count, cmdBuf,
+                                                    (UINT64)group.first * sizeof(D3D12_DRAW_ARGUMENTS));
+                        }
 
                     } else if (drawSmoothMesh) {
                         // THE PER-FRAME POOL. Reached only while the cache has
@@ -372,6 +416,18 @@ namespace renderer {
 
                         cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &vbView);
                         cmdList.getGraphicsCommandList()->IASetIndexBuffer(&ibView);
+
+                        // SOLID, explicitly. This path shares PSMainMesh with
+                        // the cached one, so it reads the same b0 fields -- and
+                        // b0 is whatever the last stage pushed, which is the
+                        // tile stage's SRV index in vbIdx. It happens to be
+                        // harmless today because that stage leaves materialId at
+                        // zero and a zero half-width disables the clip, but
+                        // "harmless because of a field somebody else did not
+                        // set" is not a property to leave standing in a shader
+                        // that discards.
+                        PushConstants smoothConstants = {};
+                        cmdList.pushGraphicsConstants(smoothConstants);
 
                         // Draw
                         cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);

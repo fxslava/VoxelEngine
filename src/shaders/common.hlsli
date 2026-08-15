@@ -118,6 +118,15 @@ RWTexture2D<float4> RWTextures[] : register(u0, space0);
 RWByteAddressBuffer RWRawBuffers[] : register(u0, space1);
 RWStructuredBuffer<Vertex> RWVertexBuffers[] : register(u0, space2);
 
+// A plain uint per element, for compute passes whose output is an index rather
+// than geometry. Its own space because HLSL cannot declare two unbounded arrays
+// of different types over the same register and space -- the three above are
+// already spoken for, and reading a StructuredBuffer<uint> UAV through
+// RWRawBuffers would need a RAW view that bindlessRegistry::createUavBuffer
+// does not create. The matching descriptor range is in
+// PipelineManager::buildGlobalRootSignature().
+RWStructuredBuffer<uint> RWUintBuffers[] : register(u0, space3);
+
 // --- Samplers ---
 SamplerState linearSampler : register(s0);
 SamplerState texSampler : register(s1);

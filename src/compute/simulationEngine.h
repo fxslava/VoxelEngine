@@ -14,6 +14,7 @@ namespace rhi                { class graphicsDevice; }
 namespace renderer           { class renderTargetManager; }
 namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig;
                                class RockModifierSystem; class VoxelStreamer;
+                               class DensityPager; class IBitstreamStore;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
 namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent;
@@ -74,6 +75,11 @@ namespace compute {
         std::unique_ptr<svo::RockModifierSystem>    m_rockSystem;
         std::unique_ptr<svo::VoxelStreamer>         m_streamer;
 
+        /// Null unless initializeSvo() was asked for an arena. See
+        /// densityPagingEnabled in core::VoxelMemoryBudget -- null is the
+        /// pre-shift-15 behaviour byte for byte.
+        std::unique_ptr<svo::DensityPager>          m_densityPager;
+
     public:
         // ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -95,9 +101,25 @@ namespace compute {
 
         // SVO storage initialization (CUDA only).
         // Called after initialize(), before renderer.initializePipelines().
+        /**
+         * @param densityArenaSlots 0 -- the default -- keeps the world entirely
+         *        resident: @p maxPages pages are allocated and nothing is ever
+         *        paged. Non-zero TURNS THE PAGER ON, and the page pool is then
+         *        sized by this rather than by @p maxPages, which is where the
+         *        1.14 GiB at the shipping defaults goes.
+         *
+         *        ⚠️ IT HAS TO BE DECIDED HERE AND NOT LATER. The arena reserves
+         *        one page per slot for life and SvoManager's pools are one
+         *        allocation each, so enabling paging after the fact would mean
+         *        allocating the full pool and immediately throwing it away --
+         *        which is the cost this exists to avoid. Everything else the
+         *        pager needs (a store, a regenerator) can be attached
+         *        afterwards; the size cannot.
+         */
         bool initializeSvo(const svo::SvoWorldConfig& config,
                            uint32_t maxPages  = 32768,
-                           uint32_t maxChunks = 256 * 256 * 128);
+                           uint32_t maxChunks = 256 * 256 * 128,
+                           uint32_t densityArenaSlots = 0);
 
         // SVO render-side initialization (CUDA + DX12 interop).
         // Called after renderer.initializePipelines().
@@ -226,6 +248,38 @@ namespace compute {
         render::VoxelRenderManager* getVoxelRenderer() const { return m_voxelRenderer.get(); }
         svo::RockModifierSystem*    getRockSystem()    const { return m_rockSystem.get(); }
         svo::VoxelStreamer*         getStreamer()      const { return m_streamer.get(); }
+        svo::DensityPager*          getDensityPager()  const { return m_densityPager.get(); }
+
+        /**
+         * @brief Points the pager at a real bitstream store.
+         *
+         * Separate from initializeSvo() because the store this wants -- the
+         * waterfall's RAM tier -- is brought up after the SVO and is torn down
+         * and rebuilt on every grid change, while the pager outlives both.
+         *
+         * ⚠️ NOTHING IS MIGRATED. Whatever the previous store held is orphaned,
+         * so this is only safe while nothing has been encoded into it -- which
+         * is true at bring-up (the default store is empty) and true after a
+         * grid change (every chunk index has just stopped meaning anything).
+         * Refused outright while an encode is in flight.
+         *
+         * ⚠️ AND PASSING NULL IS MANDATORY BEFORE THE STORE DIES. The pager
+         * holds the raw pointer; a store destroyed underneath it is a
+         * use-after-free on the next eviction, which is a frame or two later
+         * and nowhere near the teardown that caused it.
+         *
+         * @return false if there is no pager, or an encode is mid-flight.
+         */
+        bool setDensityBitstreamStore(svo::IBitstreamStore* store);
+
+        /// One pager tick. Call once per frame, unconditionally -- see the
+        /// definition for what happened when it was conditional. No-op without
+        /// a pager, and never blocks on the device.
+        void tickDensityPaging();
+
+        /// Drives every dirty EDITED chunk through the encoder, synchronously.
+        /// A save or a teardown, never a tick. No-op without a pager.
+        void flushDensityToStore();
 
         // ── Voxel modifiers ───────────────────────────────────────────────────
 

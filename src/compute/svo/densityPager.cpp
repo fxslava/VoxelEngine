@@ -105,6 +105,42 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
 }
 
 void DensityPager::destroy() {
+    // =======================================================================
+    // THE DEVICE HAS TO BE IDLE BEFORE ANY OF THIS, AND IT IS NOT IDLE BY THE
+    // TIME WE GET HERE.
+    //
+    // Everything freed below is memory the GPU may still be writing into: the
+    // pinned staging buffers are the destination of copies issued by
+    // beginEncodeAsync(), the encoder's scratch is being read by kernels queued
+    // on the async stream, and m_dBitstream is the source of a decode that a
+    // bake dispatched this frame. cuMemFreeHost() on a pinned buffer that a
+    // running copy names is an access violation INSIDE THE DRIVER at exit --
+    // no stack, nothing pointing at this function, and it only happens when
+    // there was work in flight, which at a normal shutdown there always is.
+    //
+    // The pager runs its own tick every frame now (SimulationEngine::
+    // tickDensityPaging), so "an encode is probably in flight" went from
+    // unlikely to normal. This is the shutdown crash that turning the pager on
+    // produced, and it is why the pager's destroy() has to drain rather than
+    // assume its caller did.
+    //
+    // cuCtxSynchronize rather than a per-stream wait: the work is spread over
+    // the main stream (forced flushes), the async stream (the tick) and
+    // whatever stream a bake used, and enumerating them here would be a list to
+    // get wrong. This is a teardown; the whole-context wait costs nothing that
+    // matters.
+    // =======================================================================
+    if (m_cuda && m_cuda->isAvailable()) {
+        // The in-flight encode first, so the arena is left consistent and any
+        // completed bytes actually reach the store rather than being abandoned
+        // with the buffers freed underneath them.
+        while (m_encode.stage != EncodeStage::Idle) {
+            cuStreamSynchronize(m_encode.stream ? m_encode.stream : m_cuda->getMainStream());
+            pollEncode();
+        }
+        CUDA_CHECK(cuCtxSynchronize());
+    }
+
     if (m_encode.event) { cuEventDestroy(m_encode.event); m_encode.event = nullptr; }
     m_encode = EncodeInFlight{};
 
@@ -154,7 +190,24 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
 
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
     bool evictedWasDiscarded = false;
-    AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro, &evictedWasDiscarded);
+
+    // ======================================================================
+    // ONLY THE EDIT PATH MAY TAKE A CHUNK THAT IS ON SCREEN.
+    //
+    // The working set lock (densityArena.h) exists so that a camera seeing more
+    // chunks than the arena holds degrades instead of thrashing: the bake and
+    // the streamer are told Full, defer, and the world draws with the geometry
+    // it already has. Both of them have a next tick to try again on.
+    //
+    // An edit does not. Refusing it means a chunk of a brush stroke is simply
+    // not applied, and per §0.1 the density IS the record -- so here the
+    // thrashing is the lesser harm, and it is bounded anyway: the chunk it
+    // takes is faulted straight back in on the next frame's readback.
+    // ======================================================================
+    const bool ignoreLock = (mode == ResidencyMode::Forced);
+
+    AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro,
+                                             &evictedWasDiscarded, ignoreLock);
 
     // ======================================================================
     // FORCED RESIDENCY: ENCODE, THEN EVICT. NEVER EVICT INSTEAD OF ENCODING.
@@ -180,7 +233,7 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     // ======================================================================
     if (acquired == AcquireStatus::Full && mode == ResidencyMode::Forced) {
         flushDirtyForSpace(stream);
-        acquired = m_arena.acquire(macroIdx, slot, evictedMacro, &evictedWasDiscarded);
+        acquired = m_arena.acquire(macroIdx, slot, evictedMacro, &evictedWasDiscarded, ignoreLock);
         if (acquired != AcquireStatus::Full) ++m_stats.forcedEvictions;
     }
 
@@ -354,6 +407,37 @@ bool DensityPager::pin(int32_t cx, int32_t cy, int32_t cz) {
 
 bool DensityPager::unpin(int32_t cx, int32_t cy, int32_t cz) {
     return inGrid(cx, cy, cz) && m_arena.unpin(macroIndex(cx, cy, cz));
+}
+
+void DensityPager::resetResidency() {
+    // The in-flight encode is abandoned rather than driven to completion: its
+    // source slot is about to be declared free and the chunk it names is about
+    // to stop existing, so finishing it would file bytes under an index nothing
+    // will ever ask for again. finishEncode(false) leaves the arena consistent,
+    // and reset() below discards the arena anyway.
+    if (m_encode.stage != EncodeStage::Idle) finishEncode(false);
+
+    m_arena.reset();
+    // m_slotPages is deliberately untouched -- see the header.
+}
+
+void DensityPager::notePageVisibility(const uint32_t* macroIds, uint32_t count) {
+    if (!macroIds) return;
+
+    const uint32_t gridCells = m_gridX * m_gridY * m_gridZ;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t macroIdx = macroIds[i];
+
+        // UINT32_MAX is the shader's "no chunk here" -- sky, or geometry outside
+        // the voxel grid. The bound test also covers a readback that arrived
+        // from a frame recorded against a DIFFERENT world, which is what a scene
+        // load looks like from here: the ring still holds two frames of the old
+        // grid's indices, and the biggest of them can name a cell this world
+        // does not have.
+        if (macroIdx >= gridCells) continue;
+
+        m_arena.noteVisible(macroIdx);
+    }
 }
 
 void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz, WriteSource source) {

@@ -132,20 +132,117 @@ struct GBufferOutput {
     float2 Velocity        : SV_Target4;
 };
 
-GBufferOutput PSMain(VSOutput input) {
+GBufferOutput ShadeVoxelSurface(VSOutput input) {
     GBufferOutput output;
 
     // Voxels are matte (roughness = 0.8) and non-metallic
-    output.AlbedoMetallic = float4(0.5f, 0.5f, 0.5f, 0.0f);// = float4(input.color, 0.0f); 
+    output.AlbedoMetallic = float4(0.5f, 0.5f, 0.5f, 0.0f);// = float4(input.color, 0.0f);
     output.NormalRoughness = float4(input.normal * 0.5f + 0.5f, 0.8f);
-    
+
     // No emissive, Ambient Occlusion = 1.0 (AO can be baked into color in the future)
-    output.EmissiveAO = float4(0.0f, 0.0f, 0.0f, 1.0f); 
-    
+    output.EmissiveAO = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
     output.WorldPos = float4(input.worldPos, 1.0f);
-    
+
     // IMPORTANT: CalculateVelocity from common.hlsli already inverts Y!
     output.Velocity = CalculateVelocity(input.currPos, input.prevPos);
 
     return output;
+}
+
+GBufferOutput PSMain(VSOutput input) {
+    return ShadeVoxelSurface(input);
+}
+
+// ============================================================================
+// PSMainMesh -- THE CACHED MARCHING CUBES SURFACE, WITH A DITHERED LOD FADE
+//
+// Same shading as PSMain and one extra job: cross-fading a chunk's two cached
+// cascades over the band boundary between them, so a chunk changing LOD does
+// not snap from one silhouette to another in a single frame.
+//
+// ── WHY A DITHER AND NOT AN ALPHA BLEND ─────────────────────────────────────
+//
+// These draws fill a G-BUFFER. Blending albedo, normal, world position and
+// velocity between two surfaces produces a fourth surface that is none of them:
+// a half-and-half world position resolves to a point in mid-air, and the
+// deferred pass lights it there. Screen-door transparency keeps every written
+// pixel a real sample of a real surface, which is the only property the
+// G-buffer actually needs, and TAA turns the pattern into a fade for free.
+//
+// ── THE COMPLEMENT IS THE WHOLE TRICK ───────────────────────────────────────
+//
+// The chunk is drawn twice, once per cascade, and the two draws are issued with
+// blendSide = FADE_OUT and FADE_IN. They compare the SAME Bayer threshold
+// against the SAME fade factor and keep opposite halves of it, so between them
+// every pixel is written exactly once. There is no coverage to reason about and
+// no parameter the two sides could disagree about -- either would be a hole.
+//
+// b0, via PushConstants, for the cached-mesh draws ONLY:
+//   vbIdx      -- blend side: 0 solid (never clips), 1 fading out, 2 fading in
+//   chunkId    -- asuint(boundary), the world distance the two cascades meet at
+//   materialId -- asuint(blendHalfWidth) in world units; 0 also means solid
+//   extraData  -- unused
+// ============================================================================
+
+/// Ordered 4x4 Bayer, normalised to [0, 1). The classic matrix rather than a
+/// hash: a hash gives static-looking noise that TAA smears into mush, whereas an
+/// ordered pattern is stable in SCREEN space, so a still camera produces a still
+/// pattern and a moving one gives TAA a signal it can actually average.
+float BayerDither4x4(uint2 pixel)
+{
+    static const float kBayer[16] = {
+         0.0f,  8.0f,  2.0f, 10.0f,
+        12.0f,  4.0f, 14.0f,  6.0f,
+         3.0f, 11.0f,  1.0f,  9.0f,
+        15.0f,  7.0f, 13.0f,  5.0f
+    };
+    const uint2 p = pixel & 3u;
+
+    // +0.5 so no cell ever reads exactly 0: at fade == 0 the FADE_IN side must
+    // discard EVERY pixel, and a threshold of exactly zero would keep one in
+    // sixteen of them -- a sparse layer of coarse geometry punched through the
+    // fine surface, which reads as sparkle rather than as a fade.
+    return (kBayer[p.y * 4u + p.x] + 0.5f) / 16.0f;
+}
+
+GBufferOutput PSMainMesh(VSOutput input)
+{
+    const uint  blendSide = vbIdx;
+    const float boundary  = asfloat(chunkId);
+    const float halfWidth = asfloat(materialId);
+
+    if (blendSide != 0u && halfWidth > 0.0f)
+    {
+        // VIEW DEPTH, not radial distance to the eye, and not per chunk.
+        //
+        // currPos is the clip-space position, so its w is the view-space z --
+        // already interpolated, needing no camera position (which lives in b3,
+        // a constant buffer this pass does not bind) and no per-chunk root
+        // constant (which is exactly what makes the cached mesh path one
+        // ExecuteIndirect instead of a CPU loop).
+        //
+        // It differs from the radial distance the CPU grouped chunks by: off to
+        // the sides of the screen it reads shorter, so the fade there begins a
+        // little later. That cannot open a hole, which is the only thing worth
+        // protecting here -- BOTH draws of a pair evaluate this same expression
+        // on the same pixel, so whatever value it takes they still keep
+        // complementary halves of it. The disagreement can only move a pair
+        // wholly to one side of the fade, never split it badly.
+        const float d = input.currPos.w;
+
+        // 0 at the near edge of the transition, 1 at the far edge. This is the
+        // fraction of pixels the COARSE cascade should own.
+        const float fade = saturate((d - (boundary - halfWidth)) / (2.0f * halfWidth));
+
+        const float threshold = BayerDither4x4((uint2) input.position.xy);
+
+        // FADE_OUT (1) keeps the pixels the coarse side gives up; FADE_IN (2)
+        // keeps the rest. Written as one comparison and its negation so the two
+        // cannot drift apart.
+        const bool keep = (blendSide == 1u) ? (threshold >= fade) : (threshold < fade);
+        if (!keep) discard;
+    }
+
+    return ShadeVoxelSurface(input);
 }

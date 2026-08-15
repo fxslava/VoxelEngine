@@ -41,6 +41,14 @@
  * 3. STALE BEATS EMPTY. An invalidated chunk keeps drawing its old geometry
  *    until the replacement is published. One frame of slightly wrong surface is
  *    not noticeable; one frame of hole is.
+ *
+ * ── ...AND RULE 4, WHICH IS ABOUT ORDER RATHER THAN CORRECTNESS ──────────────
+ *
+ * 4. COARSE BEFORE FINE, THEN NEAR BEFORE FAR. The queue is drained by LOD
+ *    DESCENDING first and by distance second, so every chunk in the world has
+ *    a LOD2 mesh before any chunk gets a LOD1 one. See selectScheduleOrder()
+ *    for why the compound key is the whole point and nearest-first alone is
+ *    not enough.
  */
 
 #pragma once
@@ -90,6 +98,23 @@ namespace compute::svo {
         uint64_t chunksSuperseded = 0; ///< Baked, then thrown away as stale. High is fine during a drag.
         uint64_t allocFailures   = 0;  ///< Pool full; the governor owes an eviction.
         uint64_t haloChunks      = 0;  ///< Chunks pulled in by rule 1 rather than edited directly.
+
+        /// (chunk, LOD) pairs still owed a bake. `dirtyChunks` counts CHUNKS, so
+        /// a chunk owing all three LODs is one there and three here. The two
+        /// together are what says whether the backlog is wide (many chunks) or
+        /// deep (few chunks, every LOD), which decide different things.
+        uint32_t dirtyLodPairs   = 0;
+
+        /// The LOD the scheduler is currently draining, or SVO_MAX_LODS when
+        /// there is nothing queued. Coarse-first means this counts DOWN over a
+        /// session: 2 while the low-res world is built, then 1, then 0. Watching
+        /// it stick at 2 is what "the coarse pass cannot finish" looks like.
+        uint32_t schedulingLod   = 0;
+
+        /// Chunk-LOD pairs published this session by the coarse-first pass at
+        /// each LOD. Purely diagnostic, and the cheapest answer to "did the
+        /// baseline actually get built or is the world just close to the camera".
+        uint64_t bakedAtLod[SVO_MAX_LODS] = {0};
     };
 
     class VoxelBakePipeline {
@@ -132,8 +157,57 @@ namespace compute::svo {
          * fit in the arena; initialize() warns when it does not, because the
          * symptom otherwise is jobs that quietly never schedule.
          */
+        /**
+         * @brief Where the camera is, so the backlog is drained nearest first.
+         *
+         * ══ WHY THE ORDER MATTERS MORE THAN THE RATE ═══════════════════════
+         *
+         * The dirty set is an unordered_set, and the scheduler used to take
+         * `*m_dirty.begin()` -- which is HASH ORDER, i.e. arbitrary. That was
+         * harmless while the backlog was a few hundred chunks from one edit and
+         * drained inside a second. It stops being harmless the moment the
+         * backlog outruns the bake: a world streaming in produces tens of
+         * thousands of dirty chunks against a throughput of maxJobsInFlight *
+         * maxChunksPerJob per tick, and in hash order the chunk under the
+         * camera is no likelier to be baked than one a kilometre behind it.
+         *
+         * What the user sees is the near geometry appearing in speckles over
+         * many seconds while distant chunks nobody is looking at are meshed at
+         * full detail. The throughput is fine; the order is what is wrong.
+         *
+         * Nearest-first fixes that and is also self-limiting in the right
+         * direction: the near shell seals first, and the chunks behind it stop
+         * mattering as fast because they are occluded. Set once per frame from
+         * the same eye position the extraction and the streamer use, so all
+         * three agree about where the viewer is.
+         *
+         * Unset -- the default -- leaves the old arbitrary order rather than
+         * silently sorting against the origin, which for a world centred
+         * anywhere else would be worse than not sorting at all.
+         */
+        void setViewerPosition(float x, float y, float z) {
+            m_viewerX = x; m_viewerY = y; m_viewerZ = z;
+            m_hasViewer = true;
+        }
+
+        /// ⚠️ THE PAGER MUST OUTLIVE THIS OBJECT. destroy() drains its in-flight
+        /// jobs, and finishing a job releases the residency pins it took --
+        /// through the pager. Destroying the pager first therefore unpins
+        /// against freed memory; see the ordering note in
+        /// SimulationEngine::destroy(), which is where that was found.
         void setDensityPager(DensityPager* pager) { m_pager = pager; }
         DensityPager* densityPager() const { return m_pager; }
+
+        /// True if an acquire was refused since this was last called, and CLEARS
+        /// the flag. Consume-on-read because it is a one-shot signal to whoever
+        /// drives the pager's tick: pressure skips the encode debounce, which is
+        /// the difference between recovering in one tick and stalling until the
+        /// debounce happens to expire. See the note where the tick used to live.
+        bool consumeArenaWasFull() {
+            const bool was = m_arenaWasFull;
+            m_arenaWasFull = false;
+            return was;
+        }
 
         /**
          * @brief Marks an edit's footprint for re-meshing, halo included.
@@ -149,6 +223,31 @@ namespace compute::svo {
 
         /// Everything currently cached, for a world wipe or a grid change.
         void invalidateAll();
+
+        /// True when @p macroIdx still owes a bake at any LOD.
+        ///
+        /// For a caller deciding whether to ANNOUNCE a chunk, not for one
+        /// deciding whether to draw it. invalidate() bumps the generation and so
+        /// supersedes work already in flight (rule 2) -- which is right for an
+        /// edit and wrong for "this chunk was faulted back into an arena slot",
+        /// where the density is identical and the bake underway is still valid.
+        /// See VoxelRenderManager::primeCacheFromNewDensity().
+        bool isChunkQueued(uint32_t macroIdx) const {
+            const auto it = m_dirty.find(macroIdx);
+            return it != m_dirty.end() && it->second != 0;
+        }
+
+        /// True when some job in flight is carrying @p macroIdx. Same caller and
+        /// the same reason, one stage later: a chunk between dispatch and
+        /// publication is out of the dirty map and still not owed announcing.
+        bool isChunkInFlight(uint32_t macroIdx) const {
+            for (const BakeJob& job : m_jobs) {
+                for (const JobChunk& chunk : job.chunks) {
+                    if (chunk.macroIdx == macroIdx) return true;
+                }
+            }
+            return false;
+        }
 
         /**
          * @brief One tick. Poll completions, publish what is ready, dispatch new
@@ -195,6 +294,17 @@ namespace compute::svo {
             uint64_t id = 0;
             Stage    stage = Stage::Estimating;
             std::vector<JobChunk> chunks;
+
+            /// The LODs this job measures, meshes and publishes. Under the
+            /// coarse-first scheduler this is a SINGLE BIT and every chunk in
+            /// the job shares it -- a job is one pass of one cascade over a
+            /// handful of chunks, not a chunk's whole LOD pyramid.
+            ///
+            /// It is a mask rather than an index so that everything downstream
+            /// keeps the `for (lod) if (mask & bit)` shape it already had, and
+            /// so a future scheduler that wants to fuse two LODs into one job
+            /// costs nothing here.
+            uint8_t lodMask = 0;
 
             CUevent evtStage = nullptr;  ///< Completion of whatever the current stage issued.
 
@@ -287,6 +397,60 @@ namespace compute::svo {
         /// its encodes without waiting for the debounce.
         bool m_arenaWasFull = false;
 
+        /// The eye, for the nearest-first drain. See setViewerPosition().
+        float m_viewerX = 0.0f, m_viewerY = 0.0f, m_viewerZ = 0.0f;
+        bool  m_hasViewer = false;
+
+        /// One entry of the tick's selection: which chunk, and at which LOD.
+        struct ScheduleEntry {
+            uint32_t macroIdx = 0;
+            uint32_t lod      = 0;
+            float    distSq   = 0.0f;
+        };
+
+        /// This tick's selection out of m_dirty, coarsest LOD first and nearest
+        /// first within a LOD. A member so the per-tick selection does not
+        /// allocate; it holds at most maxJobsInFlight * maxChunksPerJob entries
+        /// however large the backlog.
+        std::vector<ScheduleEntry> m_scheduleOrder;
+
+        /// Fills m_scheduleOrder with the @p count best (chunk, LOD) pairs owed
+        /// a bake, by the compound key of rule 4. Without a viewer position the
+        /// LOD half of the key still applies and the distance half degenerates
+        /// to the set's own order.
+        void selectScheduleOrder(uint32_t count);
+
+        /// The coarsest LOD @p owedMask still owes, or SVO_MAX_LODS if nothing.
+        /// SVO_LOD_DIM runs 32/16/8, so a HIGHER index is a COARSER cascade and
+        /// "coarsest first" is "highest set bit first".
+        ///
+        /// ⚠️ THIS, NOT THE COMPARATOR, IS WHAT MAKES THE DRAIN COARSE-FIRST.
+        /// Offering only the coarsest owed cascade of each chunk is what stops
+        /// one chunk filling a tick's whole selection with its own pyramid; the
+        /// comparator's LOD term then only breaks ties between chunks at
+        /// different stages. Inverting this alone turns the world back into the
+        /// five-chunks-of-sixty-four state StarvedMeshPoolTest measures --
+        /// inverting the comparator alone changes nothing, which is how the
+        /// first version of that test was found to be vacuous.
+        static uint32_t coarsestOwed(uint8_t owedMask) {
+            for (uint32_t lod = SVO_MAX_LODS; lod-- > 0; ) {
+                if (owedMask & (1u << lod)) return lod;
+            }
+            return SVO_MAX_LODS;
+        }
+
+        /// Puts @p lod back in the owed mask of @p macroIdx. For every path that
+        /// takes a bit out of m_dirty and then cannot spend it.
+        void requeue(uint32_t macroIdx, uint32_t lod) {
+            m_dirty[macroIdx] |= static_cast<uint8_t>(1u << lod);
+        }
+
+        // ⚠️ dirtyLodPairs and schedulingLod are counted by selectScheduleOrder()
+        // and nowhere else, because it is the one function that already walks
+        // the whole backlog. Counting them in invalidate() instead would make
+        // the prime scan -- which invalidates chunk by chunk -- quadratic in the
+        // size of the dirty set, on a path that already runs every frame.
+
         /// The pipeline's own mesher. NOT the render manager's: MeshBuilder holds
         /// one set of count/scan scratch buffers, and two callers on two streams
         /// would interleave inside them.
@@ -306,9 +470,22 @@ namespace compute::svo {
         /// only if the value it captured still matches. This is rule 2.
         std::unordered_map<uint32_t, uint64_t> m_generation;
 
-        /// Dirty set. A set, not a queue: re-dirtying a chunk that is already
-        /// waiting must not enqueue it twice.
-        std::unordered_set<uint32_t> m_dirty;
+        /// ══ THE BACKLOG: macroIdx -> THE LODS IT STILL OWES ══════════════════
+        ///
+        /// A map, not a set, and that is rule 4's data structure. The unit of
+        /// work used to be a chunk; it is now a (chunk, LOD) pair, because "bake
+        /// every chunk's LOD2 before any chunk's LOD1" is not expressible over a
+        /// queue whose entries are chunks -- a chunk entry commits to all three
+        /// cascades at once, and the coarse pass would then cost the same as the
+        /// fine one and finish no sooner.
+        ///
+        /// Still a map rather than a queue for rule 2's reason unchanged:
+        /// re-dirtying a chunk that is already waiting ORs its bits rather than
+        /// enqueueing it twice.
+        ///
+        /// An entry is erased when its mask reaches zero, so `size()` remains
+        /// "chunks owed a bake" exactly as it did.
+        std::unordered_map<uint32_t, uint8_t> m_dirty;
 
         std::deque<BakeJob> m_jobs;
         std::vector<JobSlot> m_slots;

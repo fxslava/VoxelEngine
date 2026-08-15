@@ -189,7 +189,24 @@ namespace editor {
             return false;
         }
 
-        if (!simEngine.initializeSvo(makeWorldConfig())) {
+        // ==================================================================
+        // THE PAGE POOL IS SIZED HERE, AND IT CANNOT BE RESIZED LATER.
+        //
+        // Non-zero turns density paging on and makes the pool `slotCount` pages
+        // instead of 32,768 -- see SimulationEngine::initializeSvo(). Zero keeps
+        // every byte of the pre-shift-15 behaviour, which is what
+        // densityPagingEnabled == false selects.
+        //
+        // Read from engineConfig rather than fixed, because this is a HARDWARE
+        // policy in exactly the sense engineConfig.h's header describes: how
+        // much of THIS card the density arena may occupy.
+        // ==================================================================
+        const uint32_t arenaSlots = engineConfig.voxelMemory.densityPagingEnabled
+                                  ? engineConfig.voxelMemory.densityArenaSlots
+                                  : 0u;
+
+        if (!simEngine.initializeSvo(makeWorldConfig(), /*maxPages*/ 32768,
+                                     /*maxChunks*/ 256 * 256 * 128, arenaSlots)) {
             LOG_ERROR("[Editor] SVO storage failed to initialise; voxel editing is disabled.");
             simEngine.destroy();
             cuda.destroy();
@@ -572,6 +589,29 @@ namespace editor {
             return;
         }
 
+        // ==================================================================
+        // AND THE PAGER'S STORE, OVER THE TIER THAT HAS JUST COME UP.
+        //
+        // This is what makes turning the pager on a RECLAIM rather than a
+        // trade. Behind IBitstreamStore the pager's default is
+        // HostBitstreamStore -- one std::vector per chunk on an unbounded heap
+        // -- so without this every chunk evicted from VRAM lands in host RAM
+        // that nothing bounds, counts or writes to disk. Design.md 3.1 calls
+        // that a non-starter at world scale and it is right.
+        //
+        // Attached AFTER the tiers are up and detached BEFORE they go down (see
+        // shutdownWaterfall), because the pager holds this by raw pointer.
+        if (packetBitstreams.initialize(&packetRam, space)) {
+            if (simEngine.setDensityBitstreamStore(&packetBitstreams)) {
+                LOG_INFO("[Editor] Density bitstreams now stage through the packet hierarchy.");
+            } else {
+                packetBitstreams.shutdown();
+            }
+        } else {
+            LOG_WARN("[Editor] The density bitstream store could not be built; sculpted density "
+                     "will stay in unbounded host RAM for this session.");
+        }
+
         waterfallReady = true;
         warnedWaterfallUnavailable = false;
 
@@ -585,6 +625,12 @@ namespace editor {
 
     void EditorVoxelWorld::shutdownWaterfall() {
         if (waterfallReady) {
+            // BEFORE the packet flush, because it is what produces the packets
+            // to flush. Anything the user sculpted since the last debounce is
+            // still only in an arena slot; with the bitstream as the save format
+            // that is unsaved work, and the arena is about to lose its store.
+            simEngine.flushDensityToStore();
+
             // Dirty packets are user data. A grid change invalidates the
             // COORDINATES they are filed under, so this has to happen before
             // the space is rebuilt -- afterwards there is nothing to write them
@@ -592,6 +638,16 @@ namespace editor {
             const uint32_t written = waterfall.flush();
             if (written) LOG_INFO("[Editor] Flushed {} dirty packet(s) to disk.", written);
         }
+
+        // THE PAGER'S POINTER FIRST, BEFORE ANYTHING IT POINTS INTO. The store
+        // is a raw pointer inside DensityPager and the packets it pins live in
+        // packetRam, which is shut down four lines below. Detaching first means
+        // the pager falls back to its owned host store -- which is empty, so a
+        // chunk encoded before this and asked for after comes back "never
+        // authored". That is why flushDensityToStore() runs above: whatever was
+        // sculpted is written through to disk before the store is taken away.
+        simEngine.setDensityBitstreamStore(nullptr);
+        packetBitstreams.shutdown();
 
         // Unconditionally, and in this order. Each step is safe on something
         // that was never brought up, which is what lets the failure paths in
@@ -772,6 +828,13 @@ namespace editor {
             waterfall.update(compute::streaming::Float3{ eye.x, eye.y, eye.z });
         }
 
+        // ...and one density-paging tick. Polls the encode in flight, advances
+        // the debounce and the arena's eviction clock, and starts the next
+        // encode. UNCONDITIONAL: it used to hang off the geometry cache's update
+        // and therefore off a diagnostic toggle, which silently decided whether
+        // sculpted density was ever encoded at all. Never blocks.
+        simEngine.tickDensityPaging();
+
         CUstream mainStream    = cuda.getMainStream();
         CUstream extractStream = cuda.getAsyncStream();
 
@@ -792,6 +855,15 @@ namespace editor {
         // signalled for the frame being recorded, `waitValue` what DX12 has
         // already reported done. Passing the frame counter instead would be a
         // second clock that nothing keeps in step with the first.
+        // The same eye the streamer and the extraction below use, so all three
+        // agree about where the viewer is. It decides the ORDER the bake drains
+        // its backlog in, which with a backlog larger than a tick's throughput
+        // is what decides whether the geometry in front of the camera appears
+        // before the geometry behind it -- see setViewerPosition().
+        if (compute::svo::VoxelBakePipeline* bake = renderManager->bakePipeline()) {
+            bake->setViewerPosition(eye.x, eye.y, eye.z);
+        }
+
         renderManager->updateGeometryCache(signalValue, waitValue);
 
         renderManager->extractRenderData(camera, extractStream);

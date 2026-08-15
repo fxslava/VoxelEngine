@@ -94,12 +94,56 @@ namespace compute::render {
         uint64_t generation = 0;
         memory::MeshBlockAlloc lod[svo::SVO_MAX_LODS];
         memory::MeshBlockAlloc shell[svo::SVO_MAX_LODS];
+
+        /// ══ WHICH LODS THIS PUBLICATION SPEAKS FOR ═══════════════════════════
+        ///
+        /// A bake job used to be "a chunk", producing all three LODs together,
+        /// and publish() could therefore replace the record wholesale. Since the
+        /// coarse-first scheduler (voxelBakePipeline.h) a job is "a chunk AT ONE
+        /// LOD", so a publication carries one bit and must leave the other two
+        /// LODs' blocks exactly where they are.
+        ///
+        /// ⚠️ WITHOUT THE MASK THE SCHEDULER IS WORSE THAN USELESS. The LOD1
+        /// pass would land on a record holding a LOD2 block, blank it, and the
+        /// coarse world the LOD2 pass had just finished building would be
+        /// dismantled chunk by chunk as the finer passes swept over it -- the
+        /// exact holes the ordering exists to close, arriving in a different
+        /// order.
+        ///
+        /// Defaults to every LOD, which is what a whole-chunk publication means
+        /// and is what the tests that build one by hand expect.
+        uint8_t lodMask = (1u << svo::SVO_MAX_LODS) - 1u;
     };
 
     /// One `DrawInstanced` worth of work, resolved from a record.
     struct MeshDrawItem {
         uint32_t vertexCount = 0;
         uint32_t firstVertex = 0;
+    };
+
+    /// How one LOD's command buffer is divided, and the two band edges the
+    /// dither fades across. Everything the draw pass needs in order to issue the
+    /// three groups; see VoxelMeshCache::drawSolidCount() for what they are.
+    ///
+    /// The distances are in WORLD UNITS, converted once by whoever owns the
+    /// world scale -- the cache thinks in LOD0 voxels and the shader thinks in
+    /// view depth, and putting the multiply anywhere else means two places that
+    /// have to agree about it.
+    struct MeshLodBlend {
+        uint32_t solidCount   = 0;
+        uint32_t fadeOutCount = 0;
+        uint32_t fadeInCount  = 0;
+
+        /// Where this LOD hands over to the next coarser one. Used by the
+        /// FADING OUT group, which is this LOD losing pixels across it.
+        float fadeOutBoundary = 0.0f;
+
+        /// Where the next FINER LOD hands over to this one -- the same number,
+        /// read from the other side. Used by the FADING IN group.
+        float fadeInBoundary = 0.0f;
+
+        /// Half-width of the fade zone. Zero means no group ever clips.
+        float halfWidth = 0.0f;
     };
 
     /// The Cubes equivalent: 36 vertices per instance, `instanceCount` cubes,
@@ -234,10 +278,65 @@ namespace compute::render {
         /// LOD by its own blocks: a chunk can legitimately have a LOD0 mesh and
         /// only a LOD1 shell, and forcing them onto one choice would make the
         /// coarsening fallback of whichever lost the tie-break disappear.
+        ///
+        /// @param blendVoxels HALF-WIDTH of the LOD cross-fade zone, in LOD0
+        ///        voxels. Zero -- the default -- is a hard switch at the band
+        ///        edge and every chunk appears in exactly one list, which is
+        ///        what this did before dithering existed.
+        ///
+        ///        ══ WHAT A NON-ZERO VALUE COSTS AND BUYS ═══════════════════
+        ///
+        ///        A chunk within @p blendVoxels of the boundary between its band
+        ///        and the next COARSER one is listed at BOTH, so it is drawn
+        ///        twice and the pixel shader dithers between them (see
+        ///        PSMainMesh in voxel_shell.hlsl). The two draws clip on
+        ///        complementary halves of the same Bayer threshold, so together
+        ///        they cover every pixel exactly once.
+        ///
+        ///        ⚠️ THE PAIRING IS ONLY COMPLETE IF BOTH BLOCKS EXIST. A chunk
+        ///        whose coarse block was never baked or has been dropped by the
+        ///        governor is emitted ONCE, unfaded, because a fade against
+        ///        nothing is a chunk that thins out into a hole as the camera
+        ///        pulls back -- strictly worse than the pop it is hiding.
         void buildDrawLists(float camVoxX, float camVoxY, float camVoxZ,
-                            const float* lodMinDist, const float* lodMaxDist);
+                            const float* lodMinDist, const float* lodMaxDist,
+                            float blendVoxels = 0.0f);
 
+        // ══ THE THREE GROUPS INSIDE ONE LOD'S MESH DRAW LIST ═══════════════════
+        //
+        // A LOD's list is ordered [SOLID | FADING OUT | FADING IN] and the two
+        // counts below say where the seams are. The draw pass issues one
+        // ExecuteIndirect per group over the same command buffer at three
+        // offsets, with the push constants that tell PSMainMesh which side of
+        // the dither it is on -- or that it is on neither and must not clip.
+        //
+        // ⚠️ WHY THE GROUPING AND NOT A DISTANCE TEST IN THE SHADER. The obvious
+        // design derives the fade from the pixel's own distance and the band
+        // table, needing no grouping at all. It is wrong, and the way it is
+        // wrong is a hole: buildDrawLists() deliberately breaks the distance-to-
+        // LOD mapping whenever a chunk's block for the band it is in was never
+        // baked or has been dropped (see the coarsening fallback below). Such a
+        // chunk is drawn at a LOD its distance does not imply, a
+        // distance-derived fade clips it to nothing, and it disappears --
+        // precisely the case the fallback exists to rescue.
+        //
+        // Grouping states the fade as what it actually is: a property of a PAIR
+        // of draws that were emitted together, not of a distance.
         const std::vector<MeshDrawItem>& drawList(uint32_t lod) const { return m_drawLists[lod]; }
+
+        /// Items at the head of drawList(@p lod) that are drawn unclipped.
+        uint32_t drawSolidCount(uint32_t lod) const { return m_drawSolid[lod]; }
+
+        /// Items after those that are the FINE half of a cross-fade: this LOD is
+        /// what the chunk is leaving, so it thins out as the camera pulls back.
+        uint32_t drawFadeOutCount(uint32_t lod) const { return m_drawFadeOut[lod]; }
+
+        /// ...and the rest are the COARSE half, thickening in on exactly the
+        /// pixels the fine half gave up.
+        uint32_t drawFadeInCount(uint32_t lod) const {
+            return static_cast<uint32_t>(m_drawLists[lod].size()) - m_drawSolid[lod] - m_drawFadeOut[lod];
+        }
+
         uint32_t drawnVertices(uint32_t lod) const { return m_drawnVertices[lod]; }
 
         const std::vector<ShellDrawItem>& shellDrawList(uint32_t lod) const { return m_shellDrawLists[lod]; }
@@ -336,6 +435,15 @@ namespace compute::render {
 
         std::vector<MeshDrawItem> m_drawLists[svo::SVO_MAX_LODS];
         uint32_t m_drawnVertices[svo::SVO_MAX_LODS] = {0};
+
+        /// Group boundaries inside m_drawLists -- see drawSolidCount().
+        uint32_t m_drawSolid[svo::SVO_MAX_LODS]   = {0};
+        uint32_t m_drawFadeOut[svo::SVO_MAX_LODS] = {0};
+
+        /// Scratch for the two fading groups while the solid one is being filled
+        /// in place. Members so a frame's list build does not allocate.
+        std::vector<MeshDrawItem> m_fadeOut[svo::SVO_MAX_LODS];
+        std::vector<MeshDrawItem> m_fadeIn[svo::SVO_MAX_LODS];
 
         std::vector<ShellDrawItem> m_shellDrawLists[svo::SVO_MAX_LODS];
         uint32_t m_drawnInstances[svo::SVO_MAX_LODS] = {0};

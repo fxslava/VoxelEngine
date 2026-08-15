@@ -340,6 +340,16 @@ add_test(NAME ExclusiveCache COMMAND CudaAlgoTests --gtest_filter=MeshOnlyCache*
 # the bake path and the arena, which is where a compressed positive neighbour
 # would silently close the surface off along a chunk face.
 add_test(NAME VoxelBakePaged COMMAND CudaAlgoTests --gtest_filter=VoxelBakePagedTest*)
+# Needs CUDA and D3D12: the same pipeline against a MESH POOL that cannot hold
+# the world at LOD0. The coarse-first scheduler's reason for existing -- the old
+# chunk-at-a-time drain spent the whole pool on the near chunks at full detail
+# and left everything behind them with no geometry at all.
+add_test(NAME StarvedMeshPool COMMAND CudaAlgoTests --gtest_filter=StarvedMeshPoolTest*)
+# Needs CUDA and D3D12: the +1 voxel Marching Cubes overlap at a chunk border.
+# There is no padding buffer and there cannot be one -- 32768 bytes per chunk is
+# the codec's, the arena's and the packet's shared constant -- so the overlap is
+# a cross-chunk READ, and this is what says it happens.
+add_test(NAME ChunkBoundaryPadding COMMAND CudaAlgoTests --gtest_filter=ChunkBoundaryPaddingTest*)
 # Needs CUDA. Not a pass/fail on the engine so much as the measurement the mesh
 # cache's size-class table is derived from; it prints the distribution and fails
 # only if the table can no longer serve it.

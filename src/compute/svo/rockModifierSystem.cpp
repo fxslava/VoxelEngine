@@ -339,14 +339,18 @@ bool RockModifierSystem::ensureCapacity(uint32_t count) {
     return true;
 }
 
-bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
-                                     std::vector<RockChunkParams>& outParams,
-                                     std::vector<ChunkRef>& outKept,
-                                     CUstream stream) {
+size_t RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks, size_t first,
+                                       std::vector<RockChunkParams>& outParams,
+                                       std::vector<ChunkRef>& outKept,
+                                       bool& outAllocatedPages,
+                                       CUstream stream) {
+    const size_t remaining = first < chunks.size() ? chunks.size() - first : 0;
+
     outParams.clear();
-    outParams.reserve(chunks.size());
+    outParams.reserve(remaining);
     outKept.clear();
-    outKept.reserve(chunks.size());
+    outKept.reserve(remaining);
+    outAllocatedPages = false;
 
     uint32_t allocated = 0;
     uint32_t failed    = 0;
@@ -366,19 +370,37 @@ bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
     // written and the arena told about it.
     // ======================================================================
     if (m_pager) {
-        for (const ChunkRef& ref : chunks) {
+        size_t consumed = 0;
+
+        for (size_t i = first; i < chunks.size(); ++i) {
+            const ChunkRef& ref = chunks[i];
+
             uint32_t pageIndex = UINT32_MAX;
             const ResidencyStatus st = m_pager->makeResident(
                 ref.cx, ref.cy, ref.cz, pageIndex, stream, DensityPager::ResidencyMode::Forced);
 
-            if (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid) {
-                // Forced residency only fails when every slot is pinned, which
-                // means somebody upstream is holding more pins than the arena
-                // has slots. Dropping the chunk is still the only safe response,
-                // but it is a bug rather than pressure and says so.
-                LOG_ERROR("[RockModifier] chunk ({},{},{}) could not be made resident even with "
-                          "forced eviction ({}). Its edit is being dropped.",
-                          ref.cx, ref.cy, ref.cz, toString(st));
+            // ==============================================================
+            // ARENA FULL IS WHERE THIS PASS ENDS -- IT IS NOT WHERE A CHUNK
+            // IS LOST.
+            //
+            // Reaching it means every slot is pinned, and the pins are this
+            // edit's own: forced residency has already encoded or discarded
+            // everything that was not pinned. So the answer is not to drop
+            // the chunk but to stop, let the caller write and unpin what has
+            // been gathered, and ask again -- at which point the slots this
+            // pass is holding become the ones the next pass takes.
+            //
+            // Note the asymmetry with Invalid below. A chunk outside the grid
+            // will still be outside the grid on the next pass, so consuming
+            // it is the only way the loop terminates.
+            // ==============================================================
+            if (st == ResidencyStatus::ArenaFull) break;
+
+            ++consumed;
+
+            if (st == ResidencyStatus::Invalid) {
+                LOG_ERROR("[RockModifier] chunk ({},{},{}) is outside the world grid; "
+                          "its edit is being dropped.", ref.cx, ref.cy, ref.cz);
                 ++failed;
                 continue;
             }
@@ -402,13 +424,23 @@ bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
         }
 
         if (failed > 0) {
-            LOG_WARN("[RockModifier] {} of {} chunks could not be materialised through the pager",
-                     failed, static_cast<uint32_t>(chunks.size()));
+            LOG_WARN("[RockModifier] {} of {} chunks were outside the grid and skipped",
+                     failed, static_cast<uint32_t>(remaining));
         }
-        return allocated > 0;
+
+        // NO FENCE UNDER THE PAGER, and this is a correctness-neutral saving
+        // rather than an oversight. fenceAgainstPageClears() exists because
+        // allocPage() zeroes its pages on the CUDA manager's ASYNC stream while
+        // the edit runs on the main one, and nothing orders the two. The pager
+        // issues its zeroing memset on the edit's OWN stream, immediately ahead
+        // of the decode or regeneration that fills the page -- so the ordering
+        // is already there and the cuStreamSynchronize would be a stall on the
+        // edit path in exchange for nothing.
+        return consumed;
     }
 
-    for (const ChunkRef& ref : chunks) {
+    for (size_t i = first; i < chunks.size(); ++i) {
+        const ChunkRef& ref = chunks[i];
         // getPage() only knows about real pages. EMPTY / SOLID / FALLBACK are
         // written straight into the page table by the voxeliser and never enter
         // the page map, so they land here as "missing" -- which is exactly
@@ -441,13 +473,17 @@ bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
     if (failed > 0) {
         LOG_WARN("[RockModifier] {} of {} chunks could not be materialised and were skipped "
                  "(page pool exhausted or outside the grid)",
-                 failed, static_cast<uint32_t>(chunks.size()));
+                 failed, static_cast<uint32_t>(remaining));
     }
     if (allocated > 0) {
         LOG_INFO("[RockModifier] materialised {} new pages", allocated);
     }
 
-    return allocated > 0;
+    // The detached path has no back-pressure to express: allocPage() either
+    // succeeds or the chunk is genuinely unservable, and either way the entry is
+    // done with. So one pass always consumes the whole remainder.
+    outAllocatedPages = allocated > 0;
+    return remaining;
 }
 
 void RockModifierSystem::fenceAgainstPageClears(bool pagesAllocated) {
@@ -917,17 +953,24 @@ bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) 
     return true;
 }
 
-bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream) {
-    m_lastChunkCount = 0;
+bool RockModifierSystem::applyEditBatch(const std::vector<ChunkRef>& affected, size_t first,
+                                        size_t& outConsumed, CUstream stream) {
+    outConsumed = 0;
 
     // ======================================================================
-    // THE PINS THIS EDIT TAKES, RELEASED ON EVERY PATH OUT OF THIS FUNCTION.
+    // THE PINS THIS PASS TAKES, RELEASED ON EVERY PATH OUT OF THIS FUNCTION.
     //
     // Four of the returns below are failure paths, and a pin leaked on any of
     // them strands an arena slot for the rest of the session -- the symptom
     // being edits that stop working some minutes later, nowhere near the bug.
     // A scope guard rather than four copies of the cleanup, because the fifth
     // early return somebody adds later would not get one.
+    //
+    // ⚠️ IT IS PER PASS, NOT PER EDIT, AND THAT IS THE WHOLE MECHANISM. An edit
+    // bigger than the arena works only because this pass's chunks stop being
+    // pinned before the next pass asks for slots. Hoisting this guard back up
+    // into rebuildAndRestamp() -- which is where it used to live, and where it
+    // reads more naturally -- silently restores the drop it was moved to fix.
     //
     // markWritten is NOT part of this. Releasing a pin says "I have stopped
     // reading"; markWritten says "what is in there is new and unencoded", and
@@ -938,10 +981,16 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
         ~PinScope() { self->releasePins(); }
     } pinScope{ this };
 
-    // --- 1. Give every affected chunk real memory --------------------------
-    const bool allocatedPages = materialise(affected, m_chunkParams, m_chunkRefs, stream);
+    // --- 1. Give as many affected chunks as will fit real memory -----------
+    bool allocatedPages = false;
+    outConsumed = materialise(affected, first, m_chunkParams, m_chunkRefs, allocatedPages, stream);
     const uint32_t chunkCount = static_cast<uint32_t>(m_chunkParams.size());
-    if (chunkCount == 0) return false;
+
+    // No work in this pass is not a failure. It happens when everything the
+    // pass consumed was outside the grid, and the right response is to let the
+    // caller move on to the rest of the list rather than abandon the edit.
+    // FALSE FROM HERE MEANS ABORT, and the caller treats it that way.
+    if (chunkCount == 0) return true;
 
     if (!ensureCapacity(chunkCount)) return false;
 
@@ -1012,10 +1061,71 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
         }
     }
 
-    // --- 5. Give back the chunks this edit emptied -------------------------
-    releaseEmptiedChunks(affected, stream);
+    m_lastChunkCount += chunkCount;
+    return true;
+}
 
-    m_lastChunkCount = chunkCount;
+bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream) {
+    m_lastChunkCount = 0;
+    if (affected.empty()) return false;
+
+    // ======================================================================
+    // AS MANY PASSES AS THE ARENA MAKES NECESSARY, AND EXACTLY ONE WITHOUT IT.
+    //
+    // The detached path always consumes the whole list in one go, so this loop
+    // runs once and costs a comparison. Under the pager it runs
+    // ceil(footprint / free slots) times -- see applyEditBatch() for why the
+    // decomposition is sound, and for what would make it stop being sound.
+    // ======================================================================
+    size_t first = 0;
+
+    while (first < affected.size()) {
+        size_t consumed = 0;
+
+        // False means ABORT -- a base-field restore that could not run, or a
+        // chunk list that would not fit on the device. Carrying on past either
+        // is what produces a half-applied edit, which every path here treats as
+        // worse than a failed one. A pass that merely had nothing to do returns
+        // true with a non-zero `consumed`.
+        if (!applyEditBatch(affected, first, consumed, stream)) {
+            LOG_ERROR("[RockModifier] aborting the edit after {} of {} chunks; see the failure "
+                      "above. The remainder is deliberately not applied.",
+                      static_cast<uint32_t>(first), static_cast<uint32_t>(affected.size()));
+            break;
+        }
+
+        if (consumed == 0) {
+            // No progress is possible and never will be on a later attempt:
+            // forced residency has already encoded or discarded everything it
+            // was allowed to, and this pass holds no pins of its own yet. So
+            // every slot is pinned by somebody ELSE -- a bake job's residency
+            // set, typically -- which means the arena is smaller than the
+            // pipeline's working set rather than smaller than this brush.
+            //
+            // Reported as a configuration fault rather than an edit failure,
+            // because that is what it is and because the fix is a number in
+            // engineConfig.json rather than anything the user did.
+            LOG_ERROR("[RockModifier] the edit stalled with {} of {} chunks unwritten: every "
+                      "arena slot is pinned by something outside this edit. Raise the arena's "
+                      "slotCount above the bake's residency set.",
+                      static_cast<uint32_t>(affected.size() - first),
+                      static_cast<uint32_t>(affected.size()));
+            break;
+        }
+
+        first += consumed;
+    }
+
+    // Nothing was written anywhere: no chunk of this edit was inside the grid,
+    // or the very first pass aborted. Same answer the single-pass version gave.
+    if (m_lastChunkCount == 0) return false;
+
+    // --- 5. Give back the chunks this edit emptied -------------------------
+    //
+    // Once, over the whole set, and not per pass: it asks which chunks no
+    // placement covers, which is a question about the finished edit rather than
+    // about whichever slice of it happened to fit in the arena.
+    releaseEmptiedChunks(affected, stream);
 
     // --- 6. Tell whoever caches geometry that this density moved -----------
     //

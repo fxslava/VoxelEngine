@@ -597,3 +597,227 @@ TEST_F(DensityArenaTest, ARecycledSlotDoesNotInheritTheEditedTag) {
         << "the newcomer inherited the previous occupant's edited tag, so it would be encoded "
            "and saved for density it never had";
 }
+
+// ===========================================================================
+// EVICTION BY HEAT, AND THE THREE THINGS IT MUST NOT BECOME
+//
+// The victim search ranks by lastSeenTick, which the screen-space PageID
+// readback refreshes for whatever put a pixel on screen. Four claims, and the
+// last two are the ones a plausible implementation gets wrong:
+//
+//   1. the coldest resident chunk is the one taken;
+//   2. visibility keeps a chunk, however long it has been resident;
+//   3. going cold does NOT cause an eviction -- capacity does;
+//   4. with no visibility signal at all, victims still ROTATE.
+// ===========================================================================
+
+TEST_F(DensityArenaTest, TheColdestChunkIsEvictedFirst) {
+    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+
+    // Chunk 2 is looked at long after the others were acquired. Everything else
+    // keeps the tick it came in on.
+    advance(arena, 10);
+    arena.noteVisible(2);
+
+    advance(arena, 1);
+    ASSERT_EQ(acquire(arena, 99), AcquireStatus::Acquired);
+
+    EXPECT_TRUE(arena.isResident(2))
+        << "the chunk that was on screen most recently was evicted -- the heatmap is not "
+           "reaching the victim search";
+    EXPECT_EQ(arena.stats().visibleHits, 1u);
+}
+
+TEST_F(DensityArenaTest, ASeenChunkOutlivesEveryChunkAcquiredAfterIt) {
+    ASSERT_EQ(acquire(arena, 0), AcquireStatus::Acquired);
+
+    // Chunk 0 is the oldest occupant by a wide margin, and the only one anybody
+    // is looking at. Under a pure age policy it would be the first out; under a
+    // recency-of-USE policy it is the last.
+    for (uint32_t round = 0; round < 3; ++round) {
+        advance(arena, 5);
+        arena.noteVisible(0);
+        ASSERT_EQ(acquire(arena, 100 + round), AcquireStatus::Acquired);
+    }
+
+    advance(arena, 5);
+    arena.noteVisible(0);
+    ASSERT_EQ(acquire(arena, 200), AcquireStatus::Acquired);
+
+    EXPECT_TRUE(arena.isResident(0))
+        << "a chunk seen every round was evicted anyway: the policy is ranking by age, not use";
+}
+
+// ⚠️ THE ONE THAT SEPARATES THIS FROM FRUSTUM CULLING. A chunk nobody has looked
+// at for a very long time stays resident for as long as its slot is not wanted.
+// Anything that evicted on "went cold" would pass every other test in this file
+// and would throw the world away behind the camera for nothing.
+TEST_F(DensityArenaTest, GoingColdDoesNotEvictAnything) {
+    ASSERT_EQ(acquire(arena, 0), AcquireStatus::Acquired);
+    ASSERT_EQ(acquire(arena, 1), AcquireStatus::Acquired);
+
+    arena.noteVisible(0);
+    arena.noteVisible(1);
+
+    // Ten thousand ticks with nothing seen. There is room to spare, so nothing
+    // may be taken -- there is no "expiry" and there must not be one.
+    advance(arena, 10000);
+
+    EXPECT_TRUE(arena.isResident(0));
+    EXPECT_TRUE(arena.isResident(1));
+    EXPECT_EQ(arena.stats().evictions, 0u)
+        << "something was evicted with half the arena free -- eviction is being driven by "
+           "coldness rather than by capacity";
+}
+
+// ⚠️ THE DEGENERATE CASE, WHICH IS ALSO THE HEADLESS ONE. With no readback
+// running every slot carries the same heat, and a search that resolved that by
+// taking the lowest-numbered candidate would recycle ONE slot forever while the
+// rest sat untouched -- strictly worse than the round robin the heatmap
+// replaced. This is not hypothetical: it is what the first version did, and
+// RegeneratedEditTest.ADiscardedChunkIsRebuiltByteForByte is what caught it.
+TEST_F(DensityArenaTest, WithNoVisibilitySignalVictimsStillRotate) {
+    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+
+    // Four more acquires into a four-slot arena, and nothing is ever noteVisible.
+    // Each must displace a DIFFERENT one of the original occupants.
+    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, 100 + i), AcquireStatus::Acquired);
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        EXPECT_FALSE(arena.isResident(i))
+            << "chunk " << i << " survived four evictions from a four-slot arena: the victim "
+               "search is recycling one slot instead of rotating";
+    }
+    for (uint32_t i = 0; i < 4; ++i) EXPECT_TRUE(arena.isResident(100 + i));
+}
+
+TEST_F(DensityArenaTest, VisibilityForAChunkTheArenaDoesNotHoldIsCounted) {
+    ASSERT_EQ(acquire(arena, 3), AcquireStatus::Acquired);
+
+    arena.noteVisible(3);
+    arena.noteVisible(4242);   // never paged in -- the overwhelmingly common case
+
+    EXPECT_EQ(arena.stats().visibleHits, 1u);
+    EXPECT_EQ(arena.stats().visibleMisses, 1u)
+        << "a miss has to be counted separately, or 'the readback is running and nothing "
+           "matches' is indistinguishable from 'the readback is not running'";
+}
+
+// ===========================================================================
+// THE WORKING SET LOCK -- WHAT STOPS A CAMERA BIGGER THAN THE ARENA FROM
+// THRASHING
+//
+// Heat RANKS candidates. When every resident chunk is on screen, ranking still
+// picks one, evicts it, and the next frame asks for it straight back: a
+// bake-evict loop that saturates the encoder and the mesher while making no
+// progress. The lock turns that into a REFUSAL, which callers that can be
+// deferred handle by drawing what they already have.
+//
+// Four claims, and the third and fourth are the ones that make the lock safe
+// rather than merely present.
+// ===========================================================================
+
+TEST_F(DensityArenaTest, AVisibleChunkIsNotEvenACandidate) {
+    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+
+    // Three of the four are on screen right now. Only chunk 3 is not, so it is
+    // the only lawful victim however the ranking would otherwise order them.
+    arena.noteVisible(0);
+    arena.noteVisible(1);
+    arena.noteVisible(2);
+
+    ASSERT_EQ(acquire(arena, 99), AcquireStatus::Acquired);
+
+    EXPECT_FALSE(arena.isResident(3)) << "the one unlocked chunk was not the one taken";
+    EXPECT_TRUE(arena.isResident(0));
+    EXPECT_TRUE(arena.isResident(1));
+    EXPECT_TRUE(arena.isResident(2));
+    EXPECT_EQ(arena.lockedSlots(), 3u);
+}
+
+// ⚠️ THE GRACEFUL DEGRADATION. Every slot on screen means the arena is smaller
+// than what the camera can see, and the right answer is to say so rather than
+// to evict something that is needed this frame. Full is what the bake and the
+// streamer both already know how to handle -- defer, and draw what is cached.
+TEST_F(DensityArenaTest, AnArenaFullOfVisibleChunksRefusesRatherThanThrashes) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.noteVisible(i);
+    }
+    ASSERT_EQ(arena.lockedSlots(), 4u);
+
+    uint32_t slot = 0, evicted = 0;
+    EXPECT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Full)
+        << "a chunk that is on screen this frame was evicted to make room for another; "
+           "that is the bake-evict loop the lock exists to stop";
+
+    EXPECT_EQ(arena.stats().evictions, 0u);
+    EXPECT_EQ(arena.stats().workingSetRefusals, 1u)
+        << "the refusal has to be attributable to the lock, or 'the arena is too small for "
+           "the view' is indistinguishable from 'the encodes are not draining'";
+
+    for (uint32_t i = 0; i < 4; ++i) EXPECT_TRUE(arena.isResident(i));
+}
+
+// ...and the lock EXPIRES. It is a short window around the last readback, not a
+// pin: a chunk that leaves the screen has to become available again, or the
+// first full frame would deadlock the arena for the rest of the session.
+TEST_F(DensityArenaTest, TheLockExpiresOnceTheChunkStopsBeingSeen) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.noteVisible(i);
+    }
+
+    uint32_t slot = 0, evicted = 0;
+    ASSERT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Full);
+
+    // The camera turns away: no further noteVisible, and the window passes.
+    advance(arena, arena.config().workingSetLockTicks);
+    EXPECT_EQ(arena.lockedSlots(), 0u);
+
+    EXPECT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Acquired)
+        << "the lock never expired, so the arena is permanently full of chunks nobody is "
+           "looking at any more";
+}
+
+// ⚠️ AND THE EDIT PATH GOES THROUGH IT. Refusing a bake costs a frame of coarse
+// geometry; refusing an EDIT drops a chunk of a brush stroke, and per the
+// arena's one rule the density is the only record of that. So the lock yields
+// to the caller that cannot be deferred -- which is also what keeps an edit
+// larger than the arena working, since its own passes would otherwise lock
+// themselves out.
+TEST_F(DensityArenaTest, TheEditPathMayTakeAVisibleChunk) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.noteVisible(i);
+    }
+    ASSERT_EQ(arena.lockedSlots(), 4u);
+
+    uint32_t slot = 0, evicted = 0;
+    EXPECT_EQ(arena.acquire(99, slot, evicted, nullptr, /*ignoreWorkingSetLock*/ true),
+              AcquireStatus::Acquired)
+        << "an edit was refused a slot because the chunk it would take is on screen; "
+           "that drops user work to avoid a frame of re-paging";
+    EXPECT_TRUE(arena.isResident(99));
+}
+
+// The lock is fed ONLY by visibility. Acquiring, pinning and writing all count
+// as use for the ranking, and none of them may lock -- an edit larger than the
+// arena writes one pass, unpins it, and needs those slots for the next pass
+// within the SAME tick.
+TEST_F(DensityArenaTest, AcquiringAndWritingDoNotLockASlot) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.markWritten(i, WriteSource::Procedural);
+        ASSERT_TRUE(arena.pin(i));
+        ASSERT_TRUE(arena.unpin(i));
+    }
+
+    EXPECT_EQ(arena.lockedSlots(), 0u)
+        << "acquiring or writing a chunk locked it. An edit whose footprint exceeds the "
+           "arena would then lock itself out on its second pass and drop the rest of the "
+           "brush stroke -- the exact failure the pass-wise edit exists to fix";
+
+    uint32_t slot = 0, evicted = 0;
+    EXPECT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Acquired);
+}

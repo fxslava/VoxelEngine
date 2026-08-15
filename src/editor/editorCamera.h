@@ -115,11 +115,37 @@ namespace editor {
                    DirectX::XMVECTOR& up,
                    DirectX::XMVECTOR& forward) const;
 
-        DirectX::XMFLOAT3 position{ -9.0f, 8.0f, -12.0f };
-        float focusDistance = 18.0f;
+        // ======================================================================
+        // OUTSIDE THE WORLD, LOOKING AT IT.
+        //
+        // The old default (-9, 8, -12) put the eye about 17 m from the origin,
+        // which is INSIDE anything a scene puts there -- and the editor's own
+        // default scene puts a procedural sphere at the origin. Two consequences,
+        // and the second is the one that cost a debugging session:
+        //
+        //   * you cannot see the shape you are editing, because you are in it;
+        //   * every chunk around the eye is at distance ~0, so the LOD bands all
+        //     resolve to LOD0 and the mesher is asked for maximum detail on the
+        //     whole neighbourhood at once. That is a spike in bake load and in
+        //     arena pressure that has nothing to do with the scene's size, and
+        //     it makes the paging system look like it is thrashing when what is
+        //     actually happening is that the camera is standing in the geometry.
+        //
+        // 100 m back and 20 m up, aimed at the origin: outside a default sphere
+        // by a comfortable margin, far enough that the LOD bands (0 / 256 / 512 m
+        // in VoxelRenderExtractionConfig) put the near field at LOD0 and
+        // everything beyond it coarser, which is the distribution the budgets
+        // were measured against.
+        DirectX::XMFLOAT3 position{ 0.0f, 20.0f, -100.0f };
 
-        float yaw   = 0.7f;    // radians, around +Y
-        float pitch = 0.45f;   // radians, positive looks down from above
+        /// The origin is what the eye above is aimed at, so this is |position|.
+        float focusDistance = 102.0f;
+
+        /// Aimed at (0,0,0) from the position above. yaw 0 looks down +Z; the
+        /// pitch is atan(20 / 100), positive because positive tips the view down
+        /// and the eye is above what it is looking at.
+        float yaw   = 0.0f;     // radians, around +Y
+        float pitch = 0.1974f;  // radians, positive looks down from above
 
         /// Metres per second at full stick. Persisted across a drag so the wheel
         /// is a setting rather than a gesture.

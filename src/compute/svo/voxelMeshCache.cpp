@@ -131,16 +131,25 @@ namespace compute::render {
     void VoxelMeshCache::publish(const PendingChunkMesh& pending, uint64_t frameFenceValue) {
         ChunkMeshRecord& record = m_records[pending.macroIdx];
 
-        // Whatever was there is now the OLD geometry. It may still be referenced
-        // by command lists already submitted, so it goes to the queue rather than
-        // to the allocator.
-        for (auto& block : record.lod) {
-            if (block.valid()) m_deferred.push_back({ block, frameFenceValue, false });
-            block = {};
-        }
-        for (auto& block : record.shell) {
-            if (block.valid()) m_deferred.push_back({ block, frameFenceValue, true });
-            block = {};
+        // ONE LOD AT A TIME, OR ALL OF THEM -- see PendingChunkMesh::lodMask.
+        // A LOD outside the mask is not part of this publication and its blocks
+        // are left untouched: they hold geometry a previous, coarser pass
+        // published and that nothing has invalidated.
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if ((pending.lodMask & (1u << lod)) == 0) continue;
+
+            // Whatever was there is now the OLD geometry. It may still be
+            // referenced by command lists already submitted, so it goes to the
+            // queue rather than to the allocator.
+            if (record.lod[lod].valid()) {
+                m_deferred.push_back({ record.lod[lod], frameFenceValue, false });
+            }
+            if (record.shell[lod].valid()) {
+                m_deferred.push_back({ record.shell[lod], frameFenceValue, true });
+            }
+
+            record.lod[lod]   = pending.lod[lod];
+            record.shell[lod] = pending.shell[lod];
         }
 
         record.macroIdx   = pending.macroIdx;
@@ -149,10 +158,6 @@ namespace compute::render {
         record.cz         = pending.cz;
         record.generation = pending.generation;
         record.state      = ChunkMeshState::Resident;
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            record.lod[lod]   = pending.lod[lod];
-            record.shell[lod] = pending.shell[lod];
-        }
 
         // A chunk that baked to nothing at every LOD holds no blocks and no
         // interest. Keeping an empty record would grow the table by every chunk a
@@ -312,11 +317,14 @@ namespace compute::render {
     }
 
     void VoxelMeshCache::buildDrawLists(float camVoxX, float camVoxY, float camVoxZ,
-                                        const float* lodMinDist, const float* lodMaxDist) {
+                                        const float* lodMinDist, const float* lodMaxDist,
+                                        float blendVoxels) {
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
         for (auto& list : m_shellDrawLists) list.clear();
         for (auto& v : m_drawnInstances) v = 0;
+        for (auto& list : m_fadeOut) list.clear();
+        for (auto& list : m_fadeIn)  list.clear();
 
         for (const auto& [macroIdx, record] : m_records) {
             const float dx = record.cx * 32.0f + 16.0f - camVoxX;
@@ -355,8 +363,39 @@ namespace compute::render {
             const uint32_t chosen = select(record.lod);
             if (chosen < svo::SVO_MAX_LODS) {
                 const memory::MeshBlockAlloc& block = record.lod[chosen];
-                m_drawLists[chosen].push_back({ block.vertexCount, block.firstVertex });
-                m_drawnVertices[chosen] += block.vertexCount;
+
+                // ── THE CROSS-FADE PARTNER ────────────────────────────────────
+                //
+                // Within blendVoxels of the OUTER edge of the band the chunk was
+                // ACTUALLY PLACED IN, it is listed one cascade coarser as well.
+                // Both draws survive because the shader clips them on
+                // complementary halves of the same Bayer threshold.
+                //
+                // `chosen`, not `desired`: a chunk the fallback moved to a
+                // different cascade is faded against the band it is being drawn
+                // in or not at all. Pairing it against the band its distance
+                // implies would clip a draw whose partner does not exist.
+                //
+                // The outer edge only. The inner edge of band L is the outer
+                // edge of band L-1, and the chunks on the other side of that
+                // boundary already emit their own partners across it; handling
+                // both edges would list some chunks three times.
+                const uint32_t partner = chosen + 1;
+                const bool fading = blendVoxels > 0.0f
+                                 && partner < svo::SVO_MAX_LODS
+                                 && record.lod[partner].valid()
+                                 && dist > lodMaxDist[chosen] - blendVoxels;
+
+                if (fading) {
+                    const memory::MeshBlockAlloc& coarse = record.lod[partner];
+                    m_fadeOut[chosen].push_back({ block.vertexCount, block.firstVertex });
+                    m_fadeIn[partner].push_back({ coarse.vertexCount, coarse.firstVertex });
+                    m_drawnVertices[chosen]  += block.vertexCount;
+                    m_drawnVertices[partner] += coarse.vertexCount;
+                } else {
+                    m_drawLists[chosen].push_back({ block.vertexCount, block.firstVertex });
+                    m_drawnVertices[chosen] += block.vertexCount;
+                }
             }
 
             const uint32_t chosenShell = select(record.shell);
@@ -365,6 +404,23 @@ namespace compute::render {
                 m_shellDrawLists[chosenShell].push_back({ block.vertexCount, block.firstVertex });
                 m_drawnInstances[chosenShell] += block.vertexCount;
             }
+
+            // ⚠️ NO PARTNER FOR THE CUBES. The dither lives in PSMainMesh, which
+            // the shell PSO does not use, so a second shell draw would simply be
+            // the same chunk rendered twice at two scales -- z-fighting across
+            // every face of it. Cubes are the diagnostic view and pop.
+        }
+
+        // Concatenate into [SOLID | FADING OUT | FADING IN] and record the two
+        // seams. One contiguous buffer per LOD is what lets the pass reach each
+        // group with an offset into the command buffer it already builds,
+        // instead of three buffers or a per-chunk root constant.
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            m_drawSolid[lod]   = static_cast<uint32_t>(m_drawLists[lod].size());
+            m_drawFadeOut[lod] = static_cast<uint32_t>(m_fadeOut[lod].size());
+
+            m_drawLists[lod].insert(m_drawLists[lod].end(), m_fadeOut[lod].begin(), m_fadeOut[lod].end());
+            m_drawLists[lod].insert(m_drawLists[lod].end(), m_fadeIn[lod].begin(),  m_fadeIn[lod].end());
         }
     }
 

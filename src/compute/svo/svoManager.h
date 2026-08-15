@@ -371,8 +371,37 @@ namespace compute::svo {
          *
          * @param stream where the zeroing memsets are issued.
          * @return the index, or UINT32_MAX when the pool is exhausted.
+         *
+         * ⚠️ THE FIRST CALL TAKES THE POOL. See isPoolArenaOwned() below.
          */
         uint32_t reservePageIndex(CUstream stream);
+
+        /**
+         * @brief True once an arena has reserved pages, and therefore owns them.
+         *
+         * ── WHY THIS IS DERIVED AND NOT SET ─────────────────────────────────
+         *
+         * Two allocators over one pool is the failure this shift existed to
+         * remove, and it is silent: allocPage() hands out an index an arena slot
+         * already holds for life, two chunks write the same 32 KiB, and what you
+         * see is one chunk's geometry standing in another chunk -- somewhere
+         * else in the world, some minutes later, with nothing connecting it to
+         * the allocation that caused it.
+         *
+         * A flag somebody has to remember to set is not a fix for that; the
+         * whole point is that the mistake is one of forgetting. So ownership is
+         * a CONSEQUENCE of reserving: the first reservePageIndex() takes the
+         * pool, and from then on allocPage(), freePage() and retirePage() refuse
+         * and say why. They are not merely unnecessary under an arena -- each of
+         * them is actively wrong, and each is unreachable in code that has been
+         * migrated, so a refusal here means something was missed.
+         *
+         * The refusal is the safe direction in both halves: allocPage() already
+         * returns null on pool exhaustion and every caller handles it, and
+         * freePage()/retirePage() failing leaves a page allocated, which costs
+         * memory rather than correctness.
+         */
+        bool isPoolArenaOwned() const { return m_poolArenaOwned; }
 
         /**
          * @brief Points a macro-chunk at an ALREADY-ALLOCATED page.
@@ -463,8 +492,64 @@ namespace compute::svo {
          * Lets consumers cache work derived from the table's topology (which
          * macro-chunks can produce surface geometry, for instance) and rebuild it
          * only when the world actually changes, rather than every frame.
+         *
+         * ⚠️ USELESS AS A CACHE KEY ONCE AN ARENA OWNS THE POOL, and that is not
+         * a defect in it -- it is the honest answer to the question it is asked.
+         * Before the pager, "the table changed" meant a page was allocated or
+         * freed: rare, a few times a second. With the pager it also means a chunk
+         * moved into or out of an arena slot, which happens dozens of times per
+         * FRAME and is not a change to what the world contains at all. A consumer
+         * keyed on this therefore re-derives everything every frame forever. Use
+         * drainChunksWithNewDensity() for "what became meshable", which is the
+         * question the version was standing in for.
          */
         uint64_t getTableVersion() const { return m_tableVersion; }
+
+        /**
+         * @brief Takes the list of chunks that GAINED density since the last
+         *        call, and says whether the list can be trusted to be complete.
+         *
+         * ══ WHY A QUEUE AND NOT A VERSION NUMBER ═══════════════════════════════
+         *
+         * The consumer is the geometry cache's priming scan, whose job is to
+         * notice density that no edit announced -- terrain voxelised before the
+         * first tick, a scene loaded with rocks in it, a chunk the streamer just
+         * faulted in. It used to do that by walking the ENTIRE grid whenever
+         * getTableVersion() moved. Under the pager the version moves every frame,
+         * so a 256x128x256 world walked eight million entries per frame to find
+         * the forty that had changed.
+         *
+         * This is those forty. O(changes) instead of O(world), exact rather than
+         * conservative, and -- the part the version could not express at all --
+         * it is only appended to by transitions that make a chunk MESHABLE.
+         *
+         * ⚠️ AN EVICTION IS NOT AN EVENT HERE. markPageCompressed() writes the
+         * table and bumps the version and appends NOTHING, because a chunk
+         * leaving an arena slot has not changed what it contains: its geometry is
+         * still correct and re-baking it produces identical vertices. That
+         * asymmetry is the whole point -- with it, a full arena's normal churn
+         * costs the bake queue nothing.
+         *
+         * @param out  cleared and filled with macro indices. May contain
+         *        duplicates: de-duplicating would need a set per frame, and the
+         *        consumer already has to look each one up.
+         * @return TRUE when the queue overflowed or the world was wiped, meaning
+         *         the caller must fall back to a full scan this once. A consumer
+         *         that ignores the return value silently misses chunks -- which
+         *         is a hole in the world, so it is a return value rather than a
+         *         flag to query.
+         */
+        bool drainChunksWithNewDensity(std::vector<uint32_t>& out);
+
+        /// Makes the next drainChunksWithNewDensity() report a full rescan. For
+        /// a consumer that has just thrown away everything it derived from the
+        /// table and cannot be told about it by a delta -- the geometry cache
+        /// being rebuilt at a new pool size, for instance.
+        void requestDensityRescan() {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_newDensity.clear();
+            m_newDensityResync = true;
+        }
         
         /**
          * @brief Retrieves the voxel memory pool for a specific LOD level.
@@ -518,6 +603,78 @@ namespace compute::svo {
         size_t       m_tableSizeBytes  = 0;
         // mutable: markPageSolid/markPageFallback are const but do edit the table.
         mutable uint64_t m_tableVersion = 0;
+
+        // ====================================================================
+        // THE HALF-OPEN RANGE OF ENTRIES THE DEVICE COPY HAS NOT SEEN YET.
+        //
+        // flushTableToGPU() used to copy the whole table every time, which was
+        // affordable while the callers were "an edit" and "a streaming tick" --
+        // one flush each, a few times a second. DensityPager::makeResident()
+        // flushes PER CHUNK, so with the pager on and a streaming budget of 48
+        // chunks a tick that became 48 copies of 1.3 MiB per tick, every tick,
+        // for a total of 192 changed bytes.
+        //
+        // Empty is expressed as begin > end (the initial UINT32_MAX / 0), so a
+        // flush with nothing dirty costs a comparison and no driver call at all.
+        // Kept as indices rather than bytes because every writer already has the
+        // macro index in hand and none of them has an offset.
+        // ====================================================================
+        mutable size_t m_dirtyBegin = SIZE_MAX;
+        mutable size_t m_dirtyEnd   = 0;
+
+        /// Set by the first reservePageIndex() and never cleared except by
+        /// destroy(). See isPoolArenaOwned() for why this is derived rather than
+        /// configured.
+        bool m_poolArenaOwned = false;
+
+        /// Widens the dirty range to include @p macroIdx. Every write to
+        /// m_hostPageTable must go through this, which is why it takes the index
+        /// the writers already computed rather than deriving one.
+        void markTableEntryDirty(size_t macroIdx) const {
+            if (macroIdx < m_dirtyBegin) m_dirtyBegin = macroIdx;
+            if (macroIdx + 1 > m_dirtyEnd) m_dirtyEnd = macroIdx + 1;
+        }
+
+        /// For the wholesale rewrites -- initialisation and clearWorld().
+        void markWholeTableDirty() const {
+            m_dirtyBegin = 0;
+            m_dirtyEnd   = (size_t)m_gridX * m_gridY * m_gridZ;
+        }
+
+        // ====================================================================
+        // CHUNKS THAT GAINED DENSITY -- see drainChunksWithNewDensity().
+        //
+        // Appended to by allocPage(), setPageIndexForChunk() and
+        // markPageSolid(), which are the three transitions after which a chunk
+        // can produce a surface it could not produce before. Deliberately NOT by
+        // markPageCompressed(), freePage() or retirePage().
+        // ====================================================================
+
+        /// Bound on the queue. Past it the entries are dropped and a full rescan
+        /// is owed instead -- which is cheaper than the scan it replaces only
+        /// while the list is short, and a consumer that has stopped draining
+        /// (the geometry cache turned off) would otherwise grow it without
+        /// limit. One chunk per entry, so this is a quarter of a megabyte.
+        static constexpr size_t kMaxNewDensityQueued = 65536;
+
+        /// mutable for the same reason m_tableVersion is: markPageSolid() is a
+        /// const member that does change the table, and a chunk becoming SOLID
+        /// is exactly a chunk gaining density.
+        mutable std::vector<uint32_t> m_newDensity;
+
+        /// Set when the queue overflowed or the world was wiped. Cleared by the
+        /// drain that reports it.
+        mutable bool m_newDensityResync = false;
+
+        void noteChunkGainedDensity(uint32_t macroIdx) const {
+            if (m_newDensityResync) return;              // a rescan is already owed
+            if (m_newDensity.size() >= kMaxNewDensityQueued) {
+                m_newDensity.clear();
+                m_newDensityResync = true;
+                return;
+            }
+            m_newDensity.push_back(macroIdx);
+        }
 
         // Global Canvas Resources
         std::unique_ptr<TerrainCanvas> m_canvas;

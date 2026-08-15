@@ -282,6 +282,7 @@ set(SOURCE_RENDERER_PASSES
     src/renderer/passes/geometryPass.h src/renderer/passes/geometryPass.cpp
     src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
     src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
+    src/renderer/passes/pageIdFeedbackPass.h src/renderer/passes/pageIdFeedbackPass.cpp
     src/renderer/passes/gridPass.h src/renderer/passes/gridPass.cpp
     src/renderer/passes/debugViewPass.h src/renderer/passes/debugViewPass.cpp
 )
@@ -469,6 +470,7 @@ set(HLSL_SHADER_SOURCES
     src/shaders/grid.hlsl
     src/shaders/editor_mesh.hlsl
     src/shaders/debug_view.hlsl
+    src/shaders/pageid_feedback.hlsl
 )
 
 # Kept for tooling that still expects the aggregate list (e.g. SourceFilters).

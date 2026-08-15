@@ -65,6 +65,14 @@ imgui.ini
 # wants.
 editorLayout.ini
 
+# The persisted VRAM budgets (core::EngineConfig), written beside imgui.ini in
+# the content root. Same class again: it is REGENERATED on save, its values are
+# machine-specific, and a missing file is not an error -- EngineConfig's
+# compiled defaults are what a fresh clone gets, and today they are exactly what
+# a freshly written file contains. Committing it would make one developer's
+# pool sizes everyone's, silently, the first time they were tuned.
+engineConfig.json
+
 # =========================================
 # Large local working files
 # =========================================

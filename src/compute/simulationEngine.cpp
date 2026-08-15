@@ -4,6 +4,7 @@
 #include "compute/svo/voxelRenderManager.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/voxelStreamer.h"
+#include "compute/svo/densityPager.h"
 #include "core/debugVariable.h"
 #include "core/logger.h"
 #include "scene/components.h"
@@ -93,11 +94,27 @@ namespace compute {
 
     bool SimulationEngine::initializeSvo(const svo::SvoWorldConfig& config,
                                          uint32_t maxPages,
-                                         uint32_t maxChunks) {
+                                         uint32_t maxChunks,
+                                         uint32_t densityArenaSlots) {
         if (!m_cuda || !m_cuda->isAvailable()) return false;
 
+        // ==================================================================
+        // THE POOL IS SIZED BY THE ARENA, AND THAT IS THE WHOLE PAYOFF.
+        //
+        // Every shift since the second built mechanism for this line. With an
+        // arena, a page belongs to a SLOT for life and chunks move through
+        // slots, so the pool needs exactly as many pages as there are slots --
+        // 2048 at the shipping default, against 32,768. At 32 KiB of LOD0 plus
+        // its two mips that is roughly 76 MiB where it used to be 1.19 GiB.
+        //
+        // Without one, nothing pages and the pool has to hold the world, which
+        // is what maxPages is for and what every build before this did.
+        // ==================================================================
+        const bool paging = densityArenaSlots > 0;
+        const uint32_t poolPages = paging ? densityArenaSlots : maxPages;
+
         m_svoManager = std::make_unique<svo::SvoManager>();
-        if (!m_svoManager->initialize(m_cuda, maxPages, config)) {
+        if (!m_svoManager->initialize(m_cuda, poolPages, config)) {
             m_svoManager.reset();
             LOG_ERROR("SimulationEngine: SvoManager init failed");
             return false;
@@ -134,11 +151,134 @@ namespace compute {
             }
         }
 
+        // ==================================================================
+        // THE PAGER, AND EVERY CONSUMER OF THE PAGE POOL, IN ONE PLACE.
+        //
+        // ⚠️ ALL OF THIS LANDS TOGETHER OR NONE OF IT DOES. Two allocators over
+        // one pool is the failure mode the whole shift was about: allocPage()
+        // hands out an index an arena slot already owns for life, two chunks
+        // write the same 32 KiB, and what you see is one chunk's geometry
+        // standing somewhere else in the world minutes later. SvoManager
+        // refuses allocPage() once a page has been reserved (see
+        // isPoolArenaOwned()), so a consumer missed here fails loudly rather
+        // than silently -- but the point is not to miss one.
+        //
+        // The bake pipeline's setDensityPager() is NOT here: the render manager
+        // that owns it does not exist until initializeSvoRenderer(), which does
+        // it there.
+        // ==================================================================
+        if (paging) {
+            svo::DensityArenaConfig arena;
+            arena.slotCount = densityArenaSlots;
+
+            auto pager = std::make_unique<svo::DensityPager>();
+            if (!pager->initialize(m_cuda, m_svoManager.get(), arena)) {
+                // Fatal for the WORLD, not merely for paging: the pool has
+                // already been sized for an arena that does not exist, so
+                // carrying on means a page pool far too small for a resident
+                // world and a scene that silently loses most of itself.
+                LOG_ERROR("SimulationEngine: DensityPager init failed with a pool sized for its "
+                          "arena ({} slots). Refusing to continue with a pool too small to hold "
+                          "the world unpaged.", densityArenaSlots);
+                m_streamer.reset();
+                m_rockSystem.reset();
+                m_voxelizer.reset();
+                m_svoManager.reset();
+                return false;
+            }
+            m_densityPager = std::move(pager);
+
+            if (m_rockSystem) {
+                m_rockSystem->setDensityPager(m_densityPager.get());
+
+                // THE REGENERATOR, which is also permission to discard. The two
+                // are one call by design -- densityPager.h explains why a build
+                // with one and not the other loses terrain rather than bytes.
+                //
+                // It captures the modifier system, which this object owns and
+                // outlives the pager only because destroy() drops the pager
+                // first. That ordering is asserted by nothing, so it is spelled
+                // out at the top of destroy().
+                svo::RockModifierSystem* rocks = m_rockSystem.get();
+                m_densityPager->setRegenerator(
+                    [rocks](int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex, CUstream stream) {
+                        return rocks->regenerateChunk(cx, cy, cz, pageIndex, stream);
+                    });
+            }
+
+            // The streamer stops owning pages and becomes a prefetcher -- and
+            // stops evicting by distance, which is the behaviour change rather
+            // than the plumbing. See voxelStreamer.h's table.
+            if (m_streamer) m_streamer->setDensityPager(m_densityPager.get());
+
+            LOG_INFO("SimulationEngine: density paging ON -- {} arena slots ({:.1f} MiB of LOD0), "
+                     "page pool sized to match instead of {} pages.",
+                     densityArenaSlots,
+                     m_densityPager->arena().arenaBytes() / (1024.0 * 1024.0), maxPages);
+        }
+
         // Create the object up front so getVoxelRenderer() returns a valid pointer
         // before initializeSvoRenderer() is called — this lets us pass it into
         // renderer.initializePipelines() before the DX12 resources are actually initialized.
         m_voxelRenderer = std::make_unique<render::VoxelRenderManager>();
 
+        return true;
+    }
+
+    // ===========================================================================
+    // ONE PAGER TICK PER FRAME, AND NOT BEHIND ANY FEATURE FLAG
+    //
+    // This is what polls the encode in flight, advances the debounce and the
+    // eviction clock, and starts the next encode. It used to live inside
+    // VoxelBakePipeline::update(), which sits behind the geometry cache's enable
+    // check -- so turning a diagnostic toggle off stopped every encode in the
+    // world and froze the arena's heat. See the note there.
+    //
+    // On the ASYNC stream, not the main one. Encodes are background work by
+    // definition: the readback is event-polled and never blocks, and putting
+    // them on the stream an edit synchronises against would make a save the edit
+    // path's problem.
+    // ===========================================================================
+    void SimulationEngine::tickDensityPaging() {
+        if (!m_densityPager || !m_cuda || !m_cuda->isAvailable()) return;
+
+        // The pressure signal comes from the bake, which is where an acquire is
+        // actually refused. Consumed even when there is no pager work to do, so
+        // it describes the tick that has just happened rather than accumulating.
+        bool underPressure = false;
+        if (m_voxelRenderer) {
+            if (svo::VoxelBakePipeline* bake = m_voxelRenderer->bakePipeline()) {
+                underPressure = bake->consumeArenaWasFull();
+            }
+        }
+
+        m_densityPager->update(m_cuda->getAsyncStream(), underPressure);
+    }
+
+    void SimulationEngine::flushDensityToStore() {
+        if (!m_densityPager || !m_cuda || !m_cuda->isAvailable()) return;
+
+        // BLOCKS, and is meant to. With the bitstream as the save format,
+        // quitting or reloading with density only in the arena loses whatever
+        // the user sculpted since the last encode. flushAllDirty() skips
+        // procedural chunks, so what this actually costs is proportional to what
+        // was made rather than to how far anybody flew.
+        m_densityPager->flushAllDirty(m_cuda->getMainStream());
+    }
+
+    bool SimulationEngine::setDensityBitstreamStore(svo::IBitstreamStore* store) {
+        if (!m_densityPager) return false;
+
+        // An encode reads a page and writes into the store it started against.
+        // Swapping mid-flight would file those bytes under the new store or drop
+        // them entirely, and the chunk would come back as never-authored.
+        if (m_densityPager->encodeInFlight()) {
+            LOG_ERROR("SimulationEngine: refusing to swap the bitstream store with an encode in "
+                      "flight; the chunk being written would be filed nowhere.");
+            return false;
+        }
+
+        m_densityPager->setStore(store);
         return true;
     }
 
@@ -188,6 +328,28 @@ namespace compute {
             m_rockSystem->setChunksChangedCallback(
                 [renderer](const std::vector<svo::ChunkRef>& chunks) {
                     renderer->invalidateCachedChunks(chunks);
+                });
+        }
+
+        // ==================================================================
+        // THE LAST TWO CONSUMERS OF THE ARENA, BOTH OF WHICH NEEDED A RENDERER
+        // TO EXIST FIRST.
+        //
+        // The bake reads density it does not own, so it has to go through the
+        // pager or it meshes whatever happens to be in a page. And the pager
+        // needs to know what is on screen, which only the render side can say --
+        // both directions of the same wire, connected here because this is the
+        // one object that holds both ends. See voxelRenderManager.h's relay.
+        // ==================================================================
+        if (m_densityPager) {
+            if (svo::VoxelBakePipeline* bake = m_voxelRenderer->bakePipeline()) {
+                bake->setDensityPager(m_densityPager.get());
+            }
+
+            svo::DensityPager* pager = m_densityPager.get();
+            m_voxelRenderer->setPageVisibilitySink(
+                [pager](const uint32_t* macroIds, uint32_t count) {
+                    pager->notePageVisibility(macroIds, count);
                 });
         }
         return true;
@@ -242,6 +404,19 @@ namespace compute {
         // list the wipe has already emptied -- so it would be given out twice.
         if (m_streamer)      m_streamer->reset();
         if (m_rockSystem)    m_rockSystem->forgetPlacements();
+
+        // The arena describes which chunk is in which slot, and clearAll() below
+        // is about to make every one of those statements false. Dropping the
+        // residency without touching device memory is exactly what reset() is
+        // for -- the SLOTS and their pages survive, because those belong to the
+        // pager for the session and are what the world is about to be rebuilt
+        // into.
+        //
+        // Safe to reset without draining encodes only because waitForVoxelWorkIdle()
+        // above is a full cuCtxSynchronize: reset()'s contract says the caller
+        // must have drained anything reading the slots it is declaring free.
+        if (m_densityPager) m_densityPager->resetResidency();
+
         if (m_svoManager)    m_svoManager->clearAll(stream);
         if (m_voxelRenderer) m_voxelRenderer->clearAll(stream);
 
@@ -306,11 +481,63 @@ namespace compute {
     }
 
     void SimulationEngine::destroy() {
+        // ==================================================================
+        // NOTHING IS DESTROYED UNTIL THE DEVICE IS IDLE.
+        //
+        // Every object below frees memory that queued work may still be reading
+        // or writing: the streamer's chunk list is the source of a stamp issued
+        // last frame on its own low-priority stream, the pager's staging buffers
+        // are the destination of an encode readback, and the SVO's pools are
+        // what all of it points into. Freeing any of them early is an access
+        // violation inside the driver with no stack and nothing pointing here.
+        //
+        // This used to be implicit -- the editor's shutdown happened to drain
+        // the device on the way past -- and it stopped being true the moment the
+        // pager started issuing work every frame from its own tick.
+        // ==================================================================
+        waitForVoxelWorkIdle();
+
+        // ==================================================================
+        // ⚠️ THE PAGER IS DESTROYED LAST OF THE FOUR, NOT FIRST.
+        //
+        // It reads as though it should go first: it holds pages out of the SVO
+        // and captures the modifier system in its regenerator, so "drop the
+        // thing with the most references" is the instinct. It is wrong, and the
+        // stack it produces says so plainly:
+        //
+        //     VoxelRenderManager::destroy -> tearDownGeometryCache
+        //       -> VoxelBakePipeline::destroy -> drain -> finish
+        //         -> releaseResidency -> DensityPager::unpin
+        //           -> DensityArena::slotOf -> ACCESS VIOLATION
+        //
+        // The bake's teardown DRAINS its in-flight jobs, and finishing a job
+        // releases the residency pins it took -- through the pager. So the pager
+        // has to outlive every one of its consumers, exactly like the SvoManager
+        // it borrows pages from.
+        //
+        // The instinct was not baseless, though: the regenerator really does
+        // capture m_rockSystem. That is dealt with directly by clearing it here
+        // rather than by reordering around it, which also states the dependency
+        // instead of leaving it implied by the order of four lines.
+        //
+        // ⚠️ AND IT ONLY SHOWED UP WITHOUT A DEBUGGER. Under cdb the shutdown
+        // completed every time, because the debug heap does not immediately
+        // recycle the arena's freed hash-map buckets. `cdb -hd` is what caught
+        // it; a "crashes only in release, never under the debugger" teardown
+        // bug should be assumed to be this shape.
+        // ==================================================================
+        if (m_densityPager) m_densityPager->setRegenerator(nullptr);
+
+        if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
+
         // Before the voxeliser and the SVO: it holds a device buffer of its own
         // and borrows both of theirs.
         if (m_streamer)      { m_streamer->destroy();      m_streamer.reset(); }
         if (m_rockSystem)    { m_rockSystem->destroy();    m_rockSystem.reset(); }
-        if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
+
+        // ...and now, with nothing left that can call into it.
+        if (m_densityPager)  { m_densityPager->destroy();  m_densityPager.reset(); }
+
         if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }
         if (m_svoManager)    { m_svoManager->destroy();    m_svoManager.reset(); }
 

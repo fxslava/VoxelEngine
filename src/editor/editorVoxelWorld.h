@@ -24,6 +24,7 @@
 #include "compute/streaming/ramStagingCache.h"
 #include "compute/streaming/vramPacketManager.h"
 #include "compute/streaming/waterfallStreamer.h"
+#include "compute/streaming/waterfallBitstreamStore.h"
 #include "scene/sceneComponents.h"
 
 #include <DirectXMath.h>
@@ -506,6 +507,16 @@ namespace editor {
         compute::streaming::RamStagingCache       packetRam;
         compute::streaming::VramPacketManager     packetVram;
         compute::streaming::WaterfallStreamerSystem waterfall;
+
+        /// The density pager's bitstream store, over the RAM tier above. Last in
+        /// the group and therefore destroyed first, which is right: it pins
+        /// packets in packetRam and must give them back before that shuts down.
+        ///
+        /// ⚠️ The pager holds a RAW POINTER to this. bringUpWaterfall() hands it
+        /// over and shutdownWaterfall() takes it back, in that order and with
+        /// nothing in between -- a store destroyed while the pager still names it
+        /// is a use-after-free on the next eviction, a frame or two later.
+        compute::streaming::WaterfallBitstreamStore packetBitstreams;
 
         /// True once every tier came up. False is a supported state and means
         /// the editor simply does not page packets -- the density path is

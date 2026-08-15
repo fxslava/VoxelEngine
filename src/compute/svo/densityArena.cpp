@@ -41,7 +41,7 @@ void DensityArena::initialize(const DensityArenaConfig& config) {
     m_residency.clear();
     m_residency.reserve(m_config.slotCount);
     m_stats = DensityArenaStats{};
-    m_tick = 0;
+    m_tick = kFirstTick;
     m_evictCursor = 0;
     refreshCounters();
 }
@@ -49,7 +49,7 @@ void DensityArena::initialize(const DensityArenaConfig& config) {
 void DensityArena::reset() {
     m_slots.assign(m_config.slotCount, Slot{});
     m_residency.clear();
-    m_tick = 0;
+    m_tick = kFirstTick;
     m_evictCursor = 0;
     refreshCounters();
 }
@@ -66,54 +66,124 @@ uint32_t DensityArena::findFreeSlot() const {
     return kInvalidSlot;
 }
 
-uint32_t DensityArena::findEvictionVictim() {
+// ===========================================================================
+// THE COLDEST SLOT THAT MAY LAWFULLY BE TAKEN
+//
+// This used to be a round-robin cursor, and its own comment gave the reason:
+// the arena's occupants were "a job's working set, which turns over completely
+// between jobs, so recency carries almost no signal". That was an honest reading
+// of what the arena was for at the time. It is false now. Once the arena is the
+// world's density residency -- the streamer asks it for chunks, the edit path
+// asks it for chunks, the bake asks it for chunks -- its occupants are what the
+// user is looking at, and recency is very nearly the whole signal.
+//
+// So the ranking is by lastSeenTick, fed from the screen-space PageID readback
+// (see noteVisible() and PageIdFeedbackPass). A chunk that put a pixel on the
+// screen this frame is by construction unoccluded, inside the frustum and near
+// enough to matter -- three questions the CPU cannot answer separately and does
+// not need to.
+//
+// ⚠️ THIS IS THE ONLY THING THAT EVICTS ANYTHING, AND IT RUNS ONLY WHEN FULL.
+// Nothing anywhere calls for an eviction because a chunk went off screen or got
+// far away. A chunk nobody has looked at for ten minutes stays resident for as
+// long as no other chunk needs its slot, because throwing it out early costs a
+// decode or a re-evaluation to undo and buys a free slot nobody asked for.
+// Visibility is a RANKING over candidates, never a trigger.
+//
+// ── AND THE SHIFT-13 COST ORDER SURVIVES, AS A TIE-BREAK ────────────────────
+//
+// A clean slot is backed by a bitstream and costs a decode to get back; a dirty
+// procedural one costs a full CSG re-evaluation. That is still true and still
+// worth acting on -- but it is a statement about what re-acquiring COSTS, and
+// lastSeenTick is a statement about how LIKELY re-acquiring is. Likelihood
+// dominates: there is no decode cheap enough to justify evicting the chunk under
+// the crosshair ahead of one behind the camera. So heat decides, and the cost
+// order breaks ties -- which it does often, because every chunk that has never
+// been seen carries the tick it was acquired on and a great many of those are
+// equal.
+//
+// ── ...AND THE ROUND ROBIN SURVIVES UNDERNEATH BOTH OF THEM ────────────────
+//
+// ⚠️ The cursor is not vestigial and deleting it is a real regression, which is
+// how this was found: with it gone, an arena in which every slot has the same
+// heat picks the lowest-numbered candidate EVERY TIME, recycles that one slot
+// forever and never touches the rest. That is not "LRU degrading to arbitrary",
+// it is strictly worse than the round robin it replaced, and it is the state the
+// arena is in whenever the visibility readback is not arriving -- a headless
+// test, a frame before the first readback lands, a build with the pass disabled.
+// `RegeneratedEditTest.ADiscardedChunkIsRebuiltByteForByte` failed on exactly
+// that: the chunk it evicts to test the rebuild was never chosen.
+//
+// So the scan starts at the cursor and only a STRICT improvement displaces the
+// incumbent, which makes rotation the last tiebreak and costs one uint32.
+// ===========================================================================
+uint32_t DensityArena::findEvictionVictim(bool ignoreWorkingSetLock) {
     const uint32_t n = static_cast<uint32_t>(m_slots.size());
+
+    uint32_t victim = kInvalidSlot;
+    uint64_t coldest = 0;
+    bool     victimDiscards = false;
     uint32_t refused = 0;
+    uint32_t locked  = 0;
 
-    // One full sweep from the cursor, so victims are spread across the arena
-    // instead of always coming from the low slots.
-    //
-    // TWO PASSES, and the order is the whole policy. A dirty procedural slot IS
-    // takeable -- its density is rebuildable -- but taking it costs a CSG
-    // re-evaluation the next time somebody wants that chunk, while taking a
-    // clean slot costs a decode of a bitstream that already exists. So clean
-    // slots go first and procedural density is discarded only when there is
-    // nothing cheaper. A single pass would have the round-robin cursor throw
-    // away rebuildable chunks while clean ones sat next to them.
-    const auto sweep = [&](bool allowDiscard) -> uint32_t {
-        for (uint32_t step = 0; step < n; ++step) {
-            const uint32_t i = (m_evictCursor + step) % n;
-            const Slot& s = m_slots[i];
+    for (uint32_t step = 0; step < n; ++step) {
+        const uint32_t i = (m_evictCursor + step) % n;
+        const Slot& s = m_slots[i];
 
-            if (s.state != SlotState::Resident) continue;   // Free has nothing, Encoding is a source
-            if (s.pins > 0) continue;
+        if (s.state != SlotState::Resident) continue;   // Free has nothing, Encoding is a source
+        if (s.pins > 0) continue;
 
-            // THE ONE RULE. A slot holding the only copy of user data is not a
-            // worse victim, it is not a victim at all -- the bitstream that
-            // would otherwise hold it does not exist yet.
-            if (s.holdsOnlyCopy()) { if (!allowDiscard) ++refused; continue; }
+        // ==============================================================
+        // THE WORKING SET LOCK. Heat RANKS candidates; this removes them.
+        //
+        // The two are not the same policy and the difference only shows
+        // when the camera can see more chunks than the arena holds. Then
+        // every resident chunk is on screen, ranking picks the coldest of
+        // them, and the very next frame asks for it back -- a bake-evict
+        // loop that pins the encoder and the mesher at 100% and makes no
+        // progress. Refusing instead degrades: the world draws with the
+        // coarse LODs and cached geometry it already has.
+        //
+        // See workingSetLockTicks for why the edit path is allowed past.
+        // ==============================================================
+        if (!ignoreWorkingSetLock && isWorkingSetLocked(s)) { ++locked; continue; }
 
-            // Cheap first: a clean slot is already backed by a bitstream. A
-            // dirty procedural one has to be evaluated again.
-            if (!allowDiscard && s.dirty()) continue;
+        // THE ONE RULE. A slot holding the only copy of user data is not a worse
+        // victim, it is not a victim at all -- the bitstream that would
+        // otherwise hold it does not exist yet.
+        if (s.holdsOnlyCopy()) { ++refused; continue; }
 
-            m_evictCursor = (i + 1) % n;
-            if (s.dirty()) ++m_stats.uneditedDiscards;
-            return i;
+        // Discarding means throwing unencoded procedural density away, which is
+        // lawful (a regenerator can rebuild it) but dearer to undo than a decode.
+        const bool discards = s.dirty();
+
+        if (victim == kInvalidSlot ||
+            s.lastSeenTick < coldest ||
+            (s.lastSeenTick == coldest && victimDiscards && !discards)) {
+            victim         = i;
+            coldest        = s.lastSeenTick;
+            victimDiscards = discards;
         }
-        return kInvalidSlot;
-    };
-
-    uint32_t victim = sweep(/*allowDiscard*/ false);
-    if (victim == kInvalidSlot) victim = sweep(/*allowDiscard*/ true);
+    }
 
     m_stats.dirtyEvictionsRefused += refused;
+
+    // Counted only when the lock is what stood between the caller and a slot.
+    // Locked candidates that were passed over while some OTHER slot was taken
+    // are the system working, not a refusal.
+    if (victim == kInvalidSlot && locked > 0) ++m_stats.workingSetRefusals;
+
+    if (victim != kInvalidSlot) {
+        m_evictCursor = (victim + 1) % n;
+        if (victimDiscards) ++m_stats.uneditedDiscards;
+    }
     return victim;
 }
 
 AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
                                     uint32_t& outEvictedMacro,
-                                    bool* outEvictedWasDiscarded) {
+                                    bool* outEvictedWasDiscarded,
+                                    bool ignoreWorkingSetLock) {
     outEvictedMacro = UINT32_MAX;
     if (outEvictedWasDiscarded) *outEvictedWasDiscarded = false;
 
@@ -125,7 +195,7 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
 
     uint32_t slot = findFreeSlot();
     if (slot == kInvalidSlot) {
-        slot = findEvictionVictim();
+        slot = findEvictionVictim(ignoreWorkingSetLock);
         if (slot == kInvalidSlot) {
             // Everything resident is pinned, encoding, or dirty. Forcing one out
             // would either race a transfer or destroy user data, so the honest
@@ -154,6 +224,12 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
     s.state = SlotState::Resident;
     s.lastWriteTick = m_tick;
 
+    // Freshly acquired is the HOTTEST a chunk can be -- something asked for it
+    // this very tick. Leaving it at 0 would make every chunk paged in for a bake
+    // the coldest thing in the arena and hand its slot straight to the next
+    // acquire, which is a thrash rather than a policy.
+    s.lastSeenTick = m_tick;
+
     m_residency[macroIdx] = slot;
     ++m_stats.acquires;
     refreshCounters();
@@ -174,6 +250,14 @@ bool DensityArena::pin(uint32_t macroIdx) {
     const uint32_t slot = slotOf(macroIdx);
     if (slot == kInvalidSlot) return false;
     ++m_slots[slot].pins;
+
+    // A pin is the strongest possible statement that a chunk is in use, so it
+    // refreshes the heat as well as forbidding eviction outright. Without this a
+    // chunk that a bake pins and releases every frame -- never drawn, because
+    // its geometry is what the bake is producing -- would look ice cold to the
+    // victim search the instant the pin came off.
+    m_slots[slot].lastSeenTick = m_tick;
+
     refreshCounters();
     return true;
 }
@@ -210,6 +294,7 @@ void DensityArena::markWritten(uint32_t macroIdx, WriteSource source) {
     Slot& s = m_slots[slot];
     ++s.generation;              // now != encodedGeneration, so dirty
     s.lastWriteTick = m_tick;    // and the debounce restarts
+    s.lastSeenTick  = m_tick;    // ...and a chunk being written is being used
 
     // Sticky, and only ever in one direction. A procedural write over a chunk
     // that already holds a sculpt stroke does not make the chunk rebuildable --
@@ -299,6 +384,28 @@ void DensityArena::endEncode(uint32_t macroIdx, uint64_t generation, bool ok) {
     s.encodedGeneration = generation;
     ++m_stats.encodesFinished;
     refreshCounters();
+}
+
+void DensityArena::noteVisible(uint32_t macroIdx) {
+    const uint32_t slot = slotOf(macroIdx);
+    if (slot == kInvalidSlot) { ++m_stats.visibleMisses; return; }
+
+    m_slots[slot].lastSeenTick    = m_tick;   // heat, for the ranking
+    m_slots[slot].lastVisibleTick = m_tick;   // and the lock, which only this sets
+    ++m_stats.visibleHits;
+}
+
+uint32_t DensityArena::lockedSlots() const {
+    uint32_t locked = 0;
+    for (const Slot& s : m_slots) {
+        if (s.state != SlotState::Free && isWorkingSetLocked(s)) ++locked;
+    }
+    return locked;
+}
+
+uint64_t DensityArena::lastSeenTick(uint32_t macroIdx) const {
+    const uint32_t slot = slotOf(macroIdx);
+    return slot == kInvalidSlot ? 0 : m_slots[slot].lastSeenTick;
 }
 
 void DensityArena::tick() {

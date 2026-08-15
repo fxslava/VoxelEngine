@@ -140,6 +140,35 @@ namespace compute::svo {
         /// minutes later (design.md R4). Raising this requires instancing the
         /// encoder first.
         uint32_t maxEncodesPerTick = 1;
+
+        // ======================================================================
+        // THE WORKING SET LOCK -- HOW RECENTLY SEEN IS TOO RECENTLY TO EVICT
+        //
+        // A chunk reported on screen within this many ticks is not merely the
+        // WORST eviction candidate, it is not a candidate at all. Heat alone is
+        // not enough here and the failure it leaves open is the expensive one:
+        // if the camera can see more chunks than the arena holds, ranking by
+        // heat picks the coldest of a set that is ENTIRELY on screen, evicts it,
+        // and needs it back on the very next frame. That is a bake-evict loop
+        // that saturates the encoder, the mesher and the bus while making no
+        // progress, and it looks like a frame-rate collapse rather than like a
+        // budget being exceeded.
+        //
+        // With the lock, the arena instead REFUSES the acquire (AcquireStatus::
+        // Full). The bake defers the job, the streamer leaves the chunk in its
+        // queue, and the world draws with the coarse LODs it already has or with
+        // nothing where it has nothing. Degraded, obviously so, and stable.
+        //
+        // 2 ticks, not 1, because the visibility signal arrives by readback and
+        // is a frame or two old by the time noteVisible() sees it -- a one-tick
+        // window would expire between the readback that set it and the next one,
+        // and the lock would protect nothing about half the time.
+        //
+        // ⚠️ THE EDIT PATH IGNORES THIS. See findEvictionVictim(): an edit that
+        // cannot get a slot loses user work, which is worse than any amount of
+        // thrashing, so ResidencyMode::Forced is allowed to take a visible
+        // chunk. It comes back on the next frame's fault-in.
+        uint32_t workingSetLockTicks = 2;
     };
 
     /// What a slot is doing. Orthogonal to dirty and to the pin count, both of
@@ -209,6 +238,27 @@ namespace compute::svo {
         /// Acquires that returned Full. Non-zero means the arena is too small for
         /// the job size, or encodes are not being drained.
         uint64_t acquireFailures = 0;
+
+        /// Acquires refused because every candidate was inside the WORKING SET
+        /// LOCK -- i.e. the arena is smaller than what the camera can see, and
+        /// the refusal is what stopped a bake-evict loop. A subset of
+        /// acquireFailures, separated because the two mean different things and
+        /// call for different fixes: this one says RAISE densityArenaSlots,
+        /// while a plain acquireFailure says drain the encodes.
+        uint64_t workingSetRefusals = 0;
+
+        /// Macro ids handed to noteVisible() that the arena was holding. Against
+        /// slotsInUse this is how much of the arena is actually on screen, which
+        /// is the figure that says whether the arena is the right size: near
+        /// 100% means it is too small to hold what the camera can see, near zero
+        /// means the readback is not arriving at all.
+        uint64_t visibleHits = 0;
+
+        /// ...and the ones it was not holding. Expected to dwarf the above --
+        /// most of a frame's tiles name chunks nothing has ever paged in, or the
+        /// sky. Here so that "the readback is running but nothing matches" is
+        /// distinguishable from "the readback is not running".
+        uint64_t visibleMisses = 0;
 
         /// How often a dirty EDITED slot was passed over as an eviction victim.
         /// THE SAFETY RULE FIRING. Zero forever is suspicious rather than
@@ -288,8 +338,16 @@ namespace compute::svo {
          *                        to run the CSG again", and only the caller can
          *                        act on the second.
          */
+        /// @param ignoreWorkingSetLock lets an acquire take a chunk that is on
+        ///        screen right now. FALSE for every path that can be deferred --
+        ///        the bake, the streamer -- because refusing is what turns a
+        ///        working set larger than the arena into degraded rendering
+        ///        instead of a bake-evict loop. TRUE only for the EDIT path,
+        ///        where "come back later" is not an available answer and a
+        ///        dropped chunk is lost user work. See workingSetLockTicks.
         AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro,
-                              bool* outEvictedWasDiscarded = nullptr);
+                              bool* outEvictedWasDiscarded = nullptr,
+                              bool ignoreWorkingSetLock = false);
 
         /// True when the next acquire() of a NEW chunk can be served -- a free
         /// slot, or a resident one that may be taken (unpinned, and either clean
@@ -298,7 +356,19 @@ namespace compute::svo {
         /// Exists so a caller draining encodes to make room knows when to stop
         /// without having to attempt an acquire it may not want to commit to.
         /// See DensityPager::flushDirtyForSpace().
+        ///
+        /// DELIBERATELY BLIND TO THE WORKING SET LOCK, because its only caller
+        /// is the edit path, which is the one path allowed past it. A
+        /// lock-aware version would have flushDirtyForSpace() encode the whole
+        /// resident set looking for a slot the acquire was going to take
+        /// regardless.
         bool hasEvictableSlot() const;
+
+        /// Resident slots the working set lock is currently protecting. Against
+        /// slotsInUse this is the figure that says whether the arena is too
+        /// small for what the camera can see: at 100% every acquire is refused
+        /// and the world is rendering with whatever it already had.
+        uint32_t lockedSlots() const;
 
         // ── Pinning ──────────────────────────────────────────────────────────
 
@@ -369,6 +439,33 @@ namespace compute::svo {
          */
         void endEncode(uint32_t macroIdx, uint64_t generation, bool ok);
 
+        /**
+         * @brief Records that @p macroIdx was on screen, so eviction ranks it
+         *        as hot. Ignored for chunks the arena is not holding.
+         *
+         * ⚠️ THIS NEVER CAUSES ANYTHING TO BE EVICTED, and the absence of a
+         * counterpart is the design rather than an omission. There is no
+         * noteInvisible(): a chunk leaving the screen does not become a victim,
+         * it merely stops being refreshed, and it is taken only if and when some
+         * other chunk needs its slot. Decoupling visibility from eviction is the
+         * point -- a frustum test that evicted on sight would throw away the
+         * world behind you while the arena had room to spare, and charge you a
+         * decode for every glance over your shoulder.
+         *
+         * Fed from PageIdFeedbackPass's readback, which is a few frames stale
+         * and downsampled 64:1. Both are fine here: the question is which chunks
+         * are warm, not which pixels are.
+         */
+        void noteVisible(uint32_t macroIdx);
+
+        /// The tick @p macroIdx was last used, or 0 if it is not resident. For
+        /// the metrics panel and for tests -- nothing in the policy reads it
+        /// from outside.
+        uint64_t lastSeenTick(uint32_t macroIdx) const;
+
+        /// The arena's tick counter, as findEvictionVictim() compares against.
+        uint64_t currentTick() const { return m_tick; }
+
         /// Advances the debounce clock. Call once per tick.
         void tick();
 
@@ -389,6 +486,35 @@ namespace compute::svo {
             /// Tick of the last write, for the debounce.
             uint64_t lastWriteTick = 0;
 
+            /// Tick this chunk was last USED: acquired, pinned, written, or seen
+            /// on screen. The eviction ranking, and the reason the arena is no
+            /// longer a round-robin -- see findEvictionVictim().
+            ///
+            /// Deliberately NOT the same field as lastWriteTick, which asks a
+            /// different question and is read by the debounce: a chunk being
+            /// looked at but not edited is hot and owes no encode, and a chunk
+            /// edited off screen owes an encode and is cold. Merging them would
+            /// have every visible chunk restart its debounce forever.
+            uint64_t lastSeenTick = 0;
+
+            /// Tick this chunk was last reported ON SCREEN, and ONLY that --
+            /// never touched by acquire, pin or markWritten. It drives the
+            /// WORKING SET LOCK (see workingSetLockTicks), which is a much
+            /// stronger claim than heat and therefore needs a much narrower
+            /// source.
+            ///
+            /// ⚠️ MERGING THIS WITH lastSeenTick ABOVE BREAKS LARGE EDITS, and
+            /// not subtly. An edit bigger than the arena works by writing one
+            /// pass, unpinning it, and letting the next pass take those slots --
+            /// all inside ONE tick. If acquiring a slot also locked it, every
+            /// chunk of pass N would be locked when pass N+1 asked, the acquire
+            /// would fail, and the surplus of every large brush stroke would be
+            /// dropped again. The lock exists to protect what the user is
+            /// LOOKING AT, and a chunk being written is not that.
+            ///
+            /// 0 means "never seen", which is correctly the opposite of locked.
+            uint64_t lastVisibleTick = 0;
+
             /// Set by the first UserEdit write and never cleared while this
             /// chunk occupies the slot. See the header on why it is sticky.
             bool edited = false;
@@ -408,7 +534,14 @@ namespace compute::svo {
         };
 
         uint32_t findFreeSlot() const;
-        uint32_t findEvictionVictim();
+        uint32_t findEvictionVictim(bool ignoreWorkingSetLock);
+
+        /// True while @p slot is inside the working set lock window. Never true
+        /// for a slot that has not been reported visible at all.
+        bool isWorkingSetLocked(const Slot& slot) const {
+            return slot.lastVisibleTick != 0
+                && (m_tick - slot.lastVisibleTick) < m_config.workingSetLockTicks;
+        }
         void refreshCounters();
 
         DensityArenaConfig m_config;
@@ -417,12 +550,37 @@ namespace compute::svo {
         std::vector<Slot> m_slots;
         std::unordered_map<uint32_t, uint32_t> m_residency;  ///< macroIdx -> slot
 
-        uint64_t m_tick = 0;
+        // ====================================================================
+        // ⚠️ THE CLOCK STARTS AT 1, AND THAT IS LOAD-BEARING.
+        //
+        // lastVisibleTick uses 0 as "never reported on screen", which is what
+        // isWorkingSetLocked() tests before anything else. With the clock
+        // starting at 0, the FIRST tick is also 0 -- so noteVisible() during it
+        // writes the sentinel, and a chunk that was just reported visible reads
+        // back as one that never has been. The lock is then inert for exactly as
+        // long as the arena has not ticked.
+        //
+        // In a running editor that is one frame and invisible. In anything that
+        // drives the arena without a frame loop -- every device-free test, and
+        // any tool that acquires a batch and inspects it -- it is the whole
+        // session, and the lock silently does not exist. Four of
+        // DensityArenaTest's cases are exactly that: they acquire, note visible,
+        // and never tick.
+        //
+        // Fixed here rather than by giving Slot a second `everVisible` flag,
+        // because the comment on lastVisibleTick already states the invariant
+        // ("0 means never seen, which is correctly the opposite of locked") and
+        // this is what makes it true rather than nearly true.
+        // ====================================================================
+        static constexpr uint64_t kFirstTick = 1;
 
-        /// Round-robin cursor for eviction, so victims are spread rather than
-        /// always taken from the low slots. Not an LRU -- the arena's occupants
-        /// are a job's working set, which turns over completely between jobs, so
-        /// recency carries almost no signal and a clock costs a field per slot.
+        uint64_t m_tick = kFirstTick;
+
+        /// Where the victim scan starts, so that slots of EQUAL heat are taken
+        /// in rotation rather than the lowest-numbered one every time. It used
+        /// to be the whole policy and is now the last of three tiebreaks -- but
+        /// removing it is a live regression, not a cleanup, and
+        /// findEvictionVictim() records what it looks like.
         uint32_t m_evictCursor = 0;
     };
 

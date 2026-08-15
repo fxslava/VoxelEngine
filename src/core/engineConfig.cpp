@@ -18,12 +18,26 @@ namespace core {
             const auto it = node.find(key);
             return (it != node.end() && it->is_number_unsigned()) ? it->get<uint32_t>() : fallback;
         }
+
+        bool readBool(const json& node, const char* key, bool fallback) {
+            const auto it = node.find(key);
+            return (it != node.end() && it->is_boolean()) ? it->get<bool>() : fallback;
+        }
     }
 
     void EngineConfig::clamp() {
         voxelMemory.meshPoolMB   = std::clamp(voxelMemory.meshPoolMB,   kVoxelPoolMinMB, kVoxelPoolMaxMB);
         voxelMemory.cubesPoolMB  = std::clamp(voxelMemory.cubesPoolMB,  kVoxelPoolMinMB, kVoxelPoolMaxMB);
         voxelMemory.smoothPoolMB = std::clamp(voxelMemory.smoothPoolMB, kVoxelPoolMinMB, kVoxelPoolMaxMB);
+
+        // The floor is the bake's own residency arithmetic rather than a round
+        // number: a job of one chunk reads eleven, so an arena below that cannot
+        // serve a single bake and every job is deferred forever -- which looks
+        // like a world that never meshes rather than like a bad setting. The
+        // ceiling is where the arena stops being an arena: 32,768 slots is the
+        // whole page pool the paging work exists to stop allocating.
+        voxelMemory.densityArenaSlots =
+            std::clamp(voxelMemory.densityArenaSlots, kDensityArenaMinSlots, kDensityArenaMaxSlots);
     }
 
     bool EngineConfig::load(const std::string& path) {
@@ -45,6 +59,10 @@ namespace core {
             voxelMemory.meshPoolMB   = readUint(*cache, "meshPoolMB",   voxelMemory.meshPoolMB);
             voxelMemory.cubesPoolMB  = readUint(*cache, "cubesPoolMB",  voxelMemory.cubesPoolMB);
             voxelMemory.smoothPoolMB = readUint(*cache, "smoothPoolMB", voxelMemory.smoothPoolMB);
+            voxelMemory.densityArenaSlots =
+                readUint(*cache, "densityArenaSlots", voxelMemory.densityArenaSlots);
+            voxelMemory.densityPagingEnabled =
+                readBool(*cache, "densityPagingEnabled", voxelMemory.densityPagingEnabled);
         }
 
         clamp();
@@ -64,6 +82,8 @@ namespace core {
             { "meshPoolMB",   clamped.voxelMemory.meshPoolMB   },
             { "cubesPoolMB",  clamped.voxelMemory.cubesPoolMB  },
             { "smoothPoolMB", clamped.voxelMemory.smoothPoolMB },
+            { "densityArenaSlots",    clamped.voxelMemory.densityArenaSlots    },
+            { "densityPagingEnabled", clamped.voxelMemory.densityPagingEnabled },
         };
 
         std::ofstream file(path);

@@ -1,6 +1,8 @@
 #include "rhi/resources/gpuResource.h"
 #include "rhi/dxHelper.h"
 
+#include <algorithm>
+
 namespace rhi {
 
     // --- gpuResource ---
@@ -156,6 +158,26 @@ namespace rhi {
         if (resource) {
             resource->Unmap(0, nullptr);
         }
+    }
+
+    const void* gpuBuffer::mapForRead(size_t bytes) {
+        if (!resource) return nullptr;
+
+        // The range the CPU intends to READ. See the header: this is the whole
+        // difference from map(), and getting it wrong yields stale bytes rather
+        // than an error.
+        const D3D12_RANGE readRange = { 0, std::min(bytes, bufferSize) };
+        void* mappedData = nullptr;
+        if (FAILED(resource->Map(0, &readRange, &mappedData))) return nullptr;
+        return mappedData;
+    }
+
+    void gpuBuffer::unmapAfterRead() {
+        if (!resource) return;
+        // Nothing was written. An empty range says so; nullptr would claim the
+        // opposite and have the runtime flush the whole mapping back.
+        const D3D12_RANGE written = { 0, 0 };
+        resource->Unmap(0, &written);
     }
 
 

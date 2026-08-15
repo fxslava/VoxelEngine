@@ -778,7 +778,131 @@ protected:
     bool pagedSolidAt(float wx, float wy, float wz) {
         return pagedDensityAt(wx, wy, wz) > kIsoValue;
     }
+
+    // ======================================================================
+    // READ A CHUNK THAT MAY HAVE BEEN EVICTED SINCE IT WAS WRITTEN.
+    //
+    // pagedDensityAt() above reads the page table and answers 0 for anything
+    // not resident, which is the correct reading of "what would a kernel see
+    // right now" and the WRONG question to ask about an edit larger than the
+    // arena: most of that edit is, by construction, not resident when it
+    // finishes. Asking for residency first is what turns "is it in a slot" into
+    // "does the world still contain it", which is the claim under test.
+    //
+    // Forced, because a test is entitled to the stall, and because
+    // NonBlocking would answer ArenaFull and be indistinguishable from a chunk
+    // that was genuinely lost.
+    // ======================================================================
+    uint8_t densityViaPager(float wx, float wy, float wz) {
+        const VoxelAddress address = addressOf(config, wx, wy, wz);
+
+        uint32_t pageIndex = UINT32_MAX;
+        const compute::svo::ResidencyStatus st = pager.makeResident(
+            address.cx, address.cy, address.cz, pageIndex, cuda->getMainStream(),
+            compute::svo::DensityPager::ResidencyMode::Forced);
+
+        if (st == compute::svo::ResidencyStatus::ArenaFull ||
+            st == compute::svo::ResidencyStatus::Invalid) {
+            ADD_FAILURE() << "chunk (" << address.cx << "," << address.cy << "," << address.cz
+                          << ") could not be made resident: " << compute::svo::toString(st);
+            return 0u;
+        }
+        EXPECT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+        const uint32_t dim = compute::svo::SVO_LOD_DIM[0];
+        const size_t offset = static_cast<size_t>(pageIndex) * compute::svo::getLodPageBytes(0)
+                            + static_cast<size_t>(address.ly) * dim * dim
+                            + static_cast<size_t>(address.lz) * dim
+                            + address.lx;
+
+        uint8_t density = 0u;
+        EXPECT_EQ(cuMemcpyDtoH(&density, svo.getVoxelPool(0) + offset, sizeof(uint8_t)), CUDA_SUCCESS);
+        return density;
+    }
+
+    bool solidViaPager(float wx, float wy, float wz) {
+        return densityViaPager(wx, wy, wz) > kIsoValue;
+    }
+
+    /// Points inside a sphere that are spread over as many chunks as possible:
+    /// the centre, and six points at 3/4 of the radius along each axis. With
+    /// kRadius well over a chunk, no two of them share a macro-chunk, so an
+    /// edit that reached only part of its footprint fails on a named axis
+    /// rather than on "something was missing".
+    static std::vector<DirectX::XMFLOAT3> probesAcross(const DirectX::XMFLOAT3& centre, float radius) {
+        const float r = radius * 0.75f;
+        return {
+            centre,
+            { centre.x - r, centre.y, centre.z }, { centre.x + r, centre.y, centre.z },
+            { centre.x, centre.y - r, centre.z }, { centre.x, centre.y + r, centre.z },
+            { centre.x, centre.y, centre.z - r }, { centre.x, centre.y, centre.z + r },
+        };
+    }
 };
+
+// ===========================================================================
+// THE EDIT THAT DOES NOT FIT, AND MUST NOT BE TRIMMED TO FIT
+//
+// Until shift 15 a single edit whose footprint exceeded slotCount had its
+// surplus chunks DROPPED with a LOG_ERROR -- the user drew a shape and part of
+// it was simply not in the world afterwards. Forced residency could not fix it,
+// because the chunks it would have evicted were the ones this edit had already
+// pinned.
+//
+// The fix is to pin one PASS at a time, so the chunks written by pass N become
+// evictable before pass N+1 asks for slots. This asserts the consequence rather
+// than the mechanism: an edit eight times the size of the arena is complete on
+// every axis.
+//
+// ⚠️ THE PRECONDITION IS PART OF THE TEST. Without the ASSERT_GT below, a change
+// that shrank the footprint -- a different radius, a coarser overlap test, a
+// larger default arena -- would leave this passing while testing nothing at all.
+// ===========================================================================
+TEST_F(PagedEditTest, AnEditLargerThanTheArenaIsAppliedInFull) {
+    // Radius 48 against 32 m chunks: four chunks across on every axis, so 64
+    // chunks against the fixture's 8 slots.
+    const DirectX::XMFLOAT3 centre{ 0.0f, 32.0f, 0.0f };
+    constexpr float kRadius = 48.0f;
+
+    dispatch(spawnRock(centre, kRadius, /*seed*/ 8123));
+
+    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount)
+        << "this edit fits in the arena, so it does not test what it says it does";
+
+    for (const DirectX::XMFLOAT3& p : probesAcross(centre, kRadius)) {
+        EXPECT_TRUE(solidViaPager(p.x, p.y, p.z))
+            << "no density at (" << p.x << ", " << p.y << ", " << p.z << "): this part of the "
+               "edit was dropped because the arena was full when its chunk came up";
+    }
+
+    // ...and it is a stamp, not a fill. An implementation that gave up and
+    // filled every chunk it touched would pass every assertion above.
+    EXPECT_FALSE(solidViaPager(centre.x + kRadius * 2.0f, centre.y, centre.z))
+        << "density far outside the radius: the chunks were filled, not stamped";
+}
+
+// ---------------------------------------------------------------------------
+// The same edit, and the reason it is not merely a slower way to lose data:
+// every chunk the passes displaced had to go SOMEWHERE. With no regenerator
+// installed every write counts as user data, so the only lawful way to free a
+// slot mid-edit is to encode it -- and the store is where those bytes are.
+// ---------------------------------------------------------------------------
+TEST_F(PagedEditTest, AnOversizedEditEncodesWhatItDisplaces) {
+    ASSERT_EQ(pager.store()->totalBytes(), 0u) << "precondition: nothing has been encoded yet";
+    ASSERT_FALSE(pager.allowsDiscard())
+        << "this fixture installs no regenerator, so nothing may be discarded";
+
+    dispatch(spawnRock({ 0.0f, 32.0f, 0.0f }, /*radius*/ 48.0f, /*seed*/ 8124));
+
+    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount);
+
+    EXPECT_GT(pager.stats().encodes, 0u)
+        << "the edit overflowed the arena and yet nothing was encoded -- the displaced "
+           "chunks were thrown away, and with no regenerator there is nothing to rebuild them";
+    EXPECT_EQ(pager.stats().discards, 0u)
+        << "density was discarded without a regenerator to put it back";
+    EXPECT_GT(pager.store()->totalBytes(), 0u);
+}
 
 // The headline claim: an edit made through the pager leaves the arena knowing
 // its density is unencoded, so the slot cannot be quietly reused.
@@ -979,6 +1103,43 @@ TEST_F(RegeneratedEditTest, AnEditWhoseChunksFaultInDuringItStillLandsCorrectly)
         << "the second edit did not land -- its chunk list was rewritten by a fault-in";
     EXPECT_FALSE(pagedSolidAt(second.x + 20.0f, second.y, second.z))
         << "density outside the radius: something stamped the wrong chunk";
+}
+
+// ---------------------------------------------------------------------------
+// THE OVERSIZED EDIT AGAIN, WITH THE REGENERATOR IN PLACE -- AND THE POINT IS
+// WHAT IT COSTS.
+//
+// PagedEditTest's version of this proves an edit eight times the arena's size
+// lands in full. It pays for the space with encodes, because with no
+// regenerator every write is user data. Here there IS one, so the same edit
+// must land in full and cost the codec NOTHING: the displaced chunks are thrown
+// away and rebuilt by re-running the very stamp that wrote them.
+//
+// That pairing is the whole argument for source tagging, on the one path where
+// it is most expensive to get wrong: an edit whose own chunks are being evicted
+// while it is still running.
+// ---------------------------------------------------------------------------
+TEST_F(RegeneratedEditTest, AnOversizedEditDiscardsRatherThanEncodes) {
+    const DirectX::XMFLOAT3 centre{ 0.0f, 32.0f, 0.0f };
+    constexpr float kRadius = 48.0f;
+
+    dispatch(spawnRock(centre, kRadius, /*seed*/ 8125));
+
+    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount)
+        << "this edit fits in the arena, so it does not test what it says it does";
+
+    for (const DirectX::XMFLOAT3& p : probesAcross(centre, kRadius)) {
+        EXPECT_TRUE(solidViaPager(p.x, p.y, p.z))
+            << "no density at (" << p.x << ", " << p.y << ", " << p.z
+            << "): a chunk of this edit was lost rather than rebuilt";
+    }
+
+    EXPECT_GT(pager.stats().discards, 0u)
+        << "an edit eight times the arena's size displaced nothing";
+    EXPECT_EQ(pager.stats().encodes, 0u)
+        << "procedural density reached the codec -- every byte of this edit is derivable "
+           "from the registry, so the save file must not grow by any of it";
+    EXPECT_EQ(pager.store()->totalBytes(), 0u);
 }
 
 // ---------------------------------------------------------------------------

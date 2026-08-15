@@ -734,6 +734,201 @@ TEST_F(VoxelBakePipelineTest, AllThreeLodsAreBaked) {
 }
 
 // ===========================================================================
+// WHAT THE PRIMING SCAN IS DRIVEN BY
+//
+// VoxelRenderManager used to re-derive "which chunks can produce geometry" by
+// walking the whole grid whenever SvoManager::getTableVersion() moved. Under a
+// density arena the version moves dozens of times per FRAME -- every fault-in
+// and every eviction -- so the scan ran every frame over millions of entries
+// and re-invalidated every resident chunk each time.
+//
+// It is now driven by drainChunksWithNewDensity(). These tests pin the one
+// property that makes that work, which is an ASYMMETRY and not a filter: a
+// chunk gaining density is an event, and a chunk losing its arena slot is not.
+// ===========================================================================
+
+TEST_F(VoxelBakePipelineTest, AllocatingAPageAnnouncesTheChunk) {
+    std::vector<uint32_t> drained;
+    svo.drainChunksWithNewDensity(drained);   // the fixture's own 64 pages
+
+    // Every page in this world already exists, so a fresh alloc is refused and
+    // must announce nothing; re-pointing an existing chunk must announce it.
+    const uint32_t macroIdx = (2u * kGrid * kGrid) + (1u * kGrid) + 3u;
+    const compute::svo::PageHandle* handle = svo.getPage(3, 2, 1);
+    ASSERT_NE(handle, nullptr);
+
+    ASSERT_TRUE(svo.setPageIndexForChunk(3, 2, 1, handle->pageIndex));
+
+    const bool resync = svo.drainChunksWithNewDensity(drained);
+    EXPECT_FALSE(resync);
+    EXPECT_NE(std::find(drained.begin(), drained.end(), macroIdx), drained.end())
+        << "a chunk pointed at a page was not announced, so nothing would ever bake it";
+}
+
+// THE ONE THAT MATTERS. An arena evicting a chunk writes the page table and
+// bumps the version; if it also announced the chunk, the consumer would be
+// woken by ordinary arena churn -- which is what made the old scan run every
+// frame in the first place.
+TEST_F(VoxelBakePipelineTest, EvictingAChunkAnnouncesNothing) {
+    std::vector<uint32_t> drained;
+    svo.drainChunksWithNewDensity(drained);
+
+    const uint64_t versionBefore = svo.getTableVersion();
+    for (uint32_t cx = 0; cx < kGrid; ++cx) svo.markPageCompressed((int32_t)cx, 0, 0);
+
+    EXPECT_GT(svo.getTableVersion(), versionBefore)
+        << "the eviction did not touch the table at all, so this proves nothing";
+
+    const bool resync = svo.drainChunksWithNewDensity(drained);
+    EXPECT_FALSE(resync);
+    EXPECT_TRUE(drained.empty())
+        << drained.size() << " chunks were announced by evictions alone -- the priming scan "
+           "would run on every frame the arena is under pressure";
+}
+
+TEST_F(VoxelBakePipelineTest, AWorldWipeAsksForAFullRescan) {
+    std::vector<uint32_t> drained;
+    svo.drainChunksWithNewDensity(drained);
+
+    svo.clearAll(cuda->getAsyncStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS);
+
+    // A delta cannot say "all of it is gone and the indices mean nothing now",
+    // so the queue is dropped and the caller is told to look at everything.
+    EXPECT_TRUE(svo.drainChunksWithNewDensity(drained));
+    EXPECT_TRUE(drained.empty());
+
+    // ...and the flag is one-shot. A rescan that stayed owed forever would put
+    // the whole-grid walk back on every frame, which is the bug being removed.
+    EXPECT_FALSE(svo.drainChunksWithNewDensity(drained));
+}
+
+// An announcement the bake has already acted on must not be acted on twice:
+// invalidateChunk() bumps the generation, so re-announcing a chunk with a job
+// in flight throws that job away. Under a full arena a chunk can be faulted in
+// every few frames, and the result is geometry that is perpetually one tick
+// from existing.
+TEST_F(VoxelBakePipelineTest, AQueuedOrInFlightChunkIsRecognisedAsSuch) {
+    const uint32_t cx = 2, cy = 2, cz = 2;
+    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+
+    EXPECT_FALSE(pipeline.isChunkQueued(macroIdx));
+    EXPECT_FALSE(pipeline.isChunkInFlight(macroIdx));
+
+    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    EXPECT_TRUE(pipeline.isChunkQueued(macroIdx)) << "an invalidated chunk is not owed a bake";
+
+    // One tick moves it from the queue into a job. Between those two states the
+    // chunk is in neither the dirty map nor the cache, which is exactly the
+    // window a re-announcement would land in.
+    pipeline.update(1, 0);
+    EXPECT_TRUE(pipeline.isChunkQueued(macroIdx) || pipeline.isChunkInFlight(macroIdx))
+        << "the chunk fell out of both the queue and the in-flight set while still unbaked";
+
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    EXPECT_FALSE(pipeline.isChunkQueued(macroIdx));
+    EXPECT_FALSE(pipeline.isChunkInFlight(macroIdx));
+}
+
+// ===========================================================================
+// RULE 4 -- COARSE BEFORE FINE
+//
+// The scheduler's compound key. These do not test that the geometry is right --
+// everything above already does -- they test the ORDER it arrives in, which is
+// the whole of the fix for a world that came up full of holes.
+// ===========================================================================
+
+// The claim in its weakest form, and the one that holds at every instant:
+// the number of coarse publications never falls behind the number of fine ones.
+//
+// ⚠️ ASSERTED EVERY TICK, not at the end. At the end it is trivially true --
+// everything has been baked at every LOD -- and a scheduler that drained
+// strictly finest-first would pass an end-state check just as happily.
+//
+// VERIFIED AGAINST THE INVERTED SCHEDULER, because the first version of this
+// test was vacuous and did not look it: flipping the SELECTION COMPARATOR to
+// finest-first left it passing, since the candidate set only ever holds each
+// chunk's coarsest owed cascade and the comparator never sees a mixed one.
+// Flipping coarsestOwed() -- which is the real mechanism -- fails it at tick 4.
+TEST_F(VoxelBakePipelineTest, CoarseLodsAreNeverBehindFineOnes) {
+    pipeline.setViewerPosition(0.0f, 0.0f, 0.0f);
+    pipeline.invalidateAll();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
+    uint64_t frame = 1;
+    uint32_t ticks = 0;
+    bool drained = false;
+
+    // The tick at which the first publication of each LOD landed, so the
+    // failure message says WHICH order it actually came in.
+    uint32_t firstTickAt[compute::svo::SVO_MAX_LODS] = { 0, 0, 0 };
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        pipeline.update(frame, frame - 1);
+        ++frame;
+        ++ticks;
+
+        const compute::svo::VoxelBakeStats& stats = pipeline.stats();
+        for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+            if (firstTickAt[lod] == 0 && stats.bakedAtLod[lod] > 0) firstTickAt[lod] = ticks;
+        }
+
+        ASSERT_GE(stats.bakedAtLod[2], stats.bakedAtLod[1])
+            << "at tick " << ticks << ": LOD1 has outrun LOD2, so the coarse baseline is "
+               "being built after the detail that was supposed to wait for it";
+        ASSERT_GE(stats.bakedAtLod[1], stats.bakedAtLod[0])
+            << "at tick " << ticks << ": LOD0 has outrun LOD1";
+
+        if (stats.dirtyChunks == 0 && stats.jobsInFlight == 0) { drained = true; break; }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    ASSERT_TRUE(drained) << "the backlog never drained";
+
+    // ...and the strong form, which only holds because the world is bigger than
+    // one tick's selection window: the coarse pass was under way before the fine
+    // one started at all.
+    EXPECT_GT(firstTickAt[0], 0u);
+    EXPECT_LE(firstTickAt[2], firstTickAt[1]) << "LOD1 was published before LOD2";
+    EXPECT_LE(firstTickAt[1], firstTickAt[0]) << "LOD0 was published before LOD1";
+
+    const uint32_t chunks = kGrid * kGrid * kGrid;
+    EXPECT_EQ(pipeline.stats().bakedAtLod[0], chunks);
+    EXPECT_EQ(pipeline.stats().bakedAtLod[1], chunks);
+    EXPECT_EQ(pipeline.stats().bakedAtLod[2], chunks);
+}
+
+// A chunk's LOD0 pass must not take the LOD2 block the coarse pass published.
+//
+// This is the one that would have made the whole scheduler pointless if it were
+// missing: publish() replaced a record wholesale until the mask was added, so
+// each finer pass would have dismantled the baseline the coarser one built.
+TEST_F(VoxelBakePipelineTest, AFinerPassKeepsTheCoarseBlocksItDidNotBake) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    uint32_t withAllThree = 0;
+    for (const auto& [macroIdx, record] : cache.records()) {
+        (void)macroIdx;
+        if (record.lod[0].valid() && record.lod[1].valid() && record.lod[2].valid()) ++withAllThree;
+
+        // The blocks are three separate allocations out of one pool. Two LODs of
+        // one chunk sharing an offset means one of the passes published over the
+        // other's block rather than beside it.
+        for (uint32_t a = 0; a < compute::svo::SVO_MAX_LODS; ++a) {
+            for (uint32_t b = a + 1; b < compute::svo::SVO_MAX_LODS; ++b) {
+                if (!record.lod[a].valid() || !record.lod[b].valid()) continue;
+                EXPECT_NE(record.lod[a].firstVertex, record.lod[b].firstVertex)
+                    << "chunk " << record.macroIdx << " has LOD" << a << " and LOD" << b
+                    << " at the same pool offset";
+            }
+        }
+    }
+    EXPECT_GT(withAllThree, 0u)
+        << "no chunk ended up holding all three cascades, so the per-LOD publication "
+           "is dropping what earlier passes produced";
+}
+
+// ===========================================================================
 // THE MESH DRAW LIST -- what the indirect commands are packed from
 //
 // buildDrawLists() has filled m_drawLists since the cache was written and
@@ -859,6 +1054,80 @@ TEST_F(VoxelBakePipelineTest, AChunkIsListedAtOneLodOnly) {
 // The counter the debug panel reports and the list it is derived from must
 // agree. It is the only number that tells a running editor whether the cached
 // mesh is doing anything at all.
+// ===========================================================================
+// THE DITHERED LOD CROSS-FADE -- the grouping, not the pixels
+//
+// PSMainMesh screen-doors between a chunk's two cached cascades over a band
+// edge, and it can only do that safely if every clipped draw has a partner
+// clipping the complementary pixels. That pairing is decided here, on the CPU,
+// by buildDrawLists(); the shader half is a single comparison and its negation.
+//
+// So this is what there is to test, and it is the part that can be wrong: a
+// FADING OUT item with no FADING IN partner is a chunk that thins out into a
+// hole as the camera pulls back, which is worse than the pop it replaces.
+// ===========================================================================
+
+// Bands that split this 128-voxel world across all three cascades, so there are
+// real chunks either side of each edge rather than one cascade holding
+// everything -- the mistake AChunkIsListedAtOneLodOnly was written to avoid.
+static void buildBandedDrawLists(compute::render::VoxelMeshCache& cache, float blendVoxels) {
+    const float lodMin[compute::svo::SVO_MAX_LODS] = { 0.0f, 64.0f, 128.0f };
+    const float lodMax[compute::svo::SVO_MAX_LODS] = { 64.0f, 128.0f, 1.0e9f };
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, blendVoxels);
+}
+
+TEST_F(VoxelBakePipelineTest, WithNoBlendEveryDrawIsSolid) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    buildBandedDrawLists(cache, 0.0f);
+
+    uint32_t listed = 0;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        listed += (uint32_t)cache.drawList(lod).size();
+        EXPECT_EQ(cache.drawSolidCount(lod), cache.drawList(lod).size())
+            << "LOD" << lod << " has fading items with the blend switched off";
+        EXPECT_EQ(cache.drawFadeOutCount(lod), 0u);
+        EXPECT_EQ(cache.drawFadeInCount(lod), 0u);
+    }
+    EXPECT_GT(listed, 0u) << "nothing was listed, so this asserts nothing";
+}
+
+TEST_F(VoxelBakePipelineTest, EveryFadingDrawHasItsComplementaryPartner) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    // Wide enough to catch chunks on both edges of this small world.
+    buildBandedDrawLists(cache, 20.0f);
+
+    uint32_t fading = 0;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        fading += cache.drawFadeOutCount(lod);
+
+        EXPECT_EQ(cache.drawSolidCount(lod) + cache.drawFadeOutCount(lod) + cache.drawFadeInCount(lod),
+                  cache.drawList(lod).size())
+            << "LOD" << lod << ": the three group counts do not partition the list, so the "
+               "draw pass would issue overlapping or short ExecuteIndirects";
+
+        // THE PAIRING. A chunk fading out of LOD n fades into LOD n+1, one item
+        // each, so the two counts are equal for every n.
+        const uint32_t partnerFadeIn = (lod + 1 < compute::svo::SVO_MAX_LODS)
+                                     ? cache.drawFadeInCount(lod + 1) : 0u;
+        EXPECT_EQ(cache.drawFadeOutCount(lod), partnerFadeIn)
+            << "LOD" << lod << " has " << cache.drawFadeOutCount(lod)
+            << " draws clipping away pixels that " << partnerFadeIn
+            << " draws at LOD" << (lod + 1) << " are supposed to be filling in";
+    }
+
+    // The coarsest cascade has nothing to fade out into, and the finest has
+    // nothing fading into it.
+    EXPECT_EQ(cache.drawFadeOutCount(compute::svo::SVO_MAX_LODS - 1), 0u);
+    EXPECT_EQ(cache.drawFadeInCount(0), 0u);
+
+    EXPECT_GT(fading, 0u)
+        << "no chunk was near a band edge, so the pairing was never exercised";
+}
+
 TEST_F(VoxelBakePipelineTest, DrawnVerticesMatchTheListedBlocks) {
     pipeline.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
@@ -932,6 +1201,65 @@ protected:
         poolShellInstances = 1 << 20;
     }
 };
+
+// ===========================================================================
+// THE ANTI-HOLE CLAIM -- A POOL TOO SMALL FOR THE WORLD AT FULL DETAIL
+//
+// This is the fixture rule 4 exists for, and the one the old nearest-first
+// scheduler failed. The pool holds the whole world at LOD2 several times over
+// and nowhere near it at LOD0. Under a chunk-at-a-time scheduler the near
+// chunks take every vertex in the pool at full detail and everything behind
+// them gets NOTHING -- not coarse geometry, no geometry, a hole. Under
+// coarse-first the baseline is laid down first and the fine passes spend
+// whatever is left.
+//
+// 24k vertices: measured against this scene, the full LOD2 shell is a small
+// fraction of that and the full LOD0 one is an order of magnitude past it.
+//
+// MEASURED AGAINST THE INVERTED SCHEDULER: with coarsestOwed() returning the
+// FINEST owed cascade instead, 5 chunks out of 64 end up with any geometry at
+// all and exactly 1 has a LOD2 block. That is the reported symptom -- a world
+// full of holes -- reproduced in a fixture.
+// ===========================================================================
+class StarvedMeshPoolTest : public VoxelBakePipelineTest {
+protected:
+    void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const override {
+        poolVertices       = 24u * 1024u;
+        poolShellInstances = 0;
+    }
+};
+
+TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
+    pipeline.setViewerPosition(0.0f, 0.0f, 0.0f);
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(15000), 0u);
+
+    // Which chunks CAN produce a surface at all. Taken from the coarsest
+    // cascade's own answer rather than from the scene's geometry: a chunk that
+    // is entirely solid or entirely air has no surface at any LOD and is not a
+    // hole when it draws nothing.
+    uint32_t withGeometry = 0, withLod2 = 0, withLod0 = 0;
+    for (const auto& [macroIdx, record] : cache.records()) {
+        (void)macroIdx;
+        if (record.hasGeometry()) ++withGeometry;
+        if (record.lod[2].valid()) ++withLod2;
+        if (record.lod[0].valid()) ++withLod0;
+    }
+
+    // Vacuity guard, and the more important half of the test. If the pool were
+    // large enough for everything, the assertion below would hold against ANY
+    // scheduler and prove nothing.
+    EXPECT_GT(pipeline.stats().allocFailures, 0u)
+        << "the pool was not actually starved (" << cache.poolVertices()
+        << " vertices held the world); this test proves nothing at this size";
+
+    EXPECT_GT(withGeometry, 0u);
+    EXPECT_EQ(withGeometry, withLod2)
+        << "a chunk holds geometry but no LOD2 block: the coarse baseline is incomplete, "
+           "which is what a hole in the distance looks like on screen";
+    EXPECT_LT(withLod0, withLod2)
+        << "every chunk got its LOD0 block, so the pool was never under pressure";
+}
 
 TEST_F(MeshOnlyCacheTest, BakesMeshesAndCachesNoCubes) {
     const uint32_t cx = 2, cy = 2, cz = 2;
@@ -1025,6 +1353,158 @@ TEST_F(CubesOnlyCacheTest, CubesAreUnchangedByTheMissingMeshPool) {
 //
 // No world and no bake here -- this is about resource lifetime alone.
 // ===========================================================================
+
+// ===========================================================================
+// THE +1 VOXEL OVERLAP AT A CHUNK BORDER
+//
+// Marching Cubes evaluates the cell owned by voxel (gx, gy, gz) from the eight
+// corners gx..gx+1, so the cells along a chunk's upper faces read one voxel INTO
+// the next chunk. A mesher that could not do that would close every chunk off
+// against its neighbours -- a solid wall on the shared plane, at every chunk
+// border in the world.
+//
+// ── THERE IS NO PADDING BUFFER, AND THAT IS THE DESIGN ──────────────────────
+//
+// The obvious way to provide the overlap is to store 34^3 densities per 32^3
+// chunk. This engine does not, and could not without changing the save format:
+// an arena slot, a codec container's data block and a packet's chunk are all
+// exactly 32768 bytes, and DensityArena's layout note turns on that number.
+//
+// It does not need to. getVoxelDensityLOD() (svo_sampler.cuh) takes GLOBAL
+// voxel coordinates and resolves the chunk itself, so a read of gx+1 past a
+// chunk's edge lands in the neighbour's page. And csg_eval_chunk_kernel
+// evaluates density as a pure function of world position -- wx = worldMin +
+// gx * voxelSize, with no chunk term at all -- so the two sides of a border
+// agree exactly rather than approximately.
+//
+// The overlap is therefore a RESIDENCY requirement, not a storage one, which is
+// what VoxelBakePipeline::acquireResidency() exists to satisfy: the eight
+// chunks a job reads are N and its POSITIVE neighbours, not the halo's negative
+// ones. These two tests are the claim and its discriminator.
+// ===========================================================================
+class ChunkBoundaryPaddingTest : public test_gpu::HeadlessGraphicsTest {
+protected:
+    static constexpr uint32_t kUniformGrid = 2;   // 2x2x2 chunks, all solid rock
+
+    CudaManager* cuda = nullptr;
+    compute::svo::SvoManager svo;
+    compute::render::VoxelMeshCache cache;
+    compute::svo::VoxelBakePipeline pipeline;
+
+    void SetUp() override {
+        test_gpu::HeadlessGraphicsTest::SetUp();
+        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+
+        cuda = new CudaManager();
+        if (!cuda->initialize()) {
+            delete cuda; cuda = nullptr;
+            GTEST_SKIP() << "SKIPPED: no usable CUDA device.";
+        }
+
+        compute::svo::SvoWorldConfig config{};
+        config.worldMin = { 0.0f, 0.0f, 0.0f };
+        config.worldMax = { (float)(kUniformGrid * kDim), (float)(kUniformGrid * kDim),
+                            (float)(kUniformGrid * kDim) };
+        config.gridX = config.gridY = config.gridZ = kUniformGrid;
+        ASSERT_TRUE(svo.initialize(cuda, kUniformGrid * kUniformGrid * kUniformGrid, config));
+
+        CUstream stream = cuda->getAsyncStream();
+
+        // EVERY voxel of every chunk fully solid, at every LOD. A uniform field
+        // has no isosurface anywhere, so a correct mesher produces nothing at
+        // all -- which is what makes "nothing" a meaningful assertion.
+        for (uint32_t cy = 0; cy < kUniformGrid; ++cy) {
+            for (uint32_t cz = 0; cz < kUniformGrid; ++cz) {
+                for (uint32_t cx = 0; cx < kUniformGrid; ++cx) {
+                    compute::svo::PageHandle* handle = svo.allocPage((int32_t)cx, (int32_t)cy, (int32_t)cz);
+                    ASSERT_NE(handle, nullptr);
+                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                        const size_t bytes = compute::svo::getLodPageBytes(lod);
+                        ASSERT_EQ(cuMemsetD8Async(svo.getVoxelPool(lod) + (size_t)handle->pageIndex * bytes,
+                                                  255, bytes, stream), CUDA_SUCCESS);
+                    }
+                }
+            }
+        }
+        svo.flushTableToGPU(stream);
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+        if (!cache.initialize(cuda, &targets, 1u << 18, 0)) {
+            GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
+        }
+        compute::svo::VoxelBakeConfig bakeConfig;
+        bakeConfig.maxChunksPerJob = 8;
+        bakeConfig.maxJobsInFlight = 2;
+        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
+    }
+
+    void TearDown() override {
+        if (cuda) {
+            pipeline.destroy();
+            cache.destroy();
+            svo.destroy();
+            cuda->destroy();
+            delete cuda;
+            cuda = nullptr;
+        }
+        test_gpu::HeadlessGraphicsTest::TearDown();
+    }
+
+    /// Bakes the origin chunk and returns every vertex it published, across all
+    /// three cascades.
+    uint32_t bakeOriginAndCountVertices() {
+        pipeline.invalidateChunk(0, 0, 0);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        uint64_t frame = 1;
+        while (std::chrono::steady_clock::now() < deadline) {
+            pipeline.update(frame, frame - 1);
+            ++frame;
+            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) break;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+
+        const compute::render::ChunkMeshRecord* record = cache.find(0);
+        if (!record) return 0;
+
+        uint32_t vertices = 0;
+        for (const auto& block : record->lod) {
+            if (block.valid()) vertices += block.vertexCount;
+        }
+        return vertices;
+    }
+};
+
+// THE CLAIM. The origin chunk owns the cells gx = 0..31, and the one at gx = 31
+// reads gx = 32 -- the first voxel of the chunk next door. With that neighbour
+// resident and solid there is no density step anywhere the chunk can see, so it
+// must bake to nothing.
+//
+// Note which chunk this is: at the origin, so none of its cells reach outside
+// the world, where the sampler legitimately answers air.
+TEST_F(ChunkBoundaryPaddingTest, AUniformSolidFieldHasNoSurfaceAtAChunkBorder) {
+    EXPECT_EQ(bakeOriginAndCountVertices(), 0u)
+        << "geometry was produced inside a field with no isosurface in it, which means the "
+           "cells on the chunk's upper faces did not read into the neighbouring chunk -- a "
+           "wall on every chunk border in the world";
+}
+
+// THE DISCRIMINATOR, without which the test above passes against a mesher that
+// produces nothing at all. Take the +X neighbour away -- COMPRESSED, which the
+// sampler answers as air -- and the same chunk must grow the wall.
+//
+// This is also the shape of the real failure: it is what the bake looks like
+// when it meshes a chunk whose positive neighbours were not made resident,
+// which is what acquireResidency() is for.
+TEST_F(ChunkBoundaryPaddingTest, ANeighbourReadingAsAirIsWhatPutsAWallThere) {
+    svo.markPageCompressed(1, 0, 0);
+    svo.flushTableToGPU(cuda->getAsyncStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS);
+
+    EXPECT_GT(bakeOriginAndCountVertices(), 0u)
+        << "removing the neighbour changed nothing, so the test above is not measuring the "
+           "cross-chunk read it claims to";
+}
 
 class CacheRebuildTest : public test_gpu::HeadlessGraphicsTest {
 protected:

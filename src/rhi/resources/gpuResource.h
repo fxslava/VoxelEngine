@@ -78,6 +78,24 @@ namespace rhi {
 
         void* map();
         void unmap();
+
+        /**
+         * @brief Maps a READBACK buffer for reading @p bytes from offset 0.
+         *
+         * Distinct from map() because the range arguments mean the opposite
+         * thing and both are load-bearing on a discrete GPU. map() declares a
+         * read range of {0,0} -- "I will not read this" -- which is right for an
+         * UPLOAD buffer and tells the runtime it may skip making the device's
+         * writes visible to the CPU. Using it on a readback resource is the kind
+         * of bug that works on one vendor's driver and returns stale bytes on
+         * another's, with nothing in between to suggest the map was the problem.
+         *
+         * unmapAfterRead() is the matching half: it declares an EMPTY written
+         * range, because unmap(0, nullptr) claims the CPU wrote the whole
+         * buffer and would have the runtime flush it back.
+         */
+        const void* mapForRead(size_t bytes);
+        void unmapAfterRead();
         
         size_t getSize() const;
         

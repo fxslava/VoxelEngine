@@ -88,10 +88,64 @@ namespace core {
         /// shared; it is what a large sphere runs out of.
         uint32_t smoothPoolMB = 256;
 
+        // ======================================================================
+        // THE DENSITY ARENA -- THE FOURTH POOL, AND THE ONLY ONE MEASURED IN
+        // CHUNKS RATHER THAN MEGABYTES
+        //
+        // Slots, not MiB, because the unit that matters is a CHUNK: a slot holds
+        // exactly one 32^3 LOD0 page (32,768 bytes) and every consumer of the
+        // arena reasons in chunks -- a bake job needs 11 slots per chunk it
+        // meshes, an edit needs one per chunk it writes. Expressing it in MiB
+        // would mean every call site dividing by 32,768 to get back the number it
+        // actually cares about.
+        //
+        // ⚠️ THIS IS ALSO THE SIZE OF THE WHOLE PAGE POOL. With the pager on,
+        // SvoManager is initialised with exactly this many pages instead of
+        // 32,768 -- that trade is the entire point of the paging work, and it is
+        // where the 1.14 GiB goes. 2048 slots is 64 MiB of LOD0 plus its mips.
+        //
+        // Sized by the largest working set the pipeline can ask for at once, NOT
+        // by the world:
+        //   * a bake job of k chunks pins 11k (the mesh's 8 forward neighbours
+        //     plus the 3 backward face ones the shell marking reads);
+        //   * an edit pins one pass's worth, and passes are as large as the
+        //     arena allows -- an edit bigger than this is applied in several,
+        //     which costs launches and loses nothing;
+        //   * the streamer asks for its per-tick budget and defers the rest.
+        // Too small shows up as `deferredThisTick` staying non-zero and as
+        // chunks streaming in visibly slowly; too large simply spends VRAM.
+        //
+        // ⚠️ 8192 RATHER THAN THE 2048 THIS SHIPPED WITH FOR ONE DAY, and the
+        // reason is measured rather than cautious. At 2048 an ordinary scene
+        // viewed from a distance had every resident chunk on screen at once:
+        // the arena was full of its own working set, so every acquire evicted
+        // something the next frame immediately asked for. The working set lock
+        // (densityArena.h) makes that DEGRADE instead of thrash, but degrading
+        // is not the answer to "the default is too small" -- it is the answer
+        // to "this particular view is too big".
+        //
+        // 8192 slots is 256 MiB of LOD0 and ~300 MiB with the mips, against the
+        // 1.19 GiB the unpaged pool cost. Still a 4x reclaim, and now with room
+        // for a camera that can see a long way. Raise it further if
+        // `workingSetRefusals` climbs during ordinary navigation; that counter
+        // exists precisely so this number can be set from evidence.
+        uint32_t densityArenaSlots = 8192;
+
+        /// Whether density is paged at all. False keeps the pre-shift-15
+        /// behaviour byte for byte: SvoManager takes its full page pool, no
+        /// arena exists, and the streamer owns pages as it always did.
+        ///
+        /// Here rather than compiled out because the two configurations have
+        /// genuinely different failure modes and a user hitting one needs to be
+        /// able to rule the other in or out without a rebuild.
+        bool densityPagingEnabled = true;
+
         bool operator==(const VoxelMemoryBudget& other) const {
             return meshPoolMB   == other.meshPoolMB
                 && cubesPoolMB  == other.cubesPoolMB
-                && smoothPoolMB == other.smoothPoolMB;
+                && smoothPoolMB == other.smoothPoolMB
+                && densityArenaSlots == other.densityArenaSlots
+                && densityPagingEnabled == other.densityPagingEnabled;
         }
         bool operator!=(const VoxelMemoryBudget& other) const { return !(*this == other); }
     };
@@ -102,6 +156,16 @@ namespace core {
     /// bound on a hand-edited file, not a claim about any card.
     inline constexpr uint32_t kVoxelPoolMinMB = 8;
     inline constexpr uint32_t kVoxelPoolMaxMB = 16384;
+
+    /// The bake reads 11 chunks per chunk it meshes, so an arena below that
+    /// cannot serve even a one-chunk job and every bake is deferred forever --
+    /// which presents as a world that never meshes, not as a bad setting.
+    inline constexpr uint32_t kDensityArenaMinSlots = 16;
+
+    /// Where an arena stops being one. 32,768 slots is the entire page pool the
+    /// paging work exists to stop allocating, so asking for it is asking for the
+    /// old behaviour with extra bookkeeping -- use densityPagingEnabled instead.
+    inline constexpr uint32_t kDensityArenaMaxSlots = 32768;
 
     // ==========================================================================
     // THE CONFIG FILE

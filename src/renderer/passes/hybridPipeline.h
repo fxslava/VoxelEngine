@@ -4,6 +4,7 @@
 #include "renderer/passes/geometryPass.h"
 #include "renderer/passes/standardPasses.h"
 #include "renderer/passes/indirectVoxelPass.h"
+#include "renderer/passes/pageIdFeedbackPass.h"
 #include "renderer/passes/gridPass.h"
 
 namespace renderer {
@@ -51,6 +52,15 @@ namespace renderer {
             // tests it), which is the correct behaviour on a machine with no
             // CUDA -- and is how the editor draws on one.
             passes.push_back(std::make_unique<IndirectVoxelPass>(vManager));
+
+            // Immediately after the last pass that writes the G-buffer, because
+            // that is what it reads: which macro-chunks contributed a pixel this
+            // frame. It has to be before the lighting resolve only in the weak
+            // sense that GBuffer_WorldPos is still in a state the graph will
+            // transition for a compute read -- but putting it here also keeps it
+            // adjacent to the voxel draw it is asking about, which is where a
+            // reader will look for it. Disabled unless a pager is listening.
+            passes.push_back(std::make_unique<PageIdFeedbackPass>(vManager));
 
             // Exactly one of these two resolves SceneColor on any given frame:
             // the lighting pass normally, the debug view for the G-buffer

@@ -1,9 +1,23 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 14
-**Branch:** `develop` · **Last commit:** `6eaad3e` (shift 13's work)
-**Build:** clean, zero `/W4` warnings · **Tests:** 30/30 ctest entries pass
-**Uncommitted:** shift 14's work — see §0.5.
+**Last updated:** 2026-08-16, end of shift 16
+**Branch:** `develop` · **Last commit:** `621b490` (shift 14's work)
+**Build:** clean, zero `/W4` warnings · **Tests:** 32/32 ctest entries pass
+**Uncommitted:** shifts 15 **and** 16 — see §0.6 and §0.7.
+
+> ⚠️ **THE PAGEID CATCH-22 IS CLOSED, AND IT WAS A SCHEDULING BUG WEARING A
+> VISIBILITY BUG'S CLOTHES.** The bake queue's unit of work was A CHUNK, meaning all three
+> of its cascades at once, so nearest-first spent the entire mesh pool on the chunks closest
+> to the camera at full detail and everything past that radius had **no geometry at all**.
+> No geometry draws no pixels, no pixels means no PageID sample, no PageID sample means the
+> arena ranks that chunk's density coldest and takes its slot first. §0.7.1 — and
+> `StarvedMeshPoolTest` reproduces the old behaviour at **5 chunks out of 64**.
+
+> ⚠️ **THERE IS NO MISSING VOXEL PADDING, AND THERE CANNOT BE ONE.** Objective 2 of this
+> shift asked for a 34³ density margin per 32³ chunk. 32768 bytes is the shared constant of
+> the arena slot, the codec's data block and the packet's chunk — but the overlap is already
+> there and is a **cross-chunk read**, not storage. §0.7.3 has the proof and the two tests
+> that pin it, and names the two things that really were putting walls on screen.
 
 **The mesh draw path is wired. Both representations are now drawn from the cache, and the
 per-frame smooth re-mesh is skipped whenever the cache has anything to show.** That was
@@ -628,17 +642,294 @@ cmake/ProjectSources.cmake, CMakeLists.txt registrations, 2 entries, the widened
 
 Build clean at `/W4`; **30/30 ctest entries pass.**
 
-### ⚠️ Do this first next shift
+### ⚠️ Do this first next shift *(written at the end of shift 14 — see §0.7's list, which
+supersedes items 1 and 3; item 2 is still outstanding after two more shifts)*
 
-1. **Look at a SmoothMesh scene, and delete a layer while a live sphere sits near it.**
-   The draw path is still unverified by construction — nothing in the suite renders — and
-   §0.5.1's fix is verified at the tree and registry level, not on screen. Expect the
-   phantom to be gone the frame the delete lands.
-2. **Then drive the live rebuild through the UI**, which shift 12 flagged and neither 13 nor
-   14 got to: press "Apply and save" in the Geometry Cache panel and switch render mode with
-   the cache up. Both go through the same two functions, so the risk is concentrated.
-3. **Settle §0.5.4's two decisions before writing any pager wiring.** Everything else the
-   switch needs now exists.
+1. ~~**Look at a SmoothMesh scene, and delete a layer while a live sphere sits near it.**~~
+   Shift 15 did look at a SmoothMesh scene, which is how the hole/wall report that became
+   shift 16 arrived. The phantom was not mentioned again.
+2. **Drive the live rebuild through the UI** — press "Apply and save" in the Geometry Cache
+   panel and switch render mode with the cache up. Flagged by shift 12; **still not done by
+   13, 14, 15 or 16.** Both paths go through the same two functions, so the risk is
+   concentrated, and shift 16 gave `rebuildGeometryCache()` a new obligation
+   (`requestDensityRescan()`, §0.7.2) that has never been exercised.
+3. ~~**Settle §0.5.4's two decisions before writing any pager wiring.**~~ Shift 15 settled
+   both and turned the pager on — see §0.6.
+
+---
+
+## 0.6 Shift 15 — INHERITED UNCOMMITTED AND UNWRITTEN-UP
+
+Shift 15 left no handoff entry. What follows is read out of the working tree rather than
+reported by its author, so treat it as a map and not as a claim about intent.
+
+**It turned the pager on.** `SimulationEngine::initializeSvo()` takes `densityArenaSlots`;
+non-zero sizes the page pool by the arena instead of by `maxPages` — 8192 slots, 256 MiB,
+against 32768 pages — and wires the pager into `RockModifierSystem`, `VoxelStreamer` and
+`VoxelBakePipeline`. That is §0.5.4's blocker list, decided rather than removed:
+
+* **The streamer stopped owning pages** and became a prefetcher. Under a pager it never
+  calls `allocPage`/`retirePage` and **never evicts by distance** — capacity evicts, and
+  what it takes is the coldest chunk. `SvoManager` now refuses `allocPage`/`freePage`/
+  `retirePage` outright once a page has been reserved (`isPoolArenaOwned()`), so a consumer
+  that was missed fails loudly instead of writing another chunk's 32 KiB.
+* **A screen-space PageID readback** (`PageIdFeedbackPass`, `pageid_feedback.hlsl`) resolves
+  the G-buffer's world position to a macro index over 8×8 tiles with a Halton jitter, and
+  feeds `DensityArena::noteVisible()`. Visibility is a heat source, never an eviction
+  trigger.
+* **A WORKING SET LOCK** on top of the heat ranking: a chunk seen within
+  `workingSetLockTicks` is not a candidate at all, so an arena smaller than the view refuses
+  (`AcquireStatus::Full`) instead of entering a bake-evict loop. The edit path is allowed
+  past it.
+* **`flushTableToGPU` copies a dirty SPAN**, not the whole 1.3 MiB table, because the pager
+  flushes once per chunk made resident.
+* **Two teardown crashes** fixed: the pager must be destroyed AFTER its consumers (the
+  bake's `drain()` unpins through it), and `DensityPager::destroy()` now drains the device
+  itself rather than assuming its caller did.
+
+**Left behind, and what shift 16 found:** four `DensityArenaTest` cases were RED in the
+tree as inherited — see §0.7.4, which is a one-line sentinel collision and not a
+misunderstanding of the lock.
+
+---
+
+## 0.7 Completed in shift 16 — the catch-22, the scan, the seams, the fade
+
+Four objectives, of which the first is the one with the picture attached and the third is
+the one whose answer is "the premise is wrong, here is what is actually happening".
+
+### 0.7.1 ⚠️ RULE 4: COARSE BEFORE FINE. THE UNIT OF WORK WAS THE BUG
+
+The bake pipeline's three rules are joined by a fourth: **the queue drains by LOD
+DESCENDING first and by distance second**, so every chunk in the world has a LOD2 mesh
+before any chunk gets a LOD1 one.
+
+The reported symptom was a world full of holes that never filled, and the reported diagnosis
+was a feedback loop through the PageID buffer. Both are right, but the loop is not where it
+can be broken — this is where:
+
+| | before | now |
+|---|---|---|
+| a queue entry | a chunk, meaning all three cascades | a **(chunk, LOD) pair** |
+| a job | a chunk's whole pyramid | one chunk-set at **one cascade** |
+| a publication | replaced the record's blocks wholesale | replaces **only its own LOD's** |
+| drain order | nearest first | **coarsest first**, then nearest |
+
+**Why the unit mattered more than the order.** LOD0 is 64× the cells of LOD2 and, measured,
+~7,700 vertices against a couple of hundred. A 320 MiB pool holds a few hundred chunks at
+LOD0 and tens of thousands at LOD2. So nearest-first with a chunk-sized unit spent the whole
+pool on the near shell at full detail and left everything behind it with **no geometry at
+any level** — and a chunk with no geometry draws no pixel, reports no PageID sample, and is
+ranked by the arena as the coldest thing it holds. Nothing in that loop ever pushes towards
+resolving.
+
+Coarse-first breaks it where a cheap change has leverage: the complete LOD2 shell *fits*,
+and the moment it is drawn every chunk in it starts reporting itself visible, so the finer
+passes are aimed by measurement instead of by guesswork.
+
+Three pieces, and the second is the one that would have made the other two pointless:
+
+1. **`m_dirty` is a map, `macroIdx -> owed LOD mask`.** "Every chunk's LOD2 before any
+   chunk's LOD1" is not expressible over a queue whose entries are chunks.
+2. **`PendingChunkMesh::lodMask`**, and `publish()` leaves the LODs outside it alone.
+   Without it each finer pass would have *dismantled* the baseline the coarser one built,
+   chunk by chunk — the same holes arriving in a different order.
+3. **`coarsestOwed()` offers only each chunk's coarsest owed cascade** as a candidate, so
+   one chunk cannot fill a tick's whole selection with its own pyramid.
+
+> ⚠️ **THE FIRST VERSION OF THE ORDERING TEST WAS VACUOUS AND DID NOT LOOK IT.** Flipping
+> the selection COMPARATOR to finest-first left it passing — because the candidate set only
+> ever holds each chunk's coarsest owed cascade, so the comparator never sees a mixed one.
+> `coarsestOwed()` is the real mechanism; flipping *that* fails
+> `CoarseLodsAreNeverBehindFineOnes` at tick 4 and drops `StarvedMeshPoolTest` to **5 chunks
+> out of 64 with any geometry, 1 with a LOD2 block**. That is the reported symptom
+> reproduced in a fixture, and it is what those tests are worth.
+
+> ⚠️ **THE TRADE-OFF, STATED BECAUSE IT IS A REAL ONE.** Priority is STRICT. In a world that
+> is continuously streaming, new chunks keep arriving owing LOD2, so LOD0 can be starved for
+> as long as the camera keeps moving into new territory — the near field stays coarse while
+> you walk and sharpens when you stop. That is the behaviour this shift was asked for and it
+> is the right default for the failure being fixed, but if it reads as mushy up close, the
+> refinement is a per-tick QUOTA (reserve k of the 64 slots for the finest owed cascade)
+> rather than a change to the ordering. Deliberately not added: it is a second knob, and the
+> guarantee is easier to reason about without it.
+
+### 0.7.2 THE PRIMING SCAN NO LONGER WALKS THE WORLD
+
+`VoxelRenderManager` re-derived "which chunks can produce geometry" by walking the entire
+grid whenever `SvoManager::getTableVersion()` moved. That was right while the version meant
+"a page was allocated or freed". Under the pager it also means "a chunk entered or left an
+arena slot", which is dozens of times per frame — **so the scan ran every frame over
+327,680 entries** (the editor's live grid; the figure is out of a real run).
+
+Replaced by `SvoManager::drainChunksWithNewDensity()`, and the property that makes it work
+is an **asymmetry**, not a filter:
+
+```
+allocPage / setPageIndexForChunk / markPageSolid  -> announce the chunk
+markPageCompressed / freePage / retirePage        -> announce NOTHING
+```
+
+A chunk leaving an arena slot has not changed what it contains: it comes back decoded from
+its own bitstream or regenerated byte for byte, so its cached geometry is still correct and
+re-baking it produces identical vertices. `EvictingAChunkAnnouncesNothing` is the guard, and
+it checks the table version really did move first, so it cannot pass by doing nothing.
+
+**Overflow and world wipes fall back to one full scan**, reported by the drain's return
+value rather than a flag to query — a consumer that ignores it silently misses chunks, which
+is a hole.
+
+> ⚠️ **AND THE CONSUMER MUST NOT RE-ANNOUNCE WHAT IT HAS ALREADY ACTED ON.**
+> `invalidateChunk()` bumps the generation and therefore SUPERSEDES work in flight (rule 2).
+> Announcing a chunk that is already queued or already in a job does not waste a lookup, it
+> throws away the bake that was about to finish. Under a full arena, where a chunk can be
+> faulted in every few frames, that is a chunk perpetually one tick from having geometry.
+> Hence `isChunkQueued()` / `isChunkInFlight()` and the three skips in
+> `primeCacheFromNewDensity()`.
+
+### 0.7.3 ⚠️ THE +1 VOXEL OVERLAP EXISTS. IT IS A READ, NOT A BUFFER
+
+The objective asked for a 34³ density margin per 32³ chunk. That change would have to go
+through `DensityArena`'s slot stride, `voxelCodec`'s data block and `PacketSpace`'s chunk —
+32768 bytes is the same constant in all three, and it is the save format. It is also
+unnecessary:
+
+* **`getVoxelDensityLOD()` (`svo_sampler.cuh`) takes GLOBAL voxel coordinates** and resolves
+  the chunk itself, so a Marching Cubes cell at a chunk's upper face reading `gx+1` lands in
+  the neighbour's page. The overlap is already there.
+* **`csg_eval_chunk_kernel` evaluates density as a pure function of world position** —
+  `wx = worldMin + gx * voxelSize`, with no chunk term anywhere in it — so the two sides of
+  a border agree *exactly* rather than to within a tolerance. There is no seam to stitch.
+
+The overlap is therefore a **residency** requirement, which is exactly what
+`VoxelBakePipeline::acquireResidency()` already satisfies (N and its POSITIVE neighbours —
+not the halo's negative ones). New `ChunkBoundaryPaddingTest` states both halves: a chunk at
+the world origin in a uniformly solid 2×2×2 world bakes to **zero vertices**, and the same
+chunk with its +X neighbour marked `COMPRESSED` bakes to more than zero. Without the second
+case the first passes against a mesher that produces nothing at all.
+
+**So what was actually putting walls on screen.** Two things, and neither is padding:
+
+1. **A misclassification, now fixed.** `refreshCandidateChunks()`'s `uniformClass` lambda
+   sorted page states into air / solid / "a resident page, must always be visited" — and
+   `SVO_PAGE_COMPRESSED` fell through the bottom into the third. It is not a resident page;
+   `svoSentinelDensity()` answers **0** for it, exactly as for `EMPTY`. So every compressed
+   chunk became a per-frame meshing candidate, the extraction kernel took its uniform fast
+   path, read its own density as air and its solid neighbour's as rock, and **meshed the
+   boundary between them**. A chunk-sized box face standing in mid-air at the edge of
+   whatever the arena happened to be holding — and it moved as the arena churned, which is
+   what made it read as a mesher bug.
+2. **The per-frame fallback path has no residency guarantee at all**, and cannot easily be
+   given one: `extractSmoothMesh()` meshes resident chunks near the camera without going
+   through the pager, so a chunk whose positive neighbour is compressed grows a wall on that
+   face. **Left as-is, deliberately.** That path only runs while `hasCachedMesh()` is false,
+   which §0.7.1 turns from "the whole session" into "the first second", and the alternative
+   — skipping such chunks — trades a wrong face for a missing chunk, which is a call for the
+   developer and not for a shift. **If walls survive this shift, that is where they are.**
+
+### 0.7.4 THE WORKING SET LOCK WAS INERT AT TICK ZERO
+
+Four `DensityArenaTest` cases were red in the tree as inherited. `lastVisibleTick` uses 0 as
+"never reported on screen" — and the arena's clock also *started* at 0, so `noteVisible()`
+during the first tick wrote the sentinel and a chunk that had just been reported visible
+read back as one that never had been.
+
+In a running editor that is one frame. In anything that drives the arena without a frame
+loop — every device-free test, and any tool that acquires a batch and inspects it — it is
+the whole session, and the lock silently does not exist. The clock now starts at
+`kFirstTick = 1`, which makes the invariant the field's own comment already claimed true
+rather than nearly true. One line; four tests green.
+
+### 0.7.5 THE DITHERED LOD CROSS-FADE
+
+`PSMainMesh` in `voxel_shell.hlsl`: a 4×4 ordered Bayer threshold and a `discard`, so a
+chunk changing cascade dissolves into its replacement instead of snapping.
+
+**Screen-door, not alpha blending, and the reason is the G-buffer.** These draws fill
+albedo, normal, world position and velocity. Blending two surfaces produces a fourth that is
+neither — a half-and-half world position resolves to a point in mid-air and the deferred
+pass lights it there. Every written pixel stays a real sample of a real surface, and TAA
+turns the pattern into a fade for free.
+
+**The complement is the whole trick, and the grouping is what makes it safe.**
+
+> ⚠️ **THE OBVIOUS DESIGN IS WRONG AND THE WAY IT IS WRONG IS A HOLE.** Deriving the fade
+> from the pixel's distance and the band table needs no grouping at all — and
+> `buildDrawLists()` deliberately breaks the distance-to-LOD mapping whenever a chunk's
+> block for its own band was never baked or has been dropped. Such a chunk is drawn at a LOD
+> its distance does not imply, a distance-derived fade clips it to nothing, and it
+> disappears: precisely the case the coarsening fallback exists to rescue.
+
+So a LOD's command buffer is ordered **`[SOLID | FADING OUT | FADING IN]`** with two counts
+saying where the seams are, and the pass issues up to three `ExecuteIndirect`s over the same
+buffer at three offsets — no PSO change, no rebinding, no second buffer, and one call in the
+common case where nothing is fading. A chunk is only ever emitted as a *pair*, so every
+clipped draw has a partner clipping the complementary pixels;
+`EveryFadingDrawHasItsComplementaryPartner` asserts exactly that, per cascade.
+
+The shader reads **view depth (`currPos.w`)**, not radial distance: the camera position
+lives in `b3`, which this pass does not bind, and a per-chunk root constant is what the
+cached mesh path exists to avoid. It reads shorter at the screen edges than the radial
+distance the CPU grouped by, which cannot open a hole — both draws of a pair evaluate the
+same expression on the same pixel, so whatever it comes to they still keep complementary
+halves of it.
+
+`lodBlendVoxels` defaults to 24 (against a 256-voxel first band). Zero restores the hard
+switch, and `WithNoBlendEveryDrawIsSolid` pins that the grouping collapses with it.
+
+### New tests this shift (2 new ctest entries, +11 cases)
+
+```
+StarvedMeshPool      GPU  NEW ENTRY. A mesh pool that cannot hold the world at LOD0.
+                          Every chunk with a surface still gets a LOD2 block -- with a
+                          VACUITY GUARD on allocFailures, so a pool that turned out to
+                          be big enough fails the test instead of flattering it
+ChunkBoundaryPadding GPU  NEW ENTRY. 2 cases: a uniform solid field bakes to nothing
+                          across a chunk border, and does NOT once the neighbour reads
+                          as air. The second is what makes the first mean something
+VoxelBake            GPU  +7: the coarse-first order asserted EVERY TICK; a finer pass
+                          keeping the coarse blocks; the new-density queue's asymmetry
+                          (announce on gain, silence on eviction); the wipe's one-shot
+                          rescan; queued/in-flight recognition; the fade grouping and
+                          its pairing
+```
+
+### Files touched this shift
+
+```
+src/compute/svo/voxelBakePipeline.{h,cpp}  rule 4: the owed-LOD map, per-cascade jobs,
+                                           selectScheduleOrder, isChunkQueued/InFlight
+src/compute/svo/voxelMeshCache.{h,cpp}     PendingChunkMesh::lodMask + partial publish;
+                                           the three draw groups and MeshLodBlend
+src/compute/svo/voxelRenderManager.{h,cpp} primeCacheFromNewDensity replaces the grid
+                                           walk; COMPRESSED is air; the blend params
+src/compute/svo/svoManager.{h,cpp}         drainChunksWithNewDensity, requestDensityRescan
+src/compute/svo/densityArena.{h,cpp}       kFirstTick -- the lock's tick-zero collision
+src/renderer/passes/indirectVoxelPass.cpp  PSMainMesh; three grouped ExecuteIndirects
+src/shaders/voxel_shell.hlsl               ShadeVoxelSurface + PSMainMesh + Bayer
+tests/suites/test_mesh_cache.cpp           the 11 cases above + 2 fixtures
+CMakeLists.txt                             2 new ctest entries
+run_tests_filtered.bat                     NEW -- run_tests.bat with a -R passed through
+```
+
+### ⚠️ What shift 16 did NOT verify
+
+**Nothing here was checked against a picture.** The editor was launched and comes up clean
+— PSOs created (so `PSMainMesh` compiles against the global root signature), pager on at
+8192 slots, PageID pass up, no errors — but it was started on an **empty world**, so no
+chunk was ever baked and no LOD was ever drawn, faded or otherwise. The suite does not
+render, which is the same caveat every shift since 13 has recorded.
+
+So the three things a machine cannot check here, in the order they will bite:
+
+1. **Do the holes actually close?** Load a scene with terrain in it and watch
+   `bakedAtLod[2]` reach the chunk count before `bakedAtLod[0]` leaves zero. If it does and
+   holes remain, the bug is downstream of the scheduler.
+2. **Does the cross-fade cover?** A dither with a partner missing shows as a chunk
+   *sparkling* or thinning at a band edge rather than as a pop. If that appears, the
+   grouping is right (the tests say so per cascade) and the shader's keep/discard sense is
+   the thing to check.
+3. **Do walls survive?** §0.7.3 names exactly where they would be coming from if so.
 
 ---
 
@@ -646,20 +937,21 @@ Build clean at `/W4`; **30/30 ctest entries pass.**
 
 | # | Phase | Status |
 |---|---|---|
-| 1 | Zero-VRAM freeze & on-the-fly decoding | **Every mechanism now exists, including a real store and a real regenerator** (shift 14). Pager still detached, and what remains is two DESIGN decisions rather than wiring — §0.5.4 |
+| 1 | Zero-VRAM freeze & on-the-fly decoding | **The pager is ON** (shift 15, §0.6): 8192 arena slots, page pool sized to match, streamer demoted to a prefetcher, screen-space PageID heat. The 1.14 GiB is collected. What remains is verification against a picture, not mechanism |
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
 | 5 | "WizTree-style" geometry cache profiler | **Done** (shift 12). Layer attribution deliberately not attempted — §0.3 |
-| 6 | Per-LOD geometry cache configuration | **Per-REPRESENTATION done** (shift 12): live, persisted, resize-by-reallocate. Per-LOD budgets still not started |
+| 6 | Per-LOD geometry cache configuration | **Per-REPRESENTATION done** (shift 12): live, persisted, resize-by-reallocate. Per-LOD *budgets* still not started — but the bake now schedules per LOD (§0.7.1), so the queue side of it exists |
 
-**Scope reality, so the next shift plans against it rather than discovering it:** Phase 1
-is steps 4 + 5b of the paging design. Shifts 2 and 3 completed everything that can be
-built and tested *in isolation*. What remains is the one part that cannot: a cross-cutting
-change to `SvoManager`, `RockModifierSystem`, `VoxelBakePipeline` and `VoxelRenderManager`
-that only works when all of it lands together. That is a shift of its own, and it should
-not be started unless there is room to finish it — a half-migrated page table is the one
-state from which nothing else can proceed.
+**Scope reality, so the next shift plans against it rather than discovering it:** the
+cross-cutting change earlier shifts warned about — `SvoManager`, `RockModifierSystem`,
+`VoxelBakePipeline` and `VoxelRenderManager` all moving together — **landed in shift 15**,
+and shift 16 is the first shift spent on what turning it on exposed rather than on
+mechanism. That is the shape to expect for a while: the remaining defects are ones only a
+running editor can see, and none of the last four shifts has looked at one for longer than
+it took to file a bug. **The highest-value thing available now is a session in the editor
+with a real scene**, not another subsystem.
 
 ---
 
@@ -1207,7 +1499,14 @@ and should be honoured rather than re-litigated:
   that points at the build. **If a kernel change appears to do nothing, or a test faults
   inside the driver, compare those two timestamps first.**
 - **`ctest` alone does not reconfigure.** A new `add_test` is invisible until a build has
-  run. Build, *then* test, or the new entry silently does not run.
+  run. Build, *then* test, or the new entry silently does not run. **And check it actually
+  ran**: a new entry that reports `Passed` in 0.01 s has matched no fixture at all, which
+  looks exactly like a fast test. Shift 16 lost a cycle to that.
+- **Run the `.bat` wrappers through PowerShell, not through Git Bash's `cmd /c`.** The Bash
+  tool mangles `cmd /c <file>.bat` often enough to be untrustworthy — it drops into an
+  interactive prompt and the command silently does not run, which reads as a build with no
+  output rather than as a build that never happened. `cmd.exe /c "<absolute path>.bat"` from
+  PowerShell is reliable. Anchor the cwd first (see the note above).
 - **The shell's working directory persists between commands.** `cmake --preset release`
   resolves `CMakePresets.json` relative to the cwd, so a build launched after a command
   that `cd`-ed into the build directory fails with "Could not read presets" — which reads

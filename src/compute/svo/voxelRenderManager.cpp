@@ -453,11 +453,13 @@ namespace compute::render {
 
         m_cacheEnabled = true;
 
-        // Nothing has been reconciled against the page table yet, so the prime
-        // scan in updateGeometryCache() has to run again. Without this a rebuilt
-        // cache stays empty until something happens to bump the table version --
-        // i.e. until the user edits, which is not the same as until they look.
-        m_cachePrimedVersion = UINT64_MAX;
+        // Nothing has been reconciled against the page table yet, and the cache
+        // that was just built is empty. The change queue holds only what has
+        // happened SINCE the last drain, so it cannot re-announce the world --
+        // ask SvoManager for the whole thing once. Without this a rebuilt cache
+        // stays empty until something faults a chunk in, i.e. until the user
+        // moves, which is not the same as until they look.
+        m_svo->requestDensityRescan();
 
         LOG_INFO("[VoxelRenderManager] Geometry cache ON, mode {}: {} vertices ({} MiB mesh) / "
                  "{} instances ({} MiB cubes). One pool, never both.",
@@ -580,63 +582,116 @@ namespace compute::render {
 
         if (!m_cacheEnabled) return;
 
-        // One priming pass, the first tick after the world has density in it.
-        //
-        // Priming is not invalidation and does not replace it: edits arrive
-        // through RockModifierSystem's chunks-changed callback
-        // (invalidateCachedChunks). This covers the density that was already
-        // there when the cache came up -- terrain voxelised before the first
-        // tick, or a scene loaded with rocks in it -- which no edit will ever
-        // announce because no edit made it.
-        // Re-scanned whenever the page table changes, not just once.
-        //
-        // The edit callback only announces chunks RockModifierSystem rewrote.
-        // Terrain voxelisation and VoxelStreamer both materialise pages without
-        // going through it, so a one-shot prime would cache the world as it was
-        // at the first tick and never learn about anything that arrived after --
-        // which, in a world that comes up empty, is all of it.
-        //
-        // The version is bumped by page allocation and release, so this scan
-        // runs on the frames where the answer can have changed and is skipped
-        // on every other one.
-        const uint64_t tableVersion = m_svo->getTableVersion();
-        if (m_dataReady && tableVersion != m_cachePrimedVersion) {
-            m_cachePrimedVersion = tableVersion;
-            // Only chunks that HAVE density. invalidateAll() would queue the
-            // whole grid, and in a world that comes up empty -- which is the
-            // editor's default -- that is every chunk in it, none of which can
-            // produce geometry. The bake would then spend its first minutes
-            // measuring air, and each of those jobs drags its halo in behind it.
-            //
-            // The host page table is authoritative here: it is what
-            // flushTableToGPU pushes, so it cannot disagree with what the
-            // kernels will read.
-            const uint32_t* pageTable = m_svo->getHostPageTable();
-            uint32_t queued = 0;
+        if (m_dataReady) primeCacheFromNewDensity();
 
+        m_bakePipeline.update(frameFenceValue, completedFenceValue);
+    }
+
+    // =======================================================================
+    // PRIMING: THE DENSITY NOTHING ANNOUNCED
+    //
+    // Priming is not invalidation and does not replace it. Edits arrive through
+    // RockModifierSystem's chunks-changed callback (invalidateCachedChunks).
+    // This covers density that no edit made: terrain voxelised before the first
+    // tick, a scene loaded with rocks in it, a chunk VoxelStreamer just asked
+    // the pager to fault in. In a world that comes up empty, that is all of it.
+    //
+    // ══ IT USED TO WALK THE WHOLE GRID, ON A getTableVersion() MISMATCH ══════
+    //
+    // Which was right while the version meant "a page was allocated or freed" --
+    // rare, a few times a second, and a scan that ran on the frames where the
+    // answer could have changed. Under the pager the version ALSO moves every
+    // time a chunk enters or leaves an arena slot, which is dozens of times per
+    // frame, so the condition was true every frame and a 256x128x256 world
+    // walked eight million entries to find the forty that mattered.
+    //
+    // Worse than the cost was what it did with them: every resident chunk was
+    // re-invalidated on every pass, and with the halo that turned 2048 resident
+    // chunks into 29,000 dirty ones, growing, against a bake managing 64 a
+    // frame. The queue never drained and the arena spent the session serving
+    // bakes for geometry the cache already held.
+    //
+    // Shift 15 fixed the second half by skipping chunks whose record was already
+    // Resident. This fixes the first: SvoManager now hands over exactly the
+    // chunks that GAINED density, an eviction contributes nothing to that list,
+    // and there is no scan at all on a normal frame.
+    //
+    // ⚠️ THE GENERATION BUMP IS WHY THE THREE SKIPS BELOW MATTER. invalidateChunk()
+    // supersedes any job already carrying the chunk (rule 2), so announcing a
+    // chunk that is already queued or already in flight does not merely waste a
+    // lookup -- it throws away the bake that was about to finish and starts
+    // again. Under a full arena, where a chunk can be faulted in every few
+    // frames, that is a chunk that is perpetually one tick away from having
+    // geometry and never gets it.
+    // =======================================================================
+    void VoxelRenderManager::primeCacheFromNewDensity() {
+        const bool resync = m_svo->drainChunksWithNewDensity(m_newDensityScratch);
+
+        // The full scan, for the two cases a delta cannot describe: the world
+        // was wiped, or the queue overflowed because nothing drained it while
+        // the cache was off. Rare by construction, and it feeds the same filter
+        // as the delta rather than a second copy of it.
+        if (resync) {
+            const uint32_t* pageTable = m_svo->getHostPageTable();
             if (pageTable) {
-                const uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
-                for (uint32_t cy = 0; cy < gridY; ++cy) {
-                    for (uint32_t cz = 0; cz < gridZ; ++cz) {
-                        for (uint32_t cx = 0; cx < gridX; ++cx) {
-                            const size_t macroIdx = (size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx;
-                            if (!svo::svoPageIsResident(pageTable[macroIdx])) continue;
-                            m_bakePipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-                            ++queued;
-                        }
+                const size_t cells = (size_t)m_svo->getGridX() * m_svo->getGridY() * m_svo->getGridZ();
+                m_newDensityScratch.reserve(m_newDensityScratch.size() + 1024);
+                for (size_t macroIdx = 0; macroIdx < cells; ++macroIdx) {
+                    // Only chunks that HAVE density. invalidateAll() would queue
+                    // the whole grid, and in a world that comes up empty -- the
+                    // editor's default -- that is every chunk in it, none of
+                    // which can produce geometry. The bake would then spend its
+                    // first minutes measuring air, each job dragging its halo
+                    // in behind it.
+                    if (svo::svoPageIsResident(pageTable[macroIdx]) ||
+                        pageTable[macroIdx] == svo::SVO_PAGE_SOLID) {
+                        m_newDensityScratch.push_back(static_cast<uint32_t>(macroIdx));
                     }
                 }
             }
-
-            // Quiet unless something actually changed: this fires on every page
-            // allocation, and a streaming session would otherwise log per frame.
-            if (queued > 0) {
-                LOG_INFO("[VoxelRenderManager] Geometry cache: {} chunks with density, "
-                         "{} dirty after the halo.", queued, m_bakePipeline.stats().dirtyChunks);
-            }
         }
 
-        m_bakePipeline.update(frameFenceValue, completedFenceValue);
+        if (m_newDensityScratch.empty()) return;
+
+        const uint32_t gridX = m_svo->getGridX(), gridZ = m_svo->getGridZ();
+        uint32_t queued = 0;
+
+        for (const uint32_t macroIdx : m_newDensityScratch) {
+            // 1. Already queued. The list carries duplicates by design, and a
+            //    chunk faulted in twice before the bake reaches it is the
+            //    common case under a full arena.
+            if (m_bakePipeline.isChunkQueued(macroIdx)) continue;
+
+            // 2. Already in flight. Same argument, one stage later.
+            if (m_bakePipeline.isChunkInFlight(macroIdx)) continue;
+
+            // 3. Already baked. A chunk coming back into a slot has the SAME
+            //    density it left with -- decoded from its bitstream, or
+            //    regenerated byte for byte, which RegeneratedEditTest asserts
+            //    against the whole page. Its cached geometry is therefore still
+            //    correct and re-baking it would produce identical vertices.
+            //
+            //    Stale is NOT skipped: a stale record is one an edit really did
+            //    invalidate, and it is owed a re-bake.
+            const auto existing = m_meshCache.records().find(macroIdx);
+            if (existing != m_meshCache.records().end() &&
+                (existing->second.state == ChunkMeshState::Resident ||
+                 existing->second.state == ChunkMeshState::Baking)) {
+                continue;
+            }
+
+            const int32_t cy = (int32_t)(macroIdx / (gridX * gridZ));
+            const uint32_t rem = macroIdx % (gridX * gridZ);
+            m_bakePipeline.invalidateChunk((int32_t)(rem % gridX), cy, (int32_t)(rem / gridX));
+            ++queued;
+        }
+
+        // Quiet unless something actually changed: a streaming session announces
+        // chunks every frame and almost all of them are filtered above.
+        if (queued > 0) {
+            LOG_INFO("[VoxelRenderManager] Geometry cache primed: {} newly meshable chunks, "
+                     "{} dirty after the halo.", queued, m_bakePipeline.stats().dirtyChunks);
+        }
     }
 
     void VoxelRenderManager::invalidateCachedChunk(int32_t cx, int32_t cy, int32_t cz) {
@@ -995,10 +1050,9 @@ namespace compute::render {
 
         if (m_cacheEnabled) {
             m_meshCache.clear();
-            // The next tick re-primes from the page table: the version it
-            // compares against can no longer match anything, because the wipe
-            // is about to empty the table it was read from.
-            m_cachePrimedVersion = UINT64_MAX;
+            // The next tick re-primes from the page table. SvoManager::clearAll()
+            // asks for the same thing from its own side; this covers a cache
+            // clear that is NOT accompanied by a world wipe.
         }
 
         // MC cells are single-buffered -- they are scratch between two CUDA
@@ -1083,9 +1137,42 @@ namespace compute::render {
         // here so the two representations answer for the same frame -- reading
         // the camera twice is how a comparison ends up measuring latency.
         if (m_cacheEnabled) {
-            m_meshCache.buildDrawLists(camVoxX, camVoxY, camVoxZ, config.lodMinDist, config.lodMaxDist);
+            m_meshCache.buildDrawLists(camVoxX, camVoxY, camVoxZ,
+                                       config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels);
             buildCachedShellCommands(stream);
             buildCachedMeshCommands(stream);
+
+            // The grouping and the band edges, resolved HERE rather than in the
+            // draw pass. The pass runs later in the frame against a camera that
+            // has not moved, but the cache's lists have already been packed into
+            // command buffers by then -- so re-deriving the split there would be
+            // a second answer to a question that has already been answered, and
+            // the two would agree only by luck.
+            //
+            // Voxels to world units in one place: buildDrawLists() works in LOD0
+            // voxels and PSMainMesh works in view depth, and this multiply is
+            // the seam between them.
+            const float toWorld = worldConfig.getVoxelSizeX();
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                MeshLodBlend blend;
+                blend.solidCount   = m_meshCache.drawSolidCount(lod);
+                blend.fadeOutCount = m_meshCache.drawFadeOutCount(lod);
+                blend.fadeInCount  = m_meshCache.drawFadeInCount(lod);
+                blend.halfWidth    = config.lodBlendVoxels * toWorld;
+
+                // This LOD's outer edge, and the outer edge of the LOD one
+                // finer -- which is the SAME boundary its partner group is
+                // fading across. Reading it from lodMaxDist on both sides rather
+                // than from lodMinDist on one is deliberate: the bands are
+                // authored as touching pairs and nothing enforces that
+                // lodMinDist[n] == lodMaxDist[n-1], so taking both numbers from
+                // one array is what makes the two halves of a fade agree even
+                // when the bands are set carelessly.
+                blend.fadeOutBoundary = config.lodMaxDist[lod] * toWorld;
+                blend.fadeInBoundary  = (lod > 0 ? config.lodMaxDist[lod - 1] : 0.0f) * toWorld;
+
+                m_meshLodBlend[lod] = blend;
+            }
         }
 
         // =========================================================
@@ -1209,8 +1296,24 @@ namespace compute::render {
         // Density a uniform page reads back as, per getVoxelDensityLOD():
         // EMPTY and FALLBACK both sample as air, SOLID as 255, and a resident page
         // as anything at all.
+        //
+        // ⚠️ COMPRESSED SAMPLES AS AIR TOO, and it used to fall through the
+        // bottom of this as "a resident page". It is not one -- it is the state
+        // for density that exists and is NOT in the pool, and svoSentinelDensity()
+        // answers 0 for it exactly as it does for EMPTY.
+        //
+        // Getting it wrong made a compressed chunk a candidate every frame, and
+        // a candidate compressed chunk is a wall: the extraction kernel sees a
+        // sentinel, takes its uniform fast path, reads its own density as air and
+        // its solid neighbour's as rock, and meshes the boundary between them.
+        // A chunk-sized box face, standing in mid-air, at the edge of whatever
+        // the arena happens to be holding -- and it moves as the arena churns,
+        // which is what makes it read as a mesher bug rather than as a residency
+        // one. Classified as air it behaves exactly as EMPTY does, which is what
+        // the device already does with it.
         auto uniformClass = [](uint32_t state) -> int {
-            if (state == svo::SVO_PAGE_EMPTY || state == svo::SVO_PAGE_FALLBACK) return 0;
+            if (state == svo::SVO_PAGE_EMPTY || state == svo::SVO_PAGE_FALLBACK ||
+                state == svo::SVO_PAGE_COMPRESSED) return 0;
             if (state == svo::SVO_PAGE_SOLID) return 1;
             return -1; // resident page — must always be visited
         };

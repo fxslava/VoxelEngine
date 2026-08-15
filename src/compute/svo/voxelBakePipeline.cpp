@@ -187,6 +187,12 @@ namespace compute::svo {
         m_jobs.clear();
         m_dirty.clear();
         m_generation.clear();
+
+        // Dropped AFTER drain(), which is the one thing here that uses it: the
+        // jobs it finishes release their residency pins through the pager. Held
+        // until now and released here so that a second destroy(), or anything
+        // reaching this object after teardown, cannot follow the pointer.
+        m_pager = nullptr;
         m_cuda = nullptr;
     }
 
@@ -217,8 +223,21 @@ namespace compute::svo {
                     // geometry measured before the edit landed.
                     ++m_generation[macroIdx];
 
-                    if (m_dirty.insert(macroIdx).second && (dx || dy || dz)) {
-                        ++m_stats.haloChunks;
+                    // EVERY LOD, because the density under all three changed.
+                    // OR rather than assign: a chunk that was already owed its
+                    // LOD0 keeps owing it, and one whose coarse pass is in
+                    // flight gets that pass re-queued by the supersede check in
+                    // finish() rather than by this line.
+                    //
+                    // A lodMask of zero would otherwise leave a permanent entry
+                    // owing nothing: never schedulable, never erased, and
+                    // counted in the backlog forever.
+                    if (m_config.lodMask != 0) {
+                        uint8_t& owed = m_dirty[macroIdx];
+                        const bool wasNew = (owed == 0);
+                        owed |= static_cast<uint8_t>(m_config.lodMask);
+
+                        if (wasNew && (dx || dy || dz)) ++m_stats.haloChunks;
                     }
 
                     // Rule 3: it goes on drawing what it has until the bake lands.
@@ -241,12 +260,14 @@ namespace compute::svo {
     }
 
     void VoxelBakePipeline::invalidateAll() {
+        if (m_config.lodMask == 0) return;
+
         for (uint32_t cy = 0; cy < m_gridY; ++cy) {
             for (uint32_t cz = 0; cz < m_gridZ; ++cz) {
                 for (uint32_t cx = 0; cx < m_gridX; ++cx) {
                     const uint32_t macroIdx = macroIndex((int32_t)cx, (int32_t)cy, (int32_t)cz);
                     ++m_generation[macroIdx];
-                    m_dirty.insert(macroIdx);
+                    m_dirty[macroIdx] |= static_cast<uint8_t>(m_config.lodMask);
                 }
             }
         }
@@ -364,8 +385,12 @@ namespace compute::svo {
             CUDA_CHECK(cuMemsetD32Async(slot.dCells,    0, entries, m_stream));
             CUDA_CHECK(cuMemsetD32Async(slot.dVertices, 0, entries, m_stream));
 
+            // THE JOB'S LOD, not the config's. Rule 4 makes a job one cascade
+            // wide; measuring the other two would cost the estimate launches and
+            // the readback for counts nothing downstream is allowed to allocate
+            // against -- publish() would leave those LODs alone anyway.
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                if ((m_config.lodMask & (1u << lod)) == 0) continue;
+                if ((job.lodMask & (1u << lod)) == 0) continue;
 
                 const uint32_t lodDim = SVO_LOD_DIM[lod];
                 const uint32_t block  = (lodDim < 16) ? lodDim : 16;
@@ -426,7 +451,7 @@ namespace compute::svo {
         CUDA_CHECK(cuMemsetD32Async(slot.dShellCounts, 0, (size_t)chunkCount * SVO_MAX_LODS, m_stream));
 
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+            if ((job.lodMask & (1u << lod)) == 0) continue;
 
             const uint32_t lodDim  = SVO_LOD_DIM[lod];
             const uint32_t columns = shellColumns(lodDim);
@@ -483,7 +508,14 @@ namespace compute::svo {
         // --- Read the measurement back into the job ---------------------------
         // Whichever halves ran. The counts of a representation that has no pool
         // stay zero, and every loop below is already written to skip a zero.
+        // A LOD outside the job's mask was never measured. Its slot entries were
+        // zeroed before the launches and would therefore read as "no geometry"
+        // -- but reading them at all is a dependency on that memset, and the
+        // slot is reused by every later job. Skipped explicitly, so a chunk can
+        // never be allocated a block from another job's measurement.
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if ((job.lodMask & (1u << lod)) == 0) continue;
+
             for (uint32_t i = 0; i < chunkCount; ++i) {
                 const size_t at = (size_t)lod * chunkCount + i;
                 if (meshEnabled()) {
@@ -625,7 +657,14 @@ namespace compute::svo {
                 for (auto& block : chunk.block)      m_cache->discard(block);
                 for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
                 ++m_stats.chunksSuperseded;
-                m_dirty.insert(chunk.macroIdx); // re-bake with the new density
+
+                // EVERY LOD, not just this job's. The generation moved because
+                // the density changed, which invalidates the coarse cascades
+                // this job was not carrying just as thoroughly as the one it
+                // was. expandHalo() has already re-owed them; this covers the
+                // case where the chunk's other LODs were mid-flight in a
+                // different job that will make the same decision.
+                m_dirty[chunk.macroIdx] |= static_cast<uint8_t>(m_config.lodMask);
                 continue;
             }
 
@@ -635,6 +674,7 @@ namespace compute::svo {
             pending.cy         = chunk.cy;
             pending.cz         = chunk.cz;
             pending.generation = chunk.generation;
+            pending.lodMask    = job.lodMask;   // ...and ONLY these LODs are replaced
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 pending.lod[lod]   = chunk.block[lod];
                 pending.shell[lod] = chunk.shellBlock[lod];
@@ -642,6 +682,10 @@ namespace compute::svo {
 
             m_cache->publish(pending, frameFenceValue);
             ++m_stats.chunksBaked;
+
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                if (job.lodMask & (1u << lod)) ++m_stats.bakedAtLod[lod];
+            }
         }
 
         // Every pin this job took, given back -- including for the superseded
@@ -704,7 +748,14 @@ namespace compute::svo {
         }
 
         // --- Schedule ---------------------------------------------------------
-        while (m_jobs.size() < m_config.maxJobsInFlight && !m_dirty.empty()) {
+        //
+        // COARSEST LOD FIRST, THEN NEAREST. Everything this tick can dispatch is
+        // chosen up front, once, so the selection cost is one pass over the
+        // backlog rather than one per job. See selectScheduleOrder().
+        selectScheduleOrder(m_config.maxJobsInFlight * m_config.maxChunksPerJob);
+        size_t nextInOrder = 0;
+
+        while (m_jobs.size() < m_config.maxJobsInFlight && nextInOrder < m_scheduleOrder.size()) {
             uint32_t slotIndex = UINT32_MAX;
             for (uint32_t s = 0; s < m_slots.size(); ++s) {
                 if (!m_slots[s].inUse) { slotIndex = s; break; }
@@ -715,25 +766,45 @@ namespace compute::svo {
             job.id   = m_nextJobId++;
             job.slot = slotIndex;
 
+            // ONE CASCADE PER JOB. The job's LOD is the first entry's, and the
+            // fill loop below stops at the first entry of a different one --
+            // which, because the selection is sorted by LOD, means a job never
+            // straddles a cascade boundary. Mixing them would be legal but would
+            // put a LOD0 chunk's 19k-vertex allocation in the same job as the
+            // coarse pass it is supposed to come after.
+            job.lodMask = static_cast<uint8_t>(1u << m_scheduleOrder[nextInOrder].lod);
+
             // Rule 2 again: the generation is captured HERE, so anything that
             // dirties the chunk after this point supersedes the job.
-            while (!m_dirty.empty() && job.chunks.size() < m_config.maxChunksPerJob) {
-                const uint32_t macroIdx = *m_dirty.begin();
-                m_dirty.erase(m_dirty.begin());
+            while (nextInOrder < m_scheduleOrder.size() && job.chunks.size() < m_config.maxChunksPerJob) {
+                const ScheduleEntry entry = m_scheduleOrder[nextInOrder];
+                if ((job.lodMask & (1u << entry.lod)) == 0) break;   // next cascade; next job
+                ++nextInOrder;
+
+                // The selection was taken before this loop, so an entry can have
+                // stopped being owed in between -- by a job that finished, or by
+                // invalidateAll(). Taking the bit out is the membership test as
+                // well as the removal.
+                const auto owed = m_dirty.find(entry.macroIdx);
+                if (owed == m_dirty.end()) continue;
+                if ((owed->second & (1u << entry.lod)) == 0) continue;
+
+                owed->second &= static_cast<uint8_t>(~(1u << entry.lod));
+                if (owed->second == 0) m_dirty.erase(owed);
 
                 JobChunk chunk;
-                chunk.macroIdx   = macroIdx;
-                chunk.cx         = macroIdx % m_gridX;
-                chunk.cz         = (macroIdx / m_gridX) % m_gridZ;
-                chunk.cy         = macroIdx / (m_gridX * m_gridZ);
-                chunk.generation = m_generation[macroIdx];
+                chunk.macroIdx   = entry.macroIdx;
+                chunk.cx         = entry.macroIdx % m_gridX;
+                chunk.cz         = (entry.macroIdx / m_gridX) % m_gridZ;
+                chunk.cy         = entry.macroIdx / (m_gridX * m_gridZ);
+                chunk.generation = m_generation[entry.macroIdx];
 
-                // Density first, and it may refuse. Put the chunk back in the
-                // dirty set and stop building THIS job rather than dropping it:
-                // the arena needs its encodes drained, which happens below, and
-                // the chunk is still owed a bake.
+                // Density first, and it may refuse. Put the LOD back and stop
+                // building THIS job rather than dropping it: the arena needs its
+                // encodes drained, which happens below, and the pair is still
+                // owed a bake.
                 if (!acquireResidency(chunk)) {
-                    m_dirty.insert(macroIdx);
+                    requeue(entry.macroIdx, entry.lod);
                     break;
                 }
                 job.chunks.push_back(std::move(chunk));
@@ -745,7 +816,13 @@ namespace compute::svo {
             if (!dispatchEstimate(job)) {
                 m_slots[slotIndex].inUse = false;
                 for (JobChunk& chunk : job.chunks) {
-                    m_dirty.insert(chunk.macroIdx);   // still owed a bake
+                    // Exactly the bit this job took, and no more: the chunk's
+                    // other cascades are either already baked or owed by a
+                    // separate entry, and re-owing all three here would undo a
+                    // completed coarse pass on a dispatch hiccup.
+                    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                        if (job.lodMask & (1u << lod)) requeue(chunk.macroIdx, lod);
+                    }
                     releaseResidency(chunk);
                 }
                 break;
@@ -753,17 +830,148 @@ namespace compute::svo {
             m_jobs.push_back(std::move(job));
         }
 
-        // The arena's tick, last: encodes started here are what free the slots
-        // the next tick's jobs will ask for. `underPressure` skips the debounce
-        // when an acquire was refused, which is the difference between recovering
-        // in one tick and stalling until the debounce happens to expire.
-        if (m_pager) {
-            m_pager->update(m_stream, m_arenaWasFull);
-            m_arenaWasFull = false;
-        }
-
+        // ⚠️ THE PAGER'S TICK USED TO BE HERE AND IS NOW SimulationEngine's.
+        //
+        // It looked like it belonged here -- encodes started by the tick are
+        // what free the slots the next tick's jobs ask for -- and it was wrong
+        // for a reason that only appears once the pager owns the world's
+        // density rather than a bake's scratch: this function is behind
+        // VoxelRenderManager::updateGeometryCache()'s `if (!m_cacheEnabled)
+        // return`. Turn the geometry cache off and the pager stops ticking:
+        // no encodes ever fire, so a user's edits sit dirty in the arena
+        // forever, and the arena's clock stops, so every slot has identical
+        // heat and the eviction ranking degenerates. A diagnostic toggle would
+        // have been silently deciding whether sculpted density is saved.
+        //
+        // What DOES belong here is the pressure signal, because this is where
+        // an acquire gets refused. It is read and cleared by the tick's owner.
         m_stats.dirtyChunks  = static_cast<uint32_t>(m_dirty.size());
         m_stats.jobsInFlight = static_cast<uint32_t>(m_jobs.size());
+    }
+
+    // =======================================================================
+    // RULE 4: THE COARSEST CASCADE FIRST, THEN THE NEAREST CHUNK IN IT
+    //
+    // ── WHY NEAREST-FIRST ALONE PRODUCES A WORLD FULL OF HOLES ──────────────
+    //
+    // Nearest-first was the right fix for the problem it was written for: in
+    // hash order the chunk under the camera was no likelier to be baked than
+    // one a kilometre behind it. But it left the unit of work as A CHUNK,
+    // meaning all three cascades of it, and that has a cost the ordering cannot
+    // reach:
+    //
+    //   * LOD0 is 64x the cells of LOD2 and, measured, ~7,700 vertices against
+    //     a couple of hundred. A 320 MiB mesh pool holds a few hundred chunks
+    //     at LOD0 and tens of thousands at LOD2.
+    //   * So nearest-first spends the ENTIRE pool on the chunks closest to the
+    //     camera, at full detail, and every chunk past that radius has no
+    //     geometry at all. Not coarse geometry -- none. It is a hole.
+    //   * A hole draws nothing, so it puts no pixel on screen, so it never
+    //     appears in the PageID readback, so the arena ranks its density as the
+    //     coldest thing it holds and takes its slot first. The chunk that
+    //     needed baking most is the one the system is most confident nobody
+    //     wants. That is the catch-22, and it is stable: nothing in the loop
+    //     ever pushes it towards resolving.
+    //
+    // Baking coarse-first breaks it at the only point where a cheap change has
+    // leverage. A complete LOD2 shell over the whole world costs roughly what a
+    // few hundred LOD0 chunks cost, so it FITS -- and the moment it is drawn,
+    // every chunk in it starts reporting itself visible, the heatmap becomes
+    // meaningful, and the finer passes that follow are aimed by measurement
+    // rather than by guesswork.
+    //
+    // Distance is still the secondary key and still matters: within the coarse
+    // pass the near shell seals first, and within LOD0 the ordering is exactly
+    // what it was.
+    //
+    // ── THE SELECTION IS STILL O(n log k) ───────────────────────────────────
+    //
+    // m_dirty holds tens of thousands of entries and the tick can dispatch at
+    // most maxJobsInFlight * maxChunksPerJob of them -- 64 at the defaults.
+    // Sorting the whole backlog to take 64 would be O(n log n) per frame for an
+    // answer that is thrown away; a bounded max-heap is O(n log k), and the pass
+    // over the map is a squared distance per entry.
+    //
+    // ⚠️ ONLY THE COARSEST LOD EACH CHUNK STILL OWES IS A CANDIDATE. Offering
+    // all of a chunk's owed cascades would let one chunk fill the whole
+    // selection with its own pyramid, which is nearest-first again wearing rule
+    // 4's clothes.
+    // =======================================================================
+    void VoxelBakePipeline::selectScheduleOrder(uint32_t count) {
+        m_scheduleOrder.clear();
+        m_stats.dirtyLodPairs = 0;
+        m_stats.schedulingLod = SVO_MAX_LODS;
+        if (m_dirty.empty()) return;
+
+        const SvoWorldConfig config = m_svo->getWorldConfig();
+        const float sizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
+        const float sizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
+        const float sizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
+
+        // COARSER IS BETTER, THEN NEARER IS BETTER. This answers "does a come
+        // before b", so std::push_heap keeps the WORST of the current best
+        // `count` at the root -- which is what lets a new candidate be rejected
+        // by a single comparison in the overwhelmingly common case.
+        //
+        // Squared distance throughout: the ordering is identical and a sqrt per
+        // entry over a backlog this size is the one piece of arithmetic here
+        // that would show up in a profile.
+        const auto better = [](const ScheduleEntry& a, const ScheduleEntry& b) {
+            if (a.lod != b.lod) return a.lod > b.lod;      // coarser cascade first
+            return a.distSq < b.distSq;                    // then nearer chunk first
+        };
+
+        std::vector<ScheduleEntry> best;
+        best.reserve(count + 1);
+
+        for (const auto& [macroIdx, owedMask] : m_dirty) {
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                if (owedMask & (1u << lod)) ++m_stats.dirtyLodPairs;
+            }
+
+            const uint32_t lod = coarsestOwed(owedMask);
+            if (lod >= SVO_MAX_LODS) continue;   // an entry owing nothing; erased on sight elsewhere
+
+            ScheduleEntry entry;
+            entry.macroIdx = macroIdx;
+            entry.lod      = lod;
+
+            // No viewer means no basis for a distance order, and inventing one
+            // against the world origin would be worse than none: a world centred
+            // anywhere else would drain from a corner. The LOD half of the key
+            // still applies -- it needs no camera -- and the distance half
+            // degenerates to a constant, which leaves the map's own order.
+            if (m_hasViewer) {
+                const uint32_t cy  = macroIdx / (m_gridX * m_gridZ);
+                const uint32_t rem = macroIdx % (m_gridX * m_gridZ);
+                const uint32_t cz  = rem / m_gridX;
+                const uint32_t cx  = rem % m_gridX;
+
+                const float dx = config.worldMin.x + (cx + 0.5f) * sizeX - m_viewerX;
+                const float dy = config.worldMin.y + (cy + 0.5f) * sizeY - m_viewerY;
+                const float dz = config.worldMin.z + (cz + 0.5f) * sizeZ - m_viewerZ;
+                entry.distSq = dx * dx + dy * dy + dz * dz;
+            }
+
+            if (count == 0) continue;   // still counting pairs, but selecting nothing
+
+            if (best.size() < count) {
+                best.push_back(entry);
+                std::push_heap(best.begin(), best.end(), better);
+            } else if (better(entry, best.front())) {
+                std::pop_heap(best.begin(), best.end(), better);
+                best.back() = entry;
+                std::push_heap(best.begin(), best.end(), better);
+            }
+        }
+
+        // Best FIRST, so a tick that cannot dispatch everything it selected --
+        // the arena refuses, a slot is busy -- still spends what it has on the
+        // coarsest and closest work rather than on an arbitrary 64 of it.
+        std::sort_heap(best.begin(), best.end(), better);
+
+        if (!best.empty()) m_stats.schedulingLod = best.front().lod;
+        m_scheduleOrder.swap(best);
     }
 
     void VoxelBakePipeline::drain() {

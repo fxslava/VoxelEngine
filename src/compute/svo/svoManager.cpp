@@ -71,6 +71,7 @@ namespace compute::svo {
         m_nextFreePageIndex = 0;
         m_pages.clear();
         m_freePages.clear();
+        m_poolArenaOwned = false;
     }
 
     PageHandle* SvoManager::allocPage(int32_t cx, int32_t cy, int32_t cz) {
@@ -81,6 +82,17 @@ namespace compute::svo {
         auto it = m_pages.find(key);
         if (it != m_pages.end())
             return &it->second;
+
+        // A page an arena slot may already own. See isPoolArenaOwned(): every
+        // caller of this has a paged path it should have taken instead, and
+        // reaching here means one of them did not. Loud, because the corruption
+        // it prevents is not attributable to this call site from anywhere.
+        if (m_poolArenaOwned) {
+            LOG_ERROR("[SvoManager] allocPage({}, {}, {}) refused: the page pool belongs to a "
+                      "density arena. Route this through DensityPager::makeResident().",
+                      cx, cy, cz);
+            return nullptr;
+        }
 
         // Don't allocate chunks outside the page table: such a page could never be found
         // during lookup — an invisible pool leak (see the 129-vs-128 voxelizer grid).
@@ -123,6 +135,8 @@ namespace compute::svo {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             
             m_hostPageTable[macroIdx] = pageIndex;
+            markTableEntryDirty(macroIdx);
+            noteChunkGainedDensity(macroIdx);
             ++m_tableVersion;
 
             if (m_updateQueue.size() < m_maxUpdates) {
@@ -136,8 +150,29 @@ namespace compute::svo {
     void SvoManager::flushTableToGPU(CUstream stream) {
         std::lock_guard<std::mutex> lk(m_mutex);
         if (m_tableSizeBytes == 0) return;
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_devicePageTable, m_hostPageTable, m_tableSizeBytes, stream));
-        m_updateQueue.clear(); 
+
+        // ONLY WHAT CHANGED. See the note on m_dirtyBegin: the pager flushes once
+        // per chunk made resident, and a whole-table copy there costs 1.3 MiB of
+        // PCIe traffic to move four bytes. The range is deliberately a single
+        // span rather than a set -- a run of chunks made resident together is
+        // contiguous in macro order most of the time, and a span costs two size_t
+        // against a set's allocation per entry.
+        if (m_dirtyBegin >= m_dirtyEnd) {
+            m_updateQueue.clear();
+            return;
+        }
+
+        const size_t offsetBytes = m_dirtyBegin * sizeof(uint32_t);
+        const size_t spanBytes   = (m_dirtyEnd - m_dirtyBegin) * sizeof(uint32_t);
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_devicePageTable + offsetBytes,
+                                     m_hostPageTable + m_dirtyBegin, spanBytes, stream));
+
+        // Cleared AFTER the copy is issued, not after it lands: the source is
+        // pinned host memory nobody else writes, and the next write to the table
+        // re-dirties its own entry regardless of whether this copy has completed.
+        m_dirtyBegin = SIZE_MAX;
+        m_dirtyEnd   = 0;
+        m_updateQueue.clear();
     }
 
     void SvoManager::flushUpdatesToGPU(CUstream stream) {
@@ -168,6 +203,16 @@ namespace compute::svo {
     bool SvoManager::freePage(int32_t cx, int32_t cy, int32_t cz) {
         std::lock_guard<std::mutex> lk(m_mutex);
 
+        // Under an arena this would hand back a page a SLOT holds for life, and
+        // would write EMPTY over a table entry that should read COMPRESSED --
+        // which tells every later pass there was never anything there, so
+        // nothing ever asks for the chunk back. See isPoolArenaOwned().
+        if (m_poolArenaOwned) {
+            LOG_ERROR("[SvoManager] freePage({}, {}, {}) refused: the page pool belongs to a "
+                      "density arena, which reclaims by eviction and not by chunk.", cx, cy, cz);
+            return false;
+        }
+
         const uint64_t key = encodeKey(cx, cy, cz);
         auto it = m_pages.find(key);
         if (it == m_pages.end()) return false;
@@ -184,6 +229,7 @@ namespace compute::svo {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
+            markTableEntryDirty(macroIdx);
             ++m_tableVersion;
 
             if (m_updateQueue.size() < m_maxUpdates) {
@@ -196,6 +242,14 @@ namespace compute::svo {
 
     uint32_t SvoManager::retirePage(int32_t cx, int32_t cy, int32_t cz) {
         std::lock_guard<std::mutex> lk(m_mutex);
+
+        // Same reasoning as freePage(): an arena slot's page is never retired,
+        // which is precisely why the pager has no early-reuse delay list.
+        if (m_poolArenaOwned) {
+            LOG_ERROR("[SvoManager] retirePage({}, {}, {}) refused: the page pool belongs to a "
+                      "density arena.", cx, cy, cz);
+            return UINT32_MAX;
+        }
 
         const uint64_t key = encodeKey(cx, cy, cz);
         auto it = m_pages.find(key);
@@ -210,6 +264,7 @@ namespace compute::svo {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
+            markTableEntryDirty(macroIdx);
             ++m_tableVersion;
 
             if (m_updateQueue.size() < m_maxUpdates) {
@@ -304,6 +359,15 @@ namespace compute::svo {
         }
         if (m_hostPageTable) {
             std::fill_n(m_hostPageTable, (size_t)m_gridX * m_gridY * m_gridZ, SVO_PAGE_EMPTY);
+
+            // Both copies now say EMPTY, so the next flush has nothing it MUST
+            // do -- but the range is widened rather than cleared, deliberately.
+            // The memset above is queued on `stream` and the flush may be issued
+            // on another, and "these two agree so the copy is redundant" is a
+            // claim about two asynchronous writes to the same memory. One
+            // redundant 1.3 MiB copy on a path that has just zeroed every pool
+            // in the world is not a cost worth reasoning about.
+            markWholeTableDirty();
         }
 
         // 3. Queued updates describe pages that no longer exist. Flushing them
@@ -321,6 +385,12 @@ namespace compute::svo {
         // and the topology has just changed as much as it can.
         ++m_tableVersion;
 
+        // Every queued index describes a chunk of a world that no longer exists,
+        // and there is no delta that says "all of it is gone" -- so the queue is
+        // dropped and a rescan is owed instead. See drainChunksWithNewDensity().
+        m_newDensity.clear();
+        m_newDensityResync = true;
+
         LOG_INFO("[SvoManager] Voxel storage cleared: {} LOD pools zeroed, page table reset to EMPTY, "
                  "page pool rewound to 0 of {}.", SVO_MAX_LODS, m_maxPages);
     }
@@ -329,6 +399,8 @@ namespace compute::svo {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             m_hostPageTable[macroIdx] = SVO_PAGE_SOLID;
+            markTableEntryDirty(macroIdx);
+            noteChunkGainedDensity(macroIdx);
             ++m_tableVersion;
         }
     }
@@ -337,11 +409,16 @@ namespace compute::svo {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             m_hostPageTable[macroIdx] = SVO_PAGE_FALLBACK;
+            markTableEntryDirty(macroIdx);
             ++m_tableVersion;
         }
     }
 
     uint32_t SvoManager::reservePageIndex(CUstream stream) {
+        // Taking the pool. From here on the chunk-owns-a-page allocator is
+        // refused rather than merely unused -- see isPoolArenaOwned().
+        m_poolArenaOwned = true;
+
         uint32_t pageIndex;
         if (!m_freePages.empty()) {
             pageIndex = m_freePages.back();
@@ -379,6 +456,13 @@ namespace compute::svo {
 
         const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
         m_hostPageTable[macroIdx] = pageIndex;
+        markTableEntryDirty(macroIdx);
+
+        // The pager's fault-in. Announced, because the chunk was unmeshable a
+        // moment ago and is meshable now -- and because with the streamer routed
+        // through the pager this is the ONLY signal that a newly streamed chunk
+        // exists. markPageCompressed(), the inverse, announces nothing.
+        noteChunkGainedDensity(macroIdx);
         ++m_tableVersion;
 
         if (m_updateQueue.size() < m_maxUpdates) {
@@ -387,10 +471,22 @@ namespace compute::svo {
         return true;
     }
 
+    bool SvoManager::drainChunksWithNewDensity(std::vector<uint32_t>& out) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+
+        out.clear();
+        out.swap(m_newDensity);
+
+        const bool resync = m_newDensityResync;
+        m_newDensityResync = false;
+        return resync;
+    }
+
     void SvoManager::markPageCompressed(int32_t cx, int32_t cy, int32_t cz) const {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
             m_hostPageTable[macroIdx] = SVO_PAGE_COMPRESSED;
+            markTableEntryDirty(macroIdx);
             ++m_tableVersion;
         }
     }

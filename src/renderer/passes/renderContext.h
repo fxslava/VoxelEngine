@@ -115,6 +115,21 @@ namespace renderer {
             );
         }
 
+        /// The same block, on the compute root signature. A separate function
+        /// rather than a flag because the two D3D12 calls are genuinely
+        /// different entry points and the wrong one binds nothing at all --
+        /// silently, with the shader reading whatever the last graphics pass
+        /// left in that slot.
+        template<typename T>
+        inline void bindComputeVoxelWorldData(rhi::d3d12CommandList& cmdList, const T& data) const {
+            auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);
+            memcpy(alloc.cpuAddress, &data, sizeof(T));
+            cmdList.getGraphicsCommandList()->SetComputeRootConstantBufferView(
+                (UINT)rhi::GlobalRootSignatureSlot::VoxelWorldDataCBV,
+                alloc.resource->GetGPUVirtualAddress() + alloc.offset
+            );
+        }
+
         inline void bindMaterial(rhi::d3d12CommandList& cmdList, const core::MaterialComponent& material) const {
             if (material.getSize() > 0) {
                 uint32_t alignedSize = (material.getSize() + 255) & ~255;

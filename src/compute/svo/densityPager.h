@@ -242,6 +242,22 @@ namespace compute::svo {
         bool pin(int32_t cx, int32_t cy, int32_t cz);
         bool unpin(int32_t cx, int32_t cy, int32_t cz);
 
+        /**
+         * @brief Feeds the arena a frame's worth of screen-space PageID samples.
+         *
+         * Takes the readback buffer whole, sentinels and duplicates included,
+         * because filtering it costs a pass over the same data the arena's
+         * residency map has to be consulted for anyway -- and because the caller
+         * (a render pass) has no idea which of these ids the arena is holding.
+         *
+         * A macro index the arena is not holding is counted and dropped. That is
+         * the common case by a wide margin: most of a frame's tiles see sky, or
+         * a chunk that has never been paged in.
+         *
+         * ⚠️ NOTHING IS EVICTED BY THIS. See DensityArena::noteVisible().
+         */
+        void notePageVisibility(const uint32_t* macroIds, uint32_t count);
+
         /// Records that a kernel wrote this chunk, making it dirty. MUST be
         /// called after any density write, or the write is invisible to the
         /// encode policy and will be dropped on eviction.
@@ -285,9 +301,47 @@ namespace compute::svo {
         /// definition for why that differs from flushAllDirty().
         void flushDirtyForSpace(CUstream stream);
 
+        /**
+         * @brief Forgets which chunk is in which slot, KEEPING the slots and
+         *        their pages.
+         *
+         * For a world wipe or a grid change, both of which make every macro
+         * index this holds meaningless. The pages are NOT given back: an arena
+         * slot owns its page for the session, and handing them to SvoManager
+         * here would be the early-reuse hazard the whole design avoids by
+         * construction -- as well as leaving the pager with a pool it no longer
+         * has any claim on.
+         *
+         * ⚠️ THE CALLER MUST HAVE DRAINED THE DEVICE. Encodes in flight are not
+         * waited on, because their source slots are about to be declared free;
+         * SimulationEngine::clearVoxelWorld() satisfies this with a full context
+         * synchronise before it calls.
+         *
+         * Whatever was still dirty is LOST, which is correct for a wipe and is
+         * why the save path is flushAllDirty() and not this.
+         */
+        void resetResidency();
+
         const DensityArena& arena() const { return m_arena; }
         const DensityPagerStats& stats() const { return m_stats; }
         IBitstreamStore* store() const { return m_store; }
+
+        /**
+         * @brief Swaps the bitstream store. Null restores the owned placeholder.
+         *
+         * ⚠️ NOTHING IS MIGRATED and nothing is checked, because there is
+         * nothing this class could check: it does not know which chunks the old
+         * store held, and copying them across would mean decoding and re-encoding
+         * every one. Whatever was in the old store is orphaned.
+         *
+         * That makes this safe in exactly two situations, and both are the
+         * caller's to establish: the old store is empty, or every chunk index it
+         * was filed under has just stopped meaning anything (a grid change).
+         * SimulationEngine::setDensityBitstreamStore() is the intended caller and
+         * refuses while an encode is in flight, which is the one condition this
+         * class CAN see.
+         */
+        void setStore(IBitstreamStore* store) { m_store = store ? store : &m_ownedStore; }
 
         /// The page a given arena slot permanently owns.
         uint32_t pageForSlot(uint32_t slot) const {

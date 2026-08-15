@@ -43,6 +43,7 @@ namespace rhi {
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0, 0) // space0
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 1, 0) // space1
 	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 2, 0) // space2
+	            .addDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 3, 0) // space3 -- RWUintBuffers
 	        .endDescriptorTable()
 	        
 	        // --- Static Samplers ---

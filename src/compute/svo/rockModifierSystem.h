@@ -541,6 +541,9 @@ namespace compute::svo {
         ///         caller to fence against the async stream -- see the call site.
         void releasePins();
 
+        /// @param first     Index into @p chunks to start from. An edit larger
+        ///                  than the arena is applied in several passes, and this
+        ///                  is where the next one picks up -- see applyEditBatch().
         /// @param outParams The chunks that DID materialise, kernel-ready.
         /// @param outKept   The same chunks as refs, parallel to @p outParams.
         ///                  Not the same list as @p chunks: a chunk that could
@@ -551,10 +554,66 @@ namespace compute::svo {
         ///                  caller passed @p chunks alongside @p outParams, so a
         ///                  single failed chunk shifted every later entry by one
         ///                  and the AST evaluator refused the whole dispatch.
-        bool materialise(const std::vector<ChunkRef>& chunks,
-                         std::vector<RockChunkParams>& outParams,
-                         std::vector<ChunkRef>& outKept,
-                         CUstream stream);
+        /// @param outAllocatedPages true when the caller must fence against the
+        ///                  async stream's page-clearing memsets. Always false
+        ///                  under the pager, which memsets on the edit's own
+        ///                  stream and therefore needs no fence at all.
+        /// @return how many entries of @p chunks, starting at @p first, this
+        ///         pass took responsibility for. Fewer than the rest of the list
+        ///         means the arena filled up and the caller must come back for
+        ///         the remainder AFTER releasing this batch's pins. ZERO means no
+        ///         progress is possible, which is a caller bug rather than
+        ///         pressure -- see the call site.
+        size_t materialise(const std::vector<ChunkRef>& chunks, size_t first,
+                           std::vector<RockChunkParams>& outParams,
+                           std::vector<ChunkRef>& outKept,
+                           bool& outAllocatedPages,
+                           CUstream stream);
+
+        /**
+         * @brief Steps 1-4 of an edit, over as much of @p affected as fits.
+         *
+         * ══ WHY AN EDIT IS APPLIED IN PASSES AT ALL ═════════════════════════
+         *
+         * The arena is bounded and a brush is not. Until this existed, a single
+         * edit whose footprint exceeded `slotCount` had its surplus chunks
+         * DROPPED with a LOG_ERROR -- geometry the user drew that simply was not
+         * there afterwards. Forced residency could not help: the chunks it would
+         * have evicted to make room were the ones THIS edit had already pinned,
+         * which is why the problem outlived three shifts of the pager being
+         * otherwise complete.
+         *
+         * The fix is to stop pinning the whole edit at once. Each pass pins only
+         * what it is about to write, issues the write, tells the arena, and drops
+         * its pins -- at which point those chunks become ordinary eviction
+         * candidates and the NEXT pass can take their slots. Nothing is lost when
+         * that happens, and which of the two ways it is not lost is exactly what
+         * the source tagging decides:
+         *
+         *   * procedural density is DISCARDED and rebuilt by the regenerator,
+         *     which re-runs this same restore-and-stamp for that one chunk;
+         *   * an edited chunk is ENCODED first, synchronously, by
+         *     flushDirtyForSpace() inside the forced acquire.
+         *
+         * So an edit covering ten times the arena costs ten passes and some
+         * repeated launches, and produces the identical world.
+         *
+         * ⚠️ THE PASSES ARE ONLY EQUIVALENT TO ONE BIG EDIT BECAUSE EVERY STEP IS
+         * PER-CHUNK. restoreBaseField() rebuilds each chunk from the substrate
+         * and the canvas independently, and stampPlacementsInto() dispatches each
+         * placement over whatever list it is given, rejecting voxels outside that
+         * placement's reach. Neither reads a neighbour. If a step is ever added
+         * that does -- a blur, a flood fill, anything with a halo -- this
+         * decomposition stops being sound and the batching has to bound itself by
+         * that step's footprint instead.
+         *
+         * @param outConsumed entries of @p affected this pass handled.
+         * @return false if the pass failed outright (a base-field restore that
+         *         could not run), which aborts the whole edit rather than leaving
+         *         it half applied.
+         */
+        bool applyEditBatch(const std::vector<ChunkRef>& affected, size_t first,
+                            size_t& outConsumed, CUstream stream);
 
         /// Waits out the page-clearing memsets allocPage() issues on the async
         /// stream, so they cannot land on top of this edit. No-op when nothing

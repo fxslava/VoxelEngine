@@ -1,9 +1,9 @@
 # Session Handoff — Voxel Engine Roadmap
 
 **Last updated:** 2026-08-15, end of shift 13
-**Branch:** `develop` · **Last commit:** `a2e8a7d` (shift 12's work)
+**Branch:** `develop` · **Last commit:** `6eaad3e` (shift 13's work)
 **Build:** clean, zero `/W4` warnings · **Tests:** 28/28 ctest entries pass
-**Uncommitted:** shift 13's work (see §0.4).
+**Uncommitted:** nothing.
 
 **The mesh draw path is wired. Both representations are now drawn from the cache, and the
 per-frame smooth re-mesh is skipped whenever the cache has anything to show.** That was
@@ -420,11 +420,20 @@ cmake/ProjectSources.cmake, CMakeLists.txt registrations + the PacketContainer e
 build_release.bat                          THE DEPLOY TARGETS -- see §5
 ```
 
-**Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
+**Committed as `6eaad3e`** (message confirmed with the developer):
 
 ```
 feat(voxel): draw the cached mesh, tell procedural density from edits, splice containers
 ```
+
+### ⚠️ Do this first next shift
+
+1. **Look at a SmoothMesh scene.** The draw path is unverified by construction —
+   nothing in the suite renders. Expect the cached mesh; a hole means the pass, a
+   double image means the skip in `extractRenderData()` did not fire.
+2. **Then drive the live rebuild through the UI**, which shift 12 flagged and shift 13 did
+   not get to: press "Apply and save" in the Geometry Cache panel and switch render mode
+   with the cache up. Both go through the same two functions, so the risk is concentrated.
 
 ---
 

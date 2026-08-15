@@ -26,6 +26,7 @@
 
 #include "compute/svo/densityPager.h"
 
+#include <algorithm>
 #include <vector>
 
 using namespace test_utils;
@@ -139,6 +140,36 @@ protected:
         const uint32_t macro = uint32_t(cy) * 4 * 4 + uint32_t(cz) * 4 + uint32_t(cx);
         return svo.getHostPageTable()[macro];
     }
+
+    /// Runs the mip kernels for one chunk exactly as the pager does, so a test
+    /// can produce the reference answer without reimplementing the box filter.
+    /// The fixture's stamp() writes LOD0 only, so nothing else generates them.
+    void generateMipsFor(int32_t cx, int32_t cy, int32_t cz, uint32_t page) {
+        const RockChunkParams params{
+            static_cast<uint16_t>(cx), static_cast<uint16_t>(cy), static_cast<uint16_t>(cz),
+            0u, page, 0u
+        };
+        CUdeviceptr dList = 0;
+        ASSERT_EQ(cuMemAlloc(&dList, sizeof(RockChunkParams)), CUDA_SUCCESS);
+        ASSERT_EQ(cuMemcpyHtoD(dList, &params, sizeof(RockChunkParams)), CUDA_SUCCESS);
+
+        cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+            1, 1, 1,  16, 8, 8,  stream,
+            dList, 1u, svo.getVoxelPool(0), svo.getVoxelPool(1), 16u);
+        cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+            1, 1, 1,  8, 8, 8,  stream,
+            dList, 1u, svo.getVoxelPool(1), svo.getVoxelPool(2), 8u);
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+        cuMemFree(dList);
+    }
+
+    /// One LOD's page for a slot. `dim` is that LOD's edge length.
+    std::vector<uint8_t> readPageLod(uint32_t page, uint32_t lod, uint32_t dim) {
+        const size_t bytes = (size_t)dim * dim * dim;
+        std::vector<uint8_t> out(bytes);
+        cuMemcpyDtoH(out.data(), svo.getVoxelPool(lod) + (size_t)page * bytes, bytes);
+        return out;
+    }
 };
 
 // ===========================================================================
@@ -185,6 +216,61 @@ TEST_F(DensityPagerTest, DensitySurvivesBeingPagedOutAndBackIn) {
 
     // 5. Byte for byte. Anything less is a corrupted save, not an artefact.
     expectVoxelsMatch(original, readPage(back), "Chunk 0 after a full page-out/page-in");
+}
+
+// The COARSE levels come back too, and they come back as this chunk's rather
+// than as whatever last held the slot.
+//
+// The decoder reconstructs 32^3 only. A slot's LOD1/LOD2 pages therefore still
+// describe the previous occupant until the mips are rebuilt, and the symptom is
+// the nastiest kind: the chunk is correct up close and wrong at distance, so
+// the near view it gets compared against confirms it is fine.
+//
+// Two chunks with DIFFERENT patterns, so a stale mip is a wrong answer and not
+// merely an old one -- if both slots held similar density, a missing mip pass
+// would produce something plausible and this would pass without meaning it.
+TEST_F(DensityPagerTest, CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn) {
+    bringUp(/*slots*/ 2);
+
+    const std::vector<uint8_t> chunk0 = patternedChunk(1);
+    stamp(0, 0, 0, chunk0);
+    pumpEncodes();
+    ASSERT_TRUE(pager.store()->has(0));
+
+    // The reference: what the mip kernel makes of chunk 0's LOD0 while it is
+    // genuinely resident. Generated here because the fixture's stamp() writes
+    // LOD0 only -- reading the pages without this would compare against the
+    // zeros nothing has filled in yet, which is how this test first "passed"
+    // in the wrong direction.
+    ASSERT_TRUE(pager.arena().isResident(0));
+    const uint32_t page0 = pageTableEntry(0, 0, 0);
+    ASSERT_TRUE(svoPageIsResident(page0));
+    generateMipsFor(0, 0, 0, page0);
+
+    const std::vector<uint8_t> lod1Before = readPageLod(page0, 1, 16);
+    const std::vector<uint8_t> lod2Before = readPageLod(page0, 2, 8);
+
+    // A mip of real density is not all zeros; if it were, the comparison after
+    // the round trip would hold for the wrong reason.
+    ASSERT_NE(std::count(lod1Before.begin(), lod1Before.end(), uint8_t{0}), (ptrdiff_t)lod1Before.size())
+        << "the reference LOD1 is empty, so this test cannot detect a stale one";
+
+    // Push chunk 0 out, and put DIFFERENT density through the slots in the
+    // meantime so anything left behind is visibly not chunk 0's.
+    const std::vector<uint8_t> other = patternedChunk(7);
+    stamp(1, 0, 0, other);
+    stamp(2, 0, 0, other);
+    pumpEncodes();
+    ASSERT_FALSE(pager.arena().isResident(0)) << "chunk 0 should have been displaced";
+
+    // Bring it back and check every level, not just the one the decoder writes.
+    uint32_t back = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(0, 0, 0, back, stream), ResidencyStatus::Decoded);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+    expectVoxelsMatch(chunk0, readPage(back), "LOD0 after page-in");
+    expectVoxelsMatch(lod1Before, readPageLod(back, 1, 16), "LOD1 after page-in");
+    expectVoxelsMatch(lod2Before, readPageLod(back, 2, 8), "LOD2 after page-in");
 }
 
 // A chunk that has never been encoded has nothing to decode, and that is a

@@ -76,6 +76,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     }
 
     CUDA_CHECK(cuMemAlloc(&m_dPageIndex, sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAlloc(&m_dMipChunk, sizeof(RockChunkParams)));
 
     // Pinned, because a device-to-host copy into pageable memory is staged
     // through a driver bounce buffer and is not really asynchronous -- which
@@ -112,6 +113,7 @@ void DensityPager::destroy() {
     m_pinnedPayloadCapacity = 0;
 
     if (m_dPageIndex) { cuMemFree(m_dPageIndex); m_dPageIndex = 0; }
+    if (m_dMipChunk)  { cuMemFree(m_dMipChunk);  m_dMipChunk  = 0; }
     if (m_dBitstream) { cuMemFree(m_dBitstream); m_dBitstream = 0; }
     m_bitstreamCapacity = 0;
 
@@ -206,7 +208,58 @@ bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream st
     // 0 of the container into exactly that page. This is what the page
     // indirection added in e52ab5e exists for.
     m_decoder.decodeBatchAsync(m_dBitstream, m_svo->getVoxelPool(0), 1, m_dPageIndex, stream);
+
+    // The decoder reconstructs 32^3 and nothing else, so LOD1 and LOD2 for this
+    // page still hold whatever the LAST chunk to occupy the slot left there.
+    // Without this the chunk is correct up close and wrong at distance -- and
+    // wrong in a way that reads as a mesher or LOD-selection bug, because the
+    // near view it is compared against is right.
+    regenerateMips(macroIdx, pageIndex, stream);
     return true;
+}
+
+// ===========================================================================
+// MIPS, AFTER A DECODE
+//
+// This used to be the CALLER's job, and the header said so: the kernel lives in
+// RockModifierSystem and the pager had no business reaching into it. That was
+// true of the kernel and false of the work -- every caller that decodes has to
+// do this, immediately, on the same stream, and a contract that every caller
+// must remember is one some caller eventually will not.
+//
+// Nothing of RockModifierSystem is actually needed. The launch wants a device
+// list of RockChunkParams, the two pools and a stream, and the pager already
+// holds the manager the pools come from. So it does it itself and the contract
+// disappears rather than moving.
+//
+// On the CALLER'S stream, ordered after the decode that precedes it on the same
+// stream. A second stream here would need a fence, and would buy nothing: the
+// mips cannot start before the decode finishes anyway.
+// ===========================================================================
+void DensityPager::regenerateMips(uint32_t macroIdx, uint32_t pageIndex, CUstream stream) {
+    const uint32_t gridX = m_svo->getGridX(), gridZ = m_svo->getGridZ();
+    const uint32_t cy = macroIdx / (gridX * gridZ);
+    const uint32_t rem = macroIdx % (gridX * gridZ);
+
+    const RockChunkParams params{
+        static_cast<uint16_t>(rem % gridX),
+        static_cast<uint16_t>(cy),
+        static_cast<uint16_t>(rem / gridX),
+        0u, pageIndex, 0u
+    };
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dMipChunk, &params, sizeof(RockChunkParams), stream));
+
+    // LOD0 (32) -> LOD1 (16), then LOD1 -> LOD2 (8). Block sizes are the ones
+    // RockModifierSystem::regenerateMips uses: the kernel indexes a 3D thread
+    // grid and loops internally, so they are chosen to stay inside the
+    // 1024-thread limit rather than to match the target dimension.
+    m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+        1, 1, 1,  16, 8, 8,  stream,
+        m_dMipChunk, 1u, m_svo->getVoxelPool(0), m_svo->getVoxelPool(1), 16u);
+
+    m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
+        1, 1, 1,  8, 8, 8,  stream,
+        m_dMipChunk, 1u, m_svo->getVoxelPool(1), m_svo->getVoxelPool(2), 8u);
 }
 
 // ── Pins and writes ─────────────────────────────────────────────────────────

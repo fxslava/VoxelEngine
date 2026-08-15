@@ -53,12 +53,20 @@
  * swapped for `WaterfallStreamer`, and `IBitstreamStore` is the seam that swap
  * goes through.
  *
- * ── WHAT THIS DOES NOT DO ────────────────────────────────────────────────────
+ * ── LOD1/LOD2 ARE REBUILT HERE ───────────────────────────────────────────────
  *
- * It does not touch LOD1/LOD2. The decoder reconstructs 32^3 only, so
- * `regenerateMips()` must run on a page after it is decoded, and the caller owns
- * that because the mip kernel lives in RockModifierSystem. Until it does, a
- * decoded chunk is correct at LOD0 and stale at the coarser levels.
+ * The decoder reconstructs 32^3 only, so a page that has just been decoded
+ * holds LOD1/LOD2 belonging to whatever chunk last occupied the slot.
+ * `regenerateMips()` therefore runs as part of `decodeInto()`, on the caller's
+ * stream, immediately after the decode.
+ *
+ * This used to be the caller's responsibility, on the grounds that the mip
+ * kernel lives in RockModifierSystem. That was true of the kernel and false of
+ * the work: every caller that decodes must do it, at once, on the same stream,
+ * and none of RockModifierSystem is actually required to launch it. A chunk
+ * left coarse-stale is correct up close and wrong at distance, which reads as a
+ * mesher or LOD-selection bug precisely because the near view it gets compared
+ * against is right.
  */
 
 #pragma once
@@ -67,6 +75,7 @@
 #include "compute/cuda/voxelEncoder.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/densityArena.h"
+#include "compute/svo/rockContracts.h"   // RockChunkParams, for the mip pass
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
@@ -264,6 +273,11 @@ namespace compute::svo {
         /// Decodes @p macroIdx's stored bitstream into @p pageIndex.
         bool decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
 
+        /// Rebuilds LOD1/LOD2 for a freshly decoded page. Called by decodeInto
+        /// on the same stream, so a decoded chunk is never handed out coarse-
+        /// stale. See its definition for why this stopped being the caller's job.
+        void regenerateMips(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
+
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
 
@@ -280,6 +294,7 @@ namespace compute::svo {
         /// argument, staged on the device.
         std::vector<uint32_t> m_slotPages;
         CUdeviceptr m_dPageIndex = 0;   ///< one uint32, reused per decode
+        CUdeviceptr m_dMipChunk  = 0;   ///< one RockChunkParams, reused per mip pass
         CUdeviceptr m_dBitstream = 0;   ///< device copy of the container to decode
         size_t      m_bitstreamCapacity = 0;
 

@@ -53,6 +53,7 @@
 #include "compute/svo/caveModifier.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/csgEvaluator.h"
+#include "compute/svo/densityPager.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sphereContracts.h"
 #include "compute/svo/sphereModifier.h"
@@ -197,6 +198,25 @@ namespace compute::svo {
          * VoxelBakePipeline::invalidate() is built for exactly this.
          */
         void setChunksChangedCallback(ChunksChangedFn fn) { m_onChunksChanged = std::move(fn); }
+
+        /**
+         * @brief Route density writes through the arena instead of allocating
+         *        pages directly.
+         *
+         * NULL BY DEFAULT, and null keeps every byte of the old behaviour:
+         * materialise() calls SvoManager::allocPage() and the whole world stays
+         * resident. Passing one is migration step 3.
+         *
+         * IT IS A BRANCH, NOT AN ADDED CALL. allocPage() and the arena cannot
+         * both own the page pool -- the arena reserves one page per slot at
+         * startup and keeps it for life, so a second allocator would hand out
+         * pages a slot already owns. See materialise().
+         *
+         * Edits acquire with ResidencyMode::Forced: an edit is synchronous and
+         * cannot be deferred to the next tick the way a bake can.
+         */
+        void setDensityPager(DensityPager* pager) { m_pager = pager; }
+        DensityPager* densityPager() const { return m_pager; }
 
         /**
          * @brief Writes the rock identified by @p key at @p xf, moving it if it
@@ -472,8 +492,11 @@ namespace compute::svo {
         ///
         /// @return true if any page was newly allocated, which obliges the
         ///         caller to fence against the async stream -- see the call site.
+        void releasePins();
+
         bool materialise(const std::vector<ChunkRef>& chunks,
-                         std::vector<RockChunkParams>& outParams);
+                         std::vector<RockChunkParams>& outParams,
+                         CUstream stream);
 
         /// Waits out the page-clearing memsets allocPage() issues on the async
         /// stream, so they cannot land on top of this edit. No-op when nothing
@@ -561,6 +584,13 @@ namespace compute::svo {
         /// See setChunksChangedCallback(). Empty by default, so nothing about
         /// the edit path changes for a caller that does not subscribe.
         ChunksChangedFn              m_onChunksChanged;
+
+        /// Optional. See setDensityPager().
+        DensityPager* m_pager = nullptr;
+
+        /// Chunks this edit has pinned in the arena, released by
+        /// rebuildAndRestamp's scope guard on every path out.
+        std::vector<ChunkRef> m_pinned;
         std::vector<RockChunkParams> m_chunkParams;
 
         /// Chunks the CSG tree's layers can write into, sorted-unique by macro

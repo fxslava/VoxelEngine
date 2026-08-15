@@ -708,6 +708,126 @@ TEST_F(EmptyVoxelWorldTest, RockWritesDensityWithNoTerrainBeneathIt) {
     EXPECT_GT(svo.pageCount(), 0u) << "the edit materialised no page";
 }
 
+// ===========================================================================
+// THE EDIT PATH, THROUGH THE PAGER
+//
+// Migration step 3. With a pager attached, materialise() stops calling
+// allocPage() and routes through the arena instead -- and the density it writes
+// has to be ANNOUNCED, or the arena believes those slots still match their
+// stored bitstreams, evicts one without encoding, and the stroke is gone. With
+// the bitstream as the save format that is lost work, not a stale cache.
+// ===========================================================================
+class PagedEditTest : public EmptyVoxelWorldTest {
+protected:
+    compute::svo::DensityPager pager;
+
+    void SetUp() override {
+        EmptyVoxelWorldTest::SetUp();
+        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+
+        // Small on purpose: a handful of slots against a grid that dwarfs them
+        // is what forces the eviction path the assertions below care about.
+        compute::svo::DensityArenaConfig cfg;
+        cfg.slotCount = 8;
+        cfg.encodeDebounceTicks = 1000;   // nothing encodes on its own
+        ASSERT_TRUE(pager.initialize(cuda, &svo, cfg));
+
+        rocks.setDensityPager(&pager);
+    }
+
+    void TearDown() override {
+        rocks.setDensityPager(nullptr);
+        pager.destroy();
+        EmptyVoxelWorldTest::TearDown();
+    }
+
+    // ======================================================================
+    // READ THROUGH THE PAGE TABLE, NOT THE PAGE MAP.
+    //
+    // SvoManager keeps two parallel structures, and the pager maintains only
+    // one of them. allocPage() inserts into the page MAP that getPage() looks
+    // up; the pager reserves its pages once at startup and thereafter only
+    // re-points the page TABLE, so getPage() answers null for every chunk the
+    // arena is holding.
+    //
+    // The base fixture's densityAt() goes through getPage(), which means it
+    // reads air for a paged world no matter what the density actually is --
+    // this cost an hour of blaming the write path for a broken read. Anything
+    // else that resolves residency through getPage() has the same blind spot.
+    // ======================================================================
+    uint8_t pagedDensityAt(float wx, float wy, float wz) {
+        const VoxelAddress address = addressOf(config, wx, wy, wz);
+
+        const uint32_t macroIdx = static_cast<uint32_t>(address.cy) * kGridX * kGridZ
+                                + static_cast<uint32_t>(address.cz) * kGridX
+                                + static_cast<uint32_t>(address.cx);
+        const uint32_t state = svo.getHostPageTable()[macroIdx];
+        if (!compute::svo::svoPageIsResident(state)) return 0u;
+
+        const uint32_t dim = compute::svo::SVO_LOD_DIM[0];
+        const size_t offset = static_cast<size_t>(state) * compute::svo::getLodPageBytes(0)
+                            + static_cast<size_t>(address.ly) * dim * dim
+                            + static_cast<size_t>(address.lz) * dim
+                            + address.lx;
+
+        uint8_t density = 0u;
+        EXPECT_EQ(cuMemcpyDtoH(&density, svo.getVoxelPool(0) + offset, sizeof(uint8_t)), CUDA_SUCCESS);
+        return density;
+    }
+
+    bool pagedSolidAt(float wx, float wy, float wz) {
+        return pagedDensityAt(wx, wy, wz) > kIsoValue;
+    }
+};
+
+// The headline claim: an edit made through the pager leaves the arena knowing
+// its density is unencoded, so the slot cannot be quietly reused.
+TEST_F(PagedEditTest, AnEditMarksItsChunksDirtyInTheArena) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+    dispatch(spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 99));
+
+    std::vector<uint32_t> resident;
+    pager.arena().collectResident(resident);
+    ASSERT_FALSE(resident.empty()) << "the edit made nothing resident: it did not go through the pager";
+
+    uint32_t dirty = 0;
+    for (const uint32_t macroIdx : resident) {
+        if (pager.arena().isDirty(macroIdx)) ++dirty;
+    }
+    EXPECT_GT(dirty, 0u)
+        << "the edit wrote density but no slot is dirty -- markWritten() never fired, "
+           "so the next eviction discards this stroke instead of encoding it";
+}
+
+// ...and no pin outlives the edit. A leaked pin strands its slot for the rest
+// of the session, and the symptom is edits that stop working some minutes
+// later, nowhere near the cause.
+TEST_F(PagedEditTest, AnEditLeavesNoPinsBehind) {
+    dispatch(spawnRock({ 40.0f, 20.0f, -60.0f }, 8.0f, 1234));
+
+    std::vector<uint32_t> resident;
+    pager.arena().collectResident(resident);
+    ASSERT_FALSE(resident.empty());
+
+    for (const uint32_t macroIdx : resident) {
+        EXPECT_EQ(pager.arena().pinCount(macroIdx), 0u)
+            << "macro " << macroIdx << " is still pinned after the edit returned";
+    }
+}
+
+// The pool is now sized for the ARENA, not the world -- which is the whole
+// point of the exercise. An edit must work against a page pool far smaller
+// than the grid, because that is the configuration this unlocks.
+TEST_F(PagedEditTest, EditsWorkWithAPoolSmallerThanTheWorld) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+    dispatch(spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 5150));
+
+    EXPECT_TRUE(pagedSolidAt(centre.x, centre.y, centre.z))
+        << "the rock's centre is not solid: the paged edit was refused or written elsewhere";
+    EXPECT_FALSE(pagedSolidAt(centre.x + 20.0f, centre.y, centre.z))
+        << "density outside the radius: the chunk was filled, not stamped";
+}
+
 // ---------------------------------------------------------------------------
 // THE ONE THAT WAS BROKEN.
 //

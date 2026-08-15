@@ -333,12 +333,66 @@ bool RockModifierSystem::ensureCapacity(uint32_t count) {
 }
 
 bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
-                                     std::vector<RockChunkParams>& outParams) {
+                                     std::vector<RockChunkParams>& outParams,
+                                     CUstream stream) {
     outParams.clear();
     outParams.reserve(chunks.size());
 
     uint32_t allocated = 0;
     uint32_t failed    = 0;
+
+    // ======================================================================
+    // THROUGH THE PAGER, WHEN THERE IS ONE.
+    //
+    // allocPage() and the arena cannot both own the pool. The arena reserves
+    // one page per slot at startup and keeps it for life -- chunks move THROUGH
+    // slots and the page table is re-pointed -- so a second allocator handing
+    // out pages from the same pool would hand out pages a slot already owns.
+    // That is why this is a branch rather than an added markWritten() call.
+    //
+    // Forced, because an edit is synchronous: see ResidencyMode::Forced. The
+    // pins taken here are released by the caller's PinScope after the stamp has
+    // been issued, NOT here -- the density is only safe once it has been
+    // written and the arena told about it.
+    // ======================================================================
+    if (m_pager) {
+        for (const ChunkRef& ref : chunks) {
+            uint32_t pageIndex = UINT32_MAX;
+            const ResidencyStatus st = m_pager->makeResident(
+                ref.cx, ref.cy, ref.cz, pageIndex, stream, DensityPager::ResidencyMode::Forced);
+
+            if (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid) {
+                // Forced residency only fails when every slot is pinned, which
+                // means somebody upstream is holding more pins than the arena
+                // has slots. Dropping the chunk is still the only safe response,
+                // but it is a bug rather than pressure and says so.
+                LOG_ERROR("[RockModifier] chunk ({},{},{}) could not be made resident even with "
+                          "forced eviction ({}). Its edit is being dropped.",
+                          ref.cx, ref.cy, ref.cz, toString(st));
+                ++failed;
+                continue;
+            }
+            if (st == ResidencyStatus::Decoded || st == ResidencyStatus::Cleared) ++allocated;
+
+            m_pager->pin(ref.cx, ref.cy, ref.cz);
+            m_pinned.push_back(ref);
+
+            RockChunkParams p{};
+            p.cx        = static_cast<uint16_t>(ref.cx);
+            p.cy        = static_cast<uint16_t>(ref.cy);
+            p.cz        = static_cast<uint16_t>(ref.cz);
+            p._pad      = 0;
+            p.pageIndex = pageIndex;
+            p._pad2     = 0;
+            outParams.push_back(p);
+        }
+
+        if (failed > 0) {
+            LOG_WARN("[RockModifier] {} of {} chunks could not be materialised through the pager",
+                     failed, static_cast<uint32_t>(chunks.size()));
+        }
+        return allocated > 0;
+    }
 
     for (const ChunkRef& ref : chunks) {
         // getPage() only knows about real pages. EMPTY / SOLID / FALLBACK are
@@ -751,8 +805,26 @@ bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) 
 bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream) {
     m_lastChunkCount = 0;
 
+    // ======================================================================
+    // THE PINS THIS EDIT TAKES, RELEASED ON EVERY PATH OUT OF THIS FUNCTION.
+    //
+    // Four of the returns below are failure paths, and a pin leaked on any of
+    // them strands an arena slot for the rest of the session -- the symptom
+    // being edits that stop working some minutes later, nowhere near the bug.
+    // A scope guard rather than four copies of the cleanup, because the fifth
+    // early return somebody adds later would not get one.
+    //
+    // markWritten is NOT part of this. Releasing a pin says "I have stopped
+    // reading"; markWritten says "what is in there is new and unencoded", and
+    // only the paths that actually wrote density may say it.
+    // ======================================================================
+    struct PinScope {
+        RockModifierSystem* self;
+        ~PinScope() { self->releasePins(); }
+    } pinScope{ this };
+
     // --- 1. Give every affected chunk real memory --------------------------
-    const bool allocatedPages = materialise(affected, m_chunkParams);
+    const bool allocatedPages = materialise(affected, m_chunkParams, stream);
     const uint32_t chunkCount = static_cast<uint32_t>(m_chunkParams.size());
     if (chunkCount == 0) return false;
 
@@ -788,6 +860,24 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     // become two copies of the same loop.
     stampPlacementsInto(m_dChunkList, chunkCount, affected, stream);
 
+    // --- 4. Tell the arena this density is new and unencoded ---------------
+    //
+    // THE CALL THAT MAKES THE EVICTION SAFE. Without it the arena still thinks
+    // these slots match their stored bitstreams, so it treats them as clean,
+    // evicts one without encoding, and the user's brush stroke is gone -- with
+    // the bitstream as the save format that is lost work, not a stale cache.
+    //
+    // After the stamp is ISSUED rather than after it completes: the arena's
+    // dirty flag is bookkeeping about what the page will contain, and the
+    // encode that reads it is ordered behind the stamp on this same stream.
+    // Waiting for completion here would put a synchronise on the edit path for
+    // a fact already known.
+    if (m_pager) {
+        for (const ChunkRef& ref : m_pinned) {
+            m_pager->markWritten(ref.cx, ref.cy, ref.cz);
+        }
+    }
+
     // --- 5. Give back the chunks this edit emptied -------------------------
     releaseEmptiedChunks(affected, stream);
 
@@ -808,6 +898,14 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     return true;
 }
 
+void RockModifierSystem::releasePins() {
+    if (!m_pager) { m_pinned.clear(); return; }
+    for (const ChunkRef& ref : m_pinned) {
+        m_pager->unpin(ref.cx, ref.cy, ref.cz);
+    }
+    m_pinned.clear();
+}
+
 void RockModifierSystem::releaseEmptiedChunks(const std::vector<ChunkRef>& affected, CUstream stream) {
     // Only in an empty world. Where a heightmap exists, a rebuilt chunk holds
     // whatever terrain the heightmap put there -- which may be a full surface --
@@ -816,6 +914,29 @@ void RockModifierSystem::releaseEmptiedChunks(const std::vector<ChunkRef>& affec
     // only by the placements that overlap it, so a chunk no placement overlaps
     // is provably all air.
     if (m_voxelizer->getTerrainSource().valid) return;
+
+    // ========================================================================
+    // ...AND NOT AT ALL WHEN THE ARENA OWNS THE PAGES.
+    //
+    // freePage() below hands a page back to SvoManager. Under the pager that
+    // page belongs to an arena SLOT, reserved once at startup and held for life
+    // so that a page index can never be reused early (design.md R3). Freeing it
+    // here breaks that invariant twice over: the slot keeps using a page the
+    // allocator now considers free, and the chunk's table entry becomes EMPTY
+    // rather than COMPRESSED -- which tells every later pass there was never
+    // anything there, so nothing ever asks for it back.
+    //
+    // Defensive rather than observed: freePage() resolves through the page MAP,
+    // which the pager never populates, so today it finds nothing and does
+    // nothing. The guard is here because that is an accident of how freePage
+    // looks chunks up, not a property anyone should rely on -- the day it
+    // learns about the page table, this becomes a live page being handed back
+    // out from under an arena slot.
+    //
+    // A chunk becoming air is still expressed, just not this way. It stays
+    // resident, its density is zero, and the encode that follows stores an
+    // empty chunk -- which the codec represents in a handful of bytes.
+    if (m_pager) return;
 
     // ========================================================================
     // ...AND ONLY WHERE THE CSG TREE DOES NOT REACH EITHER.

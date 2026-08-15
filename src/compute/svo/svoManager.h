@@ -354,6 +354,47 @@ namespace compute::svo {
         void markPageCompressed(int32_t cx, int32_t cy, int32_t cz) const;
 
         /**
+         * @brief Takes a page index out of the pool WITHOUT binding it to a chunk.
+         *
+         * allocPage() couples "give me a page" to "this chunk owns it", and
+         * refuses coordinates outside the grid because a page nothing can look
+         * up is an invisible leak. Both are right for the chunk-owns-a-page
+         * model and both are exactly wrong for an arena, where a SLOT owns the
+         * page for life and chunks move through slots.
+         *
+         * So this is the raw half: a page index, zeroed in every LOD pool, with
+         * no entry in the page map and no page-table write. The caller owns it
+         * until destroy() -- there is deliberately no counterpart that hands one
+         * back, because an arena's pages are reserved once at startup and a
+         * release path would only add the early-reuse hazard (R3) that owning
+         * them for life exists to avoid.
+         *
+         * @param stream where the zeroing memsets are issued.
+         * @return the index, or UINT32_MAX when the pool is exhausted.
+         */
+        uint32_t reservePageIndex(CUstream stream);
+
+        /**
+         * @brief Points a macro-chunk at an ALREADY-ALLOCATED page.
+         *
+         * The inverse of markPageCompressed(), and the other half of what makes
+         * a density arena possible: allocPage() couples "give me a page" to
+         * "this chunk now owns it", which is exactly the coupling an arena has
+         * to break. An arena slot owns its page for life and chunks move
+         * THROUGH slots, so bringing a chunk back needs a way to re-point the
+         * table without allocating anything.
+         *
+         * @param pageIndex a physical pool index the caller already owns. NOT a
+         *        sentinel -- use markPageEmpty/Solid/Fallback/Compressed for
+         *        those. Rejected if out of range, because a sentinel passed here
+         *        would be written into the table as if it were an index and the
+         *        distinction is the only thing keeping the sampler honest.
+         * @return false if the coordinates are outside the grid, or @p pageIndex
+         *         is not a valid page.
+         */
+        bool setPageIndexForChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex);
+
+        /**
          * @brief Zeroes one already-allocated page's density in @p lod's pool.
          *
          * The counterpart to Voxelizer::rebuildChunksFromHeightmap(): it is what

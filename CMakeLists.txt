@@ -371,6 +371,10 @@ add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)
 # before its encode lands destroys user work. Most of this suite is about what
 # the arena REFUSES to do.
 add_test(NAME DensityArena COMMAND CudaAlgoTests --gtest_filter=DensityArenaTest*)
+# Needs CUDA. The Zero-VRAM loop end to end: stamp, encode, evict, confirm the
+# page table says COMPRESSED, decode back, compare byte for byte. Every piece
+# has its own unit test; this is the one that catches the pieces disagreeing.
+add_test(NAME DensityPager COMMAND CudaAlgoTests --gtest_filter=DensityPagerTest*)
 # Device-free: packet-space arithmetic, the state machine, the blob container,
 # and the decode plan that pairs a container's chunks with destination pages.
 add_test(NAME PacketSpace COMMAND CudaAlgoTests --gtest_filter=PacketSpace*:PacketState*:PacketBlob*:PacketDecodePlanTest*)

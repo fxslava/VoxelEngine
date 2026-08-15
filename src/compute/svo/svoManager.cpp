@@ -341,6 +341,52 @@ namespace compute::svo {
         }
     }
 
+    uint32_t SvoManager::reservePageIndex(CUstream stream) {
+        uint32_t pageIndex;
+        if (!m_freePages.empty()) {
+            pageIndex = m_freePages.back();
+            m_freePages.pop_back();
+        } else if (m_nextFreePageIndex < m_maxPages) {
+            pageIndex = m_nextFreePageIndex++;
+        } else {
+            LOG_ERROR("[SvoManager] reservePageIndex: all {} pages are in use.", m_maxPages);
+            return UINT32_MAX;
+        }
+
+        // Zeroed in every LOD, exactly as allocPage() does. The decoder writes
+        // only the voxels it reconstructs, so a page handed over with anything
+        // but zeros in it keeps the previous contents wherever the new chunk is
+        // air.
+        for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
+            CUdeviceptr ptr = m_lodPools[i] + (size_t)pageIndex * getLodPageBytes(i);
+            cuMemsetD8Async(ptr, 0, getLodPageBytes(i), stream);
+        }
+        return pageIndex;
+    }
+
+    bool SvoManager::setPageIndexForChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex) {
+        if (cx < 0 || cx >= (int)m_gridX || cy < 0 || cy >= (int)m_gridY || cz < 0 || cz >= (int)m_gridZ) {
+            return false;
+        }
+        // A sentinel written here would be indistinguishable from a page index
+        // to the sampler, which resolves it against the pool. Reject rather than
+        // trust: the bound is the only thing separating the two spaces.
+        if (!svoPageIsResident(pageIndex) || pageIndex >= m_maxPages) {
+            LOG_ERROR("[SvoManager] setPageIndexForChunk({}, {}, {}) refused: {} is not a "
+                      "valid page index (pool holds {}).", cx, cy, cz, pageIndex, m_maxPages);
+            return false;
+        }
+
+        const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+        m_hostPageTable[macroIdx] = pageIndex;
+        ++m_tableVersion;
+
+        if (m_updateQueue.size() < m_maxUpdates) {
+            m_updateQueue.push_back({ macroIdx, pageIndex });
+        }
+        return true;
+    }
+
     void SvoManager::markPageCompressed(int32_t cx, int32_t cy, int32_t cz) const {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;

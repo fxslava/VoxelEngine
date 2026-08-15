@@ -63,6 +63,22 @@ namespace compute::svo {
 
         LOG_INFO("[VoxelBake] Ready: {} chunks/job, {} jobs in flight, LOD mask 0x{:X}",
                  m_config.maxChunksPerJob, m_config.maxJobsInFlight, m_config.lodMask);
+
+        if (m_pager) {
+            // A job of k chunks reads up to 8k chunks of density -- itself plus
+            // the positive neighbours every cell samples into. An arena smaller
+            // than that cannot ever satisfy a full job, and the symptom is not an
+            // error: acquireResidency() refuses, the chunk goes back in the dirty
+            // set, and bakes simply never happen. Say so at startup instead.
+            const uint32_t worstCase = m_config.maxChunksPerJob * 8;
+            const uint32_t slots = m_pager->arena().config().slotCount;
+            if (slots < worstCase) {
+                LOG_WARN("[VoxelBake] Arena has {} slots but a {}-chunk job can read {} chunks "
+                         "(itself plus positive neighbours). Jobs may stall permanently; either "
+                         "raise slotCount or lower maxChunksPerJob.",
+                         slots, m_config.maxChunksPerJob, worstCase);
+            }
+        }
         return true;
     }
 
@@ -148,6 +164,56 @@ namespace compute::svo {
             }
         }
         m_stats.dirtyChunks = static_cast<uint32_t>(m_dirty.size());
+    }
+
+    // =======================================================================
+    // RESIDENCY: THE OTHER NEIGHBOURHOOD
+    //
+    // expandHalo() above answers "whose mesh is now wrong" and looks BACKWARDS.
+    // This answers "whose density will be read" and looks FORWARDS, because
+    // meshing chunk N samples gx..gx+1 and therefore reads N+X, N+Y, N+Z and
+    // their diagonals. Both are eight chunks; they are not the same eight, and
+    // using the halo here would leave the far faces of every job reading a
+    // compressed neighbour as air -- a surface that closes off along exactly the
+    // chunk boundaries the user just edited.
+    // =======================================================================
+    bool VoxelBakePipeline::acquireResidency(JobChunk& chunk) {
+        if (!m_pager) return true;   // world is resident; nothing to do
+
+        for (int32_t dz = 0; dz <= 1; ++dz) {
+            for (int32_t dy = 0; dy <= 1; ++dy) {
+                for (int32_t dx = 0; dx <= 1; ++dx) {
+                    const int32_t nx = (int32_t)chunk.cx + dx;
+                    const int32_t ny = (int32_t)chunk.cy + dy;
+                    const int32_t nz = (int32_t)chunk.cz + dz;
+                    if (!inGrid(nx, ny, nz)) continue;   // edge of the world reads as air legitimately
+
+                    uint32_t page = UINT32_MAX;
+                    const ResidencyStatus st = m_pager->makeResident(nx, ny, nz, page, m_stream);
+                    if (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid) {
+                        // Give back everything taken so far. A job that cannot be
+                        // fully resident must leave no trace, or its partial pins
+                        // hold slots hostage for work that will never run.
+                        releaseResidency(chunk);
+                        m_arenaWasFull = true;
+                        return false;
+                    }
+                    m_pager->pin(nx, ny, nz);
+                    chunk.pinnedMacros.push_back(macroIndex(nx, ny, nz));
+                }
+            }
+        }
+        return true;
+    }
+
+    void VoxelBakePipeline::releaseResidency(JobChunk& chunk) {
+        if (!m_pager) return;
+        for (const uint32_t macroIdx : chunk.pinnedMacros) {
+            const int32_t cy = (int32_t)(macroIdx / (m_gridX * m_gridZ));
+            const uint32_t rem = macroIdx % (m_gridX * m_gridZ);
+            m_pager->unpin((int32_t)(rem % m_gridX), cy, (int32_t)(rem / m_gridX));
+        }
+        chunk.pinnedMacros.clear();
     }
 
     // =======================================================================
@@ -313,6 +379,12 @@ namespace compute::svo {
             ++m_stats.chunksBaked;
         }
 
+        // Every pin this job took, given back -- including for the superseded
+        // chunks that `continue`d above. Released after publication rather than
+        // before: until the mesh is in the cache the density is still the only
+        // description of that surface.
+        for (JobChunk& chunk : job.chunks) releaseResidency(chunk);
+
         releaseSlot(job.slot);
         ++m_stats.jobsCompleted;
     }
@@ -344,6 +416,7 @@ namespace compute::svo {
                           (void*)job.evtStage, (void*)m_slots[job.slot].event);
                 for (JobChunk& chunk : job.chunks) {
                     for (auto& block : chunk.block) m_cache->discard(block);
+                    releaseResidency(chunk);   // a dropped job must not strand slots
                 }
                 releaseSlot(job.slot);
                 m_jobs.pop_front();
@@ -383,7 +456,16 @@ namespace compute::svo {
                 chunk.cz         = (macroIdx / m_gridX) % m_gridZ;
                 chunk.cy         = macroIdx / (m_gridX * m_gridZ);
                 chunk.generation = m_generation[macroIdx];
-                job.chunks.push_back(chunk);
+
+                // Density first, and it may refuse. Put the chunk back in the
+                // dirty set and stop building THIS job rather than dropping it:
+                // the arena needs its encodes drained, which happens below, and
+                // the chunk is still owed a bake.
+                if (!acquireResidency(chunk)) {
+                    m_dirty.insert(macroIdx);
+                    break;
+                }
+                job.chunks.push_back(std::move(chunk));
             }
 
             if (job.chunks.empty()) break;
@@ -391,9 +473,22 @@ namespace compute::svo {
             m_slots[slotIndex].inUse = true;
             if (!dispatchEstimate(job)) {
                 m_slots[slotIndex].inUse = false;
+                for (JobChunk& chunk : job.chunks) {
+                    m_dirty.insert(chunk.macroIdx);   // still owed a bake
+                    releaseResidency(chunk);
+                }
                 break;
             }
             m_jobs.push_back(std::move(job));
+        }
+
+        // The arena's tick, last: encodes started here are what free the slots
+        // the next tick's jobs will ask for. `underPressure` skips the debounce
+        // when an acquire was refused, which is the difference between recovering
+        // in one tick and stalling until the debounce happens to expire.
+        if (m_pager) {
+            m_pager->update(m_stream, m_arenaWasFull);
+            m_arenaWasFull = false;
         }
 
         m_stats.dirtyChunks  = static_cast<uint32_t>(m_dirty.size());

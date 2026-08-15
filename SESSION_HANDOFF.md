@@ -1,9 +1,9 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 3
-**Branch:** `develop` · **Last commit:** `e52ab5e` (shift 2)
-**Build:** clean, zero `/W4` warnings · **Tests:** 22/22 ctest entries pass
-**Uncommitted:** yes — shift 3's work is in the working tree, see §3
+**Last updated:** 2026-08-15, end of shift 4
+**Branch:** `develop` · **Last commit:** `8ac1e45` (shift 3)
+**Build:** clean, zero `/W4` warnings · **Tests:** 23/23 ctest entries pass
+**Uncommitted:** yes — shift 4's work is in the working tree, see §3b
 
 ---
 
@@ -47,7 +47,7 @@ density** and should be read as applying only to CSG-derived chunks.
 
 | # | Phase | Status |
 |---|---|---|
-| 1 | Zero-VRAM freeze & on-the-fly decoding | **Foundations + arena done.** Bake-pipeline integration **not started** (§4) |
+| 1 | Zero-VRAM freeze & on-the-fly decoding | **Mechanism complete and proven end to end** (§3b). Off by default; §4 is what turning it on needs |
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
@@ -158,37 +158,131 @@ feat(voxel): give density a transient arena and a state for being away
 
 ---
 
-## 4. Where shift 4 picks up
+## 3b. Completed in shift 4 (IN THE WORKING TREE, NOT COMMITTED)
 
-The remaining Phase 1 work is **one indivisible integration**. Suggested order *within* it:
+**The Zero-VRAM loop closes and is proven on a device.**
 
-1. **Allocate the arena on the device** and give `SvoManager` a mode where the LOD0 pool
-   *is* the arena (`slotCount` pages, not `maxPages`). Keep the page table as the
-   addressing mechanism — every kernel resolves density through `getVoxelDensityLOD()` and
-   that must not change.
-2. **Route `RockModifierSystem`'s writes through the arena**: `acquire()` → pin → stamp →
-   `markWritten()` → unpin. This is where §3.4's hot-chunk pinning actually pays off.
-3. **Add decode + encode stages to `VoxelBakePipeline`.** It already owns streams, events
-   and the generation/coalescing protocol. The decode goes *before* the estimate; the
-   encode is driven from `collectEncodeCandidates()`. Must call
-   `VoxelStreamer::fenceAgainst()` (design §R5).
-4. **Cached Cubes representation (design §R2)** — has to land in the *same* change, or
-   Cubes mode silently draws air for every compressed chunk. `render.cu`'s
-   `find_active_chunks` already excludes `COMPRESSED` from the active list, which is
-   correct but means the cubes have to come from somewhere else.
-5. **Then** flip chunks to `SVO_PAGE_COMPRESSED` on arena eviction.
+### `DensityPager` — the arena's device half
 
-**Do not start this without room to finish it.** Steps 1–5 are only correct together.
+`src/compute/svo/densityPager.{h,cpp}`.
+
+```
+acquire -> decode bitstream into the slot's page -> page table = pageIndex
+evict   -> encode the page into a bitstream      -> page table = COMPRESSED
+```
+
+- **Slots own pages for life.** One `reservePageIndex()` per slot at startup, never given
+  back; chunks move *through* slots and the page table is re-pointed. This deletes the
+  early-page-reuse hazard (§R3) by construction rather than re-implementing
+  `VoxelStreamer`'s four-tick delay list.
+- Two new `SvoManager` primitives: **`reservePageIndex()`** (a page bound to no chunk —
+  `allocPage()` couples "give me a page" to "this chunk owns it", which is exactly the
+  coupling an arena must break) and **`setPageIndexForChunk()`**, which *rejects sentinels*
+  because a sentinel written as an index sends the sampler off to multiply `0xFFFFFFFC` by
+  the page stride.
+- **`IBitstreamStore`** is the seam; `HostBitstreamStore` is a knowingly-dumb placeholder
+  (one `vector` per chunk — §3.1 says that is a non-starter at world scale). Swapping it
+  for `WaterfallStreamer` is a contained change.
+- **A lossy encode is refused, not stored.** Seed/payload/volume overflow leaves the chunk
+  dirty rather than writing a bitstream that looks successful and quietly differs from what
+  the user made.
+- **`flushAllDirty()`** is what makes quitting safe. Deliberately *one pass* — "loop until
+  clean" hangs forever on a chunk that cannot encode, and there is no concurrent writer.
+
+**8 GPU tests**, headed by `DensitySurvivesBeingPagedOutAndBackIn`: stamp → encode → evict
+→ assert the table says `COMPRESSED` → decode → **byte-identical**. With the bitstream as
+the save format, anything less than exact is a corrupted save, not an artefact.
+
+### `VoxelBakePipeline` wiring — opt-in, default off
+
+`setDensityPager()`; null keeps today's behaviour exactly, which is why all 23 suites still
+pass unchanged.
+
+> **The residency set is not the halo, and they point opposite ways.**
+> `expandHalo()` answers *whose mesh is now invalid* — N and its seven **negative**
+> neighbours, because their cells sample forwards into N. Residency answers *whose density
+> gets read* — N and its seven **positive** neighbours, because meshing N samples
+> `gx..gx+1`. Using the halo for residency leaves every job's far faces reading a compressed
+> neighbour as air, closing the surface off along exactly the boundaries just edited.
+
+A job of *k* chunks therefore needs up to **8k** slots; `initialize()` warns when the arena
+is smaller, because the failure mode is silent (acquires refuse, chunks return to the dirty
+set, bakes just never happen). Pins are released on every exit path — publish, supersede,
+dispatch failure and dropped job — since a leaked pin strands a slot permanently.
+
+### ⚠️ Two things to fix before the pager is switched on for real
+
+1. **`DensityPager::update()` blocks the calling thread.** `VoxelEncoder::getCompressedSizeBytes()`
+   and `copyBitstreamToHost()` both `cuStreamSynchronize`, so every encode drains the bake
+   stream from the CPU. That breaks the "never synchronise on the editor thread" discipline
+   the whole pipeline is built on. Design §2.4 already lists the fix — a pipelined size
+   readback — and it should land *before* this path is enabled by default.
+2. **The bake wiring has no test with a pager attached.** The pager has 8 GPU tests and the
+   bake path is compile-verified and default-off, but nothing exercises the two together.
+   `VoxelBakePipelineTest`'s fixture pre-allocates every page via `allocPage()`, so a
+   pager-attached variant needs an arena-sized pool and bitstream-sourced density — a
+   different fixture, not a new case. **This is the first job of shift 5.**
+
+### Files touched this shift
+
+```
+src/compute/svo/densityPager.{h,cpp}     NEW — decode/encode, page-table flipping
+src/compute/svo/svoManager.{h,cpp}       reservePageIndex, setPageIndexForChunk
+src/compute/svo/voxelBakePipeline.{h,cpp} optional pager, residency set, pin release
+tests/suites/test_density_pager.cpp      NEW — 8 GPU tests
+cmake/ProjectSources.cmake, CMakeLists.txt  registrations + DensityPager ctest entry
+```
+
+**Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
+
+```
+feat(voxel): page density in and out through the arena
+```
+
+---
+
+## 4. Where shift 5 picks up
+
+The mechanism is built and proven; what is left is **turning it on safely**. In order:
+
+1. **A bake-pipeline test with a pager attached.** The one real coverage gap (§3b). Needs a
+   fixture whose pool is arena-sized and whose density comes from bitstreams rather than
+   `allocPage()` per chunk. Do this first — everything below changes behaviour, and this is
+   what will catch it.
+2. **Pipelined encode-size readback** so `DensityPager::update()` stops draining the stream
+   (design §2.4). Until this lands, enabling the pager trades 1.14 GiB of VRAM for a CPU
+   stall on every encode, which is not a trade worth shipping.
+3. **Route `RockModifierSystem`'s writes through the pager**: `makeResident()` → `pin()` →
+   stamp → `markWritten()` → `unpin()`. This is where §3.4's hot-chunk pinning pays off, and
+   it is what makes a gizmo drag cost one encode instead of 120. **`markWritten()` is not
+   optional** — a density write the arena does not know about is dropped on eviction.
+4. **Cached Cubes representation (design §R2).** `render.cu`'s `find_active_chunks` already
+   excludes `COMPRESSED` from the active list — correct, but it means Cubes mode draws
+   nothing for a compressed chunk until its `ShellInstance` list is cached like a LOD.
+   **This gates switching the pager on by default.**
+5. **Shrink the pool.** Once 1–4 hold, `SvoManager` is initialised with `slotCount` pages
+   instead of `maxPages` and the 1.14 GiB is actually returned. Everything before this is
+   mechanism; this is the payoff.
+6. **Then** the packet-granularity encode below.
 
 ### Known gaps deliberately left
 
-- **Nothing sets `SVO_PAGE_COMPRESSED` yet.** The state, the predicates and every kernel's
-  handling of it are in and tested; no code path produces it. That is intentional — it
-  means the sentinel work is inert until step 5 above, so it cannot break the density path
-  in the meantime.
-- **The arena has no device allocation.** By design (§3b); step 1 adds it.
-- **`assets/scenes/rock_smoke.scene`** has been modified in the working tree since before
-  shift 2 — not by any shift. Probably an editor run. Left alone.
+- **Encodes are one chunk at a time**, so each pays 36 bytes of container overhead for
+  ~2.7 KiB of payload — and `packetSpace.h` opens by explaining that per-chunk encoding is
+  close to the worst thing you can do with this codec. It is correct and temporary. The
+  right granularity is the **packet** (64 chunks, one container), which is what the
+  waterfall already stores and moves; getting there needs the arena to hold a whole packet
+  at once and the debounce to be per-packet. That is a design change, not tuning.
+- **`HostBitstreamStore` is a placeholder** — one allocation per chunk, which §3.1 says
+  does not scale. `IBitstreamStore` is the seam to `WaterfallStreamer`.
+- **LOD1/LOD2 are not regenerated after a decode.** The decoder reconstructs 32³ only, so a
+  decoded chunk is correct at LOD0 and stale at the coarser levels until `regenerateMips()`
+  runs on it. The mip kernel lives in `RockModifierSystem`, which is why this waits for
+  step 3.
+- **`VoxelStreamer::fenceAgainst()` is not called** by the pager. It matters once the
+  streamer and the pager can write the same pages, which is step 3 (design §R5).
+- **Nothing outside the pager sets `SVO_PAGE_COMPRESSED`.** With the pager unattached — the
+  default — the state is inert and the density path is byte-for-byte what it was.
 
 ---
 

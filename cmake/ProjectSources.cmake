@@ -177,6 +177,10 @@ set(SOURCE_COMPUTE_SVO
     # written to it, and which ones may be taken away. No CUDA, deliberately --
     # the residency policy is the provable half and its test must not need a GPU.
     src/compute/svo/densityArena.h src/compute/svo/densityArena.cpp
+    # The arena's device half: decode a chunk's bitstream into its slot's page,
+    # encode it back out on eviction, and flip the page table between the page
+    # index and SVO_PAGE_COMPRESSED.
+    src/compute/svo/densityPager.h src/compute/svo/densityPager.cpp
     src/compute/svo/voxelBakePipeline.h src/compute/svo/voxelBakePipeline.cpp
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
     src/compute/svo/rockModifier.h src/compute/svo/rockModifier.cpp
@@ -357,6 +361,8 @@ set(TEST_SUITES
     # Device-free: the arena's residency policy, which is where an eviction bug
     # would destroy user data rather than merely cost a rebuild.
     tests/suites/test_density_arena.cpp
+    # Needs CUDA: the Zero-VRAM loop end to end -- encode, evict, decode, compare.
+    tests/suites/test_density_pager.cpp
     tests/suites/test_packet_space.cpp
     tests/suites/test_packet_io.cpp
     tests/suites/test_packet_vram.cpp

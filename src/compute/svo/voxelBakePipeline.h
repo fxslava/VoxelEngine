@@ -46,6 +46,7 @@
 #pragma once
 
 #include "compute/cudaManager.h"
+#include "compute/svo/densityPager.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
@@ -103,6 +104,38 @@ namespace compute::svo {
         const VoxelBakeConfig& config() const { return m_config; }
 
         /**
+         * @brief Opt into paging density through the arena instead of assuming
+         *        the whole world is resident.
+         *
+         * NULL BY DEFAULT, AND THAT IS THE SHIPPING PATH FOR NOW. With no pager
+         * this class behaves exactly as it did: density is whatever the pool
+         * already holds, and nothing is decoded or evicted. Passing one turns on
+         * step 4 of docs/virtualVoxelPaging/design.md for the bake path only.
+         *
+         * ── THE RESIDENCY SET IS BIGGER THAN THE JOB, AND IN THE OTHER
+         *    DIRECTION FROM THE HALO ────────────────────────────────────────
+         *
+         * These are two different neighbourhoods and confusing them produces a
+         * seam that looks like a mesher precision bug:
+         *
+         *   * THE HALO (rule 1, expandHalo) is about which meshes are INVALID
+         *     when chunk N changes -- N and its seven NEGATIVE neighbours,
+         *     because their cells sample forwards into N.
+         *
+         *   * THE RESIDENCY SET is about which density a job READS. Meshing
+         *     chunk N samples gx..gx+1, so it reads N and its seven POSITIVE
+         *     neighbours. Every one of those must be in the arena, or
+         *     getVoxelDensityLOD() answers 0 for a compressed chunk and the
+         *     surface closes off along that face.
+         *
+         * So a job of k chunks needs up to 8k slots. `maxChunksPerJob * 8` must
+         * fit in the arena; initialize() warns when it does not, because the
+         * symptom otherwise is jobs that quietly never schedule.
+         */
+        void setDensityPager(DensityPager* pager) { m_pager = pager; }
+        DensityPager* densityPager() const { return m_pager; }
+
+        /**
          * @brief Marks an edit's footprint for re-meshing, halo included.
          *
          * Cheap and safe to call every frame of a drag -- that is the case it is
@@ -143,6 +176,11 @@ namespace compute::svo {
             uint32_t macroIdx = 0;
             uint32_t cx = 0, cy = 0, cz = 0;
             uint64_t generation = 0;      ///< What the table said when the job was built.
+            /// Every chunk this job pinned on this chunk's behalf -- itself plus
+            /// whichever of its positive neighbours exist. Held so finish() can
+            /// release exactly what it took, including on the error paths: a pin
+            /// leaked here is a slot the arena can never reuse.
+            std::vector<uint32_t> pinnedMacros;
             uint32_t cells[SVO_MAX_LODS]    = {0};
             uint32_t vertices[SVO_MAX_LODS] = {0};
             memory::MeshBlockAlloc block[SVO_MAX_LODS];
@@ -175,6 +213,13 @@ namespace compute::svo {
         };
 
         void expandHalo(int32_t cx, int32_t cy, int32_t cz);
+
+        /// Makes @p chunk and its positive neighbours resident and pins them.
+        /// @return false if the arena refused, in which case NOTHING is left
+        ///         pinned -- a partial pin would strand slots for a job that is
+        ///         never going to run.
+        bool acquireResidency(JobChunk& chunk);
+        void releaseResidency(JobChunk& chunk);
         bool dispatchEstimate(BakeJob& job);
         void dispatchMeshing(BakeJob& job);
         void finish(BakeJob& job, uint64_t frameFenceValue);
@@ -191,6 +236,14 @@ namespace compute::svo {
         CudaManager*            m_cuda  = nullptr;
         SvoManager*             m_svo   = nullptr;
         render::VoxelMeshCache* m_cache = nullptr;
+
+        /// Optional. Null means "the world is resident", which is how this class
+        /// has always behaved. See setDensityPager().
+        DensityPager* m_pager = nullptr;
+
+        /// Set when an acquire was refused this tick, so the next update() runs
+        /// its encodes without waiting for the debounce.
+        bool m_arenaWasFull = false;
 
         /// The pipeline's own mesher. NOT the render manager's: MeshBuilder holds
         /// one set of count/scan scratch buffers, and two callers on two streams

@@ -285,7 +285,11 @@ namespace {
     }
 
 
-    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, uint32_t lod, const std::string& prefix, uint32_t maxVoxelsToDump) {
+    // maxVoxelsToDump is unused since the shell dump was removed below. The
+    // parameter is kept rather than dropped so the call sites and the header do
+    // not have to change for a capability that is coming back once there is a
+    // record-table walker to write it.
+    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, uint32_t lod, const std::string& prefix, uint32_t /*maxVoxelsToDump*/) {
         if (!renderMgr) {
             std::cerr << "[Debug] VoxelRenderManager is null.\n";
             return;
@@ -295,25 +299,25 @@ namespace {
         CUdeviceptr d_tileArgs  = renderMgr->getTileIndirectArgs();
         CUdeviceptr d_tileInst  = renderMgr->getTileInstanceBuf();
         
-        // Fetch the voxels for the specific LOD
-        // Make sure the getters getShellIndirectArgs(lod) and getShellInstanceBuf(lod) exist in VoxelRenderManager!
-        CUdeviceptr d_shellArgs = renderMgr->getShellIndirectArgs(lod);
-        CUdeviceptr d_shellInst = renderMgr->getShellInstanceBuf(lod);
-
-        if (!d_tileArgs || !d_shellArgs) {
+        // THE SHELL DUMP IS GONE WITH THE BUFFERS IT READ.
+        //
+        // Cubes used to be extracted into a per-frame instance buffer that this
+        // walked directly. They are now baked per chunk into VoxelMeshCache's
+        // shell pool, so "the shell instances for LOD n" is no longer one array
+        // -- it is one block per cached chunk, found through the record table.
+        // Dumping that means walking the table, which is a different function
+        // and belongs next to the cache rather than here.
+        if (!d_tileArgs) {
             std::cerr << "[Debug] Render buffers are not initialized.\n";
             return;
         }
 
         // Read the arguments
         uint32_t tileArgs[4] = {0};
-        uint32_t shellArgs[4] = {0};
 
         CUDA_CHECK(cuMemcpyDtoH(tileArgs, d_tileArgs, sizeof(tileArgs)));
-        CUDA_CHECK(cuMemcpyDtoH(shellArgs, d_shellArgs, sizeof(shellArgs)));
 
         uint32_t tileCount = tileArgs[1];
-        uint32_t shellCount = shellArgs[1];
 
         // ---------------------------------------------------------
         // 1. HEIGHTMAP TILE DUMP (X, Z) — LOD 0 only
@@ -339,36 +343,6 @@ namespace {
             }
         }
 
-        // ---------------------------------------------------------
-        // 2. VOXEL SHELL DUMP (X, Y, Z, Normal) for the current LOD
-        // ---------------------------------------------------------
-        if (shellCount > 0) {
-            // Append the LOD suffix to the file name
-            std::string voxelFilename = prefix + "_voxels_lod" + std::to_string(lod) + ".csv";
-            std::ofstream outVoxels(voxelFilename);
-
-            if (outVoxels) {
-                outVoxels << "X,Y,Z,PackedNormal\n"; // Changed Color to PackedNormal for accuracy
-
-                uint32_t dumpCount = std::min(shellCount, maxVoxelsToDump);
-                
-                // The struct must match alignas(8) ShellInstance from the kernel
-                struct ShellInst { uint16_t x, y, z, packedNormal; };
-                std::vector<ShellInst> shells(dumpCount);
-
-                CUDA_CHECK(cuMemcpyDtoH(shells.data(), d_shellInst, dumpCount * sizeof(ShellInst)));
-
-                for (uint32_t i = 0; i < dumpCount; ++i) {
-                    outVoxels << shells[i].x << "," 
-                              << shells[i].y << "," 
-                              << shells[i].z << "," 
-                              << shells[i].packedNormal << "\n";
-                }
-                outVoxels.close();
-                
-                std::cout << "[Debug] Dumped " << dumpCount << " (out of " << shellCount << ") voxels to " << voxelFilename << "\n";
-            }
-        }
     }
 
 } // namespace cuda

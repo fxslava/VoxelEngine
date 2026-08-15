@@ -130,7 +130,22 @@ __device__ inline uint8_t getVoxelDensityLOD(
 }
 
 // ===========================================================================
-// Kernel 2: extract_shell_voxels_lod_kernel (CLASSIC SHELLS)
+// extract_shell_voxels_lod_kernel -- THE TEST ORACLE
+//
+// NOTHING IN THE ENGINE CALLS THIS ANY MORE. It was the LOD0/LOD1 half of the
+// per-frame Cubes extraction (the LOD2 half was a CUDA graph, deleted outright),
+// and the cached representation replaced both.
+//
+// It is kept, and must stay kept, because it is the only INDEPENDENT answer to
+// "which voxels of this chunk have an exposed face". The cached path reuses
+// mark/scan/pack, so a test written against those would compare an
+// implementation with itself; this walks the chunk directly, by a different
+// route, and that is what makes CachedShellInstancesMatchThePerFrameExtraction
+// worth anything. Deleting it deletes the only headless verification the Cubes
+// representation has.
+//
+// Costs nothing at runtime: CUDA loads kernels on demand and no shipping path
+// asks for this one.
 // ===========================================================================
 extern "C" __global__ void extract_shell_voxels_lod_kernel(
     const uint32_t* pageTable, const uint8_t* lodPool,
@@ -216,42 +231,6 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
 // ===========================================================================
 extern "C" __global__ void clamp_count_kernel(uint32_t* count, uint32_t maxCount) {
     if (*count > maxCount) *count = maxCount;
-}
-
-// 1. Active macro-chunk search kernel
-extern "C" __global__ void find_active_chunks_kernel(
-    uint32_t gridX, uint32_t gridY, uint32_t gridZ,
-    float camX, float camY, float camZ, float minDist, float maxDist,
-    const uint32_t* pageTable, uint32_t* activeChunkIndices, uint32_t* activeChunkCount)
-{
-    uint32_t cx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t cy = blockIdx.y * blockDim.y + threadIdx.y;
-    uint32_t cz = blockIdx.z * blockDim.z + threadIdx.z;
-
-    if (cx >= gridX || cy >= gridY || cz >= gridZ) return;
-
-    float dx = (cx * 32.0f + 16.0f) - camX;
-    float dy = (cy * 32.0f + 16.0f) - camY;
-    float dz = (cz * 32.0f + 16.0f) - camZ;
-    float dist = sqrtf(dx*dx + dy*dy + dz*dz);
-
-    if (dist >= minDist && dist <= maxDist) {
-        uint32_t macroIdx = (cy * gridX * gridZ) + (cz * gridX) + cx;
-        uint32_t pageState = pageTable[macroIdx];
-        // Only chunks whose density is actually in the pool. A COMPRESSED chunk
-        // is deliberately NOT active here: this list drives a pass that reads
-        // the pool directly, and there is nothing there to read yet.
-        if (svoPageIsResident(pageState)) {
-            uint32_t slot = atomicAdd(activeChunkCount, 1u);
-            activeChunkIndices[slot] = macroIdx;
-        }
-    }
-}
-
-extern "C" __global__ void evaluate_scan_condition_kernel(const uint32_t* activeChunkCountPtr, cudaGraphConditionalHandle handle) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        cudaGraphSetConditional(handle, (*activeChunkCountPtr > 0) ? 1 : 0);
-    }
 }
 
 extern "C" __global__ void mark_shell_voxels_kernel(

@@ -148,7 +148,6 @@ namespace compute::render {
         void clearAll(CUstream stream);
 
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
-        void extractRenderDataGraph(uint32_t lod, float camVoxX, float camVoxY, float camVoxZ, float minD, float maxD, CUstream stream);
 
         // All getters below return the CURRENT frame slot's buffers (see m_frameSlot):
         // CUDA writes into frame N's slot, DX12 records read commands from that same
@@ -158,12 +157,6 @@ namespace compute::render {
 
         rhi::gpuBuffer* getDxTileArgs() const { return m_dxTileArgs[m_frameSlot]; }
         rhi::gpuBuffer* getDxTileInstance()  const { return m_dxTileInstances[m_frameSlot]; }
-
-        CUdeviceptr getShellIndirectArgs(uint32_t lod = 0) const { return m_dShellIndirectArgs[m_frameSlot][lod]; }
-        CUdeviceptr getShellInstanceBuf(uint32_t lod = 0)  const { return m_dShellInstances[m_frameSlot][lod]; }
-
-        rhi::gpuBuffer* getDxShellArgs(uint32_t lod = 0) const { return m_dxShellArgs[m_frameSlot][lod]; }
-        rhi::gpuBuffer* getDxShellInstances(uint32_t lod = 0) const { return m_dxShellInstances[m_frameSlot][lod]; }
 
         bool isDataReady() const { return m_dataReady; }
 
@@ -194,7 +187,6 @@ namespace compute::render {
          */
         void setRenderMode(core::VoxelRenderMode mode, CUstream stream);
 
-        uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[m_frameSlot][lod].index; }
 
         // ── THE PERSISTENT GEOMETRY CACHE (r_voxelCachedGeometry) ─────────────
         //
@@ -317,8 +309,6 @@ namespace compute::render {
         /// Bytes per smooth-mesh vertex (renderer::vertex / McVertex).
         static constexpr uint32_t kSmoothVertexStride = 60;
 
-        void buildScanGraph(uint32_t lod);
-
         // --- Adaptive smooth-mesh path (see extractSmoothMesh) ---------------
 
         /// Rebuilds m_candidateChunks from the page table. Only macro-chunks that
@@ -399,25 +389,21 @@ namespace compute::render {
         CUexternalMemory m_extMemPatchIndex = nullptr;
         D3D12_INDEX_BUFFER_VIEW m_patchIbView = {};
 
-        // Shell voxels (multi-buffered per frame slot)
-        CUdeviceptr m_dShellIndirectArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
-        CUdeviceptr m_dShellInstances[kFrameSlots][svo::SVO_MAX_LODS]    = {};
-        rhi::gpuBuffer* m_dxShellArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
-        rhi::gpuBuffer* m_dxShellInstances[kFrameSlots][svo::SVO_MAX_LODS] = {};
-        CUexternalMemory m_extMemShellArgs[kFrameSlots][svo::SVO_MAX_LODS] = {};
-        CUexternalMemory m_extMemShellInst[kFrameSlots][svo::SVO_MAX_LODS] = {};
-        rhi::bindlessIndex m_shellSrvIdx[kFrameSlots][svo::SVO_MAX_LODS];
-
-        // The LOD2 scan graph bakes buffer pointers into its nodes → one graph per slot.
-        CUgraph m_scanGraph[kFrameSlots] = {nullptr};
-        CUgraphExec m_scanGraphExec[kFrameSlots] = {nullptr};
-        CUgraphNode m_findChunksNode[kFrameSlots] = {nullptr};
-        CUdeviceptr m_dActiveChunkIndices = 0;
-        CUdeviceptr m_dActiveChunkCount = 0;
-        CUdeviceptr m_dVoxelMarks = 0;
-        CUdeviceptr m_dVoxelOffsets = 0;
-        CUdeviceptr m_dCubTempStorage = 0;
-        size_t m_cubTempStorageBytes = 0;
+        // THE PER-FRAME CUBES EXTRACTION IS GONE.
+        //
+        // Two mechanisms used to live here: a CUDA graph of
+        // memset -> find_active_chunks -> mark -> scan -> pack for LOD2, and
+        // extract_shell_voxels_lod_kernel for LOD0/LOD1, writing into
+        // double-buffered shell instance and indirect-argument buffers. Both ran
+        // over the whole visible world every frame, and both read the density
+        // pool directly -- which is what made freeing that density impossible
+        // (design.md R2).
+        //
+        // The Cubes representation is now baked per chunk into VoxelMeshCache's
+        // shell pool and drawn with one ExecuteIndirect per LOD over
+        // m_dxShellCmds. mark/scan/pack survive as kernels and are what the bake
+        // calls; find_active_chunks and extract_shell_voxels_lod are deleted
+        // outright, along with the graph that drove them.
 
         bool m_dataReady = false;
 

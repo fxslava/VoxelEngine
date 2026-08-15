@@ -152,8 +152,6 @@ namespace renderer {
         const bool cachedCubes = voxelManager->hasCachedCubes();
 
         struct VoxelData {
-            rgResourceHandle shellArgs[compute::svo::SVO_MAX_LODS];
-            rgResourceHandle shellInstances[compute::svo::SVO_MAX_LODS];
             rgResourceHandle shellChunkCmds[compute::svo::SVO_MAX_LODS];
             rgResourceHandle tileArgs;
             rgResourceHandle tileInstances;
@@ -177,20 +175,8 @@ namespace renderer {
                 builder.readIndirect(data.tileArgs);
                 builder.readCompute(data.tileInstances);
 
-                for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                    rhi::gpuBuffer* shellArgsBuf = voxelManager->getDxShellArgs(lod);
-                    rhi::gpuBuffer* shellInstBuf = voxelManager->getDxShellInstances(lod);
-
-                    data.shellArgs[lod] = builder.importResource(
-                        "ShellIndirectArgs_LOD" + std::to_string(lod), shellArgsBuf, shellArgsBuf->getState());
-                        
-                    data.shellInstances[lod] = builder.importResource(
-                        "ShellInstances_LOD" + std::to_string(lod), shellInstBuf, shellInstBuf->getState());
-
-                    builder.readIndirect(data.shellArgs[lod]);
-                    builder.readCompute(data.shellInstances[lod]);
-
-                    if (cachedCubes) {
+                if (cachedCubes) {
+                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
                         rhi::gpuBuffer* cmdBuf = voxelManager->getDxShellChunkCommands(lod);
                         data.shellChunkCmds[lod] = builder.importResource(
                             "ShellChunkCommands_LOD" + std::to_string(lod), cmdBuf, cmdBuf->getState());
@@ -360,21 +346,11 @@ namespace renderer {
 
                         gpuResource* cmdBuf = rgCtx.getResource(data.shellChunkCmds[lod]);
                         cmdList.executeIndirect(cmdSigShellChunk.Get(), cmdCount, cmdBuf, 0);
-
-                    } else {
-                        // ORIGINAL VOXEL INSTANCE RENDERING
-                        cmdList.setPipelineState(wireframe ? shellWireframePSO.Get() : shellPSO.Get());
-                        cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
-
-                        PushConstants constants = {};
-                        constants.vbIdx = voxelManager->getShellSrvIndex(lod);
-                        constants.chunkId = 0;
-                        constants.extraData = 0;
-                        cmdList.pushGraphicsConstants(constants);
-
-                        gpuResource* argBuf = rgCtx.getResource(data.shellArgs[lod]);
-                        cmdList.executeIndirect(cmdSigDrawInstanced.Get(), 1, argBuf, 0);
                     }
+                    // No third branch. Cubes come from the cache or not at all --
+                    // the per-frame extraction that used to fill a shared
+                    // instance buffer is gone, so there is nothing else to draw
+                    // them from.
                 }
             }
         );

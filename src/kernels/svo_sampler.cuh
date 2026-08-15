@@ -3,10 +3,10 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-// SVO state constants (must match the C++ side)
-#define SVO_PAGE_EMPTY    0xFFFFFFFF
-#define SVO_PAGE_SOLID    0xFFFFFFFE
-#define SVO_PAGE_FALLBACK 0xFFFFFFFD
+// The sentinels and svoPageIsResident() live here so render.cu and mc.cu share
+// exactly one definition of them. They must also match the C++ side in
+// svoManager.h, which static_asserts against these values.
+#include "svo_page_state.cuh"
 
 /**
  * @brief Universal function to fetch a voxel's density from global coordinates.
@@ -29,12 +29,12 @@ __device__ __forceinline__ uint8_t getVoxelDensityLOD(
     // FORCED 64-bit math (size_t) to prevent overflow in Release!
     size_t macroIdx = (size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx;
     uint32_t pageState = pageTable[macroIdx];
-    
-    if (pageState == SVO_PAGE_EMPTY) return 0;
-    if (pageState == SVO_PAGE_SOLID) return 255;
-    if (pageState == SVO_PAGE_FALLBACK) return 0;
 
-    uint32_t lx = (uint32_t)gx % lodDim; 
+    // One test covering every sentinel, so a state added later cannot fall
+    // through and be multiplied by the page stride. See svo_page_state.cuh.
+    if (svoPageIsSentinel(pageState)) return svoSentinelDensity(pageState);
+
+    uint32_t lx = (uint32_t)gx % lodDim;
     uint32_t ly = (uint32_t)gy % lodDim; 
     uint32_t lz = (uint32_t)gz % lodDim;
     

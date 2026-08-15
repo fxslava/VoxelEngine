@@ -173,6 +173,10 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/mcContracts.h
     src/compute/svo/voxelRenderManager.h src/compute/svo/voxelRenderManager.cpp
     src/compute/svo/voxelMeshCache.h src/compute/svo/voxelMeshCache.cpp
+    # The transient density arena's bookkeeping: who holds a slot, who has
+    # written to it, and which ones may be taken away. No CUDA, deliberately --
+    # the residency policy is the provable half and its test must not need a GPU.
+    src/compute/svo/densityArena.h src/compute/svo/densityArena.cpp
     src/compute/svo/voxelBakePipeline.h src/compute/svo/voxelBakePipeline.cpp
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
     src/compute/svo/rockModifier.h src/compute/svo/rockModifier.cpp
@@ -350,6 +354,9 @@ set(TEST_SUITES
     tests/suites/test_benchmarks.cpp
     # The waterfall, one suite per tier. See the file headers for which of them
     # need a device: only test_packet_vram.cpp does.
+    # Device-free: the arena's residency policy, which is where an eviction bug
+    # would destroy user data rather than merely cost a rebuild.
+    tests/suites/test_density_arena.cpp
     tests/suites/test_packet_space.cpp
     tests/suites/test_packet_io.cpp
     tests/suites/test_packet_vram.cpp

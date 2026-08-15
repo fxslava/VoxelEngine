@@ -4,10 +4,10 @@
 #include <device_launch_parameters.h>
 #include <cuda_device_runtime_api.h>
 
-// SVO state constants (must match the C++ side)
-#define SVO_PAGE_EMPTY    0xFFFFFFFF
-#define SVO_PAGE_SOLID    0xFFFFFFFE
-#define SVO_PAGE_FALLBACK 0xFFFFFFFD
+// The sentinels used to be copied here. They are not any more: this file tests
+// them in four places, and a copy is how a fourth state gets handled in the
+// sampler and missed in the culler.
+#include "svo_page_state.cuh"
 
 // 16 bytes - for classic DrawInstanced (voxels)
 struct DrawIndirectArgs {
@@ -91,8 +91,11 @@ extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
 
         if (state == SVO_PAGE_FALLBACK) {
             hasFallback = true;
-        } else if (state != SVO_PAGE_EMPTY && state != SVO_PAGE_SOLID) {
-            // A real page index. The 3D mesher owns this column from here on.
+        } else if (svoPageIsResident(state) || state == SVO_PAGE_COMPRESSED) {
+            // The 3D mesher owns this column from here on. COMPRESSED counts:
+            // the chunk HAS density, it is merely not resident this instant, and
+            // treating it as absent would hand the column back to the heightmap
+            // and draw the 2.5D surface straight through the 3D geometry.
             isPromoted = true;
             break;
         }
@@ -118,10 +121,9 @@ __device__ inline uint8_t getVoxelDensityLOD(
     if (cx >= gridX || cy >= gridY || cz >= gridZ) return 0;
 
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
-    
-    if (pageState == SVO_PAGE_EMPTY) return 0;
-    if (pageState == SVO_PAGE_SOLID) return 255;
-    if (pageState == SVO_PAGE_FALLBACK) return 0; 
+
+    // One test for every sentinel; see svo_page_state.cuh.
+    if (svoPageIsSentinel(pageState)) return svoSentinelDensity(pageState);
 
     int lx = gx % lodDim; int ly = gy % lodDim; int lz = gz % lodDim;
     return lodPool[pageState * (lodDim*lodDim*lodDim) + ly * (lodDim*lodDim) + lz * lodDim + lx];
@@ -152,9 +154,12 @@ extern "C" __global__ void extract_shell_voxels_lod_kernel(
     if (dist < minDist || dist > maxDist) return;
 
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
-    if (pageState == SVO_PAGE_EMPTY || pageState == SVO_PAGE_SOLID || pageState == SVO_PAGE_FALLBACK) return; 
+    // Every sentinel, COMPRESSED included: there is nothing in the pool to read.
+    // A compressed chunk's cubes come from its cached ShellInstance block, not
+    // from here (design.md R2).
+    if (svoPageIsSentinel(pageState)) return;
 
-    __shared__ uint8_t s_chunk[32768]; 
+    __shared__ uint8_t s_chunk[32768];
     uint32_t totalVoxels = lodDim * lodDim * lodDim;
     uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
     uint32_t numThreads = blockDim.x * blockDim.y;
@@ -233,7 +238,10 @@ extern "C" __global__ void find_active_chunks_kernel(
     if (dist >= minDist && dist <= maxDist) {
         uint32_t macroIdx = (cy * gridX * gridZ) + (cz * gridX) + cx;
         uint32_t pageState = pageTable[macroIdx];
-        if (pageState != SVO_PAGE_EMPTY && pageState != SVO_PAGE_SOLID && pageState != SVO_PAGE_FALLBACK) {
+        // Only chunks whose density is actually in the pool. A COMPRESSED chunk
+        // is deliberately NOT active here: this list drives a pass that reads
+        // the pool directly, and there is nothing there to read yet.
+        if (svoPageIsResident(pageState)) {
             uint32_t slot = atomicAdd(activeChunkCount, 1u);
             activeChunkIndices[slot] = macroIdx;
         }
@@ -380,7 +388,7 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
     // Fast rejection of empty/solid macro-chunks
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
 
-    bool isUniformChunk = (pageState == SVO_PAGE_EMPTY || pageState == SVO_PAGE_SOLID || pageState == SVO_PAGE_FALLBACK);
+    bool isUniformChunk = svoPageIsSentinel(pageState);
 
     // [FIX] Grid-stride loops added to process all 32x32 columns
     // even when the thread block is limited to 16x16!

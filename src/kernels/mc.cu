@@ -676,9 +676,10 @@ extern "C" __global__ void mc_estimate_chunk_cost_kernel(
     const uint32_t cx = req.cx, cy = req.cy, cz = req.cz;
 
     const uint32_t pageState = pageTable[(size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx];
-    const bool isUniformChunk = (pageState == SVO_PAGE_EMPTY ||
-                                 pageState == SVO_PAGE_SOLID ||
-                                 pageState == SVO_PAGE_FALLBACK);
+    // Every sentinel, COMPRESSED included. The interior of a non-resident chunk
+    // has no cells to estimate; only its boundary can produce geometry, and that
+    // comes from the resident neighbours the halo rule guarantees.
+    const bool isUniformChunk = svoPageIsSentinel(pageState);
 
     uint32_t activeCells = 0;
     uint32_t vertexCount = 0;

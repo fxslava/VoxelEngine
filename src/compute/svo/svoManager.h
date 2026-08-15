@@ -33,12 +33,68 @@ namespace compute::svo {
     // complete type.
     class TerrainCanvas;
 
+    // ── Page-table sentinels ─────────────────────────────────────────────────
+    //
+    // These mirror src/kernels/svo_page_state.cuh EXACTLY. That file is the
+    // device-side copy and carries the reasoning; this one is what the host
+    // writes into the table. They are two files because nvcc and cl.exe compile
+    // different things, not because the values are allowed to differ.
+    //
+    // SENTINELS ARE ALLOCATED DOWNWARD FROM 0xFFFFFFFF, and the test for "is
+    // this a real page index" is a single compare against the lowest one
+    // (svoPageIsResident below). Do not open-code the test as a chain of
+    // != comparisons: that spelling is correct only for the sentinels that
+    // existed when it was written, and a state added afterwards falls through
+    // as a page index and is multiplied by the page stride.
+
     /** @brief Represents an empty voxel space (Air). */
-    static constexpr uint32_t SVO_PAGE_EMPTY    = 0xFFFFFFFF; 
+    static constexpr uint32_t SVO_PAGE_EMPTY    = 0xFFFFFFFF;
     /** @brief Represents a fully solid voxel space (Underground). */
-    static constexpr uint32_t SVO_PAGE_SOLID    = 0xFFFFFFFE; 
+    static constexpr uint32_t SVO_PAGE_SOLID    = 0xFFFFFFFE;
     /** @brief Represents an area that defers to the 2.5D heightmap for geometry. */
-    static constexpr uint32_t SVO_PAGE_FALLBACK = 0xFFFFFFFD; 
+    static constexpr uint32_t SVO_PAGE_FALLBACK = 0xFFFFFFFD;
+    /**
+     * @brief Real density exists for this chunk, but it is not resident.
+     *
+     * The chunk's authority is its compressed bitstream in the packet
+     * hierarchy; it has to be decoded into an arena page before any kernel can
+     * read it. Distinct from EMPTY, and the distinction is the whole point:
+     * EMPTY means "there is nothing here", COMPRESSED means "there is something
+     * here and you cannot see it yet".
+     *
+     * A density read of a compressed chunk answers 0. That is a lie, and it is
+     * confined by making residency of a job's chunks AND their halo the bake
+     * pipeline's precondition. See docs/virtualVoxelPaging/design.md R2.
+     */
+    static constexpr uint32_t SVO_PAGE_COMPRESSED = 0xFFFFFFFC;
+
+    /// The lowest sentinel. New sentinels go below this and move it down.
+    static constexpr uint32_t SVO_PAGE_FIRST_SENTINEL = SVO_PAGE_COMPRESSED;
+
+    /// True when @p state is a physical index into the LOD pool rather than a
+    /// state. The only sanctioned way to ask.
+    inline constexpr bool svoPageIsResident(uint32_t state) {
+        return state < SVO_PAGE_FIRST_SENTINEL;
+    }
+
+    /// True when @p state is a sentinel, i.e. no pool read may be issued.
+    inline constexpr bool svoPageIsSentinel(uint32_t state) {
+        return state >= SVO_PAGE_FIRST_SENTINEL;
+    }
+
+    // Pinned as literals here and again in src/kernels/svo_page_state.cuh. The
+    // two cannot include each other (different compilers, and the macro names
+    // there collide with these constants), so matching literal asserts are what
+    // stands in for a shared definition: a value can only change by two
+    // deliberate edits, never by one accidental one.
+    static_assert(SVO_PAGE_EMPTY      == 0xFFFFFFFFu, "device mirror in svo_page_state.cuh must agree");
+    static_assert(SVO_PAGE_SOLID      == 0xFFFFFFFEu, "device mirror in svo_page_state.cuh must agree");
+    static_assert(SVO_PAGE_FALLBACK   == 0xFFFFFFFDu, "device mirror in svo_page_state.cuh must agree");
+    static_assert(SVO_PAGE_COMPRESSED == 0xFFFFFFFCu, "device mirror in svo_page_state.cuh must agree");
+    static_assert(svoPageIsResident(0u) && svoPageIsResident(SVO_PAGE_COMPRESSED - 1u),
+                  "a physical page index must read as resident");
+    static_assert(svoPageIsSentinel(SVO_PAGE_COMPRESSED) && svoPageIsSentinel(SVO_PAGE_EMPTY),
+                  "every sentinel must read as a sentinel");
 
     /** @brief Maximum number of Level of Detail (LOD) cascades. */
     static constexpr uint32_t SVO_MAX_LODS = 3;
@@ -280,6 +336,22 @@ namespace compute::svo {
          * @brief Marks a macro-chunk to fallback to the 2.5D heightmap.
          */
         void markPageFallback(int32_t cx, int32_t cy, int32_t cz) const;
+
+        /**
+         * @brief Marks a macro-chunk's density as existing but not resident.
+         *
+         * What the arena calls when it evicts a page: the chunk's authority
+         * moves to its compressed bitstream and the pool index stops being
+         * meaningful. Distinct from freePage(), which asserts the chunk is AIR.
+         * Getting the two the wrong way round is how real geometry disappears
+         * permanently -- EMPTY tells every later pass there was never anything
+         * there, so nothing ever asks for it to be decoded back.
+         *
+         * DOES NOT RELEASE THE PAGE INDEX. The caller owns that, and must not
+         * release it until the encode that captured the page has completed --
+         * see DensityArena, which is the only thing that should be calling this.
+         */
+        void markPageCompressed(int32_t cx, int32_t cy, int32_t cz) const;
 
         /**
          * @brief Zeroes one already-allocated page's density in @p lod's pool.

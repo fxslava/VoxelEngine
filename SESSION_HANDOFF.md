@@ -1,33 +1,45 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-14, end of shift 2
-**Branch:** `develop`
-**Baseline at shift start:** `146ba37` (clean tree)
-**Build:** clean, zero `/W4` warnings · **Tests:** 21/21 ctest entries pass
+**Last updated:** 2026-08-15, end of shift 3
+**Branch:** `develop` · **Last commit:** `e52ab5e` (shift 2)
+**Build:** clean, zero `/W4` warnings · **Tests:** 22/22 ctest entries pass
+**Uncommitted:** yes — shift 3's work is in the working tree, see §3
 
 ---
 
-## 0. Read this first — the state this shift actually inherited
+## 0. Orientation
 
-**There was no `SESSION_HANDOFF.md` and the working tree was clean.** No stash, no
-untracked files, no uncommitted changes. Whatever shift 1 did left nothing behind beyond
-what is already in `146ba37`, so the "Phase 1 groundwork in progress" in the shift-2 brief
-did not correspond to anything on disk. Shift 2 therefore started Phase 1 from the
-committed baseline rather than resuming a partial change.
-
-**The roadmap's vocabulary does not match the codebase.** Worth knowing before searching
-for things that are not there:
+**The roadmap's vocabulary does not match the codebase.** Before searching for things
+that are not there:
 
 | Roadmap term | What it actually is |
 |---|---|
 | `VoxelMesher` | does not exist. Meshing is `MeshBuilder` + `VoxelBakePipeline` + `mc.cu` |
-| "Density View" | does not exist as a type. The concept maps to the density arena in `virtualVoxelPaging/design.md` §3.2 |
-| "Flood-Fill seed support" | **already implemented** — Phase B volumetric flood, landed in `c972461`, decoder side at `voxel_encoder.cu:1288` |
+| "Density View" | the density arena — now implemented as `DensityArena` (§3b) |
+| "Flood-Fill seed support" | **already implemented**, landed in `c972461` |
 
-The authoritative plan is **`docs/virtualVoxelPaging/design.md`** (with
-`docs/packetStreaming/design.md` for the tiers). The roadmap's 6 phases are a different
-slicing of the same work; where they disagree, the design docs are the ones with measured
-numbers behind them.
+The authoritative plan is **`docs/virtualVoxelPaging/design.md`** (tiers in
+`docs/packetStreaming/design.md`). The roadmap's 6 phases are a different slicing of the
+same work; where they disagree, the design docs have measured numbers behind them.
+
+### 0.1 ⚠️ The answer to open question §6.3, and what it changed
+
+**A freeform sculpt brush IS planned. The compressed bitstream IS the save format.**
+(Given by the developer at the start of shift 3.)
+
+This is not a detail — it changes the *class* of the arena's eviction bug:
+
+| | While the CSG registry was the authority | Now |
+|---|---|---|
+| Evicting an unencoded dirty page | costs a rebuild from the registry | **destroys user work, silently** |
+| A missing bitstream | recoverable, never fatal | **is the data** |
+| Eviction | a ranking problem | an **eligibility** problem |
+
+So `DensityArena` treats a dirty slot as *ineligible*, not as a worse candidate, and
+answers pressure with "encode first, ask again" (`AcquireStatus::Full`) rather than
+spilling. Anything built on top of it must preserve that. The recovery path in design
+§3.4 ("a missing or stale bitstream is never fatal") **is now false for brush-authored
+density** and should be read as applying only to CSG-derived chunks.
 
 ---
 
@@ -35,144 +47,159 @@ numbers behind them.
 
 | # | Phase | Status |
 |---|---|---|
-| 1 | Zero-VRAM freeze & on-the-fly decoding | **Foundations done** (§2). Integration **not started** (§3) |
+| 1 | Zero-VRAM freeze & on-the-fly decoding | **Foundations + arena done.** Bake-pipeline integration **not started** (§4) |
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
 | 5 | "WizTree-style" geometry cache profiler | Not started |
 | 6 | Per-LOD geometry cache configuration | Not started |
 
-**Scope note, stated plainly so the next shift can plan against it rather than discover it:**
-Phase 1 alone is step 4 + step 5b of the paging design — a density arena, a fourth page-table
-state, encoder reentrancy, hot-chunk pinning and debounced encode, touching `SvoManager`,
-`RockModifierSystem` and `VoxelBakePipeline`. It is not a one-shift task, and Phases 2–6 are
-each substantial on top of it. This shift deliberately took the decode path's *foundations*
-to a complete, tested, self-consistent state rather than leaving a half-migrated arena
-behind, which would have been the worst possible thing to hand over.
+**Scope reality, so the next shift plans against it rather than discovering it:** Phase 1
+is steps 4 + 5b of the paging design. Shifts 2 and 3 completed everything that can be
+built and tested *in isolation*. What remains is the one part that cannot: a cross-cutting
+change to `SvoManager`, `RockModifierSystem`, `VoxelBakePipeline` and `VoxelRenderManager`
+that only works when all of it lands together. That is a shift of its own, and it should
+not be started unless there is room to finish it — a half-migrated page table is the one
+state from which nothing else can proceed.
 
 ---
 
-## 2. What shift 2 completed
+## 2. Completed in shift 2 (committed, `e52ab5e`)
 
-All five pieces are the concrete blockers `virtualVoxelPaging/design.md` §3.3 and §2.4 name.
-Every one is covered by a test that fails if it regresses.
+- **`VoxelDecoder` per-call stream** and **page indirection** — `decodeBatchAsync(..., pageIndices = 0, stream = nullptr)`; the kernel scatters chunk *i* to `page_indices[i]`, null keeps the dense layout.
+- **X↔Z axis convention pinned** by `CodecAxisConvention.*`. The codec indexes `y*1024 + x*32 + z`, the pool `y*1024 + z*32 + x`; the round trip is lossless because the CA is symmetric under the swap, **which is why every other test is blind to it**.
+- **`PacketDecodePlan`** — container index *i* is the *i*-th **set bit** of occupancy (a rank, not a slot number). §3.3.5's host packer was deliberately **not** built: a packet payload already *is* a codec batch container.
+- **`VoxelEncoder` per-call stream** via `m_activeStream`.
+- **Contract found:** the decoder never clears its destination. Air is absence, not a write.
 
-### 2a. `VoxelDecoder` takes a per-call stream (§3.3.2)
-`decodeBatchAsync(bitstream, out, count, pageIndices = 0, stream = nullptr)`. Omitting the
-stream keeps the old behaviour, so no existing caller changed.
+---
 
-### 2b. The decoder kernel scatters through page indices (§3.3.1)
-`mega_cellular_decoder_kernel_256` grew a trailing `const unsigned int* page_indices`.
-**Null keeps the dense layout** (chunk *i* at `i * 32768`), which is what the encoder
-round trip, the benchmarks and the future arena all want. Non-null writes chunk *i* to page
-`page_indices[i]`, so a decode can land straight in the SVO page pool with no gather pass.
+## 3. Completed in shift 3 (IN THE WORKING TREE, NOT COMMITTED)
 
-`chunk_base_1d` is now `size_t`, which also removes a latent `int` overflow past 65,536
-chunks that the old `chunkIdx * 32768` had.
+### 3a. `SVO_PAGE_COMPRESSED` — the fourth page-table state
 
-### 2c. The X↔Z axis convention is pinned, not just noted (§3.3.3)
-The codec indexes `y*1024 + x*32 + z`; the page pool indexes `y*1024 + z*32 + x`. The round
-trip is lossless because the CA's 6-neighbourhood is symmetric under that relabelling —
-**which is exactly why every existing round-trip test is blind to it.**
+`0xFFFFFFFC`, meaning *"real density exists but is not resident"*. Distinct from `EMPTY`,
+and the distinction is load-bearing: `EMPTY` tells every later pass there was never
+anything there, so nothing ever asks for it back.
 
-`CodecAxisConvention.SeedIndicesAreCodecOrderNotPoolOrder` writes one isolated voxel at a
-known pool index, reads the seed the encoder emits, and asserts that the codec's X is the
-pool's Z and vice versa. Long comments at both the kernel and `VoxelDecoder` now say so.
+**The dangerous part was not adding the state — it was the idiom already in the tree.**
+Four sites spelled "this is a real page index" as
+`state != EMPTY && state != SOLID && state != FALLBACK`. That is correct for exactly the
+sentinels that existed when it was written, and a fourth falls straight through it, gets
+multiplied by the page stride, and reads megabytes past the end of the pool. Nothing
+faults — the pool is a big allocation — so the symptom is geometry from an unrelated
+chunk, not a crash.
 
-### 2d. `PacketDecodePlan` — the joint between the tiers and the codec
-`src/compute/streaming/packetDecodePlan.{h,cpp}`, device-free.
+Fixed structurally, not site by site:
 
-> **The design doc's §3.3.5 host packer was NOT built, on purpose.** It was specified against
-> the per-chunk storage model of §3.1, which the packet model superseded (§5). A packet's
-> payload already *is* a codec batch container, byte for byte — `PacketBlobHeader`'s comment
-> says so and `encodePacketBlob()` makes it true. **There is nothing to synthesise.** What
-> was actually missing is the part that was never the packer's job: deciding which page each
-> of the container's chunks goes to.
+- New **`src/kernels/svo_page_state.cuh`** holds the sentinels and the only sanctioned
+  predicates, `svoPageIsResident()` / `svoPageIsSentinel()` / `svoSentinelDensity()`.
+  Sentinels are allocated **downward** from `0xFFFFFFFF`, so the test is one unsigned
+  compare and a fifth state costs one line.
+- **`render.cu` no longer carries its own copy of the constants** — it had duplicated them
+  rather than including the sampler, which is precisely how a fourth state gets handled in
+  one place and missed in another.
+- Values pinned by matching literal `static_assert`s in *both* `svo_page_state.cuh` and
+  `svoManager.h`. They cannot include each other (different compilers; the macro names
+  collide with the namespaced constants), so drift now takes two deliberate edits.
+- `SvoManager::markPageCompressed()` added — documented as *not* releasing the page index,
+  because the encode that captures the page may still be reading it.
 
-The correctness argument, which is the whole file:
+**One judgement call worth revisiting:** in `find_fallback_columns`, a `COMPRESSED` chunk
+counts as *promoted* (the 3D mesher owns the column). Treating it as absent would hand the
+column back to the heightmap and draw the 2.5D surface through the 3D geometry. This is
+right, but it is the kind of decision that deserves a picture once the draw path is live.
 
-> Container index *i* is the ***i*-th set bit** of the occupancy word — a **rank**, not a slot
-> number. The two coincide when occupancy is a prefix mask, which is the common case and
-> therefore the case that hides the bug. **The tests use sparse occupancy deliberately.**
+### 3b. `DensityArena` — residency, pinning, dirty tracking, debounced encode
 
-Also validates the container before the device sees it (tag, count vs. `popcount(occupancy)`,
-TOC offsets in range), with distinguished failure reasons — `UnresolvedPage` is the only one
-worth retrying.
+`src/compute/svo/densityArena.{h,cpp}`. **Device-free by design** — the CUDA half is a
+single contiguous allocation the caller owns; `slotOffsetBytes()` is the only coupling.
+Same discipline that lets three of the four packet suites run without a GPU.
 
-### 2e. `VoxelEncoder` takes a per-call stream (§2.4)
-`encodeVolumetric(..., stream = nullptr)` plus an `activeStream()` accessor. Implemented as
-an `m_activeStream` field rather than an argument threaded through eight private helpers,
-which is safe **only because the encoder is explicitly non-reentrant** (design §R4: one
-`d_bitstreamBuffer`, one scratch set). That reasoning is written into the field's comment so
-it is not re-derived or quietly invalidated. `destroy()` now also clears `m_cuda`.
+- **Layout is the encoder's input format**: slots are 32768 B, contiguous, in slot order,
+  so a run of slots feeds `encodeVolumetric()` with no gather and a decode targets them
+  densely with no page-index array. Design §3.2 calls this free now, expensive later.
+- **Dirty is `generation != encodedGeneration`**, the idiom `VoxelPacket` already uses. A
+  bool cleared on completion gets one case wrong and it is the case that loses a brush
+  stroke: an edit landing *while* the encode is in flight is captured by neither.
+- **Pins are refcounted** — an edit and a bake can both hold one.
+- **Debounce**: encode fires on `encodeDebounceTicks` (15 ≈ 250 ms) of no writes, or under
+  pressure. Every write restarts it, so a 2-second drag costs **one** encode, not eight.
+  **Pressure overrides the debounce; nothing overrides a pin.**
+- **`maxEncodesPerTick = 1`** is not throughput tuning — `VoxelEncoder` has one bitstream
+  buffer and one scratch set, so two concurrent encodes corrupt each other and surface as
+  a decode failure in a *different chunk, minutes later* (design §R4).
+- **`dirtyEvictionsRefused`** is counted, because a safety rule that never visibly fires is
+  indistinguishable from one that is not there.
 
-### A contract this work discovered
+**20 device-free tests**, most of them about what the arena *refuses* to do. Two of them
+were wrong on the first run and the arena was right — worth knowing, because both
+mistakes were "I assumed a slot was protected when it was merely clean."
 
-**The decoder does not clear its destination.** It writes only the voxels it reconstructs;
-air is *absence*, not a write. Decoding into a page holding anything but zeros leaves that
-page's air voxels carrying the old contents — correct where solid, stale everywhere else,
-which reads as a codec bug and is not one.
-
-Found by poisoning the destination pages with `0xCD` in the scatter test. `SvoManager`'s
-allocator already zeroes pages, so the arena path gets this free; anything decoding into a
-page it did not just allocate must clear it first. Documented on `VoxelDecoder` and pinned by
-`DecoderScatter.ChunksLandInTheirPagesAndNowhereElse`.
-
-### Files touched
+### 3c. Files touched this shift
 
 ```
-src/kernels/voxel_encoder.cu                     decoder kernel: page indirection + axis comment
-src/compute/cuda/voxelDecoder.{h,cpp}            stream + page indices + the two contracts
-src/compute/cuda/voxelEncoder.{h,cpp}            per-call stream via m_activeStream
-src/compute/streaming/packetDecodePlan.{h,cpp}   NEW — container/page joint
-cmake/ProjectSources.cmake                       registers packetDecodePlan
-CMakeLists.txt                                   NEW ctest: CodecDensitySource; PacketSpace extended
-tests/suites/test_volumetric_prep.cpp            +4 tests (axis, scatter, dense, job stream)
-tests/suites/test_packet_space.cpp               +5 tests (decode plan, device-free)
+src/kernels/svo_page_state.cuh          NEW — sentinels + the residency predicate
+src/kernels/svo_sampler.cuh             includes it; one sentinel test, not three
+src/kernels/render.cu                   dropped its duplicate constants; 4 sites fixed
+src/kernels/mc.cu                       isUniformChunk now covers COMPRESSED
+src/compute/svo/svoManager.{h,cpp}      COMPRESSED, predicates, asserts, markPageCompressed
+src/compute/svo/densityArena.{h,cpp}    NEW — the arena's bookkeeping and policy
+tests/suites/test_density_arena.cpp     NEW — 20 tests
+cmake/ProjectSources.cmake              registers arena + its test
+CMakeLists.txt                          NEW ctest entry: DensityArena
 ```
 
-**Nothing is committed.** The tree carries all of the above as working changes; `CLAUDE.md`
-requires the commit message to be confirmed with the developer first.
+**Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
+
+```
+feat(voxel): give density a transient arena and a state for being away
+```
 
 ---
 
-## 3. Where the next shift picks up
+## 4. Where shift 4 picks up
 
-Phase 1's remaining work, in dependency order. This is step 4 + the rest of 5b.
+The remaining Phase 1 work is **one indivisible integration**. Suggested order *within* it:
 
-1. **The density arena** (§3.2). `SvoManager`'s pool stops being world storage. Lay it out
-   as `maxJobChunks × 32768` contiguous bytes so `encodeVolumetric()` consumes it directly
-   with no gather — **free if designed in now, expensive to retrofit.** The decoder can
-   already target it: dense layout, no page indices needed.
-2. **`SVO_PAGE_COMPRESSED = 0xFFFFFFFC`** as a fourth page-table state. Audit surface is
-   small — density is read only in `mc.cu` and `render.cu` — but see §R2: Cubes mode has to
-   become a cached representation in the same change or it silently draws air.
-3. **Wire the decode into `VoxelBakePipeline`.** It already owns streams, events and the
-   generation/coalescing protocol; the decode is a new stage before the estimate. Must call
-   `VoxelStreamer::fenceAgainst()` (§R5).
-4. **Hot-chunk pinning + debounced encode** (§3.4). Without these a gizmo drag pays the
-   encode — the most expensive stage — 120 times instead of once.
-5. **Encoder reentrancy** (§R4): serialise, or pool two instances.
+1. **Allocate the arena on the device** and give `SvoManager` a mode where the LOD0 pool
+   *is* the arena (`slotCount` pages, not `maxPages`). Keep the page table as the
+   addressing mechanism — every kernel resolves density through `getVoxelDensityLOD()` and
+   that must not change.
+2. **Route `RockModifierSystem`'s writes through the arena**: `acquire()` → pin → stamp →
+   `markWritten()` → unpin. This is where §3.4's hot-chunk pinning actually pays off.
+3. **Add decode + encode stages to `VoxelBakePipeline`.** It already owns streams, events
+   and the generation/coalescing protocol. The decode goes *before* the estimate; the
+   encode is driven from `collectEncodeCandidates()`. Must call
+   `VoxelStreamer::fenceAgainst()` (design §R5).
+4. **Cached Cubes representation (design §R2)** — has to land in the *same* change, or
+   Cubes mode silently draws air for every compressed chunk. `render.cu`'s
+   `find_active_chunks` already excludes `COMPRESSED` from the active list, which is
+   correct but means the cubes have to come from somewhere else.
+5. **Then** flip chunks to `SVO_PAGE_COMPRESSED` on arena eviction.
 
-**The recovery path is why this can be brought up incrementally:** `RockModifierSystem` can
-regenerate any chunk from the placement registry and the canvas, so a missing or stale
-bitstream is *never fatal*. The codec can be enabled per-chunk behind a flag rather than
-becoming a new single point of failure on day one.
+**Do not start this without room to finish it.** Steps 1–5 are only correct together.
 
-**Still open, and it changes Phase 3 more than anything else** (design §6.3): is the CSG
-registry the authority indefinitely, or is a freeform 3D sculpt brush planned? The moment
-one exists, the bitstream *becomes* the save format and L2 eviction may no longer discard
-data. Worth asking the developer before the arena's eviction policy is written.
+### Known gaps deliberately left
+
+- **Nothing sets `SVO_PAGE_COMPRESSED` yet.** The state, the predicates and every kernel's
+  handling of it are in and tested; no code path produces it. That is intentional — it
+  means the sentinel work is inert until step 5 above, so it cannot break the density path
+  in the meantime.
+- **The arena has no device allocation.** By design (§3b); step 1 adds it.
+- **`assets/scenes/rock_smoke.scene`** has been modified in the working tree since before
+  shift 2 — not by any shift. Probably an editor run. Left alone.
 
 ---
 
-## 4. Environment notes
+## 5. Environment notes
 
-- **Builds need vcvars.** The shell has no MSVC environment; `cmake --build` fails with
-  missing `<cstdint>`. Write a `.bat` that calls VS **18** Community's `vcvars64.bat` and run
-  that — inline `cmd /c "...vcvars64.bat" && cmake` from Git Bash gets its quoting mangled.
-- **`ctest` alone does not reconfigure.** A new `add_test` in `CMakeLists.txt` will not appear
-  until a build has run. Build, *then* test, or the new entry is silently missing.
-- **Validate against Release, not Debug.** `-G` in Debug PTX blows the register budget and
-  CUDA tests fail there by design.
-- Test presets: `ctest --preset correctness` (excludes `*Benchmark*`), `--preset benchmarks`.
+- **Builds need vcvars.** The shell has no MSVC environment. Write a `.bat` calling VS
+  **18** Community's `vcvars64.bat` and run that — inline `cmd /c "...vcvars64.bat" && cmake`
+  from Git Bash gets its quoting mangled.
+- **`ctest` alone does not reconfigure.** A new `add_test` is invisible until a build has
+  run. Build, *then* test, or the new entry silently does not run.
+- **Validate against Release, not Debug** — `-G` in Debug PTX blows the register budget.
+- A **CMake deprecation warning** from the vendored `d3d12memoryallocator` appears on
+  reconfigure. Pre-existing, not a compiler warning, not ours.
+- Presets: `ctest --preset correctness` (excludes `*Benchmark*`), `--preset benchmarks`.

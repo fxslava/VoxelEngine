@@ -341,6 +341,14 @@ namespace compute::svo {
         }
     }
 
+    void SvoManager::markPageCompressed(int32_t cx, int32_t cy, int32_t cz) const {
+        if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
+            uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            m_hostPageTable[macroIdx] = SVO_PAGE_COMPRESSED;
+            ++m_tableVersion;
+        }
+    }
+
     // ===========================================================================
     // Global Terrain Canvas (Fallback System)
     // ===========================================================================

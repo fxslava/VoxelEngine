@@ -366,6 +366,11 @@ add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)
 # CPU bookkeeping and run on a machine with no GPU at all; only the VRAM tier
 # and its transfer queue need a device.
 # ---------------------------------------------------------------------------
+# Device-free: the density arena's residency policy. A freeform sculpt brush is
+# planned, which makes the bitstream the save format, so recycling a dirty slot
+# before its encode lands destroys user work. Most of this suite is about what
+# the arena REFUSES to do.
+add_test(NAME DensityArena COMMAND CudaAlgoTests --gtest_filter=DensityArenaTest*)
 # Device-free: packet-space arithmetic, the state machine, the blob container,
 # and the decode plan that pairs a container's chunks with destination pages.
 add_test(NAME PacketSpace COMMAND CudaAlgoTests --gtest_filter=PacketSpace*:PacketState*:PacketBlob*:PacketDecodePlanTest*)

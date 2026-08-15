@@ -1,10 +1,13 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 6
-**Branch:** `develop` · **Last commit:** `dd41b81` (shift 5)
+**Last updated:** 2026-08-15, end of shift 9
+**Branch:** `develop` · **Last commit:** `fd8a583` (shift 9)
 **Build:** clean, zero `/W4` warnings · **Tests:** 24/24 ctest entries pass
-**Uncommitted:** this file only. Shift 6 surveyed the Cubes refactor, took the developer's
-decision on it (§4) and deliberately did not start cutting — see §4's opening note.
+**Uncommitted:** this file only.
+
+**The Cubes refactor is built and drawing. The VRAM is NOT yet reclaimed, and §4a says
+exactly what still stands between here and it — one of the two remaining items is a
+data-loss hazard, not a tidiness item.**
 
 ---
 
@@ -48,7 +51,7 @@ density** and should be read as applying only to CSG-derived chunks.
 
 | # | Phase | Status |
 |---|---|---|
-| 1 | Zero-VRAM freeze & on-the-fly decoding | **Mechanism complete and proven end to end** (§3b). Off by default; §4 is what turning it on needs |
+| 1 | Zero-VRAM freeze & on-the-fly decoding | **Mechanism complete; Cubes cached and drawing.** Pager still detached — §4a lists the two remaining blockers, one of which is a data-loss hazard |
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
@@ -313,7 +316,91 @@ feat(voxel): pipeline the encode readback and bake from compressed density
 
 ---
 
-## 4. Where shift 7 picks up — THE CUBES REFACTOR
+## 4a. Shifts 7–9 — THE CUBES REFACTOR, AS BUILT
+
+§4 below is the shift-6 *plan*. It is kept because its reasoning still holds, but three of
+its assumptions were wrong and the corrections are the useful part of this section.
+
+### Committed
+
+| Commit | What |
+|---|---|
+| `e246028` | Shell pool in `VoxelMeshCache`, cubes stage in the bake, 3 verification tests, cache instantiated in the app behind `r_voxelCachedGeometry` |
+| `ee7cb20` | Per-edit invalidation, `ExecuteIndirect` draw path, cvar defaulted on |
+| `7975cab` | Crash fix: `mark_shell_voxels_kernel` indexing a page that does not exist |
+| `59e371d` | Geometry Cache debug panel + live A/B toggle |
+| `fd8a583` | `regenerateMips()` after a decode — the coarse-LOD gap, closed |
+
+### What §4's plan got wrong
+
+1. **"Delete the per-frame graph" is only half the Cubes path.** `buildScanGraph(2)` is
+   hardcoded; LOD0 and LOD1 go through `extract_shell_voxels_lod_kernel`
+   (`voxelRenderManager.cpp` ~493). Both read the pool every frame and both must go.
+2. **`VoxelMeshCache` and `VoxelBakePipeline` had never been instantiated outside the
+   tests.** Step 2c presupposed an app-side cache that did not exist; wiring it was most of
+   shift 7's second half.
+3. **`mark_shell_voxels_kernel` requires `blockDim == lodDim`.** It assigns one thread per
+   column and does not stride. The old graph only ever ran it at LOD2 (8×8), where the
+   meshing block size of 16 was accidentally sufficient. At LOD0 with 16 it marks a quarter
+   of each chunk. **Caught by the verification test on its first run** — this is the whole
+   argument for having written that test first.
+
+### Two more hazards found by building it
+
+- **Shell marking reads *negative* face neighbours** (`gx-1`, `gy-1`, `gz-1`), which the
+  residency set never pinned. Under the pager a compressed neighbour answers "air", so every
+  boundary voxel looks exposed and the chunk grows a wall of cubes along its lower faces.
+  Residency is now 11 chunks per chunk: the 8 forward ones the mesh reads plus the 3 backward
+  **face** neighbours. Not the diagonals — the marking never samples those.
+- **The kernels assume every chunk in a job has a page.** The bake feeds them the job's
+  chunks directly, and a job legitimately contains chunks with no density. The editor's world
+  comes up EMPTY, so priming queued the whole grid and it faulted on the first tick. Fixed in
+  the kernel (residency test) *and* in priming (scan the host page table, queue only chunks
+  with density, keyed on `getTableVersion()` so streamed-in and voxelised chunks are caught —
+  the edit callback only announces what `RockModifierSystem` rewrote).
+
+### ⚠️ WHAT STANDS BETWEEN HERE AND THE 1.14 GiB
+
+**Do not flip the pager on until both are done.** The first is a data-loss hazard.
+
+1. **Route `RockModifierSystem`'s writes through the pager** — `makeResident()` → `pin()` →
+   stamp → **`markWritten()`** → `unpin()`. This is migration step 3 and it is NOT optional
+   housekeeping: a density write the arena does not know about is dropped on eviction, and
+   per §0.1 the bitstream is the save format, so that is **user work destroyed silently**.
+   Nothing about the pager being "off by default" protects against this once it is on.
+2. **Delete the per-frame extraction, both halves.** Deferred deliberately, not forgotten: it
+   is the A/B reference for a draw path that has no headless verification, and the panel that
+   makes the comparison possible only landed in `59e371d`. Once the comparison has actually
+   been made, this is minutes of work — `m_scanGraph*`, `m_findChunksNode`, the double-buffered
+   `m_dShellInstances`, `extract_shell_voxels_lod_kernel`, and `clearInactiveRepresentation()`.
+
+Then, and only then: pager attached by default, `SvoManager` initialised with `slotCount`
+pages instead of `maxPages`.
+
+### The coarse-LOD gap is closed
+
+`regenerateMips()` runs inside `DensityPager::decodeInto()` now, on the caller's stream. It
+was documented as the caller's job because the mip kernel lives in `RockModifierSystem`; that
+was true of the kernel and false of the work, and none of that class is needed to launch it.
+`CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn` covers it and **is verified in both directions**
+(561 LOD1 mismatches with the call removed).
+
+### A note on the tests, worth keeping
+
+Two of this refactor's tests were initially green for the wrong reason, and both times the
+*reference* was the problem rather than the assertion:
+
+- Every bake fixture allocates a page for every chunk, so the bake had **never** been handed a
+  chunk without one. That is why the startup crash reached the editor.
+- The mip test's first reference read LOD1 before eviction — which is zeros, because the
+  pager fixture's `stamp()` writes LOD0 only. It would have passed against a build that never
+  generated mips at all.
+
+**Check what a new test compares against, not just what it asserts.**
+
+---
+
+## 4. Where shift 7 picks up — THE CUBES REFACTOR (the shift-6 plan; see §4a)
 
 **Start a fresh shift for this.** Shift 6 surveyed it, got the developer's decision (below)
 and stopped without cutting into it, because the change is only correct in one piece and a

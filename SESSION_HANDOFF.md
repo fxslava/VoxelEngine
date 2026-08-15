@@ -1,17 +1,22 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 12
-**Branch:** `develop` · **Last commit:** `d6b6eee` (shift 11's handoff)
-**Build:** clean, zero `/W4` warnings · **Tests:** 27/27 ctest entries pass
-**Uncommitted:** shifts 12's work (see §0.2), plus the shift-11 tree it was built on.
+**Last updated:** 2026-08-15, end of shift 13
+**Branch:** `develop` · **Last commit:** `a2e8a7d` (shift 12's work)
+**Build:** clean, zero `/W4` warnings · **Tests:** 28/28 ctest entries pass
+**Uncommitted:** shift 13's work (see §0.4).
 
-**The Cubes refactor is built and drawing. The VRAM is NOT yet reclaimed, and §4a says
-exactly what still stands between here and it — one of the two remaining items is a
-data-loss hazard, not a tidiness item.**
+**The mesh draw path is wired. Both representations are now drawn from the cache, and the
+per-frame smooth re-mesh is skipped whenever the cache has anything to show.** That was
+shift 12's headline finding (§0.2) and it is now closed.
 
-**Shift 12 read §4a's premise and found it half wrong in a way that matters: the geometry
-cache is not what a SmoothMesh scene is drawn from. See §0.2 — it is the single most
-useful thing in this document for the next person.**
+**The pager-to-waterfall unit mismatch is no longer a redesign.** §0.4.4 has the reason:
+codec containers can be spliced by slot on the host, so the pager keeps encoding one chunk
+at a time and the tiers keep storing whole packets. What remains of item 4 is an adapter.
+
+> ⚠️ **READ §5 BEFORE YOUR FIRST BUILD.** Shift 13 hit a stale-PTX recurrence caused by
+> `build_release.bat`, not by the CMake — shift 12 wrote that wrapper without the
+> `deploy_ptx_*` targets. It is fixed in the wrapper, and the shape of the failure is worth
+> knowing because it surfaces as a driver-side access violation with no stack.
 
 ---
 
@@ -49,25 +54,28 @@ spilling. Anything built on top of it must preserve that. The recovery path in d
 §3.4 ("a missing or stale bitstream is never fatal") **is now false for brush-authored
 density** and should be read as applying only to CSG-derived chunks.
 
-### 0.2 ⚠️ THREE POOLS, AND ONLY ONE OF THEM DECIDES WHAT APPEARS ON SCREEN
+> **Shift 13 made that last sentence structural rather than a caution.** The arena now
+> tracks which chunks are brush-authored (`WriteSource`, §0.4.2), so "applies only to
+> CSG-derived chunks" is a property the code can check instead of a rule a reader has to
+> remember. A CSG-derived chunk is discarded and rebuilt; a brush-authored one is still
+> never dropped unencoded.
+
+### 0.2 THREE POOLS, AND WHICH ONE DECIDES WHAT APPEARS ON SCREEN
 
 Shift 12 was asked to fix "large spheres fail to render because the cache is too small".
-The cache was indeed too small and fixed in the source — and it is **not what a SmoothMesh
-scene draws from**. Three different pools were being confused with one another, including
+The cache was indeed too small and fixed in the source — and it was **not what a SmoothMesh
+scene drew from**. Three different pools were being confused with one another, including
 by this document:
 
 | Pool | Sized by | What it is | Drawn from? |
 |---|---|---|---|
-| `VoxelMeshCache` mesh pool | `voxelMemory.meshPoolMB` | baked MC vertices, kept between frames | **No — nothing reads it yet** |
+| `VoxelMeshCache` mesh pool | `voxelMemory.meshPoolMB` | baked MC vertices, kept between frames | **Yes, since shift 13** |
 | `VoxelMeshCache` shell pool | `voxelMemory.cubesPoolMB` | baked Cubes instances | Yes, in Cubes mode |
-| Smooth pool (`m_dxSmoothVertexPool`) | `voxelMemory.smoothPoolMB` | re-meshed **every frame** by `extractSmoothMesh()` | **Yes — this is the SmoothMesh picture** |
+| Smooth pool (`m_dxSmoothVertexPool`) | `voxelMemory.smoothPoolMB` | re-meshed **every frame** by `extractSmoothMesh()` | Only as the fallback — §0.4.1 |
 
-**The cached MESH is baked and never drawn.** `buildDrawLists()` fills `m_drawLists` every
-frame and nothing consumes them; `IndirectVoxelPass` reads the shell commands only, and the
-smooth path issues a direct `DrawIndexedInstanced` out of the per-frame pool. So in Mesh
-mode the cache currently costs VRAM and contributes nothing to the image. That is step 3 of
-§4's plan (the draw rewire) still outstanding for the mesh half — the Cubes half of it
-landed in shift 7–9.
+> **The row that used to say "No — nothing reads it yet" is what shift 13 fixed.** Until
+> then `buildDrawLists()` filled `m_drawLists` every frame and nothing consumed them, so in
+> Mesh mode the cache cost VRAM and contributed nothing to the image. See §0.4.1.
 
 Which means the user's symptom was the **smooth pool**: it was fixed at `maxMcCells * 15`
 = 983,040 vertices ≈ 60 MiB, a figure chosen when that budget was reserved *per LOD* and
@@ -181,10 +189,241 @@ CMakeLists.txt, cmake/ProjectSources.cmake  registrations, 3 new ctest entries
 build_release.bat, run_tests.bat         NEW — the vcvars wrappers §5 describes
 ```
 
+**Committed as `a2e8a7d`:** `feat(voxel): cache one representation, size the pools from a config, map them`
+
+---
+
+## 0.4 Completed in shift 13 — the mesh draws, density gets a source, containers splice
+
+Four items. The first is the one with a picture attached; the last is the one that unblocks
+the roadmap.
+
+### 0.4.1 THE MESH DRAW PATH IS WIRED, AND THE PER-FRAME RE-MESH IS SKIPPED
+
+The mesh half of step 3, three shifts after the Cubes half. `VoxelRenderManager` grew a
+second set of per-chunk indirect command buffers (`m_dxMeshCmds`, multi-buffered per frame
+slot exactly like the shell ones) and `buildCachedMeshCommands()` packs the cache's mesh
+draw lists into them. `IndirectVoxelPass` issues **one `ExecuteIndirect` per LOD** over the
+whole mesh pool bound as a single vertex buffer.
+
+**It needed no root constant and no new command signature, and the reason is worth keeping:**
+a cached mesh block is drawn NON-INDEXED, so `StartVertexLocation` reaches the input
+assembler and a plain `D3D12_DRAW_ARGUMENTS` selects a chunk's block. The Cubes path needs
+`cmdSigShellChunk` only because its instances come from a StructuredBuffer, where nothing in
+the draw arguments can address a sub-range. The existing `cmdSigDrawInstanced` — which had
+been created and never used — is exactly right here.
+
+**The deprecation of the SmoothPool is a SKIP, not a deletion, and that is deliberate.**
+`extractRenderData()` now runs `extractSmoothMesh()` only when `hasCachedMesh()` is false:
+
+* A world that is not changing is meshed once and drawn from memory instead of being
+  re-meshed from density 60 times a second. That is the whole point of the cache, and it
+  also removes a per-frame `cuStreamSynchronize` — `extractSmoothMesh` stalls the extract
+  stream to read its cost estimate back.
+* The kept code covers the two cases the cache cannot serve: a **cold or disabled cache**
+  (so a freshly loaded world draws while the pool fills rather than showing nothing), and
+  the **A/B toggle**, which §4a is explicit must not be taken away.
+
+**Never both in one frame.** Two independent runs of the same marching-cubes pass produce
+coplanar triangles, so drawing both is not a doubled cost with a correct picture — it is
+z-fighting across every surface in the world. `hasCachedMesh()` is therefore computed once
+per frame, after the commands are packed, and both the skip and the draw branch read it.
+
+> ⚠️ **The A/B toggle means something different for each representation now.** Off →
+> Cubes draw *nothing* (their per-frame path was deleted in `6bb31e1`); the mesh falls back
+> to the SmoothPool. So for a SmoothMesh scene the checkbox really is a comparison again,
+> and it is the only runtime one the cached draw path has. The panel's tooltip says this.
+
+**Not verified: the picture.** Nothing in the suite renders — the same caveat §4 recorded
+for the Cubes rewire applies unchanged. What IS asserted (4 new tests in
+`VoxelBakePipelineTest`) is the draw list the commands are packed from: every item lies
+inside the pool, every item is some record's block at its own vertex count, a chunk appears
+at exactly one LOD, and `drawnVertices` matches. If the picture is wrong and those pass,
+the bug is in the pass.
+
+> One of those tests was initially vacuous and was fixed rather than kept:
+> `AChunkIsListedAtOneLodOnly` used wide bands, under which every chunk lands in LOD0 and
+> the claim holds because only one list has anything in it. It now uses bands that split
+> this world across three cascades and **asserts that they did** before testing anything.
+
+### 0.4.2 SOURCE TAGGING — PROCEDURAL DENSITY IS NOT USER DATA
+
+`DensityArena` gained `WriteSource { Procedural, UserEdit }` and a sticky `edited` flag per
+slot. The arena's one rule is narrowed to the set it was always meant to cover:
+
+|  | before | now |
+|---|---|---|
+| dirty + edited | ineligible for eviction | ineligible (unchanged) |
+| dirty + procedural | ineligible | **discarded**: density thrown away, no encode, no bytes |
+| clean | evictable | evictable (preferred first — see below) |
+
+**Dirty and edited are different axes.** Dirty asks "does this differ from its stored
+bitstream", and decides whether an encode is *owed*. Edited asks "is any of this
+irreproducible from the scene", and decides whether the chunk is worth *storing at all*.
+Nearly all of the world's density is the evaluated CSG stack, which the scene file already
+describes exactly.
+
+`findEvictionVictim()` is now **two passes**: clean slots first, procedural ones discarded
+only when there is nothing cheaper. Taking a clean slot costs a decode of a bitstream that
+exists; discarding costs a CSG re-evaluation. A single pass would have the round-robin
+cursor throw away rebuildable chunks while clean ones sat next to them.
+
+Three polarity decisions, all in the same direction:
+
+1. **`UserEdit` is the DEFAULT** of `markWritten()`. A caller that forgets pays bytes;
+   the opposite default silently discards a brush stroke.
+2. **`edited` is STICKY.** A procedural write over a chunk that already holds a sculpt
+   stroke does not make it discardable — the stroke is in those voxels, mixed into the same
+   bytes, with nothing left to separate them.
+3. **A `Procedural` tag is not believed without a regenerator.** `DensityPager::markWritten`
+   upgrades it to `UserEdit` when none is installed, so a build that wires the tags first and
+   the rebuild later behaves exactly as it did before either existed.
+
+**Discarding is only safe because something can put the chunk back**, so the two are one
+call: `DensityPager::setRegenerator()`, and `allowsDiscard()` is *defined* as "a regenerator
+is installed" rather than being a second flag that could disagree. A chunk made resident
+with no bitstream is now rebuilt through it (new `ResidencyStatus::Regenerated`), with
+`regenerateMips()` run afterwards for the same reason a decode needs it.
+
+`RockModifierSystem::rebuildAndRestamp` tags its writes `Procedural` — `restoreBaseField()`
+re-evaluates the substrate and canvas and `stampPlacementsInto()` re-stamps registry
+placements, so re-running that sequence on that chunk reproduces those voxels exactly.
+
+> ⚠️ **THE REGENERATOR IS NOT WIRED IN THE APP, because the pager is not either.** The seam
+> exists and is tested against a fake; installing a real one means handing it
+> `RockModifierSystem`'s stamp path. Until then `allowsDiscard()` is false everywhere
+> outside the tests and the behaviour is byte-for-byte what it was.
+>
+> ⚠️ **AND TODAY EVERY WRITE IS PROCEDURAL.** The current sculpt brush is a 2.5D canvas
+> layer (`PersistentSculptLayer`), captured into the scene as `SculptLayerData` — not
+> freeform density. So with the pager on and a regenerator installed, *nothing* would be
+> encoded and the save would be empty. That is exactly what was asked for ("save file size
+> determined strictly by manual sculpt edits") and it is also worth stating plainly: the
+> encode path becomes runtime-dead until a freeform 3D brush lands, and when it does, its
+> writes must reach `markWritten()` **without a source argument**.
+
+### 0.4.3 THE 64-BIT OCCUPANCY MASK — THE HEADER IS NOW 24 BYTES
+
+`VoxelBitstreamHeader` grew from 16 to 24 bytes: `chunkCount`, `totalSizeBytes`, the tag,
+one free word, and a `uint64_t` occupancy split into two uint32 words. Bit *slot* set means
+the container carries that slot of a 64-chunk macro-block, and container index *i* is the
+*i*-th **set bit** — the rank-among-set-bits rule `packetDecodePlan.h` already documented,
+now recoverable from the container itself instead of only from external bookkeeping.
+
+* Held as two uint32 because the packer kernels index the header word by word; one spelling
+  on each side of the same 24 bytes.
+* `kVoxelStreamVersion` is **2**, and `isVoxelStreamTagValid()` now enforces a *minimum*
+  as well as a maximum. A version-1 stream is not old, it is a **different layout** — its
+  16-byte header puts every TOC offset eight bytes from where a reader now looks, and
+  reading it anyway yields plausible garbage. Nothing persisted needed migrating
+  (`cache/voxelPackets/` was empty; the packet cache is derived).
+* Zero means "dense" in `encodeVolumetric()`, so every pre-existing caller keeps working and
+  still produces a self-describing container. A **non-zero mask whose population disagrees
+  with `chunkCount` is refused** — such a container pairs chunks with other chunks' pages on
+  every decode, which is real geometry in the wrong cells and not a detectable fault.
+* `buildPacketDecodePlan()` gained `OccupancyMismatch`, comparing the packet index's mask
+  against the container's own. **Popcount is a weak check** — any two masks of the same
+  population pass it — and the new test uses two three-bit masks naming different slots,
+  which the old code would have accepted.
+
+`packetSpace.cpp` static_asserts `kChunksPerPacket == kVoxelMaxChunksPerContainer`, since
+`voxelCodec.h` is compiled by nvcc and cannot include the packet headers.
+
+### 0.4.4 ⚠️ ITEM 4 IS NO LONGER A REDESIGN — CONTAINERS SPLICE
+
+This is the useful part of the shift for whoever picks up the waterfall.
+
+§4a said hooking the pager's store into the waterfall "cannot be done as an
+`IBitstreamStore` adapter", because the pager encodes one chunk and the waterfall moves 64,
+and the only ways out were one packet per chunk (wasting 63/64 of every packet) or a
+per-packet encode redesign of the edit path. **There is a third option, and it is bytes.**
+
+A container is a header, a TOC and a run of **independent** per-chunk data blocks. Nothing
+in a block refers to any other block or to its own position: seeds are chunk-local voxel
+indices, and the only absolute number in the structure is `dataOffset`, which lives in the
+TOC. So two containers merge by concatenating blocks and recomputing offsets — **no decode,
+no re-encode, no device**. `src/compute/streaming/packetContainer.{h,cpp}`:
+
+```
+readContainer / buildContainer      parse and emit, by slot
+mergeContainers                     incoming wins on a shared slot
+extractChunk / removeChunk          the inverse
+```
+
+The pager keeps its granularity as an implementation detail; each one-chunk result is
+spliced into the packet's container in host RAM; the tiers store whole packets. Both sides
+get the unit they were designed for.
+
+**What makes it possible is the occupancy word.** Before it, "replace slot 17's chunk" was
+not a question the format could answer.
+
+**The one assumption underneath it is that a block is `2*seeds + 2*payloads + 4*volumes`
+bytes**, laid out seeds/masks/densities/volumes. That is a claim about what
+`pack_bitstream_kernel_optimized` writes, so it is checked with a device:
+`DecoderScatter.ContainersSplicedByTheHostStillDecodeOnTheDevice` takes a real GPU
+container apart by slot, reassembles it **in the opposite order**, asserts the result is
+byte-identical to the original, and decodes it. Reassembling in the original order would
+produce identical bytes from a consistently wrong offset calculation.
+
+#### What still remains of item 4
+
+A `WaterfallBitstreamStore : IBitstreamStore` over `RamStagingCache`, which is a contained
+piece of work rather than a design change:
+
+* `put(macroIdx, ...)` → `PacketSpace` gives the packet index and the slot; `peek()` the
+  packet's current payload, `mergeContainers()`, `insert()` it back. `RamStagingCache::insert`
+  **already takes an occupancy argument**, which is where the merged mask goes.
+* `get(macroIdx)` → `peek()` + `extractChunk()`, since `VoxelDecoder` wants a container.
+* The pin discipline is the part to think about, not the plumbing: a payload being spliced
+  must not be evicted underneath the splice.
+
+Only after that does `SvoManager` get initialised with `slotCount` pages instead of
+`maxPages`, which is the 1.14 GiB.
+
+### New tests this shift (1 new ctest entry, +28 cases)
+
+```
+PacketContainer  device-free  NEW ENTRY. 12 cases: build/read correspondence, merge adds
+                              and replaces without disturbing neighbours, 64 single-chunk
+                              merges filling a packet with a full check EVERY iteration,
+                              extract/remove, and eight distinct rejection reasons
+DensityArena     device-free  +8: procedural writes, the default polarity, discard vs
+                              refuse, clean-before-discard ordering, stickiness, recycling
+DensityPager     GPU          +6: nothing procedural reaches the codec, a procedural world
+                              never exhausts the arena, discarded chunks are rebuilt (LODs
+                              included), an edited chunk still round-trips, no regenerator
+                              means no discarding
+VoxelBake        GPU          +4: the mesh draw list's three invariants and its counter
+CodecDensitySource GPU        +4: sparse macro-block round trip through the container's own
+                              occupancy, dense self-description, refusal, the splice
+```
+
+### Files touched this shift
+
+```
+src/compute/cuda/voxelCodec.h              header 16 -> 24 bytes, occupancy helpers, version 2
+src/compute/cuda/voxelEncoder.{h,cpp}      encodeVolumetric takes an occupancy and validates it
+src/kernels/voxel_encoder.cu               both packers write it; the header size is a constant now
+src/compute/svo/densityArena.{h,cpp}       WriteSource, edited, two-pass victim search, stats
+src/compute/svo/densityPager.{h,cpp}       Regenerator seam, Regenerated status, discard accounting
+src/compute/svo/rockModifierSystem.cpp     tags its writes Procedural; handles Regenerated
+src/compute/svo/voxelRenderManager.{h,cpp} mesh command buffers, hasCachedMesh, the extraction skip
+src/renderer/passes/indirectVoxelPass.cpp  the cached-mesh ExecuteIndirect branch
+src/compute/streaming/packetContainer.{h,cpp} NEW — the splice
+src/compute/streaming/packetDecodePlan.{h,cpp} OccupancyMismatch
+src/compute/streaming/packetSpace.cpp      static_assert against the codec's slot count
+src/core/engineContext.h, src/editor/editorUI.cpp  mesh draw counters, corrected tooltip
+tests/reference/cpu_voxel_{encoder,transcoder}.h   the reference writes the occupancy too
+tests/suites/test_packet_container.cpp     NEW
+tests/suites/test_{density_arena,density_pager,mesh_cache,volumetric_prep,packet_space,robustness}.cpp
+cmake/ProjectSources.cmake, CMakeLists.txt registrations + the PacketContainer entry
+build_release.bat                          THE DEPLOY TARGETS -- see §5
+```
+
 **Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
 
 ```
-feat(voxel): cache one representation, size the pools from a config, map them
+feat(voxel): draw the cached mesh, tell procedural density from edits, splice containers
 ```
 
 ---
@@ -193,7 +432,7 @@ feat(voxel): cache one representation, size the pools from a config, map them
 
 | # | Phase | Status |
 |---|---|---|
-| 1 | Zero-VRAM freeze & on-the-fly decoding | **Mechanism complete; Cubes cached and drawing.** Pager still detached — §4a lists the two remaining blockers, one of which is a data-loss hazard |
+| 1 | Zero-VRAM freeze & on-the-fly decoding | **Mechanism complete; BOTH representations cached and drawing** (shift 13). Pager still detached; the store is the last blocker and is now an adapter rather than a redesign — §0.4.4 |
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
@@ -533,7 +772,13 @@ separates it from `flushAllDirty()`.
    an arena slot owns for life. Currently harmless only because `freePage` resolves through the
    page map the pager never populates — an accident, not a property.
 
-### ⚠️ ITEM 4 IS BLOCKED BY A UNIT MISMATCH, NOT BY EFFORT
+### ~~⚠️ ITEM 4 IS BLOCKED BY A UNIT MISMATCH, NOT BY EFFORT~~ — RESOLVED IN SHIFT 13
+
+> **This section's conclusion is wrong and §0.4.4 replaces it.** The reasoning below is
+> correct as far as it goes — the two units really do disagree — but it missed that a
+> container's per-chunk blocks are independent, so the two granularities can be reconciled
+> by splicing bytes on the host rather than by changing either side. Kept because the
+> statement of the problem is still the clearest one in this document.
 
 Hooking the pager's store into the waterfall **cannot be done as an `IBitstreamStore` adapter**,
 and this should be settled before anyone starts writing one:
@@ -617,10 +862,16 @@ calling it, and its header says so. Do not finish the job.
 ### ⚠️ Do not delete the Geometry Cache panel's default-on
 
 `EditorUI::showGeometryCache` defaults true and carries the `r_voxelCachedGeometry` checkbox.
-That checkbox is now the ONLY way to compare the cached representation against anything at
-runtime, because the per-frame path it used to toggle to is gone — the toggle now selects
-"cubes or no cubes". Its value is diagnostic rather than comparative from here on; the real
-comparison lives in the two headless tests above.
+It is the only runtime comparison the cached draw path has, and since shift 13 it means
+something different for each representation:
+
+* **Cubes:** off draws *nothing*. Their per-frame extraction was deleted in `6bb31e1`, so
+  the toggle selects "cubes or no cubes" and is diagnostic rather than comparative.
+* **Mesh:** off falls back to the per-frame SmoothPool, which is still there. So for a
+  SmoothMesh scene this **is** the A/B — and it is the only way to see the cached draw
+  path's output next to the path it replaced.
+
+The panel's tooltip states both. The headless comparisons remain the Cubes ones above.
 
 ---
 
@@ -702,14 +953,16 @@ and should be honoured rather than re-litigated:
 
 ### Known gaps deliberately left
 
-- **Encodes are one chunk at a time**, so each pays 36 bytes of container overhead for
+- **Encodes are one chunk at a time**, so each pays 44 bytes of container overhead for
   ~2.7 KiB of payload — and `packetSpace.h` opens by explaining that per-chunk encoding is
-  close to the worst thing you can do with this codec. It is correct and temporary. The
-  right granularity is the **packet** (64 chunks, one container), which is what the
-  waterfall already stores and moves; getting there needs the arena to hold a whole packet
-  at once and the debounce to be per-packet. That is a design change, not tuning.
+  close to the worst thing you can do with this codec. ~~Getting to packet granularity needs
+  the arena to hold a whole packet and the debounce to be per-packet — a design change.~~
+  **Superseded by §0.4.4:** the per-chunk containers are spliced into a packet container on
+  the host, so the pager's granularity stays a detail of the pager. The overhead per encode
+  is unchanged and now transient — it disappears at the splice.
 - **`HostBitstreamStore` is a placeholder** — one allocation per chunk, which §3.1 says
-  does not scale. `IBitstreamStore` is the seam to `WaterfallStreamer`.
+  does not scale. `IBitstreamStore` is the seam to `WaterfallStreamer`, and §0.4.4 lists
+  what the adapter through it now needs.
 - **LOD1/LOD2 are not regenerated after a decode.** The decoder reconstructs 32³ only, so a
   decoded chunk is correct at LOD0 and stale at the coarser levels until `regenerateMips()`
   runs on it. The mip kernel lives in `RockModifierSystem`, which is why this waits for
@@ -726,8 +979,25 @@ and should be honoured rather than re-litigated:
 - **Builds need vcvars.** The shell has no MSVC environment. Write a `.bat` calling VS
   **18** Community's `vcvars64.bat` and run that — inline `cmd /c "...vcvars64.bat" && cmake`
   from Git Bash gets its quoting mangled.
+- **⚠️ NAMING TARGETS SKIPS THE PTX DEPLOY. Fixed in `build_release.bat`; the lesson
+  applies to any other by-name build.** `PostBuild.cmake` deploys compiled PTX
+  through dedicated `deploy_ptx_*` targets rather than a `POST_BUILD` step, because editing
+  a kernel relinks nothing and a `POST_BUILD` copy would never fire — its comment explains
+  this at length. Those targets are in `ALL`. But `cmake --build --target CudaAlgoTests
+  EditorApp` **does not build `ALL`**, so the wrapper skipped them and reintroduced exactly
+  the staleness the CMake was written to prevent.
+
+  The symptom: `ptx_intermediate/voxel_encoder.ptx` two minutes old, `shaders/voxel_encoder.ptx`
+  a **day** old, and `CudaAlgoTests` faulting with `0xC0000005` and no stack, because it
+  launched a kernel whose signature had gained two arguments in source only. Nothing about
+  that points at the build. **If a kernel change appears to do nothing, or a test faults
+  inside the driver, compare those two timestamps first.**
 - **`ctest` alone does not reconfigure.** A new `add_test` is invisible until a build has
   run. Build, *then* test, or the new entry silently does not run.
+- **The shell's working directory persists between commands.** `cmake --preset release`
+  resolves `CMakePresets.json` relative to the cwd, so a build launched after a command
+  that `cd`-ed into the build directory fails with "Could not read presets" — which reads
+  like a broken preset file and is not. Anchor the cwd in every build invocation.
 - **Validate against Release, not Debug** — `-G` in Debug PTX blows the register budget.
 - A **CMake deprecation warning** from the vendored `d3d12memoryallocator` appears on
   reconfigure. Pre-existing, not a compiler warning, not ours.

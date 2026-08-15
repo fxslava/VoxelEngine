@@ -1,5 +1,6 @@
 ﻿#include "voxelEncoder.h"
 #include "compute/cuda/cudaAlgorithm.h" // The compaction algorithm
+#include "core/logger.h"
 #include <iostream>
 
 namespace compute {
@@ -167,8 +168,37 @@ void VoxelEncoder::compactSeeds(uint32_t chunkCount) {
 }
 
 bool VoxelEncoder::encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunkCount,
-                                    CUstream stream) {
+                                    CUstream stream, uint64_t occupancy) {
     if (!m_cuda || chunkCount == 0 || chunkCount > m_maxBatchSize) return false;
+
+    // ── THE OCCUPANCY IS CHECKED HERE OR IT IS NEVER CHECKED ────────────────
+    //
+    // Zero means "dense", which is what a contiguous batch is. Anything else has
+    // to have exactly chunkCount bits set, because container index i is the i-th
+    // set bit -- so a mask with the wrong population silently pairs chunks with
+    // other chunks' destination pages. The result is real geometry in the wrong
+    // cells of the world, which reads as corrupt terrain and not as a bad index,
+    // and by the time it is visible the container is on disk.
+    //
+    // Refusing costs the caller one encode. Not refusing costs a world.
+    if (occupancy == 0) {
+        occupancy = denseVoxelOccupancy(chunkCount);
+    } else if (voxelOccupancyCount(occupancy) != chunkCount) {
+        LOG_ERROR("[VoxelEncoder] occupancy 0x{:016X} has {} bits set but the batch has {} chunks; "
+                  "refusing to write a container that cannot be decoded back to the right pages.",
+                  occupancy, voxelOccupancyCount(occupancy), chunkCount);
+        return false;
+    }
+
+    if (chunkCount > kVoxelMaxChunksPerContainer) {
+        // Not a hard limit of the codec -- the CA and the packer scale linearly
+        // -- but of the SELF-DESCRIPTION. Past 64 chunks the occupancy word
+        // cannot name them all, so such a container is only interpretable by a
+        // caller that already knows the layout. Allowed, and said out loud once.
+        LOG_WARN("[VoxelEncoder] batch of {} chunks exceeds the {}-slot occupancy word; the "
+                 "container's occupancy describes the first {} only.",
+                 chunkCount, kVoxelMaxChunksPerContainer, kVoxelMaxChunksPerContainer);
+    }
 
     // Bind the stream for the whole encode, before anything is issued. Every
     // private helper below reads m_activeStream; see the field's comment for why
@@ -201,7 +231,8 @@ bool VoxelEncoder::encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunk
     compactSeeds(chunkCount);
 
     // 3. CA over the shell alone, then size, scan and pack with the volume section.
-    encodeAndPack(d_inputDensities, chunkCount, d_shellMasks, d_volumeRecords, d_volumeCounts);
+    encodeAndPack(d_inputDensities, chunkCount, d_shellMasks, d_volumeRecords, d_volumeCounts,
+                  occupancy);
     return true;
 }
 
@@ -235,14 +266,15 @@ uint32_t VoxelEncoder::sumCounters(CUdeviceptr d_counters, uint32_t chunkCount) 
 
 void VoxelEncoder::executeKernelsForTest(CUdeviceptr d_inputDensities, uint32_t chunkCount, CUdeviceptr /*d_chunkCoords*/) {
     // Pure CA: every solid voxel is geometry, and the stream carries no volumes.
-    encodeAndPack(d_inputDensities, chunkCount, 0, 0, 0);
+    encodeAndPack(d_inputDensities, chunkCount, 0, 0, 0, denseVoxelOccupancy(chunkCount));
 }
 
 void VoxelEncoder::encodeAndPack(CUdeviceptr d_inputDensities,
                                  uint32_t chunkCount,
                                  CUdeviceptr d_geometryMasks,
                                  CUdeviceptr d_volRecords,
-                                 CUdeviceptr d_volCounts) {
+                                 CUdeviceptr d_volCounts,
+                                 uint64_t occupancy) {
     // 1. CLEAN MEGA-KERNEL LAUNCH (payload generation)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_encoder_kernel_256"),
@@ -274,7 +306,12 @@ void VoxelEncoder::encodeAndPack(CUdeviceptr d_inputDensities,
         chunkCount, 1, 1, 256, 1, 1, m_activeStream,
         d_bitstreamBuffer, d_inSeeds, d_inSeedCounts, d_inSeedOffsets,
         d_outTempPayloads, d_outPayloadCounts, d_globalOffsets, PAYLOAD_CAPACITY, chunkCount,
-        d_volRecords, d_volCounts, MAX_VOLUMES_PER_CHUNK
+        d_volRecords, d_volCounts, MAX_VOLUMES_PER_CHUNK,
+        // Split into two 32-bit launch arguments rather than passed as a
+        // uint64_t: the kernel writes the header word by word, and one spelling
+        // on each side of the ABI is one fewer place for the halves to swap.
+        static_cast<uint32_t>(occupancy & 0xFFFFFFFFull),
+        static_cast<uint32_t>(occupancy >> 32)
     );
 }
 

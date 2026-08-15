@@ -179,6 +179,9 @@ public:
         header->totalSizeBytes = static_cast<uint32_t>(totalBytes);
         header->reserved[0] = makeVoxelStreamTag(VOXEL_FORMAT_CA);
         header->reserved[1] = 0;
+        // Dense, like the GPU packer's default: this reference always encodes a
+        // contiguous run, so chunk i is slot i.
+        setPacketOccupancy(*header, denseVoxelOccupancy(chunkCount));
 
         VoxelChunkTOCEntry* toc = reinterpret_cast<VoxelChunkTOCEntry*>(outBitstream.data() + headerSize);
         uint8_t* dataPtr = outBitstream.data() + headerSize + tocSize;

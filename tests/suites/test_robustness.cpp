@@ -61,8 +61,12 @@ TEST_F(RobustnessTest, EmptyChunkHandling) {
 
     uint32_t size = encoder.getCompressedSizeBytes();
     
-    // Header (16) + TOC (20) = 36 bytes. There must be no payloads!
-    EXPECT_EQ(size, 36) << "Empty chunk bitstream should only contain headers!";
+    // Header + one TOC entry, and nothing else. Spelled from the constants
+    // rather than as a literal: the header grew from 16 to 24 bytes when the
+    // occupancy word landed, and a hardcoded total turns a deliberate format
+    // change into a failing test that says nothing about what changed.
+    EXPECT_EQ(size, compute::kVoxelBitstreamHeaderSize + compute::kVoxelTOCEntrySize)
+        << "Empty chunk bitstream should only contain headers!";
 
     // Decompress
     CUdeviceptr d_bitstream = encoder.getBitstreamBufferPtr();

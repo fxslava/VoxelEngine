@@ -74,6 +74,13 @@ namespace compute::streaming {
         ChunkCountMismatch,  ///< The container's count disagrees with popcount(occupancy).
         TocOutOfRange,       ///< A TOC entry's data lies outside the payload.
         UnresolvedPage,      ///< No page was supplied for a chunk the packet carries.
+
+        /// The container's OWN occupancy word disagrees with the caller's. Since
+        /// version 2 the container says which slots it holds, so this is a
+        /// direct contradiction between the index and the data rather than an
+        /// inference from a count -- and it is the check that catches a packet
+        /// index that has drifted from the blobs it points at.
+        OccupancyMismatch,
     };
 
     const char* toString(DecodePlanStatus status);
@@ -86,7 +93,13 @@ namespace compute::streaming {
      * fed straight to VoxelDecoder::decodeBatchAsync as its page-index array.
      *
      * @param occupancy    the packet's occupancy word: bit `slot` set when that
-     *                     slot has a payload in the container.
+     *                     slot has a payload in the container. Cross-checked
+     *                     against the container's own copy of the same word --
+     *                     see OccupancyMismatch. The parameter is kept rather
+     *                     than dropped in favour of the header because the two
+     *                     come from different places (the packet index and the
+     *                     blob), and the whole value of the header's copy is
+     *                     that it can be compared with the index.
      * @param payload      the codec batch container -- what decodePacketBlob()
      *                     hands back, with the blob header already stripped.
      * @param payloadBytes its length. Every TOC offset is checked against this,

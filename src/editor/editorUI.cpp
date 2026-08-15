@@ -1170,21 +1170,29 @@ namespace editor {
         ImGui::SeparatorText("Representation");
 
         bool cached = m.drawingFromCache;
-        if (ImGui::Checkbox("Draw Cubes from the cache", &cached) && context->cmdSetCachedGeometry) {
+        if (ImGui::Checkbox("Draw from the cache", &cached) && context->cmdSetCachedGeometry) {
             context->cmdSetCachedGeometry(cached);
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("r_voxelCachedGeometry\n\n"
                               "On:  one ExecuteIndirect per LOD over the cached per-chunk blocks.\n"
-                              "Off: NO CUBES AT ALL.\n\n"
-                              "This used to select between the cache and a per-frame extraction, "
-                              "and toggling it was the A/B. That extraction has since been "
-                              "deleted, so the only thing off the cache is nothing. Useful for "
-                              "telling cube geometry apart from the smooth mesh in a mixed scene; "
-                              "no longer a comparison.");
+                              "Off: Cubes draw NOTHING; the mesh falls back to the per-frame\n"
+                              "     SmoothPool, which is re-meshed from density every frame.\n\n"
+                              "The two representations answer this differently because their\n"
+                              "per-frame paths had different fates. The Cubes extraction was\n"
+                              "deleted outright once the cache drew, so off means nothing. The\n"
+                              "mesh's per-frame path is still there, so for a SmoothMesh scene\n"
+                              "this really is the A/B -- and it is the only runtime comparison\n"
+                              "the cached draw path has.");
         }
 
-        ImGui::TextDisabled(cached ? "Drawing: cached blocks" : "Drawing: nothing (cubes suppressed)");
+        if (m.drawingCachedMesh) {
+            ImGui::TextDisabled("Drawing: cached mesh blocks (per-frame re-mesh skipped)");
+        } else if (cached) {
+            ImGui::TextDisabled("Drawing: cached blocks");
+        } else {
+            ImGui::TextDisabled("Drawing: per-frame SmoothPool (cubes suppressed)");
+        }
 
         drawCacheBudget(m);
 
@@ -1192,10 +1200,12 @@ namespace editor {
         ImGui::SeparatorText("This frame");
         ImGui::Text("Chunks cached:  %u", m.cachedChunks);
         for (uint32_t lod = 0; lod < 3; ++lod) {
-            ImGui::Text("LOD%u:  %6u draws   %8u cubes", lod, m.shellCommands[lod], m.drawnInstances[lod]);
+            ImGui::Text("LOD%u:  %6u cube draws %8u cubes  |  %6u mesh draws %8u verts",
+                        lod, m.shellCommands[lod], m.drawnInstances[lod],
+                        m.meshCommands[lod], m.drawnVertices[lod]);
         }
         if (!cached) {
-            ImGui::TextDisabled("(cubes suppressed; these are what the cache WOULD draw)");
+            ImGui::TextDisabled("(cache suppressed; these are what it WOULD draw)");
         }
 
         // --- The vertex pool --------------------------------------------------

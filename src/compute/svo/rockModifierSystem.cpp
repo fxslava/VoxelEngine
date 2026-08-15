@@ -372,7 +372,10 @@ bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
                 ++failed;
                 continue;
             }
-            if (st == ResidencyStatus::Decoded || st == ResidencyStatus::Cleared) ++allocated;
+            if (st == ResidencyStatus::Decoded || st == ResidencyStatus::Cleared ||
+                st == ResidencyStatus::Regenerated) {
+                ++allocated;
+            }
 
             m_pager->pin(ref.cx, ref.cy, ref.cz);
             m_pinned.push_back(ref);
@@ -863,18 +866,35 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     // --- 4. Tell the arena this density is new and unencoded ---------------
     //
     // THE CALL THAT MAKES THE EVICTION SAFE. Without it the arena still thinks
-    // these slots match their stored bitstreams, so it treats them as clean,
-    // evicts one without encoding, and the user's brush stroke is gone -- with
-    // the bitstream as the save format that is lost work, not a stale cache.
+    // these slots match their stored bitstreams, so it treats them as clean and
+    // evicts one without either encoding it or arranging for it to be rebuilt.
     //
     // After the stamp is ISSUED rather than after it completes: the arena's
     // dirty flag is bookkeeping about what the page will contain, and the
     // encode that reads it is ordered behind the stamp on this same stream.
     // Waiting for completion here would put a synchronise on the edit path for
     // a fact already known.
+    //
+    // ── AND IT IS TAGGED PROCEDURAL, WHICH IS THE WHOLE POINT ───────────────
+    //
+    // Everything this function just wrote is derivable from the scene:
+    // restoreBaseField() re-evaluates the substrate and the canvas, and
+    // stampPlacementsInto() re-stamps placements that live in the registry as
+    // authored entities. Re-running exactly this sequence on exactly this chunk
+    // reproduces exactly these voxels -- so the density is worth VRAM while it
+    // is being looked at and worth nothing in a save file.
+    //
+    // The tag is only honoured when a regenerator is installed to make good on
+    // it; DensityPager::markWritten upgrades it to UserEdit otherwise. So this
+    // is safe to say now and becomes load-bearing when the app wires the pager.
+    //
+    // ⚠️ A FREEFORM SCULPT BRUSH MUST NOT REACH THIS CALL. When one lands, its
+    // writes are the case the arena's one rule exists for and they must be
+    // tagged UserEdit -- which is the default, so the way to get it right is to
+    // not pass a source at all rather than to remember to pass a different one.
     if (m_pager) {
         for (const ChunkRef& ref : m_pinned) {
-            m_pager->markWritten(ref.cx, ref.cy, ref.cz);
+            m_pager->markWritten(ref.cx, ref.cy, ref.cz, WriteSource::Procedural);
         }
     }
 

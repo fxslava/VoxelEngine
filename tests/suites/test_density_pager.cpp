@@ -27,6 +27,7 @@
 #include "compute/svo/densityPager.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 using namespace test_utils;
@@ -98,8 +99,11 @@ protected:
     void stamp(int32_t cx, int32_t cy, int32_t cz, const std::vector<uint8_t>& bytes) {
         uint32_t page = UINT32_MAX;
         const ResidencyStatus st = pager.makeResident(cx, cy, cz, page, stream);
+        // Regenerated belongs in this list for the same reason Cleared does: all
+        // four mean "you have a page now". Which of them it was says where the
+        // page's CONTENTS came from, and this helper is about to overwrite them.
         ASSERT_TRUE(st == ResidencyStatus::Decoded || st == ResidencyStatus::Cleared ||
-                    st == ResidencyStatus::AlreadyResident)
+                    st == ResidencyStatus::Regenerated || st == ResidencyStatus::AlreadyResident)
             << "makeResident: " << toString(st);
         ASSERT_NE(page, UINT32_MAX);
 
@@ -575,4 +579,237 @@ TEST_F(DensityPagerTest, ThePageTableRefusesASentinelAsAPageIndex) {
     EXPECT_FALSE(svo.setPageIndexForChunk(0, 0, 0, 9999))  // past the pool
         << "An index beyond the pool resolves to memory that is not a page.";
     EXPECT_TRUE(svo.setPageIndexForChunk(0, 0, 0, 0));
+}
+
+// ===========================================================================
+// SOURCE TAGGING, ON A DEVICE
+//
+// The arena's tests prove the POLICY: a dirty procedural slot is evictable and
+// a dirty edited one is not. What they cannot show is the consequence, which is
+// the whole reason the policy exists:
+//
+//   * a procedural chunk goes round the eviction loop without ever reaching the
+//     encoder, so the store stays empty and the save file stays empty;
+//   * and it comes back correct anyway, because the regenerator rebuilt it.
+//
+// The regenerator here writes a known pattern instead of running the CSG stack.
+// That is the honest reference rather than a shortcut: the pager's contract is
+// "the page is zeroed, fill it, do not synchronise", and a fake satisfying
+// exactly that contract tests the pager rather than the terrain.
+// ===========================================================================
+
+class DensityPagerSourceTest : public DensityPagerTest {
+protected:
+    /// Chunks the regenerator was asked to rebuild, in order.
+    std::vector<uint32_t> regenerated;
+
+    /// Stable host storage for the fake's source bytes. It has to outlive the
+    /// call: the copy below is ASYNCHRONOUS, so a local vector would be freed
+    /// while the DMA still names it.
+    std::unordered_map<uint32_t, std::vector<uint8_t>> proceduralBytes;
+
+    /// What the fake regenerator writes for a chunk. Distinct per chunk, so a
+    /// page filled with the WRONG chunk's density fails rather than passes.
+    static std::vector<uint8_t> proceduralFor(uint32_t macro) {
+        return patternedChunk(100u + macro);
+    }
+
+    // ── THE FAKE MUST OBEY THE STREAM CONTRACT, NOT JUST PRODUCE BYTES ──────
+    //
+    // makeResident() zeroes the page with cuMemsetD8Async on the CALLER's
+    // stream and then calls this. A blocking cuMemcpyHtoD here goes on the
+    // legacy default stream, which does not synchronise against a non-blocking
+    // stream -- so the copy lands, the queued memset runs afterwards, and the
+    // page comes back all zeros. That is exactly what the first run of these
+    // tests did, and it is the same ordering mistake a real regenerator would
+    // make by launching on the wrong stream.
+    void installRegenerator() {
+        pager.setRegenerator([this](int32_t cx, int32_t cy, int32_t cz,
+                                    uint32_t pageIndex, CUstream s) {
+            const uint32_t macro = uint32_t(cy) * 4 * 4 + uint32_t(cz) * 4 + uint32_t(cx);
+            regenerated.push_back(macro);
+
+            const std::vector<uint8_t>& bytes =
+                proceduralBytes.emplace(macro, proceduralFor(macro)).first->second;
+
+            const CUdeviceptr dst = svo.getVoxelPool(0) + size_t(pageIndex) * SVO_PAGE_VOXELS;
+            EXPECT_EQ(cuMemcpyHtoDAsync(dst, bytes.data(), bytes.size(), s), CUDA_SUCCESS);
+            return true;
+        });
+    }
+
+    /// stamp(), but declaring the write reproducible from the scene.
+    void stampProcedural(int32_t cx, int32_t cy, int32_t cz, const std::vector<uint8_t>& bytes) {
+        uint32_t page = UINT32_MAX;
+        const ResidencyStatus st = pager.makeResident(cx, cy, cz, page, stream);
+        ASSERT_NE(page, UINT32_MAX) << "makeResident: " << toString(st);
+
+        const CUdeviceptr dst = svo.getVoxelPool(0) + size_t(page) * SVO_PAGE_VOXELS;
+        ASSERT_EQ(cuMemcpyHtoDAsync(dst, bytes.data(), bytes.size(), stream), CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+        pager.markWritten(cx, cy, cz, WriteSource::Procedural);
+    }
+};
+
+// The headline claim of the whole feature. Nothing procedural reaches the codec.
+TEST_F(DensityPagerSourceTest, ProceduralDensityIsNeverEncodedOrStored) {
+    bringUp(/*slots*/ 2);
+    installRegenerator();
+
+    stampProcedural(0, 0, 0, proceduralFor(0));
+    stampProcedural(1, 0, 0, proceduralFor(1));
+    ASSERT_EQ(pager.arena().stats().dirtySlots, 2u);
+
+    // Pressure, and a debounce of zero. Everything that would normally force an
+    // encode is present; there is simply nothing here worth storing.
+    pumpEncodes();
+
+    EXPECT_EQ(pager.stats().encodes, 0u)
+        << "the encoder ran on density the scene already describes exactly";
+    EXPECT_EQ(pager.stats().storedBytes, 0u)
+        << "a purely procedural session produced save-file bytes";
+    EXPECT_EQ(pager.arena().stats().encodesStarted, 0u);
+}
+
+// ...and the arena is never full of them either. This is the case that used to
+// return ArenaFull and now does not.
+TEST_F(DensityPagerSourceTest, AProceduralWorldNeverExhaustsTheArena) {
+    bringUp(/*slots*/ 2);
+    installRegenerator();
+
+    stampProcedural(0, 0, 0, proceduralFor(0));
+    stampProcedural(1, 0, 0, proceduralFor(1));
+
+    // A third chunk into a two-slot arena with both occupants dirty. Before
+    // source tagging this was AcquireStatus::Full and the caller had to drain
+    // encodes before it could proceed.
+    uint32_t page = UINT32_MAX;
+    const ResidencyStatus st = pager.makeResident(2, 0, 0, page, stream);
+    EXPECT_NE(st, ResidencyStatus::ArenaFull) << "status: " << toString(st);
+    EXPECT_NE(page, UINT32_MAX);
+    EXPECT_GT(pager.stats().discards, 0u) << "a slot was freed, but not by discarding";
+}
+
+// The half that makes discarding safe: an evicted procedural chunk comes back
+// with the right density, from the scene rather than from a bitstream.
+TEST_F(DensityPagerSourceTest, ADiscardedChunkIsRebuiltByTheRegenerator) {
+    bringUp(/*slots*/ 2);
+    installRegenerator();
+
+    stampProcedural(0, 0, 0, proceduralFor(0));
+    stampProcedural(1, 0, 0, proceduralFor(1));
+
+    // Force chunk (0,0,0) out.
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_NE(pager.makeResident(3, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+    ASSERT_EQ(pageTableEntry(0, 0, 0), SVO_PAGE_COMPRESSED)
+        << "an evicted chunk must not be marked EMPTY -- nothing would ever ask for it back";
+    ASSERT_FALSE(pager.arena().isResident(0));
+
+    // A DELTA, not an absolute. Every chunk in this test reached its page
+    // through the regenerator -- a chunk that has never been authored has no
+    // bitstream either, so the first makeResident of each rebuilt it. That is
+    // correct and it means the counter is already well past zero here.
+    regenerated.clear();
+    const uint64_t regensBefore = pager.stats().regenerations;
+
+    uint32_t back = UINT32_MAX;
+    const ResidencyStatus st = pager.makeResident(0, 0, 0, back, stream);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+    EXPECT_EQ(st, ResidencyStatus::Regenerated) << "status: " << toString(st);
+    ASSERT_EQ(regenerated.size(), 1u);
+    EXPECT_EQ(regenerated[0], 0u);
+
+    // And it is the RIGHT chunk's density, not a neighbour's. The pattern is
+    // seeded per chunk precisely so this comparison can fail.
+    EXPECT_EQ(readPage(back), proceduralFor(0))
+        << "the rebuilt page does not hold this chunk's procedural density";
+    EXPECT_EQ(pager.stats().regenerations, regensBefore + 1u);
+}
+
+// A regenerated page must be correct at every LOD, for exactly the reason a
+// decoded one must: the fill writes 32^3 and the coarse pools still hold
+// whatever the last occupant of the slot left in them.
+TEST_F(DensityPagerSourceTest, ARegeneratedChunkHasItsCoarseLodsRebuiltToo) {
+    bringUp(/*slots*/ 2);
+    installRegenerator();
+
+    stampProcedural(0, 0, 0, proceduralFor(0));
+    stampProcedural(1, 0, 0, proceduralFor(1));
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_NE(pager.makeResident(3, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+
+    uint32_t back = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(0, 0, 0, back, stream), ResidencyStatus::Regenerated);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+    const std::vector<uint8_t> lod1 = readPageLod(back, 1, 16);
+
+    // The reference: run the same box filter over the page that is there NOW.
+    // Reading LOD1 before the eviction would be reading zeros -- the trap
+    // SESSION_HANDOFF calls out, where a test passes against a build that never
+    // generated mips at all.
+    generateMipsFor(0, 0, 0, back);
+    const std::vector<uint8_t> reference = readPageLod(back, 1, 16);
+
+    EXPECT_EQ(lod1, reference)
+        << "LOD1 was stale after a regeneration -- correct up close, wrong at distance, "
+           "which reads as an LOD-selection bug and is not one";
+}
+
+// A user edit in the same arena is untouched by any of this. The two kinds of
+// density coexist and only one of them ever reaches the codec.
+TEST_F(DensityPagerSourceTest, AnEditedChunkIsStillEncodedAndSurvivesEviction) {
+    bringUp(/*slots*/ 2);
+    installRegenerator();
+
+    const std::vector<uint8_t> sculpted = patternedChunk(3);
+    stamp(0, 0, 0, sculpted);                            // default source: UserEdit
+    stampProcedural(1, 0, 0, proceduralFor(1));
+
+    pumpEncodes();
+    EXPECT_EQ(pager.stats().encodes, 1u) << "exactly the edited chunk should have been encoded";
+    EXPECT_GT(pager.stats().storedBytes, 0u);
+
+    // Push it out and bring it back. It must DECODE, not regenerate -- the
+    // regenerator would hand back procedural density and silently lose the
+    // stroke, which is the failure this whole distinction exists to prevent.
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_NE(pager.makeResident(3, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    ASSERT_FALSE(pager.arena().isResident(0));
+
+    uint32_t back = UINT32_MAX;
+    const ResidencyStatus st = pager.makeResident(0, 0, 0, back, stream);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+    EXPECT_EQ(st, ResidencyStatus::Decoded) << "status: " << toString(st);
+    EXPECT_EQ(readPage(back), sculpted) << "the sculpted density did not survive the round trip";
+}
+
+// WITH NO REGENERATOR, NOTHING IS DISCARDABLE. The tag is a promise that a
+// chunk can be rebuilt and only the regenerator can keep it, so a build that
+// wires the tags first and the rebuild later must behave exactly as it did
+// before either existed.
+TEST_F(DensityPagerSourceTest, WithoutARegeneratorProceduralWritesAreTreatedAsUserData) {
+    bringUp(/*slots*/ 2);
+    ASSERT_FALSE(pager.allowsDiscard());
+
+    stampProcedural(0, 0, 0, proceduralFor(0));
+    stampProcedural(1, 0, 0, proceduralFor(1));
+
+    EXPECT_TRUE(pager.arena().isEdited(0))
+        << "an unbacked Procedural tag was believed, so this density is one eviction from gone";
+
+    pumpEncodes();
+    EXPECT_EQ(pager.stats().encodes, 2u) << "both chunks should have been encoded, as before";
+    EXPECT_GT(pager.stats().storedBytes, 0u);
 }

@@ -200,11 +200,11 @@ public:
         }
 
         // --- 2. OFFSET COMPUTATION AND DENSE BITSTREAM ALLOCATION ---
-        size_t headerSize = 16;
+        size_t headerSize = kVoxelBitstreamHeaderSize;
         size_t tocSize = expectedChunkCount * 20; // Each TOC entry is exactly 20 bytes
         // The data section must start at a 16-byte-aligned address
         size_t dataSectionStart = (headerSize + tocSize + 15) & ~15;
-        
+
         size_t total_bitstream_bytes = dataSectionStart + total_data_bytes;
         outCompactedBitstream.assign(total_bitstream_bytes, 0);
 
@@ -214,6 +214,15 @@ public:
         out_header[1] = static_cast<uint32_t>(total_bitstream_bytes);
         out_header[2] = makeVoxelStreamTag(VOXEL_FORMAT_UINT4_TILE);
         out_header[3] = 0;
+
+        // The occupancy word, dense -- the transcoder is handed a contiguous
+        // run. This reference is compared BYTE FOR BYTE against the GPU packer,
+        // so a field the kernel writes and this does not is a diff at that
+        // field's offset and nowhere else, which is how this file found out the
+        // header had grown.
+        const uint64_t occupancy = denseVoxelOccupancy(expectedChunkCount);
+        out_header[4] = static_cast<uint32_t>(occupancy & 0xFFFFFFFFull);
+        out_header[5] = static_cast<uint32_t>(occupancy >> 32);
 
         uint8_t* toc_base = outCompactedBitstream.data() + headerSize;
         uint8_t* data_base = outCompactedBitstream.data() + dataSectionStart;

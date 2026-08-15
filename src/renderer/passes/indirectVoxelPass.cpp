@@ -150,9 +150,11 @@ namespace renderer {
         // and the execution that reads them, or the graph is asked for a
         // resource it was never told about.
         const bool cachedCubes = voxelManager->hasCachedCubes();
+        const bool cachedMesh  = voxelManager->hasCachedMesh();
 
         struct VoxelData {
             rgResourceHandle shellChunkCmds[compute::svo::SVO_MAX_LODS];
+            rgResourceHandle meshChunkCmds[compute::svo::SVO_MAX_LODS];
             rgResourceHandle tileArgs;
             rgResourceHandle tileInstances;
             
@@ -184,6 +186,15 @@ namespace renderer {
                     }
                 }
 
+                if (cachedMesh) {
+                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                        rhi::gpuBuffer* cmdBuf = voxelManager->getDxMeshChunkCommands(lod);
+                        data.meshChunkCmds[lod] = builder.importResource(
+                            "MeshChunkCommands_LOD" + std::to_string(lod), cmdBuf, cmdBuf->getState());
+                        builder.readIndirect(data.meshChunkCmds[lod]);
+                    }
+                }
+
                 data.albedo = builder.getTexture("GBuffer_Albedo");
                 data.normal = builder.getTexture("GBuffer_Normal");
                 data.emissive = builder.getTexture("GBuffer_Emissive");
@@ -198,7 +209,7 @@ namespace renderer {
                 builder.writeRenderTarget(data.velocity, false);
                 builder.writeDepthStencil(data.depth, false); 
             },
-            [this, ctx, cachedCubes](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, cachedCubes, cachedMesh](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
@@ -286,8 +297,10 @@ namespace renderer {
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
                     // A cascade the governor granted nothing to draws nothing: its
                     // chunks are in another cascade's mesh, or were dropped to stay
-                    // inside the budget.
-                    if (drawSmoothMesh && !voxelManager->hasSmoothMesh(lod)) continue;
+                    // inside the budget. Only asked of the per-frame path -- the
+                    // cached path's emptiness test is its own command count, and
+                    // the two counters are unrelated.
+                    if (drawSmoothMesh && !cachedMesh && !voxelManager->hasSmoothMesh(lod)) continue;
 
                     DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod);
 
@@ -301,7 +314,47 @@ namespace renderer {
 
                     ctx.bindSceneData(cmdList, sceneData);
 
-                    if (drawSmoothMesh) {
+                    if (drawSmoothMesh && cachedMesh) {
+                        // CACHED MARCHING CUBES: one command per chunk, out of
+                        // one pool, non-indexed.
+                        //
+                        // The whole pool is bound once as the vertex buffer and
+                        // every command reaches its own block through
+                        // StartVertexLocation. That works here and cannot work
+                        // for the Cubes path because these vertices go through
+                        // the input assembler, where the draw arguments are
+                        // allowed to name a base offset -- so no root constant
+                        // and no per-chunk binding is needed, and the whole LOD
+                        // is one ExecuteIndirect.
+                        //
+                        // NO INDEX BUFFER, and unsetting it is not tidiness: a
+                        // stale index buffer view left over from the tile stage
+                        // is bound state, and the debug layer flags a non-indexed
+                        // draw far less loudly than it deserves.
+                        const uint32_t cmdCount = voxelManager->getMeshChunkCommandCount(lod);
+                        if (cmdCount == 0) continue;
+
+                        cmdList.setPipelineState(wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get());
+
+                        D3D12_VERTEX_BUFFER_VIEW vbView = {};
+                        vbView.BufferLocation = voxelManager->getCachedMeshVB();
+                        vbView.StrideInBytes  = sizeof(vertex); // 60 bytes
+                        vbView.SizeInBytes    = voxelManager->getCachedMeshPoolVertices() * sizeof(vertex);
+                        if (vbView.BufferLocation == 0 || vbView.SizeInBytes == 0) continue;
+
+                        cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &vbView);
+                        cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
+
+                        gpuResource* cmdBuf = rgCtx.getResource(data.meshChunkCmds[lod]);
+                        cmdList.executeIndirect(cmdSigDrawInstanced.Get(), cmdCount, cmdBuf, 0);
+
+                    } else if (drawSmoothMesh) {
+                        // THE PER-FRAME POOL. Reached only while the cache has
+                        // nothing for this frame -- a cold bake, or the A/B
+                        // toggle turned off. VoxelRenderManager decides that,
+                        // once, and skips the extraction that fills these
+                        // buffers whenever the branch above is the live one, so
+                        // the two are never both drawn.
 
                         cmdList.setPipelineState(wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get());
 
@@ -310,7 +363,7 @@ namespace renderer {
                         vbView.BufferLocation = voxelManager->getSmoothMeshVB(lod);
                         vbView.StrideInBytes = sizeof(vertex); // 60 bytes
                         vbView.SizeInBytes = voxelManager->getSmoothMeshVertexCount(lod) * sizeof(vertex);
-                        
+
                         // Prepare the Index Buffer View
                         D3D12_INDEX_BUFFER_VIEW ibView = {};
                         ibView.BufferLocation = voxelManager->getSmoothMeshIB(lod);
@@ -347,10 +400,12 @@ namespace renderer {
                         gpuResource* cmdBuf = rgCtx.getResource(data.shellChunkCmds[lod]);
                         cmdList.executeIndirect(cmdSigShellChunk.Get(), cmdCount, cmdBuf, 0);
                     }
-                    // No third branch. Cubes come from the cache or not at all --
-                    // the per-frame extraction that used to fill a shared
+                    // No further branch. Cubes come from the cache or not at all
+                    // -- the per-frame extraction that used to fill a shared
                     // instance buffer is gone, so there is nothing else to draw
-                    // them from.
+                    // them from. The mesh still has two sources, and the order
+                    // above is the priority: cache first, per-frame pool only
+                    // when the cache has nothing.
                 }
             }
         );

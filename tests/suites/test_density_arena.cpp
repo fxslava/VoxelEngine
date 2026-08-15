@@ -440,3 +440,160 @@ TEST_F(DensityArenaTest, ResidentListIsEveryOccupiedSlotSorted) {
     EXPECT_EQ(resident[1], 20u);
     EXPECT_EQ(resident[2], 30u);
 }
+
+// ===========================================================================
+// SOURCE TAGGING: PROCEDURAL DENSITY IS NOT USER DATA
+//
+// The arena's one rule protects the only copy of USER data. Until source
+// tagging it had no way to tell user data from anything else, so it protected
+// everything -- correct, and expensive in the one direction that matters most:
+// nearly all of the world's density is the evaluated CSG stack, which the scene
+// file already describes exactly.
+//
+// These tests pin the two claims that follow from splitting the axes:
+//
+//   * A dirty PROCEDURAL slot is evictable, and taking it is a DISCARD -- the
+//     density is thrown away, no encode, no bytes in the save file.
+//   * A dirty EDITED slot is exactly as untouchable as every dirty slot used to
+//     be. Nothing about the safety rule was relaxed; it was narrowed to the set
+//     it was always meant to cover.
+//
+// And one that is easy to get backwards: the tag is STICKY. A procedural write
+// landing on a chunk that already holds a sculpt stroke does not hand the
+// chunk back to the discard path -- the stroke is still in those voxels, mixed
+// into the same bytes, with nothing left that could separate them.
+// ===========================================================================
+
+namespace {
+    /// acquire(), reporting whether the displaced chunk's density was thrown
+    /// away rather than left behind in a bitstream.
+    AcquireStatus acquireReportingDiscard(DensityArena& arena, uint32_t macro,
+                                          uint32_t& outEvicted, bool& outDiscarded) {
+        uint32_t slot = 0;
+        return arena.acquire(macro, slot, outEvicted, &outDiscarded);
+    }
+} // namespace
+
+TEST_F(DensityArenaTest, ProceduralWritesDoNotMakeAChunkEdited) {
+    ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
+
+    arena.markWritten(7, WriteSource::Procedural);
+    EXPECT_TRUE(arena.isDirty(7))   << "a procedural write is still a write; the slot differs from its bitstream";
+    EXPECT_FALSE(arena.isEdited(7)) << "nothing irreproducible was written";
+    EXPECT_EQ(arena.stats().editedSlots, 0u);
+}
+
+TEST_F(DensityArenaTest, TheDefaultWriteSourceIsTheOneThatCannotLoseData) {
+    ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
+
+    // No source argument at all. The default has to be UserEdit: a caller that
+    // forgets then pays bytes it did not have to, and the opposite default
+    // would silently discard a brush stroke.
+    arena.markWritten(7);
+    EXPECT_TRUE(arena.isEdited(7));
+}
+
+TEST_F(DensityArenaTest, AProceduralChunkIsNeverAnEncodeCandidate) {
+    ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
+    arena.markWritten(7, WriteSource::Procedural);
+    advance(arena, 60);   // long past any debounce
+
+    std::vector<uint32_t> candidates;
+    arena.collectEncodeCandidates(/*underPressure*/ false, candidates);
+    EXPECT_TRUE(candidates.empty());
+
+    // ...and pressure does not change it. Pressure overrides the DEBOUNCE; it
+    // cannot make a chunk worth storing that is not.
+    arena.collectEncodeCandidates(/*underPressure*/ true, candidates);
+    EXPECT_TRUE(candidates.empty())
+        << "an unedited chunk was offered to the encoder, which would spend the most "
+           "expensive stage in the pipeline reproducing what the scene already says";
+}
+
+TEST_F(DensityArenaTest, ADirtyProceduralChunkIsEvictedByBeingDiscarded) {
+    // Fill the arena with dirty procedural chunks: under the old rule every one
+    // of these was ineligible and the next acquire would have returned Full.
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.markWritten(i, WriteSource::Procedural);
+        ASSERT_TRUE(arena.isDirty(i));
+    }
+    EXPECT_TRUE(arena.hasEvictableSlot());
+
+    uint32_t evicted = UINT32_MAX;
+    bool discarded = false;
+    ASSERT_EQ(acquireReportingDiscard(arena, 99, evicted, discarded), AcquireStatus::Acquired);
+
+    EXPECT_NE(evicted, UINT32_MAX);
+    EXPECT_TRUE(discarded) << "the victim was dirty, so its density was thrown away -- the caller "
+                              "has to know that, because it means somebody must rebuild the chunk "
+                              "rather than decode it";
+    EXPECT_EQ(arena.stats().uneditedDiscards, 1u);
+    EXPECT_EQ(arena.stats().dirtyEvictionsRefused, 0u);
+}
+
+TEST_F(DensityArenaTest, ADirtyEditedChunkIsStillNeverEvicted) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.markWritten(i, WriteSource::UserEdit);
+    }
+
+    EXPECT_FALSE(arena.hasEvictableSlot());
+    EXPECT_EQ(acquire(arena, 99), AcquireStatus::Full);
+    EXPECT_GT(arena.stats().dirtyEvictionsRefused, 0u)
+        << "the safety rule did not fire, which is indistinguishable from it not being there";
+    EXPECT_EQ(arena.stats().uneditedDiscards, 0u);
+}
+
+// The order the victim search prefers, and it is not arbitrary. Discarding a
+// procedural chunk costs a CSG re-evaluation next time somebody wants it;
+// taking a clean chunk costs a decode of a bitstream that already exists. So a
+// clean slot goes first even when a discardable one is nearer the cursor.
+TEST_F(DensityArenaTest, CleanSlotsAreTakenBeforeProceduralOnesAreDiscarded) {
+    // Slot 0 dirty-procedural, slots 1..3 clean. The eviction cursor starts at
+    // 0, so a single-pass search would take the discardable one first.
+    ASSERT_EQ(acquire(arena, 0), AcquireStatus::Acquired);
+    arena.markWritten(0, WriteSource::Procedural);
+    for (uint32_t i = 1; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+    }
+
+    uint32_t evicted = UINT32_MAX;
+    bool discarded = true;
+    ASSERT_EQ(acquireReportingDiscard(arena, 99, evicted, discarded), AcquireStatus::Acquired);
+
+    EXPECT_FALSE(discarded) << "a rebuildable chunk was thrown away while a clean one sat next to it";
+    EXPECT_NE(evicted, 0u)  << "the dirty procedural slot was taken first";
+    EXPECT_EQ(arena.stats().uneditedDiscards, 0u);
+}
+
+TEST_F(DensityArenaTest, EditedIsStickyAcrossLaterProceduralWrites) {
+    ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
+
+    arena.markWritten(7, WriteSource::UserEdit);
+    ASSERT_TRUE(arena.isEdited(7));
+
+    // A procedural pass over the same chunk -- restoreBaseField + a re-stamp,
+    // say. The sculpt is still in those voxels.
+    arena.markWritten(7, WriteSource::Procedural);
+    EXPECT_TRUE(arena.isEdited(7))
+        << "a procedural write cleared the edited tag, which hands somebody's stroke to the discard path";
+}
+
+TEST_F(DensityArenaTest, ARecycledSlotDoesNotInheritTheEditedTag) {
+    ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
+    arena.markWritten(7, WriteSource::UserEdit);
+
+    uint64_t gen = 0;
+    ASSERT_TRUE(arena.beginEncode(7, gen));
+    arena.endEncode(7, gen, /*ok*/ true);   // clean, and therefore evictable
+
+    // Fill the rest, then force 7 out.
+    for (uint32_t i = 1; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+    ASSERT_EQ(acquire(arena, 99), AcquireStatus::Acquired);
+
+    ASSERT_FALSE(arena.isResident(7));
+    EXPECT_FALSE(arena.isEdited(99))
+        << "the newcomer inherited the previous occupant's edited tag, so it would be encoded "
+           "and saved for density it never had";
+}

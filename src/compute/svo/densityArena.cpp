@@ -15,6 +15,14 @@ const char* toString(SlotState state) {
     return "?";
 }
 
+const char* toString(WriteSource source) {
+    switch (source) {
+        case WriteSource::Procedural: return "Procedural";
+        case WriteSource::UserEdit:   return "UserEdit";
+    }
+    return "?";
+}
+
 const char* toString(AcquireStatus status) {
     switch (status) {
         case AcquireStatus::AlreadyResident: return "AlreadyResident";
@@ -64,30 +72,50 @@ uint32_t DensityArena::findEvictionVictim() {
 
     // One full sweep from the cursor, so victims are spread across the arena
     // instead of always coming from the low slots.
-    for (uint32_t step = 0; step < n; ++step) {
-        const uint32_t i = (m_evictCursor + step) % n;
-        const Slot& s = m_slots[i];
+    //
+    // TWO PASSES, and the order is the whole policy. A dirty procedural slot IS
+    // takeable -- its density is rebuildable -- but taking it costs a CSG
+    // re-evaluation the next time somebody wants that chunk, while taking a
+    // clean slot costs a decode of a bitstream that already exists. So clean
+    // slots go first and procedural density is discarded only when there is
+    // nothing cheaper. A single pass would have the round-robin cursor throw
+    // away rebuildable chunks while clean ones sat next to them.
+    const auto sweep = [&](bool allowDiscard) -> uint32_t {
+        for (uint32_t step = 0; step < n; ++step) {
+            const uint32_t i = (m_evictCursor + step) % n;
+            const Slot& s = m_slots[i];
 
-        if (s.state != SlotState::Resident) continue;   // Free has nothing, Encoding is a source
-        if (s.pins > 0) continue;
+            if (s.state != SlotState::Resident) continue;   // Free has nothing, Encoding is a source
+            if (s.pins > 0) continue;
 
-        // THE ONE RULE. A dirty slot is not a worse victim, it is not a victim:
-        // its density is the only copy of whatever was last written to it, and
-        // the bitstream that would otherwise hold it does not exist yet.
-        if (s.dirty()) { ++refused; continue; }
+            // THE ONE RULE. A slot holding the only copy of user data is not a
+            // worse victim, it is not a victim at all -- the bitstream that
+            // would otherwise hold it does not exist yet.
+            if (s.holdsOnlyCopy()) { if (!allowDiscard) ++refused; continue; }
 
-        m_evictCursor = (i + 1) % n;
-        m_stats.dirtyEvictionsRefused += refused;
-        return i;
-    }
+            // Cheap first: a clean slot is already backed by a bitstream. A
+            // dirty procedural one has to be evaluated again.
+            if (!allowDiscard && s.dirty()) continue;
+
+            m_evictCursor = (i + 1) % n;
+            if (s.dirty()) ++m_stats.uneditedDiscards;
+            return i;
+        }
+        return kInvalidSlot;
+    };
+
+    uint32_t victim = sweep(/*allowDiscard*/ false);
+    if (victim == kInvalidSlot) victim = sweep(/*allowDiscard*/ true);
 
     m_stats.dirtyEvictionsRefused += refused;
-    return kInvalidSlot;
+    return victim;
 }
 
 AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
-                                    uint32_t& outEvictedMacro) {
+                                    uint32_t& outEvictedMacro,
+                                    bool* outEvictedWasDiscarded) {
     outEvictedMacro = UINT32_MAX;
+    if (outEvictedWasDiscarded) *outEvictedWasDiscarded = false;
 
     const uint32_t existing = slotOf(macroIdx);
     if (existing != kInvalidSlot) {
@@ -108,6 +136,14 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
         }
 
         outEvictedMacro = m_slots[slot].macroIdx;
+
+        // Dirty here means "unencoded", and the victim search has already
+        // guaranteed it is not edited -- so this density is being thrown away
+        // rather than left behind in a bitstream. The caller has to know which:
+        // one of the two leaves something to decode later and the other leaves a
+        // chunk that has to be evaluated from the scene again.
+        if (outEvictedWasDiscarded) *outEvictedWasDiscarded = m_slots[slot].dirty();
+
         m_residency.erase(outEvictedMacro);
         ++m_stats.evictions;
     }
@@ -167,19 +203,31 @@ uint32_t DensityArena::pinCount(uint32_t macroIdx) const {
     return slot == kInvalidSlot ? 0 : m_slots[slot].pins;
 }
 
-void DensityArena::markWritten(uint32_t macroIdx) {
+void DensityArena::markWritten(uint32_t macroIdx, WriteSource source) {
     const uint32_t slot = slotOf(macroIdx);
     if (slot == kInvalidSlot) return;
 
     Slot& s = m_slots[slot];
     ++s.generation;              // now != encodedGeneration, so dirty
     s.lastWriteTick = m_tick;    // and the debounce restarts
+
+    // Sticky, and only ever in one direction. A procedural write over a chunk
+    // that already holds a sculpt stroke does not make the chunk rebuildable --
+    // the stroke is still in there, mixed into the same voxels, and there is
+    // nothing left that could tell them apart.
+    if (source == WriteSource::UserEdit) s.edited = true;
+
     refreshCounters();
 }
 
 bool DensityArena::isDirty(uint32_t macroIdx) const {
     const uint32_t slot = slotOf(macroIdx);
     return slot != kInvalidSlot && m_slots[slot].dirty();
+}
+
+bool DensityArena::isEdited(uint32_t macroIdx) const {
+    const uint32_t slot = slotOf(macroIdx);
+    return slot != kInvalidSlot && m_slots[slot].edited;
 }
 
 void DensityArena::collectEncodeCandidates(bool underPressure,
@@ -191,6 +239,11 @@ void DensityArena::collectEncodeCandidates(bool underPressure,
 
         if (s.state != SlotState::Resident) continue;  // already Encoding, or Free
         if (!s.dirty()) continue;
+
+        // Procedural density is never encoded. It would cost the most expensive
+        // stage in the pipeline to produce bytes that reconstruct something the
+        // scene file already describes -- and then those bytes would be saved.
+        if (!s.edited) continue;
 
         // A pin outranks pressure. A pinned chunk is one the user is holding a
         // gizmo over: encoding it mid-drag pays the most expensive stage in the
@@ -264,12 +317,14 @@ void DensityArena::collectResident(std::vector<uint32_t>& outMacroIdx) const {
 void DensityArena::refreshCounters() {
     m_stats.slotsInUse = m_stats.freeSlots = 0;
     m_stats.pinnedSlots = m_stats.dirtySlots = m_stats.encodingSlots = 0;
+    m_stats.editedSlots = 0;
 
     for (const Slot& s : m_slots) {
         if (s.state == SlotState::Free) { ++m_stats.freeSlots; continue; }
         ++m_stats.slotsInUse;
         if (s.pins > 0) ++m_stats.pinnedSlots;
         if (s.dirty())  ++m_stats.dirtySlots;
+        if (s.edited)   ++m_stats.editedSlots;
         if (s.state == SlotState::Encoding) ++m_stats.encodingSlots;
     }
 }

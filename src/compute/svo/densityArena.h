@@ -66,6 +66,42 @@
  * Pressure overrides the debounce but NOT the pin. A pinned chunk is one the user
  * is holding a gizmo over; encoding it mid-drag would pay the cost repeatedly for
  * a result that is stale before it lands.
+ *
+ * ── DIRTY AND EDITED ARE DIFFERENT AXES, AND ONLY ONE OF THEM IS ABOUT DATA ──
+ *
+ * The rule above says a slot holding the only copy of USER data is never
+ * recycled. Until now the arena had no way to tell user data from anything else,
+ * so it treated every write as user data and every dirty slot as ineligible.
+ * That is safe and it is also wrong in the expensive direction: the vast
+ * majority of the world's density is not user data at all. It is the result of
+ * evaluating the CSG layer stack over a chunk -- the terrain canvas, the
+ * placements, the caves -- all of which the scene file already describes exactly.
+ *
+ *   * DIRTY   asks "does this slot differ from its stored bitstream?"
+ *             It decides whether an encode is OWED.
+ *   * EDITED  asks "is any of this density irreproducible from the scene?"
+ *             It decides whether the chunk is worth STORING AT ALL.
+ *
+ * A dirty UNEDITED slot is therefore not a hostage. It is the cheapest eviction
+ * candidate there is: throw the density away, mark the chunk compressed-but-
+ * absent, and let it be re-evaluated the next time somebody needs it. No encode,
+ * no bitstream, no bytes in the save file. Chunks reach the codec only by way of
+ * a brush stroke, so the save grows with what the user actually made rather than
+ * with how far they have flown.
+ *
+ * ⚠️ THE DEFAULT LEANS TOWARDS KEEPING. `WriteSource::UserEdit` is the default
+ * argument of markWritten() and `Procedural` has to be asked for by name. A
+ * caller that forgets therefore pays bytes it did not have to, which is a
+ * recoverable mistake; the opposite default would silently discard a brush
+ * stroke, which is not. `edited` is likewise STICKY for the life of a slot's
+ * occupancy: once a chunk holds something irreproducible, a later procedural
+ * write over the same chunk does not make it discardable again.
+ *
+ * ⚠️ AND IT ONLY WORKS IF THE PROCEDURAL RESULT CAN ACTUALLY BE REBUILT. Discard
+ * is only safe because acquiring a chunk with no bitstream re-evaluates it -- see
+ * DensityPager::setRegenerator(). With no regenerator installed, a discarded
+ * chunk comes back as air, which is a hole in the world rather than lost work.
+ * The pager refuses to discard in that case and says so.
  */
 
 #pragma once
@@ -116,6 +152,29 @@ namespace compute::svo {
 
     const char* toString(SlotState state);
 
+    /**
+     * @brief Where a density write came from, and therefore whether it has to be
+     *        stored or can be thrown away and rebuilt.
+     *
+     * See the header note. The distinction is not a hint or an optimisation
+     * flag: it is the difference between an eviction that costs microseconds and
+     * one that destroys somebody's work.
+     */
+    enum class WriteSource : uint8_t {
+        /// Reproducible from the scene: the CSG layer stack, the terrain canvas,
+        /// a placement's stamp, a voxelisation. Evicting it costs the time to
+        /// evaluate it again and nothing else, so it is never encoded and never
+        /// written to the save.
+        Procedural = 0,
+
+        /// Irreproducible. A freeform sculpt stroke, or anything else whose only
+        /// record is the density itself. THE BITSTREAM IS THE SAVE FORMAT for
+        /// these, so they are encoded before eviction and never discarded.
+        UserEdit,
+    };
+
+    const char* toString(WriteSource source);
+
     enum class AcquireStatus : uint8_t {
         /// The chunk was already resident; @p outSlot is where.
         AlreadyResident = 0,
@@ -136,6 +195,11 @@ namespace compute::svo {
         uint32_t dirtySlots  = 0;
         uint32_t encodingSlots = 0;
 
+        /// Resident slots holding at least one irreproducible write. These are
+        /// the only ones that can ever cost a byte of save file, so this figure
+        /// against slotsInUse is the compression the source tagging is buying.
+        uint32_t editedSlots = 0;
+
         uint64_t acquires        = 0;
         uint64_t evictions       = 0;
         uint64_t encodesStarted  = 0;
@@ -146,10 +210,20 @@ namespace compute::svo {
         /// the job size, or encodes are not being drained.
         uint64_t acquireFailures = 0;
 
-        /// How often a dirty slot was passed over as an eviction victim. THE
-        /// SAFETY RULE FIRING. Zero forever is suspicious rather than reassuring:
-        /// it means either nothing is ever edited or the rule is not reached.
+        /// How often a dirty EDITED slot was passed over as an eviction victim.
+        /// THE SAFETY RULE FIRING. Zero forever is suspicious rather than
+        /// reassuring: it means either nothing is ever edited or the rule is not
+        /// reached.
+        ///
+        /// Note what it no longer counts. A dirty slot holding only procedural
+        /// density is not refused -- it is discarded, and counted below.
         uint64_t dirtyEvictionsRefused = 0;
+
+        /// Evictions that threw unencoded density away because it was entirely
+        /// procedural. Each one is a chunk that will be re-evaluated rather than
+        /// decoded, and a chunk that costs the save file nothing. THE POINT OF
+        /// THE SOURCE TAGGING, measured.
+        uint64_t uneditedDiscards = 0;
     };
 
     /**
@@ -199,11 +273,27 @@ namespace compute::svo {
          *                        and marking it EMPTY tells every later pass there
          *                        was never anything there, so nothing ever asks
          *                        for it back.
+         *
+         *                        "Elsewhere" now means one of two places: a
+         *                        bitstream, or the scene the chunk can be
+         *                        re-evaluated from. COMPRESSED covers both --
+         *                        which is exactly why the state was never named
+         *                        after the bitstream.
+         *
+         * @param outEvictedWasDiscarded true when the evicted chunk's density
+         *                        was DROPPED UNENCODED because it was purely
+         *                        procedural. Null when the caller does not care.
+         *                        Worth caring about: it is the difference between
+         *                        "there is a bitstream waiting" and "somebody has
+         *                        to run the CSG again", and only the caller can
+         *                        act on the second.
          */
-        AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro);
+        AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro,
+                              bool* outEvictedWasDiscarded = nullptr);
 
         /// True when the next acquire() of a NEW chunk can be served -- a free
-        /// slot, or a resident one that is unpinned and clean.
+        /// slot, or a resident one that may be taken (unpinned, and either clean
+        /// or holding nothing but procedural density).
         ///
         /// Exists so a caller draining encodes to make room knows when to stop
         /// without having to attempt an acquire it may not want to commit to.
@@ -226,18 +316,32 @@ namespace compute::svo {
 
         /// Records that a kernel wrote this chunk's density. Bumps its generation,
         /// which is what makes it dirty and restarts its debounce.
-        void markWritten(uint32_t macroIdx);
+        ///
+        /// @param source what kind of write it was. Defaults to UserEdit because
+        ///        that is the assumption that cannot lose anything -- see the
+        ///        header's note on the polarity of this default. A caller whose
+        ///        write is reproducible from the scene must say so by name.
+        void markWritten(uint32_t macroIdx, WriteSource source = WriteSource::UserEdit);
 
         bool isDirty(uint32_t macroIdx) const;
+
+        /// True when the chunk holds at least one write that cannot be rebuilt
+        /// from the scene, and therefore has to be encoded before it is evicted.
+        bool isEdited(uint32_t macroIdx) const;
 
         /**
          * @brief Chunks whose density should be encoded now, nearest thing first.
          *
-         * A chunk qualifies when it is resident, dirty, UNPINNED, not already
-         * encoding, and either its debounce has expired or @p underPressure.
-         * Capped at maxEncodesPerTick.
+         * A chunk qualifies when it is resident, EDITED, dirty, UNPINNED, not
+         * already encoding, and either its debounce has expired or
+         * @p underPressure. Capped at maxEncodesPerTick.
          *
          * Pressure overrides the debounce and never the pin: see the header.
+         *
+         * UNEDITED CHUNKS ARE NEVER CANDIDATES, however dirty they are. Encoding
+         * one would spend the most expensive stage in the pipeline producing
+         * bytes whose only purpose is to reconstruct something the scene already
+         * describes -- and then write them to the save file.
          */
         void collectEncodeCandidates(bool underPressure, std::vector<uint32_t>& outMacroIdx) const;
 
@@ -285,11 +389,21 @@ namespace compute::svo {
             /// Tick of the last write, for the debounce.
             uint64_t lastWriteTick = 0;
 
+            /// Set by the first UserEdit write and never cleared while this
+            /// chunk occupies the slot. See the header on why it is sticky.
+            bool edited = false;
+
             bool dirty() const { return generation != encodedGeneration; }
+
+            /// True when taking this slot would throw density away that nothing
+            /// can rebuild. The narrow reading of the one rule, and the reason
+            /// `edited` had to exist: `dirty` on its own said "unencoded", which
+            /// is a superset -- most unencoded density is also unremarkable.
+            bool holdsOnlyCopy() const { return edited && dirty(); }
 
             /// THE ONE RULE, in one place so it cannot be spelled two ways.
             bool evictable() const {
-                return state == SlotState::Resident && pins == 0 && !dirty();
+                return state == SlotState::Resident && pins == 0 && !holdsOnlyCopy();
             }
         };
 

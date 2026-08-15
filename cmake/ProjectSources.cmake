@@ -240,6 +240,12 @@ set(SOURCE_COMPUTE_STREAMING
     # Sits at this level because it needs the packet vocabulary and the codec's
     # wire format and nothing else -- notably no CUDA, so it is testable headless.
     src/compute/streaming/packetDecodePlan.h   src/compute/streaming/packetDecodePlan.cpp
+    # The other joint to the codec, in the opposite direction: merges the
+    # pager's one-chunk containers into a packet's container and splits them
+    # back out. Byte manipulation over header/TOC/blocks with no decode, which
+    # is what lets the pager keep encoding per chunk while the tiers keep
+    # storing per packet. Device-free for the same reason as the plan.
+    src/compute/streaming/packetContainer.h    src/compute/streaming/packetContainer.cpp
     src/compute/streaming/packetStore.h        src/compute/streaming/packetStore.cpp
     src/compute/streaming/packetIoThread.h     src/compute/streaming/packetIoThread.cpp
     src/compute/streaming/ramStagingCache.h    src/compute/streaming/ramStagingCache.cpp
@@ -374,6 +380,11 @@ set(TEST_SUITES
     # Needs CUDA: the Zero-VRAM loop end to end -- encode, evict, decode, compare.
     tests/suites/test_density_pager.cpp
     tests/suites/test_packet_space.cpp
+    # Device-free: merging the pager's one-chunk containers into a packet's, by
+    # slot. The failure mode is a container that decodes perfectly into the
+    # wrong cells of the world, so these assert the correspondence rather than
+    # the round trip.
+    tests/suites/test_packet_container.cpp
     tests/suites/test_packet_io.cpp
     tests/suites/test_packet_vram.cpp
     tests/suites/test_waterfall.cpp

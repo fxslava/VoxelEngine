@@ -391,10 +391,18 @@ add_test(NAME DensityArena COMMAND CudaAlgoTests --gtest_filter=DensityArenaTest
 # Needs CUDA. The Zero-VRAM loop end to end: stamp, encode, evict, confirm the
 # page table says COMPRESSED, decode back, compare byte for byte. Every piece
 # has its own unit test; this is the one that catches the pieces disagreeing.
-add_test(NAME DensityPager COMMAND CudaAlgoTests --gtest_filter=DensityPagerTest*)
+#
+# DensityPagerSourceTest is the same loop with source tagging on: a procedural
+# chunk must go round it WITHOUT touching the codec and come back rebuilt, while
+# an edited one in the same arena still encodes and decodes exactly as before.
+add_test(NAME DensityPager COMMAND CudaAlgoTests --gtest_filter=DensityPagerTest*:DensityPagerSourceTest*)
 # Device-free: packet-space arithmetic, the state machine, the blob container,
 # and the decode plan that pairs a container's chunks with destination pages.
 add_test(NAME PacketSpace COMMAND CudaAlgoTests --gtest_filter=PacketSpace*:PacketState*:PacketBlob*:PacketDecodePlanTest*)
+# Device-free: splicing codec containers by slot -- the operation that lets the
+# pager encode one chunk at a time while the tiers store whole packets. A bad
+# splice decodes perfectly into the wrong cells, so it needs its own suite.
+add_test(NAME PacketContainer COMMAND CudaAlgoTests --gtest_filter=PacketContainerTest*)
 # Device-free but genuinely concurrent: real worker threads against a mock disk
 # with injected latency and faults. The assertions are about what the CALLING
 # thread did not wait for, which is the property the whole design rests on.

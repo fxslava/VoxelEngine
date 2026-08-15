@@ -13,6 +13,7 @@ const char* toString(DecodePlanStatus status) {
         case DecodePlanStatus::ChunkCountMismatch: return "ChunkCountMismatch";
         case DecodePlanStatus::TocOutOfRange:      return "TocOutOfRange";
         case DecodePlanStatus::UnresolvedPage:     return "UnresolvedPage";
+        case DecodePlanStatus::OccupancyMismatch:  return "OccupancyMismatch";
     }
     return "?";
 }
@@ -48,6 +49,22 @@ DecodePlanStatus buildPacketDecodePlan(uint64_t occupancy,
     // sizing a TOC walk from it is how a bad read becomes an out-of-bounds one.
     if (!isVoxelStreamTagValid(header->reserved[0], VOXEL_FORMAT_CA)) {
         return DecodePlanStatus::BadStreamTag;
+    }
+
+    // ── THE CONTAINER'S OWN ANSWER, COMPARED WITH THE INDEX'S ───────────────
+    //
+    // Since version 2 a container carries the occupancy it was built from, so
+    // the mapping this file computes can be checked against the data rather
+    // than merely against a count. That matters because the failure mode here
+    // is silent: popcount is a weak check -- any two masks with the same
+    // population pass it -- and a mask that is the right SIZE and the wrong
+    // SHAPE puts every chunk in some other chunk's page. The header's copy
+    // catches exactly that, and it is the one class of error the file's own
+    // documentation calls out as producing "a world of real geometry in the
+    // wrong cells".
+    const uint64_t declared = packetOccupancy(*header);
+    if (declared != occupancy) {
+        return DecodePlanStatus::OccupancyMismatch;
     }
 
     const uint32_t occupancyCount = popcount64(occupancy);

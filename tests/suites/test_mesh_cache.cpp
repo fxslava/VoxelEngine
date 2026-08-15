@@ -29,8 +29,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -729,6 +731,145 @@ TEST_F(VoxelBakePipelineTest, AllThreeLodsAreBaked) {
     EXPECT_GT(withLod[0], 0u);
     EXPECT_GT(withLod[1], 0u) << "LOD1 was never baked -- chunks will vanish at the first band change";
     EXPECT_GT(withLod[2], 0u) << "LOD2 was never baked";
+}
+
+// ===========================================================================
+// THE MESH DRAW LIST -- what the indirect commands are packed from
+//
+// buildDrawLists() has filled m_drawLists since the cache was written and
+// nothing read them: the mesh half of the step-3 draw rewire never landed, so
+// a SmoothMesh scene paid for a cache it did not draw from. Now
+// VoxelRenderManager::buildCachedMeshCommands() turns each MeshDrawItem into a
+// D3D12_DRAW_ARGUMENTS and IndirectVoxelPass issues one ExecuteIndirect per
+// LOD over them.
+//
+// That packing is a straight field copy, so it is not where a bug will be.
+// The list is. These tests assert the three properties the draw path assumes
+// and cannot check for itself:
+//
+//   1. Every item names a range that lies INSIDE the pool. The commands are
+//      consumed by the GPU with the whole pool bound as one vertex buffer and
+//      StartVertexLocation reaching into it, so an item past the end is a read
+//      of unrelated VRAM rendered as triangles -- not a crash.
+//   2. Every item is some record's block, at its own vertex count. A list that
+//      quietly drifted from the records would draw the right number of
+//      triangles from the wrong offsets, which looks like a mesher bug.
+//   3. A chunk appears at most ONCE across all three lists. Each LOD is drawn
+//      under its own world matrix; a chunk in two lists is that chunk drawn
+//      twice, at two scales, z-fighting with itself.
+// ===========================================================================
+
+// Bands wide enough that every chunk in this 64-chunk world lands in LOD0 --
+// the case the draw path spends all its time in.
+static void buildAllDrawLists(compute::render::VoxelMeshCache& cache) {
+    const float lodMin[compute::svo::SVO_MAX_LODS] = { 0.0f, 1.0e9f, 2.0e9f };
+    const float lodMax[compute::svo::SVO_MAX_LODS] = { 1.0e9f, 2.0e9f, 3.0e9f };
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax);
+}
+
+TEST_F(VoxelBakePipelineTest, MeshDrawItemsStayInsideThePool) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    ASSERT_GT(cache.residentChunks(), 0u);
+
+    buildAllDrawLists(cache);
+
+    uint32_t items = 0;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) {
+            ++items;
+            EXPECT_GT(item.vertexCount, 0u)
+                << "an empty draw item costs a command and draws nothing";
+            EXPECT_LE((uint64_t)item.firstVertex + item.vertexCount, (uint64_t)cache.poolVertices())
+                << "LOD" << lod << " draw item runs past the end of the vertex pool";
+        }
+    }
+    EXPECT_GT(items, 0u) << "nothing was listed to draw, so the pass would render an empty world";
+}
+
+TEST_F(VoxelBakePipelineTest, EveryMeshDrawItemIsSomeRecordsBlock) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    buildAllDrawLists(cache);
+
+    // Every (firstVertex, vertexCount) pair a record actually holds. An item
+    // that is not in here names memory no record owns -- which the allocator is
+    // free to hand to the next bake while a command list still draws it.
+    std::set<std::pair<uint32_t, uint32_t>> published;
+    for (const auto& [macroIdx, record] : cache.records()) {
+        for (const auto& block : record.lod) {
+            if (block.valid()) published.insert({ block.firstVertex, block.vertexCount });
+        }
+    }
+    ASSERT_FALSE(published.empty());
+
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) {
+            EXPECT_TRUE(published.count({ item.firstVertex, item.vertexCount }) > 0)
+                << "LOD" << lod << " lists a block (" << item.firstVertex << "+"
+                << item.vertexCount << ") that no record owns";
+        }
+    }
+}
+
+TEST_F(VoxelBakePipelineTest, AChunkIsListedAtOneLodOnly) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    // NARROW bands, not the wide ones the tests above use, and that is the
+    // whole test. Chunk centres in this world sit at 16/48/80/112 LOD0 voxels
+    // per axis, so from the origin they span roughly 28 to 194 -- these three
+    // bands cut that range into three populated cascades. Under the wide bands
+    // every chunk lands in LOD0 and "listed at one LOD only" is true because
+    // there is only one list with anything in it, which proves nothing.
+    const float lodMin[compute::svo::SVO_MAX_LODS] = {   0.0f,  60.0f, 120.0f };
+    const float lodMax[compute::svo::SVO_MAX_LODS] = {  60.0f, 120.0f, 400.0f };
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax);
+
+    uint32_t populatedLods = 0;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        if (!cache.drawList(lod).empty()) ++populatedLods;
+    }
+    ASSERT_GT(populatedLods, 1u)
+        << "the bands did not split the world across cascades, so this test would pass vacuously";
+
+    // Counted through the blocks rather than through chunk ids, because the
+    // list carries no chunk id -- the pool offset IS the identity, which is
+    // precisely why a duplicate would be invisible from the pass.
+    std::map<uint32_t, uint32_t> timesDrawn;
+    uint32_t total = 0;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) {
+            ++timesDrawn[item.firstVertex];
+            ++total;
+        }
+    }
+
+    for (const auto& [firstVertex, count] : timesDrawn) {
+        EXPECT_EQ(count, 1u) << "the block at " << firstVertex << " is drawn " << count
+                             << " times, at more than one LOD and therefore at more than one scale";
+    }
+
+    // ...and the total is bounded by the resident set: one chunk, one draw.
+    EXPECT_LE(total, cache.residentChunks())
+        << "more draw items than cached chunks";
+}
+
+// The counter the debug panel reports and the list it is derived from must
+// agree. It is the only number that tells a running editor whether the cached
+// mesh is doing anything at all.
+TEST_F(VoxelBakePipelineTest, DrawnVerticesMatchTheListedBlocks) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    buildAllDrawLists(cache);
+
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        uint64_t sum = 0;
+        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) sum += item.vertexCount;
+        EXPECT_EQ(sum, (uint64_t)cache.drawnVertices(lod)) << "LOD" << lod;
+    }
 }
 
 // A freed block must not be reusable until D3D12 says it is done with the frame

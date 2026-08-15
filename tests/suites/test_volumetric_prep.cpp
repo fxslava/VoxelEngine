@@ -7,6 +7,11 @@
 #include "support/test_utils.h"
 #include "support/z_fill.h"
 
+#include "compute/streaming/packetContainer.h"
+#include "compute/streaming/packetDecodePlan.h"
+
+#include <algorithm>
+#include <array>
 #include <random>
 
 using namespace test_utils;
@@ -356,11 +361,12 @@ TEST_F(VolumetricTopology, SolidChunkIsAllInteriorExceptItsFaces) {
     EXPECT_EQ(lo, hi) << "A uniform solid must qualify for a single volume density.";
 
     // What it costs today, so the improvement is measurable rather than asserted.
-    //   header 16 + TOC 20 + seed 2 + 32768 payloads x 2 bytes = 65574,
+    //   header + TOC 20 + seed 2 + 32768 payloads x 2 bytes,
     // against 32768 bytes raw. The codec expands anything past 50% fill.
     std::vector<uint8_t> bitstream;
     compute::cpu::CpuVoxelEncoder::compressBatch(densities, {seeds}, 1, bitstream);
-    EXPECT_EQ(bitstream.size(), 16u + 20u + 2u + 2u * 32768u)
+    EXPECT_EQ(bitstream.size(), compute::kVoxelBitstreamHeaderSize + compute::kVoxelTOCEntrySize
+                                + 2u + 2u * 32768u)
         << "Current cost: 2 bytes per solid voxel.";
 
     // Shell-only target for the same chunk: header + TOC + one seed per shell
@@ -585,8 +591,9 @@ TEST_F(VolumetricCodec, SolidChunkCollapsesToOneVolumeRecord) {
     EXPECT_EQ(records[0].flags, 0u);
     EXPECT_NE(records[0].voxelIndex & 0x8000u, 0u) << "Bit 15 marks a volume seed.";
 
-    // header 16 + TOC 20 + seed 2 + 5768 shell payloads x 2 + one 4-byte record.
-    EXPECT_EQ(stream.size(), 16u + 20u + 2u + 2u * 5768u + 4u);
+    // header + TOC + seed 2 + 5768 shell payloads x 2 + one 4-byte record.
+    EXPECT_EQ(stream.size(), compute::kVoxelBitstreamHeaderSize + compute::kVoxelTOCEntrySize
+                             + 2u + 2u * 5768u + 4u);
     EXPECT_LT(stream.size(), 12u * 1024u);
 
     expectVoxelsMatch(densities, reconstructed, "Solid chunk, volumetric");
@@ -1034,4 +1041,260 @@ TEST_F(DecoderScatter, NullPageIndicesKeepTheDenseLayout) {
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
 
     expectVoxelsMatch(densities, downloadFromGpu(d_pool, total), "Dense decode, no indices");
+}
+
+// ===========================================================================
+// THE MACRO-BLOCK ROUND TRIP
+//
+// The unit mismatch this exists to close: the pager encodes what is DIRTY -- an
+// arbitrary handful of chunks -- while the waterfall stores and moves whole
+// 4x4x4 packets. Bridging them means one container that carries k <= 64 chunks
+// and says which 64th each one is, which is the occupancy word in the header
+// (voxelCodec.h).
+//
+// Everything either side of that word already had tests. What did not was the
+// join: encode a sparse set, let the CONTAINER say where its chunks belong, and
+// have the plan built from the container rather than from something the caller
+// remembered. So this test deliberately never passes the slot list to the
+// decode side by hand -- it reads it back out of the encoded bytes.
+//
+// The occupancy is chosen so container index and slot number disagree at every
+// entry. A prefix-shaped mask makes them coincide, which is exactly the case
+// that would hide a bug here.
+// ===========================================================================
+TEST_F(DecoderScatter, ASparseMacroBlockRoundTripsThroughItsOwnOccupancyWord) {
+    constexpr uint32_t CHUNK_COUNT = 3;
+    constexpr uint32_t POOL_PAGES  = 8;
+
+    // Slots 3, 17 and 62 of a 64-slot macro-block.
+    const uint64_t occupancy = (1ull << 3) | (1ull << 17) | (1ull << 62);
+    ASSERT_EQ(compute::voxelOccupancyCount(occupancy), CHUNK_COUNT);
+
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+    std::vector<uint8_t> solid, terrain, disjoint;
+    generateSolidChunk(solid, unusedSeeds);
+    generateHeightmapChunk(0, 0, terrain, unusedSeeds);
+    generateDisjointInteriorsChunk(disjoint, unusedSeeds);
+    std::copy(solid.begin(),    solid.end(),    densities.begin());
+    std::copy(terrain.begin(),  terrain.end(),  densities.begin() + 32768);
+    std::copy(disjoint.begin(), disjoint.end(), densities.begin() + 65536);
+
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    ASSERT_TRUE(decoder.initialize(cuda));
+
+    d_densities = allocAndCopy(densities);
+    ASSERT_TRUE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT,
+                                         /*stream*/ nullptr, occupancy));
+
+    // --- The container describes itself ----------------------------------
+    const uint32_t streamBytes = encoder.getCompressedSizeBytes();
+    ASSERT_GT(streamBytes, compute::kVoxelBitstreamHeaderSize);
+    const std::vector<uint8_t> container =
+        downloadFromGpu(encoder.getBitstreamBufferPtr(), streamBytes);
+
+    const auto* header = reinterpret_cast<const compute::VoxelBitstreamHeader*>(container.data());
+    EXPECT_EQ(header->chunkCount, CHUNK_COUNT);
+    EXPECT_EQ(compute::packetOccupancy(*header), occupancy)
+        << "the packer did not carry the occupancy through, so this container cannot be "
+           "decoded back to the right pages by anyone who did not already know the answer";
+
+    // --- ...and the plan is built FROM it, not from a remembered list -----
+    //
+    // pageForSlot is indexed by SLOT. The pages are deliberately out of order
+    // and leave holes, so a plan that returned slot numbers, or the array
+    // unpermuted, lands somewhere the pool comparison below notices.
+    std::array<uint32_t, compute::streaming::kChunksPerPacket> pageForSlot{};
+    pageForSlot.fill(compute::streaming::kNoPage);
+    pageForSlot[3]  = 5;
+    pageForSlot[17] = 0;   // page 0 is a real page and must not read as "no page"
+    pageForSlot[62] = 2;
+
+    std::vector<uint32_t> plan;
+    ASSERT_EQ(compute::streaming::buildPacketDecodePlan(
+                  compute::packetOccupancy(*header), container.data(), container.size(),
+                  pageForSlot.data(), plan),
+              compute::streaming::DecodePlanStatus::Ok);
+    ASSERT_EQ(plan.size(), CHUNK_COUNT);
+    EXPECT_EQ(plan[0], 5u);
+    EXPECT_EQ(plan[1], 0u);
+    EXPECT_EQ(plan[2], 2u);
+
+    // --- Decode through the plan and check where everything landed --------
+    const size_t poolBytes = static_cast<size_t>(POOL_PAGES) * 32768;
+    ASSERT_EQ(cuMemAlloc(&d_pool, poolBytes), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemsetD8(d_pool, 0xCD, poolBytes), CUDA_SUCCESS);
+    for (uint32_t page : plan) {
+        ASSERT_EQ(cuMemsetD8(d_pool + static_cast<size_t>(page) * 32768, 0, 32768), CUDA_SUCCESS);
+    }
+
+    ASSERT_EQ(cuMemAlloc(&d_pageIndices, plan.size() * sizeof(uint32_t)), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemcpyHtoD(d_pageIndices, plan.data(), plan.size() * sizeof(uint32_t)),
+              CUDA_SUCCESS);
+
+    decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_pool, CHUNK_COUNT,
+                             d_pageIndices, cuda->getMainStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    const std::vector<uint8_t> pool = downloadFromGpu(d_pool, poolBytes);
+
+    for (uint32_t c = 0; c < CHUNK_COUNT; ++c) {
+        const uint32_t page = plan[c];
+        const std::vector<uint8_t> got(pool.begin() + page * 32768,
+                                       pool.begin() + (page + 1) * 32768);
+        const std::vector<uint8_t> want(densities.begin() + c * 32768,
+                                        densities.begin() + (c + 1) * 32768);
+        expectVoxelsMatch(want, got, "Macro-block chunk " + std::to_string(c) +
+                                     " -> page " + std::to_string(page));
+    }
+
+    for (uint32_t p = 0; p < POOL_PAGES; ++p) {
+        if (std::find(plan.begin(), plan.end(), p) != plan.end()) continue;
+        for (size_t i = 0; i < 32768; ++i) {
+            ASSERT_EQ(pool[p * 32768 + i], 0xCD)
+                << "Page " << p << " was written at byte " << i
+                << ", but no slot of the macro-block was addressed to it.";
+        }
+    }
+}
+
+// A batch encoded without an occupancy argument must still describe itself, or
+// every caller that predates macro-blocks produces containers the streaming
+// tiers cannot plan a decode for.
+TEST_F(DecoderScatter, ADenseBatchStillDeclaresItsOwnOccupancy) {
+    constexpr uint32_t CHUNK_COUNT = 2;
+
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+    std::vector<uint8_t> solid, terrain;
+    generateSolidChunk(solid, unusedSeeds);
+    generateHeightmapChunk(0, 0, terrain, unusedSeeds);
+    std::copy(solid.begin(),   solid.end(),   densities.begin());
+    std::copy(terrain.begin(), terrain.end(), densities.begin() + 32768);
+
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    d_densities = allocAndCopy(densities);
+    ASSERT_TRUE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT));
+
+    const std::vector<uint8_t> container =
+        downloadFromGpu(encoder.getBitstreamBufferPtr(), encoder.getCompressedSizeBytes());
+    const auto* header = reinterpret_cast<const compute::VoxelBitstreamHeader*>(container.data());
+
+    EXPECT_EQ(compute::packetOccupancy(*header), compute::denseVoxelOccupancy(CHUNK_COUNT))
+        << "an occupancy of zero is a legal empty container, so leaving it unset is "
+           "indistinguishable from declaring the container empty";
+}
+
+// ===========================================================================
+// THE SPLICE, AGAINST THE REAL PACKER
+//
+// packetContainer's own suite is device-free and builds its blocks by hand, so
+// it proves the arithmetic and NOT the one assumption underneath it: that a
+// chunk's block is exactly 2*seeds + 2*payloads + 4*volumes bytes, laid out as
+// seeds, masks, densities, volumes. That is a claim about what
+// pack_bitstream_kernel_optimized writes, and only a test with a device in it
+// can check it.
+//
+// So this one takes a container the GPU produced, takes it apart by slot, puts
+// it back together in the OPPOSITE order, and decodes the result. If the block
+// length is wrong by even a byte, the reassembled container's later chunks are
+// shifted and the density comes back as garbage rather than as a length error.
+//
+// Reversing the order matters: reassembling in the original order would produce
+// byte-identical output from an offset calculation that is consistently wrong.
+// ===========================================================================
+TEST_F(DecoderScatter, ContainersSplicedByTheHostStillDecodeOnTheDevice) {
+    constexpr uint32_t CHUNK_COUNT = 3;
+
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+    std::vector<uint8_t> solid, terrain, disjoint;
+    generateSolidChunk(solid, unusedSeeds);              // volume records
+    generateHeightmapChunk(0, 0, terrain, unusedSeeds);  // shell only
+    generateDisjointInteriorsChunk(disjoint, unusedSeeds);
+    std::copy(solid.begin(),    solid.end(),    densities.begin());
+    std::copy(terrain.begin(),  terrain.end(),  densities.begin() + 32768);
+    std::copy(disjoint.begin(), disjoint.end(), densities.begin() + 65536);
+
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    ASSERT_TRUE(decoder.initialize(cuda));
+
+    // Slots chosen so container index and slot number disagree everywhere.
+    const uint64_t occupancy = (1ull << 6) | (1ull << 29) | (1ull << 55);
+    const uint32_t slots[CHUNK_COUNT] = { 6, 29, 55 };
+
+    d_densities = allocAndCopy(densities);
+    ASSERT_TRUE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT, nullptr, occupancy));
+
+    const std::vector<uint8_t> original =
+        downloadFromGpu(encoder.getBitstreamBufferPtr(), encoder.getCompressedSizeBytes());
+
+    // --- Apart, one slot at a time ---------------------------------------
+    std::vector<std::vector<uint8_t>> singles(CHUNK_COUNT);
+    for (uint32_t c = 0; c < CHUNK_COUNT; ++c) {
+        ASSERT_EQ(compute::streaming::extractChunk(original.data(), original.size(),
+                                                   slots[c], singles[c]),
+                  compute::streaming::ContainerStatus::Ok)
+            << "slot " << slots[c];
+        EXPECT_EQ(compute::streaming::containerOccupancy(singles[c].data(), singles[c].size()),
+                  1ull << slots[c]);
+    }
+
+    // --- ...and back together, LAST FIRST --------------------------------
+    std::vector<uint8_t> rebuilt;
+    for (uint32_t i = 0; i < CHUNK_COUNT; ++i) {
+        const std::vector<uint8_t>& one = singles[CHUNK_COUNT - 1 - i];
+        std::vector<uint8_t> merged;
+        ASSERT_EQ(compute::streaming::mergeContainers(rebuilt.data(), rebuilt.size(),
+                                                      one.data(), one.size(), merged),
+                  compute::streaming::ContainerStatus::Ok);
+        rebuilt.swap(merged);
+    }
+
+    // The splice is deterministic and the packer emits in slot order, so a
+    // container taken apart and put back together should be exactly what came
+    // off the device. This is a stronger claim than "it decodes" and it is free.
+    EXPECT_EQ(rebuilt, original)
+        << "the reassembled container differs from the one the packer produced";
+
+    // --- And it decodes, which is the claim that survives if the above is
+    //     ever legitimately relaxed (a padding change, say) ----------------
+    const size_t total = static_cast<size_t>(CHUNK_COUNT) * 32768;
+    ASSERT_EQ(cuMemAlloc(&d_pool, total), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemsetD8(d_pool, 0, total), CUDA_SUCCESS);
+
+    CUdeviceptr d_rebuilt = 0;
+    ASSERT_EQ(cuMemAlloc(&d_rebuilt, rebuilt.size()), CUDA_SUCCESS);
+    ASSERT_EQ(cuMemcpyHtoD(d_rebuilt, rebuilt.data(), rebuilt.size()), CUDA_SUCCESS);
+
+    decoder.decodeBatchAsync(d_rebuilt, d_pool, CHUNK_COUNT);
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    expectVoxelsMatch(densities, downloadFromGpu(d_pool, total), "Spliced container");
+    cuMemFree(d_rebuilt);
+}
+
+// An occupancy whose population disagrees with the batch is refused rather than
+// written. A container that got past this would pair chunks with other chunks'
+// pages on every decode -- real geometry in the wrong cells of the world, with
+// nothing anywhere reporting a fault, and by then the bytes are on disk.
+TEST_F(DecoderScatter, AnOccupancyThatDisagreesWithTheBatchIsRefused) {
+    constexpr uint32_t CHUNK_COUNT = 2;
+
+    std::vector<uint8_t> densities(CHUNK_COUNT * 32768, 0);
+    std::vector<uint16_t> unusedSeeds;
+    std::vector<uint8_t> solid;
+    generateSolidChunk(solid, unusedSeeds);
+    std::copy(solid.begin(), solid.end(), densities.begin());
+
+    ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
+    d_densities = allocAndCopy(densities);
+
+    const uint64_t threeBits = (1ull << 0) | (1ull << 1) | (1ull << 2);
+    EXPECT_FALSE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT, nullptr, threeBits));
+
+    // ...and the same mask with the right population is accepted, so the refusal
+    // above is about the disagreement and not about sparse masks in general.
+    const uint64_t twoBits = (1ull << 0) | (1ull << 2);
+    EXPECT_TRUE(encoder.encodeVolumetric(d_densities, CHUNK_COUNT, nullptr, twoBits));
 }

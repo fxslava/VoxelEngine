@@ -130,6 +130,15 @@ namespace core {
         // This frame's draw, per LOD.
         uint32_t shellCommands[3]  = {0};  ///< ExecuteIndirect commands, i.e. chunks drawn.
         uint32_t drawnInstances[3] = {0};  ///< Cubes behind them.
+
+        uint32_t meshCommands[3]  = {0};   ///< The same, for the Marching Cubes mesh.
+        uint32_t drawnVertices[3] = {0};   ///< Triangle vertices behind them.
+
+        /// True when the cached mesh is what IndirectVoxelPass actually drew
+        /// this frame -- and therefore also that the per-frame re-mesh was
+        /// skipped. The two are the same decision (VoxelRenderManager::
+        /// hasCachedMesh), which is what makes this one flag honest about both.
+        bool drawingCachedMesh = false;
     };
 
     /// Mirrors compute::render::ChunkMeshState for a UI that must not include a

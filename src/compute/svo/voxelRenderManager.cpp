@@ -395,14 +395,17 @@ namespace compute::render {
         // and a chunk is only in one LOD's list, so the grid size bounds all
         // three lists together.
         //
-        // Built in both modes although only Cubes issues them. They are a few
-        // hundred KiB, they do not depend on either pool's size, and making
-        // their lifetime follow the mode would mean re-importing them on every
-        // switch for no saving worth the extra state.
-        m_maxShellChunkCommands = std::max(1u, m_svo->getGridX() * m_svo->getGridY() * m_svo->getGridZ());
+        // BOTH representations' buffers are built in both modes although only
+        // one issues them. They are a few hundred KiB, they do not depend on
+        // either pool's size, and making their lifetime follow the mode would
+        // mean re-importing them on every switch for no saving worth the extra
+        // state.
+        m_maxChunkCommands = std::max(1u, m_svo->getGridX() * m_svo->getGridY() * m_svo->getGridZ());
 
         renderer::bufferDesc cmdDesc = renderer::bufferDesc::structured(
-            m_maxShellChunkCommands, sizeof(renderer::ShellChunkCommand), true, true);
+            m_maxChunkCommands, sizeof(renderer::ShellChunkCommand), true, true);
+        renderer::bufferDesc meshCmdDesc = renderer::bufferDesc::structured(
+            m_maxChunkCommands, sizeof(renderer::DrawIndirectArgs), true, true);
 
         bool ok = true;
         for (uint32_t s = 0; s < kFrameSlots && ok; ++s) {
@@ -414,9 +417,21 @@ namespace compute::render {
 
                 m_dShellCmds[s][i] = m_cuda->importDx12Buffer(
                     m_dxShellCmds[s][i]->getSharedHandle(),
-                    (size_t)m_maxShellChunkCommands * sizeof(renderer::ShellChunkCommand),
+                    (size_t)m_maxChunkCommands * sizeof(renderer::ShellChunkCommand),
                     &m_extMemShellCmds[s][i]);
                 ok = m_dShellCmds[s][i] != 0;
+                if (!ok) break;
+
+                const std::string meshName = "MeshChunkCommands_LOD" + std::to_string(i) + "_S" + std::to_string(s);
+                m_dxMeshCmds[s][i] = m_rtManager->getPersistentBuffer(meshCmdDesc, meshName.c_str());
+                ok = m_dxMeshCmds[s][i] != nullptr;
+                if (!ok) break;
+
+                m_dMeshCmds[s][i] = m_cuda->importDx12Buffer(
+                    m_dxMeshCmds[s][i]->getSharedHandle(),
+                    (size_t)m_maxChunkCommands * sizeof(renderer::DrawIndirectArgs),
+                    &m_extMemMeshCmds[s][i]);
+                ok = m_dMeshCmds[s][i] != 0;
             }
         }
 
@@ -477,6 +492,14 @@ namespace compute::render {
                 m_dShellCmds[s][i]  = 0;
                 m_dxShellCmds[s][i] = nullptr;
                 m_shellCmdCount[s][i] = 0;
+
+                if (m_extMemMeshCmds[s][i]) {
+                    cuDestroyExternalMemory(m_extMemMeshCmds[s][i]);
+                    m_extMemMeshCmds[s][i] = nullptr;
+                }
+                m_dMeshCmds[s][i]  = 0;
+                m_dxMeshCmds[s][i] = nullptr;
+                m_meshCmdCount[s][i] = 0;
             }
         }
 
@@ -641,6 +664,37 @@ namespace compute::render {
         return false;
     }
 
+    // =======================================================================
+    // THE ONE PREDICATE THAT DECIDES WHETHER THE PER-FRAME MESHER RUNS
+    //
+    // Deliberately the SAME question the draw pass asks, and it has to stay
+    // that way. If the cache draws while extractSmoothMesh() also runs, the
+    // world is meshed twice and both copies are rasterised into the same
+    // depth buffer -- coplanar triangles from two independent runs of the same
+    // marching-cubes pass, i.e. z-fighting over the entire surface. If neither
+    // runs, the world is empty. So the answer is computed once per frame, in
+    // extractRenderData(), after the commands are packed and before the
+    // extraction is skipped, and both readers take it from here.
+    //
+    // The mesh pool has to exist as well as the commands. In Cubes mode the
+    // cache allocates no vertex pool at all (cachePoolSizes), so the draw lists
+    // are empty and the counts are zero -- but a future caller that reached the
+    // VB address anyway would get the null pool's address, which is 0.
+    // =======================================================================
+    bool VoxelRenderManager::hasCachedMesh() const {
+        if (!isCachedGeometryPreferred()) return false;
+        if (!m_meshCache.dxPool()) return false;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (m_meshCmdCount[m_frameSlot][lod] > 0) return true;
+        }
+        return false;
+    }
+
+    D3D12_GPU_VIRTUAL_ADDRESS VoxelRenderManager::getCachedMeshVB() const {
+        rhi::gpuBuffer* pool = m_meshCache.dxPool();
+        return pool ? pool->getGpuAddress() : 0;
+    }
+
     core::GeometryCacheMetrics VoxelRenderManager::geometryCacheMetrics() const {
         core::GeometryCacheMetrics m;
         m.available = m_cacheEnabled;
@@ -673,9 +727,13 @@ namespace compute::render {
         m.chunksSuperseded = bake.chunksSuperseded;
         m.allocFailures    = bake.allocFailures;
 
+        m.drawingCachedMesh = hasCachedMesh();
+
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS && lod < 3; ++lod) {
             m.shellCommands[lod]  = m_shellCmdCount[m_frameSlot][lod];
             m.drawnInstances[lod] = m_meshCache.drawnInstances(lod);
+            m.meshCommands[lod]   = m_meshCmdCount[m_frameSlot][lod];
+            m.drawnVertices[lod]  = m_meshCache.drawnVertices(lod);
         }
         return m;
     }
@@ -768,13 +826,13 @@ namespace compute::render {
 
             for (const ShellDrawItem& item : items) {
                 if (item.instanceCount == 0) continue;
-                if (m_shellCmdStaging.size() >= m_maxShellChunkCommands) {
+                if (m_shellCmdStaging.size() >= m_maxChunkCommands) {
                     // The grid bounds this, so overflowing means the record
                     // table holds more chunks than the world has -- a leak, not
                     // a scene that got big. Say so once rather than truncating
                     // silently into a partial world.
                     LOG_WARN("[VoxelRenderManager] LOD{} wants more shell commands than the grid has chunks "
-                             "({}); truncating.", lod, m_maxShellChunkCommands);
+                             "({}); truncating.", lod, m_maxChunkCommands);
                     break;
                 }
 
@@ -793,6 +851,61 @@ namespace compute::render {
                                          m_shellCmdStaging.size() * sizeof(renderer::ShellChunkCommand),
                                          stream));
             m_shellCmdCount[m_frameSlot][lod] = static_cast<uint32_t>(m_shellCmdStaging.size());
+        }
+    }
+
+    // =======================================================================
+    // THE CACHED MESH DRAW LIST
+    //
+    // The mesh half of the step-3 draw rewire, and the half that never landed
+    // with the Cubes one: until now buildDrawLists() filled m_drawLists every
+    // frame and nothing read them, so a SmoothMesh scene paid for a cache it
+    // did not draw from and re-meshed the visible world anyway.
+    //
+    // Structurally simpler than the Cubes equivalent because a cached mesh
+    // block is drawn NON-INDEXED. mc_shell_generate_kernel stopped writing
+    // identity indices (voxelMeshCache.h says why), so a block is exactly
+    // "vertexCount vertices starting at firstVertex" -- which is what
+    // D3D12_DRAW_ARGUMENTS says natively, through the input assembler, with no
+    // root constant and no per-chunk binding. One ExecuteIndirect per LOD over
+    // one vertex buffer view covering the whole pool.
+    //
+    // Per LOD for the same reason the Cubes path is: getWorldMatrix(lod) folds
+    // 2^lod into the scale and the vertices are in that LOD's grid space.
+    // =======================================================================
+    void VoxelRenderManager::buildCachedMeshCommands(CUstream stream) {
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) m_meshCmdCount[m_frameSlot][lod] = 0;
+        if (!m_cacheEnabled) return;
+
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            const std::vector<MeshDrawItem>& items = m_meshCache.drawList(lod);
+            if (items.empty()) continue;
+
+            m_meshCmdStaging.clear();
+            m_meshCmdStaging.reserve(items.size());
+
+            for (const MeshDrawItem& item : items) {
+                if (item.vertexCount == 0) continue;
+                if (m_meshCmdStaging.size() >= m_maxChunkCommands) {
+                    LOG_WARN("[VoxelRenderManager] LOD{} wants more mesh commands than the grid has chunks "
+                             "({}); truncating.", lod, m_maxChunkCommands);
+                    break;
+                }
+
+                renderer::DrawIndirectArgs cmd{};
+                cmd.VertexCountPerInstance = item.vertexCount;
+                cmd.InstanceCount          = 1;
+                cmd.StartVertexLocation    = item.firstVertex;
+                cmd.StartInstanceLocation  = 0;
+                m_meshCmdStaging.push_back(cmd);
+            }
+
+            if (m_meshCmdStaging.empty()) continue;
+
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dMeshCmds[m_frameSlot][lod], m_meshCmdStaging.data(),
+                                         m_meshCmdStaging.size() * sizeof(renderer::DrawIndirectArgs),
+                                         stream));
+            m_meshCmdCount[m_frameSlot][lod] = static_cast<uint32_t>(m_meshCmdStaging.size());
         }
     }
 
@@ -876,6 +989,7 @@ namespace compute::render {
             // but left the record table standing would draw freed blocks.
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 m_shellCmdCount[s][lod] = 0;
+                m_meshCmdCount[s][lod]  = 0;
             }
         }
 
@@ -971,6 +1085,7 @@ namespace compute::render {
         if (m_cacheEnabled) {
             m_meshCache.buildDrawLists(camVoxX, camVoxY, camVoxZ, config.lodMinDist, config.lodMaxDist);
             buildCachedShellCommands(stream);
+            buildCachedMeshCommands(stream);
         }
 
         // =========================================================
@@ -1030,8 +1145,45 @@ namespace compute::render {
         // Deliberately outside the LOD loop: which LOD a chunk ends up at is a
         // global decision now, not a per-cascade one, so the estimate for every
         // cascade has to be on the table before any of them is dispatched.
+        //
+        // ── AND IT ONLY RUNS WHEN THE CACHE HAS NOTHING TO DRAW ──────────────
+        //
+        // This is the deprecation of the per-frame path for static terrain, and
+        // it is a skip rather than a deletion on purpose. The Cubes half of the
+        // rewire was sequenced the same way: cache, draw, and only then (commit
+        // 6bb31e1, a shift later) delete the extraction it replaced. What the
+        // skip buys is the whole point of the cache -- a world that is not
+        // changing is meshed once and drawn from memory, instead of being
+        // re-meshed from density 60 times a second.
+        //
+        // What the KEPT code buys is the two cases the cache cannot serve:
+        //
+        //   * A cold or disabled cache. hasCachedMesh() is false until the bake
+        //     has published something, so a freshly loaded world draws through
+        //     this path for the frames it takes to fill the pool rather than
+        //     showing nothing at all.
+        //   * The A/B toggle. r_voxelCachedGeometry off routes back here live,
+        //     which is the only runtime comparison this path has ever had --
+        //     SESSION_HANDOFF §4a is explicit that it must not be taken away.
+        //
+        // Never BOTH in one frame. Two independent runs of the same marching
+        // cubes pass produce coplanar triangles, so drawing both is not a
+        // doubled cost with a correct picture; it is z-fighting across every
+        // surface in the world.
         // =========================================================
-        extractSmoothMesh(camVoxX, camVoxY, camVoxZ, config, stream);
+        if (hasCachedMesh()) {
+            // The counts the draw pass reads through hasSmoothMesh() are the
+            // authoritative "draw nothing" for the per-frame path -- it issues a
+            // direct DrawIndexedInstanced from them, so leaving last frame's
+            // values here would draw a stale mesh underneath the cached one.
+            // The pool's contents are left alone: nothing reads them at count 0,
+            // and a memset of a 256 MiB pool per frame is not free.
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                m_smoothMeshes[lod] = {};
+            }
+        } else {
+            extractSmoothMesh(camVoxX, camVoxY, camVoxZ, config, stream);
+        }
 
         m_dataReady = true;
     }

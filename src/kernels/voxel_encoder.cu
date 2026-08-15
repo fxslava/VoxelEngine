@@ -885,7 +885,12 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
     // Optional (may be null): one 4-byte record per volume seed, strided per chunk.
     const uint32_t* in_volume_records,
     const unsigned int* in_volume_counts,
-    unsigned int volume_capacity)
+    unsigned int volume_capacity,
+    // Which slots of the macro-block these chunks occupy, low and high words.
+    // popcount(occupancy) must equal chunkCount; the host builds it, because
+    // only the host knows which region the batch was gathered from.
+    unsigned int occupancy_lo,
+    unsigned int occupancy_hi)
 {
     unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
@@ -898,8 +903,8 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
 
     uint32_t global_offset = in_global_offsets[chunkIdx];
 
-    size_t headerSize = 16; 
-    size_t tocSize = chunkCount * 20; 
+    size_t headerSize = compute::kVoxelBitstreamHeaderSize;
+    size_t tocSize = chunkCount * 20;
 
     if (chunkIdx == 0 && tid == 0) {
         uint32_t* header = (uint32_t*)out_bitstream;
@@ -913,6 +918,12 @@ extern "C" __global__ void pack_bitstream_kernel_optimized(
         // in the device allocation to anyone reading the stream.
         header[2] = compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_CA);
         header[3] = 0;
+
+        // The occupancy word: which slots of the macro-block this container
+        // holds. See voxelCodec.h -- it is what lets one container describe a
+        // sparse set of up to 64 chunks instead of a dense run.
+        header[4] = occupancy_lo;
+        header[5] = occupancy_hi;
     }
 
     // The volume section trails the densities inside the chunk's own data block.
@@ -1175,7 +1186,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     uint32_t chunkCount = header[0];
     if (chunkIdx >= chunkCount || chunkIdx >= expectedChunkCount) return;
 
-    const uint32_t* toc = (const uint32_t*)(in_bitstream + 16 + chunkIdx * 20);
+    const uint32_t* toc = (const uint32_t*)(in_bitstream + compute::kVoxelBitstreamHeaderSize + chunkIdx * 20);
     uint32_t data_offset_bytes = toc[3];
     uint32_t volume_count  = toc[1];
     uint32_t volume_offset = toc[2];
@@ -1375,7 +1386,7 @@ extern "C" __global__ void transcode_ca_to_staging_uint4_kernel(
     uint32_t chunkCount = header[0];
     if (chunkIdx >= chunkCount || chunkIdx >= expectedChunkCount) return;
 
-    const uint32_t* toc = (const uint32_t*)(in_bitstream + 16 + chunkIdx * 20);
+    const uint32_t* toc = (const uint32_t*)(in_bitstream + compute::kVoxelBitstreamHeaderSize + chunkIdx * 20);
     uint32_t data_offset_bytes = toc[3];
     uint32_t volume_count  = toc[1];
     uint32_t volume_offset = toc[2];
@@ -1600,7 +1611,7 @@ extern "C" __global__ void pack_transcoded_bitstream_uint4_kernel(
     uint32_t my_global_offset = in_global_offsets_bytes[chunkIdx];
 
     // Guarantee the data section starts at a 16-byte-aligned address
-    size_t headerSize = 16;
+    size_t headerSize = compute::kVoxelBitstreamHeaderSize;
     size_t tocSize = chunkCount * 20; // 20 bytes per TOC entry
     size_t dataSectionStart = (headerSize + tocSize + 15) & ~15;
 
@@ -1614,6 +1625,13 @@ extern "C" __global__ void pack_transcoded_bitstream_uint4_kernel(
         // but toc[4] means something else entirely (see voxelCodec.h).
         header[2] = compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_UINT4_TILE);
         header[3] = 0;
+
+        // Dense: the transcoder is handed a contiguous run, so chunk i is slot
+        // i. Written rather than left zero, because zero is a legal occupancy
+        // (an empty container) and a reader cannot tell it from "unset".
+        const uint64_t occupancy = compute::denseVoxelOccupancy(chunkCount);
+        header[4] = (uint32_t)(occupancy & 0xFFFFFFFFull);
+        header[5] = (uint32_t)(occupancy >> 32);
     }
 
     if (tid == 0) {

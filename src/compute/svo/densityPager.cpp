@@ -27,6 +27,7 @@ const char* toString(ResidencyStatus status) {
         case ResidencyStatus::AlreadyResident: return "AlreadyResident";
         case ResidencyStatus::Decoded:         return "Decoded";
         case ResidencyStatus::Cleared:         return "Cleared";
+        case ResidencyStatus::Regenerated:     return "Regenerated";
         case ResidencyStatus::ArenaFull:       return "ArenaFull";
         case ResidencyStatus::Invalid:         return "Invalid";
     }
@@ -123,6 +124,11 @@ void DensityPager::destroy() {
     m_slotPages.clear();
     m_ownedStore.clear();
 
+    // Dropped rather than kept: it is a std::function that almost certainly
+    // captures the systems this pager was serving, and holding it past teardown
+    // keeps them alive -- or, worse, keeps a pointer to one that is not.
+    m_regenerate = nullptr;
+
     m_cuda = nullptr;
     m_svo  = nullptr;
     m_store = nullptr;
@@ -147,7 +153,8 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     const uint32_t macroIdx = macroIndex(cx, cy, cz);
 
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
-    AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+    bool evictedWasDiscarded = false;
+    AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro, &evictedWasDiscarded);
 
     // ======================================================================
     // FORCED RESIDENCY: ENCODE, THEN EVICT. NEVER EVICT INSTEAD OF ENCODING.
@@ -173,7 +180,7 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     // ======================================================================
     if (acquired == AcquireStatus::Full && mode == ResidencyMode::Forced) {
         flushDirtyForSpace(stream);
-        acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+        acquired = m_arena.acquire(macroIdx, slot, evictedMacro, &evictedWasDiscarded);
         if (acquired != AcquireStatus::Full) ++m_stats.forcedEvictions;
     }
 
@@ -191,34 +198,82 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         return ResidencyStatus::AlreadyResident;
     }
 
-    // A victim was displaced. It was clean -- the arena refuses to evict anything
-    // else -- so its bitstream is already in the store and the page it was using
-    // now belongs to the newcomer. Point the table at COMPRESSED rather than
-    // EMPTY: the chunk still HAS density, it is merely elsewhere, and EMPTY would
-    // tell every later pass there was never anything there.
+    // A victim was displaced, and it left in one of exactly two conditions:
+    //
+    //   * CLEAN -- its bitstream is in the store and a later acquire decodes it.
+    //   * DIRTY BUT PURELY PROCEDURAL -- its density has just been thrown away,
+    //     and a later acquire rebuilds it through the regenerator. The arena
+    //     only offers this victim when a regenerator exists (see the tagging in
+    //     markWritten), so there is always something that can put it back.
+    //
+    // Either way the table entry becomes COMPRESSED and not EMPTY. The state
+    // means "real density exists but is not resident", and both cases satisfy
+    // it -- the density is in a bitstream, or it is in the scene the chunk can
+    // be evaluated from. EMPTY would tell every later pass there was never
+    // anything there, so nothing would ever ask for it back.
     if (evictedMacro != UINT32_MAX) {
         int32_t ex = 0, ey = 0, ez = 0;
         macroToCoord(evictedMacro, ex, ey, ez);
         m_svo->markPageCompressed(ex, ey, ez);
         ++m_stats.evictions;
+        if (evictedWasDiscarded) ++m_stats.discards;
     }
 
     // The decoder writes only what it reconstructs -- air is absence, not a
     // write -- so the page must be zero first or it keeps the previous
-    // occupant's density wherever this chunk is empty.
+    // occupant's density wherever this chunk is empty. The regenerator relies on
+    // the same guarantee and its contract says so.
     CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)outPageIndex * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemsetD8Async(page0, 0, SVO_PAGE_VOXELS, stream));
 
     const bool decoded = decodeInto(macroIdx, outPageIndex, stream);
+
+    // NO BITSTREAM IS THE NORMAL CASE NOW, not the exceptional one. Before
+    // source tagging, a chunk with nothing stored had either never been authored
+    // or never been encoded; now it is also every procedural chunk that has been
+    // through an eviction. Rebuilding it here is what makes discarding safe --
+    // and it is done BEFORE the table is published, on the same stream, so
+    // nothing can observe the page between the memset and the fill.
+    bool regenerated = false;
+    if (!decoded && m_regenerate) {
+        regenerated = m_regenerate(cx, cy, cz, outPageIndex, stream);
+        if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
+    }
 
     // Publish the page AFTER the fill is queued, on the same stream, so anything
     // ordered behind this sees a table and a page that agree.
     m_svo->setPageIndexForChunk(cx, cy, cz, outPageIndex);
     m_svo->flushTableToGPU(stream);
 
-    if (decoded) { ++m_stats.decodes; return ResidencyStatus::Decoded; }
+    if (decoded)     { ++m_stats.decodes;       return ResidencyStatus::Decoded; }
+    if (regenerated) { ++m_stats.regenerations; return ResidencyStatus::Regenerated; }
     ++m_stats.clears;
     return ResidencyStatus::Cleared;
+}
+
+// ===========================================================================
+// THE REGENERATOR, AND WHY INSTALLING IT IS ALSO A POLICY CHANGE
+//
+// Discarding procedural density is only correct if something can rebuild it.
+// Those are not two features that happen to go together -- the second is the
+// entire justification for the first, and a build where one shipped without the
+// other would lose terrain rather than lose bytes. So they are one call, and
+// allowsDiscard() is defined as "a regenerator is installed" rather than as a
+// separate flag that could disagree with it.
+//
+// What happens without one is not a failure but a reversion: markWritten()
+// upgrades every Procedural tag to UserEdit, so nothing is ever discardable and
+// the arena behaves exactly as it did before source tagging existed.
+// ===========================================================================
+void DensityPager::setRegenerator(Regenerator regenerator) {
+    const bool was = allowsDiscard();
+    m_regenerate = std::move(regenerator);
+
+    if (was != allowsDiscard()) {
+        LOG_INFO("[DensityPager] Procedural density may now be {} on eviction.",
+                 allowsDiscard() ? "DISCARDED and rebuilt from the scene"
+                                 : "kept (no regenerator; every write counts as user data)");
+    }
 }
 
 bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream) {
@@ -301,8 +356,20 @@ bool DensityPager::unpin(int32_t cx, int32_t cy, int32_t cz) {
     return inGrid(cx, cy, cz) && m_arena.unpin(macroIndex(cx, cy, cz));
 }
 
-void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz) {
-    if (inGrid(cx, cy, cz)) m_arena.markWritten(macroIndex(cx, cy, cz));
+void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz, WriteSource source) {
+    if (!inGrid(cx, cy, cz)) return;
+
+    // A Procedural tag is a PROMISE that the write can be rebuilt, and the only
+    // thing that can keep it is the regenerator. With none installed the promise
+    // is unbacked, so it is not believed -- the write is treated as user data and
+    // the chunk is encoded before it is ever evicted. Silently downgrading the
+    // safety in that situation is how a caller wires the tags first, the
+    // regenerator later, and loses a world in between.
+    if (source == WriteSource::Procedural && !allowsDiscard()) {
+        source = WriteSource::UserEdit;
+    }
+
+    m_arena.markWritten(macroIndex(cx, cy, cz), source);
 }
 
 // ── Encoding ────────────────────────────────────────────────────────────────
@@ -451,6 +518,11 @@ void DensityPager::flushDirtyForSpace(CUstream stream) {
 
     for (const uint32_t macroIdx : resident) {
         if (!m_arena.isDirty(macroIdx)) continue;
+        // Procedural density needs no encode to become evictable -- it is
+        // already discardable, and hasEvictableSlot() above would have said so.
+        // Reaching it here means every candidate is pinned, so encoding this
+        // would buy nothing and cost the pipeline's most expensive stage.
+        if (!m_arena.isEdited(macroIdx)) continue;
         if (m_arena.pinCount(macroIdx) > 0) continue;   // in use; never forced
 
         if (!beginEncodeAsync(macroIdx, stream)) continue;
@@ -493,6 +565,14 @@ void DensityPager::flushAllDirty(CUstream stream) {
     uint32_t failed = 0, skippedPinned = 0;
     for (const uint32_t macroIdx : resident) {
         if (!m_arena.isDirty(macroIdx)) continue;
+
+        // THIS IS WHAT DECIDES THE SIZE OF THE SAVE FILE. flushAllDirty is the
+        // save, and it now writes only what the user actually made: a chunk
+        // holding nothing but the evaluated CSG stack is skipped, because the
+        // scene file already describes it exactly and re-deriving it on load is
+        // cheaper than storing 2.7 KiB per chunk of the world they flew over.
+        if (!m_arena.isEdited(macroIdx)) continue;
+
         if (m_arena.pinCount(macroIdx) > 0) { ++skippedPinned; continue; }
 
         if (!beginEncodeAsync(macroIdx, stream)) { ++failed; continue; }

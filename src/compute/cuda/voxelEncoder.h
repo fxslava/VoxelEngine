@@ -109,11 +109,15 @@ private:
     /// CA, chunk sizing, scan and pack. @p d_geometryMasks restricts the CA to a
     /// voxel set (the shell) when non-null; the volume pointers add a volume
     /// section to each chunk when non-null. All three null is the pure-CA stream.
+    ///
+    /// @p occupancy is written into the container header verbatim. See
+    /// encodeVolumetric() for what it means and why it is the caller's to say.
     void encodeAndPack(CUdeviceptr d_inputDensities,
                        uint32_t chunkCount,
                        CUdeviceptr d_geometryMasks,
                        CUdeviceptr d_volRecords,
-                       CUdeviceptr d_volCounts);
+                       CUdeviceptr d_volCounts,
+                       uint64_t occupancy);
 
 public:
     VoxelEncoder() = default;
@@ -175,9 +179,23 @@ public:
      *        work, invisibly, as a frame-time regression with no failing test.
      *        Omit it and the stream from initialize() is used. Mirrors
      *        VoxelDecoder::decodeBatchAsync.
+     *
+     * @param occupancy Which slots of a 64-chunk macro-block these @p chunkCount
+     *        chunks occupy, one bit per slot in macro order. Written into the
+     *        container header so the container describes itself; see
+     *        voxelCodec.h for why that is the joint between the per-chunk
+     *        encode and the per-packet tiers.
+     *
+     *        ZERO MEANS "DENSE", i.e. the low @p chunkCount bits -- which is
+     *        what every caller encoding a contiguous run wants, and what every
+     *        caller that predates macro-blocks means. A non-zero value must have
+     *        exactly @p chunkCount bits set, or the encode is refused: a
+     *        container whose occupancy disagrees with its own chunk count
+     *        pairs chunks with the wrong destination pages on decode, and that
+     *        is real geometry in the wrong cells rather than a detectable fault.
      */
     bool encodeVolumetric(CUdeviceptr d_inputDensities, uint32_t chunkCount,
-                          CUstream stream = nullptr);
+                          CUstream stream = nullptr, uint64_t occupancy = 0);
 
     /// The stream the last encode was issued on -- what a caller records its
     /// completion event against. Equal to the initialize() stream until an

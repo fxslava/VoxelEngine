@@ -1,5 +1,6 @@
 #include "compute/streaming/packetSpace.h"
 
+#include "compute/cuda/voxelCodec.h"
 #include "compute/svo/svoManager.h"
 
 #include <algorithm>
@@ -18,6 +19,15 @@ namespace compute::streaming {
                   "packet space and the SVO disagree about the macro-chunk size");
     static_assert(kPacketRawBytes == static_cast<uint64_t>(svo::SVO_PAGE_BYTES) * kChunksPerPacket,
                   "a packet must be exactly kChunksPerPacket pages of LOD0 density");
+
+    // And the same pinning for the codec, which restates the packet size for the
+    // same reason: voxelCodec.h is compiled by nvcc and cannot include this
+    // header. The occupancy word in a container header is one bit per packet
+    // slot, so if the two ever disagree a container can describe fewer chunks
+    // than a packet holds -- and the surplus would decode into whatever page
+    // happened to be at the end of the list.
+    static_assert(kChunksPerPacket == compute::kVoxelMaxChunksPerContainer,
+                  "the container's occupancy word and the packet size disagree");
 
     namespace {
 

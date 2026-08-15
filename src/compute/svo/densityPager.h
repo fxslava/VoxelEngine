@@ -79,6 +79,7 @@
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -131,6 +132,10 @@ namespace compute::svo {
         /// canvas. THIS IS NOT AN ERROR: it is what a chunk being authored for
         /// the first time looks like.
         Cleared,
+        /// A slot was taken, no bitstream existed, and the REGENERATOR rebuilt
+        /// the chunk's procedural density into the page. The caller has nothing
+        /// left to do -- unlike Cleared, the page is already correct.
+        Regenerated,
         /// No slot could be taken without breaking the arena's one rule. The
         /// caller should run update() to drain encodes and retry next tick.
         ArenaFull,
@@ -143,10 +148,18 @@ namespace compute::svo {
     struct DensityPagerStats {
         uint64_t decodes = 0;
         uint64_t clears  = 0;
+        uint64_t regenerations = 0;  ///< chunks rebuilt from the scene instead of decoded
         uint64_t encodes = 0;
         uint64_t encodeFailures = 0;
         uint64_t evictions = 0;      ///< chunks flipped to SVO_PAGE_COMPRESSED
         uint64_t arenaFull = 0;
+
+        /// Evictions that threw the density away because it was purely
+        /// procedural -- no encode, no bitstream, no save-file bytes. Together
+        /// with `encodes` this is the whole claim of the source tagging: the two
+        /// numbers should differ by orders of magnitude in a session where the
+        /// user flew a long way and sculpted a little.
+        uint64_t discards = 0;
 
         /// Acquires that only succeeded because a dirty slot was encoded
         /// synchronously first. Each one is a stall on the edit path, and a
@@ -169,6 +182,47 @@ namespace compute::svo {
         void destroy();
 
         bool isReady() const { return m_cuda != nullptr; }
+
+        /**
+         * @brief Rebuilds a chunk's PROCEDURAL density into a page, on a stream.
+         *
+         * Called when a chunk is made resident and has no stored bitstream --
+         * which, once source tagging is on, is the normal case rather than the
+         * exceptional one: procedural chunks are discarded on eviction precisely
+         * because this can put them back.
+         *
+         * The page has already been zeroed when this is called, and the call
+         * must issue its work on the given stream and not synchronise. Return
+         * false if the chunk cannot be rebuilt (outside the authored region,
+         * say); the page is then simply left empty, which is what the pager did
+         * for every un-stored chunk before this existed.
+         *
+         * @param cx,cy,cz  chunk coordinates.
+         * @param pageIndex the page to fill, already zeroed.
+         */
+        using Regenerator = std::function<bool(int32_t cx, int32_t cy, int32_t cz,
+                                               uint32_t pageIndex, CUstream stream)>;
+
+        /**
+         * @brief Installs the procedural rebuild path, and with it permission to
+         *        discard procedural density.
+         *
+         * ⚠️ THE TWO ARE ONE DECISION AND ARE DELIBERATELY ONE CALL. Discarding
+         * an unencoded chunk is only safe because something can put it back; with
+         * no regenerator, a discarded chunk returns as air and the world grows a
+         * hole where the terrain used to be. So `allowsDiscard()` is false until
+         * this is set, and until then the arena is told to treat every write as
+         * irreproducible -- the behaviour this class shipped with.
+         *
+         * Passing nullptr turns discarding back off.
+         */
+        void setRegenerator(Regenerator regenerator);
+
+        /// True when procedural density may be thrown away rather than encoded.
+        /// Equivalent to "a regenerator is installed", and named for the
+        /// consequence rather than the mechanism because that is what every
+        /// caller actually wants to know.
+        bool allowsDiscard() const { return static_cast<bool>(m_regenerate); }
 
         /**
          * @brief Makes a chunk's density readable by kernels.
@@ -212,7 +266,17 @@ namespace compute::svo {
         /// Records that a kernel wrote this chunk, making it dirty. MUST be
         /// called after any density write, or the write is invisible to the
         /// encode policy and will be dropped on eviction.
-        void markWritten(int32_t cx, int32_t cy, int32_t cz);
+        ///
+        /// @param source whether the write can be rebuilt from the scene. The
+        ///        default assumes it cannot, because that assumption costs bytes
+        ///        and the other one costs data -- see densityArena.h. A caller
+        ///        stamping the CSG stack should pass Procedural by name.
+        ///
+        /// A Procedural write is only honoured as such when a regenerator is
+        /// installed. Without one there is nothing that could rebuild the chunk,
+        /// so the tag is quietly upgraded to UserEdit rather than believed.
+        void markWritten(int32_t cx, int32_t cy, int32_t cz,
+                         WriteSource source = WriteSource::UserEdit);
 
         /**
          * @brief One tick: poll the encode in flight, advance the debounce, and
@@ -301,6 +365,10 @@ namespace compute::svo {
 
         /// Decodes @p macroIdx's stored bitstream into @p pageIndex.
         bool decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
+
+        /// Optional. See setRegenerator() -- and note that its presence is also
+        /// what permits discarding, which is why nothing else reads it directly.
+        Regenerator m_regenerate;
 
         /// Rebuilds LOD1/LOD2 for a freshly decoded page. Called by decodeInto
         /// on the same stream, so a decoded chunk is never handed out coarse-

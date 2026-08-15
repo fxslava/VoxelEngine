@@ -40,6 +40,10 @@ namespace compute::svo {
         return m_cache != nullptr && m_cache->shellPoolInstances() > 0;
     }
 
+    bool VoxelBakePipeline::meshEnabled() const {
+        return m_cache != nullptr && m_cache->poolVertices() > 0;
+    }
+
     bool VoxelBakePipeline::initialize(CudaManager* cuda, SvoManager* svo, render::VoxelMeshCache* cache,
                                        const VoxelBakeConfig& config) {
         if (!cuda || !svo || !cache) return false;
@@ -53,7 +57,15 @@ namespace compute::svo {
         m_gridY = svo->getGridY();
         m_gridZ = svo->getGridZ();
 
-        if (!m_mesher.initialize(cuda, m_config.maxCellsPerChunk)) {
+        if (!meshEnabled() && !cubesEnabled()) {
+            LOG_ERROR("[VoxelBake] The cache has neither pool; there is nothing to bake into.");
+            return false;
+        }
+
+        // Only when there is somewhere to put the triangles. MeshBuilder's
+        // scratch is sized by maxCellsPerChunk and its warm-up compiles three
+        // kernels, both of which are pure cost in a Cubes-only session.
+        if (meshEnabled() && !m_mesher.initialize(cuda, m_config.maxCellsPerChunk)) {
             LOG_ERROR("[VoxelBake] MeshBuilder init failed");
             return false;
         }
@@ -71,14 +83,22 @@ namespace compute::svo {
         const uint32_t pairs = m_config.maxChunksPerJob * SVO_MAX_LODS;
         m_slots.resize(std::max(1u, m_config.maxJobsInFlight));
         for (JobSlot& slot : m_slots) {
-            CUDA_CHECK(cuMemAlloc(&slot.dRequests, (size_t)pairs * sizeof(McChunkRequest)));
-            CUDA_CHECK(cuMemAlloc(&slot.dCells,    (size_t)pairs * sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dVertices, (size_t)pairs * sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dCellArgs, (size_t)pairs * kCellArgsWords * sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dCellList, (size_t)m_config.maxCellsPerChunk * sizeof(uint64_t)));
             CUDA_CHECK(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING));
-            slot.hostCells.resize(pairs);
-            slot.hostVertices.resize(pairs);
+
+            // The Marching Cubes scratch, and only when there is a vertex pool.
+            // The whole group is allocated or none of it is, which is what lets
+            // every launch below test meshEnabled() once instead of testing a
+            // pointer each: a half-allocated slot would pass those tests and
+            // fault inside the driver.
+            if (meshEnabled()) {
+                CUDA_CHECK(cuMemAlloc(&slot.dRequests, (size_t)pairs * sizeof(McChunkRequest)));
+                CUDA_CHECK(cuMemAlloc(&slot.dCells,    (size_t)pairs * sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dVertices, (size_t)pairs * sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dCellArgs, (size_t)pairs * kCellArgsWords * sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dCellList, (size_t)m_config.maxCellsPerChunk * sizeof(uint64_t)));
+                slot.hostCells.resize(pairs);
+                slot.hostVertices.resize(pairs);
+            }
 
             if (cubesEnabled()) {
                 const size_t marks = (size_t)m_config.maxChunksPerJob * shellColumnsAllLods();
@@ -103,12 +123,15 @@ namespace compute::svo {
             }
         }
 
-        m_cuda->warmupCache({
-            "shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
-            "shaders/render.ptx|extract_mc_cells_lod_kernel",
-            "shaders/mc.ptx|mc_shell_count_kernel",
-            "shaders/mc.ptx|mc_shell_generate_kernel"
-        });
+        if (meshEnabled()) {
+            m_cuda->warmupCache({
+                "shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
+                "shaders/render.ptx|extract_mc_cells_lod_kernel",
+                "shaders/mc.ptx|mc_shell_count_kernel",
+                "shaders/mc.ptx|mc_shell_generate_kernel"
+            });
+            LOG_INFO("[VoxelBake] Meshes are cached: {} vertices of pool", m_cache->poolVertices());
+        }
 
         if (cubesEnabled()) {
             m_cuda->warmupCache({
@@ -116,7 +139,7 @@ namespace compute::svo {
                 "shaders/render.ptx|count_shell_voxels_kernel",
                 "shaders/render.ptx|pack_shell_voxels_kernel"
             });
-            LOG_INFO("[VoxelBake] Cubes are cached too: {} instances of shell pool",
+            LOG_INFO("[VoxelBake] Cubes are cached: {} instances of shell pool",
                      m_cache->shellPoolInstances());
         }
 
@@ -316,37 +339,44 @@ namespace compute::svo {
         const uint32_t chunkCount = static_cast<uint32_t>(job.chunks.size());
         if (chunkCount == 0) return false;
 
-        // requests[lod * chunkCount + i]. The estimate kernel takes lodDim as a
-        // launch parameter and ignores McChunkRequest::lod, so the list has to be
-        // grouped by LOD rather than tagged per entry.
-        std::vector<McChunkRequest> requests(chunkCount * SVO_MAX_LODS);
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            for (uint32_t i = 0; i < chunkCount; ++i) {
-                const JobChunk& chunk = job.chunks[i];
-                requests[lod * chunkCount + i] = {
-                    static_cast<uint16_t>(chunk.cx), static_cast<uint16_t>(chunk.cy),
-                    static_cast<uint16_t>(chunk.cz), static_cast<uint16_t>(lod)
-                };
+        const size_t entries = (size_t)chunkCount * SVO_MAX_LODS;
+
+        // The whole Marching Cubes measurement, skipped when the cache has no
+        // vertex pool to put the result in. Note that this leaves the stage
+        // itself in place: the Cubes measure below still has to run, and the
+        // event still has to be recorded, or the job never advances.
+        if (meshEnabled()) {
+            // requests[lod * chunkCount + i]. The estimate kernel takes lodDim as a
+            // launch parameter and ignores McChunkRequest::lod, so the list has to be
+            // grouped by LOD rather than tagged per entry.
+            std::vector<McChunkRequest> requests(entries);
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                for (uint32_t i = 0; i < chunkCount; ++i) {
+                    const JobChunk& chunk = job.chunks[i];
+                    requests[lod * chunkCount + i] = {
+                        static_cast<uint16_t>(chunk.cx), static_cast<uint16_t>(chunk.cy),
+                        static_cast<uint16_t>(chunk.cz), static_cast<uint16_t>(lod)
+                    };
+                }
             }
-        }
 
-        const size_t entries = requests.size();
-        CUDA_CHECK(cuMemcpyHtoDAsync(slot.dRequests, requests.data(), entries * sizeof(McChunkRequest), m_stream));
-        CUDA_CHECK(cuMemsetD32Async(slot.dCells,    0, entries, m_stream));
-        CUDA_CHECK(cuMemsetD32Async(slot.dVertices, 0, entries, m_stream));
+            CUDA_CHECK(cuMemcpyHtoDAsync(slot.dRequests, requests.data(), entries * sizeof(McChunkRequest), m_stream));
+            CUDA_CHECK(cuMemsetD32Async(slot.dCells,    0, entries, m_stream));
+            CUDA_CHECK(cuMemsetD32Async(slot.dVertices, 0, entries, m_stream));
 
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                if ((m_config.lodMask & (1u << lod)) == 0) continue;
 
-            const uint32_t lodDim = SVO_LOD_DIM[lod];
-            const uint32_t block  = (lodDim < 16) ? lodDim : 16;
+                const uint32_t lodDim = SVO_LOD_DIM[lod];
+                const uint32_t block  = (lodDim < 16) ? lodDim : 16;
 
-            m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
-                chunkCount, 1, 1,  block, block, 1,  m_stream,
-                slot.dRequests, lod * chunkCount, chunkCount,
-                m_svo->getPageTable(), m_svo->getVoxelPool(lod),
-                m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim),
-                slot.dCells, slot.dVertices);
+                m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
+                    chunkCount, 1, 1,  block, block, 1,  m_stream,
+                    slot.dRequests, lod * chunkCount, chunkCount,
+                    m_svo->getPageTable(), m_svo->getVoxelPool(lod),
+                    m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim),
+                    slot.dCells, slot.dVertices);
+            }
         }
 
         // The Cubes measurement rides along in the same stage and the same
@@ -354,8 +384,10 @@ namespace compute::svo {
         // this is the only point where that is guaranteed for the whole job.
         dispatchShellCount(job);
 
-        CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostCells.data(),    slot.dCells,    entries * sizeof(uint32_t), m_stream));
-        CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostVertices.data(), slot.dVertices, entries * sizeof(uint32_t), m_stream));
+        if (meshEnabled()) {
+            CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostCells.data(),    slot.dCells,    entries * sizeof(uint32_t), m_stream));
+            CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostVertices.data(), slot.dVertices, entries * sizeof(uint32_t), m_stream));
+        }
         if (cubesEnabled()) {
             CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostShellCounts.data(), slot.dShellCounts,
                                          entries * sizeof(uint32_t), m_stream));
@@ -449,11 +481,15 @@ namespace compute::svo {
         const uint32_t chunkCount = static_cast<uint32_t>(job.chunks.size());
 
         // --- Read the measurement back into the job ---------------------------
+        // Whichever halves ran. The counts of a representation that has no pool
+        // stay zero, and every loop below is already written to skip a zero.
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             for (uint32_t i = 0; i < chunkCount; ++i) {
                 const size_t at = (size_t)lod * chunkCount + i;
-                job.chunks[i].cells[lod]    = std::min(slot.hostCells[at], m_config.maxCellsPerChunk);
-                job.chunks[i].vertices[lod] = slot.hostVertices[at];
+                if (meshEnabled()) {
+                    job.chunks[i].cells[lod]    = std::min(slot.hostCells[at], m_config.maxCellsPerChunk);
+                    job.chunks[i].vertices[lod] = slot.hostVertices[at];
+                }
                 if (cubesEnabled()) job.chunks[i].shellInstances[lod] = slot.hostShellCounts[at];
             }
         }
@@ -644,7 +680,13 @@ namespace compute::svo {
                           job.id, (int)ready, name ? name : "?", (int)job.stage, job.slot,
                           (void*)job.evtStage, (void*)m_slots[job.slot].event);
                 for (JobChunk& chunk : job.chunks) {
-                    for (auto& block : chunk.block) m_cache->discard(block);
+                    for (auto& block : chunk.block)      m_cache->discard(block);
+                    // The shell blocks too. They were missing here, which meant
+                    // a dropped job leaked its Cubes allocations for the life of
+                    // the session -- invisible while the shell pool was 32 MiB
+                    // of slack, and not invisible now that it can be the only
+                    // pool there is.
+                    for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
                     releaseResidency(chunk);   // a dropped job must not strand slots
                 }
                 releaseSlot(job.slot);

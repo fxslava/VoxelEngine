@@ -161,6 +161,22 @@ namespace editor {
         ctx    = context;
         assets = assetManager;
 
+        // BEFORE CUDA, because a missing file is the normal case and reading it
+        // cannot fail in a way that matters -- load() leaves the defaults in
+        // place and says so. Doing it here rather than in initializeRenderer()
+        // means the value exists before anything sizes a pool from it.
+        if (engineConfig.load(core::EngineConfig::defaultPath())) {
+            LOG_INFO("[Editor] Engine config loaded: cache {} MB mesh / {} MB cubes, smooth pool {} MB.",
+                     engineConfig.voxelMemory.meshPoolMB, engineConfig.voxelMemory.cubesPoolMB,
+                     engineConfig.voxelMemory.smoothPoolMB);
+        } else {
+            LOG_INFO("[Editor] No engine config at '{}'; using defaults (cache {} MB mesh / {} MB cubes, "
+                     "smooth pool {} MB). One is written the first time the budget is applied.",
+                     core::EngineConfig::defaultPath(),
+                     engineConfig.voxelMemory.meshPoolMB, engineConfig.voxelMemory.cubesPoolMB,
+                     engineConfig.voxelMemory.smoothPoolMB);
+        }
+
         if (!cuda.initialize()) {
             LOG_WARN("[Editor] CUDA is unavailable - the editor runs without the voxel world. "
                      "Meshes, materials and physics are unaffected.");
@@ -208,6 +224,45 @@ namespace editor {
                 compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer();
                 return renderer ? renderer->geometryCacheMetrics() : core::GeometryCacheMetrics{};
             };
+            ctx->queryGeometryCacheBlocks = [this](std::vector<core::GeometryCacheBlock>& out) {
+                compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer();
+                if (renderer) renderer->geometryCacheBlocks(out);
+                else          out.clear();
+            };
+            // --- The cache's pool sizes ------------------------------------
+            //
+            // The query answers from the RENDERER rather than from
+            // engineConfig, so the panel shows what the pools are actually
+            // running on. The two differ for exactly the frame between an apply
+            // and the rebuild that services it, and that frame is precisely when
+            // a panel reporting the config file would be lying.
+            ctx->queryVoxelMemoryBudget = [this]() -> core::VoxelMemoryBudget {
+                compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer();
+                return renderer ? renderer->voxelMemoryBudget() : engineConfig.voxelMemory;
+            };
+            ctx->queryVoxelMemoryRebuildPending = [this]() -> bool {
+                compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer();
+                return renderer && renderer->voxelMemoryRebuildPending();
+            };
+            ctx->cmdApplyVoxelMemoryBudget = [this](const core::VoxelMemoryBudget& budget) {
+                engineConfig.voxelMemory = budget;
+                engineConfig.clamp();
+
+                // The renderer first: it is the thing the user is waiting on,
+                // and it clamps to the same bounds. Persisting is a side effect
+                // of applying, deliberately -- an Apply that took effect but did
+                // not survive the restart is the bug this whole path exists to
+                // fix, so there is no separate Save to forget to press.
+                if (compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer()) {
+                    renderer->setVoxelMemoryBudget(engineConfig.voxelMemory);
+                }
+                if (!engineConfig.save(core::EngineConfig::defaultPath())) {
+                    LOG_WARN("[Editor] Could not write '{}'; the new cache budget applies to this "
+                             "session but will not survive a restart.",
+                             core::EngineConfig::defaultPath());
+                }
+            };
+
             ctx->cmdSetCachedGeometry = [](bool on) {
                 // Straight at the registry: the variable is the single source of
                 // truth and VoxelRenderManager reads it live. Routing this
@@ -244,7 +299,20 @@ namespace editor {
         // change and those happen long after boot -- see ensureGlobalCanvas().
         targets = rtManager;
 
-        if (!simEngine.initializeSvoRenderer(device, rtManager)) {
+        // The pool sizes and the render mode go in HERE rather than being pushed
+        // afterwards: together they decide which geometry-cache pool is
+        // allocated and how big it is, and setting them later means allocating
+        // the default pool and freeing it again a frame later.
+        //
+        // The four numbers before them are initializeSvoRenderer's own defaults,
+        // spelled out because a positional argument list cannot skip them.
+        if (!simEngine.initializeSvoRenderer(device, rtManager,
+                                             /*maxTiles*/ 256 * 256,
+                                             /*maxShellVoxels*/ 300000,
+                                             /*maxMcCells*/ 256 * 256,
+                                             /*maxTotalSmoothVertices*/ 0,
+                                             engineConfig.voxelMemory,
+                                             settings.renderMode)) {
             LOG_ERROR("[Editor] The voxel renderer's DX12 half failed to initialise; "
                       "editing still works but the viewport will not show the voxels.");
             return false;

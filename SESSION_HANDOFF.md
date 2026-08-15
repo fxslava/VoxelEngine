@@ -1,13 +1,17 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 11
-**Branch:** `develop` · **Last commit:** `35769a7` (shift 11)
-**Build:** clean, zero `/W4` warnings · **Tests:** 24/24 ctest entries pass
-**Uncommitted:** this file only.
+**Last updated:** 2026-08-15, end of shift 12
+**Branch:** `develop` · **Last commit:** `d6b6eee` (shift 11's handoff)
+**Build:** clean, zero `/W4` warnings · **Tests:** 27/27 ctest entries pass
+**Uncommitted:** shifts 12's work (see §0.2), plus the shift-11 tree it was built on.
 
 **The Cubes refactor is built and drawing. The VRAM is NOT yet reclaimed, and §4a says
 exactly what still stands between here and it — one of the two remaining items is a
 data-loss hazard, not a tidiness item.**
+
+**Shift 12 read §4a's premise and found it half wrong in a way that matters: the geometry
+cache is not what a SmoothMesh scene is drawn from. See §0.2 — it is the single most
+useful thing in this document for the next person.**
 
 ---
 
@@ -45,6 +49,144 @@ spilling. Anything built on top of it must preserve that. The recovery path in d
 §3.4 ("a missing or stale bitstream is never fatal") **is now false for brush-authored
 density** and should be read as applying only to CSG-derived chunks.
 
+### 0.2 ⚠️ THREE POOLS, AND ONLY ONE OF THEM DECIDES WHAT APPEARS ON SCREEN
+
+Shift 12 was asked to fix "large spheres fail to render because the cache is too small".
+The cache was indeed too small and fixed in the source — and it is **not what a SmoothMesh
+scene draws from**. Three different pools were being confused with one another, including
+by this document:
+
+| Pool | Sized by | What it is | Drawn from? |
+|---|---|---|---|
+| `VoxelMeshCache` mesh pool | `voxelMemory.meshPoolMB` | baked MC vertices, kept between frames | **No — nothing reads it yet** |
+| `VoxelMeshCache` shell pool | `voxelMemory.cubesPoolMB` | baked Cubes instances | Yes, in Cubes mode |
+| Smooth pool (`m_dxSmoothVertexPool`) | `voxelMemory.smoothPoolMB` | re-meshed **every frame** by `extractSmoothMesh()` | **Yes — this is the SmoothMesh picture** |
+
+**The cached MESH is baked and never drawn.** `buildDrawLists()` fills `m_drawLists` every
+frame and nothing consumes them; `IndirectVoxelPass` reads the shell commands only, and the
+smooth path issues a direct `DrawIndexedInstanced` out of the per-frame pool. So in Mesh
+mode the cache currently costs VRAM and contributes nothing to the image. That is step 3 of
+§4's plan (the draw rewire) still outstanding for the mesh half — the Cubes half of it
+landed in shift 7–9.
+
+Which means the user's symptom was the **smooth pool**: it was fixed at `maxMcCells * 15`
+= 983,040 vertices ≈ 60 MiB, a figure chosen when that budget was reserved *per LOD* and
+never revisited after the pool became shared. Past it `VramBudgetManager` coarsens and then
+culls chunks, so a large sphere loses its far chunks and looks **partly meshed rather than
+broken** — there is nothing on screen that points at a budget.
+
+All three are now settings (§0.3). The default smooth pool is 256 MB, a 4.3× raise.
+
+### 0.3 Completed in shift 12 — exclusive caching, live budgets, the profiler
+
+**1. ONE REPRESENTATION IS CACHED, NEVER BOTH.** `VoxelMeshCache::initialize()` now accepts
+zero for *either* pool (both zero is refused). `VoxelRenderManager::cachePoolSizes()` is the
+single place that decides, and it reads `m_renderMode`: Mesh mode allocates vertices only,
+Cubes mode instances only. `VoxelBakePipeline` grew `meshEnabled()` mirroring
+`cubesEnabled()`, and MeshBuilder, the per-slot MC scratch, the estimate launches, the
+readback and the meshing dispatch all hang off it.
+
+> **`SmoothMesh` is now the default render mode**, in `GlobalVoxelSettings`,
+> `toVoxelRenderMode()` and `VoxelRenderManager`. Cubes is the diagnostic view.
+
+**2. THE BUDGETS PERSIST AND APPLY LIVE.** New `core::EngineConfig` (`engineConfig.json`,
+written beside `imgui.ini` in the content root) holding `core::VoxelMemoryBudget`:
+`meshPoolMB` / `cubesPoolMB` / `smoothPoolMB`. The Geometry Cache panel edits a draft and
+"Apply and save" writes the file *and* schedules the reallocation — there is no separate
+Save to forget. Resize is by **re-allocation with no migration**, which is the developer's
+decision from §4 carried out literally: destroy the pool, build a new one, let the bake
+re-fill it.
+
+**Rebuilds are DEFERRED to the top of `updateGeometryCache()`** and nowhere else. They free
+DX12 buffers CUDA has imported and a recorded command list may still name; that function is
+the one point in the frame with a fence pair in hand. `setRenderMode()` therefore only sets
+a flag — it is called from inside the sim tick.
+
+The cache and the smooth pool carry **separate pending flags**, because raising the smooth
+budget must not drop every cached chunk (several visible seconds of re-baking for an
+unrelated setting).
+
+**3. THE WIZTREE PROFILER.** Squarified treemap in the Geometry Cache panel, area = a
+block's reserved VRAM, with the solid band showing what the bake asked for so the
+size-class round-up is visible to scale. Grouped two-level by chunk, four colour modes,
+freeze, per-block tooltip (chunk coords, LOD, representation, bytes, state, generation).
+`src/editor/treemapLayout.{h,cpp}` is deliberately ImGui-free so the test binary can compile
+it — `TreemapLayout` asserts area proportionality, non-overlap, containment, and aspect
+ratio against a slice-and-dice reference.
+
+> **⚠️ Colour is NOT procedural-layer attribution, and cannot be yet.** Nothing between a
+> layer and a cached block records which layer contributed it: `ProceduralLayerComponent`
+> composites into the terrain canvas, the canvas becomes density, and a chunk's density is
+> the composite of the whole stack — for most chunks the honest answer is "several". The one
+> available signal (which layers' `BakeRect`s cover the column) answers a different question
+> and a map presenting it as attribution would be confidently wrong. Real attribution needs
+> a layer id carried through the bake.
+
+#### Two bugs found by building it, both of which would have eaten the win
+
+1. **`getPersistentBuffer()` matched on the NAME and ignored the description.** Requesting a
+   resized pool under an existing name returned the *old* buffer, which the caller then
+   imports into CUDA for the number of bytes it asked for — a mapping past the end of the
+   allocation, corrupting whatever D3D12 put next. Fixed to retire and rebuild on a desc
+   mismatch, mirroring `getPersistentTarget()`. `PersistentBufferTest` covers both
+   directions.
+2. **A persistent buffer is never released, so "stop asking for it" is a leak.** Switching
+   Mesh→Cubes simply stops looking up `VoxelMeshCachePool`, leaving 512 MiB allocated under
+   a name nobody queries again — invisible from inside the cache, whose every counter reads
+   zero. New `releasePersistentBuffer(name)`; `VoxelMeshCache::destroy()` calls it (CUDA
+   import first, then the buffer). `CacheRebuildTest.SwitchingRepresentationsReleasesTheOtherPool`
+   is the guard.
+
+Also fixed in passing: a dropped bake job discarded its mesh blocks but not its **shell**
+blocks — a per-session leak that was invisible while the shell pool was 32 MiB of slack.
+
+#### New tests (3 ctest entries, +12 cases)
+
+```
+EngineConfig     device-free   missing/malformed file, partial keys, clamp on load AND save
+ExclusiveCache   GPU           MeshOnly/CubesOnly bake correctly; cubes match the per-frame
+                               oracle with no vertex pool; pool handoff and resize; both-zero refused
+ViewportResize   D3D12         + PersistentBufferTest (the two bugs above)
+```
+
+#### ⚠️ What shift 12 did NOT verify
+
+**The live rebuild has never been driven through the UI.** Startup is verified end to end
+against a real editor run (config file → 320 MB cache / 512 MB smooth pool in the log, no
+Cubes pool in Mesh mode). The *rebuild* path is covered only at the resource level by
+`CacheRebuildTest`; nothing has pressed "Apply and save" in a running editor, and nothing
+has switched render mode with the cache up. Both go through the same two functions, so the
+risk is concentrated: **do that first next shift.** Expect a visible re-bake, and note that
+`VoxelBakePipeline::destroy()` drains its stream — the rebuild costs one synchronous stall.
+
+#### Files touched this shift
+
+```
+src/core/engineConfig.{h,cpp}            NEW — the persisted budget, device-free
+src/compute/svo/voxelMeshCache.{h,cpp}   either pool optional; pools handed back on destroy
+src/compute/svo/voxelBakePipeline.{h,cpp} meshEnabled(); shell blocks freed on the drop path
+src/compute/svo/voxelRenderManager.{h,cpp} bringUp/tearDown/rebuild x2, budget, exclusivity
+src/rhi/memory/renderTargetManager.{h,cpp} desc-aware persistent buffers; releasePersistentBuffer
+src/compute/simulationEngine.{h,cpp}     budget + initial render mode threaded through
+src/core/engineContext.h                 GeometryCacheBlock, budget query/apply hooks
+src/scene/sceneComponents.h              SmoothMesh is the default render mode
+src/editor/treemapLayout.{h,cpp}         NEW — squarified layout, ImGui-free
+src/editor/editorUI.{h,cpp}              budget controls + the treemap
+src/editor/editorVoxelWorld.{h,cpp}      config load/save, the hooks, startup sizing
+tests/suites/test_engine_config.cpp      NEW
+tests/suites/test_treemap_layout.cpp     NEW
+tests/suites/test_mesh_cache.cpp         exclusivity + rebuild fixtures
+tests/suites/test_viewport_resize.cpp    PersistentBufferTest
+CMakeLists.txt, cmake/ProjectSources.cmake  registrations, 3 new ctest entries
+build_release.bat, run_tests.bat         NEW — the vcvars wrappers §5 describes
+```
+
+**Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
+
+```
+feat(voxel): cache one representation, size the pools from a config, map them
+```
+
 ---
 
 ## 1. Status
@@ -55,8 +197,8 @@ density** and should be read as applying only to CSG-derived chunks.
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
-| 5 | "WizTree-style" geometry cache profiler | Not started |
-| 6 | Per-LOD geometry cache configuration | Not started |
+| 5 | "WizTree-style" geometry cache profiler | **Done** (shift 12). Layer attribution deliberately not attempted — §0.3 |
+| 6 | Per-LOD geometry cache configuration | **Per-REPRESENTATION done** (shift 12): live, persisted, resize-by-reallocate. Per-LOD budgets still not started |
 
 **Scope reality, so the next shift plans against it rather than discovering it:** Phase 1
 is steps 4 + 5b of the paging design. Shifts 2 and 3 completed everything that can be

@@ -9,41 +9,46 @@ namespace compute::render {
 
     bool VoxelMeshCache::initialize(CudaManager* cuda, renderer::renderTargetManager* rtManager, uint32_t poolVertices,
                                     uint32_t poolShellInstances) {
-        if (!cuda || !rtManager || poolVertices == 0) return false;
+        // EITHER pool may be zero, but not both -- a cache with no memory at all
+        // is a caller mistake rather than a configuration. Which one is zero is
+        // how the render mode is expressed here: see the header's XOR note.
+        if (!cuda || !rtManager || (poolVertices == 0 && poolShellInstances == 0)) return false;
 
-        m_cuda = cuda;
-        m_poolVertices = poolVertices;
+        m_cuda      = cuda;
+        m_rtManager = rtManager;   // held so destroy() can hand the pools back
 
-        renderer::bufferDesc desc = renderer::bufferDesc::structured(poolVertices, kVertexStride, true, true);
-        m_dxPool = rtManager->getPersistentBuffer(desc, "VoxelMeshCachePool");
-        if (!m_dxPool) {
-            LOG_ERROR("[VoxelMeshCache] Could not create the {} MiB vertex pool",
-                      (static_cast<size_t>(poolVertices) * kVertexStride) / (1024 * 1024));
-            return false;
+        if (poolVertices > 0) {
+            m_poolVertices = poolVertices;
+
+            renderer::bufferDesc desc = renderer::bufferDesc::structured(poolVertices, kVertexStride, true, true);
+            m_dxPool = rtManager->getPersistentBuffer(desc, kPoolName);
+            if (!m_dxPool) {
+                LOG_ERROR("[VoxelMeshCache] Could not create the {} MiB vertex pool",
+                          (static_cast<size_t>(poolVertices) * kVertexStride) / (1024 * 1024));
+                return false;
+            }
+
+            m_dPool = m_cuda->importDx12Buffer(m_dxPool->getSharedHandle(),
+                                               static_cast<size_t>(poolVertices) * kVertexStride, &m_extMem);
+            if (!m_dPool) {
+                LOG_ERROR("[VoxelMeshCache] CUDA could not import the vertex pool");
+                return false;
+            }
+
+            m_allocator.initialize(poolVertices);
+
+            LOG_INFO("[VoxelMeshCache] {} vertices ({:.1f} MiB), {} size classes, no index buffer",
+                     poolVertices,
+                     (static_cast<double>(poolVertices) * kVertexStride) / (1024.0 * 1024.0),
+                     memory::MeshBlockAllocator::kClassCount);
         }
 
-        m_dPool = m_cuda->importDx12Buffer(m_dxPool->getSharedHandle(),
-                                           static_cast<size_t>(poolVertices) * kVertexStride, &m_extMem);
-        if (!m_dPool) {
-            LOG_ERROR("[VoxelMeshCache] CUDA could not import the vertex pool");
-            return false;
-        }
-
-        m_allocator.initialize(poolVertices);
-
-        LOG_INFO("[VoxelMeshCache] {} vertices ({:.1f} MiB), {} size classes, no index buffer",
-                 poolVertices,
-                 (static_cast<double>(poolVertices) * kVertexStride) / (1024.0 * 1024.0),
-                 memory::MeshBlockAllocator::kClassCount);
-
-        // The Cubes pool is optional and separate. Separate because the
-        // allocator's unit is an ELEMENT, and one allocator cannot serve two
-        // element sizes -- its offsets would mean vertices to one caller and
-        // instances to the other. Optional because every mesh-only caller
-        // (and every existing test) should keep costing exactly what it did.
+        // The Cubes pool is separate. Separate because the allocator's unit is
+        // an ELEMENT, and one allocator cannot serve two element sizes -- its
+        // offsets would mean vertices to one caller and instances to the other.
         if (poolShellInstances > 0) {
             renderer::bufferDesc shellDesc = renderer::bufferDesc::structured(poolShellInstances, kShellStride, true, true);
-            m_dxShellPool = rtManager->getPersistentBuffer(shellDesc, "VoxelShellCachePool");
+            m_dxShellPool = rtManager->getPersistentBuffer(shellDesc, kShellPoolName);
             if (!m_dxShellPool) {
                 LOG_ERROR("[VoxelMeshCache] Could not create the {} MiB Cubes pool",
                           (static_cast<size_t>(poolShellInstances) * kShellStride) / (1024 * 1024));
@@ -75,21 +80,35 @@ namespace compute::render {
         for (auto& list : m_drawLists) list.clear();
         for (auto& list : m_shellDrawLists) list.clear();
 
+        // THE CUDA IMPORT FIRST, THEN THE BUFFER. The reverse order hands the
+        // resource back to a pool that may destroy it while a CUexternalMemory
+        // still maps it.
+        //
+        // And the buffer really is handed back, rather than merely forgotten.
+        // This class is destroyed and re-created whenever the render mode or the
+        // pool budget changes, and the pool it is NOT re-creating would
+        // otherwise stay allocated under its name for the life of the process --
+        // which is precisely the VRAM this whole exclusivity change exists to
+        // reclaim.
         if (m_extMem) { cuDestroyExternalMemory(m_extMem); m_extMem = nullptr; }
+        if (m_dxPool && m_rtManager) m_rtManager->releasePersistentBuffer(kPoolName);
         m_dPool = 0;
-        m_dxPool = nullptr; // owned by renderTargetManager
+        m_dxPool = nullptr;
         m_poolVertices = 0;
         m_allocator.initialize(0);
 
         if (m_shellExtMem) { cuDestroyExternalMemory(m_shellExtMem); m_shellExtMem = nullptr; }
+        if (m_dxShellPool && m_rtManager) m_rtManager->releasePersistentBuffer(kShellPoolName);
         m_dShellPool = 0;
-        m_dxShellPool = nullptr; // owned by renderTargetManager
+        m_dxShellPool = nullptr;
         m_shellPoolInstances = 0;
         m_shellAllocator.initialize(0);
+
+        m_rtManager = nullptr;
     }
 
     memory::MeshBlockAlloc VoxelMeshCache::acquire(uint32_t vertexCount) {
-        if (vertexCount == 0) return {};
+        if (vertexCount == 0 || m_poolVertices == 0) return {};
         return m_allocator.allocate(vertexCount);
     }
 

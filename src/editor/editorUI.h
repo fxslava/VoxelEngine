@@ -1,15 +1,18 @@
 #pragma once
+#include "core/engineContext.h"   // GeometryCacheBlock: the treemap's snapshot buffer
 #include "core/renderContracts.h"
 #include "scene/sceneComponents.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/assetBrowser.h"
 #include "editor/panels/sceneHierarchy.h"
 #include "editor/panels/viewportPanel.h"
+#include "editor/treemapLayout.h"
 
 #include <DirectXMath.h>
 #include <cstdint>
 #include <imgui.h>
 #include <string>
+#include <vector>
 
 namespace core { struct EngineContext; class AssetManager; class MaterialLibrary; }
 
@@ -139,6 +142,18 @@ namespace editor {
         void drawStreamingMetrics();
         void drawGeometryCache();
 
+        /// The pool-size controls inside it. Takes the metrics it is drawn
+        /// beside rather than querying again, because which of the two sliders
+        /// is live is decided by which pool has capacity -- and reading that
+        /// twice in one frame is how a panel ends up disagreeing with itself.
+        void drawCacheBudget(const core::GeometryCacheMetrics& metrics);
+
+        /// The WizTree view, drawn into whatever content region is left below
+        /// the Geometry Cache panel's counters. Split out because it is a
+        /// canvas rather than a stack of widgets: it owns a hit test, a colour
+        /// scheme and a layout pass, none of which the readout above it shares.
+        void drawCacheTreemap();
+
         // --- scene file commands, driven from the File menu --------------------
         void newScene();
         void openScene();
@@ -206,6 +221,81 @@ namespace editor {
         core::GlobalVoxelSettings worldDraftBase;
 
         bool worldDraftSeeded = false;
+
+        // The Geometry Cache panel's pool-size draft. Same working-copy pattern
+        // as worldDraft above and for the same reason: applying reallocates a
+        // VRAM pool, so it cannot happen on a slider's every frame.
+        //
+        // `Base` is what the draft was seeded FROM, so a change made elsewhere
+        // (a scene load flipping the render mode, say) can be told apart from a
+        // change the user is in the middle of typing.
+        core::VoxelMemoryBudget cacheBudgetDraft;
+        core::VoxelMemoryBudget cacheBudgetBase;
+        bool cacheBudgetSeeded = false;
+
+        // ----------------------------------------------------------------------
+        // THE GEOMETRY CACHE TREEMAP
+        //
+        // Everything the WizTree view needs between frames. The scratch vectors
+        // are members rather than locals because this is rebuilt every frame the
+        // panel is open and each one would otherwise be a few thousand-element
+        // allocation per frame for a panel whose whole job is to not perturb
+        // what it is measuring.
+        // ----------------------------------------------------------------------
+        struct CacheTreemap {
+            /// What a cell's hue means. Layer attribution is deliberately NOT
+            /// here -- see the note over drawCacheTreemap().
+            enum class Colour : int {
+                Lod = 0,        ///< The default: LOD0/1/2 each get a hue.
+                Representation, ///< Marching Cubes mesh against Cubes instances.
+                State,          ///< Resident / Stale / Baking.
+                Chunk,          ///< Hue hashed from the macro index.
+                Count
+            };
+
+            Colour colour       = Colour::Lod;
+            bool   groupByChunk = true;   ///< Two-level: chunks are the folders.
+            bool   showMesh     = true;
+            bool   showCubes    = true;
+
+            /// Stops re-reading the cache, so a cell can be studied while the
+            /// bake keeps running. Without it a hovered cell moves out from
+            /// under the cursor on the next publish.
+            bool frozen = false;
+
+            /// This frame's snapshot (or the frame `frozen` was set on).
+            std::vector<core::GeometryCacheBlock> blocks;
+
+            /// One chunk: the "folder" of the two-level map. `first`/`count`
+            /// are a contiguous range into `order`, which is what lets a chunk
+            /// own a set of blocks without a vector of its own per chunk.
+            struct Group {
+                uint32_t macroIdx  = 0;
+                uint32_t cx = 0, cy = 0, cz = 0;
+                uint32_t first = 0, count = 0;
+                uint64_t bytes = 0, usedBytes = 0;
+            };
+
+            // --- layout scratch ------------------------------------------------
+            std::vector<uint32_t>    order;   ///< Into `blocks`: grouped, each run sorted by size.
+            std::vector<Group>       groups;  ///< Sorted by `bytes`, descending.
+            std::vector<double>      weights; ///< Reused by both layout levels.
+            std::vector<TreemapRect> rects;   ///< The inner level's output.
+            std::vector<TreemapRect> groupRects;
+
+            /// What was actually drawn, for the hit test. `block` indexes
+            /// `blocks`, or is kAggregate for a chunk cell that was too small to
+            /// subdivide and stands for the whole group.
+            static constexpr uint32_t kAggregate = 0xFFFFFFFFu;
+            struct Cell {
+                TreemapRect rect;
+                uint32_t    block = kAggregate;
+                uint32_t    group = 0;  ///< Into `groups`.
+            };
+            std::vector<Cell> cells;
+        };
+
+        CacheTreemap cacheTreemap;
 
         bool layoutResetRequested = false;
         bool exitRequested        = false;

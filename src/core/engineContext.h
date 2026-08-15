@@ -2,6 +2,7 @@
 // This header is included by application composition roots (core::Engine, and
 // the standalone editor) before anything else, so it has to stand on its own
 // rather than rely on whatever its includer happened to pull in first.
+#include "core/engineConfig.h"     // VoxelMemoryBudget, for the cache panel's hooks
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
 
@@ -129,6 +130,44 @@ namespace core {
         // This frame's draw, per LOD.
         uint32_t shellCommands[3]  = {0};  ///< ExecuteIndirect commands, i.e. chunks drawn.
         uint32_t drawnInstances[3] = {0};  ///< Cubes behind them.
+    };
+
+    /// Mirrors compute::render::ChunkMeshState for a UI that must not include a
+    /// compute header. Pinned by a static_assert next to the conversion.
+    enum class GeometryCacheState : uint8_t {
+        Empty = 0,
+        Baking,
+        Resident,
+        Stale
+    };
+
+    // ==========================================================================
+    // ONE CACHED BLOCK, for the treemap.
+    //
+    // The unit is the (chunk, LOD, representation) BLOCK rather than the chunk,
+    // because that is what the allocator actually hands out and therefore what
+    // occupies VRAM. A chunk is a grouping over these, not a thing with a size
+    // of its own.
+    //
+    // `bytes` is CAPACITY times stride, not the asked-for count times stride --
+    // the size-class round-up is real memory nothing else can use, and a map
+    // that hid it would understate the pool by the 1.09x the class table costs.
+    // `usedBytes` carries the other number so the panel can show the difference
+    // instead of choosing between them.
+    // ==========================================================================
+    struct GeometryCacheBlock {
+        uint32_t macroIdx = 0;
+        uint32_t cx = 0, cy = 0, cz = 0;  ///< Macro-chunk coordinates.
+        uint8_t  lod   = 0;
+        bool     shell = false;  ///< false: Marching Cubes vertices. true: Cubes instances.
+
+        uint32_t elements  = 0;  ///< Vertices or instances the bake asked for.
+        uint32_t capacity  = 0;  ///< What the size class gave it.
+        uint64_t bytes     = 0;  ///< capacity * stride -- THE VRAM FOOTPRINT.
+        uint64_t usedBytes = 0;  ///< elements  * stride.
+
+        GeometryCacheState state = GeometryCacheState::Empty;
+        uint64_t generation = 0;  ///< Bake generation the block came from.
     };
 
     struct WaterfallMetrics {
@@ -288,11 +327,44 @@ namespace core {
         /// flag covers the case where there is one but the cache is off.
         std::function<GeometryCacheMetrics()> queryGeometryCacheMetrics;
 
+        /// Every block the geometry cache currently holds, for the treemap.
+        ///
+        /// Fills a caller-owned vector rather than returning one: the panel asks
+        /// for this every frame it is open and the answer is thousands of
+        /// elements, so the allocation is worth reusing. The callee clears it.
+        /// Null when there is no voxel world.
+        std::function<void(std::vector<GeometryCacheBlock>&)> queryGeometryCacheBlocks;
+
         /// Flips r_voxelCachedGeometry, so the panel can A/B the cached
         /// representation against the per-frame one without a restart. A
         /// command rather than a bool the panel owns: VoxelRenderManager reads
         /// the variable when deciding what to draw, and a copy here would be a
         /// second opinion for it to disagree with.
         std::function<void(bool)> cmdSetCachedGeometry;
+
+        // ------------------------------------------------------------------------
+        // THE GEOMETRY CACHE'S POOL SIZES
+        //
+        // Not part of GlobalVoxelSettings, and the split is the point: the scene
+        // says how much geometry the WORLD wants standing by, this says how much
+        // VRAM the CARD may give it. Applying goes to the engine config file as
+        // well as to the renderer, which is what makes the setting survive the
+        // restart it used to be lost by.
+        // ------------------------------------------------------------------------
+
+        /// What the cache is running on now, plus whether a change is still
+        /// waiting for its rebuild. Null when there is no voxel world.
+        std::function<VoxelMemoryBudget()> queryVoxelMemoryBudget;
+
+        /// True between an apply and the frame that services it.
+        std::function<bool()> queryVoxelMemoryRebuildPending;
+
+        /// Applies new pool sizes AND writes them to the config file.
+        ///
+        /// ⚠️ THIS DROPS EVERY CACHED CHUNK. The pool is re-allocated at the new
+        /// size and the bake re-fills it over the following frames -- the
+        /// resize-by-reallocating decision from SESSION_HANDOFF §4. The panel
+        /// says so next to the button.
+        std::function<void(const VoxelMemoryBudget&)> cmdApplyVoxelMemoryBudget;
     };
 }

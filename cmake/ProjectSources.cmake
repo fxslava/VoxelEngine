@@ -32,6 +32,10 @@ set(SOURCE_CORE
     src/core/window.h src/core/window.cpp
     src/core/engineContext.h
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
+    # Settings with the lifetime of the INSTALLATION rather than of the scene:
+    # how much VRAM this card's geometry-cache pool may take. See the header for
+    # why that is not the scene's meshCacheBudgetMB and not a DebugVariable.
+    src/core/engineConfig.h src/core/engineConfig.cpp
     src/core/hash.h
     # Cross-layer contracts and interfaces (the seams between targets)
     src/core/renderContracts.h
@@ -355,6 +359,12 @@ set(TEST_SUITES
     tests/suites/test_editor_rock_world.cpp
     tests/suites/test_editor_undo.cpp
     tests/suites/test_viewport_resize.cpp
+    # Device-free, and the only part of the geometry-cache profiler a machine
+    # can check: that a cell's area really is its block's share of the pool.
+    tests/suites/test_treemap_layout.cpp
+    # Device-free: the settings file the cache's pool sizes are read from, and
+    # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
+    tests/suites/test_engine_config.cpp
     tests/suites/test_benchmarks.cpp
     # The waterfall, one suite per tier. See the file headers for which of them
     # need a device: only test_packet_vram.cpp does.
@@ -385,6 +395,10 @@ set(TEST_EDITOR_SOURCES
     src/editor/editorScene.cpp
     src/editor/commands/commandHistory.cpp
     src/editor/commands/editorCommands.cpp
+    # The treemap's geometry. The only headless-provable part of the profiler
+    # panel: everything above it is a picture, and area proportionality is the
+    # one claim that picture makes which a machine can check.
+    src/editor/treemapLayout.cpp
 )
 
 set(TEST_SOURCES

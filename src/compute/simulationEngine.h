@@ -1,6 +1,8 @@
 #pragma once
 #include "compute/cudaManager.h"
 #include "compute/graph/simGraph.h"
+#include "core/engineConfig.h"       // core::VoxelMemoryBudget
+#include "scene/sceneComponents.h"   // core::VoxelRenderMode
 #include "scene/simComponents.h"
 #include <entt/entt.hpp>
 #include <vector>
@@ -111,12 +113,18 @@ namespace compute {
         //   LOD at the worst case (maxMcCells * 15 each), which is what made the MC
         //   budget unaffordable to raise. 0 keeps one LOD's former allocation as the
         //   whole-world budget, i.e. a 3x reduction at the defaults.
+        // cacheBudget / initialRenderMode: the persistent geometry cache holds ONE
+        //   representation and sizes its pool from the engine config, so both have
+        //   to be known before the pool is allocated. Defaulted so a caller with no
+        //   config file (core::Engine, the tests) keeps the shipping behaviour.
         bool initializeSvoRenderer(rhi::graphicsDevice*           device,
                                    renderer::renderTargetManager* rtManager,
                                    uint32_t maxTiles       = 256 * 256,
                                    uint32_t maxShellVoxels = 300000,
                                    uint32_t maxMcCells     = 256 * 256,
-                                   uint32_t maxTotalSmoothVertices = 0);
+                                   uint32_t maxTotalSmoothVertices = 0,
+                                   const core::VoxelMemoryBudget& cacheBudget = {},
+                                   core::VoxelRenderMode initialRenderMode = core::VoxelRenderMode::SmoothMesh);
 
         // DX12 fence registration. Called once after the renderer is up.
         bool registerSyncFence(HANDLE fenceSharedHandle);

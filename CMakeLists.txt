@@ -330,6 +330,11 @@ add_test(NAME MeshBlockAllocator COMMAND CudaAlgoTests --gtest_filter=MeshBlockA
 # Needs CUDA and a D3D12 device: the asynchronous bake pipeline end to end --
 # dependency halo, coalescing, and the deferred-free protocol.
 add_test(NAME VoxelBake COMMAND CudaAlgoTests --gtest_filter=VoxelBakePipeline*)
+# Needs CUDA and D3D12: the same pipeline with ONE pool instead of two, which is
+# what the engine now always runs. The claim is not that the missing pool is
+# empty but that every stage still works without it -- a launch left
+# unconditional would fault on a null device pointer inside the driver.
+add_test(NAME ExclusiveCache COMMAND CudaAlgoTests --gtest_filter=MeshOnlyCache*:CubesOnlyCache*:CacheRebuild*)
 # Needs CUDA and D3D12: the same pipeline against a pool that CANNOT hold the
 # world -- 24 arena slots for 64 chunks, the rest compressed. The seam between
 # the bake path and the arena, which is where a compressed positive neighbour
@@ -359,10 +364,17 @@ add_test(NAME RockKernel COMMAND CudaAlgoTests --gtest_filter=RockKernel*)
 add_test(NAME EditorRockWorld COMMAND CudaAlgoTests --gtest_filter=EditorRockWorld*)
 # Needs a D3D12 device (WARP is enough) but no window: descriptor lifetime across
 # internal viewport resizes, driven through the real render graph.
-add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize*:DescriptorPool*)
+add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize*:DescriptorPool*:PersistentBuffer*)
 # Device-free: the undo history against a real EditorScene. No GPU and no ImGui
 # -- see the header of test_editor_undo.cpp for where that boundary falls.
 add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)
+# Device-free: the squarified layout behind the Geometry Cache profiler. The
+# picture is not testable; the claim it makes -- area IS the VRAM share -- is.
+add_test(NAME TreemapLayout COMMAND CudaAlgoTests --gtest_filter=TreemapLayout*)
+# Device-free: the engine config file. Small suite, but it is the only thing
+# standing between a hand-edited "meshPoolMB: 0" and a cache that can never
+# allocate -- a failure whose symptom is silence, not an error.
+add_test(NAME EngineConfig COMMAND CudaAlgoTests --gtest_filter=EngineConfig*)
 # ---------------------------------------------------------------------------
 # THE WATERFALL -- tiered packet streaming, Disk <-> RAM <-> VRAM.
 #

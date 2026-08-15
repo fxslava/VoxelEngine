@@ -25,6 +25,12 @@ set(EDITOR_SOURCES
     fileDialog.h        fileDialog.cpp
     thumbnailCache.h    thumbnailCache.cpp
 
+    # Squarified treemap geometry, behind the Geometry Cache panel's WizTree
+    # view. Deliberately free of ImGui and of every engine header -- it is
+    # arithmetic on rectangles, which is what lets the test binary compile it
+    # (cmake/ProjectSources.cmake, TEST_EDITOR_SOURCES).
+    treemapLayout.h     treemapLayout.cpp
+
     # Undo/redo. The Command pattern, one edit per object: iEditorCommand is the
     # contract, editorCommands the concrete edits, commandHistory the two stacks,
     # and editorUndo the face the panels see -- it is the only one of the four

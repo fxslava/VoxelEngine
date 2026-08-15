@@ -456,6 +456,61 @@ namespace {
     }
 
     // ==========================================================================
+    // PERSISTENT BUFFERS ARE SIZED, NOT JUST NAMED
+    //
+    // getPersistentBuffer() used to match on the name ALONE and hand back
+    // whatever it found, ignoring the description entirely. That was invisible
+    // while every persistent buffer was created once at a size fixed in the
+    // source -- and it stopped being invisible when the geometry cache's pools
+    // became a user setting that can change at runtime.
+    //
+    // The failure it produces is not a stale size on screen. The caller imports
+    // the returned buffer into CUDA for the number of bytes it ASKED for, so a
+    // grown pool hands the driver a mapping past the end of the allocation and
+    // the corruption lands wherever D3D12 happened to put the next resource.
+    // ==========================================================================
+
+    using PersistentBufferTest = test_gpu::HeadlessGraphicsTest;
+
+    TEST_F(PersistentBufferTest, SameSizeReturnsTheSameBuffer) {
+        const renderer::bufferDesc desc = renderer::bufferDesc::structured(1024, 16, true, false);
+
+        rhi::gpuBuffer* first  = targets.getPersistentBuffer(desc, "TestPool");
+        rhi::gpuBuffer* second = targets.getPersistentBuffer(desc, "TestPool");
+
+        ASSERT_NE(first, nullptr);
+        EXPECT_EQ(first, second) << "an unchanged persistent buffer was rebuilt";
+    }
+
+    TEST_F(PersistentBufferTest, ADifferentSizeUnderTheSameNameIsRebuilt) {
+        // Not `small` -- rpcndr.h defines that as `char`, and the error it
+        // produces names the type on the next line rather than this one.
+        const renderer::bufferDesc modest = renderer::bufferDesc::structured(1024, 16, true, false);
+        const renderer::bufferDesc large  = renderer::bufferDesc::structured(4096, 16, true, false);
+
+        rhi::gpuBuffer* first = targets.getPersistentBuffer(modest, "TestPool");
+        ASSERT_NE(first, nullptr);
+        const size_t pooledAfterFirst = targets.getPooledBufferCount();
+
+        rhi::gpuBuffer* grown = targets.getPersistentBuffer(large, "TestPool");
+        ASSERT_NE(grown, nullptr);
+
+        EXPECT_NE(grown, first) << "the old buffer came back for a request four times its size";
+        EXPECT_EQ(grown->getSize(), large.numElements * large.elementStride);
+
+        // Replaced in place, not added beside: a rebuild that appended would
+        // leave the old entry to be matched by the NEXT lookup of this name,
+        // which is the same bug with an extra step.
+        EXPECT_EQ(targets.getPooledBufferCount(), pooledAfterFirst)
+            << "the rebuild added an entry instead of replacing one";
+
+        // And the old one is held against a fence rather than destroyed under a
+        // command list that may still name it.
+        targets.flushRetired(/*waitForGpu*/ true);
+        EXPECT_EQ(targets.getRetiredCount(), size_t{ 0 });
+    }
+
+    // ==========================================================================
     // THE ALLOCATOR ITSELF
     // ==========================================================================
 

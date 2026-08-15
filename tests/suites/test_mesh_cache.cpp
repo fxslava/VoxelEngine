@@ -222,6 +222,16 @@ protected:
     compute::svo::VoxelBakePipeline pipeline;
     CUdeviceptr dMipChunkList = 0;
 
+    /// Pool sizes for this fixture's cache, in elements. Overridden by the
+    /// exclusivity fixtures at the bottom of the file so they inherit the whole
+    /// 64-chunk world, the mip generation and the pump helpers rather than
+    /// re-deriving them -- a second copy of this SetUp is a second thing to get
+    /// subtly wrong, and the fixture is the part these tests are NOT testing.
+    virtual void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const {
+        poolVertices       = 1 << 20;
+        poolShellInstances = 1 << 20;
+    }
+
     void SetUp() override {
         test_gpu::HeadlessGraphicsTest::SetUp();
         if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
@@ -287,7 +297,14 @@ protected:
         // BOTH representations the bake produces. 1<<20 instances is 8 MiB and
         // is far more than this 64-chunk scene can want -- the point here is
         // coverage, not pressure.
-        if (!cache.initialize(cuda, &targets, 1 << 20, 1 << 20)) {
+        //
+        // Holding both is a TEST configuration and no longer the engine's: the
+        // running engine allocates exactly the pool for the representation it
+        // draws. Comparing the two against each other needs both at once, which
+        // is why the option survives -- see the exclusivity fixtures below.
+        uint32_t poolVertices = 0, poolShells = 0;
+        choosePools(poolVertices, poolShells);
+        if (!cache.initialize(cuda, &targets, poolVertices, poolShells)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
 
@@ -739,6 +756,216 @@ TEST_F(VoxelBakePipelineTest, RepublishingHoldsTheOldBlockUntilTheFencePasses) {
     EXPECT_EQ(cache.deferredBlocks(), 0u);
     EXPECT_EQ(cache.allocatorStats().liveBlocks, liveBefore)
         << "re-baking a chunk changed the number of live blocks";
+}
+
+// ===========================================================================
+// ONE REPRESENTATION AT A TIME
+//
+// The engine caches what it DRAWS and nothing else: a mesh pool in SmoothMesh
+// mode, a Cubes pool in Cubes mode, never both. Holding both cost 480 MiB of
+// triangles in a session that renders cubes, and -- worse -- made the mesh pool
+// small enough that a large sphere had nowhere to allocate.
+//
+// What is worth asserting is not that the disabled pool is empty (it has no
+// memory; of course it is) but that the bake STILL WORKS with it gone. Every
+// stage of the pipeline was written when both pools always existed, so the
+// failure mode being guarded against here is an unconditional launch against a
+// buffer that is now a null device pointer -- which is a fault inside the
+// driver, at a call site whose stack says nothing about pool sizing.
+//
+// Each fixture inherits the whole world above and changes exactly one thing.
+// ===========================================================================
+
+class MeshOnlyCacheTest : public VoxelBakePipelineTest {
+protected:
+    void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const override {
+        poolVertices       = 1 << 20;
+        poolShellInstances = 0;
+    }
+};
+
+class CubesOnlyCacheTest : public VoxelBakePipelineTest {
+protected:
+    void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const override {
+        poolVertices       = 0;
+        poolShellInstances = 1 << 20;
+    }
+};
+
+TEST_F(MeshOnlyCacheTest, BakesMeshesAndCachesNoCubes) {
+    const uint32_t cx = 2, cy = 2, cz = 2;
+    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+
+    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained without a Cubes pool";
+
+    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    ASSERT_NE(record, nullptr) << "nothing was published";
+
+    bool anyMesh = false;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        anyMesh |= record->lod[lod].valid();
+        EXPECT_FALSE(record->shell[lod].valid())
+            << "LOD" << lod << ": a shell block was published out of a pool that does not exist";
+    }
+    EXPECT_TRUE(anyMesh) << "the mesh half stopped working when the Cubes pool was removed";
+    EXPECT_EQ(cache.shellPoolInstances(), 0u);
+}
+
+TEST_F(CubesOnlyCacheTest, BakesCubesAndCachesNoMesh) {
+    const uint32_t cx = 2, cy = 2, cz = 2;
+    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+
+    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained without a vertex pool";
+
+    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    ASSERT_NE(record, nullptr) << "nothing was published";
+
+    bool anyShell = false;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        anyShell |= record->shell[lod].valid();
+        EXPECT_FALSE(record->lod[lod].valid())
+            << "LOD" << lod << ": a mesh block was published out of a pool that does not exist";
+    }
+    EXPECT_TRUE(anyShell) << "the Cubes half stopped working when the vertex pool was removed";
+    EXPECT_EQ(cache.poolVertices(), 0u);
+}
+
+// The instances are the SAME ones the both-pools fixture caches. Without this,
+// "cubes still work" could be satisfied by a pipeline that quietly produced
+// fewer of them -- and the per-frame oracle this compares against is the same
+// one CachedShellInstancesMatchThePerFrameExtraction uses, so a regression here
+// is attributable to the pool configuration and to nothing else.
+TEST_F(CubesOnlyCacheTest, CubesAreUnchangedByTheMissingMeshPool) {
+    const uint32_t cx = 2, cy = 2, cz = 2;
+    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+
+    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    ASSERT_NE(record, nullptr);
+
+    bool checkedAnyLod = false;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, lod);
+        if (reference.empty()) {
+            EXPECT_FALSE(record->shell[lod].valid());
+            continue;
+        }
+        ASSERT_TRUE(record->shell[lod].valid()) << "LOD" << lod;
+
+        std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[lod]);
+        ASSERT_EQ(cached.size(), reference.size()) << "LOD" << lod;
+
+        std::sort(cached.begin(), cached.end(), shellLess);
+        std::sort(reference.begin(), reference.end(), shellLess);
+        for (size_t i = 0; i < cached.size(); ++i) {
+            ASSERT_TRUE(shellEqual(cached[i], reference[i])) << "LOD" << lod << ", instance " << i;
+        }
+        checkedAnyLod = true;
+    }
+    EXPECT_TRUE(checkedAnyLod) << "the scene produced no cubes at any LOD -- the test proved nothing";
+}
+
+// ===========================================================================
+// THE POOLS ARE HANDED BACK, NOT MERELY FORGOTTEN
+//
+// Switching the render mode re-creates the cache with the other pool, which
+// means the previous one has to actually be released. It is a PERSISTENT buffer
+// in the render target manager, looked up by name, and the manager's contract is
+// that a persistent entry lives as long as the process -- so "stop asking for
+// it" leaves half a gigabyte allocated under a name nobody looks up again.
+//
+// That leak is invisible from inside the cache: every one of its own counters
+// reads zero, the treemap is empty, and the VRAM is gone anyway. It is only
+// visible from the pool that owns the resource, which is what this asserts.
+//
+// No world and no bake here -- this is about resource lifetime alone.
+// ===========================================================================
+
+class CacheRebuildTest : public test_gpu::HeadlessGraphicsTest {
+protected:
+    CudaManager* cuda = nullptr;
+
+    void SetUp() override {
+        test_gpu::HeadlessGraphicsTest::SetUp();
+        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+
+        cuda = new CudaManager();
+        if (!cuda->initialize()) {
+            delete cuda;
+            cuda = nullptr;
+            GTEST_SKIP() << "SKIPPED: no usable CUDA device.";
+        }
+    }
+
+    void TearDown() override {
+        if (cuda) {
+            cuda->destroy();
+            delete cuda;
+            cuda = nullptr;
+        }
+        test_gpu::HeadlessGraphicsTest::TearDown();
+    }
+};
+
+TEST_F(CacheRebuildTest, SwitchingRepresentationsReleasesTheOtherPool) {
+    const size_t pooledBefore = targets.getPooledBufferCount();
+
+    compute::render::VoxelMeshCache cache;
+    ASSERT_TRUE(cache.initialize(cuda, &targets, 1 << 18, 0));
+    EXPECT_EQ(cache.shellPoolInstances(), 0u);
+    const size_t pooledWithMesh = targets.getPooledBufferCount();
+    EXPECT_EQ(pooledWithMesh, pooledBefore + 1) << "the mesh pool was not created";
+
+    // The mode switch: same cache object, the other representation.
+    cache.destroy();
+    ASSERT_TRUE(cache.initialize(cuda, &targets, 0, 1 << 18));
+    EXPECT_EQ(cache.poolVertices(), 0u);
+
+    // ONE pool held, not two. Before releasePersistentBuffer() existed this was
+    // two: the vertex pool stayed in the manager under its name, allocated and
+    // unreachable, for the life of the process.
+    EXPECT_EQ(targets.getPooledBufferCount(), pooledBefore + 1)
+        << "the pool from the previous representation is still held";
+
+    cache.destroy();
+    EXPECT_EQ(targets.getPooledBufferCount(), pooledBefore)
+        << "destroy() left a pool behind";
+
+    targets.flushRetired(/*waitForGpu*/ true);
+    EXPECT_EQ(targets.getRetiredCount(), size_t{ 0 });
+}
+
+TEST_F(CacheRebuildTest, ResizingTheSamePoolReplacesTheBuffer) {
+    compute::render::VoxelMeshCache cache;
+    ASSERT_TRUE(cache.initialize(cuda, &targets, 1 << 18, 0));
+
+    rhi::gpuBuffer* before = cache.dxPool();
+    ASSERT_NE(before, nullptr);
+    const size_t pooled = targets.getPooledBufferCount();
+
+    // What "apply a bigger budget" does: destroy, then build at the new size.
+    cache.destroy();
+    ASSERT_TRUE(cache.initialize(cuda, &targets, 1 << 19, 0));
+
+    EXPECT_EQ(cache.poolVertices(), 1u << 19);
+    EXPECT_NE(cache.dxPool(), before) << "the pool was resized without a new resource";
+    EXPECT_EQ(cache.dxPool()->getSize(), size_t{ 1 << 19 } * compute::render::VoxelMeshCache::kVertexStride);
+    EXPECT_EQ(targets.getPooledBufferCount(), pooled) << "the resize accumulated an entry";
+
+    cache.destroy();
+    targets.flushRetired(/*waitForGpu*/ true);
+}
+
+TEST_F(CacheRebuildTest, ACacheWithNeitherPoolIsRefused) {
+    compute::render::VoxelMeshCache cache;
+    EXPECT_FALSE(cache.initialize(cuda, &targets, 0, 0))
+        << "a cache with no memory at all came up; every acquire would refuse and "
+           "the bake would look merely slow";
+    EXPECT_FALSE(cache.isReady());
 }
 
 // ===========================================================================

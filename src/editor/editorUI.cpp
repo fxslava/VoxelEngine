@@ -1137,7 +1137,11 @@ namespace editor {
     // registry rather than in this file.
     // ==========================================================================
     void EditorUI::drawGeometryCache() {
-        ImGui::SetNextWindowSize(ImVec2(410, 520), ImGuiCond_FirstUseEver);
+        // Taller than the counters need. The treemap takes whatever is left
+        // below them and a map two rows high tells you nothing, so the default
+        // has to leave it real room -- this is the one panel whose useful size
+        // is set by a picture rather than by its text.
+        ImGui::SetNextWindowSize(ImVec2(470, 800), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Geometry Cache", &showGeometryCache)) {
             ImGui::End();
             return;
@@ -1182,6 +1186,8 @@ namespace editor {
 
         ImGui::TextDisabled(cached ? "Drawing: cached blocks" : "Drawing: nothing (cubes suppressed)");
 
+        drawCacheBudget(m);
+
         // --- What that costs this frame --------------------------------------
         ImGui::SeparatorText("This frame");
         ImGui::Text("Chunks cached:  %u", m.cachedChunks);
@@ -1193,35 +1199,46 @@ namespace editor {
         }
 
         // --- The vertex pool --------------------------------------------------
+        //
+        // ONE OF THE TWO SECTIONS BELOW IS ALWAYS EMPTY, and saying so is the
+        // point of the "not allocated" line: a zeroed pool used to be
+        // indistinguishable from a pool nothing had been baked into yet, and
+        // those are opposite problems.
         ImGui::SeparatorText("Mesh pool");
-        ImGui::Text("Vertices: %llu / %u  (%.1f MiB)",
-                    static_cast<unsigned long long>(m.reservedVertices), m.poolVertices, mib(m.vertexBytes));
-        const float meshFill = m.poolVertices
-            ? static_cast<float>(m.reservedVertices) / static_cast<float>(m.poolVertices) : 0.0f;
-        ImGui::ProgressBar(meshFill, ImVec2(-1.0f, 0.0f));
-        ImGui::Text("Blocks live: %u    awaiting fence: %llu",
-                    m.liveBlocks, static_cast<unsigned long long>(m.deferredBlocks));
+        if (m.poolVertices == 0) {
+            ImGui::TextDisabled("Not allocated -- the render mode is Cubes.");
+        } else {
+            ImGui::Text("Vertices: %llu / %u  (%.1f MiB)",
+                        static_cast<unsigned long long>(m.reservedVertices), m.poolVertices, mib(m.vertexBytes));
+            const float meshFill = static_cast<float>(m.reservedVertices) / static_cast<float>(m.poolVertices);
+            ImGui::ProgressBar(meshFill, ImVec2(-1.0f, 0.0f));
+            ImGui::Text("Blocks live: %u    awaiting fence: %llu",
+                        m.liveBlocks, static_cast<unsigned long long>(m.deferredBlocks));
 
-        // Reserved over live IS the size-class overhead, and it is the number
-        // the class table was chosen against (1.09x measured). A figure well
-        // above that means the table is wrong for this scene, not that the
-        // pool is too small.
-        if (m.liveVertices > 0) {
-            const double overhead = static_cast<double>(m.reservedVertices) / static_cast<double>(m.liveVertices);
-            ImGui::Text("Size-class overhead: %.2fx", overhead);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Reserved / asked-for. The 1.25x class table measured 1.09x;\n"
-                                  "much above that means the table is wrong for this scene.");
+            // Reserved over live IS the size-class overhead, and it is the number
+            // the class table was chosen against (1.09x measured). A figure well
+            // above that means the table is wrong for this scene, not that the
+            // pool is too small.
+            if (m.liveVertices > 0) {
+                const double overhead = static_cast<double>(m.reservedVertices) / static_cast<double>(m.liveVertices);
+                ImGui::Text("Size-class overhead: %.2fx", overhead);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Reserved / asked-for. The 1.25x class table measured 1.09x;\n"
+                                      "much above that means the table is wrong for this scene.");
+                }
             }
         }
 
         // --- The shell pool ---------------------------------------------------
         ImGui::SeparatorText("Cubes pool");
-        ImGui::Text("Instances: %llu / %u  (%.1f MiB)",
-                    static_cast<unsigned long long>(m.liveShellInstances), m.poolShellInstances, mib(m.shellBytes));
-        const float shellFill = m.poolShellInstances
-            ? static_cast<float>(m.liveShellInstances) / static_cast<float>(m.poolShellInstances) : 0.0f;
-        ImGui::ProgressBar(shellFill, ImVec2(-1.0f, 0.0f));
+        if (m.poolShellInstances == 0) {
+            ImGui::TextDisabled("Not allocated -- the render mode is Mesh.");
+        } else {
+            ImGui::Text("Instances: %llu / %u  (%.1f MiB)",
+                        static_cast<unsigned long long>(m.liveShellInstances), m.poolShellInstances, mib(m.shellBytes));
+            const float shellFill = static_cast<float>(m.liveShellInstances) / static_cast<float>(m.poolShellInstances);
+            ImGui::ProgressBar(shellFill, ImVec2(-1.0f, 0.0f));
+        }
 
         // --- The bake ---------------------------------------------------------
         ImGui::SeparatorText("Bake");
@@ -1252,7 +1269,627 @@ namespace editor {
                                "Allocator refusals: %u (cumulative)", m.failedRequests);
         }
 
+        // --- The map ----------------------------------------------------------
+        // Last, and given every pixel that is left: the numbers above answer
+        // "how much", and this answers "of what" -- which is the question a
+        // total cannot be made to answer no matter how it is broken down.
+        drawCacheTreemap();
+
         ImGui::End();
+    }
+
+    // ==========================================================================
+    // THE POOL BUDGET
+    //
+    // The control the user came here for, and the one whose absence was the
+    // blocker: a large sphere that would not render because the pool was fixed
+    // in the source at a size nothing in the editor could change, and the
+    // setting that looked like it should change it (World Settings > Mesh cache)
+    // is a per-scene QUALITY policy that nothing reads yet.
+    //
+    // THREE NUMBERS, TWO KINDS OF POOL. The first two size the CACHE and only
+    // one of them is live at a time -- which one follows the render mode,
+    // because the cache holds a single representation. The inactive one is
+    // greyed rather than hidden, so its value stays visible and editable before
+    // switching modes.
+    //
+    // The third sizes the PER-FRAME smooth pool, which is never greyed because
+    // it is not the cache: it is what a SmoothMesh scene is drawn from and the
+    // number a large object actually runs out of. See core::VoxelMemoryBudget.
+    //
+    // APPLY IS EXPLICIT AND SAYS WHAT IT COSTS. Dragging a slider cannot
+    // reallocate a pool per frame, and the reallocation drops every cached
+    // chunk: the bake re-fills it over the next few seconds and the world
+    // visibly re-appears. That is the design decision from SESSION_HANDOFF §4
+    // (resize by re-allocating, no migration) surfaced honestly rather than
+    // hidden behind a slider that seems free.
+    // ==========================================================================
+    void EditorUI::drawCacheBudget(const core::GeometryCacheMetrics& metrics) {
+        if (!context || !context->queryVoxelMemoryBudget || !context->cmdApplyVoxelMemoryBudget) return;
+
+        const core::VoxelMemoryBudget live = context->queryVoxelMemoryBudget();
+        const bool pending = context->queryVoxelMemoryRebuildPending
+                           ? context->queryVoxelMemoryRebuildPending() : false;
+
+        // Re-seeded from the running value whenever THAT changes, not whenever
+        // it differs from the draft -- the same distinction worldDraftBase
+        // exists for. Comparing against the draft cannot tell "the user is
+        // editing" from "the engine moved underneath them", and reading it the
+        // wrong way round throws away a half-typed number every frame.
+        if (!cacheBudgetSeeded || cacheBudgetBase != live) {
+            cacheBudgetDraft = live;
+            cacheBudgetBase  = live;
+            cacheBudgetSeeded = true;
+        }
+
+        ImGui::SeparatorText("Pool budget");
+
+        // Which pool the pool sizes below are actually backing right now. Read
+        // off the metrics rather than off a mode the panel would have to be
+        // told about: a pool with capacity IS the representation being cached.
+        const bool meshLive = metrics.poolVertices > 0;
+
+        ImGui::BeginDisabled(pending);
+
+        int meshMB = static_cast<int>(cacheBudgetDraft.meshPoolMB);
+        ImGui::BeginDisabled(!meshLive);
+        if (ImGui::SliderInt("Mesh (MB)", &meshMB,
+                             static_cast<int>(core::kVoxelPoolMinMB),
+                             static_cast<int>(core::kVoxelPoolMaxMB),
+                             "%d MB", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic)) {
+            cacheBudgetDraft.meshPoolMB = static_cast<uint32_t>(meshMB);
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("VRAM for cached Marching Cubes geometry.\n\n"
+                              "60 bytes per vertex and ~10,000 vertices for a fully detailed\n"
+                              "chunk across all three LODs, so roughly 1.7 chunks per MB.\n"
+                              "This is the number a large sphere runs out of.%s",
+                              meshLive ? "" : "\n\nInactive: the render mode is Cubes.");
+        }
+
+        int cubesMB = static_cast<int>(cacheBudgetDraft.cubesPoolMB);
+        ImGui::BeginDisabled(meshLive);
+        if (ImGui::SliderInt("Cubes (MB)", &cubesMB,
+                             static_cast<int>(core::kVoxelPoolMinMB),
+                             static_cast<int>(core::kVoxelPoolMaxMB),
+                             "%d MB", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic)) {
+            cacheBudgetDraft.cubesPoolMB = static_cast<uint32_t>(cubesMB);
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("VRAM for cached Cubes instances.\n\n"
+                              "8 bytes each -- seven and a half times cheaper than a vertex --\n"
+                              "so this buys far more chunks per MB than the mesh pool does.%s",
+                              meshLive ? "\n\nInactive: the render mode is Mesh." : "");
+        }
+
+        // --- The pool a SmoothMesh scene is actually DRAWN from ---------------
+        //
+        // Under the two cache sliders and never greyed out, because it is the
+        // one that decides whether geometry APPEARS. The cache holds geometry
+        // between frames; this is what the frame is built into, and when a large
+        // object exceeds it VramBudgetManager coarsens and then culls chunks --
+        // which looks like a half-meshed object rather than like an error, so
+        // nothing on screen points here.
+        int smoothMB = static_cast<int>(cacheBudgetDraft.smoothPoolMB);
+        if (ImGui::SliderInt("Smooth pool (MB)", &smoothMB,
+                             static_cast<int>(core::kVoxelPoolMinMB),
+                             static_cast<int>(core::kVoxelPoolMaxMB),
+                             "%d MB", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic)) {
+            cacheBudgetDraft.smoothPoolMB = static_cast<uint32_t>(smoothMB);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("THE PER-FRAME MARCHING CUBES POOL -- not the cache.\n\n"
+                              "This is what a SmoothMesh scene is drawn from, and it is the\n"
+                              "number a large sphere runs out of: past it the VRAM governor\n"
+                              "coarsens distant chunks and then culls them, so the object\n"
+                              "looks partly meshed rather than looking like an error.\n\n"
+                              "64 bytes per vertex (60 for the vertex, 4 for its index).\n"
+                              "Resizing this does NOT drop the cache.");
+        }
+
+        const bool dirty = cacheBudgetDraft != live;
+
+        ImGui::BeginDisabled(!dirty);
+        if (ImGui::Button("Apply and save")) {
+            context->cmdApplyVoxelMemoryBudget(cacheBudgetDraft);
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!dirty);
+        if (ImGui::Button("Revert")) cacheBudgetDraft = live;
+        ImGui::EndDisabled();
+
+        ImGui::EndDisabled();   // pending
+
+        if (pending) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "Rebuilding on the next frame...");
+        } else if (dirty) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                               "Applying REALLOCATES the pool: every cached chunk is dropped and "
+                               "re-baked over the following frames.");
+        } else {
+            ImGui::TextDisabled("Saved to %s. Applies immediately -- no restart.",
+                                core::EngineConfig::defaultPath());
+        }
+    }
+
+    namespace {
+
+        ImU32 hsvColour(float h, float s, float v, float a) {
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            ImGui::ColorConvertHSVtoRGB(h, s, v, r, g, b);
+            return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+        }
+
+        /// A cheap avalanche, so that macro indices one apart -- which
+        /// neighbouring chunks always are -- land on unrelated hues rather than
+        /// on a smooth ramp nobody can read as distinct.
+        uint32_t hashMix(uint32_t x) {
+            x ^= x >> 16;
+            x *= 0x7feb352du;
+            x ^= x >> 15;
+            x *= 0x846ca68bu;
+            x ^= x >> 16;
+            return x;
+        }
+
+        void formatBytes(uint64_t bytes, char* out, size_t cap) {
+            if (bytes >= 1024ull * 1024ull) {
+                snprintf(out, cap, "%.2f MiB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+            } else if (bytes >= 1024ull) {
+                snprintf(out, cap, "%.1f KiB", static_cast<double>(bytes) / 1024.0);
+            } else {
+                snprintf(out, cap, "%llu B", static_cast<unsigned long long>(bytes));
+            }
+        }
+
+        const char* stateName(core::GeometryCacheState s) {
+            switch (s) {
+                case core::GeometryCacheState::Empty:    return "Empty";
+                case core::GeometryCacheState::Baking:   return "Baking";
+                case core::GeometryCacheState::Resident: return "Resident";
+                case core::GeometryCacheState::Stale:    return "Stale";
+            }
+            return "?";
+        }
+
+    } // namespace
+
+    // ==========================================================================
+    // THE WIZTREE VIEW
+    //
+    // A squarified treemap over the cache's blocks, area proportional to VRAM.
+    //
+    // WHY A TREEMAP AND NOT A TABLE
+    //
+    // The counters above this already say how many bytes are resident. What they
+    // cannot say is whether those bytes are a thousand even chunks or three
+    // enormous ones, and that distinction is the whole difference between a
+    // pool that is merely full and a pool with a pathology in it. A treemap
+    // answers it in one glance because area is the encoding: an outsized block
+    // is literally the biggest thing on screen.
+    //
+    // TWO LEVELS: CHUNKS ARE THE FOLDERS
+    //
+    // A chunk's blocks -- up to three mesh LODs and three shells -- are laid out
+    // inside that chunk's own cell, so they stay adjacent. Flat, the six blocks
+    // of one chunk scatter across the map by size and the picture stops being
+    // about the world. A cell too small to subdivide is drawn whole rather than
+    // subdivided into invisible slivers, which is also what keeps the layout
+    // cost bounded when a world has thousands of chunks.
+    //
+    // ⚠️ COLOUR IS NOT LAYER ATTRIBUTION, AND CANNOT BE YET
+    //
+    // Colouring by originating procedural layer was the intent and is not
+    // possible without new plumbing: nothing between a layer and a cached block
+    // records which layer contributed it. ProceduralLayerComponent composites
+    // into the terrain canvas, the canvas becomes density, density becomes a
+    // mesh -- and a chunk's density is the composite of the whole stack, so for
+    // most chunks the honest answer is "several". The one signal that IS
+    // available -- which layers' BakeRects cover the chunk's column -- answers a
+    // different question ("which layers could have contributed here"), and a map
+    // that presented it as attribution would be confidently wrong. Real
+    // attribution needs a layer id carried through the bake; see the handoff.
+    //
+    // So: LOD by default, with the other three modes being things the cache
+    // genuinely knows about itself.
+    // ==========================================================================
+    void EditorUI::drawCacheTreemap() {
+        CacheTreemap& tm = cacheTreemap;
+
+        ImGui::SeparatorText("Treemap");
+
+        // --- Controls ---------------------------------------------------------
+        static const char* kColourNames[] = { "LOD", "Representation", "State", "Chunk" };
+        static_assert(IM_ARRAYSIZE(kColourNames) == static_cast<int>(CacheTreemap::Colour::Count),
+                      "colour mode names out of step with the enum");
+
+        int colourIdx = static_cast<int>(tm.colour);
+        ImGui::SetNextItemWidth(140.0f);
+        if (ImGui::Combo("##treemapColour", &colourIdx, kColourNames, IM_ARRAYSIZE(kColourNames))) {
+            tm.colour = static_cast<CacheTreemap::Colour>(colourIdx);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("What a cell's hue means.\n\n"
+                              "NOT the procedural layer: nothing records which layer a cached\n"
+                              "block came from, and most chunks are a composite of the whole\n"
+                              "stack. These four are things the cache knows about itself.\n\n"
+                              "Cubes blocks are drawn dimmer than mesh blocks in every mode.");
+        }
+
+        ImGui::SameLine();
+        ImGui::Checkbox("Group by chunk", &tm.groupByChunk);
+        ImGui::SameLine();
+        ImGui::Checkbox("Freeze", &tm.frozen);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Stops re-reading the cache. A live map re-tiles on every\n"
+                              "publish, which moves the cell under the cursor away from it --\n"
+                              "so studying one block during a bake needs the map to hold still.");
+        }
+
+        ImGui::Checkbox("Mesh", &tm.showMesh);
+        ImGui::SameLine();
+        ImGui::Checkbox("Cubes", &tm.showCubes);
+
+        // --- This frame's snapshot -------------------------------------------
+        if (!tm.frozen) {
+            if (context && context->queryGeometryCacheBlocks) context->queryGeometryCacheBlocks(tm.blocks);
+            else                                             tm.blocks.clear();
+        }
+
+        // --- Filter, group, sort ---------------------------------------------
+        // Descending order is a precondition of the layout, at BOTH levels: the
+        // groups by total bytes, and each group's blocks within their run.
+        tm.order.clear();
+        tm.order.reserve(tm.blocks.size());
+        for (uint32_t i = 0; i < static_cast<uint32_t>(tm.blocks.size()); ++i) {
+            const core::GeometryCacheBlock& b = tm.blocks[i];
+            if (b.bytes == 0) continue;
+            if (b.shell ? !tm.showCubes : !tm.showMesh) continue;
+            tm.order.push_back(i);
+        }
+
+        std::sort(tm.order.begin(), tm.order.end(), [&](uint32_t a, uint32_t b) {
+            const core::GeometryCacheBlock& ba = tm.blocks[a];
+            const core::GeometryCacheBlock& bb = tm.blocks[b];
+            if (ba.macroIdx != bb.macroIdx) return ba.macroIdx < bb.macroIdx;
+            if (ba.bytes    != bb.bytes)    return ba.bytes > bb.bytes;
+            // A total order, so the layout does not shuffle equal-sized blocks
+            // between frames and make the map flicker.
+            if (ba.lod != bb.lod) return ba.lod < bb.lod;
+            return static_cast<int>(ba.shell) < static_cast<int>(bb.shell);
+        });
+
+        tm.groups.clear();
+        for (uint32_t i = 0; i < static_cast<uint32_t>(tm.order.size()); ) {
+            const core::GeometryCacheBlock& head = tm.blocks[tm.order[i]];
+            CacheTreemap::Group g;
+            g.macroIdx = head.macroIdx;
+            g.cx = head.cx; g.cy = head.cy; g.cz = head.cz;
+            g.first = i;
+            while (i < tm.order.size() && tm.blocks[tm.order[i]].macroIdx == g.macroIdx) {
+                g.bytes     += tm.blocks[tm.order[i]].bytes;
+                g.usedBytes += tm.blocks[tm.order[i]].usedBytes;
+                ++i;
+            }
+            g.count = i - g.first;
+            tm.groups.push_back(g);
+        }
+        // The runs stay where they are; only the traversal order changes, which
+        // is why `first` survives this sort.
+        std::sort(tm.groups.begin(), tm.groups.end(),
+                  [](const CacheTreemap::Group& a, const CacheTreemap::Group& b) {
+                      if (a.bytes != b.bytes) return a.bytes > b.bytes;
+                      return a.macroIdx < b.macroIdx;
+                  });
+
+        uint64_t totalBytes = 0, totalUsed = 0;
+        for (const CacheTreemap::Group& g : tm.groups) { totalBytes += g.bytes; totalUsed += g.usedBytes; }
+
+        char totalText[32], usedText[32];
+        formatBytes(totalBytes, totalText, sizeof(totalText));
+        formatBytes(totalUsed,  usedText,  sizeof(usedText));
+        ImGui::Text("%llu blocks over %llu chunks -- %s reserved, %s used",
+                    static_cast<unsigned long long>(tm.order.size()),
+                    static_cast<unsigned long long>(tm.groups.size()),
+                    totalText, usedText);
+
+        // --- Legend -----------------------------------------------------------
+        // Above the map rather than over it: a legend drawn into the canvas
+        // hides exactly the cells it is explaining, and the map is the thing
+        // this panel is short of room for.
+        {
+            const auto swatch = [](float h, float s, float v, const char* label) {
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                ImGui::ColorConvertHSVtoRGB(h, s, v, r, g, b);
+                ImGui::ColorButton(label, ImVec4(r, g, b, 1.0f),
+                                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop
+                                   | ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoBorder,
+                                   ImVec2(10.0f, 10.0f));
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::TextUnformatted(label);
+                ImGui::SameLine(0.0f, 12.0f);
+            };
+
+            switch (tm.colour) {
+                case CacheTreemap::Colour::Lod:
+                    swatch(0.56f, 0.62f, 0.78f, "LOD0");
+                    swatch(0.33f, 0.62f, 0.78f, "LOD1");
+                    swatch(0.09f, 0.62f, 0.78f, "LOD2");
+                    break;
+                case CacheTreemap::Colour::Representation:
+                    swatch(0.50f, 0.62f, 0.78f, "mesh");
+                    swatch(0.09f, 0.62f, 0.48f, "Cubes");
+                    break;
+                case CacheTreemap::Colour::State:
+                    swatch(0.33f, 0.62f, 0.78f, "Resident");
+                    swatch(0.11f, 0.62f, 0.78f, "Stale");
+                    swatch(0.58f, 0.62f, 0.78f, "Baking");
+                    break;
+                case CacheTreemap::Colour::Chunk:
+                case CacheTreemap::Colour::Count:
+                    break;
+            }
+            ImGui::TextDisabled(tm.colour == CacheTreemap::Colour::Chunk
+                                    ? "one hue per chunk"
+                                    : "dim = size-class waste");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Every cell's AREA is its reserved VRAM. The solid part\n"
+                                  "filling it from the bottom is what the bake asked for, so\n"
+                                  "the dim remainder is what the size class rounded up.");
+            }
+        }
+
+        // --- The canvas -------------------------------------------------------
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImVec2 size = ImGui::GetContentRegionAvail();
+        size.x = std::max(size.x, 64.0f);
+        size.y = std::max(size.y, 140.0f);   // Never let the panel squash it to nothing.
+
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const TreemapRect bounds{origin.x, origin.y, origin.x + size.x, origin.y + size.y};
+
+        draw->AddRectFilled(ImVec2(bounds.x0, bounds.y0), ImVec2(bounds.x1, bounds.y1),
+                            ImGui::GetColorU32(kSurface0));
+
+        // Reserves the space and gives the hit test an item to hang off, so a
+        // tooltip does not fire through an overlapping window.
+        ImGui::InvisibleButton("##treemapCanvas", size);
+        const bool canvasHovered = ImGui::IsItemHovered();
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+
+        if (tm.groups.empty()) {
+            draw->AddText(ImVec2(bounds.x0 + 8.0f, bounds.y0 + 8.0f),
+                          ImGui::GetColorU32(kTextDim),
+                          tm.blocks.empty() ? "Nothing cached." : "Nothing matches the filters.");
+            return;
+        }
+
+        // --- Layout -----------------------------------------------------------
+        tm.cells.clear();
+
+        const auto layoutBlocks = [&](uint32_t first, uint32_t count, const TreemapRect& cell,
+                                      uint32_t groupIdx) {
+            tm.weights.clear();
+            tm.weights.reserve(count);
+            for (uint32_t k = 0; k < count; ++k) {
+                tm.weights.push_back(static_cast<double>(tm.blocks[tm.order[first + k]].bytes));
+            }
+            squarifiedTreemap(tm.weights, cell, tm.rects);
+            for (uint32_t k = 0; k < count; ++k) {
+                CacheTreemap::Cell c;
+                c.rect  = tm.rects[k];
+                c.block = tm.order[first + k];
+                c.group = groupIdx;
+                tm.cells.push_back(c);
+            }
+        };
+
+        if (tm.groupByChunk) {
+            tm.weights.clear();
+            tm.weights.reserve(tm.groups.size());
+            for (const CacheTreemap::Group& g : tm.groups) tm.weights.push_back(static_cast<double>(g.bytes));
+            squarifiedTreemap(tm.weights, bounds, tm.groupRects);
+
+            for (uint32_t gi = 0; gi < static_cast<uint32_t>(tm.groups.size()); ++gi) {
+                const TreemapRect& gr = tm.groupRects[gi];
+                const CacheTreemap::Group& g = tm.groups[gi];
+
+                // Below this a subdivision produces sub-pixel slivers, so the
+                // chunk is drawn as one cell instead. It is also the bound that
+                // keeps the inner layout from running thousands of times on a
+                // map where none of it would be visible.
+                const bool subdivide = g.count > 1 && gr.width() >= 10.0f && gr.height() >= 10.0f;
+                if (subdivide) {
+                    // Inset by a pixel so the group's own outline reads as a
+                    // container rather than as one more block edge.
+                    const TreemapRect inner{gr.x0 + 1.0f, gr.y0 + 1.0f,
+                                            std::max(gr.x0 + 1.0f, gr.x1 - 1.0f),
+                                            std::max(gr.y0 + 1.0f, gr.y1 - 1.0f)};
+                    layoutBlocks(g.first, g.count, inner, gi);
+                } else {
+                    CacheTreemap::Cell c;
+                    c.rect  = gr;
+                    c.block = g.count == 1 ? tm.order[g.first] : CacheTreemap::kAggregate;
+                    c.group = gi;
+                    tm.cells.push_back(c);
+                }
+            }
+        } else {
+            // Flat: one squarify over every block, which needs `order` sorted by
+            // size alone rather than by chunk. Sorting a copy would be the same
+            // work; sorting in place is fine because the group ranges are only
+            // read in the grouped branch.
+            std::sort(tm.order.begin(), tm.order.end(), [&](uint32_t a, uint32_t b) {
+                const core::GeometryCacheBlock& ba = tm.blocks[a];
+                const core::GeometryCacheBlock& bb = tm.blocks[b];
+                if (ba.bytes != bb.bytes) return ba.bytes > bb.bytes;
+                return ba.macroIdx < bb.macroIdx;
+            });
+            layoutBlocks(0, static_cast<uint32_t>(tm.order.size()), bounds, 0);
+        }
+
+        // --- Draw -------------------------------------------------------------
+        // A cell's chunk. Not tm.groups[c.group] -- in the flat layout every
+        // cell reports group 0, and the block already carries its own identity.
+        const auto chunkOf = [&](const CacheTreemap::Cell& c) -> uint32_t {
+            return c.block == CacheTreemap::kAggregate ? tm.groups[c.group].macroIdx
+                                                       : tm.blocks[c.block].macroIdx;
+        };
+
+        const auto colourOf = [&](const CacheTreemap::Cell& c) -> ImU32 {
+            // A per-chunk value jitter in the non-Chunk modes, so two same-hue
+            // neighbours are still two cells rather than one blob.
+            const uint32_t h = hashMix(chunkOf(c));
+            const float jitter = 0.92f + 0.16f * (static_cast<float>(h & 0xFFu) / 255.0f);
+
+            if (c.block == CacheTreemap::kAggregate) {
+                return hsvColour(0.0f, 0.0f, 0.42f * jitter, 1.0f);
+            }
+            const core::GeometryCacheBlock& b = tm.blocks[c.block];
+
+            float hue = 0.0f, sat = 0.62f, val = 0.78f;
+            switch (tm.colour) {
+                case CacheTreemap::Colour::Lod:
+                    hue = (b.lod == 0) ? 0.56f : (b.lod == 1) ? 0.33f : 0.09f;
+                    break;
+                case CacheTreemap::Colour::Representation:
+                    hue = b.shell ? 0.09f : 0.50f;
+                    break;
+                case CacheTreemap::Colour::State:
+                    switch (b.state) {
+                        case core::GeometryCacheState::Resident: hue = 0.33f; break;
+                        case core::GeometryCacheState::Stale:    hue = 0.11f; break;
+                        case core::GeometryCacheState::Baking:   hue = 0.58f; break;
+                        case core::GeometryCacheState::Empty:    sat = 0.0f;  break;
+                    }
+                    break;
+                case CacheTreemap::Colour::Chunk:
+                    hue = static_cast<float>(h & 0xFFFFu) / 65535.0f;
+                    sat = 0.55f;
+                    break;
+                case CacheTreemap::Colour::Count:
+                    break;
+            }
+            // Cubes read as the quieter representation everywhere, so the two
+            // are always separable no matter what the hue is encoding.
+            if (b.shell) val *= 0.62f;
+            return hsvColour(hue, sat, val * jitter, 1.0f);
+        };
+
+        const ImU32 edge = ImGui::GetColorU32(withAlpha(kShadow, 0.85f));
+        uint32_t hovered = UINT32_MAX;
+        uint32_t tooSmall = 0;
+
+        for (uint32_t ci = 0; ci < static_cast<uint32_t>(tm.cells.size()); ++ci) {
+            const CacheTreemap::Cell& c = tm.cells[ci];
+            if (c.rect.width() < 1.0f || c.rect.height() < 1.0f) { ++tooSmall; continue; }
+
+            const ImVec2 p0(c.rect.x0, c.rect.y0);
+            const ImVec2 p1(c.rect.x1, c.rect.y1);
+            const ImU32 fill = colourOf(c);
+
+            // THE WHOLE CELL IS CAPACITY; the solid band filling it from the
+            // bottom is what the bake actually asked for. The dim remainder is
+            // therefore the size-class round-up drawn to scale -- the same
+            // internal fragmentation the "1.09x" line above summarises, except
+            // here you can see WHICH blocks are paying it.
+            //
+            // The dim shade is the cell's own colour at reduced alpha rather
+            // than a neutral grey, so a half-filled cell still reads as its
+            // category at a glance.
+            const ImU32 dim = (fill & 0x00FFFFFFu) | 0x66000000u;
+            draw->AddRectFilled(p0, p1, dim);
+
+            if (c.block != CacheTreemap::kAggregate) {
+                const core::GeometryCacheBlock& b = tm.blocks[c.block];
+                const double frac = b.bytes ? static_cast<double>(b.usedBytes) / static_cast<double>(b.bytes)
+                                            : 1.0;
+                const float split = p1.y - (p1.y - p0.y) * static_cast<float>(frac);
+                draw->AddRectFilled(ImVec2(p0.x, split), p1, fill);
+            } else {
+                draw->AddRectFilled(p0, p1, fill);
+            }
+
+            if (c.rect.width() >= 3.0f && c.rect.height() >= 3.0f) {
+                draw->AddRect(p0, p1, edge);
+            }
+            if (canvasHovered && c.rect.contains(mouse.x, mouse.y)) hovered = ci;
+        }
+
+        // The group outlines go on top of the blocks, so a chunk reads as one
+        // object even where its blocks are all different colours.
+        if (tm.groupByChunk) {
+            const ImU32 groupEdge = ImGui::GetColorU32(withAlpha(kText, 0.22f));
+            for (const TreemapRect& gr : tm.groupRects) {
+                if (gr.width() < 6.0f || gr.height() < 6.0f) continue;
+                draw->AddRect(ImVec2(gr.x0, gr.y0), ImVec2(gr.x1, gr.y1), groupEdge);
+            }
+        }
+
+        draw->AddRect(ImVec2(bounds.x0, bounds.y0), ImVec2(bounds.x1, bounds.y1),
+                      ImGui::GetColorU32(kBorder));
+
+        // --- Hover ------------------------------------------------------------
+        if (hovered != UINT32_MAX) {
+            const CacheTreemap::Cell& c = tm.cells[hovered];
+            draw->AddRect(ImVec2(c.rect.x0, c.rect.y0), ImVec2(c.rect.x1, c.rect.y1),
+                          ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
+
+            char reserved[32], used[32];
+            ImGui::BeginTooltip();
+
+            if (c.block == CacheTreemap::kAggregate) {
+                const CacheTreemap::Group& g = tm.groups[c.group];
+                formatBytes(g.bytes,     reserved, sizeof(reserved));
+                formatBytes(g.usedBytes, used,     sizeof(used));
+
+                ImGui::Text("Chunk (%u, %u, %u)", g.cx, g.cy, g.cz);
+                ImGui::TextDisabled("macro #%u", g.macroIdx);
+                ImGui::Separator();
+                ImGui::Text("%u blocks -- too small to break down here", g.count);
+                ImGui::Text("%s reserved, %s used", reserved, used);
+                ImGui::TextDisabled("Turn off \"Group by chunk\", or enlarge the panel.");
+            } else {
+                const core::GeometryCacheBlock& b = tm.blocks[c.block];
+                ImGui::Text("Chunk (%u, %u, %u)", b.cx, b.cy, b.cz);
+                ImGui::TextDisabled("macro #%u", b.macroIdx);
+                ImGui::Separator();
+
+                formatBytes(b.bytes,     reserved, sizeof(reserved));
+                formatBytes(b.usedBytes, used,     sizeof(used));
+
+                ImGui::Text("LOD%u  %s", b.lod, b.shell ? "Cubes" : "mesh");
+                ImGui::Text("%u %s in a %u-%s class",
+                            b.elements, b.shell ? "instances" : "vertices",
+                            b.capacity, b.shell ? "instance" : "vertex");
+                ImGui::Text("%s reserved  (%llu B exactly)",
+                            reserved, static_cast<unsigned long long>(b.bytes));
+                ImGui::Text("%s used  --  %.2fx overhead", used,
+                            b.usedBytes ? static_cast<double>(b.bytes) / static_cast<double>(b.usedBytes) : 0.0);
+                ImGui::Separator();
+                ImGui::Text("State: %s     gen %llu",
+                            stateName(b.state), static_cast<unsigned long long>(b.generation));
+                if (totalBytes > 0) {
+                    ImGui::TextDisabled("%.2f%% of everything cached",
+                                        100.0 * static_cast<double>(b.bytes) / static_cast<double>(totalBytes));
+                }
+            }
+            ImGui::EndTooltip();
+        }
+
+        // Into the canvas, not below it: the InvisibleButton already claimed
+        // every remaining pixel, so an ImGui line here would push a scrollbar
+        // onto the panel on exactly the frames the map is most crowded.
+        if (tooSmall > 0) {
+            char note[96];
+            snprintf(note, sizeof(note), "%u cells below a pixel (area still counted)", tooSmall);
+            draw->AddText(ImVec2(bounds.x0 + 5.0f, bounds.y1 - ImGui::GetTextLineHeight() - 4.0f),
+                          ImGui::GetColorU32(withAlpha(kText, 0.75f)), note);
+        }
     }
 
     void EditorUI::drawStreamingMetrics() {

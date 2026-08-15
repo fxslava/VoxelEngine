@@ -2,6 +2,7 @@
 #include "compute/cudaManager.h"
 #include "compute/memory/vramBudgetManager.h"
 #include "compute/svo/svoManager.h"
+#include "core/engineConfig.h"       // core::VoxelMemoryBudget
 #include "core/engineContext.h"      // core::GeometryCacheMetrics
 #include "core/renderContracts.h"
 #include "rhi/memory/bindlessRegistry.h"
@@ -117,7 +118,16 @@ namespace compute::render {
         // chunks may spend from them, coarsening distant chunks when the scene asks
         // for more than the pool holds. 0 selects the default of maxMcCells * 15,
         // i.e. one LOD's former allocation for the whole world.
-        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices = 0);
+        //
+        // cacheBudget and initialRenderMode are taken HERE rather than pushed in
+        // afterwards for one reason: together they decide which geometry-cache
+        // pool is allocated and how large it is, and setting them after the fact
+        // means allocating half a gigabyte at the defaults and immediately
+        // freeing it. The editor reads both -- the budget from the engine config
+        // file, the mode from the scene -- before this is called.
+        bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices = 0,
+                        const core::VoxelMemoryBudget& cacheBudget = {},
+                        core::VoxelRenderMode initialRenderMode = core::VoxelRenderMode::SmoothMesh);
         void destroy();
 
         /**
@@ -248,6 +258,52 @@ namespace compute::render {
         /// returned struct's `available` is then false and nothing else is set.
         core::GeometryCacheMetrics geometryCacheMetrics() const;
 
+        /// Flattens the record table into one entry per allocated block, for the
+        /// profiler panel's treemap. @p out is cleared first, and comes back
+        /// EMPTY when the cache is off -- which is the same thing the panel does
+        /// with a cache holding nothing, so it needs no separate case.
+        void geometryCacheBlocks(std::vector<core::GeometryCacheBlock>& out) const;
+
+        // ── POOL SIZING: EXCLUSIVE, AND LIVE ─────────────────────────────────
+        //
+        // ONE CACHE POOL AT A TIME. The cache holds the representation the frame
+        // is DRAWN from and nothing else. Holding both cost 480 MiB of triangles
+        // in a session that renders cubes, or 32 MiB of instances in one that
+        // never does -- and the mesh half of that is large enough to be the
+        // reason a big edit has nowhere left to allocate.
+        //
+        // Which pool exists therefore follows m_renderMode, and the mode, the
+        // cache budget and the smooth-pool budget can all change while the
+        // engine is running. NONE of them is applied where it is set: a rebuild
+        // destroys DX12 buffers CUDA has imported and a command list may still
+        // name, so it is DEFERRED to the top of updateGeometryCache(), the one
+        // point in the frame with a fence pair in hand.
+        //
+        // ⚠️ THE SMOOTH POOL IS NOT THE CACHE. It is the per-frame Marching
+        // Cubes pool a SmoothMesh scene is drawn from, it is rebuilt separately,
+        // and it is the number a large sphere runs out of. See
+        // core::VoxelMemoryBudget.
+
+        /// The pool sizes to use, in MiB. Safe before initialize() -- the values
+        /// are simply what the first bring-up uses -- and safe after, where each
+        /// changed field schedules only its own pool's rebuild.
+        ///
+        /// A CACHE rebuild DROPS EVERY CACHED CHUNK; the bake re-fills it from
+        /// the page table over the following frames. That is the developer's
+        /// decision from shift 6, recorded in SESSION_HANDOFF §4: resize by
+        /// re-allocating, with no data migration between pools.
+        void setVoxelMemoryBudget(const core::VoxelMemoryBudget& budget);
+        const core::VoxelMemoryBudget& voxelMemoryBudget() const { return m_cacheBudget; }
+
+        /// True between a budget or mode change and the rebuild that services
+        /// it. The panel greys its controls out while this is set, so a second
+        /// change cannot be queued on top of one that has not happened yet.
+        bool voxelMemoryRebuildPending() const { return m_cacheRebuildPending || m_smoothRebuildPending; }
+
+        /// Capacity of the per-frame smooth pool, in vertices. What the budget
+        /// readout shows against the governor's grant.
+        uint32_t smoothPoolCapacity() const { return m_maxSmoothVertices; }
+
         // --- What the draw pass binds, when hasCachedCubes() ------------------
         rhi::gpuBuffer* getDxShellChunkCommands(uint32_t lod) const { return m_dxShellCmds[m_frameSlot][lod]; }
         uint32_t getShellChunkCommandCount(uint32_t lod) const { return m_shellCmdCount[m_frameSlot][lod]; }
@@ -340,12 +396,64 @@ namespace compute::render {
 
         /// Cubes unless a scene says otherwise -- the same default the debug
         /// variable this replaced carried.
-        core::VoxelRenderMode m_renderMode = core::VoxelRenderMode::Cubes;
+        core::VoxelRenderMode m_renderMode = core::VoxelRenderMode::SmoothMesh;
 
         // --- The persistent cache, when r_voxelCachedGeometry is on ----------
         VoxelMeshCache        m_meshCache;
         svo::VoxelBakePipeline m_bakePipeline;
         bool                  m_cacheEnabled = false;
+
+        /// Pool sizes in MiB, one figure per representation. See
+        /// setVoxelMemoryBudget() and core::VoxelMemoryBudget.
+        core::VoxelMemoryBudget m_cacheBudget;
+
+        /// Set by a cache-budget or render-mode change, cleared by the rebuild
+        /// that services it at the top of updateGeometryCache().
+        bool m_cacheRebuildPending = false;
+
+        /// The same, for the per-frame smooth pool. A separate flag because it
+        /// is a separate pool: raising the smooth budget must not drop every
+        /// cached chunk, which is several visible seconds of re-baking.
+        bool m_smoothRebuildPending = false;
+
+        /// Held for the rebuild. initialize() is handed both and the cache can
+        /// be torn down and stood back up long afterwards, so keeping them is
+        /// what makes the rebuild callable from a frame rather than only from
+        /// the bring-up path.
+        rhi::graphicsDevice*           m_device    = nullptr;
+        renderer::renderTargetManager* m_rtManager = nullptr;
+
+        /// Pool sizes for the CURRENT render mode, in elements. Exactly one of
+        /// the two is non-zero -- that is the whole of the exclusivity rule, in
+        /// the one place it is decided.
+        void cachePoolSizes(uint32_t& vertices, uint32_t& shellInstances) const;
+
+        /// Allocates the pools, starts the bake and builds the command buffers.
+        /// Leaves m_cacheEnabled false and logs on any failure; the caller is
+        /// expected to keep running without a cache rather than to abort.
+        bool bringUpGeometryCache();
+
+        /// The inverse, GPU-idle. Frees the bindless SRV and the CUDA imports so
+        /// the pools can be re-created at a different size.
+        void tearDownGeometryCache();
+
+        /// tearDown + bringUp, plus the re-prime that re-fills the new pools.
+        void rebuildGeometryCache();
+
+        /// The per-frame smooth pool's capacity in vertices, from the budget.
+        /// 64 bytes per vertex, not 60 -- the index pool is sized in lockstep.
+        uint32_t smoothPoolVertices() const;
+
+        /// Hands m_maxSmoothVertices to VramBudgetManager and logs it. Called
+        /// at bring-up and again after every smooth-pool rebuild, because a
+        /// governor still holding the old ceiling would grant vertices the pool
+        /// no longer has.
+        void configureSmoothBudget();
+
+        /// Re-allocates the smooth vertex/index pools at the budgeted size.
+        /// Serviced from updateGeometryCache() for the same reason the cache's
+        /// rebuild is.
+        void rebuildSmoothPool();
         /// Page-table version the cache was last reconciled against. See the
         /// scan in updateGeometryCache(): UINT64_MAX rather than 0 so a world
         /// whose table is still at version 0 is scanned once.

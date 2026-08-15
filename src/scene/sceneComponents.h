@@ -1273,7 +1273,7 @@ namespace core {
     inline constexpr VoxelRenderMode toVoxelRenderMode(uint32_t index) {
         return (index < static_cast<uint32_t>(VoxelRenderMode::Count))
              ? static_cast<VoxelRenderMode>(index)
-             : VoxelRenderMode::Cubes;
+             : VoxelRenderMode::SmoothMesh;
     }
 
     // ------------------------------------------------------------------------
@@ -1329,7 +1329,12 @@ namespace core {
         /// Which surface representation is extracted and drawn. Authored rather
         /// than a debug console variable because it is a property of how the
         /// scene is meant to look, not of one session's diagnostics.
-        VoxelRenderMode renderMode = VoxelRenderMode::Cubes;
+        ///
+        /// SmoothMesh is the default. Cubes is the diagnostic view -- it shows
+        /// what the density field literally contains -- and defaulting to it
+        /// meant every new scene paid for the Cubes pool whether or not anyone
+        /// looked at it. See VoxelMeshCache's XOR allocation.
+        VoxelRenderMode renderMode = VoxelRenderMode::SmoothMesh;
 
         // --- Streaming --------------------------------------------------------
         //

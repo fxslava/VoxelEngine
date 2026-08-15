@@ -352,10 +352,33 @@ namespace renderer {
 
     gpuBuffer* renderTargetManager::getPersistentBuffer(const bufferDesc& desc, const std::string& name) {
         for (auto& pb : bufferPool) {
-            if (pb.isPersistent && pb.name == name) {
+            if (!pb.isPersistent || pb.name != name) continue;
+
+            if (pb.desc == desc) {
                 pb.lastUsedFrame = frameCounter;
                 return pb.buffer.get();
             }
+
+            // SAME NAME, DIFFERENT SIZE -- rebuild, exactly as getPersistentTarget
+            // does above and for the same reason. This used to return the old
+            // buffer and ignore the desc entirely, which was harmless only while
+            // every persistent buffer was created once at a size fixed in the
+            // source. The geometry cache's pools are now sized from a setting the
+            // user can change at runtime, and handing back the previous buffer
+            // there is not a stale-size bug that shows up on screen: the caller
+            // imports it into CUDA for the number of bytes it ASKED for, so a
+            // grown pool writes past the end of the allocation it was given.
+            //
+            // The old buffer goes through the retirement queue rather than being
+            // destroyed here -- a command list recorded this frame may still name
+            // it, and its CUDA import is the caller's to drop before it asks for
+            // the new size.
+            retireBuffer(pb, retirementFence());
+
+            PooledBuffer rebuilt = createBufferInternal(desc, name);
+            rebuilt.isPersistent = true;
+            pb = std::move(rebuilt);
+            return pb.buffer.get();
         }
 
         PooledBuffer newPb = createBufferInternal(desc, name);
@@ -363,6 +386,20 @@ namespace renderer {
         gpuBuffer* result = newPb.buffer.get();
         bufferPool.push_back(std::move(newPb));
         return result;
+    }
+
+    bool renderTargetManager::releasePersistentBuffer(const std::string& name) {
+        for (auto it = bufferPool.begin(); it != bufferPool.end(); ++it) {
+            if (!it->isPersistent || it->name != name) continue;
+
+            // Through the retirement queue, like every other release here: the
+            // caller has dropped its CUDA import, but a command list recorded
+            // this frame may still name the resource.
+            retireBuffer(*it, retirementFence());
+            bufferPool.erase(it);
+            return true;
+        }
+        return false;
     }
 
     void renderTargetManager::releaseBuffer(gpuBuffer* buffer) {

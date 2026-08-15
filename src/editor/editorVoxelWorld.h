@@ -481,6 +481,15 @@ namespace editor {
         /// once per frame for as long as it is open.
         std::optional<core::GlobalVoxelSettings> rejectedSettings;
 
+        /// Settings with the lifetime of the INSTALLATION rather than of the
+        /// scene -- today, the geometry cache's pool sizes. Loaded in
+        /// initializeCompute() so it is available before the renderer sizes its
+        /// pools, and written back by cmdApplyGeometryCacheBudget. Held here
+        /// rather than in EditorApp because everything in it is about the voxel
+        /// world; the day something else needs a persisted setting it should
+        /// move up, not be copied.
+        core::EngineConfig engineConfig;
+
         CudaManager               cuda;
         compute::SimulationEngine simEngine;
 

@@ -1,0 +1,151 @@
+/**
+ * @file test_engine_config.cpp
+ * @brief The settings file behind the geometry cache's pool sizes.
+ *
+ * Device-free. What is worth asserting here is NOT that JSON round-trips --
+ * nlohmann's problem, not ours -- but the three behaviours the rest of the
+ * engine leans on and which a plausible "simplification" would break:
+ *
+ *   1. A MISSING FILE IS NOT AN ERROR and leaves the defaults intact. This is
+ *      every first run. A load() that zeroed the struct on a missing file would
+ *      hand a 0 MB pool to the allocator, and the symptom is not a message --
+ *      it is a world that never grows any geometry.
+ *   2. A BROKEN FILE IS THE SAME CASE. The file is small and hand-editable, so
+ *      it will be hand-edited, and refusing to start over a stray comma is a
+ *      worse outcome than starting at the defaults.
+ *   3. CLAMPING HAPPENS ON THE WAY IN AND ON THE WAY OUT. A hand-written 0 must
+ *      never reach the pool sizing, and a value clamped on load must not
+ *      un-clamp when it is written back.
+ */
+
+#include <gtest/gtest.h>
+
+#include "core/engineConfig.h"
+
+// Directly, for the one test that asserts on what is ON DISK rather than on
+// what load() makes of it.
+#include <nlohmann/json.hpp>
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace {
+
+    // A path of its own per test, removed on destruction, so a failing test
+    // cannot leave a file that makes the next run pass for the wrong reason.
+    class TempConfigFile {
+    public:
+        explicit TempConfigFile(const char* stem) {
+            m_path = (std::filesystem::temp_directory_path() /
+                      ("dx12_engine_config_" + std::string(stem) + ".json")).string();
+            std::filesystem::remove(m_path);
+        }
+        ~TempConfigFile() { std::filesystem::remove(m_path); }
+
+        const std::string& path() const { return m_path; }
+
+        void write(const char* contents) const {
+            std::ofstream file(m_path);
+            file << contents;
+        }
+
+    private:
+        std::string m_path;
+    };
+
+} // namespace
+
+TEST(EngineConfig, MissingFileLeavesTheDefaultsAlone) {
+    TempConfigFile file("missing");
+
+    core::EngineConfig config;
+    const core::VoxelMemoryBudget defaults = config.voxelMemory;
+
+    EXPECT_FALSE(config.load(file.path()));
+    EXPECT_EQ(config.voxelMemory, defaults);
+
+    // And the defaults are themselves legal, which is the property the whole
+    // "missing is not an error" path rests on.
+    core::EngineConfig clamped = config;
+    clamped.clamp();
+    EXPECT_EQ(clamped.voxelMemory, defaults);
+}
+
+TEST(EngineConfig, MalformedFileIsTreatedAsAMissingOne) {
+    TempConfigFile file("malformed");
+    file.write("{ \"voxelMemory\": { \"meshPoolMB\": ");   // truncated on purpose
+
+    core::EngineConfig config;
+    const core::VoxelMemoryBudget defaults = config.voxelMemory;
+
+    EXPECT_FALSE(config.load(file.path()));
+    EXPECT_EQ(config.voxelMemory, defaults);
+}
+
+TEST(EngineConfig, RoundTripsTheBudget) {
+    TempConfigFile file("roundtrip");
+
+    core::EngineConfig written;
+    written.voxelMemory.meshPoolMB   = 768;
+    written.voxelMemory.cubesPoolMB  = 96;
+    written.voxelMemory.smoothPoolMB = 384;
+    ASSERT_TRUE(written.save(file.path()));
+
+    core::EngineConfig read;
+    ASSERT_TRUE(read.load(file.path()));
+    EXPECT_EQ(read.voxelMemory.meshPoolMB,   768u);
+    EXPECT_EQ(read.voxelMemory.cubesPoolMB,  96u);
+    EXPECT_EQ(read.voxelMemory.smoothPoolMB, 384u);
+}
+
+TEST(EngineConfig, AbsentKeysKeepTheirCurrentValue) {
+    TempConfigFile file("partial");
+    file.write("{ \"voxelMemory\": { \"cubesPoolMB\": 128 } }");
+
+    core::EngineConfig config;
+    config.voxelMemory.meshPoolMB = 333;
+
+    ASSERT_TRUE(config.load(file.path()));
+    EXPECT_EQ(config.voxelMemory.cubesPoolMB, 128u);
+    EXPECT_EQ(config.voxelMemory.meshPoolMB,  333u) << "a key the file does not mention was overwritten";
+}
+
+TEST(EngineConfig, ClampsAHandEditedZeroOnLoad) {
+    TempConfigFile file("zero");
+    file.write("{ \"voxelMemory\": { \"meshPoolMB\": 0, \"cubesPoolMB\": 999999 } }");
+
+    core::EngineConfig config;
+    ASSERT_TRUE(config.load(file.path()));
+
+    // The zero is what matters: it would otherwise reach the pool sizing as a
+    // legitimate request for no memory, and a cache that can never allocate
+    // looks exactly like a cache that is merely slow.
+    EXPECT_EQ(config.voxelMemory.meshPoolMB,  core::kVoxelPoolMinMB);
+    EXPECT_EQ(config.voxelMemory.cubesPoolMB, core::kVoxelPoolMaxMB);
+}
+
+TEST(EngineConfig, ClampsOnSaveToo) {
+    TempConfigFile file("clampsave");
+
+    core::EngineConfig written;
+    written.voxelMemory.meshPoolMB  = 0;                                     // below the floor
+    written.voxelMemory.cubesPoolMB = core::kVoxelPoolMaxMB * 4;     // above the ceiling
+    ASSERT_TRUE(written.save(file.path()));
+
+    // Read back with a plain parse rather than load(), so this asserts what is
+    // ON DISK. Clamping only on load would leave a file that says 0 and an
+    // engine that runs at 8 -- and the file is what the user reads when they
+    // want to know what the engine is doing.
+    std::ifstream in(file.path());
+    ASSERT_TRUE(in.is_open());
+    nlohmann::json root;
+    in >> root;
+
+    EXPECT_EQ(root["voxelMemory"]["meshPoolMB"].get<uint32_t>(),  core::kVoxelPoolMinMB);
+    EXPECT_EQ(root["voxelMemory"]["cubesPoolMB"].get<uint32_t>(), core::kVoxelPoolMaxMB);
+
+    // save() is const: the caller's object keeps the value it set.
+    EXPECT_EQ(written.voxelMemory.meshPoolMB, 0u);
+}

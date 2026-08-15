@@ -251,6 +251,13 @@ namespace compute::svo {
         /// second knob could only disagree with it.
         bool cubesEnabled() const;
 
+        /// The same statement for the other representation, and the reason the
+        /// two are symmetric: the engine allocates exactly one of the pools, so
+        /// in a running session one of these is always false. Everything
+        /// Marching Cubes -- MeshBuilder, the per-slot cell scratch, the
+        /// estimate launches, the extraction and the meshing -- hangs off it.
+        bool meshEnabled() const;
+
         /// Marks + counts one job's shell columns, for every LOD in the mask.
         /// Issued on m_stream inside the measure stage.
         void dispatchShellCount(BakeJob& job);

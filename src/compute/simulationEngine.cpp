@@ -147,7 +147,9 @@ namespace compute {
                                                   uint32_t maxTiles,
                                                   uint32_t maxShellVoxels,
                                                   uint32_t maxMcCells,
-                                                  uint32_t maxTotalSmoothVertices) {
+                                                  uint32_t maxTotalSmoothVertices,
+                                                  const core::VoxelMemoryBudget& cacheBudget,
+                                                  core::VoxelRenderMode initialRenderMode) {
         if (!m_voxelRenderer || !m_svoManager) {
             LOG_ERROR("SimulationEngine: call initializeSvo() before initializeSvoRenderer()");
             return false;
@@ -167,7 +169,8 @@ namespace compute {
         }
 
         // [NEW] 2. Pass the MeshBuilder pointer into VoxelRenderManager
-        if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(), m_meshBuilder.get(), rtManager, maxTiles, maxShellVoxels, maxMcCells, maxTotalSmoothVertices)) {
+        if (!m_voxelRenderer->initialize(device, m_cuda, m_svoManager.get(), m_meshBuilder.get(), rtManager, maxTiles, maxShellVoxels, maxMcCells, maxTotalSmoothVertices,
+                                         cacheBudget, initialRenderMode)) {
             LOG_ERROR("SimulationEngine: VoxelRenderManager init failed");
             return false;
         }

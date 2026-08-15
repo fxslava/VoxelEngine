@@ -63,6 +63,12 @@ namespace compute::render {
     /// tables would let a chunk hold a mesh at a generation its shell no longer
     /// matches, which is the desync clearInactiveRepresentation() used to paper
     /// over.
+    ///
+    /// In a running engine only ONE of the two arrays is ever populated, because
+    /// only one pool is allocated (see initialize()). The record keeps room for
+    /// both anyway: it costs six pointers-worth of struct, it is what makes a
+    /// mode switch a reallocation rather than a schema change, and the tests
+    /// that compare the representations against each other populate both.
     struct ChunkMeshRecord {
         uint32_t macroIdx = 0;
         memory::MeshBlockAlloc lod[svo::SVO_MAX_LODS];
@@ -117,11 +123,27 @@ namespace compute::render {
         static constexpr uint32_t kShellStride = 8;
 
         /**
-         * @param poolVertices Capacity of the shared pool. See the sizing note in
-         *        docs/virtualVoxelPaging/design.md: the measured cost is ~7,700
-         *        vertices per surface chunk at LOD0 and 1.31x that for all three
-         *        LODs together, so this number is a chunk-residency policy
-         *        expressed in bytes.
+         * @brief Brings up one or both pools. THE ENGINE ASKS FOR EXACTLY ONE.
+         *
+         * A Marching Cubes vertex is 60 bytes and a Cubes instance is 8, and a
+         * session draws one of the two. Caching both meant a world's worth of
+         * triangles resident for a user who is looking at cubes, which at the
+         * old hardcoded sizes was 480 MiB of VRAM nothing read. So the caller
+         * passes a size for the representation it is DRAWING and zero for the
+         * other, and switching representations destroys this cache and builds a
+         * new one (VoxelRenderManager::rebuildGeometryCache).
+         *
+         * Both non-zero is still legal and is what the verification tests use:
+         * comparing the two representations requires holding both at once.
+         * Both zero is refused -- that is a caller mistake, not a mode.
+         *
+         * @param poolVertices Capacity of the mesh pool, in vertices. See the
+         *        sizing note in docs/virtualVoxelPaging/design.md: the measured
+         *        cost is ~7,700 vertices per surface chunk at LOD0 and 1.31x
+         *        that for all three LODs together, so this number is a
+         *        chunk-residency policy expressed in bytes. Zero disables the
+         *        mesh representation: acquire() then always refuses and
+         *        VoxelBakePipeline skips the whole Marching Cubes stage.
          * @param poolShellInstances Capacity of the Cubes pool, in instances.
          *        Zero disables the Cubes representation entirely -- the cache
          *        then behaves exactly as it did before R2, which is what the
@@ -131,7 +153,9 @@ namespace compute::render {
                         uint32_t poolShellInstances = 0);
         void destroy();
 
-        bool isReady() const { return m_dPool != 0; }
+        /// True once EITHER pool is up. Not `m_dPool != 0`: a Cubes-only cache
+        /// has no vertex pool and is entirely ready.
+        bool isReady() const { return m_dPool != 0 || m_dShellPool != 0; }
 
         // ── Allocation, from the bake pipeline ────────────────────────────────
 
@@ -182,6 +206,15 @@ namespace compute::render {
         const ChunkMeshRecord* find(uint32_t macroIdx) const;
         ChunkMeshState stateOf(uint32_t macroIdx) const;
         size_t residentChunks() const { return m_records.size(); }
+
+        /// The whole record table, for a caller that needs to walk it rather
+        /// than look one chunk up -- today, the profiler panel's treemap.
+        ///
+        /// Read-only and not stable across a publish(), an evict() or a clear().
+        /// Anything holding on to it past the call that got it is holding a
+        /// dangling reference into a map the bake mutates every frame; the
+        /// panel flattens what it needs into plain structs immediately.
+        const std::unordered_map<uint32_t, ChunkMeshRecord>& records() const { return m_records; }
 
         const memory::MeshBlockAllocator::Stats& allocatorStats() const { return m_allocator.stats(); }
         uint32_t poolVertices() const { return m_poolVertices; }
@@ -273,7 +306,17 @@ namespace compute::render {
             bool     shell;
         };
 
+        /// The pools' names in the render target manager. Named constants
+        /// because destroy() has to hand back exactly what initialize() asked
+        /// for, and a typo between the two would silently leak a pool.
+        static constexpr const char* kPoolName      = "VoxelMeshCachePool";
+        static constexpr const char* kShellPoolName = "VoxelShellCachePool";
+
         CudaManager* m_cuda = nullptr;
+
+        /// Held from initialize() so destroy() can release the pools rather
+        /// than merely forgetting them. See the note there.
+        renderer::renderTargetManager* m_rtManager = nullptr;
 
         rhi::gpuBuffer*  m_dxPool  = nullptr;
         CUdeviceptr      m_dPool   = 0;

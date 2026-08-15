@@ -50,6 +50,13 @@ namespace compute::render {
 
         m_renderMode = mode;
 
+        // THE CACHE FOLLOWS THE MODE, because the cache holds one representation
+        // and the mode is what says which. Scheduled rather than done here: this
+        // is called from inside the sim tick, and a rebuild frees buffers the
+        // frame being recorded may still name. updateGeometryCache() picks it up
+        // at the next frame boundary.
+        if (m_cacheEnabled) m_cacheRebuildPending = true;
+
         // The representation just switched away from is cleared NOW rather than
         // left to expire on its own.
         //
@@ -87,9 +94,19 @@ namespace compute::render {
     }
 
 
-    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices) {
+    bool VoxelRenderManager::initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices,
+                                        const core::VoxelMemoryBudget& cacheBudget,
+                                        core::VoxelRenderMode initialRenderMode) {
+        // Both before the cache comes up at the bottom of this function: they
+        // are what it sizes itself from. setVoxelMemoryBudget() clamps, and
+        // schedules nothing here because m_cacheEnabled is still false.
+        m_renderMode = initialRenderMode;
+        setVoxelMemoryBudget(cacheBudget);
+
         m_cuda = cuda;
         m_svo  = svo;
+        m_device      = device;
+        m_rtManager   = rtManager;
         m_meshBuilder = meshBuilder;
         m_maxTiles = maxTiles;
         m_maxShellVoxels = maxShellVoxels;
@@ -100,17 +117,18 @@ namespace compute::render {
         // cascade at once — a bill the scene never actually presents, and the reason
         // raising maxMcCells for the near field was unaffordable. The governor keeps
         // the frame inside this number; see VramBudgetManager.
-        m_maxSmoothVertices = maxTotalSmoothVertices ? maxTotalSmoothVertices : maxMcCells * 15;
+        //
+        // THE BUDGET WINS over the explicit argument when it is set, because the
+        // budget is the user's number and the argument is a caller default.
+        // maxTotalSmoothVertices survives for callers with no config file
+        // (core::Engine and the tests), and its old fallback -- maxMcCells * 15,
+        // i.e. 60 MiB -- is what a large sphere was running out of.
+        m_maxSmoothVertices = smoothPoolVertices();
+        if (m_maxSmoothVertices == 0) {
+            m_maxSmoothVertices = maxTotalSmoothVertices ? maxTotalSmoothVertices : maxMcCells * 15;
+        }
 
-        memory::GeometryBudget budget;
-        budget.maxTotalVertices  = m_maxSmoothVertices;
-        budget.maxTotalIndices   = m_maxSmoothVertices; // mc.cu emits one index per vertex
-        budget.vertexStrideBytes = kSmoothVertexStride;
-        budget.indexStrideBytes  = sizeof(uint32_t);
-        m_budget.configure(budget, svo::SVO_MAX_LODS - 1);
-
-        LOG_INFO("[VoxelRenderManager] Smooth geometry budget: {} vertices ({:.1f} MiB VB + IB), shared across {} LODs",
-                 m_maxSmoothVertices, budget.totalBytes() / (1024.0 * 1024.0), svo::SVO_MAX_LODS);
+        configureSmoothBudget();
 
         m_cuda->warmupCache({
             "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
@@ -226,70 +244,317 @@ namespace compute::render {
         // editor on the per-frame path. A false return from here would take the
         // voxel renderer down with it for a feature that is off by default.
         if (g_voxelCachedGeometry.asBool()) {
-            // Sized from the measured cost in design.md: ~7,700 vertices per
-            // surface chunk at LOD0 and 1.31x that for all three LODs, so this
-            // is a chunk-residency policy written as a vertex count. The shell
-            // pool is a quarter as many ELEMENTS at an eighth the stride, which
-            // is what R2 means by cubes being affordable for every loaded chunk.
-            constexpr uint32_t kCachePoolVertices = 8u * 1024u * 1024u;  // 480 MiB
-            constexpr uint32_t kCachePoolShells   = 4u * 1024u * 1024u;  //  32 MiB
-
-            if (!m_meshCache.initialize(cuda, rtManager, kCachePoolVertices, kCachePoolShells)) {
-                LOG_WARN("[VoxelRenderManager] r_voxelCachedGeometry is on but the cache pools could not "
-                         "be shared with CUDA. Running on the per-frame path.");
-            } else {
-                svo::VoxelBakeConfig bakeConfig;   // defaults; see VoxelBakeConfig
-                if (!m_bakePipeline.initialize(cuda, svo, &m_meshCache, bakeConfig)) {
-                    LOG_WARN("[VoxelRenderManager] the bake pipeline refused to start; cache disabled.");
-                    m_meshCache.destroy();
-                } else {
-                    // One indirect command per drawn chunk. The ceiling is the
-                    // whole grid: buildDrawLists() emits at most one command per
-                    // cached chunk per LOD, and a chunk is only in one LOD's
-                    // list, so the grid size bounds all three lists together.
-                    m_maxShellChunkCommands = std::max(1u, svo->getGridX() * svo->getGridY() * svo->getGridZ());
-
-                    renderer::bufferDesc cmdDesc = renderer::bufferDesc::structured(
-                        m_maxShellChunkCommands, sizeof(renderer::ShellChunkCommand), true, true);
-
-                    bool ok = true;
-                    for (uint32_t s = 0; s < kFrameSlots && ok; ++s) {
-                        for (uint32_t i = 0; i < svo::SVO_MAX_LODS && ok; ++i) {
-                            const std::string name = "ShellChunkCommands_LOD" + std::to_string(i) + "_S" + std::to_string(s);
-                            m_dxShellCmds[s][i] = rtManager->getPersistentBuffer(cmdDesc, name.c_str());
-                            ok = m_dxShellCmds[s][i] != nullptr;
-                            if (!ok) break;
-
-                            m_dShellCmds[s][i] = m_cuda->importDx12Buffer(
-                                m_dxShellCmds[s][i]->getSharedHandle(),
-                                (size_t)m_maxShellChunkCommands * sizeof(renderer::ShellChunkCommand),
-                                &m_extMemShellCmds[s][i]);
-                            ok = m_dShellCmds[s][i] != 0;
-                        }
-                    }
-
-                    m_shellPoolSrvIdx = device->getRegistry()->allocate();
-                    device->getRegistry()->createSrvBuffer(device->getNativeDevice(),
-                        m_meshCache.dxShellPool()->getNative(),
-                        m_meshCache.shellPoolInstances(), sizeof(renderer::ShellInstance), m_shellPoolSrvIdx);
-
-                    if (!ok) {
-                        LOG_WARN("[VoxelRenderManager] the indirect command buffers could not be shared; cache disabled.");
-                        m_bakePipeline.destroy();
-                        m_meshCache.destroy();
-                    } else {
-                        m_cacheEnabled = true;
-                        LOG_INFO("[VoxelRenderManager] Persistent geometry cache ON "
-                                 "(r_voxelCachedGeometry). The per-frame path still runs alongside it.");
-                    }
-                }
-            }
+            bringUpGeometryCache();
         }
 
         return true;
     }
 
+    // =======================================================================
+    // THE POOLS ARE EXCLUSIVE, AND THIS IS WHERE THAT IS DECIDED
+    //
+    // Exactly one of the two is non-zero. Not a policy spread over the bake and
+    // the draw: they both read it off the cache (VoxelMeshCache::poolVertices()
+    // and shellPoolInstances()), so this function is the single statement of
+    // "which representation is worth VRAM right now" and everything downstream
+    // is a consequence of it.
+    //
+    // Sizes come from the config file rather than from constants, because the
+    // right number is a property of the CARD. The old hardcoded pair was 480 MiB
+    // of vertices and 32 MiB of instances, always both, which on a small card is
+    // a cache that cannot hold a large sphere and on a large one is a cache that
+    // needlessly refuses to grow.
+    // =======================================================================
+    // The per-frame smooth pool's capacity, in vertices. A vertex costs 64 bytes
+    // here and not 60: mc.cu emits one 4-byte index per vertex and the index
+    // pool is sized in lockstep with the vertex pool, so a budget divided by 60
+    // would over-allocate by 7% in a place the user asked for an exact number.
+    uint32_t VoxelRenderManager::smoothPoolVertices() const {
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        constexpr uint64_t perVertex = kSmoothVertexStride + sizeof(uint32_t);
+        const uint64_t bytes = (uint64_t)m_cacheBudget.smoothPoolMB * kMiB;
+        return static_cast<uint32_t>(std::min<uint64_t>(bytes / perVertex, UINT32_MAX));
+    }
+
+    void VoxelRenderManager::configureSmoothBudget() {
+        memory::GeometryBudget budget;
+        budget.maxTotalVertices  = m_maxSmoothVertices;
+        budget.maxTotalIndices   = m_maxSmoothVertices; // mc.cu emits one index per vertex
+        budget.vertexStrideBytes = kSmoothVertexStride;
+        budget.indexStrideBytes  = sizeof(uint32_t);
+        m_budget.configure(budget, svo::SVO_MAX_LODS - 1);
+
+        LOG_INFO("[VoxelRenderManager] Smooth geometry budget: {} vertices ({:.1f} MiB VB + IB), shared across {} LODs",
+                 m_maxSmoothVertices, budget.totalBytes() / (1024.0 * 1024.0), svo::SVO_MAX_LODS);
+    }
+
+    // =======================================================================
+    // THE SMOOTH POOL, RE-ALLOCATED
+    //
+    // ⚠️ THIS IS THE POOL A SCENE IS DRAWN FROM in SmoothMesh mode, not the
+    // geometry cache. Whichever is bigger, this is the one that decides whether
+    // a large sphere appears: VramBudgetManager coarsens and then culls chunks
+    // to stay inside it, so exceeding it looks like a partially meshed object
+    // rather than like an error.
+    //
+    // Same shape as the cache's rebuild and for the same reasons -- destroy the
+    // CUDA imports first, ask for the buffers at the new size, re-import -- but
+    // it is a separate function because it is a separate pool with a separate
+    // lifetime: the cache goes away with r_voxelCachedGeometry and this never
+    // does.
+    // =======================================================================
+    void VoxelRenderManager::rebuildSmoothPool() {
+        m_smoothRebuildPending = false;
+        if (!m_cuda || !m_rtManager) return;
+
+        const uint32_t wanted = smoothPoolVertices();
+        if (wanted == 0 || wanted == m_maxSmoothVertices) return;
+
+        if (m_extMemSmoothVerts) { cuDestroyExternalMemory(m_extMemSmoothVerts); m_extMemSmoothVerts = nullptr; }
+        if (m_extMemSmoothInds)  { cuDestroyExternalMemory(m_extMemSmoothInds);  m_extMemSmoothInds  = nullptr; }
+        m_dSmoothVertexPool = 0;
+        m_dSmoothIndexPool  = 0;
+
+        m_maxSmoothVertices = wanted;
+
+        renderer::bufferDesc vbDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, kSmoothVertexStride, true, true);
+        renderer::bufferDesc ibDesc = renderer::bufferDesc::structured(m_maxSmoothVertices, sizeof(uint32_t), true, true);
+
+        // Same names, new descriptions: getPersistentBuffer retires the old
+        // resources against the queue's fence and mints replacements.
+        m_dxSmoothVertexPool = m_rtManager->getPersistentBuffer(vbDesc, "SmoothMeshVertexPool");
+        m_dxSmoothIndexPool  = m_rtManager->getPersistentBuffer(ibDesc, "SmoothMeshIndexPool");
+
+        if (!m_dxSmoothVertexPool || !m_dxSmoothIndexPool) {
+            LOG_ERROR("[VoxelRenderManager] The smooth pool could not be re-created at {} MiB; "
+                      "the smooth mesh will not draw until the budget is lowered.",
+                      m_cacheBudget.smoothPoolMB);
+            m_maxSmoothVertices = 0;
+            return;
+        }
+
+        m_dSmoothVertexPool = m_cuda->importDx12Buffer(m_dxSmoothVertexPool->getSharedHandle(),
+                                                       (size_t)m_maxSmoothVertices * kSmoothVertexStride, &m_extMemSmoothVerts);
+        m_dSmoothIndexPool  = m_cuda->importDx12Buffer(m_dxSmoothIndexPool->getSharedHandle(),
+                                                       (size_t)m_maxSmoothVertices * sizeof(uint32_t), &m_extMemSmoothInds);
+        if (!m_dSmoothVertexPool || !m_dSmoothIndexPool) {
+            LOG_ERROR("[VoxelRenderManager] CUDA could not import the resized smooth pool.");
+            m_maxSmoothVertices = 0;
+            return;
+        }
+
+        // The counts BEFORE the buffers would be read again. These are what the
+        // draw pass issues DrawIndexedInstanced from, and they describe ranges
+        // in a resource that no longer exists -- extractSmoothMesh() rewrites
+        // them later in this same tick, but a count left standing across the
+        // gap is a draw out of a freed buffer.
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            m_smoothMeshes[lod]     = {};
+            m_smoothPoolOffset[lod] = 0;
+        }
+
+        configureSmoothBudget();
+    }
+
+    void VoxelRenderManager::cachePoolSizes(uint32_t& vertices, uint32_t& shellInstances) const {
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        vertices       = 0;
+        shellInstances = 0;
+
+        if (m_renderMode == core::VoxelRenderMode::Cubes) {
+            const uint64_t bytes = (uint64_t)m_cacheBudget.cubesPoolMB * kMiB;
+            shellInstances = static_cast<uint32_t>(std::min<uint64_t>(bytes / VoxelMeshCache::kShellStride, UINT32_MAX));
+        } else {
+            const uint64_t bytes = (uint64_t)m_cacheBudget.meshPoolMB * kMiB;
+            vertices = static_cast<uint32_t>(std::min<uint64_t>(bytes / VoxelMeshCache::kVertexStride, UINT32_MAX));
+        }
+    }
+
+    bool VoxelRenderManager::bringUpGeometryCache() {
+        if (m_cacheEnabled) return true;
+        if (!m_cuda || !m_svo || !m_device || !m_rtManager) return false;
+
+        uint32_t poolVertices = 0, poolShells = 0;
+        cachePoolSizes(poolVertices, poolShells);
+
+        if (!m_meshCache.initialize(m_cuda, m_rtManager, poolVertices, poolShells)) {
+            LOG_WARN("[VoxelRenderManager] r_voxelCachedGeometry is on but the cache pool could not "
+                     "be shared with CUDA. Running on the per-frame path.");
+            return false;
+        }
+
+        svo::VoxelBakeConfig bakeConfig;   // defaults; see VoxelBakeConfig
+        if (!m_bakePipeline.initialize(m_cuda, m_svo, &m_meshCache, bakeConfig)) {
+            LOG_WARN("[VoxelRenderManager] the bake pipeline refused to start; cache disabled.");
+            m_meshCache.destroy();
+            return false;
+        }
+
+        // One indirect command per drawn chunk. The ceiling is the whole grid:
+        // buildDrawLists() emits at most one command per cached chunk per LOD,
+        // and a chunk is only in one LOD's list, so the grid size bounds all
+        // three lists together.
+        //
+        // Built in both modes although only Cubes issues them. They are a few
+        // hundred KiB, they do not depend on either pool's size, and making
+        // their lifetime follow the mode would mean re-importing them on every
+        // switch for no saving worth the extra state.
+        m_maxShellChunkCommands = std::max(1u, m_svo->getGridX() * m_svo->getGridY() * m_svo->getGridZ());
+
+        renderer::bufferDesc cmdDesc = renderer::bufferDesc::structured(
+            m_maxShellChunkCommands, sizeof(renderer::ShellChunkCommand), true, true);
+
+        bool ok = true;
+        for (uint32_t s = 0; s < kFrameSlots && ok; ++s) {
+            for (uint32_t i = 0; i < svo::SVO_MAX_LODS && ok; ++i) {
+                const std::string name = "ShellChunkCommands_LOD" + std::to_string(i) + "_S" + std::to_string(s);
+                m_dxShellCmds[s][i] = m_rtManager->getPersistentBuffer(cmdDesc, name.c_str());
+                ok = m_dxShellCmds[s][i] != nullptr;
+                if (!ok) break;
+
+                m_dShellCmds[s][i] = m_cuda->importDx12Buffer(
+                    m_dxShellCmds[s][i]->getSharedHandle(),
+                    (size_t)m_maxShellChunkCommands * sizeof(renderer::ShellChunkCommand),
+                    &m_extMemShellCmds[s][i]);
+                ok = m_dShellCmds[s][i] != 0;
+            }
+        }
+
+        // Only when there IS a shell pool. Reading dxShellPool() unconditionally
+        // was safe only while the pool was always allocated; in mesh mode it is
+        // null and this is a dereference of it.
+        if (m_meshCache.dxShellPool()) {
+            m_shellPoolSrvIdx = m_device->getRegistry()->allocate();
+            m_device->getRegistry()->createSrvBuffer(m_device->getNativeDevice(),
+                m_meshCache.dxShellPool()->getNative(),
+                m_meshCache.shellPoolInstances(), sizeof(renderer::ShellInstance), m_shellPoolSrvIdx);
+        }
+
+        if (!ok) {
+            LOG_WARN("[VoxelRenderManager] the indirect command buffers could not be shared; cache disabled.");
+            tearDownGeometryCache();
+            return false;
+        }
+
+        m_cacheEnabled = true;
+
+        // Nothing has been reconciled against the page table yet, so the prime
+        // scan in updateGeometryCache() has to run again. Without this a rebuilt
+        // cache stays empty until something happens to bump the table version --
+        // i.e. until the user edits, which is not the same as until they look.
+        m_cachePrimedVersion = UINT64_MAX;
+
+        LOG_INFO("[VoxelRenderManager] Geometry cache ON, mode {}: {} vertices ({} MiB mesh) / "
+                 "{} instances ({} MiB cubes). One pool, never both.",
+                 core::kVoxelRenderModeNames[static_cast<uint32_t>(m_renderMode)],
+                 poolVertices, poolVertices ? m_cacheBudget.meshPoolMB : 0u,
+                 poolShells,   poolShells   ? m_cacheBudget.cubesPoolMB : 0u);
+        return true;
+    }
+
+    void VoxelRenderManager::tearDownGeometryCache() {
+        // The bake first and synchronously: it holds blocks in flight, and
+        // destroy() drains its stream. Freeing the pool underneath a job in
+        // flight is the one ordering here that cannot be got wrong twice.
+        m_bakePipeline.destroy();
+        m_meshCache.destroy();
+
+        if (m_shellPoolSrvIdx.isValid() && m_device && m_device->getRegistry()) {
+            m_device->getRegistry()->free(m_shellPoolSrvIdx);
+        }
+        m_shellPoolSrvIdx = rhi::bindlessIndex{};
+
+        // The command buffers survive a rebuild (same name, same desc, so
+        // getPersistentBuffer hands the same resource back), but their CUDA
+        // imports must not: the next bring-up imports them again, and two live
+        // CUexternalMemory objects over one resource leak the first.
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
+                if (m_extMemShellCmds[s][i]) {
+                    cuDestroyExternalMemory(m_extMemShellCmds[s][i]);
+                    m_extMemShellCmds[s][i] = nullptr;
+                }
+                m_dShellCmds[s][i]  = 0;
+                m_dxShellCmds[s][i] = nullptr;
+                m_shellCmdCount[s][i] = 0;
+            }
+        }
+
+        m_cacheEnabled = false;
+    }
+
+    // =======================================================================
+    // THE REBUILD
+    //
+    // Phase 6's answer, and it is the developer's from shift 6: RESIZE BY
+    // RE-ALLOCATING. Destroy the pool, build a new one at the new size, and let
+    // the bake re-populate it from the page table. No migration, no online
+    // compactor, no attempt to preserve blocks across the move.
+    //
+    // That is not laziness. A compactor would have to relocate live blocks while
+    // command lists name them, i.e. the one thing the cache's safety rule
+    // forbids -- and the whole cache is derived data that costs a few frames of
+    // baking to reproduce. The user pays a visible re-fill for a control they
+    // touch approximately never.
+    //
+    // WHY IT HAPPENS HERE AND NOT WHERE THE SETTING CHANGES. This frees DX12
+    // buffers imported by CUDA. Doing it inside setRenderMode() -- which is
+    // called from the middle of the sim tick -- or from an ImGui callback would
+    // free them while the frame that reads them is being recorded. The top of
+    // updateGeometryCache() is the point the editor already treats as the
+    // cache's frame boundary and the one place with the fence pair in hand.
+    // =======================================================================
+    void VoxelRenderManager::rebuildGeometryCache() {
+        m_cacheRebuildPending = false;
+        if (!m_device || !m_rtManager) return;
+
+        // Only ever a rebuild of a cache that is already up. r_voxelCachedGeometry
+        // is deliberately NOT consulted: it selects which representation DRAWS
+        // (SESSION_HANDOFF §4a) and the cache runs either way, so tearing down on
+        // it here would turn a live A/B toggle into a one-way switch -- nothing
+        // would ever schedule the rebuild that brought the pools back.
+        if (!m_cacheEnabled) return;
+
+        tearDownGeometryCache();
+        bringUpGeometryCache();
+    }
+
+    void VoxelRenderManager::setVoxelMemoryBudget(const core::VoxelMemoryBudget& budget) {
+        core::VoxelMemoryBudget clamped = budget;
+        clamped.meshPoolMB   = std::clamp(clamped.meshPoolMB,   core::kVoxelPoolMinMB, core::kVoxelPoolMaxMB);
+        clamped.cubesPoolMB  = std::clamp(clamped.cubesPoolMB,  core::kVoxelPoolMinMB, core::kVoxelPoolMaxMB);
+        clamped.smoothPoolMB = std::clamp(clamped.smoothPoolMB, core::kVoxelPoolMinMB, core::kVoxelPoolMaxMB);
+
+        if (clamped == m_cacheBudget) return;
+
+        // The two pools are scheduled SEPARATELY, from the fields that actually
+        // moved. Rebuilding both on any change would drop every cached chunk
+        // because the user raised the smooth pool, which is a visible several
+        // seconds of re-baking for a setting that has nothing to do with it.
+        const bool cacheChanged  = clamped.meshPoolMB   != m_cacheBudget.meshPoolMB
+                                || clamped.cubesPoolMB  != m_cacheBudget.cubesPoolMB;
+        const bool smoothChanged = clamped.smoothPoolMB != m_cacheBudget.smoothPoolMB;
+
+        m_cacheBudget = clamped;
+
+        // Before initialize() there is nothing to rebuild and the values are
+        // simply what the first bring-up will use. This is the startup path: the
+        // editor reads the config file and sets it before the renderer is up, so
+        // each pool is allocated once, at the right size.
+        if (cacheChanged  && m_cacheEnabled)         m_cacheRebuildPending  = true;
+        if (smoothChanged && m_maxSmoothVertices > 0) m_smoothRebuildPending = true;
+    }
+
     void VoxelRenderManager::updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue) {
+        // FIRST, before anything reads the pools. A pending rebuild means the
+        // budget or the render mode changed since the last tick; see
+        // rebuildGeometryCache() for why they are serviced here and not there.
+        //
+        // The smooth pool is not the cache and is rebuilt even when the cache is
+        // off -- hence above the early-out rather than below it.
+        if (m_smoothRebuildPending) rebuildSmoothPool();
+        if (m_cacheRebuildPending)  rebuildGeometryCache();
+
         if (!m_cacheEnabled) return;
 
         // One priming pass, the first tick after the world has density in it.
@@ -416,6 +681,63 @@ namespace compute::render {
     }
 
     // =======================================================================
+    // THE TREEMAP'S INPUT
+    //
+    // One entry per ALLOCATED block, which is why this is a flatten and not a
+    // copy: a chunk holds up to SVO_MAX_LODS meshes and as many shells, they
+    // are separately sized and separately evictable, and the panel's whole
+    // claim is that a rectangle's area is a block's VRAM. Emitting a per-chunk
+    // total instead would draw a map of something the allocator does not have.
+    //
+    // Invalid blocks are skipped rather than emitted with zero bytes: a chunk
+    // whose LOD0 was evicted has a hole in its `lod` array, and a zero-area
+    // cell is a row in the tooltip list that can never be hovered.
+    // =======================================================================
+    void VoxelRenderManager::geometryCacheBlocks(std::vector<core::GeometryCacheBlock>& out) const {
+        out.clear();
+        if (!m_cacheEnabled) return;
+
+        // The UI mirrors ChunkMeshState as a plain enum so it can be drawn
+        // without a compute header. Pin the correspondence here, where both
+        // names are visible -- a reordering of either would otherwise silently
+        // paint stale chunks in the "baking" colour.
+        static_assert(static_cast<uint8_t>(ChunkMeshState::Empty)    == static_cast<uint8_t>(core::GeometryCacheState::Empty),    "state mirror drifted");
+        static_assert(static_cast<uint8_t>(ChunkMeshState::Baking)   == static_cast<uint8_t>(core::GeometryCacheState::Baking),   "state mirror drifted");
+        static_assert(static_cast<uint8_t>(ChunkMeshState::Resident) == static_cast<uint8_t>(core::GeometryCacheState::Resident), "state mirror drifted");
+        static_assert(static_cast<uint8_t>(ChunkMeshState::Stale)    == static_cast<uint8_t>(core::GeometryCacheState::Stale),    "state mirror drifted");
+
+        const auto& records = m_meshCache.records();
+        out.reserve(records.size() * 2);
+
+        for (const auto& [macroIdx, rec] : records) {
+            const auto emit = [&](const memory::MeshBlockAlloc& block, uint32_t lod, bool shell) {
+                if (!block.valid()) return;
+                const uint64_t stride = shell ? VoxelMeshCache::kShellStride : VoxelMeshCache::kVertexStride;
+
+                core::GeometryCacheBlock b;
+                b.macroIdx   = macroIdx;
+                b.cx         = rec.cx;
+                b.cy         = rec.cy;
+                b.cz         = rec.cz;
+                b.lod        = static_cast<uint8_t>(lod);
+                b.shell      = shell;
+                b.elements   = block.vertexCount;
+                b.capacity   = block.capacity;
+                b.bytes      = static_cast<uint64_t>(block.capacity) * stride;
+                b.usedBytes  = static_cast<uint64_t>(block.vertexCount) * stride;
+                b.state      = static_cast<core::GeometryCacheState>(rec.state);
+                b.generation = rec.generation;
+                out.push_back(b);
+            };
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                emit(rec.lod[lod], lod, false);
+                emit(rec.shell[lod], lod, true);
+            }
+        }
+    }
+
+    // =======================================================================
     // THE CACHED CUBES DRAW LIST
     //
     // One ExecuteIndirect per LOD over a command per drawn chunk. Per LOD and
@@ -486,21 +808,12 @@ namespace compute::render {
 
     void VoxelRenderManager::destroy() {
         // Before anything else: the bake owns a stream with work on it that
-        // reads the SVO's pages and writes the cache's pools, and drain() is
-        // the only thing that makes both safe to tear down.
-        if (m_cacheEnabled) {
-            m_bakePipeline.destroy();
-            m_meshCache.destroy();
-            m_cacheEnabled = false;
-        }
-        for (uint32_t s = 0; s < kFrameSlots; ++s) {
-            for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
-                if (m_extMemShellCmds[s][i]) { cuDestroyExternalMemory(m_extMemShellCmds[s][i]); m_extMemShellCmds[s][i] = nullptr; }
-                m_dShellCmds[s][i] = 0;
-                m_dxShellCmds[s][i] = nullptr; // owned by renderTargetManager
-                m_shellCmdCount[s][i] = 0;
-            }
-        }
+        // reads the SVO's pages and writes the cache's pools, and its drain() is
+        // the only thing that makes both safe to tear down. Same teardown the
+        // live rebuild uses -- one path, so a resource added to one of them
+        // cannot be forgotten by the other.
+        tearDownGeometryCache();
+        m_cacheRebuildPending = false;
 
         for (uint32_t s = 0; s < kFrameSlots; ++s) {
             if (m_extMemTileArgs[s]) { cuDestroyExternalMemory(m_extMemTileArgs[s]); m_extMemTileArgs[s] = nullptr; }

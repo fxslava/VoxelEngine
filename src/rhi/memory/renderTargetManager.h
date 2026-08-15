@@ -174,7 +174,31 @@ namespace renderer {
         void clearPersistent();
 
         gpuBuffer* acquireBuffer(const bufferDesc& desc, const std::string& name);
+
+        /// Looked up by NAME, but the description still has to match: a request
+        /// under an existing name at a different size retires the old buffer and
+        /// mints a new one, exactly as getPersistentTarget() does.
+        ///
+        /// ⚠️ A CUDA-SHARED BUFFER IS THE CALLER'S TO RE-IMPORT. The pointer
+        /// returned after a rebuild is a different resource with a different
+        /// shared handle, so anything holding a CUexternalMemory over the old
+        /// one must destroy it BEFORE asking for the new size. VoxelMeshCache
+        /// does this by destroy()-ing before it re-initialises.
         gpuBuffer* getPersistentBuffer(const bufferDesc& desc, const std::string& name);
+
+        /// Gives up a persistent buffer entirely: it is retired against the
+        /// queue and its name is forgotten, so the next getPersistentBuffer()
+        /// under that name mints a fresh one.
+        ///
+        /// Nothing else needs this, because a persistent buffer normally lives
+        /// as long as the process. The geometry cache does: it holds ONE of two
+        /// pools and the other's memory has to actually go away when the render
+        /// mode switches, which a lookup that is simply never repeated does not
+        /// achieve -- the entry would sit in the pool, allocated, forever.
+        ///
+        /// @return false if no persistent buffer of that name was held.
+        bool releasePersistentBuffer(const std::string& name);
+
         void releaseBuffer(gpuBuffer* buffer);
 
         /// Ends the frame: advances the monotonic clock, retires transients that
@@ -187,9 +211,10 @@ namespace renderer {
 
         /// Retires every transient regardless of age -- the resolution changed,
         /// so none of them will ever be matched again. Persistent entries are
-        /// left alone: getPersistentTarget() rebuilds those in place when their
-        /// description no longer matches, and the ones it does not rebuild are
-        /// the voxel renderer's CUDA-shared buffers, which must not be touched.
+        /// left alone: getPersistentTarget() and getPersistentBuffer() rebuild
+        /// those in place when their description no longer matches, which is the
+        /// only point at which a CUDA-shared buffer may be replaced -- there the
+        /// caller is asking for the new size and knows to re-import it.
         void retireAllTransients();
 
         /// Blocks until the GPU has passed every recorded retirement fence and

@@ -1,9 +1,10 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 5
-**Branch:** `develop` · **Last commit:** `99dc11f` (shift 4)
+**Last updated:** 2026-08-15, end of shift 6
+**Branch:** `develop` · **Last commit:** `dd41b81` (shift 5)
 **Build:** clean, zero `/W4` warnings · **Tests:** 24/24 ctest entries pass
-**Uncommitted:** yes — shift 5's work is in the working tree, see §3c
+**Uncommitted:** this file only. Shift 6 surveyed the Cubes refactor, took the developer's
+decision on it (§4) and deliberately did not start cutting — see §4's opening note.
 
 ---
 
@@ -312,23 +313,62 @@ feat(voxel): pipeline the encode readback and bake from compressed density
 
 ---
 
-## 4. Where shift 6 picks up
+## 4. Where shift 7 picks up — THE CUBES REFACTOR
 
-Two items stand between here and the 1.14 GiB, and the first is the large one:
+**Start a fresh shift for this.** Shift 6 surveyed it, got the developer's decision (below)
+and stopped without cutting into it, because the change is only correct in one piece and a
+half-finished draw path is the one state nothing else can proceed from.
 
-1. **Cached Cubes representation (design §R2).** `render.cu`'s `find_active_chunks` already
-   excludes `COMPRESSED` from the active list — correct, but it means Cubes mode draws
-   *nothing* for a compressed chunk. The fix is not a patch to the Cubes path: §R2's
-   resolution is to stop treating Cubes as a second pipeline and make it **a fourth thing
-   the bake produces**, alongside the three mesh LODs — extract the chunk's `ShellInstance`
-   list while its density page is resident, cache it in its own pool, and let the draw read
-   that instead of the pool. A `ShellInstance` is 8 bytes against a 60-byte vertex, so it is
-   cheap to cache for every loaded chunk, and the per-frame
-   `find_active_chunks → mark → scan → pack` graph disappears with it.
-   **This is what gates switching the pager on by default.** Budget a shift for it.
-2. **Then enable and shrink.** `SvoManager` initialised with `slotCount` pages instead of
-   `maxPages`, pager attached by default. Everything before this is mechanism; **this is the
-   payoff, and none of it has been collected yet.**
+### ⚠️ Decision already taken — do not re-ask
+
+Shift 6 raised that caching Cubes forces the **step 2c draw rewire**, whose correctness is
+"does the picture look right" and which no test in this repo can answer. The design
+deliberately sequenced 2c last for exactly that reason:
+
+> Wiring it in the same pass as the pieces underneath it would mean a visual bug and a
+> logic bug arriving together with no way to tell them apart. — design.md §5
+
+**The developer chose to proceed anyway, with the whole refactor in one pass, accepting
+that the draw path lands unverified.** That is a legitimate call — the alternative stalls
+Phase 1 indefinitely — but it changes what "done" means here: **tests passing will NOT mean
+this works.** Nothing in the suite renders. Budget real time for a visual pass afterwards,
+and expect any regression to look like missing or duplicated geometry that is not
+attributable to a single change.
+
+### The change, in dependency order
+
+1. **A `ShellInstance` cache pool.** `MeshBlockAllocator` counts *elements*, not bytes, so
+   it is reusable as-is with an 8-byte element. Its own pool, not the vertex one — different
+   element size. A `ShellInstance` is 8 bytes against a 60-byte vertex, so caching one per
+   loaded chunk is cheap; §R2 says this can be afforded for *every* loaded chunk.
+2. **A cubes stage in `VoxelBakePipeline`.** Extract the chunk's shell instances while its
+   density page is still resident — mark → scan → pack for **one chunk**, using the existing
+   `render.ptx` kernels — and publish the block alongside the three mesh LODs. This is §R2's
+   actual resolution: stop treating Cubes as a second pipeline and make it *a fourth thing
+   the bake produces*.
+3. **Per-chunk `ExecuteIndirect` (step 2c).** `IndirectVoxelPass` currently issues one draw
+   over a packed per-frame list; it becomes one `ExecuteIndirect` per LOD over the record
+   table, because each LOD needs its own `getWorldMatrix(lod)`. `cmdSigDrawInstanced` already
+   exists and `cache.buildDrawLists()` already produces the items — design.md §5 has the
+   loop written out.
+4. **Delete the per-frame graph.** `voxelRenderManager.cpp` ~line 1000: memset →
+   `find_active_chunks` → `mark_shell_voxels` → scan → `pack_shell_voxels`, plus
+   `m_scanGraph`/`m_scanGraphExec`/`m_findChunksNode` and the double-buffered
+   `m_dShellInstances`. §R2 notes this graph is the most expensive thing in the Cubes path,
+   so it going away is a win in its own right. `clearInactiveRepresentation()` goes too —
+   with one allocator and one publication protocol there is no second representation to
+   clear.
+5. **Enable and shrink.** Pager attached by default; `SvoManager` initialised with
+   `slotCount` pages instead of `maxPages`. **This is the payoff and none of it has been
+   collected yet** — every shift so far has built mechanism.
+
+### The one thing that *is* headless-provable, and is worth doing first
+
+Before the draw rewire, assert the **cached** shell instances for a chunk match what the
+**current per-frame graph** produces for that same chunk. That test is cheap, it is the only
+part of this refactor a machine can check, and it is what makes the eventual switch
+attributable: if the picture is wrong afterwards and this test passes, the bug is in the
+draw path and nowhere else.
 
 ### Also still outstanding from earlier shifts
 

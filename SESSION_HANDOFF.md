@@ -1,7 +1,7 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 9
-**Branch:** `develop` · **Last commit:** `fd8a583` (shift 9)
+**Last updated:** 2026-08-15, end of shift 11
+**Branch:** `develop` · **Last commit:** `35769a7` (shift 11)
 **Build:** clean, zero `/W4` warnings · **Tests:** 24/24 ctest entries pass
 **Uncommitted:** this file only.
 
@@ -359,6 +359,57 @@ its assumptions were wrong and the corrections are the useful part of this secti
   the kernel (residency test) *and* in priming (scan the host page table, queue only chunks
   with density, keyed on `getTableVersion()` so streamed-in and voxelised chunks are caught —
   the edit callback only announces what `RockModifierSystem` rewrote).
+
+### Shift 11 — the pager's edit path is safe; the store is not yet real
+
+| Commit | What |
+|---|---|
+| `0d49ce3` | `ResidencyMode::Forced` — encode-then-evict for the edit path, +2 tests |
+| `35769a7` | `materialise()` routed through the pager, `markWritten()`, pin scope guard, +3 tests |
+
+**Forced residency forces the ENCODE, never the eviction.** A dirty slot holds the only copy
+of somebody's density and a pinned one is being read right now; neither is ever taken by force.
+`flushDirtyForSpace()` drives dirty slots through the encoder synchronously and asks again —
+the accepted micro-stutter, nothing lost. It stops at the *first* slot it frees, which is what
+separates it from `flushAllDirty()`.
+
+**Three things found by building it, all of which will bite the next person:**
+
+1. **`SvoManager::getPage()` is an incomplete view of residency under the pager.** There are two
+   parallel structures: `allocPage()` inserts into the page **map** that `getPage()` reads,
+   while the pager only ever re-points the page **table**. Anything resolving residency through
+   `getPage()` reads *air* for a paged world regardless of what is in the pool. This cost most
+   of a debugging session — two wrong hypotheses about the write path before the read path was
+   suspected. `PagedEditTest::pagedDensityAt()` shows the correct form.
+2. **A single edit still cannot exceed `slotCount`.** Forced eviction cannot help, because the
+   chunks it would evict are the ones *this* edit already pinned. Either the arena is sized
+   ≥ the largest possible brush footprint (a constraint to assert at startup), or
+   `rebuildAndRestamp` learns to stamp in batches of `slotCount` with an encode between them.
+   **Not yet decided, and not yet enforced** — today the surplus chunks are dropped with a
+   `LOG_ERROR`.
+3. **`releaseEmptiedChunks` must not run under the pager.** `freePage()` would hand back a page
+   an arena slot owns for life. Currently harmless only because `freePage` resolves through the
+   page map the pager never populates — an accident, not a property.
+
+### ⚠️ ITEM 4 IS BLOCKED BY A UNIT MISMATCH, NOT BY EFFORT
+
+Hooking the pager's store into the waterfall **cannot be done as an `IBitstreamStore` adapter**,
+and this should be settled before anyone starts writing one:
+
+* The pager encodes **one chunk at a time** into a single-chunk container (`maxEncodesPerTick`
+  is 1 because `VoxelEncoder` is not reentrant — R4).
+* The waterfall stores and moves **packets**: 4×4×4 = 64 chunks in *one* container. Its whole
+  value is packet-granular I/O.
+
+A per-chunk store cannot be expressed in a per-packet pipeline without either one packet per
+chunk — wasting 63/64 of every packet and defeating the point of the tier — or the per-packet
+encode redesign `densityPager.h` already describes: the arena must hold a whole packet at once
+and the debounce must become per-packet. **That is the real shape of item 4**, and it is a
+design change rather than an adapter.
+
+Until it is done, `HostBitstreamStore` is still the store, so **turning the pager on trades VRAM
+for unbounded host RAM**. That is why item 1 (instantiating the pager in the app) is also not
+done: it is gated on having a store worth shipping, not on the wiring.
 
 ### ⚠️ WHAT STANDS BETWEEN HERE AND THE 1.14 GiB
 

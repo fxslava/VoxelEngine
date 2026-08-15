@@ -137,6 +137,7 @@ namespace editor {
          * Off by default for the same reason.
          */
         void drawStreamingMetrics();
+        void drawGeometryCache();
 
         // --- scene file commands, driven from the File menu --------------------
         void newScene();
@@ -177,6 +178,11 @@ namespace editor {
         bool showWorldSettings   = true;
         /// Diagnostic, so off until asked for. See drawStreamingMetrics().
         bool showStreamingMetrics = false;
+        /// ON by default while the cached representation is being validated:
+        /// it carries the only control that can A/B it against the old path,
+        /// and a diagnostic nobody can find is not a diagnostic. Drop this to
+        /// false once the per-frame extraction is gone.
+        bool showGeometryCache   = true;
         bool showDemoWindow      = false;
 
         // ----------------------------------------------------------------------

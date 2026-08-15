@@ -90,6 +90,47 @@ namespace core {
     // Plain scalars for the same reason as above: engine_core must not include
     // compute/ headers, and the panel that draws this must compile without CUDA.
     // ------------------------------------------------------------------------
+    // ==========================================================================
+    // THE PERSISTENT GEOMETRY CACHE, for the debug panel.
+    //
+    // A plain snapshot with no pointers into engine state: the panel draws on
+    // the UI's terms and must not hold a reference to a pool that a grid change
+    // can free underneath it.
+    // ==========================================================================
+    struct GeometryCacheMetrics {
+        bool available        = false;  ///< False when the cache never came up.
+        bool drawingFromCache = false;  ///< What r_voxelCachedGeometry currently selects.
+
+        // The vertex pool (Marching Cubes geometry).
+        uint32_t poolVertices     = 0;
+        uint64_t liveVertices     = 0;  ///< What callers asked for.
+        uint64_t reservedVertices = 0;  ///< What they actually got; the size-class overhead.
+        uint64_t freeListVertices = 0;  ///< Recycled capacity, not yet reused.
+        uint64_t tailVertices     = 0;  ///< Never yet handed out.
+        uint32_t liveBlocks       = 0;
+        uint32_t failedRequests   = 0;  ///< Non-zero means an eviction is overdue.
+        uint64_t vertexBytes      = 0;
+
+        // The shell pool (Cubes instances).
+        uint32_t poolShellInstances = 0;
+        uint64_t liveShellInstances = 0;
+        uint64_t shellBytes         = 0;
+
+        uint32_t cachedChunks   = 0;
+        uint64_t deferredBlocks = 0;  ///< Awaiting their fence before reuse.
+
+        // The bake.
+        uint32_t dirtyChunks      = 0;
+        uint32_t jobsInFlight     = 0;
+        uint64_t chunksBaked      = 0;
+        uint64_t chunksSuperseded = 0;  ///< High during a drag is correct.
+        uint64_t allocFailures    = 0;
+
+        // This frame's draw, per LOD.
+        uint32_t shellCommands[3]  = {0};  ///< ExecuteIndirect commands, i.e. chunks drawn.
+        uint32_t drawnInstances[3] = {0};  ///< Cubes behind them.
+    };
+
     struct WaterfallMetrics {
         bool available = false;   ///< False when there is no streamer at all.
         bool hasVram   = false;   ///< False on a host with no CUDA; RAM is then the top tier.
@@ -241,5 +282,17 @@ namespace core {
         /// struct's `available` flag covers the case where there is one but the
         /// waterfall could not be brought up (no writable cache directory, say).
         std::function<WaterfallMetrics()> queryWaterfallMetrics;
+
+        /// Live figures for the persistent geometry cache, for its debug panel.
+        /// Null when there is no voxel world; the returned struct's `available`
+        /// flag covers the case where there is one but the cache is off.
+        std::function<GeometryCacheMetrics()> queryGeometryCacheMetrics;
+
+        /// Flips r_voxelCachedGeometry, so the panel can A/B the cached
+        /// representation against the per-frame one without a restart. A
+        /// command rather than a bool the panel owns: VoxelRenderManager reads
+        /// the variable when deciding what to draw, and a copy here would be a
+        /// second opinion for it to disagree with.
+        std::function<void(bool)> cmdSetCachedGeometry;
     };
 }

@@ -387,12 +387,63 @@ namespace compute::render {
         m_bakePipeline.invalidateChunk(cx, cy, cz);
     }
 
+    // Read LIVE, not captured at initialize(). The pools and the bake are
+    // brought up once and stay up; the variable only chooses which
+    // representation DRAWS. That is what makes the A/B a checkbox rather than a
+    // restart -- and the comparison is the only verification this path has, so
+    // it needs to be one keystroke, not one rebuild.
+    //
+    // The cost of leaving the cache running while it is not drawn is the bake's
+    // own stream, which is idle once the world stops changing.
+    bool VoxelRenderManager::isCachedGeometryPreferred() const {
+        return m_cacheEnabled && g_voxelCachedGeometry.asBool();
+    }
+
     bool VoxelRenderManager::hasCachedCubes() const {
-        if (!m_cacheEnabled) return false;
+        if (!isCachedGeometryPreferred()) return false;
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             if (m_shellCmdCount[m_frameSlot][lod] > 0) return true;
         }
         return false;
+    }
+
+    core::GeometryCacheMetrics VoxelRenderManager::geometryCacheMetrics() const {
+        core::GeometryCacheMetrics m;
+        m.available = m_cacheEnabled;
+        if (!m_cacheEnabled) return m;
+
+        m.drawingFromCache = isCachedGeometryPreferred();
+
+        const auto& vtx = m_meshCache.allocatorStats();
+        m.poolVertices     = m_meshCache.poolVertices();
+        m.liveVertices     = vtx.liveVertices;
+        m.reservedVertices = vtx.reservedVertices;
+        m.freeListVertices = vtx.freeListVertices;
+        m.tailVertices     = vtx.tailVertices;
+        m.liveBlocks       = vtx.liveBlocks;
+        m.failedRequests   = vtx.failedRequests;
+        m.vertexBytes      = (uint64_t)m_meshCache.poolVertices() * VoxelMeshCache::kVertexStride;
+
+        const auto& shell = m_meshCache.shellAllocatorStats();
+        m.poolShellInstances = m_meshCache.shellPoolInstances();
+        m.liveShellInstances = shell.liveVertices;
+        m.shellBytes         = (uint64_t)m_meshCache.shellPoolInstances() * VoxelMeshCache::kShellStride;
+
+        m.cachedChunks   = static_cast<uint32_t>(m_meshCache.residentChunks());
+        m.deferredBlocks = m_meshCache.deferredBlocks();
+
+        const svo::VoxelBakeStats& bake = m_bakePipeline.stats();
+        m.dirtyChunks      = bake.dirtyChunks;
+        m.jobsInFlight     = bake.jobsInFlight;
+        m.chunksBaked      = bake.chunksBaked;
+        m.chunksSuperseded = bake.chunksSuperseded;
+        m.allocFailures    = bake.allocFailures;
+
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS && lod < 3; ++lod) {
+            m.shellCommands[lod]  = m_shellCmdCount[m_frameSlot][lod];
+            m.drawnInstances[lod] = m_meshCache.drawnInstances(lod);
+        }
+        return m;
     }
 
     // =======================================================================

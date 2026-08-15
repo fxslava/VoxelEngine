@@ -285,6 +285,7 @@ namespace editor {
         if (showViewportSettings) drawViewportSettings();
         if (showWorldSettings)    drawWorldSettings();
         if (showStreamingMetrics) drawStreamingMetrics();
+        if (showGeometryCache) drawGeometryCache();
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         // Last, and that is load-bearing twice over. The Viewport's focus flag
@@ -470,6 +471,7 @@ namespace editor {
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
             ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
             ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
+            ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();
@@ -1121,6 +1123,136 @@ namespace editor {
     // the bottom, VRAM at the top -- because the question this panel exists to
     // answer is where a packet is stuck, and that is a question about the path.
     // ==========================================================================
+    // ==========================================================================
+    // GEOMETRY CACHE
+    //
+    // The panel that makes the persistent cache observable, and -- more
+    // importantly right now -- the one control that lets it be compared against
+    // the path it replaces.
+    //
+    // The checkbox writes r_voxelCachedGeometry through the context rather than
+    // holding a bool of its own. VoxelRenderManager reads that variable when it
+    // decides what to draw, so a copy here would be a second opinion for it to
+    // disagree with -- the same reason the render-mode toggle lives in the
+    // registry rather than in this file.
+    // ==========================================================================
+    void EditorUI::drawGeometryCache() {
+        ImGui::SetNextWindowSize(ImVec2(410, 520), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Geometry Cache", &showGeometryCache)) {
+            ImGui::End();
+            return;
+        }
+
+        if (!context || !context->queryGeometryCacheMetrics) {
+            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "No voxel world.");
+            ImGui::TextWrapped("CUDA is not running, so nothing is cached.");
+            ImGui::End();
+            return;
+        }
+
+        const core::GeometryCacheMetrics m = context->queryGeometryCacheMetrics();
+        if (!m.available) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "The geometry cache is off.");
+            ImGui::TextWrapped("It could not share its pools with CUDA at start-up, so the "
+                               "per-frame extraction is drawing. See the console for the reason. "
+                               "This cannot be turned on without a restart.");
+            ImGui::End();
+            return;
+        }
+
+        const auto mib = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+
+        // --- THE A/B ----------------------------------------------------------
+        ImGui::SeparatorText("Representation");
+
+        bool cached = m.drawingFromCache;
+        if (ImGui::Checkbox("Draw Cubes from the cache", &cached) && context->cmdSetCachedGeometry) {
+            context->cmdSetCachedGeometry(cached);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("r_voxelCachedGeometry\n\n"
+                              "On:  one ExecuteIndirect per LOD over the cached per-chunk blocks.\n"
+                              "Off: the old per-frame mark/scan/pack extraction.\n\n"
+                              "The cache keeps baking either way, so toggling is instant and the "
+                              "two can be compared on the same frame. If geometry looks wrong with "
+                              "this on and right with it off, the cache is at fault.");
+        }
+
+        ImGui::TextDisabled(cached ? "Drawing: cached blocks" : "Drawing: per-frame extraction");
+
+        // --- What that costs this frame --------------------------------------
+        ImGui::SeparatorText("This frame");
+        ImGui::Text("Chunks cached:  %u", m.cachedChunks);
+        for (uint32_t lod = 0; lod < 3; ++lod) {
+            ImGui::Text("LOD%u:  %6u draws   %8u cubes", lod, m.shellCommands[lod], m.drawnInstances[lod]);
+        }
+        if (!cached) {
+            ImGui::TextDisabled("(the cache is still baking; these are what it WOULD draw)");
+        }
+
+        // --- The vertex pool --------------------------------------------------
+        ImGui::SeparatorText("Mesh pool");
+        ImGui::Text("Vertices: %llu / %u  (%.1f MiB)",
+                    static_cast<unsigned long long>(m.reservedVertices), m.poolVertices, mib(m.vertexBytes));
+        const float meshFill = m.poolVertices
+            ? static_cast<float>(m.reservedVertices) / static_cast<float>(m.poolVertices) : 0.0f;
+        ImGui::ProgressBar(meshFill, ImVec2(-1.0f, 0.0f));
+        ImGui::Text("Blocks live: %u    awaiting fence: %llu",
+                    m.liveBlocks, static_cast<unsigned long long>(m.deferredBlocks));
+
+        // Reserved over live IS the size-class overhead, and it is the number
+        // the class table was chosen against (1.09x measured). A figure well
+        // above that means the table is wrong for this scene, not that the
+        // pool is too small.
+        if (m.liveVertices > 0) {
+            const double overhead = static_cast<double>(m.reservedVertices) / static_cast<double>(m.liveVertices);
+            ImGui::Text("Size-class overhead: %.2fx", overhead);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Reserved / asked-for. The 1.25x class table measured 1.09x;\n"
+                                  "much above that means the table is wrong for this scene.");
+            }
+        }
+
+        // --- The shell pool ---------------------------------------------------
+        ImGui::SeparatorText("Cubes pool");
+        ImGui::Text("Instances: %llu / %u  (%.1f MiB)",
+                    static_cast<unsigned long long>(m.liveShellInstances), m.poolShellInstances, mib(m.shellBytes));
+        const float shellFill = m.poolShellInstances
+            ? static_cast<float>(m.liveShellInstances) / static_cast<float>(m.poolShellInstances) : 0.0f;
+        ImGui::ProgressBar(shellFill, ImVec2(-1.0f, 0.0f));
+
+        // --- The bake ---------------------------------------------------------
+        ImGui::SeparatorText("Bake");
+        ImGui::Text("Dirty: %u    in flight: %u", m.dirtyChunks, m.jobsInFlight);
+        ImGui::Text("Baked: %llu    superseded: %llu",
+                    static_cast<unsigned long long>(m.chunksBaked),
+                    static_cast<unsigned long long>(m.chunksSuperseded));
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Superseded means a bake finished for density that had already\n"
+                              "changed again. High during a drag is correct -- it is what keeps\n"
+                              "a two-second drag costing one bake per round trip instead of 120.");
+        }
+
+        // A pool that cannot serve a request is the governor owing an eviction.
+        // Shown only when non-zero: a permanent zero line trains the eye to
+        // skip the row it needs to notice.
+        if (m.allocFailures > 0) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                               "Allocation failures: %llu",
+                               static_cast<unsigned long long>(m.allocFailures));
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("A bake asked for a block the pool could not serve.\n"
+                                  "Chunks are missing geometry until something is evicted.");
+            }
+        }
+        if (m.failedRequests > 0) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                               "Allocator refusals: %u (cumulative)", m.failedRequests);
+        }
+
+        ImGui::End();
+    }
+
     void EditorUI::drawStreamingMetrics() {
         ImGui::SetNextWindowSize(ImVec2(390, 470), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Streaming Metrics", &showStreamingMetrics)) {

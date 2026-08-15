@@ -9,6 +9,8 @@
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/voxelizer.h"
 #include "scene/camera.h"
+#include "core/debugRegistry.h"
+#include "core/debugVariable.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
 #include "scene/sceneSerializer.h"
@@ -201,6 +203,20 @@ namespace editor {
                 simEngine.clearAllRockModifiers();
             };
             ctx->queryWaterfallMetrics = [this]() { return waterfallMetrics(); };
+
+            ctx->queryGeometryCacheMetrics = [this]() -> core::GeometryCacheMetrics {
+                compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer();
+                return renderer ? renderer->geometryCacheMetrics() : core::GeometryCacheMetrics{};
+            };
+            ctx->cmdSetCachedGeometry = [](bool on) {
+                // Straight at the registry: the variable is the single source of
+                // truth and VoxelRenderManager reads it live. Routing this
+                // through the renderer would add a setter whose only job is to
+                // write a global the renderer already reads.
+                if (core::DebugVariable* var = core::DebugRegistry::get().find("r_voxelCachedGeometry")) {
+                    var->set(on);
+                }
+            };
         }
 
         // After the SVO, because the packet space is derived from the same grid

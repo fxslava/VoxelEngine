@@ -2,6 +2,7 @@
 #include "compute/cudaManager.h"
 #include "compute/memory/vramBudgetManager.h"
 #include "compute/svo/svoManager.h"
+#include "core/engineContext.h"      // core::GeometryCacheMetrics
 #include "core/renderContracts.h"
 #include "rhi/memory/bindlessRegistry.h"
 #include "rhi/device/graphicsDevice.h"
@@ -246,6 +247,14 @@ namespace compute::render {
         /// still baking has nothing to show, and the per-frame path must keep
         /// drawing until it does. STALE BEATS EMPTY, one level up.
         bool hasCachedCubes() const;
+
+        /// Whether the cache is up AND r_voxelCachedGeometry currently selects
+        /// it. Read live, so the debug panel's checkbox takes effect this frame.
+        bool isCachedGeometryPreferred() const;
+
+        /// A snapshot for the debug panel. Safe when the cache is off -- the
+        /// returned struct's `available` is then false and nothing else is set.
+        core::GeometryCacheMetrics geometryCacheMetrics() const;
 
         // --- What the draw pass binds, when hasCachedCubes() ------------------
         rhi::gpuBuffer* getDxShellChunkCommands(uint32_t lod) const { return m_dxShellCmds[m_frameSlot][lod]; }

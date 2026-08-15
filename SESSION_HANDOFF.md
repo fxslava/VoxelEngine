@@ -330,6 +330,7 @@ its assumptions were wrong and the corrections are the useful part of this secti
 | `7975cab` | Crash fix: `mark_shell_voxels_kernel` indexing a page that does not exist |
 | `59e371d` | Geometry Cache debug panel + live A/B toggle |
 | `fd8a583` | `regenerateMips()` after a decode — the coarse-LOD gap, closed |
+| `7e80692` | The per-frame Cubes extraction deleted, both halves (−380 lines) |
 
 ### What §4's plan got wrong
 
@@ -361,21 +362,37 @@ its assumptions were wrong and the corrections are the useful part of this secti
 
 ### ⚠️ WHAT STANDS BETWEEN HERE AND THE 1.14 GiB
 
-**Do not flip the pager on until both are done.** The first is a data-loss hazard.
+The per-frame extraction is now deleted (`7e80692`). What remains is **not a flag flip**, and
+shift 10 established why by looking rather than assuming:
 
-1. **Route `RockModifierSystem`'s writes through the pager** — `makeResident()` → `pin()` →
-   stamp → **`markWritten()`** → `unpin()`. This is migration step 3 and it is NOT optional
-   housekeeping: a density write the arena does not know about is dropped on eviction, and
-   per §0.1 the bitstream is the save format, so that is **user work destroyed silently**.
-   Nothing about the pager being "off by default" protects against this once it is on.
-2. **Delete the per-frame extraction, both halves.** Deferred deliberately, not forgotten: it
-   is the A/B reference for a draw path that has no headless verification, and the panel that
-   makes the comparison possible only landed in `59e371d`. Once the comparison has actually
-   been made, this is minutes of work — `m_scanGraph*`, `m_findChunksNode`, the double-buffered
-   `m_dShellInstances`, `extract_shell_voxels_lod_kernel`, and `clearInactiveRepresentation()`.
+**`DensityPager` is not instantiated anywhere in `src/`.** `setDensityPager()` is never called.
+This is the same shape as the `VoxelMeshCache` discovery in shift 7 — the mechanism is built
+and tested, and has never run in the application. Turning it on means:
 
-Then, and only then: pager attached by default, `SvoManager` initialised with `slotCount`
-pages instead of `maxPages`.
+1. **An owner and a lifetime for the pager**, as `VoxelRenderManager` now has for the cache,
+   plus the `setDensityPager()` call into `VoxelBakePipeline`.
+2. **Route `RockModifierSystem`'s writes through it** — `makeResident()` → `pin()` → stamp →
+   **`markWritten()`** → `unpin()`. Migration step 3, and the one that is not housekeeping: a
+   density write the arena does not know about is dropped on eviction, and per §0.1 the
+   bitstream is the save format, so that is **user work destroyed silently**.
+   - `materialise()` currently calls `SvoManager::allocPage()` directly. With the arena owning
+     slots for life that is a second allocator over one pool, so this is a rewrite of
+     `materialise()`, not an added call.
+   - **Open design question:** an edit is synchronous and all-or-nothing, but the arena is
+     bounded. A brush whose footprint exceeds `slotCount` cannot be made fully resident. The
+     current code drops chunks it cannot materialise with a warning; under the pager that
+     stops being an exceptional path. Decide this before writing the code.
+3. **`HostBitstreamStore` must go first, or the reclaim is a lie.** It is one
+   `std::vector<uint8_t>` per chunk in a hash map — §3.1's "non-starter at world scale". With
+   it behind `IBitstreamStore`, every evicted chunk's bitstream moves to an unbounded host
+   heap: VRAM traded for RAM, not saved. `WaterfallStreamer` is what belongs there, and
+   `IBitstreamStore` is the seam it goes through.
+
+Only then: `SvoManager` initialised with `slotCount` pages instead of `maxPages`.
+
+### The coarse-LOD blocker is gone
+
+Was item 1 of this list at end of shift 9; closed in `fd8a583`. See below.
 
 ### The coarse-LOD gap is closed
 
@@ -397,6 +414,20 @@ Two of this refactor's tests were initially green for the wrong reason, and both
   generated mips at all.
 
 **Check what a new test compares against, not just what it asserts.**
+
+And a third instance of the same lesson, from shift 10: deleting
+`extract_shell_voxels_lod_kernel` broke both Cubes verification tests at once. It is their
+**oracle** — the cached path reuses mark/scan/pack, so a test written against those compares
+an implementation with itself. The kernel is therefore kept despite nothing in the engine
+calling it, and its header says so. Do not finish the job.
+
+### ⚠️ Do not delete the Geometry Cache panel's default-on
+
+`EditorUI::showGeometryCache` defaults true and carries the `r_voxelCachedGeometry` checkbox.
+That checkbox is now the ONLY way to compare the cached representation against anything at
+runtime, because the per-frame path it used to toggle to is gone — the toggle now selects
+"cubes or no cubes". Its value is diagnostic rather than comparative from here on; the real
+comparison lives in the two headless tests above.
 
 ---
 

@@ -1172,13 +1172,15 @@ namespace editor {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("r_voxelCachedGeometry\n\n"
                               "On:  one ExecuteIndirect per LOD over the cached per-chunk blocks.\n"
-                              "Off: the old per-frame mark/scan/pack extraction.\n\n"
-                              "The cache keeps baking either way, so toggling is instant and the "
-                              "two can be compared on the same frame. If geometry looks wrong with "
-                              "this on and right with it off, the cache is at fault.");
+                              "Off: NO CUBES AT ALL.\n\n"
+                              "This used to select between the cache and a per-frame extraction, "
+                              "and toggling it was the A/B. That extraction has since been "
+                              "deleted, so the only thing off the cache is nothing. Useful for "
+                              "telling cube geometry apart from the smooth mesh in a mixed scene; "
+                              "no longer a comparison.");
         }
 
-        ImGui::TextDisabled(cached ? "Drawing: cached blocks" : "Drawing: per-frame extraction");
+        ImGui::TextDisabled(cached ? "Drawing: cached blocks" : "Drawing: nothing (cubes suppressed)");
 
         // --- What that costs this frame --------------------------------------
         ImGui::SeparatorText("This frame");
@@ -1187,7 +1189,7 @@ namespace editor {
             ImGui::Text("LOD%u:  %6u draws   %8u cubes", lod, m.shellCommands[lod], m.drawnInstances[lod]);
         }
         if (!cached) {
-            ImGui::TextDisabled("(the cache is still baking; these are what it WOULD draw)");
+            ImGui::TextDisabled("(cubes suppressed; these are what the cache WOULD draw)");
         }
 
         // --- The vertex pool --------------------------------------------------

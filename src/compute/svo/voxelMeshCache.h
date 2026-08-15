@@ -55,16 +55,26 @@ namespace compute::render {
     };
 
     /// One chunk's cached geometry, at every LOD that has any.
+    ///
+    /// TWO REPRESENTATIONS, ONE RECORD. `lod` is the Marching Cubes mesh and
+    /// `shell` is the Cubes instance list, and they live in the same record on
+    /// purpose (design.md R2): they are produced by the same bake, published
+    /// against the same fence and dropped by the same eviction. Two record
+    /// tables would let a chunk hold a mesh at a generation its shell no longer
+    /// matches, which is the desync clearInactiveRepresentation() used to paper
+    /// over.
     struct ChunkMeshRecord {
         uint32_t macroIdx = 0;
         memory::MeshBlockAlloc lod[svo::SVO_MAX_LODS];
+        memory::MeshBlockAlloc shell[svo::SVO_MAX_LODS];
 
         ChunkMeshState state      = ChunkMeshState::Empty;
         uint64_t       generation = 0;  ///< Bake generation these blocks came from.
         uint32_t       cx = 0, cy = 0, cz = 0;
 
         bool hasGeometry() const {
-            for (const auto& block : lod) if (block.valid()) return true;
+            for (const auto& block : lod)   if (block.valid()) return true;
+            for (const auto& block : shell) if (block.valid()) return true;
             return false;
         }
     };
@@ -77,6 +87,7 @@ namespace compute::render {
         uint32_t cx = 0, cy = 0, cz = 0;
         uint64_t generation = 0;
         memory::MeshBlockAlloc lod[svo::SVO_MAX_LODS];
+        memory::MeshBlockAlloc shell[svo::SVO_MAX_LODS];
     };
 
     /// One `DrawInstanced` worth of work, resolved from a record.
@@ -85,10 +96,25 @@ namespace compute::render {
         uint32_t firstVertex = 0;
     };
 
+    /// The Cubes equivalent: 36 vertices per instance, `instanceCount` cubes,
+    /// starting at `firstInstance` in the shell pool. `firstInstance` is what
+    /// the shader's `chunkId` push constant carries -- it indexes the pool as a
+    /// StructuredBuffer, so it cannot be folded into StartInstanceLocation
+    /// (which does not reach SV_InstanceID).
+    struct ShellDrawItem {
+        uint32_t instanceCount = 0;
+        uint32_t firstInstance = 0;
+    };
+
     class VoxelMeshCache {
     public:
         /// Bytes per vertex (renderer::vertex / McVertex).
         static constexpr uint32_t kVertexStride = 60;
+
+        /// Bytes per Cubes instance (core::ShellInstance / ShellInstance in
+        /// render.cu). Seven and a half times cheaper than a vertex, which is
+        /// why R2 can afford a shell block for every loaded chunk.
+        static constexpr uint32_t kShellStride = 8;
 
         /**
          * @param poolVertices Capacity of the shared pool. See the sizing note in
@@ -96,8 +122,13 @@ namespace compute::render {
          *        vertices per surface chunk at LOD0 and 1.31x that for all three
          *        LODs together, so this number is a chunk-residency policy
          *        expressed in bytes.
+         * @param poolShellInstances Capacity of the Cubes pool, in instances.
+         *        Zero disables the Cubes representation entirely -- the cache
+         *        then behaves exactly as it did before R2, which is what the
+         *        existing mesh-only tests rely on.
          */
-        bool initialize(CudaManager* cuda, renderer::renderTargetManager* rtManager, uint32_t poolVertices);
+        bool initialize(CudaManager* cuda, renderer::renderTargetManager* rtManager, uint32_t poolVertices,
+                        uint32_t poolShellInstances = 0);
         void destroy();
 
         bool isReady() const { return m_dPool != 0; }
@@ -113,9 +144,14 @@ namespace compute::render {
          */
         memory::MeshBlockAlloc acquire(uint32_t vertexCount);
 
+        /// Same, out of the Cubes pool. Invalid when the pool is full OR when
+        /// the cache was initialised without one.
+        memory::MeshBlockAlloc acquireShell(uint32_t instanceCount);
+
         /// Hands a block back that was acquired but never published (a superseded
         /// job, or a partially-allocated one that hit the pool ceiling).
         void discard(const memory::MeshBlockAlloc& block);
+        void discardShell(const memory::MeshBlockAlloc& block);
 
         /**
          * @brief Makes @p pending the chunk's current geometry.
@@ -161,11 +197,18 @@ namespace compute::render {
          * at LOD1 rather than vanishing. That graceful-degradation step is the
          * whole reason LOD selection lives here rather than in the bake pipeline.
          */
+        /// Builds BOTH representations' lists in one pass. Each picks its own
+        /// LOD by its own blocks: a chunk can legitimately have a LOD0 mesh and
+        /// only a LOD1 shell, and forcing them onto one choice would make the
+        /// coarsening fallback of whichever lost the tie-break disappear.
         void buildDrawLists(float camVoxX, float camVoxY, float camVoxZ,
                             const float* lodMinDist, const float* lodMaxDist);
 
         const std::vector<MeshDrawItem>& drawList(uint32_t lod) const { return m_drawLists[lod]; }
         uint32_t drawnVertices(uint32_t lod) const { return m_drawnVertices[lod]; }
+
+        const std::vector<ShellDrawItem>& shellDrawList(uint32_t lod) const { return m_shellDrawLists[lod]; }
+        uint32_t drawnInstances(uint32_t lod) const { return m_drawnInstances[lod]; }
 
         // ── The VRAM governor ─────────────────────────────────────────────────
 
@@ -205,15 +248,29 @@ namespace compute::render {
         CUdeviceptr devicePool() const { return m_dPool; }
         rhi::gpuBuffer* dxPool() const { return m_dxPool; }
 
+        CUdeviceptr deviceShellPool() const { return m_dShellPool; }
+        rhi::gpuBuffer* dxShellPool() const { return m_dxShellPool; }
+        uint32_t shellPoolInstances() const { return m_shellPoolInstances; }
+        const memory::MeshBlockAllocator::Stats& shellAllocatorStats() const { return m_shellAllocator.stats(); }
+
         /// Device address of a block, for a kernel writing into it.
         CUdeviceptr blockAddress(const memory::MeshBlockAlloc& block) const {
             return m_dPool + static_cast<size_t>(block.firstVertex) * kVertexStride;
         }
 
+        CUdeviceptr shellBlockAddress(const memory::MeshBlockAlloc& block) const {
+            return m_dShellPool + static_cast<size_t>(block.firstVertex) * kShellStride;
+        }
+
     private:
+        /// Which pool a deferred block came from. Without the tag, a shell block
+        /// would be returned to the vertex allocator's free list and handed out
+        /// as vertices -- an overlap the allocator cannot detect because both
+        /// pools use the same offset space.
         struct DeferredFree {
             memory::MeshBlockAlloc block;
             uint64_t fenceValue;
+            bool     shell;
         };
 
         CudaManager* m_cuda = nullptr;
@@ -223,13 +280,22 @@ namespace compute::render {
         CUexternalMemory m_extMem  = nullptr;
         uint32_t         m_poolVertices = 0;
 
+        rhi::gpuBuffer*  m_dxShellPool = nullptr;
+        CUdeviceptr      m_dShellPool  = 0;
+        CUexternalMemory m_shellExtMem = nullptr;
+        uint32_t         m_shellPoolInstances = 0;
+
         memory::MeshBlockAllocator m_allocator;
+        memory::MeshBlockAllocator m_shellAllocator;
 
         std::unordered_map<uint32_t, ChunkMeshRecord> m_records;
         std::vector<DeferredFree> m_deferred;
 
         std::vector<MeshDrawItem> m_drawLists[svo::SVO_MAX_LODS];
         uint32_t m_drawnVertices[svo::SVO_MAX_LODS] = {0};
+
+        std::vector<ShellDrawItem> m_shellDrawLists[svo::SVO_MAX_LODS];
+        uint32_t m_drawnInstances[svo::SVO_MAX_LODS] = {0};
     };
 
 } // namespace compute::render

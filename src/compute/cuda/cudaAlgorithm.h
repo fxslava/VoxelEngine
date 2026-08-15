@@ -63,14 +63,51 @@ namespace compute::algo {
     // Universal exclusive prefix sum.
     // Supports in-place (d_in == d_out) and ANY number of elements.
     inline void exclusiveScan(
-        CudaManager* cuda, 
+        CudaManager* cuda,
         CUstream stream,
-        CUdeviceptr d_in, 
-        CUdeviceptr d_out, 
+        CUdeviceptr d_in,
+        CUdeviceptr d_out,
         uint32_t count,
-        CUdeviceptr d_tempBuf) 
+        CUdeviceptr d_tempBuf)
     {
         exclusiveScanRecursive(cuda, stream, d_in, d_out, count, d_tempBuf);
+    }
+
+    // Same, but the FIRST level treats each input word as a BITFIELD and scans
+    // its population count. The graph builder has had this since the shell scan
+    // was written (see its isFirstLevel flag); this is the stream-launched twin,
+    // for callers that are not building a graph.
+    //
+    // Only the first level popcounts. Deeper levels scan block SUMS, which are
+    // ordinary numbers -- popcounting those would silently produce offsets that
+    // are far too small, and the symptom is shell instances overwriting each
+    // other rather than a crash.
+    inline void exclusiveScanPopc(
+        CudaManager* cuda,
+        CUstream stream,
+        CUdeviceptr d_in,
+        CUdeviceptr d_out,
+        uint32_t count,
+        CUdeviceptr d_tempBuf)
+    {
+        if (count == 0) return;
+
+        constexpr uint32_t BLOCK_SIZE = 1024;
+        uint32_t numBlocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        CUdeviceptr d_blockSums = (numBlocks > 1) ? d_tempBuf : 0;
+
+        cuda->launchKernel("shaders/compact.ptx|block_exclusive_scan_popc_kernel",
+            numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  stream,
+            d_in, d_out, d_blockSums, count);
+
+        if (numBlocks > 1) {
+            size_t sumsBytes = alignUp(numBlocks * sizeof(uint32_t), 256);
+            exclusiveScanRecursive(cuda, stream, d_blockSums, d_blockSums, numBlocks, d_tempBuf + sumsBytes);
+
+            cuda->launchKernel("shaders/compact.ptx|propagate_block_sums_kernel",
+                numBlocks, 1, 1,  BLOCK_SIZE, 1, 1,  stream,
+                d_blockSums, d_out, count);
+        }
     }
 
 	inline CUgraphNode buildExclusiveScanGraphRecursive(

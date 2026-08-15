@@ -1,9 +1,11 @@
 #include "compute/svo/voxelBakePipeline.h"
 
+#include "compute/cuda/cudaAlgorithm.h"
 #include "compute/svo/mcContracts.h"
 #include "core/logger.h"
 
 #include <algorithm>
+#include <array>
 
 namespace compute::svo {
 
@@ -11,6 +13,31 @@ namespace compute::svo {
         /// Bytes of the DrawIndirectArgs block extract_mc_cells_lod_kernel counts
         /// into. Only InstanceCount is used, but the kernel indexes the struct.
         constexpr uint32_t kCellArgsWords = 4;
+
+        /// Shell marking works in COLUMNS: one bitfield per (x, z) of a chunk,
+        /// one bit per y. So a LOD has lodDim^2 columns, and a chunk needs room
+        /// for all of them at every LOD at once (see JobSlot::dShellMarks).
+        constexpr uint32_t shellColumns(uint32_t lodDim) { return lodDim * lodDim; }
+
+        /// Offset of a LOD's columns within one chunk's slice of the marks
+        /// buffer, and the total width of that slice.
+        uint32_t shellColumnBase(uint32_t lod) {
+            uint32_t base = 0;
+            for (uint32_t l = 0; l < lod; ++l) base += shellColumns(SVO_LOD_DIM[l]);
+            return base;
+        }
+        uint32_t shellColumnsAllLods() { return shellColumnBase(SVO_MAX_LODS); }
+
+        /// The widest single-LOD scan, which is what the scan scratch must cover.
+        uint32_t shellMaxColumns() {
+            uint32_t widest = 0;
+            for (uint32_t l = 0; l < SVO_MAX_LODS; ++l) widest = std::max(widest, shellColumns(SVO_LOD_DIM[l]));
+            return widest;
+        }
+    }
+
+    bool VoxelBakePipeline::cubesEnabled() const {
+        return m_cache != nullptr && m_cache->shellPoolInstances() > 0;
     }
 
     bool VoxelBakePipeline::initialize(CudaManager* cuda, SvoManager* svo, render::VoxelMeshCache* cache,
@@ -52,6 +79,28 @@ namespace compute::svo {
             CUDA_CHECK(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING));
             slot.hostCells.resize(pairs);
             slot.hostVertices.resize(pairs);
+
+            if (cubesEnabled()) {
+                const size_t marks = (size_t)m_config.maxChunksPerJob * shellColumnsAllLods();
+                CUDA_CHECK(cuMemAlloc(&slot.dShellMarks,   marks * sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dShellOffsets, marks * sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dShellScanTmp,
+                                      std::max<size_t>(256, compute::algo::exclusiveScanTempBytes(shellMaxColumns()))));
+                CUDA_CHECK(cuMemAlloc(&slot.dShellCounts,  (size_t)pairs * sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dShellChunks,  (size_t)m_config.maxChunksPerJob * sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dShellOne,     sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dShellJobCount, sizeof(uint32_t)));
+                CUDA_CHECK(cuMemAlloc(&slot.dShellArgs,    kCellArgsWords * sizeof(uint32_t)));
+
+                // The pack kernel takes the active-chunk count as a DEVICE
+                // pointer, because the per-frame graph produced it on the
+                // device. Baking knows it is one chunk at a time, so the "1"
+                // is written once here rather than memset before every pack.
+                const uint32_t one = 1;
+                CUDA_CHECK(cuMemcpyHtoD(slot.dShellOne, &one, sizeof(uint32_t)));
+
+                slot.hostShellCounts.resize(pairs);
+            }
         }
 
         m_cuda->warmupCache({
@@ -60,6 +109,16 @@ namespace compute::svo {
             "shaders/mc.ptx|mc_shell_count_kernel",
             "shaders/mc.ptx|mc_shell_generate_kernel"
         });
+
+        if (cubesEnabled()) {
+            m_cuda->warmupCache({
+                "shaders/render.ptx|mark_shell_voxels_kernel",
+                "shaders/render.ptx|count_shell_voxels_kernel",
+                "shaders/render.ptx|pack_shell_voxels_kernel"
+            });
+            LOG_INFO("[VoxelBake] Cubes are cached too: {} instances of shell pool",
+                     m_cache->shellPoolInstances());
+        }
 
         LOG_INFO("[VoxelBake] Ready: {} chunks/job, {} jobs in flight, LOD mask 0x{:X}",
                  m_config.maxChunksPerJob, m_config.maxJobsInFlight, m_config.lodMask);
@@ -70,13 +129,16 @@ namespace compute::svo {
             // than that cannot ever satisfy a full job, and the symptom is not an
             // error: acquireResidency() refuses, the chunk goes back in the dirty
             // set, and bakes simply never happen. Say so at startup instead.
-            const uint32_t worstCase = m_config.maxChunksPerJob * 8;
+            // 8 for the mesh, plus 3 backward face neighbours once the cubes
+            // stage is on -- see acquireResidency() for why those three.
+            const uint32_t perChunk = cubesEnabled() ? 11u : 8u;
+            const uint32_t worstCase = m_config.maxChunksPerJob * perChunk;
             const uint32_t slots = m_pager->arena().config().slotCount;
             if (slots < worstCase) {
                 LOG_WARN("[VoxelBake] Arena has {} slots but a {}-chunk job can read {} chunks "
-                         "(itself plus positive neighbours). Jobs may stall permanently; either "
+                         "({} per chunk). Jobs may stall permanently; either "
                          "raise slotCount or lower maxChunksPerJob.",
-                         slots, m_config.maxChunksPerJob, worstCase);
+                         slots, m_config.maxChunksPerJob, worstCase, perChunk);
             }
         }
         return true;
@@ -87,7 +149,9 @@ namespace compute::svo {
         drain();
 
         for (JobSlot& slot : m_slots) {
-            for (CUdeviceptr* p : { &slot.dRequests, &slot.dCells, &slot.dVertices, &slot.dCellArgs, &slot.dCellList }) {
+            for (CUdeviceptr* p : { &slot.dRequests, &slot.dCells, &slot.dVertices, &slot.dCellArgs, &slot.dCellList,
+                                    &slot.dShellMarks, &slot.dShellOffsets, &slot.dShellScanTmp, &slot.dShellCounts,
+                                    &slot.dShellChunks, &slot.dShellOne, &slot.dShellJobCount, &slot.dShellArgs }) {
                 if (*p) { cuMemFree(*p); *p = 0; }
             }
             if (slot.event) { cuEventDestroy(slot.event); slot.event = nullptr; }
@@ -180,28 +244,49 @@ namespace compute::svo {
     bool VoxelBakePipeline::acquireResidency(JobChunk& chunk) {
         if (!m_pager) return true;   // world is resident; nothing to do
 
+        // The eight forward chunks the MESH reads: N and its positive
+        // neighbours, diagonals included.
+        std::vector<std::array<int32_t, 3>> wanted;
+        wanted.reserve(11);
         for (int32_t dz = 0; dz <= 1; ++dz) {
             for (int32_t dy = 0; dy <= 1; ++dy) {
                 for (int32_t dx = 0; dx <= 1; ++dx) {
-                    const int32_t nx = (int32_t)chunk.cx + dx;
-                    const int32_t ny = (int32_t)chunk.cy + dy;
-                    const int32_t nz = (int32_t)chunk.cz + dz;
-                    if (!inGrid(nx, ny, nz)) continue;   // edge of the world reads as air legitimately
-
-                    uint32_t page = UINT32_MAX;
-                    const ResidencyStatus st = m_pager->makeResident(nx, ny, nz, page, m_stream);
-                    if (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid) {
-                        // Give back everything taken so far. A job that cannot be
-                        // fully resident must leave no trace, or its partial pins
-                        // hold slots hostage for work that will never run.
-                        releaseResidency(chunk);
-                        m_arenaWasFull = true;
-                        return false;
-                    }
-                    m_pager->pin(nx, ny, nz);
-                    chunk.pinnedMacros.push_back(macroIndex(nx, ny, nz));
+                    wanted.push_back({ (int32_t)chunk.cx + dx, (int32_t)chunk.cy + dy, (int32_t)chunk.cz + dz });
                 }
             }
+        }
+
+        // ...plus the three BACKWARD face neighbours, which only the CUBES
+        // stage reads. mark_shell_voxels_kernel asks whether a solid voxel has
+        // an empty face, and at a chunk's lower boundary that question samples
+        // gx-1 / gy-1 / gz-1 in the neighbour. A compressed neighbour answers
+        // "air", so every boundary voxel looks exposed and the chunk grows a
+        // full wall of cubes along the faces it shares with whatever is not
+        // resident. That reads exactly like a draw-path bug and is not one.
+        //
+        // Only the three FACE neighbours: the marking never samples a backward
+        // diagonal, so pulling in the other four would cost slots for nothing.
+        if (cubesEnabled()) {
+            wanted.push_back({ (int32_t)chunk.cx - 1, (int32_t)chunk.cy,     (int32_t)chunk.cz     });
+            wanted.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy - 1, (int32_t)chunk.cz     });
+            wanted.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy,     (int32_t)chunk.cz - 1 });
+        }
+
+        for (const auto& n : wanted) {
+            if (!inGrid(n[0], n[1], n[2])) continue;   // edge of the world reads as air legitimately
+
+            uint32_t page = UINT32_MAX;
+            const ResidencyStatus st = m_pager->makeResident(n[0], n[1], n[2], page, m_stream);
+            if (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid) {
+                // Give back everything taken so far. A job that cannot be
+                // fully resident must leave no trace, or its partial pins
+                // hold slots hostage for work that will never run.
+                releaseResidency(chunk);
+                m_arenaWasFull = true;
+                return false;
+            }
+            m_pager->pin(n[0], n[1], n[2]);
+            chunk.pinnedMacros.push_back(macroIndex(n[0], n[1], n[2]));
         }
         return true;
     }
@@ -264,13 +349,85 @@ namespace compute::svo {
                 slot.dCells, slot.dVertices);
         }
 
+        // The Cubes measurement rides along in the same stage and the same
+        // readback. It has to be measured while the density is resident, and
+        // this is the only point where that is guaranteed for the whole job.
+        dispatchShellCount(job);
+
         CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostCells.data(),    slot.dCells,    entries * sizeof(uint32_t), m_stream));
         CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostVertices.data(), slot.dVertices, entries * sizeof(uint32_t), m_stream));
+        if (cubesEnabled()) {
+            CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostShellCounts.data(), slot.dShellCounts,
+                                         entries * sizeof(uint32_t), m_stream));
+        }
         CUDA_CHECK(cuEventRecord(slot.event, m_stream));
 
         job.evtStage = slot.event;
         job.stage    = Stage::Estimating;
         return true;
+    }
+
+    // =======================================================================
+    // THE CUBES MEASURE
+    //
+    // mark_shell_voxels_kernel is reused exactly as the per-frame graph used
+    // it, with one substitution: the active-chunk list is the JOB's chunks
+    // rather than whatever find_active_chunks_kernel found near the camera.
+    // That is the whole of R2's "stop treating Cubes as a second pipeline" --
+    // same predicate, same kernel, different question about which chunks.
+    //
+    // Reusing the kernel is deliberate and is what makes the switch checkable:
+    // if the cached instances differ from the per-frame ones, the difference is
+    // in the plumbing around the kernel, not in the kernel.
+    // =======================================================================
+    void VoxelBakePipeline::dispatchShellCount(BakeJob& job) {
+        if (!cubesEnabled()) return;
+
+        JobSlot& slot = m_slots[job.slot];
+        const uint32_t chunkCount = static_cast<uint32_t>(job.chunks.size());
+
+        std::vector<uint32_t> macros(chunkCount);
+        for (uint32_t i = 0; i < chunkCount; ++i) macros[i] = job.chunks[i].macroIdx;
+        CUDA_CHECK(cuMemcpyHtoDAsync(slot.dShellChunks, macros.data(), chunkCount * sizeof(uint32_t), m_stream));
+        CUDA_CHECK(cuMemsetD32Async(slot.dShellJobCount, chunkCount, 1, m_stream));
+
+        CUDA_CHECK(cuMemsetD32Async(slot.dShellCounts, 0, (size_t)chunkCount * SVO_MAX_LODS, m_stream));
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+
+            const uint32_t lodDim  = SVO_LOD_DIM[lod];
+            const uint32_t columns = shellColumns(lodDim);
+
+            // ONE THREAD PER COLUMN, so the block must be exactly lodDim x
+            // lodDim. mark_shell_voxels_kernel does not stride over the columns
+            // -- it returns early for lx/lz >= lodDim and walks y in a loop --
+            // so a smaller block silently marks only the corner of the chunk it
+            // covers. The per-frame graph never hit this because it only ever
+            // ran this kernel at LOD2, where lodDim is 8 and the meshing block
+            // size of 16 happened to be large enough.
+            //
+            // 32x32 = 1024 threads at LOD0, which is the hardware maximum and
+            // is why this cannot simply be raised further if a finer LOD is
+            // ever added: that would need the kernel to learn to stride.
+            const uint32_t block = lodDim;
+
+            // Every chunk's marks for this LOD sit at a fixed stride inside the
+            // slot's buffer. The kernel indexes chunkSlot * columns from the
+            // pointer it is given, so the LOD's base is folded into the pointer.
+            const CUdeviceptr marks = slot.dShellMarks
+                                    + (size_t)shellColumnBase(lod) * m_config.maxChunksPerJob * sizeof(uint32_t);
+
+            m_cuda->launchKernel("shaders/render.ptx|mark_shell_voxels_kernel",
+                chunkCount, 1, 1,  block, block, 1,  m_stream,
+                slot.dShellChunks, slot.dShellJobCount,
+                m_svo->getPageTable(), m_svo->getVoxelPool(lod),
+                m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim), marks);
+
+            m_cuda->launchKernel("shaders/render.ptx|count_shell_voxels_kernel",
+                chunkCount, 1, 1,  256, 1, 1,  m_stream,
+                marks, columns, slot.dShellCounts, lod * chunkCount);
+        }
     }
 
     // =======================================================================
@@ -297,6 +454,7 @@ namespace compute::svo {
                 const size_t at = (size_t)lod * chunkCount + i;
                 job.chunks[i].cells[lod]    = std::min(slot.hostCells[at], m_config.maxCellsPerChunk);
                 job.chunks[i].vertices[lod] = slot.hostVertices[at];
+                if (cubesEnabled()) job.chunks[i].shellInstances[lod] = slot.hostShellCounts[at];
             }
         }
 
@@ -310,6 +468,21 @@ namespace compute::svo {
 
                 chunk.block[lod] = m_cache->acquire(chunk.vertices[lod]);
                 if (!chunk.block[lod].valid()) ++m_stats.allocFailures;
+            }
+        }
+
+        // The Cubes blocks, out of the other pool. Separately, and tolerating a
+        // separate failure: a chunk that gets its mesh but not its shell is
+        // still worth publishing, and the draw side already copes with a
+        // representation that is missing a LOD.
+        if (cubesEnabled()) {
+            for (JobChunk& chunk : job.chunks) {
+                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                    if (chunk.shellInstances[lod] == 0) continue;
+
+                    chunk.shellBlock[lod] = m_cache->acquireShell(chunk.shellInstances[lod]);
+                    if (!chunk.shellBlock[lod].valid()) ++m_stats.allocFailures;
+                }
             }
         }
 
@@ -341,9 +514,61 @@ namespace compute::svo {
             }
         }
 
+        // --- Pack the cubes, same granularity, same stream --------------------
+        // After the meshing rather than interleaved with it, only because the
+        // marks were produced in the measure stage and nothing here invalidates
+        // them. Same stream, so the density stays pinned for both.
+        if (cubesEnabled()) {
+            for (uint32_t i = 0; i < chunkCount; ++i) {
+                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                    if (job.chunks[i].shellInstances[lod] == 0) continue;
+                    if (!job.chunks[i].shellBlock[lod].valid()) continue;
+                    dispatchShellPack(job, i, lod);
+                }
+            }
+        }
+
         CUDA_CHECK(cuEventRecord(slot.event, m_stream));
         job.evtStage = slot.event;
         job.stage    = Stage::Meshing;
+    }
+
+    // =======================================================================
+    // THE CUBES PACK
+    //
+    // One (chunk, LOD) at a time, into its own block, so the scan's offsets are
+    // CHUNK-LOCAL: pack writes at columnOffsets[column], and the block's own
+    // base is added by the draw side through the shader's chunkId. Scanning the
+    // whole job in one go would produce job-relative offsets and land every
+    // chunk's cubes in the first chunk's block -- the same trap the meshing loop
+    // documents for the vertex scan.
+    // =======================================================================
+    void VoxelBakePipeline::dispatchShellPack(BakeJob& job, uint32_t chunkIndex, uint32_t lod) {
+        JobSlot& slot = m_slots[job.slot];
+        JobChunk& chunk = job.chunks[chunkIndex];
+
+        const uint32_t lodDim  = SVO_LOD_DIM[lod];
+        const uint32_t columns = shellColumns(lodDim);
+
+        const size_t at = (size_t)shellColumnBase(lod) * m_config.maxChunksPerJob
+                        + (size_t)chunkIndex * columns;
+        const CUdeviceptr marks   = slot.dShellMarks   + at * sizeof(uint32_t);
+        const CUdeviceptr offsets = slot.dShellOffsets + at * sizeof(uint32_t);
+
+        compute::algo::exclusiveScanPopc(m_cuda, m_stream, marks, offsets, columns, slot.dShellScanTmp);
+
+        // The pack atomicMaxes a running total into this; the host already knows
+        // the count from the measure stage, so it is written and never read.
+        CUDA_CHECK(cuMemsetD32Async(slot.dShellArgs, 0, kCellArgsWords, m_stream));
+
+        m_cuda->launchKernel("shaders/render.ptx|pack_shell_voxels_kernel",
+            (columns + 255) / 256, 1, 1,  256, 1, 1,  m_stream,
+            slot.dShellChunks + (size_t)chunkIndex * sizeof(uint32_t), slot.dShellOne,
+            m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim),
+            marks, offsets,
+            slot.dShellArgs,
+            m_cache->shellBlockAddress(chunk.shellBlock[lod]),
+            chunk.shellBlock[lod].capacity);
     }
 
     // =======================================================================
@@ -361,7 +586,8 @@ namespace compute::svo {
             const uint64_t current = (it == m_generation.end()) ? 0 : it->second;
 
             if (current != chunk.generation) {
-                for (auto& block : chunk.block) m_cache->discard(block);
+                for (auto& block : chunk.block)      m_cache->discard(block);
+                for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
                 ++m_stats.chunksSuperseded;
                 m_dirty.insert(chunk.macroIdx); // re-bake with the new density
                 continue;
@@ -373,7 +599,10 @@ namespace compute::svo {
             pending.cy         = chunk.cy;
             pending.cz         = chunk.cz;
             pending.generation = chunk.generation;
-            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) pending.lod[lod] = chunk.block[lod];
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                pending.lod[lod]   = chunk.block[lod];
+                pending.shell[lod] = chunk.shellBlock[lod];
+            }
 
             m_cache->publish(pending, frameFenceValue);
             ++m_stats.chunksBaked;

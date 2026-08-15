@@ -7,7 +7,8 @@
 
 namespace compute::render {
 
-    bool VoxelMeshCache::initialize(CudaManager* cuda, renderer::renderTargetManager* rtManager, uint32_t poolVertices) {
+    bool VoxelMeshCache::initialize(CudaManager* cuda, renderer::renderTargetManager* rtManager, uint32_t poolVertices,
+                                    uint32_t poolShellInstances) {
         if (!cuda || !rtManager || poolVertices == 0) return false;
 
         m_cuda = cuda;
@@ -34,6 +35,37 @@ namespace compute::render {
                  poolVertices,
                  (static_cast<double>(poolVertices) * kVertexStride) / (1024.0 * 1024.0),
                  memory::MeshBlockAllocator::kClassCount);
+
+        // The Cubes pool is optional and separate. Separate because the
+        // allocator's unit is an ELEMENT, and one allocator cannot serve two
+        // element sizes -- its offsets would mean vertices to one caller and
+        // instances to the other. Optional because every mesh-only caller
+        // (and every existing test) should keep costing exactly what it did.
+        if (poolShellInstances > 0) {
+            renderer::bufferDesc shellDesc = renderer::bufferDesc::structured(poolShellInstances, kShellStride, true, true);
+            m_dxShellPool = rtManager->getPersistentBuffer(shellDesc, "VoxelShellCachePool");
+            if (!m_dxShellPool) {
+                LOG_ERROR("[VoxelMeshCache] Could not create the {} MiB Cubes pool",
+                          (static_cast<size_t>(poolShellInstances) * kShellStride) / (1024 * 1024));
+                return false;
+            }
+
+            m_dShellPool = m_cuda->importDx12Buffer(m_dxShellPool->getSharedHandle(),
+                                                    static_cast<size_t>(poolShellInstances) * kShellStride,
+                                                    &m_shellExtMem);
+            if (!m_dShellPool) {
+                LOG_ERROR("[VoxelMeshCache] CUDA could not import the Cubes pool");
+                return false;
+            }
+
+            m_shellAllocator.initialize(poolShellInstances);
+            m_shellPoolInstances = poolShellInstances;
+
+            LOG_INFO("[VoxelMeshCache] + {} shell instances ({:.1f} MiB) for the Cubes representation",
+                     poolShellInstances,
+                     (static_cast<double>(poolShellInstances) * kShellStride) / (1024.0 * 1024.0));
+        }
+
         return true;
     }
 
@@ -41,17 +73,29 @@ namespace compute::render {
         m_records.clear();
         m_deferred.clear();
         for (auto& list : m_drawLists) list.clear();
+        for (auto& list : m_shellDrawLists) list.clear();
 
         if (m_extMem) { cuDestroyExternalMemory(m_extMem); m_extMem = nullptr; }
         m_dPool = 0;
         m_dxPool = nullptr; // owned by renderTargetManager
         m_poolVertices = 0;
         m_allocator.initialize(0);
+
+        if (m_shellExtMem) { cuDestroyExternalMemory(m_shellExtMem); m_shellExtMem = nullptr; }
+        m_dShellPool = 0;
+        m_dxShellPool = nullptr; // owned by renderTargetManager
+        m_shellPoolInstances = 0;
+        m_shellAllocator.initialize(0);
     }
 
     memory::MeshBlockAlloc VoxelMeshCache::acquire(uint32_t vertexCount) {
         if (vertexCount == 0) return {};
         return m_allocator.allocate(vertexCount);
+    }
+
+    memory::MeshBlockAlloc VoxelMeshCache::acquireShell(uint32_t instanceCount) {
+        if (instanceCount == 0 || m_shellPoolInstances == 0) return {};
+        return m_shellAllocator.allocate(instanceCount);
     }
 
     void VoxelMeshCache::discard(const memory::MeshBlockAlloc& block) {
@@ -61,6 +105,10 @@ namespace compute::render {
         m_allocator.free(block);
     }
 
+    void VoxelMeshCache::discardShell(const memory::MeshBlockAlloc& block) {
+        m_shellAllocator.free(block);
+    }
+
     void VoxelMeshCache::publish(const PendingChunkMesh& pending, uint64_t frameFenceValue) {
         ChunkMeshRecord& record = m_records[pending.macroIdx];
 
@@ -68,7 +116,11 @@ namespace compute::render {
         // by command lists already submitted, so it goes to the queue rather than
         // to the allocator.
         for (auto& block : record.lod) {
-            if (block.valid()) m_deferred.push_back({ block, frameFenceValue });
+            if (block.valid()) m_deferred.push_back({ block, frameFenceValue, false });
+            block = {};
+        }
+        for (auto& block : record.shell) {
+            if (block.valid()) m_deferred.push_back({ block, frameFenceValue, true });
             block = {};
         }
 
@@ -78,7 +130,10 @@ namespace compute::render {
         record.cz         = pending.cz;
         record.generation = pending.generation;
         record.state      = ChunkMeshState::Resident;
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) record.lod[lod] = pending.lod[lod];
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            record.lod[lod]   = pending.lod[lod];
+            record.shell[lod] = pending.shell[lod];
+        }
 
         // A chunk that baked to nothing at every LOD holds no blocks and no
         // interest. Keeping an empty record would grow the table by every chunk a
@@ -98,7 +153,10 @@ namespace compute::render {
         if (it == m_records.end()) return;
 
         for (auto& block : it->second.lod) {
-            if (block.valid()) m_deferred.push_back({ block, frameFenceValue });
+            if (block.valid()) m_deferred.push_back({ block, frameFenceValue, false });
+        }
+        for (auto& block : it->second.shell) {
+            if (block.valid()) m_deferred.push_back({ block, frameFenceValue, true });
         }
         m_records.erase(it);
     }
@@ -108,7 +166,10 @@ namespace compute::render {
         m_deferred.clear();
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
+        for (auto& list : m_shellDrawLists) list.clear();
+        for (auto& v : m_drawnInstances) v = 0;
         m_allocator.reset();
+        m_shellAllocator.reset();
     }
 
     void VoxelMeshCache::retire(uint64_t completedFenceValue) {
@@ -120,7 +181,8 @@ namespace compute::render {
         size_t write = 0;
         for (size_t read = 0; read < m_deferred.size(); ++read) {
             if (m_deferred[read].fenceValue <= completedFenceValue) {
-                m_allocator.free(m_deferred[read].block);
+                if (m_deferred[read].shell) m_shellAllocator.free(m_deferred[read].block);
+                else                        m_allocator.free(m_deferred[read].block);
             } else {
                 m_deferred[write++] = m_deferred[read];
             }
@@ -184,8 +246,20 @@ namespace compute::render {
 
             memory::MeshBlockAlloc& block = it->second.lod[drop.lod];
             if (block.valid()) {
-                m_deferred.push_back({ block, frameFenceValue });
+                m_deferred.push_back({ block, frameFenceValue, false });
                 block = memory::MeshBlockAlloc{};
+            }
+
+            // The shell block for the same LOD goes with it. The planner budgets
+            // in VERTICES and does not see shell instances at all -- at 8 bytes
+            // against 60 they are ~2% of a chunk's cached bytes, so leaving them
+            // out of the plan costs little. Leaving them in the POOL, though,
+            // would strand a Cubes block for a LOD nothing can draw any more,
+            // and the shell allocator would fill with geometry no record wants.
+            memory::MeshBlockAlloc& shellBlock = it->second.shell[drop.lod];
+            if (shellBlock.valid()) {
+                m_deferred.push_back({ shellBlock, frameFenceValue, true });
+                shellBlock = memory::MeshBlockAlloc{};
             }
 
             // The planner has already worked out which drop was the last one for
@@ -222,6 +296,8 @@ namespace compute::render {
                                         const float* lodMinDist, const float* lodMaxDist) {
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
+        for (auto& list : m_shellDrawLists) list.clear();
+        for (auto& v : m_drawnInstances) v = 0;
 
         for (const auto& [macroIdx, record] : m_records) {
             const float dx = record.cx * 32.0f + 16.0f - camVoxX;
@@ -239,23 +315,37 @@ namespace compute::render {
 
             // Coarsen until something is actually cached. A chunk whose fine
             // block was evicted degrades instead of disappearing.
-            uint32_t chosen = svo::SVO_MAX_LODS;
-            for (uint32_t lod = desired; lod < svo::SVO_MAX_LODS; ++lod) {
-                if (record.lod[lod].valid()) { chosen = lod; break; }
-            }
+            //
             // ...and if nothing coarser exists either, take anything finer that
             // does. Drawing a near-field chunk at LOD0 when the bands wanted LOD1
             // costs bandwidth; drawing nothing costs a hole in the world.
-            if (chosen == svo::SVO_MAX_LODS) {
-                for (uint32_t lod = 0; lod < desired; ++lod) {
-                    if (record.lod[lod].valid()) { chosen = lod; break; }
+            //
+            // Run once per representation, over that representation's own
+            // blocks: the mesh and the shell are allocated independently and
+            // either can be missing a LOD the other has.
+            const auto select = [desired](const memory::MeshBlockAlloc* blocks) -> uint32_t {
+                for (uint32_t lod = desired; lod < svo::SVO_MAX_LODS; ++lod) {
+                    if (blocks[lod].valid()) return lod;
                 }
-            }
-            if (chosen == svo::SVO_MAX_LODS) continue;
+                for (uint32_t lod = 0; lod < desired; ++lod) {
+                    if (blocks[lod].valid()) return lod;
+                }
+                return svo::SVO_MAX_LODS;
+            };
 
-            const memory::MeshBlockAlloc& block = record.lod[chosen];
-            m_drawLists[chosen].push_back({ block.vertexCount, block.firstVertex });
-            m_drawnVertices[chosen] += block.vertexCount;
+            const uint32_t chosen = select(record.lod);
+            if (chosen < svo::SVO_MAX_LODS) {
+                const memory::MeshBlockAlloc& block = record.lod[chosen];
+                m_drawLists[chosen].push_back({ block.vertexCount, block.firstVertex });
+                m_drawnVertices[chosen] += block.vertexCount;
+            }
+
+            const uint32_t chosenShell = select(record.shell);
+            if (chosenShell < svo::SVO_MAX_LODS) {
+                const memory::MeshBlockAlloc& block = record.shell[chosenShell];
+                m_shellDrawLists[chosenShell].push_back({ block.vertexCount, block.firstVertex });
+                m_drawnInstances[chosenShell] += block.vertexCount;
+            }
         }
     }
 

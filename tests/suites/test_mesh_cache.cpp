@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file test_mesh_cache.cpp
  * @brief The persistent mesh allocator, and the asynchronous bake pipeline
  *        driving it.
@@ -23,13 +23,35 @@
 #include "compute/svo/voxelBakePipeline.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/voxelMeshCache.h"
+#include "core/renderContracts.h"
 #include "support/headless_gpu.h"
 #include "support/mc_test_scene.h"
 
+#include <algorithm>
 #include <chrono>
 #include <set>
 #include <thread>
 #include <vector>
+
+namespace {
+    /// Total order over shell instances, so two extractions of the same chunk
+    /// can be compared as SETS.
+    ///
+    /// They have to be: extract_shell_voxels_lod_kernel assigns output slots
+    /// with an unbounded atomicAdd, so its ORDER is whatever the scheduler did
+    /// that run and is not stable between runs, let alone equal to the packed
+    /// path's column-major order. Comparing element-wise would fail
+    /// intermittently and look like a real bug.
+    bool shellLess(const renderer::ShellInstance& a, const renderer::ShellInstance& b) {
+        if (a.y != b.y) return a.y < b.y;
+        if (a.z != b.z) return a.z < b.z;
+        if (a.x != b.x) return a.x < b.x;
+        return a.color565 < b.color565;
+    }
+    bool shellEqual(const renderer::ShellInstance& a, const renderer::ShellInstance& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z && a.color565 == b.color565;
+    }
+}
 
 using compute::memory::MeshBlockAlloc;
 using compute::memory::MeshBlockAllocator;
@@ -261,7 +283,11 @@ protected:
 
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
-        if (!cache.initialize(cuda, &targets, 1 << 20)) {
+        // A Cubes pool as well as the vertex pool, so this fixture exercises
+        // BOTH representations the bake produces. 1<<20 instances is 8 MiB and
+        // is far more than this 64-chunk scene can want -- the point here is
+        // coverage, not pressure.
+        if (!cache.initialize(cuda, &targets, 1 << 20, 1 << 20)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
 
@@ -269,6 +295,57 @@ protected:
         bakeConfig.maxChunksPerJob = 8;
         bakeConfig.maxJobsInFlight = 2;
         ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
+    }
+
+    /// Reads a published shell block back out of the Cubes pool.
+    std::vector<renderer::ShellInstance> readCachedShell(const compute::memory::MeshBlockAlloc& block) {
+        std::vector<renderer::ShellInstance> out(block.vertexCount);
+        if (out.empty()) return out;
+        EXPECT_EQ(cuMemcpyDtoH(out.data(), cache.shellBlockAddress(block),
+                               out.size() * sizeof(renderer::ShellInstance)), CUDA_SUCCESS);
+        return out;
+    }
+
+    /// Runs the PER-FRAME extraction for exactly one chunk at one LOD -- the
+    /// path the cached representation is replacing -- and returns what it
+    /// produced.
+    ///
+    /// The distance band is opened to [0, inf) and the launch window is one
+    /// chunk, so the only thing that decides the contents is the shell
+    /// predicate itself. That is what makes this a fair reference rather than
+    /// a second implementation.
+    std::vector<renderer::ShellInstance> extractShellPerFrame(uint32_t cx, uint32_t cy, uint32_t cz, uint32_t lod) {
+        const uint32_t lodDim = compute::svo::SVO_LOD_DIM[lod];
+        const uint32_t maxOut = 1u << 16;
+
+        CUdeviceptr dArgs = 0, dOut = 0;
+        EXPECT_EQ(cuMemAlloc(&dArgs, 4 * sizeof(uint32_t)), CUDA_SUCCESS);
+        EXPECT_EQ(cuMemAlloc(&dOut, (size_t)maxOut * sizeof(renderer::ShellInstance)), CUDA_SUCCESS);
+        EXPECT_EQ(cuMemsetD32(dArgs, 0, 4), CUDA_SUCCESS);
+
+        CUstream stream = cuda->getAsyncStream();
+        const uint32_t block = (lodDim < 16) ? lodDim : 16;
+
+        cuda->launchKernel("shaders/render.ptx|extract_shell_voxels_lod_kernel",
+            1, 1, 1,  block, block, 1,  stream,
+            svo.getPageTable(), svo.getVoxelPool(lod),
+            kGrid, kGrid, kGrid, (int)lodDim,
+            0.0f, 0.0f, 0.0f, 0.0f, 1.0e9f,
+            cx, cy, cz,
+            dArgs, dOut, maxOut);
+        EXPECT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+        uint32_t args[4] = {0};
+        EXPECT_EQ(cuMemcpyDtoH(args, dArgs, sizeof(args)), CUDA_SUCCESS);
+
+        std::vector<renderer::ShellInstance> out(std::min(args[1], maxOut));
+        if (!out.empty()) {
+            EXPECT_EQ(cuMemcpyDtoH(out.data(), dOut, out.size() * sizeof(renderer::ShellInstance)), CUDA_SUCCESS);
+        }
+
+        cuMemFree(dArgs);
+        cuMemFree(dOut);
+        return out;
     }
 
     void TearDown() override {
@@ -325,6 +402,139 @@ protected:
         return 0;
     }
 };
+
+// ===========================================================================
+// THE CUBES REPRESENTATION
+//
+// The one part of the R2 refactor a machine can check, and the reason it is
+// worth checking FIRST: caching cubes forces the draw path to be rewritten at
+// the same time, and that rewrite's correctness is "does the picture look
+// right", which nothing here can answer. If the picture is wrong afterwards and
+// these tests still pass, the bug is in the draw path and nowhere else.
+//
+// What they do NOT prove: the cached path reuses mark_shell_voxels_kernel, so
+// the shell PREDICATE is the same code in both arms. These compare the
+// plumbing around it -- the per-chunk marks base, the chunk-local scan, the
+// block sizing and the block's base offset -- which is exactly where a
+// representation change goes wrong.
+// ===========================================================================
+
+// The headline claim. A chunk's cached instances are the same SET the per-frame
+// extraction produces for that chunk, at every LOD.
+TEST_F(VoxelBakePipelineTest, CachedShellInstancesMatchThePerFrameExtraction) {
+    const uint32_t cx = 2, cy = 2, cz = 2;
+    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+
+    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained";
+
+    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    ASSERT_NE(record, nullptr) << "nothing was published for the edited chunk";
+
+    bool checkedAnyLod = false;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, lod);
+
+        // A chunk with no exposed faces at this LOD legitimately caches
+        // nothing. Assert the two agree about that rather than skipping.
+        if (reference.empty()) {
+            EXPECT_FALSE(record->shell[lod].valid())
+                << "LOD" << lod << ": nothing to extract, but a block was cached anyway";
+            continue;
+        }
+
+        ASSERT_TRUE(record->shell[lod].valid()) << "LOD" << lod << ": the per-frame path found "
+            << reference.size() << " shell voxels and the cache holds none";
+
+        std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[lod]);
+
+        ASSERT_EQ(cached.size(), reference.size()) << "LOD" << lod << ": instance count differs";
+
+        std::sort(cached.begin(), cached.end(), shellLess);
+        std::sort(reference.begin(), reference.end(), shellLess);
+
+        for (size_t i = 0; i < cached.size(); ++i) {
+            ASSERT_TRUE(shellEqual(cached[i], reference[i]))
+                << "LOD" << lod << ", instance " << i << ": cached ("
+                << cached[i].x << "," << cached[i].y << "," << cached[i].z << ") vs reference ("
+                << reference[i].x << "," << reference[i].y << "," << reference[i].z << ")";
+        }
+        checkedAnyLod = true;
+    }
+
+    EXPECT_TRUE(checkedAnyLod) << "the scene produced no cubes at any LOD -- the test proved nothing";
+}
+
+// The instances are in GLOBAL voxel coordinates, and a chunk away from the
+// origin is where that stops being invisible. A block whose contents were
+// chunk-local would still match itself but would draw every chunk on top of
+// chunk (0,0,0).
+TEST_F(VoxelBakePipelineTest, CachedShellInstancesAreInGlobalCoordinates) {
+    const uint32_t cx = 3, cy = 1, cz = 2;
+    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+
+    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    ASSERT_NE(record, nullptr);
+    ASSERT_TRUE(record->shell[0].valid()) << "no LOD0 cubes cached for this chunk";
+
+    const std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[0]);
+    ASSERT_FALSE(cached.empty());
+
+    for (const renderer::ShellInstance& inst : cached) {
+        EXPECT_GE(inst.x, cx * kDim);  EXPECT_LT(inst.x, (cx + 1) * kDim);
+        EXPECT_GE(inst.y, cy * kDim);  EXPECT_LT(inst.y, (cy + 1) * kDim);
+        EXPECT_GE(inst.z, cz * kDim);  EXPECT_LT(inst.z, (cz + 1) * kDim);
+    }
+}
+
+// Two chunks baked in one job must land in DIFFERENT blocks with the right
+// contents in each. This is the failure the chunk-local scan exists to prevent:
+// a job-relative scan puts both chunks' cubes at the start of the first block,
+// which looks like one chunk drawing double and the other drawing nothing.
+TEST_F(VoxelBakePipelineTest, ChunksInOneJobGetTheirOwnBlocks) {
+    pipeline.invalidateChunk(2, 2, 2);   // pulls in its seven negative neighbours too
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    struct Seen { uint32_t macroIdx; uint32_t first; uint32_t count; };
+    std::vector<Seen> blocks;
+
+    for (uint32_t cy = 1; cy <= 2; ++cy) {
+        for (uint32_t cz = 1; cz <= 2; ++cz) {
+            for (uint32_t cx = 1; cx <= 2; ++cx) {
+                const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+                const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+                if (!record || !record->shell[0].valid()) continue;
+
+                blocks.push_back({ macroIdx, record->shell[0].firstVertex, record->shell[0].vertexCount });
+
+                // ...and the contents are this chunk's, not a neighbour's.
+                std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[0]);
+                std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, 0);
+                std::sort(cached.begin(), cached.end(), shellLess);
+                std::sort(reference.begin(), reference.end(), shellLess);
+                ASSERT_EQ(cached.size(), reference.size()) << "chunk " << cx << "," << cy << "," << cz;
+                for (size_t i = 0; i < cached.size(); ++i) {
+                    ASSERT_TRUE(shellEqual(cached[i], reference[i]))
+                        << "chunk " << cx << "," << cy << "," << cz << " instance " << i;
+                }
+            }
+        }
+    }
+
+    ASSERT_GE(blocks.size(), 2u) << "need at least two chunks with cubes to prove separation";
+
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        for (size_t j = i + 1; j < blocks.size(); ++j) {
+            const bool disjoint = blocks[i].first + blocks[i].count <= blocks[j].first ||
+                                  blocks[j].first + blocks[j].count <= blocks[i].first;
+            EXPECT_TRUE(disjoint) << "blocks for macro " << blocks[i].macroIdx
+                                  << " and " << blocks[j].macroIdx << " overlap in the shell pool";
+        }
+    }
+}
 
 // Rule 1. An interior chunk drags in its seven negative-direction neighbours,
 // because their cells sample forward into it.
@@ -790,3 +1000,4 @@ TEST_F(VoxelBakePagedTest, TheIdlePipelineHoldsNoPins) {
     EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u)
         << "the bake pipeline leaked pins; those slots are now unreclaimable";
 }
+

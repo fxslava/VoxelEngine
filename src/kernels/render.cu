@@ -317,6 +317,43 @@ extern "C" __global__ void mark_shell_voxels_kernel(
     voxelColumnMarks[markBaseIdx + lz * lodDim + lx] = bitfield;
 }
 
+// ===========================================================================
+// Kernel: count_shell_voxels_kernel
+//
+// The number of set bits across one chunk's column bitfields -- exactly how
+// many ShellInstances pack_shell_voxels_kernel will write for it.
+//
+// WHY THIS EXISTS AT ALL. The per-frame path never needed a count: it packed
+// into one big shared buffer and let an unbounded atomicAdd sort it out. The
+// CACHED path has to allocate a block of the right size BEFORE packing, and
+// the host cannot know the size without asking the device. So the bake's
+// measure -> allocate -> write chain gets a measure step for cubes too,
+// mirroring what mc_estimate_chunk_cost_kernel does for the mesh.
+//
+// Deriving it on the host from the scan instead (offsets[last] + popc(last))
+// would cost two readbacks of different arrays and one more chance to read the
+// wrong element. One block per (chunk, LOD) pair, summing into outCounts[at].
+// ===========================================================================
+extern "C" __global__ void count_shell_voxels_kernel(
+    const uint32_t* voxelColumnMarks, uint32_t columnsPerChunk,
+    uint32_t* outCounts, uint32_t outOffset)
+{
+    __shared__ uint32_t s_total;
+    if (threadIdx.x == 0) s_total = 0;
+    __syncthreads();
+
+    const uint32_t base = blockIdx.x * columnsPerChunk;
+
+    uint32_t local = 0;
+    for (uint32_t i = threadIdx.x; i < columnsPerChunk; i += blockDim.x) {
+        local += (uint32_t)__popc(voxelColumnMarks[base + i]);
+    }
+    atomicAdd(&s_total, local);
+    __syncthreads();
+
+    if (threadIdx.x == 0) outCounts[outOffset + blockIdx.x] = s_total;
+}
+
 extern "C" __global__ void pack_shell_voxels_kernel(
     const uint32_t* activeChunkIndices, const uint32_t* activeChunkCountPtr,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,

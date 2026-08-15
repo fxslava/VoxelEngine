@@ -699,6 +699,17 @@ namespace editor {
             simEngine.waitOnSyncFence(waitValue, extractStream);
         }
 
+        // One bake tick, BEFORE the extraction and before the render graph is
+        // built. Publication has to happen at a defined point in the frame or a
+        // draw can name a block that was freed a moment ago (design.md R6).
+        //
+        // The fence pair is the sim fence's, which is the one bracketing every
+        // shared buffer this path writes: `signalValue` is what will be
+        // signalled for the frame being recorded, `waitValue` what DX12 has
+        // already reported done. Passing the frame counter instead would be a
+        // second clock that nothing keeps in step with the first.
+        renderManager->updateGeometryCache(signalValue, waitValue);
+
         renderManager->extractRenderData(camera, extractStream);
 
         // A periodic account of what the voxel pass will actually have to draw.

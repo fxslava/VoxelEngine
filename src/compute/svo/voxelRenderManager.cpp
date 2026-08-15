@@ -11,6 +11,15 @@
 
 namespace compute::render {
 
+    // The persistent geometry cache is opt-in while the per-frame path is still
+    // the one that draws. A console variable rather than a scene setting on
+    // purpose: this selects an IMPLEMENTATION of a representation, not the
+    // representation itself, and it exists to be toggled against the old path
+    // on the same scene. It becomes dead once the per-frame extraction goes.
+    static core::DebugVariable g_voxelCachedGeometry(
+        "r_voxelCachedGeometry", false,
+        "Bake voxel geometry into the persistent cache (does not draw from it yet)");
+
     // =======================================================================
     // RENDER MODE
     //
@@ -234,10 +243,86 @@ namespace compute::render {
 
         buildScanGraph(2);
 
+        // --- The persistent cache, if it was asked for ------------------------
+        //
+        // Last, and non-fatal on failure: the whole point of the flag is that a
+        // machine which cannot share a second pool with CUDA still runs the
+        // editor on the per-frame path. A false return from here would take the
+        // voxel renderer down with it for a feature that is off by default.
+        if (g_voxelCachedGeometry.asBool()) {
+            // Sized from the measured cost in design.md: ~7,700 vertices per
+            // surface chunk at LOD0 and 1.31x that for all three LODs, so this
+            // is a chunk-residency policy written as a vertex count. The shell
+            // pool is a quarter as many ELEMENTS at an eighth the stride, which
+            // is what R2 means by cubes being affordable for every loaded chunk.
+            constexpr uint32_t kCachePoolVertices = 8u * 1024u * 1024u;  // 480 MiB
+            constexpr uint32_t kCachePoolShells   = 4u * 1024u * 1024u;  //  32 MiB
+
+            if (!m_meshCache.initialize(cuda, rtManager, kCachePoolVertices, kCachePoolShells)) {
+                LOG_WARN("[VoxelRenderManager] r_voxelCachedGeometry is on but the cache pools could not "
+                         "be shared with CUDA. Running on the per-frame path.");
+            } else {
+                svo::VoxelBakeConfig bakeConfig;   // defaults; see VoxelBakeConfig
+                if (!m_bakePipeline.initialize(cuda, svo, &m_meshCache, bakeConfig)) {
+                    LOG_WARN("[VoxelRenderManager] the bake pipeline refused to start; cache disabled.");
+                    m_meshCache.destroy();
+                } else {
+                    m_cacheEnabled = true;
+                    LOG_INFO("[VoxelRenderManager] Persistent geometry cache ON "
+                             "(r_voxelCachedGeometry). The per-frame path still runs alongside it.");
+                }
+            }
+        }
+
         return true;
     }
 
+    void VoxelRenderManager::updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue) {
+        if (!m_cacheEnabled) return;
+
+        // One priming pass, the first tick after the world has density in it.
+        //
+        // ⚠ THIS IS NOT INVALIDATION. Nothing yet tells the bake that an EDIT
+        // changed a chunk: RockModifierSystem keeps its affected-chunk list
+        // private (m_affected) and there is no accessor to hang the call on.
+        // So the cache is correct for the world as first loaded and goes stale
+        // from the first brush stroke onward.
+        //
+        // That is survivable only because nothing DRAWS from the cache yet --
+        // it is a measurement of the bake running in the app, not a
+        // representation anyone sees. Wiring invalidateCachedChunk() into the
+        // edit path is a prerequisite for the draw path, not an improvement to
+        // schedule afterwards.
+        if (!m_cachePrimed && m_dataReady) {
+            m_bakePipeline.invalidateAll();
+            m_cachePrimed = true;
+            LOG_INFO("[VoxelRenderManager] Priming the geometry cache: {} chunks queued.",
+                     m_bakePipeline.stats().dirtyChunks);
+        }
+
+        m_bakePipeline.update(frameFenceValue, completedFenceValue);
+    }
+
+    void VoxelRenderManager::invalidateCachedChunk(int32_t cx, int32_t cy, int32_t cz) {
+        if (!m_cacheEnabled) return;
+        m_bakePipeline.invalidateChunk(cx, cy, cz);
+    }
+
+    void VoxelRenderManager::invalidateAllCached() {
+        if (!m_cacheEnabled) return;
+        m_bakePipeline.invalidateAll();
+    }
+
     void VoxelRenderManager::destroy() {
+        // Before anything else: the bake owns a stream with work on it that
+        // reads the SVO's pages and writes the cache's pools, and drain() is
+        // the only thing that makes both safe to tear down.
+        if (m_cacheEnabled) {
+            m_bakePipeline.destroy();
+            m_meshCache.destroy();
+            m_cacheEnabled = false;
+        }
+
         for (uint32_t s = 0; s < kFrameSlots; ++s) {
             if (m_extMemTileArgs[s]) { cuDestroyExternalMemory(m_extMemTileArgs[s]); m_extMemTileArgs[s] = nullptr; }
             if (m_extMemTileInst[s]) { cuDestroyExternalMemory(m_extMemTileInst[s]); m_extMemTileInst[s] = nullptr; }

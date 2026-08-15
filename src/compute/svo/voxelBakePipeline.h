@@ -184,6 +184,11 @@ namespace compute::svo {
             uint32_t cells[SVO_MAX_LODS]    = {0};
             uint32_t vertices[SVO_MAX_LODS] = {0};
             memory::MeshBlockAlloc block[SVO_MAX_LODS];
+
+            /// The Cubes representation, measured and allocated alongside the
+            /// mesh. Zero everywhere when the cache has no shell pool.
+            uint32_t shellInstances[SVO_MAX_LODS] = {0};
+            memory::MeshBlockAlloc shellBlock[SVO_MAX_LODS];
         };
 
         struct BakeJob {
@@ -210,6 +215,23 @@ namespace compute::svo {
 
             std::vector<uint32_t> hostCells;
             std::vector<uint32_t> hostVertices;
+
+            // ── The Cubes stage ───────────────────────────────────────────────
+            /// Column bitfields, for EVERY LOD at once: kShellColumnsAllLods per
+            /// chunk. All three LODs are kept rather than one buffer reused,
+            /// because the marks are produced in the measure stage and consumed
+            /// in the pack stage, and a shared buffer would have LOD2 overwrite
+            /// the LOD0 marks between them.
+            CUdeviceptr dShellMarks   = 0;
+            CUdeviceptr dShellOffsets = 0;  ///< Scan of the above, chunk-local.
+            CUdeviceptr dShellScanTmp = 0;  ///< exclusiveScanTempBytes(maxColumnsPerChunk)
+            CUdeviceptr dShellCounts  = 0;  ///< uint32 per (chunk, LOD)
+            CUdeviceptr dShellChunks  = 0;  ///< uint32 macroIdx per chunk, for the kernels
+            CUdeviceptr dShellOne     = 0;  ///< A device-resident 1, for the per-chunk pack
+            CUdeviceptr dShellJobCount = 0; ///< This job's chunk count, for the batched mark
+            CUdeviceptr dShellArgs    = 0;  ///< A DrawIndirectArgs the pack atomicMaxes into and we ignore
+
+            std::vector<uint32_t> hostShellCounts;
         };
 
         void expandHalo(int32_t cx, int32_t cy, int32_t cz);
@@ -222,6 +244,19 @@ namespace compute::svo {
         void releaseResidency(JobChunk& chunk);
         bool dispatchEstimate(BakeJob& job);
         void dispatchMeshing(BakeJob& job);
+
+        /// True when the cache was given a Cubes pool. The whole shell stage is
+        /// gated on this rather than on a config flag: a pool of zero instances
+        /// is already the complete statement of "do not cache cubes", and a
+        /// second knob could only disagree with it.
+        bool cubesEnabled() const;
+
+        /// Marks + counts one job's shell columns, for every LOD in the mask.
+        /// Issued on m_stream inside the measure stage.
+        void dispatchShellCount(BakeJob& job);
+
+        /// Scans and packs one (chunk, LOD)'s marks into its allocated block.
+        void dispatchShellPack(BakeJob& job, uint32_t chunkIndex, uint32_t lod);
         void finish(BakeJob& job, uint64_t frameFenceValue);
         void releaseSlot(uint32_t slot);
 

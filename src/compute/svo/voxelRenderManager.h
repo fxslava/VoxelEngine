@@ -7,6 +7,7 @@
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/renderTargetManager.h"
 #include "compute/svo/meshBuilder.h" // [NEW] For RawMeshResult
+#include "compute/svo/voxelBakePipeline.h" // the persistent cache and its bake
 #include "scene/sceneComponents.h"   // core::VoxelRenderMode
 #include <cuda.h>
 #include <optional>
@@ -194,6 +195,45 @@ namespace compute::render {
 
         uint32_t getShellSrvIndex(uint32_t lod = 0) const { return m_shellSrvIdx[m_frameSlot][lod].index; }
 
+        // ── THE PERSISTENT GEOMETRY CACHE (r_voxelCachedGeometry) ─────────────
+        //
+        // Off by default, and while it is off this class behaves exactly as it
+        // always has: nothing is allocated, nothing is baked, and the per-frame
+        // extraction above is the only thing that produces geometry.
+        //
+        // Turned on, the cache and its bake pipeline come up alongside the
+        // per-frame path rather than replacing it. BOTH run: the cost is one
+        // extra pool and the bake's own stream, and the benefit is that the two
+        // representations can be compared on the same frame instead of across a
+        // rebuild. Deleting the per-frame path is a later step and wants that
+        // comparison to have happened first.
+
+        /// True when the pool came up and the bake pipeline is running.
+        bool isGeometryCacheEnabled() const { return m_cacheEnabled; }
+
+        /**
+         * @brief One tick of the bake: publish what finished, retire what the
+         *        GPU is done with, dispatch new work.
+         *
+         * @param frameFenceValue     What will be signalled for the frame being
+         *                            recorded now.
+         * @param completedFenceValue What has already been signalled.
+         *
+         * The two must come from the SAME fence the draw is ordered against, or
+         * a block is recycled while a submitted command list still names it.
+         * The editor passes the sim fence's signal/wait pair, which is the fence
+         * bracketing the shared buffers this class writes.
+         */
+        void updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue);
+
+        /// Marks a chunk's cached geometry out of date. Safe every frame of a
+        /// drag -- coalescing is the bake pipeline's rule 2.
+        void invalidateCachedChunk(int32_t cx, int32_t cy, int32_t cz);
+        void invalidateAllCached();
+
+        const VoxelMeshCache* geometryCache() const { return m_cacheEnabled ? &m_meshCache : nullptr; }
+        const svo::VoxelBakeStats& bakeStats() const { return m_bakePipeline.stats(); }
+
         // --- NEW METHODS FOR TILES AND THE HEIGHTMAP ---
         uint32_t getTileSrvIndex() const { return m_tileSrvIdx[m_frameSlot].index; }
         uint32_t getHeightmapSrvIndex() const { return m_svo ? m_svo->getGlobalHeightmapSrv() : 0; }
@@ -280,6 +320,12 @@ namespace compute::render {
         /// Cubes unless a scene says otherwise -- the same default the debug
         /// variable this replaced carried.
         core::VoxelRenderMode m_renderMode = core::VoxelRenderMode::Cubes;
+
+        // --- The persistent cache, when r_voxelCachedGeometry is on ----------
+        VoxelMeshCache        m_meshCache;
+        svo::VoxelBakePipeline m_bakePipeline;
+        bool                  m_cacheEnabled = false;
+        bool                  m_cachePrimed  = false;
 
         uint32_t m_maxTiles = 0;
         uint32_t m_maxShellVoxels = 0; // Capacity of the classic-cube instance buffers

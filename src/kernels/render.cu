@@ -274,13 +274,38 @@ extern "C" __global__ void mark_shell_voxels_kernel(
     uint32_t cx = macroIdx % gridX, cz = (macroIdx / gridX) % gridZ, cy = macroIdx / (gridX * gridZ);
     uint32_t markBaseIdx = chunkSlot * (lodDim * lodDim);
 
-    __shared__ uint8_t s_chunk[32768]; 
+    // ===================================================================
+    // THE CHUNK MUST HAVE A PAGE BEFORE ITS PAGE IS INDEXED.
+    //
+    // The shared-memory load below multiplies pageTable[macroIdx] by the
+    // page stride. For a SENTINEL -- EMPTY, SOLID, FALLBACK or COMPRESSED
+    // -- that product is an enormous offset and the read is illegal.
+    //
+    // This kernel used to be unreachable with a non-resident chunk because
+    // its only caller was the per-frame graph, where find_active_chunks_kernel
+    // had already filtered the list with svoPageIsResident(). The bake calls
+    // it with the JOB's chunks instead, and a job legitimately contains
+    // chunks with no density: the halo pulls in neighbours that were never
+    // authored, and an empty world's priming pass queues the whole grid.
+    //
+    // A chunk with no page has no solid voxels and therefore no exposed
+    // faces, so zero marks is the correct answer and not merely a safe one.
+    // Written rather than skipped: the marks buffer is scratch reused across
+    // jobs, and leaving a previous job's bitfields would pack cubes for a
+    // chunk that has none.
+    const uint32_t pageState = pageTable[macroIdx];
+    if (!svoPageIsResident(pageState)) {
+        if (lx < lodDim && lz < lodDim) voxelColumnMarks[markBaseIdx + lz * lodDim + lx] = 0u;
+        return;
+    }
+
+    __shared__ uint8_t s_chunk[32768];
     uint32_t totalVoxels = lodDim * lodDim * lodDim;
     uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
     uint32_t numThreads = blockDim.x * blockDim.y;
 
     for (uint32_t i = tid; i < totalVoxels; i += numThreads) {
-        s_chunk[i] = lodPool[pageTable[macroIdx] * totalVoxels + i];
+        s_chunk[i] = lodPool[pageState * totalVoxels + i];
     }
     __syncthreads();
 

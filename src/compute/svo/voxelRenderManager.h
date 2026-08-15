@@ -347,7 +347,10 @@ namespace compute::render {
         VoxelMeshCache        m_meshCache;
         svo::VoxelBakePipeline m_bakePipeline;
         bool                  m_cacheEnabled = false;
-        bool                  m_cachePrimed  = false;
+        /// Page-table version the cache was last reconciled against. See the
+        /// scan in updateGeometryCache(): UINT64_MAX rather than 0 so a world
+        /// whose table is still at version 0 is scanned once.
+        uint64_t              m_cachePrimedVersion = UINT64_MAX;
 
         /// Per-chunk indirect commands, rebuilt every frame from the cache's
         /// draw lists. Multi-buffered like every other buffer DX12 reads while

@@ -331,11 +331,52 @@ namespace compute::render {
         // there when the cache came up -- terrain voxelised before the first
         // tick, or a scene loaded with rocks in it -- which no edit will ever
         // announce because no edit made it.
-        if (!m_cachePrimed && m_dataReady) {
-            m_bakePipeline.invalidateAll();
-            m_cachePrimed = true;
-            LOG_INFO("[VoxelRenderManager] Priming the geometry cache: {} chunks queued.",
-                     m_bakePipeline.stats().dirtyChunks);
+        // Re-scanned whenever the page table changes, not just once.
+        //
+        // The edit callback only announces chunks RockModifierSystem rewrote.
+        // Terrain voxelisation and VoxelStreamer both materialise pages without
+        // going through it, so a one-shot prime would cache the world as it was
+        // at the first tick and never learn about anything that arrived after --
+        // which, in a world that comes up empty, is all of it.
+        //
+        // The version is bumped by page allocation and release, so this scan
+        // runs on the frames where the answer can have changed and is skipped
+        // on every other one.
+        const uint64_t tableVersion = m_svo->getTableVersion();
+        if (m_dataReady && tableVersion != m_cachePrimedVersion) {
+            m_cachePrimedVersion = tableVersion;
+            // Only chunks that HAVE density. invalidateAll() would queue the
+            // whole grid, and in a world that comes up empty -- which is the
+            // editor's default -- that is every chunk in it, none of which can
+            // produce geometry. The bake would then spend its first minutes
+            // measuring air, and each of those jobs drags its halo in behind it.
+            //
+            // The host page table is authoritative here: it is what
+            // flushTableToGPU pushes, so it cannot disagree with what the
+            // kernels will read.
+            const uint32_t* pageTable = m_svo->getHostPageTable();
+            uint32_t queued = 0;
+
+            if (pageTable) {
+                const uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
+                for (uint32_t cy = 0; cy < gridY; ++cy) {
+                    for (uint32_t cz = 0; cz < gridZ; ++cz) {
+                        for (uint32_t cx = 0; cx < gridX; ++cx) {
+                            const size_t macroIdx = (size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx;
+                            if (!svo::svoPageIsResident(pageTable[macroIdx])) continue;
+                            m_bakePipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+                            ++queued;
+                        }
+                    }
+                }
+            }
+
+            // Quiet unless something actually changed: this fires on every page
+            // allocation, and a streaming session would otherwise log per frame.
+            if (queued > 0) {
+                LOG_INFO("[VoxelRenderManager] Geometry cache: {} chunks with density, "
+                         "{} dirty after the halo.", queued, m_bakePipeline.stats().dirtyChunks);
+            }
         }
 
         m_bakePipeline.update(frameFenceValue, completedFenceValue);

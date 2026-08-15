@@ -536,6 +536,47 @@ TEST_F(VoxelBakePipelineTest, ChunksInOneJobGetTheirOwnBlocks) {
     }
 }
 
+// A chunk with no resident page must bake to nothing, not read one.
+//
+// THIS IS A REGRESSION TEST FOR A CRASH, and for the reason the crash was not
+// caught here first: every chunk in this fixture has a page, so the bake had
+// never been handed one without. mark_shell_voxels_kernel multiplies
+// pageTable[macroIdx] by the page stride to find its chunk, which for a
+// sentinel is an enormous offset and an illegal access that takes the whole
+// CUDA context down. It was safe only because its previous sole caller --
+// the per-frame graph -- filtered the list with svoPageIsResident() first.
+//
+// A job legitimately contains chunks with no density: the halo pulls in
+// neighbours that were never authored, and an empty world has nothing else.
+TEST_F(VoxelBakePipelineTest, ChunksWithNoResidentPageBakeToNothing) {
+    const uint32_t cx = 1, cy = 1, cz = 1;
+    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
+
+    // Take the page away without touching the density behind it: the page
+    // table now says "not resident", which is exactly what the kernels see for
+    // a chunk that was never authored.
+    svo.markPageCompressed((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    svo.flushTableToGPU(cuda->getAsyncStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS);
+
+    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained -- a launch probably faulted";
+
+    // The device is still alive. Without the residency guard this is where the
+    // illegal access surfaces, because every later CUDA call inherits it.
+    EXPECT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS)
+        << "the CUDA context faulted while baking a non-resident chunk";
+
+    // ...and it cached no cubes for the chunk that has no density.
+    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    if (record) {
+        for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+            EXPECT_FALSE(record->shell[lod].valid())
+                << "LOD" << lod << ": cubes cached for a chunk with no resident page";
+        }
+    }
+}
+
 // Rule 1. An interior chunk drags in its seven negative-direction neighbours,
 // because their cells sample forward into it.
 TEST_F(VoxelBakePipelineTest, InvalidationPullsInTheSevenNegativeNeighbours) {

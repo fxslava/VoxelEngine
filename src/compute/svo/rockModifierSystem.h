@@ -62,6 +62,7 @@
 #include "scene/transform.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace compute::svo {
@@ -170,8 +171,32 @@ namespace compute::svo {
 
     class RockModifierSystem {
     public:
+        /// Told which chunks an edit rewrote, after the density has landed.
+        using ChunksChangedFn = std::function<void(const std::vector<ChunkRef>&)>;
+
         bool initialize(CudaManager* cuda, SvoManager* svo, Voxelizer* voxelizer);
         void destroy();
+
+        /**
+         * @brief Subscribes to "these chunks' density just changed".
+         *
+         * PUSHED, NOT POLLED, and that is the whole point. The affected set is
+         * scratch that the next edit overwrites, so an accessor would hand out
+         * a reference with a lifetime of one edit and put the burden of reading
+         * it at the right moment on every caller. A callback fires at the one
+         * moment the answer is both complete and still true.
+         *
+         * Called with the SORTED-UNIQUE affected list once the restamp has been
+         * issued, including the chunks the edit emptied -- a chunk that went to
+         * air changed just as much as one that gained a rock, and a consumer
+         * that missed it would keep drawing geometry for a chunk with no density
+         * behind it.
+         *
+         * The callee must not touch the device: this fires inside the edit,
+         * on the caller's thread, with the edit's stream still in flight.
+         * VoxelBakePipeline::invalidate() is built for exactly this.
+         */
+        void setChunksChangedCallback(ChunksChangedFn fn) { m_onChunksChanged = std::move(fn); }
 
         /**
          * @brief Writes the rock identified by @p key at @p xf, moving it if it
@@ -532,6 +557,10 @@ namespace compute::svo {
         // Scratch, reused across edits so dragging a gizmo does not allocate.
         std::vector<ChunkRef>        m_current;
         std::vector<ChunkRef>        m_affected;
+
+        /// See setChunksChangedCallback(). Empty by default, so nothing about
+        /// the edit path changes for a caller that does not subscribe.
+        ChunksChangedFn              m_onChunksChanged;
         std::vector<RockChunkParams> m_chunkParams;
 
         /// Chunks the CSG tree's layers can write into, sorted-unique by macro

@@ -171,6 +171,22 @@ namespace compute {
             LOG_ERROR("SimulationEngine: VoxelRenderManager init failed");
             return false;
         }
+
+        // Edits invalidate cached geometry. Connected HERE, in the one place
+        // that owns both ends, rather than either party finding the other:
+        // the modifier has no business knowing a renderer exists, and the
+        // renderer cannot subscribe to a system it is not given.
+        //
+        // Set unconditionally. The renderer drops the call when its cache is
+        // off, which keeps the "is the cache on" test in one place instead of
+        // duplicating the flag here.
+        if (m_rockSystem) {
+            render::VoxelRenderManager* renderer = m_voxelRenderer.get();
+            m_rockSystem->setChunksChangedCallback(
+                [renderer](const std::vector<svo::ChunkRef>& chunks) {
+                    renderer->invalidateCachedChunks(chunks);
+                });
+        }
         return true;
     }
 

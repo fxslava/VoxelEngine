@@ -116,8 +116,26 @@ namespace renderer {
         );
 
         cmdSigDrawInstanced = rhi::commandSignatureBuilder()
-            .addDrawInstanced() 
+            .addDrawInstanced()
             .build(device->getNativeDevice());
+
+        // The cached Cubes path: one command per chunk, each carrying its own
+        // base offset into the shared instance pool as a root constant.
+        //
+        // The constant is written into PushConstants::chunkId -- 32-bit offset
+        // 1 of the b0 block -- which the shell vertex shader adds to
+        // SV_InstanceID. StartInstanceLocation cannot serve here: it does not
+        // reach SV_InstanceID, and the instances come from a StructuredBuffer
+        // rather than through the input assembler, so nothing else in the draw
+        // arguments can select a chunk's block.
+        //
+        // A root signature MUST be passed when a signature writes root
+        // constants; D3D12 rejects the creation otherwise.
+        cmdSigShellChunk = rhi::commandSignatureBuilder()
+            .addConstant(static_cast<UINT>(rhi::GlobalRootSignatureSlot::PushConstants),
+                         1 /* offsetof(PushConstants, chunkId) / 4 */, 1)
+            .addDrawInstanced()
+            .build(device->getNativeDevice(), globalRS);
 
         cmdSigDrawIndexedInstanced = rhi::commandSignatureBuilder()
             .addDrawIndexedInstanced() 
@@ -127,9 +145,16 @@ namespace renderer {
     }
 
     void IndirectVoxelPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+        // Resolved once here rather than per LOD in the execute lambda: the
+        // answer must not change between the setup that declares the resources
+        // and the execution that reads them, or the graph is asked for a
+        // resource it was never told about.
+        const bool cachedCubes = voxelManager->hasCachedCubes();
+
         struct VoxelData {
             rgResourceHandle shellArgs[compute::svo::SVO_MAX_LODS];
             rgResourceHandle shellInstances[compute::svo::SVO_MAX_LODS];
+            rgResourceHandle shellChunkCmds[compute::svo::SVO_MAX_LODS];
             rgResourceHandle tileArgs;
             rgResourceHandle tileInstances;
             
@@ -162,8 +187,15 @@ namespace renderer {
                     data.shellInstances[lod] = builder.importResource(
                         "ShellInstances_LOD" + std::to_string(lod), shellInstBuf, shellInstBuf->getState());
 
-                    builder.readIndirect(data.shellArgs[lod]);     
-                    builder.readCompute(data.shellInstances[lod]); 
+                    builder.readIndirect(data.shellArgs[lod]);
+                    builder.readCompute(data.shellInstances[lod]);
+
+                    if (cachedCubes) {
+                        rhi::gpuBuffer* cmdBuf = voxelManager->getDxShellChunkCommands(lod);
+                        data.shellChunkCmds[lod] = builder.importResource(
+                            "ShellChunkCommands_LOD" + std::to_string(lod), cmdBuf, cmdBuf->getState());
+                        builder.readIndirect(data.shellChunkCmds[lod]);
+                    }
                 }
 
                 data.albedo = builder.getTexture("GBuffer_Albedo");
@@ -180,7 +212,7 @@ namespace renderer {
                 builder.writeRenderTarget(data.velocity, false);
                 builder.writeDepthStencil(data.depth, false); 
             },
-            [this, ctx](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, cachedCubes](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
@@ -305,6 +337,30 @@ namespace renderer {
                         // Draw
                         cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
 
+                    } else if (cachedCubes) {
+                        // CACHED CUBES: one command per chunk, out of one pool.
+                        //
+                        // The push constants set vbIdx (the pool's SRV) for the
+                        // whole batch; the command signature then overwrites
+                        // only chunkId per command, so each chunk reaches its
+                        // own block. Setting them here and not per chunk is the
+                        // point of the signature -- otherwise this would be a
+                        // CPU loop of DrawInstanced calls again.
+                        const uint32_t cmdCount = voxelManager->getShellChunkCommandCount(lod);
+                        if (cmdCount == 0) continue;
+
+                        cmdList.setPipelineState(wireframe ? shellWireframePSO.Get() : shellPSO.Get());
+                        cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
+
+                        PushConstants constants = {};
+                        constants.vbIdx = voxelManager->getShellPoolSrvIndex();
+                        constants.chunkId = 0;   // overwritten per command
+                        constants.extraData = 0;
+                        cmdList.pushGraphicsConstants(constants);
+
+                        gpuResource* cmdBuf = rgCtx.getResource(data.shellChunkCmds[lod]);
+                        cmdList.executeIndirect(cmdSigShellChunk.Get(), cmdCount, cmdBuf, 0);
+
                     } else {
                         // ORIGINAL VOXEL INSTANCE RENDERING
                         cmdList.setPipelineState(wireframe ? shellWireframePSO.Get() : shellPSO.Get());
@@ -312,7 +368,7 @@ namespace renderer {
 
                         PushConstants constants = {};
                         constants.vbIdx = voxelManager->getShellSrvIndex(lod);
-                        constants.chunkId = 0; 
+                        constants.chunkId = 0;
                         constants.extraData = 0;
                         cmdList.pushGraphicsConstants(constants);
 
@@ -332,6 +388,7 @@ namespace renderer {
         shellMeshWireframePSO.Reset();
         tileWireframePSO.Reset();
         cmdSigDrawInstanced.Reset();
+        cmdSigShellChunk.Reset();
         cmdSigDrawIndexedInstanced.Reset();
         LOG_INFO("IndirectVoxelPass destroyed.");
     }

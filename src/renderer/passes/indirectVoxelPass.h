@@ -23,6 +23,10 @@ namespace renderer {
 
 
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigDrawInstanced;
+
+        /// { root constant -> PushConstants::chunkId, DrawInstanced }. One
+        /// command per cached chunk; see the cached Cubes branch in addToGraph.
+        Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigShellChunk;
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigDrawIndexedInstanced;
         compute::render::VoxelRenderManager* voxelManager = nullptr;
         ID3D12RootSignature* rootSignature = nullptr;

@@ -11,14 +11,21 @@
 
 namespace compute::render {
 
-    // The persistent geometry cache is opt-in while the per-frame path is still
-    // the one that draws. A console variable rather than a scene setting on
-    // purpose: this selects an IMPLEMENTATION of a representation, not the
-    // representation itself, and it exists to be toggled against the old path
-    // on the same scene. It becomes dead once the per-frame extraction goes.
+    // Which implementation of the Cubes representation draws: the persistent
+    // cache, or the per-frame extraction it replaces.
+    //
+    // A console variable rather than a scene setting on purpose -- this selects
+    // an IMPLEMENTATION, not a representation, and it exists to be toggled
+    // against the old path on the same scene without a rebuild. ON by default
+    // as of the draw path landing; turning it OFF is the one-keystroke way to
+    // establish whether a geometry artefact belongs to the cache or was there
+    // all along, and that comparison is the only verification this change has.
+    //
+    // It becomes dead the day the per-frame extraction is deleted, and deleting
+    // that extraction should wait until the comparison has actually been made.
     static core::DebugVariable g_voxelCachedGeometry(
-        "r_voxelCachedGeometry", false,
-        "Bake voxel geometry into the persistent cache (does not draw from it yet)");
+        "r_voxelCachedGeometry", true,
+        "Draw Cubes from the persistent geometry cache instead of the per-frame extraction");
 
     // =======================================================================
     // RENDER MODE
@@ -267,9 +274,45 @@ namespace compute::render {
                     LOG_WARN("[VoxelRenderManager] the bake pipeline refused to start; cache disabled.");
                     m_meshCache.destroy();
                 } else {
-                    m_cacheEnabled = true;
-                    LOG_INFO("[VoxelRenderManager] Persistent geometry cache ON "
-                             "(r_voxelCachedGeometry). The per-frame path still runs alongside it.");
+                    // One indirect command per drawn chunk. The ceiling is the
+                    // whole grid: buildDrawLists() emits at most one command per
+                    // cached chunk per LOD, and a chunk is only in one LOD's
+                    // list, so the grid size bounds all three lists together.
+                    m_maxShellChunkCommands = std::max(1u, svo->getGridX() * svo->getGridY() * svo->getGridZ());
+
+                    renderer::bufferDesc cmdDesc = renderer::bufferDesc::structured(
+                        m_maxShellChunkCommands, sizeof(renderer::ShellChunkCommand), true, true);
+
+                    bool ok = true;
+                    for (uint32_t s = 0; s < kFrameSlots && ok; ++s) {
+                        for (uint32_t i = 0; i < svo::SVO_MAX_LODS && ok; ++i) {
+                            const std::string name = "ShellChunkCommands_LOD" + std::to_string(i) + "_S" + std::to_string(s);
+                            m_dxShellCmds[s][i] = rtManager->getPersistentBuffer(cmdDesc, name.c_str());
+                            ok = m_dxShellCmds[s][i] != nullptr;
+                            if (!ok) break;
+
+                            m_dShellCmds[s][i] = m_cuda->importDx12Buffer(
+                                m_dxShellCmds[s][i]->getSharedHandle(),
+                                (size_t)m_maxShellChunkCommands * sizeof(renderer::ShellChunkCommand),
+                                &m_extMemShellCmds[s][i]);
+                            ok = m_dShellCmds[s][i] != 0;
+                        }
+                    }
+
+                    m_shellPoolSrvIdx = device->getRegistry()->allocate();
+                    device->getRegistry()->createSrvBuffer(device->getNativeDevice(),
+                        m_meshCache.dxShellPool()->getNative(),
+                        m_meshCache.shellPoolInstances(), sizeof(renderer::ShellInstance), m_shellPoolSrvIdx);
+
+                    if (!ok) {
+                        LOG_WARN("[VoxelRenderManager] the indirect command buffers could not be shared; cache disabled.");
+                        m_bakePipeline.destroy();
+                        m_meshCache.destroy();
+                    } else {
+                        m_cacheEnabled = true;
+                        LOG_INFO("[VoxelRenderManager] Persistent geometry cache ON "
+                                 "(r_voxelCachedGeometry). The per-frame path still runs alongside it.");
+                    }
                 }
             }
         }
@@ -282,17 +325,12 @@ namespace compute::render {
 
         // One priming pass, the first tick after the world has density in it.
         //
-        // ⚠ THIS IS NOT INVALIDATION. Nothing yet tells the bake that an EDIT
-        // changed a chunk: RockModifierSystem keeps its affected-chunk list
-        // private (m_affected) and there is no accessor to hang the call on.
-        // So the cache is correct for the world as first loaded and goes stale
-        // from the first brush stroke onward.
-        //
-        // That is survivable only because nothing DRAWS from the cache yet --
-        // it is a measurement of the bake running in the app, not a
-        // representation anyone sees. Wiring invalidateCachedChunk() into the
-        // edit path is a prerequisite for the draw path, not an improvement to
-        // schedule afterwards.
+        // Priming is not invalidation and does not replace it: edits arrive
+        // through RockModifierSystem's chunks-changed callback
+        // (invalidateCachedChunks). This covers the density that was already
+        // there when the cache came up -- terrain voxelised before the first
+        // tick, or a scene loaded with rocks in it -- which no edit will ever
+        // announce because no edit made it.
         if (!m_cachePrimed && m_dataReady) {
             m_bakePipeline.invalidateAll();
             m_cachePrimed = true;
@@ -308,6 +346,78 @@ namespace compute::render {
         m_bakePipeline.invalidateChunk(cx, cy, cz);
     }
 
+    bool VoxelRenderManager::hasCachedCubes() const {
+        if (!m_cacheEnabled) return false;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (m_shellCmdCount[m_frameSlot][lod] > 0) return true;
+        }
+        return false;
+    }
+
+    // =======================================================================
+    // THE CACHED CUBES DRAW LIST
+    //
+    // One ExecuteIndirect per LOD over a command per drawn chunk. Per LOD and
+    // not one call for everything, because each LOD needs its own world matrix
+    // -- getWorldMatrix(lod) folds 2^lod into the scale, and the instance
+    // coordinates are in that LOD's grid space. Folding the scale into the
+    // instances at bake time would collapse this to a single call; design.md
+    // §1.5 defers that because it changes the output convention of every
+    // consumer.
+    //
+    // The commands are packed on the CPU and uploaded, rather than compacted by
+    // a kernel from a device-side record table. The record table lives on the
+    // HOST -- VoxelMeshCache is host bookkeeping over a shared pool -- so a
+    // kernel would need it mirrored to the device first, which is more traffic
+    // than the commands themselves. That trade flips the day frustum culling
+    // moves onto the GPU, which is what design.md §1.5 has in mind.
+    // =======================================================================
+    void VoxelRenderManager::buildCachedShellCommands(CUstream stream) {
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) m_shellCmdCount[m_frameSlot][lod] = 0;
+        if (!m_cacheEnabled) return;
+
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            const std::vector<ShellDrawItem>& items = m_meshCache.shellDrawList(lod);
+            if (items.empty()) continue;
+
+            m_shellCmdStaging.clear();
+            m_shellCmdStaging.reserve(items.size());
+
+            for (const ShellDrawItem& item : items) {
+                if (item.instanceCount == 0) continue;
+                if (m_shellCmdStaging.size() >= m_maxShellChunkCommands) {
+                    // The grid bounds this, so overflowing means the record
+                    // table holds more chunks than the world has -- a leak, not
+                    // a scene that got big. Say so once rather than truncating
+                    // silently into a partial world.
+                    LOG_WARN("[VoxelRenderManager] LOD{} wants more shell commands than the grid has chunks "
+                             "({}); truncating.", lod, m_maxShellChunkCommands);
+                    break;
+                }
+
+                renderer::ShellChunkCommand cmd{};
+                cmd.chunkId                = item.firstInstance;  // -> PushConstants::chunkId
+                cmd.VertexCountPerInstance = 36;                  // one cube
+                cmd.InstanceCount          = item.instanceCount;
+                cmd.StartVertexLocation    = 0;
+                cmd.StartInstanceLocation  = 0;
+                m_shellCmdStaging.push_back(cmd);
+            }
+
+            if (m_shellCmdStaging.empty()) continue;
+
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dShellCmds[m_frameSlot][lod], m_shellCmdStaging.data(),
+                                         m_shellCmdStaging.size() * sizeof(renderer::ShellChunkCommand),
+                                         stream));
+            m_shellCmdCount[m_frameSlot][lod] = static_cast<uint32_t>(m_shellCmdStaging.size());
+        }
+    }
+
+    void VoxelRenderManager::invalidateCachedChunks(const std::vector<svo::ChunkRef>& chunks) {
+        if (!m_cacheEnabled || chunks.empty()) return;
+        m_bakePipeline.invalidate(chunks);
+    }
+
     void VoxelRenderManager::invalidateAllCached() {
         if (!m_cacheEnabled) return;
         m_bakePipeline.invalidateAll();
@@ -321,6 +431,14 @@ namespace compute::render {
             m_bakePipeline.destroy();
             m_meshCache.destroy();
             m_cacheEnabled = false;
+        }
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
+                if (m_extMemShellCmds[s][i]) { cuDestroyExternalMemory(m_extMemShellCmds[s][i]); m_extMemShellCmds[s][i] = nullptr; }
+                m_dShellCmds[s][i] = 0;
+                m_dxShellCmds[s][i] = nullptr; // owned by renderTargetManager
+                m_shellCmdCount[s][i] = 0;
+            }
         }
 
         for (uint32_t s = 0; s < kFrameSlots; ++s) {
@@ -475,6 +593,15 @@ namespace compute::render {
         float camVoxX = (camPos.x - worldConfig.worldMin.x) / worldConfig.getVoxelSizeX();
         float camVoxY = (camPos.y - worldConfig.worldMin.y) / worldConfig.getVoxelSizeY();
         float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
+
+        // The cached representation's draw lists, from the SAME camera and the
+        // SAME bands the per-frame extraction below uses. Both are resolved
+        // here so the two representations answer for the same frame -- reading
+        // the camera twice is how a comparison ends up measuring latency.
+        if (m_cacheEnabled) {
+            m_meshCache.buildDrawLists(camVoxX, camVoxY, camVoxZ, config.lodMinDist, config.lodMaxDist);
+            buildCachedShellCommands(stream);
+        }
 
         // =========================================================
         // 1. THE 2.5D TILE PATH IS OFF.

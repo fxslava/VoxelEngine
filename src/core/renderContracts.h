@@ -373,6 +373,31 @@ namespace renderer {
         uint16_t z;
         uint16_t color565; // RGB565 voxel color (white for now: 0xFFFF)
     };
+    // 20 bytes: one per-chunk Cubes draw, for the cached representation.
+    //
+    // Matches a command signature of { addConstant(b0, offset 1, 1 value),
+    // addDrawInstanced() }. The leading uint32 lands in PushConstants::chunkId,
+    // which the shell vertex shader adds to SV_InstanceID to reach that chunk's
+    // block inside the shared pool -- StartInstanceLocation cannot do it,
+    // because it does not reach SV_InstanceID and the instances are read from a
+    // StructuredBuffer rather than fetched by the input assembler.
+    //
+    // No alignas: the stride IS 20 and the command signature says so. Padding
+    // it to 32 would silently make every command after the first read from the
+    // wrong offset.
+    // The draw arguments are spelled out rather than embedding DrawIndirectArgs:
+    // that struct is alignas(16), so a member of it here would sit at offset 16
+    // and take the command to 32 bytes.
+    struct ShellChunkCommand {
+        uint32_t chunkId;                 ///< -> PushConstants::chunkId (first instance in the pool)
+        uint32_t VertexCountPerInstance;  ///< always 36 -- one cube
+        uint32_t InstanceCount;           ///< cubes in this chunk's block
+        uint32_t StartVertexLocation;
+        uint32_t StartInstanceLocation;
+    };
+    static_assert(sizeof(ShellChunkCommand) == 20,
+        "ShellChunkCommand must be tightly packed - the command signature stride depends on it");
+
     static_assert(sizeof(ShellInstance) == 8,
         "ShellInstance layout mismatch - must match src/kernels/render.cu");
     static_assert(alignof(ShellInstance) == 8,

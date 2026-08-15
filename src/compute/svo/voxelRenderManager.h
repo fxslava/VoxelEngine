@@ -229,10 +229,32 @@ namespace compute::render {
         /// Marks a chunk's cached geometry out of date. Safe every frame of a
         /// drag -- coalescing is the bake pipeline's rule 2.
         void invalidateCachedChunk(int32_t cx, int32_t cy, int32_t cz);
+
+        /// The footprint of one edit, straight from RockModifierSystem's
+        /// chunks-changed callback. Each entry expands by the dependency halo
+        /// inside the bake, so this must be the chunks that CHANGED, not the
+        /// chunks whose meshes are now wrong.
+        void invalidateCachedChunks(const std::vector<svo::ChunkRef>& chunks);
+
         void invalidateAllCached();
 
         const VoxelMeshCache* geometryCache() const { return m_cacheEnabled ? &m_meshCache : nullptr; }
         const svo::VoxelBakeStats& bakeStats() const { return m_bakePipeline.stats(); }
+
+        /// True when the cache is on AND has cubes to draw this frame. The draw
+        /// pass switches on this, not on the cvar: a cache that is enabled but
+        /// still baking has nothing to show, and the per-frame path must keep
+        /// drawing until it does. STALE BEATS EMPTY, one level up.
+        bool hasCachedCubes() const;
+
+        // --- What the draw pass binds, when hasCachedCubes() ------------------
+        rhi::gpuBuffer* getDxShellChunkCommands(uint32_t lod) const { return m_dxShellCmds[m_frameSlot][lod]; }
+        uint32_t getShellChunkCommandCount(uint32_t lod) const { return m_shellCmdCount[m_frameSlot][lod]; }
+
+        /// Bindless index of the shared Cubes POOL -- one buffer for the whole
+        /// world, not one per LOD. Every chunk's block lives in it and the
+        /// per-command chunkId is what selects between them.
+        uint32_t getShellPoolSrvIndex() const { return m_shellPoolSrvIdx.index; }
 
         // --- NEW METHODS FOR TILES AND THE HEIGHTMAP ---
         uint32_t getTileSrvIndex() const { return m_tileSrvIdx[m_frameSlot].index; }
@@ -326,6 +348,24 @@ namespace compute::render {
         svo::VoxelBakePipeline m_bakePipeline;
         bool                  m_cacheEnabled = false;
         bool                  m_cachePrimed  = false;
+
+        /// Per-chunk indirect commands, rebuilt every frame from the cache's
+        /// draw lists. Multi-buffered like every other buffer DX12 reads while
+        /// CUDA writes the other slot.
+        rhi::gpuBuffer* m_dxShellCmds[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        CUdeviceptr     m_dShellCmds[kFrameSlots][svo::SVO_MAX_LODS]  = {};
+        CUexternalMemory m_extMemShellCmds[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        uint32_t        m_shellCmdCount[kFrameSlots][svo::SVO_MAX_LODS] = {};
+        uint32_t        m_maxShellChunkCommands = 0;
+
+        /// One SRV for the whole Cubes pool; see getShellPoolSrvIndex().
+        rhi::bindlessIndex m_shellPoolSrvIdx;
+
+        /// Staging for the commands, reused so a frame does not allocate.
+        std::vector<renderer::ShellChunkCommand> m_shellCmdStaging;
+
+        /// Packs the cache's draw lists into the frame slot's command buffers.
+        void buildCachedShellCommands(CUstream stream);
 
         uint32_t m_maxTiles = 0;
         uint32_t m_maxShellVoxels = 0; // Capacity of the classic-cube instance buffers

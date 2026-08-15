@@ -792,6 +792,19 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     releaseEmptiedChunks(affected, stream);
 
     m_lastChunkCount = chunkCount;
+
+    // --- 6. Tell whoever caches geometry that this density moved -----------
+    //
+    // AFTER releaseEmptiedChunks, deliberately. A chunk handed back to air is
+    // one whose cached geometry is now wrong in the most visible way there is
+    // -- it still draws a rock that no longer exists -- so the notification has
+    // to describe the world as it ends up, not as it was mid-rebuild.
+    //
+    // `affected` and not m_affected: clearAll() and the remove path call in
+    // with their own lists, and reading the member here would report the wrong
+    // set for two of the three edit paths.
+    if (m_onChunksChanged) m_onChunksChanged(affected);
+
     return true;
 }
 

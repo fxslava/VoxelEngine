@@ -1,9 +1,9 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 13
+**Last updated:** 2026-08-15, end of shift 14
 **Branch:** `develop` · **Last commit:** `6eaad3e` (shift 13's work)
-**Build:** clean, zero `/W4` warnings · **Tests:** 28/28 ctest entries pass
-**Uncommitted:** nothing.
+**Build:** clean, zero `/W4` warnings · **Tests:** 30/30 ctest entries pass
+**Uncommitted:** shift 14's work — see §0.5.
 
 **The mesh draw path is wired. Both representations are now drawn from the cache, and the
 per-frame smooth re-mesh is skipped whenever the cache has anything to show.** That was
@@ -11,7 +11,13 @@ shift 12's headline finding (§0.2) and it is now closed.
 
 **The pager-to-waterfall unit mismatch is no longer a redesign.** §0.4.4 has the reason:
 codec containers can be spliced by slot on the host, so the pager keeps encoding one chunk
-at a time and the tiers keep storing whole packets. What remains of item 4 is an adapter.
+at a time and the tiers keep storing whole packets. **That adapter is now built** — §0.5.2.
+
+> ⚠️ **THE "VOXEL PHANTOM" WAS NOT A CACHE BUG AND NOT A DENSITY-RESET BUG.** Deleting a
+> CSG node deleted one entity and left its operands in the registry, where a node nothing
+> names is a ROOT and every root is composited. The leftover was a LIVE operand, which is
+> why it blended. §0.5.1. A second, unrelated phantom generator was found in the same
+> place and is fixed too.
 
 > ⚠️ **READ §5 BEFORE YOUR FIRST BUILD.** Shift 13 hit a stale-PTX recurrence caused by
 > `build_release.bat`, not by the CMake — shift 12 wrote that wrapper without the
@@ -426,14 +432,213 @@ build_release.bat                          THE DEPLOY TARGETS -- see §5
 feat(voxel): draw the cached mesh, tell procedural density from edits, splice containers
 ```
 
+---
+
+## 0.5 Completed in shift 14 — the phantoms, the store, the regenerator
+
+Three items. The first was reported as a bug and turned out to be two bugs; the second and
+third are the two things §0.4.4 and §0.4.2 named as standing between here and the 1.14 GiB.
+**The pager is still not on, and §0.5.4 is the honest reason.**
+
+### 0.5.1 ⚠️ THE VOXEL PHANTOMS — A LIVE OPERAND, NOT A STALE CACHE
+
+The developer's observation is what cracked it: a deleted shape does not merely persist,
+it **CSG-blends with a live sphere dragged near it**. That is not something stale geometry
+can do. A smooth-union layer filleting against it means it is *in the expression being
+evaluated this frame*.
+
+**Root cause: deleting a CSG node deleted ONE ENTITY.** A node's operands are separate
+entities named by UUID out of the parent's slots, and `CsgTree` derives parentage from the
+slots — so a node nothing names is a **ROOT**, roots go into `layerStack()`, and the layer
+stack is what the evaluator composites by an implicit Union. Deleting "Layer: Sphere" left
+the Sphere behind, still authoring density, still blending. Creation makes the pair
+(`recordCreateWrapped`, one history entry); deletion took one of them.
+
+| | before | now |
+|---|---|---|
+| delete a layer | its content becomes a root and keeps writing | the subtree goes with it |
+| delete a wrapped node | an empty compositor is left in the outliner | the wrapper goes too |
+| delete an operand | the parent's slot still names a dead UUID | the slot is cleared |
+| delete an operator | both operands become roots — a Subtract's two halves UNIONED | both go |
+
+`EditorScene::planCsgDeletion()` is the query (pure, testable), `destroyEntityTree()`
+carries it out, and `EditorUndo::recordDestroyTree()` performs *and* records it as one
+composite — so a Ctrl+Z brings the whole expression back, slot reference included.
+Only the **layer** wrapper is folded into the delete, never an operator: an operator with
+one full slot is a half-built expression the user can see.
+
+> The walk is bounded by ids already visited rather than by trusting the slots to be a
+> tree. They come from a `.scene` file, which is user-editable text, and a cycle there
+> would otherwise be an infinite loop inside a keypress.
+
+**...and a second, independent phantom generator, found while looking.**
+`RockModifierSystem::stampPlacementsInto()` fed the AST evaluator its own
+**`m_chunkParams` member** — the *last edit's* chunk list. Correct when the edit calls it,
+arbitrary when `VoxelStreamer` does, and the streamer calls it every tick. Two failure
+modes, both looking like something else:
+
+* sizes differ → `evaluateInto` refuses and the chunk streams in as **air**;
+* sizes agree → every chunk in the tick gets **another chunk's field**, which is real
+  geometry standing where nothing was authored — and no node's dirty rect will ever
+  repaint it, because no node is there.
+
+The signature now takes the host params explicitly, `materialise()` returns the refs that
+actually got pages (`m_chunkRefs`) so a dropped chunk cannot shift every later entry by
+one, and the streamer sorts **both** of its lists together instead of sorting a copy of the
+refs.
+
+> **Verified by running the tests against the broken code**, per §4a's lesson. Reinstating
+> the `m_chunkParams` read fails `AnEvictedCsgNodeComesBackIdentical` on both halves.
+> Reinstating the permutation does *not* fail it — in the test world the load queue is
+> already in macro order — and the test says so rather than claiming coverage it has not
+> got.
+
+**What was NOT the cause, checked before changing anything:** `CsgTree::rebuild()` already
+emits a dirty rect for a removed node (`ADeletedNodeLeavesItsOldBoxDirty`), `CsgEvaluator`
+rebuilds every program per dispatch so there is no stale AST cache, and `restoreBaseField()`
+zeroes the page before the re-evaluation. The density reset was never broken; the node was
+never deleted.
+
+### 0.5.2 `WaterfallBitstreamStore` — item 4 of §0.4.4, closed
+
+`src/compute/streaming/waterfallBitstreamStore.{h,cpp}`, device-free.
+
+```
+put(macroIdx)  -> retagSingleChunk() to the chunk's packet SLOT
+               -> peek() the packet -> mergeContainers() -> insert()
+get(macroIdx)  -> peek() -> extractChunk(), which is what VoxelDecoder takes
+```
+
+`retagSingleChunk()` is new in `packetContainer` and is the piece that is easy to leave
+out: the pager hands `encodeVolumetric` one chunk and an occupancy of zero, zero means
+*dense*, so **every container the pager produces declares slot 0**. Without the retag every
+edit in the world piles into slot 0 of its packet — and a single-chunk round trip still
+passes.
+
+`IBitstreamStore` moved to its own header (`compute/svo/bitstreamStore.h`) so the adapter
+depends on the interface and not on CUDA.
+
+> ⚠️ **THE PIN DISCIPLINE, which §0.4.4 flagged as the part to think about.** `get()` has
+> two answers — bytes, or null meaning *never encoded* — and the pager acts on null by
+> clearing the page or regenerating. There is no "on disk, ask again". So every packet the
+> store holds a chunk in is **pinned**. That is bounded by what the user has sculpted, not
+> by the world, because procedural density is discarded rather than encoded (§0.4.2) — and
+> it is still strictly better than `HostBitstreamStore`: one allocation per *packet*, bytes
+> counted against a budget and visible in Streaming Metrics, and a write-back path to disk.
+>
+> **Lifting the pin is not a change to that file.** It needs `get()` to be able to answer
+> "pending", i.e. a new `ResidencyStatus` and a retry inside `makeResident()` — including
+> teaching `ResidencyMode::Forced` to wait on disk. That is the pager's state machine.
+
+### 0.5.3 THE REGENERATOR IS REAL — `RockModifierSystem::regenerateChunk()`
+
+§0.4.2's seam had only ever been driven by a fake. The real one restores the base field and
+stamps everything reaching into one chunk — the same two steps an edit takes, which is what
+makes "re-running this reproduces those voxels" true rather than nearly true.
+
+> ⚠️ **IT HAS ITS OWN SCRATCH, and that is not tidiness.** It is called from inside
+> `DensityPager::makeResident()`, which the edit path calls from inside `materialise()`,
+> which is inside `rebuildAndRestamp()` **holding `m_chunkParams` and `m_dChunkList` for the
+> edit in progress**. Sharing them would have a page fault-in rewrite the edit's own chunk
+> list mid-edit — the same shape of bug as §0.5.1's second one.
+
+`RegeneratedEditTest.ADiscardedChunkIsRebuiltByteForByte` is the claim source tagging rests
+on: discard, re-acquire, compare the **whole page**. Probe points would pass against a
+regenerator that filled the chunk instead of stamping it.
+
+> The first version of that test was **vacuous and said so on its first run**: `evict()`
+> made unrelated chunks resident without dirtying them, and `findEvictionVictim()`'s two
+> passes take a CLEAN slot before discarding a dirty procedural one — so it recycled its own
+> clean slots forever and never touched the rock. The helper now marks each acquire written,
+> which is also the honest simulation: real pressure comes from other chunks being
+> *evaluated*.
+
+### 0.5.4 ⚠️ WHY THE PAGER IS STILL NOT ON
+
+Both blockers this shift was asked to remove **are removed** — there is a real store and a
+real regenerator. What remains is not wiring, it is **two design decisions the last three
+shifts deferred**, and §1's warning applies unchanged: a half-migrated page table is the one
+state nothing else can proceed from.
+
+1. **`VoxelStreamer` and the pager cannot both own the page pool.** `voxelStreamer.cpp:291`
+   calls `getPage()`/`allocPage()` directly, and the arena reserves one page per slot for
+   life. Either the streamer's materialisation routes through the pager, or the streamer is
+   turned off when the pager is on — the arena *is* density residency management, so the
+   second is probably right, and it is a behaviour change nothing headless can check.
+   (`getPage()` has only three call sites — streamer, voxeliser, `materialise()` — which is
+   better than §4a's note suggests. The voxeliser's is dormant; terrain is the canvas now.)
+2. **A single edit still cannot exceed `slotCount`** (§4a item 2, still undecided). Forced
+   eviction cannot help, because the chunks it would evict are the ones *this* edit pinned.
+   Today the surplus is dropped with a `LOG_ERROR`; with the pager on and a real brush that
+   stops being an exceptional path.
+
+Turning it on before those are settled buys the VRAM and pays with a world that silently
+loses chunks of a large edit and a streamer fighting the arena for pages.
+
+**Also noted rather than fixed:** the pager calls `regenerateMips()` after the regenerator
+returns, and `stampPlacementsInto()` has already run it — one redundant, idempotent mip
+pass per fault-in. And regeneration under `ResidencyMode::Forced` is pure waste: that mode
+*is* the edit path, which zeroes and re-stamps the chunk microseconds later. Skipping it
+there is a real win and a change to the pager's policy, so it is written down instead.
+
+### 0.5.5 A ctest entry that was matching one fixture out of five
+
+`add_test(EditorRockWorld ... --gtest_filter=EditorRockWorld*)` matched `EditorRockWorldTest`
+and nothing else. `EmptyVoxelWorldTest`, `PagedEditTest`, `VoxelStreamerTest` and
+`TerrainCanvas*` — the empty-world write path, the paged edit path, the streamer round trip
+— had been **dark under `ctest --preset correctness` since the day they were written**, and
+ran only when somebody launched the binary with no filter. The entry now names every
+fixture in the file. Worth checking the other entries against their files.
+
+### New tests this shift (2 new ctest entries, +25 cases)
+
+```
+CsgDeletion       device-free  NEW ENTRY. 12 cases: the layer/content pair in both
+                               directions, operators and operands, the deepest-first plan,
+                               non-CSG entities, cycles and self-reference -- plus one that
+                               PINS THE MECHANISM (an orphan really is a composited root),
+                               without which the other eleven would pass against a build
+                               that merely stopped compositing orphans
+WaterfallStore    device-free  NEW ENTRY. 9 cases: the retag, accumulation checked after
+                               EVERY one of 64 insertions, replacement, absent vs empty,
+                               out-of-world refusal, the pin against a 16-byte budget,
+                               clear(), and the 63-headers-saved arithmetic
+EditorRockWorld   GPU          +3: the regenerator byte-for-byte, an edit whose chunks
+                               fault in during it, and a CSG node's streamer round trip
+```
+
+### Files touched this shift
+
+```
+src/editor/editorScene.{h,cpp}             planCsgDeletion, destroyEntityTree, slot clearing
+src/editor/commands/editorUndo.{h,cpp}     recordDestroyTree; recordDestroy removed
+src/editor/panels/sceneHierarchy.cpp       Delete goes through the tree-aware path
+src/compute/svo/rockModifierSystem.{h,cpp} stampPlacementsInto takes the params; materialise
+                                           returns the kept refs; regenerateChunk + scratch
+src/compute/svo/voxelStreamer.cpp          both tick lists sorted together
+src/compute/svo/bitstreamStore.h           NEW -- IBitstreamStore, out of densityPager.h
+src/compute/svo/densityPager.h             includes it
+src/compute/streaming/packetContainer.{h,cpp}  retagSingleChunk
+src/compute/streaming/waterfallBitstreamStore.{h,cpp}  NEW -- the adapter
+tests/suites/test_csg_deletion.cpp         NEW
+tests/suites/test_waterfall_store.cpp      NEW
+tests/suites/test_editor_rock_world.cpp    RegeneratedEditTest + the CSG streamer round trip
+cmake/ProjectSources.cmake, CMakeLists.txt registrations, 2 entries, the widened filter
+```
+
+Build clean at `/W4`; **30/30 ctest entries pass.**
+
 ### ⚠️ Do this first next shift
 
-1. **Look at a SmoothMesh scene.** The draw path is unverified by construction —
-   nothing in the suite renders. Expect the cached mesh; a hole means the pass, a
-   double image means the skip in `extractRenderData()` did not fire.
-2. **Then drive the live rebuild through the UI**, which shift 12 flagged and shift 13 did
-   not get to: press "Apply and save" in the Geometry Cache panel and switch render mode
-   with the cache up. Both go through the same two functions, so the risk is concentrated.
+1. **Look at a SmoothMesh scene, and delete a layer while a live sphere sits near it.**
+   The draw path is still unverified by construction — nothing in the suite renders — and
+   §0.5.1's fix is verified at the tree and registry level, not on screen. Expect the
+   phantom to be gone the frame the delete lands.
+2. **Then drive the live rebuild through the UI**, which shift 12 flagged and neither 13 nor
+   14 got to: press "Apply and save" in the Geometry Cache panel and switch render mode with
+   the cache up. Both go through the same two functions, so the risk is concentrated.
+3. **Settle §0.5.4's two decisions before writing any pager wiring.** Everything else the
+   switch needs now exists.
 
 ---
 
@@ -441,7 +646,7 @@ feat(voxel): draw the cached mesh, tell procedural density from edits, splice co
 
 | # | Phase | Status |
 |---|---|---|
-| 1 | Zero-VRAM freeze & on-the-fly decoding | **Mechanism complete; BOTH representations cached and drawing** (shift 13). Pager still detached; the store is the last blocker and is now an adapter rather than a redesign — §0.4.4 |
+| 1 | Zero-VRAM freeze & on-the-fly decoding | **Every mechanism now exists, including a real store and a real regenerator** (shift 14). Pager still detached, and what remains is two DESIGN decisions rather than wiring — §0.5.4 |
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |

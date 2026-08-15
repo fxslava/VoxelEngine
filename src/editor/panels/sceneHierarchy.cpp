@@ -1531,8 +1531,20 @@ namespace editor {
     void SceneHierarchy::destroyWithUndo(entt::entity entity) {
         if (!scene || !scene->registry().valid(entity)) return;
 
-        if (undo) undo->recordDestroy(entity, "Delete");
-        scene->destroyEntity(entity);
+        // Through the tree-aware path, always. A CSG node's operands are separate
+        // entities named by UUID out of its slots, so destroying just this one
+        // leaves them behind as ROOTS -- which the evaluator composites into the
+        // world by an implicit Union. The user deletes a sphere and the sphere
+        // stays, now blending with anything dragged near it. See
+        // EditorScene::CsgDeletion.
+        //
+        // Non-CSG entities take the same call and come out as a set of one, so
+        // there is no second path for the Outliner to pick between.
+        if (undo) {
+            undo->recordDestroyTree(entity, "Delete");
+            return;
+        }
+        scene->destroyEntityTree(entity);
     }
 
     entt::entity SceneHierarchy::duplicateWithUndo(entt::entity entity) {

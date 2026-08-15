@@ -86,13 +86,78 @@ namespace editor {
         }
     }
 
-    void EditorUndo::recordDestroy(entt::entity entity, const char* label) {
+    // ==========================================================================
+    // DELETING A SUBTREE, AS ONE PRESS OF CTRL+Z
+    //
+    // The steps are built in APPLY order and CsgCompositeCommand reverses them
+    // to undo, which is what fixes the ordering problem this would otherwise
+    // have: the slot write is recorded LAST, so on the way back it is restored
+    // FIRST -- and it would then name entities that do not exist yet.
+    //
+    // It does not, because a slot is a UUID and nothing resolves it at write
+    // time. ComponentValueCommand::write() emplaces the operator component and
+    // stops; the reference is only followed when CsgTree is next rebuilt, which
+    // is after the whole composite has run. Recording the slot first would be
+    // equally correct and would put the entity records in the wrong order
+    // instead, so the choice is made in favour of the half that has an ordering
+    // constraint the registry can actually observe -- see the deepest-first
+    // ordering in planCsgDeletion().
+    // ==========================================================================
+    void EditorUndo::recordDestroyTree(entt::entity entity, const char* label) {
         if (!scene) return;
 
-        if (auto command = EntityLifetimeCommand::capture(
-                label, EntityLifetimeCommand::Sense::Destroy, *scene, entity)) {
-            history.push(std::move(command), /*allowMerge*/ false);
+        const EditorScene::CsgDeletion plan = scene->planCsgDeletion(entity);
+        if (plan.entities.empty()) return;
+
+        const uint64_t primary = scene->uuidOf(entity);
+
+        std::vector<std::unique_ptr<IEditorCommand>> steps;
+        steps.reserve(plan.entities.size() + 1);
+
+        // Captured while the entities are still there. Anything that cannot be
+        // serialised is destroyed anyway rather than being kept alive to protect
+        // the history: an orphan left in the world because its record failed is
+        // exactly the phantom this whole path exists to remove.
+        for (const entt::entity member : plan.entities) {
+            if (auto step = EntityLifetimeCommand::capture(
+                    label, EntityLifetimeCommand::Sense::Destroy, *scene, member)) {
+                steps.push_back(std::move(step));
+            }
         }
+
+        // The surviving parent's slot, bracketed around the mutation so the
+        // before/after pair comes from the document rather than from a second
+        // implementation of which slots matched.
+        if (plan.slotHolder != entt::null) {
+            const uint64_t holderUuid = scene->uuidOf(plan.slotHolder);
+            entt::registry& world = scene->registry();
+
+            const auto* opBefore    = world.try_get<core::VoxelOperatorComponent>(plan.slotHolder);
+            const auto* layerBefore = world.try_get<core::ProceduralLayerComponent>(plan.slotHolder);
+
+            const core::VoxelOperatorComponent   opWas    = opBefore    ? *opBefore    : core::VoxelOperatorComponent{};
+            const core::ProceduralLayerComponent layerWas = layerBefore ? *layerBefore : core::ProceduralLayerComponent{};
+
+            scene->clearCsgSlotsNaming(plan.slotHolder, plan.entities);
+
+            if (holderUuid != 0 && opBefore) {
+                steps.push_back(std::make_unique<ComponentValueCommand<core::VoxelOperatorComponent>>(
+                    label, holderUuid, opWas,
+                    world.get<core::VoxelOperatorComponent>(plan.slotHolder)));
+            }
+            if (holderUuid != 0 && layerBefore) {
+                steps.push_back(std::make_unique<ComponentValueCommand<core::ProceduralLayerComponent>>(
+                    label, holderUuid, layerWas,
+                    world.get<core::ProceduralLayerComponent>(plan.slotHolder)));
+            }
+        }
+
+        for (const entt::entity member : plan.entities) scene->destroyEntity(member);
+
+        if (steps.empty()) return;
+
+        history.push(std::make_unique<CsgCompositeCommand>(label, primary, std::move(steps)),
+                     /*allowMerge*/ false);
     }
 
     bool EditorUndo::reparentCsgNode(uint64_t node, uint64_t newParent, int newSlot) {

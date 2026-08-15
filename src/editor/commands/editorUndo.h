@@ -128,10 +128,20 @@ namespace editor {
         /// An entity that has just been created. Call after creating it.
         void recordCreate(entt::entity entity, const char* label);
 
-        /// An entity that is about to be destroyed. Call BEFORE destroying it --
-        /// the record is taken from the live entity, and there is nothing to
-        /// take once it is gone.
-        void recordDestroy(entt::entity entity, const char* label);
+        /**
+         * @brief Destroys @p entity together with everything the CSG expression
+         *        would otherwise orphan, as ONE history entry.
+         *
+         * Unlike every other record* here, this PERFORMS the deletion -- for the
+         * same reason reparentCsgNode() performs its move: the set spans several
+         * entities plus a slot write on one that survives, and doing it here is
+         * what stops a caller from getting the order wrong.
+         *
+         * Undo brings the whole subtree back with its original UUIDs and
+         * restores the slot that named it, so the expression is the one the user
+         * had rather than a pile of loose roots.
+         */
+        void recordDestroyTree(entt::entity entity, const char* label);
 
         /**
          * @brief Moves a CSG node into an operator's slot, or out to a root,

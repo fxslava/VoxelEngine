@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace core { class AssetManager; class MaterialLibrary; }
 
@@ -218,6 +219,72 @@ namespace editor {
         entt::entity duplicate(entt::entity source);
         void destroyEntity(entt::entity entity);
         void clear();
+
+        // ======================================================================
+        // DELETING A CSG NODE IS NOT DELETING ONE ENTITY
+        //
+        // A node's operands live on OTHER entities, referenced by UUID out of the
+        // parent's slots. Destroying only the entity the user clicked therefore
+        // leaves its whole subtree in the registry -- and an orphan is not inert:
+        // CsgTree derives parentage from the slots, so a node nothing names is a
+        // ROOT, and roots are composited into the world by an implicit Union.
+        //
+        // THAT IS THE PHANTOM. Deleting "Layer: Sphere" left the Sphere behind as
+        // a root, still authoring density, still CSG-unioning with anything
+        // dragged near it -- which is why the leftover blends with a live shape
+        // instead of merely sitting there as a stale mesh. It is a live operand
+        // in the expression, not a cache that failed to invalidate.
+        //
+        // The set is also symmetric with creation: drawAddCsgMenu() makes a node
+        // AND the procedural layer wrapping it, recorded as one history entry, so
+        // deleting the node has to take that scaffolding with it or one Ctrl+Z's
+        // worth of authoring needs two presses of Delete to undo.
+        // ======================================================================
+        struct CsgDeletion {
+            /// Everything to destroy, DEEPEST FIRST. The order does not matter to
+            /// the registry -- references are by UUID and a dangling slot is inert
+            /// -- but it is the order the undo record is built in, and there the
+            /// reverse walk is what puts parents back before the slots naming
+            /// them are restored.
+            std::vector<entt::entity> entities;
+
+            /// A SURVIVING operator or procedural layer whose slot names one of
+            /// the entities above, and which must therefore have that slot
+            /// cleared. entt::null when the parent is itself being deleted, or
+            /// when the node was a root.
+            ///
+            /// Left dangling the tree would cope -- a slot pointing at a deleted
+            /// node compiles exactly as an empty one -- but the reference would
+            /// survive into the saved scene, and a UUID that resolves to nothing
+            /// is indistinguishable from one whose entity failed to load.
+            entt::entity slotHolder = entt::null;
+        };
+
+        /**
+         * @brief What deleting @p root has to take with it.
+         *
+         * A pure query: it reads the registry and writes nothing, which is what
+         * lets the undo layer build its record from the same answer the
+         * no-history path acts on. Non-CSG entities come back as themselves and
+         * no slot holder, so every caller can go through this.
+         */
+        CsgDeletion planCsgDeletion(entt::entity root) const;
+
+        /// Carries out planCsgDeletion(). The path a delete takes when there is
+        /// no undo history to record into; EditorUndo::recordDestroyTree() is
+        /// the one that has.
+        void destroyEntityTree(entt::entity root);
+
+        /// The operator or procedural layer whose slot names @p uuid, or
+        /// entt::null when the node is a root. Swept out of the registry rather
+        /// than asked of a CsgTree, deliberately: this has to be correct against
+        /// a document that has been edited since the tree was last rebuilt.
+        entt::entity csgSlotHolderOf(uint64_t uuid) const;
+
+        /// Zeroes every slot of @p holder that names one of @p removed. Public
+        /// because the undo layer brackets it with a before/after copy of the
+        /// component rather than reimplementing which slots matched.
+        void clearCsgSlotsNaming(entt::entity holder, const std::vector<entt::entity>& removed);
 
         /// Polls in-flight asset loads and publishes finished geometry onto the
         /// entities waiting for it. Call once per frame.

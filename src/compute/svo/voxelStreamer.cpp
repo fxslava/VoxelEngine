@@ -328,6 +328,40 @@ uint32_t VoxelStreamer::loadChunks(uint32_t budget) {
     if (chunkCount == 0) return 0;
     if (!ensureChunkCapacity(chunkCount)) return 0;
 
+    // ======================================================================
+    // BOTH LISTS, SORTED TOGETHER.
+    //
+    // stampPlacementsInto() needs macro order for the placement overlap test,
+    // and it needs the params and the refs to stay entry-for-entry parallel --
+    // the AST evaluator compiles chunk i's program from the ref and runs it over
+    // the param's page. Sorting a *copy* of the refs, which is what this used to
+    // do, satisfied the first and broke the second: every chunk in the tick got
+    // some other chunk's field written into it, and the result is geometry
+    // standing in a chunk nothing was ever authored in. It survives a delete for
+    // the same reason -- no node's dirty rect covers it.
+    //
+    // The queue is built distance-ordered, so this is a genuine permutation
+    // rather than a no-op, and it is applied before the upload so the device
+    // copy is in the same order as everything else.
+    // ======================================================================
+    {
+        std::vector<uint32_t> order(chunkCount);
+        for (uint32_t i = 0; i < chunkCount; ++i) order[i] = i;
+
+        std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
+            return m_tickChunks[a].macroIdx < m_tickChunks[b].macroIdx;
+        });
+
+        std::vector<RockChunkParams> params(chunkCount);
+        std::vector<ChunkRef>        refs(chunkCount);
+        for (uint32_t i = 0; i < chunkCount; ++i) {
+            params[i] = m_tickParams[order[i]];
+            refs[i]   = m_tickChunks[order[i]];
+        }
+        m_tickParams.swap(params);
+        m_tickChunks.swap(refs);
+    }
+
     // POINT 3: ordering without blocking.
     //
     // allocPage() zeroes each new page on the ASYNC stream. Those memsets have
@@ -349,19 +383,12 @@ uint32_t VoxelStreamer::loadChunks(uint32_t budget) {
     CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkList, m_tickParams.data(),
                                  (size_t)chunkCount * sizeof(RockChunkParams), m_stream));
 
-    // The chunk list has to be sorted-unique by macro index for the overlap
-    // test inside stampPlacementsInto(); the queue was built distance-ordered,
-    // which is not that.
-    std::vector<ChunkRef> sorted = m_tickChunks;
-    std::sort(sorted.begin(), sorted.end(),
-              [](const ChunkRef& a, const ChunkRef& b) { return a.macroIdx < b.macroIdx; });
-
     // A freshly allocated page is already zeroed by the allocator, so there is
     // no base field to restore -- the world is air until a placement says
     // otherwise. That is only true because the base world is unconditionally
     // empty; a heightmap that still lived outside the registry would have to be
     // rebuilt into these chunks here.
-    m_modifiers->stampPlacementsInto(m_dChunkList, chunkCount, sorted, m_stream);
+    m_modifiers->stampPlacementsInto(m_dChunkList, m_tickParams, m_tickChunks, m_stream);
 
     for (const ChunkRef& ref : m_tickChunks) m_resident.insert(ref.macroIdx);
 

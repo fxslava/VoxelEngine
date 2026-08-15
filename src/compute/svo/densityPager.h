@@ -74,6 +74,7 @@
 #include "compute/cuda/voxelDecoder.h"
 #include "compute/cuda/voxelEncoder.h"
 #include "compute/cudaManager.h"
+#include "compute/svo/bitstreamStore.h"
 #include "compute/svo/densityArena.h"
 #include "compute/svo/rockContracts.h"   // RockChunkParams, for the mip pass
 #include "compute/svo/svoManager.h"
@@ -84,28 +85,6 @@
 #include <vector>
 
 namespace compute::svo {
-
-    /**
-     * @brief Where encoded chunks live between eviction and the next decode.
-     *
-     * The seam the placeholder store is swapped out through. A real
-     * implementation forwards to the packet hierarchy; the one here keeps a
-     * vector per chunk, which is fine for a few hundred and wrong for a world.
-     */
-    class IBitstreamStore {
-    public:
-        virtual ~IBitstreamStore() = default;
-
-        /// Stores (or replaces) @p macroIdx's compressed container.
-        virtual void put(uint32_t macroIdx, const uint8_t* data, size_t bytes) = 0;
-
-        /// @return nullptr when nothing is stored for @p macroIdx.
-        virtual const std::vector<uint8_t>* get(uint32_t macroIdx) const = 0;
-
-        virtual bool has(uint32_t macroIdx) const = 0;
-        virtual size_t totalBytes() const = 0;
-        virtual void clear() = 0;
-    };
 
     /// The placeholder. See the header note -- one allocation per chunk.
     class HostBitstreamStore final : public IBitstreamStore {

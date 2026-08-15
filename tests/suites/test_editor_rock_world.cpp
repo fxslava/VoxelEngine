@@ -828,6 +828,159 @@ TEST_F(PagedEditTest, EditsWorkWithAPoolSmallerThanTheWorld) {
         << "density outside the radius: the chunk was filled, not stamped";
 }
 
+// ===========================================================================
+// THE REGENERATOR, FOR REAL
+//
+// DensityPager's regenerator seam has been exercised against a fake since it
+// was added: a lambda that writes a recognisable pattern proves the pager calls
+// it and honours the result, and proves nothing about whether the ENGINE can
+// actually rebuild a chunk. This fixture installs the real one --
+// RockModifierSystem::regenerateChunk -- and asserts the claim the whole source
+// tagging rests on:
+//
+//     a procedural chunk thrown away on eviction comes back BYTE-IDENTICAL.
+//
+// Anything less and "procedural density is not user data" is false, because the
+// world would quietly differ either side of a camera move.
+// ===========================================================================
+class RegeneratedEditTest : public PagedEditTest {
+protected:
+    void SetUp() override {
+        PagedEditTest::SetUp();
+        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+
+        // Installing this is also what turns discarding ON -- allowsDiscard() is
+        // defined as "a regenerator is installed", deliberately, so the two
+        // cannot disagree.
+        pager.setRegenerator([this](int32_t cx, int32_t cy, int32_t cz,
+                                    uint32_t pageIndex, CUstream stream) {
+            return rocks.regenerateChunk(cx, cy, cz, pageIndex, stream);
+        });
+        ASSERT_TRUE(pager.allowsDiscard());
+    }
+
+    /// A whole LOD0 page, read back. The comparison has to be the page and not a
+    /// handful of probe points: a regenerator that rebuilt the rock at a
+    /// slightly different position, or that filled the chunk instead of stamping
+    /// it, passes every point test taken near the centre.
+    std::vector<uint8_t> pageOf(int32_t cx, int32_t cy, int32_t cz) {
+        const uint32_t macroIdx = static_cast<uint32_t>(cy) * kGridX * kGridZ
+                                + static_cast<uint32_t>(cz) * kGridX
+                                + static_cast<uint32_t>(cx);
+
+        const uint32_t state = svo.getHostPageTable()[macroIdx];
+        if (!compute::svo::svoPageIsResident(state)) return {};
+
+        std::vector<uint8_t> out(compute::svo::getLodPageBytes(0));
+        EXPECT_EQ(cuMemcpyDtoH(out.data(),
+                               svo.getVoxelPool(0) + static_cast<size_t>(state) * out.size(),
+                               out.size()),
+                  CUDA_SUCCESS);
+        return out;
+    }
+
+    /// The chunk a world position falls in.
+    void chunkOf(float wx, float wy, float wz, int32_t& cx, int32_t& cy, int32_t& cz) {
+        const VoxelAddress address = addressOf(config, wx, wy, wz);
+        cx = address.cx;
+        cy = address.cy;
+        cz = address.cz;
+    }
+
+    /// Pushes everything else out of the arena by making unrelated chunks
+    /// resident, and MARKING EACH ONE WRITTEN.
+    ///
+    /// ⚠️ THE markWritten IS THE WHOLE TRICK, and leaving it out is what made
+    /// the first version of this helper evict nothing at all.
+    /// findEvictionVictim() is two passes: it takes a CLEAN slot before it
+    /// discards a dirty procedural one, because a clean slot costs a decode of a
+    /// bitstream that exists and a discard costs a CSG re-evaluation. So a run of
+    /// bare acquires simply recycles its own clean slots round and round, and
+    /// the edit's dirty chunks sit next to them untouched -- the policy working
+    /// exactly as designed, and a test that quietly proved nothing.
+    ///
+    /// Dirtying them is also the honest simulation: the pressure a real session
+    /// puts on the arena comes from other chunks being EVALUATED, not from empty
+    /// ones being touched.
+    void evict(int32_t keepX, int32_t keepY, int32_t keepZ) {
+        uint32_t page = UINT32_MAX;
+        int32_t issued = 0;
+
+        for (int32_t i = 0; i < 32 && issued < 16; ++i) {
+            const int32_t cx = i % kGridX;
+            const int32_t cz = (i * 3 + 1) % kGridZ;
+            const int32_t cy = (i * 5 + 2) % kGridY;
+            if (cx == keepX && cy == keepY && cz == keepZ) continue;
+
+            if (pager.makeResident(cx, cy, cz, page, cuda->getMainStream()) !=
+                compute::svo::ResidencyStatus::ArenaFull) {
+                pager.markWritten(cx, cy, cz, compute::svo::WriteSource::Procedural);
+            }
+            ++issued;
+        }
+        EXPECT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+    }
+};
+
+// The headline. Discard, re-acquire, compare the page.
+TEST_F(RegeneratedEditTest, ADiscardedChunkIsRebuiltByteForByte) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+    dispatch(spawnRock(centre, /*radius*/ 8.0f, /*seed*/ 2024));
+
+    int32_t cx = 0, cy = 0, cz = 0;
+    chunkOf(centre.x, centre.y, centre.z, cx, cy, cz);
+
+    const std::vector<uint8_t> before = pageOf(cx, cy, cz);
+    ASSERT_FALSE(before.empty()) << "the edit did not make the chunk resident";
+    ASSERT_NE(std::count_if(before.begin(), before.end(), [](uint8_t d) { return d > 0; }),
+              0)
+        << "the reference page is empty -- this would pass against a regenerator that "
+           "wrote nothing at all";
+
+    const uint64_t discardsBefore = pager.stats().discards;
+    const uint64_t encodesBefore  = pager.stats().encodes;
+
+    evict(cx, cy, cz);
+    ASSERT_GT(pager.stats().discards, discardsBefore)
+        << "nothing was discarded, so the rebuild below is not being tested";
+    EXPECT_EQ(pager.stats().encodes, encodesBefore)
+        << "procedural density was ENCODED -- the whole point is that it costs no bytes";
+
+    uint32_t page = UINT32_MAX;
+    const auto status = pager.makeResident(cx, cy, cz, page, cuda->getMainStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    EXPECT_EQ(status, compute::svo::ResidencyStatus::Regenerated)
+        << "the chunk came back as " << compute::svo::toString(status)
+        << " rather than through the regenerator";
+
+    const std::vector<uint8_t> after = pageOf(cx, cy, cz);
+    ASSERT_EQ(after.size(), before.size());
+    EXPECT_EQ(after, before)
+        << "the rebuilt chunk differs from the one that was thrown away";
+}
+
+// The regenerator runs INSIDE materialise(), which runs inside an edit that is
+// holding its own chunk list. It has its own scratch for exactly that reason,
+// and this is what says so: a second edit, over a world whose chunks keep
+// falling out of the tiny arena, must still land where it was asked to.
+TEST_F(RegeneratedEditTest, AnEditWhoseChunksFaultInDuringItStillLandsCorrectly) {
+    const DirectX::XMFLOAT3 first{ -60.0f, 20.0f, -60.0f };
+    const DirectX::XMFLOAT3 second{ 60.0f, 20.0f, 60.0f };
+
+    dispatch(spawnRock(first, /*radius*/ 8.0f, /*seed*/ 31));
+    evict(-1, -1, -1);   // nothing kept: push the whole edit out
+
+    // A second rock elsewhere. Its materialise() faults chunks back in through
+    // the regenerator while the edit's own chunk list is live.
+    dispatch(spawnRock(second, /*radius*/ 8.0f, /*seed*/ 32));
+
+    EXPECT_TRUE(pagedSolidAt(second.x, second.y, second.z))
+        << "the second edit did not land -- its chunk list was rewritten by a fault-in";
+    EXPECT_FALSE(pagedSolidAt(second.x + 20.0f, second.y, second.z))
+        << "density outside the radius: something stamped the wrong chunk";
+}
+
 // ---------------------------------------------------------------------------
 // THE ONE THAT WAS BROKEN.
 //
@@ -1015,6 +1168,49 @@ protected:
         streamer.update(cameraPos);
         ASSERT_EQ(cuCtxSynchronize(), CUDA_SUCCESS);
     }
+
+    /// A CSG sphere wrapped in a procedural layer -- an AST node, not a
+    /// placement -- and the tree rebuild plus dispatch that puts it in the
+    /// world. The two paths are genuinely different: a placement is stamped by
+    /// its own kernel launch, a node is COMPILED per chunk and evaluated by the
+    /// interpreter, and only the second one reads the chunk list this suite is
+    /// really about.
+    void addCsgSphere(const DirectX::XMFLOAT3& position, float radius) {
+        const entt::entity node = registry.create();
+        registry.emplace<core::UUIDComponent>(node, core::UUIDComponent{ 0x9100ull + static_cast<uint64_t>(entt::to_integral(node)) });
+        registry.emplace<core::VoxelNodeComponent>(node, core::VoxelNodeComponent{});
+        registry.emplace<core::VoxelPrimitiveComponent>(
+            node, core::VoxelPrimitiveComponent{ core::VoxelPrimitiveKind::Sphere });
+
+        core::VoxelSphereComponent sphere;
+        sphere.radius = radius;
+        registry.emplace<core::VoxelSphereComponent>(node, sphere);
+        registry.emplace<core::transform>(node, makeTransform(position.x, position.y, position.z));
+
+        const entt::entity layer = registry.create();
+        registry.emplace<core::UUIDComponent>(layer, core::UUIDComponent{ 0x9200ull + static_cast<uint64_t>(entt::to_integral(layer)) });
+        registry.emplace<core::VoxelNodeComponent>(layer, core::VoxelNodeComponent{});
+        registry.emplace<core::transform>(layer, makeTransform(0.0f, 0.0f, 0.0f));
+
+        core::ProceduralLayerComponent wrapper;
+        wrapper.blendMode = core::VoxelBlendMode::Union;
+        wrapper.content   = registry.get<core::UUIDComponent>(node).value;
+        registry.emplace<core::ProceduralLayerComponent>(layer, wrapper);
+
+        refreshTree();
+        rocks.applyCsgEdits(cuda->getMainStream());
+        ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+    }
+
+    /// The context the editor derives from the scene's settings, spelled out
+    /// against this fixture's world instead: the band has to be the one the
+    /// density stage quantises with, or every bound in the tree is a systematic
+    /// under- or over-estimate.
+    void refreshTree() {
+        compute::svo::CsgTreeContext context;
+        context.bandMetres = compute::svo::kDensityBandVoxels * config.getVoxelSizeX();
+        rocks.setCsgTree(registry, context);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1083,6 +1279,75 @@ TEST_F(VoxelStreamerTest, EvictedChunksComeBackIdentical) {
         << "the rock did not come back: the chunk was not re-stamped from the registry";
     EXPECT_EQ(densityAt(rockAt.x, rockAt.y, rockAt.z), densityBefore)
         << "the rock came back DIFFERENT -- the rebuild is not reproducing the original stamp";
+}
+
+// ===========================================================================
+// ⚠️ THE SAME ROUND TRIP, FOR AN AST NODE RATHER THAN A PLACEMENT.
+//
+// EvictedChunksComeBackIdentical above uses a legacy Placement, which is
+// stamped by its own kernel launch over the caller's device list. A CSG NODE
+// takes the other half of stampPlacementsInto(): CsgEvaluator compiles a
+// program per chunk from the chunk REFS and runs it over the chunk PARAMS, so
+// the two lists have to be parallel entry for entry.
+//
+// They were not. stampPlacementsInto() read RockModifierSystem's own
+// m_chunkParams member for the AST path -- which is the last EDIT's chunk list,
+// correct when the edit calls it and arbitrary when the streamer does. And the
+// streamer sorted a COPY of its refs into macro order while leaving its params
+// in distance order, so even the sizes agreeing was not enough.
+//
+// The two failure modes are both silent-looking:
+//   * sizes differ  -> the evaluator refuses the dispatch and the chunk streams
+//                      back in as AIR, which reads as a streaming bug;
+//   * sizes agree   -> every chunk in the tick gets some OTHER chunk's field,
+//                      which is real geometry standing where nothing was
+//                      authored, and no node's dirty rect will ever repaint it.
+//
+// Hence the assertion is density equality after a round trip, not merely
+// "something is there".
+//
+// ⚠️ WHAT THIS TEST DOES AND DOES NOT CATCH, checked by running it against the
+// broken code rather than assumed. Reinstating the m_chunkParams read fails it
+// on both halves -- the chunk comes back air AND differs. Reinstating the
+// sorted-copy permutation does NOT fail it: in this small world the load queue
+// comes off the camera already in macro order, so the "permutation" is the
+// identity. The joint sort is still required -- a world where it is not the
+// identity is the ordinary case -- but its guard is the parallel-list contract
+// on stampPlacementsInto() and the length check inside it, not this test.
+// ===========================================================================
+TEST_F(VoxelStreamerTest, AnEvictedCsgNodeComesBackIdentical) {
+    const DirectX::XMFLOAT3 sphereAt{ 40.0f, 20.0f, -60.0f };
+    addCsgSphere(sphereAt, /*radius*/ 10.0f);
+
+    ASSERT_TRUE(isSolidAt(sphereAt.x, sphereAt.y, sphereAt.z))
+        << "precondition: the CSG node never reached the density pool";
+    const uint8_t densityBefore = densityAt(sphereAt.x, sphereAt.y, sphereAt.z);
+
+    tick(sphereAt);
+    ASSERT_GT(streamer.stats().residentChunks, 0u)
+        << "the streamer refused to materialise chunks the tree covers";
+
+    const DirectX::XMFLOAT3 farAway{ -120.0f, -24.0f, 120.0f };
+    tick(farAway);
+    tick(farAway);
+
+    ASSERT_FALSE(isSolidAt(sphereAt.x, sphereAt.y, sphereAt.z))
+        << "the chunk was never actually evicted, so the rebuild is not being tested";
+
+    tick(sphereAt);
+
+    EXPECT_TRUE(isSolidAt(sphereAt.x, sphereAt.y, sphereAt.z))
+        << "the node did not come back -- the evaluator was handed a mismatched chunk list "
+           "and refused the dispatch";
+    EXPECT_EQ(densityAt(sphereAt.x, sphereAt.y, sphereAt.z), densityBefore)
+        << "the node came back DIFFERENT -- a program was run over another chunk's page";
+
+    // ...and nothing appeared where nothing was authored. This is the half that
+    // catches the case where the two lists were the same LENGTH and a
+    // permutation apart: the sphere's own chunk would still be filled by
+    // somebody's program, and a neighbour would be filled by the sphere's.
+    EXPECT_FALSE(isSolidAt(sphereAt.x + 40.0f, sphereAt.y, sphereAt.z))
+        << "geometry appeared in a chunk no node covers";
 }
 
 // ---------------------------------------------------------------------------

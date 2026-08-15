@@ -355,13 +355,25 @@ add_test(NAME CsgTree COMMAND CudaAlgoTests --gtest_filter=CsgTransform*:CsgTree
 # Device-free: the per-chunk prune, the simplification lattice and the bytecode.
 # The lattice matrix is the test matrix -- see the file header.
 add_test(NAME CsgCompiler COMMAND CudaAlgoTests --gtest_filter=CsgCompiler*)
+# Device-free: the deletion set. Deleting one entity out of an expression leaves
+# its operands behind as roots, and a root is composited -- so the "phantom"
+# blends with live geometry instead of merely persisting. See the file header.
+add_test(NAME CsgDeletion COMMAND CudaAlgoTests --gtest_filter=CsgDeletion*)
 # Device-free: the mesh cache's LOD rings and its hard VRAM ceiling.
 add_test(NAME MeshBudget COMMAND CudaAlgoTests --gtest_filter=MeshBudget*)
 # Needs a GPU: the SDF, its quantisation and the CSG union in rock.cu.
 add_test(NAME RockKernel COMMAND CudaAlgoTests --gtest_filter=RockKernel*)
 # Needs a GPU: a rock entity from the editor's registry through the modifier into
 # the global density pool, and out again through the mesher.
-add_test(NAME EditorRockWorld COMMAND CudaAlgoTests --gtest_filter=EditorRockWorld*)
+#
+# ⚠️ EVERY FIXTURE IN THE FILE IS NAMED, not just the one the entry is called
+# after. `EditorRockWorld*` matched one of the five, so the empty-world write
+# path, the paged edit path and the streamer round trip had been dark under
+# `ctest --preset correctness` since the day they were written -- they ran only
+# when somebody launched the binary with no filter at all. A suite that is not
+# in the entry is a suite that is not run.
+add_test(NAME EditorRockWorld COMMAND CudaAlgoTests
+         --gtest_filter=EditorRockWorld*:EmptyVoxelWorld*:PagedEdit*:RegeneratedEdit*:VoxelStreamerTest*:TerrainCanvas*)
 # Needs a D3D12 device (WARP is enough) but no window: descriptor lifetime across
 # internal viewport resizes, driven through the real render graph.
 add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize*:DescriptorPool*:PersistentBuffer*)
@@ -414,6 +426,10 @@ add_test(NAME PacketVram COMMAND CudaAlgoTests --gtest_filter=VramPacketTest*)
 # produces is a property of the test rather than of the runner's card. This is
 # the group that asserts the whole Disk -> RAM -> VRAM -> RAM -> Disk path.
 add_test(NAME Waterfall COMMAND CudaAlgoTests --gtest_filter=WaterfallTest*:PacketStateComposition*)
+# Device-free: DensityPager's IBitstreamStore over the RAM tier. The splice is
+# pure bytes -- retag, merge, extract -- so the one bug it can produce (a chunk
+# stored against the wrong slot) is provable without a card.
+add_test(NAME WaterfallStore COMMAND CudaAlgoTests --gtest_filter=WaterfallStoreTest*)
 # Needs CUDA. What the codec has to guarantee before a bake job can page density
 # in through it: a decode that scatters to arbitrary pages, and the X/Z axis
 # convention between the codec's voxel order and the pool's -- which every

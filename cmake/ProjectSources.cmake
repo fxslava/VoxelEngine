@@ -249,6 +249,11 @@ set(SOURCE_COMPUTE_STREAMING
     src/compute/streaming/packetStore.h        src/compute/streaming/packetStore.cpp
     src/compute/streaming/packetIoThread.h     src/compute/streaming/packetIoThread.cpp
     src/compute/streaming/ramStagingCache.h    src/compute/streaming/ramStagingCache.cpp
+    # DensityPager's IBitstreamStore, over the RAM tier. Sits above the cache
+    # and below the coordinator, and is device-free because the splice it drives
+    # is: it never decodes, so a GPU adds nothing but a reason not to test it.
+    src/compute/streaming/waterfallBitstreamStore.h
+    src/compute/streaming/waterfallBitstreamStore.cpp
     src/compute/streaming/vramPacketManager.h  src/compute/streaming/vramPacketManager.cpp
     src/compute/streaming/waterfallStreamer.h  src/compute/streaming/waterfallStreamer.cpp
 )
@@ -359,6 +364,9 @@ set(TEST_SUITES
     tests/suites/test_csg_bounds.cpp
     tests/suites/test_csg_tree.cpp
     tests/suites/test_csg_compiler.cpp
+    # Device-free: what "Delete" takes with it. An orphaned operand is a ROOT,
+    # and a root is composited -- which is the whole of the phantom bug.
+    tests/suites/test_csg_deletion.cpp
     tests/suites/test_mesh_budget.cpp
     tests/suites/test_rock_kernel.cpp
     tests/suites/test_cave_kernel.cpp
@@ -388,6 +396,10 @@ set(TEST_SUITES
     tests/suites/test_packet_io.cpp
     tests/suites/test_packet_vram.cpp
     tests/suites/test_waterfall.cpp
+    # Device-free: the pager's bitstream store spliced into the RAM tier.
+    # The failure it guards is a chunk stored against the wrong SLOT, which
+    # decodes perfectly into the wrong cell of the world.
+    tests/suites/test_waterfall_store.cpp
 )
 
 # Editor translation units the test executable compiles into itself.

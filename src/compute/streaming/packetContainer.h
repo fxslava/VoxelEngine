@@ -150,6 +150,28 @@ namespace compute::streaming {
                                     const uint8_t* incoming, size_t incomingBytes,
                                     std::vector<uint8_t>& out);
 
+    /**
+     * @brief Rewrites a ONE-CHUNK container to declare @p slot.
+     *
+     * THE JOINT BETWEEN THE PAGER AND THE TIERS, and the reason it is a named
+     * operation rather than a line inside the store. VoxelEncoder is handed one
+     * chunk and an occupancy of zero, which means "dense" -- so every container
+     * the pager produces says slot 0, whatever cell of the world the chunk
+     * actually came from. Merging that into a packet without retagging would put
+     * every edit in the world into slot 0 of its packet: real geometry, in the
+     * wrong cell, decoding without complaint.
+     *
+     * The alternative is to hand the slot down to encodeVolumetric(), which
+     * would make DensityPager depend on packet space to encode one chunk. The
+     * translation belongs to whoever is doing the storing.
+     *
+     * @return CountMismatch when the container holds anything other than
+     *         exactly one chunk -- the caller is then not holding what it thinks
+     *         it is, and picking a chunk to retag would be a guess.
+     */
+    ContainerStatus retagSingleChunk(const uint8_t* container, size_t bytes, uint32_t slot,
+                                     std::vector<uint8_t>& out);
+
     /// Drops @p slot from @p container. NotPresent when it was not there, which
     /// callers may treat as success -- removing something absent leaves the
     /// container in the state they asked for.

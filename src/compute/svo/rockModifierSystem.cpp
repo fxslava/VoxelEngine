@@ -236,11 +236,18 @@ void RockModifierSystem::destroy() {
         CUDA_CHECK(cuMemFree(m_dChunkList));
         m_dChunkList = 0;
     }
+    if (m_dRegenChunk) {
+        CUDA_CHECK(cuMemFree(m_dRegenChunk));
+        m_dRegenChunk = 0;
+    }
     m_capacity = 0;
     m_placements.clear();
     m_current.clear();
     m_affected.clear();
     m_chunkParams.clear();
+    m_chunkRefs.clear();
+    m_regenParams.clear();
+    m_regenChunks.clear();
     m_stackOrder.clear();
     m_lastChunkCount = 0;
 }
@@ -334,9 +341,12 @@ bool RockModifierSystem::ensureCapacity(uint32_t count) {
 
 bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
                                      std::vector<RockChunkParams>& outParams,
+                                     std::vector<ChunkRef>& outKept,
                                      CUstream stream) {
     outParams.clear();
     outParams.reserve(chunks.size());
+    outKept.clear();
+    outKept.reserve(chunks.size());
 
     uint32_t allocated = 0;
     uint32_t failed    = 0;
@@ -388,6 +398,7 @@ bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
             p.pageIndex = pageIndex;
             p._pad2     = 0;
             outParams.push_back(p);
+            outKept.push_back(ref);
         }
 
         if (failed > 0) {
@@ -424,6 +435,7 @@ bool RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks,
         p.pageIndex = page->pageIndex;
         p._pad2     = 0;
         outParams.push_back(p);
+        outKept.push_back(ref);
     }
 
     if (failed > 0) {
@@ -519,9 +531,24 @@ uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
     return static_cast<uint32_t>(dirty.size());
 }
 
-void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t chunkCount,
+void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
+                                             const std::vector<RockChunkParams>& chunkParams,
                                              const std::vector<ChunkRef>& chunks, CUstream stream) {
+    const uint32_t chunkCount = static_cast<uint32_t>(chunkParams.size());
     if (!m_cuda || !m_svo || chunkCount == 0 || !dChunkList) return;
+
+    // Refused rather than truncated. The two lists are the same chunks seen two
+    // ways -- the params carry the page index the kernels need, the refs carry
+    // the grid coordinates the compiler needs -- and a caller that has let them
+    // diverge is one whose pages and whose coordinates no longer name the same
+    // chunks. Stamping the shorter of the two would write real geometry into the
+    // wrong pages, which reads as terrain from somewhere else appearing in a
+    // chunk nothing was authored in.
+    if (chunkParams.size() != chunks.size()) {
+        LOG_ERROR("[RockModifier] stamp refused: {} chunk params against {} chunk refs.",
+                  chunkParams.size(), chunks.size());
+        return;
+    }
 
     const SvoWorldConfig config = m_svo->getWorldConfig();
     const float voxelSize = config.getVoxelSizeX();
@@ -575,7 +602,7 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t ch
     const float bandMetres = kBandVoxels * voxelSize;
 
     if (m_csg.hasWork()) {
-        m_csg.evaluateInto(m_chunkParams, chunks, bandMetres, stream);
+        m_csg.evaluateInto(chunkParams, chunks, bandMetres, stream);
     }
 
     // ======================================================================
@@ -671,6 +698,91 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList, uint32_t ch
     }
 
     regenerateMips(dChunkList, chunkCount, stream);
+}
+
+// ===========================================================================
+// THE REGENERATOR
+//
+// See the header for why this exists and why it may not touch the edit path's
+// scratch. What it is NOT is a smaller rebuildAndRestamp(): there is no
+// materialisation (the pager owns the page and has already zeroed it), no
+// eviction bookkeeping (the pager is mid-acquire and telling it about this
+// write would be telling it about itself), and no invalidation callback (the
+// chunk's density is being restored to what everything downstream already
+// believes it is, so announcing a change would invalidate cached geometry that
+// is still correct).
+// ===========================================================================
+bool RockModifierSystem::regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
+                                         uint32_t pageIndex, CUstream stream) {
+    if (!isReady() || pageIndex == UINT32_MAX) return false;
+
+    const SvoWorldConfig config = m_svo->getWorldConfig();
+    if (cx < 0 || cy < 0 || cz < 0 ||
+        cx >= (int32_t)config.gridX || cy >= (int32_t)config.gridY || cz >= (int32_t)config.gridZ) {
+        return false;
+    }
+
+    if (!m_dRegenChunk) {
+        if (cuMemAlloc(&m_dRegenChunk, sizeof(RockChunkParams)) != CUDA_SUCCESS) {
+            LOG_ERROR("[RockModifier] out of VRAM allocating the regenerator's chunk slot");
+            m_dRegenChunk = 0;
+            return false;
+        }
+    }
+
+    ChunkRef ref{};
+    ref.cx = cx;
+    ref.cy = cy;
+    ref.cz = cz;
+    ref.macroIdx = static_cast<uint32_t>((size_t)cy * config.gridX * config.gridZ
+                                       + (size_t)cz * config.gridX + cx);
+
+    RockChunkParams params{};
+    params.cx        = static_cast<uint16_t>(cx);
+    params.cy        = static_cast<uint16_t>(cy);
+    params.cz        = static_cast<uint16_t>(cz);
+    params._pad      = 0;
+    params.pageIndex = pageIndex;
+    params._pad2     = 0;
+
+    m_regenParams.assign(1, params);
+    m_regenChunks.assign(1, ref);
+
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dRegenChunk, m_regenParams.data(),
+                                 sizeof(RockChunkParams), stream));
+
+    // --- the base field, for one chunk -------------------------------------
+    //
+    // The three branches of restoreBaseField() collapse to one call and one
+    // no-op here. The page arrives zeroed, so "the world is empty" needs no
+    // memset; the heightmap branch is dead in a canvas world; and the canvas
+    // seed is the only one with work to do. It is spelled out rather than
+    // routed through restoreBaseField() because that function reads
+    // m_dChunkList and m_chunkParams, which belong to whatever edit is on the
+    // stack above this call.
+    if (!m_csg.tree().hasCanvasLayer()) {
+        TerrainCanvas* canvas = m_svo->getTerrainCanvas();
+        if (canvas && canvas->isReady()) {
+            m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
+                1, 1, 1,
+                SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
+                stream,
+                canvas->heightTexture(),
+                m_dRegenChunk, 1u,
+                m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                config.worldMin.y,
+                config.getVoxelSizeX(),
+                config.gridX, config.gridZ
+            );
+        }
+    }
+
+    // --- and everything that reaches into it -------------------------------
+    // The AST, then the placements, then the mips -- the same call and the same
+    // order an edit uses, which is what makes "re-running this reproduces those
+    // voxels" true rather than nearly true.
+    stampPlacementsInto(m_dRegenChunk, m_regenParams, m_regenChunks, stream);
+    return true;
 }
 
 std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
@@ -827,7 +939,7 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     } pinScope{ this };
 
     // --- 1. Give every affected chunk real memory --------------------------
-    const bool allocatedPages = materialise(affected, m_chunkParams, stream);
+    const bool allocatedPages = materialise(affected, m_chunkParams, m_chunkRefs, stream);
     const uint32_t chunkCount = static_cast<uint32_t>(m_chunkParams.size());
     if (chunkCount == 0) return false;
 
@@ -861,7 +973,9 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     // same call the streamer makes when a chunk flies into range -- see
     // stampPlacementsInto(), and see its header comment for why this must not
     // become two copies of the same loop.
-    stampPlacementsInto(m_dChunkList, chunkCount, affected, stream);
+    // m_chunkRefs, not `affected`: a chunk that could not be given a page is in
+    // one and not the other, and the AST evaluator pairs the two by index.
+    stampPlacementsInto(m_dChunkList, m_chunkParams, m_chunkRefs, stream);
 
     // --- 4. Tell the arena this density is new and unencoded ---------------
     //

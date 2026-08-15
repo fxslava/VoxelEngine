@@ -312,13 +312,60 @@ namespace compute::svo {
          * tick. Ordering, page materialisation and the upload of @p dChunkList
          * are all the caller's.
          *
-         * @param dChunkList RockChunkParams[chunkCount] on the device, page
-         *                   indices already resolved.
-         * @param chunks     The same list host-side, sorted-unique by macro
-         *                   index -- it is what the overlap test reads.
+         * @param dChunkList The device copy of @p chunkParams, IN THAT ORDER.
+         * @param chunkParams Page indices already resolved. Host-side and
+         *                   PARALLEL TO @p chunks: the AST evaluator compiles
+         *                   chunk i's program from chunks[i] and runs it over
+         *                   chunkParams[i]'s page, so a permutation between the
+         *                   two writes each program into a neighbour's chunk.
+         *                   This used to read the system's own m_chunkParams
+         *                   member, which is the previous EDIT's list -- correct
+         *                   for the edit path, arbitrary for the streamer.
+         * @param chunks     Sorted-unique by macro index -- it is what the
+         *                   placement overlap test reads.
          */
-        void stampPlacementsInto(CUdeviceptr dChunkList, uint32_t chunkCount,
+        void stampPlacementsInto(CUdeviceptr dChunkList,
+                                 const std::vector<RockChunkParams>& chunkParams,
                                  const std::vector<ChunkRef>& chunks, CUstream stream);
+
+        /**
+         * @brief Rebuilds ONE chunk's procedural density into a page the caller
+         *        owns, on the caller's stream.
+         *
+         * ══ THE REGENERATOR. WHAT MAKES DISCARDING SAFE. ═══════════════════════
+         *
+         * DensityArena throws procedural density away on eviction rather than
+         * spending bytes encoding what the scene already describes exactly
+         * (WriteSource::Procedural). That is only safe because something can put
+         * the chunk back, and this is that something --
+         * `DensityPager::setRegenerator()` takes a std::function with exactly
+         * this shape, and `allowsDiscard()` is *defined* as "one is installed".
+         *
+         * It is the same two steps an edit takes, over one chunk:
+         *
+         *     restore the base field  (the canvas, or air)
+         *     stamp everything that reaches into it   (the AST, then placements)
+         *
+         * so re-running it reproduces exactly the voxels rebuildAndRestamp()
+         * would have written -- which is precisely the claim the Procedural tag
+         * makes.
+         *
+         * ⚠️ IT HAS ITS OWN SCRATCH, AND THAT IS NOT TIDINESS. This is called
+         * from inside DensityPager::makeResident(), which the edit path calls
+         * from inside materialise() -- which is itself inside
+         * rebuildAndRestamp(), holding m_chunkParams and m_dChunkList for the
+         * edit in progress. Reusing those here would rewrite the edit's own
+         * chunk list mid-edit and stamp the world into the wrong pages.
+         *
+         * @param pageIndex the page to fill. ALREADY ZEROED by the pager, which
+         *        is why the air branch of the base-field restore is a no-op
+         *        here rather than a memset.
+         * @return false if the system is not ready or the chunk is outside the
+         *         grid; the page is then left empty, which is what the pager did
+         *         before any regenerator existed.
+         */
+        bool regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
+                             uint32_t pageIndex, CUstream stream);
 
         /**
          * @brief The subset of @p candidates that at least one placement reaches
@@ -494,8 +541,19 @@ namespace compute::svo {
         ///         caller to fence against the async stream -- see the call site.
         void releasePins();
 
+        /// @param outParams The chunks that DID materialise, kernel-ready.
+        /// @param outKept   The same chunks as refs, parallel to @p outParams.
+        ///                  Not the same list as @p chunks: a chunk that could
+        ///                  not be given a page is dropped from both, and
+        ///                  everything downstream that pairs a program with a
+        ///                  page needs the pair that survived rather than the
+        ///                  one that was asked for. Before this existed the
+        ///                  caller passed @p chunks alongside @p outParams, so a
+        ///                  single failed chunk shifted every later entry by one
+        ///                  and the AST evaluator refused the whole dispatch.
         bool materialise(const std::vector<ChunkRef>& chunks,
                          std::vector<RockChunkParams>& outParams,
+                         std::vector<ChunkRef>& outKept,
                          CUstream stream);
 
         /// Waits out the page-clearing memsets allocPage() issues on the async
@@ -592,6 +650,21 @@ namespace compute::svo {
         /// rebuildAndRestamp's scope guard on every path out.
         std::vector<ChunkRef> m_pinned;
         std::vector<RockChunkParams> m_chunkParams;
+
+        /// The refs matching m_chunkParams entry for entry. See materialise().
+        std::vector<ChunkRef> m_chunkRefs;
+
+        // ------------------------------------------------------------------
+        // THE REGENERATOR'S OWN SCRATCH, separate from the edit path's.
+        //
+        // regenerateChunk() runs INSIDE materialise(), which runs inside an
+        // edit that is holding m_chunkParams / m_dChunkList for its own chunk
+        // list. One buffer for both would have a page fault-in rewrite the
+        // edit's list from under it. One chunk, so one entry each.
+        // ------------------------------------------------------------------
+        std::vector<RockChunkParams> m_regenParams;
+        std::vector<ChunkRef>        m_regenChunks;
+        CUdeviceptr                  m_dRegenChunk = 0;
 
         /// Chunks the CSG tree's layers can write into, sorted-unique by macro
         /// index. Rebuilt per reclamation pass; a member so the allocation is

@@ -264,6 +264,29 @@ namespace compute::streaming {
         return buildContainer(merged, out);
     }
 
+    ContainerStatus retagSingleChunk(const uint8_t* container, size_t bytes, uint32_t slot,
+                                     std::vector<uint8_t>& out) {
+        out.clear();
+        if (slot >= kChunksPerPacket) return ContainerStatus::SlotOutOfRange;
+
+        std::vector<ContainerChunkView> chunks;
+        const ContainerStatus st = readContainer(container, bytes, chunks);
+        if (st != ContainerStatus::Ok) return st;
+
+        // Exactly one. Zero is nothing to retag and more than one is a batch
+        // whose slots the caller has not told us -- neither is a case where
+        // guessing improves on refusing.
+        if (chunks.size() != 1) return ContainerStatus::CountMismatch;
+
+        chunks[0].slot = slot;
+
+        // Rebuilt rather than patched in place. The occupancy AND the block's
+        // rank among set bits both change, and there is exactly one chunk here
+        // so the copy is a couple of kilobytes -- cheaper than a second place
+        // that knows the layout.
+        return buildContainer(chunks, out);
+    }
+
     ContainerStatus removeChunk(const uint8_t* container, size_t bytes, uint32_t slot,
                                 std::vector<uint8_t>& out) {
         out.clear();

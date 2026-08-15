@@ -11,7 +11,9 @@
 #include "scene/transform.h"
 #include "scene/uuid.h"
 
+#include <algorithm>
 #include <filesystem>
+#include <unordered_set>
 #include <vector>
 
 using namespace DirectX;
@@ -467,6 +469,148 @@ namespace editor {
             selected = entt::null;
         }
         world.destroy(entity);
+        dirty = true;
+    }
+
+    // ==========================================================================
+    // THE DELETION SET
+    //
+    // See the comment on CsgDeletion in the header for why deleting one entity
+    // is the wrong unit. Three questions, answered in this order because each
+    // depends on the one before it:
+    //
+    //   1. Is the node wrapped in a procedural layer that holds nothing else?
+    //      Then the delete starts at the layer, not at the node -- the pair was
+    //      created as one thing and comes out as one thing.
+    //   2. What does the walk down the slots reach? Operators have two slots,
+    //      layers one; everything below is part of the expression being removed.
+    //   3. Is anything that SURVIVES still naming a member of that set? Then its
+    //      slot has to be cleared.
+    //
+    // The walk is bounded by `seen` rather than by trusting the tree to be a
+    // tree. Slots come from a .scene file, which is user-editable text, and a
+    // cycle there would otherwise be an infinite loop inside a Delete.
+    // ==========================================================================
+    EditorScene::CsgDeletion EditorScene::planCsgDeletion(entt::entity root) const {
+        CsgDeletion plan;
+        if (!world.valid(root)) return plan;
+
+        if (!world.all_of<core::VoxelNodeComponent>(root)) {
+            // Not part of the expression. One entity, no slots, no scaffolding.
+            plan.entities.push_back(root);
+            return plan;
+        }
+
+        // --- who holds this node, and is that holder mere scaffolding? --------
+        entt::entity start  = root;
+        entt::entity holder = csgSlotHolderOf(uuidOf(root));
+
+        // A procedural layer whose content is this node has no other content --
+        // it has exactly one slot -- so it is left an empty compositor. That is
+        // the object the user never asked for, and the mirror image of
+        // recordCreateWrapped(): the pair goes in together and comes out
+        // together. An OPERATOR is not taken this way, because its other slot may
+        // hold geometry the user still wants.
+        if (holder != entt::null && world.all_of<core::ProceduralLayerComponent>(holder)) {
+            start  = holder;
+            holder = csgSlotHolderOf(uuidOf(holder));
+        }
+
+        // --- the subtree, deepest first --------------------------------------
+        std::vector<entt::entity> stack{ start };
+        std::unordered_set<uint64_t> seen;
+
+        while (!stack.empty()) {
+            const entt::entity entity = stack.back();
+            stack.pop_back();
+
+            const uint64_t uuid = uuidOf(entity);
+            if (uuid != 0 && !seen.insert(uuid).second) continue;
+
+            plan.entities.push_back(entity);
+
+            uint64_t slots[2] = { 0, 0 };
+            if (const auto* op = world.try_get<core::VoxelOperatorComponent>(entity)) {
+                slots[0] = op->operandA;
+                slots[1] = op->operandB;
+            } else if (const auto* layer = world.try_get<core::ProceduralLayerComponent>(entity)) {
+                slots[0] = layer->content;
+            }
+
+            for (const uint64_t child : slots) {
+                if (child == 0 || child == uuid) continue;
+
+                const entt::entity childEntity = findByUUID(child);
+                if (childEntity != entt::null) stack.push_back(childEntity);
+            }
+        }
+
+        // Deepest first. The walk emits parents before children, and the undo
+        // record replays this order forwards and reverses it to restore -- so
+        // reversing here is what puts a parent back before the slot naming its
+        // child is written.
+        std::reverse(plan.entities.begin(), plan.entities.end());
+
+        // --- the surviving reference -----------------------------------------
+        //
+        // Only when the holder is NOT itself going away. Clearing a slot on an
+        // entity that is about to be destroyed is a write with no reader, and
+        // recording it would put a step in the history that resolves to nothing.
+        if (holder != entt::null && seen.find(uuidOf(holder)) == seen.end()) {
+            plan.slotHolder = holder;
+        }
+        return plan;
+    }
+
+    entt::entity EditorScene::csgSlotHolderOf(uint64_t uuid) const {
+        if (uuid == 0) return entt::null;
+
+        const auto operators = world.view<const core::VoxelOperatorComponent, const core::UUIDComponent>();
+        for (const entt::entity entity : operators) {
+            const auto& op = operators.get<const core::VoxelOperatorComponent>(entity);
+            if (op.operandA == uuid || op.operandB == uuid) return entity;
+        }
+
+        const auto layers = world.view<const core::ProceduralLayerComponent, const core::UUIDComponent>();
+        for (const entt::entity entity : layers) {
+            if (layers.get<const core::ProceduralLayerComponent>(entity).content == uuid) return entity;
+        }
+        return entt::null;
+    }
+
+    void EditorScene::destroyEntityTree(entt::entity root) {
+        const CsgDeletion plan = planCsgDeletion(root);
+        if (plan.entities.empty()) return;
+
+        // The slot first, so the tree never observes a holder naming an entity
+        // that has already gone. Inert either way -- a dangling slot compiles as
+        // an empty one -- but the order costs nothing and removes the question.
+        if (plan.slotHolder != entt::null) {
+            clearCsgSlotsNaming(plan.slotHolder, plan.entities);
+        }
+
+        for (const entt::entity entity : plan.entities) destroyEntity(entity);
+    }
+
+    void EditorScene::clearCsgSlotsNaming(entt::entity holder,
+                                          const std::vector<entt::entity>& removed) {
+        if (!world.valid(holder)) return;
+
+        const auto names = [&](uint64_t slot) {
+            if (slot == 0) return false;
+            for (const entt::entity entity : removed) {
+                if (uuidOf(entity) == slot) return true;
+            }
+            return false;
+        };
+
+        if (auto* op = world.try_get<core::VoxelOperatorComponent>(holder)) {
+            if (names(op->operandA)) op->operandA = 0;
+            if (names(op->operandB)) op->operandB = 0;
+        }
+        if (auto* layer = world.try_get<core::ProceduralLayerComponent>(holder)) {
+            if (names(layer->content)) layer->content = 0;
+        }
         dirty = true;
     }
 

@@ -330,6 +330,11 @@ add_test(NAME MeshBlockAllocator COMMAND CudaAlgoTests --gtest_filter=MeshBlockA
 # Needs CUDA and a D3D12 device: the asynchronous bake pipeline end to end --
 # dependency halo, coalescing, and the deferred-free protocol.
 add_test(NAME VoxelBake COMMAND CudaAlgoTests --gtest_filter=VoxelBakePipeline*)
+# Needs CUDA and D3D12: the same pipeline against a pool that CANNOT hold the
+# world -- 24 arena slots for 64 chunks, the rest compressed. The seam between
+# the bake path and the arena, which is where a compressed positive neighbour
+# would silently close the surface off along a chunk face.
+add_test(NAME VoxelBakePaged COMMAND CudaAlgoTests --gtest_filter=VoxelBakePagedTest*)
 # Needs CUDA. Not a pass/fail on the engine so much as the measurement the mesh
 # cache's size-class table is derived from; it prints the distribution and fails
 # only if the table can no longer serve it.

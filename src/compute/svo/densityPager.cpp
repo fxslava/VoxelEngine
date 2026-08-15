@@ -77,6 +77,22 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
 
     CUDA_CHECK(cuMemAlloc(&m_dPageIndex, sizeof(uint32_t)));
 
+    // Pinned, because a device-to-host copy into pageable memory is staged
+    // through a driver bounce buffer and is not really asynchronous -- which
+    // would put back exactly the stall the two-hop readback removes.
+    //
+    // The payload buffer is sized for the codec's worst case: a chunk that does
+    // not compress at all still fits in one container, and a bitstream larger
+    // than this is a bug rather than a big chunk. Sizing it to the OBSERVED size
+    // instead would mean reallocating pinned memory mid-tick, which is a
+    // synchronising driver call in disguise.
+    m_pinnedPayloadCapacity = sizeof(VoxelBitstreamHeader) + sizeof(VoxelChunkTOCEntry)
+                            + (size_t)SVO_PAGE_VOXELS * sizeof(uint16_t);
+    CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_pinnedHeader), sizeof(VoxelBitstreamHeader)));
+    CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_pinnedCounters), 3 * sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_pinnedPayload), m_pinnedPayloadCapacity));
+    CUDA_CHECK(cuEventCreate(&m_encode.event, CU_EVENT_DISABLE_TIMING));
+
     LOG_INFO("[DensityPager] Ready: {} arena slots ({:.1f} MiB of density), "
              "debounce {} ticks, {} encode(s)/tick.",
              m_arena.config().slotCount,
@@ -87,6 +103,14 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
 }
 
 void DensityPager::destroy() {
+    if (m_encode.event) { cuEventDestroy(m_encode.event); m_encode.event = nullptr; }
+    m_encode = EncodeInFlight{};
+
+    if (m_pinnedHeader)   { cuMemFreeHost(m_pinnedHeader);   m_pinnedHeader = nullptr; }
+    if (m_pinnedCounters) { cuMemFreeHost(m_pinnedCounters); m_pinnedCounters = nullptr; }
+    if (m_pinnedPayload)  { cuMemFreeHost(m_pinnedPayload);  m_pinnedPayload = nullptr; }
+    m_pinnedPayloadCapacity = 0;
+
     if (m_dPageIndex) { cuMemFree(m_dPageIndex); m_dPageIndex = 0; }
     if (m_dBitstream) { cuMemFree(m_dBitstream); m_dBitstream = 0; }
     m_bitstreamCapacity = 0;
@@ -201,7 +225,9 @@ void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz) {
 
 // ── Encoding ────────────────────────────────────────────────────────────────
 
-bool DensityPager::encodeChunk(uint32_t macroIdx, CUstream stream) {
+bool DensityPager::beginEncodeAsync(uint32_t macroIdx, CUstream stream) {
+    if (m_encode.stage != EncodeStage::Idle) return false;   // one at a time (R4)
+
     const uint32_t slot = m_arena.slotOf(macroIdx);
     if (slot == kInvalidSlot) return false;
 
@@ -211,64 +237,129 @@ bool DensityPager::encodeChunk(uint32_t macroIdx, CUstream stream) {
     const uint32_t pageIndex = m_slotPages[slot];
     const CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)pageIndex * SVO_PAGE_VOXELS;
 
-    bool ok = m_encoder.encodeVolumetric(page0, 1, stream);
-    if (ok) {
+    if (!m_encoder.encodeVolumetric(page0, 1, stream)) {
+        m_arena.endEncode(macroIdx, generation, false);
+        ++m_stats.encodeFailures;
+        return false;
+    }
+
+    // Hop one, queued behind the encode on the same stream: the header sizes the
+    // payload, and the counters say whether the payload is worth having.
+    m_encoder.issueHeaderReadbackAsync(m_pinnedHeader, stream);
+    m_encoder.issueOverflowReadbackAsync(&m_pinnedCounters[0], &m_pinnedCounters[1],
+                                         &m_pinnedCounters[2], 1, stream);
+    CUDA_CHECK(cuEventRecord(m_encode.event, stream));
+
+    m_encode.stage      = EncodeStage::ReadingHeader;
+    m_encode.macroIdx   = macroIdx;
+    m_encode.generation = generation;
+    m_encode.stream     = stream;
+    return true;
+}
+
+void DensityPager::pollEncode() {
+    if (m_encode.stage == EncodeStage::Idle) return;
+
+    const CUresult ready = cuEventQuery(m_encode.event);
+    if (ready == CUDA_ERROR_NOT_READY) return;     // still running; cost so far: one query
+    if (ready != CUDA_SUCCESS) {
+        LOG_ERROR("[DensityPager] Encode event query failed for chunk {}; abandoning the encode.",
+                  m_encode.macroIdx);
+        finishEncode(false);
+        return;
+    }
+
+    if (m_encode.stage == EncodeStage::ReadingHeader) {
         // Overflow means the encode was LOSSY, and a lossy save is worse than no
-        // save: it would be stored, look successful, and quietly differ from what
-        // the user made. Refuse it and leave the chunk dirty.
-        if (m_encoder.getSeedOverflowCount(1) != 0 ||
-            m_encoder.getPayloadOverflowCount(1) != 0 ||
-            m_encoder.getVolumeOverflowCount(1) != 0) {
-            LOG_ERROR("[DensityPager] Chunk {} overflowed the encoder's scratch; refusing to "
-                      "store a lossy bitstream.", macroIdx);
-            ok = false;
+        // save: it would be stored, look successful, and quietly differ from
+        // what the user made.
+        if (m_pinnedCounters[0] || m_pinnedCounters[1] || m_pinnedCounters[2]) {
+            LOG_ERROR("[DensityPager] Chunk {} overflowed the encoder's scratch "
+                      "(seed {}, payload {}, volume {}); refusing to store a lossy bitstream.",
+                      m_encode.macroIdx, m_pinnedCounters[0], m_pinnedCounters[1],
+                      m_pinnedCounters[2]);
+            finishEncode(false);
+            return;
         }
+
+        const uint32_t bytes = m_pinnedHeader->totalSizeBytes;
+        if (bytes == 0 || bytes > m_pinnedPayloadCapacity) {
+            LOG_ERROR("[DensityPager] Chunk {} reported {} bytes, which is 0 or past the "
+                      "{}-byte staging buffer.", m_encode.macroIdx, bytes, m_pinnedPayloadCapacity);
+            finishEncode(false);
+            return;
+        }
+
+        // Hop two.
+        m_encode.payloadBytes = bytes;
+        m_encoder.issueBitstreamReadbackAsync(m_pinnedPayload, bytes, m_encode.stream);
+        CUDA_CHECK(cuEventRecord(m_encode.event, m_encode.stream));
+        m_encode.stage = EncodeStage::ReadingPayload;
+        return;
     }
 
-    if (ok) {
-        const uint32_t bytes = m_encoder.getCompressedSizeBytes();
-        if (bytes == 0) {
-            ok = false;
-        } else {
-            m_encodeScratch.resize(bytes);
-            m_encoder.copyBitstreamToHost(m_encodeScratch.data(), bytes);
-            m_store->put(macroIdx, m_encodeScratch.data(), bytes);
-        }
-    }
+    // ReadingPayload, and the event says the bytes have landed.
+    m_store->put(m_encode.macroIdx, m_pinnedPayload, m_encode.payloadBytes);
+    finishEncode(true);
+}
 
-    // Reported whatever happened. On failure the arena leaves the chunk dirty,
-    // which keeps it un-evictable -- a failed encode costs a retry, and
-    // pretending it worked costs the data.
-    m_arena.endEncode(macroIdx, generation, ok);
+void DensityPager::finishEncode(bool ok) {
+    if (m_encode.stage == EncodeStage::Idle) return;
 
-    if (ok) { ++m_stats.encodes; }
-    else    { ++m_stats.encodeFailures; }
+    // The arena compares the generation the encode CAPTURED against the chunk's
+    // current one, so an edit that landed while this was in flight leaves the
+    // chunk dirty -- which is the case that would otherwise lose a brush stroke.
+    m_arena.endEncode(m_encode.macroIdx, m_encode.generation, ok);
+
+    if (ok) ++m_stats.encodes;
+    else    ++m_stats.encodeFailures;
     m_stats.storedBytes = m_store->totalBytes();
-    return ok;
+
+    m_encode.stage        = EncodeStage::Idle;
+    m_encode.macroIdx     = UINT32_MAX;
+    m_encode.payloadBytes = 0;
+    m_encode.stream       = nullptr;
 }
 
 void DensityPager::update(CUstream stream, bool underPressure) {
     if (!m_cuda) return;
 
+    // Poll first: finishing the encode in flight is what frees a slot for the
+    // work this tick is about to ask for.
+    pollEncode();
+
     m_arena.tick();
+
+    if (m_encode.stage != EncodeStage::Idle) return;   // one encode at a time (R4)
+
     m_arena.collectEncodeCandidates(underPressure, m_encodeCandidates);
-    for (const uint32_t macroIdx : m_encodeCandidates) {
-        encodeChunk(macroIdx, stream);
+    if (!m_encodeCandidates.empty()) {
+        beginEncodeAsync(m_encodeCandidates.front(), stream);
     }
 }
 
 void DensityPager::flushAllDirty(CUstream stream) {
     if (!m_cuda) return;
 
-    // ONE pass, deliberately. The tempting shape here is "loop until nothing is
-    // dirty", and it is wrong twice over: a chunk that cannot be encoded stays
-    // dirty forever and spins the loop, and there is no concurrent writer that
-    // could dirty a chunk behind this pass -- the whole layer is driven from one
-    // tick. So a single sweep encodes everything that can be encoded, and
-    // anything left dirty is reported rather than retried into a hang.
+    // THE ONE PLACE THAT IS ALLOWED TO BLOCK, and it is not on a tick: this is a
+    // save or a teardown. Quitting with density still only in the arena loses it
+    // outright, so here correctness beats latency and the encodes are driven to
+    // completion with a stream synchronise between the hops.
     //
-    // ignores maxEncodesPerTick: this is a save or a teardown, not a frame, and
-    // the budget exists to bound frame time.
+    // ONE PASS over the resident set, deliberately. "Loop until nothing is
+    // dirty" is wrong twice: a chunk that cannot be encoded stays dirty forever
+    // and spins, and there is no concurrent writer that could dirty a chunk
+    // behind this pass -- the whole layer is driven from one tick.
+    //
+    // Also ignores maxEncodesPerTick, which exists to bound FRAME time.
+
+    // Whatever was mid-flight finishes first; its slot and the encoder are
+    // needed below.
+    while (m_encode.stage != EncodeStage::Idle) {
+        cuStreamSynchronize(m_encode.stream ? m_encode.stream : stream);
+        pollEncode();
+    }
+
     std::vector<uint32_t> resident;
     m_arena.collectResident(resident);
 
@@ -276,7 +367,16 @@ void DensityPager::flushAllDirty(CUstream stream) {
     for (const uint32_t macroIdx : resident) {
         if (!m_arena.isDirty(macroIdx)) continue;
         if (m_arena.pinCount(macroIdx) > 0) { ++skippedPinned; continue; }
-        if (!encodeChunk(macroIdx, stream)) ++failed;   // encodeChunk already reported it
+
+        if (!beginEncodeAsync(macroIdx, stream)) { ++failed; continue; }
+
+        // Drive this one to completion before starting the next: the encoder is
+        // not reentrant, so they cannot overlap anyway.
+        while (m_encode.stage != EncodeStage::Idle) {
+            cuStreamSynchronize(stream);
+            pollEncode();
+        }
+        if (m_arena.isDirty(macroIdx)) ++failed;
     }
 
     if (failed || skippedPinned) {

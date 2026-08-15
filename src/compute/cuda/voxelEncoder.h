@@ -216,8 +216,48 @@ public:
      */
     uint32_t getPayloadOverflowCount(uint32_t chunkCount);
 
+    /// @name Blocking readbacks
+    ///
+    /// Each of these drains the active stream. Fine for tests, benchmarks and
+    /// teardown; NOT fine on a tick, which is what the Async pair below exists
+    /// for. design.md 2.4 lists the sync here as a thing to remove from the
+    /// interactive path.
+    /// @{
     uint32_t getCompressedSizeBytes();
     void copyBitstreamToHost(void* h_destArray, uint32_t bufferSizeBytes);
+    /// @}
+
+    /// @name Pipelined readbacks -- never synchronise
+    ///
+    /// The encode's results reach the host in two hops, because the SIZE of the
+    /// payload is itself a device-side result: hop one brings back the header
+    /// (and the overflow counters, which decide whether the payload is worth
+    /// having at all), hop two brings back that many bytes.
+    ///
+    /// Neither call waits. The caller records a CUevent on the same stream and
+    /// reads the destinations only once cuEventQuery reports it fired -- the
+    /// same discipline VoxelBakePipeline uses between its estimate and its mesh,
+    /// and the reason the editor thread never blocks on the device.
+    ///
+    /// DESTINATIONS SHOULD BE PINNED. A device-to-host copy into pageable memory
+    /// is staged through a driver bounce buffer and is not truly asynchronous,
+    /// so a pageable destination quietly reintroduces the stall this exists to
+    /// remove.
+    /// @{
+
+    /// Hop one: the 16-byte stream header, whose totalSizeBytes sizes hop two.
+    void issueHeaderReadbackAsync(VoxelBitstreamHeader* h_header, CUstream stream);
+
+    /// Hop one, continued: the per-chunk overflow counters. Any non-zero entry
+    /// means the encode was LOSSY and its bitstream must not be trusted.
+    /// Each destination takes @p chunkCount entries; null skips that counter.
+    void issueOverflowReadbackAsync(uint32_t* h_seeds, uint32_t* h_payloads,
+                                    uint32_t* h_volumes, uint32_t chunkCount,
+                                    CUstream stream);
+
+    /// Hop two: @p bytes of finished container, as reported by hop one.
+    void issueBitstreamReadbackAsync(void* h_destArray, uint32_t bytes, CUstream stream);
+    /// @}
 
     CUdeviceptr getBitstreamBufferPtr() const { return d_bitstreamBuffer; }
     CUdeviceptr getSeedBufferPtr() const { return d_inSeeds; }

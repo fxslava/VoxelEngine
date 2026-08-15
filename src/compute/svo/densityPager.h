@@ -182,20 +182,22 @@ namespace compute::svo {
         void markWritten(int32_t cx, int32_t cy, int32_t cz);
 
         /**
-         * @brief One tick: advance the debounce and run at most
-         *        `maxEncodesPerTick` encodes.
+         * @brief One tick: poll the encode in flight, advance the debounce, and
+         *        start a new encode if one is due.
+         *
+         * NEVER BLOCKS ON THE DEVICE. No cuStreamSynchronize anywhere in this
+         * path -- completion is detected with cuEventQuery, exactly as
+         * VoxelBakePipeline detects its own stages. That is the whole point of
+         * the two-hop readback described on encodeInFlight() below.
          *
          * @param underPressure skip the debounce -- pass true when an acquire
          *        has just been refused.
-         *
-         * SYNCHRONOUS IN ONE PLACE, and it is not hidden: reading the encoded
-         * size back to the host is a device-to-host copy the encoder performs
-         * with a stream synchronise. Until VoxelEncoder grows a pipelined size
-         * readback (design.md 2.4 lists it), an encode costs one drain of
-         * @p stream. This is why encodes are budgeted per tick rather than run
-         * to exhaustion.
          */
         void update(CUstream stream, bool underPressure = false);
+
+        /// True while an encode is mid-flight. At most one ever is: VoxelEncoder
+        /// has a single bitstream buffer and a single scratch set (design.md R4).
+        bool encodeInFlight() const { return m_encode.stage != EncodeStage::Idle; }
 
         /// Encodes every dirty resident chunk, ignoring the debounce. For a save
         /// or a teardown -- with the bitstream as the save format, quitting
@@ -221,10 +223,43 @@ namespace compute::svo {
         }
         void macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int32_t& cz) const;
 
-        /// Encodes one resident chunk into the store. Returns false on any
-        /// failure, in which case the arena is told the encode failed and the
-        /// chunk stays dirty -- and therefore stays un-evictable.
-        bool encodeChunk(uint32_t macroIdx, CUstream stream);
+        /**
+         * @brief Where the single in-flight encode has got to.
+         *
+         * The payload's SIZE is itself a device-side result, so the readback
+         * cannot be one hop: the header has to land before anybody knows how
+         * many bytes to ask for. Hence three states rather than two.
+         *
+         *   Idle    -> ReadingHeader : kernels + header/counter copies issued
+         *   ReadingHeader -> ReadingPayload : size known, payload copy issued
+         *   ReadingPayload -> Idle   : bytes in the store, arena told
+         *
+         * Each arrow is taken only when a cuEventQuery on the previous hop
+         * reports success, so an encode costs two extra ticks of latency and
+         * zero microseconds of CPU stall. Encodes are background work; latency
+         * is free here and a stall is not.
+         */
+        enum class EncodeStage : uint8_t { Idle = 0, ReadingHeader, ReadingPayload };
+
+        struct EncodeInFlight {
+            EncodeStage stage = EncodeStage::Idle;
+            uint32_t macroIdx = UINT32_MAX;
+            uint64_t generation = 0;
+            uint32_t payloadBytes = 0;
+            CUevent  event = nullptr;
+            CUstream stream = nullptr;
+        };
+
+        /// Starts an encode if none is in flight. Returns false if the chunk is
+        /// not encodable right now.
+        bool beginEncodeAsync(uint32_t macroIdx, CUstream stream);
+
+        /// Advances the in-flight encode by at most one hop. Non-blocking.
+        void pollEncode();
+
+        /// Ends the in-flight encode, telling the arena whether it worked. On
+        /// failure the chunk stays dirty and therefore stays un-evictable.
+        void finishEncode(bool ok);
 
         /// Decodes @p macroIdx's stored bitstream into @p pageIndex.
         bool decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
@@ -248,7 +283,16 @@ namespace compute::svo {
         CUdeviceptr m_dBitstream = 0;   ///< device copy of the container to decode
         size_t      m_bitstreamCapacity = 0;
 
-        std::vector<uint8_t> m_encodeScratch;
+        EncodeInFlight m_encode;
+
+        /// PINNED. A device-to-host copy into pageable memory is staged through
+        /// a driver bounce buffer and is not truly asynchronous, which would
+        /// quietly put back the stall the two-hop readback exists to remove.
+        VoxelBitstreamHeader* m_pinnedHeader = nullptr;
+        uint32_t* m_pinnedCounters = nullptr;   ///< [0]=seed [1]=payload [2]=volume
+        uint8_t*  m_pinnedPayload  = nullptr;
+        size_t    m_pinnedPayloadCapacity = 0;
+
         std::vector<uint32_t> m_encodeCandidates;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;

@@ -1,9 +1,9 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-15, end of shift 4
-**Branch:** `develop` · **Last commit:** `8ac1e45` (shift 3)
-**Build:** clean, zero `/W4` warnings · **Tests:** 23/23 ctest entries pass
-**Uncommitted:** yes — shift 4's work is in the working tree, see §3b
+**Last updated:** 2026-08-15, end of shift 5
+**Branch:** `develop` · **Last commit:** `99dc11f` (shift 4)
+**Build:** clean, zero `/W4` warnings · **Tests:** 24/24 ctest entries pass
+**Uncommitted:** yes — shift 5's work is in the working tree, see §3c
 
 ---
 
@@ -241,29 +241,113 @@ feat(voxel): page density in and out through the arena
 
 ---
 
-## 4. Where shift 5 picks up
+## 3c. Completed in shift 5 (IN THE WORKING TREE, NOT COMMITTED)
 
-The mechanism is built and proven; what is left is **turning it on safely**. In order:
+**Both of shift 4's blockers are resolved.** Phase 1's remaining work is now the Cubes
+representation and the switch-on, nothing else.
 
-1. **A bake-pipeline test with a pager attached.** The one real coverage gap (§3b). Needs a
-   fixture whose pool is arena-sized and whose density comes from bitstreams rather than
-   `allocPage()` per chunk. Do this first — everything below changes behaviour, and this is
-   what will catch it.
-2. **Pipelined encode-size readback** so `DensityPager::update()` stops draining the stream
-   (design §2.4). Until this lands, enabling the pager trades 1.14 GiB of VRAM for a CPU
-   stall on every encode, which is not a trade worth shipping.
+### The paged bake fixture — the coverage gap is closed
+
+`VoxelBakePagedTest` in `test_mesh_cache.cpp`: the *same* pipeline, against a pool that
+**cannot hold the world** — **24 arena slots for 64 chunks**, the other 40 living only as
+bitstreams and marked `SVO_PAGE_COMPRESSED`.
+
+Four tests, and the headline one asserts that a bake driven entirely off compressed density
+produces **the same vertex count the mesher produces for that chunk**. That is the claim
+the whole arena rests on. The others cover: every chunk is authored despite the pool being
+3× too small; a job the arena refuses is *deferred, never dropped*; and the idle pipeline
+holds **no pins** — a leaked pin is a slot the arena can never reuse, and the symptom is
+bakes that stop happening some minutes later.
+
+`maxChunksPerJob = 2` because a *k*-chunk job reads up to *8k* chunks. **LOD0 only**,
+deliberately: nothing regenerates the mips of a decoded page yet, so baking LOD1/LOD2 here
+would assert against pools the fixture knowingly leaves stale — testing the gap rather than
+the pipeline.
+
+### The encode no longer blocks the caller
+
+`VoxelEncoder` gained three **pipelined readbacks** that never synchronise, and
+`DensityPager` drives them as an event-polled state machine:
+
+```
+Idle -> ReadingHeader  : kernels + header/counter copies issued, event recorded
+     -> ReadingPayload : size now known, payload copy issued
+     -> Idle           : bytes in the store, arena told
+```
+
+The payload's **size is itself a device-side result**, which is why the readback cannot be
+one hop — the header has to land before anyone knows how many bytes to ask for. Each arrow
+is taken only on a successful `cuEventQuery`, so an encode costs **two extra ticks of
+latency and zero CPU stall**. Encodes are background work; latency is free there and a
+stall is not.
+
+Destinations are **pinned** (`cuMemAllocHost`) — a device-to-host copy into pageable memory
+is staged through a driver bounce buffer and is not truly async, which would quietly put
+back the stall this removes.
+
+**Asserted from the side**, because "did it complete" and "did it complete without waiting"
+are different claims and only the second is hard: `UpdateStartsAnEncodeWithoutWaitingForIt`
+checks the encode is **still in flight when `update()` returns**. The failure this guards
+against is invisible — a `cuStreamSynchronize` there yields correct results, correct stats,
+and a frame-time regression no test fails on. `OnlyOneEncodeIsEverInFlight` pins §R4.
+
+`flushAllDirty()` **is** still allowed to block, and now says so explicitly: it is a save or
+a teardown, not a tick, and quitting with density only in the arena loses it outright.
+
+### Files touched this shift
+
+```
+src/compute/cuda/voxelEncoder.{h,cpp}    3 pipelined readbacks; blocking ones kept for tests
+src/compute/svo/densityPager.{h,cpp}     event-polled encode state machine, pinned staging
+tests/suites/test_density_pager.cpp      pumpEncodes(); +2 tests (non-blocking, single-flight)
+tests/suites/test_mesh_cache.cpp         NEW VoxelBakePagedTest fixture + 4 tests
+CMakeLists.txt                           NEW ctest entry: VoxelBakePaged
+```
+
+**Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
+
+```
+feat(voxel): pipeline the encode readback and bake from compressed density
+```
+
+---
+
+## 4. Where shift 6 picks up
+
+Two items stand between here and the 1.14 GiB, and the first is the large one:
+
+1. **Cached Cubes representation (design §R2).** `render.cu`'s `find_active_chunks` already
+   excludes `COMPRESSED` from the active list — correct, but it means Cubes mode draws
+   *nothing* for a compressed chunk. The fix is not a patch to the Cubes path: §R2's
+   resolution is to stop treating Cubes as a second pipeline and make it **a fourth thing
+   the bake produces**, alongside the three mesh LODs — extract the chunk's `ShellInstance`
+   list while its density page is resident, cache it in its own pool, and let the draw read
+   that instead of the pool. A `ShellInstance` is 8 bytes against a 60-byte vertex, so it is
+   cheap to cache for every loaded chunk, and the per-frame
+   `find_active_chunks → mark → scan → pack` graph disappears with it.
+   **This is what gates switching the pager on by default.** Budget a shift for it.
+2. **Then enable and shrink.** `SvoManager` initialised with `slotCount` pages instead of
+   `maxPages`, pager attached by default. Everything before this is mechanism; **this is the
+   payoff, and none of it has been collected yet.**
+
+### Also still outstanding from earlier shifts
+
 3. **Route `RockModifierSystem`'s writes through the pager**: `makeResident()` → `pin()` →
    stamp → `markWritten()` → `unpin()`. This is where §3.4's hot-chunk pinning pays off, and
    it is what makes a gizmo drag cost one encode instead of 120. **`markWritten()` is not
    optional** — a density write the arena does not know about is dropped on eviction.
-4. **Cached Cubes representation (design §R2).** `render.cu`'s `find_active_chunks` already
-   excludes `COMPRESSED` from the active list — correct, but it means Cubes mode draws
-   nothing for a compressed chunk until its `ShellInstance` list is cached like a LOD.
-   **This gates switching the pager on by default.**
-5. **Shrink the pool.** Once 1–4 hold, `SvoManager` is initialised with `slotCount` pages
-   instead of `maxPages` and the 1.14 GiB is actually returned. Everything before this is
-   mechanism; this is the payoff.
-6. **Then** the packet-granularity encode below.
+4. **Then** the packet-granularity encode described under the gaps below.
+
+### Phases 2–6 — not started, and one decision already made
+
+Nothing on the roadmap past Phase 1 has been touched. One design answer is already given
+and should be honoured rather than re-litigated:
+
+> **Phase 6 (live per-LOD budgets): resize by re-allocating.** The developer confirmed that
+> changing a cache budget on the fly should allocate a new VRAM pool, destroy the old one,
+> and let the streamer re-populate naturally. **No data migration between pools.** For a
+> transient cache that is the safest and most robust option, and it avoids an online
+> compactor's worth of complexity for a control the user touches rarely.
 
 ### Known gaps deliberately left
 

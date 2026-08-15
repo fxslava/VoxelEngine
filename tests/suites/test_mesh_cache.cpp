@@ -489,3 +489,304 @@ TEST_F(VoxelBakePipelineTest, RepublishingHoldsTheOldBlockUntilTheFencePasses) {
     EXPECT_EQ(cache.allocatorStats().liveBlocks, liveBefore)
         << "re-baking a chunk changed the number of live blocks";
 }
+
+// ===========================================================================
+// THE BAKE PIPELINE WITH DENSITY PAGED THROUGH THE ARENA
+//
+// Everything above runs with the whole world resident, which is the world the
+// pipeline was written for. This fixture runs the same pipeline against a pool
+// that CANNOT hold the world: 24 arena slots for 64 chunks, with the other 40
+// living only as compressed bitstreams and marked SVO_PAGE_COMPRESSED.
+//
+// This is the coverage gap shift 4 left open, and it is the interesting one,
+// because the two halves are individually well tested and the failure mode is in
+// the seam: a job that meshes a chunk whose positive neighbour is compressed
+// reads air across that face and closes the surface off, which looks exactly
+// like a mesher precision bug.
+//
+// LOD0 ONLY, deliberately. The decoder reconstructs 32^3 and nothing regenerates
+// the mips of a decoded page yet (a known gap -- the mip kernel lives in
+// RockModifierSystem). Baking LOD1/LOD2 here would assert against pools this
+// fixture knowingly leaves stale, which would be testing the gap rather than the
+// pipeline.
+// ===========================================================================
+
+class VoxelBakePagedTest : public test_gpu::HeadlessGraphicsTest {
+protected:
+    CudaManager* cuda = nullptr;
+    compute::svo::SvoManager svo;
+    compute::render::VoxelMeshCache cache;
+    compute::svo::VoxelBakePipeline pipeline;
+    compute::svo::DensityPager pager;
+
+    /// Smaller than the 64-chunk world on purpose: without eviction this would
+    /// silently degrade into the fully-resident fixture above and prove nothing.
+    static constexpr uint32_t kArenaSlots = 24;
+
+    /// A job of k chunks reads up to 8k chunks (itself plus positive
+    /// neighbours), so 2 * 8 = 16 fits inside the arena with room to spare.
+    static constexpr uint32_t kChunksPerJob = 2;
+
+    void SetUp() override {
+        test_gpu::HeadlessGraphicsTest::SetUp();
+        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+
+        cuda = new CudaManager();
+        if (!cuda->initialize()) {
+            delete cuda;
+            cuda = nullptr;
+            GTEST_SKIP() << "SKIPPED: no usable CUDA device.";
+        }
+
+        compute::svo::SvoWorldConfig config{};
+        config.worldMin = { 0.0f, 0.0f, 0.0f };
+        config.worldMax = { (float)(kGrid * kDim), (float)(kGrid * kDim), (float)(kGrid * kDim) };
+        config.gridX = config.gridY = config.gridZ = kGrid;
+
+        // THE POOL IS THE ARENA. This is the whole point: 24 pages, not one per
+        // chunk. Every page is reserved by the pager below, so allocPage() has
+        // nothing left to give and the page table is driven entirely by paging.
+        ASSERT_TRUE(svo.initialize(cuda, kArenaSlots, config));
+
+        compute::svo::DensityArenaConfig arenaConfig;
+        arenaConfig.slotCount = kArenaSlots;
+        arenaConfig.encodeDebounceTicks = 0;   // no gesture to wait out in a test
+        arenaConfig.maxEncodesPerTick = 8;
+        ASSERT_TRUE(pager.initialize(cuda, &svo, arenaConfig));
+
+        ASSERT_NO_FATAL_FAILURE(authorWorldAsBitstreams());
+
+        if (!cache.initialize(cuda, &targets, 1 << 20)) {
+            GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
+        }
+
+        compute::svo::VoxelBakeConfig bakeConfig;
+        bakeConfig.maxChunksPerJob = kChunksPerJob;
+        bakeConfig.maxJobsInFlight = 2;
+        bakeConfig.lodMask = 0x1;              // see the fixture note
+        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
+        pipeline.setDensityPager(&pager);
+    }
+
+    /// Writes the same sphere the resident fixture uses, but through the pager,
+    /// so every chunk ends the setup as a bitstream rather than as a page.
+    void authorWorldAsBitstreams() {
+        CUstream stream = cuda->getMainStream();
+        std::vector<uint8_t> page((size_t)kDim * kDim * kDim);
+
+        for (uint32_t cy = 0; cy < kGrid; ++cy) {
+            for (uint32_t cz = 0; cz < kGrid; ++cz) {
+                for (uint32_t cx = 0; cx < kGrid; ++cx) {
+                    for (uint32_t ly = 0; ly < kDim; ++ly)
+                        for (uint32_t lz = 0; lz < kDim; ++lz)
+                            for (uint32_t lx = 0; lx < kDim; ++lx)
+                                page[mc_test_scene::voxelIndex(lx, ly, lz)] =
+                                    densityAt(cx * kDim + lx, cy * kDim + ly, cz * kDim + lz);
+
+                    uint32_t pageIndex = UINT32_MAX;
+                    compute::svo::ResidencyStatus st =
+                        pager.makeResident((int32_t)cx, (int32_t)cy, (int32_t)cz, pageIndex, stream);
+
+                    // 24 slots and 64 chunks, so the arena fills during authoring.
+                    // Draining the encodes is what makes room -- exactly the
+                    // pressure path the editor will take.
+                    if (st == compute::svo::ResidencyStatus::ArenaFull) {
+                        pager.flushAllDirty(stream);
+                        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+                        st = pager.makeResident((int32_t)cx, (int32_t)cy, (int32_t)cz, pageIndex, stream);
+                    }
+                    ASSERT_NE(st, compute::svo::ResidencyStatus::ArenaFull)
+                        << "arena could not be drained at chunk " << cx << "," << cy << "," << cz;
+                    ASSERT_NE(pageIndex, UINT32_MAX);
+
+                    const CUdeviceptr dst = svo.getVoxelPool(0) +
+                        (size_t)pageIndex * compute::svo::getLodPageBytes(0);
+                    ASSERT_EQ(cuMemcpyHtoDAsync(dst, page.data(), page.size(), stream), CUDA_SUCCESS);
+                    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+                    pager.markWritten((int32_t)cx, (int32_t)cy, (int32_t)cz);
+                }
+            }
+        }
+
+        // Everything that is still only in the arena gets a bitstream.
+        pager.flushAllDirty(stream);
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+        svo.flushTableToGPU(stream);
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    }
+
+    void TearDown() override {
+        if (cuda) {
+            pipeline.destroy();
+            cache.destroy();
+            pager.destroy();
+            svo.destroy();
+            cuda->destroy();
+            delete cuda;
+            cuda = nullptr;
+        }
+        test_gpu::HeadlessGraphicsTest::TearDown();
+    }
+
+    uint32_t pumpUntilIdle(uint32_t timeoutMs = 15000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        uint64_t frame = 1;
+        uint32_t ticks = 0;
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            pipeline.update(frame, frame - 1);
+            ++frame;
+            ++ticks;
+            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) return ticks;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        return 0;
+    }
+
+    uint32_t pageTableEntry(uint32_t cx, uint32_t cy, uint32_t cz) const {
+        return svo.getHostPageTable()[cy * kGrid * kGrid + cz * kGrid + cx];
+    }
+};
+
+// The setup itself is the first assertion: a world that does not fit in the pool
+// is nevertheless fully authored, with most of it compressed.
+TEST_F(VoxelBakePagedTest, AWorldLargerThanThePoolIsFullyAuthored) {
+    EXPECT_EQ(pager.store()->has(0), true);
+
+    uint32_t compressed = 0, resident = 0;
+    for (uint32_t cy = 0; cy < kGrid; ++cy)
+        for (uint32_t cz = 0; cz < kGrid; ++cz)
+            for (uint32_t cx = 0; cx < kGrid; ++cx) {
+                const uint32_t entry = pageTableEntry(cx, cy, cz);
+                if (entry == compute::svo::SVO_PAGE_COMPRESSED) ++compressed;
+                else if (compute::svo::svoPageIsResident(entry)) ++resident;
+            }
+
+    EXPECT_GT(compressed, 0u) << "nothing was evicted, so this fixture is not paging at all";
+    EXPECT_LE(resident, kArenaSlots) << "more pages are live than the arena owns";
+    EXPECT_EQ(compressed + resident, kGrid * kGrid * kGrid)
+        << "every chunk must be either resident or compressed -- never EMPTY, which "
+           "would mean its density was dropped rather than paged out";
+
+    EXPECT_GT(pager.stats().evictions, 0u);
+    EXPECT_GT(pager.stats().encodes, 0u);
+}
+
+// THE HEADLINE. A bake driven entirely off compressed density produces the same
+// geometry the mesher produces for the same chunk -- which is the claim the whole
+// arena rests on.
+TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u) << "the paged pipeline never drained";
+
+    ASSERT_GT(cache.residentChunks(), 0u) << "no geometry was produced at all";
+
+    // Paging really happened, rather than the arena quietly holding everything.
+    EXPECT_GT(pager.stats().decodes, 0u)
+        << "nothing was decoded, so this bake did not exercise the paged path";
+
+    compute::svo::MeshBuilder reference;
+    ASSERT_TRUE(reference.initialize(cuda, 32768));
+
+    uint32_t checked = 0;
+    for (uint32_t cy = 0; cy < kGrid && checked < 3; ++cy) {
+        for (uint32_t cz = 0; cz < kGrid && checked < 3; ++cz) {
+            for (uint32_t cx = 0; cx < kGrid && checked < 3; ++cx) {
+                const uint32_t macroIdx = cy * kGrid * kGrid + cz * kGrid + cx;
+                const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+                if (!record || !record->lod[0].valid() || record->lod[0].vertexCount == 0) continue;
+
+                // The reference pass reads the pool directly, so the chunk and
+                // its positive neighbours have to be resident for it -- the same
+                // precondition the bake has, asked for the same way.
+                for (int32_t dz = 0; dz <= 1; ++dz)
+                    for (int32_t dy = 0; dy <= 1; ++dy)
+                        for (int32_t dx = 0; dx <= 1; ++dx) {
+                            const int32_t nx = (int32_t)cx + dx, ny = (int32_t)cy + dy, nz = (int32_t)cz + dz;
+                            if (nx >= (int32_t)kGrid || ny >= (int32_t)kGrid || nz >= (int32_t)kGrid) continue;
+                            uint32_t p = 0;
+                            pager.makeResident(nx, ny, nz, p, cuda->getMainStream());
+                            pager.pin(nx, ny, nz);
+                        }
+                svo.flushTableToGPU(cuda->getMainStream());
+                ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+                CUdeviceptr dRequest = 0, dArgs = 0, dCells = 0;
+                ASSERT_EQ(cuMemAlloc(&dRequest, sizeof(compute::svo::McChunkRequest)), CUDA_SUCCESS);
+                ASSERT_EQ(cuMemAlloc(&dArgs, 4 * sizeof(uint32_t)), CUDA_SUCCESS);
+                ASSERT_EQ(cuMemAlloc(&dCells, 32768 * sizeof(uint64_t)), CUDA_SUCCESS);
+
+                const compute::svo::McChunkRequest request{
+                    (uint16_t)cx, (uint16_t)cy, (uint16_t)cz, 0u };
+                ASSERT_EQ(cuMemcpyHtoD(dRequest, &request, sizeof(request)), CUDA_SUCCESS);
+                ASSERT_EQ(cuMemsetD32(dArgs, 0, 4), CUDA_SUCCESS);
+
+                CUstream stream = cuda->getAsyncStream();
+                cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
+                    1, 1, 1,  16, 16, 1,  stream,
+                    svo.getPageTable(), svo.getVoxelPool(0),
+                    kGrid, kGrid, kGrid, 32,
+                    dRequest, 0u, 1u,
+                    dArgs, dCells, 32768u);
+
+                uint32_t cellCount = 0;
+                ASSERT_EQ(cuMemcpyDtoHAsync(&cellCount, dArgs + sizeof(uint32_t), sizeof(uint32_t), stream), CUDA_SUCCESS);
+                ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+                const compute::svo::McGeometryEstimate estimate =
+                    reference.estimateGeometry(dCells, cellCount, &svo, 0, stream);
+
+                EXPECT_EQ(record->lod[0].vertexCount, estimate.requiredVertices)
+                    << "chunk " << cx << "," << cy << "," << cz
+                    << " baked from compressed density disagrees with the mesher. A count "
+                       "that is short usually means a positive neighbour was still "
+                       "compressed when the job ran.";
+
+                for (int32_t dz = 0; dz <= 1; ++dz)
+                    for (int32_t dy = 0; dy <= 1; ++dy)
+                        for (int32_t dx = 0; dx <= 1; ++dx) {
+                            const int32_t nx = (int32_t)cx + dx, ny = (int32_t)cy + dy, nz = (int32_t)cz + dz;
+                            if (nx >= (int32_t)kGrid || ny >= (int32_t)kGrid || nz >= (int32_t)kGrid) continue;
+                            pager.unpin(nx, ny, nz);
+                        }
+
+                cuMemFree(dRequest);
+                cuMemFree(dArgs);
+                cuMemFree(dCells);
+                ++checked;
+            }
+        }
+    }
+
+    reference.destroy();
+    EXPECT_GT(checked, 0u) << "no chunk had LOD0 geometry to verify";
+}
+
+// A job the arena cannot satisfy must be deferred, never dropped. The chunk goes
+// back in the dirty set and the next tick -- after encodes have drained -- picks
+// it up, which is what stops a full arena from silently losing bakes.
+TEST_F(VoxelBakePagedTest, EveryInvalidatedChunkIsEventuallyBakedDespitePressure) {
+    pipeline.invalidateAll();
+    const uint32_t ticks = pumpUntilIdle();
+    ASSERT_GT(ticks, 0u) << "the pipeline never drained -- a deferred job was probably lost";
+
+    EXPECT_EQ(pipeline.stats().dirtyChunks, 0u) << "chunks were left owed a bake";
+    EXPECT_EQ(pipeline.stats().jobsInFlight, 0u);
+
+    // The arena is far smaller than the working set, so pressure is guaranteed;
+    // this asserts the pipeline made progress through it rather than around it.
+    EXPECT_GT(pipeline.stats().chunksBaked, 0u);
+    EXPECT_GT(pager.stats().evictions, 0u) << "no pressure was exercised";
+}
+
+// Pins must not leak. Every job releases what it took on every exit path, so once
+// the pipeline is idle the arena must hold no pins at all -- a leaked one is a
+// slot the arena can never reuse, and the symptom is bakes that stop happening
+// some minutes later.
+TEST_F(VoxelBakePagedTest, TheIdlePipelineHoldsNoPins) {
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u)
+        << "the bake pipeline leaked pins; those slots are now unreclaimable";
+}

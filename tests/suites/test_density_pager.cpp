@@ -109,6 +109,25 @@ protected:
         pager.markWritten(cx, cy, cz);
     }
 
+    /// Drives update() until the pager has nothing left to encode.
+    ///
+    /// The encode is PIPELINED -- issue kernels, read the header back, then read
+    /// that many payload bytes back -- with each hop gated on a cuEventQuery so
+    /// the tick never blocks on the device. A single update() therefore only
+    /// STARTS an encode, and a test that asserted on stats straight afterwards
+    /// would be asserting on a half-finished one. This is the test-side price of
+    /// not stalling the editor thread, and it is worth paying.
+    ///
+    /// The stream sync here is the test standing in for the frames that would
+    /// otherwise pass between ticks.
+    void pumpEncodes(uint32_t maxTicks = 64) {
+        for (uint32_t i = 0; i < maxTicks; ++i) {
+            pager.update(stream, /*underPressure*/ true);
+            cuStreamSynchronize(stream);
+            if (!pager.encodeInFlight() && pager.arena().stats().dirtySlots == 0) return;
+        }
+    }
+
     std::vector<uint8_t> readPage(uint32_t page) {
         std::vector<uint8_t> out(SVO_PAGE_VOXELS);
         cuMemcpyDtoH(out.data(), svo.getVoxelPool(0) + size_t(page) * SVO_PAGE_VOXELS,
@@ -133,8 +152,7 @@ TEST_F(DensityPagerTest, DensitySurvivesBeingPagedOutAndBackIn) {
     stamp(0, 0, 0, original);
 
     // 1. Encode it. Under pressure so the debounce is skipped.
-    pager.update(stream, /*underPressure*/ true);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    pumpEncodes();
     ASSERT_EQ(pager.stats().encodes, 1u) << "The dirty chunk was never encoded.";
     ASSERT_TRUE(pager.store()->has(0)) << "...and nothing reached the store.";
     EXPECT_FALSE(pager.arena().isDirty(0)) << "A completed encode makes it clean.";
@@ -177,8 +195,7 @@ TEST_F(DensityPagerTest, AFreshChunkArrivesClearedNotStale) {
 
     const std::vector<uint8_t> first = patternedChunk(3);
     stamp(0, 0, 0, first);
-    pager.update(stream, true);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    pumpEncodes();
     ASSERT_EQ(pager.stats().encodes, 1u);
 
     // One slot, so this displaces chunk 0 and inherits its page.
@@ -215,8 +232,7 @@ TEST_F(DensityPagerTest, UnencodedDensityIsNeverEvicted) {
 
     // Draining the encodes is what makes room -- the arena's answer to pressure
     // is "encode first, ask again", never "spill the oldest".
-    pager.update(stream, /*underPressure*/ true);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    pumpEncodes();
     EXPECT_EQ(pager.stats().encodes, 2u);
 
     EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::Cleared);
@@ -249,8 +265,7 @@ TEST_F(DensityPagerTest, APinnedChunkHoldsItsPageThroughPressure) {
     bringUp(/*slots*/ 2);
 
     stamp(0, 0, 0, patternedChunk(1));
-    pager.update(stream, true);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    pumpEncodes();
     ASSERT_EQ(pager.stats().encodes, 1u);
 
     // Clean, so ordinarily the perfect eviction victim -- but pinned, which is
@@ -289,6 +304,63 @@ TEST_F(DensityPagerTest, APinnedChunkHoldsItsPageThroughPressure) {
 // ===========================================================================
 // THE BINDING BETWEEN SLOTS, PAGES AND THE TABLE
 // ===========================================================================
+
+// ===========================================================================
+// NON-BLOCKING, ASSERTED FROM THE SIDE
+//
+// "Did the encode complete" and "did it complete without the caller waiting" are
+// different claims, and only the second is hard. The waterfall suite proves its
+// version by showing reads are STILL OUTSTANDING when the tick returns; this is
+// the same trick.
+//
+// It matters because the failure it guards against is invisible: a
+// cuStreamSynchronize inside update() produces correct results, correct stats and
+// a frame-time regression that no test fails on. That is precisely what this path
+// did before the readback was pipelined.
+// ===========================================================================
+
+TEST_F(DensityPagerTest, UpdateStartsAnEncodeWithoutWaitingForIt) {
+    bringUp(/*slots*/ 2);
+    stamp(0, 0, 0, patternedChunk(1));
+
+    // One tick. It should ISSUE the encode and the header readback, record an
+    // event, and return -- leaving the GPU work outstanding.
+    pager.update(stream, /*underPressure*/ true);
+
+    EXPECT_TRUE(pager.encodeInFlight())
+        << "update() returned with the encode already finished, which means it "
+           "waited for the device. That is the stall this path exists not to have.";
+    EXPECT_EQ(pager.stats().encodes, 0u) << "Nothing can be stored before the payload lands.";
+
+    // And it does finish, once ticked. Correctness and non-blocking are separate
+    // claims and both are asserted.
+    pumpEncodes();
+    EXPECT_FALSE(pager.encodeInFlight());
+    EXPECT_EQ(pager.stats().encodes, 1u);
+    EXPECT_TRUE(pager.store()->has(0));
+}
+
+// Only one encode may be in flight: VoxelEncoder has a single bitstream buffer
+// and a single scratch set, so a second concurrent encode would corrupt the
+// first -- and the corruption surfaces as a decode failure in a DIFFERENT chunk,
+// minutes later (design.md R4).
+TEST_F(DensityPagerTest, OnlyOneEncodeIsEverInFlight) {
+    bringUp(/*slots*/ 4);
+    for (uint32_t c = 0; c < 4; ++c) stamp(int32_t(c), 0, 0, patternedChunk(c + 1));
+    ASSERT_EQ(pager.arena().stats().dirtySlots, 4u);
+
+    // Several ticks with four chunks all overdue. Each tick may advance a hop or
+    // start the next encode; none may start a second one alongside.
+    for (uint32_t i = 0; i < 12; ++i) {
+        pager.update(stream, true);
+        EXPECT_LE(pager.arena().stats().encodingSlots, 1u)
+            << "two chunks were encoding at once at tick " << i;
+        cuStreamSynchronize(stream);
+    }
+
+    pumpEncodes();
+    EXPECT_EQ(pager.stats().encodes, 4u) << "all four should encode, one after another";
+}
 
 TEST_F(DensityPagerTest, SlotsOwnDistinctPagesForLife) {
     bringUp(/*slots*/ 3);

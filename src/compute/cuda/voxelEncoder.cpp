@@ -302,4 +302,35 @@ void VoxelEncoder::copyBitstreamToHost(void* h_destArray, uint32_t bufferSizeByt
     cuStreamSynchronize(m_activeStream);
 }
 
+// ── Pipelined readbacks ─────────────────────────────────────────────────────
+//
+// Deliberately trivial. The whole content of this design is that NONE of them
+// call cuStreamSynchronize: ordering is the caller's, expressed as an event on
+// the same stream, which is what keeps the encode off the editor thread's
+// critical path. See the header for the two-hop protocol.
+
+void VoxelEncoder::issueHeaderReadbackAsync(VoxelBitstreamHeader* h_header, CUstream stream) {
+    if (!h_header || !d_bitstreamBuffer) return;
+    CUDA_CHECK(cuMemcpyDtoHAsync(h_header, d_bitstreamBuffer, sizeof(VoxelBitstreamHeader),
+                                 stream ? stream : m_activeStream));
+}
+
+void VoxelEncoder::issueOverflowReadbackAsync(uint32_t* h_seeds, uint32_t* h_payloads,
+                                              uint32_t* h_volumes, uint32_t chunkCount,
+                                              CUstream stream) {
+    if (chunkCount == 0) return;
+    CUstream s = stream ? stream : m_activeStream;
+    const size_t bytes = (size_t)chunkCount * sizeof(uint32_t);
+
+    if (h_seeds    && d_seedOverflow)    CUDA_CHECK(cuMemcpyDtoHAsync(h_seeds,    d_seedOverflow,    bytes, s));
+    if (h_payloads && d_payloadOverflow) CUDA_CHECK(cuMemcpyDtoHAsync(h_payloads, d_payloadOverflow, bytes, s));
+    if (h_volumes  && d_volumeOverflow)  CUDA_CHECK(cuMemcpyDtoHAsync(h_volumes,  d_volumeOverflow,  bytes, s));
+}
+
+void VoxelEncoder::issueBitstreamReadbackAsync(void* h_destArray, uint32_t bytes, CUstream stream) {
+    if (!h_destArray || bytes == 0 || !d_bitstreamBuffer) return;
+    CUDA_CHECK(cuMemcpyDtoHAsync(h_destArray, d_bitstreamBuffer, bytes,
+                                 stream ? stream : m_activeStream));
+}
+
 } // namespace compute

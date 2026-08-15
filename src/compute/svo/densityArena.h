@@ -202,6 +202,14 @@ namespace compute::svo {
          */
         AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro);
 
+        /// True when the next acquire() of a NEW chunk can be served -- a free
+        /// slot, or a resident one that is unpinned and clean.
+        ///
+        /// Exists so a caller draining encodes to make room knows when to stop
+        /// without having to attempt an acquire it may not want to commit to.
+        /// See DensityPager::flushDirtyForSpace().
+        bool hasEvictableSlot() const;
+
         // ── Pinning ──────────────────────────────────────────────────────────
 
         /// Takes a pin. Refcounted: an edit and a bake may hold one at once.

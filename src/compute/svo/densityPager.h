@@ -147,6 +147,12 @@ namespace compute::svo {
         uint64_t encodeFailures = 0;
         uint64_t evictions = 0;      ///< chunks flipped to SVO_PAGE_COMPRESSED
         uint64_t arenaFull = 0;
+
+        /// Acquires that only succeeded because a dirty slot was encoded
+        /// synchronously first. Each one is a stall on the edit path, and a
+        /// number that climbs during ordinary brushing means the arena is
+        /// smaller than a stroke's footprint.
+        uint64_t forcedEvictions = 0;
         size_t   storedBytes = 0;
     };
 
@@ -178,8 +184,26 @@ namespace compute::svo {
          *
          * @param outPageIndex the page the chunk now occupies.
          */
+        /// What a caller is willing to pay to get its chunk resident.
+        enum class ResidencyMode : uint8_t {
+            /// Refuse rather than block. The bake path: a job that cannot be made
+            /// resident is deferred to the next tick and nothing is lost.
+            NonBlocking,
+
+            /// Encode dirty slots synchronously until there is room. The EDIT
+            /// path, where "come back later" is not an available answer -- a
+            /// brush larger than the arena would otherwise be applied to some of
+            /// its chunks and not others.
+            ///
+            /// Forces the ENCODE, never the eviction: a dirty slot holds the only
+            /// copy of somebody's density, and a pinned one is being read right
+            /// now. Neither is ever taken by force.
+            Forced
+        };
+
         ResidencyStatus makeResident(int32_t cx, int32_t cy, int32_t cz,
-                                     uint32_t& outPageIndex, CUstream stream);
+                                     uint32_t& outPageIndex, CUstream stream,
+                                     ResidencyMode mode = ResidencyMode::NonBlocking);
 
         /// Forwarded to the arena. See densityArena.h for the pin contract.
         bool pin(int32_t cx, int32_t cy, int32_t cz);
@@ -212,6 +236,11 @@ namespace compute::svo {
         /// or a teardown -- with the bitstream as the save format, quitting
         /// without this loses whatever was still only in the arena.
         void flushAllDirty(CUstream stream);
+
+        /// Blocks until at least one slot is evictable, by encoding dirty
+        /// unpinned slots. Stops at the FIRST slot it frees -- see its
+        /// definition for why that differs from flushAllDirty().
+        void flushDirtyForSpace(CUstream stream);
 
         const DensityArena& arena() const { return m_arena; }
         const DensityPagerStats& stats() const { return m_stats; }

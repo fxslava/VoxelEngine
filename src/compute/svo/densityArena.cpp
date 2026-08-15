@@ -126,6 +126,14 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
     return AcquireStatus::Acquired;
 }
 
+bool DensityArena::hasEvictableSlot() const {
+    for (const Slot& s : m_slots) {
+        if (s.state == SlotState::Free) return true;
+        if (s.evictable()) return true;
+    }
+    return false;
+}
+
 bool DensityArena::pin(uint32_t macroIdx) {
     const uint32_t slot = slotOf(macroIdx);
     if (slot == kInvalidSlot) return false;

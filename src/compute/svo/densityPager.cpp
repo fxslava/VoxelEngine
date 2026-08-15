@@ -139,14 +139,43 @@ void DensityPager::macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int
 // ── Residency ───────────────────────────────────────────────────────────────
 
 ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
-                                           uint32_t& outPageIndex, CUstream stream) {
+                                           uint32_t& outPageIndex, CUstream stream,
+                                           ResidencyMode mode) {
     outPageIndex = UINT32_MAX;
     if (!m_cuda || !inGrid(cx, cy, cz)) return ResidencyStatus::Invalid;
 
     const uint32_t macroIdx = macroIndex(cx, cy, cz);
 
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
-    const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+    AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+
+    // ======================================================================
+    // FORCED RESIDENCY: ENCODE, THEN EVICT. NEVER EVICT INSTEAD OF ENCODING.
+    //
+    // A synchronous edit cannot take "come back later" for an answer -- a brush
+    // whose footprint is larger than the arena would otherwise be applied to
+    // some of its chunks and not others, which is a half-applied edit and worse
+    // than a stall.
+    //
+    // But "force" here means forcing the ENCODE, not forcing the eviction. The
+    // reason a dirty slot is ineligible is that it holds the only copy of
+    // somebody's density (§0.1: the bitstream IS the save format). Evicting it
+    // anyway would make this function the thing that destroys user work, which
+    // is precisely the hazard the arena's eligibility rule exists to prevent.
+    // So this drives the encodes to completion and asks again -- the stall the
+    // caller accepted, and no data lost.
+    //
+    // PINNED SLOTS ARE STILL REFUSED, and that is not a policy that could be
+    // relaxed: a pin means something is reading that page right now. If the
+    // retry still fails, every slot is pinned, which means the caller is holding
+    // more pins than the arena has slots -- a caller bug, reported rather than
+    // papered over.
+    // ======================================================================
+    if (acquired == AcquireStatus::Full && mode == ResidencyMode::Forced) {
+        flushDirtyForSpace(stream);
+        acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+        if (acquired != AcquireStatus::Full) ++m_stats.forcedEvictions;
+    }
 
     if (acquired == AcquireStatus::Full) {
         // Everything is pinned, encoding, or dirty. The caller drains encodes and
@@ -388,6 +417,51 @@ void DensityPager::update(CUstream stream, bool underPressure) {
     m_arena.collectEncodeCandidates(underPressure, m_encodeCandidates);
     if (!m_encodeCandidates.empty()) {
         beginEncodeAsync(m_encodeCandidates.front(), stream);
+    }
+}
+
+// ===========================================================================
+// ENCODE UNTIL SOMETHING IS EVICTABLE
+//
+// The blocking half of forced residency. Distinct from flushAllDirty() in what
+// it is for and therefore in when it stops: that one is a save and must encode
+// EVERYTHING; this one only needs the arena to be able to serve one more
+// acquire, so it stops at the first slot it frees.
+//
+// Stopping early matters. A brush over a large footprint calls this once per
+// chunk it cannot fit, and encoding the whole resident set on the first call
+// would turn one stall into the longest one available.
+//
+// It blocks, and the caller knows it: this runs on the edit path, where the
+// developer chose a micro-stutter over a half-applied edit.
+// ===========================================================================
+void DensityPager::flushDirtyForSpace(CUstream stream) {
+    if (!m_cuda) return;
+
+    // Whatever is mid-flight finishes first -- it may be the very encode that
+    // makes its slot clean, in which case nothing else has to be started.
+    while (m_encode.stage != EncodeStage::Idle) {
+        cuStreamSynchronize(m_encode.stream ? m_encode.stream : stream);
+        pollEncode();
+    }
+    if (m_arena.hasEvictableSlot()) return;
+
+    std::vector<uint32_t> resident;
+    m_arena.collectResident(resident);
+
+    for (const uint32_t macroIdx : resident) {
+        if (!m_arena.isDirty(macroIdx)) continue;
+        if (m_arena.pinCount(macroIdx) > 0) continue;   // in use; never forced
+
+        if (!beginEncodeAsync(macroIdx, stream)) continue;
+
+        while (m_encode.stage != EncodeStage::Idle) {
+            cuStreamSynchronize(stream);
+            pollEncode();
+        }
+
+        // One is enough. The caller wants a slot, not a clean arena.
+        if (m_arena.hasEvictableSlot()) return;
     }
 }
 

@@ -273,6 +273,83 @@ TEST_F(DensityPagerTest, CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn) {
     expectVoxelsMatch(lod2Before, readPageLod(back, 2, 8), "LOD2 after page-in");
 }
 
+// ===========================================================================
+// FORCED RESIDENCY -- the edit path's answer to a full arena
+// ===========================================================================
+
+// A synchronous edit cannot be told "come back later": a brush larger than the
+// arena would be applied to some of its chunks and not others. Forced mode
+// encodes dirty slots until there is room, and the density that was displaced
+// is still recoverable afterwards -- which is the whole point of forcing the
+// ENCODE rather than the eviction.
+TEST_F(DensityPagerTest, ForcedResidencyEncodesRatherThanDiscarding) {
+    bringUp(/*slots*/ 2, /*debounce*/ 1000);   // long debounce: nothing encodes on its own
+
+    const std::vector<uint8_t> a = patternedChunk(11);
+    const std::vector<uint8_t> b = patternedChunk(22);
+    stamp(0, 0, 0, a);
+    stamp(1, 0, 0, b);
+
+    // Both slots are full and BOTH ARE DIRTY, so a non-blocking acquire has
+    // nothing it is allowed to take.
+    ASSERT_TRUE(pager.arena().isDirty(0));
+    ASSERT_TRUE(pager.arena().isDirty(1));
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull)
+        << "a dirty arena must refuse a non-blocking acquire";
+
+    // Forced: the same call, allowed to stall.
+    ASSERT_NE(pager.makeResident(2, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
+              ResidencyStatus::ArenaFull)
+        << "forced residency must not give up while a dirty slot could be encoded";
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    EXPECT_GT(pager.stats().forcedEvictions, 0u);
+
+    // THE CLAIM THAT MATTERS: whatever was pushed out is in the store, not gone.
+    // Exactly one of the two was displaced -- the other is still resident.
+    const bool aResident = pager.arena().isResident(0);
+    const bool bResident = pager.arena().isResident(1);
+    ASSERT_NE(aResident, bResident) << "one of the two should have been displaced";
+
+    const uint32_t evicted = aResident ? 1u : 0u;
+    EXPECT_TRUE(pager.store()->has(evicted))
+        << "the displaced chunk's density was destroyed rather than encoded";
+
+    // ...and it round-trips back byte for byte.
+    const std::vector<uint8_t>& expected = aResident ? b : a;
+    uint32_t back = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(evicted == 0 ? 0 : 1, 0, 0, back, stream,
+                                 DensityPager::ResidencyMode::Forced),
+              ResidencyStatus::ArenaFull);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    expectVoxelsMatch(expected, readPage(back), "the chunk forced out and brought back");
+}
+
+// Forcing must never take a PINNED slot. A pin means something is reading that
+// page right now, so this is a correctness invariant and not a policy the edit
+// path is allowed to override -- however badly it wants the room.
+TEST_F(DensityPagerTest, ForcedResidencyStillRefusesPinnedSlots) {
+    bringUp(/*slots*/ 2, /*debounce*/ 1000);
+
+    stamp(0, 0, 0, patternedChunk(3));
+    stamp(1, 0, 0, patternedChunk(4));
+    ASSERT_TRUE(pager.pin(0, 0, 0));
+    ASSERT_TRUE(pager.pin(1, 0, 0));
+
+    uint32_t page = UINT32_MAX;
+    EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
+              ResidencyStatus::ArenaFull)
+        << "a fully pinned arena must refuse even a forced acquire";
+
+    // Both are still resident and neither was encoded out from under its reader.
+    EXPECT_TRUE(pager.arena().isResident(0));
+    EXPECT_TRUE(pager.arena().isResident(1));
+
+    pager.unpin(0, 0, 0);
+    pager.unpin(1, 0, 0);
+}
+
 // A chunk that has never been encoded has nothing to decode, and that is a
 // normal state -- it is what authoring a chunk for the first time looks like.
 // The page must arrive ZEROED rather than holding its predecessor's density.

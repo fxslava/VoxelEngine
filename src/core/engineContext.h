@@ -145,6 +145,43 @@ namespace core {
         bool drawingCachedMesh = false;
     };
 
+    // ==========================================================================
+    // WHAT THE SCREEN IS ASKING THE PAGER FOR, PER CASCADE
+    //
+    // The PageID feedback loop's counters have always answered "how many chunks
+    // were reported" and never "at what detail", because the reported value was
+    // a chunk index and nothing else. Now that it carries the cascade (see
+    // core/pageIdFeedback.h), the distribution is available -- and it is the
+    // cheapest answer to a question no other number in the engine can reach:
+    //
+    //   * a histogram that is nearly all LOD2 means the camera is looking at
+    //     far field, and the LOD0 bake backlog is irrelevant to what is on
+    //     screen;
+    //   * one that is nearly all LOD0 with a large backlog is the opposite, and
+    //     is when maxInFlightBakes is worth raising;
+    //   * one that does not move as the camera does means the readback has
+    //     stopped arriving, which every other counter reports as "quiet".
+    //
+    // A snapshot of the LAST frame's requests, not a running total. See
+    // DensityPager::visibleByLod().
+    // ==========================================================================
+    struct PageFeedbackMetrics {
+        bool available = false;    ///< False when there is no pager.
+
+        /// Unique (chunk, cascade) requests the last readback carried, by
+        /// cascade. Deduplicated on the GPU, so these are DISTINCT CHUNKS and
+        /// not screen tiles -- the two differed by more than an order of
+        /// magnitude before the dedup pass existed.
+        uint32_t requestsByLod[3] = { 0, 0, 0 };
+
+        uint32_t totalRequests = 0;
+
+        /// Cumulative, from the arena. Against totalRequests these say whether
+        /// the requests are naming chunks the arena is actually holding.
+        uint64_t visibleHits   = 0;
+        uint64_t visibleMisses = 0;
+    };
+
     /// Mirrors compute::render::ChunkMeshState for a UI that must not include a
     /// compute header. Pinned by a static_assert next to the conversion.
     enum class GeometryCacheState : uint8_t {
@@ -181,6 +218,109 @@ namespace core {
 
         GeometryCacheState state = GeometryCacheState::Empty;
         uint64_t generation = 0;  ///< Bake generation the block came from.
+    };
+
+    // ==========================================================================
+    // THE DENSITY ARENA, SLOT BY SLOT
+    //
+    // The geometry cache's treemap sizes cells by bytes because its blocks are
+    // all different sizes -- that is what the size classes are for, and area is
+    // the only encoding that can show a size-class pathology.
+    //
+    // ⚠️ THE DENSITY POOL IS THE OPPOSITE, AND THAT CHANGES THE PICTURE. Every
+    // slot is the same 32768 bytes at every cascade (coarsePageSpace.h:
+    // kCoarsePageBytes), allocation is a pop off a free list and eviction is an
+    // unlink from an LRU list. There is nothing for area to say. So the view is
+    // a UNIFORM GRID, one cell per slot in slot order, and the whole signal is
+    // in the colour and the arrangement -- which is exactly what a treemap of
+    // equal-area cells would degenerate into anyway, only without the layout
+    // pass or the misleading suggestion that size means something.
+    // ==========================================================================
+
+    /// What one arena slot is doing. Ordered roughly by how much the slot is
+    /// costing against what it is buying, because that is the order the legend
+    /// reads in.
+    enum class DensitySlotKind : uint8_t {
+        Free = 0,
+
+        /// Holding a chunk somebody asked for. The ordinary case.
+        Resident,
+
+        /// ⚠️ HOLDING A CHUNK NOTHING ASKED TO SEE -- faulted in only so a
+        /// NEIGHBOUR's mesh could sample gx+1 across the boundary, and never
+        /// announced for meshing. See DensityPager::ResidencyPurpose.
+        ///
+        /// This is the shift-19 decoupling made visible. Before it, every one of
+        /// these was queued for a bake of its own and dragged its own halo in
+        /// behind it, so the count that ought to be a thin shell around whatever
+        /// is being baked was instead the whole spreading wavefront.
+        GhostNeighbour,
+
+        /// An encode is reading this slot right now, so it cannot be taken.
+        Encoding,
+    };
+
+    /// One slot of the density arena, in slot order. Always slotCount long, free
+    /// slots included -- where the holes are is half of what the view shows.
+    struct DensityArenaSlot {
+        uint32_t macroIdx = 0xFFFFFFFFu;   ///< UINT32_MAX when free.
+        uint32_t cx = 0, cy = 0, cz = 0;
+
+        DensitySlotKind kind = DensitySlotKind::Free;
+
+        uint32_t pins   = 0;
+        bool     dirty  = false;
+        bool     edited = false;
+
+        /// Reported on screen recently enough that the working-set lock is
+        /// refusing to consider it for eviction.
+        bool     locked = false;
+
+        /// Ticks since this slot was last used, at the moment of the snapshot.
+        /// The LRU's ranking, as a number a cell can be shaded by.
+        uint64_t age = 0;
+    };
+
+    /// The counters beside that grid. Everything here is cheap to read and none
+    /// of it requires the slot vector, so a collapsed window costs nothing.
+    struct DensityArenaMetrics {
+        bool available = false;   ///< False when there is no pager.
+
+        uint32_t slotCount     = 0;
+        uint32_t slotsInUse    = 0;
+        uint32_t freeSlots     = 0;
+        uint32_t pinnedSlots   = 0;
+        uint32_t dirtySlots    = 0;
+        uint32_t editedSlots   = 0;
+        uint32_t encodingSlots = 0;
+        uint32_t lockedSlots   = 0;
+
+        /// Slots held purely for a neighbour's boundary sampling. Against
+        /// slotsInUse this is what the residency decoupling costs in arena
+        /// occupancy -- which is the honest other side of what it saves in
+        /// bake work.
+        uint32_t ghostSlots    = 0;
+
+        uint32_t slotBytes     = 0;   ///< 32768, uniform at every cascade.
+
+        uint64_t acquires           = 0;
+        uint64_t evictions          = 0;
+        uint64_t uneditedDiscards   = 0;
+        uint64_t acquireFailures    = 0;
+        uint64_t workingSetRefusals = 0;
+
+        /// The eviction walk's length: scanSteps / searches should sit in the
+        /// low single digits. Near slotCount means the cold end of the LRU is
+        /// full of candidates the lock is refusing, which is a SIZING problem
+        /// and not an indexing one -- read it with workingSetRefusals.
+        uint64_t evictionSearches  = 0;
+        uint64_t evictionScanSteps = 0;
+
+        /// The ghost-neighbour decoupling, counted. See
+        /// DensityPagerStats::boundarySampleFaults / deferredAnnouncements: the
+        /// pair says the suppression is a deferral and not a loss.
+        uint64_t boundarySampleFaults = 0;
+        uint64_t deferredAnnouncements = 0;
     };
 
     struct WaterfallMetrics {
@@ -347,6 +487,21 @@ namespace core {
         /// elements, so the allocation is worth reusing. The callee clears it.
         /// Null when there is no voxel world.
         std::function<void(std::vector<GeometryCacheBlock>&)> queryGeometryCacheBlocks;
+
+        /// The last frame's PageID requests, by cascade. Null when there is no
+        /// voxel world; `available` false when there is one but no pager.
+        std::function<PageFeedbackMetrics()> queryPageFeedbackMetrics;
+
+        /// The density arena's counters, for the Density Cache window's readout.
+        /// Cheap; safe to call every frame the window is open.
+        std::function<DensityArenaMetrics()> queryDensityArenaMetrics;
+
+        /// Every slot of the density arena, in slot order, for that window's
+        /// grid. Separate from the metrics above because it is O(slots) -- 8,192
+        /// at the shipping defaults -- and a window showing only the numbers
+        /// should not pay for it. Fills a caller-owned vector for the same
+        /// reason queryGeometryCacheBlocks does.
+        std::function<void(std::vector<DensityArenaSlot>&)> queryDensityArenaSlots;
 
         /// Flips r_voxelCachedGeometry, so the panel can A/B the cached
         /// representation against the per-frame one without a restart. A

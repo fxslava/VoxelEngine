@@ -69,7 +69,10 @@ namespace renderer {
             // pipeline. Both sit here, immediately after the geometry passes
             // that fill the G-buffer they read.
             passes.push_back(std::make_unique<LightingPass>());
-            passes.push_back(std::make_unique<DebugViewPass>());
+            // The manager, for the PageId view mode only -- see DebugViewPass's
+            // voxelManager member. Null in a build with no voxel world, which
+            // simply makes that one mode draw its "nothing to show" colour.
+            passes.push_back(std::make_unique<DebugViewPass>(vManager));
             // After the lighting resolve (SceneColor has to exist) and before the
             // transparent pass, so particles composite over the grid.
             passes.push_back(std::make_unique<GridPass>());

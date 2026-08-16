@@ -39,6 +39,10 @@ set(SOURCE_CORE
     src/core/hash.h
     # Cross-layer contracts and interfaces (the seams between targets)
     src/core/renderContracts.h
+    # The screen-space visibility feedback's wire format, mirrored in
+    # src/shaders/pageid_feedback.hlsl. Header-only and device-free, so the test
+    # binary can assert the packing without a GPU.
+    src/core/pageIdFeedback.h
     src/core/shaderContracts.h
     src/core/graphicsSettings.h
     src/core/iAssetSource.h
@@ -181,6 +185,10 @@ set(SOURCE_COMPUTE_SVO
     # written to it, and which ones may be taken away. No CUDA, deliberately --
     # the residency policy is the provable half and its test must not need a GPU.
     src/compute/svo/densityArena.h src/compute/svo/densityArena.cpp
+    # The addressing algebra for uniform 32^3 pages covering 1/8/64 chunks --
+    # the piece of the coarse-page migration every consumer has to agree about.
+    # Device-free and, as of shift 18, called by nothing yet; see its header.
+    src/compute/svo/coarsePageSpace.h src/compute/svo/coarsePageSpace.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
     # index and SVO_PAGE_COMPRESSED.
@@ -380,12 +388,14 @@ set(TEST_SUITES
     # Device-free: the settings file the cache's pool sizes are read from, and
     # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
     tests/suites/test_engine_config.cpp
+    tests/suites/test_page_id_feedback.cpp
     tests/suites/test_benchmarks.cpp
     # The waterfall, one suite per tier. See the file headers for which of them
     # need a device: only test_packet_vram.cpp does.
     # Device-free: the arena's residency policy, which is where an eviction bug
     # would destroy user data rather than merely cost a rebuild.
     tests/suites/test_density_arena.cpp
+    tests/suites/test_coarse_page_space.cpp
     # Needs CUDA: the Zero-VRAM loop end to end -- encode, evict, decode, compare.
     tests/suites/test_density_pager.cpp
     tests/suites/test_packet_space.cpp

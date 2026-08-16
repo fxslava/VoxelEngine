@@ -418,10 +418,55 @@ namespace compute::svo {
          *        those. Rejected if out of range, because a sentinel passed here
          *        would be written into the table as if it were an index and the
          *        distinction is the only thing keeping the sampler honest.
+         *
+         * @param announceNewDensity whether this fault-in may enter the
+         *        "chunks that gained density" queue -- i.e. whether it may cause
+         *        a MESH to be baked. See announceChunkMeshable() for why this is
+         *        the caller's decision and not this function's.
+         *
+         *        FALSE for a page brought in only so a neighbour's marching-cubes
+         *        cells can read ACROSS it. That page is density the mesher
+         *        samples, not geometry anybody asked to see, and queueing it is
+         *        what turns one bake into a spreading wave of them.
+         *
+         *        It is ANDed with the COMPRESSED test below, never substituted
+         *        for it: a caller passing true still does not re-announce a chunk
+         *        that is merely coming home.
+         *
          * @return false if the coordinates are outside the grid, or @p pageIndex
          *         is not a valid page.
          */
-        bool setPageIndexForChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex);
+        bool setPageIndexForChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
+                                  bool announceNewDensity = true);
+
+        /**
+         * @brief Puts a chunk on the "gained density" queue WITHOUT touching the
+         *        page table.
+         *
+         * ══ WHY AN ANNOUNCEMENT IS NOW SEPARABLE FROM A FAULT-IN ═══════════════
+         *
+         * Every other producer of that queue is a table write, because until now
+         * the two questions had the same answer: a chunk got a page exactly when
+         * somebody wanted to look at it. Under the bake pipeline's +1 voxel
+         * overlap they came apart. VoxelBakePipeline::acquireResidency() faults
+         * in each job chunk's POSITIVE neighbours so the mesher can sample gx+1
+         * across the boundary (§0.7.3) -- and those neighbours were then queued
+         * for meshing themselves, each dragging its own eight-neighbour halo in
+         * behind it, out of density nobody had asked to see.
+         *
+         * So residency and bakeability are now two decisions. A boundary sample
+         * takes the page and announces nothing; whoever genuinely wants the chunk
+         * calls this. DensityPager holds the flag that makes the second one
+         * arrive even when the first got there first -- see m_slotOwesAnnounce,
+         * without which a chunk faulted in as a neighbour and wanted later would
+         * be AlreadyResident forever and never bake at all.
+         *
+         * Idempotent as far as the consumer is concerned: the queue carries
+         * duplicates by design and VoxelRenderManager::primeCacheFromNewDensity()
+         * filters them. It does NOT bump the table version, because nothing about
+         * the table changed.
+         */
+        void announceChunkMeshable(int32_t cx, int32_t cy, int32_t cz) const;
 
         /**
          * @brief Zeroes one already-allocated page's density in @p lod's pool.
@@ -529,6 +574,15 @@ namespace compute::svo {
          * still correct and re-baking it produces identical vertices. That
          * asymmetry is the whole point -- with it, a full arena's normal churn
          * costs the bake queue nothing.
+         *
+         * ⚠️ ...AND NEITHER IS THE FAULT-IN THAT UNDOES IT. Shift 16 wrote the
+         * sentence above and implemented only half of it: setPageIndexForChunk()
+         * announced unconditionally, so a chunk evicted and decoded back was
+         * silent on the way out and loud on the way in. A full arena's churn
+         * therefore cost the bake queue everything -- ~200 announcements a
+         * frame, each expanded into an eight-neighbour halo at three cascades,
+         * for density that did not change. It is now conditioned on the previous
+         * page state; see setPageIndexForChunk().
          *
          * @param out  cleared and filled with macro indices. May contain
          *        duplicates: de-duplicating would need a set per frame, and the

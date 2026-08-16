@@ -249,21 +249,15 @@ namespace compute::svo {
 
         // ══ WHAT THE VICTIM SEARCH COSTS, AS A NUMBER RATHER THAN A WORRY ═══
         //
-        // findEvictionVictim() is a LINEAR SCAN of every slot, because the
-        // ranking it applies -- coldest lastSeenTick among slots that are
-        // unpinned, outside the working-set lock, and not the only copy of user
-        // data -- is a minimum over a set no index currently describes. That was
-        // free at 256 slots and is not obviously free at 8,192 with the bake
-        // queue 32 jobs deep: every acquire that misses pays one full pass.
-        //
-        // ⚠️ COUNTED RATHER THAN OPTIMISED, DELIBERATELY. An intrusive LRU list
-        // would make it O(1) amortised -- lastSeenTick is only ever assigned the
-        // CURRENT tick, so move-to-back keeps such a list sorted by it for free
-        // -- but this is the component whose one rule is that it never drops
-        // unencoded user work, and rewriting its victim search on a suspicion
-        // rather than on a measurement is the wrong trade. These two numbers are
-        // the measurement: steps/searches is the average scan length, and it
-        // being close to slotCount is what says the index is worth building.
+        // Shift 17 measured this at `8192 slots avg over 58,474 searches` -- a
+        // full linear pass per acquire that missed, ~8.2M slot visits a second
+        // in the editor -- and left it alone on the grounds that the index was
+        // not yet justified. It is now built (see findEvictionVictim), and these
+        // two numbers are how you tell whether it is working: steps/searches is
+        // the LRU walk length, and it should sit in the low single digits. Back
+        // near slotCount means the cold end of the list is full of candidates
+        // the working-set lock is refusing, which is a sizing problem and not an
+        // indexing one -- read it together with workingSetRefusals.
         uint64_t evictionSearches  = 0;
         uint64_t evictionScanSteps = 0;
 
@@ -492,6 +486,66 @@ namespace compute::svo {
         /// Every resident chunk, for diagnostics and for the metrics panel.
         void collectResident(std::vector<uint32_t>& outMacroIdx) const;
 
+        /**
+         * @brief One slot's whole state, for a view that is about SLOTS rather
+         *        than about chunks.
+         *
+         * ══ WHY THIS IS NOT collectResident() WITH EXTRA FIELDS ════════════════
+         *
+         * collectResident() answers "what is the arena holding", which is a set
+         * of chunks and says nothing about the pool's SHAPE. The pool's shape is
+         * the thing the uniform-page design made worth looking at: every slot is
+         * the same 32768 bytes at every cascade, allocation is a pop off a free
+         * list and eviction is an unlink from an LRU list, so the arena really is
+         * a flat array of interchangeable cells -- and a flat array is something
+         * a picture can show completely.
+         *
+         * What that picture makes visible is what no counter does: WHERE the free
+         * slots are (a free list that has fragmented into a checkerboard behaves
+         * differently from one that hands out a contiguous run), and how much of
+         * the arena is being held by pins and locks rather than by anything the
+         * camera is looking at.
+         *
+         * Fills a caller-owned vector, indexed BY SLOT and always slotCount long,
+         * so a viewer can address cell i without a search. Free slots are present
+         * and are the point.
+         */
+        struct SlotView {
+            uint32_t  macroIdx = UINT32_MAX;   ///< UINT32_MAX when free.
+            SlotState state = SlotState::Free;
+            uint32_t  pins = 0;
+            bool      dirty  = false;
+            bool      edited = false;
+
+            /// Inside the working-set lock window -- i.e. reported on screen
+            /// recently enough that eviction will not consider it at all.
+            bool      workingSetLocked = false;
+
+            uint64_t  lastSeenTick = 0;
+        };
+
+        void collectSlots(std::vector<SlotView>& out) const;
+
+        /**
+         * @brief Recomputes every derived counter and index from the slots and
+         *        reports whether the incrementally-maintained ones agreed.
+         *
+         * ⚠️ EXISTS BECAUSE THE COUNTERS STOPPED BEING DERIVED. They used to be
+         * recomputed by a full pass after every mutation, which was O(slots) per
+         * acquire/pin/write -- at 8,192 slots the dominant cost in this class,
+         * larger than the victim search that was being complained about. They
+         * are now adjusted in place, and an adjustment that is missed at one
+         * mutation site is invisible: the numbers merely drift, and the first
+         * thing anyone notices is a metrics panel that disagrees with itself.
+         *
+         * So the brute-force version is kept as a checkable oracle rather than
+         * deleted. Device-free and const-ish; for tests and for a debug key.
+         *
+         * @return true when everything agreed. False means a mutation path is
+         *         not going through DensityArena::SlotEdit.
+         */
+        bool validateIndices() const;
+
     private:
         struct Slot {
             uint32_t macroIdx = UINT32_MAX;
@@ -553,7 +607,7 @@ namespace compute::svo {
             }
         };
 
-        uint32_t findFreeSlot() const;
+        uint32_t findFreeSlot();
         uint32_t findEvictionVictim(bool ignoreWorkingSetLock);
 
         /// True while @p slot is inside the working set lock window. Never true
@@ -562,7 +616,108 @@ namespace compute::svo {
             return slot.lastVisibleTick != 0
                 && (m_tick - slot.lastVisibleTick) < m_config.workingSetLockTicks;
         }
-        void refreshCounters();
+
+        // ====================================================================
+        // THE INDICES, AND THE ONE PLACE THAT KEEPS THEM TRUE
+        //
+        // Four questions used to be answered by walking all 8,192 slots, three
+        // of them on EVERY mutation:
+        //
+        //   findFreeSlot()      -- per acquire
+        //   findEvictionVictim()-- per acquire that missed  (~8.2M visits/s)
+        //   hasEvictableSlot()  -- per flushDirtyForSpace() probe
+        //   refreshCounters()   -- per acquire, pin, unpin, write, encode edge
+        //
+        // The last one was quietly the worst: a bake pinning and unpinning 32
+        // chunks a job paid two full passes per chunk to keep six integers up
+        // to date. All four are now O(1), and the cost of that is that the
+        // answers are MAINTAINED rather than DERIVED -- so every mutation of a
+        // Slot has to go through SlotEdit, whose destructor is the single place
+        // that reconciles the indices with the slot's new shape. A write that
+        // skips it does not crash; it makes the numbers drift, which is why
+        // validateIndices() exists.
+        //
+        // ── WHY THE LINKS LIVE OUTSIDE Slot ─────────────────────────────────
+        //
+        // acquire() recycles a slot with `s = Slot{}` -- deliberately, so a new
+        // occupant cannot inherit the previous one's generations. Links stored
+        // inside Slot would be zeroed by that assignment while the neighbours
+        // still pointed at this node, which is a corrupted list produced by a
+        // line that reads as obviously correct. Parallel arrays cannot be
+        // clobbered that way.
+        // ====================================================================
+
+        /// Free slots, used as a stack. Filled in reverse at initialize() so
+        /// the first acquires take slots 0, 1, 2... which is what every test
+        /// (and every log line) reads as the obvious behaviour.
+        std::vector<uint32_t> m_freeSlots;
+
+        /// Intrusive doubly-linked list over the EVICTABLE slots only, coldest
+        /// (head) to hottest (tail). Membership is exactly Slot::evictable(),
+        /// so pinned slots, encoding slots and slots holding the only copy of
+        /// user data are not merely ranked last -- they are not in the list, and
+        /// the victim walk never touches them.
+        ///
+        /// ⚠️ ORDER IS AN APPROXIMATION OF lastSeenTick, NOT A SORT. A slot is
+        /// moved to the tail when its lastSeenTick is refreshed, which keeps
+        /// the list exactly sorted for the case that matters (the visibility
+        /// readback, which only ever writes the current tick). A slot that
+        /// re-enters the list by becoming eligible again -- an unpin, or an
+        /// encode completing -- also goes to the tail, though its lastSeenTick
+        /// may be a few ticks old. That is deliberate and matches what pin()
+        /// already claims: a chunk a job has just let go of was in use until
+        /// now, and treating it as cold is what the pin's lastSeenTick refresh
+        /// exists to prevent.
+        std::vector<uint32_t> m_lruPrev;
+        std::vector<uint32_t> m_lruNext;
+        std::vector<uint8_t>  m_inLru;
+        uint32_t m_lruHead = kInvalidSlot;
+        uint32_t m_lruTail = kInvalidSlot;
+
+        /// Slots that are Resident, dirty and edited -- i.e. the only ones
+        /// collectEncodeCandidates() can ever return. In a purely procedural
+        /// world this is empty, so the per-tick candidate sweep costs nothing
+        /// instead of walking every slot to discover that.
+        std::vector<uint32_t> m_encodeSlots;
+        std::vector<int32_t>  m_encodeSlotPos;   ///< slot -> index in m_encodeSlots, or -1
+
+        /// Slots the ONE RULE would refuse as eviction victims: resident,
+        /// unpinned, and holding the only copy of user data. Kept as a count so
+        /// dirtyEvictionsRefused can still be charged per search now that the
+        /// search does not visit them. See findEvictionVictim().
+        uint32_t m_onlyCopyUnpinned = 0;
+
+        void lruUnlink(uint32_t slot);
+        void lruPushBack(uint32_t slot);
+        void encodeIndexInsert(uint32_t slot);
+        void encodeIndexErase(uint32_t slot);
+
+        /// Rebuilds every index from m_slots. initialize(), reset(), and the
+        /// oracle half of validateIndices().
+        void rebuildIndices();
+
+        /**
+         * @brief Scope guard around any mutation of one Slot.
+         *
+         * Snapshots the slot's contribution to the counters and indices on
+         * entry and re-applies it on exit, so a mutation site only has to
+         * change the Slot's fields and never has to remember which of six
+         * counters and three indices that affects.
+         */
+        struct SlotEdit {
+            SlotEdit(DensityArena& arena, uint32_t slot);
+            ~SlotEdit();
+            SlotEdit(const SlotEdit&) = delete;
+            SlotEdit& operator=(const SlotEdit&) = delete;
+
+            DensityArena& a;
+            uint32_t      i;
+            uint64_t      seenTickBefore;
+        };
+
+        /// The counter/index delta for one slot, applied with @p sign +1 or -1.
+        /// Only the membership-free half; SlotEdit does the lists.
+        void applySlotCounters(const Slot& slot, int sign);
 
         DensityArenaConfig m_config;
         DensityArenaStats  m_stats;
@@ -596,12 +751,19 @@ namespace compute::svo {
 
         uint64_t m_tick = kFirstTick;
 
-        /// Where the victim scan starts, so that slots of EQUAL heat are taken
-        /// in rotation rather than the lowest-numbered one every time. It used
-        /// to be the whole policy and is now the last of three tiebreaks -- but
-        /// removing it is a live regression, not a cleanup, and
-        /// findEvictionVictim() records what it looks like.
-        uint32_t m_evictCursor = 0;
+        // The round-robin eviction cursor is GONE, and its job is now done by
+        // the shape of the LRU list rather than by a separate counter. It
+        // existed so that slots of EQUAL heat were taken in rotation instead of
+        // the lowest-numbered one every time -- the degenerate case being a
+        // headless run or a frame before the first readback lands, where every
+        // slot carries the tick it was acquired on.
+        //
+        // A list gives that for free: equal-heat slots sit in the order they
+        // entered, the victim is taken from the head and its slot re-enters at
+        // the tail, so the next search cannot pick it again until everything
+        // else has had a turn. That is a stronger guarantee than the cursor's,
+        // and DensityArenaTest.WithNoVisibilitySignalVictimsStillRotate is the
+        // test that was written for the cursor and now covers this.
     };
 
 } // namespace compute::svo

@@ -582,6 +582,153 @@ TEST_F(DensityPagerTest, ThePageTableRefusesASentinelAsAPageIndex) {
 }
 
 // ===========================================================================
+// RESIDENCY IS NOT BAKEABILITY -- THE GHOST NEIGHBOUR
+//
+// A mesh job for chunk N reads gx+1 across into N's positive neighbours, so the
+// bake pipeline faults them in. They were then announced as "chunks that gained
+// density", which is what VoxelRenderManager::primeCacheFromNewDensity() turns
+// into bake work -- so meshing one chunk queued up to seven more, each of which
+// queued seven of its own on being meshed. The wave is bounded only by the world.
+//
+// These four are a set and the third and fourth are the ones that stop the fix
+// from being a different bug. Suppressing an announcement is easy; suppressing
+// it PERMANENTLY leaves a chunk holding density that nothing will ever mesh,
+// which is a hole in the world rather than a storm of work, and reads on screen
+// as the mesher having failed.
+// ===========================================================================
+
+class DensityPagerAnnounceTest : public DensityPagerTest {
+protected:
+    /// Chunks SvoManager has queued as newly meshable since the last call.
+    /// Drained rather than peeked, exactly as the geometry cache drains it, so
+    /// each assertion is about what happened since the previous one.
+    std::vector<uint32_t> drainAnnounced() {
+        std::vector<uint32_t> out;
+        svo.drainChunksWithNewDensity(out);
+        return out;
+    }
+
+    uint32_t macroOf(int32_t cx, int32_t cy, int32_t cz) const {
+        return uint32_t(cy) * 4 * 4 + uint32_t(cz) * 4 + uint32_t(cx);
+    }
+
+    bool announced(const std::vector<uint32_t>& list, int32_t cx, int32_t cy, int32_t cz) const {
+        return std::find(list.begin(), list.end(), macroOf(cx, cy, cz)) != list.end();
+    }
+};
+
+// THE HEADLINE. A page taken so somebody else's mesh can read across it must not
+// put its own chunk on the bake queue.
+TEST_F(DensityPagerAnnounceTest, ABoundarySampleNeverAnnouncesTheChunkAsMeshable) {
+    bringUp(/*slots*/ 4);
+    drainAnnounced();   // bringUp() reserves pages; start from a clean queue
+
+    uint32_t page = UINT32_MAX;
+    const ResidencyStatus st = pager.makeResident(
+        1, 0, 1, page, stream,
+        DensityPager::ResidencyMode::NonBlocking,
+        DensityPager::ResidencyPurpose::BoundarySample);
+    ASSERT_NE(st, ResidencyStatus::ArenaFull);
+    ASSERT_NE(st, ResidencyStatus::Invalid);
+
+    // The page IS there -- this is a suppression of the announcement, never of
+    // the residency. A mesher reading gx+1 into this chunk gets real density.
+    ASSERT_NE(page, UINT32_MAX);
+    EXPECT_TRUE(svoPageIsResident(pageTableEntry(1, 0, 1)))
+        << "the boundary sample did not get a page; the mesher would read air across the seam";
+
+    EXPECT_TRUE(drainAnnounced().empty())
+        << "a chunk faulted in for boundary sampling was queued for meshing -- this is the "
+           "cascade: each of a job's neighbours becomes a job, whose neighbours become jobs";
+
+    EXPECT_EQ(pager.stats().boundarySampleFaults, 1u);
+}
+
+// ...and the control, without which the test above passes against a pager that
+// has simply stopped announcing anything at all.
+TEST_F(DensityPagerAnnounceTest, AChunkSomebodyActuallyWantsIsStillAnnounced) {
+    bringUp(/*slots*/ 4);
+    drainAnnounced();
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(1, 0, 1, page, stream), ResidencyStatus::ArenaFull);
+
+    EXPECT_TRUE(announced(drainAnnounced(), 1, 0, 1))
+        << "the streamer's own fault-in stopped reaching the bake queue; nothing would ever mesh";
+    EXPECT_EQ(pager.stats().boundarySampleFaults, 0u);
+}
+
+// ⚠️ THE ONE THAT MAKES THE SUPPRESSION A DEFERRAL RATHER THAN A LOSS.
+//
+// An already-resident chunk writes no page-table entry, so the announcement
+// setPageIndexForChunk() would have made is not going to happen by itself. A
+// chunk the bake met first as a neighbour and the streamer wants a tick later
+// would therefore hold density for the rest of the session and never grow a
+// mesh -- a permanent hole, in exactly the chunks nearest to whatever is being
+// baked. DensityPager::m_slotOwesAnnounce carries the debt across that gap.
+TEST_F(DensityPagerAnnounceTest, AChunkFirstMetAsANeighbourIsAnnouncedWhenItIsFinallyWanted) {
+    bringUp(/*slots*/ 4);
+    drainAnnounced();
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(1, 0, 1, page, stream,
+                                 DensityPager::ResidencyMode::NonBlocking,
+                                 DensityPager::ResidencyPurpose::BoundarySample),
+              ResidencyStatus::ArenaFull);
+    ASSERT_TRUE(drainAnnounced().empty());
+    EXPECT_TRUE(pager.slotIsGhostNeighbour(pager.arena().slotOf(macroOf(1, 0, 1))))
+        << "the slot is not marked as owing an announcement, so the debt cannot be paid";
+
+    // Now somebody asks for it on its own account. It is AlreadyResident, so the
+    // ONLY thing that can announce it is the debt.
+    uint32_t again = UINT32_MAX;
+    EXPECT_EQ(pager.makeResident(1, 0, 1, again, stream), ResidencyStatus::AlreadyResident);
+    EXPECT_EQ(again, page);
+
+    EXPECT_TRUE(announced(drainAnnounced(), 1, 0, 1))
+        << "a chunk met as a neighbour and wanted afterwards was never announced -- it holds "
+           "density that nothing will ever mesh";
+    EXPECT_EQ(pager.stats().deferredAnnouncements, 1u);
+
+    // The debt is paid ONCE. A second ask must not re-announce: that would put
+    // the chunk back on the queue every tick the streamer looks at it, which is
+    // the shift-18 fault-in storm arriving by a new route.
+    EXPECT_FALSE(pager.slotIsGhostNeighbour(pager.arena().slotOf(macroOf(1, 0, 1))));
+    uint32_t third = UINT32_MAX;
+    EXPECT_EQ(pager.makeResident(1, 0, 1, third, stream), ResidencyStatus::AlreadyResident);
+    EXPECT_TRUE(drainAnnounced().empty()) << "the announcement debt was paid twice";
+}
+
+// The §0.9.4 asymmetry, unchanged by any of the above: a chunk coming home from
+// COMPRESSED is not new density however it is asked for, so it owes nothing and
+// must not be marked a ghost either. Announcing it would throw away geometry the
+// cache already holds -- which is the storm shift 18 removed.
+TEST_F(DensityPagerAnnounceTest, AChunkComingHomeFromCompressedOwesNothingEitherWay) {
+    bringUp(/*slots*/ 1);   // one slot, so the second chunk evicts the first
+    drainAnnounced();
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(0, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_NE(pager.makeResident(1, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_EQ(pageTableEntry(0, 0, 0), SVO_PAGE_COMPRESSED) << "no eviction happened";
+    drainAnnounced();
+
+    // Back in, as a boundary sample. Nothing announced, and -- the part that
+    // matters -- no debt recorded, so a later Requested ask stays quiet too.
+    uint32_t back = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(0, 0, 0, back, stream,
+                                 DensityPager::ResidencyMode::NonBlocking,
+                                 DensityPager::ResidencyPurpose::BoundarySample),
+              ResidencyStatus::ArenaFull);
+    EXPECT_TRUE(drainAnnounced().empty());
+    EXPECT_FALSE(pager.slotIsGhostNeighbour(pager.arena().slotOf(macroOf(0, 0, 0))))
+        << "a chunk that merely came home was recorded as owing an announcement";
+    EXPECT_EQ(pager.stats().boundarySampleFaults, 0u)
+        << "coming home from COMPRESSED is not a suppressed gain; counting it as one would "
+           "make the ghost-neighbour figure meaningless in a churning arena";
+}
+
+// ===========================================================================
 // SOURCE TAGGING, ON A DEVICE
 //
 // The arena's tests prove the POLICY: a dirty procedural slot is evictable and

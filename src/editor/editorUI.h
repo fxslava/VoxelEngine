@@ -142,17 +142,50 @@ namespace editor {
         void drawStreamingMetrics();
         void drawGeometryCache();
 
+        /// The PageID feedback loop's request distribution, by cascade. Drawn
+        /// inside the Geometry Cache panel because the decision it informs is
+        /// the one made with that panel's sliders -- see the block comment on
+        /// the definition.
+        void drawPageFeedbackHistogram();
+
         /// The pool-size controls inside it. Takes the metrics it is drawn
         /// beside rather than querying again, because which of the two sliders
         /// is live is decided by which pool has capacity -- and reading that
         /// twice in one frame is how a panel ends up disagreeing with itself.
         void drawCacheBudget(const core::GeometryCacheMetrics& metrics);
 
-        /// The WizTree view, drawn into whatever content region is left below
-        /// the Geometry Cache panel's counters. Split out because it is a
-        /// canvas rather than a stack of widgets: it owns a hit test, a colour
-        /// scheme and a layout pass, none of which the readout above it shares.
+        /// The WizTree view. A WINDOW OF ITS OWN since shift 19 -- it is a
+        /// canvas rather than a stack of widgets, it owns a hit test, a colour
+        /// scheme and a layout pass, and a map is worth reading at a size the
+        /// panel that used to host it could never give it.
+        void drawCacheTreemapWindow();
+
+        /// The map's body, without the Begin/End, so the window above stays
+        /// three lines.
         void drawCacheTreemap();
+
+        /**
+         * @brief The DENSITY pool, one cell per arena slot.
+         *
+         * ⚠️ DELIBERATELY NOT A TREEMAP, and the reason is the shape of the
+         * thing being shown rather than a preference. A treemap encodes SIZE as
+         * area, which is exactly right for the geometry cache: its blocks run
+         * from a few hundred bytes to tens of kilobytes, and the size-class
+         * round-up is a real pathology that only area can reveal.
+         *
+         * Every density slot is the same 32768 bytes -- at every cascade, which
+         * is what the uniform-page design bought (coarsePageSpace.h). Area would
+         * therefore encode a constant, and a squarified layout over equal
+         * weights degenerates into a grid anyway, only with a layout pass and
+         * the false suggestion that the sizes mean something.
+         *
+         * A uniform grid says the things that ARE true of this pool: how full it
+         * is, WHERE the free slots sit, and how much of it is held by something
+         * other than what the camera is looking at -- pins, the working-set
+         * lock, and the ghost neighbours whose count is the shift-19 residency
+         * decoupling made visible.
+         */
+        void drawDensityCache();
 
         // --- scene file commands, driven from the File menu --------------------
         void newScene();
@@ -198,6 +231,16 @@ namespace editor {
         /// and a diagnostic nobody can find is not a diagnostic. Drop this to
         /// false once the per-frame extraction is gone.
         bool showGeometryCache   = true;
+
+        // ⚠️ BOTH MAPS ARE OFF BY DEFAULT, AND THAT IS THE POINT OF MOVING THEM
+        // OUT. Docked at the bottom of the Geometry Cache panel, the treemap was
+        // drawn -- and its whole-cache snapshot taken -- on every frame that
+        // panel was open, which is every frame, because the panel above it
+        // carries the A/B control. A window of its own is a window that is shut
+        // when nobody is reading it, and a shut window costs nothing at all.
+        bool showCacheTreemap    = false;
+        bool showDensityCache    = false;
+
         bool showDemoWindow      = false;
 
         // ----------------------------------------------------------------------
@@ -296,6 +339,37 @@ namespace editor {
         };
 
         CacheTreemap cacheTreemap;
+
+        // ----------------------------------------------------------------------
+        // THE DENSITY CACHE VIEW
+        //
+        // Far less state than the treemap needs, and that is the whole argument
+        // for it being a different view rather than the same one with a flag:
+        // there is no grouping, no weighting, no layout pass and no sort. A slot
+        // index IS the cell index, so the hit test is two divisions.
+        // ----------------------------------------------------------------------
+        struct DensityCacheView {
+            /// What a cell's hue means.
+            enum class Colour : int {
+                Status = 0,   ///< Free / Resident / Ghost neighbour / Encoding.
+                Age,          ///< Ticks since last use -- the LRU's own ranking.
+                Hold,         ///< Why a slot cannot be taken: pinned, locked, dirty.
+                Count
+            };
+
+            Colour colour = Colour::Status;
+
+            /// Same argument as the treemap's: a live grid re-colours under the
+            /// cursor while a bake churns the arena, and studying one slot needs
+            /// the picture to hold still.
+            bool frozen = false;
+
+            /// Snapshot, refilled each unfrozen frame. Reserved once; the arena's
+            /// slot count does not change without a re-initialise.
+            std::vector<core::DensityArenaSlot> slots;
+        };
+
+        DensityCacheView densityCache;
 
         bool layoutResetRequested = false;
         bool exitRequested        = false;

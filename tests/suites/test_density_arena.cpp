@@ -821,3 +821,139 @@ TEST_F(DensityArenaTest, AcquiringAndWritingDoNotLockASlot) {
     uint32_t slot = 0, evicted = 0;
     EXPECT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Acquired);
 }
+
+// ===========================================================================
+// THE INDICES -- WHAT REPLACED THE LINEAR SCANS, AND WHAT PROVES IT
+//
+// Shift 17 measured findEvictionVictim() at `8192 slots avg over 58,474
+// searches` and left it alone. Shift 18 replaced it, together with the three
+// other full passes hiding in the same class -- findFreeSlot(), the
+// hasEvictableSlot() probe, and refreshCounters(), which ran on EVERY mutation
+// and was quietly the largest of the four.
+//
+// Two claims have to be tested, and only the first is obvious:
+//
+//   1. the search is no longer O(slots);
+//   2. the numbers it stopped deriving are still RIGHT.
+//
+// The second is where an index goes wrong. A missed adjustment does not crash
+// or return a bad victim -- it makes a counter drift by one, forever, and the
+// first symptom is a metrics panel that disagrees with itself some minutes into
+// a session. validateIndices() is the brute-force oracle for exactly that.
+// ===========================================================================
+
+TEST_F(DensityArenaTest, TheVictimSearchWalksAFewNodesAndNotTheWholeArena) {
+    DensityArena big;
+    big.initialize(smallArena(/*slots*/ 4096));
+
+    for (uint32_t i = 0; i < 4096; ++i) ASSERT_EQ(acquire(big, i), AcquireStatus::Acquired);
+    ASSERT_EQ(big.stats().freeSlots, 0u);
+
+    // Every one of these misses and therefore pays a victim search.
+    const uint64_t searchesBefore = big.stats().evictionSearches;
+    for (uint32_t i = 0; i < 512; ++i) ASSERT_EQ(acquire(big, 100000 + i), AcquireStatus::Acquired);
+
+    const uint64_t searches = big.stats().evictionSearches - searchesBefore;
+    ASSERT_EQ(searches, 512u) << "the searches are not being counted, so the figure below is empty";
+
+    const double avgSteps = double(big.stats().evictionScanSteps) / double(searches);
+    EXPECT_LT(avgSteps, 8.0)
+        << "the victim search visited " << avgSteps << " slots on average out of 4096. "
+           "That is the linear scan back, not an LRU walk -- and it is ~8M slot visits a "
+           "second in the editor";
+}
+
+TEST_F(DensityArenaTest, AnArenaWithNothingEvictableRefusesWithoutTouchingTheLists) {
+    DensityArena big;
+    big.initialize(smallArena(/*slots*/ 1024));
+
+    for (uint32_t i = 0; i < 1024; ++i) {
+        ASSERT_EQ(acquire(big, i), AcquireStatus::Acquired);
+        ASSERT_TRUE(big.pin(i));            // pinned slots are not in the list at all
+    }
+    EXPECT_FALSE(big.hasEvictableSlot());
+
+    uint32_t slot = 0, evicted = 0;
+    const uint64_t stepsBefore = big.stats().evictionScanSteps;
+    EXPECT_EQ(big.acquire(9999, slot, evicted), AcquireStatus::Full);
+    EXPECT_EQ(big.stats().evictionScanSteps - stepsBefore, 0u)
+        << "a fully pinned arena was walked to discover it has no candidates; pinned slots "
+           "are supposed to be OUT of the list rather than skipped inside it";
+}
+
+// The counters are maintained rather than derived now, so every mutation site
+// has to reconcile them. This drives all of them in a shape no single-purpose
+// test does -- interleaved, out of order, against a small arena so slots are
+// recycled constantly -- and checks the brute-force recount after every step.
+TEST_F(DensityArenaTest, EveryMutationKeepsTheCountersAndTheListsExact) {
+    DensityArena a;
+    a.initialize(smallArena(/*slots*/ 16));
+
+    // A fixed sequence rather than a random one: a failure has to be
+    // reproducible from the test name alone.
+    uint32_t rng = 12345u;
+    auto next = [&rng](uint32_t n) {
+        rng = rng * 1664525u + 1013904223u;
+        return (rng >> 16) % n;
+    };
+
+    std::vector<uint32_t> resident;
+    for (uint32_t step = 0; step < 4000; ++step) {
+        const uint32_t op    = next(8);
+        const uint32_t macro = next(40);
+
+        switch (op) {
+            case 0: case 1: case 2: {
+                uint32_t slot = 0, evicted = UINT32_MAX;
+                if (a.acquire(macro, slot, evicted, nullptr, next(2) == 0) != AcquireStatus::Full) {
+                    resident.push_back(macro);
+                }
+                break;
+            }
+            case 3: a.markWritten(macro, next(2) ? WriteSource::Procedural : WriteSource::UserEdit); break;
+            case 4: a.pin(macro); break;
+            case 5: if (a.pinCount(macro) > 0) a.unpin(macro); break;
+            case 6: {
+                uint64_t gen = 0;
+                if (a.beginEncode(macro, gen)) a.endEncode(macro, gen, next(4) != 0);
+                break;
+            }
+            default:
+                a.noteVisible(macro);
+                if (next(3) == 0) a.tick();
+                break;
+        }
+
+        ASSERT_TRUE(a.validateIndices())
+            << "the indices drifted at step " << step << " (op " << op << ", chunk " << macro << ")";
+    }
+
+    // A vacuity guard: a sequence that never filled the arena would prove
+    // nothing about the eviction paths this is meant to exercise.
+    EXPECT_GT(a.stats().evictions, 100u) << "the workload never put the arena under pressure";
+    EXPECT_GT(a.stats().encodesFinished, 0u) << "the encode lifecycle was never driven";
+}
+
+// initialize() and reset() rebuild the indices wholesale rather than adjusting
+// them, so they are the one path that can leave a stale list behind: the slots
+// are wiped but the head still names one of them.
+TEST_F(DensityArenaTest, ResetLeavesNoStaleIndexBehind) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.markWritten(i, WriteSource::UserEdit);
+    }
+    ASSERT_FALSE(arena.hasEvictableSlot());
+
+    arena.reset();
+
+    EXPECT_TRUE(arena.validateIndices());
+    EXPECT_TRUE(arena.hasEvictableSlot());
+    EXPECT_EQ(arena.stats().freeSlots, 4u);
+
+    // ...and the free list really hands slots back out, in order.
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint32_t slot = 0, evicted = 0;
+        ASSERT_EQ(arena.acquire(50 + i, slot, evicted), AcquireStatus::Acquired);
+        EXPECT_EQ(slot, i) << "the free list was not refilled in slot order after a reset";
+    }
+}

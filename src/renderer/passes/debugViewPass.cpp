@@ -32,7 +32,24 @@ namespace renderer {
             rgResourceHandle emissive;
             rgResourceHandle depth;
             rgResourceHandle sceneColor;
+
+            /// Only valid when wantsPageIds below is true.
+            rgResourceHandle pageIds;
         };
+
+        // ⚠️ RESOLVED ONCE, HERE, AND NOT IN EITHER LAMBDA. The setup lambda
+        // must not ask the graph for a buffer no pass declared -- getBuffer()
+        // throws -- and the execute lambda must not read a handle the setup did
+        // not declare. Both branch on this one answer, computed before either
+        // runs, which is the same discipline IndirectVoxelPass applies to
+        // hasCachedMesh().
+        const bool wantsPageIds = ctx.viewMode == ViewportRenderMode::PageId
+                               && voxelManager != nullptr
+                               && voxelManager->isDataReady()
+                               && voxelManager->wantsPageVisibility();
+
+        const uint32_t tilesX = (ctx.renderWidth  + 7) / 8;
+        const uint32_t tilesY = (ctx.renderHeight + 7) / 8;
 
         graph.addPass<DebugGraphData>("DebugView_Pass",
             [&](rgBuilder& builder, DebugGraphData& data) {
@@ -60,9 +77,23 @@ namespace renderer {
                 builder.read(data.emissive);
                 builder.read(data.depth);
 
+                if (wantsPageIds) {
+                    data.pageIds = builder.getBuffer("PageIdFeedback");
+
+                    // writeCompute rather than read: the buffer is left in
+                    // UNORDERED_ACCESS by the dispatch that produced it, and
+                    // this pass reads it AS a UAV from the pixel shader. Asking
+                    // for a shader-resource read would transition a resource the
+                    // graph hands straight back to the same UAV next frame, for
+                    // a view this shader does not use. What is actually needed
+                    // here is the UAV barrier, and this is how the graph is told
+                    // to insert one.
+                    builder.writeCompute(data.pageIds);
+                }
+
                 builder.writeRenderTarget(data.sceneColor);
             },
-            [this, ctx](const DebugGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, wantsPageIds, tilesX, tilesY](const DebugGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -88,6 +119,15 @@ namespace renderer {
                 debugData.projZ = DirectX::XMVectorGetZ(ctx.projMatrix.r[2]);
                 debugData.projW = DirectX::XMVectorGetZ(ctx.projMatrix.r[3]);
                 extractPerspectivePlanes(ctx.projMatrix, debugData.nearZ, debugData.farZ);
+
+                // Zero tiles is the shader's "the feedback pass did not run", so
+                // leaving these at zero when the mode is unavailable is the
+                // signal rather than an omission -- it draws dark blue instead
+                // of indexing a buffer that is not bound.
+                if (wantsPageIds) {
+                    debugData.pageIdBufferIdx = rgCtx.getUavIndex(data.pageIds);
+                    debugData.pageIdTiles     = tilesX | (tilesY << 16);
+                }
 
                 // b3, the slot LightingData would occupy. Safe precisely because
                 // this pass runs only when the lighting pass does not.

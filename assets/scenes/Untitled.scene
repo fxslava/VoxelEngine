@@ -1,0 +1,173 @@
+{
+  "entities": [
+    {
+      "name": "Layer: Rock",
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "f862bb91fe3cb040",
+        "layerOrder": 0
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "4289320c280bb256",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      }
+    },
+    {
+      "name": "Rock",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          64.33052062988281
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "f862bb91fe3cb040",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 1
+      },
+      "voxelRock": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "layerOrder": 0,
+        "noiseFrequency": 0.01899999938905239,
+        "octaves": 5,
+        "radius": 100.0,
+        "ridgeAmplitude": 0.07000000029802322,
+        "seed": 4265390144,
+        "warpStrength": 0.4699999988079071
+      }
+    },
+    {
+      "name": "Layer: Sphere",
+      "proceduralLayer": {
+        "blendMode": 4,
+        "blendRadius": 1.9199999570846558,
+        "content": "68ccb0028688256e",
+        "layerOrder": 0
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "890211e8f72bfd5d",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      }
+    },
+    {
+      "name": "Sphere",
+      "transform": {
+        "position": [
+          92.41584014892578,
+          -0.00024549069348722696,
+          16.161388397216797
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "68ccb0028688256e",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 0
+      },
+      "voxelSphere": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "centreOffset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "layerOrder": 0,
+        "radius": 19.851999282836914
+      }
+    }
+  ],
+  "format": "dx12engine.scene",
+  "name": "Untitled",
+  "version": 1,
+  "voxelWorld": {
+    "gridX": 128,
+    "gridY": 20,
+    "gridZ": 128,
+    "heightmapHeight": 4097,
+    "heightmapUri": "",
+    "heightmapWidth": 4097,
+    "lod0MaxDistance": 256.0,
+    "lod1MaxDistance": 512.0,
+    "meshCacheBudgetMB": 1024,
+    "renderMode": 1,
+    "streamingEnabled": true,
+    "streamingEvictMargin": 128.0,
+    "streamingRadius": 512.0,
+    "terrainHeight": 300.0,
+    "worldMax": [
+      1000.0,
+      250.0,
+      1000.0
+    ],
+    "worldMin": [
+      -1000.0,
+      -50.0,
+      -1000.0
+    ]
+  }
+}

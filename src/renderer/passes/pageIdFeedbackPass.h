@@ -85,17 +85,28 @@ namespace renderer {
         /// Halton, for @p index, in the given base. Returns [0, 1).
         static float halton(uint32_t index, uint32_t base);
 
-        /// Grows the readback ring to hold @p tiles uints per slot. A no-op when
-        /// it is already big enough, so a viewport that only ever shrinks does
-        /// not reallocate.
-        bool ensureReadback(graphicsDevice* device, uint32_t tiles, uint32_t frameCount);
+        /// Grows the readback ring to hold one compact list per slot. A no-op
+        /// when it is already big enough.
+        ///
+        /// ⚠️ FIXED SIZE NOW, and that is the point of the dedup pass: the
+        /// readback used to be one uint per screen TILE, so it grew with the
+        /// viewport and copied 127 KiB of mostly duplicates at 1080p. It is now
+        /// core::kPageIdUniqueBufferUints whatever the resolution.
+        bool ensureReadback(graphicsDevice* device, uint32_t frameCount);
 
-        /// Reads slot @p index and hands the ids to the voxel manager. Reads
-        /// the slot ABOUT TO BE OVERWRITTEN, whose fence the renderer has
+        /// Reads slot @p index and hands the compact list to the voxel manager.
+        /// Reads the slot ABOUT TO BE OVERWRITTEN, whose fence the renderer has
         /// already waited on -- see the header on why that costs nothing.
-        void drainReadback(uint32_t index, uint32_t tiles);
+        void drainReadback(uint32_t index);
 
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+
+        /// The two halves of the deduplication: clear the probe table and the
+        /// output count, then fold every tile into it. Separate dispatches
+        /// rather than separate passes -- see addToGraph() for why the barriers
+        /// between them are spelled out by hand.
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> dedupClearPso;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> dedupPso;
         ID3D12RootSignature* rootSignature = nullptr;
         graphicsDevice* gfxDevice = nullptr;
 
@@ -108,12 +119,6 @@ namespace renderer {
         /// Uints each ring slot can hold. Zero until the first ensureReadback().
         uint32_t readbackCapacity = 0;
 
-        /// Tiles the slot at each ring index was DISPATCHED with. A resize
-        /// changes the tile count, and a slot written before it holds that many
-        /// entries rather than this frame's -- reading it with the new count
-        /// walks off the end of the meaningful data.
-        std::vector<uint32_t> ringTileCount;
-
         /// Set once a slot has been written at least once. Reading a ring slot
         /// before anything has been copied into it would hand the arena a
         /// buffer of uninitialised memory, every value of which is a plausible
@@ -123,6 +128,26 @@ namespace renderer {
         /// Scratch for the ids read out of a mapped slot, so the drain does not
         /// allocate per frame.
         std::vector<uint32_t> scratchIds;
+
+        /// Microseconds the last drainReadback() took, and the worst so far.
+        /// See the note on the timer: the drain cannot stall by construction,
+        /// and this is what turns that argument into a fact.
+        uint64_t lastDrainMicros = 0;
+        uint64_t peakDrainMicros = 0;
+        uint64_t drainCount      = 0;
+
+    public:
+        /// For the editor's heartbeat. Non-zero and growing would mean the
+        /// readback is waiting on the GPU, which is the failure this whole ring
+        /// exists to avoid.
+        uint64_t readbackDrainMicros() const { return lastDrainMicros; }
+        uint64_t readbackDrainMicrosPeak() const { return peakDrainMicros; }
+
+    private:
+        /// Warned once when a frame named more unique (chunk, cascade) pairs
+        /// than the compact list holds. Once, because it is a sizing statement
+        /// and not an event -- a per-frame log would be the whole log.
+        bool warnedOverflow = false;
     };
 
 }

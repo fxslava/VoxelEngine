@@ -1,11 +1,83 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-16, end of shift 17
+**Last updated:** 2026-08-16, end of shift 19
 **Branch:** `develop` · **Last commit:** `0cc3f7b` (shift 17's work)
-**Build:** clean, zero `/W4` warnings · **Tests:** 33/33 ctest entries pass
-**Uncommitted:** nothing. `assets/scenes/Untitled.scene` is untracked and was already in
-the tree at the start of shift 17 — it is the scene every measurement in §0.8 was taken
-against, and whether it belongs in the repo is the developer's call.
+**Build:** clean, zero `/W4` warnings · **Tests:** 35/35 ctest entries pass
+**Uncommitted:** nothing — shifts 18 and 19 landed together; see §0.9 and §0.10.
+`assets/scenes/Untitled.scene` **is now tracked** (developer's decision, end of shift 19). It
+had been sitting untracked since before shift 17 and is the scene every measurement in §0.8,
+§0.9 and §0.10 was taken against, so tracking it is what makes those numbers reproducible —
+re-run them against this file before treating a change as a regression.
+
+> ⚠️ **THE FAR FIELD CONVERGES, AND THE THING THAT WAS STOPPING IT WAS A THIRD TREADMILL.**
+> A mesh job faults in its chunks' positive neighbours so the mesher can read `gx+1` across
+> the seam — and every one of those fault-ins ANNOUNCED ITSELF AS NEWLY MESHABLE, so each of
+> a job's chunks queued up to seven more, whose bakes queued seven of their own. On
+> `Untitled.scene` at frame 900: **15,893 dirty pairs and climbing** with announcing, **0 and
+> drained** without, and **658 chunks of cached geometry against 553**. §0.10.1 — and the
+> half that stops the fix being holes in the world is the per-slot announcement DEBT, not the
+> suppression.
+>
+> ⚠️ **BUT THE MIGRATION ITSELF IS NOT STARTED. READ §0.10.6 BEFORE PLANNING THE NEXT SHIFT.**
+> Three of §0.8.5's items are now closed — and one of them (the CSG-at-scale fill) turned out
+> to need **no kernel change at all**, just a parameter substitution. What is NOT closed, and
+> was on nobody's list, is that **coarse pages need residency of their own**: `DensityArena`
+> keys by `macroIdx` and a coarse page is (cascade, group), which is a different index space.
+> §0.9.9's "DensityArena needs no change for this at all" is true of the SLOT and false of
+> the KEY.
+>
+> ⚠️ **THE PER-JOB RESIDENCY SET WAS ALREADY BUILT AND WAS COLLAPSING 9%. THE SET WAS NEVER
+> THE VARIABLE — THE JOB'S SHAPE WAS.** Rank order off a distance shell puts consecutive
+> entries on a SPHERE, so a job's chunks were neighbours in distance and far apart in space.
+> Seeding by rank and filling by proximity, out of a 2×-oversampled selection: 9% → 22% in
+> the fixture, **2.80× in the editor**. §0.10.2 — and either half alone reads as a fix that
+> barely works.
+>
+> ⚠️ **OBJECTIVE 2 WAS ALREADY DONE AND THE SIZE CLASSES ARE A DIFFERENT POOL.** `DensityArena`
+> has had a free-list stack and an intrusive O(1) LRU since shift 18. `MeshBlockAllocator`'s
+> size classes are the GEOMETRY pool, where blocks are genuinely variable-size and the 1.25×
+> table is a measured 1.09× against a perfect allocator. §0.10.4.
+>
+> ⚠️ **AND THE TREE WAS INHERITED AT 34/35, NOT 35/35.** One red test, reported as two
+> failures because `CudaAlgorithms` runs the binary unfiltered. §0.10.0.
+
+> ⚠️ **THE BACKLOG STOPPED BEING MANUFACTURED, AND IT WAS THE MISSING HALF OF SHIFT 16'S OWN
+> ASYMMETRY.** `markPageCompressed()` announced nothing on eviction — correct, and
+> documented — but `setPageIndexForChunk()` announced UNCONDITIONALLY on the way back in, so
+> a full arena's ordinary churn manufactured ~200 announcements a frame, each expanded into
+> an eight-neighbour halo at three cascades, out of density that had not changed. §0.9.4.
+> With it fixed, a stationary camera's backlog **peaks and drains to `dirty 0 chunks (0
+> pairs), jobs 0/32`** — the first time §0.8.4's item has been seen to terminate.
+>
+> ⚠️ **BUT READ §0.9.10 BEFORE QUOTING THAT.** The run that reached zero was the one whose
+> frame time was 84 ms. Under the per-tick CPU budget that fixed the frame rate, the drain
+> rate is halved and a 12,000-frame run on the same scene ended at 170,000 dirty and still
+> climbing — **convergence was not observed under the shipping defaults.** What is fixed and
+> proven is the *manufacturing*; what remains is that draining a 327,680-chunk world at LOD2
+> is genuinely a lot of work, and it is exactly the work the coarse-page migration exists to
+> divide by 64.
+
+> ⚠️ **AND `maxInFlightBakes` WAS BUYING NOTHING. `update()` ADVANCED ONE JOB PER TICK.** A
+> job takes two stages and the loop `break`ed after dispatching the front job's meshing, so
+> the queue depth sized the scratch, sized the residency pressure (11 arena slots per chunk,
+> held longer) and produced exactly one job's worth of geometry per tick at 2 jobs and at 64.
+> That is the CPU choke shift 17 saw when it pushed the knob. §0.9.2 — and the test asserts
+> about ONE TICK, not about a rate, because a rate test passes on a faster GPU.
+
+> ⚠️ **UNCAPPING IT DROPPED THE EDITOR TO 14 FPS, AND THE CAUSE WAS NOT THE PHASE THAT WAS
+> UNCAPPED.** Four CPU timers, one per phase of `update()`, gave
+> `retire 128 us | dispatch 5 us | select 1112 us | build 25855 us` — **the stage advance
+> costs five microseconds and the job-BUILDING loop costs twenty-five milliseconds**, because
+> building a job runs `acquireResidency()`, which is eleven arena acquires per chunk and each
+> can fault a chunk in through the pager. A per-tick CPU budget around the whole of
+> `update()` restores **20.0 ms flat**. §0.9.10 — and the readback everyone suspected first
+> measures 16–26 µs and was never involved.
+
+> ⚠️ **THE ARENA'S VICTIM SEARCH IS O(1) AND `refreshCounters()` WAS THE BIGGER COST.**
+> Measured `8192 slots avg over 58,474 searches` in shift 17; measured **1.2 slots avg over
+> 1,907,905 searches** now. The search was the one that got complained about; the full pass
+> that ran after every acquire, pin, unpin and write to keep six integers up to date was
+> larger and nobody had counted it. §0.9.1.
 
 > ⚠️ **THE BAKE PIPELINE WAS SPENDING ITS THROUGHPUT RE-MEASURING AIR, AND NEITHER OF THE
 > TWO THINGS SHIFT 17 WAS ASKED TO FIX WOULD HAVE STOPPED IT.** A chunk that bakes to
@@ -20,11 +92,13 @@ against, and whether it belongs in the repo is the developer's call.
 > comparator term about PLACE, not the per-tick quota §0.7.1 suggested, for the reason
 > written there.
 
-> ⚠️ **OBJECTIVES 3–5 OF SHIFT 17 (UNIFORM 32³ PAGES, SPATIAL SCALE, SCALED BOUNDS) ARE NOT
-> DONE.** They are one page-table migration, not three changes, and two design decisions
-> have to be taken before a line of it is written. §0.8.5 states both, states what the
-> objectives actually amount to (the *steps* are already 1/2/4 m — what changes is that a
-> coarse page must cover 8 or 64 chunks), and gives the consumer-by-consumer shape.
+> ⚠️ **THE UNIFORM-PAGE MIGRATION IS UNBLOCKED AND ONLY ITS ALGEBRA IS LANDED.** Both of
+> §0.8.5's decisions were taken by the developer in shift 18 — **separate** coarse page
+> tables and pools, filled by **CSG re-evaluation at the scaled step**. §0.9.9 has what was
+> built (`coarsePageSpace`, device-free, six tests, **called by nothing yet**) and why the
+> consumers were deliberately not touched. §0.8.5 is still the consumer-by-consumer shape,
+> and still states what the objectives actually amount to: the *steps* are already 1/2/4 m —
+> what changes is that a coarse page must cover 8 or 64 chunks.
 
 > ⚠️ **THE PAGEID CATCH-22 IS CLOSED, AND IT WAS A SCHEDULING BUG WEARING A
 > VISIBILITY BUG'S CLOTHES.** The bake queue's unit of work was A CHUNK, meaning all three
@@ -1078,8 +1152,14 @@ LOD1** — 142 LOD0 draws and 424 LOD1 draws, held steady, with the near-field b
 zero. The coarse pass then continues outward in the background, which is the intended
 shape.
 
-> ⚠️ **STILL WRONG, AND NOT INTRODUCED HERE: THE FAR-FIELD BACKLOG DOES NOT CONVERGE WITH A
-> STATIONARY CAMERA.** After the near field empties, `dirtyChunks` climbs steadily —
+> ~~⚠️ **STILL WRONG, AND NOT INTRODUCED HERE: THE FAR-FIELD BACKLOG DOES NOT CONVERGE WITH A
+> STATIONARY CAMERA.**~~ **CLOSED IN SHIFT 18 — §0.9.4, and the cause was neither the
+> streamer's prefetch radius (the guess below) nor the bake.** It was
+> `setPageIndexForChunk()` announcing every fault-in, so a full arena's churn manufactured
+> ~200 announcements a frame out of density that had not changed. The original text follows
+> because the measurement in it is right and only the attribution was wrong:
+>
+> After the near field empties, `dirtyChunks` climbs steadily —
 > 4,000 → 25,000 → 59,000 over ninety seconds — while LOD2 bakes at ~1,200/s. The camera
 > never moved, so this is the streamer walking outward through a 327,680-chunk world rather
 > than the treadmill (which is fixed: LOD0 bakes stop at 12,572 and stay there). It would
@@ -1148,7 +1228,11 @@ nothing else in the engine can move while it is half done.
 
 ### 0.8.6 Also considered and deliberately NOT done
 
-* **`findEvictionVictim()` in O(1).** `lastSeenTick` is only ever assigned the CURRENT tick,
+* ~~**`findEvictionVictim()` in O(1).**~~ **DONE IN SHIFT 18 — §0.9.1**, and the measurement
+  this entry asked for is what justified it (`8192 slots avg` → `1.2 slots avg`). The
+  equal-tick tie-break an LRU list "does not express" is preserved by a bounded 32-node scan
+  along the equal-heat run. The note below is kept because its reasoning is what shaped the
+  fix. `lastSeenTick` is only ever assigned the CURRENT tick,
   so an intrusive LRU list stays sorted by it for free and the search becomes "walk from the
   cold end until something is eligible". It is a real ~8M-visits-per-second cost (§0.8.4)
   and it is also the victim search of the one component whose single rule is that it never
@@ -1226,17 +1310,951 @@ feat(voxel): make bake throughput a setting, bake the near field first, stop re-
 
 ---
 
+## 0.9 Completed in shift 18 — the O(1) arena, the throughput that was not there, and the far field converging
+
+Nine items. Three of them together turned a diverging system into one that reaches steady
+state, and **the largest of the three was not on the objective list** — it was found the
+same way shift 17 found its treadmill, by running the editor on a real scene and reading
+the log.
+
+### 0.9.1 THE ARENA IS O(1), AND THE VICTIM SEARCH WAS NOT THE EXPENSIVE PART
+
+Objective: *"findEvictionVictim() is doing thousands of 8192-slot linear scans per frame.
+Rewrite the DensityArena LRU eviction to O(1)."* Done — and three other full passes were
+hiding in the same class, one of which cost more than the search did:
+
+| | ran when | cost |
+|---|---|---|
+| `findEvictionVictim()` | per acquire that missed | O(slots) — the one that was measured |
+| `findFreeSlot()` | per acquire | O(slots) |
+| `hasEvictableSlot()` | per `flushDirtyForSpace()` probe | O(slots) |
+| **`refreshCounters()`** | **per acquire, pin, unpin, write, encode edge** | **O(slots), and nobody had counted it** |
+
+A bake pinning and unpinning 32 chunks a job paid **two full passes over 8,192 slots per
+chunk** to keep six integers up to date. All four are now constant time:
+
+* **an intrusive doubly-linked LRU list over the EVICTABLE slots only.** Membership is
+  exactly `Slot::evictable()`, so pinned slots, encoding slots and slots holding the only
+  copy of user data are not ranked last — they are not in the list and the walk never sees
+  one. `AnArenaWithNothingEvictableRefusesWithoutTouchingTheLists` asserts a fully pinned
+  1,024-slot arena is refused in **zero** scan steps.
+* **a free-slot stack**, filled in reverse so acquires still take slots 0, 1, 2… — which is
+  what every existing test and every log line reads as the obvious behaviour.
+* **an index of the (Resident, dirty, edited) slots**, which is the whole of
+  `collectEncodeCandidates()`'s filter bar the pin and the debounce. In a world nobody has
+  sculpted it is **empty**, so the per-tick sweep costs nothing instead of 8,192 visits to
+  discover the same thing.
+* **incremental counters**, adjusted by a `SlotEdit` scope guard that every mutation site
+  goes through.
+
+> **⚠️ THE ROUND-ROBIN CURSOR IS GONE AND THE LIST DOES ITS JOB BETTER.** The cursor existed
+> so equal-heat slots were taken in rotation rather than the lowest-numbered one forever —
+> the degenerate case being a headless run, where every slot carries the tick it was
+> acquired on. A list gives that structurally: the victim comes off the HEAD and its slot
+> re-enters at the TAIL, so it cannot be chosen again until everything else has had a turn.
+> `WithNoVisibilitySignalVictimsStillRotate`, written for the cursor, now covers this.
+>
+> **The one place that needs an explicit `lruUnlink()` is `acquire()`**, and it is not
+> tidiness: `SlotEdit` only moves an existing member when its `lastSeenTick` CHANGED, and a
+> chunk evicted and re-acquired inside one tick does not change it — so the victim would
+> keep its place at the head and be chosen again on the very next acquire. That is exactly
+> the one-slot recycling the test exists to catch.
+
+**Two things the list cannot express by itself**, and how each is handled rather than
+dropped:
+
+1. **The working-set lock** removes candidates the list still holds, so the walk skips
+   them. They cluster at the hot end (`noteVisible()` refreshes `lastSeenTick` and moves the
+   slot to the tail), so a cold-end walk passes almost none — and when EVERY member is
+   locked the walk is a full pass, which is the "arena smaller than the view" case where the
+   answer has to be a refusal and cannot be a guess.
+2. **The clean-before-discard tie-break** (§0.4.2) is a preference among slots of EQUAL
+   heat, which a list does not order. Resolved by looking a **bounded 32 nodes** further
+   along the equal-heat run for a clean slot and giving up rather than scanning past it. A
+   tie-break that could cost a full pass is not a tie-break.
+   `CleanSlotsAreTakenBeforeProceduralOnesAreDiscarded` still passes unchanged.
+
+> **⚠️ `dirtyEvictionsRefused` IS NOW A MAINTAINED COUNT, NOT A SCAN RESULT.** The old code
+> charged it per search by counting, in a full pass, every slot the ONE RULE stood in front
+> of. Those slots are not in the list any more, so the count is maintained instead
+> (`m_onlyCopyUnpinned`) and charged the same way. The figure it reports is the same one.
+
+**⚠️ THE COUNTERS STOPPED BEING DERIVED, SO `validateIndices()` EXISTS.** A missed
+adjustment does not crash or return a bad victim — the numbers merely drift, and the first
+symptom is a metrics panel disagreeing with itself some minutes into a session. The
+brute-force recount is kept as a checkable oracle, and
+`EveryMutationKeepsTheCountersAndTheListsExact` drives 4,000 interleaved mutations against a
+16-slot arena and checks it after every one. **Verified against the feature disabled**:
+removing the `SlotEdit` from `markWritten()` fails it at step 36 with five named drifts.
+
+**Measured, editor, `Untitled.scene`:** `victim search 8192 slots avg over 58,474 searches`
+(shift 17) → **`victim search 1.2 slots avg over 1,907,905 searches`**. Thirty times the
+searches, one seven-thousandth of the work each.
+
+### 0.9.2 ⚠️ THE QUEUE DEPTH WAS BUYING RESIDENCY PRESSURE AND NOT THROUGHPUT
+
+Objective: *"Ensure setMaxJobsInFlight() actually resizes internal scratch buffers."* **It
+already did** — shift 17 built `allocateJobSlot`/`freeJobSlot`/`resizeJobSlots` and the
+drain-first rule, and the per-slot scratch really is sized for 64 jobs. The cap was
+somewhere else entirely, and it was in `update()`:
+
+```
+while (!m_jobs.empty()) {
+    ...
+    if (job.stage == Stage::Estimating) { dispatchMeshing(job); break; }   // <-- here
+    finish(job); pop;
+}
+```
+
+A job takes two stages, and only the FRONT one could be advanced from Estimating to Meshing
+per tick. **Exactly one job left the pipeline per tick whatever `maxJobsInFlight` said.**
+Raising it from 16 to 64 bought four times the residency pressure — 11 arena slots per
+chunk, held longer — and not one extra chunk of geometry per second. That is precisely the
+shape shift 17 saw when it pushed the setting and got a CPU choke instead of throughput.
+
+Retiring and advancing are now **two passes**. `finish()` must pop from the front, so pass 1
+walks only the completed prefix; advancing a job's stage does not move it in the deque, so
+pass 2 walks as far as the in-order stream has got. A failed event query is left alone in
+pass 2 and handled by pass 1 once the job reaches the front — two places that can destroy a
+job is one more than is worth having.
+
+New `meshingDispatches` / `updateTicks` stats: their ratio is the number that says whether
+the depth is doing anything. **1.0 is a serialised pipeline.**
+
+> ⚠️ **AS FIRST WRITTEN THIS ADVANCED EVERY READY JOB AND COLLAPSED THE EDITOR TO ~14 FPS.**
+> The `break` it removed was a bad throughput cap and the only thing bounding the tick's CPU
+> cost. It is now bounded by a per-tick budget — **§0.9.10**, which is also where the
+> measurement lives, and which found that the phase this section changed was not the
+> expensive one.
+
+> **`ManyJobsAdvanceInOneTickRatherThanOne` asserts about ONE TICK, not about a rate**, and
+> that is deliberate: a rate test passes against a pipeline that merely had a faster GPU
+> under it. **Verified against the feature disabled** — reinstating the `break` fails it with
+> *"only 1 of 8 ready jobs advanced from measuring to meshing in one tick"*.
+
+**Measured:** LOD2 bakes went from ~1,200/s (shift 17) to ~6,400/s on the same scene —
+**and that figure is from the unbounded version.** With §0.9.10's budget it settles at
+2 jobs a tick rather than 16, which is still twice the old ceiling and fits in 5 ms of a
+20 ms frame instead of overrunning it by 120 ms.
+
+### 0.9.3 THE STREAMER'S PRIMING RAMP — A BOUND ON THE QUEUE, NOT ON ITS RATE
+
+`maxChunkOpsPerTick` has always bounded how fast the load queue is **served**. It says
+nothing about how big the queue may **get**, and the first `rebuildDesiredSet()` enumerated
+the whole load sphere in one tick — at the editor's 512 m radius and 15.7 m chunks that is a
+33-chunk radius, tens of thousands of candidates, filtered and sorted inside one `update()`
+on tick zero.
+
+`m_activeLoadRadius` now ramps: it starts at `primingStartRadius` (96 m) and grows by
+`primingGrowthPerTick` (64 m) only when **both** conditions hold:
+
+* **the queue is empty**, so a shell is complete before the next is asked for. This is what
+  "near field first" means concretely, and it is stronger than sorting the queue by distance
+  — a *sorted* queue of 60,000 entries is still 60,000 entries in the bake's dirty map.
+* **the arena is not refusing** (`deferredThisTick == 0`). This is what makes the ramp
+  CONVERGE rather than merely start slowly: a world whose load radius wants more chunks than
+  the arena holds stops growing at the radius the arena can serve.
+
+Plus a hard **cap on the desired set** — `maxDesiredChunks`, defaulting under a pager to
+three quarters of the arena's slot count. A desired set larger than the arena is not a slow
+load, it is a treadmill: the chunk at the back of the queue can only become resident by
+evicting one from the front, and the next rebuild asks for the evicted one again. The cap is
+applied **after** the nearest-first sort, so what is dropped is the furthest chunks.
+
+Three claims, three tests: the ramp takes more than one tick and does reach full radius;
+**crossing a chunk boundary does not restart it** (a walking camera would otherwise be stuck
+at the priming radius forever); and the cap bounds the set at the nearest chunks.
+
+> ⚠️ **HONEST ABOUT WHAT THIS DID AND DID NOT DO ON THE REAL SCENE.** The ramp is in and
+> tested at the unit level. On `Untitled.scene` the backlog still peaks around 190,000
+> before draining, because the dominant driver there was §0.9.4 and not the streamer's
+> desired set — every chunk's FIRST residency is a legitimate announcement, and the world
+> has 327,680 chunks. The ramp bounds the rate at which that happens; it cannot make the
+> world smaller.
+
+### 0.9.4 ⚠️ THE ONE THAT WAS NOT ON THE LIST: A FAULT-IN IS A RETURN, NOT A GAIN
+
+**Found by running the editor**, exactly as §0.8.3 was. §0.7.2 established an asymmetry and
+stated it in prose:
+
+```
+allocPage / setPageIndexForChunk / markPageSolid  -> announce the chunk
+markPageCompressed / freePage / retirePage        -> announce NOTHING
+```
+
+with the reasoning: *"a chunk leaving an arena slot has not changed what it contains: it
+comes back decoded from its own bitstream or regenerated byte for byte, so its cached
+geometry is still correct."* **That reasoning applies just as exactly to the chunk coming
+BACK, and the code only implemented the first half.** A chunk was silent on the way out and
+loud on the way in.
+
+`COMPRESSED` means "real density exists for this chunk and it is elsewhere". A page arriving
+over it is that same density coming home — decoded, or regenerated byte for byte, which is
+what `RegeneratedEditTest` asserts. Anything that genuinely *changes* such a chunk is an
+edit, which invalidates through the edit callback on a different path entirely.
+
+So `setPageIndexForChunk()` now announces only when the previous table state was **not**
+`SVO_PAGE_COMPRESSED`. One condition.
+
+**What it was costing.** `primeCacheFromNewDensity()` expands each announcement into the
+chunk's eight-neighbour halo at every cascade. Measured on `Untitled.scene`:
+
+```
+[VoxelRenderManager] Geometry cache primed: 183 newly meshable chunks, 269955 dirty after the halo
+[VoxelRenderManager] Geometry cache primed:  58 newly meshable chunks, 270084 dirty after the halo
+[VoxelRenderManager] Geometry cache primed: 219 newly meshable chunks, 270472 dirty after the halo
+```
+
+~200 announcements a frame, forever, out of density that had not changed. **This is what
+§0.8.4's non-converging far field actually was.**
+
+| 3,000 frames, stationary camera | shift 17 | shift 18 |
+|---|---|---|
+| `dirtyChunks` trajectory | 4,000 → 25,000 → 59,000, rising | peaks ~190,000, **drains to 0** |
+| at the end of the run | still climbing | `dirty 0 chunks (0 pairs), draining LOD 3, jobs 0/32` |
+| LOD2 bakes | ~1,200/s | ~6,400/s |
+
+> ⚠️ **THAT COLUMN IS FROM THE RUN THAT WAS AT 12 FPS.** It is the right measurement of
+> *this* fix — it isolates the announcement change by draining fast enough to finish — and
+> it is NOT what the shipping defaults do. §0.9.10 bounds the per-tick CPU, which halves the
+> drain rate; a 12,000-frame run under it ended at 170,000 dirty and still climbing at
+> ~840 chunks/s net. **Convergence has been observed, but not under the defaults.** The
+> distinction matters because the two fixes pull in opposite directions and only one of them
+> is about correctness: the backlog is no longer *manufactured*, and what is left is the real
+> cost of taking a 327,680-chunk world to LOD2 one 32³ page at a time.
+
+Two tests, and **they are a pair**: `AChunkFaultingBackInAnnouncesNothing`, and
+`AChunkGainingDensityForTheFirstTimeIsStillAnnounced` — without the second, the first passes
+against a build that announces nothing at all, which would leave a streamed-in chunk with no
+geometry and no signal that it needs any.
+
+### 0.9.5 THE DITHER — AND THERE IS NO SHADOW PASS
+
+Objective: *"Disable the clip() dither discard during the shadow pass, or add a depth bias
+to the coarser LOD during cross-fade."*
+
+> ⚠️ **THIS RENDERER HAS NO SHADOW PASS.** `grep -i shadow` over `src/` matches
+> `svoManager`'s *shadow page table* and one string in `editorUI`. The lighting is a single
+> deferred resolve with a directional light and no shadow map, so the first half of the
+> objective has nothing to disable. Said plainly rather than quietly skipped.
+
+The second half is built, and the *intent* of the first half is applied where it does exist:
+
+**The cached mesh is now drawn by THREE pipelines rather than one**, over the same command
+buffer that was already grouped `[SOLID | FADING OUT | FADING IN]`:
+
+| group | pipeline | why |
+|---|---|---|
+| SOLID | new `PSMainMeshSolid` — **no discard in it at all** | a PS that *can* discard forces late depth-stencil for the whole PSO, and the solid group is essentially the whole frame |
+| FADING OUT | `PSMainMesh`, unbiased | the FINER cascade of a pair; the depth reference |
+| FADING IN | `PSMainMesh` + `RenderStateDesc::OpaqueDepthBiased` | the COARSER cascade |
+
+The bias (64 units, 1.5 slope-scaled, against a D32_FLOAT buffer) is a **tie-break, not a
+cover for the whole disagreement**, and the header says so: where the two cascades genuinely
+differ they differ by up to half a coarse voxel — metres at LOD2 — which no rasteriser bias
+reaches. What it fixes is the near-coplanar case, where which surface wins the depth test
+flips as the camera moves a fraction of a pixel and the dither pattern crawls.
+
+Splitting out `PSMainMeshSolid` also closes a live hazard §0.7.5 had flagged and left
+standing: b0 is whatever the previous stage pushed, and the tile stage writes an SRV index
+into `vbIdx`. That was harmless *because the tile stage leaves `materialId` at zero and a
+zero half-width disables the clip* — a correctness argument resting on a field somebody else
+did not set. The per-frame smooth-pool path took the same shared shader and now takes the
+solid pipeline too. **A pipeline with no discard instruction in it cannot be made to clip.**
+
+Verified only as far as a machine can: the four new PSOs are created against the global root
+signature in a real editor run. **Nothing here was checked against a picture** — the same
+caveat every shift since 13 has recorded.
+
+### 0.9.6 PAGEID 2.0 — A REQUEST IS NOW A (CHUNK, CASCADE) PAIR
+
+`(lod << 28) | macroIdx`. 28 bits of chunk is 268 million against the editor world's
+327,680 and a 32,768-page pool; the cascade nibble takes 0..2 and **0xF is the invalid
+cascade, which is what makes the pre-existing `kNoPage == 0xFFFFFFFF` sentinel keep working
+unchanged** — it decodes to the invalid chunk at the invalid cascade, so no reader has to
+learn a second sentinel.
+
+`src/core/pageIdFeedback.h` is the host side; `pageid_feedback.hlsl` carries matching
+literals, the same arrangement `svo_page_state.cuh` uses and for the same reason.
+
+**Where the cascade comes from.** The feedback pass is a compute pass over the G-buffer's
+world position — it has no chunk id from the draw and cannot cheaply be given one (see the
+header of `pageid_feedback.hlsl`). So it evaluates the **desired** cascade from the pixel's
+radial distance and the band table, which are published by `extractRenderData()` as
+`VoxelRenderManager::PageFeedbackBands` and reach the shader through two new fields on the
+b4 block.
+
+> Published **unconditionally**, and NOT inside the `m_cacheEnabled` block where
+> `m_meshLodBlend` is filled — the feedback pass runs whenever a pager is attached, which is
+> not the same condition, and a pass reading zeroed bands would report every visible chunk
+> as LOD0 and the histogram would be a single bar that always looked right.
+
+> **DESIRED rather than currently-drawn, and that is the useful one.** A chunk drawn coarse
+> because its fine block was never baked should report that it *wants* the fine one, or the
+> feedback loop would confirm the very state it exists to correct.
+
+### 0.9.7 GPU DEDUPLICATION — 32,400 TILES IN, ~100 REQUESTS OUT
+
+At 1080p the raw feedback buffer is 240×135 = 32,400 entries, 127 KiB copied to host memory
+every frame, overwhelmingly duplicates: a 32 m chunk covers hundreds of tiles and the sky
+covers most of the rest. `DensityArena::noteVisible()` then paid a hash lookup for every
+one.
+
+Two new compute entry points in the same shader, dispatched from the same graph pass:
+`CSDedupClear` zeroes an 8,192-slot open-addressed probe table and the output count;
+`CSDedup` folds every tile into it with one `InterlockedCompareExchange` per probe, and the
+thread that **wins** a slot is the one that appends to the compact list.
+
+Three dispatches in one pass rather than three passes, because the graph's unit of
+synchronisation is a pass and these are strictly ordered on the same resources — it would
+schedule exactly this with more bookkeeping. The barriers between them are spelled out, and
+they are **UAV barriers, not transitions**: every buffer stays in `UNORDERED_ACCESS`, what
+has to be waited for is the writes, and a transition between two identical states is a no-op
+the debug layer will happily let past.
+
+> ⚠️ **THE OUTPUT IS ALLOWED TO OVERFLOW, AND THE COUNT IS TAKEN BEFORE THE BOUND.** A frame
+> naming more than 4,096 unique pairs keeps the first 4,096 and drops the rest — growing the
+> buffer mid-frame is not available, and refusing outright would blind the arena. Dropping
+> is safe in the direction that matters (an unreported chunk is merely not refreshed), and
+> counting first is what lets the host say *the buffer is too small* rather than silently
+> believing a truncated frame. Warned once, not per frame.
+
+The readback is now a **fixed 16 KiB whatever the viewport**, which also deleted a real
+hazard: `ringTileCount` existed because a slot written before a resize held a different
+number of entries than the current frame's, and reading it with the new count walked off the
+end of the meaningful data. That is gone with the per-tile copy.
+
+**Measured, editor, `Untitled.scene`:**
+
+```
+[Editor] PageID: 101 unique requests last frame -- L0/L1/L2 75/26/0 | arena hits 66713 misses 16981
+[Editor] PageID:  79 unique requests last frame -- L0/L1/L2 66/13/0 | arena hits 71435 misses 23638
+```
+
+The whole chain, end to end, on a real scene: packed, deduplicated, split by cascade, and
+80% of requests naming chunks the arena is actually holding.
+
+### 0.9.8 THE DEBUG VIEW AND THE HISTOGRAM
+
+**A `Page IDs` viewport mode** (`ViewportRenderMode::PageId`, served by `DebugViewPass`):
+one flat colour per 8×8 tile — the buffer's own granularity, because shown at pixel
+resolution it would be an interpolated smear of two unrelated chunk indices, which is worse
+than useless because it looks plausible. **Hue from a Wang hash of the chunk** (neighbouring
+chunks must not read as neighbouring colours or a boundary in the wrong place is invisible),
+**value from the cascade**, floored at 0.35 so LOD2 is never mistaken for the black that
+means *no page*.
+
+> ⚠️ `renderGraph::getBuffer()` **throws** on a name no pass declared, and
+> `PageIdFeedbackPass` does not run unconditionally. So `DebugViewPass` takes the voxel
+> manager and resolves `wantsPageIds` **once, before either lambda** — the setup must not
+> ask for a buffer nobody created and the execute must not read a handle the setup did not
+> declare. Same discipline `IndirectVoxelPass` applies to `hasCachedMesh()`. Zero tiles is
+> the shader's "the pass did not run" and draws dark blue, which is deliberately *not* the
+> magenta that means "a mode was plumbed through without a branch".
+
+**An ImGui histogram** in the Geometry Cache panel: unique requests per cascade, scaled to
+the largest bucket rather than the total so a frame that is 95% one cascade still shows the
+other two, plus the arena's cumulative hit rate. What it is FOR, stated in its own comment:
+it should **move as the camera does** — a histogram that is stable while the camera flies is
+a readback that has stopped arriving, which every other counter reports as a quiet frame.
+
+The same numbers go into the editor's two-second heartbeat, so a headless run can be read
+for them (`[Editor] PageID: ...` above).
+
+### 0.9.9 THE SVO MIGRATION — THE ALGEBRA IS LANDED, THE CONSUMERS ARE NOT
+
+**Part 1 of shift 18's objectives is NOT done, and this is the honest accounting.** What is
+built is `src/compute/svo/coarsePageSpace.{h,cpp}` — device-free, six tests, **called by
+nothing in the engine**.
+
+**Why that and not more.** §0.8.5 warned that a half-migrated page table is the one state
+nothing else can proceed from, and it named the consumer list: `svo_sampler.cuh` *and*
+`render.cu`'s second copy of it, `mc.cu`, `VoxelBakePipeline`'s job unit / `expandHalo()` /
+`acquireResidency()`, `VoxelMeshCache`'s per-chunk records, `buildDrawLists()`,
+`SvoManager`'s pools and tables, and a new CSG-at-scale fill path. That is a shift's work on
+its own, and starting it and not finishing it is the one outcome that blocks everything
+else. Shift 18 spent its budget on the four Part-2 defects and the three Part-3 features,
+all of which are finished and measured.
+
+**What the module encodes** — the developer's decisions, made arithmetic:
+
+| cascade | page | chunks covered | world span | AST step |
+|---|---|---|---|---|
+| LOD0 | 32³ | 1×1×1 | 32 m | 1× voxel |
+| LOD1 | 32³ | 2×2×2 | 64 m | **2× voxel** |
+| LOD2 | 32³ | 4×4×4 | 128 m | **4× voxel** |
+
+`coarseGroupSpan()` is the **only** place the multiplier is written down; every span, table
+dimension and step is derived from it, so a fourth cascade costs one constant and not a
+search. `kCoarsePageBytes == 32768` at every cascade, which is why **`DensityArena` needs no
+change for this at all** — one slot serves any cascade.
+
+Four things the tests pin, each of which is a silent failure if wrong:
+
+1. **Ceil division.** A 129-chunk axis at LOD2 needs 33 groups, not 32. Flooring loses the
+   final chunks — a strip of world at the grid's maximum corner with coarse geometry nowhere
+   and no way to page it in. The test uses an axis where it is *not* exact, because the
+   editor's Y axis (20) divides evenly by 4 and would pass against the broken form.
+2. **LOD0 is the identity**, and its group index IS the macro index the page table already
+   uses. Anything else makes the fine cascade a special case.
+3. **The anchor round trip**, in both directions — every chunk of a group resolves to it,
+   and the group's anchor resolves back. A plausible off-by-one satisfies one half.
+4. **The 476 MiB.** `coarsePoolComparison()` makes §0.8.5's figure arithmetic:
+   768 MiB shared (8,192 slots × 3 pools × 32 KiB, of which the LOD1 page is unused for 7
+   slots in 8 and the LOD2 page for 63 in 64) against 292 MiB separate. The test asserts the
+   difference is exactly 476 MiB, so a later change that quietly made sharing look cheap has
+   to argue with a test.
+
+**Explicitly NOT decided in this module:** how a coarse page is *filled*. The developer's
+answer is CSG re-evaluation at `coarseWorldStep()`, which needs nothing resident and is a
+pure function of world position (§0.7.3) — but **it does not see freeform sculpt edits**, so
+distant geometry would show the procedural world and the near field the edited one. That is
+a visible behaviour trade and it belongs in the kernel that does the filling.
+
+### 0.9.10 ⚠️ THE 14 FPS REGRESSION — AND IT WAS NOT WHERE ANY OF US LOOKED
+
+§0.9.2 uncapped how many jobs may advance per tick. On the next real editor run the frame
+rate collapsed to **~14 FPS**, and the obvious suspect was the new GPU work: a
+deduplication pass and a readback landed in the same shift.
+
+**It was none of that, and the way the answer was found is the useful part.** Four CPU
+timers went in *before* anything was changed — one per phase of `update()` — plus a
+wall-clock frame time in the heartbeat and a timer around the readback map. One run:
+
+```
+[Editor] Frame: 84.03 ms (11.9 fps) averaged over the last 120 frames
+[Editor] Bake CPU: update 141570 us (peak 158065 us) | 15.98 jobs advanced per tick
+[PageIdFeedback] drain 26 us (peak 67 us) for 64 unique requests
+```
+
+* **The readback is not a stall and never was.** 16–26 µs, peak 67 µs — three hundredths of
+  one percent of an 84 ms frame. `drainReadback()` maps the ring slot that is about to be
+  OVERWRITTEN, whose fence the renderer waited on before it let anything record into it, and
+  `gpuBuffer::mapForRead()` is a plain `Map()` with a read range and no wait. The dedup pass
+  also made the copy **eight times smaller** (127 KiB → 16 KiB) and its two dispatches are
+  128 and ~507 thread groups. **The GPU-driven path is exonerated by measurement, not by
+  argument, and none of it was changed.**
+
+* **`update()` WAS the frame.** 141 ms of CPU inside a function called once per tick, with
+  the GPU able to be idle throughout, against an 84 ms average frame.
+
+Splitting that 141 ms four ways is what actually located it:
+
+```
+retire 128 us | dispatch 5 us | select 1112 us | build 25855 us
+```
+
+> ⚠️ **THE PHASE §0.9.2 UNCAPPED COSTS FIVE MICROSECONDS. THE PHASE NOBODY HAD
+> INSTRUMENTED COSTS TWENTY-FIVE MILLISECONDS.** `dispatchMeshing()` issues launches, which
+> are cheap to *queue*. Building a job runs `acquireResidency()` — **eleven arena acquires
+> per chunk**, each of which can fault a chunk in through the pager, decode or re-evaluate
+> it and flush a page-table span. Four jobs of 32 chunks is ~1,400 `makeResident()` calls
+> inside one frame, and after a drain the loop is free to build the WHOLE queue depth.
+>
+> Bounding only the phase that was suspected took the editor from 12 to 50 FPS and left the
+> real cost untouched at 25 ms. Had the timers not been split, that would have read as a fix.
+
+**The fix: a per-tick CPU budget around the whole of `update()`.**
+`VoxelBakeConfig::updateCpuBudgetMicros` (4 ms) and `maxMeshingDispatchesPerTick` (4), both
+consulted at every job boundary in **both** loops.
+
+`maxJobsInFlight` says how much work may be RESIDENT; the budget says how much one tick may
+ISSUE. Those are different questions, and the `break` §0.9.2 removed had been silently
+answering both — badly for throughput (one job per tick whatever the depth said) and, it
+turns out, adequately for pacing.
+
+> **WALL CLOCK, NOT A JOB COUNT.** The cost of building a job is a property of the machine
+> and of how much of its residency has to be faulted in; measured on this scene it moves
+> between 1.5 ms and 6 ms during a single run. A count tuned against either figure is wrong
+> against the other.
+>
+> ⚠️ **EVERY LOOP ALWAYS DOES AT LEAST ONE.** Checking the budget before the first item
+> would let a machine slower than the budget stall the pipeline outright — no job built,
+> none advanced, nothing published, and a world that never meshes with no error anywhere.
+> Degrading to one-per-tick is the FLOOR, and it is exactly what shipped before this shift.
+
+| `Untitled.scene`, stationary camera | uncapped (§0.9.2 as first written) | with the budget |
+|---|---|---|
+| frame time | 84 ms, **degrading** through the run | **20.0 ms, flat** |
+| `update()` CPU | 141 ms, peak 158 ms | 5–6 ms, peak bounded |
+| of which `build` | 25.9 ms | 4.2 ms |
+| of which `dispatch` | 5 µs | 2–3 µs |
+| jobs advanced per tick | 16 | 2 |
+
+**The honest trade, stated because it is a real one:** the budget halves the drain rate on
+this machine — two jobs a tick instead of sixteen. The far field still converges, because
+§0.9.4 stopped the backlog being *manufactured*, but it takes proportionally longer in wall
+time. Frame pacing over raw drain rate is the right default for an editor, and the budget is
+a setting rather than a constant so a batch bake can raise it.
+
+**Two things this left standing, both now visible in the heartbeat rather than suspected:**
+
+1. **`selectScheduleOrder()` is one pass over the whole backlog, every tick** — 0.9 ms at
+   40,000 dirty chunks and growing with it. Pre-existing (shift 16), bounded by the same
+   budget only in the sense that it runs before the loops do; it is not itself interruptible.
+   The bounded max-heap is already O(n log k); what is O(n) is the pass that feeds it.
+2. **`acquireResidency()` is 11 arena acquires per chunk and is the pipeline's dominant CPU
+   cost.** That is the number to attack next if the drain rate matters: it is the same
+   eleven chunks every time for neighbouring chunks in the same job, so a per-job residency
+   set instead of a per-chunk one would collapse most of it.
+
+**Instrumentation added, and worth keeping:** `[Editor] Frame:` (wall-clock ms and fps over
+120 frames), `[Editor] Bake CPU:` (the four-way split and jobs-advanced-per-tick), and
+`[PageIdFeedback] drain` (µs, so "is the readback stalling" is answerable in one grep).
+Every number in this section came out of a headless run and a `Select-String`.
+
+> **The lesson, which is the same one shift 17 and shift 18 both paid for twice: a counter
+> that has gone UP is indistinguishable from progress until you know what it cost.** §0.9.2
+> raised bake throughput fivefold and nothing already in the heartbeat would have said the
+> editor was at 14 FPS.
+
+### New tests this shift (2 new ctest entries, +19 cases)
+
+```
+PageIdFeedback   device-free  NEW ENTRY. 5 cases: the round trip over each field's whole
+                              range, the fields not bleeding into one another, the
+                              no-page sentinel surviving the packing, headroom against
+                              any grid the page table can express, and the compact
+                              list's sizing against the probe table that feeds it
+CoarsePageSpace  device-free  NEW ENTRY. 6 cases: the 1/2/4 multipliers and the 32/64/128 m
+                              spans, ceil division on an axis that is NOT a multiple,
+                              the chunk->group->anchor round trip in both directions,
+                              groups partitioning the grid with no overlap or gaps,
+                              out-of-grid refusal (signed, before the divide), and the
+                              476 MiB the separate-pool decision saves
+DensityArena     device-free  +4: the victim walk is a few nodes and not 4,096; a fully
+                              pinned arena is refused in ZERO scan steps; 4,000
+                              interleaved mutations against a brute-force oracle after
+                              EVERY step; reset() leaves no stale index
+VoxelBake        GPU          +3: many jobs advance in one tick (asserted about a TICK,
+                              not a rate); a fault-in from COMPRESSED announces nothing;
+                              and its PAIR -- a chunk gaining density where there was
+                              none is still announced
+VoxelStreamer    GPU          +3: the ramp takes more than one tick and reaches full
+                              radius; a boundary crossing does NOT restart it; the
+                              desired set is capped at the nearest chunks it may hold
+```
+
+**Both new behavioural claims were verified against the feature disabled**, per §4a's
+lesson: reinstating `update()`'s `break` fails the throughput test with *"only 1 of 8 ready
+jobs advanced"*, and removing one `SlotEdit` fails the arena oracle at step 36 with five
+named drifts.
+
+### Files touched this shift
+
+```
+src/compute/svo/densityArena.{h,cpp}       free stack, intrusive LRU, encode index,
+                                           incremental counters, SlotEdit, validateIndices
+src/compute/svo/voxelBakePipeline.{h,cpp}  update() split into retire + advance passes;
+                                           the per-tick CPU budget and its four-way timing
+                                           split (0.9.10); meshingDispatches/updateTicks;
+                                           stream() accessor
+src/renderer/passes/pageIdFeedbackPass.cpp the drain timer -- how "is the readback
+                                           stalling" became answerable in one grep
+src/compute/svo/voxelStreamer.{h,cpp}      the priming ramp, desiredChunkCap, two new stats
+src/compute/svo/svoManager.{h,cpp}         setPageIndexForChunk is conditional on the
+                                           previous state -- 0.9.4, the big one
+src/compute/svo/densityPager.{h,cpp}       packed ids, visibleByLod
+src/compute/svo/voxelRenderManager.{h,cpp} PageFeedbackBands, published unconditionally
+src/compute/svo/coarsePageSpace.{h,cpp}    NEW -- the coarse-page algebra, called by nothing
+src/core/pageIdFeedback.h                  NEW -- the packing, device-free
+src/core/renderContracts.h                 b4 gains the camera + bands; DebugViewData gains
+                                           the PageId fields; ViewportRenderMode::PageId
+src/core/engineContext.h                   PageFeedbackMetrics + its query hook
+src/shaders/common.hlsli                   the b4 additions
+src/shaders/pageid_feedback.hlsl           the packing, DesiredLodFor, CSDedupClear, CSDedup
+src/shaders/debug_view.hlsl                MODE_PAGEID and its hashed palette
+src/shaders/voxel_shell.hlsl               PSMainMeshSolid -- no discard
+src/renderer/passes/pageIdFeedbackPass.{h,cpp}  the dedup dispatches, fixed-size readback
+src/renderer/passes/debugViewPass.{h,cpp}  the PageId mode and its resolve-once guard
+src/renderer/passes/indirectVoxelPass.{h,cpp}   three pipelines for three groups
+src/renderer/passes/hybridPipeline.h       DebugViewPass takes the voxel manager
+src/rhi/pipeline/renderState.h, psoSystem.cpp   OpaqueDepthBiased + the fade's constants
+src/editor/editorUI.{h,cpp}                drawPageFeedbackHistogram
+src/editor/editorVoxelWorld.cpp            the PageID heartbeat + the metrics hook
+tests/suites/test_page_id_feedback.cpp     NEW
+tests/suites/test_coarse_page_space.cpp    NEW
+tests/suites/test_{density_arena,mesh_cache,editor_rock_world}.cpp
+cmake/ProjectSources.cmake, CMakeLists.txt registrations + 2 ctest entries
+```
+
+Build clean at `/W4`; **35/35 ctest entries pass.**
+
+### ⚠️ Do this first next shift
+
+1. **The coarse-page migration, consumer by consumer**, against
+   `coarsePageSpace.h`. The algebra is landed and tested; what remains is pointing
+   `svo_sampler.cuh` **and `render.cu`'s second copy of it** at `coarseGroupOf()` /
+   `coarseGroupAnchor()`, giving `SvoManager` a table and pool per coarse cascade, changing
+   the bake job's unit to a GROUP at a coarse cascade, and writing the CSG-at-scale fill.
+   §0.9.9 has the list and §0.8.5 has the per-consumer shape. **Take the fill-path trade
+   (procedural far field vs. edited near field) to the developer before writing the kernel.**
+2. **Look at a picture.** Four things this shift changed are visual and none was checked
+   against one: the three-pipeline mesh draw, the coarse cascade's depth bias, the
+   `Page IDs` viewport mode, and the histogram. The PageID mode is the cheap one to check
+   and it validates the other two — if the tiles are a stable hashed mosaic that shifts
+   brightness with distance, the packing and the bands are both right.
+3. **Drive the live rebuild through the UI.** Flagged by shift 12; still not done by 13, 14,
+   15, 16, 17 or 18. It has now gained a third obligation: the Geometry Cache panel grew the
+   feedback histogram, which calls `queryPageFeedbackMetrics` every frame it is open.
+4. **`acquireResidency()` is the bake's dominant CPU cost** — eleven arena acquires per
+   chunk, ~4 ms a tick even under the budget, and the reason the drain rate is now bounded
+   by the CPU rather than by the GPU. Neighbouring chunks in the same job share almost all
+   of those eleven, so a per-JOB residency set instead of a per-chunk one should collapse
+   most of it. §0.9.10. **This is the highest-value performance work left in the pipeline.**
+5. **`selectScheduleOrder()` is one pass over the whole backlog every tick** — 0.9–3 ms at
+   40,000 dirty chunks, growing with it. Pre-existing (shift 16) and now visible in the
+   heartbeat. The heap is already O(n log k); it is the pass that feeds it that is O(n).
+6. **`VoxelMeshCache::enforceBudget()` is still called by nothing** (§0.8.6, unchanged).
+
+---
+
+## 0.10 Completed in shift 19 — the ghost neighbours, compact jobs, the two maps
+
+Four of the five objectives are done and measured. The fifth — the uniform-page migration
+itself — is **not started**, deliberately, and §0.10.6 is the honest accounting plus the
+blocker neither §0.8.5 nor §0.9.9 had identified.
+
+### 0.10.0 ⚠️ THE TREE WAS INHERITED WITH ONE RED TEST, NOT 35/35
+
+§0.9 records "35/35 ctest entries pass". The working tree as handed over failed
+`VoxelBakePagedTest.AJobAsksTheArenaOnlyForPagesItHasNotAlreadyPinned` — reported as **two**
+failures because `CudaAlgorithms` runs the whole binary unfiltered and hits the same case.
+That test is shift 19's objective 4, left red with its implementation half-built. It is green
+now (§0.10.2). Nothing else differed.
+
+### 0.10.1 ⚠️ THE GHOST NEIGHBOUR — RESIDENCY IS NOT BAKEABILITY
+
+**The largest result of the shift, and it closes §0.9's non-converging far field.**
+
+Meshing chunk N samples `gx+1` in each axis, so `acquireResidency()` faults in N's positive
+neighbours — the overlap §0.7.3 proved is a READ and not a buffer. A fault-in announced the
+chunk as newly meshable, unconditionally. So each of a job's chunks queued up to seven MORE
+chunks for meshing, each of which faulted in seven of its own on being baked, and the bake
+queue advanced as a wavefront over density nobody had asked to see. Work proportional to the
+halo of the halo — the same shape as shift 17's air treadmill and shift 18's fault-in storm,
+arriving by a third route.
+
+`DensityPager::ResidencyPurpose` splits the two decisions:
+
+```
+Requested       the streamer's desired set, an edit, a PageID request  -> announces
+BoundarySample  a mesh job's neighbourhood                             -> announces nothing
+```
+
+`SvoManager::setPageIndexForChunk()` takes an `announceNewDensity` flag, **ANDed with** the
+existing `previous != COMPRESSED` test rather than replacing it — the two exemptions are
+independent ("this density is not new" / "nobody asked to see this chunk"), a boundary sample
+is usually both, and either alone is sufficient.
+
+> ⚠️ **SUPPRESSING THE ANNOUNCEMENT IS NOT ENOUGH ON ITS OWN, and getting only that half is
+> how this becomes HOLES IN THE WORLD rather than a saving.** A chunk faulted in as a
+> neighbour is `AlreadyResident` when its real owner asks for it, and an already-resident
+> chunk writes no page-table entry — so the announcement would never happen at all and the
+> chunk would hold density for the rest of the session without ever being meshed.
+> `DensityPager::m_slotOwesAnnounce` (one byte per slot) carries the debt across that gap and
+> `SvoManager::announceChunkMeshable()` pays it late. **Per SLOT and not per chunk**: the debt
+> belongs to one occupancy, and a map keyed by macro index would carry a stale debt across an
+> eviction and re-announce a chunk whose geometry is already cached — which is precisely the
+> §0.9.4 storm.
+
+**Measured on `assets/scenes/Untitled.scene`, 900 frames, same build, one argument apart:**
+
+| at frame 900 | announcing (pre-shift-19) | suppressed |
+|---|---|---|
+| bake backlog | **15,893 pairs, still climbing** | **0 pairs, drained** |
+| chunk-bakes spent | 31,333 | 7,995 |
+| arena residency requests | 301,884 | 63,960 |
+| chunks with cached geometry | 553 | **658** |
+| frame time | 20.0 ms | 20.0 ms |
+
+That backlog is the one §0.9's own header calls out as *"convergence was not observed under
+the shipping defaults."* **It converges now**, and with more geometry on screen, because the
+suppressed work was overwhelmingly bakes of chunks that produce nothing.
+
+> **Verified against the feature disabled**, per §4a's lesson: reinstating `Requested` at the
+> one call site reproduces the left-hand column, and each of the four new pager tests fails
+> with its own named diagnostic.
+
+**⚠️ `deferredAnnouncements` is 0 on this run and that is expected, not a warning.** A
+stationary camera never asks for a chunk it first met as a neighbour: the streamer's desired
+set is resident before the bake reaches its edge, so the ghosts are exactly the shell one step
+beyond the streaming radius. The debt path is covered by
+`AChunkFirstMetAsANeighbourIsAnnouncedWhenItIsFinallyWanted`; **a moving camera is what would
+exercise it in situ, and nobody has done that yet.**
+
+### 0.10.2 THE PER-JOB RESIDENCY SET WAS BUILT AND COLLAPSING NOTHING
+
+The stamp array (`m_residencyStamp` / `m_residencyEpoch`) was already in the tree and already
+sound — `ASharedNeighbourIsPinnedExactlyOncePerJob` passed throughout. It collapsed 9%.
+
+**The set is not the variable. The job's SHAPE is.** Two chunks adjacent along an axis share
+four of their eight forward neighbours; two chunks at opposite ends of a distance shell share
+none. And consuming `m_scheduleOrder` in rank order produces the second case, because the
+ordering key is (near field, cascade, distance from the eye) and **equal-distance chunks lie on
+a sphere** — so consecutive entries are neighbours in distance and far apart in space. A set
+over a job like that is a hash table that never hits.
+
+Two changes, and either alone reads as a fix that barely works:
+
+1. **A job takes its SEED in rank order and fills by proximity.** Rule 4, coarse-before-fine
+   and the near-field term are all decided by the seed and are therefore exact. The near-field
+   tier is a **hard fence** on the fill, not a preference — letting proximity pull a far chunk
+   into a near job would spend near-field throughput on the work that tier exists to outrank,
+   invisibly, because the job still looks compact.
+2. **The selection is over-sampled 2×.** Selecting exactly what the tick can dispatch leaves
+   the fill with nothing nearer to choose, so "nearest to the seed" degenerates to "next in
+   rank". The surplus is not work that gets done — an entry leaves `m_dirty` only when a job
+   actually takes it — so whatever is unused is simply selected again next tick.
+
+```
+set only, jobs filled in rank order      332 / 366   ( 9%)
++ jobs filled by locality                310 / 367   (16%)
++ the selection over-sampled 2x          267 / 343   (22%)     <- and 343 is the
+                                                                  single-pass total,
+                                                                  i.e. no retries
+editor, 32-chunk jobs                    22,840 / 63,960  -- 2.80x collapsed
+```
+
+The third row's REQUEST count is the other half of the result: 343 is exactly the fixture
+world's single-pass total (7³), so no chunk is attempted twice. **Compact jobs fit the arena,
+and a job that fits does not roll back and retry next tick** — which is where the earlier
+rows' extra requests were coming from.
+
+### 0.10.3 THE TWO MAPS ARE THEIR OWN WINDOWS
+
+`Geometry Cache Treemap` and `Density Cache`, both in the Window menu and both reachable from
+buttons at the foot of the Geometry Cache panel. **Both default OFF**, and that is a fix and
+not a preference: the panel that hosted the treemap carries the A/B control, so it is open
+essentially always, so the treemap's whole-cache snapshot was being taken on every frame of
+every session.
+
+**The Density Cache is a uniform GRID and deliberately not a treemap.** A treemap encodes size
+as area, which is exactly right for the geometry pool — its blocks run from hundreds of bytes
+to tens of kilobytes and the size-class round-up is a real pathology only area can reveal.
+Every density slot is the same 32768 bytes at every cascade, so area would encode a constant
+and a squarified layout over equal weights degenerates into a grid anyway, with a layout pass
+and the false suggestion that the sizes mean something.
+
+One cell per slot in slot order, three colour modes:
+
+* **Status** — Free / Resident / **Ghost neighbour** / Encoding. The ghost colour is §0.10.1
+  made visible: a thin rind around whatever is baking is correct, a field of it is the cascade
+  coming back.
+* **Age** — ticks since last use, on a ramp saturating at 240. Normalising to the oldest slot
+  instead would re-scale every frame, so the same colour would mean a different age from one
+  frame to the next.
+* **Hold** — *why* a slot cannot be taken: pinned, working-set locked, or holding unencoded
+  user data. **An arena that is nominally full but entirely locked is a SIZING problem; one
+  full of pins is a caller leaking them, and the two have identical occupancy figures.**
+
+New plumbing: `DensityArena::collectSlots()` (a `SlotView` per slot, free slots included —
+where the holes are is half of what the view shows), `core::DensityArenaSlot` /
+`DensityArenaMetrics`, and two `EngineContext` hooks. The metrics hook is cheap and separate
+from the O(slots) one, so a window showing only numbers does not pay for the grid.
+
+Also added to the two-second heartbeat, so this is answerable from a log with no UI at all:
+
+```
+[Editor] Arena ghosts: 974 slots held for boundary sampling only |
+         974 announcements suppressed, 0 of them later paid
+```
+
+> **Both windows were verified in a headless editor run** (defaults flipped on for the run,
+> then flipped back): they draw, the 8,192-slot query runs every frame, and the frame time
+> does not move off 20.0 ms.
+
+### 0.10.4 OBJECTIVE 2 WAS ALREADY DONE, AND THE SIZE CLASSES ARE A DIFFERENT POOL
+
+The objective asked to rip out size classes and block splitting and put in a free list plus an
+O(1) LRU. **`DensityArena` has had exactly that since shift 18** (§0.9.1): `m_freeSlots` is a
+vector used as a stack (`pop_back`), and `m_lruPrev` / `m_lruNext` / `m_inLru` are an intrusive
+doubly-linked list over the evictable slots, coldest at the head. `SvoManager`'s page pool is a
+bump allocator plus a free stack, also O(1). Verified, not rebuilt.
+
+**The size classes are `compute::memory::MeshBlockAllocator` — the GEOMETRY pool.** That is not
+the same pool and the design is not legacy: a mesh block is a chunk's vertex run, which varies
+from a few hundred bytes to tens of kilobytes, so blocks die leaving differently-sized holes and
+a uniform free list is not expressible. Its 1.25× / 45-class table is a **measured** choice
+(`test_mesh_cache_sizing.cpp`: 1.48× power-of-two, 1.22× at 1.5×, **1.09×** at 1.25×). Making
+it uniform would mean fixed-size mesh blocks, which is a different and much larger design
+question. Left alone.
+
+### 0.10.5 THE COARSE ALGEBRA GAINED ITS VOXEL HALF — AND THE FILL NEEDS NO KERNEL
+
+`coarsePageSpace` had chunk→group→anchor. The migration's consumers need two more things and
+both are where invisible mistakes live, so both are now device-free arithmetic with tests.
+
+**1. The voxel-space mapping (`coarseVoxelGrid`, `coarseSampleAt`).** The load-bearing fact,
+now asserted rather than assumed:
+
+> **THE GLOBAL VOXEL GRID DOES NOT CHANGE UNDER THE MIGRATION.** At cascade *l* the world is
+> `gridX * (32/2^l)` voxels across today and `ceil(gridX/2^l) * 32` afterwards, and those are
+> the same number — same span, same step. So every caller that already computes a global voxel
+> coordinate keeps computing the same one, and **nothing about the sample positions moves.**
+
+```
+today   page = pageTable[ v / lodDim ]   local = v % lodDim   (lodDim = 32/2^l)
+after   page = coarse[l][ v / 32 ]       local = v % 32       (always 32)
+```
+
+Which makes the migrated sampler **simpler** than the one it replaces: the stride is a
+constant 32 at every cascade and the per-cascade variation moves entirely into which table and
+which pool it is handed.
+
+`TheVoxelRouteAndTheChunkRouteNameTheSameGroup` walks a ragged 5×3×7 world exhaustively at all
+three cascades and asserts the two independent routes agree. That is the cross-check the module
+exists for: consumers will pick one route or the other, and a disagreement is another chunk's
+geometry standing in this chunk's place.
+
+**2. ⚠️ THE FILL NEEDS NO CUDA CHANGE AT ALL, and §0.8.5 assumed it would.** Reading
+`csg_eval_chunk_kernel`:
+
+```
+wx = worldMinX + (chunk.cx * lodDim + lx) * voxelSize
+```
+
+There is no chunk term beyond the multiply — density is a pure function of world position
+(§0.7.3). So `lodDim = 32`, `voxelSize = baseVoxelSize * span`, and a `ChunkParams` whose
+`cx/cy/cz` are the **GROUP's** coordinates produces exactly the coarse page. `coarseFillFor()`
+is that substitution.
+
+> ⚠️ **THE ONE SUBSTITUTION WITH A PLAUSIBLE WRONG ANSWER.** The kernel multiplies
+> `ChunkParams::c{x,y,z}` by `lodDim`, so it wants the **group index**. Passing the group's
+> ANCHOR CHUNK — which is `group * span`, and is what every other function in the module hands
+> out — puts the page `span` times too far from the origin. At LOD2 group 0 is right, group 1
+> is three pages out, and the error grows with distance, which reads exactly like a broken LOD
+> transition. `TheFillsWorldOriginMatchesTheAnchorChunks` derives the origin **both ways** and
+> requires them equal.
+
+> **Both new claims verified against a broken implementation:** spelling `coarseSampleAt` with
+> the pre-migration stride fails the cross-check at *"cascade 1, voxel (16,0,0) resolves to
+> group 1, but the chunk it lies in (1,0,0) is in group 0"*, and passing the anchor in
+> `coarseFillFor` fails the fill test at group 1 of every cascade.
+
+### 0.10.6 ⚠️ THE MIGRATION IS NOT STARTED, AND HERE IS THE BLOCKER NOBODY HAD NAMED
+
+§0.8.5 and §0.9.9 both warn that **a half-migrated page table is the one state nothing else can
+proceed from**. That judgement is unchanged and is why the consumers were not touched. What
+this shift adds is a concrete reading of what remains, and one item that is **not on either of
+those lists and has to be decided first**.
+
+**⚠️ COARSE PAGES NEED RESIDENCY OF THEIR OWN, AND `DensityArena` KEYS BY `macroIdx`.**
+§0.9.9 says "`DensityArena` needs no change for this at all" because `kCoarsePageBytes` is
+32768 at every cascade. That is true of the SLOT and false of the KEY: a coarse page is
+identified by (cascade, groupIndex), which is a different index space from the LOD0 macro
+index, and one arena cannot hold two chunks whose keys collide. The pools cannot be sized for
+full residency either — LOD1 over the editor's grid is 64×10×64 groups = **1.28 GiB**.
+
+The shape that falls out of the rest of this section, offered as a starting point rather than a
+decision:
+
+* **Three `DensityArena` instances, one per cascade, each with its own pool and its own page
+  table.** The arena is key-agnostic — it maps a `uint32` to a slot — so this needs no change to
+  it at all, which is the sense in which §0.9.9's claim is right.
+* **The coarse cascades need no codec.** A coarse page is CSG re-evaluated at the scaled step,
+  so there is nothing to encode, no bitstream, no debounce and no `WriteSource` question. The
+  coarse pager is `acquire slot -> launch the fill -> point the table at the page`, which is a
+  small fraction of what `DensityPager` does. **This is much less work than the fine path and
+  the objective's framing hides that.**
+* The developer's fill trade still stands and is still visible: a coarse page re-evaluated from
+  the CSG stack **does not see freeform sculpt density**, so the far field shows the procedural
+  world and the near field the edited one. At a 4 m step a stroke is mostly below the sampling
+  resolution, which is why it is acceptable — but it is a behaviour, not a detail.
+
+**What then remains, consumer by consumer** (§0.8.5's list, with what this shift settled struck
+through):
+
+1. ~~the coarse addressing algebra~~ — done, shift 18.
+2. ~~the voxel-space mapping the sampler needs~~ — done, §0.10.5.
+3. ~~a CSG-at-scale fill kernel~~ — **not needed**; it is a parameter substitution, §0.10.5.
+4. **Coarse residency** — the item above. Decide before anything else moves.
+5. `SvoManager`: a page table and a pool per coarse cascade.
+6. `svo_sampler.cuh` **and `render.cu`'s second copy of it** — the simpler form in §0.10.5.
+7. `mc.cu` / `MeshBuilder`: the three sites passing `SVO_LOD_DIM[lod]`.
+8. **The bake job's unit becomes a GROUP at a coarse cascade** — and this is the one that
+   ripples: `expandHalo()`, `acquireResidency()`, `VoxelMeshCache`'s per-chunk records,
+   `publish()`, `buildDrawLists()` and the indirect draw path all encode "chunk" today. This is
+   the bulk of the remaining work and it is where a half-migration would strand the engine.
+9. Frustum/bounding-box math for the 64 m and 128 m volumes, and the PageID bands.
+
+### New tests this shift (+16 cases, 0 new ctest entries)
+
+```
+DensityPager     GPU          +4, A NEW FIXTURE (DensityPagerAnnounceTest, and the ctest
+                              entry's filter was widened to name it -- see 0.5.5): a
+                              boundary sample announces nothing; a Requested fault-in
+                              still does; a chunk first met as a neighbour IS announced
+                              when it is finally wanted, and only ONCE; and a chunk
+                              merely coming home from COMPRESSED owes nothing either way
+CoarsePageSpace  device-free  +6: the global voxel grid is unchanged by the migration
+                              (on a ragged axis, because 20 divides by 2 and 4); the
+                              voxel route and the chunk route name the same group, walked
+                              exhaustively over a 5x3x7 world at all three cascades; a
+                              group's voxels fill its page exactly once; negatives refused
+                              before the divide; the fill's world origin derived both ways;
+                              out-of-table refusal
+VoxelBakePaged   GPU          the INHERITED RED test is green -- 267/343 against a 0.85
+                              bound, and its comment now records all three measurements
+                              and why the middle one is the instructive row
+```
+
+### Files touched this shift
+
+```
+src/compute/svo/svoManager.{h,cpp}         setPageIndexForChunk takes announceNewDensity;
+                                           announceChunkMeshable -- 0.10.1
+src/compute/svo/densityPager.{h,cpp}       ResidencyPurpose, m_slotOwesAnnounce,
+                                           slotIsGhostNeighbour, two stats
+src/compute/svo/voxelBakePipeline.{h,cpp}  the job's locality fill + the near-field fence,
+                                           the 2x selection over-sample, ScheduleEntry
+                                           carries chunk coords, m_scheduleTaken
+src/compute/svo/densityArena.{h,cpp}       collectSlots + SlotView, for the grid view
+src/compute/svo/coarsePageSpace.{h,cpp}    coarseVoxelGrid, coarseSampleAt, coarseFillFor,
+                                           coarsePageWorldOrigin -- still called by nothing
+src/core/engineContext.h                   DensitySlotKind, DensityArenaSlot,
+                                           DensityArenaMetrics + two query hooks
+src/editor/editorUI.{h,cpp}                the two windows, the density grid, the buttons
+src/editor/editorVoxelWorld.{h,cpp}        the two hooks, the arena-slot scratch, the
+                                           ghost line in the heartbeat
+tests/suites/test_density_pager.cpp        DensityPagerAnnounceTest
+tests/suites/test_coarse_page_space.cpp    the voxel half and the fill substitution
+tests/suites/test_mesh_cache.cpp           the measurements, in the red test's comment
+CMakeLists.txt                             the DensityPager filter widened
+```
+
+Build clean at `/W4`; **35/35 ctest entries pass** (from 34/35 as inherited — see §0.10.0).
+
+### ⚠️ Do this first next shift
+
+1. **Take the coarse-residency decision in §0.10.6 with the developer**, then do the
+   migration. Items 1–3 of that list are closed and item 3 turned out to be free; item 4 is
+   the gate and item 8 is the bulk.
+2. **Drive the live rebuild through the UI.** Flagged by shift 12; still not done by 13–18.
+   It has now gained a fourth obligation: the Geometry Cache panel's two new buttons and the
+   Density Cache window's per-frame slot query.
+3. **Fly the camera.** §0.10.1's deferred-announcement path is unit-tested and has never been
+   exercised in situ, because a stationary camera never asks for a chunk it first met as a
+   neighbour. A moving camera is the case that would, and if the debt were ever NOT paid the
+   symptom is a hole in the world one chunk beyond the streaming radius.
+4. **`selectScheduleOrder()` is still one pass over the whole backlog every tick** (§0.9's
+   item 5, unchanged). It now also allocates a 2×-larger heap, which is nothing, and the O(n)
+   pass that feeds it is still the cost.
+5. **`VoxelMeshCache::enforceBudget()` is still called by nothing** (§0.8.6, unchanged).
+
+---
+
 ## 1. Status
 
 | # | Phase | Status |
 |---|---|---|
-| 1 | Zero-VRAM freeze & on-the-fly decoding | **The pager is ON** (shift 15, §0.6): 8192 arena slots, page pool sized to match, streamer demoted to a prefetcher, screen-space PageID heat. The 1.14 GiB is collected. What remains is verification against a picture, not mechanism |
+| 1 | Zero-VRAM freeze & on-the-fly decoding | **The pager is ON** (shift 15, §0.6) and **the loop around it no longer manufactures its own backlog** (shift 18, §0.9.4): 8192 arena slots, O(1) residency policy, streamer demoted to a prefetcher with a priming ramp, a screen-space PageID feed reporting (chunk, cascade) pairs deduplicated on the GPU, and a per-tick CPU budget holding the editor at 50 fps (§0.9.10). The 1.14 GiB is collected. What remains: verification against a picture, and a far-field drain rate that is now CPU-bound on `acquireResidency()` |
 | 2 | Frustum culling for procedural primitives | Not started |
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
 | 5 | "WizTree-style" geometry cache profiler | **Done** (shift 12). Layer attribution deliberately not attempted — §0.3 |
 | 6 | Per-LOD geometry cache configuration | **Per-REPRESENTATION done** (shift 12): live, persisted, resize-by-reallocate. Per-LOD *budgets* still not started — but the bake now schedules per LOD (§0.7.1) and its queue depth is a live setting (§0.8.1), so the queue side of it exists |
-| — | Virtual voxel mips (uniform 32³ pages, 2×/4× coverage per cascade) | **Not started, and gated on two decisions** — §0.8.5. Shift 17's objectives 3–5 |
+| — | Virtual voxel mips (uniform 32³ pages, 2×/4× coverage per cascade) | **Unblocked and begun.** Both §0.8.5 decisions were taken by the developer in shift 18 — *separate* coarse page tables and pools, filled by *CSG re-evaluation at the scaled step*. The addressing algebra is landed and tested (`coarsePageSpace`, §0.9.9); **no consumer has moved yet**, which is deliberate and is the state the next shift starts from |
 
 **Scope reality, so the next shift plans against it rather than discovering it:** the
 cross-cutting change earlier shifts warned about — `SvoManager`, `RockModifierSystem`,
@@ -1247,14 +2265,22 @@ mechanism.
 **Shift 17 is the first one to have actually watched a real scene run**, which §1 had been
 asking for since shift 14, and it paid immediately: the biggest defect it fixed (§0.8.3)
 was not on its objective list and was invisible to every fixture in the suite, because a
-fixture never runs long enough for the arena to churn. The second-biggest thing it found
-(§0.8.4, a stationary camera whose backlog climbs to 59,000) is still open and is
-upstream of the bake.
+fixture never runs long enough for the arena to churn.
 
-**The instrumentation is now there to do that again cheaply.** `editorVoxelWorld.cpp`
-prints a cache / bake / arena heartbeat every two seconds, so
-`EditorApp --scene <path> --voxel-smooth --exit-after-frame N` produces a log a shift can
-read its own effect out of. Use it before changing anything.
+**Shift 18 did the same thing and it paid the same way, twice.** Its largest fix (§0.9.4,
+the fault-in announcement) was not on the objective list either, and it is what §0.8.4's
+"stationary camera whose backlog climbs to 59,000" actually was. Its largest MISTAKE
+(§0.9.10, a 14 FPS regression) was also invisible to the whole suite, and the phase everyone
+suspected turned out to cost five microseconds while the phase nobody had instrumented cost
+twenty-five milliseconds. Two shifts running, the biggest thing found was something no
+fixture could see and an editor log showed in ninety seconds.
+
+**So the pattern is worth naming: run the editor on a real scene BEFORE and AFTER, and read
+the heartbeat.** `editorVoxelWorld.cpp` prints cache / bake / arena / PageID lines every two
+seconds, so `EditorApp --scene <path> --voxel-smooth --exit-after-frame N` produces a log a
+shift can read its own effect out of. Both of shift 18's headline numbers — the victim
+search at 1.2 slots and the backlog reaching zero — came straight out of it. Use it before
+changing anything, and again after.
 
 ---
 

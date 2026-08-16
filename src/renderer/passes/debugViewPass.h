@@ -1,6 +1,7 @@
 #pragma once
 #include "renderer/passes/iRenderPass.h"
 #include "rhi/pipeline/pipelineManager.h"
+#include "compute/svo/voxelRenderManager.h"
 
 namespace renderer {
 
@@ -30,8 +31,16 @@ namespace renderer {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         ID3D12RootSignature* globalRootSignature = nullptr;
 
+        /// Optional, and only for the PageId mode. Needed because the buffer
+        /// that mode reads is created by PageIdFeedbackPass, which does not run
+        /// unconditionally -- and renderGraph::getBuffer() THROWS on a name no
+        /// pass declared. So the condition has to be asked before the resource
+        /// is requested, and the only thing that knows it is the voxel manager.
+        compute::render::VoxelRenderManager* voxelManager = nullptr;
+
     public:
-        DebugViewPass() : iRenderPass("DebugViewPass") {}
+        explicit DebugViewPass(compute::render::VoxelRenderManager* vManager = nullptr)
+            : iRenderPass("DebugViewPass"), voxelManager(vManager) {}
 
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;

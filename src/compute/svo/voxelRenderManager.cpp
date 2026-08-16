@@ -1168,6 +1168,25 @@ namespace compute::render {
         float camVoxY = (camPos.y - worldConfig.worldMin.y) / worldConfig.getVoxelSizeY();
         float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
 
+        // ══ THE BANDS THE PAGEID FEEDBACK PASS ASKS ITS QUESTION IN ══════════
+        //
+        // Published here, unconditionally, and NOT inside the `m_cacheEnabled`
+        // block below where m_meshLodBlend is filled. The feedback pass runs
+        // whenever a pager is attached, which is not the same condition -- and a
+        // pass that read zeroed bands would report every visible chunk as LOD0
+        // and the histogram would be a single bar that always looked right.
+        //
+        // In WORLD units, converted once, for the same reason the blend's
+        // boundaries are: buildDrawLists() thinks in LOD0 voxels and a shader
+        // thinks in metres, and this multiply is the only seam between them.
+        {
+            const float toWorld = worldConfig.getVoxelSizeX();
+            m_pageFeedbackBands.cameraPos = camPos;
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                m_pageFeedbackBands.lodMaxWorld[lod] = config.lodMaxDist[lod] * toWorld;
+            }
+        }
+
         // The cached representation's draw lists, from the SAME camera and the
         // SAME bands the per-frame extraction below uses. Both are resolved
         // here so the two representations answer for the same frame -- reading

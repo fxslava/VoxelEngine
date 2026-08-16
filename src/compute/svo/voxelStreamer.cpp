@@ -117,6 +117,11 @@ void VoxelStreamer::reset() {
 
     m_lastCamCx = m_lastCamCy = m_lastCamCz = INT32_MIN;
     m_warnedPoolExhausted = false;
+
+    // The ramp restarts with the world. reset() is a wipe or a grid change, so
+    // the arena is about to be empty again and the near field has to be built
+    // from nothing -- which is exactly the cold start the ramp exists for.
+    m_activeLoadRadius = 0.0f;
 }
 
 bool VoxelStreamer::ensureChunkCapacity(uint32_t count) {
@@ -176,7 +181,52 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     // desired set is a function of the camera's CHUNK, not its position, so
     // flying down the middle of one costs three integer comparisons.
     const bool crossedBoundary = (camCx != m_lastCamCx) || (camCy != m_lastCamCy) || (camCz != m_lastCamCz);
-    if (crossedBoundary) {
+
+    // ========================================================================
+    // POINT 4, AND IT IS ABOUT THE SIZE OF THE QUEUE RATHER THAN ITS RATE
+    //
+    // maxChunkOpsPerTick bounds how fast the queue is served and says nothing
+    // about how big it is allowed to become. Tick zero used to enumerate the
+    // whole load sphere at once -- tens of thousands of chunks at the editor's
+    // defaults -- and every one of them reached the bake as a chunk-LOD pair,
+    // which is the backlog that climbed to 59,000 with the camera standing
+    // still.
+    //
+    // The radius therefore ramps outward, and the two conditions on growing are
+    // both load-bearing:
+    //
+    //   * THE QUEUE MUST BE EMPTY, so a shell is complete before the next one
+    //     is asked for. This is what "near field first" means concretely, and
+    //     it is stronger than sorting the queue by distance -- a sorted queue
+    //     of 60,000 entries is still 60,000 entries in the bake's dirty map.
+    //
+    //   * THE ARENA MUST NOT BE REFUSING. deferredThisTick is last tick's
+    //     count of loads the pager turned away, and it is what makes the ramp
+    //     CONVERGE rather than merely start slowly: a world whose load radius
+    //     wants more chunks than the arena holds stops growing at the radius
+    //     the arena can actually serve, instead of cycling the whole sphere
+    //     through 8,192 slots forever.
+    // ========================================================================
+    const float targetRadius = std::max(0.0f, m_config.loadRadius);
+    if (m_activeLoadRadius <= 0.0f) {
+        m_activeLoadRadius = std::min(targetRadius, std::max(1.0f, m_config.primingStartRadius));
+    }
+
+    // ⚠️ NOT ON THE FIRST BUILD. The queue is trivially empty before the desired
+    // set has ever been computed, so without this the very tick that is supposed
+    // to establish the start radius would immediately widen past it -- and the
+    // ramp would begin one step out for no reason anybody reading it could see.
+    const bool firstBuild = (m_lastCamCx == INT32_MIN);
+
+    bool ramped = false;
+    if (!firstBuild && m_activeLoadRadius < targetRadius
+        && m_loadQueue.empty() && m_stats.deferredThisTick == 0) {
+        m_activeLoadRadius = std::min(targetRadius,
+                                      m_activeLoadRadius + std::max(1.0f, m_config.primingGrowthPerTick));
+        ramped = true;
+    }
+
+    if (crossedBoundary || ramped) {
         m_lastCamCx = camCx;
         m_lastCamCy = camCy;
         m_lastCamCz = camCz;
@@ -206,6 +256,28 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     m_stats.loadedThisTick  = loaded;
     m_stats.evictedThisTick = evicted;
     m_stats.retiredHeld     = static_cast<uint32_t>(m_retired.size());
+    m_stats.activeLoadRadius = m_activeLoadRadius;
+}
+
+// ===========================================================================
+// HOW MUCH MAY BE WANTED AT ONCE
+//
+// Under a pager the arena is the hard limit on what can be resident, and a
+// desired set larger than it is not a slow load: it is a treadmill. The chunk
+// at the back of the queue can only be made resident by evicting one from the
+// front, and the next boundary crossing puts the evicted one straight back in
+// the queue. Nothing converges and nothing is wrong-looking enough to point at.
+//
+// Three quarters rather than all of it, because the arena is not the
+// streamer's: the bake queue pins up to 11 slots per chunk it is meshing and
+// the edit path takes what it needs by force. A prefetcher that filled the
+// arena would be refused for as long as anything else was working.
+// ===========================================================================
+size_t VoxelStreamer::desiredChunkCap() const {
+    if (m_config.maxDesiredChunks > 0) return m_config.maxDesiredChunks;
+    if (!m_pager) return SIZE_MAX;   // no arena, no ceiling -- the historical behaviour
+    const size_t slots = m_pager->arena().config().slotCount;
+    return std::max<size_t>(1, slots * 3 / 4);
 }
 
 // ===========================================================================
@@ -233,11 +305,20 @@ void VoxelStreamer::rebuildDesiredSet(int32_t camCx, int32_t camCy, int32_t camC
         config.worldMin.z + (camCz + 0.5f) * chunkSizeZ
     };
 
-    const int32_t radiusX = static_cast<int32_t>(std::ceil(m_config.loadRadius / chunkSizeX));
-    const int32_t radiusY = static_cast<int32_t>(std::ceil(m_config.loadRadius / chunkSizeY));
-    const int32_t radiusZ = static_cast<int32_t>(std::ceil(m_config.loadRadius / chunkSizeZ));
+    // THE RAMP'S RADIUS, NOT THE CONFIGURED ONE. See the block in update():
+    // this is the shell the near field has actually reached, and it is what
+    // keeps tick zero from enumerating the whole sphere. It equals
+    // m_config.loadRadius once priming has finished, which is the steady state
+    // every existing test and every moving camera is in.
+    const float loadRadius = (m_activeLoadRadius > 0.0f)
+                           ? std::min(m_activeLoadRadius, m_config.loadRadius)
+                           : m_config.loadRadius;
 
-    const float loadRadiusSq  = m_config.loadRadius * m_config.loadRadius;
+    const int32_t radiusX = static_cast<int32_t>(std::ceil(loadRadius / chunkSizeX));
+    const int32_t radiusY = static_cast<int32_t>(std::ceil(loadRadius / chunkSizeY));
+    const int32_t radiusZ = static_cast<int32_t>(std::ceil(loadRadius / chunkSizeZ));
+
+    const float loadRadiusSq  = loadRadius * loadRadius;
     const float evictRadiusSq = m_config.evictRadius * m_config.evictRadius;
 
     m_desired.clear();
@@ -273,6 +354,17 @@ void VoxelStreamer::rebuildDesiredSet(int32_t camCx, int32_t camCy, int32_t camC
                   return distanceSqToChunkCentre(config, a.cx, a.cy, a.cz, anchor)
                        < distanceSqToChunkCentre(config, b.cx, b.cy, b.cz, anchor);
               });
+
+    // ...and then the cap, which is why the sort has to come first: what is
+    // dropped has to be the FURTHEST chunks and not an arbitrary tail of
+    // whatever order the placement filter happened to produce. See
+    // desiredChunkCap().
+    const size_t cap = desiredChunkCap();
+    m_stats.desiredChunksCapped = 0;
+    if (wanted.size() > cap) {
+        m_stats.desiredChunksCapped = static_cast<uint32_t>(wanted.size() - cap);
+        wanted.resize(cap);
+    }
 
     // The mirror is trued up against the arena before it is consulted. An arena
     // eviction is silent by design -- it happens inside somebody else's

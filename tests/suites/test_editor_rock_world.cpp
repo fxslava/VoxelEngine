@@ -1398,6 +1398,120 @@ TEST_F(VoxelStreamerTest, LoadsOnlyWhatIsNearTheCamera) {
 // actually reaches into -- otherwise the radius, not the scene, would decide how
 // much of the pool is spent, and most of it would go on air.
 // ---------------------------------------------------------------------------
+// ===========================================================================
+// THE PRIMING RAMP -- THE NEAR FIELD BEFORE THE FAR ONE
+//
+// maxChunkOpsPerTick has always bounded how fast the queue is SERVED. It has
+// never bounded how big the queue may get, and the first rebuildDesiredSet()
+// enumerated the whole load sphere in one tick: at the editor's defaults that
+// is tens of thousands of chunks, every one of which reaches the bake as a
+// chunk-LOD pair. Shift 17 measured that backlog climbing to 59,000 with the
+// camera standing still and could not attribute it from the bake's side,
+// because it was not the bake's doing.
+// ===========================================================================
+TEST_F(VoxelStreamerTest, PrimingFillsTheNearFieldBeforeReachingOut) {
+    const DirectX::XMFLOAT3 camera{ 0.0f, 0.0f, 0.0f };
+    const DirectX::XMFLOAT3 near_{ 20.0f, 0.0f, 0.0f };
+    const DirectX::XMFLOAT3 far_ { 0.0f, 0.0f, -110.0f };
+
+    dispatch(spawnRock(near_, /*radius*/ 8.0f, /*seed*/ 71));
+    dispatch(spawnRock(far_,  /*radius*/ 8.0f, /*seed*/ 72));
+
+    compute::svo::VoxelStreamingConfig config = streamer.config();
+    config.loadRadius           = 160.0f;   // both rocks are inside this
+    config.evictRadius          = 200.0f;
+    config.primingStartRadius   = 40.0f;    // ...but only the near one is inside this
+    config.primingGrowthPerTick = 40.0f;
+    streamer.setConfig(config);
+
+    tick(camera);
+    EXPECT_FLOAT_EQ(streamer.stats().activeLoadRadius, 40.0f)
+        << "the first tick did not start at the priming radius";
+    const uint32_t firstTick = streamer.stats().desiredChunks;
+    EXPECT_GT(firstTick, 0u) << "the ramp starved the near field as well as the far one";
+
+    // Ticking until the ramp reaches the configured radius. The bound is
+    // generous; what is being asserted is that it takes MORE THAN ONE.
+    uint32_t ticks = 0;
+    while (streamer.stats().activeLoadRadius < config.loadRadius && ticks < 50) {
+        tick(camera);
+        ++ticks;
+    }
+    EXPECT_GT(ticks, 1u)
+        << "the desired set reached full radius in a single tick -- the ramp is not ramping, "
+           "and tick zero is still enumerating the whole load sphere";
+    EXPECT_FLOAT_EQ(streamer.stats().activeLoadRadius, config.loadRadius)
+        << "the ramp never reached the configured radius, so the far field would never stream";
+
+    EXPECT_GT(streamer.stats().desiredChunks, firstTick)
+        << "widening the radius pulled in no further chunks: the far rock is outside the "
+           "configured radius and this test is proving nothing";
+}
+
+// The ramp is about the COLD START. A camera walking through the world must not
+// have it restarted under them every time they step into the next macro-chunk,
+// or the far field would never arrive at all.
+TEST_F(VoxelStreamerTest, WalkingDoesNotRestartThePrimingRamp) {
+    dispatch(spawnRock(DirectX::XMFLOAT3{ 20.0f, 0.0f, 0.0f }, /*radius*/ 8.0f, /*seed*/ 73));
+
+    compute::svo::VoxelStreamingConfig config = streamer.config();
+    config.loadRadius           = 160.0f;
+    config.evictRadius          = 200.0f;
+    config.primingStartRadius   = 40.0f;
+    config.primingGrowthPerTick = 40.0f;
+    streamer.setConfig(config);
+
+    for (uint32_t i = 0; i < 20; ++i) tick(DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+    ASSERT_FLOAT_EQ(streamer.stats().activeLoadRadius, config.loadRadius);
+
+    // One macro-chunk along. The world's chunks are 32 m.
+    tick(DirectX::XMFLOAT3{ 40.0f, 0.0f, 0.0f });
+    EXPECT_FLOAT_EQ(streamer.stats().activeLoadRadius, config.loadRadius)
+        << "crossing a chunk boundary reset the ramp, so a moving camera would be permanently "
+           "stuck at the priming radius";
+}
+
+// ⚠️ THE CAP IS WHAT MAKES A WORLD BIGGER THAN THE ARENA CONVERGE. A desired set
+// larger than what can be held is not a slow load: the chunk at the back of the
+// queue can only become resident by evicting one from the front, and the next
+// rebuild asks for the evicted one again. Under a pager the ceiling is derived
+// from the arena; here it is set by hand, which is the same code path.
+TEST_F(VoxelStreamerTest, TheDesiredSetIsCappedAtTheNearestChunksItMayHold) {
+    // Spread across the 256 m test world rather than marching off the end of
+    // it: a rock outside the world is refused by RockModifierSystem, and the
+    // failure reads as a streaming bug rather than as a placement one.
+    const DirectX::XMFLOAT3 rocks5[5] = {
+        { -100.0f, 0.0f,    0.0f }, { -50.0f, 0.0f,    0.0f },
+        {   50.0f, 0.0f,    0.0f }, { 100.0f, 0.0f,    0.0f },
+        {    0.0f, 0.0f, -100.0f },
+    };
+    for (int i = 0; i < 5; ++i) {
+        dispatch(spawnRock(rocks5[i], /*radius*/ 8.0f, /*seed*/ 80 + i));
+    }
+
+    compute::svo::VoxelStreamingConfig config = streamer.config();
+    config.loadRadius         = 240.0f;
+    config.evictRadius        = 280.0f;
+    config.primingStartRadius = 240.0f;   // no ramp: the cap is what is under test
+    config.maxDesiredChunks   = 0;        // uncapped first, for the vacuity guard
+    streamer.setConfig(config);
+
+    tick(DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+    const uint32_t uncapped = streamer.stats().desiredChunks;
+    ASSERT_GT(uncapped, 2u) << "the scene does not cover enough chunks for a cap of 2 to bite";
+    EXPECT_EQ(streamer.stats().desiredChunksCapped, 0u);
+
+    config.maxDesiredChunks = 2;
+    streamer.setConfig(config);
+    streamer.reset();
+    tick(DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+
+    EXPECT_LE(streamer.stats().desiredChunks, 2u)
+        << "the cap did not bound the desired set, so the streamer can still ask for more "
+           "chunks than the arena is able to hold";
+    EXPECT_EQ(streamer.stats().desiredChunksCapped, uncapped - 2u);
+}
+
 TEST_F(VoxelStreamerTest, DoesNotMaterialisePagesForEmptySpace) {
     // No placements at all: every chunk in range is provably air.
     tick(DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });

@@ -120,6 +120,54 @@ namespace renderer {
             rhi::RenderStateDesc::Wireframe()
         );
 
+        // ── The two extra cached-mesh pipelines; see the header for why ───────
+        //
+        // Same VS, same formats, same command signature. Only the pixel shader
+        // (solid: no discard) and the rasteriser's depth bias (coarse fade)
+        // differ, so all three groups still come out of one command buffer with
+        // no rebinding beyond SetPipelineState.
+        shellMeshSolidPSO = pManager->getGraphicsPSO("VoxelShellMeshSolidPSO",
+            { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
+            { shaderPath, L"PSMainMeshSolid", L"ps_6_2", {} },
+            meshInputLayout,
+            gbufferFormats,
+            device->getDepthFormat()
+        );
+
+        shellMeshSolidWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshSolidWireframePSO",
+            { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
+            { shaderPath, L"PSMainMeshSolid", L"ps_6_2", {} },
+            meshInputLayout,
+            gbufferFormats,
+            device->getDepthFormat(),
+            rhi::RenderStateDesc::Wireframe()
+        );
+
+        const rhi::RenderStateDesc coarseFadeState = rhi::RenderStateDesc::OpaqueDepthBiased(
+            rhi::RenderStateDesc::kLodFadeDepthBias, rhi::RenderStateDesc::kLodFadeSlopeScaledBias);
+
+        shellMeshCoarseFadePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadePSO",
+            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
+            meshInputLayout,
+            gbufferFormats,
+            device->getDepthFormat(),
+            coarseFadeState
+        );
+
+        rhi::RenderStateDesc coarseFadeWireframe = coarseFadeState;
+        coarseFadeWireframe.rasterizer.FillMode = D3D12_FILL_MODE_WIREFRAME;
+        coarseFadeWireframe.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+
+        shellMeshCoarseFadeWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadeWireframePSO",
+            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
+            meshInputLayout,
+            gbufferFormats,
+            device->getDepthFormat(),
+            coarseFadeWireframe
+        );
+
         cmdSigDrawInstanced = rhi::commandSignatureBuilder()
             .addDrawInstanced()
             .build(device->getNativeDevice());
@@ -339,8 +387,6 @@ namespace renderer {
                         const uint32_t cmdCount = voxelManager->getMeshChunkCommandCount(lod);
                         if (cmdCount == 0) continue;
 
-                        cmdList.setPipelineState(wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get());
-
                         D3D12_VERTEX_BUFFER_VIEW vbView = {};
                         vbView.BufferLocation = voxelManager->getCachedMeshVB();
                         vbView.StrideInBytes  = sizeof(vertex); // 60 bytes
@@ -366,17 +412,35 @@ namespace renderer {
                         // which is the overwhelmingly common case: the two
                         // trailing counts are zero and the loop issues one call,
                         // exactly as it did before the fade existed.
+                        //
+                        // ⚠️ EACH GROUP NOW CARRIES ITS OWN PIPELINE, and the
+                        // three are not interchangeable. SOLID gets a pixel
+                        // shader with no discard in it, so early-Z is back for
+                        // the case that is essentially the whole frame and no
+                        // stale push constant can clip it. FADING IN gets a
+                        // depth bias, because it is the COARSER cascade of the
+                        // pair and the two surfaces are near-coplanar wherever
+                        // the ground is flat -- without it, which of them wins
+                        // the depth test flips as the camera moves a fraction
+                        // of a pixel, and the dither pattern crawls. See
+                        // RenderStateDesc::OpaqueDepthBiased for what that is
+                        // and is not a fix for.
                         const compute::render::MeshLodBlend blend = voxelManager->meshLodBlend(lod);
 
-                        struct Group { uint32_t first, count, side; float boundary; };
+                        struct Group { uint32_t first, count, side; float boundary; ID3D12PipelineState* pso; };
                         const Group groups[3] = {
-                            { 0,                                    blend.solidCount,   0u, 0.0f },
-                            { blend.solidCount,                     blend.fadeOutCount, 1u, blend.fadeOutBoundary },
-                            { blend.solidCount + blend.fadeOutCount, blend.fadeInCount,  2u, blend.fadeInBoundary  },
+                            { 0, blend.solidCount, 0u, 0.0f,
+                              wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get() },
+                            { blend.solidCount, blend.fadeOutCount, 1u, blend.fadeOutBoundary,
+                              wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get() },
+                            { blend.solidCount + blend.fadeOutCount, blend.fadeInCount, 2u, blend.fadeInBoundary,
+                              wireframe ? shellMeshCoarseFadeWireframePSO.Get() : shellMeshCoarseFadePSO.Get() },
                         };
 
                         for (const Group& group : groups) {
                             if (group.count == 0) continue;
+
+                            cmdList.setPipelineState(group.pso);
 
                             PushConstants meshConstants = {};
                             meshConstants.vbIdx = group.side;
@@ -400,7 +464,16 @@ namespace renderer {
                         // buffers whenever the branch above is the live one, so
                         // the two are never both drawn.
 
-                        cmdList.setPipelineState(wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get());
+                        // The SOLID pipeline, and that is now structural rather
+                        // than a convention. This path never fades -- it is the
+                        // per-frame re-mesh, which has exactly one cascade per
+                        // chunk -- and it used to share PSMainMesh with the
+                        // cached one, reading whatever b0 the tile stage had
+                        // left behind. The comment below explains why that was
+                        // harmless; a pipeline with no discard in it is why it
+                        // no longer has to be.
+                        cmdList.setPipelineState(wireframe ? shellMeshSolidWireframePSO.Get()
+                                                           : shellMeshSolidPSO.Get());
 
                         // Prepare the Vertex Buffer View
                         D3D12_VERTEX_BUFFER_VIEW vbView = {};
@@ -474,6 +547,10 @@ namespace renderer {
         shellWireframePSO.Reset();
         shellMeshWireframePSO.Reset();
         tileWireframePSO.Reset();
+        shellMeshSolidPSO.Reset();
+        shellMeshSolidWireframePSO.Reset();
+        shellMeshCoarseFadePSO.Reset();
+        shellMeshCoarseFadeWireframePSO.Reset();
         cmdSigDrawInstanced.Reset();
         cmdSigShellChunk.Reset();
         cmdSigDrawIndexedInstanced.Reset();

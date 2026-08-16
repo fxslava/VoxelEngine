@@ -11,6 +11,7 @@
 #include "compute/svo/rockModifierSystem.h" // ModifierShape, for the applied-state cache
 // BakeRect by value in the applied-layer cache below, so the complete type is
 // needed rather than a forward declaration.
+#include "compute/svo/densityArena.h"      // DensityArena::SlotView, for the arena scratch
 #include "compute/svo/terrainFootprint.h"
 // The tiered packet streamer, by value. Every member below is owned outright
 // rather than held behind a pointer, because their lifetimes are exactly this
@@ -541,6 +542,13 @@ namespace editor {
         CUsurfObject      heightmapSurface  = 0;
 
         bool available = false;
+
+        /// Reused by the Density Cache window's slot query. A member and not a
+        /// local because that hook runs every frame the window is open and the
+        /// answer is one entry per arena slot -- 8,192 at the shipping defaults,
+        /// which is an allocation per frame for a window whose whole job is to
+        /// not perturb what it is measuring.
+        std::vector<compute::svo::DensityArena::SlotView> arenaSlotScratch;
 
         /// True once the DX12 interop half is up. Extraction before that would
         /// write into buffers that do not exist yet.

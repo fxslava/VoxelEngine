@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 
 namespace compute::svo {
 
@@ -126,6 +127,16 @@ namespace compute::svo {
     // REFUSES, the pair goes back in the dirty map, and the tick dispatches
     // less than it selected. Silent, and indistinguishable from a GPU that is
     // simply busy, which is why it is said out loud whenever the depth is set.
+    //
+    // ⚠️ 11*N*k IS NOW A WORST CASE RATHER THAN THE TYPICAL ONE, and it is kept
+    // as the warning's basis anyway. Since the residency set became per JOB
+    // rather than per chunk, a job of neighbouring chunks pins the UNION of
+    // their neighbourhoods -- measured around a fifth of 11*k on a cascade
+    // sweep. But the union only collapses when the chunks really are
+    // neighbours, and the case where they are not is exactly the case this
+    // warning exists for: a sparse backlog scattered across the world pins the
+    // full 11 per chunk. A warning tuned to the lucky case would go quiet
+    // precisely when the arena was about to start refusing.
     // =======================================================================
     void VoxelBakePipeline::warnIfArenaCannotFeedTheQueue() const {
         if (!m_pager) return;
@@ -184,6 +195,13 @@ namespace compute::svo {
         m_gridX = svo->getGridX();
         m_gridY = svo->getGridY();
         m_gridZ = svo->getGridZ();
+
+        // One entry per chunk, for the per-job residency set's membership test.
+        // Sized here because the grid is known here and never changes without a
+        // re-initialize; see the member's comment for why it is a stamp.
+        m_residencyStamp.assign((size_t)m_gridX * m_gridY * m_gridZ, 0ull);
+        m_residencyEpoch = 1;
+        m_residencyScratch.reserve(11);
 
         if (!meshEnabled() && !cubesEnabled()) {
             LOG_ERROR("[VoxelBake] The cache has neither pool; there is nothing to bake into.");
@@ -349,17 +367,16 @@ namespace compute::svo {
     // compressed neighbour as air -- a surface that closes off along exactly the
     // chunk boundaries the user just edited.
     // =======================================================================
-    bool VoxelBakePipeline::acquireResidency(JobChunk& chunk) {
-        if (!m_pager) return true;   // world is resident; nothing to do
+    void VoxelBakePipeline::gatherResidencyNeighbourhood(
+            const JobChunk& chunk, std::vector<std::array<int32_t, 3>>& out) const {
+        out.clear();
 
         // The eight forward chunks the MESH reads: N and its positive
         // neighbours, diagonals included.
-        std::vector<std::array<int32_t, 3>> wanted;
-        wanted.reserve(11);
         for (int32_t dz = 0; dz <= 1; ++dz) {
             for (int32_t dy = 0; dy <= 1; ++dy) {
                 for (int32_t dx = 0; dx <= 1; ++dx) {
-                    wanted.push_back({ (int32_t)chunk.cx + dx, (int32_t)chunk.cy + dy, (int32_t)chunk.cz + dz });
+                    out.push_back({ (int32_t)chunk.cx + dx, (int32_t)chunk.cy + dy, (int32_t)chunk.cz + dz });
                 }
             }
         }
@@ -375,38 +392,94 @@ namespace compute::svo {
         // Only the three FACE neighbours: the marking never samples a backward
         // diagonal, so pulling in the other four would cost slots for nothing.
         if (cubesEnabled()) {
-            wanted.push_back({ (int32_t)chunk.cx - 1, (int32_t)chunk.cy,     (int32_t)chunk.cz     });
-            wanted.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy - 1, (int32_t)chunk.cz     });
-            wanted.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy,     (int32_t)chunk.cz - 1 });
+            out.push_back({ (int32_t)chunk.cx - 1, (int32_t)chunk.cy,     (int32_t)chunk.cz     });
+            out.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy - 1, (int32_t)chunk.cz     });
+            out.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy,     (int32_t)chunk.cz - 1 });
         }
+    }
 
-        for (const auto& n : wanted) {
+    bool VoxelBakePipeline::acquireResidency(BakeJob& job, const JobChunk& chunk) {
+        if (!m_pager) return true;   // world is resident; nothing to do
+
+        gatherResidencyNeighbourhood(chunk, m_residencyScratch);
+
+        // Where this chunk's contribution to the job's set begins, so a refusal
+        // can be rolled back to exactly here. Earlier chunks keep their pins:
+        // they are still going to be measured and meshed.
+        const size_t mark = job.pinnedMacros.size();
+
+        for (const auto& n : m_residencyScratch) {
             if (!inGrid(n[0], n[1], n[2])) continue;   // edge of the world reads as air legitimately
 
+            const uint32_t macroIdx = macroIndex(n[0], n[1], n[2]);
+            ++m_stats.residencyRequests;
+
+            // ── THE DEDUPLICATION, AND WHY IT IS A STAMP AND NOT A SET ──────
+            //
+            // A hash set per job would allocate on every job built and pay a
+            // hash for every one of the ~350 requests. The macro index is
+            // already a dense integer over the grid, so a stamp array indexed
+            // by it answers the same question with one load and one compare,
+            // out of one allocation made at initialize(). The epoch is bumped
+            // per job rather than the array being cleared, because clearing
+            // 327,680 entries per job would cost more than the duplicates did.
+            if (m_residencyStamp[macroIdx] == m_residencyEpoch) continue;
+            m_residencyStamp[macroIdx] = m_residencyEpoch;
+
+            // ── EVERY ONE OF THESE IS A BOUNDARY SAMPLE, THE JOB'S OWN CHUNK
+            //    INCLUDED, AND THAT IS NOT A ROUNDING-OFF ────────────────────
+            //
+            // Nothing this pipeline faults in should enter this pipeline's own
+            // queue. The neighbours are read across and were never asked for;
+            // the job's own chunk is being meshed RIGHT NOW, so announcing it
+            // would put it back on the dirty list it was just taken off -- and
+            // because an announcement expands into an eight-neighbour halo at
+            // every cascade, that is the queue re-seeding itself out of its own
+            // progress. What genuinely wants a chunk baked is an edit, the
+            // streamer's desired set, or a PageID request, and all three reach
+            // the queue by paths that do not run through here.
+            //
+            // A neighbour that is wanted on its own account later still gets
+            // its announcement -- see DensityPager::m_slotOwesAnnounce.
             uint32_t page = UINT32_MAX;
-            const ResidencyStatus st = m_pager->makeResident(n[0], n[1], n[2], page, m_stream);
+            const ResidencyStatus st = m_pager->makeResident(
+                n[0], n[1], n[2], page, m_stream,
+                DensityPager::ResidencyMode::NonBlocking,
+                DensityPager::ResidencyPurpose::BoundarySample);
             if (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid) {
-                // Give back everything taken so far. A job that cannot be
-                // fully resident must leave no trace, or its partial pins
-                // hold slots hostage for work that will never run.
-                releaseResidency(chunk);
+                // Give back everything THIS CHUNK took. A chunk that cannot be
+                // fully resident must leave no trace, or its partial pins hold
+                // slots hostage for work that will never run -- and its stamps
+                // must go too, or a chunk added to this job afterwards would
+                // read a page as pinned that nothing pinned.
+                m_residencyStamp[macroIdx] = 0;
+                for (size_t i = mark; i < job.pinnedMacros.size(); ++i) {
+                    m_residencyStamp[job.pinnedMacros[i]] = 0;
+                }
+                releasePins(job.pinnedMacros, mark);
                 m_arenaWasFull = true;
                 return false;
             }
             m_pager->pin(n[0], n[1], n[2]);
-            chunk.pinnedMacros.push_back(macroIndex(n[0], n[1], n[2]));
+            job.pinnedMacros.push_back(macroIdx);
+            ++m_stats.residencyAcquires;
         }
         return true;
     }
 
-    void VoxelBakePipeline::releaseResidency(JobChunk& chunk) {
-        if (!m_pager) return;
-        for (const uint32_t macroIdx : chunk.pinnedMacros) {
+    void VoxelBakePipeline::releasePins(std::vector<uint32_t>& pinned, size_t from) {
+        if (!m_pager) { pinned.resize(from); return; }
+        for (size_t i = from; i < pinned.size(); ++i) {
+            const uint32_t macroIdx = pinned[i];
             const int32_t cy = (int32_t)(macroIdx / (m_gridX * m_gridZ));
             const uint32_t rem = macroIdx % (m_gridX * m_gridZ);
             m_pager->unpin((int32_t)(rem % m_gridX), cy, (int32_t)(rem / m_gridX));
         }
-        chunk.pinnedMacros.clear();
+        pinned.resize(from);
+    }
+
+    void VoxelBakePipeline::releaseResidency(BakeJob& job) {
+        releasePins(job.pinnedMacros, 0);
     }
 
     // =======================================================================
@@ -663,6 +736,7 @@ namespace compute::svo {
         CUDA_CHECK(cuEventRecord(slot.event, m_stream));
         job.evtStage = slot.event;
         job.stage    = Stage::Meshing;
+        ++m_stats.meshingDispatches;
     }
 
     // =======================================================================
@@ -756,7 +830,7 @@ namespace compute::svo {
         // chunks that `continue`d above. Released after publication rather than
         // before: until the mesh is in the cache the density is still the only
         // description of that surface.
-        for (JobChunk& chunk : job.chunks) releaseResidency(chunk);
+        releaseResidency(job);
 
         releaseSlot(job.slot);
         ++m_stats.jobsCompleted;
@@ -768,15 +842,86 @@ namespace compute::svo {
 
     void VoxelBakePipeline::update(uint64_t frameFenceValue, uint64_t completedFenceValue) {
         if (!isReady()) return;
+        ++m_stats.updateTicks;
+
+        // See VoxelBakeStats::updateCpuMicros. Two clock reads a tick against a
+        // function that issues thousands of driver calls; the measurement is
+        // free relative to what it measures, and without it "the bake is slow"
+        // is indistinguishable from "the GPU is busy".
+        const auto cpuStart = std::chrono::steady_clock::now();
+        struct ScopedCpuTimer {
+            VoxelBakeStats& stats;
+            std::chrono::steady_clock::time_point start;
+            ~ScopedCpuTimer() {
+                const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+                stats.updateCpuMicros = static_cast<uint64_t>(micros);
+                stats.updateCpuMicrosPeak = std::max(stats.updateCpuMicrosPeak, stats.updateCpuMicros);
+            }
+        } cpuTimer{ m_stats, cpuStart };
+
+        // ══ THE PER-TICK CPU BUDGET, AND WHY IT COVERS THE WHOLE TICK ════════
+        //
+        // maxJobsInFlight says how much work may be RESIDENT in the pipeline.
+        // It has never said anything about how much of it ONE TICK may ISSUE,
+        // and the two are different questions: every phase below is driver
+        // calls on the calling thread, and the GPU may be idle throughout.
+        //
+        // Shift 18 uncapped the stage advance (a real throughput fix -- one job
+        // per tick was the old ceiling whatever the depth said) and the editor
+        // collapsed to ~14 FPS, because the `break` that had capped throughput
+        // was also the only thing capping cost. Splitting the timers four ways
+        // then showed the advance was 5 MICROSECONDS and the job-BUILDING loop
+        // was 25 MILLISECONDS -- so the budget belongs around the tick, not
+        // around the phase that was suspected.
+        //
+        // WALL CLOCK rather than a job count, because the cost of a job is a
+        // property of the machine and the scene: measured on this one, building
+        // a job drifts between 1.5 ms and 6 ms depending on how much of its
+        // residency has to be faulted in. A count tuned against either figure is
+        // wrong against the other.
+        //
+        // ⚠️ EVERY LOOP ALWAYS DOES AT LEAST ONE. Checking the budget before the
+        // first item would let a machine slower than the budget stall the
+        // pipeline outright -- no job would ever be built, none would ever
+        // advance, nothing would be published, and the world would simply never
+        // mesh with no error anywhere. Degrading to one-per-tick is the FLOOR,
+        // which is exactly the behaviour that shipped before this shift.
+        const auto tickBudgetSpent = [this](std::chrono::steady_clock::time_point start) {
+            const auto spent = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            return static_cast<uint64_t>(spent) >= m_config.updateCpuBudgetMicros;
+        };
 
         // Blocks whose last possible reader has retired go back to the allocator
         // before anything asks for new ones -- an edit-heavy frame can otherwise
         // fail an allocation while the memory it needs is sitting in the queue.
         m_cache->retire(completedFenceValue);
 
-        // Jobs are issued on one stream, so they complete in order: the first
-        // unfinished job blocks the rest and there is no point querying past it.
-        while (!m_jobs.empty()) {
+        // ══ TWO PASSES, AND SPLITTING THEM IS WHAT UNCAPPED THE THROUGHPUT ═══
+        //
+        // Jobs are issued on ONE stream, so they complete in order: the ready
+        // ones are always a PREFIX of the deque and there is no point querying
+        // past the first that has not fired.
+        //
+        // ⚠️ THIS USED TO BE ONE LOOP THAT `break`ed AFTER DISPATCHING ONE JOB'S
+        // MESHING, and that was the real ceiling on bake throughput -- not the
+        // queue depth, and not the scratch the queue depth sizes. A job takes
+        // two stages, and only the FRONT one could be advanced from Estimating
+        // to Meshing per tick, so exactly one job left the pipeline per tick
+        // whatever maxJobsInFlight said. Raising it from 16 to 64 bought four
+        // times the RESIDENCY PRESSURE (11 arena slots per chunk, held longer)
+        // and not one extra chunk of geometry per second, which is precisely
+        // the shape shift 17 saw when it pushed the setting and got a CPU choke
+        // instead of throughput.
+        //
+        // Retiring and advancing are therefore separated. finish() must pop
+        // from the front, so pass 1 walks only the completed prefix; advancing
+        // a job's stage does not move it in the deque, so pass 2 is free to
+        // walk as far as the stream has got.
+        const auto retireStart = std::chrono::steady_clock::now();
+        for (;;) {
+            if (m_jobs.empty()) break;
             BakeJob& job = m_jobs.front();
 
             const CUresult ready = cuEventQuery(job.evtStage);
@@ -795,20 +940,52 @@ namespace compute::svo {
                     // of slack, and not invisible now that it can be the only
                     // pool there is.
                     for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
-                    releaseResidency(chunk);   // a dropped job must not strand slots
                 }
+                releaseResidency(job);   // a dropped job must not strand slots
                 releaseSlot(job.slot);
                 m_jobs.pop_front();
                 continue;
             }
 
-            if (job.stage == Stage::Estimating) {
-                dispatchMeshing(job);
-                break; // its meshing is queued behind everything else; poll next tick
-            }
+            // Its estimate has landed but its meshing has not been issued yet.
+            // Pass 2 does that; retiring stops here because everything behind
+            // this job is, by the in-order stream, no further along than it.
+            if (job.stage == Stage::Estimating) break;
 
             finish(job, frameFenceValue);
             m_jobs.pop_front();
+        }
+
+        m_stats.retireCpuMicros = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - retireStart).count());
+
+        // PASS 2: every job whose estimate has landed gets its meshing issued,
+        // not just the one at the front. A failed query is left alone rather
+        // than handled here -- the job stays where it is, the pass above owns
+        // the drop path, and it will reach the front once the jobs ahead of it
+        // retire. Two places that can destroy a job is one more than is worth
+        // having.
+        {
+            const auto dispatchStart = std::chrono::steady_clock::now();
+            uint32_t advanced = 0;
+
+            for (BakeJob& job : m_jobs) {
+                if (job.stage != Stage::Estimating) continue;
+                if (cuEventQuery(job.evtStage) != CUDA_SUCCESS) break;   // in order: nothing behind is ready
+
+                if (advanced > 0) {
+                    if (advanced >= m_config.maxMeshingDispatchesPerTick) break;
+                    if (tickBudgetSpent(cpuStart)) break;
+                }
+
+                dispatchMeshing(job);
+                ++advanced;
+            }
+
+            m_stats.dispatchCpuMicros = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - dispatchStart).count());
         }
 
         // --- Schedule ---------------------------------------------------------
@@ -816,10 +993,63 @@ namespace compute::svo {
         // COARSEST LOD FIRST, THEN NEAREST. Everything this tick can dispatch is
         // chosen up front, once, so the selection cost is one pass over the
         // backlog rather than one per job. See selectScheduleOrder().
-        selectScheduleOrder(m_config.maxJobsInFlight * m_config.maxChunksPerJob);
+        // ⚠️ THE SELECTION IS A CANDIDATE POOL, NOT A WORK LIST, AND THE FACTOR
+        //    IS WHAT GIVES THE LOCALITY FILL ANYTHING TO CHOOSE FROM.
+        //
+        // It used to select exactly what the tick could dispatch, which was
+        // right while jobs consumed it in order. Under the locality fill it is
+        // the wrong quantity: a selection of exactly N entries taken off a
+        // DISTANCE SHELL leaves the fill picking between chunks that are all
+        // roughly equidistant from the eye and therefore spread over a sphere.
+        // With nothing nearer to offer, "nearest to the seed" degenerates to
+        // "next in rank" and the residency set collapses nothing.
+        //
+        // Over-selecting costs one pass with a heap of 2k instead of k -- the
+        // pass over the backlog is the O(n) part and is unchanged -- and the
+        // surplus is not work that gets done: an entry is taken out of m_dirty
+        // only when a job actually takes it, so whatever is not used this tick
+        // is simply selected again next tick.
+        //
+        // TWO, not more. The seed is still the best-ranked entry, so rule 4 and
+        // the near-field term are exact; what the factor bounds is how far down
+        // the ranking a job's REMAINING chunks may come from. At 2 the worst
+        // case is a chunk that would have been dispatched one tick later
+        // anyway, which is well inside the noise of a queue tens of thousands
+        // deep. A large factor would let a job fill itself with distant chunks
+        // that happen to be clustered, which is nearest-first quietly undone.
+        static constexpr uint32_t kSelectionOversample = 2;
+
+        const auto selectStart = std::chrono::steady_clock::now();
+        selectScheduleOrder(m_config.maxJobsInFlight * m_config.maxChunksPerJob
+                            * kSelectionOversample);
+        m_stats.selectCpuMicros = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - selectStart).count());
+
         size_t nextInOrder = 0;
 
+        const auto buildStart = std::chrono::steady_clock::now();
+        uint32_t built = 0;
         while (m_jobs.size() < m_config.maxJobsInFlight && nextInOrder < m_scheduleOrder.size()) {
+            // ⚠️ THE SAME BUDGET, AND THIS IS THE LOOP THAT ACTUALLY NEEDED IT.
+            //
+            // Measured on assets/scenes/Untitled.scene, per tick:
+            //
+            //     retire 128 us | dispatch 5 us | select 1112 us | build 25855 us
+            //
+            // Building a job is where acquireResidency() runs, and that is
+            // ELEVEN arena acquires per chunk -- each of which can fault a chunk
+            // in through the pager, which decodes or re-evaluates it and flushes
+            // a page-table span. Four jobs of 32 chunks is ~1,400 makeResident()
+            // calls inside one frame, and after a drain the loop is free to
+            // build the WHOLE queue depth.
+            //
+            // Bounding pass 2 alone took the editor from 12 to 50 fps and left
+            // this untouched, which is why the timers were split four ways
+            // before anything else was changed: the phase that was obviously
+            // suspect cost 5 microseconds and the one nobody had looked at cost
+            // 25 milliseconds.
+            if (built > 0 && tickBudgetSpent(cpuStart)) break;
             uint32_t slotIndex = UINT32_MAX;
             for (uint32_t s = 0; s < m_slots.size(); ++s) {
                 if (!m_slots[s].inUse) { slotIndex = s; break; }
@@ -830,20 +1060,94 @@ namespace compute::svo {
             job.id   = m_nextJobId++;
             job.slot = slotIndex;
 
-            // ONE CASCADE PER JOB. The job's LOD is the first entry's, and the
-            // fill loop below stops at the first entry of a different one --
-            // which, because the selection is sorted by LOD, means a job never
-            // straddles a cascade boundary. Mixing them would be legal but would
-            // put a LOD0 chunk's 19k-vertex allocation in the same job as the
-            // coarse pass it is supposed to come after.
+            // A fresh epoch, so nothing the PREVIOUS job pinned reads as
+            // already pinned by this one. Bumped per job and not per tick
+            // because a pin belongs to a job: two jobs sharing a neighbour must
+            // each hold their own, or the first to finish unpins it out from
+            // under the second.
+            ++m_residencyEpoch;
+
+            // The seed: the best-ranked entry nobody has taken yet. Rule 4, the
+            // near-field term and the distance order are all decided HERE and
+            // only here, which is what lets the rest of the job be filled by
+            // shape without disturbing any of them.
+            while (nextInOrder < m_scheduleOrder.size() && m_scheduleTaken[nextInOrder]) ++nextInOrder;
+            if (nextInOrder >= m_scheduleOrder.size()) break;
+
+            // ONE CASCADE PER JOB. The job's LOD is its seed's, and the fill
+            // below considers only entries of that cascade -- which, because the
+            // selection is sorted by LOD, means a job never straddles a cascade
+            // boundary. Mixing them would be legal but would put a LOD0 chunk's
+            // 19k-vertex allocation in the same job as the coarse pass it is
+            // supposed to come after.
             job.lodMask = static_cast<uint8_t>(1u << m_scheduleOrder[nextInOrder].lod);
+
+            // Where the job is in chunk space, set from the first chunk that
+            // actually gets in. NOT from the seed ENTRY: a seed whose LOD turned
+            // out to be stale is skipped, and anchoring the job's shape on a
+            // chunk it does not contain would pull the fill towards a place
+            // nothing is being baked.
+            int32_t seedCx = 0, seedCy = 0, seedCz = 0;
+            bool seedInNearField = false;
+            bool haveSeed = false;
 
             // Rule 2 again: the generation is captured HERE, so anything that
             // dirties the chunk after this point supersedes the job.
-            while (nextInOrder < m_scheduleOrder.size() && job.chunks.size() < m_config.maxChunksPerJob) {
-                const ScheduleEntry entry = m_scheduleOrder[nextInOrder];
-                if ((job.lodMask & (1u << entry.lod)) == 0) break;   // next cascade; next job
-                ++nextInOrder;
+            while (job.chunks.size() < m_config.maxChunksPerJob) {
+                // ── WHICH ENTRY NEXT: RANK FOR THE SEED, PROXIMITY AFTER ─────
+                //
+                // The scan is over the tick's selection, which is bounded by
+                // maxJobsInFlight * maxChunksPerJob (64 at the defaults) -- so
+                // this is at worst 64 squared-distance comparisons per chunk of
+                // per job, against an acquireResidency() that issues up to
+                // eleven arena acquires and can fault a chunk in through the
+                // pager. The comparison is free at this scale and the acquire
+                // it removes is not.
+                size_t pick = m_scheduleOrder.size();
+                if (!haveSeed) {
+                    while (nextInOrder < m_scheduleOrder.size() && m_scheduleTaken[nextInOrder]) {
+                        ++nextInOrder;
+                    }
+                    if (nextInOrder >= m_scheduleOrder.size()) break;
+                    if ((job.lodMask & (1u << m_scheduleOrder[nextInOrder].lod)) == 0) {
+                        break;   // next cascade; next job
+                    }
+                    pick = nextInOrder;
+                } else {
+                    uint64_t bestDistSq = UINT64_MAX;
+                    for (size_t i = nextInOrder; i < m_scheduleOrder.size(); ++i) {
+                        if (m_scheduleTaken[i]) continue;
+                        const ScheduleEntry& cand = m_scheduleOrder[i];
+                        if ((job.lodMask & (1u << cand.lod)) == 0) continue;
+
+                        // ⚠️ THE NEAR-FIELD TIER IS A HARD FENCE, NOT A
+                        // PREFERENCE. It is the term that outranks the cascade
+                        // (§0.8.2), and it exists because a streaming world
+                        // keeps adding distant coarse work that would otherwise
+                        // starve the chunk under the camera forever. Letting
+                        // proximity-to-seed pull a far chunk into a near job
+                        // would spend near-field throughput on exactly the work
+                        // the tier was invented to outrank -- and it would do it
+                        // invisibly, because the job still looks compact.
+                        if (cand.inNearField != seedInNearField) continue;
+
+                        const int64_t dx = cand.cx - seedCx;
+                        const int64_t dy = cand.cy - seedCy;
+                        const int64_t dz = cand.cz - seedCz;
+                        const uint64_t distSq = (uint64_t)(dx * dx + dy * dy + dz * dz);
+
+                        // Strictly less, so a tie is broken by the entry's RANK
+                        // -- the selection is already sorted, so the earlier
+                        // index is the better-ranked chunk. Without that the
+                        // fill would prefer whichever of several equidistant
+                        // chunks happened to be later in the array.
+                        if (distSq < bestDistSq) { bestDistSq = distSq; pick = i; }
+                    }
+                    if (pick >= m_scheduleOrder.size()) break;   // nothing left at this cascade
+                }
+
+                const ScheduleEntry entry = m_scheduleOrder[pick];
+                m_scheduleTaken[pick] = 1u;
 
                 // The selection was taken before this loop, so an entry can have
                 // stopped being owed in between -- by a job that finished, or by
@@ -867,9 +1171,15 @@ namespace compute::svo {
                 // building THIS job rather than dropping it: the arena needs its
                 // encodes drained, which happens below, and the pair is still
                 // owed a bake.
-                if (!acquireResidency(chunk)) {
+                if (!acquireResidency(job, chunk)) {
                     requeue(entry.macroIdx, entry.lod);
                     break;
+                }
+
+                if (!haveSeed) {
+                    seedCx = entry.cx; seedCy = entry.cy; seedCz = entry.cz;
+                    seedInNearField = entry.inNearField;
+                    haveSeed = true;
                 }
                 job.chunks.push_back(std::move(chunk));
             }
@@ -887,12 +1197,16 @@ namespace compute::svo {
                     for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                         if (job.lodMask & (1u << lod)) requeue(chunk.macroIdx, lod);
                     }
-                    releaseResidency(chunk);
                 }
+                releaseResidency(job);
                 break;
             }
             m_jobs.push_back(std::move(job));
+            ++built;
         }
+        m_stats.buildCpuMicros = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - buildStart).count());
 
         // ⚠️ THE PAGER'S TICK USED TO BE HERE AND IS NOW SimulationEngine's.
         //
@@ -992,6 +1306,7 @@ namespace compute::svo {
     // =======================================================================
     void VoxelBakePipeline::selectScheduleOrder(uint32_t count) {
         m_scheduleOrder.clear();
+        m_scheduleTaken.clear();
         m_stats.dirtyLodPairs = 0;
         m_stats.nearFieldChunks = 0;
         m_stats.schedulingLod = SVO_MAX_LODS;
@@ -1035,9 +1350,20 @@ namespace compute::svo {
             const uint32_t lod = coarsestOwed(owedMask);
             if (lod >= SVO_MAX_LODS) continue;   // an entry owing nothing; erased on sight elsewhere
 
+            const uint32_t cy  = macroIdx / (m_gridX * m_gridZ);
+            const uint32_t rem = macroIdx % (m_gridX * m_gridZ);
+            const uint32_t cz  = rem / m_gridX;
+            const uint32_t cx  = rem % m_gridX;
+
             ScheduleEntry entry;
             entry.macroIdx = macroIdx;
             entry.lod      = lod;
+            // Resolved unconditionally, unlike the distance below: the locality
+            // fill needs them with or without a camera, and it is the fill that
+            // decides whether the residency set collapses.
+            entry.cx = (int32_t)cx;
+            entry.cy = (int32_t)cy;
+            entry.cz = (int32_t)cz;
 
             // No viewer means no basis for a distance order, and inventing one
             // against the world origin would be worse than none: a world centred
@@ -1045,11 +1371,6 @@ namespace compute::svo {
             // still applies -- it needs no camera -- and the distance half
             // degenerates to a constant, which leaves the map's own order.
             if (m_hasViewer) {
-                const uint32_t cy  = macroIdx / (m_gridX * m_gridZ);
-                const uint32_t rem = macroIdx % (m_gridX * m_gridZ);
-                const uint32_t cz  = rem / m_gridX;
-                const uint32_t cx  = rem % m_gridX;
-
                 const float dx = config.worldMin.x + (cx + 0.5f) * sizeX - m_viewerX;
                 const float dy = config.worldMin.y + (cy + 0.5f) * sizeY - m_viewerY;
                 const float dz = config.worldMin.z + (cz + 0.5f) * sizeZ - m_viewerZ;
@@ -1077,6 +1398,7 @@ namespace compute::svo {
 
         if (!best.empty()) m_stats.schedulingLod = best.front().lod;
         m_scheduleOrder.swap(best);
+        m_scheduleTaken.assign(m_scheduleOrder.size(), 0u);
     }
 
     void VoxelBakePipeline::drain() {

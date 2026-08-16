@@ -729,6 +729,89 @@ TEST_F(VoxelBakePipelineTest, TheFirstTickDoesNotBlockForTheBake) {
 // Rule 2. A drag re-dirties the same chunks every frame. The dirty set must
 // coalesce them rather than queue one job per call, and the work must still
 // converge once the edits stop.
+// ===========================================================================
+// THE QUEUE DEPTH HAS TO BUY SOMETHING, AND UNTIL SHIFT 18 IT DID NOT
+//
+// A job takes two stages -- measure, then mesh -- and update() dispatched the
+// FRONT job's meshing and then broke out of its loop. So exactly one job could
+// advance per tick, whatever maxJobsInFlight said: raising the setting bought
+// scratch and residency pressure (11 arena slots per chunk, held for longer)
+// and not one extra chunk of geometry a second. That is the shape shift 17 saw
+// when it pushed the knob to 64 and got a CPU choke rather than throughput.
+//
+// The claim is deliberately about ONE TICK rather than about a rate: a rate
+// test would pass against a pipeline that simply had a faster GPU under it.
+// ===========================================================================
+TEST_F(VoxelBakePipelineTest, ManyJobsAdvanceInOneTickRatherThanOne) {
+    pipeline.setMaxJobsInFlight(8);
+
+    // ⚠️ THE PER-TICK CPU BUDGET IS RAISED, AND WITHOUT THIS THE TEST IS A
+    // COIN FLIP. update()'s budget (§0.9.10) bounds how much ONE TICK may
+    // issue, and the first tick of this fixture JIT-compiles kernels -- it
+    // blows a 4 ms budget on the driver alone, builds one job instead of
+    // eight, and the assertion below fails for a reason that has nothing to do
+    // with what it is testing. The budget is frame pacing; this test is about
+    // the SCHEDULER, so it is turned off rather than tuned around.
+    compute::svo::VoxelBakeConfig config = pipeline.config();
+    config.updateCpuBudgetMicros       = 10ull * 1000ull * 1000ull;   // 10 s, i.e. never
+    config.maxMeshingDispatchesPerTick = 64;
+    pipeline.setConfig(config);
+
+    pipeline.invalidateAll();
+
+    // Tick once to fill the pipeline, then let every estimate actually land.
+    // Nothing can advance while the GPU is still measuring, so without this the
+    // test would be asserting on the scheduler AND on timing at once.
+    pipeline.update(1, 0);
+    const uint32_t inFlight = pipeline.stats().jobsInFlight;
+    ASSERT_GT(inFlight, 1u) << "the fixture did not queue enough work to have anything to advance";
+
+    ASSERT_EQ(cuStreamSynchronize(pipeline.stream()), CUDA_SUCCESS);
+
+    const uint64_t before = pipeline.stats().meshingDispatches;
+    pipeline.update(2, 1);
+    const uint64_t advanced = pipeline.stats().meshingDispatches - before;
+
+    EXPECT_GT(advanced, 1u)
+        << "only " << advanced << " of " << inFlight << " ready jobs advanced from measuring to "
+           "meshing in one tick. The pipeline is serialised at one job per tick and the queue "
+           "depth is buying residency pressure and nothing else";
+
+    pumpUntilIdle();
+    EXPECT_GT(pipeline.stats().chunksBaked, 0u) << "the deeper queue never published anything";
+}
+
+// ...AND THE SAME KNOB HAS TO BE ABLE TO HOLD IT BACK, because "advance every
+// ready job" is an unbounded amount of CPU inside one frame -- it dropped the
+// editor to ~14 FPS on a real scene (§0.9.10 of the handoff). The cap is
+// asserted rather than the time budget: a wall-clock assertion in a test is a
+// measurement of the machine it runs on, and this claim is about the scheduler.
+TEST_F(VoxelBakePipelineTest, ThePerTickCapHoldsBackTheStageAdvance) {
+    pipeline.setMaxJobsInFlight(8);
+
+    compute::svo::VoxelBakeConfig config = pipeline.config();
+    config.updateCpuBudgetMicros       = 10ull * 1000ull * 1000ull;  // out of the way
+    config.maxMeshingDispatchesPerTick = 1;                          // ...so only the cap binds
+    pipeline.setConfig(config);
+
+    pipeline.invalidateAll();
+    pipeline.update(1, 0);
+    ASSERT_GT(pipeline.stats().jobsInFlight, 1u) << "nothing was queued to hold back";
+    ASSERT_EQ(cuStreamSynchronize(pipeline.stream()), CUDA_SUCCESS);
+
+    const uint64_t before = pipeline.stats().meshingDispatches;
+    pipeline.update(2, 1);
+    EXPECT_EQ(pipeline.stats().meshingDispatches - before, 1u)
+        << "the per-tick cap did not bound the stage advance, so a deep queue can still "
+           "spend an unbounded amount of CPU inside one frame";
+
+    // ...and the pipeline still drains: a cap that stalled it would be worse
+    // than the unbounded version it replaced.
+    pumpUntilIdle();
+    EXPECT_GT(pipeline.stats().chunksBaked, 0u) << "the capped pipeline never published anything";
+    EXPECT_EQ(pipeline.stats().dirtyChunks, 0u);
+}
+
 TEST_F(VoxelBakePipelineTest, RepeatedInvalidationCoalescesRatherThanQueueing) {
     for (uint32_t frame = 0; frame < 60; ++frame) {
         pipeline.invalidateChunk(2, 2, 2);
@@ -883,6 +966,66 @@ TEST_F(VoxelBakePipelineTest, EvictingAChunkAnnouncesNothing) {
     EXPECT_TRUE(drained.empty())
         << drained.size() << " chunks were announced by evictions alone -- the priming scan "
            "would run on every frame the arena is under pressure";
+}
+
+// ...AND NEITHER DOES THE FAULT-IN THAT UNDOES IT, which is the half shift 16
+// stated in prose and did not implement. A chunk evicted to COMPRESSED and
+// decoded (or regenerated) back holds exactly the density it held before, so
+// its cached geometry is still correct -- but setPageIndexForChunk() announced
+// it unconditionally, and the consumer expands every announcement into an
+// eight-neighbour halo at three cascades. On a real scene that manufactured
+// ~200 announcements a frame out of nothing and drove the bake backlog past
+// 247,000 chunks with the camera standing still.
+TEST_F(VoxelBakePipelineTest, AChunkFaultingBackInAnnouncesNothing) {
+    std::vector<uint32_t> drained;
+    svo.drainChunksWithNewDensity(drained);
+
+    // The page indices these chunks already hold, so the round trip puts each
+    // one back exactly where it was -- which is what an arena slot does.
+    std::vector<uint32_t> pages;
+    for (uint32_t cx = 0; cx < kGrid; ++cx) {
+        compute::svo::PageHandle* handle = svo.getPage((int32_t)cx, 0, 0);
+        ASSERT_NE(handle, nullptr);
+        pages.push_back(handle->pageIndex);
+        svo.markPageCompressed((int32_t)cx, 0, 0);
+    }
+    svo.drainChunksWithNewDensity(drained);   // the eviction says nothing; already covered
+
+    const uint64_t versionBefore = svo.getTableVersion();
+    for (uint32_t cx = 0; cx < kGrid; ++cx) {
+        ASSERT_TRUE(svo.setPageIndexForChunk((int32_t)cx, 0, 0, pages[cx]));
+    }
+    EXPECT_GT(svo.getTableVersion(), versionBefore)
+        << "the fault-in did not touch the table at all, so this proves nothing";
+
+    EXPECT_FALSE(svo.drainChunksWithNewDensity(drained));
+    EXPECT_TRUE(drained.empty())
+        << drained.size() << " chunks were announced by a fault-in from COMPRESSED. Each of "
+           "those drags its halo into the bake queue at every cascade, so the backlog grows "
+           "with the arena's churn rather than with what the world did";
+}
+
+// The other direction, and without it the test above passes against a build
+// that announces NOTHING -- which would leave a streamed-in chunk with no
+// geometry and no signal that it needs any.
+TEST_F(VoxelBakePipelineTest, AChunkGainingDensityForTheFirstTimeIsStillAnnounced) {
+    std::vector<uint32_t> drained;
+    svo.drainChunksWithNewDensity(drained);
+
+    compute::svo::PageHandle* handle = svo.getPage(0, 0, 0);
+    ASSERT_NE(handle, nullptr);
+    const uint32_t page = handle->pageIndex;
+
+    // EMPTY, not COMPRESSED: "there was never anything here", which is the state
+    // a chunk the pager has never held is in.
+    svo.freePage(0, 0, 0);
+    svo.drainChunksWithNewDensity(drained);
+
+    ASSERT_TRUE(svo.setPageIndexForChunk(0, 0, 0, page));
+    svo.drainChunksWithNewDensity(drained);
+    EXPECT_EQ(drained.size(), 1u)
+        << "a chunk that gained density where there was none was not announced, so nothing "
+           "would ever bake it";
 }
 
 TEST_F(VoxelBakePipelineTest, AWorldWipeAsksForAFullRescan) {
@@ -1832,11 +1975,17 @@ protected:
 
     /// Smaller than the 64-chunk world on purpose: without eviction this would
     /// silently degrade into the fully-resident fixture above and prove nothing.
-    static constexpr uint32_t kArenaSlots = 24;
+    ///
+    /// Virtual so a subclass can ask for a world that is NOT under pressure --
+    /// see PackedResidencyBakeTest, which is about how many acquires a job
+    /// issues and would measure the arena's refusals instead if it inherited
+    /// these.
+    virtual uint32_t arenaSlots()   const { return 24; }
 
     /// A job of k chunks reads up to 8k chunks (itself plus positive
     /// neighbours), so 2 * 8 = 16 fits inside the arena with room to spare.
-    static constexpr uint32_t kChunksPerJob = 2;
+    virtual uint32_t chunksPerJob() const { return 2; }
+    virtual uint32_t jobsInFlight() const { return 2; }
 
     void SetUp() override {
         test_gpu::HeadlessGraphicsTest::SetUp();
@@ -1857,10 +2006,10 @@ protected:
         // THE POOL IS THE ARENA. This is the whole point: 24 pages, not one per
         // chunk. Every page is reserved by the pager below, so allocPage() has
         // nothing left to give and the page table is driven entirely by paging.
-        ASSERT_TRUE(svo.initialize(cuda, kArenaSlots, config));
+        ASSERT_TRUE(svo.initialize(cuda, arenaSlots(), config));
 
         compute::svo::DensityArenaConfig arenaConfig;
-        arenaConfig.slotCount = kArenaSlots;
+        arenaConfig.slotCount = arenaSlots();
         arenaConfig.encodeDebounceTicks = 0;   // no gesture to wait out in a test
         arenaConfig.maxEncodesPerTick = 8;
         ASSERT_TRUE(pager.initialize(cuda, &svo, arenaConfig));
@@ -1872,8 +2021,8 @@ protected:
         }
 
         compute::svo::VoxelBakeConfig bakeConfig;
-        bakeConfig.maxChunksPerJob = kChunksPerJob;
-        bakeConfig.maxJobsInFlight = 2;
+        bakeConfig.maxChunksPerJob = chunksPerJob();
+        bakeConfig.maxJobsInFlight = jobsInFlight();
         bakeConfig.lodMask = 0x1;              // see the fixture note
         ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
         pipeline.setDensityPager(&pager);
@@ -1974,7 +2123,7 @@ TEST_F(VoxelBakePagedTest, AWorldLargerThanThePoolIsFullyAuthored) {
             }
 
     EXPECT_GT(compressed, 0u) << "nothing was evicted, so this fixture is not paging at all";
-    EXPECT_LE(resident, kArenaSlots) << "more pages are live than the arena owns";
+    EXPECT_LE(resident, arenaSlots()) << "more pages are live than the arena owns";
     EXPECT_EQ(compressed + resident, kGrid * kGrid * kGrid)
         << "every chunk must be either resident or compressed -- never EMPTY, which "
            "would mean its density was dropped rather than paged out";
@@ -2100,5 +2249,103 @@ TEST_F(VoxelBakePagedTest, TheIdlePipelineHoldsNoPins) {
 
     EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u)
         << "the bake pipeline leaked pins; those slots are now unreclaimable";
+}
+
+// ══ THE PER-JOB RESIDENCY SET ═══════════════════════════════════════════════
+//
+// A job's chunks are neighbours of each other, so their residency
+// neighbourhoods -- each chunk plus its positive neighbours -- overlap heavily.
+// Before the set existed each chunk paid its own eleven makeResident() calls
+// whatever its neighbours had already brought in, which SESSION_HANDOFF 0.9.10
+// measured as the pipeline's dominant CPU cost.
+//
+// This asserts the collapse happened, and the ASSERT_GT on the request count is
+// the vacuity guard: a pipeline that baked nothing would satisfy an equality
+// between two zeros.
+TEST_F(VoxelBakePagedTest, AJobAsksTheArenaOnlyForPagesItHasNotAlreadyPinned) {
+    // ⚠️ THE VIEWER IS WHAT MAKES THIS TEST MEAN ANYTHING, and its absence is
+    // how the first version of it came out at 332 acquires for 343 requests --
+    // a 3% collapse that reads as "the deduplication barely works".
+    //
+    // Without a viewer position selectScheduleOrder()'s distance term
+    // degenerates to the dirty map's HASH ORDER, so a job's two chunks are two
+    // arbitrary chunks of the world and their neighbourhoods genuinely do not
+    // overlap. The saving this change exists for comes from a job being a
+    // COMPACT REGION.
+    //
+    // ══ ...AND A VIEWER WAS NOT ENOUGH EITHER. MEASURED, IN ORDER ═══════════
+    //
+    //   set only, jobs filled in rank order      332 / 366   (9%)
+    //   + jobs filled by locality                310 / 367   (16%)
+    //   + the selection over-sampled 2x          267 / 343   (22%)
+    //
+    // The middle row is the instructive one. Rank order off a DISTANCE SHELL
+    // puts consecutive entries on a sphere around the eye, so "the next chunk"
+    // is near in distance and far in space; filling by locality only helps once
+    // the selection is bigger than what the tick can dispatch, because until
+    // then there is nothing nearer to choose. Both halves are load-bearing and
+    // either alone reads as a fix that barely works.
+    //
+    // The third row's REQUEST count is the other half of the result: 343 is
+    // exactly the world's single-pass total (sum over 64 chunks of their
+    // in-grid positive neighbours, = 7^3), so no chunk is being attempted
+    // twice. Compact jobs fit the arena, and a job that fits is a job that does
+    // not roll back and retry next tick.
+    pipeline.setViewerPosition(0.0f, 0.0f, 0.0f);
+
+    pipeline.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    const compute::svo::VoxelBakeStats& s = pipeline.stats();
+    ASSERT_GT(s.residencyRequests, 100u) << "nothing was baked; this test proves nothing";
+
+    EXPECT_LT(s.residencyAcquires, s.residencyRequests)
+        << "every request reached the arena -- the per-job residency set is not deduplicating";
+
+    // Two chunks adjacent along an axis have residency neighbourhoods of eight
+    // that overlap in four, so a job of two nearest-first chunks should collapse
+    // 16 requests into about 12 -- 0.75, against the 0.78 measured. The bound is
+    // 0.85 rather than 0.78 because the fixture's jobs are only TWO chunks wide
+    // and a shell's last pair is not always adjacent; the editor, whose jobs are
+    // 32 chunks, has far more room to pack and measures lower. A bound set at
+    // the measurement would fail on a scheduler change that was not a regression
+    // in this code, which is the failure mode that gets a test deleted.
+    EXPECT_LE((double)s.residencyAcquires, 0.85 * (double)s.residencyRequests)
+        << "acquires " << s.residencyAcquires << " of " << s.residencyRequests
+        << " requests -- the collapse is within noise of doing nothing";
+}
+
+// ...and the half that says the deduplication is SOUND rather than merely
+// smaller. A chunk two of a job's chunks both read must be pinned ONCE and
+// unpinned once. Pinning it twice is what the old code did and is merely
+// wasteful; pinning it once and unpinning it twice would drop a pin the job
+// still needs, and the arena would then be free to evict density a meshing
+// launch is reading -- geometry from another chunk, minutes later.
+TEST_F(VoxelBakePagedTest, ASharedNeighbourIsPinnedExactlyOncePerJob) {
+    // ONE job in flight, so every pin the arena is holding belongs to the same
+    // job and a count above one can only mean the job took two.
+    pipeline.setMaxJobsInFlight(1);
+
+    pipeline.invalidateAll();
+    pipeline.update(1, 0);   // builds exactly one job and dispatches its estimate
+
+    ASSERT_GT(pager.arena().stats().pinnedSlots, 0u)
+        << "no job was built; there is nothing to check";
+
+    std::vector<uint32_t> resident;
+    pager.arena().collectResident(resident);
+
+    uint32_t pinned = 0;
+    for (const uint32_t macroIdx : resident) {
+        const uint32_t pins = pager.arena().pinCount(macroIdx);
+        EXPECT_LE(pins, 1u) << "chunk " << macroIdx << " was pinned " << pins
+                            << " times by one job -- the residency set let a duplicate through";
+        pinned += pins ? 1u : 0u;
+    }
+    EXPECT_EQ(pinned, pager.arena().stats().pinnedSlots);
+
+    // And the job still gives every one of them back.
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u);
 }
 

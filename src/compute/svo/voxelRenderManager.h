@@ -58,6 +58,21 @@ namespace compute::render {
         }
     };
 
+    /// What PageIdFeedbackPass needs to turn a G-buffer world position into a
+    /// (chunk, cascade) request rather than just a chunk. Published by
+    /// extractRenderData() so the pass reads the SAME camera and the SAME band
+    /// table the draw lists were built from -- deriving it again from the
+    /// render context would answer for a different instant, and the whole value
+    /// of the feedback loop is that the LOD it reports is the one being drawn.
+    struct PageFeedbackBands {
+        DirectX::XMFLOAT3 cameraPos{ 0.0f, 0.0f, 0.0f };
+
+        /// Outer edge of each cascade, in WORLD units. Zero means the bands
+        /// have never been published, which the pass treats as "everything is
+        /// LOD0" rather than as an error.
+        float lodMaxWorld[svo::SVO_MAX_LODS] = { 0.0f, 0.0f, 0.0f };
+    };
+
     struct VoxelRenderExtractionConfig {
         float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 256.0f,  512.0f };
         float lodMaxDist[svo::SVO_MAX_LODS] = { 256,  512.0f, 2048.0f };
@@ -300,6 +315,12 @@ namespace compute::render {
         MeshLodBlend meshLodBlend(uint32_t lod) const {
             return lod < svo::SVO_MAX_LODS ? m_meshLodBlend[lod] : MeshLodBlend{};
         }
+
+        /// Where the camera was and where the cascades hand over, in WORLD
+        /// units, as of the last extractRenderData(). PageIdFeedbackPass needs
+        /// both to answer "which cascade does this pixel want" -- see
+        /// PageFeedbackBands.
+        const PageFeedbackBands& pageFeedbackBands() const { return m_pageFeedbackBands; }
 
         /// The bake, so SimulationEngine can hand it the density pager. Exposed
         /// rather than forwarded because attaching a pager is a one-time wiring
@@ -554,6 +575,7 @@ namespace compute::render {
         /// Filled beside buildDrawLists() so the two cannot describe different
         /// frames.
         MeshLodBlend m_meshLodBlend[svo::SVO_MAX_LODS];
+        PageFeedbackBands m_pageFeedbackBands;
 
         /// The drained list, held so the per-frame prime does not allocate. It
         /// is O(chunks that changed) on a normal frame and O(grid) only on the

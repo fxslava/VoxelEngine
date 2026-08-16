@@ -206,6 +206,34 @@ float BayerDither4x4(uint2 pixel)
     return (kBayer[p.y * 4u + p.x] + 0.5f) / 16.0f;
 }
 
+// ============================================================================
+// PSMainMeshSolid -- THE SAME SURFACE, WITH NO CLIP IN IT AT ALL
+//
+// The overwhelming majority of the cached mesh is drawn SOLID: nothing is
+// fading, the two trailing groups are empty, and PSMainMesh's branch is taken
+// zero times. It still costs something, and it costs it everywhere:
+//
+//   * A pixel shader that CAN discard forces late depth-stencil for the whole
+//     PSO. Every solid voxel pixel in the frame was paying for a clip that the
+//     group it belongs to never performs.
+//
+//   * And it left a live hazard. b0 is whatever the previous stage pushed, and
+//     the tile stage before this one writes an SRV index into vbIdx. That
+//     happened to be harmless because the tile stage leaves materialId at zero
+//     and a zero half-width disables the clip -- a correctness argument that
+//     depends on a field somebody else did not set, which the note on the
+//     smooth-pool branch of IndirectVoxelPass already flagged as not a property
+//     to leave standing in a shader that discards.
+//
+// Splitting the entry point removes both at once, and it is a stronger
+// statement than a branch: the solid group is drawn by a pipeline that has no
+// discard instruction in it, so no push constant can make it clip.
+// ============================================================================
+GBufferOutput PSMainMeshSolid(VSOutput input)
+{
+    return ShadeVoxelSurface(input);
+}
+
 GBufferOutput PSMainMesh(VSOutput input)
 {
     const uint  blendSide = vbIdx;

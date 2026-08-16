@@ -65,6 +65,7 @@
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelMeshCache.h"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
@@ -85,6 +86,36 @@ namespace compute::svo {
         /// the default is no longer 2 is written down; changeable while the
         /// pipeline is up through setMaxJobsInFlight().
         uint32_t maxJobsInFlight = 16;
+
+        // ══ THE PER-TICK CPU BUDGET -- FRAME PACING, NOT THROUGHPUT ═════════
+        //
+        // maxJobsInFlight says how much work may be RESIDENT in the pipeline;
+        // these say how much of it ONE TICK may ISSUE. Conflating the two is
+        // what dropped the editor to ~14 FPS, and the measurement that found it
+        // is worth keeping because the answer was not where anyone looked:
+        //
+        //     retire 128 us | dispatch 5 us | select 1112 us | build 25855 us
+        //
+        // The stage advance shift 18 uncapped costs FIVE MICROSECONDS. The
+        // job-BUILDING loop -- which runs acquireResidency(), eleven arena
+        // acquires per chunk, each able to fault a chunk in through the pager --
+        // costs twenty-five MILLISECONDS. So the budget is around the whole
+        // tick, and the number that made the difference was the one nobody had
+        // instrumented.
+        //
+        // See update() for why every loop always does at least one item, and
+        // why this is wall clock rather than a job count.
+
+        /// Jobs that may move from measuring to meshing in one tick. A ceiling
+        /// on the ceiling: the time budget below is what usually binds.
+        uint32_t maxMeshingDispatchesPerTick = 4;
+
+        /// Microseconds one tick of update() may spend, across all four of its
+        /// phases. 4 ms of a 16 ms frame, leaving the extraction, the draw and
+        /// the editor their share. Generous enough to fit several jobs on a fast
+        /// machine, small enough that a slow one degrades to the historical
+        /// one-job-per-tick rather than to a stutter.
+        uint64_t updateCpuBudgetMicros = 4000;
 
         // ======================================================================
         // THE NEAR FIELD: WHERE DISTANCE OUTRANKS COARSENESS
@@ -152,6 +183,74 @@ namespace compute::svo {
         /// each LOD. Purely diagnostic, and the cheapest answer to "did the
         /// baseline actually get built or is the world just close to the camera".
         uint64_t bakedAtLod[SVO_MAX_LODS] = {0};
+
+        // ══ THE STAGE ADVANCES, WHICH ARE WHAT maxJobsInFlight ACTUALLY BUYS ══
+        //
+        // A job takes two stages -- measure, then mesh -- and until shift 18
+        // update() advanced exactly ONE of them per tick, because it dispatched
+        // the front job's meshing and then broke out of the loop. So the depth
+        // setting sized the scratch, sized the residency pressure, and bought no
+        // throughput whatever: one job left the pipeline per tick at 2 jobs and
+        // one job left it per tick at 64.
+        //
+        // This counts the Estimating -> Meshing transitions. Against
+        // `updateTicks` it is the number that says whether raising the depth is
+        // doing anything: at 1.0 the pipeline is still serialised, and it should
+        // rise towards the depth while there is a backlog.
+        uint64_t meshingDispatches = 0;
+        uint64_t updateTicks       = 0;
+
+        // ══ WHAT update() COSTS THE CALLING THREAD, IN MICROSECONDS ══════════
+        //
+        // ⚠️ THIS IS A FRAME-TIME NUMBER AND IT BELONGS HERE RATHER THAN IN A
+        // PROFILER, because the cost is not the GPU's. update() ISSUES the
+        // work: per chunk-LOD pair it does a host-to-device copy, a memset, a
+        // cell-extraction launch and a MeshBuilder dispatch, each of which is a
+        // driver call from the editor thread. The GPU may be idle throughout.
+        //
+        // Shift 18 uncapped how many jobs may advance per tick (see
+        // meshingDispatches) and that multiplied this by the queue depth -- 32
+        // jobs of 32 chunks is ~1,000 pairs and several thousand driver calls
+        // inside one tick. `peak` rather than only `last` because the shape of
+        // the problem is a spike: most ticks advance nothing and one advances
+        // everything, which averages to something reassuring and stutters.
+        uint64_t updateCpuMicros     = 0;   ///< the last tick
+        uint64_t updateCpuMicrosPeak = 0;   ///< the worst since the last reset
+
+        /// Of the above, the part spent ISSUING meshing (pass 2), and the part
+        /// spent CHOOSING what to bake next. Split because they scale with
+        /// different things and only one of them is bounded by a setting:
+        /// dispatch cost is per job advanced, selection cost is one pass over
+        /// the whole backlog -- so a backlog of 190,000 makes the second grow
+        /// while the first stays flat, which is exactly what a single total
+        /// cannot tell you.
+        uint64_t dispatchCpuMicros = 0;
+        uint64_t selectCpuMicros   = 0;
+
+        /// ...and the remaining two phases, so the four SUM to updateCpuMicros
+        /// and nothing hides in the difference. `retire` is pass 1, publishing
+        /// finished jobs into the cache; `build` is the scheduling loop, which
+        /// pays acquireResidency() for every chunk of every new job -- 11 arena
+        /// acquires per chunk, which is the phase that scales with
+        /// maxChunksPerJob rather than with the backlog or the queue depth.
+        uint64_t retireCpuMicros = 0;
+        uint64_t buildCpuMicros  = 0;
+
+        // ══ WHAT THE PER-JOB RESIDENCY SET IS SAVING, AS A RATIO ═════════════
+        //
+        // `residencyRequests` counts every in-grid chunk a job's chunks asked
+        // to have resident -- eleven per chunk, which is what the pipeline
+        // actually issued before the set existed. `residencyAcquires` counts
+        // the ones that were not already pinned by an earlier chunk of the SAME
+        // job, i.e. the makeResident() calls really made.
+        //
+        // requests/acquires is therefore the collapse factor, and it is the
+        // number to read when buildCpuMicros moves: near 1.0 means the job's
+        // chunks are scattered across the world and share no neighbours (which
+        // is what a tiny backlog looks like), and it should sit near 5 on a
+        // full cascade sweep, where a job is a compact block of one shell.
+        uint64_t residencyRequests = 0;
+        uint64_t residencyAcquires = 0;
     };
 
     class VoxelBakePipeline {
@@ -174,6 +273,12 @@ namespace compute::svo {
             if (isReady()) { m_config.maxJobsInFlight = jobs; m_config.maxChunksPerJob = perJob; }
         }
         const VoxelBakeConfig& config() const { return m_config; }
+
+        /// The bake's own low-priority stream. Exposed for tests that need to
+        /// know a stage has actually landed before asserting on what update()
+        /// does with it -- the engine never synchronises on this, and the
+        /// discipline that it must not is why nothing else asks for it.
+        CUstream stream() const { return m_stream; }
 
         /**
          * @brief Changes the queue depth on a running pipeline.
@@ -354,11 +459,6 @@ namespace compute::svo {
             uint32_t macroIdx = 0;
             uint32_t cx = 0, cy = 0, cz = 0;
             uint64_t generation = 0;      ///< What the table said when the job was built.
-            /// Every chunk this job pinned on this chunk's behalf -- itself plus
-            /// whichever of its positive neighbours exist. Held so finish() can
-            /// release exactly what it took, including on the error paths: a pin
-            /// leaked here is a slot the arena can never reuse.
-            std::vector<uint32_t> pinnedMacros;
             uint32_t cells[SVO_MAX_LODS]    = {0};
             uint32_t vertices[SVO_MAX_LODS] = {0};
             memory::MeshBlockAlloc block[SVO_MAX_LODS];
@@ -384,6 +484,36 @@ namespace compute::svo {
             /// so a future scheduler that wants to fuse two LODs into one job
             /// costs nothing here.
             uint8_t lodMask = 0;
+
+            // ══ THE JOB'S RESIDENCY SET, DEDUPLICATED ════════════════════════
+            //
+            // Every chunk this job holds ONE pin on: the UNION over its chunks
+            // of each one's own residency neighbourhood (itself plus whichever
+            // of its positive neighbours exist, plus the three backward faces
+            // when the Cubes stage is on). Held so finish() gives back exactly
+            // what the job took, including on every error path -- a pin leaked
+            // here is a slot the arena can never reuse.
+            //
+            // ⚠️ THIS USED TO BE PER CHUNK, AND THAT WAS THE PIPELINE'S DOMINANT
+            // CPU COST. A job's chunks are chosen by distance out of one
+            // cascade, so they are neighbours of each other and their eleven
+            // neighbourhoods overlap almost completely: measured, a 32-chunk
+            // job asked for ~350 residencies naming ~60 distinct chunks. Each
+            // duplicate was a full makeResident() -- a hash lookup, an arena
+            // acquire, and, on a miss, a decode or a CSG re-evaluation and a
+            // page-table flush. Shift 18 measured the phase that pays for this
+            // at 25.9 ms per tick against 5 us for the phase everyone suspected
+            // (SESSION_HANDOFF 0.9.10).
+            //
+            // The union is taken INCREMENTALLY as chunks are added rather than
+            // as a pre-pass over the chosen chunk list, and that is deliberate:
+            // a pre-pass has nothing to give back when the arena refuses partway
+            // through the union, so it can only drop the whole job. Building
+            // incrementally keeps the existing failure semantics exactly --
+            // the chunk that could not be made resident is requeued, the job
+            // runs with the chunks it already has, and the arena gets its
+            // encodes drained before the next tick asks again.
+            std::vector<uint32_t> pinnedMacros;
 
             CUevent evtStage = nullptr;  ///< Completion of whatever the current stage issued.
 
@@ -437,12 +567,34 @@ namespace compute::svo {
         /// pipeline looks merely busy. Re-issued on every depth change.
         void warnIfArenaCannotFeedTheQueue() const;
 
-        /// Makes @p chunk and its positive neighbours resident and pins them.
-        /// @return false if the arena refused, in which case NOTHING is left
-        ///         pinned -- a partial pin would strand slots for a job that is
-        ///         never going to run.
-        bool acquireResidency(JobChunk& chunk);
-        void releaseResidency(JobChunk& chunk);
+        /// Makes @p chunk and its positive neighbours resident and pins them
+        /// INTO @p job's shared residency set -- anything a previous chunk of
+        /// the same job already pinned costs nothing here.
+        ///
+        /// @return false if the arena refused, in which case this chunk's
+        ///         contribution is rolled back exactly: whatever it added to
+        ///         the job's set is unpinned and forgotten, and whatever
+        ///         earlier chunks added is untouched, because those chunks are
+        ///         still going to run.
+        bool acquireResidency(BakeJob& job, const JobChunk& chunk);
+
+        /// Gives back every pin in @p job's residency set. Job-scoped, because
+        /// the set is: a chunk shared by two of the job's chunks is pinned once
+        /// and must be unpinned once.
+        void releaseResidency(BakeJob& job);
+
+        /// Unpins @p pinned from index @p from onwards and truncates it there.
+        /// The one place a pin is given back, so the rollback inside
+        /// acquireResidency() and the release at the end of a job cannot
+        /// disagree about what a pin is.
+        void releasePins(std::vector<uint32_t>& pinned, size_t from);
+
+        /// Appends the chunks whose density meshing @p chunk reads -- the
+        /// forward eight, plus the three backward faces the Cubes stage marks.
+        /// Split out of acquireResidency() so the neighbourhood is stated in
+        /// one place and the deduplication in another.
+        void gatherResidencyNeighbourhood(const JobChunk& chunk,
+                                          std::vector<std::array<int32_t, 3>>& out) const;
         bool dispatchEstimate(BakeJob& job);
         void dispatchMeshing(BakeJob& job);
 
@@ -504,6 +656,13 @@ namespace compute::svo {
             /// expands to nothing and the declaration becomes a syntax error
             /// several headers away from anything that mentions Windows.
             bool     inNearField = false;
+
+            /// The chunk's grid coordinates, resolved once during the selection
+            /// pass instead of by three divisions at every point that wants
+            /// them. The locality fill (see m_scheduleTaken) compares these for
+            /// every remaining candidate on every chunk of every job, which is
+            /// the one consumer that made recomputing them worth avoiding.
+            int32_t  cx = 0, cy = 0, cz = 0;
         };
 
         /// This tick's selection out of m_dirty, coarsest LOD first and nearest
@@ -511,6 +670,39 @@ namespace compute::svo {
         /// allocate; it holds at most maxJobsInFlight * maxChunksPerJob entries
         /// however large the backlog.
         std::vector<ScheduleEntry> m_scheduleOrder;
+
+        // ====================================================================
+        // ⚠️ A JOB IS FILLED BY LOCALITY, NOT BY RANK -- AND WITHOUT THIS THE
+        //    PER-JOB RESIDENCY SET SAVES ALMOST NOTHING.
+        //
+        // The set (m_residencyStamp) collapses a job's residency requests to
+        // the DISTINCT chunks it reads. How much that collapses is entirely a
+        // property of the job's SHAPE: two chunks adjacent along an axis share
+        // four of their eight forward neighbours, two chunks at opposite ends
+        // of a distance shell share none. So a set over a job of arbitrary
+        // chunks is a hash table that never hits.
+        //
+        // Consuming m_scheduleOrder in rank order produced exactly that. The
+        // ordering key is (near field, cascade, distance from the eye), and
+        // equal-distance chunks lie on a SPHERE around the camera -- so
+        // consecutive entries are typically neighbours in distance and far
+        // apart in space. Measured on the 4x4x4 paged fixture: 332 acquires for
+        // 366 requests, a 9% collapse, which is within noise of not having the
+        // set at all.
+        //
+        // So a job takes its SEED in rank order -- which is what preserves rule
+        // 4, the near-field term, and coarse-before-fine, all of which are
+        // statements about which work is done NEXT -- and then fills the rest of
+        // its chunks with whichever of the tick's REMAINING selection lie
+        // nearest the seed in chunk space. Every chunk it takes was already
+        // going to be dispatched this tick; only the partition into jobs
+        // changes.
+        //
+        // Entries are therefore no longer consumed in order, so "already taken"
+        // stops being expressible as an index and becomes a flag. Parallel to
+        // m_scheduleOrder and refilled with it.
+        // ====================================================================
+        std::vector<uint8_t> m_scheduleTaken;
 
         /// Fills m_scheduleOrder with the @p count best (chunk, LOD) pairs owed
         /// a bake, by the compound key of rule 4. Without a viewer position the
@@ -587,6 +779,25 @@ namespace compute::svo {
 
         std::deque<BakeJob> m_jobs;
         std::vector<JobSlot> m_slots;
+
+        // ══ THE PER-JOB RESIDENCY SET'S MEMBERSHIP TEST ══════════════════════
+        //
+        // macroIdx -> the epoch of the job that last pinned it. One entry per
+        // chunk in the grid (1.3 MiB at the editor's 327,680), allocated once
+        // at initialize(), so deduplicating a job's residency set costs one
+        // load and one compare per request and never allocates.
+        //
+        // ⚠️ THE EPOCH STARTS AT 1 AND ZERO IS "NOBODY", for the same reason
+        // DensityArena::kFirstTick exists: the vector is value-initialised to
+        // zero, so an epoch of zero would read as though the very first job had
+        // already pinned the whole world.
+        std::vector<uint64_t> m_residencyStamp;
+        uint64_t              m_residencyEpoch = 1;
+
+        /// Scratch for gatherResidencyNeighbourhood(), so the eleven-entry list
+        /// is not reallocated per chunk of per job. A member and not a static:
+        /// nothing here is thread-safe and pretending otherwise invites it.
+        std::vector<std::array<int32_t, 3>> m_residencyScratch;
 
         uint64_t m_nextJobId = 1;
     };

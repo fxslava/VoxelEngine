@@ -41,11 +41,20 @@ cbuffer DebugViewData : register(b3)
     float nearZ;
 
     float farZ;
-    float3 debugPad;
+    uint  pageIdBufferIdx;   // UAV index of the per-tile feedback buffer
+    uint  pageIdTiles;       // tilesX in the low 16 bits, tilesY in the high
+    float debugPad;
 };
 
 Texture2D<float4> Textures[] : register(t0, space0);
 SamplerState texSampler : register(s1);
+
+// The per-tile PageID buffer, read as a UAV from a pixel shader. See the note on
+// DebugViewData::pageIdBufferIdx for why it is a UAV rather than an SRV. Same
+// register and space common.hlsli publishes; this file does not include that
+// header (b3 clashes), so the declaration is repeated against the root
+// signature the same way Textures[] above is.
+RWStructuredBuffer<uint> RWUintBuffers[] : register(u0, space3);
 
 // Must match renderer::ViewportRenderMode. Lit (0) and Wireframe (1) are absent
 // on purpose -- neither is served by this pass.
@@ -54,6 +63,11 @@ SamplerState texSampler : register(s1);
 #define MODE_ROUGHNESS 4
 #define MODE_METALLIC  5
 #define MODE_DEPTH     6
+#define MODE_PAGEID    7
+
+// Mirrors core::kPageIdChunkBits. See src/core/pageIdFeedback.h.
+#define PAGEID_CHUNK_BITS 28u
+#define PAGEID_CHUNK_MASK ((1u << PAGEID_CHUNK_BITS) - 1u)
 
 struct VSOutput
 {
@@ -120,6 +134,52 @@ float LinearizeDepth(float hardwareDepth)
     return saturate((viewZ - nearZ) / (farZ - nearZ));
 }
 
+// ============================================================================
+// THE PAGEID VIEW
+//
+// One flat colour per 8x8 screen tile, which is the feedback buffer's own
+// granularity -- shown at pixel resolution it would be an interpolated smear of
+// two unrelated chunk indices, which is worse than useless because it looks
+// plausible.
+//
+// HUE FROM THE CHUNK, VALUE FROM THE CASCADE. Neighbouring chunks must not read
+// as neighbouring colours, or a chunk boundary in the wrong place is invisible;
+// hence a hash rather than a ramp. The cascade is brightness rather than a
+// second hue because the two questions are asked at different times -- "are the
+// chunk boundaries where I expect" is answered by the pattern, "is the far
+// field being asked for at LOD2" by how dark it is.
+//
+// Black is "no page": sky, or geometry standing outside the voxel grid. It is
+// the one value that must be unmistakable, which is why nothing else in the
+// palette is allowed near it -- see the 0.35 floor below.
+// ============================================================================
+float3 PageIdColour(uint packed)
+{
+    const uint lod   = packed >> PAGEID_CHUNK_BITS;
+    const uint chunk = packed & PAGEID_CHUNK_MASK;
+
+    if (lod >= 3u) return float3(0.0f, 0.0f, 0.0f);   // no page
+
+    // Wang hash, the same one the dedup pass uses, for the same reason: the low
+    // bits of a macro index are its X coordinate, so anything less would give a
+    // row of chunks a smooth gradient and hide exactly the boundary errors this
+    // view exists to show.
+    uint h = (chunk ^ 61u) ^ (chunk >> 16);
+    h += h << 3;
+    h ^= h >> 4;
+    h *= 0x27D4EB2Du;
+    h ^= h >> 15;
+
+    const float3 hue = float3((h & 255u) / 255.0f,
+                              ((h >> 8) & 255u) / 255.0f,
+                              ((h >> 16) & 255u) / 255.0f);
+
+    // LOD0 full, LOD1 two thirds, LOD2 a third -- and never below 0.35, so the
+    // coarsest cascade is still clearly not the black that means "nothing".
+    const float value = max(0.35f, 1.0f - 0.33f * (float) lod);
+    return normalize(hue + 0.15f) * value;
+}
+
 float4 PSMain(VSOutput input) : SV_Target
 {
     switch (mode)
@@ -171,6 +231,24 @@ float4 PSMain(VSOutput input) : SV_Target
         float d = Textures[depthTexIdx].SampleLevel(texSampler, input.uv, 0).r;
         float linearDepth = LinearizeDepth(d);
         return float4(linearDepth, linearDepth, linearDepth, 1.0f);
+    }
+
+    case MODE_PAGEID:
+    {
+        const uint tilesX = pageIdTiles & 0xFFFFu;
+        const uint tilesY = pageIdTiles >> 16;
+
+        // Zero means the feedback pass did not run this frame -- no pager
+        // attached, or the voxel world is not up. Dark blue rather than the
+        // magenta below, because "there is nothing to show" and "a mode was
+        // plumbed through without a branch" are different problems and should
+        // not look the same.
+        if (tilesX == 0u || tilesY == 0u) return float4(0.0f, 0.0f, 0.15f, 1.0f);
+
+        const uint2 tile = (uint2) (input.uv * float2(tilesX, tilesY));
+        const uint  at   = min(tile.y, tilesY - 1u) * tilesX + min(tile.x, tilesX - 1u);
+
+        return float4(PageIdColour(RWUintBuffers[pageIdBufferIdx][at]), 1.0f);
     }
 
     default:

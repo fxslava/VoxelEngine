@@ -36,6 +36,14 @@ namespace renderer {
         Metallic,
         Depth,
 
+        /// The screen-space PageID feedback buffer, drawn as flat colour per
+        /// 8x8 tile: hue from the chunk index, brightness from the cascade the
+        /// frame asked for. It is the ONLY way to see what the paging system is
+        /// actually being told -- everything else about the feedback loop is a
+        /// counter, and a counter cannot show that half the screen is reporting
+        /// the wrong cascade or that a whole region reports nothing at all.
+        PageId,
+
         Count
     };
 
@@ -49,7 +57,8 @@ namespace renderer {
         "Normals",
         "Roughness",
         "Metallic",
-        "Depth"
+        "Depth",
+        "Page IDs"
     };
     static_assert(std::size(kViewportRenderModeNames) == static_cast<size_t>(ViewportRenderMode::Count),
                   "kViewportRenderModeNames is out of step with ViewportRenderMode");
@@ -180,10 +189,30 @@ namespace renderer {
         uint32_t gridDimensionsY;
         uint32_t gridDimensionsZ;
         uint32_t voxelPageSize;
-        
+
         DirectX::XMFLOAT3 worldMin;
         float voxelSize;
+
+        // Only PageIdFeedbackPass fills these; see the note in common.hlsli.
+        // Zero-initialised everywhere else, which the shader reads as "no bands
+        // published", not as an error.
+        DirectX::XMFLOAT3 cameraPos{ 0.0f, 0.0f, 0.0f };
+        float lodMaxWorld0 = 0.0f;
+        float lodMaxWorld1 = 0.0f;
+        float lodMaxWorld2 = 0.0f;
+        float voxelWorldPad[2] = { 0.0f, 0.0f };
     };
+
+    // The whole struct is memcpy'd into the b4 CBV, so C++'s idea of where a
+    // field sits has to be HLSL's. HLSL packs a float3 followed by a float into
+    // one 16-byte row, which is what puts cameraPos at 32 and lodMaxWorld1 at
+    // 48 -- a field inserted above them rather than appended moves one side and
+    // not the other, and the symptom is a feedback pass that reads a band edge
+    // as a camera coordinate.
+    static_assert(offsetof(VoxelWorldData, cameraPos) == 32,
+                  "VoxelWorldData::cameraPos has drifted from cbuffer VoxelWorldData in common.hlsli");
+    static_assert(offsetof(VoxelWorldData, lodMaxWorld1) == 48,
+                  "VoxelWorldData::lodMaxWorld1 has drifted from cbuffer VoxelWorldData in common.hlsli");
 
     // ==========================================
     // Register: b3 (shares the LightingData slot)
@@ -209,8 +238,31 @@ namespace renderer {
         float    nearZ;
 
         float    farZ;
-        float    _pad[3];
+
+        // ── The PageId view mode; zero and unread for every other mode ───────
+        //
+        // pageIdBufferIdx is a UAV index rather than an SRV one, and reading a
+        // UAV from a pixel shader is deliberate: the buffer is produced by the
+        // feedback dispatch two passes earlier and leaving it in
+        // UNORDERED_ACCESS costs no transition, whereas an SRV view of it would
+        // need a state change on a resource the graph is about to hand back to
+        // the same UAV next frame.
+        //
+        // pageIdTiles is x in the low 16 bits and y in the high, exactly as the
+        // feedback shader's own extraData packs it -- one spelling of the tile
+        // grid rather than two that could disagree about a rounding.
+        uint32_t pageIdBufferIdx;
+        uint32_t pageIdTiles;
     };
+
+    // The b3 block is memcpy'd whole, so these offsets are HLSL's packing rules
+    // rather than a preference: farZ ends the third 16-byte row and the two
+    // PageId fields open the fourth. A field inserted rather than appended moves
+    // one side and not the other.
+    static_assert(offsetof(DebugViewData, farZ) == 32,
+                  "DebugViewData::farZ has drifted from cbuffer DebugViewData in debug_view.hlsl");
+    static_assert(offsetof(DebugViewData, pageIdBufferIdx) == 36,
+                  "DebugViewData::pageIdBufferIdx has drifted from cbuffer DebugViewData in debug_view.hlsl");
 
     // ==========================================
     // EDITOR GRID

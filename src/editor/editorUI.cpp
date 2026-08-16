@@ -285,7 +285,9 @@ namespace editor {
         if (showViewportSettings) drawViewportSettings();
         if (showWorldSettings)    drawWorldSettings();
         if (showStreamingMetrics) drawStreamingMetrics();
-        if (showGeometryCache) drawGeometryCache();
+        if (showGeometryCache)    drawGeometryCache();
+        if (showCacheTreemap)     drawCacheTreemapWindow();
+        if (showDensityCache)     drawDensityCache();
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         // Last, and that is load-bearing twice over. The Viewport's focus flag
@@ -472,6 +474,13 @@ namespace editor {
             ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
             ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
             ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
+
+            // The two maps, together and after the panel whose numbers they
+            // break down. Both are canvases that want a window's worth of space,
+            // and both cost a whole-pool snapshot per frame they are open --
+            // which is why neither is docked inside a panel that is always up.
+            ImGui::MenuItem("Geometry Cache Treemap", nullptr, &showCacheTreemap);
+            ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();
@@ -1312,11 +1321,21 @@ namespace editor {
                                "Allocator refusals: %u (cumulative)", m.failedRequests);
         }
 
-        // --- The map ----------------------------------------------------------
-        // Last, and given every pixel that is left: the numbers above answer
-        // "how much", and this answers "of what" -- which is the question a
-        // total cannot be made to answer no matter how it is broken down.
-        drawCacheTreemap();
+        // --- The maps, which are now elsewhere --------------------------------
+        //
+        // The treemap used to be drawn here, given whatever content region was
+        // left. That was always a compromise -- a map crammed under a stack of
+        // counters -- and it had a cost the panel hid: this panel carries the
+        // A/B control, so it is open essentially always, so the treemap's
+        // whole-cache snapshot was taken on every frame of every session.
+        //
+        // Buttons rather than a bare mention, because a diagnostic nobody can
+        // find is not a diagnostic and the Window menu is not where somebody
+        // reading these counters is looking.
+        ImGui::SeparatorText("Maps");
+        if (ImGui::Button("Geometry Cache Treemap")) showCacheTreemap = true;
+        ImGui::SameLine();
+        if (ImGui::Button("Density Cache"))          showDensityCache = true;
 
         ImGui::End();
     }
@@ -1495,6 +1514,95 @@ namespace editor {
             ImGui::TextDisabled("Saved to %s. Applies immediately -- no restart.",
                                 core::EngineConfig::defaultPath());
         }
+
+        drawPageFeedbackHistogram();
+    }
+
+    // ==========================================================================
+    // WHAT THE SCREEN IS ASKING THE PAGER FOR
+    //
+    // The feedback loop has always been the hardest part of the paging system to
+    // see working. Its symptoms are all indirect -- a chunk that stays coarse, a
+    // slot recycled too early -- and its counters said only how many samples
+    // arrived, which is nearly constant because it is a function of the
+    // viewport. Now that a request carries the cascade it wanted (see
+    // core/pageIdFeedback.h) the distribution can be plotted, and the
+    // distribution is the diagnostic:
+    //
+    //   * it should MOVE as the camera does. A histogram that is stable while
+    //     the camera flies is a readback that has stopped arriving, which every
+    //     other counter reports as a quiet frame.
+    //   * mostly LOD0 with a big backlog is when raising Bakes-in-flight helps;
+    //     mostly LOD2 means the backlog is irrelevant to what is on screen.
+    //   * hits against misses says whether the requests name chunks the arena is
+    //     holding at all.
+    //
+    // Beside the Geometry Cache controls rather than in a panel of its own,
+    // because the decision it informs is the one made with those sliders.
+    // ==========================================================================
+    void EditorUI::drawPageFeedbackHistogram() {
+        if (!context || !context->queryPageFeedbackMetrics) return;
+
+        const core::PageFeedbackMetrics feedback = context->queryPageFeedbackMetrics();
+        if (!feedback.available) return;
+
+        ImGui::Separator();
+        if (!ImGui::CollapsingHeader("PageID feedback", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        ImGui::Text("%u unique (chunk, LOD) requests last frame", feedback.totalRequests);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("DISTINCT CHUNKS, not screen tiles. A compute pass folds the\n"
+                              "per-tile buffer into a unique list before the readback, so this\n"
+                              "is a few thousand rather than the ~32,000 tiles of a 1080p frame.\n\n"
+                              "Zero while the camera is looking at geometry means the readback\n"
+                              "is not arriving.");
+        }
+
+        // Bars rather than ImGui::PlotHistogram: three buckets with names on
+        // them read better as labelled rows, and PlotHistogram cannot label a
+        // bucket at all. The scale is the largest bucket, not the total, so a
+        // frame that is 95% one cascade still shows the other two.
+        uint32_t peak = 1;
+        for (uint32_t lod = 0; lod < 3; ++lod) peak = std::max(peak, feedback.requestsByLod[lod]);
+
+        static const ImVec4 kLodColour[3] = {
+            ImVec4(0.35f, 0.80f, 0.45f, 1.0f),   // LOD0 -- full detail
+            ImVec4(0.90f, 0.75f, 0.30f, 1.0f),   // LOD1
+            ImVec4(0.85f, 0.40f, 0.35f, 1.0f),   // LOD2 -- coarsest
+        };
+
+        for (uint32_t lod = 0; lod < 3; ++lod) {
+            const uint32_t count = feedback.requestsByLod[lod];
+            const float fraction = feedback.totalRequests
+                                 ? static_cast<float>(count) / static_cast<float>(feedback.totalRequests)
+                                 : 0.0f;
+
+            char overlay[64];
+            snprintf(overlay, sizeof(overlay), "LOD%u  %u  (%.0f%%)", lod, count, fraction * 100.0f);
+
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kLodColour[lod]);
+            ImGui::ProgressBar(static_cast<float>(count) / static_cast<float>(peak),
+                               ImVec2(-FLT_MIN, 0.0f), overlay);
+            ImGui::PopStyleColor();
+        }
+
+        const uint64_t looked = feedback.visibleHits + feedback.visibleMisses;
+        const double   hitPct = looked ? 100.0 * static_cast<double>(feedback.visibleHits)
+                                             / static_cast<double>(looked) : 0.0;
+        ImGui::TextDisabled("arena hits %.1f%% (%llu of %llu, cumulative)",
+                            hitPct,
+                            static_cast<unsigned long long>(feedback.visibleHits),
+                            static_cast<unsigned long long>(looked));
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Of every request ever reported, the share that named a chunk the\n"
+                              "arena was actually holding. A LOW figure is not a fault: a chunk\n"
+                              "can be on screen at LOD2 with no density resident at all. ZERO\n"
+                              "with a non-zero request count is -- it means the ids do not match\n"
+                              "the world, which is what a stale readback after a scene load\n"
+                              "looks like.");
+        }
+
+        ImGui::TextDisabled("Viewport view mode \"Page IDs\" draws the buffer itself.");
     }
 
     namespace {
@@ -1578,10 +1686,18 @@ namespace editor {
     // So: LOD by default, with the other three modes being things the cache
     // genuinely knows about itself.
     // ==========================================================================
+    void EditorUI::drawCacheTreemapWindow() {
+        // Big by default. The map's whole claim is that area is the encoding,
+        // and a 300-pixel strip cannot make an outsized block look outsized.
+        ImGui::SetNextWindowSize(ImVec2(760.0f, 560.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Geometry Cache Treemap", &showCacheTreemap)) {
+            drawCacheTreemap();
+        }
+        ImGui::End();
+    }
+
     void EditorUI::drawCacheTreemap() {
         CacheTreemap& tm = cacheTreemap;
-
-        ImGui::SeparatorText("Treemap");
 
         // --- Controls ---------------------------------------------------------
         static const char* kColourNames[] = { "LOD", "Representation", "State", "Chunk" };
@@ -1971,6 +2087,336 @@ namespace editor {
             draw->AddText(ImVec2(bounds.x0 + 5.0f, bounds.y1 - ImGui::GetTextLineHeight() - 4.0f),
                           ImGui::GetColorU32(withAlpha(kText, 0.75f)), note);
         }
+    }
+
+    // ==========================================================================
+    // THE DENSITY CACHE -- THE O(1) POOL, SLOT BY SLOT
+    //
+    // The other half of the pair. The Geometry Cache Treemap is about a pool
+    // whose blocks are all different sizes; this is about a pool whose slots are
+    // all the SAME size -- 32768 bytes, at every cascade, which is what makes a
+    // single arena serve LOD0, LOD1 and LOD2 alike (coarsePageSpace.h). So this
+    // one is a grid, and every claim it makes is about colour and arrangement
+    // rather than about area. See the note over drawDensityCache() in the header
+    // for why that is not a lesser version of the treemap.
+    //
+    // ══ WHAT IT IS FOR, WHICH IS NOT "COMPLETENESS" ═════════════════════════
+    //
+    // Three questions no counter in the engine answers:
+    //
+    //   1. HOW MUCH OF THE ARENA IS DOING WORK NOBODY ASKED FOR. Ghost
+    //      neighbours -- slots held only so some other chunk's mesh can sample
+    //      across a boundary -- are drawn in their own colour. A thin rind of
+    //      them around whatever is baking is correct and expected. A field of
+    //      them is the cascade shift 19 removed, coming back.
+    //   2. WHETHER THE ARENA IS BEING HELD OPEN OR HELD SHUT. The Hold mode
+    //      colours by the reason a slot cannot be taken: a pin, the working-set
+    //      lock, or unencoded user data. An arena that is nominally full but
+    //      entirely locked is a SIZING problem; one that is full of pins is a
+    //      caller leaking them, and the two have identical occupancy figures.
+    //   3. WHERE THE FREE SLOTS ARE. The free list is a stack, so a healthy
+    //      arena's holes cluster; holes scattered evenly through the grid mean
+    //      slots are being returned from all over, which is churn.
+    // ==========================================================================
+    void EditorUI::drawDensityCache() {
+        ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Density Cache", &showDensityCache)) {
+            ImGui::End();
+            return;
+        }
+
+        if (!context || !context->queryDensityArenaMetrics) {
+            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "No voxel world.");
+            ImGui::TextWrapped("CUDA is not running, so there is no density arena.");
+            ImGui::End();
+            return;
+        }
+
+        const core::DensityArenaMetrics m = context->queryDensityArenaMetrics();
+        if (!m.available) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "The density pager is off.");
+            ImGui::TextWrapped("Density is fully resident, so there is no arena to page through. "
+                               "This window is about the paged path.");
+            ImGui::End();
+            return;
+        }
+
+        DensityCacheView& dv = densityCache;
+
+        // --- The numbers ------------------------------------------------------
+        char poolBytes[32];
+        formatBytes(static_cast<uint64_t>(m.slotCount) * m.slotBytes, poolBytes, sizeof(poolBytes));
+        ImGui::Text("%u slots -- %s, %u B each", m.slotCount, poolBytes, m.slotBytes);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Uniform at every cascade. A LOD2 page covers 4x4x4 chunks of\n"
+                              "world at a 4x voxel step, and is still 32 KiB -- which is why\n"
+                              "one arena slot serves any cascade and this pool needs no size\n"
+                              "classes, no splitting and no compaction.");
+        }
+
+        const float used = m.slotCount ? (float)m.slotsInUse / (float)m.slotCount : 0.0f;
+        char overlay[48];
+        snprintf(overlay, sizeof(overlay), "%u in use / %u free", m.slotsInUse, m.freeSlots);
+        ImGui::ProgressBar(used, ImVec2(-FLT_MIN, 0.0f), overlay);
+
+        ImGui::Text("Pinned %u | Locked %u | Dirty %u | Edited %u | Encoding %u",
+                    m.pinnedSlots, m.lockedSlots, m.dirtySlots, m.editedSlots, m.encodingSlots);
+
+        // ⚠️ THE GHOST LINE IS THE ONE THIS WINDOW EXISTS FOR. Coloured only
+        // when it is a large share of the arena, because a small rind is the
+        // correct steady state and a permanently amber row trains the eye past
+        // exactly the number it is supposed to catch.
+        const float ghostShare = m.slotsInUse ? (float)m.ghostSlots / (float)m.slotsInUse : 0.0f;
+        if (ghostShare > 0.5f) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                               "Ghost neighbours: %u (%.0f%% of what is held)",
+                               m.ghostSlots, 100.0f * ghostShare);
+        } else {
+            ImGui::Text("Ghost neighbours: %u (%.0f%% of what is held)",
+                        m.ghostSlots, 100.0f * ghostShare);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Slots holding a chunk NOTHING ASKED TO SEE -- faulted in only so\n"
+                              "a neighbour's marching cubes could sample one voxel across the\n"
+                              "boundary, and deliberately not queued for meshing.\n\n"
+                              "A thin rind around whatever is baking is correct. A large share\n"
+                              "means the bake's halo is reaching further than the arena can\n"
+                              "afford, which is a job-size or arena-size question.\n\n"
+                              "Suppressed announcements: %llu -- of which %llu were later\n"
+                              "wanted properly and announced after all. The second number\n"
+                              "staying at zero forever would mean the debt is never paid,\n"
+                              "which is holes in the world rather than a saving.",
+                              (unsigned long long)m.boundarySampleFaults,
+                              (unsigned long long)m.deferredAnnouncements);
+        }
+
+        // The eviction walk. Low single digits is healthy; near slotCount means
+        // the cold end of the LRU is full of things the lock is refusing.
+        if (m.evictionSearches > 0) {
+            ImGui::TextDisabled("Victim walk: %.1f slots avg over %llu searches | refusals %llu",
+                                (double)m.evictionScanSteps / (double)m.evictionSearches,
+                                (unsigned long long)m.evictionSearches,
+                                (unsigned long long)m.workingSetRefusals);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Allocation is a pop off a free list and eviction is an unlink\n"
+                                  "from an LRU list, so both are O(1) and this walk should be a\n"
+                                  "few nodes. Back near the slot count means the cold end of the\n"
+                                  "list is full of candidates the working-set lock is refusing --\n"
+                                  "a SIZING problem, not an indexing one. Read it with refusals.");
+            }
+        }
+
+        // --- Controls ---------------------------------------------------------
+        static const char* kColourNames[] = { "Status", "Age", "Hold" };
+        static_assert(IM_ARRAYSIZE(kColourNames) == static_cast<int>(DensityCacheView::Colour::Count),
+                      "colour mode names out of step with the enum");
+
+        ImGui::SeparatorText("Slots");
+        int colourIdx = static_cast<int>(dv.colour);
+        ImGui::SetNextItemWidth(140.0f);
+        if (ImGui::Combo("##densityColour", &colourIdx, kColourNames, IM_ARRAYSIZE(kColourNames))) {
+            dv.colour = static_cast<DensityCacheView::Colour>(colourIdx);
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Freeze", &dv.frozen);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Stops re-reading the arena. A bake churns hundreds of slots a\n"
+                              "second, so a live grid re-colours under the cursor.");
+        }
+
+        // --- This frame's snapshot -------------------------------------------
+        if (!dv.frozen) {
+            if (context->queryDensityArenaSlots) context->queryDensityArenaSlots(dv.slots);
+            else                                 dv.slots.clear();
+        }
+
+        // --- Legend -----------------------------------------------------------
+        const auto swatch = [](float h, float s, float v, const char* label) {
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            ImGui::ColorConvertHSVtoRGB(h, s, v, r, g, b);
+            ImGui::ColorButton(label, ImVec4(r, g, b, 1.0f),
+                               ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop
+                               | ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoBorder,
+                               ImVec2(10.0f, 10.0f));
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::TextUnformatted(label);
+            ImGui::SameLine(0.0f, 10.0f);
+        };
+        switch (dv.colour) {
+            case DensityCacheView::Colour::Status:
+                swatch(0.0f,  0.0f,  0.20f, "Free");
+                swatch(0.33f, 0.60f, 0.80f, "Resident");
+                swatch(0.09f, 0.85f, 0.90f, "Ghost");
+                swatch(0.58f, 0.65f, 0.85f, "Encoding");
+                ImGui::NewLine();
+                break;
+            case DensityCacheView::Colour::Age:
+                swatch(0.33f, 0.60f, 0.85f, "just used");
+                swatch(0.10f, 0.60f, 0.75f, "cold");
+                ImGui::TextDisabled("(the LRU's own ranking -- the cold end is evicted first)");
+                break;
+            case DensityCacheView::Colour::Hold:
+                swatch(0.0f,  0.0f,  0.28f, "takeable");
+                swatch(0.55f, 0.70f, 0.90f, "pinned");
+                swatch(0.80f, 0.55f, 0.85f, "locked");
+                swatch(0.02f, 0.75f, 0.85f, "unencoded edit");
+                ImGui::NewLine();
+                break;
+            case DensityCacheView::Colour::Count:
+                break;
+        }
+
+        // --- The grid ---------------------------------------------------------
+        //
+        // Square-ish cells over the available width, sized so the whole pool
+        // fits without scrolling: at 8,192 slots a 90-wide grid is 91 rows, and
+        // a pool you have to scroll is a pool you cannot see the shape of.
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImVec2 avail = ImGui::GetContentRegionAvail();
+        avail.x = std::max(avail.x, 64.0f);
+        avail.y = std::max(avail.y, 120.0f);
+
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
+                            ImGui::GetColorU32(kSurface0));
+        ImGui::InvisibleButton("##densityGrid", avail);
+        const bool gridHovered = ImGui::IsItemHovered();
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+
+        const uint32_t count = static_cast<uint32_t>(dv.slots.size());
+        if (count == 0) {
+            draw->AddText(ImVec2(origin.x + 8.0f, origin.y + 8.0f),
+                          ImGui::GetColorU32(kTextDim), "The arena is not reporting any slots.");
+            ImGui::End();
+            return;
+        }
+
+        // Columns from the aspect ratio, so the grid fills the window rather
+        // than leaving a band of dead space in whichever direction is longer.
+        // The +0.5 rounds instead of truncating; truncation costs a whole column
+        // and, at small counts, half the picture.
+        const float aspect  = avail.x / avail.y;
+        uint32_t    columns = static_cast<uint32_t>(std::sqrt((double)count * aspect) + 0.5);
+        columns = std::clamp(columns, 1u, count);
+        const uint32_t rows = (count + columns - 1) / columns;
+
+        const float cellW = avail.x / (float)columns;
+        const float cellH = avail.y / (float)rows;
+        const float pad   = (cellW > 4.0f && cellH > 4.0f) ? 1.0f : 0.0f;
+
+        uint32_t hovered = UINT32_MAX;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            const core::DensityArenaSlot& s = dv.slots[i];
+            const uint32_t col = i % columns, row = i / columns;
+
+            const ImVec2 p0(origin.x + col * cellW, origin.y + row * cellH);
+            const ImVec2 p1(p0.x + cellW - pad, p0.y + cellH - pad);
+
+            float h = 0.0f, sat = 0.0f, v = 0.20f;
+            switch (dv.colour) {
+                case DensityCacheView::Colour::Status:
+                    switch (s.kind) {
+                        case core::DensitySlotKind::Free:           v = 0.20f; break;
+                        case core::DensitySlotKind::Resident:       h = 0.33f; sat = 0.60f; v = 0.80f; break;
+                        case core::DensitySlotKind::GhostNeighbour: h = 0.09f; sat = 0.85f; v = 0.90f; break;
+                        case core::DensitySlotKind::Encoding:       h = 0.58f; sat = 0.65f; v = 0.85f; break;
+                    }
+                    break;
+
+                case DensityCacheView::Colour::Age: {
+                    if (s.kind == core::DensitySlotKind::Free) { v = 0.20f; break; }
+                    // Saturating ramp. Anything colder than this is equally cold
+                    // as far as the eviction order is concerned, and a ramp
+                    // normalised to the OLDEST slot would re-scale itself every
+                    // frame -- so the same colour would mean a different age
+                    // from one frame to the next.
+                    const float t = std::min(1.0f, (float)s.age / 240.0f);
+                    h   = 0.33f - 0.23f * t;
+                    sat = 0.60f;
+                    v   = 0.85f - 0.10f * t;
+                    break;
+                }
+
+                case DensityCacheView::Colour::Hold:
+                    // ⚠️ ORDERED BY WHICH REASON WINS, and the order matches the
+                    // arena's own rule rather than reading nicely. A slot that is
+                    // pinned is unavailable whatever else is true of it; the
+                    // working-set lock is the next hard refusal; holding an
+                    // unencoded edit is the ONE RULE and comes last only because
+                    // the first two already exclude it from the search.
+                    if (s.kind == core::DensitySlotKind::Free)      { v = 0.20f; }
+                    else if (s.pins > 0)                           { h = 0.55f; sat = 0.70f; v = 0.90f; }
+                    else if (s.locked)                             { h = 0.80f; sat = 0.55f; v = 0.85f; }
+                    else if (s.dirty && s.edited)                  { h = 0.02f; sat = 0.75f; v = 0.85f; }
+                    else                                           { v = 0.28f; }
+                    break;
+
+                case DensityCacheView::Colour::Count:
+                    break;
+            }
+
+            draw->AddRectFilled(p0, p1, hsvColour(h, sat, v, 1.0f));
+            if (gridHovered && mouse.x >= p0.x && mouse.x < p1.x &&
+                               mouse.y >= p0.y && mouse.y < p1.y) {
+                hovered = i;
+            }
+        }
+
+        draw->AddRect(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
+                      ImGui::GetColorU32(kBorder));
+
+        // --- Hover ------------------------------------------------------------
+        if (hovered != UINT32_MAX) {
+            const core::DensityArenaSlot& s = dv.slots[hovered];
+            const uint32_t col = hovered % columns, row = hovered / columns;
+            const ImVec2 p0(origin.x + col * cellW, origin.y + row * cellH);
+            draw->AddRect(p0, ImVec2(p0.x + cellW - pad, p0.y + cellH - pad),
+                          ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
+
+            ImGui::BeginTooltip();
+            ImGui::Text("Slot %u of %u", hovered, count);
+            if (s.kind == core::DensitySlotKind::Free) {
+                ImGui::TextDisabled("Free -- on the free list, next acquire may take it");
+            } else {
+                ImGui::Separator();
+                ImGui::Text("Chunk (%u, %u, %u)", s.cx, s.cy, s.cz);
+                ImGui::TextDisabled("macro #%u", s.macroIdx);
+                ImGui::Separator();
+
+                switch (s.kind) {
+                    case core::DensitySlotKind::Resident:
+                        ImGui::TextUnformatted("Resident -- somebody asked for this chunk");
+                        break;
+                    case core::DensitySlotKind::GhostNeighbour:
+                        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                                           "Ghost neighbour -- held only so a neighbour's");
+                        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                                           "mesh can read across it. Not queued for meshing.");
+                        break;
+                    case core::DensitySlotKind::Encoding:
+                        ImGui::TextUnformatted("Encoding -- an encode is reading this page");
+                        break;
+                    case core::DensitySlotKind::Free:
+                        break;
+                }
+
+                ImGui::Text("Pins %u | %s | %s", s.pins,
+                            s.dirty  ? "dirty" : "clean",
+                            s.edited ? "edited" : "procedural");
+                ImGui::Text("Last used %llu tick(s) ago", (unsigned long long)s.age);
+                if (s.locked) {
+                    ImGui::TextDisabled("Working-set locked: on screen too recently to evict.");
+                }
+                if (s.dirty && s.edited) {
+                    ImGui::TextDisabled("Holds the only copy of user density -- never evicted");
+                    ImGui::TextDisabled("until its encode has completed.");
+                }
+            }
+            ImGui::EndTooltip();
+        }
+
+        ImGui::End();
     }
 
     void EditorUI::drawStreamingMetrics() {

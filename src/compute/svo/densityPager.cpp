@@ -1,6 +1,9 @@
 #include "compute/svo/densityPager.h"
 
 #include "core/logger.h"
+#include "core/pageIdFeedback.h"
+
+#include <algorithm>
 
 namespace compute::svo {
 
@@ -75,6 +78,11 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
         }
         m_slotPages[s] = page;
     }
+
+    // One byte per slot, all debts clear: an empty arena owes nobody an
+    // announcement. Sized here alongside m_slotPages because every index into
+    // one is an index into the other.
+    m_slotOwesAnnounce.assign(m_slotPages.size(), 0u);
 
     CUDA_CHECK(cuMemAlloc(&m_dPageIndex, sizeof(uint32_t)));
     CUDA_CHECK(cuMemAlloc(&m_dMipChunk, sizeof(RockChunkParams)));
@@ -158,6 +166,7 @@ void DensityPager::destroy() {
     m_decoder.destroy();
     m_arena.reset();
     m_slotPages.clear();
+    m_slotOwesAnnounce.clear();
     m_ownedStore.clear();
 
     // Dropped rather than kept: it is a std::function that almost certainly
@@ -182,7 +191,7 @@ void DensityPager::macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int
 
 ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
                                            uint32_t& outPageIndex, CUstream stream,
-                                           ResidencyMode mode) {
+                                           ResidencyMode mode, ResidencyPurpose purpose) {
     outPageIndex = UINT32_MAX;
     if (!m_cuda || !inGrid(cx, cy, cz)) return ResidencyStatus::Invalid;
 
@@ -248,6 +257,20 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     outPageIndex = m_slotPages[slot];
 
     if (acquired == AcquireStatus::AlreadyResident) {
+        // ══ PAYING THE DEFERRED ANNOUNCEMENT ═════════════════════════════════
+        //
+        // The chunk is here because some neighbour's mesh needed to read across
+        // it, and nothing has ever asked to SEE it. Now something has. This is
+        // the only point at which that can be noticed: an already-resident chunk
+        // writes no page-table entry, so the announcement that
+        // setPageIndexForChunk() would have made is not going to happen by
+        // itself, and without this the chunk holds density for the rest of the
+        // session and never grows a mesh.
+        if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
+            m_slotOwesAnnounce[slot] = 0;
+            m_svo->announceChunkMeshable(cx, cy, cz);
+            ++m_stats.deferredAnnouncements;
+        }
         return ResidencyStatus::AlreadyResident;
     }
 
@@ -293,9 +316,26 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
     }
 
+    // ══ RESIDENCY IS NOT BAKEABILITY ═════════════════════════════════════════
+    //
+    // Read the OLD state before the table is overwritten. A chunk arriving over
+    // COMPRESSED is coming home -- §0.9.4 -- and owes nothing to anybody
+    // whatever the purpose was; only a chunk that genuinely gained density can
+    // owe an announcement, so only that one is worth remembering.
+    //
+    // The flag is re-decided here and nowhere else, which is correct because
+    // this branch is exactly "the slot's occupant changed": AcquireStatus::
+    // Acquired is the one status that means a new chunk moved in.
+    const uint32_t* table = m_svo->getHostPageTable();
+    const bool gainedDensity = !table || table[macroIdx] != SVO_PAGE_COMPRESSED;
+    const bool announceNow   = gainedDensity && purpose == ResidencyPurpose::Requested;
+
+    m_slotOwesAnnounce[slot] = (gainedDensity && !announceNow) ? 1u : 0u;
+    if (m_slotOwesAnnounce[slot]) ++m_stats.boundarySampleFaults;
+
     // Publish the page AFTER the fill is queued, on the same stream, so anything
     // ordered behind this sees a table and a page that agree.
-    m_svo->setPageIndexForChunk(cx, cy, cz, outPageIndex);
+    m_svo->setPageIndexForChunk(cx, cy, cz, outPageIndex, announceNow);
     m_svo->flushTableToGPU(stream);
 
     if (decoded)     { ++m_stats.decodes;       return ResidencyStatus::Decoded; }
@@ -418,24 +458,47 @@ void DensityPager::resetResidency() {
     if (m_encode.stage != EncodeStage::Idle) finishEncode(false);
 
     m_arena.reset();
-    // m_slotPages is deliberately untouched -- see the header.
+    // m_slotPages is deliberately untouched -- see the header. The announcement
+    // debts ARE cleared, because they are about occupancies and every occupancy
+    // has just ended; a debt surviving a world wipe would announce a chunk of a
+    // world that no longer exists.
+    std::fill(m_slotOwesAnnounce.begin(), m_slotOwesAnnounce.end(), (uint8_t)0);
 }
 
-void DensityPager::notePageVisibility(const uint32_t* macroIds, uint32_t count) {
-    if (!macroIds) return;
+void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count) {
+    for (uint32_t& n : m_visibleByLod) n = 0;
+    if (!packedIds) return;
 
     const uint32_t gridCells = m_gridX * m_gridY * m_gridZ;
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t macroIdx = macroIds[i];
+        const uint32_t packed = packedIds[i];
 
-        // UINT32_MAX is the shader's "no chunk here" -- sky, or geometry outside
-        // the voxel grid. The bound test also covers a readback that arrived
-        // from a frame recorded against a DIFFERENT world, which is what a scene
-        // load looks like from here: the ring still holds two frames of the old
-        // grid's indices, and the biggest of them can name a cell this world
-        // does not have.
+        // The shader's "no chunk here" -- sky, or geometry outside the voxel
+        // grid. Asked through core::pageIdIsValid() rather than as a compare
+        // against the sentinel: the cascade nibble is what carries the answer
+        // now, and an open-coded compare is correct only for the sentinels that
+        // exist when it is written. Same discipline as svoPageIsResident().
+        if (!core::pageIdIsValid(packed)) continue;
+
+        const uint32_t macroIdx = core::pageIdChunk(packed);
+
+        // The bound test also covers a readback that arrived from a frame
+        // recorded against a DIFFERENT world, which is what a scene load looks
+        // like from here: the ring still holds two frames of the old grid's
+        // indices, and the biggest of them can name a cell this world does not
+        // have.
         if (macroIdx >= gridCells) continue;
 
+        const uint32_t lod = core::pageIdLod(packed);
+        if (lod < SVO_MAX_LODS) ++m_visibleByLod[lod];
+
+        // ⚠️ THE CASCADE IS RECORDED AND NOT YET ACTED ON, and that is the
+        // honest state of it. The arena's residency is per CHUNK today -- one
+        // 32^3 page serves all three cascades through the parallel LOD pools --
+        // so "chunk 4,102 wants LOD1" and "chunk 4,102 wants LOD0" name the same
+        // slot and there is nothing for the policy to do differently. It becomes
+        // load-bearing when the coarse levels get page tables of their own (the
+        // uniform 32^3 migration), at which point the pair IS the page.
         m_arena.noteVisible(macroIdx);
     }
 }

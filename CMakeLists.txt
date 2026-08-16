@@ -402,6 +402,17 @@ add_test(NAME TreemapLayout COMMAND CudaAlgoTests --gtest_filter=TreemapLayout*)
 # standing between a hand-edited "meshPoolMB: 0" and a cache that can never
 # allocate -- a failure whose symptom is silence, not an error.
 add_test(NAME EngineConfig COMMAND CudaAlgoTests --gtest_filter=EngineConfig*)
+# Device-free: the PageID feedback wire format. Four lines of bit twiddling
+# whose every failure mode is silent -- a chunk index that wraps into the
+# cascade nibble names a different chunk at a different detail and nothing
+# reports anything. The producer is a shader and carries its own copy of the
+# constants; see the file header for what that does and does not pin.
+add_test(NAME PageIdFeedback COMMAND CudaAlgoTests --gtest_filter=PageIdFeedbackTest*)
+# Device-free: which group of chunks a coarse 32^3 page covers, and where its
+# anchor is. The first landed piece of the uniform-page migration, and nothing
+# in the engine calls it yet -- these tests are what make it safe to point the
+# consumers at it one at a time rather than in one pass.
+add_test(NAME CoarsePageSpace COMMAND CudaAlgoTests --gtest_filter=CoarsePageSpaceTest*)
 # ---------------------------------------------------------------------------
 # THE WATERFALL -- tiered packet streaming, Disk <-> RAM <-> VRAM.
 #
@@ -422,7 +433,17 @@ add_test(NAME DensityArena COMMAND CudaAlgoTests --gtest_filter=DensityArenaTest
 # DensityPagerSourceTest is the same loop with source tagging on: a procedural
 # chunk must go round it WITHOUT touching the codec and come back rebuilt, while
 # an edited one in the same arena still encodes and decodes exactly as before.
-add_test(NAME DensityPager COMMAND CudaAlgoTests --gtest_filter=DensityPagerTest*:DensityPagerSourceTest*)
+#
+# DensityPagerAnnounceTest is the third axis: residency is not bakeability. A
+# page taken so a NEIGHBOUR's mesh can read across it must not queue its own
+# chunk for meshing -- and must still be announced if somebody later wants it,
+# or the suppression is a hole in the world instead of a fix.
+#
+# ⚠️ EVERY FIXTURE IN THE FILE HAS TO BE NAMED HERE. §0.5.5: a filter that
+# misses one leaves it dark under ctest and passing only when somebody runs the
+# binary bare, which is how five suites went unrun for a shift.
+add_test(NAME DensityPager COMMAND CudaAlgoTests
+         --gtest_filter=DensityPagerTest*:DensityPagerSourceTest*:DensityPagerAnnounceTest*)
 # Device-free: packet-space arithmetic, the state machine, the blob container,
 # and the decode plan that pairs a container's chunks with destination pages.
 add_test(NAME PacketSpace COMMAND CudaAlgoTests --gtest_filter=PacketSpace*:PacketState*:PacketBlob*:PacketDecodePlanTest*)

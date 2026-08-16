@@ -73,6 +73,17 @@ namespace rhi {
         return desc;
     }
 
+    // See renderState.h for what this is a tie-break for and what it is not.
+    RenderStateDesc RenderStateDesc::OpaqueDepthBiased(int bias, float slopeScaled) {
+        RenderStateDesc desc = Opaque();
+        desc.rasterizer.DepthBias            = bias;
+        desc.rasterizer.SlopeScaledDepthBias = slopeScaled;
+
+        // The clamp stays at the default (0 = unclamped). A clamp here would
+        // cap exactly the glancing-angle case the slope term exists to cover.
+        return desc;
+    }
+
     RenderStateDesc RenderStateDesc::NoDepth() {
         RenderStateDesc desc = Opaque();
         desc.depthStencil.DepthEnable = FALSE;

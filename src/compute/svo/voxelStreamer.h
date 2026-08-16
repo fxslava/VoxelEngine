@@ -115,6 +115,44 @@ namespace compute::svo {
         /// rather than one frame of stall.
         uint32_t maxChunkOpsPerTick = 48;
 
+        // ══ THE PRIMING RAMP -- WHY THE PER-TICK BUDGET WAS NOT ENOUGH ═══════
+        //
+        // maxChunkOpsPerTick bounds how fast the queue is SERVED. It says
+        // nothing about how big the queue is allowed to get, and at the
+        // editor's defaults the first rebuildDesiredSet() enumerated a sphere
+        // of radius 33 chunks -- tens of thousands of candidates, filtered,
+        // sorted and queued inside ONE update(), on tick zero, before a single
+        // frame had been drawn. Every one of those then reached the bake as a
+        // chunk-LOD pair, which is the ~60,000-entry backlog shift 17 measured
+        // and could not explain from the bake's side, because it was not the
+        // bake's doing.
+        //
+        // So the radius itself RAMPS. The desired set is built at
+        // m_activeLoadRadius, which starts here and grows only once the
+        // outstanding queue has drained and the arena is not refusing -- so the
+        // near field is complete before anything asks for the next shell, the
+        // O(r^3) enumeration is paid in slices, and a world too big for the
+        // arena stops growing instead of thrashing.
+
+        /// Radius the ramp starts at, in metres. Big enough to cover the chunk
+        /// the camera is in and its immediate neighbours, so the first tick
+        /// still produces something to look at.
+        float primingStartRadius = 96.0f;
+
+        /// Metres the active radius grows by, per tick that the queue is empty.
+        /// It is a distance rather than a chunk count because loadRadius is,
+        /// and two units for one quantity is how they drift apart.
+        float primingGrowthPerTick = 64.0f;
+
+        /// Hard ceiling on how many chunks may be DESIRED at once, whatever the
+        /// radius implies. Zero means "derive it", which under a pager is a
+        /// fraction of the arena's slot count -- see VoxelStreamer's
+        /// desiredChunkCap(). Asking for more chunks than the arena can hold is
+        /// not a slow load, it is a treadmill: every chunk at the back of the
+        /// queue evicts one from the front, and the next boundary crossing asks
+        /// for all of them again.
+        uint32_t maxDesiredChunks = 0;
+
         /// Ticks a retired page index is held before it may be handed out
         /// again. Must exceed the number of frames of GPU work that can be in
         /// flight: extraction launched two frames ago still holds the index, and
@@ -146,6 +184,18 @@ namespace compute::svo {
         /// that stays high means the arena is smaller than the load radius wants,
         /// which is a budget to raise rather than a bug to fix.
         uint32_t deferredThisTick = 0;
+
+        /// The radius the desired set is currently built at, which is <= the
+        /// configured loadRadius while the ramp is still growing. Watching this
+        /// stick below the setting is what "the arena cannot hold the load
+        /// radius" looks like from outside -- and is the honest reading, since
+        /// the ramp stops rather than thrashing.
+        float activeLoadRadius = 0.0f;
+
+        /// Chunks the cap dropped from the desired set on the last rebuild. Non
+        /// zero means the radius is asking for more than the arena can hold and
+        /// the streamer is deliberately not asking for the surplus.
+        uint32_t desiredChunksCapped = 0;
     };
 
     class VoxelStreamer {
@@ -213,8 +263,12 @@ namespace compute::svo {
 
     private:
         /// Recomputes m_desired from the camera's macro-chunk. Only called when
-        /// that chunk changes; see the header comment.
+        /// that chunk changes, or when the priming ramp widens; see the header
+        /// comment and VoxelStreamingConfig::primingStartRadius.
         void rebuildDesiredSet(int32_t camCx, int32_t camCy, int32_t camCz);
+
+        /// The most chunks the desired set may hold. See maxDesiredChunks.
+        size_t desiredChunkCap() const;
 
         /// Materialises and stamps up to `budget` chunks from m_loadQueue.
         /// Returns how many it did.
@@ -294,6 +348,18 @@ namespace compute::svo {
         std::deque<RetiredPage> m_retired;
 
         uint64_t m_tick = 0;
+
+        /// The radius the desired set is currently built at. Grows towards
+        /// m_config.loadRadius as the queue drains -- see the ramp note on
+        /// VoxelStreamingConfig::primingStartRadius. Zero means "not started",
+        /// which the first update() turns into primingStartRadius.
+        ///
+        /// ⚠️ NOT RESET BY A BOUNDARY CROSSING. Restarting the ramp every time
+        /// the camera steps into the next chunk would mean a walking camera
+        /// never got past the first shell -- the ramp is about the COLD START,
+        /// and once the world around the camera is streaming there is nothing
+        /// left for it to protect.
+        float m_activeLoadRadius = 0.0f;
 
         /// The camera's macro-chunk last tick. INT32_MIN means "no tick yet", so
         /// the first update() always rebuilds.

@@ -242,6 +242,109 @@ namespace editor {
                 compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer();
                 return renderer ? renderer->geometryCacheMetrics() : core::GeometryCacheMetrics{};
             };
+            ctx->queryPageFeedbackMetrics = [this]() -> core::PageFeedbackMetrics {
+                core::PageFeedbackMetrics metrics;
+                const compute::svo::DensityPager* pager = simEngine.getDensityPager();
+                if (!pager) return metrics;
+
+                metrics.available = true;
+                const uint32_t* byLod = pager->visibleByLod();
+                for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                    metrics.requestsByLod[lod] = byLod[lod];
+                    metrics.totalRequests += byLod[lod];
+                }
+                metrics.visibleHits   = pager->arena().stats().visibleHits;
+                metrics.visibleMisses = pager->arena().stats().visibleMisses;
+                return metrics;
+            };
+            ctx->queryDensityArenaMetrics = [this]() -> core::DensityArenaMetrics {
+                core::DensityArenaMetrics m;
+                const compute::svo::DensityPager* pager = simEngine.getDensityPager();
+                if (!pager) return m;
+
+                const compute::svo::DensityArenaStats& a = pager->arena().stats();
+                const compute::svo::DensityPagerStats& p = pager->stats();
+
+                m.available     = true;
+                m.slotCount     = pager->arena().config().slotCount;
+                m.slotsInUse    = a.slotsInUse;
+                m.freeSlots     = a.freeSlots;
+                m.pinnedSlots   = a.pinnedSlots;
+                m.dirtySlots    = a.dirtySlots;
+                m.editedSlots   = a.editedSlots;
+                m.encodingSlots = a.encodingSlots;
+                m.lockedSlots   = pager->arena().lockedSlots();
+                m.slotBytes     = compute::svo::kArenaSlotBytes;
+
+                // Counted here rather than carried by the arena: "held only for
+                // a neighbour" is the PAGER's notion, because the arena has no
+                // idea why anybody wanted a chunk. One pass over the slots, and
+                // the window is the only caller.
+                for (uint32_t s = 0; s < m.slotCount; ++s) {
+                    if (pager->slotIsGhostNeighbour(s)) ++m.ghostSlots;
+                }
+
+                m.acquires           = a.acquires;
+                m.evictions          = a.evictions;
+                m.uneditedDiscards   = a.uneditedDiscards;
+                m.acquireFailures    = a.acquireFailures;
+                m.workingSetRefusals = a.workingSetRefusals;
+                m.evictionSearches   = a.evictionSearches;
+                m.evictionScanSteps  = a.evictionScanSteps;
+
+                m.boundarySampleFaults  = p.boundarySampleFaults;
+                m.deferredAnnouncements = p.deferredAnnouncements;
+                return m;
+            };
+            ctx->queryDensityArenaSlots = [this](std::vector<core::DensityArenaSlot>& out) {
+                out.clear();
+                const compute::svo::DensityPager* pager = simEngine.getDensityPager();
+                compute::svo::SvoManager* svo = simEngine.getSvoManager();
+                if (!pager || !svo) return;
+
+                pager->arena().collectSlots(arenaSlotScratch);
+                out.reserve(arenaSlotScratch.size());
+
+                const uint32_t gridX = svo->getGridX(), gridZ = svo->getGridZ();
+                const uint64_t now = pager->arena().currentTick();
+
+                for (uint32_t s = 0; s < arenaSlotScratch.size(); ++s) {
+                    const compute::svo::DensityArena::SlotView& v = arenaSlotScratch[s];
+                    core::DensityArenaSlot cell;
+
+                    if (v.state == compute::svo::SlotState::Free) {
+                        out.push_back(cell);            // Free, macroIdx UINT32_MAX
+                        continue;
+                    }
+
+                    cell.macroIdx = v.macroIdx;
+                    if (gridX && gridZ) {
+                        cell.cy = v.macroIdx / (gridX * gridZ);
+                        const uint32_t rem = v.macroIdx % (gridX * gridZ);
+                        cell.cz = rem / gridX;
+                        cell.cx = rem % gridX;
+                    }
+                    cell.pins   = v.pins;
+                    cell.dirty  = v.dirty;
+                    cell.edited = v.edited;
+                    cell.locked = v.workingSetLocked;
+                    cell.age    = now > v.lastSeenTick ? now - v.lastSeenTick : 0;
+
+                    // ⚠️ ENCODING OUTRANKS GHOST, and the order is the point. A
+                    // slot being read by an encode is unavailable for a reason
+                    // the viewer can do nothing about; being a ghost neighbour
+                    // is a reason they can (it says the bake's halo is reaching
+                    // further than the arena wants to pay for). Showing the
+                    // actionable state under the transient one would hide it
+                    // for exactly the frames the arena is busiest.
+                    cell.kind = v.state == compute::svo::SlotState::Encoding
+                                    ? core::DensitySlotKind::Encoding
+                              : pager->slotIsGhostNeighbour(s)
+                                    ? core::DensitySlotKind::GhostNeighbour
+                                    : core::DensitySlotKind::Resident;
+                    out.push_back(cell);
+                }
+            };
             ctx->queryGeometryCacheBlocks = [this](std::vector<core::GeometryCacheBlock>& out) {
                 compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer();
                 if (renderer) renderer->geometryCacheBlocks(out);
@@ -873,6 +976,24 @@ namespace editor {
         // Cheap (three CPU-side counters), and the only way to tell "the pass ran
         // and drew the world" apart from "the pass ran" without a frame capture.
         if ((extractCount++ % 120u) == 0u) {
+            // ⚠️ WALL-CLOCK FRAME TIME, AND IT IS THE FIRST LINE FOR A REASON.
+            // Every other number in this heartbeat is a counter, and a counter
+            // that has gone UP is indistinguishable from progress until you know
+            // what it cost. Shift 18 raised the bake's throughput fivefold and
+            // dropped the editor to ~14 FPS doing it; nothing already printed
+            // here would have said so.
+            {
+                using clock = std::chrono::steady_clock;
+                static clock::time_point lastBeat{};
+                const clock::time_point now = clock::now();
+                if (lastBeat.time_since_epoch().count() != 0) {
+                    const double ms = std::chrono::duration<double, std::milli>(now - lastBeat).count() / 120.0;
+                    LOG_INFO("[Editor] Frame: {:.2f} ms ({:.1f} fps) averaged over the last 120 frames",
+                             ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+                }
+                lastBeat = now;
+            }
+
             const bool smooth = renderManager->isSmoothMeshEnabled();
             if (smooth) {
                 LOG_INFO("[Editor] Voxel view: smooth mesh, indices per LOD {}/{}/{}",
@@ -913,6 +1034,33 @@ namespace editor {
                          renderManager->bakePipeline()->stats().bakedAtLod[1],
                          renderManager->bakePipeline()->stats().bakedAtLod[2],
                          cacheMetrics.allocFailures);
+
+                // ⚠️ THE COST OF THE BAKE TO THE EDITOR THREAD, WHICH IS NOT
+                // THE COST OF THE BAKE. update() issues the work: several
+                // driver calls per chunk-LOD pair, from this thread, while the
+                // GPU may be idle. Shift 18 uncapped how many jobs advance per
+                // tick and that multiplied this by the queue depth. `peak` is
+                // the number that matters -- most ticks advance nothing.
+                const compute::svo::VoxelBakeStats& bake = renderManager->bakePipeline()->stats();
+                const double advancePerTick = bake.updateTicks
+                    ? (double)bake.meshingDispatches / (double)bake.updateTicks : 0.0;
+                LOG_INFO("[Editor] Bake CPU: update {} us (peak {} us) = retire {} + dispatch {} "
+                         "+ select {} + build {} | {:.2f} jobs advanced per tick over {} ticks",
+                         bake.updateCpuMicros, bake.updateCpuMicrosPeak,
+                         bake.retireCpuMicros, bake.dispatchCpuMicros,
+                         bake.selectCpuMicros, bake.buildCpuMicros,
+                         advancePerTick, bake.updateTicks);
+
+                // The per-job residency set's collapse factor. Read WITH the
+                // `build` figure above: build is what it costs, this is why.
+                // 1.0 means the job's chunks share no neighbours and the set is
+                // buying nothing, which is what a nearly-empty backlog looks
+                // like; it should be several during a cascade sweep.
+                const double residencyCollapse = bake.residencyAcquires
+                    ? (double)bake.residencyRequests / (double)bake.residencyAcquires : 0.0;
+                LOG_INFO("[Editor] Bake residency: {} acquires for {} requests -- {:.2f}x collapsed "
+                         "by the per-job set",
+                         bake.residencyAcquires, bake.residencyRequests, residencyCollapse);
             }
 
             // The arena, from the same two-second heartbeat. Nothing else prints
@@ -925,11 +1073,48 @@ namespace editor {
                 const double avgScan = arena.evictionSearches
                     ? (double)arena.evictionScanSteps / (double)arena.evictionSearches : 0.0;
                 LOG_INFO("[Editor] Arena: {}/{} slots used, {} pinned, {} dirty | refusals {} "
-                         "(working set {}) | victim search {:.0f} slots avg over {} searches",
+                         "(working set {}) | victim search {:.1f} slots avg over {} searches",
                          arena.slotsInUse, arena.slotsInUse + arena.freeSlots,
                          arena.pinnedSlots, arena.dirtySlots,
                          arena.acquireFailures, arena.workingSetRefusals,
                          avgScan, arena.evictionSearches);
+
+                // ══ THE GHOST NEIGHBOURS, WHICH NOTHING ELSE REPORTS ═════════
+                //
+                // Slots held only so somebody else's mesh could sample across a
+                // boundary. Before shift 19 each of these was announced as new
+                // density, queued for a mesh of its own, and dragged its own
+                // eight-neighbour halo into the backlog behind it -- so the
+                // count printed here is, per fault-in, the work that is no
+                // longer being manufactured.
+                //
+                // ⚠️ THE PAIR IS THE POINT, and the second number is what keeps
+                // this honest. `deferred` counts the ones that were later wanted
+                // properly and announced after all. Suppression alone would be
+                // easy and would put HOLES in the world -- density resident and
+                // nothing ever meshing it -- and a hole and a saving look
+                // identical from the first number on its own.
+                const compute::svo::DensityPagerStats& pagerStats = pager->stats();
+                uint32_t ghosts = 0;
+                for (uint32_t s = 0; s < pager->arena().config().slotCount; ++s) {
+                    if (pager->slotIsGhostNeighbour(s)) ++ghosts;
+                }
+                LOG_INFO("[Editor] Arena ghosts: {} slots held for boundary sampling only | "
+                         "{} announcements suppressed, {} of them later paid",
+                         ghosts, pagerStats.boundarySampleFaults,
+                         pagerStats.deferredAnnouncements);
+
+                // The feedback loop, which nothing else prints and which every
+                // other counter reports as a quiet frame when it stops
+                // arriving. The per-cascade split is what says the packing is
+                // live rather than merely compiling: a run in which every
+                // request is LOD0 is one where the band table never reached the
+                // shader.
+                const uint32_t* byLod = pager->visibleByLod();
+                LOG_INFO("[Editor] PageID: {} unique requests last frame -- L0/L1/L2 {}/{}/{} | "
+                         "arena hits {} misses {}",
+                         byLod[0] + byLod[1] + byLod[2], byLod[0], byLod[1], byLod[2],
+                         arena.visibleHits, arena.visibleMisses);
             }
         }
 
@@ -953,6 +1138,9 @@ namespace editor {
             ctx->cmdRemoveRock    = nullptr;
             ctx->cmdClearAllRocks = nullptr;
             ctx->queryWaterfallMetrics = nullptr;
+            ctx->queryPageFeedbackMetrics = nullptr;
+            ctx->queryDensityArenaMetrics = nullptr;
+            ctx->queryDensityArenaSlots   = nullptr;
             ctx->cuda       = nullptr;
             ctx->sim        = nullptr;
             ctx->svoManager = nullptr;

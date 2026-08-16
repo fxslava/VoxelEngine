@@ -146,6 +146,22 @@ namespace compute::svo {
         /// smaller than a stroke's footprint.
         uint64_t forcedEvictions = 0;
         size_t   storedBytes = 0;
+
+        /// Fault-ins that gained density and were NOT announced as meshable,
+        /// because they were taken only so a neighbour's mesh could read across
+        /// them. THE GHOST-NEIGHBOUR CASCADE, counted -- see
+        /// ResidencyPurpose::BoundarySample. Each one is a chunk that would
+        /// previously have entered the bake queue and dragged its own halo in
+        /// behind it.
+        uint64_t boundarySampleFaults = 0;
+
+        /// ...and the ones that were later asked for properly and announced
+        /// after all. The pair is what says the suppression is DEFERRAL and not
+        /// LOSS: if this were always zero, either nothing ever wants a chunk it
+        /// first met as a neighbour (plausible) or the debt is never being paid
+        /// (a world with holes in it, and the two look identical from one
+        /// number).
+        uint64_t deferredAnnouncements = 0;
     };
 
     class DensityPager {
@@ -234,9 +250,64 @@ namespace compute::svo {
             Forced
         };
 
+        /**
+         * @brief WHY the caller wants this chunk resident -- and therefore
+         *        whether making it resident should also make it BAKE.
+         *
+         * ══ THE GHOST NEIGHBOUR, AND THE CASCADE IT SET OFF ════════════════════
+         *
+         * Meshing chunk N samples gx+1 in each axis, so it reads into N's
+         * positive neighbours; VoxelBakePipeline::acquireResidency() faults those
+         * in so the read lands on real density instead of on the zeros a
+         * COMPRESSED page answers with (§0.7.3 -- the overlap is a READ, there is
+         * no padding buffer).
+         *
+         * A fault-in used to announce the chunk as newly meshable, uncondition-
+         * ally. So each of a job's chunks queued up to seven MORE chunks for
+         * meshing, each of which on being baked faulted in seven of its own, and
+         * the bake queue grew as a spreading wavefront over density nobody had
+         * asked to see. Every chunk in it then cost a slot, a regeneration, a
+         * table flush and eventually a mesh -- work proportional to the halo of
+         * the halo rather than to what is on screen. The same shape as shift 17's
+         * air treadmill and shift 18's fault-in storm, arriving by a third route.
+         *
+         * ⚠️ SUPPRESSING THE ANNOUNCEMENT IS NOT ENOUGH ON ITS OWN, and getting
+         * only that half is how this turns into holes in the world. A chunk
+         * faulted in as a neighbour is AlreadyResident when its real owner asks
+         * for it, and AlreadyResident writes no page-table entry -- so the
+         * announcement would never happen at all, and the chunk would hold
+         * density forever without ever being meshed. m_slotOwesAnnounce carries
+         * the debt across that gap.
+         */
+        enum class ResidencyPurpose : uint8_t {
+            /// Somebody wants THIS CHUNK: the streamer's desired set, an edit,
+            /// a PageID request. A fault-in that gains density announces it.
+            Requested = 0,
+
+            /// Only the chunk's border voxels will be read, by a mesh job that
+            /// belongs to a NEIGHBOUR. Takes a slot, announces nothing, and
+            /// leaves the debt behind in case somebody asks properly later.
+            BoundarySample,
+        };
+
         ResidencyStatus makeResident(int32_t cx, int32_t cy, int32_t cz,
                                      uint32_t& outPageIndex, CUstream stream,
-                                     ResidencyMode mode = ResidencyMode::NonBlocking);
+                                     ResidencyMode mode = ResidencyMode::NonBlocking,
+                                     ResidencyPurpose purpose = ResidencyPurpose::Requested);
+
+        /**
+         * @brief True when @p slot holds a chunk that has only ever been faulted
+         *        in for boundary sampling -- a GHOST NEIGHBOUR.
+         *
+         * Exactly the slots the decoupling is buying: density the arena is
+         * holding so that somebody else's mesh is correct at its seams, which
+         * nothing has asked to draw. The editor's Density Cache window colours
+         * them separately, which is what makes the fix visible rather than
+         * merely measured.
+         */
+        bool slotIsGhostNeighbour(uint32_t slot) const {
+            return slot < m_slotOwesAnnounce.size() && m_slotOwesAnnounce[slot] != 0;
+        }
 
         /// Forwarded to the arena. See densityArena.h for the pin contract.
         bool pin(int32_t cx, int32_t cy, int32_t cz);
@@ -245,18 +316,27 @@ namespace compute::svo {
         /**
          * @brief Feeds the arena a frame's worth of screen-space PageID samples.
          *
-         * Takes the readback buffer whole, sentinels and duplicates included,
-         * because filtering it costs a pass over the same data the arena's
-         * residency map has to be consulted for anyway -- and because the caller
-         * (a render pass) has no idea which of these ids the arena is holding.
+         * @param packedIds PACKED (chunk, cascade) pairs -- core::packPageId(),
+         *        and see core/pageIdFeedback.h for the layout. They arrive
+         *        DEDUPLICATED, by a compute pass that runs before the readback:
+         *        a few thousand distinct requests rather than one entry per
+         *        screen tile, with the sky already dropped.
          *
-         * A macro index the arena is not holding is counted and dropped. That is
-         * the common case by a wide margin: most of a frame's tiles see sky, or
-         * a chunk that has never been paged in.
+         * A macro index the arena is not holding is still counted and dropped,
+         * and that is still common -- a chunk can be on screen at a coarse
+         * cascade with no LOD0 density resident at all.
          *
          * ⚠️ NOTHING IS EVICTED BY THIS. See DensityArena::noteVisible().
          */
-        void notePageVisibility(const uint32_t* macroIds, uint32_t count);
+        void notePageVisibility(const uint32_t* packedIds, uint32_t count);
+
+        /// How many of the last frame's requests named each cascade. Purely
+        /// diagnostic -- the arena's policy does not read the cascade yet -- and
+        /// it is what the editor's feedback histogram plots. The shape of it is
+        /// the cheapest answer to "is the world being drawn at the detail the
+        /// bands ask for", which nothing else in the engine could previously
+        /// answer at all.
+        const uint32_t* visibleByLod() const { return m_visibleByLod; }
 
         /// Records that a kernel wrote this chunk, making it dirty. MUST be
         /// called after any density write, or the write is invisible to the
@@ -423,6 +503,26 @@ namespace compute::svo {
         /// Slot -> the page it owns for life. Also the decoder's page-index
         /// argument, staged on the device.
         std::vector<uint32_t> m_slotPages;
+
+        // ====================================================================
+        // THE DEFERRED ANNOUNCEMENT -- ONE BYTE PER SLOT, AND IT IS WHAT KEEPS
+        // ResidencyPurpose::BoundarySample FROM PUTTING HOLES IN THE WORLD.
+        //
+        // Set when a fault-in GAINED density (the chunk was not merely coming
+        // home from COMPRESSED) but was taken for boundary sampling, so nothing
+        // was announced. Cleared the moment somebody asks for the chunk on its
+        // own account -- at which point the announcement is made late instead of
+        // never.
+        //
+        // ⚠️ PER SLOT AND NOT PER CHUNK, deliberately. The debt belongs to one
+        // OCCUPANCY: a chunk evicted and faulted back in is a fresh question,
+        // and a map keyed by macro index would carry a stale debt across the
+        // gap and re-announce a chunk whose geometry is already cached -- which
+        // is precisely the §0.9.4 storm this shift is not reintroducing. The
+        // slot's occupant changing is exactly when the flag must be re-decided,
+        // and that is the one event acquire() reports.
+        // ====================================================================
+        std::vector<uint8_t> m_slotOwesAnnounce;
         CUdeviceptr m_dPageIndex = 0;   ///< one uint32, reused per decode
         CUdeviceptr m_dMipChunk  = 0;   ///< one RockChunkParams, reused per mip pass
         CUdeviceptr m_dBitstream = 0;   ///< device copy of the container to decode
@@ -441,6 +541,13 @@ namespace compute::svo {
         std::vector<uint32_t> m_encodeCandidates;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
+
+        /// Per-cascade request counts from the LAST notePageVisibility(), not
+        /// accumulated: the histogram is a picture of the frame on screen, and a
+        /// running total would flatten into whatever the session's average was
+        /// and stop responding to the camera. Sized by SVO_MAX_LODS, filled from
+        /// core::pageIdLod().
+        uint32_t m_visibleByLod[SVO_MAX_LODS] = { 0, 0, 0 };
     };
 
 } // namespace compute::svo

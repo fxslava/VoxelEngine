@@ -97,9 +97,26 @@ cbuffer VoxelWorldData : register(b4)
 {
     uint3 gridDimensions; // SVO grid size in macro-chunks (gridX, gridY, gridZ)
     uint voxelPageSize; // Macro-chunk size in voxels (normally 32)
-    
+
     float3 worldMin; // Global origin of the grid
     float voxelSize; // Physical size of a single voxel (world scale)
+
+    // ── For PageIdFeedbackPass, which reports a CASCADE as well as a chunk ──
+    //
+    // Only that pass fills these; every other consumer of b4 leaves them zero
+    // and never reads them. They are here rather than in push constants because
+    // b0 is four uints and all four are already spoken for, and because the
+    // camera and the band table are properties of the voxel world's framing --
+    // which is what this block is.
+    //
+    // Layout must stay byte-for-byte identical to struct VoxelWorldData in
+    // src/core/renderContracts.h, which static_asserts the two offsets that a
+    // field inserted rather than appended would move.
+    float3 voxelCameraPos;   // world space
+    float  lodMaxWorld0;     // outer edge of cascade 0, in world units
+    float  lodMaxWorld1;
+    float  lodMaxWorld2;
+    float2 voxelWorldPad;
 };
 
 // ==========================================

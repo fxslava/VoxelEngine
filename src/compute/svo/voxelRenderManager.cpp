@@ -384,6 +384,10 @@ namespace compute::render {
         }
 
         svo::VoxelBakeConfig bakeConfig;   // defaults; see VoxelBakeConfig
+        // ...except the queue depth, which is a hardware policy and lives in the
+        // engine config beside the pool sizes. It sizes per-slot device scratch,
+        // so it has to be in hand HERE rather than pushed in afterwards.
+        bakeConfig.maxJobsInFlight = m_cacheBudget.maxInFlightBakes;
         if (!m_bakePipeline.initialize(m_cuda, m_svo, &m_meshCache, bakeConfig)) {
             LOG_WARN("[VoxelRenderManager] the bake pipeline refused to start; cache disabled.");
             m_meshCache.destroy();
@@ -549,6 +553,8 @@ namespace compute::render {
         clamped.meshPoolMB   = std::clamp(clamped.meshPoolMB,   core::kVoxelPoolMinMB, core::kVoxelPoolMaxMB);
         clamped.cubesPoolMB  = std::clamp(clamped.cubesPoolMB,  core::kVoxelPoolMinMB, core::kVoxelPoolMaxMB);
         clamped.smoothPoolMB = std::clamp(clamped.smoothPoolMB, core::kVoxelPoolMinMB, core::kVoxelPoolMaxMB);
+        clamped.maxInFlightBakes = std::clamp(clamped.maxInFlightBakes,
+                                              core::kBakeInFlightMin, core::kBakeInFlightMax);
 
         if (clamped == m_cacheBudget) return;
 
@@ -559,8 +565,19 @@ namespace compute::render {
         const bool cacheChanged  = clamped.meshPoolMB   != m_cacheBudget.meshPoolMB
                                 || clamped.cubesPoolMB  != m_cacheBudget.cubesPoolMB;
         const bool smoothChanged = clamped.smoothPoolMB != m_cacheBudget.smoothPoolMB;
+        const bool bakesChanged  = clamped.maxInFlightBakes != m_cacheBudget.maxInFlightBakes;
 
         m_cacheBudget = clamped;
+
+        // ⚠️ THE QUEUE DEPTH IS NOT A POOL AND MUST NOT SCHEDULE A REBUILD.
+        // Nothing about it invalidates a cached block, so routing it through
+        // m_cacheRebuildPending would drop every chunk in the pool and re-bake
+        // the world because the user asked for the world to be baked FASTER.
+        // The pipeline reallocates its own scratch in place; the cost is one
+        // drain, which is why it is here and not in the frame path.
+        if (bakesChanged && m_cacheEnabled) {
+            m_bakePipeline.setMaxJobsInFlight(m_cacheBudget.maxInFlightBakes);
+        }
 
         // Before initialize() there is nothing to rebuild and the values are
         // simply what the first bring-up will use. This is the startup path: the
@@ -680,6 +697,21 @@ namespace compute::render {
                 continue;
             }
 
+            // 4. Already baked, and it baked to NOTHING -- which skip 3 cannot
+            //    see, because publish() erases the record of a chunk with no
+            //    blocks. Without this, every air and every solid chunk in the
+            //    world is announced-and-re-queued on each arena fault-in, each
+            //    dragging its seven-neighbour halo in behind it, and the bake
+            //    spends its throughput re-measuring air.
+            //
+            //    ⚠️ THIS IS THE SKIP THAT DECIDES WHETHER THE BACKLOG DRAINS AT
+            //    ALL. Measured on the editor's own scene: without it, 45,656
+            //    LOD0 bakes over 5,000 frames produced 653 chunks of geometry
+            //    and the dirty set sat at ~25,000 indefinitely. The generation
+            //    is what keeps it honest -- an edit bumps it and the entry stops
+            //    matching, so a chunk that has become solid rock is re-baked.
+            if (m_meshCache.isKnownEmptyAt(macroIdx, m_bakePipeline.generationOf(macroIdx))) continue;
+
             const int32_t cy = (int32_t)(macroIdx / (gridX * gridZ));
             const uint32_t rem = macroIdx % (gridX * gridZ);
             m_bakePipeline.invalidateChunk((int32_t)(rem % gridX), cy, (int32_t)(rem / gridX));
@@ -778,6 +810,10 @@ namespace compute::render {
         const svo::VoxelBakeStats& bake = m_bakePipeline.stats();
         m.dirtyChunks      = bake.dirtyChunks;
         m.jobsInFlight     = bake.jobsInFlight;
+        m.maxJobsInFlight  = m_bakePipeline.config().maxJobsInFlight;
+        m.dirtyLodPairs    = bake.dirtyLodPairs;
+        m.nearFieldChunks  = bake.nearFieldChunks;
+        m.schedulingLod    = bake.schedulingLod;
         m.chunksBaked      = bake.chunksBaked;
         m.chunksSuperseded = bake.chunksSuperseded;
         m.allocFailures    = bake.allocFailures;
@@ -1173,6 +1209,23 @@ namespace compute::render {
 
                 m_meshLodBlend[lod] = blend;
             }
+
+            // ══ THE BAKE'S NEAR FIELD IS THE DRAW'S LOD0/LOD1 BANDS ═══════════
+            //
+            // Set from the SAME table the draw lists were just built from, and
+            // that identity is the whole point rather than a convenience. The
+            // near field is defined as "the chunks the bands want drawn at LOD0
+            // or LOD1", so a chunk that the renderer is about to ask for at full
+            // detail is exactly a chunk the scheduler puts ahead of the distant
+            // LOD2 background. A second, separately-tuned radius could disagree
+            // with the bands, and the way it would disagree is the failure this
+            // exists to fix: chunks drawn at a cascade nothing is baking.
+            //
+            // One frame behind updateGeometryCache(), which ticked the bake
+            // earlier this frame. That is a camera-motion delta, not a
+            // discrepancy -- the radius is a policy, and the tick that reads it
+            // reads the eye position of its own frame.
+            m_bakePipeline.setNearFieldRadius(config.lodMaxDist[1] * toWorld);
         }
 
         // =========================================================

@@ -131,6 +131,40 @@ namespace core {
         // exists precisely so this number can be set from evidence.
         uint32_t densityArenaSlots = 8192;
 
+        // ======================================================================
+        // BAKE THROUGHPUT -- HOW MANY MESHING JOBS MAY BE OUTSTANDING AT ONCE
+        //
+        // ⚠️ A THROUGHPUT NUMBER IN A BUDGET STRUCT, DELIBERATELY. It is here
+        // for the same reason the arena's slot count is: it is a HARDWARE
+        // policy, it is bought with VRAM, and it belongs to the installation
+        // rather than to the scene. A job in flight owns a scratch slot
+        // (~450 KiB of device memory) and, while it runs, PINS up to 11 arena
+        // slots per chunk it carries. Raising this spends both.
+        //
+        // ── WHY THE DEFAULT WAS 2 AND WHY THAT WAS TOO LOW ──────────────────
+        //
+        // 2 was chosen as "one for the GPU, one for the CPU to be filling", the
+        // classic double-buffer argument, and it is right for latency and wrong
+        // for a BACKLOG. A job takes at least two ticks (estimate, then mesh),
+        // so 2 jobs of 32 chunks is roughly 32 chunk-LOD pairs published per
+        // frame. Against the ~48,000-pair backlog a streamed-in world produces
+        // that is around 25 seconds of clearing at 60 Hz, during which the mesh
+        // pool sits nearly empty -- the GPU is not the limit, the queue depth
+        // is.
+        //
+        // THROUGHPUT IS maxInFlightBakes * maxChunksPerJob (32, in
+        // VoxelBakeConfig), so 16 here is ~512 chunk-LOD pairs resident in the
+        // pipeline and the same backlog clears in a couple of seconds.
+        //
+        // ⚠️ THE CEILING THAT MATTERS IS NOT THIS ONE, IT IS THE ARENA. With
+        // the pager on, N jobs of k chunks can pin up to 11*N*k slots at once.
+        // At 32 jobs of 32 chunks that is 11,264 against a default 8,192-slot
+        // arena, so acquires start being refused and jobs are DEFERRED -- which
+        // is graceful (nothing is lost, the pair stays owed) but means raising
+        // this past the arena buys nothing. VoxelBakePipeline::initialize()
+        // warns with both numbers when the product exceeds the arena.
+        uint32_t maxInFlightBakes = 16;
+
         /// Whether density is paged at all. False keeps the pre-shift-15
         /// behaviour byte for byte: SvoManager takes its full page pool, no
         /// arena exists, and the streamer owns pages as it always did.
@@ -145,6 +179,7 @@ namespace core {
                 && cubesPoolMB  == other.cubesPoolMB
                 && smoothPoolMB == other.smoothPoolMB
                 && densityArenaSlots == other.densityArenaSlots
+                && maxInFlightBakes == other.maxInFlightBakes
                 && densityPagingEnabled == other.densityPagingEnabled;
         }
         bool operator!=(const VoxelMemoryBudget& other) const { return !(*this == other); }
@@ -166,6 +201,18 @@ namespace core {
     /// paging work exists to stop allocating, so asking for it is asking for the
     /// old behaviour with extra bookkeeping -- use densityPagingEnabled instead.
     inline constexpr uint32_t kDensityArenaMaxSlots = 32768;
+
+    /// One job in flight is a legal, if slow, pipeline -- the CPU and the GPU
+    /// simply stop overlapping. Zero is not: the scheduler's dispatch loop is
+    /// `while (jobs.size() < maxInFlightBakes)`, so zero is a bake pipeline that
+    /// runs, reports no error and never meshes anything.
+    inline constexpr uint32_t kBakeInFlightMin = 1;
+
+    /// Where more jobs stop buying throughput and start buying only scratch. At
+    /// 64 jobs of 32 chunks the residency demand is 22,528 arena slots against a
+    /// 32,768-slot ceiling, so this is already past the point where the arena
+    /// rather than the queue is the limit on every sane configuration.
+    inline constexpr uint32_t kBakeInFlightMax = 64;
 
     // ==========================================================================
     // THE CONFIG FILE

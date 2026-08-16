@@ -198,6 +198,105 @@ TEST(MeshBlockAllocator, FallsBackToALargerClassWhenTheTailIsGone) {
 }
 
 // ===========================================================================
+// THE "IT BAKED TO NOTHING" MEMO
+//
+// Device-free: publish() is bookkeeping over two maps and touches no pool, so
+// these run against a default-constructed cache.
+//
+// ══ WHAT THIS EXISTS TO STOP ═════════════════════════════════════════════════
+//
+// publish() erases the record of a chunk that produced no blocks, and that is
+// right -- an empty record per chunk a modifier was ever dragged through is a
+// leak. The consequence appears only with the pager on: "does the cache already
+// hold this chunk" then answers NO for every air and every solid chunk in the
+// world, forever, and that is exactly the question the priming pass asks about
+// every chunk the arena faults back in. Measured on the editor's own scene:
+// 45,656 LOD0 bakes over 5,000 frames for 653 chunks of geometry, with the
+// backlog pinned at ~25,000 and never draining.
+//
+// So the erase stays and the FACT is remembered, keyed on the generation.
+// ===========================================================================
+namespace {
+    /// A block that reads as real geometry. Only capacity is inspected --
+    /// MeshBlockAlloc::valid() is `capacity > 0` -- so nothing here needs a pool.
+    compute::memory::MeshBlockAlloc fakeBlock(uint32_t vertices) {
+        compute::memory::MeshBlockAlloc block;
+        block.firstVertex = 0;
+        block.vertexCount = vertices;
+        block.capacity    = vertices;
+        return block;
+    }
+
+    compute::render::PendingChunkMesh emptyPending(uint32_t macroIdx, uint64_t generation) {
+        compute::render::PendingChunkMesh pending;
+        pending.macroIdx   = macroIdx;
+        pending.generation = generation;
+        pending.lodMask    = 0x7;
+        return pending;
+    }
+}
+
+TEST(MeshCacheEmptyMemo, AChunkThatBakedToNothingIsRememberedAtItsGeneration) {
+    compute::render::VoxelMeshCache cache;
+    cache.publish(emptyPending(42, 7), 1);
+
+    // The record really is gone -- that half of the behaviour is unchanged and
+    // the memo is not a way of keeping it.
+    EXPECT_EQ(cache.find(42), nullptr);
+    EXPECT_EQ(cache.residentChunks(), 0u);
+
+    EXPECT_TRUE(cache.isKnownEmptyAt(42, 7));
+    EXPECT_EQ(cache.knownEmptyChunks(), 1u);
+}
+
+// THE ONE THAT MAKES THE MEMO SAFE. An edit bumps the bake generation, so an
+// answer given for an older one must not be believed: a chunk that was air and
+// has become rock would otherwise never be queued again.
+TEST(MeshCacheEmptyMemo, TheMemoDoesNotAnswerForALaterGeneration) {
+    compute::render::VoxelMeshCache cache;
+    cache.publish(emptyPending(42, 7), 1);
+
+    EXPECT_TRUE(cache.isKnownEmptyAt(42, 7));
+    EXPECT_FALSE(cache.isKnownEmptyAt(42, 8))
+        << "the memo answered for a generation it was not taken at, so an edited chunk "
+           "would never be re-baked";
+    EXPECT_FALSE(cache.isKnownEmptyAt(43, 7)) << "a chunk nothing has baked reads as known-empty";
+}
+
+TEST(MeshCacheEmptyMemo, PublishingGeometryRetractsTheMemo) {
+    compute::render::VoxelMeshCache cache;
+    cache.publish(emptyPending(42, 7), 1);
+    ASSERT_TRUE(cache.isKnownEmptyAt(42, 7));
+
+    compute::render::PendingChunkMesh grown = emptyPending(42, 8);
+    grown.lod[0] = fakeBlock(1200);
+    cache.publish(grown, 2);
+
+    EXPECT_NE(cache.find(42), nullptr);
+    EXPECT_FALSE(cache.isKnownEmptyAt(42, 8));
+    EXPECT_FALSE(cache.isKnownEmptyAt(42, 7))
+        << "a stale memo survived the bake that disproved it";
+    EXPECT_EQ(cache.knownEmptyChunks(), 0u);
+}
+
+// evict() and clear() are the two paths that say "the cache no longer speaks
+// for this chunk". A memo left behind either one outlives the thing it
+// describes and suppresses the priming that would bring the chunk back.
+TEST(MeshCacheEmptyMemo, EvictingAndClearingBothDropTheMemo) {
+    compute::render::VoxelMeshCache cache;
+    cache.publish(emptyPending(42, 7), 1);
+    cache.publish(emptyPending(43, 7), 1);
+    ASSERT_EQ(cache.knownEmptyChunks(), 2u);
+
+    cache.evict(42, 1);
+    EXPECT_FALSE(cache.isKnownEmptyAt(42, 7));
+    EXPECT_TRUE(cache.isKnownEmptyAt(43, 7)) << "evicting one chunk dropped another's memo";
+
+    cache.clear();
+    EXPECT_EQ(cache.knownEmptyChunks(), 0u);
+}
+
+// ===========================================================================
 // THE BAKE PIPELINE
 // ===========================================================================
 
@@ -895,6 +994,119 @@ TEST_F(VoxelBakePipelineTest, CoarseLodsAreNeverBehindFineOnes) {
     EXPECT_EQ(pipeline.stats().bakedAtLod[0], chunks);
     EXPECT_EQ(pipeline.stats().bakedAtLod[1], chunks);
     EXPECT_EQ(pipeline.stats().bakedAtLod[2], chunks);
+}
+
+// ===========================================================================
+// RULE 4, BOUNDED BY DISTANCE -- THE NEAR FIELD OUTRANKS THE COARSE PASS
+//
+// Coarse-first is the right GLOBAL order and it starves the chunk under the
+// camera, because the backlog is not a fixed set that drains: a streaming world
+// keeps adding distant chunks that owe LOD2, and every one of them outranks the
+// LOD0 upgrade of the chunk you are standing on. Inside
+// VoxelBakeConfig::nearFieldRadius the order is inverted.
+//
+// These two tests are a PAIR and only mean something together. The first states
+// the new behaviour; the second runs the identical world with the radius at
+// zero and shows the old order still holds there -- which is what says the
+// first one is measuring the radius rather than measuring luck.
+// ===========================================================================
+namespace {
+    /// The chunk this fixture's sphere passes through, and therefore one that
+    /// really does produce geometry at every cascade. (0,0,0) does not: the
+    /// sphere is radius 40 about the world centre, and that chunk's nearest
+    /// corner is 55 units away -- it is solid air, publishes no block, and a
+    /// test that put the camera there would assert on a chunk that can never
+    /// satisfy it.
+    constexpr uint32_t kNearCx = 1, kNearCy = 1, kNearCz = 1;
+    constexpr uint32_t kNearMacro = (kNearCy * kGrid * kGrid) + (kNearCz * kGrid) + kNearCx;
+
+    /// Its centre in world units, which is where the camera goes.
+    constexpr float kNearCentre = (kNearCx + 0.5f) * kDim;   // 48
+
+    /// Small enough that ONLY that chunk is in the near field: the next chunk
+    /// centre along any axis is a full 32 units away.
+    constexpr float kNearRadius = 16.0f;
+}
+
+// THE CLAIM: the chunk at the camera reaches full detail while sixty-three
+// distant chunks have not had a single LOD0 bake between them.
+TEST_F(VoxelBakePipelineTest, TheNearFieldIsBakedAheadOfTheDistantCoarsePass) {
+    pipeline.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
+    pipeline.setNearFieldRadius(kNearRadius);
+    pipeline.invalidateAll();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
+    uint64_t frame = 1;
+    bool nearComplete = false;
+
+    // Sampled AT THE MOMENT the near chunk completes, not at the end. At the end
+    // everything has been baked at every cascade and any scheduler passes.
+    uint32_t otherChunksWithLod0 = 0;
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        pipeline.update(frame, frame - 1);
+        ++frame;
+
+        const compute::render::ChunkMeshRecord* record = cache.find(kNearMacro);
+        if (record && record->lod[0].valid() && record->lod[1].valid() && record->lod[2].valid()) {
+            for (const auto& [macroIdx, other] : cache.records()) {
+                if (macroIdx != kNearMacro && other.lod[0].valid()) ++otherChunksWithLod0;
+            }
+            nearComplete = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+
+    ASSERT_TRUE(nearComplete)
+        << "the chunk under the camera never reached all three cascades";
+    EXPECT_EQ(otherChunksWithLod0, 0u)
+        << otherChunksWithLod0 << " distant chunks were baked at LOD0 before the chunk at the "
+           "camera finished, so the near field is not outranking the background";
+
+    // ...and the background really was still owed, so this is a statement about
+    // ORDER and not about a world that had already finished.
+    EXPECT_GT(pipeline.stats().dirtyLodPairs, 0u)
+        << "the whole backlog drained before the near chunk completed; this world is too "
+           "small for the ordering to be observable";
+}
+
+// THE CONTRAST, and the reason the test above is not vacuous. Radius zero is
+// the pre-shift-17 scheduler exactly: strict coarse-first, no distance tier. In
+// it, the SAME chunk at the SAME camera position cannot reach LOD0 until every
+// chunk in the world has been through both coarser cascades.
+TEST_F(VoxelBakePipelineTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
+    pipeline.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
+    pipeline.setNearFieldRadius(0.0f);
+    pipeline.invalidateAll();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
+    uint64_t frame = 1;
+    bool sawLod0 = false;
+    uint64_t coarseAtThatMoment = 0, midAtThatMoment = 0;
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        pipeline.update(frame, frame - 1);
+        ++frame;
+
+        const compute::render::ChunkMeshRecord* record = cache.find(kNearMacro);
+        if (record && record->lod[0].valid()) {
+            coarseAtThatMoment = pipeline.stats().bakedAtLod[2];
+            midAtThatMoment    = pipeline.stats().bakedAtLod[1];
+            sawLod0 = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+
+    ASSERT_TRUE(sawLod0) << "the near chunk never got a LOD0 block at all";
+
+    const uint64_t chunks = kGrid * kGrid * kGrid;
+    EXPECT_EQ(coarseAtThatMoment, chunks)
+        << "a LOD0 block existed while " << (chunks - coarseAtThatMoment)
+        << " chunks still had no LOD2 pass -- the coarse-first order has been lost, not bounded";
+    EXPECT_EQ(midAtThatMoment, chunks)
+        << "a LOD0 block existed before every chunk had been through LOD1";
 }
 
 // A chunk's LOD0 pass must not take the LOD2 block the coarse pass published.

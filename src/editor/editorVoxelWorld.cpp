@@ -1,6 +1,7 @@
 #include "editor/editorVoxelWorld.h"
 
 #include "assets/assetManager.h"
+#include "compute/svo/densityPager.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/terrainCanvas.h"
@@ -881,6 +882,54 @@ namespace editor {
             } else {
                 LOG_INFO("[Editor] Voxel view: discrete cubes, extraction {}",
                          renderManager->isDataReady() ? "ready" : "not ready yet");
+            }
+
+            // ══ WHAT THE CACHE IS ACTUALLY DRAWING, PER CASCADE ═══════════════
+            //
+            // The line above reports the PER-FRAME pool, which is the fallback
+            // path -- it says nothing about the cache, and since shift 13 the
+            // cache is what a SmoothMesh scene is normally drawn from. Without
+            // this, an unattended run cannot tell "the near field is being drawn
+            // at LOD0" from "the near field is being drawn at all", which is the
+            // one question the scheduler work exists to answer and the one
+            // nothing headless can check.
+            //
+            // Every number here is a CPU-side counter already computed for the
+            // panel, so this costs a struct copy every two seconds.
+            const core::GeometryCacheMetrics cacheMetrics = renderManager->geometryCacheMetrics();
+            if (cacheMetrics.available) {
+                LOG_INFO("[Editor] Cache: {} chunks, drawing {} | cmds L0/L1/L2 {}/{}/{} "
+                         "verts {}/{}/{}",
+                         cacheMetrics.cachedChunks,
+                         cacheMetrics.drawingCachedMesh ? "cached mesh" : "per-frame pool",
+                         cacheMetrics.meshCommands[0], cacheMetrics.meshCommands[1], cacheMetrics.meshCommands[2],
+                         cacheMetrics.drawnVertices[0], cacheMetrics.drawnVertices[1], cacheMetrics.drawnVertices[2]);
+                LOG_INFO("[Editor] Bake: dirty {} chunks ({} pairs), near field {}, "
+                         "draining LOD {}, jobs {}/{}, baked L0/L1/L2 {}/{}/{}, allocFail {}",
+                         cacheMetrics.dirtyChunks, cacheMetrics.dirtyLodPairs,
+                         cacheMetrics.nearFieldChunks, cacheMetrics.schedulingLod,
+                         cacheMetrics.jobsInFlight, cacheMetrics.maxJobsInFlight,
+                         renderManager->bakePipeline()->stats().bakedAtLod[0],
+                         renderManager->bakePipeline()->stats().bakedAtLod[1],
+                         renderManager->bakePipeline()->stats().bakedAtLod[2],
+                         cacheMetrics.allocFailures);
+            }
+
+            // The arena, from the same two-second heartbeat. Nothing else prints
+            // these: `workingSetRefusals` is the number engineConfig.h tells the
+            // user to size densityArenaSlots from, and the scan average is what
+            // says whether findEvictionVictim()'s linear search has become a
+            // real cost now that the bake queue is 32 jobs deep.
+            if (const compute::svo::DensityPager* pager = simEngine.getDensityPager()) {
+                const compute::svo::DensityArenaStats& arena = pager->arena().stats();
+                const double avgScan = arena.evictionSearches
+                    ? (double)arena.evictionScanSteps / (double)arena.evictionSearches : 0.0;
+                LOG_INFO("[Editor] Arena: {}/{} slots used, {} pinned, {} dirty | refusals {} "
+                         "(working set {}) | victim search {:.0f} slots avg over {} searches",
+                         arena.slotsInUse, arena.slotsInUse + arena.freeSlots,
+                         arena.pinnedSlots, arena.dirtySlots,
+                         arena.acquireFailures, arena.workingSetRefusals,
+                         avgScan, arena.evictionSearches);
             }
         }
 

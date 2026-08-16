@@ -44,6 +44,134 @@ namespace compute::svo {
         return m_cache != nullptr && m_cache->poolVertices() > 0;
     }
 
+    // =======================================================================
+    // JOB SLOTS -- THE SCRATCH ONE OUTSTANDING JOB OWNS
+    //
+    // Split out of initialize() so the queue depth can be changed while the
+    // pipeline is up (setMaxJobsInFlight). A slot is ~450 KiB of device memory
+    // at the defaults, almost all of it dCellList, so growing the depth is
+    // cheap in VRAM and the thing to watch is the ARENA, not this.
+    // =======================================================================
+    void VoxelBakePipeline::allocateJobSlot(JobSlot& slot) {
+        const uint32_t pairs = m_config.maxChunksPerJob * SVO_MAX_LODS;
+
+        CUDA_CHECK(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING));
+
+        // The Marching Cubes scratch, and only when there is a vertex pool.
+        // The whole group is allocated or none of it is, which is what lets
+        // every launch below test meshEnabled() once instead of testing a
+        // pointer each: a half-allocated slot would pass those tests and
+        // fault inside the driver.
+        if (meshEnabled()) {
+            CUDA_CHECK(cuMemAlloc(&slot.dRequests, (size_t)pairs * sizeof(McChunkRequest)));
+            CUDA_CHECK(cuMemAlloc(&slot.dCells,    (size_t)pairs * sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dVertices, (size_t)pairs * sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dCellArgs, (size_t)pairs * kCellArgsWords * sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dCellList, (size_t)m_config.maxCellsPerChunk * sizeof(uint64_t)));
+            slot.hostCells.resize(pairs);
+            slot.hostVertices.resize(pairs);
+        }
+
+        if (cubesEnabled()) {
+            const size_t marks = (size_t)m_config.maxChunksPerJob * shellColumnsAllLods();
+            CUDA_CHECK(cuMemAlloc(&slot.dShellMarks,   marks * sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dShellOffsets, marks * sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dShellScanTmp,
+                                  std::max<size_t>(256, compute::algo::exclusiveScanTempBytes(shellMaxColumns()))));
+            CUDA_CHECK(cuMemAlloc(&slot.dShellCounts,  (size_t)pairs * sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dShellChunks,  (size_t)m_config.maxChunksPerJob * sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dShellOne,     sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dShellJobCount, sizeof(uint32_t)));
+            CUDA_CHECK(cuMemAlloc(&slot.dShellArgs,    kCellArgsWords * sizeof(uint32_t)));
+
+            // The pack kernel takes the active-chunk count as a DEVICE
+            // pointer, because the per-frame graph produced it on the
+            // device. Baking knows it is one chunk at a time, so the "1"
+            // is written once here rather than memset before every pack.
+            const uint32_t one = 1;
+            CUDA_CHECK(cuMemcpyHtoD(slot.dShellOne, &one, sizeof(uint32_t)));
+
+            slot.hostShellCounts.resize(pairs);
+        }
+    }
+
+    void VoxelBakePipeline::freeJobSlot(JobSlot& slot) {
+        for (CUdeviceptr* p : { &slot.dRequests, &slot.dCells, &slot.dVertices, &slot.dCellArgs, &slot.dCellList,
+                                &slot.dShellMarks, &slot.dShellOffsets, &slot.dShellScanTmp, &slot.dShellCounts,
+                                &slot.dShellChunks, &slot.dShellOne, &slot.dShellJobCount, &slot.dShellArgs }) {
+            if (*p) { cuMemFree(*p); *p = 0; }
+        }
+        if (slot.event) { cuEventDestroy(slot.event); slot.event = nullptr; }
+    }
+
+    void VoxelBakePipeline::resizeJobSlots(uint32_t count) {
+        const uint32_t want = std::max(1u, count);
+
+        // Shrinking frees the tail FIRST, while the vector still owns it. The
+        // caller has drained, so nothing in the tail is in use; a resize() that
+        // dropped the elements would leak every device pointer in them.
+        for (size_t i = want; i < m_slots.size(); ++i) freeJobSlot(m_slots[i]);
+
+        const size_t had = m_slots.size();
+        m_slots.resize(want);
+        for (size_t i = had; i < m_slots.size(); ++i) allocateJobSlot(m_slots[i]);
+    }
+
+    // =======================================================================
+    // ⚠️ THE ARENA, NOT THE QUEUE, IS WHAT CAPS BAKE THROUGHPUT
+    //
+    // Every job in flight holds residency pins for every chunk it carries plus
+    // the neighbours that chunk's cells read. N jobs of k chunks is up to
+    // 11*N*k pinned slots, and an arena smaller than that does not fail -- it
+    // REFUSES, the pair goes back in the dirty map, and the tick dispatches
+    // less than it selected. Silent, and indistinguishable from a GPU that is
+    // simply busy, which is why it is said out loud whenever the depth is set.
+    // =======================================================================
+    void VoxelBakePipeline::warnIfArenaCannotFeedTheQueue() const {
+        if (!m_pager) return;
+
+        // 8 for the mesh, plus 3 backward face neighbours once the cubes stage
+        // is on -- see acquireResidency() for why those three.
+        const uint32_t perChunk  = cubesEnabled() ? 11u : 8u;
+        const uint32_t perJob    = m_config.maxChunksPerJob * perChunk;
+        const uint32_t worstCase = perJob * std::max(1u, m_config.maxJobsInFlight);
+        const uint32_t slots     = m_pager->arena().config().slotCount;
+
+        if (slots < perJob) {
+            LOG_WARN("[VoxelBake] Arena has {} slots but a single {}-chunk job can read {} chunks "
+                     "({} per chunk). Jobs may stall permanently; either "
+                     "raise slotCount or lower maxChunksPerJob.",
+                     slots, m_config.maxChunksPerJob, perJob, perChunk);
+        } else if (slots < worstCase) {
+            LOG_WARN("[VoxelBake] {} jobs of {} chunks can pin {} arena slots against {} available. "
+                     "Bakes past the arena's capacity are DEFERRED, not lost -- but raising "
+                     "maxInFlightBakes further buys no throughput until densityArenaSlots rises with it.",
+                     m_config.maxJobsInFlight, m_config.maxChunksPerJob, worstCase, slots);
+        }
+    }
+
+    void VoxelBakePipeline::setMaxJobsInFlight(uint32_t jobs) {
+        const uint32_t want = std::max(1u, jobs);
+        if (want == m_config.maxJobsInFlight) return;
+        if (!isReady()) { m_config.maxJobsInFlight = want; return; }
+
+        // ⚠️ DRAIN FIRST, ALWAYS -- INCLUDING WHEN GROWING. A slot's scratch is
+        // named by launches already queued on m_stream, and the vector's
+        // reallocation moves every JobSlot. The pointers inside them survive the
+        // move, but `inUse` and the slot indices jobs hold do not survive a
+        // shrink, and half of this function's callers are a settings apply where
+        // one synchronous stall is invisible. One rule rather than two.
+        drain();
+
+        m_config.maxJobsInFlight = want;
+        resizeJobSlots(want);
+
+        LOG_INFO("[VoxelBake] Queue depth now {} jobs of up to {} chunks ({} chunk-LOD pairs in flight)",
+                 m_config.maxJobsInFlight, m_config.maxChunksPerJob,
+                 m_config.maxJobsInFlight * m_config.maxChunksPerJob);
+        warnIfArenaCannotFeedTheQueue();
+    }
+
     bool VoxelBakePipeline::initialize(CudaManager* cuda, SvoManager* svo, render::VoxelMeshCache* cache,
                                        const VoxelBakeConfig& config) {
         if (!cuda || !svo || !cache) return false;
@@ -80,48 +208,7 @@ namespace compute::svo {
             CUDA_CHECK(cuStreamCreate(&m_stream, CU_STREAM_NON_BLOCKING));
         }
 
-        const uint32_t pairs = m_config.maxChunksPerJob * SVO_MAX_LODS;
-        m_slots.resize(std::max(1u, m_config.maxJobsInFlight));
-        for (JobSlot& slot : m_slots) {
-            CUDA_CHECK(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING));
-
-            // The Marching Cubes scratch, and only when there is a vertex pool.
-            // The whole group is allocated or none of it is, which is what lets
-            // every launch below test meshEnabled() once instead of testing a
-            // pointer each: a half-allocated slot would pass those tests and
-            // fault inside the driver.
-            if (meshEnabled()) {
-                CUDA_CHECK(cuMemAlloc(&slot.dRequests, (size_t)pairs * sizeof(McChunkRequest)));
-                CUDA_CHECK(cuMemAlloc(&slot.dCells,    (size_t)pairs * sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dVertices, (size_t)pairs * sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dCellArgs, (size_t)pairs * kCellArgsWords * sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dCellList, (size_t)m_config.maxCellsPerChunk * sizeof(uint64_t)));
-                slot.hostCells.resize(pairs);
-                slot.hostVertices.resize(pairs);
-            }
-
-            if (cubesEnabled()) {
-                const size_t marks = (size_t)m_config.maxChunksPerJob * shellColumnsAllLods();
-                CUDA_CHECK(cuMemAlloc(&slot.dShellMarks,   marks * sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dShellOffsets, marks * sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dShellScanTmp,
-                                      std::max<size_t>(256, compute::algo::exclusiveScanTempBytes(shellMaxColumns()))));
-                CUDA_CHECK(cuMemAlloc(&slot.dShellCounts,  (size_t)pairs * sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dShellChunks,  (size_t)m_config.maxChunksPerJob * sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dShellOne,     sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dShellJobCount, sizeof(uint32_t)));
-                CUDA_CHECK(cuMemAlloc(&slot.dShellArgs,    kCellArgsWords * sizeof(uint32_t)));
-
-                // The pack kernel takes the active-chunk count as a DEVICE
-                // pointer, because the per-frame graph produced it on the
-                // device. Baking knows it is one chunk at a time, so the "1"
-                // is written once here rather than memset before every pack.
-                const uint32_t one = 1;
-                CUDA_CHECK(cuMemcpyHtoD(slot.dShellOne, &one, sizeof(uint32_t)));
-
-                slot.hostShellCounts.resize(pairs);
-            }
-        }
+        resizeJobSlots(m_config.maxJobsInFlight);
 
         if (meshEnabled()) {
             m_cuda->warmupCache({
@@ -143,27 +230,11 @@ namespace compute::svo {
                      m_cache->shellPoolInstances());
         }
 
-        LOG_INFO("[VoxelBake] Ready: {} chunks/job, {} jobs in flight, LOD mask 0x{:X}",
-                 m_config.maxChunksPerJob, m_config.maxJobsInFlight, m_config.lodMask);
+        LOG_INFO("[VoxelBake] Ready: {} chunks/job, {} jobs in flight ({} chunk-LOD pairs), LOD mask 0x{:X}",
+                 m_config.maxChunksPerJob, m_config.maxJobsInFlight,
+                 m_config.maxChunksPerJob * m_config.maxJobsInFlight, m_config.lodMask);
 
-        if (m_pager) {
-            // A job of k chunks reads up to 8k chunks of density -- itself plus
-            // the positive neighbours every cell samples into. An arena smaller
-            // than that cannot ever satisfy a full job, and the symptom is not an
-            // error: acquireResidency() refuses, the chunk goes back in the dirty
-            // set, and bakes simply never happen. Say so at startup instead.
-            // 8 for the mesh, plus 3 backward face neighbours once the cubes
-            // stage is on -- see acquireResidency() for why those three.
-            const uint32_t perChunk = cubesEnabled() ? 11u : 8u;
-            const uint32_t worstCase = m_config.maxChunksPerJob * perChunk;
-            const uint32_t slots = m_pager->arena().config().slotCount;
-            if (slots < worstCase) {
-                LOG_WARN("[VoxelBake] Arena has {} slots but a {}-chunk job can read {} chunks "
-                         "({} per chunk). Jobs may stall permanently; either "
-                         "raise slotCount or lower maxChunksPerJob.",
-                         slots, m_config.maxChunksPerJob, worstCase, perChunk);
-            }
-        }
+        warnIfArenaCannotFeedTheQueue();
         return true;
     }
 
@@ -171,14 +242,7 @@ namespace compute::svo {
         if (!m_cuda) return;
         drain();
 
-        for (JobSlot& slot : m_slots) {
-            for (CUdeviceptr* p : { &slot.dRequests, &slot.dCells, &slot.dVertices, &slot.dCellArgs, &slot.dCellList,
-                                    &slot.dShellMarks, &slot.dShellOffsets, &slot.dShellScanTmp, &slot.dShellCounts,
-                                    &slot.dShellChunks, &slot.dShellOne, &slot.dShellJobCount, &slot.dShellArgs }) {
-                if (*p) { cuMemFree(*p); *p = 0; }
-            }
-            if (slot.event) { cuEventDestroy(slot.event); slot.event = nullptr; }
-        }
+        for (JobSlot& slot : m_slots) freeJobSlot(slot);
         m_slots.clear();
 
         if (m_stream) { cuStreamDestroy(m_stream); m_stream = nullptr; }
@@ -896,10 +960,40 @@ namespace compute::svo {
     // all of a chunk's owed cascades would let one chunk fill the whole
     // selection with its own pyramid, which is nearest-first again wearing rule
     // 4's clothes.
+    //
+    // ══ ...AND WHY COARSE-FIRST ALONE STARVES THE CHUNK YOU ARE STANDING ON ══
+    //
+    // Strict coarse-first was the right fix for the catch-22 above and it has a
+    // failure mode of its own, which is what a real scene showed: the backlog
+    // is not a fixed set that drains. A world streaming in keeps ADDING chunks
+    // that owe LOD2, tens of thousands of them, all of which outrank the LOD0
+    // upgrade of the chunk under the camera. Priority being strict, the near
+    // field then stays coarse for as long as new territory keeps arriving --
+    // which, for a camera that is moving at all, is always. §0.7.1 of the
+    // handoff predicted exactly this and named a per-tick QUOTA as the
+    // refinement.
+    //
+    // THE QUOTA IS NOT WHAT WENT IN, and the reason is worth keeping. A quota
+    // ("reserve k of the 64 slots for the finest owed cascade") is a rate, so
+    // what it guarantees is that fine work happens at SOME rate -- it cannot
+    // say WHICH fine work, so with 48,000 distant pairs owed it spends its
+    // reserved slots on whichever of them the distance key happens to surface,
+    // and the chunk in front of the camera is one candidate among thousands.
+    // What the failure actually calls for is a statement about PLACE, not rate:
+    // inside the radius the distance bands will draw at LOD0 or LOD1, being
+    // near beats being coarse. That is one term in the comparator, it needs no
+    // tuning against the backlog's size, and it degenerates to the old order
+    // exactly when there is no near field (no camera, or radius 0).
+    //
+    // Coarse-first still governs INSIDE the near field, which is what keeps the
+    // catch-22 shut where it matters: a near chunk still gets its cheap LOD2
+    // block before its LOD0 one, so it draws something within a tick or two of
+    // becoming near and starts reporting itself visible.
     // =======================================================================
     void VoxelBakePipeline::selectScheduleOrder(uint32_t count) {
         m_scheduleOrder.clear();
         m_stats.dirtyLodPairs = 0;
+        m_stats.nearFieldChunks = 0;
         m_stats.schedulingLod = SVO_MAX_LODS;
         if (m_dirty.empty()) return;
 
@@ -908,17 +1002,26 @@ namespace compute::svo {
         const float sizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
         const float sizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
 
-        // COARSER IS BETTER, THEN NEARER IS BETTER. This answers "does a come
-        // before b", so std::push_heap keeps the WORST of the current best
-        // `count` at the root -- which is what lets a new candidate be rejected
-        // by a single comparison in the overwhelmingly common case.
+        // Squared once, out here, and only meaningful with a viewer: without one
+        // every entry's distance is zero, and a near-field test against that
+        // would put the ENTIRE backlog in the near tier -- which is the same
+        // order as no tier at all, but only by accident. m_hasViewer gates it
+        // explicitly so it stays true on purpose.
+        const bool  tiered      = m_hasViewer && m_config.nearFieldRadius > 0.0f;
+        const float nearRadiusSq = m_config.nearFieldRadius * m_config.nearFieldRadius;
+
+        // NEAR BEATS COARSE, COARSE BEATS FINE, NEAR BEATS FAR. This answers
+        // "does a come before b", so std::push_heap keeps the WORST of the
+        // current best `count` at the root -- which is what lets a new candidate
+        // be rejected by a single comparison in the overwhelmingly common case.
         //
         // Squared distance throughout: the ordering is identical and a sqrt per
         // entry over a backlog this size is the one piece of arithmetic here
         // that would show up in a profile.
         const auto better = [](const ScheduleEntry& a, const ScheduleEntry& b) {
-            if (a.lod != b.lod) return a.lod > b.lod;      // coarser cascade first
-            return a.distSq < b.distSq;                    // then nearer chunk first
+            if (a.inNearField != b.inNearField) return a.inNearField;  // the near field, whatever its cascade
+            if (a.lod != b.lod) return a.lod > b.lod;                   // then the coarser cascade
+            return a.distSq < b.distSq;                                 // then the nearer chunk
         };
 
         std::vector<ScheduleEntry> best;
@@ -951,6 +1054,8 @@ namespace compute::svo {
                 const float dy = config.worldMin.y + (cy + 0.5f) * sizeY - m_viewerY;
                 const float dz = config.worldMin.z + (cz + 0.5f) * sizeZ - m_viewerZ;
                 entry.distSq = dx * dx + dy * dy + dz * dz;
+                entry.inNearField = tiered && entry.distSq <= nearRadiusSq;
+                if (entry.inNearField) ++m_stats.nearFieldChunks;
             }
 
             if (count == 0) continue;   // still counting pairs, but selecting nothing

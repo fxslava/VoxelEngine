@@ -38,6 +38,12 @@ namespace core {
         // whole page pool the paging work exists to stop allocating.
         voxelMemory.densityArenaSlots =
             std::clamp(voxelMemory.densityArenaSlots, kDensityArenaMinSlots, kDensityArenaMaxSlots);
+
+        // Zero is the one value that has to be caught here rather than at the
+        // call site: it is a pipeline that dispatches nothing, reports nothing
+        // and looks exactly like a world with no density in it.
+        voxelMemory.maxInFlightBakes =
+            std::clamp(voxelMemory.maxInFlightBakes, kBakeInFlightMin, kBakeInFlightMax);
     }
 
     bool EngineConfig::load(const std::string& path) {
@@ -61,6 +67,8 @@ namespace core {
             voxelMemory.smoothPoolMB = readUint(*cache, "smoothPoolMB", voxelMemory.smoothPoolMB);
             voxelMemory.densityArenaSlots =
                 readUint(*cache, "densityArenaSlots", voxelMemory.densityArenaSlots);
+            voxelMemory.maxInFlightBakes =
+                readUint(*cache, "maxInFlightBakes", voxelMemory.maxInFlightBakes);
             voxelMemory.densityPagingEnabled =
                 readBool(*cache, "densityPagingEnabled", voxelMemory.densityPagingEnabled);
         }
@@ -83,6 +91,7 @@ namespace core {
             { "cubesPoolMB",  clamped.voxelMemory.cubesPoolMB  },
             { "smoothPoolMB", clamped.voxelMemory.smoothPoolMB },
             { "densityArenaSlots",    clamped.voxelMemory.densityArenaSlots    },
+            { "maxInFlightBakes",     clamped.voxelMemory.maxInFlightBakes     },
             { "densityPagingEnabled", clamped.voxelMemory.densityPagingEnabled },
         };
 

@@ -123,6 +123,10 @@ namespace core {
         // The bake.
         uint32_t dirtyChunks      = 0;
         uint32_t jobsInFlight     = 0;
+        uint32_t maxJobsInFlight  = 0;  ///< The ceiling `jobsInFlight` is being measured against.
+        uint32_t dirtyLodPairs    = 0;  ///< The backlog's DEPTH; dirtyChunks is its width.
+        uint32_t nearFieldChunks  = 0;  ///< Of `dirtyChunks`, the ones scheduled ahead of everything.
+        uint32_t schedulingLod    = 0;  ///< The cascade being drained; counts DOWN over a session.
         uint64_t chunksBaked      = 0;
         uint64_t chunksSuperseded = 0;  ///< High during a drag is correct.
         uint64_t allocFailures    = 0;

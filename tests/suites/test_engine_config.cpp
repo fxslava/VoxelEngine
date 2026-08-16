@@ -126,6 +126,37 @@ TEST(EngineConfig, ClampsAHandEditedZeroOnLoad) {
     EXPECT_EQ(config.voxelMemory.cubesPoolMB, core::kVoxelPoolMaxMB);
 }
 
+// The queue depth's floor is the one clamp whose absence is INVISIBLE rather
+// than merely wrong. Zero jobs is a bake pipeline that initialises, reports no
+// error, ticks every frame and dispatches nothing -- indistinguishable from a
+// world with no density in it, and reachable by one character in a file the
+// user is invited to hand-edit.
+TEST(EngineConfig, ClampsAZeroBakeQueueDepth) {
+    TempConfigFile file("bakes");
+    file.write("{ \"voxelMemory\": { \"maxInFlightBakes\": 0 } }");
+
+    core::EngineConfig config;
+    ASSERT_TRUE(config.load(file.path()));
+    EXPECT_EQ(config.voxelMemory.maxInFlightBakes, core::kBakeInFlightMin);
+
+    core::EngineConfig high;
+    high.voxelMemory.maxInFlightBakes = core::kBakeInFlightMax * 10;
+    high.clamp();
+    EXPECT_EQ(high.voxelMemory.maxInFlightBakes, core::kBakeInFlightMax);
+}
+
+TEST(EngineConfig, RoundTripsTheBakeQueueDepth) {
+    TempConfigFile file("bakesroundtrip");
+
+    core::EngineConfig written;
+    written.voxelMemory.maxInFlightBakes = 32;
+    ASSERT_TRUE(written.save(file.path()));
+
+    core::EngineConfig read;
+    ASSERT_TRUE(read.load(file.path()));
+    EXPECT_EQ(read.voxelMemory.maxInFlightBakes, 32u);
+}
+
 TEST(EngineConfig, ClampsOnSaveToo) {
     TempConfigFile file("clampsave");
 

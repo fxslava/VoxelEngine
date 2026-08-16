@@ -126,6 +126,9 @@ uint32_t DensityArena::findEvictionVictim(bool ignoreWorkingSetLock) {
     uint32_t refused = 0;
     uint32_t locked  = 0;
 
+    ++m_stats.evictionSearches;
+    m_stats.evictionScanSteps += n;   // the loop below is unconditional over every slot
+
     for (uint32_t step = 0; step < n; ++step) {
         const uint32_t i = (m_evictCursor + step) % n;
         const Slot& s = m_slots[i];

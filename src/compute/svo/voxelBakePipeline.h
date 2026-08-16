@@ -44,11 +44,16 @@
  *
  * ── ...AND RULE 4, WHICH IS ABOUT ORDER RATHER THAN CORRECTNESS ──────────────
  *
- * 4. COARSE BEFORE FINE, THEN NEAR BEFORE FAR. The queue is drained by LOD
- *    DESCENDING first and by distance second, so every chunk in the world has
- *    a LOD2 mesh before any chunk gets a LOD1 one. See selectScheduleOrder()
- *    for why the compound key is the whole point and nearest-first alone is
- *    not enough.
+ * 4. COARSE BEFORE FINE, THEN NEAR BEFORE FAR -- BUT ONLY OUTSIDE THE NEAR
+ *    FIELD. The queue is drained by LOD DESCENDING and by distance second, so
+ *    that the whole world gets a cheap LOD2 shell before anything is refined.
+ *    That is the right global order and it starves the chunks under the
+ *    camera: a streamed world produces tens of thousands of distant LOD2 pairs
+ *    and every one of them outranks the LOD0 upgrade of the chunk you are
+ *    standing on. So rule 4 is BOUNDED BY DISTANCE -- inside
+ *    VoxelBakeConfig::nearFieldRadius, being near beats being coarse. See
+ *    selectScheduleOrder() for both halves and for why a quota was not the
+ *    answer.
  */
 
 #pragma once
@@ -74,9 +79,28 @@ namespace compute::svo {
         /// thousand-chunk footprint from becoming one enormous launch burst.
         uint32_t maxChunksPerJob = 32;
 
-        /// Jobs that may be outstanding at once. Two lets the GPU work on one
-        /// while the CPU dispatches the next; more mostly costs scratch memory.
-        uint32_t maxJobsInFlight = 2;
+        /// Jobs that may be outstanding at once, and therefore -- multiplied by
+        /// maxChunksPerJob -- the pipeline's throughput. Set from
+        /// core::VoxelMemoryBudget::maxInFlightBakes, which is where the reason
+        /// the default is no longer 2 is written down; changeable while the
+        /// pipeline is up through setMaxJobsInFlight().
+        uint32_t maxJobsInFlight = 16;
+
+        // ======================================================================
+        // THE NEAR FIELD: WHERE DISTANCE OUTRANKS COARSENESS
+        //
+        // Radius in WORLD UNITS around the viewer inside which rule 4 is
+        // inverted -- see selectScheduleOrder(). Zero, the default, keeps the
+        // strict coarse-first order this had before the near field existed,
+        // which is also what a caller with no camera gets.
+        //
+        // The render manager sets it from the outer edge of the LOD1 band, so
+        // "near field" means exactly "the chunks the distance bands want drawn
+        // at LOD0 or LOD1" rather than a second, independently-tuned radius that
+        // could disagree with the bands and starve the very chunks it exists to
+        // favour.
+        // ======================================================================
+        float nearFieldRadius = 0.0f;
 
         /// Cells one job may extract, per chunk per LOD. Sized from the measured
         /// worst case (~19k vertices at LOD0, roughly 6.4k cells) with headroom.
@@ -105,6 +129,19 @@ namespace compute::svo {
         /// deep (few chunks, every LOD), which decide different things.
         uint32_t dirtyLodPairs   = 0;
 
+        /// Chunks in the backlog that are inside nearFieldRadius, and therefore
+        /// scheduled ahead of every distant pair whatever cascade they owe.
+        /// Counted once per chunk (at its coarsest owed cascade), so it is
+        /// directly comparable with `dirtyChunks` and not with `dirtyLodPairs`.
+        ///
+        /// THE NUMBER THAT SAYS WHETHER THE NEAR FIELD IS THE BOTTLENECK. It
+        /// falling to zero while `dirtyChunks` stays in the tens of thousands is
+        /// the healthy steady state: everything the camera can see at LOD0/LOD1
+        /// is baked and the rest is background. It staying high while the camera
+        /// is still is the opposite, and means the near field alone outruns the
+        /// queue -- raise maxInFlightBakes, not the radius.
+        uint32_t nearFieldChunks = 0;
+
         /// The LOD the scheduler is currently draining, or SVO_MAX_LODS when
         /// there is nothing queued. Coarse-first means this counts DOWN over a
         /// session: 2 while the low-res world is built, then 1, then 0. Watching
@@ -125,8 +162,38 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr && m_cache != nullptr; }
 
-        void setConfig(const VoxelBakeConfig& config) { m_config = config; }
+        /// ⚠️ NOT A WAY TO CHANGE maxJobsInFlight OR maxChunksPerJob once
+        /// initialize() has run: both size per-slot device scratch that is
+        /// allocated there. Use setMaxJobsInFlight() for the first; the second
+        /// needs a rebuild. The fields a running pipeline may take from here are
+        /// the policy ones -- lodMask and nearFieldRadius.
+        void setConfig(const VoxelBakeConfig& config) {
+            const uint32_t jobs = m_config.maxJobsInFlight;
+            const uint32_t perJob = m_config.maxChunksPerJob;
+            m_config = config;
+            if (isReady()) { m_config.maxJobsInFlight = jobs; m_config.maxChunksPerJob = perJob; }
+        }
         const VoxelBakeConfig& config() const { return m_config; }
+
+        /**
+         * @brief Changes the queue depth on a running pipeline.
+         *
+         * THE ONE KNOB THAT DECIDES HOW FAST A BACKLOG CLEARS, and it is a
+         * setting rather than a constant because the right value is a property
+         * of the card: throughput is this times maxChunksPerJob chunk-LOD pairs
+         * resident in the pipeline, and a job takes at least two ticks.
+         *
+         * COSTS ONE SYNCHRONOUS DRAIN. Growing the slot vector moves every
+         * JobSlot and shrinking it destroys the ones outstanding jobs are
+         * indexing, so this waits for the device rather than reasoning about
+         * which of the two it is doing. Fine for a settings apply; never call it
+         * per frame.
+         */
+        void setMaxJobsInFlight(uint32_t jobs);
+
+        /// See VoxelBakeConfig::nearFieldRadius. Safe every frame -- it is read
+        /// by the scheduler's comparator and touches nothing allocated.
+        void setNearFieldRadius(float radius) { m_config.nearFieldRadius = radius; }
 
         /**
          * @brief Opt into paging density through the arena instead of assuming
@@ -235,6 +302,18 @@ namespace compute::svo {
         bool isChunkQueued(uint32_t macroIdx) const {
             const auto it = m_dirty.find(macroIdx);
             return it != m_dirty.end() && it->second != 0;
+        }
+
+        /// What the generation counter says for @p macroIdx right now -- zero
+        /// for a chunk nothing has ever invalidated.
+        ///
+        /// For a caller that wants to ask "is what I know about this chunk still
+        /// current", which is a different question from "is it queued": a bake's
+        /// result is valid exactly while the generation it captured still
+        /// matches. See VoxelMeshCache::isKnownEmptyAt().
+        uint64_t generationOf(uint32_t macroIdx) const {
+            const auto it = m_generation.find(macroIdx);
+            return it == m_generation.end() ? 0 : it->second;
         }
 
         /// True when some job in flight is carrying @p macroIdx. Same caller and
@@ -346,6 +425,18 @@ namespace compute::svo {
 
         void expandHalo(int32_t cx, int32_t cy, int32_t cz);
 
+        /// Device scratch for one job slot. Paired, and both are called from
+        /// resizeJobSlots() rather than from initialize()/destroy() directly so
+        /// that the queue depth can move while the pipeline is up.
+        void allocateJobSlot(JobSlot& slot);
+        void freeJobSlot(JobSlot& slot);
+        void resizeJobSlots(uint32_t count);
+
+        /// Says out loud when the queue depth has outrun the arena, which is
+        /// otherwise silent: acquires are refused, pairs stay owed, and the
+        /// pipeline looks merely busy. Re-issued on every depth change.
+        void warnIfArenaCannotFeedTheQueue() const;
+
         /// Makes @p chunk and its positive neighbours resident and pins them.
         /// @return false if the arena refused, in which case NOTHING is left
         ///         pinned -- a partial pin would strand slots for a job that is
@@ -401,11 +492,18 @@ namespace compute::svo {
         float m_viewerX = 0.0f, m_viewerY = 0.0f, m_viewerZ = 0.0f;
         bool  m_hasViewer = false;
 
-        /// One entry of the tick's selection: which chunk, and at which LOD.
+        /// One entry of the tick's selection: which chunk, at which LOD, and
+        /// whether it is inside the near field -- the term that OUTRANKS the
+        /// cascade. See selectScheduleOrder().
         struct ScheduleEntry {
             uint32_t macroIdx = 0;
             uint32_t lod      = 0;
             float    distSq   = 0.0f;
+
+            /// ⚠️ NOT `near`. That is a legacy macro out of minwindef.h -- it
+            /// expands to nothing and the declaration becomes a syntax error
+            /// several headers away from anything that mentions Windows.
+            bool     inNearField = false;
         };
 
         /// This tick's selection out of m_dirty, coarsest LOD first and nearest

@@ -1,9 +1,28 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-16, end of shift 16
-**Branch:** `develop` · **Last commit:** `621b490` (shift 14's work)
-**Build:** clean, zero `/W4` warnings · **Tests:** 32/32 ctest entries pass
-**Uncommitted:** shifts 15 **and** 16 — see §0.6 and §0.7.
+**Last updated:** 2026-08-16, end of shift 17
+**Branch:** `develop` · **Last commit:** `2785e51` (shift 16's work)
+**Build:** clean, zero `/W4` warnings · **Tests:** 33/33 ctest entries pass
+**Uncommitted:** shift 17 — see §0.8.
+
+> ⚠️ **THE BAKE PIPELINE WAS SPENDING ITS THROUGHPUT RE-MEASURING AIR, AND NEITHER OF THE
+> TWO THINGS SHIFT 17 WAS ASKED TO FIX WOULD HAVE STOPPED IT.** A chunk that bakes to
+> nothing has its record erased, so under the pager the cache answers "no, I don't hold
+> that" for every air and every solid chunk *forever*, and the priming pass re-queues each
+> one every time the arena faults it back in. 45,656 LOD0 bakes produced 653 chunks of
+> geometry. §0.8.3 — and raising the queue depth only makes that spin faster.
+
+> ⚠️ **AND THE COARSE-FIRST DRAIN NEEDED A DISTANCE BOUND, WHICH SHIFT 16 PREDICTED IN ITS
+> OWN TRADE-OFF NOTE.** Priority was strict, so ~48,000 distant LOD2 pairs outranked the
+> LOD0 upgrade of the chunk under the camera indefinitely. §0.8.2 — and the fix is a
+> comparator term about PLACE, not the per-tick quota §0.7.1 suggested, for the reason
+> written there.
+
+> ⚠️ **OBJECTIVES 3–5 OF SHIFT 17 (UNIFORM 32³ PAGES, SPATIAL SCALE, SCALED BOUNDS) ARE NOT
+> DONE.** They are one page-table migration, not three changes, and two design decisions
+> have to be taken before a line of it is written. §0.8.5 states both, states what the
+> objectives actually amount to (the *steps* are already 1/2/4 m — what changes is that a
+> coarse page must cover 8 or 64 chunks), and gives the consumer-by-consumer shape.
 
 > ⚠️ **THE PAGEID CATCH-22 IS CLOSED, AND IT WAS A SCHEDULING BUG WEARING A
 > VISIBILITY BUG'S CLOTHES.** The bake queue's unit of work was A CHUNK, meaning all three
@@ -933,6 +952,278 @@ So the three things a machine cannot check here, in the order they will bite:
 
 ---
 
+## 0.8 Completed in shift 17 — throughput, the near field, and the treadmill under both
+
+**This is the first shift whose findings come out of a running editor on a real scene
+rather than out of a fixture**, which §1 has been asking for since shift 14. Two of the
+five objectives are built and verified; a third defect that neither of them would have
+fixed was found by the verification run and is fixed too; and **objectives 3–5 are NOT
+done** — §0.8.5 is the honest reason and the design the next shift should execute.
+
+### 0.8.1 THE BAKE QUEUE DEPTH IS A SETTING, AND 2 WAS NOT A THROTTLE
+
+`maxJobsInFlight` was hardcoded at 2 and is now `core::VoxelMemoryBudget::maxInFlightBakes`,
+persisted in `engineConfig.json`, edited in the Geometry Cache panel and changeable on a
+running pipeline. **Default 16.**
+
+> ⚠️ **THE UI SAID "in flight: 2" AND THAT WAS READ AS "TWO CHUNKS PER FRAME".** It was two
+> *jobs*, each carrying up to `maxChunksPerJob` = 32 chunk-LOD pairs — so the real figure
+> was ~32 pairs a frame, not 2. The panel now prints `jobs in flight: n / max` beside the
+> pair count and says what a job is worth in its tooltip, because a number that invites the
+> wrong reading is a defect in the number.
+
+Three things this needed that are not the setting:
+
+1. **Slot scratch is allocated per job**, so the depth could not be changed after
+   `initialize()`. `allocateJobSlot`/`freeJobSlot`/`resizeJobSlots` split it out, and
+   `setMaxJobsInFlight()` drains first — **always, including when growing**. Growing moves
+   every `JobSlot` in the vector and shrinking destroys the ones outstanding jobs are
+   indexing by slot number; one rule is cheaper to be right about than two, and a settings
+   apply can afford one stall.
+2. **It must NOT schedule a cache rebuild.** It goes through the same
+   `setVoxelMemoryBudget()` as the pool sizes, and routing it through
+   `m_cacheRebuildPending` would drop every cached chunk *because the user asked for the
+   world to be baked faster*. The panel's "applying REALLOCATES the pool" line is now
+   conditioned on the pool fields alone, for the same reason.
+3. **The ceiling is the arena, not the queue**, and it is now said out loud
+   (`warnIfArenaCannotFeedTheQueue`). N jobs of k chunks pin up to 11·N·k slots.
+
+**Measured, editor, `assets/scenes/Untitled.scene`, 128×20×128 chunks:** at 32 jobs the
+arena runs 8192/8192 slots with **~3,900 pinned — 48% of it held by the queue**, and
+`acquireFailures` stays 0. That is the number that says where this knob stops buying
+throughput. 16 is the default because it is half of that.
+
+### 0.8.2 RULE 4 IS NOW BOUNDED BY DISTANCE
+
+Shift 16's coarse-first drain closed the catch-22 and predicted its own failure mode
+(§0.7.1's trade-off note): priority is strict, so a world that keeps streaming keeps
+adding distant LOD2 pairs and the near field never gets refined. That is exactly what the
+scene did — ~48,000 distant pairs owed against the LOD0 upgrade of the chunk under the
+camera.
+
+`VoxelBakeConfig::nearFieldRadius`, set every frame by `VoxelRenderManager` from
+**`lodMaxDist[1]` — the same band table `buildDrawLists()` was just built from**. The
+comparator gains one term ahead of the cascade:
+
+```
+near before far  ->  coarser before finer  ->  nearer before farther
+```
+
+> **A QUOTA WAS THE OBVIOUS FIX AND IS THE WRONG ONE.** §0.7.1 suggested reserving k of the
+> tick's slots for the finest owed cascade. A quota is a *rate*, so it guarantees that fine
+> work happens at some rate — it cannot say WHICH fine work, and with 48,000 distant pairs
+> owed it spends its reservation on whichever of them the distance key surfaces. The
+> failure calls for a statement about PLACE: inside the radius the bands will draw at LOD0
+> or LOD1, near beats coarse. One comparator term, no tuning against the backlog's size,
+> and it degenerates to shift 16's order exactly when there is no near field.
+
+**Coarse-first still governs INSIDE the near field**, which is what keeps the catch-22 shut
+where it matters: a near chunk still gets its cheap LOD2 block first and starts reporting
+itself visible within a tick or two of becoming near.
+
+**Tied to the band table on purpose.** A second, independently-tuned radius could disagree
+with the bands, and the way it would disagree is the failure it exists to fix — chunks
+drawn at a cascade nothing is baking.
+
+### 0.8.3 ⚠️ THE TREADMILL: 45,656 LOD0 BAKES FOR 653 CHUNKS OF GEOMETRY
+
+**Found by running the thing.** Neither objective would have fixed it and it dominated
+everything both of them did.
+
+`VoxelMeshCache::publish()` erases the record of a chunk that produced no blocks — right,
+and documented, because an empty record per chunk a modifier was ever dragged through is a
+leak. Under the pager it has a consequence nothing had looked for: *"does the cache already
+hold this chunk"* then answers **no for every air and every solid chunk in the world,
+forever** — and that is the question `primeCacheFromNewDensity()` asks about every chunk
+the arena faults back in. The arena churns its 8,192 slots, each re-entry announces such a
+chunk, each announcement drags its seven-neighbour halo in behind it, and the pipeline
+spends its throughput re-measuring air.
+
+| 5,000 frames on the same scene | before | after |
+|---|---|---|
+| LOD0 bakes | 45,656 | 12,572 |
+| chunks of geometry they produced | 653 | 653 |
+| near-field backlog | 11,038 and rising | drains to **0** |
+| `cmds L0/L1/L2` (chunks drawn per cascade) | 142/424/158 after ~90 s | 142/424/158 after **~30 s** |
+
+**Raising `maxInFlightBakes` makes that treadmill spin faster, not shorter**, which is why
+it belongs in this shift and not in a later one.
+
+The fix is a memo, not a kept record: `m_emptyChunks`, macroIdx → **the generation at
+which it baked to nothing**. Keyed on the generation so it cannot answer for a chunk an
+edit has changed since — a chunk that was air and has become rock is re-baked. 12 bytes per
+empty chunk, bounded by the grid (3.9 MiB for the editor's world) against the ~96 bytes a
+kept record would cost, and deliberately **not** in `m_records`: everything that walks that
+map — the draw lists, the treemap, `residentChunks()` — would otherwise have to filter
+blockless entries, and one that forgot would issue a zero-vertex draw per air chunk.
+
+Retracted by `publish()` when geometry appears, by `evict()`, and by `clear()`. All three
+are covered, because each is a way for a memo to outlive the thing it describes.
+
+### 0.8.4 WHAT THE RUN ACTUALLY SHOWED — including one thing still wrong
+
+Editor, `--scene assets/scenes/Untitled.scene --voxel-smooth`, 5,000 frames, 32 jobs:
+
+```
+t+30s  Cache: 557 chunks, drawing cached mesh | cmds L0/L1/L2 142/424/62
+       Bake: near field 1394 -> 0, draining LOD 0, baked L0/L1/L2 9952/12338/17623
+t+95s  Cache: 653 chunks | cmds L0/L1/L2 142/424/158
+       Arena: 8192/8192 slots, 3988 pinned, refusals 0 (working set 0)
+```
+
+**Objective 2's acceptance criterion is met: chunks near the camera render as LOD0 and
+LOD1** — 142 LOD0 draws and 424 LOD1 draws, held steady, with the near-field backlog at
+zero. The coarse pass then continues outward in the background, which is the intended
+shape.
+
+> ⚠️ **STILL WRONG, AND NOT INTRODUCED HERE: THE FAR-FIELD BACKLOG DOES NOT CONVERGE WITH A
+> STATIONARY CAMERA.** After the near field empties, `dirtyChunks` climbs steadily —
+> 4,000 → 25,000 → 59,000 over ninety seconds — while LOD2 bakes at ~1,200/s. The camera
+> never moved, so this is the streamer walking outward through a 327,680-chunk world rather
+> than the treadmill (which is fixed: LOD0 bakes stop at 12,572 and stay there). It would
+> terminate eventually because the world is finite, but a stationary camera should reach a
+> steady state in seconds, not work through the map. **`VoxelStreamer`'s prefetch radius is
+> the first thing to look at**, not the bake.
+
+Second observation, now measured rather than suspected: `DensityArena::findEvictionVictim()`
+is a **linear scan of every slot**, and the editor reports `victim search 8192 slots avg
+over 58,474 searches` — ~1,000 searches a second, 8.2M slot visits a second. Counted, not
+optimised: see §0.8.5's list.
+
+### 0.8.5 ⚠️ OBJECTIVES 3, 4 AND 5 WERE NOT ATTEMPTED. HERE IS WHY, AND THE DESIGN
+
+**They are one change, not three, and it is a page-table migration.** §1 has warned since
+shift 4 that a half-migrated page table is the one state nothing else can proceed from, and
+this is that migration.
+
+**What the objectives actually ask for, stated precisely.** The steps in objective 4
+(1.0 / 2.0 / 4.0 m) are *already what the engine has*: LOD1 is 16³ over a 32 m chunk = 2 m,
+LOD2 is 8³ = 4 m. So "32³ everywhere at those steps" is not a change of resolution at all —
+it is the statement that **a coarse page must cover more world**: a LOD1 page covers a
+2×2×2 chunk group (64 m), a LOD2 page a 4×4×4 group (128 m). That is the only reading under
+which objective 5 ("bounding boxes … for the 2× and 4× larger physical volumes") means
+anything, and it is worth having: **64× fewer LOD2 pages and 64× fewer LOD2 draws for the
+same coverage**, which is the real prize for the far field §0.8.4 cannot keep up with.
+
+**Why it cannot be a contained change.** Every LOD today is per-chunk and indexed by the
+SAME page index in a parallel pool (`m_lodPools[lod]`, stride `SVO_LOD_DIM[lod]³`).
+Strided coarse pages break that identity in every consumer at once:
+
+| | today | after |
+|---|---|---|
+| who owns a LOD-l page | every chunk | only chunks at multiples of 2^l |
+| `getVoxelDensityLOD` | `chunk = g / lodDim` | must resolve the GROUP ANCHOR (`svo_sampler.cuh` **and** `render.cu`'s second copy) |
+| coarse pages built by | `generate_brick_mip_kernel`, page-local | a downsample across 8 chunks — which under the pager needs all 8 resident, or a re-evaluation of the CSG at 2 m step |
+| a bake job | one chunk at one cascade | one GROUP at one cascade; the halo and the residency set both change shape |
+| `VoxelMeshCache` records | keyed by chunk | a coarse block belongs to a group, so `buildDrawLists()` must emit one draw per group and not per chunk |
+| pool VRAM | 32768+4096+512 per page | 3×32768 unless the coarse pools get their own allocator |
+
+That last row is the decision that has to be taken FIRST and is not a detail: keeping the
+"one page index addresses all three pools" identity triples density VRAM (292 MiB → 768 MiB
+at 8,192 slots) to hold coarse pages that are 7/8 and 63/64 unused. **Sizing the coarse
+pools independently means a second and third allocator and a second and third page table**
+— which is the honest shape of the work and is a shift of its own before any of the above
+can be written.
+
+**Three decisions to take before writing any code**, in this order:
+
+1. **Do the coarse levels get their own page tables and pools, or do they share the LOD0
+   page index?** Sharing is one line and costs 476 MiB of mostly-unused VRAM; separate is
+   correct and is the whole migration. *Recommended: separate — the shared form spends the
+   paging work's entire reclaim to buy the thing paging was for.*
+2. **How is a coarse page produced under the pager?** Downsampling needs its 8 (or 64)
+   children resident at once, which the arena cannot promise for a single fault-in.
+   Evaluating `csg_eval_chunk_kernel` directly at 2 m / 4 m step is a pure function of world
+   position (§0.7.3) and needs nothing resident — but it **does not see freeform sculpt
+   edits**, so distant geometry would show the procedural world and the near field the
+   edited one. *That is a visible behaviour decision and belongs to the developer.*
+3. **What is a bake job's unit at a coarse cascade?** A group, presumably — but
+   `expandHalo()`, `acquireResidency()` and `VoxelMeshCache`'s per-chunk records all encode
+   "chunk" today, and `PendingChunkMesh` publishes per chunk per LOD.
+
+**Do not start this without deciding 1 and 2.** Everything else follows from them, and
+nothing else in the engine can move while it is half done.
+
+### 0.8.6 Also considered and deliberately NOT done
+
+* **`findEvictionVictim()` in O(1).** `lastSeenTick` is only ever assigned the CURRENT tick,
+  so an intrusive LRU list stays sorted by it for free and the search becomes "walk from the
+  cold end until something is eligible". It is a real ~8M-visits-per-second cost (§0.8.4)
+  and it is also the victim search of the one component whose single rule is that it never
+  drops unencoded user work — including the equal-tick tie-break that prefers a clean slot
+  over a discardable one, which an LRU list does not express. **Measured instead**
+  (`evictionSearches` / `evictionScanSteps`, printed by the editor every two seconds) so the
+  next shift decides on evidence rather than on suspicion.
+* **`VoxelMeshCache::enforceBudget()` is still called by nothing.** The VRAM governor exists,
+  is tested, and no code path in the engine invokes it. Noted here rather than wired,
+  because with the mesh pool at 18% occupancy it would have had nothing to do and switching
+  a governor on is not a thing to do untested at the end of a shift.
+
+### New tests this shift (1 new ctest entry, +10 cases)
+
+```
+MeshCacheEmptyMemo  device-free  NEW ENTRY. 4 cases: the memo is taken when a bake
+                                 produces nothing, it does NOT answer for a later
+                                 generation (an edited chunk must be re-baked), it is
+                                 retracted by a bake that produces geometry, and both
+                                 evict() and clear() drop it
+VoxelBake           GPU          +2, AND THEY ARE A PAIR. The near field reaching all
+                                 three cascades while sixty-three distant chunks have no
+                                 LOD0 block between them -- and the SAME world at radius
+                                 zero, where the old strict coarse-first order still
+                                 holds. Neither means anything alone
+EngineConfig        device-free  +2: the queue depth's clamp (zero is a pipeline that
+                                 ticks, reports nothing and dispatches nothing) and its
+                                 round trip
+```
+
+> **The near-field test was verified against the feature disabled**, per §4a's lesson:
+> setting its radius to zero fails it with *"7 distant chunks were baked at LOD0 before the
+> chunk at the camera finished"* — seven being exactly one job's worth, which is what says
+> the number is coming from the scheduler and not from noise.
+
+### Files touched this shift
+
+```
+src/core/engineConfig.{h,cpp}              maxInFlightBakes + its clamp bounds
+src/compute/svo/voxelBakePipeline.{h,cpp}  slot alloc/free split out, setMaxJobsInFlight,
+                                           nearFieldRadius + the comparator term,
+                                           generationOf, nearFieldChunks, the arena warning
+src/compute/svo/voxelMeshCache.{h,cpp}     m_emptyChunks: the "it baked to nothing" memo
+src/compute/svo/voxelRenderManager.cpp     queue depth applied live, near-field radius from
+                                           the band table, priming skip 4, the new metrics
+src/compute/svo/densityArena.{h,cpp}       evictionSearches / evictionScanSteps
+src/core/engineContext.h                   the four bake numbers the panel was missing
+src/editor/editorUI.cpp                    the Bakes-in-flight slider, honest apply text,
+                                           near field / draining LOD / jobs n-of-max
+src/editor/editorVoxelWorld.cpp            the cache, bake and arena heartbeat -- WITHOUT
+                                           WHICH NONE OF §0.8.3 OR §0.8.4 IS VISIBLE
+tests/suites/test_mesh_cache.cpp           MeshCacheEmptyMemo + the near-field pair
+tests/suites/test_engine_config.cpp        the queue depth
+CMakeLists.txt                             the MeshCacheEmptyMemo entry
+```
+
+Build clean at `/W4`; **33/33 ctest entries pass.**
+
+**Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
+
+```
+feat(voxel): make bake throughput a setting, bake the near field first, stop re-baking air
+```
+
+### ⚠️ Do this first next shift
+
+1. **Take decisions 1 and 2 of §0.8.5 with the developer**, then do the migration. Nothing
+   else in the far-field story moves until the coarse pages cover more world.
+2. **Look at `VoxelStreamer`'s prefetch radius** (§0.8.4). A stationary camera whose dirty
+   set climbs to 59,000 is streaming the map, and that is upstream of everything the bake
+   scheduler can do.
+3. **Drive the live rebuild through the UI.** Flagged by shift 12; still not done by 13, 14,
+   15, 16 or 17. It has now gained a second obligation: the Bakes-in-flight slider takes the
+   `setMaxJobsInFlight()` drain path, which is exercised by nothing headless.
+
+---
+
 ## 1. Status
 
 | # | Phase | Status |
@@ -942,16 +1233,26 @@ So the three things a machine cannot check here, in the order they will bite:
 | 3 | Hybrid mesher (heightmap + voxels) | Not started |
 | 4 | Data-driven live icons & UI scaling | Not started |
 | 5 | "WizTree-style" geometry cache profiler | **Done** (shift 12). Layer attribution deliberately not attempted — §0.3 |
-| 6 | Per-LOD geometry cache configuration | **Per-REPRESENTATION done** (shift 12): live, persisted, resize-by-reallocate. Per-LOD *budgets* still not started — but the bake now schedules per LOD (§0.7.1), so the queue side of it exists |
+| 6 | Per-LOD geometry cache configuration | **Per-REPRESENTATION done** (shift 12): live, persisted, resize-by-reallocate. Per-LOD *budgets* still not started — but the bake now schedules per LOD (§0.7.1) and its queue depth is a live setting (§0.8.1), so the queue side of it exists |
+| — | Virtual voxel mips (uniform 32³ pages, 2×/4× coverage per cascade) | **Not started, and gated on two decisions** — §0.8.5. Shift 17's objectives 3–5 |
 
 **Scope reality, so the next shift plans against it rather than discovering it:** the
 cross-cutting change earlier shifts warned about — `SvoManager`, `RockModifierSystem`,
 `VoxelBakePipeline` and `VoxelRenderManager` all moving together — **landed in shift 15**,
-and shift 16 is the first shift spent on what turning it on exposed rather than on
-mechanism. That is the shape to expect for a while: the remaining defects are ones only a
-running editor can see, and none of the last four shifts has looked at one for longer than
-it took to file a bug. **The highest-value thing available now is a session in the editor
-with a real scene**, not another subsystem.
+and shift 16 was the first shift spent on what turning it on exposed rather than on
+mechanism.
+
+**Shift 17 is the first one to have actually watched a real scene run**, which §1 had been
+asking for since shift 14, and it paid immediately: the biggest defect it fixed (§0.8.3)
+was not on its objective list and was invisible to every fixture in the suite, because a
+fixture never runs long enough for the arena to churn. The second-biggest thing it found
+(§0.8.4, a stationary camera whose backlog climbs to 59,000) is still open and is
+upstream of the bake.
+
+**The instrumentation is now there to do that again cheaply.** `editorVoxelWorld.cpp`
+prints a cache / bake / arena heartbeat every two seconds, so
+`EditorApp --scene <path> --voxel-smooth --exit-after-frame N` produces a log a shift can
+read its own effect out of. Use it before changing anything.
 
 ---
 

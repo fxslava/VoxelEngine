@@ -260,6 +260,46 @@ namespace compute::render {
         /// panel flattens what it needs into plain structs immediately.
         const std::unordered_map<uint32_t, ChunkMeshRecord>& records() const { return m_records; }
 
+        /**
+         * @brief Was @p macroIdx baked at @p generation and found to hold no
+         *        geometry at all?
+         *
+         * ══ WHY "IT BAKED TO NOTHING" HAS TO BE REMEMBERED ═══════════════════
+         *
+         * publish() erases the record of a chunk that produced no blocks, for a
+         * good reason (an empty record per chunk a modifier was ever dragged
+         * through is a leak). The consequence only appears with the pager on:
+         * "does the cache already have this chunk" is then answered NO for every
+         * air and every solid chunk in the world, forever -- and that is the
+         * question VoxelRenderManager::primeCacheFromNewDensity() asks about
+         * every chunk the arena faults back in.
+         *
+         * Measured on assets/scenes/Untitled.scene, 5,000 frames: 45,656 LOD0
+         * bakes for 653 chunks of geometry, with the backlog pinned around
+         * 25,000 chunks and never draining. The arena churns its 8,192 slots,
+         * each re-entry announces a chunk with no record, each announcement
+         * drags its seven-neighbour halo in behind it, and the pipeline spends
+         * its whole throughput re-measuring air. Raising maxInFlightBakes makes
+         * that treadmill spin faster, not shorter -- which is why this belongs
+         * in the same shift.
+         *
+         * KEYED ON THE GENERATION, not merely on the index, so it cannot answer
+         * for a chunk an edit has changed since: invalidate() bumps the
+         * generation, this entry stops matching, and the re-bake happens.
+         *
+         * 12 bytes per empty chunk ever baked, bounded by the grid -- 3.9 MiB
+         * for the editor's 327,680-chunk world, against the ~96 bytes a kept
+         * record would cost.
+         */
+        bool isKnownEmptyAt(uint32_t macroIdx, uint64_t generation) const {
+            const auto it = m_emptyChunks.find(macroIdx);
+            return it != m_emptyChunks.end() && it->second == generation;
+        }
+
+        /// Chunks known to bake to nothing. Diagnostic only -- a large number
+        /// here is healthy, it is the world's air and its solid interior.
+        size_t knownEmptyChunks() const { return m_emptyChunks.size(); }
+
         const memory::MeshBlockAllocator::Stats& allocatorStats() const { return m_allocator.stats(); }
         uint32_t poolVertices() const { return m_poolVertices; }
         uint64_t deferredBlocks() const { return m_deferred.size(); }
@@ -431,6 +471,13 @@ namespace compute::render {
         memory::MeshBlockAllocator m_shellAllocator;
 
         std::unordered_map<uint32_t, ChunkMeshRecord> m_records;
+
+        /// macroIdx -> the generation at which it baked to nothing. See
+        /// isKnownEmptyAt(). Deliberately NOT a record in m_records: everything
+        /// that walks that map -- the draw lists, the treemap, residentChunks()
+        /// -- would then have to filter out entries with no blocks, and one that
+        /// forgot would draw a zero-vertex command per air chunk in the world.
+        std::unordered_map<uint32_t, uint64_t> m_emptyChunks;
         std::vector<DeferredFree> m_deferred;
 
         std::vector<MeshDrawItem> m_drawLists[svo::SVO_MAX_LODS];

@@ -327,6 +327,11 @@ add_test(NAME SceneIdentity COMMAND CudaAlgoTests --gtest_filter=SceneIdentity*)
 add_test(NAME VramBudget COMMAND CudaAlgoTests --gtest_filter=VramBudget*:McCostEstimate*)
 # Device-free: the mesh pool's segregated free lists are pure bookkeeping.
 add_test(NAME MeshBlockAllocator COMMAND CudaAlgoTests --gtest_filter=MeshBlockAllocator*)
+# Device-free: publish() is bookkeeping over two maps. The memo that says a
+# chunk baked to NOTHING is what stops the priming pass re-queueing every air
+# and every solid chunk on each arena fault-in -- measured at 45,656 LOD0 bakes
+# for 653 chunks of geometry before it existed.
+add_test(NAME MeshCacheEmptyMemo COMMAND CudaAlgoTests --gtest_filter=MeshCacheEmptyMemo*)
 # Needs CUDA and a D3D12 device: the asynchronous bake pipeline end to end --
 # dependency halo, coalescing, and the deferred-free protocol.
 add_test(NAME VoxelBake COMMAND CudaAlgoTests --gtest_filter=VoxelBakePipeline*)

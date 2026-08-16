@@ -163,7 +163,21 @@ namespace compute::render {
         // interest. Keeping an empty record would grow the table by every chunk a
         // modifier has ever been dragged through -- the same leak
         // releaseEmptiedChunks() exists to prevent on the density side.
-        if (!record.hasGeometry()) m_records.erase(pending.macroIdx);
+        //
+        // ⚠️ BUT THE FACT THAT IT BAKED TO NOTHING IS REMEMBERED, at this
+        // generation. Erasing the record without recording that turns every air
+        // and every solid chunk into one the cache can never claim to hold, and
+        // under the pager the priming pass then re-queues each of them every
+        // time the arena faults it back in. See isKnownEmptyAt() for the
+        // measurement.
+        if (!record.hasGeometry()) {
+            m_records.erase(pending.macroIdx);
+            m_emptyChunks[pending.macroIdx] = pending.generation;
+        } else {
+            // It has geometry now, so any previous "this is empty" answer is
+            // wrong and must not outlive the bake that disproved it.
+            m_emptyChunks.erase(pending.macroIdx);
+        }
     }
 
     void VoxelMeshCache::markStale(uint32_t macroIdx) {
@@ -173,6 +187,12 @@ namespace compute::render {
     }
 
     void VoxelMeshCache::evict(uint32_t macroIdx, uint64_t frameFenceValue) {
+        // Whatever the cache thought it knew about this chunk, it is dropping
+        // it. An "empty" answer left behind would outlive the eviction and stop
+        // the chunk ever being primed again -- and eviction is precisely the
+        // path that exists so a chunk CAN come back.
+        m_emptyChunks.erase(macroIdx);
+
         const auto it = m_records.find(macroIdx);
         if (it == m_records.end()) return;
 
@@ -187,6 +207,10 @@ namespace compute::render {
 
     void VoxelMeshCache::clear() {
         m_records.clear();
+        // A wipe means the density is gone, so "this chunk bakes to nothing" is
+        // no longer a claim about anything. Kept across a wipe it would suppress
+        // the priming of a world loaded afterwards into the same grid.
+        m_emptyChunks.clear();
         m_deferred.clear();
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;

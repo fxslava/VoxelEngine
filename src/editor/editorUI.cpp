@@ -1252,7 +1252,40 @@ namespace editor {
 
         // --- The bake ---------------------------------------------------------
         ImGui::SeparatorText("Bake");
-        ImGui::Text("Dirty: %u    in flight: %u", m.dirtyChunks, m.jobsInFlight);
+        // ⚠️ "in flight" IS JOBS, NOT CHUNKS, and it used to read `2` against a
+        // hardcoded ceiling -- which reads as "two chunks per frame" and is what
+        // sent a shift looking for a throttle that was not there. The ceiling is
+        // printed beside it and the pair count says what a job is worth.
+        ImGui::Text("Dirty: %u chunks (%u LOD pairs)    jobs in flight: %u / %u",
+                    m.dirtyChunks, m.dirtyLodPairs, m.jobsInFlight, m.maxJobsInFlight);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("A JOB carries up to 32 chunk-LOD pairs, so throughput is\n"
+                              "jobs x 32 pairs resident in the pipeline, and a job takes at\n"
+                              "least two ticks (estimate, then mesh).\n\n"
+                              "Dirty counts CHUNKS; LOD pairs counts the cascades they owe.\n"
+                              "Wide and shallow is a world streaming in; narrow and deep is\n"
+                              "an edit whose chunks all owe every cascade.");
+        }
+
+        // The scheduler's two ordering facts, and they answer different
+        // questions: which cascade the backlog is on, and how much of it is in
+        // front of the camera. Near-field work is scheduled ahead of every
+        // distant pair whatever cascade it owes -- see selectScheduleOrder().
+        ImGui::Text("Near field: %u chunks    draining LOD: %s",
+                    m.nearFieldChunks,
+                    m.schedulingLod < 3 ? (m.schedulingLod == 0 ? "0" : (m.schedulingLod == 1 ? "1" : "2"))
+                                        : "-");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("NEAR FIELD is the chunks inside the LOD1 band's outer edge.\n"
+                              "They outrank every distant chunk, so this falling to zero\n"
+                              "while Dirty stays high is the healthy state: everything the\n"
+                              "camera sees up close is baked and the rest is background.\n"
+                              "It staying high with the camera still means the near field\n"
+                              "alone outruns the queue -- raise Bakes in flight.\n\n"
+                              "DRAINING LOD counts DOWN over a session: 2 while the coarse\n"
+                              "world is built, then 1, then 0. Stuck at 2 means the coarse\n"
+                              "pass cannot finish.");
+        }
         ImGui::Text("Baked: %llu    superseded: %llu",
                     static_cast<unsigned long long>(m.chunksBaked),
                     static_cast<unsigned long long>(m.chunksSuperseded));
@@ -1399,6 +1432,34 @@ namespace editor {
                               "Resizing this does NOT drop the cache.");
         }
 
+        // --- The one knob that is throughput rather than capacity -------------
+        //
+        // Under the pool sliders and outside the "reallocates the pool" warning
+        // below, because it does NOT reallocate one: applying it drains the bake
+        // stream and resizes the pipeline's own scratch, and every cached chunk
+        // survives. The panel says so in its own tooltip rather than letting the
+        // shared warning line speak for it.
+        int bakes = static_cast<int>(cacheBudgetDraft.maxInFlightBakes);
+        if (ImGui::SliderInt("Bakes in flight", &bakes,
+                             static_cast<int>(core::kBakeInFlightMin),
+                             static_cast<int>(core::kBakeInFlightMax),
+                             "%d jobs", ImGuiSliderFlags_AlwaysClamp)) {
+            cacheBudgetDraft.maxInFlightBakes = static_cast<uint32_t>(bakes);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("HOW FAST A BACKLOG CLEARS. A job carries up to 32 chunk-LOD\n"
+                              "pairs and takes at least two ticks, so this times 32 is what\n"
+                              "is resident in the pipeline.\n\n"
+                              "2 was the old hardcoded value: about 32 pairs a frame, which\n"
+                              "is ~25 seconds against the backlog a streamed world produces.\n\n"
+                              "The ceiling that matters is the density arena, not this: %u\n"
+                              "jobs of 32 chunks can pin %u slots, and past the arena's\n"
+                              "capacity bakes are DEFERRED rather than faster.\n\n"
+                              "Applying does NOT drop the cache. It costs one drain.",
+                              cacheBudgetDraft.maxInFlightBakes,
+                              cacheBudgetDraft.maxInFlightBakes * 32u * 11u);
+        }
+
         const bool dirty = cacheBudgetDraft != live;
 
         ImGui::BeginDisabled(!dirty);
@@ -1414,12 +1475,22 @@ namespace editor {
 
         ImGui::EndDisabled();   // pending
 
+        // Only the CACHE pools' fields cost a reallocation. Saying so for a
+        // change to the queue depth alone would be a warning about a cost that
+        // is not being paid, which is how a panel teaches its user to ignore it.
+        const bool poolsDirty = cacheBudgetDraft.meshPoolMB   != live.meshPoolMB
+                             || cacheBudgetDraft.cubesPoolMB  != live.cubesPoolMB
+                             || cacheBudgetDraft.smoothPoolMB != live.smoothPoolMB;
+
         if (pending) {
             ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "Rebuilding on the next frame...");
-        } else if (dirty) {
+        } else if (poolsDirty) {
             ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
                                "Applying REALLOCATES the pool: every cached chunk is dropped and "
                                "re-baked over the following frames.");
+        } else if (dirty) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                               "Applying drains the bake stream once. The cache is kept.");
         } else {
             ImGui::TextDisabled("Saved to %s. Applies immediately -- no restart.",
                                 core::EngineConfig::defaultPath());

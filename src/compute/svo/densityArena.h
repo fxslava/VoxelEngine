@@ -247,6 +247,26 @@ namespace compute::svo {
         /// while a plain acquireFailure says drain the encodes.
         uint64_t workingSetRefusals = 0;
 
+        // ══ WHAT THE VICTIM SEARCH COSTS, AS A NUMBER RATHER THAN A WORRY ═══
+        //
+        // findEvictionVictim() is a LINEAR SCAN of every slot, because the
+        // ranking it applies -- coldest lastSeenTick among slots that are
+        // unpinned, outside the working-set lock, and not the only copy of user
+        // data -- is a minimum over a set no index currently describes. That was
+        // free at 256 slots and is not obviously free at 8,192 with the bake
+        // queue 32 jobs deep: every acquire that misses pays one full pass.
+        //
+        // ⚠️ COUNTED RATHER THAN OPTIMISED, DELIBERATELY. An intrusive LRU list
+        // would make it O(1) amortised -- lastSeenTick is only ever assigned the
+        // CURRENT tick, so move-to-back keeps such a list sorted by it for free
+        // -- but this is the component whose one rule is that it never drops
+        // unencoded user work, and rewriting its victim search on a suspicion
+        // rather than on a measurement is the wrong trade. These two numbers are
+        // the measurement: steps/searches is the average scan length, and it
+        // being close to slotCount is what says the index is worth building.
+        uint64_t evictionSearches  = 0;
+        uint64_t evictionScanSteps = 0;
+
         /// Macro ids handed to noteVisible() that the arena was holding. Against
         /// slotsInUse this is how much of the arena is actually on screen, which
         /// is the figure that says whether the arena is the right size: near

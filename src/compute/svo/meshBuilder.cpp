@@ -80,21 +80,22 @@ McGeometryEstimate MeshBuilder::estimateGeometry(
 void MeshBuilder::generateMeshAsync(
     CUdeviceptr voxelInstances, uint32_t cellCount,
     CUdeviceptr outVertices, uint32_t maxOutVertices,
-    svo::SvoManager* svo, uint32_t lod, CUstream stream)
+    const svo::SvoManager::LodSampling& sampling, CUstream stream)
 {
-    if (cellCount == 0 || maxOutVertices == 0 || lod >= svo::SVO_MAX_LODS || !svo) return;
+    if (cellCount == 0 || maxOutVertices == 0) return;
+    if (!sampling.pageTable || !sampling.pool || sampling.dim == 0) return;
     if (cellCount > m_maxMcCells) cellCount = m_maxMcCells;
 
     const uint32_t blockSize = 256;
     const uint32_t gridDimX  = (cellCount + blockSize - 1) / blockSize;
-    const int lodDim = svo::SVO_LOD_DIM[lod];
+    const int lodDim = static_cast<int>(sampling.dim);
 
     m_cuda->launchKernel(
         "shaders/mc.ptx|mc_shell_count_kernel",
         gridDimX, 1, 1,  blockSize, 1, 1,  stream,
         voxelInstances, cellCount,
-        svo->getPageTable(), svo->getVoxelPool(lod),
-        svo->getGridX(), svo->getGridY(), svo->getGridZ(), lodDim,
+        sampling.pageTable, sampling.pool,
+        sampling.gridX, sampling.gridY, sampling.gridZ, lodDim,
         m_dVertexCounts
     );
 
@@ -106,8 +107,8 @@ void MeshBuilder::generateMeshAsync(
         "shaders/mc.ptx|mc_shell_generate_kernel",
         gridDimX, 1, 1,  blockSize, 1, 1,  stream,
         voxelInstances, cellCount,
-        m_dVertexOffsets, svo->getPageTable(), svo->getVoxelPool(lod),
-        svo->getGridX(), svo->getGridY(), svo->getGridZ(), lodDim,
+        m_dVertexOffsets, sampling.pageTable, sampling.pool,
+        sampling.gridX, sampling.gridY, sampling.gridZ, lodDim,
         outVertices, noIndices, maxOutVertices
     );
 }

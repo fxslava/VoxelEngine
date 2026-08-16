@@ -531,6 +531,162 @@ namespace compute::svo {
         CUdeviceptr getPageTable() const { return m_devicePageTable; }
         const uint32_t* getHostPageTable() const { return m_hostPageTable; }
 
+        // ═══════════════════════════════════════════════════════════════════
+        // THE COARSE CASCADES -- THEIR OWN TABLES, THEIR OWN POOLS
+        //
+        // A LOD1 page covers a 2x2x2 chunk group and a LOD2 page a 4x4x4 one,
+        // at 2 m and 4 m steps, and every page is the same 32^3. So a coarse
+        // cascade is indexed by GROUP, over a grid of ceil(gridN / 2^lod)
+        // groups -- a different index space from the macro index, which is why
+        // it needs a table of its own rather than a second reading of this one.
+        //
+        // ⚠️ SEPARATE POOLS ARE THE DECISION, NOT AN OPTIMISATION. Keeping the
+        // "one page index addresses all three pools" identity would reserve a
+        // 32 KiB LOD1 page for all eight chunks of every group and a LOD2 page
+        // for all sixty-four -- 768 MiB against 292 MiB at 8,192 slots, of
+        // which 476 MiB is never read. coarsePoolComparison() has that
+        // arithmetic and CoarsePageSpaceTest asserts the difference.
+        //
+        // ⚠️ AND THEY ARE DORMANT UNTIL initializeCoarseCascade() IS CALLED.
+        // Everything below answers for the LEGACY layout until then --
+        // samplingFor() hands back the shared table, the parallel m_lodPools
+        // and SVO_LOD_DIM -- so an engine that has not brought the coarse pager
+        // up behaves exactly as it did before any of this existed. That
+        // fallback is what lets the migration land a piece at a time instead of
+        // in the half-migrated state §0.8.5 warns is unrecoverable.
+        // ═══════════════════════════════════════════════════════════════════
+
+        /**
+         * @brief Brings up one coarse cascade's page table and page pool.
+         *
+         * @param lod       1 or 2. LOD0 is the fine cascade and is never coarse.
+         * @param pageCount Pages the cascade's pool holds -- its RESIDENCY, and
+         *        deliberately NOT the group count. Full residency is what this
+         *        design exists to avoid: LOD1 over the editor's 128x20x128 grid
+         *        is 64x10x64 groups = 1.28 GiB. The pool is sized like the fine
+         *        arena, by what is being looked at, and CoarsePager pages groups
+         *        through it on demand.
+         *
+         * The table is filled with SVO_PAGE_COMPRESSED rather than EMPTY, and
+         * that polarity is load-bearing: EMPTY means "there is nothing here and
+         * never was", which tells the sampler to answer air and tells nothing to
+         * ever ask for the group. COMPRESSED means "there is something here and
+         * you cannot see it yet", which is exactly true of a coarse group that
+         * has not been evaluated -- its density is a pure function of the CSG
+         * stack and can be produced whenever somebody wants it.
+         */
+        bool initializeCoarseCascade(uint32_t lod, uint32_t pageCount);
+
+        /// True once @p lod has a table and a pool. False for LOD0 always -- the
+        /// fine cascade is not one of these.
+        bool coarseCascadeReady(uint32_t lod) const {
+            return lod > 0 && lod < SVO_MAX_LODS && m_coarsePool[lod] != 0;
+        }
+
+        /// The cascade's page table, in GROUP order. Zero when dormant.
+        CUdeviceptr getCoarsePageTable(uint32_t lod) const {
+            return (lod < SVO_MAX_LODS) ? m_coarseDeviceTable[lod] : 0;
+        }
+
+        /// The cascade's page pool: pageCount * 32768 bytes. Zero when dormant.
+        CUdeviceptr getCoarsePool(uint32_t lod) const {
+            return (lod < SVO_MAX_LODS) ? m_coarsePool[lod] : 0;
+        }
+
+        uint32_t getCoarseGridX(uint32_t lod) const { return dimOf(lod, 0); }
+        uint32_t getCoarseGridY(uint32_t lod) const { return dimOf(lod, 1); }
+        uint32_t getCoarseGridZ(uint32_t lod) const { return dimOf(lod, 2); }
+
+        /// Pages the cascade's pool holds. Zero when dormant.
+        uint32_t getCoarsePageCount(uint32_t lod) const {
+            return (lod < SVO_MAX_LODS) ? m_coarsePageCount[lod] : 0;
+        }
+
+        /**
+         * @brief Everything a kernel needs in order to sample one cascade.
+         *
+         * ══ THE MIGRATION, FROM THE CONSUMER'S SIDE, IS THIS STRUCT ═══════════
+         *
+         * getVoxelDensityLOD() already takes (pageTable, pool, gridX/Y/Z, dim)
+         * and derives everything from them -- so under the migration the SAMPLER
+         * DOES NOT CHANGE AT ALL. Only what is handed to it does: the cascade's
+         * own table, its own pool, its grid measured in GROUPS, and a stride of
+         * a constant 32 instead of a per-cascade 32/16/8.
+         *
+         * That is why the migrated form is simpler than the one it replaces, and
+         * why this is one accessor rather than a change at each of the eight
+         * launch sites. A site that resolves its arguments itself is a site that
+         * can disagree with the others, which is the failure coarsePageSpace.h
+         * opens by describing: not a crash, real geometry standing where nobody
+         * authored it.
+         *
+         * ⚠️ THE GLOBAL VOXEL COORDINATE PASSED IN IS UNCHANGED BY THE
+         * MIGRATION, which is the fact the whole exercise turns on. At cascade l
+         * the world is `gridX * (32 / 2^l)` voxels across before and
+         * `ceil(gridX / 2^l) * 32` after, and those are the same span at the
+         * same step. Callers keep computing exactly the coordinates they already
+         * computed. See coarsePageSpace.h and its exhaustive cross-check.
+         */
+        struct LodSampling {
+            CUdeviceptr pageTable = 0;
+            CUdeviceptr pool      = 0;
+            uint32_t gridX = 0, gridY = 0, gridZ = 0;
+
+            /// Voxels per axis in a page: 32 once migrated, SVO_LOD_DIM[lod]
+            /// while the cascade is dormant.
+            uint32_t dim = 0;
+
+            /// True when this is the migrated (uniform 32^3, own table) form.
+            /// For a caller that has to know which index space it is in -- the
+            /// bake pipeline keys its coarse work on GROUPS when this is set and
+            /// on chunks when it is not.
+            bool coarse = false;
+        };
+
+        LodSampling samplingFor(uint32_t lod) const;
+
+        /**
+         * @brief Takes a coarse page out of @p lod's pool, zeroed, bound to
+         *        nothing.
+         *
+         * The coarse twin of reservePageIndex(), and it exists for the same
+         * reason: a CoarsePager slot owns its page for life and groups move
+         * THROUGH slots, so "give me a page" must not be coupled to "this group
+         * owns it". There is deliberately no counterpart that hands one back.
+         */
+        uint32_t reserveCoarsePageIndex(uint32_t lod, CUstream stream);
+
+        /// Points @p groupIndex at an already-reserved coarse page. Refuses a
+        /// sentinel or an out-of-pool index for the same reason
+        /// setPageIndexForChunk() does: the bound is the only thing separating
+        /// a page index from a page state.
+        ///
+        /// ⚠️ ANNOUNCES NOTHING. drainChunksWithNewDensity() is a queue of
+        /// MACRO indices consumed by the geometry cache's priming scan, and a
+        /// group index is not one -- feeding it a group would prime some
+        /// unrelated chunk. Coarse bakes are scheduled by the bake pipeline
+        /// from the group's own dirty set instead.
+        bool setCoarsePageIndex(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex);
+
+        /// Marks a coarse group's density as existing but not resident. What the
+        /// coarse arena calls on eviction -- and, unlike the fine cascade, it is
+        /// always true rather than conditionally so: a coarse page is CSG
+        /// re-evaluated, so it can always be produced again.
+        void markCoarsePageCompressed(uint32_t lod, uint32_t groupIndex);
+
+        /// Copies @p lod's changed table entries to the device. Same dirty-span
+        /// discipline as flushTableToGPU(), and for the same reason: the coarse
+        /// pager flushes once per group made resident.
+        void flushCoarseTableToGPU(uint32_t lod, CUstream stream);
+
+        /// Zeroes one coarse page. Called before a fill so the evaluation writes
+        /// over nothing but zeros -- csg_eval_chunk_kernel writes only the
+        /// voxels its program touches.
+        void clearCoarsePage(uint32_t lod, uint32_t pageIndex, CUstream stream) const;
+
+        /// The coarse table entry for a group, for tests and diagnostics.
+        uint32_t coarsePageState(uint32_t lod, uint32_t groupIndex) const;
+
         /**
          * @brief Counter bumped on every change to the CPU shadow page table.
          *
@@ -680,6 +836,39 @@ namespace compute::svo {
         /// destroy(). See isPoolArenaOwned() for why this is derived rather than
         /// configured.
         bool m_poolArenaOwned = false;
+
+        // ── The coarse cascades' storage. Index 0 is unused throughout. ──────
+        //
+        // The grid dimensions are computed for EVERY cascade at initialize(),
+        // whether or not the cascade is ever brought up, because they are pure
+        // arithmetic over the chunk grid and samplingFor() must be able to
+        // answer without a null check per field. The pools and tables are the
+        // part that costs memory, and those are allocated only on demand.
+        uint32_t    m_coarseGrid[SVO_MAX_LODS][3] = {};
+        uint32_t*   m_coarseHostTable[SVO_MAX_LODS]   = { nullptr };
+        CUdeviceptr m_coarseDeviceTable[SVO_MAX_LODS] = { 0 };
+        size_t      m_coarseTableCells[SVO_MAX_LODS]  = { 0 };
+        CUdeviceptr m_coarsePool[SVO_MAX_LODS]        = { 0 };
+        uint32_t    m_coarsePageCount[SVO_MAX_LODS]   = { 0 };
+        uint32_t    m_coarseNextPage[SVO_MAX_LODS]    = { 0 };
+
+        /// Per-cascade half-open dirty span, exactly as m_dirtyBegin/End is for
+        /// the fine table. Empty is begin > end.
+        mutable size_t m_coarseDirtyBegin[SVO_MAX_LODS] = {};
+        mutable size_t m_coarseDirtyEnd[SVO_MAX_LODS]   = {};
+
+        uint32_t dimOf(uint32_t lod, uint32_t axis) const {
+            return (lod < SVO_MAX_LODS) ? m_coarseGrid[lod][axis] : 0;
+        }
+
+        /// Fills m_coarseGrid from the chunk grid. Called by initialize(); split
+        /// out so the ceil division lives beside nothing else.
+        void computeCoarseGrids();
+
+        void markCoarseEntryDirty(uint32_t lod, size_t cell) const {
+            if (cell < m_coarseDirtyBegin[lod]) m_coarseDirtyBegin[lod] = cell;
+            if (cell + 1 > m_coarseDirtyEnd[lod]) m_coarseDirtyEnd[lod] = cell + 1;
+        }
 
         /// Widens the dirty range to include @p macroIdx. Every write to
         /// m_hostPageTable must go through this, which is why it takes the index

@@ -200,7 +200,21 @@ namespace renderer {
         float lodMaxWorld0 = 0.0f;
         float lodMaxWorld1 = 0.0f;
         float lodMaxWorld2 = 0.0f;
-        float voxelWorldPad[2] = { 0.0f, 0.0f };
+
+        // ══ WHICH CASCADES ARE ADDRESSED BY GROUP RATHER THAN BY CHUNK ══════
+        //
+        // Bit l set means cascade l's page table is indexed by GROUP -- 2x2x2
+        // chunks at LOD1, 4x4x4 at LOD2 -- so a feedback entry naming that
+        // cascade must carry a group index, not a macro index. Zero is the
+        // pre-migration layout and is what every pass but PageIdFeedbackPass
+        // leaves here.
+        //
+        // Takes the FIRST of the two reserved pad words rather than appending,
+        // so nothing above it moves and the two static_asserts below still
+        // stand. A uint in a float row is legal: HLSL packs by 4-byte slot and
+        // the shader declares its half as a uint.
+        uint32_t coarseCascadeMask = 0u;
+        float voxelWorldPad = 0.0f;
     };
 
     // The whole struct is memcpy'd into the b4 CBV, so C++'s idea of where a

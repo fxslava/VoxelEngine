@@ -1,4 +1,5 @@
 #include "compute/svo/csgCompiler.h"
+#include "compute/svo/coarsePageSpace.h"
 
 #include <algorithm>
 #include <cmath>
@@ -634,6 +635,33 @@ WorldBounds csgChunkQueryBounds(const SvoWorldConfig& config,
     bounds.max = { minX + chunkExtent + voxelSize,
                    minY + chunkExtent + voxelSize,
                    minZ + chunkExtent + voxelSize };
+    return bounds;
+}
+
+WorldBounds csgCoarseQueryBounds(const SvoWorldConfig& config,
+                                 int32_t gx, int32_t gy, int32_t gz, uint32_t lod) {
+    WorldBounds bounds;
+
+    const float baseVoxel = config.getVoxelSizeX();
+    if (!(baseVoxel > 0.0f) || lod >= SVO_MAX_LODS) return bounds;
+
+    // The cascade's own voxel, and the cascade's own page extent. At LOD0 both
+    // reduce to csgChunkQueryBounds()'s figures exactly -- coarseGroupSpan(0) is
+    // 1 -- which is the property that stops this being a second, subtly
+    // different derivation of the same box.
+    const float step   = coarseWorldStep(baseVoxel, lod);
+    const float extent = coarsePageWorldSpan(baseVoxel, lod);
+
+    const float minX = coarsePageWorldOrigin(config.worldMin.x, gx, baseVoxel, lod);
+    const float minY = coarsePageWorldOrigin(config.worldMin.y, gy, baseVoxel, lod);
+    const float minZ = coarsePageWorldOrigin(config.worldMin.z, gz, baseVoxel, lod);
+
+    // One voxel OF THIS CASCADE. See the header: a 4 m stencil dilated by 1 m
+    // prunes the nodes the group's own seam is reconstructed from.
+    bounds.min = { minX - step, minY - step, minZ - step };
+    bounds.max = { minX + extent + step,
+                   minY + extent + step,
+                   minZ + extent + step };
     return bounds;
 }
 

@@ -342,13 +342,24 @@ namespace compute::render {
 
     void VoxelMeshCache::buildDrawLists(float camVoxX, float camVoxY, float camVoxZ,
                                         const float* lodMinDist, const float* lodMaxDist,
-                                        float blendVoxels) {
+                                        float blendVoxels,
+                                        const CoarseDrawGrid& coarseGrid) {
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
         for (auto& list : m_shellDrawLists) list.clear();
         for (auto& v : m_drawnInstances) v = 0;
         for (auto& list : m_fadeOut) list.clear();
         for (auto& list : m_fadeIn)  list.clear();
+
+        if (coarseGrid.any()) {
+            buildCoarseDrawLists(camVoxX, camVoxY, camVoxZ, lodMinDist, lodMaxDist, coarseGrid);
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                m_drawSolid[lod]   = static_cast<uint32_t>(m_drawLists[lod].size());
+                m_drawFadeOut[lod] = 0;
+            }
+            return;
+        }
 
         for (const auto& [macroIdx, record] : m_records) {
             const float dx = record.cx * 32.0f + 16.0f - camVoxX;
@@ -446,6 +457,217 @@ namespace compute::render {
             m_drawLists[lod].insert(m_drawLists[lod].end(), m_fadeOut[lod].begin(), m_fadeOut[lod].end());
             m_drawLists[lod].insert(m_drawLists[lod].end(), m_fadeIn[lod].begin(),  m_fadeIn[lod].end());
         }
+    }
+
+    // =========================================================================
+    // THE COARSE DESCENT
+    //
+    // See CoarseDrawGrid for what goes wrong without it. Three passes, all
+    // O(cached records):
+    //
+    //   1. resolve each record's band and its finest available mesh block, and
+    //      the group it belongs to at each coarse cascade;
+    //   2. aggregate, per group, whether ANYTHING inside it both wants and can
+    //      be drawn finer than that group's cascade;
+    //   3. walk the records once more, descending coarsest-first, and emit each
+    //      covering block exactly once.
+    //
+    // ⚠️ THE CROSS-FADE IS OFF UNDER THIS PATH AND IS NOT MERELY UNIMPLEMENTED.
+    // The dither pairs two draws of ONE VOLUME on complementary halves of a
+    // Bayer threshold. A chunk's coarse partner is now its GROUP's block, which
+    // covers up to 64 chunks -- so fading one chunk against it would issue the
+    // group's whole geometry once per fading member, and the members that are
+    // not fading would be overdrawn by the coarse half rather than paired with
+    // it. Making it work needs the coarse draw clipped to the fine chunk's
+    // volume, which nothing in the shader can express today. A hard LOD switch
+    // pops; a wrong fade is z-fighting or a hole, and those are worse.
+    // =========================================================================
+    void VoxelMeshCache::buildCoarseDrawLists(float camVoxX, float camVoxY, float camVoxZ,
+                                              const float* lodMinDist, const float* lodMaxDist,
+                                              const CoarseDrawGrid& grid) {
+        m_drawEntries.clear();
+        m_drawEntries.reserve(m_records.size());
+        for (auto& map : m_groupNeedsFiner) map.clear();
+        for (auto& map : m_groupEmitted)    map.clear();
+
+        // ── PASS 1: resolve each record ─────────────────────────────────────
+        for (const auto& [macroIdx, record] : m_records) {
+            DrawEntry entry;
+            entry.macroIdx = macroIdx;
+            entry.record   = &record;
+
+            const float dx = record.cx * 32.0f + 16.0f - camVoxX;
+            const float dy = record.cy * 32.0f + 16.0f - camVoxY;
+            const float dz = record.cz * 32.0f + 16.0f - camVoxZ;
+            entry.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (entry.dist >= lodMinDist[lod] && entry.dist <= lodMaxDist[lod]) {
+                    entry.desired = lod;
+                    break;
+                }
+            }
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (record.lod[lod].valid()) { entry.finestMesh = lod; break; }
+            }
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (!grid.coarse[lod]) { entry.group[lod] = macroIdx; continue; }
+
+                const svo::GroupRef ref = svo::coarseGroupOf((int32_t)record.cx, (int32_t)record.cy,
+                                                             (int32_t)record.cz, lod,
+                                                             grid.gridX, grid.gridY, grid.gridZ);
+                entry.group[lod] = ref.valid ? ref.index : UINT32_MAX;
+            }
+
+            m_drawEntries.push_back(entry);
+        }
+
+        // ── PASS 2: does anything inside each group want to be finer? ───────
+        //
+        // "Wants AND can". A record whose band asks for LOD0 but which holds no
+        // LOD0 block cannot be drawn finer, so it must not force its group to
+        // subdivide -- subdividing for it would leave it drawing nothing while
+        // ALSO withdrawing the coarse block that was covering it. That is the
+        // graceful-degradation step the per-chunk path expressed as "coarsen
+        // until something is cached", restated as a property of the region.
+        for (const DrawEntry& entry : m_drawEntries) {
+            // Past the coarsest band: not drawn at all, and it constrains
+            // nothing. Leaving it out is what lets a group whose far members
+            // have fallen off the end still draw for the members that have not.
+            if (entry.desired >= svo::SVO_MAX_LODS) continue;
+            if (entry.finestMesh >= svo::SVO_MAX_LODS) continue;   // no geometry
+
+            for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (!grid.coarse[lod]) continue;
+                if (entry.group[lod] == UINT32_MAX) continue;
+
+                const bool wantsFiner = entry.desired < lod;
+                const bool canBeFiner = entry.finestMesh < lod;
+                if (wantsFiner && canBeFiner) m_groupNeedsFiner[lod][entry.group[lod]] = 1u;
+            }
+        }
+
+        // ── PASS 3: descend, coarsest first, and emit once ──────────────────
+        for (const DrawEntry& entry : m_drawEntries) {
+            if (entry.desired >= svo::SVO_MAX_LODS) continue;
+
+            bool covered = false;
+
+            for (uint32_t lod = svo::SVO_MAX_LODS; lod-- > 1; ) {
+                if (!grid.coarse[lod]) continue;
+                if (entry.group[lod] == UINT32_MAX) continue;
+
+                // ⚠️ THERE IS DELIBERATELY NO BAND TEST HERE, AND AN EARLIER
+                // VERSION OF THIS FUNCTION HAD ONE.
+                //
+                // "Only let cascade l cover a record whose band asks for l"
+                // reads like the missing safety check and is the catch-22 of
+                // §0.7.1 reopening. Coarse-first baking means the LOD2 shell
+                // lands BEFORE anything else, so for the first seconds of a
+                // scene every near chunk is exactly the case such a test would
+                // reject: it wants LOD0, it has only its group's LOD2 block, and
+                // refusing to draw that block leaves a hole -- which draws no
+                // pixel, reports no PageID sample, and is ranked coldest by the
+                // arena. That is the loop the coarse-first order exists to break.
+                //
+                // The bands still govern, through m_groupNeedsFiner: a group
+                // subdivides exactly when something inside it both WANTS a finer
+                // cascade and HAS a block there. So a fully-baked near region
+                // resolves to LOD0 and a far one to LOD2, while a half-baked
+                // region draws the coarsest thing it actually has. That is the
+                // per-chunk path's "coarsen until something is cached" fallback,
+                // restated as a property of the region -- and it is why the
+                // condition is about availability rather than about distance.
+                const auto needs = m_groupNeedsFiner[lod].find(entry.group[lod]);
+                if (needs != m_groupNeedsFiner[lod].end()) continue;   // subdivide
+
+                const ChunkMeshRecord* anchor = findGroupAnchorRecord(entry.group[lod], lod, grid);
+                if (!anchor || !anchor->lod[lod].valid()) continue;    // no block; subdivide
+
+                // ONE EMISSION PER GROUP. Up to 64 records resolve to the same
+                // block, and issuing it per member is the far field drawn 64
+                // times -- which is the exact cost the migration exists to
+                // remove, reintroduced on the draw side.
+                auto [it, fresh] = m_groupEmitted[lod].emplace(entry.group[lod], 1u);
+                if (fresh) {
+                    const memory::MeshBlockAlloc& block = anchor->lod[lod];
+                    m_drawLists[lod].push_back({ block.vertexCount, block.firstVertex });
+                    m_drawnVertices[lod] += block.vertexCount;
+                }
+                covered = true;
+                break;
+            }
+
+            if (covered) continue;
+
+            // ── The region was subdivided all the way down: this chunk draws
+            //    its own block. Coarsen within the record's OWN per-chunk
+            //    cascades only -- a coarse cascade's block is not this record's
+            //    to draw unless it is the group anchor, and the anchor case was
+            //    already handled above.
+            uint32_t chosen = svo::SVO_MAX_LODS;
+            for (uint32_t lod = entry.desired; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (grid.coarse[lod]) break;
+                if (entry.record->lod[lod].valid()) { chosen = lod; break; }
+            }
+            if (chosen >= svo::SVO_MAX_LODS) {
+                for (uint32_t lod = 0; lod < entry.desired && lod < svo::SVO_MAX_LODS; ++lod) {
+                    if (grid.coarse[lod]) continue;
+                    if (entry.record->lod[lod].valid()) { chosen = lod; break; }
+                }
+            }
+
+            if (chosen < svo::SVO_MAX_LODS) {
+                const memory::MeshBlockAlloc& block = entry.record->lod[chosen];
+                m_drawLists[chosen].push_back({ block.vertexCount, block.firstVertex });
+                m_drawnVertices[chosen] += block.vertexCount;
+            }
+
+            // The Cubes list, on the same decision. It has no cross-fade and no
+            // partner (see the note in the per-chunk path), so it is simply the
+            // finest per-chunk shell block the record holds at or past its band.
+            uint32_t shell = svo::SVO_MAX_LODS;
+            for (uint32_t lod = entry.desired; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (grid.coarse[lod]) break;
+                if (entry.record->shell[lod].valid()) { shell = lod; break; }
+            }
+            if (shell < svo::SVO_MAX_LODS) {
+                const memory::MeshBlockAlloc& block = entry.record->shell[shell];
+                m_shellDrawLists[shell].push_back({ block.vertexCount, block.firstVertex });
+                m_drawnInstances[shell] += block.vertexCount;
+            }
+        }
+
+        // The coarse cascades' Cubes blocks, on the same one-per-group rule the
+        // mesh takes. Emitted from the group's own emission set rather than
+        // re-descended, so the two representations cannot disagree about which
+        // regions are covered coarsely.
+        for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (!grid.coarse[lod]) continue;
+
+            for (const auto& [groupIndex, emitted] : m_groupEmitted[lod]) {
+                (void)emitted;
+                const ChunkMeshRecord* anchor = findGroupAnchorRecord(groupIndex, lod, grid);
+                if (!anchor || !anchor->shell[lod].valid()) continue;
+
+                const memory::MeshBlockAlloc& block = anchor->shell[lod];
+                m_shellDrawLists[lod].push_back({ block.vertexCount, block.firstVertex });
+                m_drawnInstances[lod] += block.vertexCount;
+            }
+        }
+    }
+
+    const ChunkMeshRecord* VoxelMeshCache::findGroupAnchorRecord(
+            uint32_t groupIndex, uint32_t lod, const CoarseDrawGrid& grid) const {
+        const svo::GroupAnchor anchor = svo::coarseGroupAnchor(groupIndex, lod,
+                                                               grid.gridX, grid.gridY, grid.gridZ);
+        if (!anchor.valid) return nullptr;
+
+        const uint32_t anchorIdx = static_cast<uint32_t>(
+            (size_t)anchor.cy * grid.gridX * grid.gridZ + (size_t)anchor.cz * grid.gridX + anchor.cx);
+        return find(anchorIdx);
     }
 
 } // namespace compute::render

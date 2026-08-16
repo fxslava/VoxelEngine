@@ -481,6 +481,33 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
         if (!core::pageIdIsValid(packed)) continue;
 
         const uint32_t macroIdx = core::pageIdChunk(packed);
+        const uint32_t lod = core::pageIdLod(packed);
+        if (lod < SVO_MAX_LODS) ++m_visibleByLod[lod];
+
+        // ══ THE CASCADE IS NOW ACTED ON, AND IT HAD TO BE ═══════════════════
+        //
+        // This used to feed every entry to the arena, with a note saying the
+        // cascade was recorded and not yet used -- true while one 32^3 page
+        // served all three cascades, because "chunk 4,102 wants LOD1" then named
+        // the same slot as "chunk 4,102 wants LOD0".
+        //
+        // Under the uniform-page migration it is false, and believing it is
+        // actively wrong rather than merely wasteful: a coarse entry now carries
+        // a GROUP index (see pageid_feedback.hlsl), which this arena cannot tell
+        // from a macro index. Group 5 of LOD2 would refresh CHUNK 5 -- a chunk
+        // somewhere else entirely, held resident and protected by the working
+        // set lock because something far away was on screen.
+        //
+        // Restricting to the fine cascade loses no signal. A pixel drawn at LOD1
+        // or LOD2 comes from a coarse page and needs no fine density resident at
+        // all, so the chunks such an entry named were never ones this arena had
+        // to keep.
+        //
+        // ⚠️ THE TEST IS ON THE PAGER'S KEYING, NOT ON THE ENTRY. With the
+        // coarse cascades dormant the shader emits a macro index at every
+        // cascade and the historical behaviour is restored exactly -- which is
+        // what m_coarseKeyed being false means and is its default.
+        if (lod != 0 && m_coarseKeyed) continue;
 
         // The bound test also covers a readback that arrived from a frame
         // recorded against a DIFFERENT world, which is what a scene load looks
@@ -489,16 +516,6 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
         // have.
         if (macroIdx >= gridCells) continue;
 
-        const uint32_t lod = core::pageIdLod(packed);
-        if (lod < SVO_MAX_LODS) ++m_visibleByLod[lod];
-
-        // ⚠️ THE CASCADE IS RECORDED AND NOT YET ACTED ON, and that is the
-        // honest state of it. The arena's residency is per CHUNK today -- one
-        // 32^3 page serves all three cascades through the parallel LOD pools --
-        // so "chunk 4,102 wants LOD1" and "chunk 4,102 wants LOD0" name the same
-        // slot and there is nothing for the policy to do differently. It becomes
-        // load-bearing when the coarse levels get page tables of their own (the
-        // uniform 32^3 migration), at which point the pair IS the page.
         m_arena.noteVisible(macroIdx);
     }
 }

@@ -113,4 +113,23 @@ namespace compute::svo {
     WorldBounds csgChunkQueryBounds(const SvoWorldConfig& config,
                                     int32_t cx, int32_t cy, int32_t cz);
 
+    /**
+     * @brief The same query box for a COARSE GROUP: the volume one uniform 32^3
+     *        page covers at @p lod, dilated by one voxel OF THAT CASCADE.
+     *
+     * ⚠️ THE DILATION SCALES WITH THE CASCADE AND THAT IS THE WHOLE POINT OF A
+     * SEPARATE FUNCTION. The stencil is one voxel wide in VOXELS, so at LOD2 it
+     * is four metres wide, not one. Dilating a 128 m box by a LOD0 voxel prunes
+     * the node that owns the densities the mesher reads across the group seam,
+     * and the far field seams at exactly the group boundaries -- which reads as
+     * a broken LOD transition and is a pruning bug.
+     *
+     * @param gx,gy,gz THE GROUP'S coordinates, not its anchor chunk's. Same
+     *        convention as CoarseFillLaunch, and for the same reason: the anchor
+     *        is `group * span`, so passing it puts the box `span` times too far
+     *        from the origin.
+     */
+    WorldBounds csgCoarseQueryBounds(const SvoWorldConfig& config,
+                                     int32_t gx, int32_t gy, int32_t gz, uint32_t lod);
+
 } // namespace compute::svo

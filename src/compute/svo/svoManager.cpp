@@ -1,4 +1,5 @@
 #include "compute/svo/svoManager.h"
+#include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/terrainCanvas.h"
 #include "compute/svo/terrainFootprint.h"
@@ -24,6 +25,11 @@ namespace compute::svo {
         m_tableSizeBytes = (size_t)m_gridX * m_gridY * m_gridZ * sizeof(uint32_t);
 
         m_cuda->warmupCache({ "shaders/svo.ptx|update_page_table_kernel" });
+
+        // Pure arithmetic over the chunk grid, so it is free and unconditional:
+        // samplingFor() can then answer for a dormant cascade without a branch
+        // per field. See initializeCoarseCascade() for the part that costs VRAM.
+        computeCoarseGrids();
 
         // 1. Allocate voxel pools for every LOD level
         for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
@@ -64,6 +70,18 @@ namespace compute::svo {
         for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
             if (m_lodPools[i]) { cuMemFree(m_lodPools[i]); m_lodPools[i] = 0; }
         }
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (m_coarsePool[lod])        { cuMemFree(m_coarsePool[lod]);              m_coarsePool[lod] = 0; }
+            if (m_coarseDeviceTable[lod]) { cuMemFree(m_coarseDeviceTable[lod]);       m_coarseDeviceTable[lod] = 0; }
+            if (m_coarseHostTable[lod])   { cuMemFreeHost(m_coarseHostTable[lod]);     m_coarseHostTable[lod] = nullptr; }
+            m_coarseTableCells[lod] = 0;
+            m_coarsePageCount[lod]  = 0;
+            m_coarseNextPage[lod]   = 0;
+            m_coarseDirtyBegin[lod] = SIZE_MAX;
+            m_coarseDirtyEnd[lod]   = 0;
+        }
+
         if (m_devicePageTable)   { cuMemFree(m_devicePageTable);   m_devicePageTable = 0; }
         if (m_hostPageTable)     { cuMemFreeHost(m_hostPageTable); m_hostPageTable = nullptr; }
         if (m_deviceUpdateQueue) { cuMemFree(m_deviceUpdateQueue); m_deviceUpdateQueue = 0; }
@@ -370,6 +388,33 @@ namespace compute::svo {
             markWholeTableDirty();
         }
 
+        // 2b. The coarse cascades, on the same terms. Their tables go back to
+        //     COMPRESSED rather than EMPTY -- see initializeCoarseCascade() for
+        //     why that is the correct resting state for a group whose density
+        //     exists as an evaluation nobody has run yet -- and their pools are
+        //     rewound, which is the coarse half of step 4 below.
+        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+            if (!m_coarsePool[lod]) continue;
+
+            CUDA_CHECK(cuMemsetD8Async(m_coarsePool[lod], 0,
+                                       static_cast<size_t>(m_coarsePageCount[lod]) * kCoarsePageBytes,
+                                       stream));
+            CUDA_CHECK(cuMemsetD32Async(m_coarseDeviceTable[lod], SVO_PAGE_COMPRESSED,
+                                        m_coarseTableCells[lod], stream));
+            std::fill_n(m_coarseHostTable[lod], m_coarseTableCells[lod], SVO_PAGE_COMPRESSED);
+
+            // ⚠️ m_coarseNextPage IS DELIBERATELY NOT REWOUND. A CoarsePager
+            //    slot owns its coarse page for the session, exactly as a
+            //    DensityPager slot owns its fine one, and clearVoxelWorld()
+            //    keeps both (it calls resetResidency(), which drops the
+            //    chunk->slot statements and keeps the slots). Rewinding the
+            //    bump allocator here would let a later reserve hand out a page
+            //    a live slot is still writing into -- two groups sharing 32 KiB,
+            //    which is one group's geometry standing in another's place.
+            m_coarseDirtyBegin[lod] = 0;
+            m_coarseDirtyEnd[lod]   = m_coarseTableCells[lod];
+        }
+
         // 3. Queued updates describe pages that no longer exist. Flushing them
         //    after this would write live indices back into a table that has just
         //    been emptied -- the exact ghost this function exists to remove.
@@ -439,6 +484,184 @@ namespace compute::svo {
             cuMemsetD8Async(ptr, 0, getLodPageBytes(i), stream);
         }
         return pageIndex;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // THE COARSE CASCADES
+    // ══════════════════════════════════════════════════════════════════════
+
+    void SvoManager::computeCoarseGrids() {
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            // Through coarseGroupSpan()/coarseGridFor() rather than by an open-
+            // coded shift, because the ceil division is the part with a silent
+            // wrong answer: a 129-chunk axis at LOD2 needs 33 groups and
+            // flooring loses the world's maximum corner entirely. That module
+            // owns the arithmetic and has the test for it.
+            const CoarseGrid grid = coarseGridFor(m_gridX, m_gridY, m_gridZ, lod);
+            m_coarseGrid[lod][0] = grid.x;
+            m_coarseGrid[lod][1] = grid.y;
+            m_coarseGrid[lod][2] = grid.z;
+            m_coarseDirtyBegin[lod] = SIZE_MAX;
+            m_coarseDirtyEnd[lod]   = 0;
+        }
+    }
+
+    bool SvoManager::initializeCoarseCascade(uint32_t lod, uint32_t pageCount) {
+        if (lod == 0 || lod >= SVO_MAX_LODS) {
+            LOG_ERROR("[SvoManager] initializeCoarseCascade({}): only cascades 1..{} are coarse.",
+                      lod, SVO_MAX_LODS - 1);
+            return false;
+        }
+        if (m_coarsePool[lod]) return true;      // already up; idempotent
+        if (pageCount == 0) {
+            LOG_ERROR("[SvoManager] initializeCoarseCascade({}): a pool of zero pages is not a mode.", lod);
+            return false;
+        }
+
+        const size_t cells = coarseTableCells(m_gridX, m_gridY, m_gridZ, lod);
+        if (cells == 0) return false;
+
+        // Never more pages than there are groups: past that the surplus can
+        // never be addressed, and it is 32 KiB each. A small world therefore
+        // ends up FULLY resident at the coarse cascades for free, which is the
+        // right answer and is not the same thing as sizing for full residency.
+        if (static_cast<size_t>(pageCount) > cells) {
+            pageCount = static_cast<uint32_t>(cells);
+        }
+
+        m_coarseTableCells[lod] = cells;
+        m_coarsePageCount[lod]  = pageCount;
+        m_coarseNextPage[lod]   = 0;
+
+        const size_t tableBytes = cells * sizeof(uint32_t);
+        const size_t poolBytes  = static_cast<size_t>(pageCount) * kCoarsePageBytes;
+
+        CUDA_CHECK(cuMemAlloc(&m_coarsePool[lod], poolBytes));
+        CUDA_CHECK(cuMemsetD8(m_coarsePool[lod], 0, poolBytes));
+
+        CUDA_CHECK(cuMemAlloc(&m_coarseDeviceTable[lod], tableBytes));
+        CUDA_CHECK(cuMemsetD32(m_coarseDeviceTable[lod], SVO_PAGE_COMPRESSED, cells));
+
+        CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_coarseHostTable[lod]), tableBytes));
+        std::fill_n(m_coarseHostTable[lod], cells, SVO_PAGE_COMPRESSED);
+
+        // ⚠️ COMPRESSED, NOT EMPTY, and the difference is the whole cascade.
+        // EMPTY is "there is nothing here and there never was", which makes the
+        // sampler answer air and makes nothing ever ask for the group. Every
+        // coarse group's density exists -- it is the CSG stack evaluated at the
+        // cascade's step -- it has simply never been produced. That is exactly
+        // what COMPRESSED means, and it is what lets residency stay demand-based
+        // instead of needing a separate "not yet built" state.
+
+        m_coarseDirtyBegin[lod] = SIZE_MAX;
+        m_coarseDirtyEnd[lod]   = 0;
+
+        LOG_INFO("[SvoManager] Coarse cascade {} up: {}x{}x{} groups ({} cells, {:.2f} MB table), "
+                 "{} pages ({:.2f} MB pool), {} chunks per page",
+                 lod, m_coarseGrid[lod][0], m_coarseGrid[lod][1], m_coarseGrid[lod][2],
+                 cells, tableBytes / (1024.0 * 1024.0),
+                 pageCount, poolBytes / (1024.0 * 1024.0), coarseGroupChunks(lod));
+        return true;
+    }
+
+    SvoManager::LodSampling SvoManager::samplingFor(uint32_t lod) const {
+        LodSampling s;
+        if (lod >= SVO_MAX_LODS) return s;
+
+        // THE LEGACY LAYOUT, and it is the answer for LOD0 always and for a
+        // dormant coarse cascade. Both read the shared table and the parallel
+        // per-chunk mip pool at SVO_LOD_DIM[lod] -- which is what every consumer
+        // did before the migration, so a build that has not brought the coarse
+        // pager up is byte-for-byte unchanged.
+        if (!coarseCascadeReady(lod)) {
+            s.pageTable = m_devicePageTable;
+            s.pool      = m_lodPools[lod];
+            s.gridX     = m_gridX;
+            s.gridY     = m_gridY;
+            s.gridZ     = m_gridZ;
+            s.dim       = SVO_LOD_DIM[lod];
+            s.coarse    = false;
+            return s;
+        }
+
+        s.pageTable = m_coarseDeviceTable[lod];
+        s.pool      = m_coarsePool[lod];
+        s.gridX     = m_coarseGrid[lod][0];
+        s.gridY     = m_coarseGrid[lod][1];
+        s.gridZ     = m_coarseGrid[lod][2];
+        s.dim       = kCoarsePageDim;
+        s.coarse    = true;
+        return s;
+    }
+
+    uint32_t SvoManager::reserveCoarsePageIndex(uint32_t lod, CUstream stream) {
+        if (!coarseCascadeReady(lod)) return UINT32_MAX;
+        if (m_coarseNextPage[lod] >= m_coarsePageCount[lod]) {
+            LOG_ERROR("[SvoManager] reserveCoarsePageIndex({}): all {} pages are in use.",
+                      lod, m_coarsePageCount[lod]);
+            return UINT32_MAX;
+        }
+
+        const uint32_t pageIndex = m_coarseNextPage[lod]++;
+
+        // One pool, one page size, one memset -- against reservePageIndex()'s
+        // loop over three pools of three different strides. That simplification
+        // is the uniform page, showing up in the smallest possible place.
+        cuMemsetD8Async(m_coarsePool[lod] + static_cast<size_t>(pageIndex) * kCoarsePageBytes,
+                        0, kCoarsePageBytes, stream);
+        return pageIndex;
+    }
+
+    bool SvoManager::setCoarsePageIndex(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex) {
+        if (!coarseCascadeReady(lod)) return false;
+        if (groupIndex >= m_coarseTableCells[lod]) return false;
+
+        if (!svoPageIsResident(pageIndex) || pageIndex >= m_coarsePageCount[lod]) {
+            LOG_ERROR("[SvoManager] setCoarsePageIndex(lod {}, group {}) refused: {} is not a "
+                      "valid coarse page index (pool holds {}).",
+                      lod, groupIndex, pageIndex, m_coarsePageCount[lod]);
+            return false;
+        }
+
+        m_coarseHostTable[lod][groupIndex] = pageIndex;
+        markCoarseEntryDirty(lod, groupIndex);
+        return true;
+    }
+
+    void SvoManager::markCoarsePageCompressed(uint32_t lod, uint32_t groupIndex) {
+        if (!coarseCascadeReady(lod)) return;
+        if (groupIndex >= m_coarseTableCells[lod]) return;
+
+        m_coarseHostTable[lod][groupIndex] = SVO_PAGE_COMPRESSED;
+        markCoarseEntryDirty(lod, groupIndex);
+    }
+
+    uint32_t SvoManager::coarsePageState(uint32_t lod, uint32_t groupIndex) const {
+        if (!coarseCascadeReady(lod)) return SVO_PAGE_EMPTY;
+        if (groupIndex >= m_coarseTableCells[lod]) return SVO_PAGE_EMPTY;
+        return m_coarseHostTable[lod][groupIndex];
+    }
+
+    void SvoManager::flushCoarseTableToGPU(uint32_t lod, CUstream stream) {
+        if (!coarseCascadeReady(lod)) return;
+        if (m_coarseDirtyBegin[lod] >= m_coarseDirtyEnd[lod]) return;
+
+        const size_t offsetBytes = m_coarseDirtyBegin[lod] * sizeof(uint32_t);
+        const size_t spanBytes   = (m_coarseDirtyEnd[lod] - m_coarseDirtyBegin[lod]) * sizeof(uint32_t);
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_coarseDeviceTable[lod] + offsetBytes,
+                                     m_coarseHostTable[lod] + m_coarseDirtyBegin[lod],
+                                     spanBytes, stream));
+
+        m_coarseDirtyBegin[lod] = SIZE_MAX;
+        m_coarseDirtyEnd[lod]   = 0;
+    }
+
+    void SvoManager::clearCoarsePage(uint32_t lod, uint32_t pageIndex, CUstream stream) const {
+        if (lod == 0 || lod >= SVO_MAX_LODS || !m_coarsePool[lod]) return;
+        if (pageIndex >= m_coarsePageCount[lod]) return;
+
+        cuMemsetD8Async(m_coarsePool[lod] + static_cast<size_t>(pageIndex) * kCoarsePageBytes,
+                        0, kCoarsePageBytes, stream);
     }
 
     void SvoManager::announceChunkMeshable(int32_t cx, int32_t cy, int32_t cz) const {

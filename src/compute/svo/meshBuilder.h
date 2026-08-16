@@ -77,10 +77,18 @@ public:
      * No index buffer is written: blocks are drawn non-indexed. See
      * mc_shell_generate_kernel.
      */
+    /// @param sampling which table, pool, grid and page stride this cascade is
+    ///        read through. Passed rather than derived from (svo, lod) because
+    ///        under the uniform-page migration a coarse cascade is a DIFFERENT
+    ///        index space -- its own table, over a grid measured in groups --
+    ///        and the cell list handed in was extracted in that space. Deriving
+    ///        it here would let the extraction and the meshing disagree about
+    ///        which grid a cell's coordinates are in, which is real geometry in
+    ///        the wrong place rather than a refusal. See SvoManager::samplingFor().
     void generateMeshAsync(
         CUdeviceptr voxelInstances, uint32_t cellCount,
         CUdeviceptr outVertices, uint32_t maxOutVertices,
-        svo::SvoManager* svo, uint32_t lod, CUstream stream
+        const svo::SvoManager::LodSampling& sampling, CUstream stream
     );
 
 private:

@@ -145,14 +145,48 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
-    // The page table's own indexing: y-major, then z, then x. Spelled out rather
-    // than shared because the host side computes it in C++ and the two must be
-    // read together -- see DensityPager::macroIndex().
-    const uint macroIdx = (uint) chunk.y * gridDimensions.x * gridDimensions.z
-                        + (uint) chunk.z * gridDimensions.x
-                        + (uint) chunk.x;
+    const uint lod = DesiredLodFor(worldPos.xyz);
 
-    RWUintBuffers[chunkId][outIndex] = PackPageId(macroIdx, DesiredLodFor(worldPos.xyz));
+    // ════════════════════════════════════════════════════════════════════════
+    // THE ENTRY NAMES THE PAGE THAT CASCADE ACTUALLY HAS, WHICH IS NOT ALWAYS
+    // A CHUNK.
+    //
+    // Under the uniform-page migration a coarse cascade's page table is indexed
+    // by GROUP -- 2x2x2 chunks at LOD1, 4x4x4 at LOD2 -- so "chunk 4,102 wants
+    // LOD2" names an index that cascade's table does not have. The host would
+    // then either look it up in the wrong table or, worse, look it up in the
+    // RIGHT table and get whichever group happens to sit at that index, marking
+    // a region on the other side of the world as visible.
+    //
+    // The group grid is CEIL division, matching coarseGridFor() exactly. A world
+    // whose axis is not a multiple of the span has one extra group at the
+    // maximum corner covering mostly nothing, and flooring here would fold the
+    // final chunks into the previous group -- reporting the wrong page for a
+    // strip of world at the far edge.
+    //
+    // The mask is zero on the pre-migration path, where this reduces to the
+    // macro index at every cascade exactly as it did.
+    // ════════════════════════════════════════════════════════════════════════
+    uint pageIdx;
+    if ((coarseCascadeMask & (1u << lod)) != 0u)
+    {
+        const uint span = 1u << lod;
+        const uint3 groups = (gridDimensions + span - 1u) / span;
+        const uint3 g = (uint3) chunk / span;
+
+        pageIdx = g.y * groups.x * groups.z + g.z * groups.x + g.x;
+    }
+    else
+    {
+        // The page table's own indexing: y-major, then z, then x. Spelled out
+        // rather than shared because the host side computes it in C++ and the
+        // two must be read together -- see DensityPager::macroIndex().
+        pageIdx = (uint) chunk.y * gridDimensions.x * gridDimensions.z
+                + (uint) chunk.z * gridDimensions.x
+                + (uint) chunk.x;
+    }
+
+    RWUintBuffers[chunkId][outIndex] = PackPageId(pageIdx, lod);
 }
 
 // ============================================================================

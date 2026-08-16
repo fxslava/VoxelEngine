@@ -428,6 +428,20 @@ namespace compute::svo {
             return slot < m_slotPages.size() ? m_slotPages[slot] : UINT32_MAX;
         }
 
+        /**
+         * @brief Tells this pager that the coarse cascades are addressed by
+         *        GROUP, so their feedback entries are not its to consume.
+         *
+         * Set by whoever brings the coarse cascades up. False -- the default --
+         * is the pre-migration world, where every PageID entry at every cascade
+         * is a macro index and all of them are this arena's heat.
+         *
+         * See notePageVisibility() for what consuming a group index as a macro
+         * index would do.
+         */
+        void setCoarseKeyed(bool coarseKeyed) { m_coarseKeyed = coarseKeyed; }
+        bool coarseKeyed() const { return m_coarseKeyed; }
+
     private:
         uint32_t macroIndex(int32_t cx, int32_t cy, int32_t cz) const {
             return static_cast<uint32_t>((size_t)cy * m_gridX * m_gridZ + (size_t)cz * m_gridX + cx);
@@ -541,6 +555,9 @@ namespace compute::svo {
         std::vector<uint32_t> m_encodeCandidates;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
+
+        /// See setCoarseKeyed(). False is the pre-migration behaviour.
+        bool m_coarseKeyed = false;
 
         /// Per-cascade request counts from the LAST notePageVisibility(), not
         /// accumulated: the histogram is a picture of the frame on screen, and a

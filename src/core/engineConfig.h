@@ -174,13 +174,50 @@ namespace core {
         /// able to rule the other in or out without a rebuild.
         bool densityPagingEnabled = true;
 
+        // ======================================================================
+        // THE COARSE CASCADES -- PAGES THAT COVER MORE WORLD
+        //
+        // Non-zero gives cascade 1 and cascade 2 their own page tables and their
+        // own pools of uniform 32^3 pages, each covering a 2x2x2 or 4x4x4 CHUNK
+        // GROUP -- 64 m and 128 m of world against LOD0's 32 m. The steps are
+        // unchanged (1 m / 2 m / 4 m, which is what the engine already had);
+        // what changes is that one coarse page, one bake and one draw now cover
+        // 8 or 64 chunks instead of one.
+        //
+        // ⚠️ THESE ARE A RESIDENCY, NOT A CAPACITY, and the distinction is the
+        // whole reason the migration is affordable. Full LOD1 residency over the
+        // editor's 128x20x128 grid is 64x10x64 groups = 1.28 GiB, which is more
+        // than the entire paging reclaim. Groups page in on demand exactly as
+        // chunks do, and because a coarse page is CSG re-evaluated rather than
+        // decoded, a coarse slot is always evictable -- there is no dirty page,
+        // no encode and no bitstream at these cascades.
+        //
+        // 2,048 + 1,024 pages is 96 MiB, and it buys 16,384 chunks of LOD1
+        // coverage and 65,536 of LOD2. Read against densityArenaSlots' 8,192
+        // chunks for 256 MiB: the far field is nearly free, which is the point.
+        //
+        // Zero on either leaves that cascade on the PRE-MIGRATION layout -- a
+        // per-chunk 16^3 or 8^3 mip page off the shared page table. Both zero is
+        // byte-for-byte the engine before the migration, which is what makes
+        // this a setting rather than a rewrite.
+        //
+        // Ignored unless densityPagingEnabled: coarse groups page against a
+        // world whose fine cascade is paged, and bringing them up over a fully
+        // resident pool is the half-migrated page table two shifts have warned
+        // is the one state nothing else can proceed from.
+        // ======================================================================
+        uint32_t coarsePagesLod1 = 2048;
+        uint32_t coarsePagesLod2 = 1024;
+
         bool operator==(const VoxelMemoryBudget& other) const {
             return meshPoolMB   == other.meshPoolMB
                 && cubesPoolMB  == other.cubesPoolMB
                 && smoothPoolMB == other.smoothPoolMB
                 && densityArenaSlots == other.densityArenaSlots
                 && maxInFlightBakes == other.maxInFlightBakes
-                && densityPagingEnabled == other.densityPagingEnabled;
+                && densityPagingEnabled == other.densityPagingEnabled
+                && coarsePagesLod1 == other.coarsePagesLod1
+                && coarsePagesLod2 == other.coarsePagesLod2;
         }
         bool operator!=(const VoxelMemoryBudget& other) const { return !(*this == other); }
     };
@@ -213,6 +250,14 @@ namespace core {
     /// 32,768-slot ceiling, so this is already past the point where the arena
     /// rather than the queue is the limit on every sane configuration.
     inline constexpr uint32_t kBakeInFlightMax = 64;
+
+    /// Where a coarse pool stops being a cache. 32,768 pages is 1 GiB at either
+    /// cascade, which is past the full LOD2 residency of the editor's world and
+    /// well past the point where the coarse cascades cost more than the fine one
+    /// they exist to relieve. SvoManager clamps to the actual group count on top
+    /// of this; the bound here is what stops a hand-edited file from asking for
+    /// the allocation in the first place.
+    inline constexpr uint32_t kCoarsePagesMax = 32768;
 
     // ==========================================================================
     // THE CONFIG FILE

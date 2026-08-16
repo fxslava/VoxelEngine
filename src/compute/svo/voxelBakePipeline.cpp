@@ -20,21 +20,31 @@ namespace compute::svo {
         /// for all of them at every LOD at once (see JobSlot::dShellMarks).
         constexpr uint32_t shellColumns(uint32_t lodDim) { return lodDim * lodDim; }
 
+        // ══ THE MARK BUFFER IS SIZED FOR A UNIFORM PAGE AT EVERY CASCADE ═════
+        //
+        // It used to be laid out from SVO_LOD_DIM, so cascade 1 got 16^2
+        // columns and cascade 2 got 8^2. Under the migration a coarse page is
+        // 32^3 whatever the cascade, so those regions are four and sixteen times
+        // too narrow -- and the failure is not a refusal. mark_shell_voxels_kernel
+        // is one thread per column with an early return past lodDim, so a launch
+        // sized for the page would write 1,024 columns into a 256-column region
+        // and run into the NEXT cascade's marks; a launch sized for the region
+        // would mark one corner of the page and leave the rest of the group with
+        // no cubes at all.
+        //
+        // So every cascade gets a full 32^2. The cost is the honest one and it
+        // is small: 3 x 1024 columns instead of 1344, i.e. 12 KiB per chunk of a
+        // job against 5.25 KiB -- 384 KiB per job slot at the default 32 chunks,
+        // and the slot is already ~450 KiB of dCellList.
+        constexpr uint32_t kShellColumnsPerLod = shellColumns(SVO_PAGE_DIM);
+
         /// Offset of a LOD's columns within one chunk's slice of the marks
         /// buffer, and the total width of that slice.
-        uint32_t shellColumnBase(uint32_t lod) {
-            uint32_t base = 0;
-            for (uint32_t l = 0; l < lod; ++l) base += shellColumns(SVO_LOD_DIM[l]);
-            return base;
-        }
-        uint32_t shellColumnsAllLods() { return shellColumnBase(SVO_MAX_LODS); }
+        constexpr uint32_t shellColumnBase(uint32_t lod) { return lod * kShellColumnsPerLod; }
+        constexpr uint32_t shellColumnsAllLods() { return SVO_MAX_LODS * kShellColumnsPerLod; }
 
         /// The widest single-LOD scan, which is what the scan scratch must cover.
-        uint32_t shellMaxColumns() {
-            uint32_t widest = 0;
-            for (uint32_t l = 0; l < SVO_MAX_LODS; ++l) widest = std::max(widest, shellColumns(SVO_LOD_DIM[l]));
-            return widest;
-        }
+        constexpr uint32_t shellMaxColumns() { return kShellColumnsPerLod; }
     }
 
     bool VoxelBakePipeline::cubesEnabled() const {
@@ -203,6 +213,17 @@ namespace compute::svo {
         m_residencyEpoch = 1;
         m_residencyScratch.reserve(11);
 
+        // ⚠️ THE STAMP ARRAY IS SHARED BETWEEN THE CHUNK AND GROUP SPACES AND
+        // THAT IS SAFE FOR ONE REASON: a job is a single cascade (rule 4), and
+        // the epoch is bumped per JOB. So the indices in flight against the
+        // array at any moment are all from one space, and a coarse grid is
+        // strictly smaller than the chunk grid, so a group index is always in
+        // bounds. Two cascades sharing one epoch would alias -- group 5 of LOD2
+        // and chunk 5 -- which is why the epoch bump must stay per job and not
+        // per tick.
+
+        refreshSampling();
+
         if (!meshEnabled() && !cubesEnabled()) {
             LOG_ERROR("[VoxelBake] The cache has neither pool; there is nothing to bake into.");
             return false;
@@ -291,6 +312,17 @@ namespace compute::svo {
     // backwards.
     // =======================================================================
     void VoxelBakePipeline::expandHalo(int32_t cx, int32_t cy, int32_t cz) {
+        // The FINE cascade's mask, and any coarse cascade still running per
+        // chunk. Split from the group-owed mask below because the two are owed
+        // by different things: a per-chunk cascade is owed by this chunk, a
+        // group cascade is owed by the group's anchor.
+        uint8_t chunkMask = 0;
+        uint8_t groupMask = 0;
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+            (coarseAt(lod) ? groupMask : chunkMask) |= static_cast<uint8_t>(1u << lod);
+        }
+
         for (int32_t dz = -1; dz <= 0; ++dz) {
             for (int32_t dy = -1; dy <= 0; ++dy) {
                 for (int32_t dx = -1; dx <= 0; ++dx) {
@@ -314,10 +346,10 @@ namespace compute::svo {
                     // A lodMask of zero would otherwise leave a permanent entry
                     // owing nothing: never schedulable, never erased, and
                     // counted in the backlog forever.
-                    if (m_config.lodMask != 0) {
+                    if (chunkMask != 0) {
                         uint8_t& owed = m_dirty[macroIdx];
                         const bool wasNew = (owed == 0);
-                        owed |= static_cast<uint8_t>(m_config.lodMask);
+                        owed |= chunkMask;
 
                         if (wasNew && (dx || dy || dz)) ++m_stats.haloChunks;
                     }
@@ -327,6 +359,94 @@ namespace compute::svo {
                 }
             }
         }
+
+        // ══ THE SAME HALO, ONE LEVEL UP ═════════════════════════════════════
+        //
+        // At a group cascade the unit is a group, so rule 1 has to be restated
+        // in group space rather than applied to chunks and then projected. Both
+        // readings look plausible and only one is right:
+        //
+        //   WRONG  map each of the eight halo CHUNKS to its group. That is the
+        //          set of groups the edit touches, which is not the same thing:
+        //          a group whose mesh reads across into the edited group is not
+        //          itself touched, so it is missed, and the far field keeps a
+        //          one-voxel band of stale surface along every group seam. The
+        //          band is 4 m wide at LOD2, which is a visible ridge.
+        //
+        //   RIGHT  take the edited chunk's group and go one step negative IN
+        //          GROUPS, because a coarse cell owned by group G samples
+        //          forwards into G+X, G+Y and G+Z exactly as a fine cell does
+        //          into its chunk neighbours.
+        //
+        // The anchor chunk is what carries the bit, which is what keeps the
+        // whole backlog in one index space -- see setCoarsePager().
+        if (groupMask == 0) return;
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if ((groupMask & (1u << lod)) == 0) continue;
+
+            const GroupRef home = coarseGroupOf(cx, cy, cz, lod, m_gridX, m_gridY, m_gridZ);
+            if (!home.valid) continue;
+
+            for (int32_t dz = -1; dz <= 0; ++dz) {
+                for (int32_t dy = -1; dy <= 0; ++dy) {
+                    for (int32_t dx = -1; dx <= 0; ++dx) {
+                        const int32_t gx = (int32_t)home.gx + dx;
+                        const int32_t gy = (int32_t)home.gy + dy;
+                        const int32_t gz = (int32_t)home.gz + dz;
+                        if (!inUnitGrid(lod, gx, gy, gz)) continue;
+
+                        const uint32_t groupIndex = unitIndex(lod, gx, gy, gz);
+                        const GroupAnchor anchor  = coarseGroupAnchor(groupIndex, lod,
+                                                                     m_gridX, m_gridY, m_gridZ);
+                        if (!anchor.valid) continue;
+
+                        const uint32_t anchorIdx = macroIndex(anchor.cx, anchor.cy, anchor.cz);
+
+                        // The anchor's generation has to move too. It is what
+                        // finish() compares against to decide whether the coarse
+                        // geometry a job is holding still describes this world,
+                        // and the anchor is usually NOT one of the eight chunks
+                        // the loop above bumped.
+                        ++m_generation[anchorIdx];
+
+                        uint8_t& owed = m_dirty[anchorIdx];
+                        const bool wasNew = (owed == 0);
+                        owed |= static_cast<uint8_t>(1u << lod);
+                        if (wasNew) ++m_stats.haloChunks;
+
+                        m_cache->markStale(anchorIdx);
+                    }
+                }
+            }
+        }
+    }
+
+    void VoxelBakePipeline::refreshSampling() {
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            m_sampling[lod] = m_svo ? m_svo->samplingFor(lod) : SvoManager::LodSampling{};
+        }
+    }
+
+    void VoxelBakePipeline::resolveUnit(JobChunk& chunk, uint32_t lod) const {
+        if (!coarseAt(lod)) {
+            // The unit IS the chunk. Spelled rather than left uninitialised so
+            // every downstream site can read the unit fields unconditionally.
+            chunk.unitIdx = chunk.macroIdx;
+            chunk.ux = chunk.cx; chunk.uy = chunk.cy; chunk.uz = chunk.cz;
+            return;
+        }
+
+        const GroupRef group = coarseGroupOf((int32_t)chunk.cx, (int32_t)chunk.cy, (int32_t)chunk.cz,
+                                             lod, m_gridX, m_gridY, m_gridZ);
+        if (!group.valid) {
+            chunk.unitIdx = chunk.macroIdx;
+            chunk.ux = chunk.cx; chunk.uy = chunk.cy; chunk.uz = chunk.cz;
+            return;
+        }
+
+        chunk.unitIdx = group.index;
+        chunk.ux = group.gx; chunk.uy = group.gy; chunk.uz = group.gz;
     }
 
     void VoxelBakePipeline::invalidate(const std::vector<ChunkRef>& footprint) {
@@ -344,15 +464,43 @@ namespace compute::svo {
     void VoxelBakePipeline::invalidateAll() {
         if (m_config.lodMask == 0) return;
 
+        uint8_t chunkMask = 0;
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+            if (!coarseAt(lod)) chunkMask |= static_cast<uint8_t>(1u << lod);
+        }
+
         for (uint32_t cy = 0; cy < m_gridY; ++cy) {
             for (uint32_t cz = 0; cz < m_gridZ; ++cz) {
                 for (uint32_t cx = 0; cx < m_gridX; ++cx) {
                     const uint32_t macroIdx = macroIndex((int32_t)cx, (int32_t)cy, (int32_t)cz);
                     ++m_generation[macroIdx];
-                    m_dirty[macroIdx] |= static_cast<uint8_t>(m_config.lodMask);
+                    if (chunkMask) m_dirty[macroIdx] |= chunkMask;
                 }
             }
         }
+
+        // The group cascades are walked over GROUPS, not over chunks filtered to
+        // anchors. Same set either way, and this one is 8x and 64x cheaper --
+        // which for the editor's 327,680-chunk grid is the difference between
+        // three full sweeps and one plus a rounding error.
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+            if (!coarseAt(lod)) continue;
+
+            const SvoManager::LodSampling& s = m_sampling[lod];
+            const size_t groups = (size_t)s.gridX * s.gridY * s.gridZ;
+
+            for (uint32_t g = 0; g < groups; ++g) {
+                const GroupAnchor anchor = coarseGroupAnchor(g, lod, m_gridX, m_gridY, m_gridZ);
+                if (!anchor.valid) continue;
+
+                const uint32_t anchorIdx = macroIndex(anchor.cx, anchor.cy, anchor.cz);
+                ++m_generation[anchorIdx];
+                m_dirty[anchorIdx] |= static_cast<uint8_t>(1u << lod);
+            }
+        }
+
         m_stats.dirtyChunks = static_cast<uint32_t>(m_dirty.size());
     }
 
@@ -371,12 +519,19 @@ namespace compute::svo {
             const JobChunk& chunk, std::vector<std::array<int32_t, 3>>& out) const {
         out.clear();
 
-        // The eight forward chunks the MESH reads: N and its positive
-        // neighbours, diagonals included.
+        // ⚠️ THE UNIT'S COORDINATES, NOT THE CHUNK'S. The residency question is
+        // "which pages does this mesh read", and at a coarse cascade a mesh
+        // reads coarse PAGES: group G's cells sample gx..gx+1 in the cascade's
+        // own voxel space, so they read into G's positive GROUP neighbours.
+        // Walking chunk neighbours here would pin the eight chunks around the
+        // anchor -- seven of which are inside G itself and none of which is the
+        // page being read -- so the group's far faces would sample a COMPRESSED
+        // coarse page as air and the surface would close off along every group
+        // seam. That is the §0.7.3 seam, 64 m wide.
         for (int32_t dz = 0; dz <= 1; ++dz) {
             for (int32_t dy = 0; dy <= 1; ++dy) {
                 for (int32_t dx = 0; dx <= 1; ++dx) {
-                    out.push_back({ (int32_t)chunk.cx + dx, (int32_t)chunk.cy + dy, (int32_t)chunk.cz + dz });
+                    out.push_back({ (int32_t)chunk.ux + dx, (int32_t)chunk.uy + dy, (int32_t)chunk.uz + dz });
                 }
             }
         }
@@ -392,14 +547,25 @@ namespace compute::svo {
         // Only the three FACE neighbours: the marking never samples a backward
         // diagonal, so pulling in the other four would cost slots for nothing.
         if (cubesEnabled()) {
-            out.push_back({ (int32_t)chunk.cx - 1, (int32_t)chunk.cy,     (int32_t)chunk.cz     });
-            out.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy - 1, (int32_t)chunk.cz     });
-            out.push_back({ (int32_t)chunk.cx,     (int32_t)chunk.cy,     (int32_t)chunk.cz - 1 });
+            out.push_back({ (int32_t)chunk.ux - 1, (int32_t)chunk.uy,     (int32_t)chunk.uz     });
+            out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy - 1, (int32_t)chunk.uz     });
+            out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy,     (int32_t)chunk.uz - 1 });
         }
     }
 
     bool VoxelBakePipeline::acquireResidency(BakeJob& job, const JobChunk& chunk) {
-        if (!m_pager) return true;   // world is resident; nothing to do
+        // A job is one cascade wide (rule 4), so its mask has exactly one bit
+        // and that bit decides which index space and which pager this walk is
+        // in. Derived rather than passed, so it cannot disagree with the mask
+        // the dispatch stages read.
+        const uint32_t lod    = coarsestOwed(job.lodMask);
+        const bool     coarse = lod < SVO_MAX_LODS && coarseAt(lod);
+
+        // The world is resident and nothing pages: the historical behaviour.
+        // A coarse cascade always pages -- there is no "resident" state for a
+        // group, its page is an evaluation nobody has run yet -- so the fine
+        // pager being absent does not exempt it.
+        if (!m_pager && !coarse) return true;
 
         gatherResidencyNeighbourhood(chunk, m_residencyScratch);
 
@@ -409,9 +575,13 @@ namespace compute::svo {
         const size_t mark = job.pinnedMacros.size();
 
         for (const auto& n : m_residencyScratch) {
-            if (!inGrid(n[0], n[1], n[2])) continue;   // edge of the world reads as air legitimately
+            // Edge of the world reads as air legitimately. Bounded by the
+            // CASCADE's grid, which for a coarse one is the group grid -- and
+            // ceil division means its maximum corner may cover chunks that do
+            // not exist, whose voxels evaluate to air, which is correct.
+            if (!inUnitGrid(lod, n[0], n[1], n[2])) continue;
 
-            const uint32_t macroIdx = macroIndex(n[0], n[1], n[2]);
+            const uint32_t macroIdx = unitIndex(lod, n[0], n[1], n[2]);
             ++m_stats.residencyRequests;
 
             // ── THE DEDUPLICATION, AND WHY IT IS A STAMP AND NOT A SET ──────
@@ -442,11 +612,31 @@ namespace compute::svo {
             // A neighbour that is wanted on its own account later still gets
             // its announcement -- see DensityPager::m_slotOwesAnnounce.
             uint32_t page = UINT32_MAX;
-            const ResidencyStatus st = m_pager->makeResident(
-                n[0], n[1], n[2], page, m_stream,
-                DensityPager::ResidencyMode::NonBlocking,
-                DensityPager::ResidencyPurpose::BoundarySample);
-            if (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid) {
+            bool refused = false;
+
+            if (coarse) {
+                // ── THE COARSE PATH, AND IT ASKS NO ANNOUNCEMENT QUESTION ────
+                //
+                // ResidencyPurpose exists because a fine fault-in could put a
+                // chunk on the "gained density" queue and set off the ghost-
+                // neighbour cascade (§0.10.1). There is no such queue for
+                // groups: coarse bakes are scheduled out of m_dirty by the
+                // anchor that owes them, and setCoarsePageIndex() announces
+                // nothing at all. So the whole distinction is absent here
+                // rather than defaulted -- which is the honest shape, since a
+                // group faulted in as a neighbour and wanted later is simply
+                // AlreadyResident and already has its bit owed if anyone owes it.
+                const CoarseResidency st = m_coarsePager->makeResident(lod, macroIdx, page, m_stream);
+                refused = (st == CoarseResidency::ArenaFull || st == CoarseResidency::Invalid);
+            } else {
+                const ResidencyStatus st = m_pager->makeResident(
+                    n[0], n[1], n[2], page, m_stream,
+                    DensityPager::ResidencyMode::NonBlocking,
+                    DensityPager::ResidencyPurpose::BoundarySample);
+                refused = (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid);
+            }
+
+            if (refused) {
                 // Give back everything THIS CHUNK took. A chunk that cannot be
                 // fully resident must leave no trace, or its partial pins hold
                 // slots hostage for work that will never run -- and its stamps
@@ -456,18 +646,34 @@ namespace compute::svo {
                 for (size_t i = mark; i < job.pinnedMacros.size(); ++i) {
                     m_residencyStamp[job.pinnedMacros[i]] = 0;
                 }
-                releasePins(job.pinnedMacros, mark);
+                releasePins(job.pinnedMacros, mark, lod);
                 m_arenaWasFull = true;
                 return false;
             }
-            m_pager->pin(n[0], n[1], n[2]);
+
+            if (coarse) m_coarsePager->pin(lod, macroIdx);
+            else        m_pager->pin(n[0], n[1], n[2]);
+
             job.pinnedMacros.push_back(macroIdx);
             ++m_stats.residencyAcquires;
         }
         return true;
     }
 
-    void VoxelBakePipeline::releasePins(std::vector<uint32_t>& pinned, size_t from) {
+    void VoxelBakePipeline::releasePins(std::vector<uint32_t>& pinned, size_t from, uint32_t lod) {
+        // ⚠️ THE LOD DECIDES WHICH INDEX SPACE THE STORED NUMBERS ARE IN, and
+        // getting it wrong is silent in both directions: a group index decoded
+        // over the chunk grid names some unrelated chunk and unpins it (freeing
+        // a slot a live job is reading), while leaving the real pin held forever
+        // (a coarse slot the arena can never reuse). Neither fails an assert.
+        if (lod < SVO_MAX_LODS && coarseAt(lod)) {
+            for (size_t i = from; i < pinned.size(); ++i) {
+                m_coarsePager->unpin(lod, pinned[i]);
+            }
+            pinned.resize(from);
+            return;
+        }
+
         if (!m_pager) { pinned.resize(from); return; }
         for (size_t i = from; i < pinned.size(); ++i) {
             const uint32_t macroIdx = pinned[i];
@@ -479,7 +685,7 @@ namespace compute::svo {
     }
 
     void VoxelBakePipeline::releaseResidency(BakeJob& job) {
-        releasePins(job.pinnedMacros, 0);
+        releasePins(job.pinnedMacros, 0, coarsestOwed(job.lodMask));
     }
 
     // =======================================================================
@@ -507,13 +713,16 @@ namespace compute::svo {
             // requests[lod * chunkCount + i]. The estimate kernel takes lodDim as a
             // launch parameter and ignores McChunkRequest::lod, so the list has to be
             // grouped by LOD rather than tagged per entry.
+            // ⚠️ THE UNIT'S COORDINATES. The kernel computes gx = c* * lodDim,
+            // which at a coarse cascade must be group * 32 -- see JobChunk::ux
+            // for what passing the anchor chunk instead would place where.
             std::vector<McChunkRequest> requests(entries);
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 for (uint32_t i = 0; i < chunkCount; ++i) {
                     const JobChunk& chunk = job.chunks[i];
                     requests[lod * chunkCount + i] = {
-                        static_cast<uint16_t>(chunk.cx), static_cast<uint16_t>(chunk.cy),
-                        static_cast<uint16_t>(chunk.cz), static_cast<uint16_t>(lod)
+                        static_cast<uint16_t>(chunk.ux), static_cast<uint16_t>(chunk.uy),
+                        static_cast<uint16_t>(chunk.uz), static_cast<uint16_t>(lod)
                     };
                 }
             }
@@ -529,14 +738,14 @@ namespace compute::svo {
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 if ((job.lodMask & (1u << lod)) == 0) continue;
 
-                const uint32_t lodDim = SVO_LOD_DIM[lod];
-                const uint32_t block  = (lodDim < 16) ? lodDim : 16;
+                const SvoManager::LodSampling& s = m_sampling[lod];
+                const uint32_t block = (s.dim < 16) ? s.dim : 16;
 
                 m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
                     chunkCount, 1, 1,  block, block, 1,  m_stream,
                     slot.dRequests, lod * chunkCount, chunkCount,
-                    m_svo->getPageTable(), m_svo->getVoxelPool(lod),
-                    m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim),
+                    s.pageTable, s.pool,
+                    s.gridX, s.gridY, s.gridZ, static_cast<int>(s.dim),
                     slot.dCells, slot.dVertices);
             }
         }
@@ -580,8 +789,11 @@ namespace compute::svo {
         JobSlot& slot = m_slots[job.slot];
         const uint32_t chunkCount = static_cast<uint32_t>(job.chunks.size());
 
+        // The unit's index: mark_shell_voxels_kernel decodes this against the
+        // grid dimensions it is handed, which for a coarse cascade are the
+        // GROUP grid's.
         std::vector<uint32_t> macros(chunkCount);
-        for (uint32_t i = 0; i < chunkCount; ++i) macros[i] = job.chunks[i].macroIdx;
+        for (uint32_t i = 0; i < chunkCount; ++i) macros[i] = job.chunks[i].unitIdx;
         CUDA_CHECK(cuMemcpyHtoDAsync(slot.dShellChunks, macros.data(), chunkCount * sizeof(uint32_t), m_stream));
         CUDA_CHECK(cuMemsetD32Async(slot.dShellJobCount, chunkCount, 1, m_stream));
 
@@ -590,7 +802,8 @@ namespace compute::svo {
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             if ((job.lodMask & (1u << lod)) == 0) continue;
 
-            const uint32_t lodDim  = SVO_LOD_DIM[lod];
+            const SvoManager::LodSampling& s = m_sampling[lod];
+            const uint32_t lodDim  = s.dim;
             const uint32_t columns = shellColumns(lodDim);
 
             // ONE THREAD PER COLUMN, so the block must be exactly lodDim x
@@ -615,8 +828,8 @@ namespace compute::svo {
             m_cuda->launchKernel("shaders/render.ptx|mark_shell_voxels_kernel",
                 chunkCount, 1, 1,  block, block, 1,  m_stream,
                 slot.dShellChunks, slot.dShellJobCount,
-                m_svo->getPageTable(), m_svo->getVoxelPool(lod),
-                m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim), marks);
+                s.pageTable, s.pool,
+                s.gridX, s.gridY, s.gridZ, static_cast<int>(lodDim), marks);
 
             m_cuda->launchKernel("shaders/render.ptx|count_shell_voxels_kernel",
                 chunkCount, 1, 1,  256, 1, 1,  m_stream,
@@ -698,24 +911,24 @@ namespace compute::svo {
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 if (chunk.cells[lod] == 0 || !chunk.block[lod].valid()) continue;
 
-                const uint32_t lodDim = SVO_LOD_DIM[lod];
-                const uint32_t block  = (lodDim < 16) ? lodDim : 16;
-                const size_t   at     = (size_t)lod * chunkCount + i;
+                const SvoManager::LodSampling& s = m_sampling[lod];
+                const uint32_t block = (s.dim < 16) ? s.dim : 16;
+                const size_t   at    = (size_t)lod * chunkCount + i;
 
                 const CUdeviceptr args = slot.dCellArgs + at * kCellArgsWords * sizeof(uint32_t);
                 CUDA_CHECK(cuMemsetD32Async(args, 0, kCellArgsWords, m_stream));
 
                 m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
                     1, 1, 1,  block, block, 1,  m_stream,
-                    m_svo->getPageTable(), m_svo->getVoxelPool(lod),
-                    m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim),
+                    s.pageTable, s.pool,
+                    s.gridX, s.gridY, s.gridZ, static_cast<int>(s.dim),
                     slot.dRequests, static_cast<uint32_t>(at), 1u,
                     args, slot.dCellList, m_config.maxCellsPerChunk);
 
                 m_mesher.generateMeshAsync(
                     slot.dCellList, chunk.cells[lod],
                     m_cache->blockAddress(chunk.block[lod]), chunk.block[lod].capacity,
-                    m_svo, lod, m_stream);
+                    s, m_stream);
             }
         }
 
@@ -753,7 +966,8 @@ namespace compute::svo {
         JobSlot& slot = m_slots[job.slot];
         JobChunk& chunk = job.chunks[chunkIndex];
 
-        const uint32_t lodDim  = SVO_LOD_DIM[lod];
+        const SvoManager::LodSampling& s = m_sampling[lod];
+        const uint32_t lodDim  = s.dim;
         const uint32_t columns = shellColumns(lodDim);
 
         const size_t at = (size_t)shellColumnBase(lod) * m_config.maxChunksPerJob
@@ -770,7 +984,7 @@ namespace compute::svo {
         m_cuda->launchKernel("shaders/render.ptx|pack_shell_voxels_kernel",
             (columns + 255) / 256, 1, 1,  256, 1, 1,  m_stream,
             slot.dShellChunks + (size_t)chunkIndex * sizeof(uint32_t), slot.dShellOne,
-            m_gridX, m_gridY, m_gridZ, static_cast<int>(lodDim),
+            s.gridX, s.gridY, s.gridZ, static_cast<int>(lodDim),
             marks, offsets,
             slot.dShellArgs,
             m_cache->shellBlockAddress(chunk.shellBlock[lod]),
@@ -1166,6 +1380,13 @@ namespace compute::svo {
                 chunk.cz         = (entry.macroIdx / m_gridX) % m_gridZ;
                 chunk.cy         = entry.macroIdx / (m_gridX * m_gridZ);
                 chunk.generation = m_generation[entry.macroIdx];
+
+                // The cascade's own space, before anything reads it: residency,
+                // the estimate requests and the shell list all take the unit
+                // fields, and they must be resolved from the LOD this entry is
+                // for rather than from the job's mask, which is only set once
+                // the first entry has been taken.
+                resolveUnit(chunk, entry.lod);
 
                 // Density first, and it may refuse. Put the LOD back and stop
                 // building THIS job rather than dropping it: the arena needs its

@@ -59,6 +59,8 @@
 #pragma once
 
 #include "compute/cudaManager.h"
+#include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/coarsePager.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/rockModifier.h"
@@ -370,6 +372,40 @@ namespace compute::svo {
         void setDensityPager(DensityPager* pager) { m_pager = pager; }
         DensityPager* densityPager() const { return m_pager; }
 
+        /**
+         * @brief Opt into the uniform-page coarse cascades.
+         *
+         * ══ WHAT CHANGES, AND WHAT DELIBERATELY DOES NOT ═════════════════════
+         *
+         * With a coarse pager the UNIT OF WORK at cascades 1 and 2 stops being a
+         * chunk and becomes a GROUP -- 2x2x2 chunks at LOD1, 4x4x4 at LOD2 --
+         * which is the whole prize: 64x fewer LOD2 bakes and 64x fewer LOD2
+         * draws for the same coverage.
+         *
+         * What does NOT change is the bookkeeping's index space. `m_dirty`,
+         * `m_generation` and VoxelMeshCache's records stay keyed by MACRO INDEX,
+         * and a coarse cascade's bit is only ever set on a group's ANCHOR CHUNK.
+         * So a group is named, throughout this class, by the chunk at its
+         * minimum corner, and only the arguments handed to kernels and to the
+         * residency pager move into group space -- see JobChunk::ux.
+         *
+         * That is what keeps the migration from rippling through publish(),
+         * buildDrawLists() and the generation map, which §0.10.6 named as the
+         * bulk of the work and the place a half-migration would strand the
+         * engine. The ripple turned out to be avoidable: "only anchors owe
+         * coarse cascades" is the same statement as "the unit is a group", and
+         * it is expressible in the data structures that already exist.
+         *
+         * ⚠️ THE PAGER MUST OUTLIVE THIS OBJECT, exactly as the density pager
+         * must: destroy() drains in-flight jobs, and finishing a coarse job
+         * releases its group pins through this.
+         */
+        void setCoarsePager(CoarsePager* pager) {
+            m_coarsePager = pager;
+            refreshSampling();
+        }
+        CoarsePager* coarsePager() const { return m_coarsePager; }
+
         /// True if an acquire was refused since this was last called, and CLEARS
         /// the flag. Consume-on-read because it is a one-shot signal to whoever
         /// drives the pager's tick: pressure skips the encode debounce, which is
@@ -456,8 +492,32 @@ namespace compute::svo {
         enum class Stage : uint8_t { Estimating, Meshing };
 
         struct JobChunk {
+            // ── THE RECORD'S IDENTITY: always CHUNK space ────────────────────
+            //
+            // What m_dirty, m_generation and VoxelMeshCache are keyed by. At a
+            // coarse cascade this is the group's ANCHOR chunk -- the chunk at
+            // its minimum corner -- which is how a group is named everywhere
+            // outside a kernel argument list.
             uint32_t macroIdx = 0;
             uint32_t cx = 0, cy = 0, cz = 0;
+
+            // ── THE UNIT'S IDENTITY: the CASCADE's own space ─────────────────
+            //
+            // What the kernels and the residency pager are given. Equal to the
+            // chunk fields above at LOD0 and at any cascade whose coarse pager
+            // is dormant; the GROUP index and coordinates otherwise.
+            //
+            // ⚠️ THESE ARE NOT INTERCHANGEABLE AND THE COMPILER CANNOT TELL
+            // THEM APART -- both are a uint32 and a coordinate triple. Handing
+            // a kernel `cx` at a coarse cascade would multiply an anchor chunk
+            // coordinate (which is group * span) by 32 and place the page
+            // `span` times too far from the origin: at LOD2 group 0 is right,
+            // group 1 is three pages out, and the error grows with distance.
+            // That reads exactly like a broken LOD transition. coarseFillFor()
+            // documents the same trap on the fill side.
+            uint32_t unitIdx = 0;
+            uint32_t ux = 0, uy = 0, uz = 0;
+
             uint64_t generation = 0;      ///< What the table said when the job was built.
             uint32_t cells[SVO_MAX_LODS]    = {0};
             uint32_t vertices[SVO_MAX_LODS] = {0};
@@ -587,7 +647,12 @@ namespace compute::svo {
         /// The one place a pin is given back, so the rollback inside
         /// acquireResidency() and the release at the end of a job cannot
         /// disagree about what a pin is.
-        void releasePins(std::vector<uint32_t>& pinned, size_t from);
+        ///
+        /// @param lod which cascade the stored indices belong to, and therefore
+        ///        whether they are macro indices or GROUP indices and which
+        ///        pager owns them. See the definition -- confusing the two
+        ///        unpins a stranger and leaks the real pin, silently.
+        void releasePins(std::vector<uint32_t>& pinned, size_t from, uint32_t lod);
 
         /// Appends the chunks whose density meshing @p chunk reads -- the
         /// forward eight, plus the three backward faces the Cubes stage marks.
@@ -628,6 +693,39 @@ namespace compute::svo {
                    cx < (int32_t)m_gridX && cy < (int32_t)m_gridY && cz < (int32_t)m_gridZ;
         }
 
+        // ── The same two questions, asked of a CASCADE's own grid ────────────
+        //
+        // Identical to the pair above whenever the cascade is not coarse, which
+        // is what makes every call site read the same either way. Spelled in
+        // terms of m_sampling rather than re-deriving the group grid, so the
+        // bounds a residency walk is checked against are by construction the
+        // ones the sampler will use.
+
+        bool inUnitGrid(uint32_t lod, int32_t x, int32_t y, int32_t z) const {
+            const SvoManager::LodSampling& s = m_sampling[lod];
+            return x >= 0 && y >= 0 && z >= 0 &&
+                   x < (int32_t)s.gridX && y < (int32_t)s.gridY && z < (int32_t)s.gridZ;
+        }
+
+        uint32_t unitIndex(uint32_t lod, int32_t x, int32_t y, int32_t z) const {
+            const SvoManager::LodSampling& s = m_sampling[lod];
+            return static_cast<uint32_t>((size_t)y * s.gridX * s.gridZ + (size_t)z * s.gridX + x);
+        }
+
+        /// True when @p lod's unit of work is a GROUP rather than a chunk.
+        bool coarseAt(uint32_t lod) const {
+            return m_sampling[lod].coarse && m_coarsePager && m_coarsePager->handles(lod);
+        }
+
+        /// Fills a JobChunk's unit fields from its record fields. One place, so
+        /// the chunk->group mapping cannot be spelled two ways.
+        void resolveUnit(JobChunk& chunk, uint32_t lod) const;
+
+        /// Re-reads every cascade's sampling parameters from the SvoManager.
+        /// Called by initialize() and by setCoarsePager(), which are the only
+        /// two moments the answer can change.
+        void refreshSampling();
+
         CudaManager*            m_cuda  = nullptr;
         SvoManager*             m_svo   = nullptr;
         render::VoxelMeshCache* m_cache = nullptr;
@@ -635,6 +733,16 @@ namespace compute::svo {
         /// Optional. Null means "the world is resident", which is how this class
         /// has always behaved. See setDensityPager().
         DensityPager* m_pager = nullptr;
+
+        /// Optional. Null means the coarse cascades are per-chunk mip pages off
+        /// the shared table -- the pre-migration engine. See setCoarsePager().
+        CoarsePager* m_coarsePager = nullptr;
+
+        /// Which table, which pool, which grid and which stride each cascade is
+        /// sampled through. Cached because acquireResidency() consults it eleven
+        /// times per chunk of every job, which is the phase shift 18 measured at
+        /// 25.9 ms per tick.
+        SvoManager::LodSampling m_sampling[SVO_MAX_LODS];
 
         /// Set when an acquire was refused this tick, so the next update() runs
         /// its encodes without waiting for the debounce.

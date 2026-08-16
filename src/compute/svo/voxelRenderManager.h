@@ -71,6 +71,14 @@ namespace compute::render {
         /// have never been published, which the pass treats as "everything is
         /// LOD0" rather than as an error.
         float lodMaxWorld[svo::SVO_MAX_LODS] = { 0.0f, 0.0f, 0.0f };
+
+        /// Bit l set means cascade l's page table is indexed by GROUP, so a
+        /// feedback entry naming it must carry a group index rather than a macro
+        /// index. Published here, alongside the bands, for the same reason the
+        /// bands are: the pass must report against the same world layout the
+        /// draw lists were built from, and re-deriving it there would be a
+        /// second answer that agrees only by luck.
+        uint32_t coarseCascadeMask = 0u;
     };
 
     struct VoxelRenderExtractionConfig {

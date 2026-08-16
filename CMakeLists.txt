@@ -414,6 +414,13 @@ add_test(NAME PageIdFeedback COMMAND CudaAlgoTests --gtest_filter=PageIdFeedback
 # consumers at it one at a time rather than in one pass.
 add_test(NAME CoarsePageSpace COMMAND CudaAlgoTests --gtest_filter=CoarsePageSpaceTest*)
 # ---------------------------------------------------------------------------
+# THE DRAW SIDE OF THE SAME MIGRATION. Device-free: VoxelMeshCache::publish()
+# and buildDrawLists() touch only the host record map, so a hand-built record
+# table is enough to reproduce both ways the per-chunk draw rule fails once a
+# block covers 8 or 64 chunks -- seven eighths of a group drawing nothing, and
+# coarse geometry drawn over fine. Neither shows up as a refusal or a count.
+add_test(NAME CoarseDraw COMMAND CudaAlgoTests --gtest_filter=CoarseDrawTest*)
+# ---------------------------------------------------------------------------
 # THE WATERFALL -- tiered packet streaming, Disk <-> RAM <-> VRAM.
 #
 # Split by what each tier needs, because three of the four need nothing. The

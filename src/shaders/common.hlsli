@@ -116,7 +116,11 @@ cbuffer VoxelWorldData : register(b4)
     float  lodMaxWorld0;     // outer edge of cascade 0, in world units
     float  lodMaxWorld1;
     float  lodMaxWorld2;
-    float2 voxelWorldPad;
+
+    // Bit l set means cascade l is addressed by GROUP, not by chunk. See
+    // VoxelWorldData::coarseCascadeMask in src/core/renderContracts.h.
+    uint   coarseCascadeMask;
+    float  voxelWorldPad;
 };
 
 // ==========================================

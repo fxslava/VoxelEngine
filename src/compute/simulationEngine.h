@@ -15,6 +15,7 @@ namespace renderer           { class renderTargetManager; }
 namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig;
                                class RockModifierSystem; class VoxelStreamer;
                                class DensityPager; class IBitstreamStore;
+                               class CoarsePager;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
 namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent;
@@ -80,6 +81,13 @@ namespace compute {
         /// pre-shift-15 behaviour byte for byte.
         std::unique_ptr<svo::DensityPager>          m_densityPager;
 
+        /// Null unless the coarse cascades were asked for. The uniform-page
+        /// migration's residency half: LOD1 and LOD2 pages, keyed by GROUP,
+        /// filled by CSG re-evaluation at the cascade's step. Null leaves both
+        /// coarse cascades on the pre-migration per-chunk mip pools, which is
+        /// what SvoManager::samplingFor() answers for a dormant cascade.
+        std::unique_ptr<svo::CoarsePager>           m_coarsePager;
+
     public:
         // ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -116,10 +124,30 @@ namespace compute {
          *        pager needs (a store, a regenerator) can be attached
          *        afterwards; the size cannot.
          */
+        /**
+         * @param coarsePagesLod1,coarsePagesLod2 0 -- the default -- leaves the
+         *        coarse cascades on the PRE-MIGRATION layout: per-chunk 16^3 and
+         *        8^3 mip pages off the shared page table, exactly as every build
+         *        before the uniform-page migration. Non-zero brings up that
+         *        cascade's own page table and pool and pages GROUPS through it,
+         *        so a LOD1 page covers 2x2x2 chunks (64 m) and a LOD2 page
+         *        4x4x4 (128 m).
+         *
+         *        These are a RESIDENCY, not a capacity: full LOD1 residency over
+         *        the editor's grid is 1.28 GiB, which is more than the paging
+         *        work reclaims. See CoarsePagerConfig.
+         *
+         *        ⚠️ REQUIRES @p densityArenaSlots. The coarse cascades page
+         *        against a world whose fine cascade is paged; bringing them up
+         *        over a fully-resident pool would be a half-migrated page table,
+         *        which §0.8.5 names as the one state nothing can proceed from.
+         */
         bool initializeSvo(const svo::SvoWorldConfig& config,
                            uint32_t maxPages  = 32768,
                            uint32_t maxChunks = 256 * 256 * 128,
-                           uint32_t densityArenaSlots = 0);
+                           uint32_t densityArenaSlots = 0,
+                           uint32_t coarsePagesLod1 = 0,
+                           uint32_t coarsePagesLod2 = 0);
 
         // SVO render-side initialization (CUDA + DX12 interop).
         // Called after renderer.initializePipelines().
@@ -249,6 +277,7 @@ namespace compute {
         svo::RockModifierSystem*    getRockSystem()    const { return m_rockSystem.get(); }
         svo::VoxelStreamer*         getStreamer()      const { return m_streamer.get(); }
         svo::DensityPager*          getDensityPager()  const { return m_densityPager.get(); }
+        svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }
 
         /**
          * @brief Points the pager at a real bitstream store.

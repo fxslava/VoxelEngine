@@ -34,6 +34,7 @@
 #include "compute/cudaManager.h"
 #include "compute/memory/meshBlockAllocator.h"
 #include "compute/memory/meshBudget.h"
+#include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/svoManager.h"
 #include "rhi/memory/renderTargetManager.h"
 #include "rhi/resources/gpuResource.h"
@@ -338,9 +339,58 @@ namespace compute::render {
         ///        governor is emitted ONCE, unfaded, because a fade against
         ///        nothing is a chunk that thins out into a hole as the camera
         ///        pulls back -- strictly worse than the pop it is hiding.
+        /**
+         * @brief What the coarse cascades cover, so the list build can descend
+         *        a hierarchy instead of choosing per chunk.
+         *
+         * ══ WHY THE DRAW SIDE CANNOT STAY PER-CHUNK ═════════════════════════
+         *
+         * Under the uniform-page migration a LOD1 block covers a 2x2x2 chunk
+         * group and a LOD2 block a 4x4x4 one, and it lives on the group's ANCHOR
+         * chunk's record. The old rule -- every record picks one LOD by its own
+         * distance and draws its own block -- then produces both failure modes
+         * at once, and neither is subtle:
+         *
+         *   HOLES     an anchor near enough to want LOD0 draws its LOD0 block,
+         *             so its group's LOD1 block is never issued -- and the other
+         *             seven chunks of that group have no LOD1 block of their own
+         *             to fall back to. Seven eighths of a group, drawing nothing.
+         *
+         *   DOUBLES   an anchor far enough to want LOD1 draws the group block,
+         *             which covers all eight chunks -- while a nearer chunk of
+         *             the same group draws its own LOD0 block over the top.
+         *             Two runs of Marching Cubes over the same volume at two
+         *             scales is z-fighting across every surface in the overlap.
+         *
+         * So the choice has to be made per REGION, top down: a group draws at
+         * cascade l exactly when nothing inside it both wants and can be drawn
+         * finer, and otherwise the region is subdivided. That is a partition by
+         * construction -- every chunk's volume is covered exactly once -- which
+         * is the property the per-chunk rule used to get for free by having one
+         * block per chunk per cascade.
+         *
+         * All-false (the default) is the PRE-MIGRATION engine: every cascade is
+         * per chunk, the descent collapses to the old first-band-wins choice,
+         * and the emitted lists are identical to what they were.
+         */
+        struct CoarseDrawGrid {
+            /// The chunk grid, for the chunk->group arithmetic.
+            uint32_t gridX = 0, gridY = 0, gridZ = 0;
+
+            /// Whether each cascade's blocks cover a GROUP rather than a chunk.
+            /// Index 0 is always false: LOD0 is the fine cascade.
+            bool coarse[svo::SVO_MAX_LODS] = { false, false, false };
+
+            bool any() const {
+                for (bool c : coarse) if (c) return true;
+                return false;
+            }
+        };
+
         void buildDrawLists(float camVoxX, float camVoxY, float camVoxZ,
                             const float* lodMinDist, const float* lodMaxDist,
-                            float blendVoxels = 0.0f);
+                            float blendVoxels = 0.0f,
+                            const CoarseDrawGrid& coarseGrid = {});
 
         // ══ THE THREE GROUPS INSIDE ONE LOD'S MESH DRAW LIST ═══════════════════
         //
@@ -494,6 +544,56 @@ namespace compute::render {
 
         std::vector<ShellDrawItem> m_shellDrawLists[svo::SVO_MAX_LODS];
         uint32_t m_drawnInstances[svo::SVO_MAX_LODS] = {0};
+
+        // ══ THE COARSE DESCENT'S PER-FRAME SCRATCH ═══════════════════════════
+        //
+        // Members so a frame's list build does not allocate, exactly like
+        // m_fadeOut/m_fadeIn above. Cleared per build; unordered_map::clear()
+        // keeps its buckets, so the steady state is allocation-free.
+
+        /// group index -> whether anything inside it both WANTS and CAN be drawn
+        /// finer than this cascade. The subdivision test, aggregated in one pass
+        /// over the records so the descent itself is O(records) rather than
+        /// O(groups * chunks per group).
+        std::unordered_map<uint32_t, uint8_t> m_groupNeedsFiner[svo::SVO_MAX_LODS];
+
+        /// ...and which groups have already had their block issued this frame.
+        /// A group block is shared by up to 64 records, so without this every
+        /// member would emit it and the far field would be drawn 64 times.
+        std::unordered_map<uint32_t, uint8_t> m_groupEmitted[svo::SVO_MAX_LODS];
+
+        /// One record's resolved draw decision, computed in pass 1 and consumed
+        /// by passes 2 and 3.
+        struct DrawEntry {
+            uint32_t macroIdx = 0;
+            const ChunkMeshRecord* record = nullptr;
+            float    dist = 0.0f;
+
+            /// The band the chunk's own centre falls in, or SVO_MAX_LODS when it
+            /// is past the coarsest band's far plane.
+            uint32_t desired = svo::SVO_MAX_LODS;
+
+            /// Finest cascade this record holds a MESH block at, or
+            /// SVO_MAX_LODS. What "can be drawn finer" is measured against.
+            uint32_t finestMesh = svo::SVO_MAX_LODS;
+
+            /// Group index per coarse cascade, resolved once.
+            uint32_t group[svo::SVO_MAX_LODS] = {0};
+        };
+        std::vector<DrawEntry> m_drawEntries;
+
+        /// The coarse-aware half of buildDrawLists(). Split out rather than
+        /// branched inside it because the two share only their preamble: one
+        /// chooses per chunk, the other descends a region hierarchy.
+        void buildCoarseDrawLists(float camVoxX, float camVoxY, float camVoxZ,
+                                  const float* lodMinDist, const float* lodMaxDist,
+                                  const CoarseDrawGrid& grid);
+
+        /// The record holding @p groupIndex's coarse blocks -- its ANCHOR
+        /// chunk's, which is where VoxelBakePipeline publishes them. Null when
+        /// the group has never been baked.
+        const ChunkMeshRecord* findGroupAnchorRecord(uint32_t groupIndex, uint32_t lod,
+                                                     const CoarseDrawGrid& grid) const;
     };
 
 } // namespace compute::render

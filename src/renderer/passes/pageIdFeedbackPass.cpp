@@ -258,6 +258,13 @@ namespace renderer {
                 voxelData.lodMaxWorld1 = bands.lodMaxWorld[1];
                 voxelData.lodMaxWorld2 = bands.lodMaxWorld[2];
 
+                // Which cascades index their page table by GROUP. Published with
+                // the bands and for the same reason: the identity this pass
+                // reports has to be the one the pager it feeds is keyed by, and
+                // the two disagreeing marks an unrelated region of the world
+                // visible rather than failing.
+                voxelData.coarseCascadeMask = bands.coarseCascadeMask;
+
                 ctx.bindComputeVoxelWorldData(cmdList, voxelData);
 
                 // The tile-local sample point. absoluteFrameCount rather than

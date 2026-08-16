@@ -189,6 +189,7 @@ set(SOURCE_COMPUTE_SVO
     # the piece of the coarse-page migration every consumer has to agree about.
     # Device-free and, as of shift 18, called by nothing yet; see its header.
     src/compute/svo/coarsePageSpace.h src/compute/svo/coarsePageSpace.cpp
+    src/compute/svo/coarsePager.h src/compute/svo/coarsePager.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
     # index and SVO_PAGE_COMPRESSED.
@@ -396,6 +397,7 @@ set(TEST_SUITES
     # would destroy user data rather than merely cost a rebuild.
     tests/suites/test_density_arena.cpp
     tests/suites/test_coarse_page_space.cpp
+    tests/suites/test_coarse_draw.cpp
     # Needs CUDA: the Zero-VRAM loop end to end -- encode, evict, decode, compare.
     tests/suites/test_density_pager.cpp
     tests/suites/test_packet_space.cpp

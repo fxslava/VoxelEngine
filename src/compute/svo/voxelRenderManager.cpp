@@ -1182,8 +1182,12 @@ namespace compute::render {
         {
             const float toWorld = worldConfig.getVoxelSizeX();
             m_pageFeedbackBands.cameraPos = camPos;
+            m_pageFeedbackBands.coarseCascadeMask = 0u;
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 m_pageFeedbackBands.lodMaxWorld[lod] = config.lodMaxDist[lod] * toWorld;
+                if (m_svo->samplingFor(lod).coarse) {
+                    m_pageFeedbackBands.coarseCascadeMask |= (1u << lod);
+                }
             }
         }
 
@@ -1192,8 +1196,21 @@ namespace compute::render {
         // here so the two representations answer for the same frame -- reading
         // the camera twice is how a comparison ends up measuring latency.
         if (m_cacheEnabled) {
+            // WHICH CASCADES COVER A GROUP. Read from the SvoManager rather
+            // than from a flag of our own, so the draw side's idea of what a
+            // block covers is by construction the same as the sampler's -- the
+            // two disagreeing is one group's geometry drawn over another's.
+            render::VoxelMeshCache::CoarseDrawGrid coarseGrid;
+            coarseGrid.gridX = m_svo->getGridX();
+            coarseGrid.gridY = m_svo->getGridY();
+            coarseGrid.gridZ = m_svo->getGridZ();
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                coarseGrid.coarse[lod] = m_svo->samplingFor(lod).coarse;
+            }
+
             m_meshCache.buildDrawLists(camVoxX, camVoxY, camVoxZ,
-                                       config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels);
+                                       config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
+                                       coarseGrid);
             buildCachedShellCommands(stream);
             buildCachedMeshCommands(stream);
 

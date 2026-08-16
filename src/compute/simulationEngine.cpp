@@ -95,7 +95,9 @@ namespace compute {
     bool SimulationEngine::initializeSvo(const svo::SvoWorldConfig& config,
                                          uint32_t maxPages,
                                          uint32_t maxChunks,
-                                         uint32_t densityArenaSlots) {
+                                         uint32_t densityArenaSlots,
+                                         uint32_t coarsePagesLod1,
+                                         uint32_t coarsePagesLod2) {
         if (!m_cuda || !m_cuda->isAvailable()) return false;
 
         // ==================================================================
@@ -217,6 +219,47 @@ namespace compute {
                      m_densityPager->arena().arenaBytes() / (1024.0 * 1024.0), maxPages);
         }
 
+        // ==================================================================
+        // THE COARSE CASCADES -- THE UNIFORM-PAGE MIGRATION'S RESIDENCY HALF
+        //
+        // Gated on `paging` and not merely on the page counts. The coarse
+        // cascades page GROUPS against a world whose fine cascade is itself
+        // paged; bringing them up over a fully-resident pool would leave the
+        // page table half migrated -- coarse geometry keyed by group, fine
+        // geometry keyed by chunk, and nothing holding the two conventions
+        // together -- which §0.8.5 names as the one state nothing else can
+        // proceed from. Refusing is the safe direction: the cascades stay
+        // dormant and samplingFor() keeps answering with the legacy layout.
+        // ==================================================================
+        if (paging && (coarsePagesLod1 > 0 || coarsePagesLod2 > 0)) {
+            svo::CoarsePagerConfig coarse;
+            coarse.pagesPerCascade[1] = coarsePagesLod1;
+            coarse.pagesPerCascade[2] = coarsePagesLod2;
+
+            auto pager = std::make_unique<svo::CoarsePager>();
+            if (pager->initialize(m_cuda, m_svoManager.get(), coarse)) {
+                m_coarsePager = std::move(pager);
+
+                // The PageID entries for cascades 1 and 2 now carry GROUP
+                // indices, which are not the fine arena's to consume. See
+                // DensityPager::notePageVisibility().
+                m_densityPager->setCoarseKeyed(true);
+
+                LOG_INFO("SimulationEngine: coarse cascades ON -- LOD1 {} pages (2x2x2 chunks, "
+                         "64 m each), LOD2 {} pages (4x4x4 chunks, 128 m each).",
+                         m_svoManager->getCoarsePageCount(1), m_svoManager->getCoarsePageCount(2));
+            } else {
+                // Not fatal, and deliberately so: a failed coarse bring-up leaves
+                // every cascade dormant, and dormant is the pre-migration engine
+                // rather than a broken one.
+                LOG_ERROR("SimulationEngine: coarse cascade bring-up failed; staying on the "
+                          "per-chunk mip pools.");
+            }
+        } else if (coarsePagesLod1 > 0 || coarsePagesLod2 > 0) {
+            LOG_WARN("SimulationEngine: coarse cascades were asked for without a density arena. "
+                     "Refused -- see initializeSvo().");
+        }
+
         // Create the object up front so getVoxelRenderer() returns a valid pointer
         // before initializeSvoRenderer() is called — this lets us pass it into
         // renderer.initializePipelines() before the DX12 resources are actually initialized.
@@ -253,6 +296,11 @@ namespace compute {
         }
 
         m_densityPager->update(m_cuda->getAsyncStream(), underPressure);
+
+        // The coarse arenas' clocks. No update() of its own: there is no encode
+        // to poll, no debounce to advance and no store to write -- which is the
+        // whole of what makes the coarse path smaller than the fine one.
+        if (m_coarsePager) m_coarsePager->tick();
     }
 
     void SimulationEngine::flushDensityToStore() {
@@ -344,6 +392,11 @@ namespace compute {
         if (m_densityPager) {
             if (svo::VoxelBakePipeline* bake = m_voxelRenderer->bakePipeline()) {
                 bake->setDensityPager(m_densityPager.get());
+
+                // The coarse half of the same wire. Null leaves the bake on the
+                // per-chunk cascades, which is what a dormant coarse pager
+                // means everywhere else too.
+                bake->setCoarsePager(m_coarsePager.get());
             }
 
             svo::DensityPager* pager = m_densityPager.get();
@@ -416,6 +469,12 @@ namespace compute {
         // above is a full cuCtxSynchronize: reset()'s contract says the caller
         // must have drained anything reading the slots it is declaring free.
         if (m_densityPager) m_densityPager->resetResidency();
+
+        // Same statement for the coarse cascades, and it is needed for the same
+        // reason: every group index the coarse arenas hold describes a page
+        // clearAll() is about to zero. Their slots and pages survive the wipe --
+        // clearAll() deliberately does not rewind the coarse bump allocator.
+        if (m_coarsePager) m_coarsePager->resetResidency();
 
         if (m_svoManager)    m_svoManager->clearAll(stream);
         if (m_voxelRenderer) m_voxelRenderer->clearAll(stream);
@@ -536,6 +595,11 @@ namespace compute {
         if (m_rockSystem)    { m_rockSystem->destroy();    m_rockSystem.reset(); }
 
         // ...and now, with nothing left that can call into it.
+        //
+        // The coarse pager goes here for exactly the reason the fine one does:
+        // VoxelBakePipeline::drain() releases a coarse job's group pins through
+        // it, so it has to outlive the render manager that owns the bake.
+        if (m_coarsePager)   { m_coarsePager->destroy();   m_coarsePager.reset(); }
         if (m_densityPager)  { m_densityPager->destroy();  m_densityPager.reset(); }
 
         if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }

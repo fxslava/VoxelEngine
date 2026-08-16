@@ -80,6 +80,56 @@ namespace compute::svo {
         };
 
         /**
+         * @brief Where an evaluation writes, and at what scale.
+         *
+         * ══ THE COARSE FILL IS THIS STRUCT AND NOTHING ELSE ══════════════════
+         *
+         * §0.8.5 assumed a CSG-at-scale fill would need a new kernel. It does
+         * not, and the reason is one line of csg_eval_chunk_kernel:
+         *
+         *     wx = worldMinX + (chunk.cx * lodDim + lx) * voxelSize
+         *
+         * There is no chunk term beyond the multiply -- density is a pure
+         * function of world position. So handing the kernel a different pool, a
+         * lodDim of 32, a voxelSize scaled by the cascade's span, and a
+         * ChunkParams whose cx/cy/cz are the GROUP's coordinates produces
+         * exactly the coarse page. Everything else about the launch is
+         * unchanged, which is why this is a parameter block rather than a second
+         * dispatch path.
+         *
+         * Default-constructed means THE FINE CASCADE: the LOD0 pool, a 32^3
+         * page, the world's own voxel size. Every pre-existing caller therefore
+         * keeps its exact behaviour without naming any of this.
+         */
+        struct CsgFillTarget {
+            /// Device pool to write into. Zero means SvoManager's LOD0 pool.
+            CUdeviceptr pool = 0;
+
+            /// The kernel's `lodDim`. Zero means SVO_PAGE_DIM. Always 32 in
+            /// practice -- uniform pages are the point -- but it is passed
+            /// rather than assumed because the kernel derives its page stride
+            /// (`lodDim^3`) from it, and a pool whose stride disagreed with its
+            /// page size would write one page's tail into the next.
+            uint32_t pageDim = 0;
+
+            /// World size of one voxel. Zero means the world's own, i.e.
+            /// coarseWorldStep(base, 0). At LOD1/LOD2 this is 2x/4x that.
+            float voxelStep = 0.0f;
+
+            /// Which cascade the query boxes are compiled against. 0 uses
+            /// csgChunkQueryBounds() over the refs' chunk coordinates; a coarse
+            /// cascade uses csgCoarseQueryBounds() over their GROUP
+            /// coordinates, whose dilation scales with the step.
+            ///
+            /// ⚠️ AT A COARSE CASCADE THE ChunkRefs CARRY GROUP COORDINATES.
+            /// Both the compile (here) and the launch (ChunkParams::c{x,y,z})
+            /// want the group index, and they must be the same numbers or the
+            /// program is pruned against one volume and evaluated over another
+            /// -- which is real geometry standing where nothing was authored.
+            uint32_t lod = 0;
+        };
+
+        /**
          * @brief Compiles and dispatches over @p chunkParams.
          *
          * @param chunkParams Materialised chunks, page indices resolved. Host
@@ -98,7 +148,8 @@ namespace compute::svo {
         DispatchStats evaluateInto(const std::vector<RockChunkParams>& chunkParams,
                                    const std::vector<ChunkRef>& chunks,
                                    float bandMetres,
-                                   CUstream stream);
+                                   CUstream stream,
+                                   const CsgFillTarget& target = {});
 
         const DispatchStats& lastStats() const { return m_lastStats; }
 

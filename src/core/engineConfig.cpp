@@ -44,6 +44,17 @@ namespace core {
         // and looks exactly like a world with no density in it.
         voxelMemory.maxInFlightBakes =
             std::clamp(voxelMemory.maxInFlightBakes, kBakeInFlightMin, kBakeInFlightMax);
+
+        // ZERO IS A MODE HERE AND IS NOT CLAMPED AWAY: it means "leave this
+        // cascade on the pre-migration per-chunk mip pages", which is a
+        // configuration somebody may genuinely want while a coarse-cascade bug
+        // is being ruled in or out. Only the upper bound is enforced, and it is
+        // the same reasoning kDensityArenaMaxSlots carries -- past the group
+        // count the surplus pages can never be addressed, and SvoManager clamps
+        // to that anyway; this stops a hand-edited file asking for gigabytes
+        // before it gets there.
+        voxelMemory.coarsePagesLod1 = std::min(voxelMemory.coarsePagesLod1, kCoarsePagesMax);
+        voxelMemory.coarsePagesLod2 = std::min(voxelMemory.coarsePagesLod2, kCoarsePagesMax);
     }
 
     bool EngineConfig::load(const std::string& path) {
@@ -71,6 +82,10 @@ namespace core {
                 readUint(*cache, "maxInFlightBakes", voxelMemory.maxInFlightBakes);
             voxelMemory.densityPagingEnabled =
                 readBool(*cache, "densityPagingEnabled", voxelMemory.densityPagingEnabled);
+            voxelMemory.coarsePagesLod1 =
+                readUint(*cache, "coarsePagesLod1", voxelMemory.coarsePagesLod1);
+            voxelMemory.coarsePagesLod2 =
+                readUint(*cache, "coarsePagesLod2", voxelMemory.coarsePagesLod2);
         }
 
         clamp();
@@ -93,6 +108,8 @@ namespace core {
             { "densityArenaSlots",    clamped.voxelMemory.densityArenaSlots    },
             { "maxInFlightBakes",     clamped.voxelMemory.maxInFlightBakes     },
             { "densityPagingEnabled", clamped.voxelMemory.densityPagingEnabled },
+            { "coarsePagesLod1",      clamped.voxelMemory.coarsePagesLod1      },
+            { "coarsePagesLod2",      clamped.voxelMemory.coarsePagesLod2      },
         };
 
         std::ofstream file(path);

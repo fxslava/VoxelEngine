@@ -206,8 +206,18 @@ namespace editor {
                                   ? engineConfig.voxelMemory.densityArenaSlots
                                   : 0u;
 
+        // The coarse cascades, on the same terms as the arena: a hardware policy
+        // out of engineConfig, and zero when paging is off because a coarse
+        // group cannot page against a fully-resident fine cascade. See
+        // core::VoxelMemoryBudget::coarsePagesLod1 for what the numbers buy.
+        const uint32_t coarse1 = engineConfig.voxelMemory.densityPagingEnabled
+                               ? engineConfig.voxelMemory.coarsePagesLod1 : 0u;
+        const uint32_t coarse2 = engineConfig.voxelMemory.densityPagingEnabled
+                               ? engineConfig.voxelMemory.coarsePagesLod2 : 0u;
+
         if (!simEngine.initializeSvo(makeWorldConfig(), /*maxPages*/ 32768,
-                                     /*maxChunks*/ 256 * 256 * 128, arenaSlots)) {
+                                     /*maxChunks*/ 256 * 256 * 128, arenaSlots,
+                                     coarse1, coarse2)) {
             LOG_ERROR("[Editor] SVO storage failed to initialise; voxel editing is disabled.");
             simEngine.destroy();
             cuda.destroy();
@@ -1468,6 +1478,27 @@ namespace editor {
             // A no-op on the frames where nothing changed, which is almost all
             // of them -- it costs one empty-vector test.
             rocks->applyCsgEdits(cuda.getAsyncStream());
+        }
+
+        // ------------------------------------------------------------------
+        // ...AND THE SAME TREE, FOR THE COARSE CASCADES' FILL.
+        //
+        // A second evaluator over the same registry, not a second tree: the
+        // coarse fill runs on the bake's stream and the edit path on the main
+        // one, and CsgEvaluator's chunk-list and program scratch may only be
+        // driven by one stream at a time (see CoarsePager::initialize()). What
+        // they must share is the SCENE, and re-deriving is how they share it --
+        // three linear passes over tens of nodes, which is why the fine path
+        // above already does it unconditionally every frame.
+        //
+        // This call is also the coarse invalidation: it compares the rebuilt
+        // tree's version and, when it has moved, stops believing every resident
+        // coarse page. Deriving that here rather than from an edit callback
+        // means there is no edit path that can forget to declare itself.
+        // ------------------------------------------------------------------
+        if (compute::svo::CoarsePager* coarse = simEngine.getCoarsePager()) {
+            const auto worldSettings = core::SceneSerializer::voxelSettingsOf(registry);
+            coarse->setCsgTree(registry, compute::svo::csgContextFromSettings(worldSettings));
         }
 
         for (auto& entry : placed) entry.second.seen = false;

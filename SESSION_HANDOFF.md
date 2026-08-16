@@ -1,9 +1,11 @@
 # Session Handoff — Voxel Engine Roadmap
 
 **Last updated:** 2026-08-16, end of shift 17
-**Branch:** `develop` · **Last commit:** `2785e51` (shift 16's work)
+**Branch:** `develop` · **Last commit:** `0cc3f7b` (shift 17's work)
 **Build:** clean, zero `/W4` warnings · **Tests:** 33/33 ctest entries pass
-**Uncommitted:** shift 17 — see §0.8.
+**Uncommitted:** nothing. `assets/scenes/Untitled.scene` is untracked and was already in
+the tree at the start of shift 17 — it is the scene every measurement in §0.8 was taken
+against, and whether it belongs in the repo is the developer's call.
 
 > ⚠️ **THE BAKE PIPELINE WAS SPENDING ITS THROUGHPUT RE-MEASURING AIR, AND NEITHER OF THE
 > TWO THINGS SHIFT 17 WAS ASKED TO FIX WOULD HAVE STOPPED IT.** A chunk that bakes to
@@ -1205,7 +1207,7 @@ CMakeLists.txt                             the MeshCacheEmptyMemo entry
 
 Build clean at `/W4`; **33/33 ctest entries pass.**
 
-**Proposed commit message** (unconfirmed — `CLAUDE.md` requires developer sign-off):
+**Committed as `0cc3f7b`** (message confirmed with the developer):
 
 ```
 feat(voxel): make bake throughput a setting, bake the near field first, stop re-baking air

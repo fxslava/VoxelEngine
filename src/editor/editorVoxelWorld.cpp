@@ -1126,6 +1126,45 @@ namespace editor {
                          byLod[0] + byLod[1] + byLod[2], byLod[0], byLod[1], byLod[2],
                          arena.visibleHits, arena.visibleMisses);
             }
+
+            // ══ THE COARSE CASCADES, AND THE ONE RATIO THAT SAYS THEY WORK ═══
+            //
+            // A coarse page covers 8 or 64 chunks, so `resident/groups` is a
+            // residency FRACTION rather than a count -- the migration's claim is
+            // that the far field is affordable, and this is where that stops
+            // being an argument. Read `fills` against `hits`: fills are CSG
+            // evaluations actually issued, hits are asks a resident page already
+            // answered, and a fills rate that stays high once the backlog has
+            // drained means groups are being evicted and immediately re-asked
+            // for -- the coarse pool is too small for the view.
+            //
+            // `refills` is separate from `fills` on purpose. It counts pages
+            // re-evaluated because the CSG tree moved under them, so it should
+            // spike on an edit and sit at zero otherwise; it climbing while
+            // nothing is being edited means invalidateFills() is being driven by
+            // something that is not a real change.
+            const compute::svo::SvoManager* svoManager = simEngine.getSvoManager();
+            if (const compute::svo::CoarsePager* coarse = simEngine.getCoarsePager()) {
+                const compute::svo::CoarsePagerStats& cs = coarse->stats();
+                for (uint32_t lod = 1; lod < compute::svo::SVO_MAX_LODS && svoManager; ++lod) {
+                    if (!coarse->handles(lod)) continue;
+
+                    const compute::svo::DensityArena* arena = coarse->arena(lod);
+                    if (!arena) continue;
+
+                    const compute::svo::DensityArenaStats& as = arena->stats();
+                    const size_t groups = (size_t)svoManager->getCoarseGridX(lod)
+                                        * svoManager->getCoarseGridY(lod)
+                                        * svoManager->getCoarseGridZ(lod);
+
+                    LOG_INFO("[Editor] Coarse L{}: {}/{} slots hold {} groups ({} chunks each) | "
+                             "fills {} refills {} hits {} evictions {} full {}",
+                             lod, as.slotsInUse, as.slotsInUse + as.freeSlots, groups,
+                             compute::svo::coarseGroupChunks(lod),
+                             cs.fills[lod], cs.refills[lod], cs.hits[lod],
+                             cs.evictions[lod], cs.arenaFull[lod]);
+                }
+            }
         }
 
         // 2. The signal below runs on the main stream, so it has to be ordered

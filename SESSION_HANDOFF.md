@@ -1,13 +1,34 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-16, end of shift 19
-**Branch:** `develop` · **Last commit:** `0cc3f7b` (shift 17's work)
-**Build:** clean, zero `/W4` warnings · **Tests:** 35/35 ctest entries pass
-**Uncommitted:** nothing — shifts 18 and 19 landed together; see §0.9 and §0.10.
+**Last updated:** 2026-08-17, end of shift 20
+**Branch:** `develop` · **Last commit:** `f5e444d` (shift 20's work, committed by the developer
+mid-shift — see §0.11.0, which is about that commit's MESSAGE and not its contents)
+**Build:** clean, zero `/W4` warnings · **Tests:** 36/36 ctest entries pass (35 + `CoarseDraw`)
+**Uncommitted:** the coarse heartbeat in `editorVoxelWorld.cpp` and the query-bounds half of
+`test_coarse_page_space.cpp` — both written after `f5e444d` was taken. Nothing else.
 `assets/scenes/Untitled.scene` **is now tracked** (developer's decision, end of shift 19). It
 had been sitting untracked since before shift 17 and is the scene every measurement in §0.8,
 §0.9 and §0.10 was taken against, so tracking it is what makes those numbers reproducible —
 re-run them against this file before treating a change as a regression.
+
+> ⚠️ **THE MIGRATION IS DONE, AND THE FAR FIELD NOW COSTS A THIRTY-SECOND OF WHAT IT DID.**
+> A/B on `Untitled.scene` at 900 frames, one build, one flag (`coarsePagesLod1/2`):
+>
+> | | per-chunk cascades | uniform 32³ group pages |
+> |---|---|---|
+> | bakes L0 / L1 / L2 | 2622 / **2622** / **2622** | 2622 / **502** / **81** |
+> | draw commands L0 / L1 / L2 | 274 / **404** / 15 | 287 / **94** / 0 |
+> | LOD1 residency | n/a | **725 pages = 22.7 MiB** of 40,960 groups (1.28 GiB if full) |
+>
+> **LOD2 bakes fell 32×** and the backlog **drains to `dirty 0` and stays there through 3,000
+> frames at 20.0 ms** — which §0.9.10 recorded as never having been observed under the
+> shipping defaults. §0.11.
+>
+> ⚠️ **AND THE THING THAT MADE IT AFFORDABLE WAS NOT WRITING A NEW KERNEL OR A NEW ARENA.**
+> `getVoxelDensityLOD()` is unchanged; only its ARGUMENTS move (§0.11.2). `DensityArena` is
+> unchanged; there are simply three of them (§0.11.3). `csg_eval_chunk_kernel` is unchanged;
+> it is a parameter substitution (§0.11.4). What actually cost the shift was the DRAW side,
+> which §0.10.6 did not list at all — see §0.11.6, and the two ways it fails.
 
 > ⚠️ **THE FAR FIELD CONVERGES, AND THE THING THAT WAS STOPPING IT WAS A THIRD TREADMILL.**
 > A mesh job faults in its chunks' positive neighbours so the mesher can read `gx+1` across
@@ -2244,6 +2265,354 @@ Build clean at `/W4`; **35/35 ctest entries pass** (from 34/35 as inherited — 
 
 ---
 
+## 0.11 Completed in shift 20 — THE UNIFORM-PAGE MIGRATION, END TO END
+
+One objective, and it is the one three shifts have deferred. §0.10.6's list of nine items is
+closed: items 1–3 were already done, item 4 (coarse residency) was the gate, and items 5–9
+are this shift.
+
+### 0.11.0 ⚠️ ABOUT `f5e444d` — READ THIS BEFORE TRUSTING ITS MESSAGE
+
+The developer committed the working tree mid-shift as `f5e444d`. **The contents are this
+shift's work and are correct; the MESSAGE attributes several of shift 19's items to it**, and
+a later reader tracing a change to the commit that introduced it will be sent to the wrong
+shift. Specifically, that message claims:
+
+| the message says | actually |
+|---|---|
+| "Decouple density residency from geometry baking via `ResidencyPurpose`" | **shift 19**, §0.10.1 |
+| "Re-order job selection by spatial proximity … 3.6× collapse" | **shift 19**, §0.10.2. Measured **2.76×** on this shift's runs |
+| "Extract standalone ImGui debug windows" | **shift 19**, §0.10.3 |
+| "35/35 ctest suite pass" | **36/36** — the commit itself adds the `CoarseDraw` entry |
+| "active L0/L1/L2 PageID streaming" | L2 requests are **0** in every run of this scene; the bands put nothing past 512 voxels |
+
+Nothing is wrong with the code because of this. It is recorded because §0 opens by warning
+that the roadmap's vocabulary does not match the codebase, and a commit message that
+misattributes work is the same class of problem one layer down.
+
+**Two things are NOT in that commit**, both written after it was taken: the `Coarse L1/L2`
+heartbeat lines in `editorVoxelWorld.cpp`, and the query-bounds half of
+`test_coarse_page_space.cpp` (+5 cases).
+
+### 0.11.1 WHAT THE MIGRATION COST, AND WHY IT WAS NOT WHERE §0.10.6 SAID
+
+§0.10.6 named item 8 — the bake job's unit becoming a group — as "the bulk of the remaining
+work and where a half-migration would strand the engine". It was not the bulk. **Four of the
+nine items turned out to need no new code at all**, and the item that actually cost the shift
+is not on that list:
+
+| §0.10.6 item | what it turned out to be |
+|---|---|
+| 5. a page table and pool per cascade | ~200 lines in `SvoManager`, dormant until asked for |
+| 6. `svo_sampler.cuh` **and `render.cu`'s copy** | **ZERO LINES.** Neither file changed — §0.11.2 |
+| 7. `mc.cu` / `MeshBuilder`'s three `SVO_LOD_DIM` sites | one struct passed instead of `(svo, lod)` |
+| 8. the job's unit becomes a GROUP | ~120 lines, because the backlog never left chunk space — §0.11.5 |
+| 9. frustum / bounding boxes / PageID bands | **there is no frustum culling on this path** — §0.11.7 |
+| — **the DRAW side** | **the real work, and unlisted** — §0.11.6 |
+
+### 0.11.2 ⚠️ THE SAMPLER DID NOT CHANGE. NEITHER COPY OF IT
+
+`svo_sampler.cuh` and `render.cu`'s duplicate of `getVoxelDensityLOD()` are **byte for byte
+what they were**, and that is the single most load-bearing fact of the shift. The function
+already took everything it needs as arguments:
+
+```
+getVoxelDensityLOD(gx, gy, gz, pageTable, lodPool, gridX, gridY, gridZ, lodDim)
+```
+
+Hand it the cascade's own table, the cascade's own pool, the grid measured in **groups**, and
+a `lodDim` of 32, and it resolves a coarse page correctly with no edit. `cx = gx / 32` is
+then the group coordinate, the macro index it computes is the group index, and the pool
+offset is `pageState * 32768`.
+
+So the migration reduces, at every one of the eight launch sites, to **which four arguments
+get passed** — which is `SvoManager::samplingFor(lod)`, one accessor:
+
+```cpp
+struct LodSampling { CUdeviceptr pageTable, pool; uint32_t gridX, gridY, gridZ, dim; bool coarse; };
+```
+
+⚠️ **AND IT ANSWERS THE LEGACY LAYOUT FOR A DORMANT CASCADE.** That is what made the
+migration landable a piece at a time rather than in one pass: with the coarse pager off,
+`samplingFor()` hands back the shared table, the parallel `m_lodPools[lod]` and
+`SVO_LOD_DIM[lod]`, so every site is byte-identical to the code it replaced. §0.8.5's warning
+that a half-migrated page table is the one state nothing can proceed from is answered not by
+landing it all at once but by making "not migrated" a value the same code path returns.
+
+**One accessor and not eight resolutions**, because a site that works out its own arguments
+is a site that can disagree with the others — which `coarsePageSpace.h` opens by naming as
+the worst failure this codebase has.
+
+### 0.11.3 COARSE RESIDENCY — §0.10.6's GATE, AND IT IS THE SMALL HALF
+
+`src/compute/svo/coarsePager.{h,cpp}`. §0.10.6 said `DensityArena` "keys by `macroIdx`, and a
+coarse page is (cascade, groupIndex), which is a different index space". True, and the fix
+needs **no change to the arena at all**: it maps a `uint32` to a slot and does not care what
+the `uint32` means, so there is simply **one arena instance per coarse cascade**.
+
+What the objective's framing hides is how much SMALLER the coarse path is. A coarse page is
+CSG re-evaluated, so there is:
+
+* no codec, no bitstream, no store
+* no encode, and therefore no debounce and no two-hop readback
+* no `WriteSource`, because no coarse write can ever be irreproducible
+* **no eviction-eligibility question at all** — a coarse slot is always evictable
+
+`makeResident()` is *acquire a slot → mark the displaced group COMPRESSED → zero the page →
+launch the fill → point the table at it*. Against `DensityPager`'s encode state machine and
+pinned staging buffers, it is a fraction of the code.
+
+**VRAM, measured rather than argued.** LOD1 over the editor's grid is 40,960 groups = 1.28
+GiB fully resident. The pool is 2,048 pages (64 MiB) and the run **settled at 725 resident =
+22.7 MiB, with 0 evictions and 0 refusals**. LOD2: 5,120 groups, 1,024 pages, **156
+resident**. Demand-based, never prefetched, and there is deliberately no "fill the LOD2 shell
+at startup" pass — that is full residency wearing a different hat.
+
+> ⚠️ **THE WORKING SET LOCK IS CONFIGURED OFF ON THESE ARENAS, AND THAT IS STATED RATHER THAN
+> DEFAULTED.** The lock is fed by `noteVisible()` from the PageID readback, and nothing
+> reports coarse GROUPS visible, so every slot would read as never-seen and the lock would be
+> inert anyway. Setting `workingSetLockTicks = 0` says that, instead of leaving a protection
+> that looks active and is not.
+
+> ⚠️ **THE EVICTED GROUP IS MARKED COMPRESSED, NEVER EMPTY**, and the coarse table is
+> INITIALISED to COMPRESSED. EMPTY means "there is nothing here and never was", which for a
+> coarse group is always a lie — its density is the CSG stack over that volume and can be
+> produced whenever anybody wants it. EMPTY would make the sampler answer air for a group
+> that is merely not resident, which is a hole in the far field nothing ever asks to fill.
+
+### 0.11.4 THE FILL — A PARAMETER BLOCK, AND ONE TRAP WITH A PLAUSIBLE WRONG ANSWER
+
+§0.10.5 predicted this and it held: **no CUDA changed.** `CsgEvaluator::evaluateInto()` gained
+a `CsgFillTarget { pool, pageDim, voxelStep, lod }`, defaulted to the fine cascade so every
+pre-existing caller is unchanged, and the coarse fill is that struct.
+
+Two things were NOT free and are worth having in one place:
+
+1. **The query box needed a coarse twin.** `csgCoarseQueryBounds()`, beside
+   `csgChunkQueryBounds()`. ⚠️ **The dilation scales with the cascade.** The Marching Cubes
+   stencil is one voxel wide *in voxels*, so at LOD2 it is 4 m, and dilating a 128 m box by a
+   1 m LOD0 voxel prunes the nodes the group's own seam is reconstructed from — a crack
+   exactly on the group boundaries, 128 m apart, that reads as a mesher precision bug.
+   `TheQueryDilationIsOneVoxelOfItsOwnCascade` fails against the fixed-dilation spelling.
+
+2. **`isBaseOnly` had to be re-read, not re-used.** The evaluator skips a chunk whose program
+   folded to base-only, on the grounds that "the chunk already holds what the program would
+   write" — which is true of the fine path because the restore pass ran first. It sounds
+   fatal for a coarse page nothing has restored. It is not: under the *absolute* expression
+   `isBaseOnly` now means "nothing the tree produces reaches here", i.e. **air**, and the
+   coarse page is zeroed before the fill. The skip is correct at both cascades and for the
+   same reason. Worth checking rather than assuming — the opposite reading would have made
+   every open-terrain coarse page empty.
+
+**Invalidation is a generation, not a set.** `CoarsePager::setCsgTree()` is called beside
+`RockModifierSystem::setCsgTree()` each frame; when `CsgTree::version()` moves, one counter is
+bumped and every resident coarse page stops being believed. Pages are **not dropped** — their
+residency and pins survive, only the claim that their contents are current is withdrawn — and
+a stale page nobody looks at costs nothing, because a page is only re-filled when somebody
+asks. Deriving it from the tree's own version means there is no edit path that can forget.
+
+> ⚠️ **THE COARSE PAGER OWNS ITS OWN `CsgEvaluator` AND DOES NOT BORROW
+> `RockModifierSystem`'s.** That is correctness, not layering. `CsgEvaluator` holds one device
+> chunk list and one program blob and reuses them across a dispatch's groups — safe only
+> because one stream serialises. The coarse fill runs on the BAKE's stream and the edit path
+> on the main one, so sharing would have two callers interleaving inside the same scratch.
+> The symptom is one chunk's shape appearing in another chunk, minutes later. What must be
+> shared is the SCENE, and it is shared by being re-derived — three linear passes over tens
+> of nodes, which is why the fine path already does it unconditionally every frame.
+
+### 0.11.5 THE JOB'S UNIT BECAME A GROUP WITHOUT THE BOOKKEEPING LEAVING CHUNK SPACE
+
+§0.10.6 expected item 8 to ripple through `expandHalo`, `acquireResidency`,
+`VoxelMeshCache`'s records, `publish()` and `buildDrawLists()`. It did not, because of one
+restatement:
+
+> **"the unit at cascade *l* is a group" and "only a group's ANCHOR CHUNK owes cascade *l*"
+> are the same statement**, and the second is expressible in the data structures that already
+> exist.
+
+So `m_dirty`, `m_generation` and the cache's records stay keyed by **macro index** throughout,
+and a group is named by the chunk at its minimum corner. `JobChunk` gained a second identity —
+`unitIdx`/`ux,uy,uz`, the cascade's own space — and only the kernel arguments and the
+residency pager read it.
+
+⚠️ **THE TWO IDENTITIES ARE BOTH A `uint32` AND A COORDINATE TRIPLE AND THE COMPILER CANNOT
+TELL THEM APART.** Handing a kernel the anchor's `cx` at a coarse cascade multiplies
+`group * span` by 32 and puts the page `span` times too far out — LOD2 group 0 right, group 1
+three pages away, error growing with distance, reading exactly like a broken LOD transition.
+The same trap `coarseFillFor()` was written to close, arriving by a second route.
+
+Three places where the group reading is not the obvious one:
+
+* **The halo.** Mapping each of the eight halo CHUNKS to its group is wrong: a group whose
+  mesh reads *across into* the edited group is not itself touched, so it is missed and the far
+  field keeps a stale band along every group seam — 4 m wide at LOD2. The right form is the
+  edited chunk's group and one step negative **in groups**.
+* **The residency set.** Same correction in the forward direction, and the same 64 m seam if
+  it is chunk neighbours that get pinned.
+* **`releasePins()` needed the LOD.** The stored indices are group indices at a coarse
+  cascade, and decoding one over the chunk grid unpins a stranger (freeing a slot a live job
+  is reading) *and* leaks the real pin. Neither fails an assert.
+
+**One bug found by writing this, in the Cubes scratch.** `dShellMarks` was laid out from the
+static `SVO_LOD_DIM` table, so a coarse cascade's region was 16² or 8² columns where a uniform
+page needs 32². A launch sized for the page would have written 1,024 columns into a 256-column
+region and run into the next cascade's marks; one sized for the region would have marked a
+corner of the group. Now 32² at every cascade — 12 KiB per chunk of a job against 5.25 KiB,
+against a slot that is already ~450 KiB.
+
+### 0.11.6 ⚠️ THE DRAW SIDE WAS THE REAL WORK, AND IT IS ON NOBODY'S LIST
+
+§0.8.5, §0.9.9 and §0.10.6 all list `buildDrawLists()` as one consumer among nine. It is the
+only part of the migration that needed a **new algorithm**, and the reason is that a block
+stopped being one-to-one with a chunk.
+
+The old rule — every record picks one cascade by its own distance and draws its own block —
+fails in **both** directions at once once a LOD1 block covers 8 chunks and a LOD2 block 64:
+
+| | what happens |
+|---|---|
+| **HOLES** | an anchor near enough to want LOD0 draws its LOD0 block, so its group's LOD1 block is never issued — and the other seven members have no LOD1 block of their own to fall back to. Seven eighths of a group drawing nothing. |
+| **DOUBLES** | an anchor far enough to want LOD1 draws the group block over all eight, while a nearer member draws its own LOD0 block on top. Two Marching Cubes runs over one volume at two scales — z-fighting across every surface in the overlap. |
+
+Neither is a crash, a refusal, or visible in a vertex count.
+
+**The fix is a region descent, coarsest first**: a group draws at cascade *l* exactly when
+nothing inside it both *wants* a finer cascade and *has a block* there; otherwise the region
+subdivides. That is a partition by construction — every chunk's volume covered exactly once —
+which is the property the per-chunk rule got for free by having one block per chunk. Three
+passes over the records, so it is O(records) and not O(groups × members).
+
+> ⚠️ **THE OBVIOUS SAFETY CHECK IS THE CATCH-22 OF §0.7.1 REOPENING, AND IT WAS WRITTEN AND
+> REMOVED.** "Only let cascade *l* cover a record whose band asks for *l*" reads like the
+> missing guard against drawing far-field geometry under the camera. Coarse-first baking means
+> the LOD2 shell lands FIRST, so for the opening seconds of every scene each near chunk is
+> exactly the case such a test rejects: it wants LOD0 and has only its group's LOD2 block.
+> Refusing to draw it leaves a hole → no pixel → no PageID sample → the arena ranks it coldest.
+> That is §0.7.1's loop, arriving on the draw side. **The bands govern through AVAILABILITY
+> instead**, which is also the per-chunk path's "coarsen until something is cached" fallback
+> restated as a property of the region. Two tests fail against the band-test spelling.
+
+> ⚠️ **THE CROSS-FADE IS OFF UNDER THIS PATH AND THAT IS A DECISION, NOT AN OMISSION.** The
+> dither pairs two draws of ONE VOLUME on complementary halves of a Bayer threshold. A chunk's
+> coarse partner is now its GROUP's block, covering up to 64 chunks — so fading one member
+> against it would issue the group's whole geometry once per fading member, and the members
+> that are not fading would be overdrawn rather than paired. Making it work needs the coarse
+> draw clipped to the fine chunk's volume, which nothing in the shader can express. **A hard
+> switch pops; a wrong fade is z-fighting or a hole.** This is the one visible feature the
+> migration costs, and it is the first thing to look at if the far field reads as poppy.
+
+### 0.11.7 THE PAGEID ENTRY IS NOW A PAGE, AND ITEM 9 WAS MOSTLY NOT THERE
+
+**There is no frustum culling on the cached mesh path** — one `ExecuteIndirect` per LOD over
+the whole pool, with `design.md §1.5` deferring per-chunk culling to a GPU pass that does not
+exist. So item 9's "frustum culling must respect the 64 m and 128 m volumes" had nothing to
+correct. What *is* position-dependent is the band selection (§0.11.6) and the PageID bands.
+
+The feedback shader now emits a **group index** at a coarse cascade, because "chunk 4,102
+wants LOD2" names an index that cascade's table does not have. Carried on
+`VoxelWorldData::coarseCascadeMask`, which takes one of the two reserved pad words so nothing
+above it moves and both existing `offsetof` asserts still stand.
+
+⚠️ **AND THE HOST HAD TO STOP CONSUMING THOSE ENTRIES.** `DensityPager::notePageVisibility()`
+fed every entry to the fine arena with a note saying the cascade was "recorded and not yet
+acted on" — true while one page served all three cascades. It is now **actively wrong**: a
+group index is indistinguishable from a macro index, so group 5 of LOD2 would refresh CHUNK 5,
+holding a chunk on the other side of the world resident because something far away was on
+screen. Restricted to cascade 0, which loses no signal — a pixel drawn coarse comes from a
+coarse page and needs no fine density at all.
+
+### 0.11.8 What this shift did NOT do
+
+* **The picture is still unverified.** Nothing in the suite renders (§0.4.1's caveat,
+  unchanged). What is asserted is the draw LIST — that a group block is issued once, that a
+  subdivided group issues none, and that a coarse block on a non-anchor is unreachable. **If
+  the picture is wrong and those pass, the bug is in the pass, not in the selection.** Total
+  drawn vertices moved +1% across the A/B (2,407,086 → 2,432,142), which is consistent with
+  the same surface at a slightly different cascade assignment and is *not* proof of coverage.
+* **`enforceBudget()` uses the ANCHOR's distance for a group's coarse block**, which is up to
+  48 m off at LOD2 against ring radii in the hundreds. Noise, and it is still called by
+  nothing (§0.8.6), so it was left alone rather than restructured.
+* **`m_lodPools[1]` and `[2]` are still allocated and still written** by `regenerateMips()` on
+  every fine fault-in, and with the coarse cascades on **nothing reads them**. That is two
+  redundant mip launches per fault-in and ~4.5 KiB of pool per page. Removing it is a real win
+  and touches `RockModifierSystem`; deliberately not smuggled into this shift.
+* **The camera never moved.** Every measurement here is a stationary camera, so the coarse
+  arenas were never under eviction pressure (`evictions 0`, `full 0`) — the demand-based
+  residency is proven to SETTLE and is not proven to CHURN gracefully. §0.10.6's "fly the
+  camera" item is now doubly owed.
+
+### New tests this shift (1 new ctest entry, +13 cases)
+
+```
+CoarseDraw       device-free  NEW ENTRY. 8 cases over a hand-built record table: a group
+                              block issued ONCE for its whole group; 64 records sharing a
+                              LOD2 block issuing one draw; a group with a finer member
+                              SUBDIVIDED rather than overdrawn; a member that wants finer
+                              but cannot BE finer not forcing subdivision; the near region
+                              drawing its coarse block until a finer one exists (the
+                              catch-22 guard); a coarse block on a NON-anchor being
+                              unreachable; the ragged final group still drawing; and the
+                              dormant path still choosing per chunk
+CoarsePageSpace  device-free  +5: the coarse query box IS the chunk query box at LOD0; it
+                              starts where coarseFillFor() does, over every group of every
+                              cascade; the dilation is one voxel OF ITS OWN CASCADE (and
+                              LOD2's is 4x LOD0's); a group's box contains every chunk it
+                              covers, on a 9x5x9 grid ragged on all three axes
+```
+
+> **Verified against a broken implementation**, per §4a's lesson: spelling `canBeFiner` as an
+> unconditional `true` — the natural simplification — fails
+> `AMemberThatWantsFinerButHasNoFineBlockDoesNotSubdivide` **and**
+> `ANearRegionDrawsItsCoarseBlockUntilAFinerOneExists`, and passes the other six. The band-test
+> spelling of the descent fails the same two.
+
+### Files touched this shift
+
+```
+src/compute/svo/svoManager.{h,cpp}         coarse tables + pools per cascade, samplingFor(),
+                                           reserve/set/markCompressed/flush, clearAll's half
+src/compute/svo/coarsePager.{h,cpp}        NEW -- residency + fill, one arena per cascade
+src/compute/svo/csgEvaluator.{h,cpp}       CsgFillTarget; the pool/dim/step/lod substitution
+src/compute/svo/csgCompiler.{h,cpp}        csgCoarseQueryBounds -- cascade-scaled dilation
+src/compute/svo/voxelBakePipeline.{h,cpp}  group units, the group halo, coarse residency,
+                                           per-cascade sampling, the 32^2 shell scratch
+src/compute/svo/meshBuilder.{h,cpp}        generateMeshAsync takes LodSampling, not (svo,lod)
+src/compute/svo/voxelMeshCache.{h,cpp}     CoarseDrawGrid + the region descent
+src/compute/svo/voxelRenderManager.{h,cpp} the coarse grid into buildDrawLists; the mask
+                                           published with the PageID bands
+src/compute/svo/densityPager.{h,cpp}       setCoarseKeyed; coarse entries no longer consumed
+src/compute/simulationEngine.{h,cpp}       owns the CoarsePager; tick, wipe, teardown order
+src/core/engineConfig.{h,cpp}              coarsePagesLod1/2, clamped, loaded and saved
+src/core/renderContracts.h                 coarseCascadeMask in a reserved pad word
+src/shaders/common.hlsli                   ...and its cbuffer half
+src/shaders/pageid_feedback.hlsl           a coarse entry names a GROUP
+src/renderer/passes/pageIdFeedbackPass.cpp the mask, from the bands
+src/editor/editorVoxelWorld.cpp            brings the cascades up; the coarse tree; the
+                                           Coarse L1/L2 heartbeat
+tests/suites/test_coarse_draw.cpp          NEW
+tests/suites/test_coarse_page_space.cpp    the query-bounds half
+CMakeLists.txt, cmake/ProjectSources.cmake registrations + the CoarseDraw entry
+```
+
+**Committed as `f5e444d`** (by the developer, mid-shift — see §0.11.0 about its message).
+
+### ⚠️ Do this first next shift
+
+1. **Look at it.** The migration's draw-list invariants are unit-tested and the PICTURE has
+   never been seen. Load `Untitled.scene` in Mesh mode and walk from the near field to the far
+   one: what to watch for is a seam on 64 m and 128 m boundaries (the coarse halo or the query
+   dilation), and geometry doubling as a group hands over (the descent).
+2. **Fly the camera** — now owed twice over. It is §0.10.1's unexercised deferred-announcement
+   path AND the only way to put the coarse arenas under eviction pressure. `evictions 0` and
+   `full 0` in every run so far means the residency policy has settled but never churned.
+3. **Delete the LOD1/LOD2 mip pools' remaining work** (§0.11.8). With the cascades on nothing
+   reads them and `regenerateMips()` still runs two launches per fault-in.
+4. **Drive the live rebuild through the UI.** Flagged by shift 12; still not done by 13–19,
+   and not by 20.
+5. **The cross-fade at coarse cascades** (§0.11.6) — the one visible thing the migration cost.
+
+---
+
 ## 1. Status
 
 | # | Phase | Status |
@@ -2254,7 +2623,7 @@ Build clean at `/W4`; **35/35 ctest entries pass** (from 34/35 as inherited — 
 | 4 | Data-driven live icons & UI scaling | Not started |
 | 5 | "WizTree-style" geometry cache profiler | **Done** (shift 12). Layer attribution deliberately not attempted — §0.3 |
 | 6 | Per-LOD geometry cache configuration | **Per-REPRESENTATION done** (shift 12): live, persisted, resize-by-reallocate. Per-LOD *budgets* still not started — but the bake now schedules per LOD (§0.7.1) and its queue depth is a live setting (§0.8.1), so the queue side of it exists |
-| — | Virtual voxel mips (uniform 32³ pages, 2×/4× coverage per cascade) | **Unblocked and begun.** Both §0.8.5 decisions were taken by the developer in shift 18 — *separate* coarse page tables and pools, filled by *CSG re-evaluation at the scaled step*. The addressing algebra is landed and tested (`coarsePageSpace`, §0.9.9); **no consumer has moved yet**, which is deliberate and is the state the next shift starts from |
+| — | Virtual voxel mips (uniform 32³ pages, 2×/4× coverage per cascade) | **DONE** (shift 20, §0.11). Every consumer §0.8.5 named has moved: coarse page tables and pools per cascade, one `DensityArena` per coarse cascade keyed by (cascade, group), demand-based residency filled by CSG re-evaluation at the scaled step, group-unit bake jobs, and a region descent on the draw side. Measured on `Untitled.scene`: **LOD2 bakes 2622 → 81, LOD1 2622 → 502**, LOD1 residency 22.7 MiB of a possible 1.28 GiB, backlog draining to zero and holding for 3,000 frames at 20.0 ms. **Unverified against a picture** — §0.11.8 |
 
 **Scope reality, so the next shift plans against it rather than discovering it:** the
 cross-cutting change earlier shifts warned about — `SvoManager`, `RockModifierSystem`,
@@ -2281,6 +2650,14 @@ seconds, so `EditorApp --scene <path> --voxel-smooth --exit-after-frame N` produ
 shift can read its own effect out of. Both of shift 18's headline numbers — the victim
 search at 1.2 slots and the backlog reaching zero — came straight out of it. Use it before
 changing anything, and again after.
+
+**Shift 20 turned that into an A/B rather than a before/after, and it is the better form.**
+The migration is behind two config numbers (`coarsePagesLod1/2`), so *the same build* was run
+against the same scene with the cascades off and on, ninety seconds each. That is what makes
+§0.11's table a comparison instead of two measurements taken a day apart with a rebuild in
+between — and it is worth designing for deliberately: **a change that can be switched off is
+a change whose effect can be measured.** The dormant path was kept working for correctness
+(§0.11.2) and paid for itself again here.
 
 ---
 

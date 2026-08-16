@@ -11,14 +11,18 @@
  * crash and not a refusal: it is real geometry standing in the wrong place,
  * minutes later, with nothing pointing back at the arithmetic.
  *
- * ⚠️ NOTHING IN THE ENGINE CALLS THIS YET. These tests are what make it safe to
- * point the consumers at it one at a time instead of in one pass.
+ * The consumers ARE now pointed at it -- SvoManager's coarse tables, CoarsePager's
+ * residency and fill, the bake pipeline's group units and VoxelMeshCache's
+ * descent -- so these tests have stopped being a promise and become the thing
+ * those four agree through.
  */
 
 #include <gtest/gtest.h>
 
 #include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/csgCompiler.h"
 
+#include <cmath>
 #include <set>
 
 using namespace compute::svo;
@@ -426,4 +430,156 @@ TEST(CoarsePageSpaceTest, AFillOutsideTheCascadesTableIsRefused) {
     EXPECT_FALSE(coarseFillFor((uint32_t)cells, 2, kGx, kGy, kGz, 1.0f).valid);
     EXPECT_TRUE (coarseFillFor((uint32_t)cells - 1, 2, kGx, kGy, kGz, 1.0f).valid);
     EXPECT_FALSE(coarseFillFor(0, SVO_MAX_LODS, kGx, kGy, kGz, 1.0f).valid);
+}
+
+// ===========================================================================
+// THE QUERY BOX THE FILL IS COMPILED AGAINST
+//
+// coarseFillFor() says where the kernel WRITES. csgCoarseQueryBounds() says
+// which part of the CSG tree is compiled into the program it runs -- and the two
+// have to describe the same volume or the page is pruned against one box and
+// evaluated over another. That produces a shape standing where nothing was
+// authored, which is the failure this whole module exists to make impossible.
+// ===========================================================================
+
+namespace {
+    SvoWorldConfig worldFor(uint32_t gx, uint32_t gy, uint32_t gz, float voxel) {
+        SvoWorldConfig config;
+        config.gridX = gx; config.gridY = gy; config.gridZ = gz;
+        config.worldMin = { -100.0f, -20.0f, 40.0f };   // deliberately not the origin
+        config.worldMax = { config.worldMin.x + voxel * gx * SVO_PAGE_DIM,
+                            config.worldMin.y + voxel * gy * SVO_PAGE_DIM,
+                            config.worldMin.z + voxel * gz * SVO_PAGE_DIM };
+        return config;
+    }
+}
+
+// LOD0 IS THE IDENTITY, and the reason it has to be checked is that
+// csgCoarseQueryBounds() is a second derivation of a box csgChunkQueryBounds()
+// already computes. Two spellings that agree at the cascade where they overlap
+// is what makes the coarse one a generalisation rather than a rival.
+TEST(CoarsePageSpaceTest, TheCoarseQueryBoxIsTheChunkQueryBoxAtLod0) {
+    const SvoWorldConfig config = worldFor(8, 4, 8, 0.5f);
+
+    for (int32_t c = 0; c < 8; ++c) {
+        const WorldBounds chunkBox  = csgChunkQueryBounds(config, c, 1, 2);
+        const WorldBounds coarseBox = csgCoarseQueryBounds(config, c, 1, 2, 0);
+
+        EXPECT_FLOAT_EQ(coarseBox.min.x, chunkBox.min.x) << "at chunk " << c;
+        EXPECT_FLOAT_EQ(coarseBox.min.y, chunkBox.min.y) << "at chunk " << c;
+        EXPECT_FLOAT_EQ(coarseBox.min.z, chunkBox.min.z) << "at chunk " << c;
+        EXPECT_FLOAT_EQ(coarseBox.max.x, chunkBox.max.x) << "at chunk " << c;
+        EXPECT_FLOAT_EQ(coarseBox.max.y, chunkBox.max.y) << "at chunk " << c;
+        EXPECT_FLOAT_EQ(coarseBox.max.z, chunkBox.max.z) << "at chunk " << c;
+    }
+}
+
+// ⚠️ THE BOX STARTS WHERE THE FILL STARTS. Both derive a world origin from a
+// group index, by different routes -- one through coarsePageWorldOrigin(), the
+// other through the group's span -- and the trap is the same one
+// coarseFillFor() carries: using the ANCHOR CHUNK, which is `group * span`,
+// puts the box `span` times too far out. At LOD2 group 0 is right and group 1 is
+// three pages away, which reads as a broken LOD transition rather than as a
+// pruning bug.
+TEST(CoarsePageSpaceTest, TheCoarseQueryBoxStartsWhereTheFillDoes) {
+    constexpr float kVoxel = 0.5f;
+    const SvoWorldConfig config = worldFor(16, 8, 16, kVoxel);
+
+    for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+        const size_t cells = coarseTableCells(16, 8, 16, lod);
+
+        for (uint32_t g = 0; g < cells; ++g) {
+            const CoarseFillLaunch fill = coarseFillFor(g, lod, 16, 8, 16, kVoxel);
+            ASSERT_TRUE(fill.valid) << "lod " << lod << " group " << g;
+
+            const WorldBounds box = csgCoarseQueryBounds(config, fill.gx, fill.gy, fill.gz, lod);
+
+            // The box's minimum is the page's own origin, pulled back by exactly
+            // one voxel OF THIS CASCADE.
+            const float step = coarseWorldStep(kVoxel, lod);
+            EXPECT_FLOAT_EQ(box.min.x, coarsePageWorldOrigin(config.worldMin.x, fill.gx, kVoxel, lod) - step);
+            EXPECT_FLOAT_EQ(box.min.y, coarsePageWorldOrigin(config.worldMin.y, fill.gy, kVoxel, lod) - step);
+            EXPECT_FLOAT_EQ(box.min.z, coarsePageWorldOrigin(config.worldMin.z, fill.gz, kVoxel, lod) - step);
+        }
+    }
+}
+
+// ⚠️ THE DILATION SCALES WITH THE CASCADE, and a fixed one-LOD0-voxel dilation
+// passes every other test here. The Marching Cubes stencil is one voxel wide in
+// VOXELS, so at LOD2 it is four times the world distance it is at LOD0 -- and a
+// box dilated too little prunes the nodes the group's own seam is reconstructed
+// from. What that leaves is a crack exactly on the group boundaries, 128 m
+// apart, which looks like a mesher precision bug and is not one.
+TEST(CoarsePageSpaceTest, TheQueryDilationIsOneVoxelOfItsOwnCascade) {
+    constexpr float kVoxel = 1.0f;
+    const SvoWorldConfig config = worldFor(16, 8, 16, kVoxel);
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        const WorldBounds box = csgCoarseQueryBounds(config, 1, 1, 1, lod);
+
+        // Span of the box, minus the page it wraps, is two dilations.
+        const float span   = box.max.x - box.min.x;
+        const float page   = coarsePageWorldSpan(kVoxel, lod);
+        const float dilate = (span - page) * 0.5f;
+
+        EXPECT_NEAR(dilate, coarseWorldStep(kVoxel, lod), 1.0e-4f)
+            << "cascade " << lod << " is dilated by the wrong voxel";
+    }
+
+    // ...stated as the comparison that a fixed dilation fails: LOD2's is four
+    // times LOD0's, not equal to it.
+    const WorldBounds fine   = csgCoarseQueryBounds(config, 1, 1, 1, 0);
+    const WorldBounds coarse = csgCoarseQueryBounds(config, 1, 1, 1, 2);
+
+    const float fineDilate   = (fine.max.x - fine.min.x) - coarsePageWorldSpan(kVoxel, 0);
+    const float coarseDilate = (coarse.max.x - coarse.min.x) - coarsePageWorldSpan(kVoxel, 2);
+    EXPECT_NEAR(coarseDilate, fineDilate * 4.0f, 1.0e-3f);
+}
+
+// A group's query box must contain every chunk the group covers, dilated. If it
+// did not, a modifier sitting in one of the group's later chunks would be pruned
+// out of the program and that part of the coarse page would evaluate to air --
+// geometry present up close and missing at distance, which is the exact symptom
+// a broken LOD transition produces and would be chased there instead.
+TEST(CoarsePageSpaceTest, AGroupsQueryBoxContainsEveryChunkItCovers) {
+    constexpr float kVoxel = 1.0f;
+    constexpr uint32_t gx = 9, gy = 5, gz = 9;   // ragged on every axis
+    const SvoWorldConfig config = worldFor(gx, gy, gz, kVoxel);
+
+    for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+        const size_t cells = coarseTableCells(gx, gy, gz, lod);
+
+        for (uint32_t g = 0; g < cells; ++g) {
+            const CoarseFillLaunch fill = coarseFillFor(g, lod, gx, gy, gz, kVoxel);
+            ASSERT_TRUE(fill.valid);
+            const WorldBounds group = csgCoarseQueryBounds(config, fill.gx, fill.gy, fill.gz, lod);
+
+            const GroupAnchor anchor = coarseGroupAnchor(g, lod, gx, gy, gz);
+            ASSERT_TRUE(anchor.valid);
+
+            const uint32_t span = coarseGroupSpan(lod);
+            for (uint32_t dz = 0; dz < span; ++dz) {
+                for (uint32_t dy = 0; dy < span; ++dy) {
+                    for (uint32_t dx = 0; dx < span; ++dx) {
+                        const int32_t cx = anchor.cx + (int32_t)dx;
+                        const int32_t cy = anchor.cy + (int32_t)dy;
+                        const int32_t cz = anchor.cz + (int32_t)dz;
+
+                        // Only chunks that exist -- ceil division gives the last
+                        // group of a ragged axis members past the grid's end.
+                        if (cx >= (int32_t)gx || cy >= (int32_t)gy || cz >= (int32_t)gz) continue;
+
+                        const WorldBounds chunk = csgChunkQueryBounds(config, cx, cy, cz);
+
+                        EXPECT_LE(group.min.x, chunk.min.x) << "lod " << lod << " group " << g;
+                        EXPECT_LE(group.min.y, chunk.min.y) << "lod " << lod << " group " << g;
+                        EXPECT_LE(group.min.z, chunk.min.z) << "lod " << lod << " group " << g;
+                        EXPECT_GE(group.max.x, chunk.max.x) << "lod " << lod << " group " << g;
+                        EXPECT_GE(group.max.y, chunk.max.y) << "lod " << lod << " group " << g;
+                        EXPECT_GE(group.max.z, chunk.max.z) << "lod " << lod << " group " << g;
+                    }
+                }
+            }
+        }
+    }
 }

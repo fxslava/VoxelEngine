@@ -277,6 +277,8 @@ namespace editor {
 #endif
         viewportPanel.draw(sceneTexture, view, projection);
 
+        drawVoxelizeConfirm();
+
         if (showOutliner)         sceneHierarchy.drawOutliner(&showOutliner);
         if (showDetails)          sceneHierarchy.drawInspector(&showDetails);
         if (showContentBrowser)   assetBrowser.draw(&showContentBrowser);
@@ -2606,3 +2608,83 @@ namespace editor {
         ImGui::End();
     }
 }
+
+namespace editor {
+
+// ===========================================================================
+// THE VOXELIZE CONFIRMATION
+//
+// ⚠️ WHAT MAKES THIS A MODAL RATHER THAN A MENU ITEM. Voxelizing is:
+//
+//   * the largest single memory commitment the user can make -- the bytes are
+//     the ONLY copy of the layer, so they are held for the session and cannot be
+//     dropped to make room (bitstreamArena.h);
+//   * irreversible by re-authoring, because density -> AST is not invertible;
+//   * measured in seconds rather than in a frame.
+//
+// The old "Freeze to Static Layer..." item was left disabled for shifts with a
+// TODO saying exactly this: the dialog is what the design specifies must be in
+// front of the user BEFORE anything runs. The number changed -- compressed host
+// RAM rather than a per-layer VRAM pool -- and the requirement did not.
+// ===========================================================================
+void EditorUI::drawVoxelizeConfirm() {
+    static constexpr const char* kTitle = "Voxelize Procedural Layer";
+
+    if (voxelizePrompt.open) {
+        ImGui::OpenPopup(kTitle);
+        voxelizePrompt.open = false;
+    }
+
+    // Centred, because it is a decision rather than a panel and it must not open
+    // under the cursor where a stray click would take it.
+    const ImVec2 centre = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(centre, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+
+    if (!ImGui::BeginPopupModal(kTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+
+    ImGui::TextUnformatted("Convert this layer from live CSG maths into explicit voxel density.");
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::Text("Pages to migrate:  %llu", (unsigned long long)voxelizePrompt.pages);
+    ImGui::Text("Estimated L2 RAM:  %.1f MiB",
+                voxelizePrompt.bytes / (1024.0 * 1024.0));
+
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("An ESTIMATE, from a measured 1,970 bytes per chunk of real "
+                          "terrain. A layer over mostly-empty space costs far less "
+                          "(air compresses to about 113 bytes); one over solid rock "
+                          "somewhat more. The engine cannot know until it has encoded it.");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.32f, 1.0f), "This cannot be undone by re-authoring.");
+    ImGui::TextWrapped(
+        "The layer's primitives are destroyed once every page has migrated, and "
+        "density cannot be turned back into an expression. Ctrl+Z restores them. "
+        "The migration runs over several seconds while the editor keeps drawing. "
+        "The picture does not change while it does: the density being written is "
+        "exactly what the CSG was already producing.");
+
+    ImGui::Spacing();
+
+    if (ImGui::Button("Voxelize", ImVec2(120, 0))) {
+        voxelizeConfirmed = voxelizePrompt.layer;
+        voxelizePrompt = VoxelizePrompt{};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(120, 0))) {
+        voxelizePrompt = VoxelizePrompt{};
+        ImGui::CloseCurrentPopup();
+    }
+
+    ImGui::EndPopup();
+}
+
+} // namespace editor

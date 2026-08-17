@@ -13,6 +13,7 @@
 // needed rather than a forward declaration.
 #include "compute/svo/densityArena.h"      // DensityArena::SlotView, for the arena scratch
 #include "compute/svo/terrainFootprint.h"
+#include "compute/svo/voxelizeJob.h"
 // The tiered packet streamer, by value. Every member below is owned outright
 // rather than held behind a pointer, because their lifetimes are exactly this
 // object's and the bring-up order between them is fixed -- store, then I/O
@@ -214,6 +215,36 @@ namespace editor {
         /// Drops every rock from the world. Called when the document the rocks
         /// belong to goes away -- a new scene, or one loaded over the top.
         void clearRocks();
+
+        // ══ "VOXELIZE PROCEDURAL LAYER" ═══════════════════════════════════════
+        //
+        // The migration lives here rather than in a panel because it runs against
+        // the PAGERS, which this class owns the engine for, and because it spans
+        // seconds of ticks -- a panel's state does not.
+
+        /// What a layer's migration would cost, WITHOUT starting it. Fills
+        /// @p outPages and @p outBytes and returns false when the layer cannot be
+        /// voxelized at all (no paging, empty influence box, outside the world).
+        ///
+        /// ⚠️ THIS IS WHAT THE DIALOG IS FOR. A voxelized layer's bytes are the
+        /// only copy of it and are held for the session, so the estimate goes in
+        /// front of the user before anything runs -- the one requirement the old
+        /// disabled "Freeze" item stated and the reason it was never a plain menu
+        /// action.
+        bool estimateVoxelize(entt::registry& registry, uint64_t layerUuid,
+                              uint64_t& outPages, uint64_t& outBytes);
+
+        /// Starts the migration. Steps forward once per update() until it
+        /// finishes, at which point @p onComplete is called ONCE -- and that is
+        /// where the caller destroys the primitives, because it is the first
+        /// instant at which nothing needs them any more.
+        bool beginVoxelize(entt::registry& registry, uint64_t layerUuid,
+                           std::function<void(uint64_t)> onComplete);
+
+        bool voxelizeRunning() const { return voxelizeJob.isRunning(); }
+        float voxelizeProgress() const { return voxelizeJob.progress(); }
+        uint64_t voxelizeLayer() const { return voxelizingUuid; }
+        void cancelVoxelize();
 
         compute::SimulationEngine* simulation() { return available ? &simEngine : nullptr; }
         CudaManager* cudaManager() { return available ? &cuda : nullptr; }
@@ -549,6 +580,22 @@ namespace editor {
         /// which is an allocation per frame for a window whose whole job is to
         /// not perturb what it is measuring.
         std::vector<compute::svo::DensityArena::SlotView> arenaSlotScratch;
+
+        // ── The layer migration in progress, if any ──────────────────────────
+        //
+        // Stepped from update(), which is where every other per-tick voxel job is
+        // driven, so it is bounded by the same frame the rest of the world is.
+        compute::svo::VoxelizeJob voxelizeJob;
+        uint64_t voxelizingUuid = 0;
+
+        /// Called ONCE, when the last page has migrated. This is where the caller
+        /// destroys the primitives -- see beginVoxelize() on why it cannot happen
+        /// any earlier.
+        std::function<void(uint64_t)> voxelizeComplete;
+
+        /// Advances the migration by one step and fires the completion callback.
+        /// Called from update(); a no-op when nothing is running.
+        void tickVoxelize();
 
         /// True once the DX12 interop half is up. Extraction before that would
         /// write into buffers that do not exist yet.

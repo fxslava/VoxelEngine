@@ -1,11 +1,37 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-17, end of shift 21
-**Branch:** `develop` · **Last commit:** `731ed23` (shift 20's write-up; the code before it is
-`f5e444d`, committed by the developer mid-shift — see §0.11.0, which is about that commit's
-MESSAGE and not its contents)
-**Build:** clean, zero `/W4` warnings · **Tests:** 37/37 ctest entries pass (36 + `BitstreamL2`)
-**Uncommitted:** nothing of shift 21 — it is all in the commit this line was written for.
+**Last updated:** 2026-08-17, end of shift 22
+**Branch:** `develop` · **Last commit:** `db7151d` (shift 21's L2 warm cache, which THIS shift
+measured out again — see §0.13.0; the flag it added is gone and the tier it added is re-aimed)
+**Build:** clean, zero `/W4` warnings · **Tests:** 38/38 ctest entries pass (37 + `SectorSpace`)
+**Uncommitted:** nothing of shift 22 — it is all in the commit this line was written for.
+
+> ⚠️ **THE PARADIGM SHIFT, IN ONE TABLE.** Shift 21 banked procedural density and §0.12.10
+> measured it returning 7 decodes out of 7,669. Shift 22 stopped aiming the codec at that
+> population and started aiming it at the one with no alternative:
+>
+> | | live CSG layer | voxelized layer / brush stroke |
+> |---|---|---|
+> | on eviction | **discarded**, no codec, no bytes | **banked**, 4x4x4 sectors, every cascade |
+> | on fault-in | one `csg_eval_chunk_kernel` | one decode of **64 chunks** |
+> | encoder cost | **zero** | one encode per 64 chunks |
+>
+> On `Untitled.scene`, 900 frames: **0 L2 entries and an idle encoder**, against shift 21's
+> 413 entries and an encode every tick. §0.13.0.
+>
+> ⚠️ **AND THE BATCH IS WHAT MADE THE OTHER HALF AFFORDABLE.** §0.12.10 said batching was
+> "the actual fix and is not a tuning change". Measured on a device: **one encode carried 8
+> chunks at 1,950 B/chunk**, against §0.12.5's 1,970 B for a single chunk — so the 44-byte
+> header and TOC amortise 64x and cost nothing per chunk. §0.13.1.
+>
+> ⚠️ **ONE REAL BUG, AND THE TEST THAT CAUGHT IT WAS AN ASSERTION THAT TWO THINGS DIFFERED.**
+> Sector keys and macro indices share one pool, and the first key layout made sector 0 of
+> LOD0 numerically equal to macro index 0 — so banking the world's first sector overwrote the
+> world's first chunk's SAVE BYTES, silently, with `validate()` green on both sides. §0.13.3.
+>
+> ⚠️ **"Voxelize Procedural Layer" IS WIRED AND HAS NEVER BEEN PRESSED.** Everything under it
+> is tested and the engine runs clean, but no human has driven the button. That is item 1
+> next shift. §0.13.6.
 
 ⚠️ **`assets/scenes/Untitled.scene` IS DIRTY AND IT IS NOT SHIFT 21'S.** It arrived that way
 and the change is semantic, not cosmetic: **the `Sphere` entity has been deleted.** Left
@@ -3043,6 +3069,252 @@ decision now is whether to fix the banking RATE or delete the flag.** In order:
    re-baseline §0.8–§0.12's numbers against it, or revert it. Leaving it dirty is what makes
    every A/B in this document quietly non-reproducible.
 7. Everything in §0.11's list is still open, item by item.
+
+---
+
+## 0.13 Completed in shift 22 — THE HYBRID, AND THE BATCH THAT MADE IT AFFORDABLE
+
+Four objectives, and the first one is a deletion. §0.12.10 measured shift 21's warm cache
+returning **7 decodes out of 7,669 recoveries** and this shift did not try to make that
+number better — it concluded the cache was aimed at the wrong population and re-aimed it.
+
+### 0.13.0 ⚠️ THE FLAG IS GONE, AND THAT IS THE HEADLINE RATHER THAN A TIDY-UP
+
+`DensityArenaConfig::bankProceduralBitstreams` does not exist any more. The engine no
+longer has a configuration in which procedural density is compressed, because the question
+it was a flag for turned out not to be a question:
+
+```
+live CSG        DISCARDED on eviction. One csg_eval_chunk_kernel to get back, which
+                §0.12.10 measured beating the codec. No encode, no L2, no bytes.
+voxelized/edit  BANKED, always. Nothing can rebuild it, so the codec is not an
+                optimisation for it -- it is the only thing holding the data.
+```
+
+`owesEncode()` is now `dirty && irreproducible()` and reads no config at all. The two
+halves are no longer the same question with a knob between them, so there is no knob.
+
+⚠️ **MEASURED, ON THE SHIPPING SCENE.** 900 headless frames on `Untitled.scene`:
+
+| | shift 21 (banking on) | shift 22 |
+|---|---|---|
+| L2 entries | 413 | **0** |
+| chunks banked | 354 | **0** |
+| encoder | busy every tick | **completely idle** |
+| re-evaluated | 3,264 | 3,264 |
+
+The encoder — §0.9.2's measured choke, the pipeline's most expensive stage — does no work
+at all in a world nobody has voxelized. That is the paradigm shift as a number.
+
+### 0.13.1 THE SECTOR: ONE ENCODE CARRIES 64 CHUNKS
+
+§0.12.10's item 2 said the actual fix was batching and "is not a tuning change".
+`maxEncodesPerTick` is still 1 and still cannot be raised — `VoxelEncoder` has one bitstream
+buffer and one scratch set (design.md R4). What changed is what one encode CARRIES.
+
+* **`sectorSpace.h/.cpp`** — the 4x4x4 unit, one `SectorSpace` per cascade over THAT
+  cascade's page grid (chunks at LOD0, `coarseGridFor()` groups at LOD1/2), plus the packed
+  key. Device-free.
+* **`sectorBitstreamStore.h/.cpp`** — L2's schema over `BitstreamArena`'s pool: one entry
+  per (cascade, sector), spliced by `mergeContainers()` so a partial sector accumulates
+  rather than replacing. Device-free.
+* **`sectorCodec.h/.cpp`** — the device half. `SectorEncoder` gathers 64 pages into a 2 MiB
+  contiguous scratch and encodes them as one container; `SectorDecoder` scatters one
+  container into 64 pages in one launch.
+* **`DensityArena::collectSectorEncodeCandidates()`** — the batch, grouped by (sector, class).
+
+**Measured by the deliverable test, on a device:**
+
+```
+one encode carried 8 chunks into 15604 B (1950.5 B/chunk against 32768 B raw)
+```
+
+1,950 B/chunk against §0.12.5's 1,970 B for a single chunk — so the batch costs nothing per
+chunk and amortises the 44-byte header/TOC 64x. `sectorChunks / sectorEncodes` is the
+figure; 1.0 is shift 21's behaviour and 64 is the batch working.
+
+### 0.13.2 ⚠️ THE BATCH IS (SECTOR, CLASS), NOT JUST SECTOR
+
+A sector can hold both a brush stroke and voxelized bulk, and those bytes go to **different
+tiers** — the stroke to the save (per chunk, pinned in the waterfall), the bulk to the
+sector cache. One `put()` cannot file both. So the first eligible candidate SEEDS the batch
+with its sector *and* its class and only matching chunks join it; a mixed sector takes two
+encodes, which is correct and rare.
+
+⚠️ **AND EDITED STILL SEEDS FIRST**, for exactly §0.12.7's reason one population along: a
+voxelize pass produces thousands of dirty voxelized chunks at once while a stroke produces a
+handful, so an unordered seed would leave the only copy of somebody's stroke queued behind
+an arbitrary number of bulk encodes.
+
+### 0.13.3 ⚠️ A REAL BUG THE TESTS CAUGHT: THE TWO KEY SPACES OVERLAPPED
+
+Both tiers share one `BitstreamArena` pool, so sector keys and macro indices are **one flat
+uint32 space**. The first version packed the cascade into the top two bits, which makes
+sector 0 of LOD0 the key `0` — and so is macro index 0.
+
+> Banking the world's first sector overwrote the world's first chunk's SAVE BYTES, and vice
+> versa, with every counter reading normal and `validate()` agreeing on both sides.
+
+Found by an assertion that the two were distinct (`EXPECT_FALSE(l2.has(0))`), which failed.
+Fixed with a TAG BIT: bit 31 marks a sector key, and no macro index can carry it because
+2^31 chunks is 68 billion cubic metres of world. It is the exact "same uint32, two meanings"
+failure `sectorSpace.h`'s own header warns about, reached from inside the file that warns
+about it — which is why the warning is still there and now has a test under it.
+
+### 0.13.4 THE ASYMMETRIC FAULT-IN — ONE REQUEST, 64 CHUNKS
+
+`DensityPager::makeResident()` now asks three questions in an order that is about staleness
+rather than preference:
+
+```
+1. the chunk-keyed store   a SCULPTED chunk    one container, one chunk
+2. the sector-keyed store  a VOXELIZED chunk   one container, SIXTY-FOUR chunks
+3. the regenerator         a LIVE CSG chunk    one kernel, one chunk
+```
+
+⚠️ **1 BEFORE 2 BECAUSE A SCULPTED CHUNK'S SECTOR COPY IS PRE-STROKE** — a valid container
+holding the wrong answer, §0.12.9's argument exactly. `erasePage()` is the belt to that
+braces: the stale slot is dropped as well as outranked.
+
+`faultInSector()` unpacks the whole sector because the bytes are already in one container
+and the decoder scatters a batch in one launch — decoding one chunk out of it costs a
+host-side `extractChunk()` and the SAME launch, so the 63 siblings are very nearly free.
+
+⚠️ **THE SIBLINGS ARE NOT ANNOUNCED AS MESHABLE**, which is §0.10.1 applied rather than
+relearned: announcing 64 chunks per fault-in would queue 64 mesh jobs for density nobody
+asked to see, each faulting in its own halo — the spreading wavefront that took a shift to
+find. They are taken exactly as `ResidencyPurpose::BoundarySample` takes a neighbour, with
+the announcement DEBT left on the slot.
+
+Best effort, and bounded: the prefetch acquires with the working-set lock ON and stops at
+the first refusal, so a full arena degrades to the single chunk that was asked for.
+`sectorPartials` counts that.
+
+### 0.13.5 OBJECTIVE 3 — A COARSE REQUEST IS A LOOKUP, NEVER A DOWNSAMPLE
+
+`CoarsePager::makeResident()` gained one branch: if L2 holds the group, decode **that
+cascade's own packet**; otherwise CSG-evaluate as before. The cascade is IN the key, which
+is what lets one tier serve all three, and it is why objective 3 fell out of the addressing
+rather than needing a mechanism.
+
+⚠️ **A DECODED COARSE PAGE CARRIES `kVoxelizedFillGen`**, a generation the fill counter can
+never reach. `invalidateFills()` declares every resident coarse page stale when the CSG tree
+moves — correct for a snapshot of the CSG stack, and catastrophic for a voxelized page,
+which would be "re-filled" by evaluating primitives that no longer exist. i.e. with air.
+
+⚠️ **ONE GROUP, NOT THE SECTOR'S 64, AND THAT IS A DELIBERATE ASYMMETRY.** A LOD2 sector
+covers 4x4x4 groups = 16x16x16 chunks = half a kilometre, out of a pool a quarter the size
+of the fine arena. `decodeGroup()` is the one function to change if the far field is ever
+measured re-faulting the same sectors, and `faultInSector()` is the shape to copy.
+
+### 0.13.6 OBJECTIVE 4 — "VOXELIZE PROCEDURAL LAYER", AS A CURSOR
+
+`voxelizeJob.h/.cpp`, plus the editor half. The old `Freeze to Static Layer...` item —
+disabled since shift 6 — is now `Voxelize Procedural Layer...`, enabled on roots.
+
+⚠️ **THE OLD ITEM WAS UNAFFORDABLE FOR A REASON THAT STOPPED BEING TRUE.** Its plan was to
+evaluate a subtree into A LAYER'S OWN PAGE POOL — a second permanent VRAM allocation per
+frozen layer, which is why its TODO called it the largest single memory commitment in the
+engine and why it was never built. The migration writes into the L1 arena that already
+exists and lets pressure compress it, so a voxelized layer costs ~2 KB of host RAM per chunk
+instead of 32 KiB of VRAM per chunk held forever. **The action that could not be afforded
+became the action the streaming architecture is for.**
+
+**⚠️ THE PASS COMPRESSES NOTHING ITSELF, AND THAT IS THE DESIGN:**
+
+```
+1. makeResident(Forced) fills the chunk from the CSG stack
+2. markWritten(Voxelized) makes it dirty AND irreproducible
+3. L1 fills -> the next acquire drives flushDirtyForSpace() -> A WHOLE SECTOR is encoded
+4. those slots are clean, the eviction proceeds, the sector is in L2
+```
+
+Step 3 is why the batch had to exist first: at one chunk per encode the pass would run at
+the encoder's latency for every chunk it wrote. It is also why the cursor walks in **sector
+order** — the dirty chunks in the arena then belong to one or two sectors, so the batch
+finds 64 siblings instead of one.
+
+The coarse cascades take the other route (`runCoarseSector()`): pin a sector's groups,
+evaluate, `encodeSectorNow()`, unpin. They have **no edit path at all**, so giving
+`CoarsePager` a dirty-tracking encode machine to serve a producer that runs once would be
+more machinery than the thing it drives.
+
+### 0.13.7 ⚠️ VISUAL STABILITY IS A PROPERTY OF THE ORDER, NOT A CROSSFADE
+
+While the pass runs the primitives are STILL ALIVE. A migrated chunk is served from L2; an
+unmigrated one is evaluated from the CSG stack. **Those produce the same density** — the
+migration wrote exactly what the evaluation would have — so the boundary between them is
+invisible and there is no moment at which half the world is missing.
+
+The primitives are destroyed only once every page has migrated, which is the first instant
+at which nothing needs them. Doing it earlier leaves every unmigrated chunk evaluating to
+air.
+
+**That is asserted at the byte level rather than looked at**:
+`AVoxelizedChunkRoundTripsThroughL2ByteForByte` compares the decoded page against the CSG's
+own output with the CSG path POISONED from the eviction onwards, so equality can be reached
+exactly one way. A screenshot would be weaker.
+
+### 0.13.8 The size classes moved, and the first attempt had a bug
+
+An L2 entry is a 64-chunk container now, so the worst case went from 65,580 bytes to
+4,195,608 and the top class from 128 KiB to 8 MiB (15 classes).
+
+⚠️ **THE FIRST VERSION FLOORED `segmentBytes` AT THE LARGEST BLOCK**, which was harmless at
+128 KiB and made every class allocate 8 MiB segments at 8 MiB — a single 512-byte entry
+reserving 8 MiB. Caught by `EntriesSharePooledBlocksInsteadOfHeapAllocations`. The floor was
+never needed: `blocksPerSegment` already clamps to 1 for an oversized class and `growClass()`
+sizes the allocation from it, so a large class allocates exactly one block and the segment
+granularity only ever governs the small ones.
+
+Real sectors land nowhere near the top: **1,950 B/chunk measured**, so a dense sector is
+~126 KiB and an air one ~7 KiB.
+
+### 0.13.9 Files
+
+| file | what |
+|---|---|
+| `src/compute/svo/sectorSpace.h/.cpp` | **new.** The 4x4x4 addressing per cascade, and the tagged key |
+| `src/compute/svo/sectorBitstreamStore.h/.cpp` | **new.** L2's schema: one entry per (cascade, sector) |
+| `src/compute/svo/sectorCodec.h/.cpp` | **new.** 64 pages in one encode, one container into 64 pages |
+| `src/compute/svo/voxelizeJob.h/.cpp` | **new.** The migration, as a cursor over ticks |
+| `src/compute/svo/densityArena.h/.cpp` | the hybrid rule, `WriteSource::Voxelized`, the sector batch |
+| `src/compute/svo/densityPager.h/.cpp` | sector banking, the asymmetric fault-in, `encodeSectorNow()` |
+| `src/compute/svo/coarsePager.h/.cpp` | decode-from-L2, and `kVoxelizedFillGen` |
+| `src/compute/svo/bitstreamArena.h/.cpp` | 15 size classes, `Voxelized` entries, the segment-floor fix |
+| `src/compute/svo/bitstreamStore.h` | `BitstreamClass::Voxelized`, and why `Warm` is kept |
+| `src/compute/svo/tieredBitstreamStore.cpp` | the third route |
+| `src/compute/simulationEngine.h/.cpp` | owns the sector space and store; wires both pagers |
+| `src/editor/panels/sceneHierarchy.h/.cpp` | the renamed item, on roots only |
+| `src/editor/editorUI.h/.cpp` | the confirmation modal and its estimate |
+| `src/editor/editorVoxelWorld.h/.cpp` | `estimateVoxelize`/`beginVoxelize`, the per-tick step, the heartbeat |
+| `src/editor/editorApp.cpp` | drains the request, destroys the subtree on completion |
+| `tests/suites/test_sector_space.cpp` | **new.** 14 cases, device-free |
+| `tests/suites/test_bitstream_l2.cpp` | the CUDA half retargeted at the voxelized population, +3 |
+| `tests/suites/test_density_arena.cpp` | the hybrid rule and the batch, +5 |
+
+**Build:** clean, zero `/W4` warnings. **Tests: 38/38** — the 37 inherited plus `SectorSpace`.
+
+### ⚠️ Do this first next shift
+
+1. **DRIVE THE VOXELIZE TOOL THROUGH THE UI.** Everything under it is proved by tests and by
+   a headless run, and **nothing has pressed the button**. The pass, the modal, the
+   completion callback and the subtree destruction are wired and have never run end to end
+   in a live editor. Expect it to work and check three things: that the picture does not
+   change while it runs (§0.13.7), that `sectorChunks / sectorEncodes` climbs towards 64,
+   and that the far field still draws after the primitives go.
+2. **Then fly the camera** — owed for the fourth shift running, and now with a reason that
+   is finally sharp: a voxelized layer is the first population for which revisiting a region
+   is a DECODE rather than a re-evaluation, so it is the first time the fault-in path has
+   anything to measure.
+3. **`sectorPartials` against `sectorFaultIns`** is the number that says whether 8,192 slots
+   is enough for a 64-page prefetch. If it stays near 1:1, `sectorPrefetchPages` is the knob
+   and it exists for exactly this.
+4. **The coarse prefetch (§0.13.5)** — one group at a time today, deliberately. Measure
+   before changing it.
+5. **Decide on `Untitled.scene`'s deleted `Sphere`** — still dirty, still not this shift's,
+   and still what makes every A/B in this document quietly non-reproducible.
+6. Everything in §0.11's and §0.12's lists that is still open.
 
 ---
 

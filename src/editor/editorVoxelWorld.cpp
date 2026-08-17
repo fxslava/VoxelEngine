@@ -1150,32 +1150,44 @@ namespace editor {
                          byLod[0] + byLod[1] + byLod[2], byLod[0], byLod[1], byLod[2],
                          arena.visibleHits, arena.visibleMisses);
 
-                // ══ THE L2 WARM CACHE, AND THE ONE RATIO THAT DECIDES IT ══════
+                // ══ THE HYBRID, AS TWO RATIOS ═════════════════════════════════
                 //
-                // ⚠️ `decodes` AGAINST `regenerations` IS THE WHOLE CASE FOR THE
-                // TIER, and it is the first line for the same reason the frame
-                // time is the heartbeat's: every other number here counts what
-                // the cache COST. `banked` is one GPU encode each, on the stage
-                // shift 18 measured as the pipeline's choke -- so a banked count
-                // that climbs while regenerations do not fall is a cache paying
-                // for entries nothing ever asks for again, and the answer to that
-                // is to turn it off rather than to tune it.
+                // ⚠️ `decodes` AGAINST `regenerations` NO LONGER MEASURES A CACHE
+                // THAT COULD BE TURNED OFF. Under the hybrid rule it measures the
+                // SPLIT OF THE WORLD: decodes are the voxelized half, which has no
+                // alternative, and regenerations are the live CSG half, which
+                // §0.12.10 measured as the cheaper answer. In a world nothing has
+                // voxelized, 0% is correct and is not a verdict on anything.
                 //
-                // A fresh session starts regeneration-heavy and must not be read
-                // as a verdict: nothing can be decoded before it has been banked,
-                // and nothing is banked until the background encoder has been
-                // round. What matters is which way the ratio MOVES once the
-                // backlog has drained and the camera has revisited somewhere.
+                // ⚠️ AND `sectorChunks / sectorEncodes` IS WHAT §0.12.10 SAID TO
+                // FIX. It was 1.0 -- one chunk per encode against an eviction rate
+                // of thousands a second -- and the whole of shift 22's throughput
+                // argument is that it now approaches 64. A figure near 1 here means
+                // the batch is finding no siblings, which is a voxelize pass
+                // visiting chunks out of sector order, not a tuning problem.
                 if (const compute::svo::BitstreamArena* l2 = simEngine.getDensityWarmCache()) {
                     const compute::svo::BitstreamArenaStats s = l2->stats();
 
                     const uint64_t recoveries = pagerStats.decodes + pagerStats.regenerations;
                     const double decodedShare = recoveries
                         ? 100.0 * (double)pagerStats.decodes / (double)recoveries : 0.0;
-                    LOG_INFO("[Editor] L2 recovery: {} decoded vs {} re-evaluated -- {:.1f}% of "
-                             "fault-ins served by the cache | {} banked, {} discarded",
+                    const double perEncode = pagerStats.sectorEncodes
+                        ? (double)pagerStats.sectorChunks / (double)pagerStats.sectorEncodes : 0.0;
+
+                    LOG_INFO("[Editor] L2 recovery: {} decoded vs {} re-evaluated -- {:.1f}% "
+                             "voxelized | {} discarded (live CSG) | batch {:.1f} chunks/encode "
+                             "over {} encodes",
                              pagerStats.decodes, pagerStats.regenerations, decodedShare,
-                             pagerStats.warmBanked, pagerStats.discards);
+                             pagerStats.discards, perEncode, pagerStats.sectorEncodes);
+
+                    if (pagerStats.sectorFaultIns) {
+                        LOG_INFO("[Editor] L2 prefetch: {} sector fault-ins unpacked {} chunks "
+                                 "({:.1f} per request, {} partial)",
+                                 pagerStats.sectorFaultIns, pagerStats.sectorPrefetched,
+                                 (double)pagerStats.sectorPrefetched
+                                     / (double)pagerStats.sectorFaultIns,
+                                 pagerStats.sectorPartials);
+                    }
 
                     // ⚠️ BYTES PER ENTRY, AND *NOT* AN AGGREGATE COMPRESSION
                     // RATIO. The obvious line here is `entries * 32768 / stored`,
@@ -1197,11 +1209,11 @@ namespace editor {
                     // process is actually holding.
                     const double bytesPerEntry = s.entries
                         ? (double)s.storedBytes / (double)s.entries : 0.0;
-                    LOG_INFO("[Editor] L2 cache: {} entries ({} warm, {} durable) | {:.0f} B avg "
-                             "per entry of {} B of density | stored {:.2f} MiB, held {:.2f} MiB, "
-                             "pooled {:.2f} MiB of {:.0f} MiB budget",
-                             s.entries, s.warmEntries, s.durableEntries,
-                             bytesPerEntry, compute::svo::kArenaSlotBytes,
+                    LOG_INFO("[Editor] L2 cache: {} entries ({} warm, {} durable, {} voxelized "
+                             "sectors) | {:.0f} B avg per entry | stored {:.2f} MiB, held "
+                             "{:.2f} MiB, pooled {:.2f} MiB of {:.0f} MiB budget",
+                             s.entries, s.warmEntries, s.durableEntries, s.voxelizedEntries,
+                             bytesPerEntry,
                              s.storedBytes / (1024.0 * 1024.0),
                              s.heldBytes / (1024.0 * 1024.0),
                              s.pooledBytes / (1024.0 * 1024.0),
@@ -1334,6 +1346,126 @@ namespace editor {
         replaySculptFrom(registry);
 
         syncRocks(registry);
+
+        // LAST, and after syncRocks() specifically: the migration reads chunks
+        // through the regenerator, which is RockModifierSystem's stamp path, and
+        // that path is only correct once this frame's edits have been composited.
+        // Stepping it first would voxelize the previous frame's density.
+        tickVoxelize();
+    }
+
+    // ==========================================================================
+    // "VOXELIZE PROCEDURAL LAYER"
+    //
+    // The migration from live CSG maths onto the codec's rails. voxelizeJob.h has
+    // the mechanism and the reasoning; what lives here is the three things that
+    // need the EDITOR: which layer, what it will cost, and who destroys the
+    // primitives at the end.
+    // ==========================================================================
+
+    bool EditorVoxelWorld::estimateVoxelize(entt::registry& registry, uint64_t layerUuid,
+                                            uint64_t& outPages, uint64_t& outBytes) {
+        outPages = 0;
+        outBytes = 0;
+        if (!available || layerUuid == 0) return false;
+
+        compute::svo::DensityPager* pager = simEngine.getDensityPager();
+        compute::svo::SvoManager*   svo   = simEngine.getSvoManager();
+        const compute::svo::CascadeSectorSpace* space = simEngine.getSectorSpace();
+        if (!pager || !svo || !space || !simEngine.getSectorStore()) return false;
+
+        // The tree, re-derived from the registry exactly as the fill paths do.
+        // Cheap -- tens of nodes -- and it is what makes the influence box the
+        // same one the evaluator would use rather than a second derivation.
+        compute::svo::CsgTree tree;
+        tree.rebuild(registry, compute::svo::csgContextFromSettings(settings));
+
+        const compute::svo::WorldBounds bounds = tree.influenceBounds(layerUuid);
+        if (bounds.isEmpty()) return false;
+
+        // ⚠️ PLANNED AND THROWN AWAY. begin() is the only thing that knows how the
+        // footprint divides into sectors at three cascades, so the estimate asks
+        // IT rather than reimplementing the arithmetic -- a second derivation is
+        // how the dialog ends up quoting a number the pass does not spend.
+        compute::svo::VoxelizeJob probe;
+        if (!probe.begin(pager, simEngine.getCoarsePager(), svo, space, bounds)) return false;
+
+        outPages = probe.totalPages();
+        outBytes = probe.estimatedBytes();
+        probe.cancel();
+        return true;
+    }
+
+    bool EditorVoxelWorld::beginVoxelize(entt::registry& registry, uint64_t layerUuid,
+                                         std::function<void(uint64_t)> onComplete) {
+        if (!available || layerUuid == 0) return false;
+
+        if (voxelizeJob.isRunning()) {
+            LOG_WARN("[Editor] A layer is already being voxelized; refusing to start another. "
+                     "The encoder is single-flight (design.md R4), so two migrations would "
+                     "interleave into one another's batches.");
+            return false;
+        }
+
+        compute::svo::DensityPager* pager = simEngine.getDensityPager();
+        compute::svo::SvoManager*   svo   = simEngine.getSvoManager();
+        const compute::svo::CascadeSectorSpace* space = simEngine.getSectorSpace();
+        if (!pager || !svo || !space || !simEngine.getSectorStore()) {
+            LOG_ERROR("[Editor] Cannot voxelize: this world has no sector tier, so the density "
+                      "would be written, marked irreproducible, and then have nowhere to go.");
+            return false;
+        }
+
+        compute::svo::CsgTree tree;
+        tree.rebuild(registry, compute::svo::csgContextFromSettings(settings));
+        const compute::svo::WorldBounds bounds = tree.influenceBounds(layerUuid);
+
+        if (!voxelizeJob.begin(pager, simEngine.getCoarsePager(), svo, space, bounds)) {
+            return false;
+        }
+
+        voxelizingUuid   = layerUuid;
+        voxelizeComplete = std::move(onComplete);
+        return true;
+    }
+
+    void EditorVoxelWorld::cancelVoxelize() {
+        if (!voxelizeJob.isRunning()) return;
+
+        LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. What has already migrated STAYS "
+                 "voxelized -- those chunks are byte-identical to what the CSG produces, so "
+                 "the picture does not change and the layer keeps rendering.",
+                 100.0f * voxelizeJob.progress());
+
+        voxelizeJob.cancel();
+        voxelizingUuid = 0;
+        voxelizeComplete = nullptr;
+    }
+
+    void EditorVoxelWorld::tickVoxelize() {
+        if (!voxelizeJob.isRunning()) return;
+
+        voxelizeJob.step(cuda.getMainStream());
+        if (!voxelizeJob.isComplete()) return;
+
+        // ══ THE PRIMITIVES GO NOW AND NOT ONE TICK EARLIER ════════════════════
+        //
+        // Until this instant the CSG stack was the fallback for every chunk that
+        // had not migrated yet, and the two produced identical density -- which is
+        // why nothing flickered while the pass ran. Destroying them before the
+        // last page had migrated would have left those chunks evaluating to air.
+        const uint64_t layer = voxelizingUuid;
+        auto done = std::move(voxelizeComplete);
+
+        voxelizingUuid = 0;
+        voxelizeComplete = nullptr;
+
+        LOG_INFO("[Editor] Voxelize complete for layer {}: the layer is now on the codec's "
+                 "rails. LOD0 {}, LOD1 {}, LOD2 {} pages written across {} coarse sectors.",
+                 layer, voxelizeJob.stats().written[0], voxelizeJob.stats().written[1],
+                 voxelizeJob.stats().written[2], voxelizeJob.stats().coarseSectors);
+
+        if (done) done(layer);
     }
 
     // ==========================================================================

@@ -300,6 +300,22 @@ namespace editor {
         // still being walked -- ImGui's row for it would then read freed storage.
         entt::entity pendingDestroy = entt::null;
 
+    public:
+        // ══ "VOXELIZE PROCEDURAL LAYER", ASKED FOR BUT NOT PERFORMED HERE ═════
+        //
+        // The uuid of a layer the user asked to migrate onto the codec. Read and
+        // cleared by EditorVoxelWorld, which owns the pagers the migration runs
+        // against -- this panel owns rows, not residency.
+        //
+        // ⚠️ A UUID AND NOT AN ENTITY, unlike pendingDestroy, because this one
+        // outlives the frame. The migration takes seconds of ticks and the entity
+        // handle would be a dangling reference for all of them if anything else
+        // touched the registry meanwhile; the uuid is stable and is what
+        // CsgTree keys on anyway.
+        uint64_t pendingVoxelize = 0;
+
+    private:
+
         // The tree's derived state, borrowed from the document. EditorScene owns
         // it now that the Viewport reads it too -- see EditorScene::csgTree().
         // Refreshed once per frame at the top of drawOutliner(), never per row:

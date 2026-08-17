@@ -1,5 +1,6 @@
 #include "compute/svo/densityPager.h"
 
+#include "compute/streaming/packetContainer.h"
 #include "core/logger.h"
 #include "core/pageIdFeedback.h"
 
@@ -54,14 +55,15 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
 
     m_arena.initialize(config);
 
-    // One encode at a time, one chunk per encode: see the header on why this is
-    // correct-but-temporary. The encoder is sized accordingly.
-    if (!m_encoder.initialize(cuda, 1)) {
-        LOG_ERROR("[DensityPager] VoxelEncoder init failed");
+    // ONE encode at a time still (design.md R4), and 64 CHUNKS per encode. The
+    // header's "it is correct, and it is temporary" note about per-chunk encoding
+    // is what shift 22 closed -- see sectorCodec.h.
+    if (!m_encoder.initialize(cuda)) {
+        LOG_ERROR("[DensityPager] SectorEncoder init failed");
         return false;
     }
     if (!m_decoder.initialize(cuda)) {
-        LOG_ERROR("[DensityPager] VoxelDecoder init failed");
+        LOG_ERROR("[DensityPager] SectorDecoder init failed");
         return false;
     }
 
@@ -84,31 +86,21 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     // one is an index into the other.
     m_slotOwesAnnounce.assign(m_slotPages.size(), 0u);
 
-    CUDA_CHECK(cuMemAlloc(&m_dPageIndex, sizeof(uint32_t)));
-    CUDA_CHECK(cuMemAlloc(&m_dMipChunk, sizeof(RockChunkParams)));
+    CUDA_CHECK(cuMemAlloc(&m_dMipChunk, sizeof(RockChunkParams) * kPagesPerSector));
+    m_mipParams.reserve(kPagesPerSector);
 
-    // Pinned, because a device-to-host copy into pageable memory is staged
-    // through a driver bounce buffer and is not really asynchronous -- which
-    // would put back exactly the stall the two-hop readback removes.
-    //
-    // The payload buffer is sized for the codec's worst case: a chunk that does
-    // not compress at all still fits in one container, and a bitstream larger
-    // than this is a bug rather than a big chunk. Sizing it to the OBSERVED size
-    // instead would mean reallocating pinned memory mid-tick, which is a
-    // synchronising driver call in disguise.
-    m_pinnedPayloadCapacity = sizeof(VoxelBitstreamHeader) + sizeof(VoxelChunkTOCEntry)
-                            + (size_t)SVO_PAGE_VOXELS * sizeof(uint16_t);
-    CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_pinnedHeader), sizeof(VoxelBitstreamHeader)));
-    CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_pinnedCounters), 3 * sizeof(uint32_t)));
-    CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_pinnedPayload), m_pinnedPayloadCapacity));
-    CUDA_CHECK(cuEventCreate(&m_encode.event, CU_EVENT_DISABLE_TIMING));
+    m_faultSlots.reserve(kPagesPerSector);
+    m_faultPages.reserve(kPagesPerSector);
+    m_faultMacros.reserve(kPagesPerSector);
+    m_encoding.reserve(kPagesPerSector);
 
     LOG_INFO("[DensityPager] Ready: {} arena slots ({:.1f} MiB of density), "
-             "debounce {} ticks, {} encode(s)/tick.",
+             "debounce {} ticks, {} sector encode(s)/tick of up to {} chunks.",
              m_arena.config().slotCount,
              m_arena.arenaBytes() / (1024.0 * 1024.0),
              m_arena.config().encodeDebounceTicks,
-             m_arena.config().maxEncodesPerTick);
+             m_arena.config().maxEncodesPerTick,
+             kPagesPerSector);
     return true;
 }
 
@@ -142,25 +134,23 @@ void DensityPager::destroy() {
         // The in-flight encode first, so the arena is left consistent and any
         // completed bytes actually reach the store rather than being abandoned
         // with the buffers freed underneath them.
-        while (m_encode.stage != EncodeStage::Idle) {
-            cuStreamSynchronize(m_encode.stream ? m_encode.stream : m_cuda->getMainStream());
-            pollEncode();
+        while (encodeInFlight()) {
+            const SectorEncoder::Poll state = m_encoder.drain();
+            if (state == SectorEncoder::Poll::Completed) {
+                storeEncoded(m_encoder.container(), m_encoder.containerBytes());
+                m_encoder.finish();
+                finishEncode(true);
+            } else {
+                m_encoder.finish();
+                finishEncode(false);
+            }
         }
         CUDA_CHECK(cuCtxSynchronize());
     }
 
-    if (m_encode.event) { cuEventDestroy(m_encode.event); m_encode.event = nullptr; }
-    m_encode = EncodeInFlight{};
+    m_encoding.clear();
 
-    if (m_pinnedHeader)   { cuMemFreeHost(m_pinnedHeader);   m_pinnedHeader = nullptr; }
-    if (m_pinnedCounters) { cuMemFreeHost(m_pinnedCounters); m_pinnedCounters = nullptr; }
-    if (m_pinnedPayload)  { cuMemFreeHost(m_pinnedPayload);  m_pinnedPayload = nullptr; }
-    m_pinnedPayloadCapacity = 0;
-
-    if (m_dPageIndex) { cuMemFree(m_dPageIndex); m_dPageIndex = 0; }
     if (m_dMipChunk)  { cuMemFree(m_dMipChunk);  m_dMipChunk  = 0; }
-    if (m_dBitstream) { cuMemFree(m_dBitstream); m_dBitstream = 0; }
-    m_bitstreamCapacity = 0;
 
     m_encoder.destroy();
     m_decoder.destroy();
@@ -302,7 +292,30 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)outPageIndex * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemsetD8Async(page0, 0, SVO_PAGE_VOXELS, stream));
 
-    const bool decoded = decodeInto(macroIdx, outPageIndex, stream);
+    // ══ THE ASYMMETRIC FAULT-IN, IN THE ORDER ITS THREE ANSWERS MUST BE ASKED ══
+    //
+    //   1. the chunk-keyed store   -- a SCULPTED chunk, one container, one chunk.
+    //   2. the sector-keyed store  -- a VOXELIZED chunk, one container, 64 chunks.
+    //   3. the regenerator         -- a LIVE CSG chunk, one kernel, one chunk.
+    //
+    // ⚠️ 1 BEFORE 2, AND THE REASON IS STALENESS, NOT PREFERENCE. A voxelized
+    // chunk that is then sculpted has its new density stored by the durable tier
+    // while the sector still holds the version from before the stroke -- a
+    // perfectly valid container with the wrong answer in it, which is the worst
+    // kind. Same argument §0.12.9 makes about the warm tier, and the same order.
+    // (SectorBitstreamStore::erasePage() is the belt to this braces: the stale
+    // slot is dropped as well as outranked.)
+    //
+    // ⚠️ 3 LAST, AND ONLY FOR CHUNKS NEITHER STORE HOLDS. That is the hybrid rule
+    // arriving at the one place it is visible per frame: a live procedural chunk
+    // costs one csg_eval_chunk_kernel over 32^3 and nothing else, because §0.12.10
+    // measured that beating the codec, while a voxelized chunk has no CSG left to
+    // evaluate and MUST come out of L2 or not at all.
+    bool decoded = decodeInto(macroIdx, outPageIndex, stream);
+
+    if (!decoded && m_sectorStore && m_sectorStore->hasPage(0, macroIdx)) {
+        decoded = faultInSector(macroIdx, slot, outPageIndex, stream);
+    }
 
     // NO BITSTREAM IS THE NORMAL CASE NOW, not the exceptional one. Before
     // source tagging, a chunk with nothing stored had either never been authored
@@ -342,9 +355,14 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         // and it is not this shift's: it moves `dirtySlots`, `uneditedDiscards`
         // and the victim choice in a build where nothing else changed, and those
         // are the numbers every measurement in §0.9 and §0.11 was taken against.
-        if (regenerated && m_arena.config().bankProceduralBitstreams) {
-            m_arena.markWritten(macroIdx, WriteSource::Procedural);
-        }
+        //
+        // ⚠️ SHIFT 22 DROPPED IT AGAIN, AND THE REASON IS THE HYBRID RULE ITSELF.
+        // The mark existed to make a regenerated chunk a BANKING candidate; under
+        // the hybrid rule procedural density is never banked, so the mark would
+        // now buy nothing at all and would cost what §0.12.3 deliberately declined
+        // to spend: it moves `dirtySlots`, `uneditedDiscards` and the victim
+        // choice, which are the numbers §0.9 and §0.11 were measured against. A
+        // regenerated chunk is CLEAN and discardable, which is exactly what it is.
     }
 
     // ══ RESIDENCY IS NOT BAKEABILITY ═════════════════════════════════════════
@@ -404,18 +422,12 @@ bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream st
     const std::vector<uint8_t>* blob = m_store ? m_store->get(macroIdx) : nullptr;
     if (!blob || blob->empty()) return false;   // never authored, or never encoded
 
-    if (m_bitstreamCapacity < blob->size()) {
-        if (m_dBitstream) cuMemFree(m_dBitstream);
-        CUDA_CHECK(cuMemAlloc(&m_dBitstream, blob->size()));
-        m_bitstreamCapacity = blob->size();
-    }
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dBitstream, blob->data(), blob->size(), stream));
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dPageIndex, &pageIndex, sizeof(uint32_t), stream));
-
-    // The whole pool as the base, and one page index: the decoder scatters chunk
-    // 0 of the container into exactly that page. This is what the page
+    // One chunk of the container into exactly one page. This is what the page
     // indirection added in e52ab5e exists for.
-    m_decoder.decodeBatchAsync(m_dBitstream, m_svo->getVoxelPool(0), 1, m_dPageIndex, stream);
+    if (!m_decoder.decode(blob->data(), blob->size(), m_svo->getVoxelPool(0),
+                          &pageIndex, 1, stream)) {
+        return false;
+    }
 
     // The decoder reconstructs 32^3 and nothing else, so LOD1 and LOD2 for this
     // page still hold whatever the LAST chunk to occupy the slot left there.
@@ -423,6 +435,179 @@ bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream st
     // wrong in a way that reads as a mesher or LOD-selection bug, because the
     // near view it is compared against is right.
     regenerateMips(macroIdx, pageIndex, stream);
+    return true;
+}
+
+// ===========================================================================
+// THE ASYMMETRIC FAULT-IN
+//
+// One PageID request for a voxelized chunk pays for its whole 4x4x4
+// neighbourhood, because the bytes are already in one container and the decoder
+// scatters a batch in one launch. Decoding one chunk out of it would cost a
+// host-side extractChunk() and the SAME launch -- so the 63 siblings are very
+// nearly free, and having them is what makes a camera rotating in place cost
+// nothing instead of 63 more fault-ins.
+//
+// ⚠️ THE SIBLINGS ARE NOT ANNOUNCED AS MESHABLE, AND THAT IS THE §0.10.1 LESSON
+// APPLIED RATHER THAN RELEARNED. Announcing 64 chunks per fault-in would queue
+// 64 mesh jobs for density nobody asked to see, each of which faults in its own
+// positive-neighbour halo -- the spreading wavefront that took a shift to find
+// and another to fix. They are taken exactly as ResidencyPurpose::BoundarySample
+// takes a neighbour: density present, nothing announced, and the announcement
+// DEBT left on the slot so that a chunk somebody later asks for properly is
+// announced late rather than never.
+//
+// ⚠️ AND IT IS BEST EFFORT. The arena is asked for the siblings with the working
+// set lock ON -- they are a prefetch, and a prefetch that evicts what is on
+// screen is worse than no prefetch -- and the walk stops at the first refusal.
+// The chunk that was actually REQUESTED is never dropped: its slot was taken by
+// the caller before this ran.
+// ===========================================================================
+bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t pageIndex,
+                                 CUstream stream) {
+    const SectorSpace* space = m_sectorSpace ? m_sectorSpace->cascade(0) : nullptr;
+    if (!space) return false;
+
+    const uint32_t sectorIndex = space->sectorOf(macroIdx);
+    if (sectorIndex == kInvalidSector) return false;
+
+    const uint64_t occupancy = m_sectorStore->occupancyOf(0, sectorIndex);
+    if (occupancy == 0) return false;
+
+    const uint32_t wantedSlot = space->slotOf(macroIdx);
+
+    m_faultSlots.clear();
+    m_faultPages.clear();
+    m_faultMacros.clear();
+
+    // ── Which of the sector's stored slots can we actually fill? ─────────────
+    //
+    // ASCENDING SLOT ORDER, which is the container's own chunk order
+    // (packetContainer.h) -- so the page list built here indexes the container
+    // directly and no sort or permutation is needed anywhere downstream.
+    uint64_t taken = 0;
+    const uint32_t budget = m_arena.config().sectorPrefetchPages;
+    bool refused = false;
+
+    for (uint32_t s = 0; s < kPagesPerSector; ++s) {
+        if ((occupancy & (1ull << s)) == 0) continue;
+
+        const uint32_t sibMacro = space->pageAt(sectorIndex, s);
+        if (sibMacro == UINT32_MAX) continue;   // outside the grid; not storable either
+
+        if (s == wantedSlot) {
+            m_faultSlots.push_back(slot);
+            m_faultPages.push_back(pageIndex);
+            m_faultMacros.push_back(sibMacro);
+            taken |= (1ull << s);
+            continue;
+        }
+
+        if (m_faultSlots.size() >= budget) { refused = true; continue; }
+
+        // ⚠️ ALREADY RESIDENT IS A SKIP AND NOT A FILL. The sibling may be holding
+        // density somebody has since SCULPTED, and decoding the stored sector over
+        // it would replace a brush stroke with the version from before it. It may
+        // equally be mid-encode. Either way the arena's copy is the newer one.
+        if (m_arena.isResident(sibMacro)) continue;
+
+        uint32_t sibSlot = 0, evicted = UINT32_MAX;
+        bool evictedDiscarded = false;
+        const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, evicted,
+                                                  &evictedDiscarded,
+                                                  /*ignoreWorkingSetLock*/ false);
+        if (got == AcquireStatus::Full) { refused = true; continue; }
+        if (got == AcquireStatus::AlreadyResident) continue;   // raced; see above
+
+        if (evicted != UINT32_MAX) {
+            int32_t ex = 0, ey = 0, ez = 0;
+            macroToCoord(evicted, ex, ey, ez);
+            m_svo->markPageCompressed(ex, ey, ez);
+            ++m_stats.evictions;
+            if (evictedDiscarded) ++m_stats.discards;
+        }
+
+        const uint32_t sibPage = m_slotPages[sibSlot];
+        CUDA_CHECK(cuMemsetD8Async(m_svo->getVoxelPool(0) + (size_t)sibPage * SVO_PAGE_VOXELS,
+                                   0, SVO_PAGE_VOXELS, stream));
+
+        m_faultSlots.push_back(sibSlot);
+        m_faultPages.push_back(sibPage);
+        m_faultMacros.push_back(sibMacro);
+        taken |= (1ull << s);
+    }
+
+    if (m_faultSlots.empty() || (taken & (1ull << wantedSlot)) == 0) return false;
+
+    // ── The container, whole or trimmed to what we could take ────────────────
+    const std::vector<uint8_t>* held = m_sectorStore->getSector(0, sectorIndex);
+    if (!held) return false;
+
+    const uint8_t* container = held->data();
+    size_t containerBytes = held->size();
+
+    if (taken != occupancy) {
+        // A sub-container, because the decoder decodes EVERY chunk the container
+        // holds into pageIndices[i] -- there is no "skip this one". Rebuilding it
+        // on the host is a memcpy of the blocks we want; the alternative would be
+        // pointing the unwanted chunks at a scratch page, which is a decode we pay
+        // for and throw away plus a page that is not ours to write.
+        //
+        // ⚠️ removeChunk() IN A LOOP, NOT buildContainer(), because the views
+        // readContainer() hands out point INTO `held` -- which is the arena's one
+        // scratch vector, and the next get() invalidates it. Going through the
+        // container-editing primitives keeps every intermediate self-contained.
+        m_faultContainer.assign(container, container + containerBytes);
+        for (uint32_t s = 0; s < kPagesPerSector; ++s) {
+            if ((occupancy & (1ull << s)) == 0) continue;
+            if ((taken & (1ull << s)) != 0) continue;
+
+            std::vector<uint8_t> trimmed;
+            if (compute::streaming::removeChunk(m_faultContainer.data(), m_faultContainer.size(),
+                                                s, trimmed)
+                != compute::streaming::ContainerStatus::Ok) {
+                return false;
+            }
+            m_faultContainer.swap(trimmed);
+        }
+        container = m_faultContainer.data();
+        containerBytes = m_faultContainer.size();
+        ++m_stats.sectorPartials;
+    }
+
+    const uint32_t count = static_cast<uint32_t>(m_faultPages.size());
+    if (!m_decoder.decode(container, containerBytes, m_svo->getVoxelPool(0),
+                          m_faultPages.data(), count, stream)) {
+        return false;
+    }
+
+    regenerateMipsBatch(m_faultPages.data(), count, stream);
+
+    // ── Publish the siblings, silently ───────────────────────────────────────
+    //
+    // Entry 0 is not necessarily the requested chunk (it is whichever slot is
+    // lowest), so the requested one is recognised by its macro index rather than
+    // by position. Its page table entry is the CALLER's to write -- makeResident()
+    // does it after this returns, together with the announcement decision that
+    // belongs to the purpose it was asked for.
+    for (uint32_t i = 0; i < count; ++i) {
+        if (m_faultMacros[i] == macroIdx) continue;
+
+        int32_t sx = 0, sy = 0, sz = 0;
+        macroToCoord(m_faultMacros[i], sx, sy, sz);
+
+        const uint32_t* table = m_svo->getHostPageTable();
+        const bool gained = !table || table[m_faultMacros[i]] != SVO_PAGE_COMPRESSED;
+
+        m_svo->setPageIndexForChunk(sx, sy, sz, m_faultPages[i], /*announce*/ false);
+        m_slotOwesAnnounce[m_faultSlots[i]] = gained ? 1u : 0u;
+        if (gained) ++m_stats.boundarySampleFaults;
+    }
+
+    ++m_stats.sectorFaultIns;
+    m_stats.sectorPrefetched += count;
+    m_stats.decodes += (count - 1);   // the requested chunk is counted by the caller
+    (void)refused;
     return true;
 }
 
@@ -445,29 +630,46 @@ bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream st
 // mips cannot start before the decode finishes anyway.
 // ===========================================================================
 void DensityPager::regenerateMips(uint32_t macroIdx, uint32_t pageIndex, CUstream stream) {
-    const uint32_t gridX = m_svo->getGridX(), gridZ = m_svo->getGridZ();
-    const uint32_t cy = macroIdx / (gridX * gridZ);
-    const uint32_t rem = macroIdx % (gridX * gridZ);
+    (void)macroIdx;   // the kernel reads only pageIndex out of the params
+    regenerateMipsBatch(&pageIndex, 1, stream);
+}
 
-    const RockChunkParams params{
-        static_cast<uint16_t>(rem % gridX),
-        static_cast<uint16_t>(cy),
-        static_cast<uint16_t>(rem / gridX),
-        0u, pageIndex, 0u
-    };
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dMipChunk, &params, sizeof(RockChunkParams), stream));
+// ===========================================================================
+// ...AND THE SAME PASS FOR A WHOLE SECTOR, IN TWO LAUNCHES RATHER THAN 128.
+//
+// generate_brick_mip_kernel indexes its chunk by blockIdx.x and reads exactly
+// one field of the params -- pageIndex -- so a batch is a longer list and a wider
+// grid, which is how RockModifierSystem has always driven it. The single-chunk
+// form above is now this with a count of one; it was never anything else.
+// ===========================================================================
+void DensityPager::regenerateMipsBatch(const uint32_t* pageIndices, uint32_t count,
+                                       CUstream stream) {
+    if (!pageIndices || count == 0 || count > kPagesPerSector) return;
+
+    m_mipParams.clear();
+    m_mipParams.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        // cx/cy/cz are unread by the kernel and are left zero rather than
+        // reconstructed: filling them would imply they mean something here, and
+        // the next person to add a field that DOES read them would find three
+        // plausible values already in place.
+        m_mipParams.push_back(RockChunkParams{ 0u, 0u, 0u, 0u, pageIndices[i], 0u });
+    }
+
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dMipChunk, m_mipParams.data(),
+                                 sizeof(RockChunkParams) * count, stream));
 
     // LOD0 (32) -> LOD1 (16), then LOD1 -> LOD2 (8). Block sizes are the ones
     // RockModifierSystem::regenerateMips uses: the kernel indexes a 3D thread
     // grid and loops internally, so they are chosen to stay inside the
     // 1024-thread limit rather than to match the target dimension.
     m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
-        1, 1, 1,  16, 8, 8,  stream,
-        m_dMipChunk, 1u, m_svo->getVoxelPool(0), m_svo->getVoxelPool(1), 16u);
+        count, 1, 1,  16, 8, 8,  stream,
+        m_dMipChunk, count, m_svo->getVoxelPool(0), m_svo->getVoxelPool(1), 16u);
 
     m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",
-        1, 1, 1,  8, 8, 8,  stream,
-        m_dMipChunk, 1u, m_svo->getVoxelPool(1), m_svo->getVoxelPool(2), 8u);
+        count, 1, 1,  8, 8, 8,  stream,
+        m_dMipChunk, count, m_svo->getVoxelPool(1), m_svo->getVoxelPool(2), 8u);
 }
 
 // ── Pins and writes ─────────────────────────────────────────────────────────
@@ -482,11 +684,11 @@ bool DensityPager::unpin(int32_t cx, int32_t cy, int32_t cz) {
 
 void DensityPager::resetResidency() {
     // The in-flight encode is abandoned rather than driven to completion: its
-    // source slot is about to be declared free and the chunk it names is about
-    // to stop existing, so finishing it would file bytes under an index nothing
-    // will ever ask for again. finishEncode(false) leaves the arena consistent,
-    // and reset() below discards the arena anyway.
-    if (m_encode.stage != EncodeStage::Idle) finishEncode(false);
+    // source slots are about to be declared free and the chunks they name are
+    // about to stop existing, so finishing it would file bytes under indices
+    // nothing will ever ask for again. finishEncode(false) leaves the arena
+    // consistent, and reset() below discards the arena anyway.
+    if (encodeInFlight()) { m_encoder.finish(); finishEncode(false); }
 
     m_arena.reset();
     // m_slotPages is deliberately untouched -- see the header. The announcement
@@ -569,122 +771,166 @@ void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz, WriteSource s
 
 // ── Encoding ────────────────────────────────────────────────────────────────
 
-bool DensityPager::beginEncodeAsync(uint32_t macroIdx, CUstream stream) {
-    if (m_encode.stage != EncodeStage::Idle) return false;   // one at a time (R4)
+// ===========================================================================
+// ONE ENCODE, UP TO 64 CHUNKS
+//
+// The batch arrives already grouped by sector and by class, and already sorted
+// -- DensityArena::collectSectorEncodeCandidates() does all three, and the sort
+// is a correctness requirement rather than a tidiness (see its comment). What is
+// left here is: claim each chunk in the arena, build the occupancy word, hand the
+// pages to the encoder, and remember one GENERATION PER CHUNK so that an edit
+// landing mid-flight leaves that chunk dirty and its siblings clean.
+// ===========================================================================
+bool DensityPager::beginEncodeAsync(const std::vector<uint32_t>& batch, uint32_t sectorKey,
+                                    WriteSource cls, CUstream stream) {
+    if (encodeInFlight() || batch.empty()) return false;   // one at a time (R4)
+    if (sectorKey == kInvalidSector) return false;
 
-    const uint32_t slot = m_arena.slotOf(macroIdx);
-    if (slot == kInvalidSlot) return false;
+    SectorEncodeRequest request;
+    request.poolBase    = m_svo->getVoxelPool(0);
+    request.lod         = sectorKeyLod(sectorKey);
+    request.sectorIndex = sectorKeyIndex(sectorKey);
+    request.cls = (cls == WriteSource::UserEdit) ? BitstreamClass::Durable
+                                                 : BitstreamClass::Voxelized;
 
-    uint64_t generation = 0;
-    if (!m_arena.beginEncode(macroIdx, generation)) return false;
+    m_encoding.clear();
 
-    const uint32_t pageIndex = m_slotPages[slot];
-    const CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)pageIndex * SVO_PAGE_VOXELS;
+    for (const uint32_t macroIdx : batch) {
+        const uint32_t slot = m_arena.slotOf(macroIdx);
+        if (slot == kInvalidSlot) continue;
 
-    if (!m_encoder.encodeVolumetric(page0, 1, stream)) {
-        m_arena.endEncode(macroIdx, generation, false);
-        ++m_stats.encodeFailures;
+        const uint32_t bit = slotOfChunk(macroIdx);
+        if (bit >= kPagesPerSector) continue;
+
+        uint64_t generation = 0;
+        if (!m_arena.beginEncode(macroIdx, generation)) continue;
+
+        request.pageIndices.push_back(m_slotPages[slot]);
+        request.occupancy |= (1ull << bit);
+        m_encoding.push_back(EncodedChunk{ macroIdx, generation });
+    }
+
+    if (m_encoding.empty()) return false;
+
+    m_encodingSectorKey = sectorKey;
+    m_encodingClass = request.cls;
+
+    if (!m_encoder.begin(request, stream)) {
+        // Everything claimed above has to be released, or those slots stay in
+        // SlotState::Encoding forever -- which is not an evictable state, so the
+        // arena would quietly shrink by the size of the batch.
+        finishEncode(false);
         return false;
     }
 
-    // Hop one, queued behind the encode on the same stream: the header sizes the
-    // payload, and the counters say whether the payload is worth having.
-    m_encoder.issueHeaderReadbackAsync(m_pinnedHeader, stream);
-    m_encoder.issueOverflowReadbackAsync(&m_pinnedCounters[0], &m_pinnedCounters[1],
-                                         &m_pinnedCounters[2], 1, stream);
-    CUDA_CHECK(cuEventRecord(m_encode.event, stream));
-
-    m_encode.stage      = EncodeStage::ReadingHeader;
-    m_encode.macroIdx   = macroIdx;
-    m_encode.generation = generation;
-    m_encode.stream     = stream;
+    ++m_stats.sectorEncodes;
+    m_stats.sectorChunks += m_encoding.size();
     return true;
 }
 
 void DensityPager::pollEncode() {
-    if (m_encode.stage == EncodeStage::Idle) return;
+    if (!encodeInFlight()) return;
 
-    const CUresult ready = cuEventQuery(m_encode.event);
-    if (ready == CUDA_ERROR_NOT_READY) return;     // still running; cost so far: one query
-    if (ready != CUDA_SUCCESS) {
-        LOG_ERROR("[DensityPager] Encode event query failed for chunk {}; abandoning the encode.",
-                  m_encode.macroIdx);
-        finishEncode(false);
+    const SectorEncoder::Poll state = m_encoder.poll();
+    if (state == SectorEncoder::Poll::Running) return;   // cost so far: one query
+
+    if (state == SectorEncoder::Poll::Completed) {
+        storeEncoded(m_encoder.container(), m_encoder.containerBytes());
+        m_encoder.finish();
+        finishEncode(true);
         return;
     }
 
-    if (m_encode.stage == EncodeStage::ReadingHeader) {
-        // Overflow means the encode was LOSSY, and a lossy save is worse than no
-        // save: it would be stored, look successful, and quietly differ from
-        // what the user made.
-        if (m_pinnedCounters[0] || m_pinnedCounters[1] || m_pinnedCounters[2]) {
-            LOG_ERROR("[DensityPager] Chunk {} overflowed the encoder's scratch "
-                      "(seed {}, payload {}, volume {}); refusing to store a lossy bitstream.",
-                      m_encode.macroIdx, m_pinnedCounters[0], m_pinnedCounters[1],
-                      m_pinnedCounters[2]);
-            finishEncode(false);
+    m_encoder.finish();
+    finishEncode(false);
+}
+
+// ═══ THE BYTES HAVE LANDED, AND THE CLASS DECIDES WHICH TIER ══════════════════
+//
+//   Durable    irreproducible AND the save. The waterfall writes it through to
+//              disk and pins the packet, per chunk, which is right for a stroke.
+//   Voxelized  irreproducible AND bulk. The L2 sector tier holds the whole 4x4x4
+//              container under one key, at whichever cascade it came from.
+//
+// The class was decided when the batch was seeded and is carried on the request,
+// not re-asked of the arena here. It was re-asked in shift 21 -- safe then,
+// because `edited` is sticky and Encoding is not an evictable state -- and it
+// stops being answerable for a BATCH, where the honest question is "what class
+// was this batch collected under" and the arena no longer knows.
+void DensityPager::storeEncoded(const uint8_t* bytes, uint32_t byteCount) {
+    if (!bytes || byteCount == 0) return;
+
+    if (m_encodingClass == BitstreamClass::Voxelized) {
+        if (!m_sectorStore) {
+            LOG_ERROR("[DensityPager] A voxelized sector was encoded with no sector store "
+                      "attached; {} bytes of density nothing can rebuild are being dropped.",
+                      byteCount);
             return;
         }
-
-        const uint32_t bytes = m_pinnedHeader->totalSizeBytes;
-        if (bytes == 0 || bytes > m_pinnedPayloadCapacity) {
-            LOG_ERROR("[DensityPager] Chunk {} reported {} bytes, which is 0 or past the "
-                      "{}-byte staging buffer.", m_encode.macroIdx, bytes, m_pinnedPayloadCapacity);
-            finishEncode(false);
-            return;
-        }
-
-        // Hop two.
-        m_encode.payloadBytes = bytes;
-        m_encoder.issueBitstreamReadbackAsync(m_pinnedPayload, bytes, m_encode.stream);
-        CUDA_CHECK(cuEventRecord(m_encode.event, m_encode.stream));
-        m_encode.stage = EncodeStage::ReadingPayload;
+        m_sectorStore->putSector(sectorKeyLod(m_encodingSectorKey),
+                                 sectorKeyIndex(m_encodingSectorKey),
+                                 bytes, byteCount, BitstreamClass::Voxelized);
         return;
     }
 
-    // ══ ReadingPayload: THE BYTES HAVE LANDED, AND THE CLASS DECIDES WHERE ═════
+    // ── The sculpt path: still one chunk, one container, one key ─────────────
     //
-    // Asked of the arena rather than remembered from beginEncodeAsync(), because
-    // `edited` is STICKY for a slot's occupancy and the chunk cannot have left the
-    // arena meanwhile -- Encoding is not an evictable state. So this is the same
-    // answer it would have given two hops ago, read at the point it is used.
-    //
-    // Which way this goes is the difference between a save file and a cache:
-    //
-    //   Durable  irreproducible. The waterfall store writes it through to disk and
-    //            pins the packet; a store that can forget it destroys user work.
-    //   Warm     the evaluated CSG stack, which the scene already describes
-    //            exactly. Held while there is room, dropped when there is not, and
-    //            re-derived by the regenerator either way.
-    //
-    // A store that does not implement the four-argument put() gets the three-
-    // argument one and keeps everything, which is safe and costs bytes -- see
-    // bitstreamStore.h on why that is the right default for the seam.
-    const bool edited = m_arena.isEdited(m_encode.macroIdx);
-    const BitstreamClass cls = edited ? BitstreamClass::Durable : BitstreamClass::Warm;
+    // ⚠️ AND IT IS SPLIT BACK APART RATHER THAN STORED AS A SECTOR. The durable
+    // tier is `WaterfallBitstreamStore`, which is keyed by MACRO INDEX and splices
+    // into disk-backed packets of its own -- handing it a 64-chunk container under
+    // a sector key would file the whole batch under one chunk's index and lose 63.
+    // extractChunk() is the same host-side operation the waterfall store already
+    // performs in the other direction, so this costs a memcpy per chunk and no
+    // decode at all.
+    for (const EncodedChunk& chunk : m_encoding) {
+        const uint32_t slot = slotOfChunk(chunk.macroIdx);
+        std::vector<uint8_t> single;
+        if (compute::streaming::extractChunk(bytes, byteCount, slot, single)
+            != compute::streaming::ContainerStatus::Ok) {
+            LOG_ERROR("[DensityPager] Could not lift chunk {} (slot {}) out of its sector "
+                      "container; that chunk's edit is not being stored.", chunk.macroIdx, slot);
+            continue;
+        }
 
-    m_store->put(m_encode.macroIdx, m_pinnedPayload, m_encode.payloadBytes, cls);
-    if (!edited) ++m_stats.warmBanked;
+        // Retagged to slot 0 so the container is a self-consistent one-chunk
+        // stream, which is what the chunk-keyed tiers and decodeInto() expect.
+        std::vector<uint8_t> retagged;
+        if (compute::streaming::retagSingleChunk(single.data(), single.size(), 0, retagged)
+            == compute::streaming::ContainerStatus::Ok) {
+            single.swap(retagged);
+        }
 
-    finishEncode(true);
+        m_store->put(chunk.macroIdx, single.data(), single.size(), BitstreamClass::Durable);
+
+        // The stored sector, if any, now holds a version of this chunk from
+        // BEFORE the stroke. Dropped rather than merely outranked by the read
+        // order -- see makeResident()'s fill order and §0.12.9.
+        if (m_sectorStore) m_sectorStore->erasePage(0, chunk.macroIdx);
+    }
 }
 
 void DensityPager::finishEncode(bool ok) {
-    if (m_encode.stage == EncodeStage::Idle) return;
+    if (m_encoding.empty()) return;
 
-    // The arena compares the generation the encode CAPTURED against the chunk's
-    // current one, so an edit that landed while this was in flight leaves the
-    // chunk dirty -- which is the case that would otherwise lose a brush stroke.
-    m_arena.endEncode(m_encode.macroIdx, m_encode.generation, ok);
+    // The arena compares the generation the encode CAPTURED against each chunk's
+    // current one, so an edit that landed while this was in flight leaves THAT
+    // chunk dirty while its siblings go clean -- which is the case a per-batch
+    // flag would get wrong, and the case that loses a brush stroke.
+    for (const EncodedChunk& chunk : m_encoding) {
+        m_arena.endEncode(chunk.macroIdx, chunk.generation, ok);
+    }
 
-    if (ok) ++m_stats.encodes;
-    else    ++m_stats.encodeFailures;
+    if (ok) m_stats.encodes += m_encoding.size();
+    else    m_stats.encodeFailures += m_encoding.size();
+
+    // The sector tier's bytes are NOT added here. It stores into the same
+    // BitstreamArena the tiered store's warm side points at, so they are already
+    // in this figure -- adding them again would double-count the exact population
+    // the number exists to report.
     m_stats.storedBytes = m_store->totalBytes();
 
-    m_encode.stage        = EncodeStage::Idle;
-    m_encode.macroIdx     = UINT32_MAX;
-    m_encode.payloadBytes = 0;
-    m_encode.stream       = nullptr;
+    m_encoding.clear();
+    m_encodingSectorKey = kInvalidSector;
 }
 
 void DensityPager::update(CUstream stream, bool underPressure) {
@@ -696,12 +942,75 @@ void DensityPager::update(CUstream stream, bool underPressure) {
 
     m_arena.tick();
 
-    if (m_encode.stage != EncodeStage::Idle) return;   // one encode at a time (R4)
+    if (encodeInFlight()) return;   // one encode at a time (R4)
 
-    m_arena.collectEncodeCandidates(underPressure, m_encodeCandidates);
+    // ── The sector batch ─────────────────────────────────────────────────────
+    //
+    // The arena is key-agnostic and has no grid, so it is handed the mapping
+    // rather than deriving it. LOD0 only: the coarse cascades have no background
+    // banking because they have no edit path -- see encodeSectorNow().
+    uint32_t sectorKey = kInvalidSector;
+    WriteSource cls = WriteSource::Voxelized;
+    m_arena.collectSectorEncodeCandidates(
+        underPressure,
+        [this](uint32_t macroIdx) { return sectorKeyOfChunk(macroIdx); },
+        sectorKey, cls, m_encodeCandidates);
+
     if (!m_encodeCandidates.empty()) {
-        beginEncodeAsync(m_encodeCandidates.front(), stream);
+        beginEncodeAsync(m_encodeCandidates, sectorKey, cls, stream);
     }
+}
+
+// ===========================================================================
+// ONE SECTOR, ANY CASCADE, DRIVEN TO COMPLETION
+//
+// The coarse cascades' only producer. See the header on why this is public and
+// why it blocks: a coarse page is written once, by the voxelize pass, and giving
+// CoarsePager a second three-state encode machine to serve a producer that runs
+// once would be more machinery than the thing it drives.
+// ===========================================================================
+bool DensityPager::encodeSectorNow(const SectorEncodeRequest& request, CUstream stream) {
+    if (!m_cuda || !m_sectorStore) return false;
+
+    // Whatever the background path has in flight finishes first. The encoder is
+    // single-flight (design.md R4) and this call is not allowed to abandon
+    // somebody else's batch -- those chunks are claimed in the arena and would be
+    // left in SlotState::Encoding, which is not evictable.
+    while (encodeInFlight()) {
+        const SectorEncoder::Poll state = m_encoder.drain();
+        if (state == SectorEncoder::Poll::Completed) {
+            storeEncoded(m_encoder.container(), m_encoder.containerBytes());
+            m_encoder.finish();
+            finishEncode(true);
+        } else {
+            m_encoder.finish();
+            finishEncode(false);
+        }
+    }
+
+    if (!m_encoder.begin(request, stream)) return false;
+
+    const SectorEncoder::Poll state = m_encoder.drain();
+    if (state != SectorEncoder::Poll::Completed) {
+        m_encoder.finish();
+        ++m_stats.encodeFailures;
+        return false;
+    }
+
+    const bool stored = m_sectorStore->putSector(request.lod, request.sectorIndex,
+                                                 m_encoder.container(),
+                                                 m_encoder.containerBytes(),
+                                                 request.cls);
+    m_encoder.finish();
+
+    if (stored) {
+        ++m_stats.sectorEncodes;
+        m_stats.sectorChunks += request.pageIndices.size();
+        m_stats.encodes += request.pageIndices.size();
+    } else {
+        ++m_stats.encodeFailures;
+    }
+    return stored;
 }
 
 // ===========================================================================
@@ -723,34 +1032,53 @@ void DensityPager::flushDirtyForSpace(CUstream stream) {
     if (!m_cuda) return;
 
     // Whatever is mid-flight finishes first -- it may be the very encode that
-    // makes its slot clean, in which case nothing else has to be started.
-    while (m_encode.stage != EncodeStage::Idle) {
-        cuStreamSynchronize(m_encode.stream ? m_encode.stream : stream);
-        pollEncode();
-    }
+    // makes its slots clean, in which case nothing else has to be started.
+    drainEncode(stream);
     if (m_arena.hasEvictableSlot()) return;
 
-    std::vector<uint32_t> resident;
-    m_arena.collectResident(resident);
+    // ══ AND IT NOW FREES UP TO 64 SLOTS PER STALL, NOT ONE ═══════════════════
+    //
+    // This is the path the VOXELIZE PASS spends nearly all its time on: L1 is
+    // full of dirty voxelized chunks, none of which may be discarded, so every
+    // acquire lands here. At one chunk per encode that is one synchronous encode
+    // per chunk written -- the pass would run at the encoder's latency, forever.
+    // Batched, one stall banks a whole sector, and because the pass writes in
+    // sector order the sector it banks is the one that has just been completed.
+    //
+    // Still stops at the FIRST batch, deliberately: the caller wants a slot, not
+    // a clean arena. flushAllDirty() is the one that must encode everything.
+    for (uint32_t attempt = 0; attempt < kPagesPerSector; ++attempt) {
+        uint32_t sectorKey = kInvalidSector;
+        WriteSource cls = WriteSource::Voxelized;
+        m_arena.collectSectorEncodeCandidates(
+            /*underPressure*/ true,
+            [this](uint32_t macroIdx) { return sectorKeyOfChunk(macroIdx); },
+            sectorKey, cls, m_encodeCandidates);
 
-    for (const uint32_t macroIdx : resident) {
-        if (!m_arena.isDirty(macroIdx)) continue;
-        // Procedural density needs no encode to become evictable -- it is
-        // already discardable, and hasEvictableSlot() above would have said so.
-        // Reaching it here means every candidate is pinned, so encoding this
-        // would buy nothing and cost the pipeline's most expensive stage.
-        if (!m_arena.isEdited(macroIdx)) continue;
-        if (m_arena.pinCount(macroIdx) > 0) continue;   // in use; never forced
+        if (m_encodeCandidates.empty()) return;   // everything left is pinned
+        if (!beginEncodeAsync(m_encodeCandidates, sectorKey, cls, stream)) return;
 
-        if (!beginEncodeAsync(macroIdx, stream)) continue;
+        drainEncode(stream);
 
-        while (m_encode.stage != EncodeStage::Idle) {
-            cuStreamSynchronize(stream);
-            pollEncode();
-        }
-
-        // One is enough. The caller wants a slot, not a clean arena.
         if (m_arena.hasEvictableSlot()) return;
+    }
+}
+
+// Drives whatever is in flight to completion, blocking. The one place the two
+// synchronous paths below share, because getting the finish/store/finishEncode
+// order wrong in one of them leaves slots stuck in SlotState::Encoding.
+void DensityPager::drainEncode(CUstream stream) {
+    (void)stream;
+    while (encodeInFlight()) {
+        const SectorEncoder::Poll state = m_encoder.drain();
+        if (state == SectorEncoder::Poll::Completed) {
+            storeEncoded(m_encoder.container(), m_encoder.containerBytes());
+            m_encoder.finish();
+            finishEncode(true);
+        } else {
+            m_encoder.finish();
+            finishEncode(false);
+        }
     }
 }
 
@@ -769,38 +1097,54 @@ void DensityPager::flushAllDirty(CUstream stream) {
     //
     // Also ignores maxEncodesPerTick, which exists to bound FRAME time.
 
-    // Whatever was mid-flight finishes first; its slot and the encoder are
+    // Whatever was mid-flight finishes first; its slots and the encoder are
     // needed below.
-    while (m_encode.stage != EncodeStage::Idle) {
-        cuStreamSynchronize(m_encode.stream ? m_encode.stream : stream);
-        pollEncode();
-    }
-
-    std::vector<uint32_t> resident;
-    m_arena.collectResident(resident);
+    drainEncode(stream);
 
     uint32_t failed = 0, skippedPinned = 0;
-    for (const uint32_t macroIdx : resident) {
-        if (!m_arena.isDirty(macroIdx)) continue;
 
-        // THIS IS WHAT DECIDES THE SIZE OF THE SAVE FILE. flushAllDirty is the
-        // save, and it now writes only what the user actually made: a chunk
-        // holding nothing but the evaluated CSG stack is skipped, because the
-        // scene file already describes it exactly and re-deriving it on load is
-        // cheaper than storing 2.7 KiB per chunk of the world they flew over.
-        if (!m_arena.isEdited(macroIdx)) continue;
+    // ══ SECTOR BY SECTOR, AND BOUNDED BY THE ARENA RATHER THAN BY A LOOP ══════
+    //
+    // collectSectorEncodeCandidates() returns a batch and the batch goes clean, so
+    // each pass strictly shrinks the encode index -- which is what makes "until
+    // there is nothing left" terminate here where the old comment said it could
+    // not. The bound is still explicit: a chunk whose encode FAILS stays dirty and
+    // would otherwise be re-collected forever, so the loop can run at most once
+    // per slot and then gives up and says so.
+    for (uint32_t pass = 0; pass <= m_arena.config().slotCount; ++pass) {
+        uint32_t sectorKey = kInvalidSector;
+        WriteSource cls = WriteSource::Voxelized;
+        m_arena.collectSectorEncodeCandidates(
+            /*underPressure*/ true,
+            [this](uint32_t macroIdx) { return sectorKeyOfChunk(macroIdx); },
+            sectorKey, cls, m_encodeCandidates);
 
-        if (m_arena.pinCount(macroIdx) > 0) { ++skippedPinned; continue; }
+        if (m_encodeCandidates.empty()) break;
 
-        if (!beginEncodeAsync(macroIdx, stream)) { ++failed; continue; }
+        if (!beginEncodeAsync(m_encodeCandidates, sectorKey, cls, stream)) {
+            failed += static_cast<uint32_t>(m_encodeCandidates.size());
+            break;
+        }
 
         // Drive this one to completion before starting the next: the encoder is
         // not reentrant, so they cannot overlap anyway.
-        while (m_encode.stage != EncodeStage::Idle) {
-            cuStreamSynchronize(stream);
-            pollEncode();
+        drainEncode(stream);
+
+        for (const uint32_t macroIdx : m_encodeCandidates) {
+            if (m_arena.isDirty(macroIdx)) { ++failed; }
         }
-        if (m_arena.isDirty(macroIdx)) ++failed;
+        if (failed) break;   // it will only be re-collected; do not spin on it
+    }
+
+    // Pinned chunks are never forced -- something is reading that page right now
+    // -- so they are counted rather than encoded, exactly as before.
+    std::vector<uint32_t> resident;
+    m_arena.collectResident(resident);
+    for (const uint32_t macroIdx : resident) {
+        if (m_arena.isDirty(macroIdx) && m_arena.isIrreproducible(macroIdx)
+            && m_arena.pinCount(macroIdx) > 0) {
+            ++skippedPinned;
+        }
     }
 
     if (failed || skippedPinned) {

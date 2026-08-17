@@ -108,11 +108,24 @@
 
 namespace compute::svo {
 
-    /// Size classes, 512 B to 128 KiB by doubling. The top class has to hold the
-    /// codec's worst case for one chunk -- 24 B header + 20 B TOC + 65,536 B of
-    /// uncompressed payload = 65,580 -- so it cannot be trimmed to 64 KiB
-    /// however unlikely that chunk is. static_assert'd in the .cpp.
-    static constexpr uint32_t kBitstreamSizeClasses  = 9;
+    /// Size classes, 512 B to 8 MiB by doubling.
+    ///
+    /// ⚠️ THE TOP CLASS IS SIZED BY THE SECTOR, NOT BY THE CHUNK, AND THAT IS
+    /// WHAT MOVED IT FROM 128 KiB. An entry used to be one chunk's container, so
+    /// the worst case was 24 B header + 20 B TOC + 65,536 B of uncompressed
+    /// payload = 65,580 and 128 KiB covered it with room to spare. Entries are now
+    /// 4x4x4 SECTORS (sectorSpace.h): 64 chunks, one container, and the worst case
+    /// is 24 + 64*20 + 64*65,536 = 4,195,608 bytes. A class table that still
+    /// stopped at 128 KiB would REFUSE such a container -- `oversizeRejects`,
+    /// which the field's own comment says must stay zero -- and refusing to store
+    /// a voxelized sector is losing it outright, because nothing can rebuild one.
+    ///
+    /// Real terrain is nowhere near that: §0.12.5 measured 1,970 B for a chunk, so
+    /// a dense sector lands around 126 KiB and an air sector around 7 KiB. The top
+    /// classes exist for the pathological case and are expected to stay empty --
+    /// which costs nothing, because a class with no allocation has no segment.
+    /// static_assert'd against kPagesPerSector in the .cpp.
+    static constexpr uint32_t kBitstreamSizeClasses  = 15;
     static constexpr size_t   kBitstreamMinBlockBytes = 512;
     static constexpr size_t   kBitstreamMaxBlockBytes =
         kBitstreamMinBlockBytes << (kBitstreamSizeClasses - 1);   // 128 KiB
@@ -127,12 +140,26 @@ namespace compute::svo {
          * enough that a session's revisits hit it, small enough that it is a
          * budget rather than a leak.
          *
-         * ⚠️ A CEILING ON WARM BYTES, NOT ON THE ARENA. Durable entries are
-         * never dropped to honour it, so a store used for both can exceed this.
-         * `budgetOverruns` counts exactly that, and a climbing one means the
-         * caller is filing save-format bytes here rather than in the waterfall.
+         * ⚠️ A CEILING ON WARM BYTES, NOT ON THE ARENA. Durable and Voxelized
+         * entries are never dropped to honour it, so a store holding either can
+         * exceed this. `budgetOverruns` counts exactly that.
+         *
+         * ⚠️ AND A VOXELIZED LAYER IS EXPECTED TO EXCEED IT, WHICH IS WHY THE
+         * DEFAULT MOVED TO 1 GiB. Voxelizing a layer makes the L2 tier the ONLY
+         * copy of that layer's density at every cascade, so the tier's size stops
+         * being a cache policy and becomes the layer's own footprint: the editor's
+         * 128x20x128 grid is 327,680 chunks, and at §0.12.5's measured 1,970 B a
+         * chunk a world-covering layer is ~615 MiB at LOD0 plus ~86 MiB across the
+         * two coarse cascades. A budget under that would produce a `budgetOverrun`
+         * per sector and grow to the same figure anyway, having logged about it
+         * several thousand times.
+         *
+         * A real layer covers a fraction of the world and costs a fraction of
+         * that. The number the user is shown before the pass runs is computed
+         * from the layer's OWN bounds, not from this -- see the voxelize dialog,
+         * whose whole reason for existing is that this must never be a surprise.
          */
-        size_t budgetBytes = 64ull * 1024 * 1024;
+        size_t budgetBytes = 1024ull * 1024 * 1024;
 
         /**
          * @brief Bytes per segment -- i.e. the granularity the pool grows in.
@@ -149,6 +176,15 @@ namespace compute::svo {
         uint32_t entries = 0;
         uint32_t warmEntries = 0;
         uint32_t durableEntries = 0;
+
+        /// Entries holding a VOXELIZED layer's sectors. Never dropped, exactly
+        /// like durable ones, and separated from them because they answer a
+        /// different question: durable bytes here are a misrouting (they belong
+        /// in the waterfall, see budgetOverruns), while voxelized bytes here are
+        /// the design. Reading the two together is what tells "the cache is
+        /// holding a voxelized layer" from "somebody is filing save data in the
+        /// cache".
+        uint32_t voxelizedEntries = 0;
 
         /// Container bytes the entries actually hold. This is what totalBytes()
         /// reports, so that the pager's `storedBytes` keeps meaning what it did.

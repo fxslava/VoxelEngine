@@ -59,10 +59,45 @@ namespace compute::svo {
     enum class BitstreamClass : uint8_t {
         /// Reproducible from the scene. The L2 warm cache: kept while there is
         /// room, dropped when there is not, and re-derived either way.
+        ///
+        /// ⚠️ NO PRODUCER AS OF SHIFT 22, and that is a policy outcome rather
+        /// than an oversight. The hybrid rule (densityArena.h) stopped banking
+        /// procedural density outright, because §0.12.10 measured it returning 7
+        /// decodes out of 7,669 recoveries -- so nothing now files bytes that may
+        /// be forgotten. The class and the arena's eviction path behind it are
+        /// KEPT, deliberately: they are what bounds the tier, they are proved by
+        /// their own tests, and the day something banks a derivable byte again
+        /// this is the difference between a cache and a leak. Deleting the bound
+        /// and rediscovering the need for it is the more expensive mistake.
         Warm = 0,
 
-        /// Irreproducible. Never dropped to make room for anything.
+        /// Irreproducible, and the SAVE FORMAT. Never dropped to make room for
+        /// anything, and written through to disk by the durable tier.
         Durable,
+
+        /// Irreproducible, and NOT the save format: an explicitly voxelized
+        /// layer's density, whose CSG primitives have been destroyed.
+        ///
+        /// ══ WHY THIS IS NOT SIMPLY `Durable` ═══════════════════════════════
+        ///
+        /// The two agree on the thing that matters -- neither may EVER be
+        /// forgotten, because nothing anywhere can rebuild them -- and they
+        /// disagree on where the bytes go, which is the only reason a class
+        /// exists at all:
+        ///
+        ///   Durable     a brush stroke. Bytes belong in the save file, are
+        ///               written per chunk, and are pinned by the waterfall.
+        ///   Voxelized   a voxelized layer. Bytes belong in the L2 sector cache,
+        ///               arrive 64 chunks at a time, and are addressed by SECTOR
+        ///               at every cascade (sectorSpace.h).
+        ///
+        /// Routing a voxelized layer to the durable tier would pin one waterfall
+        /// packet per chunk of the layer and write the whole thing through to
+        /// disk on the save path -- which is the §0.4.2 failure (a save that
+        /// grows with how far the user flew) arriving by the one route §0.4.2
+        /// did not cover: density that is genuinely irreproducible AND genuinely
+        /// bulk.
+        Voxelized,
     };
 
     const char* toString(BitstreamClass cls);

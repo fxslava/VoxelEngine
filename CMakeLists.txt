@@ -475,6 +475,14 @@ add_test(NAME DensityPager COMMAND CudaAlgoTests
 # ⚠️ ALL THREE FIXTURES NAMED, per §0.5.5.
 add_test(NAME BitstreamL2 COMMAND CudaAlgoTests
          --gtest_filter=BitstreamArenaTest*:TieredBitstreamStoreTest*:ForcedEvictionTest*)
+# Device-free: the 4x4x4 addressing every cascade's sectors are keyed by, and the
+# store's schema over the pool. Its failure mode is the silent one -- a key or a
+# slot that is plausibly wrong pairs one chunk's bytes with another chunk's page
+# and decodes without complaint -- so it lands with its own suite and no GPU.
+#
+# ⚠️ BOTH FIXTURES NAMED, per §0.5.5.
+add_test(NAME SectorSpace COMMAND CudaAlgoTests
+         --gtest_filter=SectorSpaceTest*:SectorStoreTest*)
 # Device-free: packet-space arithmetic, the state machine, the blob container,
 # and the decode plan that pairs a container's chunks with destination pages.
 add_test(NAME PacketSpace COMMAND CudaAlgoTests --gtest_filter=PacketSpace*:PacketState*:PacketBlob*:PacketDecodePlanTest*)

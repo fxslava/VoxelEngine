@@ -19,6 +19,7 @@ const char* toString(WriteSource source) {
     switch (source) {
         case WriteSource::Procedural: return "Procedural";
         case WriteSource::UserEdit:   return "UserEdit";
+        case WriteSource::Voxelized:  return "Voxelized";
     }
     return "?";
 }
@@ -94,6 +95,7 @@ void DensityArena::applySlotCounters(const Slot& s, int sign) {
     if (s.pins > 0) bump(m_stats.pinnedSlots);
     if (s.dirty())  bump(m_stats.dirtySlots);
     if (s.edited)   bump(m_stats.editedSlots);
+    if (s.voxelized) bump(m_stats.voxelizedSlots);
     if (s.state == SlotState::Encoding) bump(m_stats.encodingSlots);
     if (s.pins == 0 && s.holdsOnlyCopy()) bump(m_onlyCopyUnpinned);
 }
@@ -144,7 +146,7 @@ void DensityArena::rebuildIndices() {
 
     m_stats.slotsInUse = m_stats.freeSlots = 0;
     m_stats.pinnedSlots = m_stats.dirtySlots = m_stats.encodingSlots = 0;
-    m_stats.editedSlots = 0;
+    m_stats.editedSlots = m_stats.voxelizedSlots = 0;
     m_onlyCopyUnpinned = 0;
 
     // Reverse, so that popping the stack hands out 0, 1, 2, ... in order.
@@ -179,6 +181,7 @@ bool DensityArena::validateIndices() const {
     check("pinnedSlots",   m_stats.pinnedSlots,   oracle.m_stats.pinnedSlots);
     check("dirtySlots",    m_stats.dirtySlots,    oracle.m_stats.dirtySlots);
     check("editedSlots",   m_stats.editedSlots,   oracle.m_stats.editedSlots);
+    check("voxelizedSlots", m_stats.voxelizedSlots, oracle.m_stats.voxelizedSlots);
     check("encodingSlots", m_stats.encodingSlots, oracle.m_stats.encodingSlots);
     check("onlyCopyUnpinned", m_onlyCopyUnpinned, oracle.m_onlyCopyUnpinned);
     check("freeList",      m_freeSlots.size(),    oracle.m_freeSlots.size());
@@ -523,8 +526,11 @@ void DensityArena::markWritten(uint32_t macroIdx, WriteSource source) {
     // Sticky, and only ever in one direction. A procedural write over a chunk
     // that already holds a sculpt stroke does not make the chunk rebuildable --
     // the stroke is still in there, mixed into the same voxels, and there is
-    // nothing left that could tell them apart.
-    if (source == WriteSource::UserEdit) s.edited = true;
+    // nothing left that could tell them apart. The same argument holds for
+    // voxelized density with more force: its CSG primitives have been destroyed,
+    // so there is not even a stack left to re-evaluate.
+    if (source == WriteSource::UserEdit)  s.edited = true;
+    if (source == WriteSource::Voxelized) s.voxelized = true;
 }
 
 bool DensityArena::isDirty(uint32_t macroIdx) const {
@@ -537,29 +543,36 @@ bool DensityArena::isEdited(uint32_t macroIdx) const {
     return slot != kInvalidSlot && m_slots[slot].edited;
 }
 
+bool DensityArena::isVoxelized(uint32_t macroIdx) const {
+    const uint32_t slot = slotOf(macroIdx);
+    return slot != kInvalidSlot && m_slots[slot].voxelized;
+}
+
+bool DensityArena::isIrreproducible(uint32_t macroIdx) const {
+    const uint32_t slot = slotOf(macroIdx);
+    return slot != kInvalidSlot && m_slots[slot].irreproducible();
+}
+
 void DensityArena::collectEncodeCandidates(bool underPressure,
                                            std::vector<uint32_t>& outMacroIdx) const {
     outMacroIdx.clear();
 
-    // m_encodeSlots is exactly owesEncode() -- {Resident, dirty, edited}, plus
-    // the procedural ones when the warm cache is on. That is the whole filter bar
-    // the pin and the debounce, and in a world nobody has sculpted with the cache
-    // off it is EMPTY, so this costs nothing per tick instead of a pass over
-    // 8,192 slots to discover the same thing.
+    // m_encodeSlots is exactly owesEncode() -- {Resident, dirty, irreproducible}.
+    // That is the whole filter bar the pin and the debounce, and in a world that
+    // is entirely live CSG it is EMPTY, so this costs nothing per tick instead of
+    // a pass over 8,192 slots to discover the same thing.
     //
     // ══ TWO PASSES, AND THE ORDER BETWEEN THEM IS A SAFETY PROPERTY ═══════════
     //
     // Order WITHIN a pass is arbitrary (the index is swap-erased) and always was;
     // order BETWEEN them is not. An edited chunk's encode is the only thing
-    // standing between a brush stroke and an eviction that drops it, while a
-    // procedural chunk's is an optimisation whose worst case is the behaviour the
-    // engine shipped with. With one encode a tick and a candidate set that the
-    // warm cache can fill with hundreds of procedural slots, a single pass would
-    // let the optimisation starve the safety indefinitely.
-    //
-    // Skipped entirely when the cache is off, in which case the second pass has
-    // nothing to find and the first is the whole of the old behaviour.
-    auto collect = [&](bool wantEdited) {
+    // standing between a brush stroke and an eviction that drops it. A voxelized
+    // chunk's is equally load-bearing -- both are irreproducible -- but a voxelize
+    // pass produces THOUSANDS of them at once while a brush stroke produces a
+    // handful, so an unordered set would leave the stroke waiting behind an
+    // arbitrary number of bulk encodes. Same argument §0.12.7 made about
+    // procedural banking, and the same answer.
+    for (const bool wantEdited : { true, false }) {
         for (const uint32_t slot : m_encodeSlots) {
             if (outMacroIdx.size() >= m_config.maxEncodesPerTick) return;
 
@@ -577,10 +590,83 @@ void DensityArena::collectEncodeCandidates(bool underPressure,
 
             outMacroIdx.push_back(s.macroIdx);
         }
+    }
+}
+
+// ===========================================================================
+// THE SECTOR BATCH
+//
+// One pass to SEED (which sector, which class), one pass to FILL. Both walk
+// m_encodeSlots, which is already exactly the set that owes an encode, so the
+// cost is proportional to the encode backlog and not to the arena.
+//
+// ⚠️ THE SEED SEARCH IS ORDERED AND THE FILL IS NOT. The seed decides what gets
+// encoded this tick, so it is the decision that can starve something; the fill
+// merely gathers everything that agrees with it, and within a sector there is
+// nothing to prefer.
+// ===========================================================================
+void DensityArena::collectSectorEncodeCandidates(
+        bool underPressure,
+        const std::function<uint32_t(uint32_t)>& sectorKeyOf,
+        uint32_t& outSectorKey,
+        WriteSource& outClass,
+        std::vector<uint32_t>& outMacroIdx) const {
+    outSectorKey = kInvalidSector;
+    outClass     = WriteSource::Voxelized;
+    outMacroIdx.clear();
+
+    if (!sectorKeyOf) return;
+
+    // A candidate in the ordinary sense: it owes an encode (guaranteed by
+    // membership of m_encodeSlots), nothing is reading it, and either its
+    // debounce has expired or the caller is under pressure.
+    const auto eligible = [&](const Slot& s) {
+        if (s.pins > 0) return false;
+        if (underPressure) return true;
+        return (m_tick - s.lastWriteTick) >= m_config.encodeDebounceTicks;
     };
 
-    collect(/*wantEdited*/ true);
-    if (m_config.bankProceduralBitstreams) collect(/*wantEdited*/ false);
+    // ── Seed: edited first, then voxelized ───────────────────────────────────
+    for (const bool wantEdited : { true, false }) {
+        for (const uint32_t slot : m_encodeSlots) {
+            const Slot& s = m_slots[slot];
+            if (s.edited != wantEdited) continue;
+            if (!eligible(s)) continue;
+
+            const uint32_t key = sectorKeyOf(s.macroIdx);
+            if (key == kInvalidSector) continue;   // outside any sector: not storable
+
+            outSectorKey = key;
+            outClass = wantEdited ? WriteSource::UserEdit : WriteSource::Voxelized;
+            break;
+        }
+        if (outSectorKey != kInvalidSector) break;
+    }
+
+    if (outSectorKey == kInvalidSector) return;
+
+    // ── Fill: everything in the same sector of the same class ────────────────
+    const bool wantEdited = (outClass == WriteSource::UserEdit);
+    for (const uint32_t slot : m_encodeSlots) {
+        if (outMacroIdx.size() >= kPagesPerSector) break;
+
+        const Slot& s = m_slots[slot];
+        if (s.edited != wantEdited) continue;
+        if (!eligible(s)) continue;
+        if (sectorKeyOf(s.macroIdx) != outSectorKey) continue;
+
+        outMacroIdx.push_back(s.macroIdx);
+    }
+
+    // ⚠️ ASCENDING, AND THAT IS A REQUIREMENT RATHER THAN A TIDINESS. The codec
+    // pairs container index i with the i-th SET BIT of the occupancy word
+    // (voxelCodec.h), and the encoder is handed the chunks in the order they sit
+    // in its input buffer. Slot order and macro-index order agree by construction
+    // (sectorSpace.h), so sorting by macro index is sorting by slot -- and an
+    // unsorted batch would pair every chunk's payload with some other chunk's
+    // destination page. That is real geometry in the wrong cell, decoding without
+    // complaint: packetDecodePlan.h's silent failure, exactly.
+    std::sort(outMacroIdx.begin(), outMacroIdx.end());
 }
 
 bool DensityArena::beginEncode(uint32_t macroIdx, uint64_t& outGeneration) {
@@ -676,6 +762,7 @@ void DensityArena::collectSlots(std::vector<SlotView>& out) const {
         v.pins             = s.pins;
         v.dirty            = s.dirty();
         v.edited           = s.edited;
+        v.voxelized        = s.voxelized;
         v.workingSetLocked = isWorkingSetLocked(s);
         v.lastSeenTick     = s.lastSeenTick;
     }

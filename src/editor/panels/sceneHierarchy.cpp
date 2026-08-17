@@ -1315,47 +1315,57 @@ namespace editor {
                               "carrying its own subtree with it.");
         }
 
-        // --- freeze -----------------------------------------------------------
+        // --- voxelize ---------------------------------------------------------
         //
-        // ============================ TODO ==================================
-        // NOT IMPLEMENTED. The item is here, disabled, because the shape of the
-        // action is decided and the dialog it opens is what the design specifies
-        // must be in front of the user BEFORE anything runs -- a freeze is the
-        // largest single memory commitment in the engine (a 10,000-chunk cave
-        // system is ~410 MiB of pages), and that must never be a surprise.
+        // ══ THIS WAS "Freeze to Static Layer...", DISABLED SINCE SHIFT 6 ══════
         //
-        // When it lands it is: evaluate the subtree against an EMPTY base --
-        // never against the canvas -- into a layer's own page pool, then swap
-        // the branch for a VoxelLayerComponent node in one undoable command.
+        // The old item's plan was to evaluate a subtree into A LAYER'S OWN PAGE
+        // POOL -- a second, permanent VRAM allocation per frozen layer, which is
+        // why it was described as the largest single memory commitment in the
+        // engine and never built.
         //
-        // THE OUTPUT IS QUANTISED BACK TO STANDARD 8-BIT DENSITY. The float SDF
-        // precision the AST evaluation carries is required only DURING live
-        // evaluation, where a tree composes through interior nodes; a frozen
-        // layer is a leaf, so it is read once and never composed through in
-        // float. Preserving float precision in the frozen layer would multiply
-        // the largest consumer of memory in the engine by four to buy nothing.
-        // The layer records its own bandMetres so a parent smooth operator still
-        // has the reach it needs -- that is the knob, not the bit depth.
+        // Shift 22 makes that pool unnecessary. The migration writes into the L1
+        // arena that already exists, and ordinary memory pressure compresses it
+        // into L2 as 4x4x4 sectors -- so a voxelized layer costs COMPRESSED HOST
+        // RAM proportional to what it covers (~2 KB a chunk, §0.12.5) instead of
+        // 32 KiB of VRAM per chunk held forever. The action that could not be
+        // afforded became the action the streaming architecture is for.
         //
-        // There is no unfreeze: density -> AST is not invertible. The dialog
-        // therefore defaults to KEEPING the source subtree, disabled, which
-        // costs nothing (it compiles to empty) and is the only way back.
-        // ====================================================================
+        // ⚠️ THE DIALOG'S REASON FOR EXISTING SURVIVES UNCHANGED. It is still the
+        // largest thing the user can ask for and it is still irreversible, so the
+        // estimate goes in front of them BEFORE anything runs. What changed is the
+        // number, not the principle.
+        //
+        // ⚠️ AND IT IS STILL OFFERED ON ROOTS ONLY. Voxelizing an operand would
+        // migrate half an expression: the operand's density would become explicit
+        // while its parent kept composing it, so the parent would blend against a
+        // decoded copy of what it used to evaluate -- a difference that is
+        // invisible until the primitives are destroyed and the parent is left
+        // composing against nothing.
         ImGui::Separator();
 
-        ImGui::BeginDisabled(true);
-        ImGui::MenuItem("Freeze to Static Layer...");
+        const bool isRoot = (node.parent == 0);
+
+        ImGui::BeginDisabled(!isRoot);
+        if (ImGui::MenuItem("Voxelize Procedural Layer...")) {
+            pendingVoxelize = node.uuid;
+        }
         ImGui::EndDisabled();
 
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip(node.isOperator
-                ? "Not yet implemented.\n\n"
-                  "Will collapse this branch into a static voxel layer: evaluated\n"
-                  "once against empty space, stored as standard 8-bit density, and\n"
-                  "swapped in as a leaf. Cannot be undone by re-authoring -- the\n"
-                  "source subtree is kept, disabled, as the way back."
-                : "Not yet implemented. Freezing collapses an OPERATOR's whole\n"
-                  "branch; there is nothing to gain from freezing a single leaf.");
+            ImGui::SetTooltip(isRoot
+                ? "Converts this layer from live CSG maths into explicit voxel\n"
+                  "density, compressed into the L2 sector cache at every LOD.\n\n"
+                  "Runs over several seconds while the editor keeps drawing, and\n"
+                  "the picture does not change while it does -- the density it\n"
+                  "writes is exactly what the CSG was already producing.\n\n"
+                  "CANNOT BE UNDONE: the primitives are destroyed at the end, and\n"
+                  "density -> AST is not invertible. You will be shown the RAM\n"
+                  "this will cost before anything runs."
+                : "Only a ROOT layer can be voxelized. Migrating an operand would\n"
+                  "leave its parent composing against a decoded copy of what it\n"
+                  "used to evaluate -- and against nothing at all once the\n"
+                  "primitives are destroyed.");
         }
 
         ImGui::Separator();

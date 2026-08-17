@@ -190,6 +190,10 @@ set(SOURCE_COMPUTE_SVO
     # Device-free and, as of shift 18, called by nothing yet; see its header.
     src/compute/svo/coarsePageSpace.h src/compute/svo/coarsePageSpace.cpp
     src/compute/svo/coarsePager.h src/compute/svo/coarsePager.cpp
+    # The 4x4x4 unit the codec batches in, at every cascade, plus the key that
+    # tells one cascade's sectors from another's. Device-free: this is the
+    # arithmetic whose failure mode is geometry in a cell nobody authored.
+    src/compute/svo/sectorSpace.h src/compute/svo/sectorSpace.cpp
     # The L2 warm cache: pooled, budgeted, compressed density that may be
     # FORGOTTEN. Device-free -- the bytes arrive from a readback and leave on
     # their way to an upload, so which entry gets dropped is decidable with no
@@ -199,6 +203,19 @@ set(SOURCE_COMPUTE_SVO
     # save format already occupies it whenever packet streaming is on. Installing
     # the cache without this DISPLACES the save.
     src/compute/svo/tieredBitstreamStore.h src/compute/svo/tieredBitstreamStore.cpp
+    # L2's schema over that pool: one entry per (cascade, 4x4x4 sector), spliced
+    # by packetContainer so a partial sector accumulates instead of replacing.
+    # Device-free for the same reason everything around it is.
+    src/compute/svo/sectorBitstreamStore.h src/compute/svo/sectorBitstreamStore.cpp
+    # ...and the device half of the batch: 64 pages gathered into one encode, and
+    # one container scattered back into 64 pages. The encoder is single-flight
+    # (design.md R4) and shared; the decoder is per-caller, deliberately.
+    src/compute/svo/sectorCodec.h src/compute/svo/sectorCodec.cpp
+    # The "Voxelize Procedural Layer" pass: a CURSOR over a layer's footprint at
+    # every cascade, a few chunks a tick, that writes CSG density and declares it
+    # irreproducible. It compresses NOTHING itself -- ordinary arena pressure and
+    # the sector batch do that, which is the whole point.
+    src/compute/svo/voxelizeJob.h src/compute/svo/voxelizeJob.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
     # index and SVO_PAGE_COMPRESSED.
@@ -413,6 +430,7 @@ set(TEST_SUITES
     # half needing CUDA (the forced L1 -> L2 -> L1 round trip, which is the only
     # thing that can prove the compressor and the decompressor agree).
     tests/suites/test_bitstream_l2.cpp
+    tests/suites/test_sector_space.cpp
     tests/suites/test_packet_space.cpp
     # Device-free: merging the pager's one-chunk containers into a packet's, by
     # slot. The failure mode is a container that decodes perfectly into the

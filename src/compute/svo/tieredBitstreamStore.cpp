@@ -81,6 +81,34 @@ void TieredBitstreamStore::put(uint32_t macroIdx, const uint8_t* data, size_t by
         return;
     }
 
+    // ══ VOXELIZED: THE CACHE, BUT NOT AS A CACHE ══════════════════════════════
+    //
+    // Same destination as Warm and the opposite eligibility: the arena holds it
+    // and may never drop it, because the CSG primitives that could have rebuilt
+    // it have been destroyed. Routed here rather than to the durable tier
+    // deliberately -- see bitstreamStore.h on why a voxelized layer in the
+    // waterfall is §0.4.2's failure arriving by a new route.
+    //
+    // ⚠️ THE ORDINARY PATH FOR VOXELIZED BYTES DOES NOT COME THROUGH HERE AT
+    // ALL. It goes through SectorBitstreamStore, which is keyed by SECTOR and
+    // hands the arena a whole 4x4x4 container. This case exists so that a caller
+    // filing a single voxelized chunk through the chunk-keyed seam is stored
+    // rather than silently dropped by a switch that did not know about it.
+    if (cls == BitstreamClass::Voxelized) {
+        if (m_warm) {
+            m_warm->put(macroIdx, data, bytes, BitstreamClass::Voxelized);
+            ++m_counters.warmPuts;
+            return;
+        }
+        if (m_durable) {
+            m_durable->put(macroIdx, data, bytes, BitstreamClass::Durable);
+            ++m_counters.warmPuts;
+            return;
+        }
+        ++m_counters.dropped;
+        return;
+    }
+
     // Warm.
     if (m_warm) {
         m_warm->put(macroIdx, data, bytes, BitstreamClass::Warm);
@@ -98,7 +126,8 @@ void TieredBitstreamStore::put(uint32_t macroIdx, const uint8_t* data, size_t by
         if (!m_warnedNoWarm) {
             LOG_WARN("[TieredBitstreamStore] No warm tier, but reproducible density is being "
                      "banked: it is going to the DURABLE store, which writes it to disk. "
-                     "Either attach a BitstreamArena or turn bankProceduralBitstreams off.");
+                     "Attach a BitstreamArena -- and note that as of shift 22 nothing should "
+                     "be producing Warm bytes at all (see BitstreamClass::Warm).");
             m_warnedNoWarm = true;
         }
         m_durable->put(macroIdx, data, bytes, BitstreamClass::Durable);

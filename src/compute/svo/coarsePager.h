@@ -64,6 +64,8 @@
 #include "compute/svo/densityArena.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/rockModifier.h"
+#include "compute/svo/sectorBitstreamStore.h"
+#include "compute/svo/sectorCodec.h"
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
@@ -88,6 +90,11 @@ namespace compute::svo {
     struct CoarsePagerStats {
         /// Groups made resident, per cascade: a slot taken and a fill launched.
         uint64_t fills[SVO_MAX_LODS]      = { 0 };
+        /// ...of which came out of L2 rather than out of the CSG stack. THE
+        /// VOXELIZED HALF OF THE HYBRID AT THIS CASCADE, and the number that says
+        /// objective 3 is real: a coarse page decoded from its OWN sector, never
+        /// downsampled from LOD0 at runtime.
+        uint64_t decodes[SVO_MAX_LODS]    = { 0 };
         /// Asks that were already resident and current. The hit rate.
         uint64_t hits[SVO_MAX_LODS]       = { 0 };
         /// Groups flipped back to COMPRESSED to make room.
@@ -222,6 +229,35 @@ namespace compute::svo {
         uint64_t fillGeneration() const { return m_fillGeneration; }
 
         /**
+         * @brief Attaches L2's sector tier, which is where a VOXELIZED layer's
+         *        coarse pages live.
+         *
+         * ══ THIS IS OBJECTIVE 3, AND IT IS A LOOKUP RATHER THAN A DOWNSAMPLE ═══
+         *
+         * The file header says a coarse page is "CSG re-evaluated at the cascade's
+         * step", and for a live procedural layer it still is -- that is the cheap
+         * half of the hybrid and §0.12.10 measured it beating the codec.
+         *
+         * A voxelized layer has no CSG left to evaluate. Its coarse pages were
+         * produced ONCE, by the voxelize pass, at this cascade's own step, and
+         * banked in this cascade's own 4x4x4 sectors under their own keys
+         * (sectorSpace.h). So a LOD2 request is served by decoding the LOD2 packet
+         * -- never by fetching LOD0 and downsampling it, which would mean faulting
+         * in 64 fine chunks to produce one coarse page and would defeat the entire
+         * point of the coarse cascades.
+         *
+         * ⚠️ NULL IS THE PURELY PROCEDURAL ENGINE and is the default. Both
+         * arguments or neither, for the same reason DensityPager::setSectorStore()
+         * says: a store with no space reports every voxelized page as absent, and
+         * this class would answer that with a CSG evaluation of primitives that no
+         * longer exist -- i.e. air, where the terrain used to be.
+         */
+        void setSectorStore(SectorBitstreamStore* store, const CascadeSectorSpace* space) {
+            m_sectorStore = (store && space) ? store : nullptr;
+            m_sectorSpace = (store && space) ? space : nullptr;
+        }
+
+        /**
          * @brief Forgets which group is in which slot, KEEPING the slots and
          *        their pages.
          *
@@ -257,8 +293,26 @@ namespace compute::svo {
         /// answer for a world with no CSG stack rather than an error.
         bool fillGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
 
+        /// Decodes one group's page out of its cascade's sector container.
+        /// @return false when L2 does not hold it, which is the ordinary answer
+        ///         for a live procedural layer and sends the caller to fillGroup().
+        bool decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
+
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
+
+        /// L2's sector tier. Null is the purely procedural engine.
+        SectorBitstreamStore* m_sectorStore = nullptr;
+        const CascadeSectorSpace* m_sectorSpace = nullptr;
+
+        /// OWNED, and sectorCodec.h's header is why: the fine pager decodes on the
+        /// bake's stream and this one on its own, so a shared upload buffer would
+        /// have one decode overwrite the container another had not launched
+        /// against yet. Same argument as m_csg being owned rather than borrowed.
+        SectorDecoder m_decoder;
+
+        /// Scratch for the single-group extract, so a fault-in does not allocate.
+        std::vector<uint8_t> m_decodeScratch;
 
         /// The fill. Owned for the scratch-aliasing reason in initialize().
         CsgEvaluator m_csg;
@@ -281,6 +335,21 @@ namespace compute::svo {
         /// against m_fillGeneration to decide whether a resident page is still
         /// telling the truth. See invalidateFills().
         std::vector<uint64_t> m_slotFillGen[SVO_MAX_LODS];
+
+        /// ⚠️ THE GENERATION A DECODED PAGE CARRIES, AND WHY IT IS NOT A NUMBER.
+        ///
+        /// invalidateFills() declares every resident coarse page stale when the
+        /// CSG tree moves, because a coarse page is a SNAPSHOT of the CSG stack
+        /// over a volume. A page decoded from L2 is not: it is a voxelized layer's
+        /// own density, which no edit to the remaining CSG can invalidate and
+        /// which there is nothing left to re-derive it from. Re-filling one would
+        /// replace real geometry with an evaluation of primitives that were
+        /// destroyed -- i.e. with air.
+        ///
+        /// So a decoded slot carries a generation the counter can never reach, and
+        /// the ordinary staleness compare leaves it alone without a second flag
+        /// that could disagree with it.
+        static constexpr uint64_t kVoxelizedFillGen = UINT64_MAX;
 
         /// ⚠️ STARTS AT 1 AND ZERO MEANS "NEVER FILLED", for the same reason
         /// DensityArena::kFirstTick and VoxelBakePipeline's residency epoch do:

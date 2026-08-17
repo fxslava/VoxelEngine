@@ -511,62 +511,99 @@ TEST_F(DensityArenaTest, AProceduralChunkIsNeverAnEncodeCandidate) {
 }
 
 // ===========================================================================
-// 5b. THE L2 WARM CACHE'S CANDIDATE POLICY
+// 5b. THE HYBRID RULE, AND THE THIRD KIND OF WRITE
 //
 // The test above is about the SAVE FILE and stays true: reproducible density must
-// never be encoded on its way to the disk. `bankProceduralBitstreams` is about
-// what a fault-in COSTS instead -- a decode rather than a full CSG re-evaluation
-// -- so with it on the same chunks become candidates, and their bytes go to a RAM
-// cache that is allowed to forget them (bitstreamArena.h).
+// never be encoded on its way to the disk. Shift 21 added a flag that made it a
+// banking candidate anyway, on the theory that a decode beats a CSG
+// re-evaluation; §0.12.10 measured 7 decodes out of 7,669 recoveries and the flag
+// is gone. What replaces it is not a cheaper version of the same idea -- it is a
+// different POPULATION:
 //
-// Two properties, and the second is the one that can lose data.
+//   procedural  discarded, always. No codec, no L2, no bytes.
+//   voxelized   banked, always. Its CSG primitives have been DESTROYED.
+//
+// So the question the arena asks stopped being "is this worth caching" and became
+// "can anything rebuild this", which is the one it could always answer.
 // ===========================================================================
 
-TEST_F(DensityArenaTest, WithTheWarmCacheOnAProceduralChunkIsOfferedAfterAll) {
-    DensityArenaConfig cfg = smallArena();
-    cfg.bankProceduralBitstreams = true;
-    arena.initialize(cfg);
+TEST_F(DensityArenaTest, AProceduralChunkIsNeverOfferedToTheEncoderAtAll) {
+    arena.initialize(smallArena());
 
     ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
     arena.markWritten(7, WriteSource::Procedural);
     advance(arena, 60);
 
     std::vector<uint32_t> candidates;
-    arena.collectEncodeCandidates(/*underPressure*/ false, candidates);
-    ASSERT_EQ(candidates.size(), 1u)
-        << "the warm cache is on and the chunk was still not offered, so nothing can ever "
-           "be banked and every fault-in re-runs the CSG";
-    EXPECT_EQ(candidates[0], 7u);
+    arena.collectEncodeCandidates(/*underPressure*/ true, candidates);
+    EXPECT_TRUE(candidates.empty())
+        << "live CSG density reached the encoder. §0.12.10 measured that costing the "
+           "pipeline's most expensive stage and returning 0.09%";
 
-    // AND IT IS STILL NOT EDITED, which is what keeps the bytes out of the save.
-    // Banking changes where they GO, never what they ARE.
-    EXPECT_FALSE(arena.isEdited(7));
-
-    // ...nor does it change the one rule: this slot is still discardable, because
-    // the density is still reproducible whether or not it has been banked.
+    // ...and it is still discardable, which is what makes the discard cheap: the
+    // scene describes it exactly.
+    EXPECT_FALSE(arena.isIrreproducible(7));
     EXPECT_TRUE(arena.hasEvictableSlot());
     EXPECT_TRUE(arena.validateIndices());
 }
 
-// ⚠️ THE ORDER BETWEEN THE TWO KINDS IS A SAFETY PROPERTY, NOT A PREFERENCE.
+TEST_F(DensityArenaTest, AVoxelizedChunkIsBankedAndIsNeverDiscarded) {
+    arena.initialize(smallArena());
+
+    ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
+    arena.markWritten(7, WriteSource::Voxelized);
+    advance(arena, 60);
+
+    std::vector<uint32_t> candidates;
+    arena.collectEncodeCandidates(/*underPressure*/ false, candidates);
+    ASSERT_EQ(candidates.size(), 1u)
+        << "a voxelized chunk was not offered to the encoder, so it can never reach L2 -- "
+           "and its CSG is gone, so it cannot be rebuilt either. That is density lost.";
+    EXPECT_EQ(candidates[0], 7u);
+
+    // ⚠️ THE HALF THAT IS ABOUT DATA. Voxelized is not a routing hint: nothing can
+    // rebuild this chunk, so the ONE RULE has to cover it exactly as it covers a
+    // brush stroke. If this ever reads false, an eviction throws the layer away.
+    EXPECT_TRUE(arena.isIrreproducible(7));
+    EXPECT_TRUE(arena.isVoxelized(7));
+
+    // ...and it is NOT `edited`, which is what keeps a voxelized layer out of the
+    // save file's per-chunk durable tier. Same bytes, different destination.
+    EXPECT_FALSE(arena.isEdited(7));
+    EXPECT_TRUE(arena.validateIndices());
+}
+
+TEST_F(DensityArenaTest, VoxelizedIsStickyAgainstALaterProceduralWrite) {
+    arena.initialize(smallArena());
+
+    ASSERT_EQ(acquire(arena, 4), AcquireStatus::Acquired);
+    arena.markWritten(4, WriteSource::Voxelized);
+    arena.markWritten(4, WriteSource::Procedural);
+
+    // If the second write cleared the flag the chunk would become discardable --
+    // and there is no CSG left to rebuild it from, so the discard would be final.
+    EXPECT_TRUE(arena.isVoxelized(4));
+    EXPECT_TRUE(arena.isIrreproducible(4));
+    EXPECT_TRUE(arena.validateIndices());
+}
+
+// ⚠️ THE ORDER BETWEEN THE TWO IRREPRODUCIBLE KINDS IS A SAFETY PROPERTY.
 //
-// One encode may be in flight at a time (the encoder is not reentrant), and with
-// the cache on the candidate set fills with cold procedural slots -- in a world
-// nobody has sculpted, all of them. The single chunk holding the only copy of a
-// brush stroke must not queue behind that: it is the one whose encode is the
-// difference between a saved stroke and a discarded one, and the others are an
-// optimisation whose worst case is the behaviour that shipped.
-TEST_F(DensityArenaTest, AnEditedChunksEncodeOutranksBankingTheCache) {
+// One encode may be in flight at a time (the encoder is not reentrant, design.md
+// R4). A voxelize pass produces THOUSANDS of dirty voxelized chunks at once while
+// a brush stroke produces a handful, so an unordered candidate set would leave the
+// one chunk holding the only copy of the stroke queued behind an arbitrary number
+// of bulk encodes. Same argument §0.12.7 made about procedural banking.
+TEST_F(DensityArenaTest, AnEditedChunksEncodeOutranksTheVoxelizeBacklog) {
     DensityArenaConfig cfg = smallArena();
-    cfg.bankProceduralBitstreams = true;
     cfg.maxEncodesPerTick = 1;
     arena.initialize(cfg);
 
-    // Three procedural chunks acquired and written FIRST, so the edited one is
+    // Three voxelized chunks acquired and written FIRST, so the edited one is
     // last in every arrival order the index could have.
     for (uint32_t i = 0; i < 3; ++i) {
         ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-        arena.markWritten(i, WriteSource::Procedural);
+        arena.markWritten(i, WriteSource::Voxelized);
     }
     ASSERT_EQ(acquire(arena, 3), AcquireStatus::Acquired);
     arena.markWritten(3);                       // the brush stroke
@@ -578,19 +615,107 @@ TEST_F(DensityArenaTest, AnEditedChunksEncodeOutranksBankingTheCache) {
     arena.collectEncodeCandidates(/*underPressure*/ true, candidates);
     ASSERT_EQ(candidates.size(), 1u);
     EXPECT_EQ(candidates[0], 3u)
-        << "a cache fill was offered ahead of the chunk holding the only copy of user data";
+        << "a voxelize bulk encode was offered ahead of the chunk holding the only copy "
+           "of user data";
 
-    // Once the stroke is clean, the cache fills get their turn -- deferral, not
-    // exclusion. If this were empty the warm cache would only ever run in a world
-    // with nothing sculpted in it.
+    // Once the stroke is clean, the backlog gets its turn -- deferral, not
+    // exclusion. A deferral that never expires is an exclusion, and would mean a
+    // voxelize pass could not finish in a world with anything sculpted in it.
     uint64_t generation = 0;
     ASSERT_TRUE(arena.beginEncode(3, generation));
     arena.endEncode(3, generation, true);
     ASSERT_FALSE(arena.isDirty(3));
 
     arena.collectEncodeCandidates(/*underPressure*/ true, candidates);
-    ASSERT_EQ(candidates.size(), 1u) << "the procedural backlog never became eligible";
+    ASSERT_EQ(candidates.size(), 1u) << "the voxelize backlog never became eligible";
     EXPECT_LT(candidates[0], 3u);
+    EXPECT_TRUE(arena.validateIndices());
+}
+
+// ===========================================================================
+// 5c. THE SECTOR BATCH -- §0.12.10's TWO ORDERS OF MAGNITUDE, AS ARITHMETIC
+//
+// maxEncodesPerTick is 1 and cannot be raised (design.md R4). What the batch
+// raises is how much ONE encode carries, so the property under test is that a
+// single collection returns a whole sector's worth rather than one chunk.
+// ===========================================================================
+
+namespace {
+    /// A stand-in for the pager's real mapping: chunks 0..63 are sector 0, 64..127
+    /// sector 1, and so on. Enough to test the grouping, which is all the arena
+    /// does -- it is deliberately key-agnostic and never derives this itself.
+    uint32_t fakeSectorOf(uint32_t macroIdx) { return macroIdx / kPagesPerSector; }
+}
+
+TEST_F(DensityArenaTest, OneCollectionReturnsAWholeSectorRatherThanOneChunk) {
+    DensityArenaConfig cfg;
+    cfg.slotCount = 200;
+    cfg.encodeDebounceTicks = 1;
+    arena.initialize(cfg);
+
+    // Sector 1's chunks, interleaved with sector 0's so that neither a contiguous
+    // arrival order nor the index's own order could produce the answer by luck.
+    for (uint32_t i = 0; i < 8; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.markWritten(i, WriteSource::Voxelized);
+
+        const uint32_t sibling = kPagesPerSector + i;
+        ASSERT_EQ(acquire(arena, sibling), AcquireStatus::Acquired);
+        arena.markWritten(sibling, WriteSource::Voxelized);
+    }
+    advance(arena, 60);
+
+    uint32_t sectorKey = kInvalidSector;
+    WriteSource cls = WriteSource::UserEdit;
+    std::vector<uint32_t> batch;
+    arena.collectSectorEncodeCandidates(/*underPressure*/ false, fakeSectorOf,
+                                        sectorKey, cls, batch);
+
+    ASSERT_NE(sectorKey, kInvalidSector);
+    EXPECT_EQ(cls, WriteSource::Voxelized);
+    ASSERT_EQ(batch.size(), 8u)
+        << "the batch did not gather the seed's whole sector, so one encode still carries "
+           "a fraction of what the codec was built for";
+
+    // ⚠️ EVERY MEMBER IN THE SEED'S SECTOR, AND ASCENDING. The codec pairs
+    // container index i with the i-th SET BIT of the occupancy, so an unsorted or
+    // mixed batch decodes real geometry into other chunks' cells.
+    for (size_t i = 0; i < batch.size(); ++i) {
+        EXPECT_EQ(fakeSectorOf(batch[i]), sectorKey);
+        if (i) EXPECT_LT(batch[i - 1], batch[i]) << "the batch is not in slot order";
+    }
+    EXPECT_TRUE(arena.validateIndices());
+}
+
+TEST_F(DensityArenaTest, ABatchNeverMixesTheTwoClassesInOneSector) {
+    DensityArenaConfig cfg;
+    cfg.slotCount = 64;
+    cfg.encodeDebounceTicks = 1;
+    arena.initialize(cfg);
+
+    // One sector holding both a brush stroke and voxelized bulk. Their bytes go to
+    // different tiers, and one put() cannot file both -- so a mixed batch would
+    // either store the stroke in the sector cache or the bulk in the save.
+    for (uint32_t i = 0; i < 6; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.markWritten(i, (i % 2) ? WriteSource::UserEdit : WriteSource::Voxelized);
+    }
+    advance(arena, 60);
+
+    uint32_t sectorKey = kInvalidSector;
+    WriteSource cls = WriteSource::Procedural;
+    std::vector<uint32_t> batch;
+    arena.collectSectorEncodeCandidates(/*underPressure*/ false, fakeSectorOf,
+                                        sectorKey, cls, batch);
+
+    ASSERT_FALSE(batch.empty());
+    EXPECT_EQ(cls, WriteSource::UserEdit) << "the edited half must seed first";
+    for (const uint32_t macroIdx : batch) {
+        EXPECT_TRUE(arena.isEdited(macroIdx))
+            << "chunk " << macroIdx << " is voxelized and joined an edited batch; its bytes "
+               "would be written to the save file per chunk";
+    }
+    EXPECT_EQ(batch.size(), 3u);
     EXPECT_TRUE(arena.validateIndices());
 }
 

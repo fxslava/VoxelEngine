@@ -683,6 +683,50 @@ namespace editor {
             // processAssetRequests() -- and before the render that has to show
             // the result. The dispatch inside blocks on the CUDA stream, so by
             // the time this returns the density pool is already correct.
+            // ══ "VOXELIZE PROCEDURAL LAYER", DRAINED BEFORE THE VOXEL TICK ═══
+            //
+            // The outliner only RECORDS the request (see pendingVoxelize): the
+            // migration runs against the pagers, which live here, and it spans
+            // seconds of ticks rather than a frame.
+            //
+            // ⚠️ THE ESTIMATE IS COMPUTED AND SHOWN BEFORE ANYTHING RUNS, which
+            // is the requirement the old disabled "Freeze" item stated and never
+            // got to keep: a voxelized layer's bytes are the ONLY copy of it and
+            // are held for the session, so it must never be a surprise.
+            if (const uint64_t requested = editorUI.hierarchy().pendingVoxelize) {
+                editorUI.hierarchy().pendingVoxelize = 0;
+
+                uint64_t pages = 0, bytes = 0;
+                if (voxelWorld.estimateVoxelize(scene.registry(), requested, pages, bytes)) {
+                    editorUI.openVoxelizeConfirm(requested, pages, bytes);
+                } else {
+                    LOG_WARN("[Editor] That layer cannot be voxelized: it has no influence "
+                             "inside the world, or this world is not paged.");
+                }
+            }
+
+            if (const uint64_t confirmed = editorUI.consumeVoxelizeConfirmed()) {
+                // The completion callback destroys the primitives, and it is the
+                // FIRST instant at which that is safe -- until the last page has
+                // migrated the CSG stack is still the fallback for every chunk
+                // that has not, and the two produce identical density, which is
+                // why nothing flickers while the pass runs.
+                EditorScene* doc = &scene;
+                EditorUndo*  history = &undoHistory;
+                voxelWorld.beginVoxelize(scene.registry(), confirmed,
+                    [doc, history](uint64_t layer) {
+                        const entt::entity entity = doc->findByUUID(layer);
+                        if (entity == entt::null) return;
+
+                        // Recorded as ONE composite, exactly as a Delete is: the
+                        // subtree goes together or not at all. Ctrl+Z brings the
+                        // primitives back -- and the voxelized density stays in
+                        // L2, which is harmless, because the two are identical
+                        // and the restored CSG simply takes over again.
+                        history->recordDestroyTree(entity, "Voxelize Procedural Layer");
+                    });
+            }
+
             voxelWorld.update(scene.registry());
 
             // ------------------------------------------------------------------

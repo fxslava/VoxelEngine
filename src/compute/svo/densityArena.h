@@ -106,9 +106,11 @@
 
 #pragma once
 
+#include "compute/svo/sectorSpace.h"
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -171,7 +173,37 @@ namespace compute::svo {
         uint32_t workingSetLockTicks = 2;
 
         // ======================================================================
-        // THE L2 WARM CACHE -- WHETHER PROCEDURAL DENSITY IS WORTH COMPRESSING
+        // ⚠️ `bankProceduralBitstreams` IS GONE, AND IT WAS MEASURED OUT RATHER
+        //    THAN DESIGNED OUT.
+        //
+        // Shift 21 added it, wired it on, and §0.12.10 ran it: **7 decodes out of
+        // 7,669 recoveries -- 0.09%** -- while making the victim search 2.8x
+        // dearer and spending the pipeline's most expensive stage on every entry.
+        // The premise ("a decode is cheaper than csg_eval_chunk_kernel") was never
+        // refuted; it was never REACHED, because eviction runs at thousands of
+        // chunks a second and banking ran at one chunk per tick.
+        //
+        // Shift 22's answer is not to make banking faster and keep aiming it at
+        // the same population. It is that the population was wrong:
+        //
+        //     procedural density is DISCARDED. Always. No codec, no L2, no bytes.
+        //     irreproducible density is BANKED. Always. In 4x4x4 sectors.
+        //
+        // A live CSG layer is math and evaporates; it costs one
+        // csg_eval_chunk_kernel to get back and that is cheaper than the codec
+        // measured against it. A voxelized layer or a brush stroke has no math to
+        // go back to, so the codec is not an optimisation for it -- it is the only
+        // thing holding the data. The two are no longer the same question with a
+        // flag between them, so there is no flag.
+        //
+        // What made banking affordable for the population that DOES need it is the
+        // batch: see sectorSpace.h, and collectSectorEncodeCandidates() below.
+        // ======================================================================
+
+        // ======================================================================
+        // (historical) THE L2 WARM CACHE -- WHETHER PROCEDURAL DENSITY IS WORTH
+        // COMPRESSING. Kept because the reasoning is still the reasoning, and the
+        // conclusion it reached is what the block above overturned with a number.
         //
         // The header above says an unedited slot is "the cheapest eviction
         // candidate there is: throw the density away and let it be re-evaluated".
@@ -219,7 +251,25 @@ namespace compute::svo {
         // Requires a regenerator, and gets one for free: without one,
         // DensityPager::markWritten() upgrades every Procedural tag to UserEdit,
         // so there are no unedited dirty slots for this to offer.
-        bool bankProceduralBitstreams = false;
+
+        // ======================================================================
+        // HOW MANY PAGES ONE SECTOR FAULT-IN MAY PREFETCH INTO L1
+        //
+        // A voxelized chunk's bytes live in a 4x4x4 sector container, so decoding
+        // one chunk out of it and decoding all sixty-four cost the same host work
+        // and one launch either way -- the difference is 63 extra arena slots and
+        // 63 chunks of decode. Taking them is the point (a camera rotating in
+        // place then finds its neighbours already unpacked); taking them
+        // unconditionally is how a 512-slot arena spends its whole residency on
+        // one sector.
+        //
+        // 64 -- the whole sector -- is the default because that is the behaviour
+        // the design is for. It is a knob rather than a constant so that an arena
+        // too small to hold a sector's worth of anything else can be measured
+        // rather than argued about, and because the prefetch is BEST EFFORT
+        // regardless: DensityPager stops at the first slot the arena refuses, so a
+        // full arena degrades to the single chunk that was actually asked for.
+        uint32_t sectorPrefetchPages = kPagesPerSector;
     };
 
     /// What a slot is doing. Orthogonal to dirty and to the pin count, both of
@@ -251,6 +301,34 @@ namespace compute::svo {
         /// record is the density itself. THE BITSTREAM IS THE SAVE FORMAT for
         /// these, so they are encoded before eviction and never discarded.
         UserEdit,
+
+        /// Irreproducible, and produced in BULK by an explicit voxelize pass.
+        ///
+        /// ══ WHY THE THIRD VALUE EARNS ITS PLACE ════════════════════════════
+        ///
+        /// It agrees with UserEdit about the only thing the ONE RULE cares about
+        /// -- nothing can rebuild it, so it is never discarded and never evicted
+        /// unencoded -- and disagrees about everything downstream:
+        ///
+        ///   | | UserEdit | Voxelized |
+        ///   |---|---|---|
+        ///   | arrives | a chunk at a time, at a gizmo's pace | 64 at a time, as fast as the pass runs |
+        ///   | goes to | the save file (durable tier) | the L2 sector cache |
+        ///   | encoded | per chunk, debounced | per SECTOR, under pressure |
+        ///   | cascades | LOD0; the mips are derived | all three, each stored separately |
+        ///
+        /// Folding it into UserEdit would be *safe* -- it is the conservative
+        /// default and nothing would be lost -- and it would put a whole
+        /// voxelized layer into the save file one chunk at a time, pinning a
+        /// waterfall packet per chunk. That is §0.4.2's failure (a save that
+        /// grows with how far the user flew) reached by the one route §0.4.2 did
+        /// not consider: density that is genuinely irreproducible AND bulk.
+        ///
+        /// ⚠️ STICKY, LIKE `edited`, AND FOR THE SAME REASON. A procedural write
+        /// over a voxelized chunk does not make it rebuildable again -- there is
+        /// no CSG left to rebuild it from, which is the entire point of having
+        /// voxelized it.
+        Voxelized,
     };
 
     const char* toString(WriteSource source);
@@ -279,6 +357,13 @@ namespace compute::svo {
         /// the only ones that can ever cost a byte of save file, so this figure
         /// against slotsInUse is the compression the source tagging is buying.
         uint32_t editedSlots = 0;
+
+        /// Resident slots holding a VOXELIZED layer's density. Against
+        /// slotsInUse this is how much of L1 belongs to the codec's half of the
+        /// hybrid; the remainder is live CSG, which evaporates on eviction and
+        /// costs the codec nothing. The two figures moving in opposite directions
+        /// as a layer is voxelized is the paradigm shift, measured.
+        uint32_t voxelizedSlots = 0;
 
         uint64_t acquires        = 0;
         uint64_t evictions       = 0;
@@ -464,6 +549,14 @@ namespace compute::svo {
         /// from the scene, and therefore has to be encoded before it is evicted.
         bool isEdited(uint32_t macroIdx) const;
 
+        /// True when the chunk holds voxelized-layer density.
+        bool isVoxelized(uint32_t macroIdx) const;
+
+        /// True when NOTHING can rebuild this chunk -- edited or voxelized. THE
+        /// HYBRID RULE'S PREDICATE, and what every "may this be discarded" test
+        /// must ask; see Slot::irreproducible().
+        bool isIrreproducible(uint32_t macroIdx) const;
+
         /**
          * @brief Chunks whose density should be encoded now, nearest thing first.
          *
@@ -493,6 +586,52 @@ namespace compute::svo {
          * encodes are drained before an optimisation is allowed to start.
          */
         void collectEncodeCandidates(bool underPressure, std::vector<uint32_t>& outMacroIdx) const;
+
+        /**
+         * @brief One SECTOR's worth of encode candidates -- the batch the codec
+         *        was built for, and the fix §0.12.10 pointed straight at.
+         *
+         * ══ WHY THIS REPLACES THE CALL ABOVE ON THE BANKING PATH ═══════════════
+         *
+         * `maxEncodesPerTick` is 1 and cannot be raised: `VoxelEncoder` has one
+         * bitstream buffer and one scratch set, so two concurrent encodes corrupt
+         * each other (design.md R4). What CAN be raised is how much one encode
+         * carries. `packetSpace.h` says per-chunk encoding is "roughly the worst
+         * thing you can do with" this codec -- 44 bytes of fixed overhead and a
+         * launch of one block for ~2 KiB of payload -- and the batch it was
+         * designed for is 64. So one encode a tick becomes 64 chunks a tick, and
+         * §0.12.10's two-orders-of-magnitude shortfall is closed by arithmetic
+         * rather than by tuning.
+         *
+         * ⚠️ THE BATCH IS (SECTOR, CLASS), NOT JUST SECTOR. A sector can hold
+         * both a brush stroke and voxelized bulk, and those bytes go to different
+         * tiers -- one `put()` cannot file both. So the first eligible candidate
+         * SEEDS the batch with its sector and its class, and only chunks matching
+         * both join it. A mixed sector therefore takes two encodes instead of one,
+         * which is correct and rare.
+         *
+         * ⚠️ AND EDITED STILL OUTRANKS VOXELIZED, for exactly the reason §0.12.7
+         * gives about procedural banking: with one encode a tick and a voxelize
+         * pass filling the arena with thousands of dirty voxelized slots, an
+         * unordered seed would leave the one chunk holding the only copy of
+         * somebody's brush stroke waiting behind an arbitrary number of them. The
+         * seed search is two passes, edited first.
+         *
+         * @param sectorKeyOf maps a macro index to the key of the sector holding
+         *        it. The arena is KEY-AGNOSTIC by design -- it does not know the
+         *        world grid, which is what lets CoarsePager run one of these per
+         *        cascade over group indices -- so the caller supplies the mapping.
+         *        Must be non-null and total.
+         * @param outSectorKey the seed's sector, or kInvalidSector when nothing
+         *        is eligible.
+         * @param outClass     the seed's class, so the caller knows which tier.
+         * @param outMacroIdx  the batch, ascending, at most kPagesPerSector long.
+         */
+        void collectSectorEncodeCandidates(bool underPressure,
+                                           const std::function<uint32_t(uint32_t)>& sectorKeyOf,
+                                           uint32_t& outSectorKey,
+                                           WriteSource& outClass,
+                                           std::vector<uint32_t>& outMacroIdx) const;
 
         /**
          * @brief Marks an encode as started and captures the generation it reads.
@@ -581,6 +720,7 @@ namespace compute::svo {
             uint32_t  pins = 0;
             bool      dirty  = false;
             bool      edited = false;
+            bool      voxelized = false;
 
             /// Inside the working-set lock window -- i.e. reported on screen
             /// recently enough that eviction will not consider it at all.
@@ -658,13 +798,28 @@ namespace compute::svo {
             /// chunk occupies the slot. See the header on why it is sticky.
             bool edited = false;
 
+            /// Set by the first Voxelized write, sticky for the same reason.
+            /// Separate from `edited` because the two send their bytes to
+            /// different tiers -- see WriteSource::Voxelized.
+            bool voxelized = false;
+
+            /// THE HYBRID RULE'S HALF THAT IS ABOUT DATA. True when this slot's
+            /// density cannot be produced again by evaluating the scene, whoever
+            /// wrote it and wherever the bytes are destined.
+            ///
+            /// Read this and not `edited` anywhere the question is "may this be
+            /// thrown away": a voxelized chunk's CSG primitives have been
+            /// DESTROYED, so discarding it is exactly as final as discarding a
+            /// brush stroke, and the two must never be allowed to drift apart.
+            bool irreproducible() const { return edited || voxelized; }
+
             bool dirty() const { return generation != encodedGeneration; }
 
             /// True when taking this slot would throw density away that nothing
             /// can rebuild. The narrow reading of the one rule, and the reason
             /// `edited` had to exist: `dirty` on its own said "unencoded", which
             /// is a superset -- most unencoded density is also unremarkable.
-            bool holdsOnlyCopy() const { return edited && dirty(); }
+            bool holdsOnlyCopy() const { return irreproducible() && dirty(); }
 
             /// THE ONE RULE, in one place so it cannot be spelled two ways.
             bool evictable() const {
@@ -680,9 +835,14 @@ namespace compute::svo {
         /// predicate was a fixed three-way test and is not now that it reads a
         /// config flag: an index built by one spelling and maintained by the other
         /// does not crash, it silently stops offering candidates.
+        /// ⚠️ THE HYBRID RULE, AND IT NO LONGER READS A FLAG. Purely procedural
+        /// density is never a candidate however dirty it is: it is discarded on
+        /// eviction and re-evaluated on the way back in, which §0.12.10 measured
+        /// to be the cheaper answer by two orders of magnitude. What owes an
+        /// encode is exactly what nothing can rebuild.
         bool owesEncode(const Slot& slot) const {
             return slot.state == SlotState::Resident && slot.dirty()
-                && (slot.edited || m_config.bankProceduralBitstreams);
+                && slot.irreproducible();
         }
 
         /// True while @p slot is inside the working set lock window. Never true

@@ -1,6 +1,7 @@
 #include "compute/svo/bitstreamArena.h"
 
 #include "compute/cuda/voxelCodec.h"
+#include "compute/svo/sectorSpace.h"
 #include "core/logger.h"
 
 #include <algorithm>
@@ -17,10 +18,22 @@ static_assert(kBitstreamMaxBlockBytes >=
                   kVoxelBitstreamHeaderSize + kVoxelTOCEntrySize + 2u * 32768u,
               "The largest size class must hold the codec's worst case for one chunk.");
 
+// The top size class is sized by the SECTOR now, not by the chunk. Asserted here
+// rather than in the header so that bitstreamArena.h keeps its one include: same
+// arrangement packetSpace.cpp uses to assert against the SVO.
+static_assert(kBitstreamMaxBlockBytes >=
+                  kVoxelBitstreamHeaderSize
+                  + kPagesPerSector * kVoxelTOCEntrySize
+                  + kPagesPerSector * 2u * 32768u,
+              "The largest size class must hold the codec's worst case for a FULL SECTOR. "
+              "A sector that does not fit is refused, and a refused voxelized sector is "
+              "density nothing can rebuild.");
+
 const char* toString(BitstreamClass cls) {
     switch (cls) {
-        case BitstreamClass::Warm:    return "Warm";
-        case BitstreamClass::Durable: return "Durable";
+        case BitstreamClass::Warm:      return "Warm";
+        case BitstreamClass::Durable:   return "Durable";
+        case BitstreamClass::Voxelized: return "Voxelized";
     }
     return "?";
 }
@@ -46,11 +59,22 @@ uint32_t BitstreamArena::sizeClassFor(size_t bytes) {
 void BitstreamArena::initialize(const BitstreamArenaConfig& config) {
     m_config = config;
 
-    // A budget below one top-class block would make every large entry an
-    // overrun, which is a configuration that reports a safety violation on every
-    // put rather than a small cache. Floored instead, and said out loud.
-    if (m_config.segmentBytes < kBitstreamMaxBlockBytes) {
-        m_config.segmentBytes = kBitstreamMaxBlockBytes;
+    // ⚠️ THE SEGMENT IS NOT FLOORED AT THE LARGEST BLOCK, AND IT USED TO BE.
+    //
+    // That floor was harmless while the top class was 128 KiB -- it raised a
+    // 256 KiB segment to 256 KiB. The top class is now 8 MiB, because an entry is
+    // a 64-chunk SECTOR rather than one chunk (see the header), and the floor
+    // would have made EVERY class allocate 8 MiB segments: a single 512-byte entry
+    // would reserve 8 MiB, and the retained-free-block waste the header bounds at
+    // a few MiB would become 120.
+    //
+    // It was never needed. `blocksPerSegment` below already clamps to 1 for a
+    // class whose block exceeds a segment, and growClass() sizes the allocation as
+    // `blocksPerSegment * blockBytes` -- so a large class allocates exactly one
+    // block and the segment granularity only ever governs the small ones, which is
+    // what it is for.
+    if (m_config.segmentBytes < kBitstreamMinBlockBytes) {
+        m_config.segmentBytes = kBitstreamMinBlockBytes;
     }
     if (m_config.budgetBytes < m_config.segmentBytes) {
         LOG_WARN("[BitstreamArena] budget {} B is below one segment ({} B); raising it. "
@@ -113,6 +137,7 @@ void BitstreamArena::clear() {
     m_lruHead = m_lruTail = kNoChunk;
 
     m_counters.entries = m_counters.warmEntries = m_counters.durableEntries = 0;
+    m_counters.voxelizedEntries = 0;
     m_counters.storedBytes = 0;
     m_counters.heldBytes = 0;
 }
@@ -281,8 +306,11 @@ void BitstreamArena::dropEntry(uint32_t macroIdx) {
     m_counters.storedBytes -= e.bytes;
     m_counters.heldBytes   -= blockBytesFor(e.sizeClass);
     --m_counters.entries;
-    if (e.cls == BitstreamClass::Warm) --m_counters.warmEntries;
-    else                               --m_counters.durableEntries;
+    switch (e.cls) {
+        case BitstreamClass::Warm:      --m_counters.warmEntries;      break;
+        case BitstreamClass::Durable:   --m_counters.durableEntries;   break;
+        case BitstreamClass::Voxelized: --m_counters.voxelizedEntries; break;
+    }
 
     m_entries.erase(it);
 }
@@ -342,6 +370,8 @@ void BitstreamArena::put(uint32_t macroIdx, const uint8_t* data, size_t bytes,
         // be asked for again, not the least.
         lruPushBack(macroIdx, inserted.first->second);
         ++m_counters.warmEntries;
+    } else if (cls == BitstreamClass::Voxelized) {
+        ++m_counters.voxelizedEntries;
     } else {
         ++m_counters.durableEntries;
     }
@@ -430,11 +460,15 @@ bool BitstreamArena::validate() const {
     };
 
     // ── The entries, counted the slow way ────────────────────────────────────
-    uint32_t warm = 0, durable = 0;
+    uint32_t warm = 0, durable = 0, voxelized = 0;
     size_t stored = 0, held = 0;
     for (const auto& [macroIdx, e] : m_entries) {
         (void)macroIdx;
-        if (e.cls == BitstreamClass::Warm) ++warm; else ++durable;
+        switch (e.cls) {
+            case BitstreamClass::Warm:      ++warm;      break;
+            case BitstreamClass::Durable:   ++durable;   break;
+            case BitstreamClass::Voxelized: ++voxelized; break;
+        }
         stored += e.bytes;
         held   += blockBytesFor(e.sizeClass);
 
@@ -448,6 +482,7 @@ bool BitstreamArena::validate() const {
     check("entries",        m_counters.entries,        m_entries.size());
     check("warmEntries",    m_counters.warmEntries,    warm);
     check("durableEntries", m_counters.durableEntries, durable);
+    check("voxelizedEntries", m_counters.voxelizedEntries, voxelized);
     check("storedBytes",    m_counters.storedBytes,    stored);
     check("heldBytes",      m_counters.heldBytes,      held);
 

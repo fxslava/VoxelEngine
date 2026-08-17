@@ -174,30 +174,23 @@ namespace compute {
             svo::DensityArenaConfig arena;
             arena.slotCount = densityArenaSlots;
 
-            // ══ THE L2 WARM CACHE IS ON ═══════════════════════════════════════
+            // ══ L2 IS NOW THE VOXELIZED HALF OF A HYBRID, NOT A WARM CACHE ════
             //
-            // Procedural density is compressed on its way out of the arena and
-            // decoded back in rather than re-evaluated through the CSG stack. See
-            // DensityArenaConfig::bankProceduralBitstreams for why this is a
-            // candidate policy and not a hook in the eviction, and for what it
-            // trades: encoder throughput on the way out for decode latency on the
-            // way back.
+            // Shift 21 turned `bankProceduralBitstreams` on here and §0.12.10
+            // measured it: 7 decodes out of 7,669 recoveries, a 2.8x dearer victim
+            // search, and an encode spent on every entry. The flag is gone (see
+            // DensityArenaConfig) and the tier serves the population that has no
+            // alternative instead:
             //
-            // ⚠️ ONLY SAFE BECAUSE THERE IS A STORE THAT CAN FORGET, AND THAT IS
-            // WHY THE CACHE IS BUILT ON THE LINE ABOVE THE FLAG RATHER THAN AFTER
-            // THE PAGER. Banking into a store that keeps everything -- the pager's
-            // own HostBitstreamStore -- is unbounded host RAM proportional to how
-            // far the camera flew, which is strictly worse than the discard it
-            // replaces. The arena config is fixed at initialize(), so a cache built
-            // afterwards and found wanting could not retract the permission; built
-            // first, the permission cannot outlive the thing that justifies it.
+            //   live CSG    evaporates on eviction, one kernel to get back.
+            //   voxelized   4x4x4 sectors in L2, at every cascade, or nothing.
             //
-            // Neither call below can fail -- initialize() returns void, and the
-            // tiered store only refuses when BOTH tiers are null -- so this is an
-            // ordering guarantee and not an unchecked one.
+            // The pool is the same BitstreamArena, which keeps its budget, its size
+            // classes and its eviction path -- all still proved by their own tests,
+            // and all still what BOUNDS the tier if anything ever banks a derivable
+            // byte again.
             m_densityWarmCache = std::make_unique<svo::BitstreamArena>();
-            m_densityWarmCache->initialize();          // 64 MiB, see bitstreamArena.h
-            arena.bankProceduralBitstreams = true;
+            m_densityWarmCache->initialize();
 
             auto pager = std::make_unique<svo::DensityPager>();
             if (!pager->initialize(m_cuda, m_svoManager.get(), arena)) {
@@ -229,6 +222,36 @@ namespace compute {
             m_densityStore->initialize(m_pagerOwnedStore, m_densityWarmCache.get());
             m_densityPager->setStore(m_densityStore.get());
 
+            // ══ AND THE SECTOR TIER OVER THE SAME POOL ════════════════════════
+            //
+            // The addressing every cascade's sectors are keyed by, built from the
+            // MACRO-CHUNK grid alone -- the coarse group grids are derived inside
+            // it, so there is one place that knows which cascade is indexed in
+            // which grid (sectorSpace.h).
+            //
+            // ⚠️ THE SPACE IS A MEMBER AND NOT A LOCAL. Both pagers hold a pointer
+            // to it for the life of the world, and it is rebuilt only where the
+            // grid is -- a stack copy here would be a dangling read on the first
+            // fault-in, which would surface as a voxelized chunk decoding into a
+            // page chosen by whatever was on the stack.
+            m_sectorSpace = std::make_unique<svo::CascadeSectorSpace>();
+            if (!m_sectorSpace->initialize(m_svoManager->getGridX(),
+                                           m_svoManager->getGridY(),
+                                           m_svoManager->getGridZ())) {
+                LOG_ERROR("SimulationEngine: the sector space refused a {}x{}x{} grid; the "
+                          "voxelized half of the hybrid is OFF for this world.",
+                          m_svoManager->getGridX(), m_svoManager->getGridY(),
+                          m_svoManager->getGridZ());
+                m_sectorSpace.reset();
+            } else {
+                m_sectorStore = std::make_unique<svo::SectorBitstreamStore>();
+                if (m_sectorStore->initialize(m_densityWarmCache.get(), m_sectorSpace.get())) {
+                    m_densityPager->setSectorStore(m_sectorStore.get(), m_sectorSpace.get());
+                } else {
+                    m_sectorStore.reset();
+                }
+            }
+
             if (m_rockSystem) {
                 m_rockSystem->setDensityPager(m_densityPager.get());
 
@@ -256,10 +279,12 @@ namespace compute {
                      "page pool sized to match instead of {} pages.",
                      densityArenaSlots,
                      m_densityPager->arena().arenaBytes() / (1024.0 * 1024.0), maxPages);
-            LOG_INFO("SimulationEngine: L2 warm cache ON -- procedural density is compressed on "
-                     "eviction into a {:.0f} MiB budget and decoded back instead of re-evaluated. "
-                     "Watch `decodes` against `regenerations`: that ratio is the whole case for it.",
-                     m_densityWarmCache->config().budgetBytes / (1024.0 * 1024.0));
+            LOG_INFO("SimulationEngine: HYBRID density -- live CSG is discarded and re-evaluated, "
+                     "voxelized/edited density is banked in 4x4x4 sectors into a {:.0f} MiB L2 "
+                     "budget. Sector tier {}. Watch `sectorChunks / sectorEncodes`: 1.0 is shift "
+                     "21's per-chunk banking and 64 is the batch working.",
+                     m_densityWarmCache->config().budgetBytes / (1024.0 * 1024.0),
+                     m_sectorStore ? "attached" : "ABSENT -- nothing can be voxelized");
         }
 
         // ==================================================================
@@ -282,6 +307,15 @@ namespace compute {
             auto pager = std::make_unique<svo::CoarsePager>();
             if (pager->initialize(m_cuda, m_svoManager.get(), coarse)) {
                 m_coarsePager = std::move(pager);
+
+                // Objective 3: a coarse request for a VOXELIZED layer is served by
+                // decoding that cascade's own 4x4x4 packet, never by downsampling
+                // LOD0. The same store and the same addressing the fine pager uses
+                // -- the cascade is in the key, which is what keeps one tier able
+                // to serve all three.
+                if (m_sectorStore && m_sectorSpace) {
+                    m_coarsePager->setSectorStore(m_sectorStore.get(), m_sectorSpace.get());
+                }
 
                 // The PageID entries for cascades 1 and 2 now carry GROUP
                 // indices, which are not the fine arena's to consume. See
@@ -543,6 +577,15 @@ namespace compute {
         // wipe of the VOXEL POOLS has no business touching, and their tier's
         // lifecycle belongs to whoever attached it (EditorVoxelWorld flushes it
         // through to disk on the way past).
+        //
+        // ⚠️ THE SECTOR MIRROR GOES FIRST, AND ORDER MATTERS. clear() on the arena
+        // drops the bytes; the sector store's occupancy mirror is a separate map
+        // that would survive, and a mirror saying "sector 12 of LOD2 is here" over
+        // a pool that no longer holds it makes every fault-in in that sector report
+        // a drift error and come back as air. Its own clear() erases its keys from
+        // the pool as well, which is redundant with the line below and is what
+        // makes either order safe -- but only this order leaves no window.
+        if (m_sectorStore)      m_sectorStore->clear();
         if (m_densityWarmCache) m_densityWarmCache->clear();
 
         // Same statement for the coarse cascades, and it is needed for the same
@@ -687,8 +730,13 @@ namespace compute {
         // The durable tier is not ours and has already been detached by whoever
         // owns it (EditorVoxelWorld::shutdownWaterfall), so this drops pointers
         // and a RAM budget and nothing else.
+        // The sector store between the two, for the same reason: the pager writes
+        // voxelized sectors through it during teardown, and it points at the pool
+        // the line below releases.
+        if (m_sectorStore)      { m_sectorStore->shutdown();      m_sectorStore.reset(); }
         if (m_densityStore)     { m_densityStore->shutdown();     m_densityStore.reset(); }
         if (m_densityWarmCache) { m_densityWarmCache->shutdown(); m_densityWarmCache.reset(); }
+        m_sectorSpace.reset();
         m_pagerOwnedStore = nullptr;
 
         if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }

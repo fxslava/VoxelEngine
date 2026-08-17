@@ -30,6 +30,15 @@ namespace compute::svo {
             return false;
         }
 
+        // OWNED, per sectorCodec.h: this pager decodes on its own stream and the
+        // fine one on the bake's, so a shared upload buffer would have one decode
+        // overwrite a container the other had not launched against yet.
+        if (!m_decoder.initialize(cuda)) {
+            LOG_ERROR("[CoarsePager] The sector decoder would not initialise; a voxelized "
+                      "layer's coarse pages could not be streamed and would come back as air.");
+            return false;
+        }
+
         m_fillParams.resize(1);
         m_fillRefs.resize(1);
 
@@ -124,6 +133,11 @@ namespace compute::svo {
             m_slotFillGen[lod].clear();
         }
         m_csg.destroy();
+        m_decoder.destroy();
+        m_decodeScratch.clear();
+        m_decodeScratch.shrink_to_fit();
+        m_sectorStore = nullptr;
+        m_sectorSpace = nullptr;
         m_fillParams.clear();
         m_fillRefs.clear();
         m_cuda = nullptr;
@@ -218,6 +232,12 @@ namespace compute::svo {
             m_slotFillGen[lod][slot] = m_fillGeneration;
             ++m_stats.refills[lod];
 
+            // ⚠️ A DECODED PAGE NEVER REACHES HERE, and that is what
+            // kVoxelizedFillGen is for: its generation is one the counter cannot
+            // reach, so the compare above always says "still true". Re-filling one
+            // would evaluate CSG primitives the voxelize pass destroyed, which is
+            // not a stale page -- it is air where the terrain used to be.
+
             // No table write and no flush: the entry already points at this
             // page and nothing about WHERE the group lives has changed. Writing
             // it anyway would dirty a span for a value that is already there.
@@ -238,14 +258,60 @@ namespace compute::svo {
         }
 
         m_svo->clearCoarsePage(lod, page, stream);
-        fillGroup(lod, groupIndex, page, stream);
-        m_slotFillGen[lod][slot] = m_fillGeneration;
+
+        // ══ L2 FIRST, AND THIS IS OBJECTIVE 3 IN ONE BRANCH ══════════════════
+        //
+        // A voxelized layer's coarse pages were produced once, at THIS cascade's
+        // own step, and banked in THIS cascade's own sectors. So the answer for one
+        // is a decode of its own LOD packet -- never a fetch of LOD0 and a
+        // downsample, which would fault in 64 fine chunks to build one coarse page
+        // and would spend the far field's entire saving to do it.
+        //
+        // A live procedural layer falls through to the CSG evaluation, which
+        // §0.12.10 measured as the cheaper answer and which is what this class was
+        // built for. The two halves of the hybrid, one branch apart.
+        if (decodeGroup(lod, groupIndex, page, stream)) {
+            m_slotFillGen[lod][slot] = kVoxelizedFillGen;
+            ++m_stats.decodes[lod];
+        } else {
+            fillGroup(lod, groupIndex, page, stream);
+            m_slotFillGen[lod][slot] = m_fillGeneration;
+        }
 
         m_svo->setCoarsePageIndex(lod, groupIndex, page);
         m_svo->flushCoarseTableToGPU(lod, stream);
 
         ++m_stats.fills[lod];
         return CoarseResidency::Filled;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // THE VOXELIZED HALF: ONE GROUP, OUT OF ITS CASCADE'S OWN SECTOR
+    //
+    // ⚠️ ONE GROUP AND NOT THE SECTOR'S 64, WHICH IS DELIBERATE AND IS AN
+    // ASYMMETRY AGAINST THE FINE PAGER. DensityPager::faultInSector() unpacks all
+    // 64 because a fine sector covers 128 m and a camera rotating in place will
+    // want most of it within the second. A LOD2 sector covers 4x4x4 GROUPS =
+    // 16x16x16 chunks = half a kilometre, so 64 pages is a commitment to a volume
+    // the camera may never turn towards -- out of a pool a quarter the size of the
+    // fine arena. Extracting one costs a host-side rebuild of one block and the
+    // same single launch.
+    //
+    // If the far field is ever measured re-faulting the same sectors, this is the
+    // one function that has to change and faultInSector() is the shape to copy.
+    // ═══════════════════════════════════════════════════════════════════════
+    bool CoarsePager::decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex,
+                                  CUstream stream) {
+        if (!m_sectorStore || !m_decoder.isReady()) return false;
+        if (!m_sectorStore->hasPage(lod, groupIndex)) return false;
+
+        if (!m_sectorStore->extractPage(lod, groupIndex, m_decodeScratch)) return false;
+
+        // The cascade's OWN pool as the base, and this group's page: a coarse page
+        // is 32768 bytes exactly like a fine one (coarsePageSpace.h), which is what
+        // lets the same decoder serve both without knowing which it is.
+        return m_decoder.decode(m_decodeScratch.data(), m_decodeScratch.size(),
+                                m_svo->getCoarsePool(lod), &pageIndex, 1, stream);
     }
 
     bool CoarsePager::fillGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex,

@@ -185,13 +185,27 @@ TEST_F(BitstreamArenaTest, TheSizeClassesSpanTheCodecsWorstCase) {
     EXPECT_EQ(BitstreamArena::sizeClassFor(2700), 3u);        // 4 KiB
     EXPECT_EQ(BitstreamArena::blockBytesFor(3), 4096u);
 
-    // 24 B header + 20 B TOC + 65,536 B of uncompressed payload.
-    const size_t worstCase = 24 + 20 + 2u * 32768u;
+    // ⚠️ THE WORST CASE IS A SECTOR NOW, NOT A CHUNK. An entry is one 4x4x4
+    // container, so it is 24 B of header, 64 TOC entries and 64 incompressible
+    // chunks -- 4,195,608 bytes. A class table sized for the old one-chunk worst
+    // case (65,580) would REFUSE such a container, and a refused voxelized sector
+    // is density nothing can rebuild.
+    const size_t oneChunkWorstCase = 24 + 20 + 2u * 32768u;
+    EXPECT_NE(BitstreamArena::sizeClassFor(oneChunkWorstCase), UINT32_MAX);
+
+    const size_t worstCase = 24 + size_t(kPagesPerSector) * 20
+                                + size_t(kPagesPerSector) * 2u * 32768u;
     const uint32_t top = BitstreamArena::sizeClassFor(worstCase);
     ASSERT_NE(top, UINT32_MAX)
-        << "a chunk that does not compress at all must still fit a class";
+        << "a sector that does not compress at all must still fit a class";
     EXPECT_EQ(top, kBitstreamSizeClasses - 1);
     EXPECT_GE(BitstreamArena::blockBytesFor(top), worstCase);
+
+    // ...and the small classes are UNCHANGED by that, which is what says the top
+    // of the table grew rather than the whole of it sliding. A real sector is
+    // ~126 KiB and an air one ~7 KiB, so nearly every entry still lands in a class
+    // that existed before this shift.
+    EXPECT_EQ(BitstreamArena::blockBytesFor(0), kBitstreamMinBlockBytes);
 
     EXPECT_EQ(BitstreamArena::sizeClassFor(kBitstreamMaxBlockBytes + 1), UINT32_MAX);
     EXPECT_EQ(BitstreamArena::sizeClassFor(0), UINT32_MAX);
@@ -544,6 +558,13 @@ protected:
     BitstreamArena l2;
     CUstream       stream = nullptr;
 
+    // ⚠️ THE 4x4x4 WORLD IS EXACTLY ONE SECTOR, which is what makes these tests
+    // about the sector path rather than about sector arithmetic: every chunk of
+    // tinyWorld() is a slot of sector 0, so a fault-in's prefetch is bounded by the
+    // ARENA and by nothing else. SectorSpaceTest is where the addressing is pinned.
+    CascadeSectorSpace   space;
+    SectorBitstreamStore sectors;
+
     /// Chunks the regenerator was asked to rebuild, in order. THE CSG PATH,
     /// counted -- a recovery that touches this did not come from L2.
     std::vector<uint32_t> regenerated;
@@ -573,20 +594,30 @@ protected:
         return std::vector<uint8_t>(SVO_PAGE_VOXELS, uint8_t(0x5A));
     }
 
-    void bringUp(bool bankProcedural, uint32_t slots = 2,
-                 size_t l2Budget = 8u * 256u * 1024u) {
-        ASSERT_TRUE(svo.initialize(cuda, 8, tinyWorld()));
+    /// @param slots arena slots. Two is the minimum that can evict at all.
+    /// @param prefetch how much of a sector a fault-in may unpack. The tests that
+    ///        are about ONE chunk's round trip set it to 1, deliberately: with the
+    ///        full 64 a fault-in would pull its siblings in as well and the arena
+    ///        pressure every one of these rests on would be a different experiment.
+    void bringUp(uint32_t slots = 2, size_t l2Budget = 8u * 256u * 1024u,
+                 uint32_t prefetch = 1) {
+        ASSERT_TRUE(svo.initialize(cuda, 64, tinyWorld()));
 
         BitstreamArenaConfig l2cfg;
         l2cfg.budgetBytes = l2Budget;
         l2.initialize(l2cfg);
 
+        ASSERT_TRUE(space.initialize(4, 4, 4));
+        ASSERT_TRUE(sectors.initialize(&l2, &space));
+
         DensityArenaConfig cfg;
         cfg.slotCount = slots;
         cfg.encodeDebounceTicks = 0;
         cfg.maxEncodesPerTick = 4;              // so a test can drain in one update()
-        cfg.bankProceduralBitstreams = bankProcedural;
+        cfg.sectorPrefetchPages = prefetch;
         ASSERT_TRUE(pager.initialize(cuda, &svo, cfg, &l2));
+
+        pager.setSectorStore(&sectors, &space);
 
         stream = cuda->getMainStream();
         installRegenerator();
@@ -594,9 +625,21 @@ protected:
 
     void TearDown() override {
         pager.destroy();
+        sectors.shutdown();
         l2.shutdown();
         svo.destroy();
         VoxelCodecTestBase::TearDown();
+    }
+
+    /// Declares a resident chunk's density VOXELIZED: irreproducible, bulk, and
+    /// bound for the sector tier. What the voxelize pass does per chunk, and the
+    /// only way anything reaches L2 under the hybrid rule.
+    void markVoxelized(int32_t cx, int32_t cy, int32_t cz) {
+        pager.markWritten(cx, cy, cz, WriteSource::Voxelized);
+    }
+
+    bool sectorHolds(int32_t cx, int32_t cy, int32_t cz) const {
+        return sectors.hasPage(0, macroOf(cx, cy, cz));
     }
 
     // THE FAKE MUST OBEY THE STREAM CONTRACT, NOT JUST PRODUCE BYTES.
@@ -668,36 +711,58 @@ protected:
 // THE DELIVERABLE
 // ===========================================================================
 
-TEST_F(ForcedEvictionTest, AProceduralChunkRoundTripsThroughL2ByteForByte) {
-    bringUp(/*bankProcedural*/ true);
+TEST_F(ForcedEvictionTest, AVoxelizedChunkRoundTripsThroughL2ByteForByte) {
+    bringUp();
 
-    // ── 1. GENERATE IT IN L1, the way the world does: no bitstream exists, so the
-    //       fault-in runs the "CSG" and the page is filled from the scene.
+    // ── 1. GENERATE IT IN L1, the way the voxelize pass does: no bitstream
+    //       exists, so the fault-in runs the "CSG" and the page is filled from the
+    //       scene -- and then the pass DECLARES that density voxelized, which is
+    //       the statement that its primitives are going away and these voxels are
+    //       now the only copy.
     uint32_t first = UINT32_MAX;
     ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Regenerated);
     ASSERT_EQ(regenerated.size(), 1u);
     const std::vector<uint8_t> original = readPage(first);
     ASSERT_EQ(original, proceduralFor(0)) << "the fixture's own CSG did not land";
 
-    // ── 2. COMPRESS IT INTO L2. The GPU encoder runs in the background, one chunk
-    //       at a time, pipelined over three ticks -- and it runs on a slot that is
-    //       still resident, which is the point: by the time the slot is wanted its
-    //       bytes are already banked and the eviction itself costs nothing.
+    markVoxelized(0, 0, 0);
+    ASSERT_TRUE(pager.arena().isIrreproducible(0));
+
+    // ── 2. COMPRESS IT INTO L2, in a 4x4x4 SECTOR. The GPU encoder runs in the
+    //       background on a slot that is still resident, which is the point: by
+    //       the time the slot is wanted its bytes are already banked and the
+    //       eviction itself costs nothing.
     pumpEncodes();
 
-    ASSERT_EQ(pager.stats().warmBanked, 1u) << "the procedural chunk was never banked";
-    ASSERT_TRUE(l2.has(0)) << "...and nothing reached the L2 arena";
+    ASSERT_GT(pager.stats().sectorEncodes, 0u) << "the chunk was never banked";
+    ASSERT_TRUE(sectorHolds(0, 0, 0)) << "...and nothing reached the L2 sector tier";
+    EXPECT_TRUE(sectors.validate());
 
-    BitstreamClass cls = BitstreamClass::Durable;
-    ASSERT_TRUE(l2.classOf(0, cls));
-    EXPECT_EQ(cls, BitstreamClass::Warm)
-        << "procedural bytes were filed as save-format data -- they would reach the disk";
+    // Filed under a SECTOR key, not a chunk key. If this were the other way round
+    // the tier would hold one entry per chunk and the whole batching argument
+    // would be untrue while every other assertion still passed.
+    //
+    // ⚠️ AND THE TWO KEY SPACES MUST NOT OVERLAP. Both tiers share one pool, so a
+    // sector key that collided with a macro index would have the world's first
+    // sector overwrite the world's first chunk's SAVE BYTES, silently. `l2.has(0)`
+    // is that collision written down: chunk 0's key is 0, and the sector's must
+    // not be. (This assertion failed when the tag bit did not exist.)
+    EXPECT_EQ(sectors.occupancyOf(0, 0) & 1ull, 1ull) << "slot 0 of sector 0 is not set";
+    EXPECT_TRUE(isSectorKey(makeSectorKey(0, 0)));
+    EXPECT_FALSE(isSectorKey(0u)) << "macro index 0 reads as a sector key";
+    EXPECT_FALSE(l2.has(0)) << "the bytes were filed under a CHUNK key, not a sector key";
+
+    BitstreamClass cls = BitstreamClass::Warm;
+    ASSERT_TRUE(l2.classOf(makeSectorKey(0, 0), cls));
+    EXPECT_EQ(cls, BitstreamClass::Voxelized)
+        << "voxelized bytes were filed as forgettable -- nothing can rebuild them";
 
     // IT IS ACTUALLY COMPRESSED, not merely copied. 32,768 bytes of density in,
     // and a container that has to be materially smaller or the encode bought
     // nothing but latency.
     EXPECT_LT(l2.totalBytes(), size_t(SVO_PAGE_VOXELS))
         << "the 'compressed' container is no smaller than the raw page";
+    EXPECT_EQ(pager.stats().sectorChunks, 1u);
     EXPECT_GT(l2.totalBytes(), 0u);
     EXPECT_TRUE(l2.validate());
 
@@ -706,7 +771,7 @@ TEST_F(ForcedEvictionTest, AProceduralChunkRoundTripsThroughL2ByteForByte) {
     // chose. What the L2 arena costs per chunk is this figure rounded up to its
     // size class -- both are reported, because the second is what the budget
     // actually spends.
-    std::cout << "[  L2      ] chunk 0: " << SVO_PAGE_VOXELS << " B of density -> "
+    std::cout << "[  L2      ] sector 0 (1 chunk): " << SVO_PAGE_VOXELS << " B of density -> "
               << l2.totalBytes() << " B container ("
               << (100.0 * double(l2.totalBytes()) / double(SVO_PAGE_VOXELS))
               << "%), occupying a " << l2.stats().heldBytes << " B block\n";
@@ -718,7 +783,8 @@ TEST_F(ForcedEvictionTest, AProceduralChunkRoundTripsThroughL2ByteForByte) {
         << "evicted density must be marked AWAY, not absent -- EMPTY tells every later "
            "pass there was never anything there and nothing ever asks for it back";
     EXPECT_GT(pager.stats().evictions, 0u);
-    EXPECT_TRUE(l2.has(0)) << "the eviction dropped the bytes it was supposed to be keeping";
+    EXPECT_TRUE(sectorHolds(0, 0, 0))
+        << "the eviction dropped the bytes it was supposed to be keeping";
 
     // ── 4. DEMAND IT BACK, with the CSG path POISONED. From here, density that
     //       matches `original` can only have come out of the decompressor.
@@ -744,23 +810,28 @@ TEST_F(ForcedEvictionTest, AProceduralChunkRoundTripsThroughL2ByteForByte) {
         << "the page holds the poison, so this came from the CSG path after all";
 }
 
-// THE CONTROL, and without it the test above proves nothing. It asserts that the
-// poison is REACHABLE: with the cache off, the identical sequence must fall
+// ⚠️ THE CONTROL, AND WITHOUT IT THE TEST ABOVE PROVES NOTHING. It asserts that
+// the poison is REACHABLE: a chunk that is NOT declared voxelized must fall
 // through to the CSG path and the poisoned bytes must actually appear. If this
 // failed, the test above would be passing because the poison never lands.
-TEST_F(ForcedEvictionTest, WithoutTheCacheTheSameChunkIsRebuiltInstead) {
-    bringUp(/*bankProcedural*/ false);
+//
+// It is also the hybrid rule's own headline, stated as an experiment: the ONLY
+// difference between the two tests is one markWritten() argument, and it decides
+// whether the chunk's density is compressed into L2 or evaporates.
+TEST_F(ForcedEvictionTest, AProceduralChunkIsDiscardedAndRebuiltInstead) {
+    bringUp();
 
     uint32_t first = UINT32_MAX;
     ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Regenerated);
     const std::vector<uint8_t> original = readPage(first);
 
+    // No markVoxelized() -- this is a live CSG layer.
     pumpEncodes();
-    EXPECT_EQ(pager.stats().warmBanked, 0u)
-        << "procedural density was banked with the cache OFF";
-    EXPECT_EQ(pager.stats().encodes, 0u)
-        << "the encoder ran on density the scene already describes exactly";
-    EXPECT_FALSE(l2.has(0));
+    EXPECT_EQ(pager.stats().sectorEncodes, 0u)
+        << "the encoder ran on density the scene already describes exactly. §0.12.10 "
+           "measured that returning 0.09%";
+    EXPECT_EQ(pager.stats().encodes, 0u);
+    EXPECT_FALSE(sectorHolds(0, 0, 0));
 
     forceOutChunkZero();
 
@@ -774,25 +845,29 @@ TEST_F(ForcedEvictionTest, WithoutTheCacheTheSameChunkIsRebuiltInstead) {
     EXPECT_NE(readPage(back), original);
 }
 
-// A DROPPED WARM ENTRY IS SAFE, and this is what buys the right to bound the
-// cache at all. The bytes go, the chunk comes back by re-evaluation, and nothing
-// anywhere reports an error -- which is correct, and is also why the assertion has
-// to be on the DENSITY: a hole in the world and a cache miss look identical from
-// every counter.
-TEST_F(ForcedEvictionTest, ADroppedWarmEntryFallsBackToTheCsgPath) {
-    bringUp(/*bankProcedural*/ true);
+// A LOST SECTOR DEGRADES RATHER THAN HOLES, which is what makes the tier's bound
+// survivable for as long as the CSG is still alive -- i.e. during the migration
+// window, before the voxelize pass destroys the primitives.
+//
+// ⚠️ AFTER THAT WINDOW THIS PROPERTY IS GONE AND CANNOT BE RECOVERED, which is
+// exactly why a Voxelized entry is non-evictable in the arena (the device-free
+// half asserts that directly). This test is about the pager not producing AIR
+// when the store answers "never encoded" -- the failure that looks identical to a
+// cache miss from every counter, and only differs in the density.
+TEST_F(ForcedEvictionTest, ALostSectorFallsBackToTheCsgPathRatherThanToAir) {
+    bringUp();
 
     uint32_t first = UINT32_MAX;
     ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Regenerated);
+    markVoxelized(0, 0, 0);
     pumpEncodes();
-    ASSERT_TRUE(l2.has(0));
+    ASSERT_TRUE(sectorHolds(0, 0, 0));
 
     forceOutChunkZero();
 
-    // The warm entry goes -- as the budget would have taken it, by the same call
-    // eviction uses. What the pager sees is a store that says "never encoded".
-    ASSERT_TRUE(l2.erase(0));
-    ASSERT_FALSE(l2.has(0));
+    // The slot goes -- by the same call an edit's supersede would use.
+    ASSERT_TRUE(sectors.erasePage(0, 0));
+    ASSERT_FALSE(sectorHolds(0, 0, 0));
 
     const size_t regensBefore = regenerated.size();
     uint32_t back = UINT32_MAX;
@@ -801,21 +876,126 @@ TEST_F(ForcedEvictionTest, ADroppedWarmEntryFallsBackToTheCsgPath) {
     EXPECT_EQ(st, ResidencyStatus::Regenerated) << "status: " << toString(st);
     EXPECT_EQ(regenerated.size(), regensBefore + 1u);
     EXPECT_EQ(readPage(back), proceduralFor(0))
-        << "a forgotten warm entry left the world holding the wrong density";
+        << "a lost sector left the world holding the wrong density";
 }
 
-// The two populations in one arena, which is what a real session looks like: a
-// sculpted chunk and a procedural one, banked to the same store, classified
-// differently, and only one of them ever at risk of being forgotten.
-TEST_F(ForcedEvictionTest, ASculptedChunkInTheSameArenaIsStillDurable) {
+// ===========================================================================
+// THE BATCH, AND THE ASYMMETRIC FAULT-IN
+//
+// §0.12.10's finding was that banking lost to eviction by two orders of
+// magnitude because one encode carried one chunk. These two tests are the
+// arithmetic that closes it, on a real device.
+// ===========================================================================
+
+TEST_F(ForcedEvictionTest, OneEncodeCarriesAWholeSectorRatherThanOneChunk) {
+    // Room for eight chunks and no eviction pressure at all: the property under
+    // test is the BATCH, and an arena that evicts mid-pass would be measuring the
+    // eviction instead.
+    bringUp(/*slots*/ 8, /*l2Budget*/ 8u * 256u * 1024u, /*prefetch*/ 1);
+
+    for (int32_t x = 0; x < 4; ++x) {
+        for (int32_t z = 0; z < 2; ++z) {
+            uint32_t page = UINT32_MAX;
+            ASSERT_NE(fault(x, 0, z, page), ResidencyStatus::ArenaFull);
+            markVoxelized(x, 0, z);
+        }
+    }
+
+    pumpEncodes();
+
+    ASSERT_EQ(pager.stats().sectorEncodes, 1u)
+        << "eight chunks of ONE sector took " << pager.stats().sectorEncodes
+        << " encodes. At one encode a tick that is the shift-21 behaviour §0.12.10 "
+           "measured losing to eviction by 100x";
+    EXPECT_EQ(pager.stats().sectorChunks, 8u);
+
+    // All eight in ONE container under ONE key. If the tier held eight entries the
+    // encode count above could still be 1 and the storage claim would be false.
+    EXPECT_EQ(l2.stats().entries, 1u);
+    for (int32_t x = 0; x < 4; ++x) {
+        for (int32_t z = 0; z < 2; ++z) {
+            EXPECT_TRUE(sectorHolds(x, 0, z)) << "chunk (" << x << ",0," << z << ") is missing";
+        }
+    }
+    EXPECT_TRUE(sectors.validate());
+
+    std::cout << "[  L2      ] one encode carried " << pager.stats().sectorChunks
+              << " chunks into " << l2.totalBytes() << " B ("
+              << (l2.totalBytes() / double(pager.stats().sectorChunks))
+              << " B/chunk against " << SVO_PAGE_VOXELS << " B raw)\n";
+}
+
+// ⚠️ THE ASYMMETRIC FAULT-IN. One PageID request for a voxelized chunk unpacks
+// its whole 4x4x4 neighbourhood, because the bytes are already in one container
+// and the decoder scatters a batch in one launch. This is the property that makes
+// a camera rotating in place cost nothing.
+TEST_F(ForcedEvictionTest, ASectorFaultInUnpacksTheWholeNeighbourhood) {
+    bringUp(/*slots*/ 8, /*l2Budget*/ 8u * 256u * 1024u, /*prefetch*/ kPagesPerSector);
+
+    // Four chunks banked as one sector.
+    std::vector<std::vector<uint8_t>> originals;
+    for (int32_t x = 0; x < 4; ++x) {
+        uint32_t page = UINT32_MAX;
+        ASSERT_NE(fault(x, 0, 0, page), ResidencyStatus::ArenaFull);
+        markVoxelized(x, 0, 0);
+        originals.push_back(readPage(page));
+    }
+    pumpEncodes();
+    ASSERT_EQ(pager.stats().sectorEncodes, 1u);
+
+    // Evict all four by faulting in EIGHT strangers -- eight slots, so four is
+    // exactly enough to fill the arena and not enough to displace anything.
+    for (int32_t y = 1; y <= 2; ++y) {
+        for (int32_t x = 0; x < 4; ++x) {
+            uint32_t page = UINT32_MAX;
+            ASSERT_NE(fault(x, y, 0, page), ResidencyStatus::ArenaFull);
+        }
+    }
+    for (int32_t x = 0; x < 4; ++x) {
+        ASSERT_FALSE(pager.arena().isResident(macroOf(x, 0, 0)))
+            << "chunk (" << x << ",0,0) was not evicted; the pressure this rests on was absent";
+    }
+
+    // ── ONE fault-in ─────────────────────────────────────────────────────────
+    poison();
+    const uint64_t faultsBefore = pager.stats().sectorFaultIns;
+
+    uint32_t back = UINT32_MAX;
+    ASSERT_EQ(fault(0, 0, 0, back), ResidencyStatus::Decoded);
+
+    EXPECT_EQ(pager.stats().sectorFaultIns, faultsBefore + 1u);
+    EXPECT_GT(pager.stats().sectorPrefetched, 1u)
+        << "the fault-in decoded one chunk out of a 64-chunk container, so a camera "
+           "rotating in place pays a fresh fault-in per neighbour";
+
+    // ...and the siblings are RESIDENT AND CORRECT, which is the claim. Asserting
+    // residency alone would pass against a prefetch that took slots and decoded
+    // nothing into them; the poison is what makes the bytes the evidence.
+    for (int32_t x = 1; x < 4; ++x) {
+        const uint32_t sibling = macroOf(x, 0, 0);
+        if (!pager.arena().isResident(sibling)) continue;   // best effort, by design
+
+        const uint32_t page = pager.pageForSlot(pager.arena().slotOf(sibling));
+        expectVoxelsMatch(originals[size_t(x)], readPage(page),
+                          "a sibling unpacked by the sector fault-in");
+    }
+    expectVoxelsMatch(originals[0], readPage(back), "the chunk the fault-in was for");
+}
+
+// The two irreproducible populations in one arena, which is what a real session
+// looks like: a voxelized layer and a brush stroke on top of it, encoded through
+// the same encoder, filed in DIFFERENT TIERS under different keys, and only one
+// of them belonging in the save file.
+TEST_F(ForcedEvictionTest, ASculptedChunkGoesToTheSaveAndNotToTheSectorTier) {
     // ONE SEGMENT of L2 -- 64 blocks of the 4 KiB class. The filler below has to
     // genuinely overflow the store, or the test asserts that a stroke survived
     // pressure that never arrived.
-    bringUp(/*bankProcedural*/ true, /*slots*/ 3, /*l2Budget*/ 256u * 1024u);
+    bringUp(/*slots*/ 3, /*l2Budget*/ 256u * 1024u);
 
-    // Chunk 0: procedural, from the "CSG".
+    // Chunk 0: voxelized, from the "CSG" and then declared.
     uint32_t p0 = UINT32_MAX;
     ASSERT_EQ(fault(0, 0, 0, p0), ResidencyStatus::Regenerated);
+    markVoxelized(0, 0, 0);
 
     // Chunk 1: sculpted. Write density the scene cannot describe and say so.
     uint32_t p1 = UINT32_MAX;
@@ -828,24 +1008,32 @@ TEST_F(ForcedEvictionTest, ASculptedChunkInTheSameArenaIsStillDurable) {
 
     pumpEncodes();
 
+    // ⚠️ TWO ENCODES, NOT ONE, AND THAT IS THE POINT OF (SECTOR, CLASS) BATCHING.
+    // Both chunks are slots of sector 0, so a sector-only batch would have put a
+    // brush stroke and a voxelized layer in one container bound for one tier.
+    EXPECT_EQ(pager.stats().encodes, 2u) << "both chunks should have been encoded";
+
     BitstreamClass cls = BitstreamClass::Warm;
-    ASSERT_TRUE(l2.classOf(macroOf(0, 0, 0), cls));
-    EXPECT_EQ(cls, BitstreamClass::Warm);
+    ASSERT_TRUE(l2.classOf(makeSectorKey(0, 0), cls));
+    EXPECT_EQ(cls, BitstreamClass::Voxelized);
+    EXPECT_TRUE(sectorHolds(0, 0, 0));
+
+    // The stroke went to the chunk-keyed durable tier, which is the save.
     ASSERT_TRUE(l2.classOf(macroOf(1, 0, 0), cls));
     EXPECT_EQ(cls, BitstreamClass::Durable)
-        << "a brush stroke was filed as a forgettable cache entry";
+        << "a brush stroke was filed in the sector cache rather than the save";
+    EXPECT_FALSE(sectorHolds(1, 0, 0))
+        << "the stroke's chunk is still in the sector tier holding pre-stroke density";
 
-    EXPECT_EQ(pager.stats().warmBanked, 1u) << "exactly the procedural chunk is warm";
-    EXPECT_EQ(pager.stats().encodes, 2u)    << "both chunks should have been encoded";
-
-    // Warm pressure on the store must not reach the stroke. 300 strangers into a
-    // one-segment budget, then the stroke has to still decode byte for byte.
+    // Warm pressure on the store must not reach either of them. 300 strangers into
+    // a one-segment budget, then the stroke has to still decode byte for byte.
     for (uint32_t i = 500; i < 800; ++i) {
         const std::vector<uint8_t> filler = blobFor(i, 2700);
         l2.put(i, filler.data(), filler.size(), BitstreamClass::Warm);
     }
     ASSERT_GT(l2.stats().warmEvictions, 0u) << "the store was never actually under pressure";
     ASSERT_TRUE(l2.has(macroOf(1, 0, 0))) << "the sculpted chunk was evicted from L2";
+    ASSERT_TRUE(sectorHolds(0, 0, 0)) << "the voxelized sector was evicted from L2";
 
     // Push it out of L1 and bring it back. Poisoned, so a regeneration would be
     // visible rather than plausible -- and for an edited chunk a regeneration is
@@ -863,11 +1051,11 @@ TEST_F(ForcedEvictionTest, ASculptedChunkInTheSameArenaIsStillDurable) {
 }
 
 // Banking does not change what a SAVE contains, and that is the whole reason the
-// warm bytes were allowed to exist. flushAllDirty() is the save; a warm entry
+// warm bytes were allowed to exist. flushAllDirty() is the save; live CSG density
 // must be invisible to it, or the save file grows with how far the user flew --
 // which is precisely what §0.4.2's discard was protecting.
-TEST_F(ForcedEvictionTest, BankedWarmBytesNeverEnterTheSave) {
-    bringUp(/*bankProcedural*/ true);
+TEST_F(ForcedEvictionTest, LiveCsgDensityNeverEntersTheSave) {
+    bringUp();
 
     uint32_t p0 = UINT32_MAX;
     ASSERT_EQ(fault(0, 0, 0, p0), ResidencyStatus::Regenerated);
@@ -882,4 +1070,30 @@ TEST_F(ForcedEvictionTest, BankedWarmBytesNeverEnterTheSave) {
         << "flushAllDirty encoded procedural density -- those bytes would reach the disk";
     EXPECT_EQ(l2.stats().durableEntries, 0u)
         << "the save path filed reproducible density as durable";
+    EXPECT_EQ(l2.stats().entries, 0u);
+}
+
+// ...and the same call DOES have to flush a voxelized layer, for the opposite
+// reason: quitting with a voxelized sector still only in L1 loses it outright.
+// The two assertions look contradictory and are the same rule -- flushAllDirty
+// writes exactly what nothing can rebuild.
+TEST_F(ForcedEvictionTest, FlushAllDirtyBanksVoxelizedDensityInSectors) {
+    bringUp(/*slots*/ 8);
+
+    for (int32_t x = 0; x < 4; ++x) {
+        uint32_t page = UINT32_MAX;
+        ASSERT_NE(fault(x, 0, 0, page), ResidencyStatus::ArenaFull);
+        markVoxelized(x, 0, 0);
+    }
+
+    pager.flushAllDirty(stream);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+    EXPECT_EQ(pager.stats().encodes, 4u);
+    EXPECT_EQ(pager.stats().sectorEncodes, 1u) << "the save flushed one chunk at a time";
+    for (int32_t x = 0; x < 4; ++x) {
+        EXPECT_TRUE(sectorHolds(x, 0, 0)) << "chunk (" << x << ",0,0) was not banked";
+    }
+    EXPECT_EQ(pager.arena().stats().dirtySlots, 0u);
+    EXPECT_TRUE(sectors.validate());
 }

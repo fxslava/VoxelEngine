@@ -97,6 +97,33 @@ namespace editor {
 
         bool wantsExit() const { return exitRequested; }
 
+        // ══ THE VOXELIZE CONFIRMATION ═════════════════════════════════════════
+        //
+        // ⚠️ A MODAL, AND IT IS NOT A COURTESY. Voxelizing is the largest single
+        // memory commitment the user can ask for and it is IRREVERSIBLE by
+        // re-authoring -- density -> AST is not invertible. The estimate has to be
+        // in front of them before anything runs, which is what the old disabled
+        // "Freeze to Static Layer..." item said and never got to keep.
+
+        /// Opens the modal for @p layerUuid. The COST IS PASSED IN rather than
+        /// computed here: only EditorVoxelWorld can answer it, and having this
+        /// header reach for it would drag the whole compute layer into everything
+        /// that draws a panel.
+        void openVoxelizeConfirm(uint64_t layerUuid, uint64_t pages, uint64_t bytes) {
+            voxelizePrompt.layer = layerUuid;
+            voxelizePrompt.pages = pages;
+            voxelizePrompt.bytes = bytes;
+            voxelizePrompt.open  = layerUuid != 0;
+        }
+
+        /// The layer the user CONFIRMED, once, or 0. Cleared by the read, so the
+        /// caller cannot start the same migration twice by asking twice.
+        uint64_t consumeVoxelizeConfirmed() {
+            const uint64_t layer = voxelizeConfirmed;
+            voxelizeConfirmed = 0;
+            return layer;
+        }
+
         // --- keyboard ----------------------------------------------------------
         //
         // The table is polled at the end of render(), once the panels have been
@@ -203,6 +230,19 @@ namespace editor {
         // outlive a Play session, and it is cleared from the same place the
         // document is replaced.
         EditorUndo* undo = nullptr;
+
+        /// The pending "Voxelize Procedural Layer" confirmation, if any.
+        struct VoxelizePrompt {
+            uint64_t layer = 0;
+            uint64_t pages = 0;
+            uint64_t bytes = 0;
+            bool     open  = false;
+        };
+        VoxelizePrompt voxelizePrompt;
+        uint64_t voxelizeConfirmed = 0;
+
+        /// Draws the modal above. Called from render(), like every other panel.
+        void drawVoxelizeConfirm();
 
         AssetBrowser   assetBrowser;
         SceneHierarchy sceneHierarchy;

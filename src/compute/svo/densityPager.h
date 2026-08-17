@@ -97,6 +97,8 @@
 #include "compute/svo/bitstreamStore.h"
 #include "compute/svo/densityArena.h"
 #include "compute/svo/rockContracts.h"   // RockChunkParams, for the mip pass
+#include "compute/svo/sectorBitstreamStore.h"
+#include "compute/svo/sectorCodec.h"
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
@@ -160,23 +162,36 @@ namespace compute::svo {
         /// user flew a long way and sculpted a little.
         uint64_t discards = 0;
 
-        /**
-         * @brief Encodes filed as BitstreamClass::Warm -- procedural chunks
-         *        banked into the L2 cache rather than left to be re-evaluated.
-         *
-         * Zero unless DensityArenaConfig::bankProceduralBitstreams is set. A
-         * subset of `encodes`, so `encodes - warmBanked` is what the save file
-         * would contain.
-         *
-         * ⚠️ THE FIGURE THAT SAYS WHETHER THE CACHE IS WORTH ITS THROUGHPUT IS
-         * NOT THIS ONE. This counts what the cache COST -- one encode each, on
-         * the pipeline's most expensive stage. What it BOUGHT is the movement in
-         * `decodes` against `regenerations`: a warm cache that is working turns
-         * fault-ins of already-baked chunks from the second into the first, and a
-         * warmBanked that climbs while `regenerations` does not fall is a cache
-         * paying for entries nothing ever asks for again.
-         */
-        uint64_t warmBanked = 0;
+        // `warmBanked` was here, and it counted procedural chunks banked into the
+        // warm cache. Removed rather than left reading zero forever: the hybrid
+        // rule stopped banking procedural density (§0.12.10 measured it returning
+        // 0.09%), so there is no longer anything for it to count, and a metric
+        // that is structurally zero is worse than an absent one -- somebody reads
+        // it as evidence the path is idle rather than gone.
+
+        // ══ THE SECTOR PATH -- WHAT THE BATCH ACTUALLY BOUGHT ═════════════════
+
+        /// Sector encodes started, and the chunks they carried. `sectorChunks /
+        /// sectorEncodes` IS THE FIX, AS A NUMBER: 1.0 is shift 21's per-chunk
+        /// banking, which §0.12.10 measured losing to eviction by two orders of
+        /// magnitude, and anything approaching 64 is the batch working.
+        uint64_t sectorEncodes = 0;
+        uint64_t sectorChunks  = 0;
+
+        /// Fault-ins served by decoding a 4x4x4 sector out of L2, and the chunks
+        /// those decodes produced. `sectorPrefetched / sectorFaultIns` is the
+        /// asymmetric fault-in's leverage: one PageID request paying for up to 64
+        /// chunks of unpacked neighbourhood, which is what makes a camera
+        /// rotating in place cost nothing.
+        uint64_t sectorFaultIns   = 0;
+        uint64_t sectorPrefetched = 0;
+
+        /// Sector fault-ins the arena could not give a full sector's slots to, so
+        /// only part of the sector was unpacked. Not an error -- the prefetch is
+        /// best effort and the chunk that was ASKED for is always included -- but
+        /// a figure that stays near sectorFaultIns means the arena is too small
+        /// for the design to pay.
+        uint64_t sectorPartials = 0;
 
         /// Acquires that only succeeded because a dirty slot was encoded
         /// synchronously first. Each one is a stall on the edit path, and a
@@ -407,7 +422,8 @@ namespace compute::svo {
 
         /// True while an encode is mid-flight. At most one ever is: VoxelEncoder
         /// has a single bitstream buffer and a single scratch set (design.md R4).
-        bool encodeInFlight() const { return m_encode.stage != EncodeStage::Idle; }
+        /// It now carries up to 64 chunks rather than one -- see sectorCodec.h.
+        bool encodeInFlight() const { return !m_encoding.empty(); }
 
         /// Encodes every dirty resident chunk, ignoring the debounce. For a save
         /// or a teardown -- with the bitstream as the save format, quitting
@@ -461,6 +477,59 @@ namespace compute::svo {
          */
         void setStore(IBitstreamStore* store) { m_store = store ? store : &m_ownedStore; }
 
+        /**
+         * @brief Attaches L2's sector tier, and with it the whole voxelized half
+         *        of the hybrid.
+         *
+         * Null -- the default -- is the purely procedural engine: nothing is ever
+         * banked in sectors, every fault-in is a decode of a sculpted chunk or a
+         * CSG re-evaluation, and this class behaves as it did before shift 22.
+         *
+         * ⚠️ BOTH ARGUMENTS OR NEITHER. The store maps a page index to a sector
+         * and the space is how; a store with no space cannot answer `hasPage()`
+         * and would report every voxelized chunk as absent, which is a world of
+         * holes rather than a degraded cache.
+         */
+        void setSectorStore(SectorBitstreamStore* store, const CascadeSectorSpace* space) {
+            m_sectorStore = (store && space) ? store : nullptr;
+            m_sectorSpace = (store && space) ? space : nullptr;
+        }
+
+        SectorBitstreamStore* sectorStore() const { return m_sectorStore; }
+
+        /**
+         * @brief Encodes one sector of ANY cascade and files it, blocking until
+         *        the bytes land.
+         *
+         * ══ WHY THIS IS PUBLIC, AND WHY IT BLOCKS ══════════════════════════════
+         *
+         * The background path (update()) banks the FINE cascade, one sector a tick,
+         * without ever stalling -- that is what the two-hop readback is for. The
+         * coarse cascades have no background path at all, because they have no edit
+         * path: a coarse page is only ever written by the voxelize pass, once, and
+         * `coarsePager.h`'s "no codec, no bitstream, no debounce" stays true of
+         * every other route into it.
+         *
+         * So rather than give `CoarsePager` a second three-state encode machine to
+         * drive a producer that runs once, the voxelize job hands its coarse
+         * sectors here. This class owns the encoder -- design.md R4 makes it
+         * single-flight anyway -- so the ownership is unchanged and there is one
+         * driver, which is the property that stops two callers polling each other's
+         * completions.
+         *
+         * It blocks for one sector's encode (~a millisecond), and the job calls it
+         * at most once a tick, which is why the pass is incremental rather than a
+         * loop that owns the frame.
+         *
+         * @return false when the encoder refused, the encode was lossy, or the
+         *         store rejected the container. Nothing is stored in any of those.
+         */
+        bool encodeSectorNow(const SectorEncodeRequest& request, CUstream stream);
+
+        /// The batched encoder, so a caller driving encodeSectorNow() can report
+        /// what it cost. Never null once initialised.
+        const SectorEncoder& sectorEncoder() const { return m_encoder; }
+
         /// The page a given arena slot permanently owns.
         uint32_t pageForSlot(uint32_t slot) const {
             return slot < m_slotPages.size() ? m_slotPages[slot] : UINT32_MAX;
@@ -490,46 +559,90 @@ namespace compute::svo {
         }
         void macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int32_t& cz) const;
 
-        /**
-         * @brief Where the single in-flight encode has got to.
-         *
-         * The payload's SIZE is itself a device-side result, so the readback
-         * cannot be one hop: the header has to land before anybody knows how
-         * many bytes to ask for. Hence three states rather than two.
-         *
-         *   Idle    -> ReadingHeader : kernels + header/counter copies issued
-         *   ReadingHeader -> ReadingPayload : size known, payload copy issued
-         *   ReadingPayload -> Idle   : bytes in the store, arena told
-         *
-         * Each arrow is taken only when a cuEventQuery on the previous hop
-         * reports success, so an encode costs two extra ticks of latency and
-         * zero microseconds of CPU stall. Encodes are background work; latency
-         * is free here and a stall is not.
-         */
-        enum class EncodeStage : uint8_t { Idle = 0, ReadingHeader, ReadingPayload };
+        // ====================================================================
+        // ⚠️ THE DEGRADED MAPPING, AND WHY IT IS NOT AN `if (!space) return`
+        //
+        // A pager with no sector space is a legitimate configuration: it is the
+        // engine before setSectorStore(), and it is every fixture that only cares
+        // about the sculpt path. Such a pager still has to ENCODE -- a brush
+        // stroke's bytes are the save format -- so refusing to collect candidates
+        // without a space would silently stop the save working, which is the
+        // shape of bug that took a shift to find in §0.12.3.
+        //
+        // So the mapping degrades instead: every chunk becomes its own sector at
+        // slot 0, batches come out one chunk long, and the behaviour is exactly
+        // the per-chunk encoding that shipped before this shift.
+        // ====================================================================
 
-        struct EncodeInFlight {
-            EncodeStage stage = EncodeStage::Idle;
+        /// The sector key a chunk's encode is filed under.
+        uint32_t sectorKeyOfChunk(uint32_t macroIdx) const {
+            return m_sectorSpace ? m_sectorSpace->keyFor(0, macroIdx)
+                                 : makeSectorKey(0, macroIdx & (kMaxSectorsPerCascade - 1u));
+        }
+
+        /// Which slot of that sector it occupies. Zero in the degraded mapping,
+        /// which is consistent with it: a sector of one chunk has one slot.
+        uint32_t slotOfChunk(uint32_t macroIdx) const {
+            return m_sectorSpace ? m_sectorSpace->slotFor(0, macroIdx) : 0u;
+        }
+
+        /**
+         * @brief The chunks of the sector encode in flight, and what each of them
+         *        was when the encode read it.
+         *
+         * ⚠️ THE GENERATIONS ARE PER CHUNK AND THAT IS THE WHOLE POINT. The arena
+         * cleans a chunk AS OF the generation the encode captured, so an edit that
+         * lands mid-flight leaves that chunk dirty while its 63 siblings go clean
+         * -- which is exactly the case a per-batch flag gets wrong, and it is the
+         * case that loses a brush stroke. One generation for the batch would clean
+         * all 64 against the newest of them.
+         */
+        struct EncodedChunk {
             uint32_t macroIdx = UINT32_MAX;
             uint64_t generation = 0;
-            uint32_t payloadBytes = 0;
-            CUevent  event = nullptr;
-            CUstream stream = nullptr;
         };
 
-        /// Starts an encode if none is in flight. Returns false if the chunk is
-        /// not encodable right now.
-        bool beginEncodeAsync(uint32_t macroIdx, CUstream stream);
+        /// Starts a SECTOR encode over @p macroIdx if none is in flight. Returns
+        /// false when nothing in that batch is encodable right now.
+        bool beginEncodeAsync(const std::vector<uint32_t>& batch, uint32_t sectorKey,
+                              WriteSource cls, CUstream stream);
 
         /// Advances the in-flight encode by at most one hop. Non-blocking.
         void pollEncode();
 
+        /// Drives whatever is in flight to completion, BLOCKING. The one place
+        /// the synchronous paths share -- getting the finish/store/endEncode
+        /// order wrong in one of them strands slots in SlotState::Encoding,
+        /// which is not evictable, so the arena silently shrinks.
+        void drainEncode(CUstream stream);
+
         /// Ends the in-flight encode, telling the arena whether it worked. On
-        /// failure the chunk stays dirty and therefore stays un-evictable.
+        /// failure the chunks stay dirty and therefore stay un-evictable.
         void finishEncode(bool ok);
 
-        /// Decodes @p macroIdx's stored bitstream into @p pageIndex.
+        /// Files a finished container in whichever tier its class names.
+        void storeEncoded(const uint8_t* bytes, uint32_t byteCount);
+
+        /// Decodes @p macroIdx's stored single-chunk bitstream into @p pageIndex.
+        /// The SCULPT path -- see makeResident() for the order it sits in.
         bool decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
+
+        /**
+         * @brief THE ASYMMETRIC FAULT-IN. Unpacks @p macroIdx's whole 4x4x4 sector
+         *        out of L2 into the arena, in one decode.
+         *
+         * Called only when the sector store holds the chunk. The requested chunk's
+         * slot is already taken by the caller; this acquires slots for as many of
+         * its 63 siblings as the arena will part with, publishes their page-table
+         * entries, and issues ONE decode for the lot.
+         *
+         * @param slot,pageIndex the requested chunk's, already acquired.
+         * @return false when even the requested chunk could not be decoded, in
+         *         which case nothing was issued and the caller falls through to the
+         *         regenerator exactly as before.
+         */
+        bool faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t pageIndex,
+                           CUstream stream);
 
         /// Optional. See setRegenerator() -- and note that its presence is also
         /// what permits discarding, which is why nothing else reads it directly.
@@ -540,17 +653,28 @@ namespace compute::svo {
         /// stale. See its definition for why this stopped being the caller's job.
         void regenerateMips(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
 
+        /// The same pass over a whole sector, in two launches rather than 2*count.
+        void regenerateMipsBatch(const uint32_t* pageIndices, uint32_t count, CUstream stream);
+
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
 
-        VoxelEncoder m_encoder;
-        VoxelDecoder m_decoder;
+        /// The batched codec. OWNED -- see encodeSectorNow() on why one driver
+        /// rather than one per cascade, and sectorCodec.h on why the decoder is
+        /// per-caller while the encoder is single-flight for the whole engine.
+        SectorEncoder m_encoder;
+        SectorDecoder m_decoder;
 
         DensityArena m_arena;
         DensityPagerStats m_stats;
 
         IBitstreamStore* m_store = nullptr;
         HostBitstreamStore m_ownedStore;
+
+        /// L2's sector tier, and the addressing it is keyed by. Null until
+        /// setSectorStore(), which is the purely procedural engine.
+        SectorBitstreamStore* m_sectorStore = nullptr;
+        const CascadeSectorSpace* m_sectorSpace = nullptr;
 
         /// Slot -> the page it owns for life. Also the decoder's page-index
         /// argument, staged on the device.
@@ -575,20 +699,31 @@ namespace compute::svo {
         // and that is the one event acquire() reports.
         // ====================================================================
         std::vector<uint8_t> m_slotOwesAnnounce;
-        CUdeviceptr m_dPageIndex = 0;   ///< one uint32, reused per decode
-        CUdeviceptr m_dMipChunk  = 0;   ///< one RockChunkParams, reused per mip pass
-        CUdeviceptr m_dBitstream = 0;   ///< device copy of the container to decode
-        size_t      m_bitstreamCapacity = 0;
 
-        EncodeInFlight m_encode;
+        /// kPagesPerSector RockChunkParams, reused per mip pass, with a host
+        /// staging vector so a fault-in does not allocate.
+        CUdeviceptr m_dMipChunk = 0;
+        std::vector<RockChunkParams> m_mipParams;
 
-        /// PINNED. A device-to-host copy into pageable memory is staged through
-        /// a driver bounce buffer and is not truly asynchronous, which would
-        /// quietly put back the stall the two-hop readback exists to remove.
-        VoxelBitstreamHeader* m_pinnedHeader = nullptr;
-        uint32_t* m_pinnedCounters = nullptr;   ///< [0]=seed [1]=payload [2]=volume
-        uint8_t*  m_pinnedPayload  = nullptr;
-        size_t    m_pinnedPayloadCapacity = 0;
+        /// The chunks of the encode in flight. Empty when none is.
+        std::vector<EncodedChunk> m_encoding;
+
+        /// Which sector those chunks belong to, and which tier their bytes go to.
+        uint32_t m_encodingSectorKey = kInvalidSector;
+        BitstreamClass m_encodingClass = BitstreamClass::Voxelized;
+
+        /// Scratch for a sector fault-in, members so a fault-in does not allocate:
+        /// the slots being filled, their pages in container order, and the
+        /// sub-container when only part of a sector could be taken.
+        std::vector<uint32_t> m_faultSlots;
+        std::vector<uint32_t> m_faultPages;
+        std::vector<uint32_t> m_faultMacros;
+        std::vector<uint8_t>  m_faultContainer;
+
+        // The pinned staging buffers moved into SectorEncoder with the two-hop
+        // readback they belong to -- see sectorCodec.h. They were never the
+        // pager's to own; they were the encoder's, held here because there was
+        // only one encoder and it was here.
 
         std::vector<uint32_t> m_encodeCandidates;
 

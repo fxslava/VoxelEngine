@@ -17,6 +17,7 @@ namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuil
                                class DensityPager; class IBitstreamStore;
                                class BitstreamArena; class TieredBitstreamStore;
                                class CoarsePager;
+                               class SectorBitstreamStore; class CascadeSectorSpace;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
 namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent;
@@ -100,6 +101,19 @@ namespace compute {
         /// is a HostBitstreamStore, which keeps everything, so a sculpted chunk
         /// between two grid changes is held rather than forgotten.
         svo::IBitstreamStore*                       m_pagerOwnedStore = nullptr;
+
+        // ══ L2's SECTOR SCHEMA, OVER THE SAME POOL ═══════════════════════════
+        //
+        // Held by unique_ptr rather than by value so this header keeps its
+        // forward declarations -- every other svo type here is forward-declared
+        // and including sectorSpace.h would drag svoManager.h into everything
+        // that includes the engine.
+        //
+        // ⚠️ THE ADDRESS IS HANDED TO BOTH PAGERS AND MUST OUTLIVE THEM. A
+        // unique_ptr's pointee does not move when the unique_ptr does, which a
+        // by-value member would not have guaranteed against a future reseat.
+        std::unique_ptr<svo::CascadeSectorSpace>    m_sectorSpace;
+        std::unique_ptr<svo::SectorBitstreamStore>  m_sectorStore;
 
         /// Null unless the coarse cascades were asked for. The uniform-page
         /// migration's residency half: LOD1 and LOD2 pages, keyed by GROUP,
@@ -298,6 +312,12 @@ namespace compute {
         svo::VoxelStreamer*         getStreamer()      const { return m_streamer.get(); }
         svo::DensityPager*          getDensityPager()  const { return m_densityPager.get(); }
         svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }
+
+        /// L2's sector tier and its addressing. Both null unless paging is on and
+        /// the grid was one the sector space accepted -- which is the purely
+        /// procedural engine, where nothing can be voxelized.
+        svo::SectorBitstreamStore*  getSectorStore()   const { return m_sectorStore.get(); }
+        const svo::CascadeSectorSpace* getSectorSpace() const { return m_sectorSpace.get(); }
 
         /// The L2 warm cache, or null when density paging is off. For the metrics
         /// heartbeat -- the compression ratio and the budget's occupancy are the

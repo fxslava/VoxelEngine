@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <set>
 #include <thread>
@@ -2347,5 +2348,226 @@ TEST_F(VoxelBakePagedTest, ASharedNeighbourIsPinnedExactlyOncePerJob) {
     // And the job still gives every one of them back.
     ASSERT_GT(pumpUntilIdle(), 0u);
     EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u);
+}
+
+// ===========================================================================
+// THE PIPELINE DISCONNECT: DENSITY WITH NO AST BEHIND IT
+//
+// Every test above this point reaches the bake through invalidateAll() or
+// invalidateChunk() -- the test IS the thing that decides a chunk should be
+// meshed. That proved the bake is already AST-free (this fixture has no CSG
+// tree, no evaluator and no regenerator: its density comes out of bitstreams
+// and nothing else), and it left the question that actually broke untested:
+//
+//     WHO TELLS THE BAKE, when nothing in the scene describes the chunk?
+//
+// In the shipping engine that is one chain, and after "Voxelize Procedural
+// Layer" destroyed the primitives every link in it read "no AST" as "no world":
+//
+//     VoxelStreamer::rebuildDesiredSet
+//       -> chunksCoveredByPlacements   filtered to CSG coverage. EMPTY.
+//     DensityPager::makeResident
+//       -> setPageIndexForChunk        a decode over COMPRESSED announced nothing
+//     VoxelRenderManager::primeCacheFromNewDensity
+//       -> invalidateChunk             never reached
+//
+// The symptom was a density cache reading 4,313 slots resident against a
+// geometry cache reading 0 blocks and 0 bytes.
+//
+// These two cover the second link, which is the one that lives here. The first
+// is VoxelStreamerTest::AChunkWithDensityAndNoCsgIsStillDesired in
+// test_editor_rock_world.cpp, and the third is the filtering below, which is
+// deliberately a copy of the render manager's rather than a call into it --
+// see primeFromAnnouncements().
+// ===========================================================================
+
+class VoxelizedGeometryTest : public VoxelBakePagedTest {
+protected:
+    /// VoxelRenderManager::primeCacheFromNewDensity(), reproduced.
+    ///
+    /// A COPY AND NOT A CALL, because VoxelRenderManager needs a graphics device,
+    /// a bindless registry and a render-target manager to exist at all -- and
+    /// what is under test is the ANNOUNCEMENT, not the render manager. What this
+    /// must not do is skip the four filters: they are the reason announcing more
+    /// liberally is cheap, so a test that dropped them would prove the
+    /// announcement arrives and quietly stop proving it is affordable.
+    ///
+    /// @return the macro indices it queued for baking.
+    std::vector<uint32_t> primeFromAnnouncements() {
+        std::vector<uint32_t> announced;
+        svo.drainChunksWithNewDensity(announced);
+
+        std::vector<uint32_t> queued;
+        for (const uint32_t macroIdx : announced) {
+            if (pipeline.isChunkQueued(macroIdx))   continue;
+            if (pipeline.isChunkInFlight(macroIdx)) continue;
+
+            const auto existing = cache.records().find(macroIdx);
+            if (existing != cache.records().end() &&
+                (existing->second.state == compute::render::ChunkMeshState::Resident ||
+                 existing->second.state == compute::render::ChunkMeshState::Baking)) {
+                continue;
+            }
+            if (cache.isKnownEmptyAt(macroIdx, pipeline.generationOf(macroIdx))) continue;
+
+            pipeline.invalidateChunk((int32_t)(macroIdx % kGrid),
+                                     (int32_t)(macroIdx / (kGrid * kGrid)),
+                                     (int32_t)((macroIdx / kGrid) % kGrid));
+            queued.push_back(macroIdx);
+        }
+        return queued;
+    }
+
+    /// A chunk the setup's arena pressure has already evicted, and that the
+    /// sphere actually passes through -- an air chunk would bake to nothing and
+    /// the geometry assertion would be vacuous.
+    ///
+    /// Returns UINT32_MAX if there is no such chunk, which every caller asserts
+    /// on rather than skipping: it would mean the fixture stopped paging.
+    uint32_t findCompressedSurfaceChunk() const {
+        for (uint32_t cy = 0; cy < kGrid; ++cy)
+            for (uint32_t cz = 0; cz < kGrid; ++cz)
+                for (uint32_t cx = 0; cx < kGrid; ++cx) {
+                    if (pageTableEntry(cx, cy, cz) != compute::svo::SVO_PAGE_COMPRESSED) continue;
+
+                    // The sphere is centred on the world and has radius 40 in
+                    // voxels; a chunk whose centre is within a chunk diagonal of
+                    // the surface has cells that straddle the isosurface.
+                    const float centre = kGrid * kDim * 0.5f;
+                    const float dx = (cx + 0.5f) * kDim - centre;
+                    const float dy = (cy + 0.5f) * kDim - centre;
+                    const float dz = (cz + 0.5f) * kDim - centre;
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+                    if (std::abs(dist - 40.0f) < (float)kDim * 0.5f) {
+                        return cy * kGrid * kGrid + cz * kGrid + cx;
+                    }
+                }
+        return UINT32_MAX;
+    }
+
+    static bool hasGeometry(const compute::render::ChunkMeshRecord* record) {
+        if (!record) return false;
+        for (const auto& block : record->lod) {
+            if (block.valid() && block.vertexCount > 0) return true;
+        }
+        return false;
+    }
+};
+
+// ===========================================================================
+// THE DELIVERABLE
+//
+// A chunk with NO AST behind it -- no CSG tree, no evaluator, no regenerator,
+// nothing in this fixture that could describe it except the bytes it was
+// compressed into -- is faulted in, announces itself, and ends up holding a
+// block in the geometry cache. Nothing in this test calls invalidateChunk() on
+// the chunk by name; the announcement is the only thing that puts it there.
+//
+// ⚠️ THE FIRST ASSERTION IS THE ONE THAT USED TO FAIL, and it fails silently in
+// the engine: a chunk arriving over SVO_PAGE_COMPRESSED is "coming home"
+// (§0.9.4), which suppressed the announcement on the correct-in-1-of-2-cases
+// reasoning that its cached geometry is still valid. It is not valid when there
+// never was any, or when the budget governor dropped it -- and a voxelized
+// chunk's only route back into a slot is precisely this decode.
+// ===========================================================================
+TEST_F(VoxelizedGeometryTest, AChunkFaultedInFromItsBitstreamAsksToBeMeshed) {
+    // The setup's own announcements, cleared. Everything after this line is
+    // caused by the fault-in.
+    std::vector<uint32_t> ignored;
+    svo.drainChunksWithNewDensity(ignored);
+
+    const uint32_t macroIdx = findCompressedSurfaceChunk();
+    ASSERT_NE(macroIdx, UINT32_MAX)
+        << "no compressed chunk with surface in it -- the fixture is not paging, so "
+           "this test would prove nothing";
+
+    const int32_t cx = (int32_t)(macroIdx % kGrid);
+    const int32_t cy = (int32_t)(macroIdx / (kGrid * kGrid));
+    const int32_t cz = (int32_t)((macroIdx / kGrid) % kGrid);
+
+    ASSERT_EQ(cache.find(macroIdx), nullptr)
+        << "the chunk already has cached geometry, so the announcement would be "
+           "filtered and this test would pass without meaning anything";
+
+    // ── The fault-in, as the streamer's desired set makes it ────────────────
+    uint32_t pageIndex = UINT32_MAX;
+    const compute::svo::ResidencyStatus st = pager.makeResident(
+        cx, cy, cz, pageIndex, cuda->getMainStream(),
+        compute::svo::DensityPager::ResidencyMode::Forced,
+        compute::svo::DensityPager::ResidencyPurpose::Requested);
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    ASSERT_EQ(st, compute::svo::ResidencyStatus::Decoded)
+        << "the chunk did not come back by a decode (" << compute::svo::toString(st)
+        << "), so this is not the path under test";
+
+    // ── ...announces itself ─────────────────────────────────────────────────
+    const std::vector<uint32_t> queued = primeFromAnnouncements();
+    ASSERT_NE(std::find(queued.begin(), queued.end(), macroIdx), queued.end())
+        << "chunk " << macroIdx << " came back from L2 with real density and was never "
+           "announced as meshable. Its density is resident, its geometry is absent, and "
+           "nothing in the engine has a reason to ask again -- which is the disconnect: a "
+           "full density cache against an empty geometry cache";
+
+    // ── ...and ends up with geometry ────────────────────────────────────────
+    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained";
+
+    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    ASSERT_NE(record, nullptr) << "no record was published for the announced chunk";
+    EXPECT_TRUE(hasGeometry(record))
+        << "the chunk was baked and produced no blocks at all";
+    EXPECT_GT(cache.residentVertices(), 0u)
+        << "the geometry cache still reports 0 vertices -- the Visual QA symptom exactly";
+}
+
+// The other direction, and without it the test above would pass against a build
+// that announced EVERY fault-in unconditionally -- which is §0.10.1's spreading
+// wavefront, the bug that took one shift to find and another to fix.
+//
+// A chunk taken purely so a neighbour's mesh can read across its boundary is not
+// a chunk anybody asked to see. It must take its slot and announce NOTHING; the
+// debt is left on the slot so that a later Requested acquire announces it late
+// rather than never, which is the half asserted below it.
+TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
+    std::vector<uint32_t> ignored;
+    svo.drainChunksWithNewDensity(ignored);
+
+    const uint32_t macroIdx = findCompressedSurfaceChunk();
+    ASSERT_NE(macroIdx, UINT32_MAX);
+
+    const int32_t cx = (int32_t)(macroIdx % kGrid);
+    const int32_t cy = (int32_t)(macroIdx / (kGrid * kGrid));
+    const int32_t cz = (int32_t)((macroIdx / kGrid) % kGrid);
+
+    uint32_t pageIndex = UINT32_MAX;
+    const compute::svo::ResidencyStatus st = pager.makeResident(
+        cx, cy, cz, pageIndex, cuda->getMainStream(),
+        compute::svo::DensityPager::ResidencyMode::Forced,
+        compute::svo::DensityPager::ResidencyPurpose::BoundarySample);
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+    ASSERT_EQ(st, compute::svo::ResidencyStatus::Decoded);
+
+    std::vector<uint32_t> announced;
+    svo.drainChunksWithNewDensity(announced);
+    EXPECT_EQ(std::find(announced.begin(), announced.end(), macroIdx), announced.end())
+        << "a boundary-sample fault-in announced its chunk. Every announcement expands "
+           "into an eight-neighbour halo at every cascade, so this is the bake queue "
+           "re-seeding itself out of its own progress";
+
+    // ...AND THE DEBT IS THERE. Suppressing the announcement without carrying the
+    // debt is how this becomes holes in the world: the chunk is AlreadyResident
+    // when its real owner asks, AlreadyResident writes no page-table entry, and
+    // the announcement would then never happen at all.
+    const compute::svo::ResidencyStatus again = pager.makeResident(
+        cx, cy, cz, pageIndex, cuda->getMainStream(),
+        compute::svo::DensityPager::ResidencyMode::Forced,
+        compute::svo::DensityPager::ResidencyPurpose::Requested);
+    ASSERT_EQ(again, compute::svo::ResidencyStatus::AlreadyResident);
+
+    svo.drainChunksWithNewDensity(announced);
+    EXPECT_NE(std::find(announced.begin(), announced.end(), macroIdx), announced.end())
+        << "the deferred announcement was never paid, so this chunk holds density for "
+           "the rest of the session and never grows a mesh";
 }
 

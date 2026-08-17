@@ -368,13 +368,37 @@ namespace compute::svo {
                              uint32_t pageIndex, CUstream stream);
 
         /**
-         * @brief The subset of @p candidates that at least one placement reaches
-         *        into.
+         * @brief The subset of @p candidates that something would write to --
+         *        or that something already HAS.
          *
          * Lets the streamer skip materialising a page for a chunk nothing would
          * write to. In a world built from modifiers most of space is empty, so
          * this is the difference between a page pool sized by the streaming
          * radius and one sized by the scene.
+         *
+         * ══ THE THIRD SOURCE, AND IT IS WHAT MAKES A VOXELIZED LAYER VISIBLE ══
+         *
+         * The first two sources -- the CSG tree's coverage and the legacy
+         * placement registry -- both answer "what does the SCENE describe here".
+         * That was the whole answer while the scene was the only source of
+         * density, and it stopped being the whole answer the moment "Voxelize
+         * Procedural Layer" shipped: that pass migrates a layer onto the codec's
+         * rails and then DESTROYS its primitives, so the chunks holding it are
+         * described by no node and no placement and were filtered out here.
+         *
+         * The consequence was not subtle and was not a rendering artefact. The
+         * desired set went empty, so the streamer asked for nothing, so nothing
+         * faulted in from L2, so nothing was announced as meshable, so the
+         * geometry cache emptied -- with the density sitting in the arena the
+         * whole time. "No AST" was being read as "no world".
+         *
+         * So the page table is asked as well, and it is the authority the other
+         * two are not: `svoPageIsResident` means the density is in a slot right
+         * now, SOLID means it is uniform rock, and COMPRESSED means real density
+         * exists and is not resident -- which is exactly the state a voxelized
+         * chunk sits in between evictions. EMPTY, and only EMPTY, still means
+         * "there was never anything here", which is the answer this filter
+         * exists to act on.
          */
         std::vector<ChunkRef> chunksCoveredByPlacements(const std::vector<ChunkRef>& candidates) const;
 

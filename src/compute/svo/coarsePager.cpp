@@ -228,15 +228,34 @@ namespace compute::svo {
             }
 
             m_svo->clearCoarsePage(lod, page, stream);
-            fillGroup(lod, groupIndex, page, stream);
-            m_slotFillGen[lod][slot] = m_fillGeneration;
-            ++m_stats.refills[lod];
 
-            // ⚠️ A DECODED PAGE NEVER REACHES HERE, and that is what
-            // kVoxelizedFillGen is for: its generation is one the counter cannot
-            // reach, so the compare above always says "still true". Re-filling one
-            // would evaluate CSG primitives the voxelize pass destroyed, which is
-            // not a stale page -- it is air where the terrain used to be.
+            // ⚠️ L2 FIRST HERE TOO, AND THE SYMMETRY WITH THE ACQUIRE BRANCH IS
+            // THE POINT. kVoxelizedFillGen keeps a page that was DECODED from
+            // ever being re-filled -- its generation is one the counter cannot
+            // reach, so the compare above always says "still true" -- and that
+            // covers the page L2 served on the way in. It does not cover the
+            // page the CSG filled BEFORE the layer was voxelized.
+            //
+            // That page carries an ordinary fill generation, and destroying the
+            // primitives is itself what makes it stale: setCsgTree() sees the
+            // tree version move and calls invalidateFills(). So the first time
+            // anybody revisits such a group it lands exactly here, gets cleared,
+            // and is re-filled by a fillGroup() that returns false because there
+            // is no AST left -- leaving the page ZEROED. The far field of a
+            // voxelized layer turned to air one group at a time, with the bytes
+            // sitting in L2 the whole while and nothing asking for them.
+            //
+            // Asking L2 first makes the refill answer the same question the
+            // acquire does: is this group's density in the cache, or is it the
+            // CSG's to produce? Only the second half needs the tree.
+            if (decodeGroup(lod, groupIndex, page, stream)) {
+                m_slotFillGen[lod][slot] = kVoxelizedFillGen;
+                ++m_stats.decodes[lod];
+            } else {
+                fillGroup(lod, groupIndex, page, stream);
+                m_slotFillGen[lod][slot] = m_fillGeneration;
+            }
+            ++m_stats.refills[lod];
 
             // No table write and no flush: the entry already points at this
             // page and nothing about WHERE the group lives has changed. Writing

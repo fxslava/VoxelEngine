@@ -368,23 +368,63 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     // ══ RESIDENCY IS NOT BAKEABILITY ═════════════════════════════════════════
     //
     // Read the OLD state before the table is overwritten. A chunk arriving over
-    // COMPRESSED is coming home -- §0.9.4 -- and owes nothing to anybody
-    // whatever the purpose was; only a chunk that genuinely gained density can
-    // owe an announcement, so only that one is worth remembering.
+    // COMPRESSED is coming home -- §0.9.4 -- and a chunk arriving over anything
+    // else has genuinely gained density.
     //
     // The flag is re-decided here and nowhere else, which is correct because
     // this branch is exactly "the slot's occupant changed": AcquireStatus::
     // Acquired is the one status that means a new chunk moved in.
     const uint32_t* table = m_svo->getHostPageTable();
     const bool gainedDensity = !table || table[macroIdx] != SVO_PAGE_COMPRESSED;
-    const bool announceNow   = gainedDensity && purpose == ResidencyPurpose::Requested;
 
-    m_slotOwesAnnounce[slot] = (gainedDensity && !announceNow) ? 1u : 0u;
+    // ══ ...AND A DECODE IS BAKEABILITY TOO, WHICH COMING-HOME ALONE MISSED ═══
+    //
+    // §0.9.4's rule was "coming home owes nobody an announcement", and its
+    // justification is a claim about the GEOMETRY CACHE rather than about the
+    // density: a chunk returning to a slot has the density it left with, so its
+    // cached mesh is still correct and re-announcing it would throw away a bake
+    // that is already published.
+    //
+    // The claim holds only while the mesh is still cached, and two things drop
+    // one -- VoxelMeshCache::enforceBudget() evicting a record under VRAM
+    // pressure, and a pool rebuild. After either, the chunk is COMPRESSED, comes
+    // back by a decode, and is never announced by anybody: density resident,
+    // geometry gone, and nothing in the engine with a reason to ask again. In a
+    // voxelized world that is the whole layer, because a voxelized chunk's ONLY
+    // route back is the decode.
+    //
+    // So a decode announces as well. It is not a weakening of §0.10.1 -- that is
+    // about which PURPOSE may announce, and this is still Requested-only -- and
+    // it costs nothing when the mesh is intact, because
+    // VoxelRenderManager::primeCacheFromNewDensity() drops an announcement for a
+    // chunk whose record is Resident or Baking before it reaches invalidateChunk()
+    // and its halo. The announcement is a question; the render manager owns the
+    // answer, and it is the only thing that can see the geometry.
+    //
+    // A REGENERATED chunk deliberately does not qualify. It is the live CSG
+    // population, it comes home over COMPRESSED constantly as the far field
+    // churns, and re-announcing it is exactly the treadmill §0.9.4 measured.
+    const bool wantsMesh   = gainedDensity || decoded;
+    const bool announceNow = wantsMesh && purpose == ResidencyPurpose::Requested;
+
+    m_slotOwesAnnounce[slot] = (wantsMesh && !announceNow) ? 1u : 0u;
     if (m_slotOwesAnnounce[slot]) ++m_stats.boundarySampleFaults;
 
     // Publish the page AFTER the fill is queued, on the same stream, so anything
     // ordered behind this sees a table and a page that agree.
     m_svo->setPageIndexForChunk(cx, cy, cz, outPageIndex, announceNow);
+
+    // ⚠️ AND THE DECODE'S ANNOUNCEMENT HAS TO BE MADE SEPARATELY, because
+    // setPageIndexForChunk() drops it: it ANDs announceNewDensity with its own
+    // "previous != COMPRESSED" test, and the coming-home case is exactly
+    // previous == COMPRESSED. That test is right where it is -- it is what stops
+    // the far field's regeneration churn announcing itself -- so this asks
+    // through the door built for the question instead of widening it.
+    if (announceNow && !gainedDensity) {
+        m_svo->announceChunkMeshable(cx, cy, cz);
+        ++m_stats.deferredAnnouncements;
+    }
+
     m_svo->flushTableToGPU(stream);
 
     if (decoded)     { ++m_stats.decodes;       return ResidencyStatus::Decoded; }
@@ -590,18 +630,28 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     // by position. Its page table entry is the CALLER's to write -- makeResident()
     // does it after this returns, together with the announcement decision that
     // belongs to the purpose it was asked for.
+    // ⚠️ THE DEBT IS UNCONDITIONAL HERE, WHERE IT USED TO BE `gained ? 1 : 0`.
+    // Every sibling in this loop arrived BY A DECODE -- that is what the launch
+    // above did -- so the coming-home exemption cannot apply to any of them:
+    // that exemption is a claim about cached geometry surviving, and a chunk
+    // whose only route back is L2 is precisely the one whose geometry may have
+    // been dropped while it was away. Leaving the debt costs a byte and one hash
+    // lookup if somebody later asks; not leaving it is a sibling that holds
+    // density for the rest of the session and never grows a mesh.
+    //
+    // Still nothing is ANNOUNCED here, which is §0.13.4 unchanged: 64
+    // announcements per fault-in is the spreading wavefront, and the debt is how
+    // the one chunk somebody genuinely asks for is announced late rather than
+    // never.
     for (uint32_t i = 0; i < count; ++i) {
         if (m_faultMacros[i] == macroIdx) continue;
 
         int32_t sx = 0, sy = 0, sz = 0;
         macroToCoord(m_faultMacros[i], sx, sy, sz);
 
-        const uint32_t* table = m_svo->getHostPageTable();
-        const bool gained = !table || table[m_faultMacros[i]] != SVO_PAGE_COMPRESSED;
-
         m_svo->setPageIndexForChunk(sx, sy, sz, m_faultPages[i], /*announce*/ false);
-        m_slotOwesAnnounce[m_faultSlots[i]] = gained ? 1u : 0u;
-        if (gained) ++m_stats.boundarySampleFaults;
+        m_slotOwesAnnounce[m_faultSlots[i]] = 1u;
+        ++m_stats.boundarySampleFaults;
     }
 
     ++m_stats.sectorFaultIns;
@@ -767,6 +817,28 @@ void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz, WriteSource s
     }
 
     m_arena.markWritten(macroIndex(cx, cy, cz), source);
+}
+
+bool DensityPager::isVoxelizedChunk(int32_t cx, int32_t cy, int32_t cz) const {
+    if (!inGrid(cx, cy, cz)) return false;
+
+    const uint32_t macroIdx = macroIndex(cx, cy, cz);
+
+    // The resident half. Covers a chunk the voxelize pass has just written and
+    // not yet banked, which is the whole population for the duration of the pass
+    // and is exactly when the primitives are destroyed.
+    if (m_arena.isVoxelized(macroIdx)) return true;
+
+    // ...and the banked half, for the chunk that has since been evicted and has
+    // no slot left to carry a flag. The SECTOR tier answers it because that is
+    // where the hybrid rule sends bulk irreproducible density (§0.13.0) -- bytes
+    // filed there mean a voxelize pass put them there and the primitives that
+    // produced them are gone.
+    //
+    // The chunk-keyed durable store is deliberately not consulted. Its entries
+    // are the save format and include chunks that are merely ENCODED rather than
+    // irreproducible, so reading it here would answer the wrong question.
+    return m_sectorStore && m_sectorStore->hasPage(0, macroIdx);
 }
 
 // ── Encoding ────────────────────────────────────────────────────────────────

@@ -3318,6 +3318,207 @@ Real sectors land nowhere near the top: **1,950 B/chunk measured**, so a dense s
 
 ---
 
+## 0.14 Completed in shift 23 — "NO AST" IS NOT "NO WORLD"
+
+§0.13's list said *drive the voxelize tool through the UI, nothing has pressed the button*.
+The button was pressed. The coroutine ran perfectly and the layer vanished, with the two
+editor windows disagreeing in a way that named the bug:
+
+```
+Density Cache    4,313 slots resident, ghost neighbours populated
+Geometry Cache   0 blocks, 0 bytes
+```
+
+Everything under the migration was proved by tests. What no test touched was the engine
+AROUND it, which had one assumption wired into four different places: **the CSG stack is
+the only thing that can put density in a chunk.** That was true for twenty-two shifts. The
+voxelize tool is the feature that makes it false — it migrates a layer onto the codec's
+rails and then DESTROYS the primitives (§0.13.6) — and every place still holding the
+assumption read "no AST" as "no world".
+
+### 0.14.1 ⚠️ THE FOUR PLACES, IN THE ORDER THE PICTURE DIES
+
+None of these is in the bake. `VoxelBakePagedTest` has no CSG tree, no evaluator and no
+regenerator, and it has been meshing bitstreams green since shift 18 — the bake was already
+AST-free. What broke was everything that decides a chunk is worth meshing.
+
+| # | where | what it did | consequence |
+|---|---|---|---|
+| 1 | `RockModifierSystem::applyCsgEdits` | repainted the deleted layer's influence box | **the density was zeroed and the air banked over its own L2 sector** |
+| 2 | `chunksCoveredByPlacements` | filtered candidates to tree coverage + placements | the desired set went EMPTY; nothing was ever asked for again |
+| 3 | `DensityPager::makeResident` | a decode over COMPRESSED announced nothing | density resident, geometry absent, nobody with a reason to ask |
+| 4 | `CoarsePager::makeResident` refill | `clearCoarsePage` + `fillGroup`, no L2 lookup | the far field went to air one group at a time |
+
+**#1 is the one that made it unrecoverable, and it is worth reading twice.** Deleting a node
+pushes its last influence box as a dirty rect — `csgTree.cpp` says why, and the reasoning is
+right for live CSG: *its old box is still holding density that nothing will write over
+otherwise*. For a voxelized layer something already did:
+
+```
+restoreBaseField()     the voxelized density becomes air
+stampPlacementsInto()  the AST is gone; nothing is written
+markWritten()          the air is dirty, so the encoder banks it -- over the only copy
+```
+
+So the geometry cache did not merely fail to fill. It emptied *correctly*, by re-baking
+chunks that had genuinely become air.
+
+### 0.14.2 THE PAGE TABLE IS THE THIRD SOURCE OF COVERAGE
+
+`chunksCoveredByPlacements()` asked two questions, and both were "does the SCENE describe
+this chunk". It now asks the page table first, which is the authority the other two are not:
+
+```
+svoPageIsResident   density is in a slot right now
+SVO_PAGE_SOLID      uniform rock
+SVO_PAGE_COMPRESSED real density exists and is not resident   <-- a voxelized chunk lives here
+SVO_PAGE_EMPTY      there was never anything here             <-- still filtered, and this is the point
+```
+
+One array lookup ahead of a binary search and a linear scan, so it is also the cheapest of
+the three. `DoesNotMaterialisePagesForEmptySpace` is the guard that says the filter still
+filters: EMPTY is the only state this widens nothing for, and it is the state that keeps the
+page pool sized by the streaming radius rather than by the scene.
+
+### 0.14.3 ⚠️ THE REPAINT GUARD IS `voxelized`, NOT `irreproducible()`
+
+The obvious predicate is `Slot::irreproducible()` — densityArena.h even says to read that
+one anywhere the question is "may this be thrown away", and a repaint is a throw-away. It is
+too wide, and the failure is invisible in the shipping build:
+
+> `irreproducible()` is `edited || voxelized`, and `edited` is set by EVERY write in a build
+> with **no regenerator** — `markWritten()` upgrades an unbacked `Procedural` tag to
+> `UserEdit`, because a promise nothing can keep must not be believed. Keying the repaint on
+> it would mean that in such a build the first CSG edit makes every chunk it touches
+> permanently unrepaintable, and moving a node would stop updating the world.
+
+`DensityPager::isVoxelizedChunk()` is therefore the narrow flag plus an L2 probe. Both halves
+are load-bearing: the arena's flag covers the window between being written and being banked
+(which is exactly when the primitives are destroyed), and the sector lookup covers the chunk
+that has since been evicted and has no slot left to carry a flag.
+
+`DeletingALayerDoesNotEraseVoxelizedDensity` is an A/B inside one call: two spheres, one
+declared voxelized and one left live, both deleted in the same frame out of the same dirty
+set. The live one **must** still be repainted to air, and that assertion is what keeps the
+guard from quietly becoming "CSG deletion no longer deletes anything".
+
+### 0.14.4 A DECODE IS BAKEABILITY, AND §0.9.4 WAS ONLY HALF RIGHT
+
+"Coming home over COMPRESSED owes nobody an announcement" is justified by a claim about the
+GEOMETRY cache, not about the density: the chunk returns with the density it left with, so
+its cached mesh is still correct. True — while the mesh is still cached. Two things drop one
+(`enforceBudget()` under VRAM pressure, and a pool rebuild), and after either the chunk is
+COMPRESSED, comes back by a decode, and is announced by nobody. **In a voxelized world that
+is the whole layer, because a voxelized chunk's only route back into a slot IS the decode.**
+
+So `announceNow` is now `(gainedDensity || decoded) && purpose == Requested`.
+
+* ⚠️ **A REGENERATED chunk deliberately does not qualify.** That is the live CSG population,
+  it comes home over COMPRESSED constantly as the far field churns, and re-announcing it is
+  exactly the treadmill §0.9.4 measured — ~200 announcements a frame and a backlog past
+  247,000.
+* ⚠️ **It is not a weakening of §0.10.1.** That is about which PURPOSE may announce, and this
+  is still `Requested`-only. `ABoundarySampleFaultInStillAnnouncesNothing` pins both halves:
+  a neighbour announces nothing, and the debt it leaves is paid when somebody asks properly.
+* ⚠️ **The announcement had to be made through `announceChunkMeshable()`.** Passing
+  `announceNow` to `setPageIndexForChunk()` is not enough — it ANDs that with its own
+  `previous != COMPRESSED` test, which is precisely the coming-home case. That test is right
+  where it is, so this asks through the door built for the question rather than widening it.
+* The 63 sector siblings now take the announcement debt **unconditionally** rather than
+  `gained ? 1 : 0`. Every one of them arrived by a decode, so the coming-home exemption
+  cannot apply to any of them. Still nothing is announced there: 64 announcements per
+  fault-in is §0.13.4's spreading wavefront.
+
+It costs nothing when the mesh is intact. `VoxelRenderManager::primeCacheFromNewDensity()`
+drops an announcement for a chunk whose record is Resident or Baking **before** it reaches
+`invalidateChunk()` and its halo — the announcement is a question, and the render manager is
+the only thing that can see the answer.
+
+### 0.14.5 The coarse refill — and it is the one thing here with no test
+
+`kVoxelizedFillGen` (§0.13.5) protects a coarse page that was DECODED on acquire. It does
+not protect the page the CSG filled **before** the layer was voxelized: that page carries an
+ordinary fill generation, and destroying the primitives is itself what makes it stale
+(`setCsgTree()` sees the version move and calls `invalidateFills()`). The first revisit then
+landed in the `AlreadyResident`-and-stale branch, which cleared the page and called a
+`fillGroup()` that returns false with no AST — leaving it zeroed.
+
+The refill branch now tries `decodeGroup()` first, exactly as the acquire branch four lines
+above it does.
+
+⚠️ **UNASSERTED, and stated here rather than buried.** There is no live `CoarsePager` fixture
+in the suite — building one needs the coarse cascades, a CSG evaluator, a sector store and
+the encoder — and this shift did not build one. The safety argument is that the change is
+gated on `m_sectorStore && hasPage(lod, group)`: a purely procedural world has no sector
+store, `decodeGroup()` returns false on its first line, and the path is byte-identical to
+before. **A coarse pager fixture is the first thing to build next shift.**
+
+### 0.14.6 The tests, and what each one fails against
+
+Every one was run against the un-fixed code and observed to fail. That is the only reason to
+believe them — three of these four bugs are silent, and a test written after the fix that has
+never seen the bug is a test of the fix's own reflection.
+
+| test | fails against | with |
+|---|---|---|
+| `VoxelStreamerTest::AChunkWithDensityAndNoCsgIsStillDesired` | #2 | `desiredChunks 0 vs 0` |
+| `VoxelizedLayerTest::DeletingALayerDoesNotEraseVoxelizedDensity` | #1 | the chunk reads air |
+| `VoxelizedGeometryTest::AChunkFaultedInFromItsBitstreamAsksToBeMeshed` | #3 | never announced |
+| `VoxelizedGeometryTest::ABoundarySampleFaultInStillAnnouncesNothing` | #3 | the debt is never paid |
+
+`VoxelizedGeometryTest` is the deliverable the shift was asked for: a chunk with **no AST
+behind it at all** — no tree, no evaluator, no regenerator, nothing but the bytes it was
+compressed into — faults in, announces itself, and ends up holding a block in the geometry
+cache. Nothing in it names the chunk to `invalidateChunk()`; the announcement is the only
+thing that puts it there. Its `primeFromAnnouncements()` is a deliberate COPY of the render
+manager's four skips rather than a call into it (which would need a graphics device), and
+keeping the skips is what makes it prove the announcement is *affordable* as well as present.
+
+`VoxelizedLayerTest` is `RegeneratedEditTest` plus an L2 sector tier. The parent has a
+regenerator and no sector store, which is the purely procedural engine and cannot hold a
+voxelized chunk at all: the pager logs *"bytes of density nothing can rebuild are being
+dropped"* and the chunk is gone on the next eviction. Finding that was worth the detour —
+**it is a live hazard in any build that wires a pager without a sector store.**
+
+⚠️ `VoxelizedGeometryTest` needed its own `add_test` entry; `VoxelBakePagedTest*` does not
+match it. `VoxelizedLayerTest*` was added to the `EditorRockWorld` entry's filter list. Both
+checked against the file, per the trap in §5.
+
+### 0.14.7 Files
+
+| file | what |
+|---|---|
+| `src/compute/svo/rockModifierSystem.h/.cpp` | the page table as coverage; the voxelized repaint guard |
+| `src/compute/svo/densityPager.h/.cpp` | `isVoxelizedChunk()`; announce on decode; the siblings' debt |
+| `src/compute/svo/coarsePager.cpp` | L2 before the CSG in the stale-refill branch |
+| `tests/suites/test_mesh_cache.cpp` | **`VoxelizedGeometryTest`**, +2 |
+| `tests/suites/test_editor_rock_world.cpp` | `VoxelizedLayerTest`, +2; the AST helpers hoisted to the base fixture |
+| `CMakeLists.txt` | the `VoxelizedGeometry` entry, and `VoxelizedLayerTest*` in `EditorRockWorld`'s filter |
+
+**Build:** clean, zero `/W4` warnings. **Tests: 39/39** — the 38 inherited plus
+`VoxelizedGeometry`.
+
+### ⚠️ Do this first next shift
+
+1. **PRESS THE BUTTON AGAIN.** Everything above is proved headlessly and *the UI has not been
+   driven since the fix*. Expect the layer to survive the destruction of its primitives, and
+   check the three things §0.13 asked for and one more: that the Geometry Cache is no longer
+   at zero blocks.
+2. **BUILD A COARSE PAGER FIXTURE**, and put §0.14.5 under it. It is the only change in this
+   shift resting on an argument rather than on a measurement.
+3. **A build that wires a pager with no sector store loses voxelized density silently** —
+   found in §0.14.6 and currently only a LOG_ERROR. Decide whether `setSectorStore` should be
+   a precondition of the voxelize tool rather than a thing the pass hopes for.
+4. **Then fly the camera** — owed for the fifth shift running, and now for the reason §0.13
+   sharpened plus this one: the announce-on-decode path (§0.14.4) has never been measured
+   under real churn, and `deferredAnnouncements` against `boundarySampleFaults` is the pair
+   that says whether it is costing anything.
+5. **Decide on `Untitled.scene`'s deleted `Sphere`** — still dirty, still not this shift's,
+   and still what makes every A/B in this document quietly non-reproducible.
+6. Everything in §0.11's, §0.12's and §0.13's lists that is still open.
+
+---
+
 ## 1. Status
 
 | # | Phase | Status |

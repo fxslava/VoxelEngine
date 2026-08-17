@@ -34,9 +34,12 @@
 #include <gtest/gtest.h>
 
 #include "compute/cudaManager.h"
+#include "compute/svo/bitstreamArena.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/rockModifierSystem.h"
+#include "compute/svo/sectorBitstreamStore.h"
+#include "compute/svo/sectorSpace.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/terrainFootprint.h"
 #include "compute/svo/voxelStreamer.h"
@@ -385,6 +388,77 @@ protected:
             return;
         }
         FAIL() << "no rock entity carries key " << key;
+    }
+
+    // -----------------------------------------------------------------------
+    // THE AST HALF. Hoisted here from VoxelStreamerTest so the paged suites can
+    // author a CSG layer without a second copy of it -- the two differ only in
+    // what they then do to the density, and a divergent copy of the node/layer
+    // pairing is exactly the sort of thing that would make one suite's "the tree
+    // is empty" mean something different from the other's.
+    // -----------------------------------------------------------------------
+
+    /// The last pair addCsgSphere() created, so a test can DELETE them -- which
+    /// is what "Voxelize Procedural Layer" does when the migration finishes.
+    entt::entity csgNode  = entt::null;
+    entt::entity csgLayer = entt::null;
+
+    /// A CSG sphere wrapped in a procedural layer -- an AST node, not a
+    /// placement -- and the tree rebuild plus dispatch that puts it in the
+    /// world. The two paths are genuinely different: a placement is stamped by
+    /// its own kernel launch, a node is COMPILED per chunk and evaluated by the
+    /// interpreter, and only the second one reads the chunk list this suite is
+    /// really about.
+    void addCsgSphere(const DirectX::XMFLOAT3& position, float radius) {
+        const entt::entity node = registry.create();
+        registry.emplace<core::UUIDComponent>(node, core::UUIDComponent{ 0x9100ull + static_cast<uint64_t>(entt::to_integral(node)) });
+        registry.emplace<core::VoxelNodeComponent>(node, core::VoxelNodeComponent{});
+        registry.emplace<core::VoxelPrimitiveComponent>(
+            node, core::VoxelPrimitiveComponent{ core::VoxelPrimitiveKind::Sphere });
+
+        core::VoxelSphereComponent sphere;
+        sphere.radius = radius;
+        registry.emplace<core::VoxelSphereComponent>(node, sphere);
+        registry.emplace<core::transform>(node, makeTransform(position.x, position.y, position.z));
+
+        const entt::entity layer = registry.create();
+        registry.emplace<core::UUIDComponent>(layer, core::UUIDComponent{ 0x9200ull + static_cast<uint64_t>(entt::to_integral(layer)) });
+        registry.emplace<core::VoxelNodeComponent>(layer, core::VoxelNodeComponent{});
+        registry.emplace<core::transform>(layer, makeTransform(0.0f, 0.0f, 0.0f));
+
+        core::ProceduralLayerComponent wrapper;
+        wrapper.blendMode = core::VoxelBlendMode::Union;
+        wrapper.content   = registry.get<core::UUIDComponent>(node).value;
+        registry.emplace<core::ProceduralLayerComponent>(layer, wrapper);
+
+        csgNode  = node;
+        csgLayer = layer;
+
+        refreshTree();
+        rocks.applyCsgEdits(cuda->getMainStream());
+        ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+    }
+
+    /// Destroys the pair addCsgSphere() made and pushes the emptied registry
+    /// through the tree -- which is EditorApp's completion callback for the
+    /// voxelize job, minus the undo record. The tree's own removal pass then
+    /// pushes the layer's last influence box as a dirty rect, which is the
+    /// input applyCsgEdits() acts on.
+    void destroyCsgSphere() {
+        if (registry.valid(csgNode))  registry.destroy(csgNode);
+        if (registry.valid(csgLayer)) registry.destroy(csgLayer);
+        csgNode = csgLayer = entt::null;
+        refreshTree();
+    }
+
+    /// The context the editor derives from the scene's settings, spelled out
+    /// against this fixture's world instead: the band has to be the one the
+    /// density stage quantises with, or every bound in the tree is a systematic
+    /// under- or over-estimate.
+    void refreshTree() {
+        compute::svo::CsgTreeContext context;
+        context.bandMetres = compute::svo::kDensityBandVoxels * config.getVoxelSizeX();
+        rocks.setCsgTree(registry, context);
     }
 
     /// Moves a rock the way the translate gizmo does: writes the position and
@@ -1142,6 +1216,141 @@ TEST_F(RegeneratedEditTest, AnOversizedEditDiscardsRatherThanEncodes) {
     EXPECT_EQ(pager.store()->totalBytes(), 0u);
 }
 
+// ===========================================================================
+// THE VOXELIZED LAYER: A REGENERATED WORLD WITH AN L2 SECTOR TIER UNDER IT
+//
+// RegeneratedEditTest's pager has a regenerator and no sector store, which is
+// the purely procedural engine and is the right shape for everything above.
+// It cannot hold a voxelized chunk: the arena banks irreproducible density in
+// 4x4x4 sectors (§0.13.0), and with nowhere to file them the pager logs "bytes
+// of density nothing can rebuild are being dropped" and the chunk is gone on
+// the next eviction -- which would fail the test below for a reason that has
+// nothing to do with what it is asserting.
+//
+// So this fixture attaches the tier the editor attaches. It also buys the
+// second half of DensityPager::isVoxelizedChunk(): with a store to be evicted
+// INTO, a voxelized chunk can be out of the arena when the repaint asks about
+// it, and the L2 lookup is the only thing that answers then.
+// ===========================================================================
+class VoxelizedLayerTest : public RegeneratedEditTest {
+protected:
+    compute::svo::BitstreamArena       l2;
+    compute::svo::CascadeSectorSpace   space;
+    compute::svo::SectorBitstreamStore sectors;
+
+    void SetUp() override {
+        RegeneratedEditTest::SetUp();
+        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+
+        compute::svo::BitstreamArenaConfig arenaConfig;
+        arenaConfig.budgetBytes = 8u * 1024u * 1024u;   // far more than this world needs
+        l2.initialize(arenaConfig);
+
+        ASSERT_TRUE(space.initialize(kGridX, kGridY, kGridZ));
+        ASSERT_TRUE(sectors.initialize(&l2, &space));
+        pager.setSectorStore(&sectors, &space);
+    }
+
+    void TearDown() override {
+        // Detached and shut down BEFORE the parent destroys the pager: the pager
+        // reads the store on the way out (flushAllDirty), and a store torn down
+        // under it is a dangling read at teardown rather than a test failure.
+        pager.setSectorStore(nullptr, nullptr);
+        sectors.shutdown();
+        l2.shutdown();
+        RegeneratedEditTest::TearDown();
+    }
+
+    uint32_t macroOf(int32_t cx, int32_t cy, int32_t cz) const {
+        return static_cast<uint32_t>(cy) * kGridX * kGridZ
+             + static_cast<uint32_t>(cz) * kGridX
+             + static_cast<uint32_t>(cx);
+    }
+};
+
+// ===========================================================================
+// ⚠️ THE REPAINT THAT ERASED THE THING IT WAS KEEPING CONSISTENT
+//
+// Deleting a CSG node pushes its LAST influence box as a dirty rect -- csgTree
+// says why, and the reasoning is right for live CSG: "its old box is still
+// holding density that nothing will write over otherwise". applyCsgEdits() then
+// repaints that box, which means restoreBaseField() over every chunk in it
+// followed by a stamp of whatever stack remains.
+//
+// "Voxelize Procedural Layer" makes that sequence destructive, because it
+// deletes the primitives ON PURPOSE and only once every page has migrated. The
+// repaint then ran with nothing left to stamp:
+//
+//     restoreBaseField()    the voxelized density becomes air
+//     stampPlacementsInto() the AST is empty; nothing is written
+//     markWritten()         the air is dirty, so the encoder banks it
+//
+// ...and the third line is the one that makes it final: the air goes over the
+// layer's own L2 sector, which is the only copy there is. The layer vanishes,
+// every chunk in it re-bakes to nothing, and the density cache still reads full
+// -- because it is, of zeroes. That is the Visual QA report exactly.
+//
+// The A/B is the point of this test. ONE sphere is declared voxelized and the
+// other is left live; both are deleted in the same frame, by the same call, out
+// of the same dirty set. The live one MUST still be repainted to air.
+// ===========================================================================
+TEST_F(VoxelizedLayerTest, DeletingALayerDoesNotEraseVoxelizedDensity) {
+    const DirectX::XMFLOAT3 voxelizedAt{ 40.0f, 20.0f, -60.0f };
+    const DirectX::XMFLOAT3 liveAt{ -40.0f, 20.0f, 60.0f };
+
+    addCsgSphere(voxelizedAt, /*radius*/ 10.0f);
+    const entt::entity voxelizedNode  = csgNode;
+    const entt::entity voxelizedLayer = csgLayer;
+
+    addCsgSphere(liveAt, /*radius*/ 10.0f);
+
+    ASSERT_TRUE(solidViaPager(voxelizedAt.x, voxelizedAt.y, voxelizedAt.z))
+        << "precondition: the first sphere never reached the density pool";
+    ASSERT_TRUE(solidViaPager(liveAt.x, liveAt.y, liveAt.z))
+        << "precondition: the second sphere never reached the density pool";
+
+    const uint8_t before = densityViaPager(voxelizedAt.x, voxelizedAt.y, voxelizedAt.z);
+
+    // ── The migration, reduced to the one line that matters ─────────────────
+    //
+    // VoxelizeJob::writeChunk() is makeResident(Forced) followed by exactly
+    // this call; the residency half has already happened above, and the sector
+    // store the real pass banks into is not needed to state the claim -- the
+    // arena's own flag is the first half of isVoxelizedChunk() and is what a
+    // chunk carries between being written and being banked, which is precisely
+    // the window the primitives are destroyed in.
+    int32_t cx = 0, cy = 0, cz = 0;
+    chunkOf(voxelizedAt.x, voxelizedAt.y, voxelizedAt.z, cx, cy, cz);
+    pager.markWritten(cx, cy, cz, compute::svo::WriteSource::Voxelized);
+    ASSERT_TRUE(pager.arena().isVoxelized(macroOf(cx, cy, cz)))
+        << "the chunk did not take the Voxelized tag, so the guard has nothing to read";
+
+    // ── Both layers deleted, in one frame ───────────────────────────────────
+    registry.destroy(voxelizedNode);
+    registry.destroy(voxelizedLayer);
+    destroyCsgSphere();                     // the live pair, and refreshTree()
+
+    ASSERT_EQ(rocks.csgTree().nodeCount(), size_t{ 0 })
+        << "the tree still holds nodes, so the AST was not actually destroyed";
+
+    rocks.applyCsgEdits(cuda->getMainStream());
+    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+
+    // ── The voxelized layer survives ────────────────────────────────────────
+    EXPECT_TRUE(solidViaPager(voxelizedAt.x, voxelizedAt.y, voxelizedAt.z))
+        << "the voxelized chunk was repainted to air by the deletion of primitives it no "
+           "longer depends on. Its density was the only copy of the layer";
+    EXPECT_EQ(densityViaPager(voxelizedAt.x, voxelizedAt.y, voxelizedAt.z), before)
+        << "the voxelized chunk survived but its density CHANGED -- something re-derived "
+           "it from a scene that can no longer describe it";
+
+    // ── ...and the live one does not, which is what keeps the guard narrow ──
+    EXPECT_FALSE(solidViaPager(liveAt.x, liveAt.y, liveAt.z))
+        << "a deleted LIVE layer was left standing in the density field. The guard is too "
+           "wide: it is now suppressing the repaint that every CSG edit depends on, and "
+           "deleting a node would stop taking its geometry with it";
+}
+
 // ---------------------------------------------------------------------------
 // THE ONE THAT WAS BROKEN.
 //
@@ -1330,48 +1539,6 @@ protected:
         ASSERT_EQ(cuCtxSynchronize(), CUDA_SUCCESS);
     }
 
-    /// A CSG sphere wrapped in a procedural layer -- an AST node, not a
-    /// placement -- and the tree rebuild plus dispatch that puts it in the
-    /// world. The two paths are genuinely different: a placement is stamped by
-    /// its own kernel launch, a node is COMPILED per chunk and evaluated by the
-    /// interpreter, and only the second one reads the chunk list this suite is
-    /// really about.
-    void addCsgSphere(const DirectX::XMFLOAT3& position, float radius) {
-        const entt::entity node = registry.create();
-        registry.emplace<core::UUIDComponent>(node, core::UUIDComponent{ 0x9100ull + static_cast<uint64_t>(entt::to_integral(node)) });
-        registry.emplace<core::VoxelNodeComponent>(node, core::VoxelNodeComponent{});
-        registry.emplace<core::VoxelPrimitiveComponent>(
-            node, core::VoxelPrimitiveComponent{ core::VoxelPrimitiveKind::Sphere });
-
-        core::VoxelSphereComponent sphere;
-        sphere.radius = radius;
-        registry.emplace<core::VoxelSphereComponent>(node, sphere);
-        registry.emplace<core::transform>(node, makeTransform(position.x, position.y, position.z));
-
-        const entt::entity layer = registry.create();
-        registry.emplace<core::UUIDComponent>(layer, core::UUIDComponent{ 0x9200ull + static_cast<uint64_t>(entt::to_integral(layer)) });
-        registry.emplace<core::VoxelNodeComponent>(layer, core::VoxelNodeComponent{});
-        registry.emplace<core::transform>(layer, makeTransform(0.0f, 0.0f, 0.0f));
-
-        core::ProceduralLayerComponent wrapper;
-        wrapper.blendMode = core::VoxelBlendMode::Union;
-        wrapper.content   = registry.get<core::UUIDComponent>(node).value;
-        registry.emplace<core::ProceduralLayerComponent>(layer, wrapper);
-
-        refreshTree();
-        rocks.applyCsgEdits(cuda->getMainStream());
-        ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
-    }
-
-    /// The context the editor derives from the scene's settings, spelled out
-    /// against this fixture's world instead: the band has to be the one the
-    /// density stage quantises with, or every bound in the tree is a systematic
-    /// under- or over-estimate.
-    void refreshTree() {
-        compute::svo::CsgTreeContext context;
-        context.bandMetres = compute::svo::kDensityBandVoxels * config.getVoxelSizeX();
-        rocks.setCsgTree(registry, context);
-    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +1685,85 @@ TEST_F(VoxelStreamerTest, DoesNotMaterialisePagesForEmptySpace) {
 
     EXPECT_EQ(streamer.stats().residentChunks, 0u);
     EXPECT_EQ(svo.pagesInUse(), 0u) << "pages were spent on chunks no placement covers";
+}
+
+// ===========================================================================
+// ⚠️ "NO AST" IS NOT "NO WORLD" -- THE PREDICATE THE VOXELIZE TOOL BROKE
+//
+// chunksCoveredByPlacements() is the filter the desired set is built through,
+// and until this test it asked exactly one question: does the SCENE describe
+// this chunk -- as a CSG node's influence, or as a legacy placement's footprint?
+// That was the whole answer while the scene was the only source of density.
+//
+// "Voxelize Procedural Layer" ends that. It migrates a layer onto the codec's
+// rails and then DESTROYS its primitives (§0.13.6), so the chunks holding it are
+// covered by no node and no placement -- and were filtered out here. The desired
+// set went empty, so the streamer asked for nothing, so nothing faulted in from
+// L2, so nothing announced itself, so the geometry cache emptied. With the
+// density sitting in the arena the entire time, which is why the editor's two
+// windows disagreed: 4,313 slots resident against 0 blocks and 0 bytes.
+//
+// Nothing here calls the voxelize job -- it needs a sector store this fixture
+// has no reason to build. What it reproduces is the state the job LEAVES: real
+// density in the pages, and an empty tree above it.
+// ===========================================================================
+TEST_F(VoxelStreamerTest, AChunkWithDensityAndNoCsgIsStillDesired) {
+    const DirectX::XMFLOAT3 sphereAt{ 40.0f, 20.0f, -60.0f };
+    addCsgSphere(sphereAt, /*radius*/ 10.0f);
+
+    ASSERT_TRUE(isSolidAt(sphereAt.x, sphereAt.y, sphereAt.z))
+        << "precondition: the CSG node never reached the density pool";
+
+    const VoxelAddress at = addressOf(config, sphereAt.x, sphereAt.y, sphereAt.z);
+
+    compute::svo::ChunkRef authored{};
+    authored.cx = at.cx; authored.cy = at.cy; authored.cz = at.cz;
+    authored.macroIdx = static_cast<uint32_t>(at.cy) * kGridX * kGridZ
+                      + static_cast<uint32_t>(at.cz) * kGridX
+                      + static_cast<uint32_t>(at.cx);
+
+    // A chunk in open air on the far side of the world. It is the control for
+    // every assertion below: whatever widens coverage must NOT widen it to here,
+    // or the filter has stopped filtering and the pool is sized by the scene
+    // again.
+    compute::svo::ChunkRef air{};
+    air.cx = 0; air.cy = 0; air.cz = 0;
+    air.macroIdx = 0;
+    ASSERT_NE(air.macroIdx, authored.macroIdx);
+
+    ASSERT_FALSE(rocks.chunksCoveredByPlacements({ authored }).empty())
+        << "precondition: the tree does not cover its own sphere";
+    ASSERT_TRUE(rocks.chunksCoveredByPlacements({ air }).empty())
+        << "precondition: the filter already passes everything, so it proves nothing";
+
+    // ── The primitives go. The density stays. ───────────────────────────────
+    //
+    // applyCsgEdits() is deliberately NOT called: this fixture is detached (no
+    // pager, so nothing can be irreproducible) and the repaint would zero the
+    // pages, which is the OTHER half of this bug and has its own test on the
+    // paged fixture -- see DeletingALayerDoesNotEraseVoxelizedDensity.
+    destroyCsgSphere();
+
+    ASSERT_EQ(rocks.csgTree().nodeCount(), size_t{ 0 })
+        << "the tree still holds nodes, so 'no AST' is not the state under test";
+    ASSERT_TRUE(isSolidAt(sphereAt.x, sphereAt.y, sphereAt.z))
+        << "the density went with the primitives; this test can no longer say anything "
+           "about a chunk that has density and no AST";
+
+    // ── ...and the chunk is still worth streaming ───────────────────────────
+    EXPECT_FALSE(rocks.chunksCoveredByPlacements({ authored }).empty())
+        << "a chunk holding real density was filtered out of the streamer's candidates "
+           "because no CSG node describes it. Nothing will ever ask for this chunk again, "
+           "so nothing will ever mesh it -- the layer is in memory and off the screen";
+
+    EXPECT_TRUE(rocks.chunksCoveredByPlacements({ air }).empty())
+        << "an EMPTY chunk became covered. EMPTY means 'there was never anything here', "
+           "and spending a page on every one of them is what the filter exists to prevent";
+
+    // And through the streamer, which is the caller that matters.
+    tick(sphereAt);
+    EXPECT_GT(streamer.stats().desiredChunks, 0u)
+        << "the desired set is empty with density sitting under the camera";
 }
 
 // ---------------------------------------------------------------------------

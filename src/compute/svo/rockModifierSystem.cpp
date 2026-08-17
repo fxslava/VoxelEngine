@@ -562,6 +562,63 @@ uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
 
     if (dirty.empty()) return 0;
 
+    // ========================================================================
+    // A CHUNK THE SCENE NO LONGER DESCRIBES IS NOT THIS PASS'S TO REPAINT.
+    //
+    // rebuildAndRestamp() means "restore the base field, then re-stamp the
+    // stack over it". That reproduces exactly what the stack produced, which is
+    // the whole contract -- and it is a DESTRUCTIVE no-op for density the stack
+    // did not produce and cannot produce again.
+    //
+    // Deleting a voxelized layer is precisely that case, and it is the one this
+    // guard was written for. The delete pushes the layer's old influence box as
+    // a dirty rect (csgTree.cpp: "its old box is still holding density that
+    // nothing will write over otherwise"), which is correct reasoning about
+    // live CSG and exactly wrong here: something DID write over it -- the
+    // voxelize pass -- and what is in those chunks is now the only copy of the
+    // layer. Without this filter the sequence was
+    //
+    //     restoreBaseField()   the voxelized density becomes air
+    //     stampPlacementsInto() nothing to stamp; the AST is gone
+    //     markWritten()        the air is dirty, so the encoder banks it
+    //
+    // ...and the third line is the one that makes it unrecoverable: the air is
+    // written over the layer's own L2 sector. The layer then disappears from
+    // the viewport, the geometry cache empties as every chunk re-bakes to
+    // nothing, and the density cache still reads full -- because it is full,
+    // of zeroes.
+    //
+    // ⚠️ THE LIVE CSG PATH IS UNTOUCHED, and that is what makes this safe. The
+    // test is VOXELIZED and not the wider "irreproducible" -- see
+    // DensityPager::isVoxelizedChunk() for why the wider one would freeze the
+    // whole world in a build with no regenerator -- so a chunk only stops being
+    // repaintable once a migration has explicitly said its primitives are going
+    // away. Every moved, reshaped or deleted LIVE node repaints exactly as
+    // before.
+    //
+    // Detached -- no pager -- nothing can have been voxelized, there is no L2 to
+    // have banked anything, and the loop is skipped rather than run to no
+    // effect.
+    // ========================================================================
+    if (m_pager) {
+        const size_t before = dirty.size();
+
+        dirty.erase(std::remove_if(dirty.begin(), dirty.end(),
+                                   [this](const ChunkRef& ref) {
+                                       return m_pager->isVoxelizedChunk(ref.cx, ref.cy, ref.cz);
+                                   }),
+                    dirty.end());
+
+        if (dirty.size() != before) {
+            LOG_INFO("[RockModifier] {} of {} chunk(s) in the CSG dirty set have been "
+                     "voxelized; they are left alone. Repainting them would erase the "
+                     "layer the migration just banked.",
+                     static_cast<uint32_t>(before - dirty.size()), static_cast<uint32_t>(before));
+        }
+
+        if (dirty.empty()) return 0;
+    }
+
     if (!rebuildAndRestamp(dirty, stream)) return 0;
 
     return static_cast<uint32_t>(dirty.size());
@@ -836,7 +893,31 @@ std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
     std::vector<ChunkRef> treeCoverage;
     m_csg.tree().collectCoveredChunks(m_svo->getWorldConfig(), treeCoverage);
 
+    // ── ...AND THE DENSITY THAT IS ALREADY THERE ────────────────────────────
+    //
+    // Read once, outside the loop: the table is a flat array indexed by macro
+    // index, so this is the same lookup the two coverage lists cost a binary
+    // search and a linear scan for. Null only before the world is up, in which
+    // case there is no density to find and the two authored sources are the
+    // whole answer -- which is what this function did before.
+    const uint32_t* pageTable = m_svo->getHostPageTable();
+    const size_t    tableCells = pageTable
+        ? (size_t)m_svo->getGridX() * m_svo->getGridY() * m_svo->getGridZ()
+        : 0;
+
     for (const ChunkRef& chunk : candidates) {
+        // THE PAGE TABLE FIRST, because it is the cheapest of the three and
+        // because it is the one that answers for density the scene no longer
+        // describes. See the header on why "no AST" is not "no world".
+        if (chunk.macroIdx < tableCells) {
+            const uint32_t state = pageTable[chunk.macroIdx];
+            if (svoPageIsResident(state) || state == SVO_PAGE_SOLID
+                                         || state == SVO_PAGE_COMPRESSED) {
+                covered.push_back(chunk);
+                continue;
+            }
+        }
+
         const auto inTree = std::lower_bound(
             treeCoverage.begin(), treeCoverage.end(), chunk.macroIdx,
             [](const ChunkRef& a, uint32_t idx) { return a.macroIdx < idx; });

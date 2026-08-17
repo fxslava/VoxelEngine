@@ -345,6 +345,13 @@ add_test(NAME ExclusiveCache COMMAND CudaAlgoTests --gtest_filter=MeshOnlyCache*
 # the bake path and the arena, which is where a compressed positive neighbour
 # would silently close the surface off along a chunk face.
 add_test(NAME VoxelBakePaged COMMAND CudaAlgoTests --gtest_filter=VoxelBakePagedTest*)
+# Needs CUDA and D3D12: the SIGNALLING between the two, on the same paged world.
+# Every other bake entry reaches the pipeline by calling invalidate() itself,
+# which proves the bake is AST-free and says nothing about who tells it. This is
+# the half the voxelize tool broke -- a chunk faulted in from a bitstream with no
+# CSG anywhere behind it has to announce itself, or the density cache fills while
+# the geometry cache stays at zero blocks.
+add_test(NAME VoxelizedGeometry COMMAND CudaAlgoTests --gtest_filter=VoxelizedGeometryTest*)
 # Needs CUDA and D3D12: the same pipeline against a MESH POOL that cannot hold
 # the world at LOD0. The coarse-first scheduler's reason for existing -- the old
 # chunk-at-a-time drain spent the whole pool on the near chunks at full detail
@@ -388,7 +395,7 @@ add_test(NAME RockKernel COMMAND CudaAlgoTests --gtest_filter=RockKernel*)
 # when somebody launched the binary with no filter at all. A suite that is not
 # in the entry is a suite that is not run.
 add_test(NAME EditorRockWorld COMMAND CudaAlgoTests
-         --gtest_filter=EditorRockWorld*:EmptyVoxelWorld*:PagedEdit*:RegeneratedEdit*:VoxelStreamerTest*:TerrainCanvas*)
+         --gtest_filter=EditorRockWorld*:EmptyVoxelWorld*:PagedEdit*:RegeneratedEdit*:VoxelizedLayerTest*:VoxelStreamerTest*:TerrainCanvas*)
 # Needs a D3D12 device (WARP is enough) but no window: descriptor lifetime across
 # internal viewport resizes, driven through the real render graph.
 add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize*:DescriptorPool*:PersistentBuffer*)

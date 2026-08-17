@@ -124,8 +124,8 @@ DensityArena::SlotEdit::~SlotEdit() {
         a.lruPushBack(i);
     }
 
-    if (s.state == SlotState::Resident && s.dirty() && s.edited) a.encodeIndexInsert(i);
-    else                                                         a.encodeIndexErase(i);
+    if (a.owesEncode(s)) a.encodeIndexInsert(i);
+    else                 a.encodeIndexErase(i);
 }
 
 void DensityArena::rebuildIndices() {
@@ -156,7 +156,7 @@ void DensityArena::rebuildIndices() {
         const Slot& s = m_slots[k];
         applySlotCounters(s, +1);
         if (s.evictable()) lruPushBack(k);
-        if (s.state == SlotState::Resident && s.dirty() && s.edited) encodeIndexInsert(k);
+        if (owesEncode(s)) encodeIndexInsert(k);
     }
 }
 
@@ -541,27 +541,46 @@ void DensityArena::collectEncodeCandidates(bool underPressure,
                                            std::vector<uint32_t>& outMacroIdx) const {
     outMacroIdx.clear();
 
-    // m_encodeSlots is exactly {Resident, dirty, edited}, which is the whole
-    // filter bar the pin and the debounce -- and in a world nobody has sculpted
-    // it is EMPTY, so this costs nothing per tick instead of a pass over 8,192
-    // slots to discover the same thing. Order within it is arbitrary (it is
-    // swap-erased), which is fine: the cap is one encode a tick and the arena
-    // has never claimed to order candidates.
-    for (const uint32_t slot : m_encodeSlots) {
-        if (outMacroIdx.size() >= m_config.maxEncodesPerTick) break;
+    // m_encodeSlots is exactly owesEncode() -- {Resident, dirty, edited}, plus
+    // the procedural ones when the warm cache is on. That is the whole filter bar
+    // the pin and the debounce, and in a world nobody has sculpted with the cache
+    // off it is EMPTY, so this costs nothing per tick instead of a pass over
+    // 8,192 slots to discover the same thing.
+    //
+    // ══ TWO PASSES, AND THE ORDER BETWEEN THEM IS A SAFETY PROPERTY ═══════════
+    //
+    // Order WITHIN a pass is arbitrary (the index is swap-erased) and always was;
+    // order BETWEEN them is not. An edited chunk's encode is the only thing
+    // standing between a brush stroke and an eviction that drops it, while a
+    // procedural chunk's is an optimisation whose worst case is the behaviour the
+    // engine shipped with. With one encode a tick and a candidate set that the
+    // warm cache can fill with hundreds of procedural slots, a single pass would
+    // let the optimisation starve the safety indefinitely.
+    //
+    // Skipped entirely when the cache is off, in which case the second pass has
+    // nothing to find and the first is the whole of the old behaviour.
+    auto collect = [&](bool wantEdited) {
+        for (const uint32_t slot : m_encodeSlots) {
+            if (outMacroIdx.size() >= m_config.maxEncodesPerTick) return;
 
-        const Slot& s = m_slots[slot];
+            const Slot& s = m_slots[slot];
+            if (s.edited != wantEdited) continue;
 
-        // A pin outranks pressure. A pinned chunk is one the user is holding a
-        // gizmo over: encoding it mid-drag pays the most expensive stage in the
-        // chain for a result that is stale before it lands.
-        if (s.pins > 0) continue;
+            // A pin outranks pressure. A pinned chunk is one the user is holding
+            // a gizmo over: encoding it mid-drag pays the most expensive stage in
+            // the chain for a result that is stale before it lands.
+            if (s.pins > 0) continue;
 
-        const bool debounceExpired = (m_tick - s.lastWriteTick) >= m_config.encodeDebounceTicks;
-        if (!debounceExpired && !underPressure) continue;
+            const bool debounceExpired =
+                (m_tick - s.lastWriteTick) >= m_config.encodeDebounceTicks;
+            if (!debounceExpired && !underPressure) continue;
 
-        outMacroIdx.push_back(s.macroIdx);
-    }
+            outMacroIdx.push_back(s.macroIdx);
+        }
+    };
+
+    collect(/*wantEdited*/ true);
+    if (m_config.bankProceduralBitstreams) collect(/*wantEdited*/ false);
 }
 
 bool DensityArena::beginEncode(uint32_t macroIdx, uint64_t& outGeneration) {

@@ -1,15 +1,73 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-17, end of shift 20
-**Branch:** `develop` · **Last commit:** `f5e444d` (shift 20's work, committed by the developer
-mid-shift — see §0.11.0, which is about that commit's MESSAGE and not its contents)
-**Build:** clean, zero `/W4` warnings · **Tests:** 36/36 ctest entries pass (35 + `CoarseDraw`)
-**Uncommitted:** the coarse heartbeat in `editorVoxelWorld.cpp` and the query-bounds half of
-`test_coarse_page_space.cpp` — both written after `f5e444d` was taken. Nothing else.
+**Last updated:** 2026-08-17, end of shift 21
+**Branch:** `develop` · **Last commit:** `731ed23` (shift 20's write-up; the code before it is
+`f5e444d`, committed by the developer mid-shift — see §0.11.0, which is about that commit's
+MESSAGE and not its contents)
+**Build:** clean, zero `/W4` warnings · **Tests:** 37/37 ctest entries pass (36 + `BitstreamL2`)
+**Uncommitted:** nothing of shift 21 — it is all in the commit this line was written for.
+
+⚠️ **`assets/scenes/Untitled.scene` IS DIRTY AND IT IS NOT SHIFT 21'S.** It arrived that way
+and the change is semantic, not cosmetic: **the `Sphere` entity has been deleted.** Left
+uncommitted deliberately, because this file is the fixture every measurement in §0.8–§0.12 was
+taken against and tracking it is what made those numbers reproducible (end of shift 19).
+Committing a silent fixture change inside a feature commit would invalidate every A/B in this
+document without a line of the diff saying so. ⚠️ **Shift 21's own runs (§0.12.10) were taken
+against the MODIFIED file** — valid, because both arms of the A/B used it, and not directly
+comparable to §0.11's numbers for the same reason.
+
+⚠️ **AND THE PREVIOUS HEADER'S "UNCOMMITTED" LIST WAS STALE — this one corrects it.** It named
+the coarse heartbeat in `editorVoxelWorld.cpp` and the query-bounds half of
+`test_coarse_page_space.cpp` as outstanding. `git show --stat 731ed23` has both: that commit is
+112 insertions into `editorVoxelWorld.cpp` and its message says so. Shift 21 copied the claim
+forward without checking it, which is the §0.11.0 mistake one layer along, and is recorded here
+rather than quietly deleted.
 `assets/scenes/Untitled.scene` **is now tracked** (developer's decision, end of shift 19). It
 had been sitting untracked since before shift 17 and is the scene every measurement in §0.8,
 §0.9 and §0.10 was taken against, so tracking it is what makes those numbers reproducible —
 re-run them against this file before treating a change as a regression.
+
+> ⚠️ **THE L1 → L2 → L1 LOOP WAS ALREADY BUILT AND ALREADY GREEN. WHAT WAS MISSING WAS THE
+> POPULATION.** Shift 21's brief asked for a compression path on eviction and a decode-first
+> recovery; both have existed since shift 16 and are tested byte-for-byte — **for sculpted
+> chunks only**, because §0.4.2 deliberately refused to encode procedural density. So the work
+> was not a kernel or a hook: it was giving the world's density a tier that is a **cache rather
+> than a record** — `BitstreamArena`, bounded and allowed to FORGET, which is what makes banking
+> it affordable. Measured **32,768 B → 1,970 B (6.01%)** in a 2,048 B block. §0.12.
+>
+> ⚠️ **AND COMPRESSING THE VICTIM AT EVICTION TIME CANNOT WORK, WHICH IS WHY THE FLAG IS A
+> CANDIDATE POLICY.** A victim is chosen at the instant its slot is needed and `VoxelEncoder` is
+> neither reentrant nor synchronous, so encoding there is a stall on the FAULT-IN path for a
+> saving collected later. Banking runs ahead of eviction instead, on slots that are still
+> resident — at which point the victim is simply CLEAN and the existing eviction path needs no
+> edit at all. §0.12.2.
+>
+> ⚠️ **THE ONE REAL DEFECT WOULD HAVE SHIPPED AS "IT WORKS AND BUYS NOTHING".**
+> `makeResident()` never marked a REGENERATED page as written, so a chunk rebuilt from the CSG
+> stack is `clean` — which the arena reads as "its density is in the store", and which is false.
+> Never dirty → never a candidate → never banked, and that is exactly the population the cache
+> exists for. §0.12.3.
+>
+> ⚠️ **IT IS NOW WIRED AND ON, AND MEASURED NOT TO PAY: 7 DECODES OUT OF 7,669 RECOVERIES.**
+> 0.09%, on `Untitled.scene` with a 512-slot arena, against 7,144 chunks discarded. The premise
+> was never refuted — **it was never reached.** Eviction runs at thousands of chunks a second
+> during a bake storm and banking runs at **one encode per tick**, because `VoxelEncoder` is not
+> reentrant (design.md R4), so nearly every victim is taken before the background encoder gets
+> to it. The chunks it does bank are the ones that sat resident longest, i.e. the coldest, which
+> nothing asks for again. §0.12.10 — and the two fixes it points at are bank-under-pressure and
+> batched encodes, neither of which is a tuning change.
+>
+> ⚠️ **AND AT THE SHIPPED 8,192 SLOTS THAT SCENE NEVER EVICTS AT ALL.** 3,264 of 8,192 slots
+> used, `victim search 0.0 slots avg over 0 searches` across 900 frames. Anybody looking for L2
+> recovery in the editor has to make the arena smaller or move the camera first, or they are
+> watching a code path that is not running. §0.12.10.
+>
+> ⚠️ **BUT DO NOT INSTALL THE ARENA DIRECTLY TO GET THAT NUMBER. THE PAGER HAS ONE STORE SLOT
+> AND THE SAVE FORMAT IS ALREADY IN IT.** `bringUpWaterfall()` installs
+> `WaterfallBitstreamStore` whenever packet streaming is on, and `setStore()` migrates nothing —
+> so the obvious one-line deployment orphans every sculpted chunk in the session. That is what
+> `TieredBitstreamStore` is for, and its read order is durable-first for a reason that is not
+> obvious. §0.12.9.
 
 > ⚠️ **THE MIGRATION IS DONE, AND THE FAR FIELD NOW COSTS A THIRTY-SECOND OF WHAT IT DID.**
 > A/B on `Untitled.scene` at 900 frames, one build, one flag (`coarsePagesLod1/2`):
@@ -2610,6 +2668,381 @@ CMakeLists.txt, cmake/ProjectSources.cmake registrations + the CoarseDraw entry
 4. **Drive the live rebuild through the UI.** Flagged by shift 12; still not done by 13–19,
    and not by 20.
 5. **The cross-fade at coarse cascades** (§0.11.6) — the one visible thing the migration cost.
+
+---
+
+## 0.12 Completed in shift 21 — THE L2 WARM CACHE, AND THE POPULATION THAT NEVER REACHED IT
+
+One objective: prove the L1 → L2 → L1 eviction and recovery pipeline. It is proved, and the
+first thing to record is that **most of the pipeline the brief describes was already built and
+already green** — for a population of chunks that is not the one the brief is about.
+
+### 0.12.0 ⚠️ OBJECTIVES 2 AND 3 EXISTED SINCE SHIFT 16. THE GAP WAS *WHICH CHUNKS* USED THEM
+
+`DensityPager` has encoded evicted density on the GPU and decoded it back on demand since
+shift 16, and `DensityPagerTest.DensitySurvivesBeingPagedOutAndBackIn` has asserted the round
+trip byte-for-byte since then. There was no missing hook in the eviction logic and no missing
+decompressor call. What there was:
+
+| the brief's objective | what was already there |
+|---|---|
+| 2. hook eviction, compress the victim | `beginEncodeAsync` → `VoxelEncoder` → `IBitstreamStore::put`, two-hop pipelined readback, one encode in flight (design.md R4) |
+| 3. check L2 before regenerating | `decodeInto()` runs **before** the regenerator in `makeResident()`, and returns `Decoded` |
+| 4. a forced-eviction byte-exact test | for a **sculpted** chunk, since shift 16 |
+
+⚠️ **AND THE REASON IT LOOKED ABSENT IS THAT §0.4.2 DELIBERATELY EXCLUDED THE WORLD FROM IT.**
+`collectEncodeCandidates()` refused unedited chunks outright, so procedural density — which is
+nearly all of the world — was never encoded, never stored, and on eviction was **discarded**.
+That decision is still correct about what it was about: those bytes must never reach the save
+file, because the scene describes them exactly and storing them would grow the save with how
+far the user flew.
+
+It is silent about what a fault-in *costs*, and there the order reverses:
+
+```
+re-acquire a procedural chunk  ->  csg_eval_chunk_kernel over 32^3   (the regenerator)
+re-acquire a stored chunk      ->  the 4x4x4 decompressor
+```
+
+So the shift's actual work was not a compression path. It was **giving procedural density a
+place to live that is a cache rather than a record** — bounded, RAM-only, never written to
+disk, and free to forget anything, because a forgotten chunk falls back to exactly the
+re-evaluation that would have happened anyway.
+
+### 0.12.1 WHAT WAS BUILT
+
+* **`BitstreamArena`** (`src/compute/svo/bitstreamArena.h/.cpp`, device-free) — the L2 tier.
+  Nine size classes, 512 B to 128 KiB, blocks carved from segments held through `unique_ptr`
+  so growing the segment list never moves a live block. Allocation is a free-list pop, release
+  is a push, and **there is no fragmentation to compact** because blocks within a class are
+  interchangeable. Same shape as `MeshBlockAllocator`'s classes, which §0.10.4 measured at
+  1.09× against a perfect allocator.
+* **`BitstreamClass`** on the `IBitstreamStore` seam — `Warm` (may be forgotten) or `Durable`
+  (never). Added as a **defaulted** fourth-argument `put()`, so `HostBitstreamStore` and
+  `WaterfallBitstreamStore` are byte-for-byte unchanged and keep everything, which is safe and
+  costs bytes.
+* **`DensityArenaConfig::bankProceduralBitstreams`** — makes cold procedural slots encode
+  candidates. **The whole of the L1 → L2 direction is this one flag**; the encoder, the
+  eviction path and the page-table transition needed no edits at all.
+* **The routing**, one line in `pollEncode()`: `m_arena.isEdited()` decides Durable vs Warm.
+  It is one line because the question was already answered — `edited` has decided since shift
+  18 whether a chunk is worth *storing*, and it turns out to be the same question as whether
+  the store may *forget* it.
+* **`TieredBitstreamStore`** — the routing, and §0.12.9 is why it turned out to be required
+  rather than tidy.
+* **`DensityPagerStats::warmBanked`**, and **24 new tests** (12 + 7 device-free, 5 CUDA) in a
+  new `BitstreamL2` ctest entry.
+
+### 0.12.2 ⚠️ COMPRESSING THE VICTIM *AT EVICTION TIME* CANNOT WORK, AND THAT SHAPES EVERYTHING
+
+The brief says "when a slot is chosen as a victim, dispatch a compression kernel". A victim is
+chosen inside `DensityArena::acquire()`, at the instant some other chunk needs that slot, and
+the page is memset and refilled on the same stream immediately afterwards. Encoding there
+would have to be **synchronous**, because the bytes must land before the page is overwritten —
+and `VoxelEncoder` is neither reentrant nor synchronous (one bitstream buffer, one scratch set,
+a two-hop readback). That puts the pipeline's most expensive stage on the *fault-in* path, to
+buy a saving that is only ever collected later, and §0.9.10 already measured what a stall
+there does: `build 25855 us` against `dispatch 5 us`.
+
+**So banking happens BEFORE the eviction, not during it.** The background encoder — one chunk
+a tick, exactly as it already ran — works on cold procedural slots *while they are still
+resident*. By the time such a slot is taken, its bytes are already in L2 and **the slot is
+CLEAN**, which is a state the existing eviction path handles perfectly without knowing any of
+this exists: clean victim → `markPageCompressed` → next `makeResident` finds a bitstream →
+`Decoded`.
+
+That is why this is a *candidate policy* and not a hook in `acquire()`, and it is why the L1
+→ L2 direction cost one config flag instead of a new state machine.
+
+### 0.12.3 ⚠️ THE REGENERATOR GAP — WITHOUT THIS THE CACHE STAYS EMPTY FOREVER
+
+The one non-obvious defect, and it would have shipped as "the feature works and buys nothing".
+
+`makeResident()` calls the regenerator and **never marks the chunk written**. So a page filled
+from the CSG stack is *clean* by the arena's reckoning. The arena reads clean as "this slot's
+density is in the store" — the eviction path's own comment says so — and for a regenerated page
+that is **false**: it was rebuilt from the scene and there are no bytes anywhere.
+
+Benign while procedural chunks were only ever discarded, because the answer on the way back in
+was a re-evaluation either way. Not benign with an L2 to bank into:
+
+> a chunk that arrives by the regenerator is never dirty → never a candidate → never banked.
+
+And that is *precisely the population the cache exists for*. The bake stamps CSG and calls
+`markWritten(Procedural)` (`rockModifierSystem.cpp:1060`, `voxelStreamer.cpp:693`), so the
+first pass through a region banks fine — but after the first eviction, every subsequent
+fault-in goes through the regenerator, and would have re-run the CSG forever with the cache
+sitting empty behind it. The fix is three lines: a successful regeneration marks the chunk
+written as `Procedural`.
+
+⚠️ **GATED ON THE CACHE FLAG, AND NOT BECAUSE IT WOULD BE WRONG OTHERWISE.** It would be
+strictly *more* truthful with the cache off too, and it would sharpen
+`findEvictionVictim()`'s cost tie-break, which currently reads a regenerated slot as
+bitstream-backed and prefers evicting it on the strength of a decode that is not available.
+That is a real improvement and it is deliberately **not** this shift's: it moves `dirtySlots`,
+`uneditedDiscards` and the victim choice in a build where nothing else changed, and those are
+the numbers every measurement in §0.9 and §0.11 was taken against.
+
+### 0.12.4 THE PROOF, AND WHY A STATUS ENUM WAS NOT ENOUGH FOR IT
+
+`ForcedEvictionTest.AProceduralChunkRoundTripsThroughL2ByteForByte` — generate in L1 through
+the "CSG", bank to L2 with the GPU encoder, force the eviction with **real memory pressure**
+(a two-slot arena and two more chunks; there is no test-only eviction hook, deliberately),
+then demand it back.
+
+⚠️ **THE REGENERATOR IS POISONED BEFORE THE RECOVERY.** Asserting `ResidencyStatus::Decoded`
+proves which *branch* ran, which is not the same as proving the bytes came out of the
+decompressor — a decode into a page some earlier pass already filled correctly passes that
+assertion without meaning it. So from the eviction onwards the fixture's CSG path writes
+`0x5A` everywhere, and the byte-for-byte comparison against the original is a comparison
+against **two live candidates**. Equality can be reached exactly one way.
+
+And `WithoutTheCacheTheSameChunkIsRebuiltInstead` runs the identical sequence with the flag
+off and asserts the poison **does** appear — which is what says the poison is reachable and the
+proof above is not vacuous. Without that control the headline test would pass just as happily
+against a build where the poison never lands.
+
+Three more: a dropped warm entry falls back to the CSG path *with the right density*
+(the property that buys the right to bound the cache); a sculpted chunk in the same arena
+stays `Durable` and survives 300 warm strangers arriving into a one-segment budget; and
+`flushAllDirty()` — the save — still writes **nothing** with two banked procedural chunks
+resident, which is §0.4.2's guarantee intact.
+
+### 0.12.5 THE NUMBERS
+
+```
+chunk 0: 32768 B of density -> 1970 B container (6.01%), occupying a 2048 B block
+```
+
+Printed by the deliverable test rather than asserted as a bound nobody chose. **16.6×**, and
+the size-class overhead on this chunk is **1.04×** (2048/1970) — comparable to the geometry
+pool's measured 1.09×. Against the default 64 MiB budget that is on the order of **32,000
+banked chunks**, versus 8,192 L1 slots; a chunk landing just past a class boundary pays up to
+2× instead, which is why `storedBytes` and `heldBytes` are both reported and neither is
+described in a comment as small.
+
+Eviction priority, measured by the device-free half: 200 warm entries into a 128-block budget
+leave exactly 128 held, `warmEvictions > 0`, `budgetOverruns == 0`, coldest gone and newest
+kept. 200 **durable** entries into a 64-block budget leave all 200 held, `warmEvictions == 0`
+and `budgetOverruns > 0` — the pool grows past its own budget rather than drop save-format
+bytes, and says so in a counter. Same polarity as the arena's one rule, one tier down.
+
+### 0.12.6 THE POLICY DEFAULT, AND WHAT IT DEPENDS ON
+
+`DensityArenaConfig::bankProceduralBitstreams` defaults to **false** — the class-level default
+is still the conservative one, so every fixture and any other consumer gets the pre-shift-21
+behaviour byte for byte. `SimulationEngine::initializeSvo()` turns it **on** for the engine
+(§0.12.10 is what that measured).
+
+⚠️ **THE FLAG IS SET AFTER THE CACHE IS BUILT, ON PURPOSE, AND THAT ORDER IS THE SAFETY
+PROPERTY.** Banking into a store that keeps everything — the pager's own `HostBitstreamStore` —
+is unbounded host RAM proportional to how far the camera flew, which is *strictly worse* than
+the discard it replaces. The arena config is fixed at `initialize()`, so a cache built
+afterwards and found wanting could not retract the permission. Built first, the permission
+cannot outlive the thing that justifies it. Same one-decision-one-call discipline as
+`setRegenerator()`.
+
+The economic premise remains:
+
+> a 4×4×4 decode is cheaper than `csg_eval_chunk_kernel` over 32³
+
+**Still not verified, and §0.12.10 explains why it could not be from these runs: the decode path
+was reached 7 times.** The cost is certain and lands on the stage §0.9.2 identified as the choke.
+The deciding figure is `decodes` against `regenerations`, and `warmBanked` climbing while
+`regenerations` does not fall is a cache paying for entries nothing asks for again — which is
+exactly what was observed.
+
+**Two known costs, both bounded, neither measured in the editor:**
+
+1. **An encoding slot is not evictable** (`Slot::evictable()` requires `Resident`), so banking
+   holds one slot out of eviction while its encode is in flight — 1 of 8,192, and it cannot
+   livelock: `NonBlocking` callers get `ArenaFull` and retry, `flushDirtyForSpace` drives the
+   encode to completion. In the two-slot test arenas it is 1 of 2, which is why those tests
+   pump encodes to quiescence before applying pressure.
+2. **Retained free blocks.** A released block returns to its class's free list, not the heap,
+   so an idle class keeps its segments — bounded by `9 × segmentBytes` = 2.25 MiB at the
+   default, and visible as `pooledBytes` against `heldBytes`.
+
+### 0.12.7 ⚠️ AND THE SAVE MUST NOT QUEUE BEHIND THE CACHE
+
+With the flag on, the candidate set gains every cold procedural slot in the arena — in a world
+nobody has sculpted, all of them — while `maxEncodesPerTick` stays 1 because the encoder is not
+reentrant. A single unordered pass would then let the **one** chunk holding the only copy of a
+brush stroke wait behind an arbitrary number of cache fills, for as long as the arena keeps
+finding procedural work.
+
+`collectEncodeCandidates()` is therefore **two passes, edited first**. Order *within* a pass is
+arbitrary and always was (the index is swap-erased); order *between* them is a data-safety
+property, and `DensityArenaTest.AnEditedChunksEncodeOutranksBankingTheCache` asserts both
+halves — the stroke goes first, and the backlog gets its turn once the stroke is clean, because
+a deferral that never expires is an exclusion.
+
+Also factored out: the encode index's membership predicate, which was spelled at two mutation
+sites. Survivable while it was a fixed three-way test; not now that it reads a config flag, so
+it is `DensityArena::owesEncode()` in one place.
+
+### 0.12.9 ⚠️ THE PAGER HAS ONE STORE SLOT, AND THE SAVE FORMAT IS ALREADY IN IT
+
+Found while writing this section up, and it invalidates the obvious way to deploy the tier.
+`DensityPager` holds exactly one `IBitstreamStore*`, and `EditorVoxelWorld::bringUpWaterfall()`
+(`editorVoxelWorld.cpp:719`) installs `WaterfallBitstreamStore` into it **whenever packet
+streaming is on**. So "install a `BitstreamArena` and measure" would not have added a tier —
+it would have **displaced the save format**, and `DensityPager::setStore()`'s own contract says
+nothing is migrated and whatever the old store held is orphaned. Every sculpted chunk of the
+session, silently.
+
+Hence `TieredBitstreamStore`: `put()` dispatches on `BitstreamClass`, `get()` reads **durable
+first**. Two things about it are less obvious than the routing:
+
+* **The read order is about STALENESS, and the sequence that produces it is ordinary.** The bake
+  banks a region; the user then sculpts one of its chunks. The warm copy is now *the density
+  from before the stroke* — a perfectly valid container holding the wrong answer, which is the
+  worst kind of wrong. Reading warm first would hand it back and the stroke would vanish on the
+  next fault-in with nothing reporting an error.
+* **A durable put also ERASES the warm copy**, so the stale container does not exist to be
+  found rather than existing and being outranked. That is why the warm side is typed as a
+  concrete `BitstreamArena*` while the durable side is the interface: forgetting is not
+  something `IBitstreamStore` can do, deliberately, so the tier that CAN forget is named by the
+  type that can.
+
+It owns neither tier. The waterfall store's teardown order is documented at
+`editorVoxelWorld.cpp:756` — the pager's pointer is detached *before* the RAM tier it pins
+into — and reproducing that discipline in a second place is a second place to get it wrong.
+
+**Still not installed anywhere.** The class exists and is tested; nothing constructs it in the
+editor, because doing so is the engine wiring this shift was told not to touch.
+
+### 0.12.10 ⚠️ WIRED, RUN, AND MEASURED NOT TO PAY — 7 DECODES OUT OF 7,669
+
+The tier is installed in the engine and the editor, banking is on, and it was run headless on
+`Untitled.scene` for 900 frames. **The verdict is negative and the reason is not a defect.**
+
+**At the shipped 8,192 slots, that scene never evicts once:**
+
+```
+Arena: 3264/8192 slots used | refusals 0 | victim search 0.0 slots avg over 0 searches
+L2 recovery: 0 decoded vs 3264 re-evaluated -- 0.0% | 413 banked, 0 discarded
+L2 cache: 413 entries | 113 B avg per entry of 32768 B of density | pooled 1.00 MiB of 64 MiB
+```
+
+The working set is 3,264 chunks and the arena holds 8,192, so `findEvictionVictim()` is not
+called at all — 900 frames, zero searches. Anybody looking for L2 recovery here is watching a
+code path that is not running. Note the entry size: **113 bytes.** The cache is full of air.
+
+**A/B with a 512-slot arena, same scene, same 900 frames, one build apart:**
+
+| | banking OFF | banking ON |
+|---|---|---|
+| decoded / re-evaluated | 0 / 8,320 | **7 / 7,662** |
+| banked | 0 | 354 |
+| discarded | 2,264 | **7,144** |
+| dirty slots | **0** | 164–265 |
+| victim search | 9.7 slots avg over 7,816 | **26.8 slots avg over 7,165** |
+| frame time | 20.00 ms | 20.00 ms |
+
+⚠️ **THE PREMISE WAS NOT REFUTED. IT WAS NEVER REACHED.** Eviction runs at thousands of chunks
+a second during the bake storm; banking runs at **one encode per tick**, because `VoxelEncoder`
+is not reentrant (design.md R4) and `maxEncodesPerTick` is 1 for that reason. So 7,144 victims
+were taken before the background encoder could get to them, and the 354 it did bank are the
+slots that sat resident longest — the coldest, which by construction are what nothing asks for
+again. §0.12.2's "bank ahead of eviction" is the right shape and it is **two orders of magnitude
+too slow** to fill a cache against a bake storm.
+
+**Three further readings, and two of them are costs of this shift:**
+
+* **The victim search got 2.8× dearer** (9.7 → 26.8 slots), same slot count and scene, so it is
+  attributable. Banking leaves slots dirty for longer, and `findEvictionVictim()`'s cost
+  tie-break scans up to `kTieBreakScanLimit` further looking for a clean victim. Bounded, and
+  real. Nowhere near §0.9.1's 1.2-slot figure, which was measured at 8,192 slots.
+* **The discard jump (2,264 → 7,144) is mostly §0.12.3 TELLING THE TRUTH.** Look at the dirty
+  count: with banking off it is **0**, so the arena believed all 512 slots were bitstream-backed
+  when not one of them was. Those evictions were "clean" and uncounted while genuinely throwing
+  density away. This is the accuracy improvement §0.12.3 deliberately gated, seen unmasked — and
+  it means the pre-shift-21 `discards` figure understates real discarding by roughly 3×.
+* **Frame time is 20.00 ms in both arms, and that proves nothing.** §0.9.10's per-tick CPU budget
+  clamps it there by construction, so it cannot detect the added encoder load. The bake still
+  drained to `dirty 0` with `baked L0/L1/L2 2622/506/81`, so nothing was starved.
+
+**And one metric was removed for lying.** The heartbeat first reported an aggregate compression
+ratio, `entries * 32768 / storedBytes`. It read **290× and climbing** on the run whose cache was
+doing nothing whatsoever — because the world is mostly air, air encodes to ~113 bytes, and the
+figure therefore *improves the more useless work is done*. Replaced by **average bytes per
+entry**, which has no such property: ~113 B says the cache is holding air, ~2 KB says terrain.
+A metric that flatters itself in exactly the failure case it should expose is worse than none.
+
+### 0.12.11 THE WIRING, AND THE BUG FOUND WHILE DOING IT
+
+`SimulationEngine` owns both tiers, because the pager's one slot is its to fill (§0.12.9):
+
+* the `BitstreamArena` is built **before** `bankProceduralBitstreams` is set — see §0.12.6;
+* `m_pagerOwnedStore` captures the pager's own `HostBitstreamStore` before the tiered store
+  displaces it, as the durable tier's fallback;
+* **`setDensityBitstreamStore()` now sets the DURABLE TIER, not the whole slot.** Its contract
+  changed and the header says so. `nullptr` restores the pager's own store instead of emptying
+  the slot, and the warm tier stays attached — without which `shutdownWaterfall()`'s detach
+  would drop the cache while banking was still on, sending every later procedural encode into
+  the unbounded host store;
+* teardown drops the store **after** the pager, because `DensityPager::destroy()` drives the
+  in-flight encode to completion and therefore *writes through the store during teardown*.
+
+⚠️ **AND `clearVoxelWorld()` HAD TO CLEAR THE WARM TIER — THIS WAS A REAL BUG, NOT A TIDY-UP.**
+It resets the arena's residency because every macro index it holds has stopped meaning anything;
+warm entries are keyed by *the same macro index* and a wipe falsifies them just as completely.
+Left in place, chunk 4,102 of the new world faults in and is handed **the old world's chunk
+4,102** — a valid container, decoded perfectly, into the wrong cell. That is the failure
+`packetDecodePlan.h` calls the silent one. The **warm tier only**: durable bytes are somebody's
+save file and a wipe of the voxel pools has no business touching them.
+
+### 0.12.8 Files
+
+| file | what |
+|---|---|
+| `src/compute/svo/bitstreamArena.h/.cpp` | **new.** The L2 tier: pooled, budgeted, forgettable |
+| `src/compute/svo/tieredBitstreamStore.h/.cpp` | **new.** The routing — §0.12.9. Not installed anywhere |
+| `src/compute/svo/bitstreamStore.h` | `BitstreamClass`, and the defaulted four-arg `put()` |
+| `src/compute/svo/densityArena.h/.cpp` | `bankProceduralBitstreams`, `owesEncode()`, two-pass candidates |
+| `src/compute/svo/densityPager.h/.cpp` | class routing in `pollEncode()`, the regenerator gap, `warmBanked` |
+| `src/compute/simulationEngine.h/.cpp` | owns both tiers, turns banking on, clears the warm tier on a wipe — §0.12.11 |
+| `src/editor/editorVoxelWorld.cpp` | the L2 heartbeat, and two comments whose semantics §0.12.11 changed |
+| `tests/suites/test_bitstream_l2.cpp` | **new.** 19 device-free + 5 CUDA |
+| `tests/suites/test_density_arena.cpp` | +2: the candidate policy and its priority |
+| `CMakeLists.txt`, `cmake/ProjectSources.cmake` | the `BitstreamL2` entry, all three fixtures named per §0.5.5 |
+
+**Build:** clean, zero `/W4` warnings (verified by forcing all five changed TUs to recompile).
+**Tests:** **37/37** ctest entries pass — the 36 inherited, unchanged, plus `BitstreamL2`.
+**Uncommitted.** Nothing is committed; the tree also still carries §0.11's two uncommitted
+items and the modified `assets/scenes/Untitled.scene`.
+
+### ⚠️ Do this first next shift
+
+**The measurement that used to be item 1 is done — §0.12.10. It came back negative, so the
+decision now is whether to fix the banking RATE or delete the flag.** In order:
+
+1. **Bank under PRESSURE, not continuously.** The cheapest change and the one §0.12.10 points
+   straight at. Right now every cold procedural slot is a candidate forever, so at 8,192 slots
+   the encoder grinds through 2,971 dirty slots that *cannot* be evicted (the arena is half
+   empty) while at 512 slots it cannot keep up at all. Gating candidacy on the arena being near
+   full spends the encoder only when an eviction is actually coming. ⚠️ It does not fix the
+   throughput mismatch, it only stops paying when there is nothing to win.
+2. **Then batch the encodes, which is the actual fix and is not a tuning change.**
+   `maxEncodesPerTick` is 1 because `VoxelEncoder` has one bitstream buffer and one scratch set
+   (design.md R4). `densityPager.h`'s own header already names the answer — "the right
+   granularity is the PACKET: 64 chunks, one container" — and says it needs the arena to hold a
+   packet's worth of chunks and the debounce to be per-packet. Until that exists, banking cannot
+   outrun a bake storm and §0.12.10's 0.09% is the ceiling, not the floor.
+3. **Or delete the flag.** A defensible outcome: the tier costs an encode per entry and a 2.8×
+   victim search (§0.12.10) and returned 7 decodes. `BitstreamArena`, `TieredBitstreamStore` and
+   the class routing are worth keeping regardless — the *save* path uses the routing, and §0.12.3
+   and §0.12.11 are bug fixes independent of the policy.
+4. **Fly the camera** — the same item §0.11 asked for, now owed a third time, and now with a
+   second reason: a stationary camera never revisits a region, which is the only case a warm
+   cache can win. Every §0.12.10 number is a bake storm, not a revisit.
+5. **The DDC still comes after this, not before.** A transient disk cache under a warm cache
+   whose measured hit rate is 0.09% is a third tier under a second one that is not yet earning.
+6. **Decide on `Untitled.scene`'s deleted `Sphere`** (see the header). Either commit it and
+   re-baseline §0.8–§0.12's numbers against it, or revert it. Leaving it dirty is what makes
+   every A/B in this document quietly non-reproducible.
+7. Everything in §0.11's list is still open, item by item.
 
 ---
 

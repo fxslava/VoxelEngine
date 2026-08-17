@@ -1,6 +1,7 @@
 #include "editor/editorVoxelWorld.h"
 
 #include "assets/assetManager.h"
+#include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/svoManager.h"
@@ -704,20 +705,30 @@ namespace editor {
         }
 
         // ==================================================================
-        // AND THE PAGER'S STORE, OVER THE TIER THAT HAS JUST COME UP.
+        // AND THE PAGER'S DURABLE TIER, OVER THE TIER THAT HAS JUST COME UP.
         //
         // This is what makes turning the pager on a RECLAIM rather than a
-        // trade. Behind IBitstreamStore the pager's default is
-        // HostBitstreamStore -- one std::vector per chunk on an unbounded heap
-        // -- so without this every chunk evicted from VRAM lands in host RAM
-        // that nothing bounds, counts or writes to disk. Design.md 3.1 calls
-        // that a non-starter at world scale and it is right.
+        // trade. Without it, irreproducible density falls back to the pager's
+        // own HostBitstreamStore -- one std::vector per chunk on an unbounded
+        // heap, which design.md 3.1 calls a non-starter at world scale and is
+        // right -- and nothing writes it to disk, so a sculpted world does not
+        // survive the session.
+        //
+        // ⚠️ THIS SETS THE DURABLE HALF, NOT THE WHOLE STORE. Since the L2 warm
+        // cache exists, the pager's one slot holds a TieredBitstreamStore owned
+        // by SimulationEngine, which routes by BitstreamClass: sculpted density
+        // here, banked procedural density into a bounded RAM arena that is
+        // allowed to forget it. Handing the packet store the whole slot would
+        // send reproducible density to DISK and grow the save file with how far
+        // the user flew -- which is exactly what the source tagging prevents.
+        // See SimulationEngine::setDensityBitstreamStore().
         //
         // Attached AFTER the tiers are up and detached BEFORE they go down (see
-        // shutdownWaterfall), because the pager holds this by raw pointer.
+        // shutdownWaterfall), because the tiered store holds this by raw pointer.
         if (packetBitstreams.initialize(&packetRam, space)) {
             if (simEngine.setDensityBitstreamStore(&packetBitstreams)) {
-                LOG_INFO("[Editor] Density bitstreams now stage through the packet hierarchy.");
+                LOG_INFO("[Editor] Sculpted density now stages through the packet hierarchy; "
+                         "banked procedural density stays in the L2 cache.");
             } else {
                 packetBitstreams.shutdown();
             }
@@ -753,13 +764,26 @@ namespace editor {
             if (written) LOG_INFO("[Editor] Flushed {} dirty packet(s) to disk.", written);
         }
 
-        // THE PAGER'S POINTER FIRST, BEFORE ANYTHING IT POINTS INTO. The store
-        // is a raw pointer inside DensityPager and the packets it pins live in
+        // THE POINTER FIRST, BEFORE ANYTHING IT POINTS INTO. The durable tier is
+        // a raw pointer inside the tiered store and the packets it pins live in
         // packetRam, which is shut down four lines below. Detaching first means
-        // the pager falls back to its owned host store -- which is empty, so a
-        // chunk encoded before this and asked for after comes back "never
-        // authored". That is why flushDensityToStore() runs above: whatever was
-        // sculpted is written through to disk before the store is taken away.
+        // the durable tier falls back to the pager's owned host store -- which is
+        // empty, so a chunk encoded before this and asked for after comes back
+        // "never authored". That is why flushDensityToStore() runs above:
+        // whatever was sculpted is written through to disk before the tier is
+        // taken away.
+        //
+        // ⚠️ THE L2 CACHE IS DELIBERATELY LEFT ATTACHED, and that is not an
+        // oversight to be tidied. Banking is still ON after this returns, and a
+        // detach that took the warm tier with it would send every subsequent
+        // procedural encode into the unbounded host store instead.
+        //
+        // Its entries stay valid across THIS call because the grid has not moved:
+        // they are keyed by macro index, and a detach of the packet tier says
+        // nothing about what chunk 4,102 is. The call that DOES invalidate them is
+        // clearVoxelWorld(), which drops them beside the arena's residency for
+        // exactly that reason -- see the comment there, because a stale warm entry
+        // is decoded perfectly into the wrong cell.
         simEngine.setDensityBitstreamStore(nullptr);
         packetBitstreams.shutdown();
 
@@ -1125,6 +1149,80 @@ namespace editor {
                          "arena hits {} misses {}",
                          byLod[0] + byLod[1] + byLod[2], byLod[0], byLod[1], byLod[2],
                          arena.visibleHits, arena.visibleMisses);
+
+                // ══ THE L2 WARM CACHE, AND THE ONE RATIO THAT DECIDES IT ══════
+                //
+                // ⚠️ `decodes` AGAINST `regenerations` IS THE WHOLE CASE FOR THE
+                // TIER, and it is the first line for the same reason the frame
+                // time is the heartbeat's: every other number here counts what
+                // the cache COST. `banked` is one GPU encode each, on the stage
+                // shift 18 measured as the pipeline's choke -- so a banked count
+                // that climbs while regenerations do not fall is a cache paying
+                // for entries nothing ever asks for again, and the answer to that
+                // is to turn it off rather than to tune it.
+                //
+                // A fresh session starts regeneration-heavy and must not be read
+                // as a verdict: nothing can be decoded before it has been banked,
+                // and nothing is banked until the background encoder has been
+                // round. What matters is which way the ratio MOVES once the
+                // backlog has drained and the camera has revisited somewhere.
+                if (const compute::svo::BitstreamArena* l2 = simEngine.getDensityWarmCache()) {
+                    const compute::svo::BitstreamArenaStats s = l2->stats();
+
+                    const uint64_t recoveries = pagerStats.decodes + pagerStats.regenerations;
+                    const double decodedShare = recoveries
+                        ? 100.0 * (double)pagerStats.decodes / (double)recoveries : 0.0;
+                    LOG_INFO("[Editor] L2 recovery: {} decoded vs {} re-evaluated -- {:.1f}% of "
+                             "fault-ins served by the cache | {} banked, {} discarded",
+                             pagerStats.decodes, pagerStats.regenerations, decodedShare,
+                             pagerStats.warmBanked, pagerStats.discards);
+
+                    // ⚠️ BYTES PER ENTRY, AND *NOT* AN AGGREGATE COMPRESSION
+                    // RATIO. The obvious line here is `entries * 32768 / stored`,
+                    // and it is actively misleading: this world is mostly air, an
+                    // air chunk encodes to about 100 bytes, so that figure CLIMBS
+                    // as the cache fills with emptiness. A measured 290x was
+                    // observed on a run whose cache was doing nothing useful
+                    // whatsoever -- a metric that improves the more useless work
+                    // is done is worse than no metric.
+                    //
+                    // The average entry size does not have that property: ~100 B
+                    // says the cache is holding air, ~2 KB says it is holding
+                    // terrain. Read it with the recovery line above, which is what
+                    // says whether either kind is being asked for again.
+                    //
+                    // `held` is what the BUDGET spends and `stored` is what the
+                    // codec produced, so the gap between them is what the size
+                    // classes cost; both against `pooled`, which is the RAM the
+                    // process is actually holding.
+                    const double bytesPerEntry = s.entries
+                        ? (double)s.storedBytes / (double)s.entries : 0.0;
+                    LOG_INFO("[Editor] L2 cache: {} entries ({} warm, {} durable) | {:.0f} B avg "
+                             "per entry of {} B of density | stored {:.2f} MiB, held {:.2f} MiB, "
+                             "pooled {:.2f} MiB of {:.0f} MiB budget",
+                             s.entries, s.warmEntries, s.durableEntries,
+                             bytesPerEntry, compute::svo::kArenaSlotBytes,
+                             s.storedBytes / (1024.0 * 1024.0),
+                             s.heldBytes / (1024.0 * 1024.0),
+                             s.pooledBytes / (1024.0 * 1024.0),
+                             l2->config().budgetBytes / (1024.0 * 1024.0));
+
+                    // ⚠️ THE TWO NUMBERS THAT ARE PROBLEMS RATHER THAN COSTS.
+                    // `evictions` is the budget working as designed -- each one is
+                    // a future CSG re-evaluation and is expected to be non-zero in
+                    // a session that flies a long way. `overruns` is not: it means
+                    // the cache was asked to hold save-format bytes and grew past
+                    // its budget rather than drop them, which says the durable
+                    // tier is missing. `oversize` must stay zero -- the top size
+                    // class holds the codec's worst case for one chunk.
+                    if (s.warmEvictions || s.budgetOverruns || s.oversizeRejects) {
+                        LOG_INFO("[Editor] L2 pressure: {} warm entries dropped | {} budget "
+                                 "OVERRUNS (durable bytes in the cache) | {} oversize rejects | "
+                                 "hits {} misses {}",
+                                 s.warmEvictions, s.budgetOverruns, s.oversizeRejects,
+                                 s.hits, s.misses);
+                    }
+                }
             }
 
             // ══ THE COARSE CASCADES, AND THE ONE RATIO THAT SAYS THEY WORK ═══

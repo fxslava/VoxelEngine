@@ -190,6 +190,15 @@ set(SOURCE_COMPUTE_SVO
     # Device-free and, as of shift 18, called by nothing yet; see its header.
     src/compute/svo/coarsePageSpace.h src/compute/svo/coarsePageSpace.cpp
     src/compute/svo/coarsePager.h src/compute/svo/coarsePager.cpp
+    # The L2 warm cache: pooled, budgeted, compressed density that may be
+    # FORGOTTEN. Device-free -- the bytes arrive from a readback and leave on
+    # their way to an upload, so which entry gets dropped is decidable with no
+    # card at all, and a wrong answer there re-derives a chunk silently.
+    src/compute/svo/bitstreamArena.h src/compute/svo/bitstreamArena.cpp
+    # ...and the routing over it, because the pager has ONE store slot and the
+    # save format already occupies it whenever packet streaming is on. Installing
+    # the cache without this DISPLACES the save.
+    src/compute/svo/tieredBitstreamStore.h src/compute/svo/tieredBitstreamStore.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
     # index and SVO_PAGE_COMPRESSED.
@@ -400,6 +409,10 @@ set(TEST_SUITES
     tests/suites/test_coarse_draw.cpp
     # Needs CUDA: the Zero-VRAM loop end to end -- encode, evict, decode, compare.
     tests/suites/test_density_pager.cpp
+    # Half device-free (the L2 pool's block accounting and eviction priority),
+    # half needing CUDA (the forced L1 -> L2 -> L1 round trip, which is the only
+    # thing that can prove the compressor and the decompressor agree).
+    tests/suites/test_bitstream_l2.cpp
     tests/suites/test_packet_space.cpp
     # Device-free: merging the pager's one-chunk containers into a packet's, by
     # slot. The failure mode is a container that decodes perfectly into the

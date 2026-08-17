@@ -15,6 +15,7 @@ namespace renderer           { class renderTargetManager; }
 namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuilder; struct SvoWorldConfig;
                                class RockModifierSystem; class VoxelStreamer;
                                class DensityPager; class IBitstreamStore;
+                               class BitstreamArena; class TieredBitstreamStore;
                                class CoarsePager;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
@@ -80,6 +81,25 @@ namespace compute {
         /// densityPagingEnabled in core::VoxelMemoryBudget -- null is the
         /// pre-shift-15 behaviour byte for byte.
         std::unique_ptr<svo::DensityPager>          m_densityPager;
+
+        // ══ THE PAGER'S ONE STORE SLOT, AND THE TWO TIERS BEHIND IT ═══════════
+        //
+        // Both null unless there is a pager. Declared AFTER it and destroyed in
+        // destroy() after it too, because the pager holds the tiered store by raw
+        // pointer and an encode completing during teardown writes through it.
+        //
+        // The warm cache is a plain RAM budget with no device and no disk, so it
+        // survives everything the durable tier does not: a grid change tears the
+        // waterfall down and rebuilds it, and setDensityBitstreamStore() re-points
+        // only the durable half.
+        std::unique_ptr<svo::BitstreamArena>        m_densityWarmCache;
+        std::unique_ptr<svo::TieredBitstreamStore>  m_densityStore;
+
+        /// The pager's OWN store, captured before the tiered one displaced it.
+        /// What the durable tier falls back to when the waterfall detaches -- it
+        /// is a HostBitstreamStore, which keeps everything, so a sculpted chunk
+        /// between two grid changes is held rather than forgotten.
+        svo::IBitstreamStore*                       m_pagerOwnedStore = nullptr;
 
         /// Null unless the coarse cascades were asked for. The uniform-page
         /// migration's residency half: LOD1 and LOD2 pages, keyed by GROUP,
@@ -279,23 +299,43 @@ namespace compute {
         svo::DensityPager*          getDensityPager()  const { return m_densityPager.get(); }
         svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }
 
+        /// The L2 warm cache, or null when density paging is off. For the metrics
+        /// heartbeat -- the compression ratio and the budget's occupancy are the
+        /// figures that say whether banking procedural density is paying for
+        /// itself, and nothing else reports them.
+        svo::BitstreamArena* getDensityWarmCache() const { return m_densityWarmCache.get(); }
+
         /**
-         * @brief Points the pager at a real bitstream store.
+         * @brief Points the pager's DURABLE tier at a real bitstream store.
          *
          * Separate from initializeSvo() because the store this wants -- the
          * waterfall's RAM tier -- is brought up after the SVO and is torn down
          * and rebuilt on every grid change, while the pager outlives both.
          *
-         * ⚠️ NOTHING IS MIGRATED. Whatever the previous store held is orphaned,
+         * ══ WHAT THIS SETS IS NOW THE DURABLE TIER, NOT THE WHOLE STORE ═══════
+         *
+         * The pager has one store slot and there are two kinds of bytes to put in
+         * it (svo/bitstreamStore.h): irreproducible density, which is the save
+         * format, and banked procedural density, which is a cache. So the slot
+         * holds a `TieredBitstreamStore` owned here, and this call re-points its
+         * DURABLE half.
+         *
+         * ⚠️ THAT MATTERS TO THE CALLER FOR ONE REASON: passing null no longer
+         * leaves the pager with an empty store. It restores the pager's own host
+         * store as the durable tier and LEAVES THE WARM CACHE ATTACHED, which is
+         * what makes detaching the waterfall on a grid change safe rather than a
+         * cliff. Teardown of the cache itself happens in destroy().
+         *
+         * ⚠️ NOTHING IS MIGRATED. Whatever the previous tier held is orphaned,
          * so this is only safe while nothing has been encoded into it -- which
          * is true at bring-up (the default store is empty) and true after a
          * grid change (every chunk index has just stopped meaning anything).
          * Refused outright while an encode is in flight.
          *
-         * ⚠️ AND PASSING NULL IS MANDATORY BEFORE THE STORE DIES. The pager
-         * holds the raw pointer; a store destroyed underneath it is a
-         * use-after-free on the next eviction, which is a frame or two later
-         * and nowhere near the teardown that caused it.
+         * ⚠️ AND PASSING NULL IS STILL MANDATORY BEFORE THE STORE DIES. The
+         * tiered store holds the raw pointer; a tier destroyed underneath it is a
+         * use-after-free on the next eviction, which is a frame or two later and
+         * nowhere near the teardown that caused it.
          *
          * @return false if there is no pager, or an encode is mid-flight.
          */

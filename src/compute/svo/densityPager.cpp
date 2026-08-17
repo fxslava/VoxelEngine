@@ -314,6 +314,37 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     if (!decoded && m_regenerate) {
         regenerated = m_regenerate(cx, cy, cz, outPageIndex, stream);
         if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
+
+        // ══ A REGENERATED PAGE IS A WRITE, AND SAYING SO IS WHAT BREAKS THE
+        //    RE-EVALUATION TREADMILL ═════════════════════════════════════════
+        //
+        // The arena reads `clean` as "this slot's density is in the store" -- the
+        // eviction path's own comment says so. For a page the REGENERATOR just
+        // filled that is false: the density was rebuilt from the scene and there
+        // are no bytes anywhere. Benign while procedural chunks were only ever
+        // discarded, because the answer on the way back in was the same either
+        // way. Not benign once there is an L2 to bank into: a chunk that arrives
+        // this way is never dirty, so it is never a candidate, so it is never
+        // banked -- and it is precisely the population the cache exists for. The
+        // first eviction discards it, and every fault-in after that re-runs the
+        // CSG forever while the cache sits empty.
+        //
+        // Marked through the arena rather than this class's own markWritten():
+        // that one exists to downgrade an unbacked Procedural tag to UserEdit, and
+        // here the regenerator is demonstrably installed -- we are inside the
+        // branch that just called it.
+        //
+        // ⚠️ GATED ON THE CACHE, and not because it would be wrong otherwise. It
+        // would be strictly more truthful with the cache off too, and it would
+        // sharpen findEvictionVictim()'s cost tie-break, which currently reads a
+        // regenerated slot as bitstream-backed and prefers evicting it on the
+        // strength of a decode that is not available. That is a real improvement
+        // and it is not this shift's: it moves `dirtySlots`, `uneditedDiscards`
+        // and the victim choice in a build where nothing else changed, and those
+        // are the numbers every measurement in §0.9 and §0.11 was taken against.
+        if (regenerated && m_arena.config().bankProceduralBitstreams) {
+            m_arena.markWritten(macroIdx, WriteSource::Procedural);
+        }
     }
 
     // ══ RESIDENCY IS NOT BAKEABILITY ═════════════════════════════════════════
@@ -611,8 +642,30 @@ void DensityPager::pollEncode() {
         return;
     }
 
-    // ReadingPayload, and the event says the bytes have landed.
-    m_store->put(m_encode.macroIdx, m_pinnedPayload, m_encode.payloadBytes);
+    // ══ ReadingPayload: THE BYTES HAVE LANDED, AND THE CLASS DECIDES WHERE ═════
+    //
+    // Asked of the arena rather than remembered from beginEncodeAsync(), because
+    // `edited` is STICKY for a slot's occupancy and the chunk cannot have left the
+    // arena meanwhile -- Encoding is not an evictable state. So this is the same
+    // answer it would have given two hops ago, read at the point it is used.
+    //
+    // Which way this goes is the difference between a save file and a cache:
+    //
+    //   Durable  irreproducible. The waterfall store writes it through to disk and
+    //            pins the packet; a store that can forget it destroys user work.
+    //   Warm     the evaluated CSG stack, which the scene already describes
+    //            exactly. Held while there is room, dropped when there is not, and
+    //            re-derived by the regenerator either way.
+    //
+    // A store that does not implement the four-argument put() gets the three-
+    // argument one and keeps everything, which is safe and costs bytes -- see
+    // bitstreamStore.h on why that is the right default for the seam.
+    const bool edited = m_arena.isEdited(m_encode.macroIdx);
+    const BitstreamClass cls = edited ? BitstreamClass::Durable : BitstreamClass::Warm;
+
+    m_store->put(m_encode.macroIdx, m_pinnedPayload, m_encode.payloadBytes, cls);
+    if (!edited) ++m_stats.warmBanked;
+
     finishEncode(true);
 }
 

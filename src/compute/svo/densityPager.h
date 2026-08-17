@@ -45,13 +45,33 @@
  *
  * ── THE BITSTREAM STORE IS DELIBERATELY DUMB ─────────────────────────────────
  *
- * Encoded chunks land in a host-side `unordered_map<macroIdx, vector<uint8_t>>`.
- * That is design.md 3.1's "host RAM is the authority" with none of the packet
- * hierarchy behind it, and it is a placeholder with a known shape: one
- * allocation per chunk is exactly what 3.1 says is a non-starter at world scale.
- * It is here so the round trip can be proved end to end before the store is
- * swapped for `WaterfallStreamer`, and `IBitstreamStore` is the seam that swap
- * goes through.
+ * The OWNED one is. Encoded chunks land in a host-side
+ * `unordered_map<macroIdx, vector<uint8_t>>` -- design.md 3.1's "host RAM is the
+ * authority" with none of the packet hierarchy behind it, and a placeholder with
+ * a known shape: one allocation per chunk is exactly what 3.1 says is a
+ * non-starter at world scale. It is here so the round trip can be proved end to
+ * end, and `IBitstreamStore` is the seam a real one is installed through.
+ *
+ * Two real ones exist. `WaterfallBitstreamStore` is the SAVE: packet-backed,
+ * written through to disk, and it pins every packet it touches because losing
+ * sight of a sculpted chunk is destroyed work. `BitstreamArena` is the L2 WARM
+ * CACHE: pooled, budgeted, and allowed to forget, which makes it the only one of
+ * the three that can hold a chunk whose entire value is "a decode is cheaper than
+ * a CSG re-evaluation".
+ *
+ * ── WHICH OF THE TWO A CHUNK GOES TO IS DECIDED HERE, ONCE ───────────────────
+ *
+ * `pollEncode()` asks the arena whether the chunk is EDITED and files the bytes
+ * as Durable or Warm accordingly. That is the whole of the routing, and it is one
+ * line because the question was already answered: `edited` has decided since
+ * shift 18 whether a chunk is worth STORING, and it turns out to be the same
+ * question as whether the store may forget it.
+ *
+ * What the warm half needs beyond that is one thing, and it is not in this file's
+ * eviction path: procedural slots have to become encode CANDIDATES, so that the
+ * banking happens in the background BEFORE a slot is wanted rather than inside
+ * the acquire that wants it. See DensityArenaConfig::bankProceduralBitstreams for
+ * why compressing at eviction time is the design that cannot work here.
  *
  * ── LOD1/LOD2 ARE REBUILT HERE ───────────────────────────────────────────────
  *
@@ -139,6 +159,24 @@ namespace compute::svo {
         /// numbers should differ by orders of magnitude in a session where the
         /// user flew a long way and sculpted a little.
         uint64_t discards = 0;
+
+        /**
+         * @brief Encodes filed as BitstreamClass::Warm -- procedural chunks
+         *        banked into the L2 cache rather than left to be re-evaluated.
+         *
+         * Zero unless DensityArenaConfig::bankProceduralBitstreams is set. A
+         * subset of `encodes`, so `encodes - warmBanked` is what the save file
+         * would contain.
+         *
+         * ⚠️ THE FIGURE THAT SAYS WHETHER THE CACHE IS WORTH ITS THROUGHPUT IS
+         * NOT THIS ONE. This counts what the cache COST -- one encode each, on
+         * the pipeline's most expensive stage. What it BOUGHT is the movement in
+         * `decodes` against `regenerations`: a warm cache that is working turns
+         * fault-ins of already-baked chunks from the second into the first, and a
+         * warmBanked that climbs while `regenerations` does not fall is a cache
+         * paying for entries nothing ever asks for again.
+         */
+        uint64_t warmBanked = 0;
 
         /// Acquires that only succeeded because a dirty slot was encoded
         /// synchronously first. Each one is a stall on the edit path, and a

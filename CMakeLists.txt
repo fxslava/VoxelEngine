@@ -451,6 +451,30 @@ add_test(NAME DensityArena COMMAND CudaAlgoTests --gtest_filter=DensityArenaTest
 # binary bare, which is how five suites went unrun for a shift.
 add_test(NAME DensityPager COMMAND CudaAlgoTests
          --gtest_filter=DensityPagerTest*:DensityPagerSourceTest*:DensityPagerAnnounceTest*)
+# The L2 warm cache, both halves.
+#
+# BitstreamArenaTest is device-free: the pooled block accounting, and the
+# EVICTION PRIORITY -- that a warm entry is dropped to stay inside the budget and
+# a durable one never is. Getting that backwards produces a store which reports
+# somebody's sculpted chunk as never authored, which the pager cannot tell from
+# the truth (bitstreamStore.h) and which therefore has no symptom but lost work.
+#
+# ForcedEvictionTest needs CUDA and is the shift's deliverable: a procedural chunk
+# generated in L1, BANKED into L2 by the GPU compressor, forced out under real
+# memory pressure, and unpacked back into L1 by the GPU decompressor -- asserted
+# byte-for-byte against the original AND against a poisoned regenerator, so that
+# "it decompressed" cannot be confused with "it was rebuilt".
+#
+# TieredBitstreamStoreTest is device-free and is the routing between them. The
+# pager has ONE store slot and the save format already occupies it whenever packet
+# streaming is on, so the cache is only installable through a store that dispatches
+# on class -- and the bug that store can produce is a sculpted chunk filed in the
+# tier which is allowed to forget it. Nothing reports that; the chunk just comes
+# back as procedural terrain.
+#
+# ⚠️ ALL THREE FIXTURES NAMED, per §0.5.5.
+add_test(NAME BitstreamL2 COMMAND CudaAlgoTests
+         --gtest_filter=BitstreamArenaTest*:TieredBitstreamStoreTest*:ForcedEvictionTest*)
 # Device-free: packet-space arithmetic, the state machine, the blob container,
 # and the decode plan that pairs a container's chunks with destination pages.
 add_test(NAME PacketSpace COMMAND CudaAlgoTests --gtest_filter=PacketSpace*:PacketState*:PacketBlob*:PacketDecodePlanTest*)

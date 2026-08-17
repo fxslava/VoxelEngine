@@ -510,6 +510,90 @@ TEST_F(DensityArenaTest, AProceduralChunkIsNeverAnEncodeCandidate) {
            "expensive stage in the pipeline reproducing what the scene already says";
 }
 
+// ===========================================================================
+// 5b. THE L2 WARM CACHE'S CANDIDATE POLICY
+//
+// The test above is about the SAVE FILE and stays true: reproducible density must
+// never be encoded on its way to the disk. `bankProceduralBitstreams` is about
+// what a fault-in COSTS instead -- a decode rather than a full CSG re-evaluation
+// -- so with it on the same chunks become candidates, and their bytes go to a RAM
+// cache that is allowed to forget them (bitstreamArena.h).
+//
+// Two properties, and the second is the one that can lose data.
+// ===========================================================================
+
+TEST_F(DensityArenaTest, WithTheWarmCacheOnAProceduralChunkIsOfferedAfterAll) {
+    DensityArenaConfig cfg = smallArena();
+    cfg.bankProceduralBitstreams = true;
+    arena.initialize(cfg);
+
+    ASSERT_EQ(acquire(arena, 7), AcquireStatus::Acquired);
+    arena.markWritten(7, WriteSource::Procedural);
+    advance(arena, 60);
+
+    std::vector<uint32_t> candidates;
+    arena.collectEncodeCandidates(/*underPressure*/ false, candidates);
+    ASSERT_EQ(candidates.size(), 1u)
+        << "the warm cache is on and the chunk was still not offered, so nothing can ever "
+           "be banked and every fault-in re-runs the CSG";
+    EXPECT_EQ(candidates[0], 7u);
+
+    // AND IT IS STILL NOT EDITED, which is what keeps the bytes out of the save.
+    // Banking changes where they GO, never what they ARE.
+    EXPECT_FALSE(arena.isEdited(7));
+
+    // ...nor does it change the one rule: this slot is still discardable, because
+    // the density is still reproducible whether or not it has been banked.
+    EXPECT_TRUE(arena.hasEvictableSlot());
+    EXPECT_TRUE(arena.validateIndices());
+}
+
+// ⚠️ THE ORDER BETWEEN THE TWO KINDS IS A SAFETY PROPERTY, NOT A PREFERENCE.
+//
+// One encode may be in flight at a time (the encoder is not reentrant), and with
+// the cache on the candidate set fills with cold procedural slots -- in a world
+// nobody has sculpted, all of them. The single chunk holding the only copy of a
+// brush stroke must not queue behind that: it is the one whose encode is the
+// difference between a saved stroke and a discarded one, and the others are an
+// optimisation whose worst case is the behaviour that shipped.
+TEST_F(DensityArenaTest, AnEditedChunksEncodeOutranksBankingTheCache) {
+    DensityArenaConfig cfg = smallArena();
+    cfg.bankProceduralBitstreams = true;
+    cfg.maxEncodesPerTick = 1;
+    arena.initialize(cfg);
+
+    // Three procedural chunks acquired and written FIRST, so the edited one is
+    // last in every arrival order the index could have.
+    for (uint32_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        arena.markWritten(i, WriteSource::Procedural);
+    }
+    ASSERT_EQ(acquire(arena, 3), AcquireStatus::Acquired);
+    arena.markWritten(3);                       // the brush stroke
+    ASSERT_TRUE(arena.isEdited(3));
+
+    advance(arena, 60);
+
+    std::vector<uint32_t> candidates;
+    arena.collectEncodeCandidates(/*underPressure*/ true, candidates);
+    ASSERT_EQ(candidates.size(), 1u);
+    EXPECT_EQ(candidates[0], 3u)
+        << "a cache fill was offered ahead of the chunk holding the only copy of user data";
+
+    // Once the stroke is clean, the cache fills get their turn -- deferral, not
+    // exclusion. If this were empty the warm cache would only ever run in a world
+    // with nothing sculpted in it.
+    uint64_t generation = 0;
+    ASSERT_TRUE(arena.beginEncode(3, generation));
+    arena.endEncode(3, generation, true);
+    ASSERT_FALSE(arena.isDirty(3));
+
+    arena.collectEncodeCandidates(/*underPressure*/ true, candidates);
+    ASSERT_EQ(candidates.size(), 1u) << "the procedural backlog never became eligible";
+    EXPECT_LT(candidates[0], 3u);
+    EXPECT_TRUE(arena.validateIndices());
+}
+
 TEST_F(DensityArenaTest, ADirtyProceduralChunkIsEvictedByBeingDiscarded) {
     // Fill the arena with dirty procedural chunks: under the old rule every one
     // of these was ineligible and the next acquire would have returned Full.

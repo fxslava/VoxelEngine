@@ -5,6 +5,7 @@
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/densityPager.h"
+#include "compute/svo/tieredBitstreamStore.h"   // and bitstreamArena.h, which it includes
 #include "core/debugVariable.h"
 #include "core/logger.h"
 #include "scene/components.h"
@@ -173,6 +174,31 @@ namespace compute {
             svo::DensityArenaConfig arena;
             arena.slotCount = densityArenaSlots;
 
+            // ══ THE L2 WARM CACHE IS ON ═══════════════════════════════════════
+            //
+            // Procedural density is compressed on its way out of the arena and
+            // decoded back in rather than re-evaluated through the CSG stack. See
+            // DensityArenaConfig::bankProceduralBitstreams for why this is a
+            // candidate policy and not a hook in the eviction, and for what it
+            // trades: encoder throughput on the way out for decode latency on the
+            // way back.
+            //
+            // ⚠️ ONLY SAFE BECAUSE THERE IS A STORE THAT CAN FORGET, AND THAT IS
+            // WHY THE CACHE IS BUILT ON THE LINE ABOVE THE FLAG RATHER THAN AFTER
+            // THE PAGER. Banking into a store that keeps everything -- the pager's
+            // own HostBitstreamStore -- is unbounded host RAM proportional to how
+            // far the camera flew, which is strictly worse than the discard it
+            // replaces. The arena config is fixed at initialize(), so a cache built
+            // afterwards and found wanting could not retract the permission; built
+            // first, the permission cannot outlive the thing that justifies it.
+            //
+            // Neither call below can fail -- initialize() returns void, and the
+            // tiered store only refuses when BOTH tiers are null -- so this is an
+            // ordering guarantee and not an unchecked one.
+            m_densityWarmCache = std::make_unique<svo::BitstreamArena>();
+            m_densityWarmCache->initialize();          // 64 MiB, see bitstreamArena.h
+            arena.bankProceduralBitstreams = true;
+
             auto pager = std::make_unique<svo::DensityPager>();
             if (!pager->initialize(m_cuda, m_svoManager.get(), arena)) {
                 // Fatal for the WORLD, not merely for paging: the pool has
@@ -189,6 +215,19 @@ namespace compute {
                 return false;
             }
             m_densityPager = std::move(pager);
+
+            // ══ THE ROUTING, BEFORE ANYTHING CAN ENCODE THROUGH IT ═════════════
+            //
+            // Captured first, and it is the pager's own HostBitstreamStore: the
+            // durable tier's fallback for whenever the waterfall is absent or
+            // detached. It keeps everything, which is the correct behaviour for
+            // save-format bytes and the wrong one for cache bytes -- which is
+            // exactly why the two are now separated rather than sharing a store.
+            m_pagerOwnedStore = m_densityPager->store();
+
+            m_densityStore = std::make_unique<svo::TieredBitstreamStore>();
+            m_densityStore->initialize(m_pagerOwnedStore, m_densityWarmCache.get());
+            m_densityPager->setStore(m_densityStore.get());
 
             if (m_rockSystem) {
                 m_rockSystem->setDensityPager(m_densityPager.get());
@@ -217,6 +256,10 @@ namespace compute {
                      "page pool sized to match instead of {} pages.",
                      densityArenaSlots,
                      m_densityPager->arena().arenaBytes() / (1024.0 * 1024.0), maxPages);
+            LOG_INFO("SimulationEngine: L2 warm cache ON -- procedural density is compressed on "
+                     "eviction into a {:.0f} MiB budget and decoded back instead of re-evaluated. "
+                     "Watch `decodes` against `regenerations`: that ratio is the whole case for it.",
+                     m_densityWarmCache->config().budgetBytes / (1024.0 * 1024.0));
         }
 
         // ==================================================================
@@ -324,6 +367,19 @@ namespace compute {
             LOG_ERROR("SimulationEngine: refusing to swap the bitstream store with an encode in "
                       "flight; the chunk being written would be filed nowhere.");
             return false;
+        }
+
+        // ══ THE DURABLE HALF ONLY, AND THE WARM CACHE STAYS ATTACHED ═══════════
+        //
+        // The pager's slot holds the tiered store for the session (see
+        // initializeSvo). Re-pointing the whole slot here would drop the L2 cache
+        // on every grid change and, worse, on shutdownWaterfall()'s detach -- at
+        // which point banking is still ON and the bytes would land in a store that
+        // keeps them forever. Null means "back to the pager's own host store",
+        // which is the fallback the caller wants and not an empty store.
+        if (m_densityStore) {
+            m_densityStore->setDurableTier(store ? store : m_pagerOwnedStore);
+            return true;
         }
 
         m_densityPager->setStore(store);
@@ -470,6 +526,25 @@ namespace compute {
         // must have drained anything reading the slots it is declaring free.
         if (m_densityPager) m_densityPager->resetResidency();
 
+        // ══ AND THE L2 CACHE, FOR THE SAME REASON ONE LINE UP ═════════════════
+        //
+        // ⚠️ THE WARM ENTRIES ARE KEYED BY MACRO INDEX, WHICH HAS JUST STOPPED
+        // MEANING ANYTHING. resetResidency() drops the arena's statements about
+        // which chunk is where; these are statements about which chunk's density
+        // is which BYTES, and a wipe falsifies them just as completely. Left in
+        // place, chunk 4,102 of the new world faults in and is served the old
+        // world's chunk 4,102 -- a valid container, decoded perfectly, into the
+        // wrong cell. That is the failure packetDecodePlan.h calls the silent one:
+        // real geometry in the wrong place, with nothing reporting an error.
+        //
+        // ⚠️ THE WARM TIER ONLY, AND NOT THE DURABLE ONE. Cache bytes can always
+        // be re-derived, so dropping them costs a CSG evaluation. Durable bytes
+        // are somebody's save file; clearing them here would destroy work that a
+        // wipe of the VOXEL POOLS has no business touching, and their tier's
+        // lifecycle belongs to whoever attached it (EditorVoxelWorld flushes it
+        // through to disk on the way past).
+        if (m_densityWarmCache) m_densityWarmCache->clear();
+
         // Same statement for the coarse cascades, and it is needed for the same
         // reason: every group index the coarse arenas hold describes a page
         // clearAll() is about to zero. Their slots and pages survive the wipe --
@@ -601,6 +676,20 @@ namespace compute {
         // it, so it has to outlive the render manager that owns the bake.
         if (m_coarsePager)   { m_coarsePager->destroy();   m_coarsePager.reset(); }
         if (m_densityPager)  { m_densityPager->destroy();  m_densityPager.reset(); }
+
+        // AFTER the pager, and that ordering is load-bearing rather than tidy.
+        // DensityPager::destroy() drives the in-flight encode to completion so its
+        // bytes are not abandoned -- which means it WRITES THROUGH THIS STORE
+        // during teardown. Freeing the store first is a use-after-free inside
+        // pollEncode(), at shutdown, only when there was work in flight, which at
+        // a normal shutdown there always is.
+        //
+        // The durable tier is not ours and has already been detached by whoever
+        // owns it (EditorVoxelWorld::shutdownWaterfall), so this drops pointers
+        // and a RAM budget and nothing else.
+        if (m_densityStore)     { m_densityStore->shutdown();     m_densityStore.reset(); }
+        if (m_densityWarmCache) { m_densityWarmCache->shutdown(); m_densityWarmCache.reset(); }
+        m_pagerOwnedStore = nullptr;
 
         if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }
         if (m_svoManager)    { m_svoManager->destroy();    m_svoManager.reset(); }

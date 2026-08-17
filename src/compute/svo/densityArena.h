@@ -169,6 +169,57 @@ namespace compute::svo {
         // thrashing, so ResidencyMode::Forced is allowed to take a visible
         // chunk. It comes back on the next frame's fault-in.
         uint32_t workingSetLockTicks = 2;
+
+        // ======================================================================
+        // THE L2 WARM CACHE -- WHETHER PROCEDURAL DENSITY IS WORTH COMPRESSING
+        //
+        // The header above says an unedited slot is "the cheapest eviction
+        // candidate there is: throw the density away and let it be re-evaluated".
+        // That is a statement about the SAVE FILE and it is still true: those
+        // bytes must never reach the disk, because the scene describes them
+        // exactly and storing them would grow the save with how far the user flew.
+        //
+        // It is NOT a statement about what re-acquiring costs, and there the
+        // numbers are the other way round:
+        //
+        //     re-evaluate a chunk  ->  csg_eval_chunk_kernel over 32^3
+        //     decode a chunk       ->  the 4x4x4 decompressor
+        //
+        // So a chunk that is about to be discarded is worth ENCODING FIRST and
+        // keeping the bytes in RAM -- an L2 warm cache (bitstreamArena.h), which
+        // is a cache and not a record: bounded, never written to disk, and free to
+        // forget anything, because a forgotten chunk falls back to exactly the
+        // re-evaluation that would have happened anyway.
+        //
+        // With this on, a resident slot holding only procedural density becomes an
+        // encode candidate. Nothing else changes here: the encode is the same
+        // encode, it still runs one at a time in the background, and the chunk is
+        // still discardable the whole time -- so this buys latency on the way back
+        // in and costs encoder throughput on the way out, and NOTHING about the
+        // one rule moves.
+        //
+        // ⚠️ AND THE ENCODE HAPPENS BEFORE THE EVICTION, NOT DURING IT. That is
+        // the entire reason this is a candidate policy rather than a hook in
+        // acquire(): a victim is chosen at the instant its slot is needed, and
+        // VoxelEncoder is neither reentrant nor synchronous (design.md R4), so
+        // compressing at eviction time would mean a stall on the fault-in path for
+        // a saving that is only ever collected later. Banking the coldest
+        // procedural slots in the background instead means the eviction itself
+        // stays free: by the time the slot is taken, its bytes are already in L2
+        // and the slot is CLEAN, which is a state the existing eviction path
+        // already handles without knowing any of this exists.
+        //
+        // ⚠️ OFF BY DEFAULT, and that is a decision about measurement rather than
+        // about confidence. It trades encoder throughput -- the single most
+        // expensive stage in the pipeline, and the one §0.9.2 showed to be the
+        // choke -- for decode latency on revisits. Which way that comes out
+        // depends on how often the camera returns to a region, so it is a number
+        // to be measured in the editor and not a default to be assumed.
+        //
+        // Requires a regenerator, and gets one for free: without one,
+        // DensityPager::markWritten() upgrades every Procedural tag to UserEdit,
+        // so there are no unedited dirty slots for this to offer.
+        bool bankProceduralBitstreams = false;
     };
 
     /// What a slot is doing. Orthogonal to dirty and to the pin count, both of
@@ -422,10 +473,24 @@ namespace compute::svo {
          *
          * Pressure overrides the debounce and never the pin: see the header.
          *
-         * UNEDITED CHUNKS ARE NEVER CANDIDATES, however dirty they are. Encoding
-         * one would spend the most expensive stage in the pipeline producing
-         * bytes whose only purpose is to reconstruct something the scene already
-         * describes -- and then write them to the save file.
+         * UNEDITED CHUNKS ARE NEVER CANDIDATES, however dirty they are -- unless
+         * `bankProceduralBitstreams` is set. Encoding one otherwise spends the
+         * most expensive stage in the pipeline producing bytes whose only purpose
+         * is to reconstruct something the scene already describes, and then
+         * writes them to the save file. With the warm cache on, those bytes have
+         * a second purpose (they make the fault-in a decode instead of a
+         * re-evaluation) and a different destination (RAM, never the disk), so
+         * they are offered -- see bankProceduralBitstreams.
+         *
+         * ⚠️ EDITED CHUNKS COME FIRST, ALWAYS. With the warm cache on, the
+         * candidate set gains every cold procedural slot in the arena -- which in
+         * a world nobody has sculpted is nearly all of them -- while
+         * maxEncodesPerTick stays 1 because the encoder is not reentrant. An
+         * unordered set would then leave the ONE chunk holding the only copy of
+         * somebody's brush stroke waiting behind an arbitrary number of cache
+         * fills, so a stroke could sit unencoded for as long as the arena keeps
+         * finding procedural work. Two passes rather than one: the safety-critical
+         * encodes are drained before an optimisation is allowed to start.
          */
         void collectEncodeCandidates(bool underPressure, std::vector<uint32_t>& outMacroIdx) const;
 
@@ -609,6 +674,16 @@ namespace compute::svo {
 
         uint32_t findFreeSlot();
         uint32_t findEvictionVictim(bool ignoreWorkingSetLock);
+
+        /// Membership of m_encodeSlots, IN ONE PLACE. Spelled at two mutation
+        /// sites before the warm cache existed, which was survivable while the
+        /// predicate was a fixed three-way test and is not now that it reads a
+        /// config flag: an index built by one spelling and maintained by the other
+        /// does not crash, it silently stops offering candidates.
+        bool owesEncode(const Slot& slot) const {
+            return slot.state == SlotState::Resident && slot.dirty()
+                && (slot.edited || m_config.bankProceduralBitstreams);
+        }
 
         /// True while @p slot is inside the working set lock window. Never true
         /// for a slot that has not been reported visible at all.

@@ -22,6 +22,7 @@
 #include "compute/memory/meshBudget.h"
 
 #include <algorithm>
+#include <limits>
 #include <unordered_set>
 
 using compute::memory::MeshBudgetCandidate;
@@ -64,12 +65,11 @@ bool dropped(const MeshBudgetPlan& plan, uint32_t macroIdx, uint32_t lod) {
                        });
 }
 
+/// The two authored edges, with the rest of the chain derived by doubling --
+/// exactly what the engine builds. Kept as a helper so every test below states
+/// the two numbers a scene actually authors and nothing else.
 MeshBudgetRings makeRings(float lod0, float lod1, uint64_t budget) {
-    MeshBudgetRings rings;
-    rings.lod0MaxDistance = lod0;
-    rings.lod1MaxDistance = lod1;
-    rings.budgetVertices  = budget;
-    return rings;
+    return compute::memory::makeCascadeRings(lod0, lod1, budget);
 }
 
 } // namespace
@@ -85,7 +85,37 @@ TEST(MeshBudgetRings, FinestPermittedLodFollowsTheBands) {
     EXPECT_EQ(finestPermittedLod(256.1f,  rings), 1u);
     EXPECT_EQ(finestPermittedLod(512.0f,  rings), 1u);
     EXPECT_EQ(finestPermittedLod(512.1f,  rings), 2u);
-    EXPECT_EQ(finestPermittedLod(99999.f, rings), 2u);
+}
+
+// ⚠️ THE CLAIM THE DEEP CHAIN IS FOR, AS AN ASSERTION. Before it, EVERY
+// distance past the second ring answered "cascade 2" -- which is why a mountain
+// two kilometres away was still being kept at a resolution nothing on screen
+// could resolve, and why `Big.scene` exhausted the geometry pool
+// (`allocFail 2102`) and the density arena (`2048/2048 slots`) at once.
+//
+// Each ring is twice the last because a cascade's voxel is twice the last one's.
+// The numbers below are the doubling written out, so a change to the derivation
+// has to be made here too rather than passing silently.
+TEST(MeshBudgetRings, TheChainKeepsGettingCoarserPastTheSecondRing) {
+    const MeshBudgetRings rings = makeRings(256.0f, 512.0f, 0);
+
+    EXPECT_EQ(finestPermittedLod(1024.0f,  rings), 2u);
+    EXPECT_EQ(finestPermittedLod(1024.1f,  rings), 3u);
+    EXPECT_EQ(finestPermittedLod(2048.0f,  rings), 3u);
+    EXPECT_EQ(finestPermittedLod(4096.0f,  rings), 4u);
+    EXPECT_EQ(finestPermittedLod(8192.0f,  rings), 5u);
+    EXPECT_EQ(finestPermittedLod(65536.0f, rings), 8u);
+}
+
+// The coarsest cascade is the world's FALLBACK and has no outer ring: a chunk
+// past every edge keeps it, because the alternative to a few hundred vertices
+// out there is a hole in the horizon. Distinct from the non-finite case below,
+// which is a chunk whose position is garbage rather than one that is far away.
+TEST(MeshBudgetRings, ThePastEverythingCaseLandsOnTheCoarsestCascadeAndStops) {
+    const MeshBudgetRings rings = makeRings(256.0f, 512.0f, 0);
+
+    EXPECT_EQ(finestPermittedLod(1.0e9f, rings), SVO_MAX_LODS - 1);
+    EXPECT_EQ(finestPermittedLod(std::numeric_limits<float>::max(), rings), SVO_MAX_LODS - 1);
 }
 
 // A chunk whose position is garbage must not be treated as sitting on the
@@ -95,7 +125,21 @@ TEST(MeshBudgetRings, NonFiniteDistanceIsInfinitelyFar) {
     const MeshBudgetRings rings = makeRings(256.0f, 512.0f, 0);
     const float nan = std::numeric_limits<float>::quiet_NaN();
 
+    // SVO_MAX_LODS, not SVO_MAX_LODS - 1: "past every ring" is a real place and
+    // keeps the coarsest cascade; "no position at all" is not, and permits
+    // nothing.
     EXPECT_EQ(finestPermittedLod(nan, rings), SVO_MAX_LODS);
+
+    // ...and even then demotion stops one short of a hole, because that is the
+    // stage's invariant and not a property of the distance. Evicting the chunk
+    // is the CEILING's job, and only once it has run out of demotions.
+    std::vector<MeshBudgetCandidate> chunks{ makeChunk(7, nan) };
+    const MeshBudgetPlan plan = planMeshBudget(chunks, rings);
+
+    for (const auto& drop : plan.drops) {
+        EXPECT_FALSE(drop.evictsChunk) << "demotion evicted a chunk with a garbage position";
+    }
+    EXPECT_GT(plan.verticesAfter, 0u);
 }
 
 TEST(MeshBudgetRings, DemotionRunsWithNoBudgetAtAll) {
@@ -124,9 +168,16 @@ TEST(MeshBudgetRings, DemotionRunsWithNoBudgetAtAll) {
 }
 
 TEST(MeshBudgetRings, DemotionNeverEvictsAChunkEntirely) {
-    // Every chunk far away and holding all three LODs. Demotion should take
-    // LOD0 and LOD1 from all of them and stop -- a ring must never produce a
-    // hole, however far the chunk is.
+    // Every chunk far away and holding blocks at cascades 0..2 only. At 5,000
+    // units the rings permit cascade 5, which none of these chunks has -- the
+    // region out there is drawn from its GROUP's block, which belongs to the
+    // group's anchor chunk and not to any of these.
+    //
+    // ⚠️ SO THE LOOP WOULD WALK PAST EVERY BLOCK THEY OWN. Demotion should take
+    // LOD0 and LOD1 and stop at the last one standing: a ring must never produce
+    // a hole, however far the chunk is and however deep the chain gets. This is
+    // the case that made that guard explicit -- with three cascades the deepest
+    // ring could only ever demand cascade 2, which every chunk here holds.
     std::vector<MeshBudgetCandidate> chunks;
     for (uint32_t i = 0; i < 50; ++i) chunks.push_back(makeChunk(i, 5000.0f));
 

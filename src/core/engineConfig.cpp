@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <string>
 
 using json = nlohmann::json;
 
@@ -53,8 +54,12 @@ namespace core {
         // count the surplus pages can never be addressed, and SvoManager clamps
         // to that anyway; this stops a hand-edited file asking for gigabytes
         // before it gets there.
-        voxelMemory.coarsePagesLod1 = std::min(voxelMemory.coarsePagesLod1, kCoarsePagesMax);
-        voxelMemory.coarsePagesLod2 = std::min(voxelMemory.coarsePagesLod2, kCoarsePagesMax);
+        // Cascade 0 is the fine one and is not paged here; a non-zero there is a
+        // hand-edit that would size a pool nothing ever indexes.
+        voxelMemory.coarsePages[0] = 0;
+        for (uint32_t lod = 1; lod < VoxelMemoryBudget::kCascades; ++lod) {
+            voxelMemory.coarsePages[lod] = std::min(voxelMemory.coarsePages[lod], kCoarsePagesMax);
+        }
     }
 
     bool EngineConfig::load(const std::string& path) {
@@ -82,10 +87,23 @@ namespace core {
                 readUint(*cache, "maxInFlightBakes", voxelMemory.maxInFlightBakes);
             voxelMemory.densityPagingEnabled =
                 readBool(*cache, "densityPagingEnabled", voxelMemory.densityPagingEnabled);
-            voxelMemory.coarsePagesLod1 =
-                readUint(*cache, "coarsePagesLod1", voxelMemory.coarsePagesLod1);
-            voxelMemory.coarsePagesLod2 =
-                readUint(*cache, "coarsePagesLod2", voxelMemory.coarsePagesLod2);
+            // ⚠️ ONE KEY PER CASCADE, AND THE OLD TWO STILL READ. A config
+            // written before the deep cascades carries `coarsePagesLod1` and
+            // `coarsePagesLod2` and nothing else; dropping those spellings
+            // would silently reset a tuned installation to the defaults, which
+            // is exactly the sort of change that gets blamed on the feature it
+            // arrived with. They are read FIRST so a file carrying both
+            // spellings has the explicit per-cascade key win.
+            voxelMemory.coarsePages[1] =
+                readUint(*cache, "coarsePagesLod1", voxelMemory.coarsePages[1]);
+            voxelMemory.coarsePages[2] =
+                readUint(*cache, "coarsePagesLod2", voxelMemory.coarsePages[2]);
+
+            for (uint32_t lod = 1; lod < VoxelMemoryBudget::kCascades; ++lod) {
+                const std::string key = "coarsePagesLod" + std::to_string(lod);
+                voxelMemory.coarsePages[lod] =
+                    readUint(*cache, key.c_str(), voxelMemory.coarsePages[lod]);
+            }
         }
 
         clamp();
@@ -108,9 +126,15 @@ namespace core {
             { "densityArenaSlots",    clamped.voxelMemory.densityArenaSlots    },
             { "maxInFlightBakes",     clamped.voxelMemory.maxInFlightBakes     },
             { "densityPagingEnabled", clamped.voxelMemory.densityPagingEnabled },
-            { "coarsePagesLod1",      clamped.voxelMemory.coarsePagesLod1      },
-            { "coarsePagesLod2",      clamped.voxelMemory.coarsePagesLod2      },
         };
+
+        // One key per cascade, written out in full rather than only where it
+        // differs from the default: this file is meant to be hand-edited, and a
+        // setting you cannot see is a setting you cannot change.
+        for (uint32_t lod = 1; lod < VoxelMemoryBudget::kCascades; ++lod) {
+            root["voxelMemory"]["coarsePagesLod" + std::to_string(lod)] =
+                clamped.voxelMemory.coarsePages[lod];
+        }
 
         std::ofstream file(path);
         if (!file.is_open()) return false;

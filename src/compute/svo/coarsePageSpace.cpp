@@ -139,18 +139,29 @@ namespace compute::svo {
         return fill;
     }
 
-    void coarsePoolComparison(uint32_t slots, size_t& outShared, size_t& outSeparate) {
-        // SHARED: one page index addresses all three pools, so every slot
-        // reserves a page in each of them -- three full 32 KiB pages per slot,
-        // and the coarse two are unused for 7 slots in 8 and 63 in 64.
-        outShared = coarsePoolBytes(static_cast<size_t>(slots) * SVO_MAX_LODS);
+    void coarsePoolComparison(uint32_t slots, size_t& outShared, size_t& outSeparate,
+                              uint32_t cascades) {
+        if (cascades == 0) { outShared = 0; outSeparate = 0; return; }
+        if (cascades > SVO_MAX_LODS) cascades = SVO_MAX_LODS;
+
+        // SHARED: one page index addresses every pool, so each slot reserves a
+        // full 32 KiB page in all of them -- and cascade l's is unused for
+        // (8^l - 1) slots in 8^l. Linear in the cascade count, which is what
+        // makes the design get WORSE as the chain deepens: eleven cascades
+        // would reserve 2.75 GiB for an 8,192-slot residency.
+        outShared = coarsePoolBytes(static_cast<size_t>(slots) * cascades);
 
         // SEPARATE: the fine pool is unchanged, and each coarse pool holds one
         // page per GROUP the fine residency spans rather than one per chunk.
         // Rounded up, because a residency that covers part of a group still
         // needs that group's page.
+        //
+        // The per-cascade term falls by 8x each level, so the whole tail
+        // converges: past the point where the residency fits in one group a
+        // cascade costs exactly one page, however many more there are. That is
+        // the arithmetic that makes a deep chain nearly free.
         size_t separate = coarsePoolBytes(slots);   // LOD0, unchanged
-        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 1; lod < cascades; ++lod) {
             const uint32_t perGroup = coarseGroupChunks(lod);
             separate += coarsePoolBytes((static_cast<size_t>(slots) + perGroup - 1) / perGroup);
         }

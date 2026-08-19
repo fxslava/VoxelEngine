@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace compute::memory {
 
@@ -25,21 +26,44 @@ namespace {
 
 } // namespace
 
+MeshBudgetRings makeCascadeRings(float lod0Max, float lod1Max, uint64_t budgetVertices) {
+    MeshBudgetRings rings;
+    rings.budgetVertices = budgetVertices;
+
+    rings.lodMaxDistance[0] = lod0Max;
+    if (svo::SVO_MAX_LODS > 1) rings.lodMaxDistance[1] = std::max(lod1Max, lod0Max);
+
+    for (uint32_t lod = 2; lod < svo::SVO_MAX_LODS; ++lod) {
+        rings.lodMaxDistance[lod] = rings.lodMaxDistance[lod - 1] * 2.0f;
+    }
+
+    // The coarsest cascade is the fallback and has no outer ring. Its entry is
+    // never consulted by finestPermittedLod(), which stops one short; it is set
+    // beyond anything a world can produce so that a reader who does look at it
+    // reads "never dropped" rather than a number that looks like a limit.
+    if (svo::SVO_MAX_LODS > 0) {
+        rings.lodMaxDistance[svo::SVO_MAX_LODS - 1] = std::numeric_limits<float>::max();
+    }
+    return rings;
+}
+
 uint32_t finestPermittedLod(float distance, const MeshBudgetRings& rings) {
     // A non-finite distance means a chunk whose position is garbage. Treated as
     // infinitely far rather than as zero: the failure mode of "too coarse" is a
-    // blurry chunk, and of "too fine" is a pool that never converges.
+    // blurry chunk, and of "too fine" is a pool that never converges. This is
+    // the ONE case that returns SVO_MAX_LODS, i.e. "keep nothing".
     if (!std::isfinite(distance)) return svo::SVO_MAX_LODS;
 
-    if (distance <= rings.lod0MaxDistance) return 0;
-    if (distance <= rings.lod1MaxDistance) return 1;
+    // The last cascade is deliberately not tested. It is the world's fallback:
+    // a chunk past every ring keeps it, because the alternative to a 500-vertex
+    // block out there is a hole in the horizon. What lies past it is the
+    // streaming radius's business, and whether the density behind it is still
+    // paged in is not a question the mesh budget can answer.
+    for (uint32_t lod = 0; lod + 1 < svo::SVO_MAX_LODS; ++lod) {
+        if (distance <= rings.lodMaxDistance[lod]) return lod;
+    }
 
-    // Everything beyond the second ring keeps LOD2 and nothing finer. There is
-    // deliberately no third ring: what lies past LOD2 is the streaming radius's
-    // business, and a chunk that should not be resident at all is not a
-    // question the mesh budget can answer -- it does not know whether the
-    // density behind it is still paged in.
-    return 2;
+    return svo::SVO_MAX_LODS - 1;
 }
 
 MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates,
@@ -100,7 +124,7 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
     // ------------------------------------------------------------------------
     // STAGE 1 -- the rings. Unconditional, and independent of the budget.
     //
-    // A chunk past lod0MaxDistance surrenders its LOD0 block whether or not
+    // A chunk past lodMaxDistance[0] surrenders its LOD0 block whether or not
     // there is room for it, because the vertices buy nothing at that distance.
     // Running this before the ceiling is what keeps stage 2 from evicting whole
     // chunks that would have fitted once they were coarsened.
@@ -109,6 +133,24 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         const uint32_t finest = finestPermittedLod(chunk.distance, rings);
 
         for (uint32_t lod = 0; lod < finest && lod < svo::SVO_MAX_LODS; ++lod) {
+            // ⚠️ NEVER THE LAST BLOCK. Demotion is a QUALITY policy and its
+            // stated invariant is that it cannot produce a hole -- only the
+            // ceiling below is allowed to evict, and only after the rings have
+            // shrunk everything they can.
+            //
+            // The guard was implicit while there were three cascades: the
+            // deepest ring could demand at most cascade 2, and a chunk holding
+            // any blocks at all held that one. With eleven, a chunk 5,000 units
+            // away is permitted cascade 5 and typically holds nothing past
+            // cascade 2 -- the region out there is drawn from its GROUP's block,
+            // which belongs to the group's anchor chunk and not to this one. So
+            // the loop would walk straight past every block the chunk owns and
+            // evict it outright, in the stage that is documented never to.
+            //
+            // Stopping one short leaves the chunk drawn at the coarsest cascade
+            // it actually has, which is exactly the pre-deep-chain behaviour and
+            // is the direction that keeps a horizon rather than a hole.
+            if (chunk.liveBlocks() <= 1) break;
             release(chunk, lod, /*demotion*/ true);
         }
     }

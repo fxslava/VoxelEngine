@@ -190,6 +190,11 @@ set(SOURCE_COMPUTE_SVO
     # Device-free and, as of shift 18, called by nothing yet; see its header.
     src/compute/svo/coarsePageSpace.h src/compute/svo/coarsePageSpace.cpp
     src/compute/svo/coarsePager.h src/compute/svo/coarsePager.cpp
+    # The scout raymarcher's host side: one ray per screen tile through the
+    # cascade chain, reporting what the camera needs and does not have. Replaces
+    # the radius bootstrap shell, which could only ever ask for FINE chunks near
+    # the viewer -- see svoScout.h.
+    src/compute/svo/svoScout.h src/compute/svo/svoScout.cpp
     # The 4x4x4 unit the codec batches in, at every cascade, plus the key that
     # tells one cascade's sectors from another's. Device-free: this is the
     # arithmetic whose failure mode is geometry in a cell nobody authored.
@@ -421,6 +426,15 @@ set(TEST_SUITES
     # Device-free, and the only part of the geometry-cache profiler a machine
     # can check: that a cell's area really is its block's share of the pool.
     tests/suites/test_treemap_layout.cpp
+    # Device-free: which registered voxel layers get unregistered, and the two
+    # uuids a voxelize juggles. The reconcile is the only DELETE in the voxel
+    # path driven by an absence rather than by a user action.
+    tests/suites/test_voxel_layer_reconcile.cpp
+    # Needs CUDA: the scout raymarcher. Its output is only ever a residency
+    # request, so a march that reports the WRONG page shows up as pages
+    # streaming in where the camera is not looking -- which reads as a streaming
+    # bug rather than as a ray that went the wrong way.
+    tests/suites/test_svo_scout.cpp
     # Device-free: the settings file the cache's pool sizes are read from, and
     # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
     tests/suites/test_engine_config.cpp
@@ -477,6 +491,11 @@ set(TEST_EDITOR_SOURCES
     # panel: everything above it is a picture, and area proportionality is the
     # one claim that picture makes which a machine can check.
     src/editor/treemapLayout.cpp
+    # The voxel-layer reconcile's decision. Device-free, registry-free, and the
+    # thing that decides whether a freshly voxelized layer is kept or collected
+    # -- shift 24 lost a whole pass to it being fed a claim list built from the
+    # wrong uuid. See src/editor/voxelLayerReconcile.h.
+    src/editor/voxelLayerReconcile.cpp
 )
 
 set(TEST_SOURCES
@@ -495,6 +514,10 @@ set(CUDA_KERNELS
     "src/kernels/voxelize.cu"
     "src/kernels/mc.cu"
     "src/kernels/svo.cu"
+    # The scout raymarcher. CUDA rather than HLSL because it READS THE PAGE
+    # TABLES, which are cuMemAlloc allocations a D3D12 shader cannot see -- see
+    # the header of svo_scout.cu for why mirroring them would be worse.
+    "src/kernels/svo_scout.cu"
     "src/kernels/render.cu"
     "src/kernels/pyramid.cu"
     "src/kernels/erosion.cu"

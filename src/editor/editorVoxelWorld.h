@@ -14,6 +14,9 @@
 #include "compute/svo/densityArena.h"      // DensityArena::SlotView, for the arena scratch
 #include "compute/svo/terrainFootprint.h"
 #include "compute/svo/voxelizeJob.h"
+// By value: the per-tick scratch below holds SvoScout::CoarseRequest, which is a
+// nested type and so cannot be forward-declared.
+#include "compute/svo/svoScout.h"
 // The tiered packet streamer, by value. Every member below is owned outright
 // rather than held behind a pointer, because their lifetimes are exactly this
 // object's and the bring-up order between them is fixed -- store, then I/O
@@ -267,8 +270,37 @@ namespace editor {
          * registered because nothing names it, and the region composites TWICE.
          * Invisible for a Union and destructive for a Subtract.
          */
+        /**
+         * @brief What a finished migration hands back.
+         *
+         * ⚠️ A STRUCT WITH TWO NAMED FIELDS, AND NOT TWO `uint64_t` PARAMETERS,
+         * BECAUSE THE SWAP HAS ALREADY HAPPENED ONCE. Shift 23 shipped this as
+         * `std::function<void(uint64_t)>` and tickVoxelize() passed the BAKED
+         * uuid to a lambda whose parameter was named `sourceUuid`. Both are
+         * uint64_t, so nothing complained; the callback then looked the baked
+         * uuid up in the scene, found nothing (its entity is the thing the
+         * callback exists to create), and returned early. The result was a layer
+         * the engine had just spent seconds encoding and that no entity claimed,
+         * which syncVoxelLayers() collected on the very next frame:
+         *
+         *     [Editor] Voxel layer <uuid> has no entity in the scene any more;
+         *              unregistering it and repainting its footprint.
+         *
+         * A silent, total loss of the pass's output, with every counter reading
+         * normal. Naming the two fields is what makes that mistake unspellable.
+         */
+        struct VoxelizeOutcome {
+            /// The layer that WAS voxelized -- the CSG subtree to destroy.
+            uint64_t sourceUuid = 0;
+
+            /// The uuid the engine keyed the resulting VoxelLayer by. The entity
+            /// the callback creates MUST carry this, or the reconcile below sees
+            /// a layer nothing claims and drops it.
+            uint64_t bakedUuid = 0;
+        };
+
         bool beginVoxelize(entt::registry& registry, uint64_t sourceUuid, uint64_t bakedUuid,
-                           std::function<void(uint64_t)> onComplete);
+                           std::function<void(const VoxelizeOutcome&)> onComplete);
 
         /**
          * @brief Drops engine layers whose scene entity has gone.
@@ -676,11 +708,23 @@ namespace editor {
         compute::svo::VoxelizeJob voxelizeJob;
         uint64_t voxelizingUuid = 0;
 
+        /// The layer the pass is READING, as against `voxelizingUuid`, which is
+        /// the one it is WRITING. Held for the whole pass because the completion
+        /// callback needs it to find the primitives it is about to destroy --
+        /// and holding it is what stopped the callback being handed the baked
+        /// uuid under a parameter named `sourceUuid`. See VoxelizeOutcome.
+        uint64_t voxelizingSourceUuid = 0;
+
         /// Where this scene's `.voxel` sidecars live, or empty for a scene that
         /// has never been saved. Set by save and by load; read by the voxelize
         /// completion path, which writes a freshly baked layer out immediately
         /// rather than waiting for the next Ctrl+S -- see saveVoxelLayers().
         std::string layerDirectory;
+
+        /// The scout's coarse requests, drained once per tick. A member so the
+        /// steady state allocates nothing -- the same reason every other
+        /// per-tick scratch in this class is one.
+        std::vector<compute::svo::SvoScout::CoarseRequest> scoutCoarseScratch;
 
         /// Where the camera was on the last extractForCamera(). Kept only so the
         /// L2 debug view can report each resident sector's distance from the
@@ -691,7 +735,7 @@ namespace editor {
         /// Called ONCE, when the last page has migrated. This is where the caller
         /// destroys the primitives -- see beginVoxelize() on why it cannot happen
         /// any earlier.
-        std::function<void(uint64_t)> voxelizeComplete;
+        std::function<void(const VoxelizeOutcome&)> voxelizeComplete;
 
         /// Advances the migration by one step and fires the completion callback.
         /// Called from update(); a no-op when nothing is running.

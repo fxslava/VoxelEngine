@@ -31,8 +31,10 @@ namespace compute::svo {
         // per field. See initializeCoarseCascade() for the part that costs VRAM.
         computeCoarseGrids();
 
-        // 1. Allocate voxel pools for every LOD level
-        for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
+        // 1. Allocate the LEGACY per-chunk mip pools. Three, not SVO_MAX_LODS:
+        //    a deep cascade's page lives in its own coarse pool and is brought
+        //    up by initializeCoarseCascade() on demand.
+        for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
             m_lodCapacities[i] = (size_t)m_maxPages * getLodPageBytes(i);
             CUDA_CHECK(cuMemAlloc(&m_lodPools[i], m_lodCapacities[i]));
             CUDA_CHECK(cuMemsetD8(m_lodPools[i], 0, m_lodCapacities[i]));
@@ -67,7 +69,7 @@ namespace compute::svo {
         m_globalSurface = 0;
         m_globalSrvIdx  = 0;
 
-        for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
+        for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
             if (m_lodPools[i]) { cuMemFree(m_lodPools[i]); m_lodPools[i] = 0; }
         }
 
@@ -135,8 +137,8 @@ namespace compute::svo {
             return nullptr;
         }
 
-        // Asynchronously clear this page's memory in ALL LOD pools
-        for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
+        // Asynchronously clear this page's memory in every legacy mip pool
+        for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
             CUdeviceptr ptr = m_lodPools[i] + (size_t)pageIndex * getLodPageBytes(i);
             cuMemsetD8Async(ptr, 0, getLodPageBytes(i), m_cuda->getAsyncStream());
         }
@@ -338,7 +340,7 @@ namespace compute::svo {
     }
 
     void SvoManager::clearPage(uint32_t pageIndex, uint32_t lod, CUstream stream) const {
-        if (lod >= SVO_MAX_LODS || !m_lodPools[lod]) return;
+        if (lod >= SVO_LEGACY_LODS || !m_lodPools[lod]) return;
 
         // A page-table STATE (0xFFFFFFFE and friends) arriving here as an index
         // would land the memset gigabytes past the pool. The states are all near
@@ -362,7 +364,7 @@ namespace compute::svo {
         //    allocPage() is zeroed on allocation anyway, but a page that was
         //    never in m_pages -- one leaked by an earlier failure -- would keep
         //    its density and reappear the moment its index was reused.
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < SVO_LEGACY_LODS; ++lod) {
             if (m_lodPools[lod]) {
                 CUDA_CHECK(cuMemsetD8Async(m_lodPools[lod], 0, m_lodCapacities[lod], stream));
             }
@@ -436,8 +438,9 @@ namespace compute::svo {
         m_newDensity.clear();
         m_newDensityResync = true;
 
-        LOG_INFO("[SvoManager] Voxel storage cleared: {} LOD pools zeroed, page table reset to EMPTY, "
-                 "page pool rewound to 0 of {}.", SVO_MAX_LODS, m_maxPages);
+        LOG_INFO("[SvoManager] Voxel storage cleared: {} legacy mip pools and {} coarse cascades "
+                 "zeroed, page table reset to EMPTY, page pool rewound to 0 of {}.",
+                 SVO_LEGACY_LODS, SVO_MAX_LODS - 1, m_maxPages);
     }
 
     void SvoManager::markPageSolid(int32_t cx, int32_t cy, int32_t cz) const {
@@ -479,7 +482,7 @@ namespace compute::svo {
         // only the voxels it reconstructs, so a page handed over with anything
         // but zeros in it keeps the previous contents wherever the new chunk is
         // air.
-        for (uint32_t i = 0; i < SVO_MAX_LODS; ++i) {
+        for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
             CUdeviceptr ptr = m_lodPools[i] + (size_t)pageIndex * getLodPageBytes(i);
             cuMemsetD8Async(ptr, 0, getLodPageBytes(i), stream);
         }
@@ -573,7 +576,17 @@ namespace compute::svo {
         // per-chunk mip pool at SVO_LOD_DIM[lod] -- which is what every consumer
         // did before the migration, so a build that has not brought the coarse
         // pager up is byte-for-byte unchanged.
+        //
+        // ⚠️ ONLY FOR THE CASCADES THAT HAVE ONE. Past SVO_LEGACY_LODS there is
+        // no per-chunk mip page to fall back to: cascades 3..10 exist ONLY as
+        // coarse groups, so a dormant one has no representation at all and the
+        // honest answer is the zeroed struct -- pool 0, dim 0. Every consumer
+        // already skips a cascade whose pool is null (the bake pipeline tests
+        // m_sampling[lod].pool before it schedules), and the alternative here
+        // was reading SVO_LOD_DIM eight entries past its end.
         if (!coarseCascadeReady(lod)) {
+            if (lod >= SVO_LEGACY_LODS) return s;
+
             s.pageTable = m_devicePageTable;
             s.pool      = m_lodPools[lod];
             s.gridX     = m_gridX;

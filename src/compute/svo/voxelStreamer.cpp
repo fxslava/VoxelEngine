@@ -93,6 +93,13 @@ void VoxelStreamer::destroy() {
     // reason to have synchronised.
     if (m_stream) cuStreamSynchronize(m_stream);
 
+    // Before the stream it dispatched on is destroyed: the scout holds an event
+    // recorded on that stream and a pinned host buffer a copy on it may still be
+    // writing into. Freeing pinned memory a queued DMA still names is a driver
+    // error at exit that looks like a CUDA bug and is not one -- the same
+    // ordering EditorVoxelWorld::shutdownWaterfall() exists for.
+    m_scout.destroy();
+
     if (m_tickDoneEvent)  { cuEventDestroy(m_tickDoneEvent);  m_tickDoneEvent = nullptr; }
     if (m_pageClearEvent) { cuEventDestroy(m_pageClearEvent); m_pageClearEvent = nullptr; }
     if (m_stream)         { cuStreamDestroy(m_stream);        m_stream = nullptr; }
@@ -102,12 +109,39 @@ void VoxelStreamer::destroy() {
     reset();
 }
 
+// ===========================================================================
+// THE SCOUT, BROUGHT UP SEPARATELY FROM THE STREAMER
+//
+// Optional and after the fact, unlike the pager, because it costs device memory
+// and a PTX module and a streamer without one is a supported configuration --
+// the tests run in it, and so does any build whose owner has not published a
+// camera basis. initialize() therefore does not take it, and a failure here is
+// not a failure of the streamer.
+//
+// ⚠️ AND IT IS NOT AN ERROR TO NEVER CALL THIS. What the engine loses is the
+// ability to ask for a page nothing is drawing -- see the header's section on
+// the empty-world fixed point -- which is exactly what the bootstrap shell used
+// to provide and is why that shell existed at all.
+// ===========================================================================
+bool VoxelStreamer::bringUpScout(const SvoScoutConfig& config) {
+    if (!m_cuda || !m_svo) return false;
+    if (m_scout.isReady()) { m_scout.setConfig(config); return true; }
+
+    if (!m_scout.initialize(m_cuda, m_svo, config)) {
+        LOG_WARN("[VoxelStreamer] The scout would not initialise. The world will still stream "
+                 "-- the screen-space feedback and the radius are untouched -- but nothing can "
+                 "now ask for a page that is not already being drawn, so a cold start has no "
+                 "way to begin. See svoScout.h.");
+        return false;
+    }
+    return true;
+}
+
 void VoxelStreamer::reset() {
     m_resident.clear();
     m_desired.clear();
     m_loadQueue.clear();
-    m_bootstrapQueue.clear();
-    m_bootstrapResident.clear();
+    m_scoutQueue.clear();
     m_visibleQueue.clear();
     m_evictQueue.clear();
     m_retired.clear();
@@ -235,12 +269,21 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         m_lastCamCy = camCy;
         m_lastCamCz = camCz;
         rebuildDesiredSet(camCx, camCy, camCz);
+    }
 
-        // The shell is rebuilt on the SAME crossing and not on the ramp, because
-        // it does not ramp: it is a fixed few chunks around the camera and its
-        // whole job is to exist from the first tick. See the header on why the
-        // engine has no picture at all without it.
-        if (crossedBoundary) rebuildBootstrapSet(camCx, camCy, camCz);
+    // ══ THE SCOUT, EVERY TICK AND NOT ON A BOUNDARY CROSSING ════════════════
+    //
+    // The shell it replaced was rebuilt on a chunk crossing because it was a
+    // function of the camera's CHUNK. The scout is a function of the camera's
+    // VIEW, and a camera can rotate through a whole new half of the world
+    // without leaving the chunk it is standing in -- which is precisely the
+    // "fast rotation" case the shell was supposed to cover and covered only by
+    // already being everywhere near the viewer.
+    //
+    // Dispatched on this type's own stream, and never waited on: what it
+    // publishes here is the PREVIOUS tick's march. See SvoScout::update().
+    if (m_config.scoutEnabled && m_scout.isReady()) {
+        m_scout.update(m_scoutView, m_stream);
     }
 
     // POINT 2: one budget, split between the two directions. Eviction is served
@@ -269,24 +312,32 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     } else {
         // ══ THREE SOURCES, ONE STREAM, ONE PIN SCOPE EACH ═══════════════════
         //
-        // ⚠️ THE SHELL IS SERVED FIRST AND OUT OF ITS OWN SHARE OF THE BUDGET.
-        // It is a hundred chunks against queues of tens of thousands, and it is
-        // the only thing standing between the engine and a black screen (see the
-        // header) -- so it must not be starvable by either of the others. A
-        // quarter refills the whole shell in a handful of ticks and never
-        // becomes the dominant cost of a tick.
-        const uint32_t shellBudget = std::max(1u, budget / 4);
-        const uint32_t shellLoaded = loadChunksPaged(m_bootstrapQueue, shellBudget);
+        // ⚠️ THE SCOUT IS SERVED FIRST AND OUT OF ITS OWN SHARE OF THE BUDGET.
+        // It is the only thing here that can ask for a page NOTHING IS DRAWING
+        // -- the raster feedback reads the G-buffer and can only ever confirm
+        // what is already on screen -- so it is what stands between the engine
+        // and the empty-world fixed point, and it must not be starvable by the
+        // very screen it is bootstrapping. Same argument the bootstrap shell
+        // made, and the only part of it that survived the shell.
+        //
+        // A quarter (scoutBudgetDivisor) drains a full readback in a handful of
+        // ticks and never becomes the dominant cost of a tick.
+        const uint32_t divisor = std::max(1u, m_config.scoutBudgetDivisor);
+        const uint32_t scoutBudget = m_config.scoutEnabled ? std::max(1u, budget / divisor) : 0u;
 
-        // ...and the rest goes to what the SCREEN asked for, which is the
-        // primary L1 driver. The shell's unspent share rolls in, exactly as the
-        // evict budget rolls into loading above.
-        const uint32_t shellSpent = std::min(shellBudget, shellLoaded);
+        rebuildScoutQueue();
+        const uint32_t scoutLoaded = loadChunksPaged(m_scoutQueue, scoutBudget);
+
+        // ...and the rest goes to what the SCREEN asked for, which is what
+        // REFINES a page the scout brought in coarsely. The scout's unspent
+        // share rolls in, exactly as the evict budget rolls into loading above.
+        const uint32_t scoutSpent = std::min(scoutBudget, scoutLoaded);
         rebuildVisibleQueue();
-        const uint32_t visibleLoaded = loadChunksPaged(m_visibleQueue, budget - shellSpent);
+        const uint32_t visibleLoaded = loadChunksPaged(m_visibleQueue, budget - scoutSpent);
 
         m_stats.visibleLoaded = visibleLoaded;
-        loaded = shellLoaded + visibleLoaded;
+        m_stats.scoutLoaded   = scoutLoaded;
+        loaded = scoutLoaded + visibleLoaded;
 
         // ⚠️ AND L2 GETS ITS OWN BUDGET RATHER THAN THE LEFTOVERS. It bounds
         // DISK READS, not arena slots or launches, so a tick that spent all of
@@ -294,8 +345,6 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         // prefetching -- the two do not compete for anything.
         streamSectorsL2(m_config.maxSectorReadsPerTick);
     }
-
-    m_stats.bootstrapChunks = static_cast<uint32_t>(m_bootstrapResident.size());
 
     m_stats.residentChunks  = static_cast<uint32_t>(m_resident.size());
     m_stats.desiredChunks   = static_cast<uint32_t>(m_desired.size());
@@ -717,7 +766,6 @@ uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t b
         m_pinnedThisTick.push_back(ref);
 
         m_resident.insert(ref.macroIdx);
-        if (&queue == &m_bootstrapQueue) m_bootstrapResident.insert(ref.macroIdx);
         ++residentNow;
 
         // Already filled, by the decoder or by the regenerator. See point 2.
@@ -796,7 +844,7 @@ uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t b
 // ⚠️ AND NOTHING HERE TOUCHES L1, WHICH IS THE POINT AND ALSO THE RISK. A
 // sector in L2 is not a chunk anybody can draw; it becomes drawable when
 // something asks the compositor for it, and under this shift the only things
-// that ask are the screen-space feedback and the bootstrap shell. If the world
+// that ask are the screen-space feedback and the scout. If the world
 // is streaming (sectorsFaulted climbing) and the picture is empty, the fault is
 // downstream of here -- see DensityPager::notePageVisibility().
 // ===========================================================================
@@ -905,115 +953,63 @@ void VoxelStreamer::rebuildVisibleQueue() {
 }
 
 // ===========================================================================
-// THE BOOTSTRAP SHELL
+// WHAT THE SCOUT ASKED FOR
 //
-// Read voxelStreamer.h's section on this before touching it. In one sentence:
+// Read voxelStreamer.h's section on this and then svoScout.h. In one sentence:
 // screen-space feedback reads the G-buffer, so it can only ask for chunks that
-// are already drawn, so a purely feedback-driven L1 has "empty world" as a fixed
-// point -- and this is the handful of chunks that makes the loop start.
+// are ALREADY drawn, so a purely feedback-driven L1 has "empty world" as a
+// fixed point -- and the scout is the pass that can ask for something nothing
+// is drawing yet.
 //
-// Everything about it is deliberately small. It is rebuilt only on a boundary
-// crossing, it does not ramp, it is filtered by the same coverage tests the
-// desired set uses, and at the default radius it names around a hundred chunks.
+// ⚠️ THIS SERVES THE CASCADE-0 HALF ONLY, and the split was made inside the
+// scout rather than here. A cascade-0 request is a MACRO CHUNK index and needs
+// no translation; a deeper one is a GROUP into a coarse cascade's own table and
+// belongs to CoarsePager and the bake. Taking one list and filtering it here
+// would put the index-space rule in a second place, which is how
+// DensityPager::notePageVisibility() once fed a LOD2 group index to an arena
+// keyed by chunks and held an unrelated region of the world resident.
+//
+// Served through loadChunksPaged() like everything else here, so these chunks
+// get the same pin scope, the same announcement and the same stream.
 // ===========================================================================
-void VoxelStreamer::rebuildBootstrapSet(int32_t camCx, int32_t camCy, int32_t camCz) {
-    m_bootstrapQueue.clear();
+void VoxelStreamer::rebuildScoutQueue() {
+    m_scoutQueue.clear();
+    m_stats.scoutRequested = 0;
 
-    if (!m_pager || !(m_config.l1BootstrapRadius > 0.0f)) {
-        m_bootstrapResident.clear();
-        return;
-    }
-
-    const SvoWorldConfig config = m_svo->getWorldConfig();
+    if (!m_pager || !m_config.scoutEnabled || !m_scout.isReady()) return;
 
     const int32_t gridX = static_cast<int32_t>(m_svo->getGridX());
     const int32_t gridY = static_cast<int32_t>(m_svo->getGridY());
     const int32_t gridZ = static_cast<int32_t>(m_svo->getGridZ());
     if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return;
 
-    const float chunkSizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
-    const float chunkSizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
-    const float chunkSizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
-    if (!(chunkSizeX > 0.0f) || !(chunkSizeY > 0.0f) || !(chunkSizeZ > 0.0f)) return;
+    if (m_scout.takeFineRequests(m_scoutScratch) == 0) return;
 
-    const DirectX::XMFLOAT3 anchor{
-        config.worldMin.x + (camCx + 0.5f) * chunkSizeX,
-        config.worldMin.y + (camCy + 0.5f) * chunkSizeY,
-        config.worldMin.z + (camCz + 0.5f) * chunkSizeZ
-    };
+    m_scoutQueue.reserve(m_scoutScratch.size());
+    for (const uint32_t macroIdx : m_scoutScratch) {
+        const int32_t cy = static_cast<int32_t>(macroIdx / (uint32_t)(gridX * gridZ));
+        const int32_t cz = static_cast<int32_t>((macroIdx / (uint32_t)gridX) % (uint32_t)gridZ);
+        const int32_t cx = static_cast<int32_t>(macroIdx % (uint32_t)gridX);
 
-    const float radius = m_config.l1BootstrapRadius;
-    const float radiusSq = radius * radius;
+        // The bound test also covers a readback recorded against a DIFFERENT
+        // world, which is what a scene load looks like from here: the ring
+        // still holds a tick of the old grid's indices.
+        if (cx >= gridX || cy >= gridY || cz >= gridZ) continue;
 
-    const int32_t rx = static_cast<int32_t>(std::ceil(radius / chunkSizeX));
-    const int32_t ry = static_cast<int32_t>(std::ceil(radius / chunkSizeY));
-    const int32_t rz = static_cast<int32_t>(std::ceil(radius / chunkSizeZ));
+        // Already resident is the COMMON case rather than an edge one: the
+        // march reports what was missing a tick ago, and the screen's own
+        // requests may well have brought it in since. Filtered here so
+        // `scoutRequested` reads as "how much of what the camera can see is
+        // still missing" rather than as "how many ids the readback carried".
+        if (m_pager->arena().isResident(macroIdx)) continue;
 
-    std::vector<ChunkRef> candidates;
-
-    for (int32_t cy = std::max(0, camCy - ry); cy <= std::min(gridY - 1, camCy + ry); ++cy) {
-        for (int32_t cz = std::max(0, camCz - rz); cz <= std::min(gridZ - 1, camCz + rz); ++cz) {
-            for (int32_t cx = std::max(0, camCx - rx); cx <= std::min(gridX - 1, camCx + rx); ++cx) {
-                if (distanceSqToChunkCentre(config, cx, cy, cz, anchor) > radiusSq) continue;
-
-                ChunkRef ref{};
-                ref.cx = cx; ref.cy = cy; ref.cz = cz;
-                ref.macroIdx = static_cast<uint32_t>(cy) * gridX * gridZ
-                             + static_cast<uint32_t>(cz) * gridX
-                             + static_cast<uint32_t>(cx);
-                candidates.push_back(ref);
-            }
-        }
+        ChunkRef ref{};
+        ref.cx = cx; ref.cy = cy; ref.cz = cz;
+        ref.macroIdx = macroIdx;
+        m_scoutQueue.push_back(ref);
     }
 
-    std::vector<ChunkRef> wanted = m_modifiers->chunksCoveredByPlacements(candidates);
-
-    // Same second source as the desired set, and for the same reason: a
-    // voxelized layer is not in the placement registry, and a shell that could
-    // not see one would leave the camera standing inside an invisible world.
-    if (m_layers && !m_layers->empty()) {
-        std::unordered_set<uint32_t> already;
-        already.reserve(wanted.size() * 2);
-        for (const ChunkRef& ref : wanted) already.insert(ref.macroIdx);
-
-        for (const ChunkRef& ref : candidates) {
-            if (already.count(ref.macroIdx)) continue;
-            if (!m_layers->anyCovers(ref.cx, ref.cy, ref.cz)) continue;
-            wanted.push_back(ref);
-        }
-    }
-
-    std::sort(wanted.begin(), wanted.end(),
-              [&](const ChunkRef& a, const ChunkRef& b) {
-                  return distanceSqToChunkCentre(config, a.cx, a.cy, a.cz, anchor)
-                       < distanceSqToChunkCentre(config, b.cx, b.cy, b.cz, anchor);
-              });
-
-    // ...AND THEN THE COUNT, which is why the sort has to come first: what the
-    // cap drops must be the furthest chunks of the shell and not an arbitrary
-    // tail. Same argument desiredChunkCap() makes one queue along. See
-    // l1BootstrapMaxChunks for why a radius alone is not a bound.
-    if (m_config.l1BootstrapMaxChunks > 0 && wanted.size() > m_config.l1BootstrapMaxChunks) {
-        wanted.resize(m_config.l1BootstrapMaxChunks);
-    }
-
-    // ⚠️ THE MIRROR IS REBUILT, NOT APPENDED TO. A chunk that has left the shell
-    // is no longer this type's concern -- it is the arena's, by heat -- and a set
-    // that only ever grew would report a shell of thousands after a walk across
-    // the world and would make the "is the feedback loop closing" reading
-    // useless.
-    std::unordered_set<uint32_t> stillHere;
-    stillHere.reserve(wanted.size());
-
-    for (const ChunkRef& ref : wanted) {
-        if (m_pager->arena().isResident(ref.macroIdx)) {
-            stillHere.insert(ref.macroIdx);
-        } else {
-            m_bootstrapQueue.push_back(ref);
-        }
-    }
-
-    m_bootstrapResident.swap(stillHere);
+    m_stats.scoutRequested = static_cast<uint32_t>(m_scoutQueue.size());
 }
 
 // ===========================================================================

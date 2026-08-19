@@ -42,7 +42,21 @@
 namespace {
 
 using compute::svo::SVO_LOD_DIM;
+using compute::svo::SVO_LEGACY_LODS;
 using compute::svo::SVO_MAX_LODS;
+
+// ⚠️ THIS SUITE MEASURES THE LEGACY PER-CHUNK MIP PYRAMID, WHICH IS THREE DEEP.
+//
+// mc_estimate_chunk_cost_kernel is handed a page table, a per-chunk mip pool
+// and a stride -- the 32/16/8 chain. It is not the cascade chain: cascade 3 and
+// deeper have no per-chunk page at all, so getVoxelPool() answers 0 and
+// SVO_LOD_DIM has no entry. Launching there is a null pool with a zero stride,
+// i.e. CUDA_ERROR_ILLEGAL_ADDRESS -- and context errors are sticky, so the
+// first one turns every later call in the process into error 700.
+//
+// The mesh cache's size classes are derived from this pyramid, which is why the
+// suite measures it and not the cascades.
+constexpr uint32_t kMeasuredLods = SVO_LEGACY_LODS;
 
 // ===========================================================================
 // The scene
@@ -335,10 +349,10 @@ TEST_F(MeshCacheSizingTest, VertexDistributionAcrossLods) {
               << residentChunks << " resident, " << solidChunks << " solid, "
               << airChunks << " air\n";
 
-    std::vector<uint32_t> perLodCounts[SVO_MAX_LODS];
-    Distribution dist[SVO_MAX_LODS];
+    std::vector<uint32_t> perLodCounts[kMeasuredLods];
+    Distribution dist[kMeasuredLods];
 
-    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+    for (uint32_t lod = 0; lod < kMeasuredLods; ++lod) {
         perLodCounts[lod] = measureLod(lod);
         dist[lod] = summarise(perLodCounts[lod]);
 
@@ -364,7 +378,7 @@ TEST_F(MeshCacheSizingTest, VertexDistributionAcrossLods) {
               << " (design assumption 0.0625)\n";
 
     const std::vector<uint32_t> quarterStep = makeQuarterStepClasses();
-    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+    for (uint32_t lod = 0; lod < kMeasuredLods; ++lod) {
         const double pow2    = classOverhead(perLodCounts[lod], kPow2Classes);
         const double half    = classOverhead(perLodCounts[lod], kHalfStepClasses);
         const double quarter = classOverhead(perLodCounts[lod], quarterStep);
@@ -395,7 +409,7 @@ TEST_F(MeshCacheSizingTest, VertexDistributionAcrossLods) {
 // is a chunk that cannot be cached at all, so the table's top must clear the
 // worst case the mesher can produce -- and the worst case is not the mean.
 TEST_F(MeshCacheSizingTest, LargestClassCoversTheWorstChunk) {
-    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+    for (uint32_t lod = 0; lod < kMeasuredLods; ++lod) {
         const Distribution d = summarise(measureLod(lod));
         if (d.chunksWithGeometry == 0) continue;
 

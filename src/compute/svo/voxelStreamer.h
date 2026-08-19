@@ -107,7 +107,7 @@
  * purely procedural world this path does nothing at all and the world is served
  * entirely by the two drivers below.
  *
- * == ⚠️ THE BOOTSTRAP SHELL, AND WHY LEAVING IT OUT DEADLOCKS THE ENGINE ======
+ * == ⚠️ THE SCOUT PASS, AND WHAT IT REPLACED ==================================
  *
  * `PageIdFeedbackPass` derives its requests from the G-BUFFER: it reads the
  * world position of visible surfaces and turns each into a chunk id (see
@@ -117,15 +117,30 @@
  * a fixed point at "empty world", and the engine would come up black with every
  * counter reading zero and nothing obviously broken.
  *
- * `l1BootstrapRadius` is what breaks that. It is a SMALL shell around the camera
- * -- the chunk it is in plus a ring or two -- served into L1 exactly as the old
- * radius was, and it is the only thing here that still touches L1. It is also
- * the "coarse fallback for a fast rotation": a camera that spins faster than the
- * feedback's few-frame latency reveals screen area that has never reported
- * anything, and the near shell is what is already standing there when it does.
+ * Shift 23 broke that fixed point with `l1BootstrapRadius`: a small shell of
+ * LOD0 chunks around the camera, served into L1 by distance so that SOMETHING
+ * was standing there for the raster feedback to see.
  *
- * It is deliberately not tunable up into a replacement for the old behaviour by
- * accident: at the default it is ~1% of the chunks the load radius names.
+ * ⚠️ IT IS GONE, AND IT WENT BECAUSE IT COULD NOT REACH THE FAR FIELD. Whatever
+ * a metre radius names, it names FINE chunks near the viewer -- and the thing a
+ * camera looking two kilometres down a valley needs is not more LOD0 at its
+ * feet, it is one LOD6 page out there. A radius large enough to reach that is a
+ * radius that fills the arena; a radius small enough to be affordable never
+ * arrives. The shell also sized itself differently in every world, because a
+ * metre radius names a chunk count that depends on the grid (measured at 534
+ * chunks in one world and ~110 in another, for the same 96 m).
+ *
+ * `SvoScout` answers the same question by ASKING THE CAMERA: one ray per 8x8
+ * pixels, marched through the cascade chain, reporting the first page along each
+ * ray that exists and is not resident -- at the cascade the ray cone justifies.
+ * Its output is bounded by the SCREEN rather than by the world, it reaches as
+ * far as the chain goes, and it needs no G-buffer, which is the property the
+ * shell was bought for. See svoScout.h and src/kernels/svo_scout.cu.
+ *
+ * This type serves the scout's CASCADE-0 requests, which are macro chunks and
+ * are exactly the population the shell used to name. The deeper ones are groups
+ * and belong to the coarse pager and the bake -- takeCoarseRequests() hands
+ * them out, and the tick that owns both drains them.
  *
  * == ⚠️ AND THE SCREEN'S OWN REQUESTS ARE SERVED HERE TOO, NOT IN THE PAGER ===
  *
@@ -156,6 +171,9 @@
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
+// By value: the streamer owns the scout outright, because serving what the
+// scout finds has to happen on this type's stream. See bringUpScout().
+#include "compute/svo/svoScout.h"
 
 #include <DirectXMath.h>
 #include <cstdint>
@@ -192,40 +210,32 @@ namespace compute::svo {
         /// pager this type still owns pages and there is no L2 to aim at.
         StreamTarget target = StreamTarget::BitstreamL2;
 
-        // ══ THE BOOTSTRAP SHELL -- READ THE HEADER BEFORE CHANGING THIS ═════
+        // ══ THE SCOUT'S SHARE OF THE TICK -- READ THE HEADER FIRST ══════════
         //
-        // The ONLY L1 residency this type still asks for under L2 targeting, and
-        // it exists because screen-space feedback cannot start itself: it reads
-        // the G-buffer, so it can only request chunks that are already drawn.
+        // The scout replaces `l1BootstrapRadius` and `l1BootstrapMaxChunks`,
+        // which are gone. Those were a radius and a count because a distance
+        // shell has no natural size; this one has no radius to tune at all --
+        // its extent is the view frustum and its detail is the ray cone. What is
+        // left to bound is how much of a tick's budget goes to serving it.
         //
-        // ⚠️ AND IT IS BOUNDED BY BOTH A RADIUS AND A COUNT, WHICH IS NOT
-        // BELT-AND-BRACES. A metre radius names wildly different numbers of
-        // chunks in different worlds: the editor's default world is 2,000 m over
-        // 128 chunks, so a chunk is 15.6 m and 96 m reaches six chunks out --
-        // MEASURED at 534 chunks, a quarter of a 2,048-slot arena. The same 96 m
-        // in a world of 32 m chunks is ~110. A shell whose share of the arena
-        // depends on the scene's grid is not insurance, it is a leak with a
-        // distance unit on it.
-        //
-        // So the radius says WHERE and the count says HOW MUCH. The set is
-        // sorted nearest-first before the cap, so what survives is the closest
-        // shell in either case.
-        float l1BootstrapRadius = 96.0f;
+        // ⚠️ ZERO TURNS THE SCOUT OFF, and that is a supported configuration for
+        // exactly the reason `StreamTarget::DensityL1` is one: the raster
+        // feedback and the scout fail in completely different ways, and being
+        // able to rule one out without a rebuild is worth a branch. With both
+        // off the world comes up empty -- which is the fixed point the header
+        // describes, and is a diagnosis rather than a bug.
+        bool scoutEnabled = true;
 
-        /// Hard ceiling on the shell, whatever the radius implies. 192 chunks is
-        /// ~9% of the default 2,048-slot arena -- enough to stand in and look
-        /// around from, and small enough that it is never the reason the arena
-        /// is full.
+        /// Share of `maxChunkOpsPerTick` reserved for the scout's cascade-0
+        /// requests, as a divisor. 4 is a quarter.
         ///
-        /// ⚠️ MEASURED NOT TO MATTER IN A STATIC VIEW, WHICH IS THE HONEST
-        /// CAVEAT. On `Untitled.scene` at 900 frames a 534-chunk shell and an
-        /// 82-chunk shell produce IDENTICAL pictures -- 749 cached chunks, the
-        /// same draw commands, the same vertex counts -- because in a fully
-        /// baked, stationary view neither this nor the screen-space path is
-        /// filling the arena: the BAKE is, through its own residency acquires.
-        /// What this bounds is the cold start and the fast rotation, and no
-        /// headless run produces either.
-        uint32_t l1BootstrapMaxChunks = 192;
+        /// ⚠️ RESERVED, NOT ALLOCATED: whatever the scout does not spend rolls
+        /// into the screen's queue on the same tick, exactly as the evict budget
+        /// rolls into loading. What the reservation buys is that a screen full
+        /// of requests can never starve the pass that finds the things the
+        /// screen cannot see -- which is the same starvation argument the shell
+        /// made, and the only part of it that survived.
+        uint32_t scoutBudgetDivisor = 4;
 
         /// Sector READS per tick for the L2 target. A separate budget from
         /// `maxChunkOpsPerTick` because it is a separate resource: that one
@@ -343,10 +353,17 @@ namespace compute::svo {
         /// arriving in an order that defeats the batching.
         uint32_t sectorsAlreadyResident = 0;
 
-        /// Chunks the bootstrap shell holds in L1. Small by construction -- see
-        /// VoxelStreamingConfig::l1BootstrapRadius. If this is the only thing in
-        /// the arena, the feedback loop is not closing.
-        uint32_t bootstrapChunks = 0;
+        /// Cascade-0 pages the SCOUT asked for this tick, and how many of those
+        /// gained density. The cold-start and fast-rotation driver -- what the
+        /// bootstrap shell used to be, measured rather than assumed.
+        ///
+        /// ⚠️ THE COARSE HALF IS NOT COUNTED HERE and cannot be: those requests
+        /// are groups and are served by the bake, not by this type. See
+        /// SvoScoutStats::foundByLod for where the scout's attention actually
+        /// went, which is the reading that says whether the deep cascades are
+        /// being reached at all.
+        uint32_t scoutRequested = 0;
+        uint32_t scoutLoaded    = 0;
 
         /// Chunks the SCREEN asked for this tick, and how many of those gained
         /// density. The primary L1 fill rate as of shift 24 -- everything else
@@ -388,13 +405,48 @@ namespace compute::svo {
          * nothing to fault. A purely procedural world has no compressed density
          * anywhere (see the header), so a streamer with no registry attached
          * spends its budget confirming that and the world is served by the
-         * bootstrap shell and the screen-space feedback alone.
+         * scout and the screen-space feedback alone.
          *
          * Null is the historical configuration and is what every existing test
          * runs in.
          */
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
         VoxelLayerRegistry* layerRegistry() const { return m_layers; }
+
+        // ══ THE SCOUT -- SEE THE SECTION IN THIS FILE'S HEADER ══════════════
+        //
+        // Owned here rather than beside the pager, because what it produces has
+        // to be SERVED, and serving a cascade-0 request means a residency
+        // acquire and a CSG re-evaluation on this type's stream. Shift 23 paid
+        // a session for the alternative: `CsgEvaluator` reuses one program
+        // buffer and one chunk list, which is safe per STREAM, and a fourth
+        // driver on the async stream was a CUDA_ERROR_ILLEGAL_ADDRESS on
+        // `Big.scene` within a few hundred frames.
+        //
+        // ⚠️ THE VIEW IS PUSHED IN RATHER THAN DERIVED. update() is handed a
+        // camera POSITION and nothing else, and the march needs an orientation
+        // and a field of view. Giving this type a camera would make it depend
+        // on the frame's framing; taking a basis before the tick keeps it a
+        // parameter, and keeps the scout marching the same view the frame is
+        // about to draw rather than the previous one.
+        bool bringUpScout(const SvoScoutConfig& config = {});
+
+        void setScoutView(const ScoutView& view) { m_scoutView = view; }
+
+        /// Cascade-1-and-deeper requests the scout found and this type does not
+        /// serve: they are GROUP indices into a coarse cascade's own table, and
+        /// making one resident is CoarsePager's job while turning it into
+        /// geometry is the bake's. Drained by whoever owns both.
+        ///
+        /// ⚠️ NOT SERVED HERE, AND NOT FOR WANT OF A POINTER. A coarse fill runs
+        /// the CSG evaluator on the pager's own stream; issuing it from this
+        /// tick would be the same fourth-driver hazard in a new place.
+        uint32_t takeCoarseScoutRequests(std::vector<SvoScout::CoarseRequest>& out) {
+            return m_scout.takeCoarseRequests(out);
+        }
+
+        const SvoScoutStats& scoutStats() const { return m_scout.stats(); }
+        bool scoutReady() const { return m_scout.isReady(); }
 
         /**
          * @brief One streaming tick. Call once per frame with the camera's world
@@ -452,8 +504,9 @@ namespace compute::svo {
         /// pages and stamps every chunk, the other asks for residency and stamps
         /// only the chunks the pager left empty.
         ///
-        /// Takes its queue by reference because there are now two: the radius
-        /// queue (only under DensityL1 targeting) and the bootstrap shell.
+        /// Takes its queue by reference because there are now three: the radius
+        /// queue (only under DensityL1 targeting), the screen's and the
+        /// scout's.
         uint32_t loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t budget);
 
         /**
@@ -470,9 +523,11 @@ namespace compute::svo {
          */
         uint32_t streamSectorsL2(uint32_t budget);
 
-        /// Rebuilds m_bootstrapQueue from the small L1 shell around the camera.
-        /// Called from the same boundary crossing that rebuilds the desired set.
-        void rebuildBootstrapSet(int32_t camCx, int32_t camCy, int32_t camCz);
+        /// Turns the scout's cascade-0 requests into ChunkRefs. Rebuilt every
+        /// tick for the reason rebuildVisibleQueue() is: a request the scout
+        /// found is a statement about where the camera is NOW, and the scout
+        /// itself holds anything this tick's budget could not take.
+        void rebuildScoutQueue();
 
         /// Pulls this tick's screen-space requests out of the pager and turns
         /// them into ChunkRefs. Rebuilt EVERY tick rather than accumulated: the
@@ -534,13 +589,15 @@ namespace compute::svo {
         std::vector<ChunkRef> m_loadQueue;
         std::vector<ChunkRef> m_evictQueue;
 
-        /// The small L1 shell. A SEPARATE queue rather than the head of the load
-        /// queue, because the two are served differently (residency against
-        /// sector faults) and because the shell must not be starved by a load
-        /// queue that is thousands of entries long -- which is exactly what
-        /// sharing one queue would do on the tick after a teleport.
-        std::vector<ChunkRef> m_bootstrapQueue;
-        std::unordered_set<uint32_t> m_bootstrapResident;
+        /// The scout's cascade-0 requests, as chunks. A SEPARATE queue rather
+        /// than the head of the load queue, because the two are served
+        /// differently (residency against sector faults) and because the scout
+        /// must not be starved by a load queue that is thousands of entries
+        /// long -- which is exactly what sharing one queue would do on the tick
+        /// after a teleport. Same argument the bootstrap shell made, and the
+        /// only part of it that survived the shell.
+        std::vector<ChunkRef> m_scoutQueue;
+        std::vector<uint32_t> m_scoutScratch;
 
         /// This tick's screen-space requests. A third queue rather than a merge
         /// into either of the others, because it has a different lifetime: the
@@ -548,6 +605,13 @@ namespace compute::svo {
         /// shell survives with it, and this is discarded and rebuilt every tick.
         std::vector<ChunkRef> m_visibleQueue;
         std::vector<uint32_t> m_visibleScratch;
+
+        /// The ray march, and the view it is marched from. The view is set by
+        /// the frame that knows the camera's orientation; a default-constructed
+        /// one is invalid() and the scout skips its dispatch, which is what an
+        /// owner that never calls setScoutView() gets.
+        SvoScout  m_scout;
+        ScoutView m_scoutView;
 
         /// Host and device scratch for one tick's chunk list.
         std::vector<ChunkRef>        m_tickChunks;

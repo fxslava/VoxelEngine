@@ -320,7 +320,16 @@ namespace compute::svo {
      * @param outShared   bytes the shared-index design costs.
      * @param outSeparate bytes the separate design costs for the SAME fine
      *                    residency plus a proportionate coarse one.
+     * @param cascades    how deep a chain to price. Defaults to the engine's.
+     *
+     * ⚠️ THE CASCADE COUNT IS A PARAMETER SO THE 476 MiB SURVIVES. That figure
+     * is the THREE-CASCADE chain's overhead and is the number §0.8.5 argued
+     * against the shared design on; pricing eleven cascades gives a much larger
+     * one, which would look like the decision record drifting rather than the
+     * chain getting deeper. The test asserts both: the historic three-cascade
+     * figure, unchanged, and what the shipped chain costs.
      */
-    void coarsePoolComparison(uint32_t slots, size_t& outShared, size_t& outSeparate);
+    void coarsePoolComparison(uint32_t slots, size_t& outShared, size_t& outSeparate,
+                              uint32_t cascades = SVO_MAX_LODS);
 
 } // namespace compute::svo

@@ -113,15 +113,29 @@ cbuffer VoxelWorldData : register(b4)
     // src/core/renderContracts.h, which static_asserts the two offsets that a
     // field inserted rather than appended would move.
     float3 voxelCameraPos;   // world space
-    float  lodMaxWorld0;     // outer edge of cascade 0, in world units
-    float  lodMaxWorld1;
-    float  lodMaxWorld2;
 
     // Bit l set means cascade l is addressed by GROUP, not by chunk. See
-    // VoxelWorldData::coarseCascadeMask in src/core/renderContracts.h.
+    // VoxelWorldData::coarseCascadeMask in src/core/renderContracts.h. It
+    // shares voxelCameraPos's row so the band table below starts on a
+    // 16-byte boundary, which is where HLSL aligns a float4 array.
     uint   coarseCascadeMask;
-    float  voxelWorldPad;
+
+    // Outer edge of each cascade, in world units, cascade 0 first. Three
+    // float4s rather than a float[11] because HLSL gives each element of a
+    // cbuffer float array its own 16-byte row -- see the note on
+    // VoxelWorldData::lodMaxWorld. Read it through LodMaxWorld() below and
+    // never by indexing a row directly.
+    float4 lodMaxWorldRows[3];
 };
+
+/// Outer edge of cascade @p lod, in world units. Zero means the table has
+/// never been published, which every consumer treats as "everything is LOD0" --
+/// the direction that over-reports detail and so costs a bake rather than
+/// hiding one.
+float LodMaxWorld(uint lod)
+{
+    return lodMaxWorldRows[lod >> 2u][lod & 3u];
+}
 
 // ==========================================
 // 3. BINDLESS ARRAYS (must map exactly onto the Root Signature)

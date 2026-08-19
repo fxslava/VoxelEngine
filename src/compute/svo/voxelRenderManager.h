@@ -70,7 +70,7 @@ namespace compute::render {
         /// Outer edge of each cascade, in WORLD units. Zero means the bands
         /// have never been published, which the pass treats as "everything is
         /// LOD0" rather than as an error.
-        float lodMaxWorld[svo::SVO_MAX_LODS] = { 0.0f, 0.0f, 0.0f };
+        float lodMaxWorld[svo::SVO_MAX_LODS] = {};
 
         /// Bit l set means cascade l's page table is indexed by GROUP, so a
         /// feedback entry naming it must carry a group index rather than a macro
@@ -82,8 +82,36 @@ namespace compute::render {
     };
 
     struct VoxelRenderExtractionConfig {
-        float lodMinDist[svo::SVO_MAX_LODS] = { 0.0f, 256.0f,  512.0f };
-        float lodMaxDist[svo::SVO_MAX_LODS] = { 256,  512.0f, 2048.0f };
+        // ══ THE CASCADE BANDS, IN LOD0 VOXELS ═══════════════════════════════
+        //
+        // Cascade l is drawn between lodMinDist[l] and lodMaxDist[l]. The bands
+        // abut -- lodMinDist[l] == lodMaxDist[l-1] -- which the cross-fade
+        // depends on (see MeshLodBlend) and which is why both tables are
+        // written out rather than one being derived at the call site.
+        //
+        // ⚠️ THE PROGRESSION DOUBLES, BECAUSE THE VOXEL DOES. A cascade's voxel
+        // is 2^l LOD0 voxels across, so the distance at which one of its voxels
+        // subtends a pixel doubles with it. Any other progression either draws
+        // a cascade past the point where its detail is resolvable (wasted
+        // vertices, which is what the three-cascade chain did to `Big.scene`)
+        // or switches away from it before it has been seen (visible popping
+        // with memory left over).
+        //
+        // ⚠️ AND THE COARSEST BAND HAS NO OUTER EDGE. It used to: LOD2 ran to
+        // 2,048 voxels and everything past that fell out of every band, at
+        // which point buildDrawLists() had nothing to choose and the geometry
+        // simply stopped. With eleven cascades the last one is the world's
+        // fallback and must catch everything, so its far plane is effectively
+        // infinite. That is what "distant geometry falls back to extremely
+        // cheap macro-chunks" means in one number.
+        float lodMinDist[svo::SVO_MAX_LODS] = {
+            0.0f,      256.0f,     512.0f,    1024.0f,   2048.0f,   4096.0f,
+            8192.0f,   16384.0f,   32768.0f,  65536.0f,  131072.0f,
+        };
+        float lodMaxDist[svo::SVO_MAX_LODS] = {
+            256.0f,    512.0f,    1024.0f,    2048.0f,   4096.0f,   8192.0f,
+            16384.0f,  32768.0f,  65536.0f,   131072.0f, 1.0e9f,
+        };
 
         /// ══ THE DITHERED LOD CROSS-FADE, IN LOD0 VOXELS ════════════════════
         ///
@@ -445,16 +473,16 @@ namespace compute::render {
 
         // ── NEW METHODS FOR THE SMOOTH MESH (DX12) ───────────────────────────
 		bool hasSmoothMesh(uint32_t lod) const { 
-		    return lod < svo::SVO_MAX_LODS && m_smoothMeshes[lod].indexCount > 0; 
+		    return lod < svo::SVO_LEGACY_LODS && m_smoothMeshes[lod].indexCount > 0; 
 		}
 
 		// [NEW] Returns the vertex count
 		uint32_t getSmoothMeshVertexCount(uint32_t lod) const { 
-		    return lod < svo::SVO_MAX_LODS ? m_smoothMeshes[lod].vertexCount : 0; 
+		    return lod < svo::SVO_LEGACY_LODS ? m_smoothMeshes[lod].vertexCount : 0; 
 		}
 
 		uint32_t getSmoothMeshIndexCount(uint32_t lod) const { 
-		    return lod < svo::SVO_MAX_LODS ? m_smoothMeshes[lod].indexCount : 0; 
+		    return lod < svo::SVO_LEGACY_LODS ? m_smoothMeshes[lod].indexCount : 0; 
 		}
 
 		// Every LOD draws out of the same pool, at the sub-range the budget
@@ -462,12 +490,12 @@ namespace compute::render {
 		// multiples of the 60-byte stride and index sub-ranges multiples of 4, so
 		// both stay within D3D12's alignment rules for buffer views.
 	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshVB(uint32_t lod) const {
-	        if (!m_dxSmoothVertexPool || lod >= svo::SVO_MAX_LODS) return 0;
+	        if (!m_dxSmoothVertexPool || lod >= svo::SVO_LEGACY_LODS) return 0;
 	        return m_dxSmoothVertexPool->getGpuAddress() +
 	               static_cast<uint64_t>(m_smoothPoolOffset[lod]) * kSmoothVertexStride;
 	    }
 	    D3D12_GPU_VIRTUAL_ADDRESS getSmoothMeshIB(uint32_t lod) const {
-	        if (!m_dxSmoothIndexPool || lod >= svo::SVO_MAX_LODS) return 0;
+	        if (!m_dxSmoothIndexPool || lod >= svo::SVO_LEGACY_LODS) return 0;
 	        return m_dxSmoothIndexPool->getGpuAddress() +
 	               static_cast<uint64_t>(m_smoothPoolOffset[lod]) * sizeof(uint32_t);
 	    }
@@ -598,6 +626,12 @@ namespace compute::render {
         CUexternalMemory m_extMemShellCmds[kFrameSlots][svo::SVO_MAX_LODS] = {};
         uint32_t        m_shellCmdCount[kFrameSlots][svo::SVO_MAX_LODS] = {};
 
+        /// Commands each cascade's buffers hold -- that cascade's GROUP count,
+        /// clamped to the chunk grid. See bringUpGeometryCache(): sizing every
+        /// cascade for the whole grid is what made a deep chain look
+        /// unaffordable, and it was never the right ceiling even for three.
+        uint32_t        m_lodCommandCapacity[svo::SVO_MAX_LODS] = {};
+
         /// The same, for the Marching Cubes mesh. A separate set rather than one
         /// buffer reinterpreted per mode: the two command signatures have
         /// different strides (20 against 16), so a shared buffer would have to be
@@ -667,12 +701,24 @@ namespace compute::render {
         PageVisibilityFn m_onPageVisibility;
 
         svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Reference to the global mesher
-        svo::RawMeshResult m_smoothMeshes[svo::SVO_MAX_LODS] = {}; // [NEW] Mesh cache for drawing
+        // ══ THE PER-FRAME PATH IS LEGACY-CASCADE ONLY, AND ALWAYS WAS ══════
+        //
+        // Everything from here to m_dxMcCells belongs to extractSmoothMesh(),
+        // which reads the shared page table and the parallel per-chunk mip
+        // pools at 32/16/8. It has no notion of a coarse GROUP, so it cannot
+        // draw cascade 3 and deeper at all -- those exist only as groups.
+        //
+        // Sized by SVO_LEGACY_LODS rather than SVO_MAX_LODS for that reason and
+        // for one more: m_dxMcCells is maxMcCells * 8 bytes PER ENTRY, so
+        // eleven of them would spend VRAM on eight cascades this path can never
+        // fill. buildChunkRequests() clamps a chunk's band to the coarsest
+        // legacy cascade to match.
+        svo::RawMeshResult m_smoothMeshes[svo::SVO_LEGACY_LODS] = {}; // [NEW] Mesh cache for drawing
 
         // Capacity of the shared smooth pool, in vertices (== indices).
         uint32_t m_maxSmoothVertices = 0;
         // Where each LOD's slice of the pool starts this frame, in vertices.
-        uint32_t m_smoothPoolOffset[svo::SVO_MAX_LODS] = {0};
+        uint32_t m_smoothPoolOffset[svo::SVO_LEGACY_LODS] = {0};
 
 	    // [NEW] One shared pool for all LODs (DX12 + CUDA interop)
 	    rhi::gpuBuffer* m_dxSmoothVertexPool = nullptr;
@@ -704,8 +750,8 @@ namespace compute::render {
 	    std::vector<memory::ChunkBudgetGrant>   m_budgetGrants;
 	    std::vector<uint32_t> m_hostChunkVertices; // pre-pass readback
 
-	    uint32_t m_lodRequestOffset[svo::SVO_MAX_LODS] = {0};
-	    uint32_t m_lodRequestCount[svo::SVO_MAX_LODS]  = {0};
+	    uint32_t m_lodRequestOffset[svo::SVO_LEGACY_LODS] = {0};
+	    uint32_t m_lodRequestCount[svo::SVO_LEGACY_LODS]  = {0};
 
 	    CUdeviceptr m_dChunkRequests    = 0; // McChunkRequest[m_requestCapacity]
 	    CUdeviceptr m_dChunkActiveCells = 0; // uint32[m_requestCapacity]
@@ -719,12 +765,12 @@ namespace compute::render {
 	    bool m_wasTruncating  = false;
 
         // Additional MC buffers for the private section
-        CUdeviceptr m_dMcIndirectArgs[svo::SVO_MAX_LODS] = {0};
-        CUdeviceptr m_dMcCells[svo::SVO_MAX_LODS]    = {0};
-        rhi::gpuBuffer* m_dxMcArgs[svo::SVO_MAX_LODS] = {nullptr};
-        rhi::gpuBuffer* m_dxMcCells[svo::SVO_MAX_LODS] = {nullptr};
-        CUexternalMemory m_extMemMcArgs[svo::SVO_MAX_LODS] = {nullptr};
-        CUexternalMemory m_extMemMcCells[svo::SVO_MAX_LODS] = {nullptr};
+        CUdeviceptr m_dMcIndirectArgs[svo::SVO_LEGACY_LODS] = {0};
+        CUdeviceptr m_dMcCells[svo::SVO_LEGACY_LODS]    = {0};
+        rhi::gpuBuffer* m_dxMcArgs[svo::SVO_LEGACY_LODS] = {nullptr};
+        rhi::gpuBuffer* m_dxMcCells[svo::SVO_LEGACY_LODS] = {nullptr};
+        CUexternalMemory m_extMemMcArgs[svo::SVO_LEGACY_LODS] = {nullptr};
+        CUexternalMemory m_extMemMcCells[svo::SVO_LEGACY_LODS] = {nullptr};
         
         // For the graph
         CUgraph m_mcScanGraph = nullptr;

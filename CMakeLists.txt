@@ -405,6 +405,18 @@ add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)
 # Device-free: the squarified layout behind the Geometry Cache profiler. The
 # picture is not testable; the claim it makes -- area IS the VRAM share -- is.
 add_test(NAME TreemapLayout COMMAND CudaAlgoTests --gtest_filter=TreemapLayout*)
+# Device-free: whether a freshly voxelized layer is kept or collected. Shift 24
+# lost a whole migration to the completion callback being handed the BAKED uuid
+# through a parameter named `sourceUuid`, after which nothing in the scene
+# claimed the layer and the reconcile dropped it -- with a log line that reads
+# like a tidy-up. See the header of test_voxel_layer_reconcile.cpp.
+add_test(NAME VoxelLayerReconcile COMMAND CudaAlgoTests --gtest_filter=VoxelLayerReconcileTest*)
+# Needs CUDA: the scout raymarcher that replaced the radius bootstrap shell.
+# Asserts identity and direction -- that the page reported is the one the camera
+# is looking at, at the cascade the ray cone justifies -- because a march that
+# reports the wrong page produces no error anywhere, only residency arriving
+# where nobody is looking. See the header of test_svo_scout.cpp.
+add_test(NAME SvoScout COMMAND CudaAlgoTests --gtest_filter=SvoScoutTest*)
 # Device-free: the engine config file. Small suite, but it is the only thing
 # standing between a hand-edited "meshPoolMB: 0" and a cache that can never
 # allocate -- a failure whose symptom is silence, not an error.

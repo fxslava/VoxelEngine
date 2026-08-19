@@ -87,7 +87,7 @@ namespace compute::render {
         // buffers hold.
         if (isSmoothMeshEnabled()) return;
 
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             m_smoothMeshes[lod]     = {};
             m_smoothPoolOffset[lod] = 0;
         }
@@ -190,7 +190,7 @@ namespace compute::render {
         // No shell instance or shell argument buffers: the Cubes representation
         // lives in VoxelMeshCache's shell pool, and its draw arguments are the
         // per-chunk commands built in buildCachedShellCommands().
-        for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
+        for (uint32_t i = 0; i < svo::SVO_LEGACY_LODS; ++i) {
             // Marching Cubes cells — sized by the independent MC budget.
             renderer::bufferDesc mcCellDesc = renderer::bufferDesc::structured(maxMcCells, sizeof(renderer::ShellInstance), true, true);
 
@@ -221,9 +221,11 @@ namespace compute::render {
                                                            (size_t)m_maxSmoothVertices * sizeof(uint32_t), &m_extMemSmoothInds);
         }
 
-        // Two uint32 (active cells, vertices) per LOD, so the exact-demand pre-pass
-        // for every cascade can be read back behind a single synchronisation.
-        CUDA_CHECK(cuMemAlloc(&m_dExactCounts, svo::SVO_MAX_LODS * 2 * sizeof(uint32_t)));
+        // Two uint32 (active cells, vertices) per LEGACY cascade, so the
+        // exact-demand pre-pass for each of them can be read back behind a
+        // single synchronisation. Only the per-frame path uses this, and that
+        // path meshes legacy cascades only -- see m_smoothMeshes.
+        CUDA_CHECK(cuMemAlloc(&m_dExactCounts, svo::SVO_LEGACY_LODS * 2 * sizeof(uint32_t)));
 
         // =========================================================
         // 3. The scan pipeline's scratch is gone with the pipeline.
@@ -282,10 +284,15 @@ namespace compute::render {
         budget.maxTotalIndices   = m_maxSmoothVertices; // mc.cu emits one index per vertex
         budget.vertexStrideBytes = kSmoothVertexStride;
         budget.indexStrideBytes  = sizeof(uint32_t);
-        m_budget.configure(budget, svo::SVO_MAX_LODS - 1);
+        // SVO_LEGACY_LODS - 1, not SVO_MAX_LODS - 1: the governor coarsens a
+        // chunk toward the coarsest cascade the PER-FRAME path can draw, and
+        // that path has only the legacy per-chunk mips. Handing it 10 would
+        // have it "coarsen" a chunk into a cascade with no per-chunk page,
+        // which extractSmoothMesh() then meshes out of a null pool.
+        m_budget.configure(budget, svo::SVO_LEGACY_LODS - 1);
 
-        LOG_INFO("[VoxelRenderManager] Smooth geometry budget: {} vertices ({:.1f} MiB VB + IB), shared across {} LODs",
-                 m_maxSmoothVertices, budget.totalBytes() / (1024.0 * 1024.0), svo::SVO_MAX_LODS);
+        LOG_INFO("[VoxelRenderManager] Smooth geometry budget: {} vertices ({:.1f} MiB VB + IB), shared across {} per-frame LODs",
+                 m_maxSmoothVertices, budget.totalBytes() / (1024.0 * 1024.0), svo::SVO_LEGACY_LODS);
     }
 
     // =======================================================================
@@ -348,7 +355,7 @@ namespace compute::render {
         // in a resource that no longer exists -- extractSmoothMesh() rewrites
         // them later in this same tick, but a count left standing across the
         // gap is a draw out of a freed buffer.
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             m_smoothMeshes[lod]     = {};
             m_smoothPoolOffset[lod] = 0;
         }
@@ -394,26 +401,51 @@ namespace compute::render {
             return false;
         }
 
-        // One indirect command per drawn chunk. The ceiling is the whole grid:
-        // buildDrawLists() emits at most one command per cached chunk per LOD,
-        // and a chunk is only in one LOD's list, so the grid size bounds all
-        // three lists together.
+        // ══ ONE INDIRECT COMMAND PER DRAWN UNIT, SIZED PER CASCADE ═════════
         //
-        // BOTH representations' buffers are built in both modes although only
-        // one issues them. They are a few hundred KiB, they do not depend on
-        // either pool's size, and making their lifetime follow the mode would
-        // mean re-importing them on every switch for no saving worth the extra
-        // state.
+        // buildDrawLists() emits at most one command per drawn UNIT per
+        // cascade, and a unit at cascade l is a GROUP of 2^l chunks -- so the
+        // ceiling is that cascade's group count, not the chunk grid. They
+        // differ by 8x per level.
+        //
+        // ⚠️ AND THAT IS WHAT MAKES ELEVEN CASCADES CHEAPER THAN THREE WAS. The
+        // old sizing gave every cascade the whole grid (327,680 commands on the
+        // editor's world) on the argument that a chunk is only ever in one
+        // cascade's list -- true, and an argument for the SUM being bounded by
+        // the grid, not for each buffer being. Three such buffers were 3x the
+        // ceiling they needed; eleven would have been 11x. Per-cascade sizing
+        // makes the whole chain add up to ~1.15x one grid:
+        //
+        //   editor world, 128x20x128 chunks, DrawIndirectArgs at 16 B, 2 slots
+        //     before  3 cascades x 327,680 =   983,040 cmds = 30.0 MiB (mesh)
+        //     after  11 cascades, summed   =   374,861 cmds = 11.4 MiB
+        //
+        // m_maxChunkCommands stays the LOD0 figure because it is what every
+        // packing loop clamps against, and cascade 0 is the one that can
+        // actually reach it.
         m_maxChunkCommands = std::max(1u, m_svo->getGridX() * m_svo->getGridY() * m_svo->getGridZ());
 
-        renderer::bufferDesc cmdDesc = renderer::bufferDesc::structured(
-            m_maxChunkCommands, sizeof(renderer::ShellChunkCommand), true, true);
-        renderer::bufferDesc meshCmdDesc = renderer::bufferDesc::structured(
-            m_maxChunkCommands, sizeof(renderer::DrawIndirectArgs), true, true);
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            const size_t units = svo::coarseTableCells(m_svo->getGridX(), m_svo->getGridY(),
+                                                       m_svo->getGridZ(), lod);
+            m_lodCommandCapacity[lod] = std::max<uint32_t>(
+                1u, static_cast<uint32_t>(std::min<size_t>(units, m_maxChunkCommands)));
+        }
 
+        // BOTH representations' buffers are built in both modes although only
+        // one issues them. They do not depend on either pool's size, and making
+        // their lifetime follow the mode would mean re-importing them on every
+        // switch for no saving worth the extra state.
         bool ok = true;
         for (uint32_t s = 0; s < kFrameSlots && ok; ++s) {
             for (uint32_t i = 0; i < svo::SVO_MAX_LODS && ok; ++i) {
+                const uint32_t capacity = m_lodCommandCapacity[i];
+
+                renderer::bufferDesc cmdDesc = renderer::bufferDesc::structured(
+                    capacity, sizeof(renderer::ShellChunkCommand), true, true);
+                renderer::bufferDesc meshCmdDesc = renderer::bufferDesc::structured(
+                    capacity, sizeof(renderer::DrawIndirectArgs), true, true);
+
                 const std::string name = "ShellChunkCommands_LOD" + std::to_string(i) + "_S" + std::to_string(s);
                 m_dxShellCmds[s][i] = m_rtManager->getPersistentBuffer(cmdDesc, name.c_str());
                 ok = m_dxShellCmds[s][i] != nullptr;
@@ -421,7 +453,7 @@ namespace compute::render {
 
                 m_dShellCmds[s][i] = m_cuda->importDx12Buffer(
                     m_dxShellCmds[s][i]->getSharedHandle(),
-                    (size_t)m_maxChunkCommands * sizeof(renderer::ShellChunkCommand),
+                    (size_t)capacity * sizeof(renderer::ShellChunkCommand),
                     &m_extMemShellCmds[s][i]);
                 ok = m_dShellCmds[s][i] != 0;
                 if (!ok) break;
@@ -433,7 +465,7 @@ namespace compute::render {
 
                 m_dMeshCmds[s][i] = m_cuda->importDx12Buffer(
                     m_dxMeshCmds[s][i]->getSharedHandle(),
-                    (size_t)m_maxChunkCommands * sizeof(renderer::DrawIndirectArgs),
+                    (size_t)capacity * sizeof(renderer::DrawIndirectArgs),
                     &m_extMemMeshCmds[s][i]);
                 ok = m_dMeshCmds[s][i] != 0;
             }
@@ -820,7 +852,13 @@ namespace compute::render {
 
         m.drawingCachedMesh = hasCachedMesh();
 
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS && lod < 3; ++lod) {
+        // The SMALLER of the two lengths, because neither side is allowed to
+        // size the loop on its own: engine_core declares its own cascade count
+        // (it cannot see SVO_MAX_LODS) and a build where they disagree should
+        // report fewer cascades rather than write past an array.
+        const uint32_t reported = std::min<uint32_t>(
+            svo::SVO_MAX_LODS, core::GeometryCacheMetrics::kCascades);
+        for (uint32_t lod = 0; lod < reported; ++lod) {
             m.shellCommands[lod]  = m_shellCmdCount[m_frameSlot][lod];
             m.drawnInstances[lod] = m_meshCache.drawnInstances(lod);
             m.meshCommands[lod]   = m_meshCmdCount[m_frameSlot][lod];
@@ -917,13 +955,15 @@ namespace compute::render {
 
             for (const ShellDrawItem& item : items) {
                 if (item.instanceCount == 0) continue;
-                if (m_shellCmdStaging.size() >= m_maxChunkCommands) {
-                    // The grid bounds this, so overflowing means the record
-                    // table holds more chunks than the world has -- a leak, not
-                    // a scene that got big. Say so once rather than truncating
-                    // silently into a partial world.
-                    LOG_WARN("[VoxelRenderManager] LOD{} wants more shell commands than the grid has chunks "
-                             "({}); truncating.", lod, m_maxChunkCommands);
+                if (m_shellCmdStaging.size() >= m_lodCommandCapacity[lod]) {
+                    // The CASCADE'S GROUP COUNT bounds this, not the chunk grid
+                    // -- a cascade draws groups, and its buffer is sized for
+                    // exactly as many as it has. Overflowing therefore means the
+                    // record table holds more units than the world has at that
+                    // cascade: a leak, not a scene that got big. Say so once
+                    // rather than truncating silently into a partial world.
+                    LOG_WARN("[VoxelRenderManager] LOD{} wants more shell commands than the cascade has "
+                             "groups ({}); truncating.", lod, m_lodCommandCapacity[lod]);
                     break;
                 }
 
@@ -977,9 +1017,9 @@ namespace compute::render {
 
             for (const MeshDrawItem& item : items) {
                 if (item.vertexCount == 0) continue;
-                if (m_meshCmdStaging.size() >= m_maxChunkCommands) {
-                    LOG_WARN("[VoxelRenderManager] LOD{} wants more mesh commands than the grid has chunks "
-                             "({}); truncating.", lod, m_maxChunkCommands);
+                if (m_meshCmdStaging.size() >= m_lodCommandCapacity[lod]) {
+                    LOG_WARN("[VoxelRenderManager] LOD{} wants more mesh commands than the cascade has "
+                             "groups ({}); truncating.", lod, m_lodCommandCapacity[lod]);
                     break;
                 }
 
@@ -1027,7 +1067,7 @@ namespace compute::render {
         }
         if (m_extMemPatchIndex) { cuDestroyExternalMemory(m_extMemPatchIndex); m_extMemPatchIndex = nullptr; }
 
-        for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
+        for (uint32_t i = 0; i < svo::SVO_LEGACY_LODS; ++i) {
 
             // [FIX] Clean up the new MC buffers!
             if (m_extMemMcArgs[i])    { cuDestroyExternalMemory(m_extMemMcArgs[i]); m_extMemMcArgs[i] = nullptr; }
@@ -1093,7 +1133,7 @@ namespace compute::render {
 
         // MC cells are single-buffered -- they are scratch between two CUDA
         // passes and DX12 never reads them -- so one pass over the LODs is enough.
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             if (m_dMcIndirectArgs[lod]) {
                 CUDA_CHECK(cuMemsetD32Async(
                     m_dMcIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount),
@@ -1124,7 +1164,7 @@ namespace compute::render {
         // the smooth path issues a direct DrawIndexedInstanced from them rather
         // than an ExecuteIndirect, so a stale count here draws stale geometry no
         // matter what is in the buffers.
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             m_smoothMeshes[lod]     = {};
             m_smoothPoolOffset[lod] = 0;
             m_lodRequestOffset[lod] = 0;
@@ -1524,13 +1564,13 @@ namespace compute::render {
         const uint32_t gridX = m_svo->getGridX();
         const uint32_t gridZ = m_svo->getGridZ();
 
-        uint32_t perLod[svo::SVO_MAX_LODS] = {0};
+        uint32_t perLod[svo::SVO_LEGACY_LODS] = {0};
 
         // An explicitly empty region is a caller asking for nothing, and is
         // honoured as such rather than quietly widened to the whole world -- see
         // ChunkRegion. The whole-world case is `region` being unset.
         if (config.region && config.region->empty()) {
-            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
                 m_lodRequestOffset[lod] = 0;
                 m_lodRequestCount[lod]  = 0;
             }
@@ -1567,6 +1607,18 @@ namespace compute::render {
             }
             if (desiredLod >= svo::SVO_MAX_LODS) continue;
 
+            // ⚠️ CLAMPED TO THE COARSEST LEGACY CASCADE, BECAUSE THIS PATH HAS
+            // NO OTHER. extractSmoothMesh() reads per-chunk mip pages off the
+            // shared page table; cascade 3 and deeper exist only as coarse
+            // GROUPS and have no per-chunk page to read. A chunk whose band is
+            // deeper is therefore meshed at the coarsest cascade this path can
+            // express, which is what it did before the chain was deepened and
+            // is the direction that draws too much detail rather than none.
+            //
+            // The cached-geometry path has no such clamp and is where the deep
+            // cascades actually pay -- see VoxelMeshCache::buildDrawLists().
+            desiredLod = std::min(desiredLod, svo::SVO_LEGACY_LODS - 1u);
+
             // Pinned to LOD0 on the 2.5D/3D seam, whatever the distance band
             // said. A chunk whose column borders an un-promoted one is meeting a
             // fallback tile drawn at canvas resolution, and a half-resolution
@@ -1597,7 +1649,7 @@ namespace compute::render {
         // [offset, count) window per cascade, so the list has to be grouped, and
         // three buckets do not justify a comparison sort.
         uint32_t cursor = 0;
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             m_lodRequestOffset[lod] = cursor;
             m_lodRequestCount[lod]  = perLod[lod];
             cursor += perLod[lod];
@@ -1606,8 +1658,8 @@ namespace compute::render {
         m_chunkRequests.resize(m_requestScratch.size());
         m_budgetRequests.resize(m_budgetScratch.size());
 
-        uint32_t writeCursor[svo::SVO_MAX_LODS];
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) writeCursor[lod] = m_lodRequestOffset[lod];
+        uint32_t writeCursor[svo::SVO_LEGACY_LODS];
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) writeCursor[lod] = m_lodRequestOffset[lod];
 
         for (size_t i = 0; i < m_requestScratch.size(); ++i) {
             const uint32_t lod = m_budgetScratch[i].desiredLod;
@@ -1619,7 +1671,7 @@ namespace compute::render {
 
     bool VoxelRenderManager::applyBudgetGrants() {
         bool changed = false;
-        uint32_t perLod[svo::SVO_MAX_LODS] = {0};
+        uint32_t perLod[svo::SVO_LEGACY_LODS] = {0};
 
         for (size_t i = 0; i < m_budgetGrants.size(); ++i) {
             const memory::ChunkBudgetGrant& grant = m_budgetGrants[i];
@@ -1634,7 +1686,7 @@ namespace compute::render {
         if (!changed) return false;
 
         uint32_t cursor = 0;
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             m_lodRequestOffset[lod] = cursor;
             m_lodRequestCount[lod]  = perLod[lod];
             cursor += perLod[lod];
@@ -1642,8 +1694,8 @@ namespace compute::render {
 
         m_requestScratch.assign(cursor, svo::McChunkRequest{});
 
-        uint32_t writeCursor[svo::SVO_MAX_LODS];
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) writeCursor[lod] = m_lodRequestOffset[lod];
+        uint32_t writeCursor[svo::SVO_LEGACY_LODS];
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) writeCursor[lod] = m_lodRequestOffset[lod];
 
         for (size_t i = 0; i < m_budgetGrants.size(); ++i) {
             const uint32_t lod = m_budgetGrants[i].grantedLod;
@@ -1684,7 +1736,7 @@ namespace compute::render {
 
     void VoxelRenderManager::extractSmoothMesh(float camVoxX, float camVoxY, float camVoxZ,
                                                const VoxelRenderExtractionConfig& config, CUstream stream) {
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             m_smoothMeshes[lod] = {};
             m_smoothPoolOffset[lod] = 0;
         }
@@ -1705,9 +1757,9 @@ namespace compute::render {
 
         const uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
 
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             if (m_lodRequestCount[lod] == 0) continue;
-            const uint32_t lodDim = svo::SVO_LOD_DIM[lod];
+            const uint32_t lodDim = svo::getLegacyLodDim(lod);
             const uint32_t blockDim = (lodDim < 16) ? lodDim : 16; // stays a multiple of the warp width
 
             m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
@@ -1753,12 +1805,12 @@ namespace compute::render {
         }
 
         // --- STEP C: extract the cells at the LODs that were granted ---------
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             CUdeviceptr mcCountPtr = m_dMcIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount);
             CUDA_CHECK(cuMemsetD32Async(mcCountPtr, 0, 1, stream));
 
             if (m_lodRequestCount[lod] == 0) continue;
-            const uint32_t lodDim = svo::SVO_LOD_DIM[lod];
+            const uint32_t lodDim = svo::getLegacyLodDim(lod);
             const uint32_t blockDim = (lodDim < 16) ? lodDim : 16;
 
             m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
@@ -1775,8 +1827,8 @@ namespace compute::render {
                 mcCountPtr, m_maxMcCells);
         }
 
-        uint32_t cellCounts[svo::SVO_MAX_LODS] = {0};
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        uint32_t cellCounts[svo::SVO_LEGACY_LODS] = {0};
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             cuMemcpyDtoHAsync(&cellCounts[lod],
                               m_dMcIndirectArgs[lod] + offsetof(D3D12_DRAW_ARGUMENTS, InstanceCount),
                               sizeof(uint32_t), stream);
@@ -1786,14 +1838,14 @@ namespace compute::render {
         // Exact demand of the cells that were actually written. The governor works
         // from a prediction (a downgrade is modelled as a 4x saving); this is the
         // measurement, and it is what the pool is carved up by.
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             cellCounts[lod] = std::min(cellCounts[lod], m_maxMcCells); // CPU-side safety net
             m_meshBuilder->estimateGeometryAsync(m_dMcCells[lod], cellCounts[lod],
                                                  m_dExactCounts + lod * 2 * sizeof(uint32_t),
                                                  m_svo, lod, stream);
         }
 
-        uint32_t exactCounts[svo::SVO_MAX_LODS * 2] = {0};
+        uint32_t exactCounts[svo::SVO_LEGACY_LODS * 2] = {0};
         cuMemcpyDtoHAsync(exactCounts, m_dExactCounts, sizeof(exactCounts), stream);
         cuStreamSynchronize(stream);
 
@@ -1821,7 +1873,7 @@ namespace compute::render {
         // extraction for measurement and debugging, NOT as a step toward that.
         uint32_t poolCursor = 0;
         bool truncated = false;
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_LEGACY_LODS; ++lod) {
             if (cellCounts[lod] == 0) continue;
 
             uint32_t required = exactCounts[lod * 2 + 1];

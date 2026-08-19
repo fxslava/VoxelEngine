@@ -113,7 +113,12 @@ namespace compute::render {
         ///
         /// Defaults to every LOD, which is what a whole-chunk publication means
         /// and is what the tests that build one by hand expect.
-        uint8_t lodMask = (1u << svo::SVO_MAX_LODS) - 1u;
+        ///
+        /// ⚠️ uint16_t, AND IT WAS A uint8_t. `(1u << 11) - 1` does not fit in a
+        /// byte: the default truncated to 0xFF, so a whole-chunk publication
+        /// silently dropped cascades 8, 9 and 10 -- which presents as the far
+        /// field never gaining geometry, with the bake counters saying it did.
+        uint16_t lodMask = static_cast<uint16_t>((1u << svo::SVO_MAX_LODS) - 1u);
     };
 
     /// One `DrawInstanced` worth of work, resolved from a record.
@@ -379,7 +384,7 @@ namespace compute::render {
 
             /// Whether each cascade's blocks cover a GROUP rather than a chunk.
             /// Index 0 is always false: LOD0 is the fine cascade.
-            bool coarse[svo::SVO_MAX_LODS] = { false, false, false };
+            bool coarse[svo::SVO_MAX_LODS] = {};
 
             bool any() const {
                 for (bool c : coarse) if (c) return true;

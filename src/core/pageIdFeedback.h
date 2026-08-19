@@ -28,7 +28,13 @@
  *                327,680 and the page pool holds 32,768. Nothing is close, and
  *                a grid that outgrew this would have outgrown the page table's
  *                own uint32 entries first.
- *   bits 28..31  the cascade, 0..2.
+ *   bits 28..31  the cascade, 0..14. Fifteen is the invalid one; see below.
+ *
+ * ⚠️ THE FOUR CASCADE BITS WERE ALWAYS FOUR AND ONLY EVER CARRIED THREE VALUES.
+ * The deep cascades (SVO_MAX_LODS = 11) spend eight more of them and change no
+ * bit of this layout -- which is why extending the chain did not invalidate a
+ * single reader. What DID have to change is `pageIdIsValid()`, which tested
+ * `lod < 3` against a nibble that now legitimately carries up to 10.
  *
  * ⚠️ 0xF IS THE INVALID CASCADE, WHICH IS WHAT KEEPS THE OLD SENTINEL WORKING.
  * `kNoPage == 0xFFFFFFFF` was "this tile saw sky or geometry outside the grid"
@@ -49,6 +55,17 @@ namespace core {
     /// Bits of a packed feedback value given to the macro-chunk index.
     inline constexpr uint32_t kPageIdChunkBits = 28u;
     inline constexpr uint32_t kPageIdChunkMask = (1u << kPageIdChunkBits) - 1u;
+
+    /// Cascades this packing can name. Fifteen values, because 0xF is the
+    /// invalid nibble that makes `kPageIdNone` decode as "no chunk at no
+    /// cascade" -- see the header.
+    ///
+    /// ⚠️ THIS FILE IS engine_core AND MUST NOT INCLUDE SVO_MAX_LODS, so the
+    /// two are pinned together by a static_assert in
+    /// compute/svo/svoManager.h -- which includes this header for exactly that
+    /// reason and nothing else. A cascade chain deeper than this would alias
+    /// LOD15 onto the sentinel, i.e. the far field would report "sky".
+    inline constexpr uint32_t kPageIdMaxCascades = 15u;
 
     /// The largest macro index the packing can carry. A grid past this would
     /// silently alias chunks onto one another, so callers that build a world
@@ -83,8 +100,14 @@ namespace core {
     /// same reason svoPageIsResident() is: spelling it as `!= kPageIdNone`
     /// happens to work today and stops working the moment a second sentinel
     /// exists.
+    ///
+    /// ⚠️ IT USED TO READ `< 3u`, WHICH WAS THE CASCADE COUNT WEARING A
+    /// PACKING'S CLOTHES. With eleven cascades that test rejects every entry
+    /// from LOD3 outward as a sentinel -- so the deep field would report itself
+    /// as sky and never be paged. The bound is the PACKING's, and the packing's
+    /// only invalid value is the nibble the sentinel occupies.
     inline constexpr bool pageIdIsValid(uint32_t packed) {
-        return pageIdLod(packed) < 3u;
+        return pageIdLod(packed) < kPageIdMaxCascades;
     }
 
     static_assert(pageIdChunk(kPageIdNone) == kPageIdChunkMask,
@@ -94,5 +117,9 @@ namespace core {
     static_assert(pageIdChunk(packPageId(327679u, 2u)) == 327679u
                   && pageIdLod(packPageId(327679u, 2u)) == 2u,
                   "the editor world's largest macro index must survive a round trip");
+    static_assert(pageIdIsValid(packPageId(0u, kPageIdMaxCascades - 1u)),
+                  "the deepest nameable cascade must not read as the sentinel");
+    static_assert(pageIdLod(kPageIdNone) == kPageIdMaxCascades,
+                  "the sentinel occupies the nibble immediately past the last real cascade");
 
 } // namespace core

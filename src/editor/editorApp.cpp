@@ -747,25 +747,50 @@ namespace editor {
                 EditorScene* doc = &scene;
                 EditorUndo*  history = &undoHistory;
                 voxelWorld.beginVoxelize(scene.registry(), confirmed, bakedUuid,
-                    [doc, history, bakedUuid](uint64_t sourceUuid) {
+                    [doc, history](const EditorVoxelWorld::VoxelizeOutcome& outcome) {
                         entt::registry& reg = doc->registry();
 
-                        const entt::entity oldEntity = doc->findByUUID(sourceUuid);
-                        if (oldEntity == entt::null) return;
-
-                        // The entity that STANDS FOR the layer, carrying the uuid
-                        // the engine keyed it by. Created before the destroy so a
-                        // failure here leaves the primitives intact.
+                        // ══ THE ENTITY IS CREATED FIRST AND UNCONDITIONALLY ═══
+                        //
+                        // ⚠️ IT USED TO BE CREATED ONLY IF THE SOURCE COULD BE
+                        // FOUND, AND THAT COST THE WHOLE PASS. Any path that
+                        // returns from here without emplacing a UUIDComponent
+                        // carrying `bakedUuid` leaves an engine layer nothing in
+                        // the scene claims -- and EditorVoxelWorld::
+                        // syncVoxelLayers() collects exactly that, on the very
+                        // next frame, with the layer's footprint repainted back
+                        // to whatever the CSG stack says. Seconds of encoding,
+                        // gone, and the log line for it reads like a tidy-up.
+                        //
+                        // So the registration comes first and has no early
+                        // return in front of it. Destroying the primitives is
+                        // the part that is allowed to find nothing: the user may
+                        // have deleted the source layer while the pass ran, and
+                        // a baked layer with no ancestor is a perfectly good
+                        // layer.
                         const entt::entity baked = reg.create();
-                        reg.emplace<core::UUIDComponent>(baked, core::UUIDComponent{ bakedUuid });
+                        reg.emplace<core::UUIDComponent>(baked,
+                                                         core::UUIDComponent{ outcome.bakedUuid });
 
                         auto& layerComp = reg.emplace<core::VoxelLayerComponent>(baked);
                         layerComp.source = core::VoxelLayerSource::Frozen;
 
-                        if (auto* oldName = reg.try_get<core::NameComponent>(oldEntity)) {
-                            reg.emplace<core::NameComponent>(baked, oldName->name + " (Voxelized)");
-                        } else {
-                            reg.emplace<core::NameComponent>(baked, "Voxelized Layer");
+                        const entt::entity oldEntity = doc->findByUUID(outcome.sourceUuid);
+
+                        const auto* oldName = (oldEntity != entt::null)
+                                            ? reg.try_get<core::NameComponent>(oldEntity)
+                                            : nullptr;
+                        reg.emplace<core::NameComponent>(
+                            baked, oldName ? oldName->name + " (Voxelized)"
+                                           : std::string("Voxelized Layer"));
+
+                        if (oldEntity == entt::null) {
+                            LOG_WARN("[Editor] The layer that was voxelized ({:016x}) is no longer "
+                                     "in the scene, so there are no primitives to destroy. The "
+                                     "baked layer {:016x} is registered and kept.",
+                                     outcome.sourceUuid, outcome.bakedUuid);
+                            doc->markDirty();
+                            return;
                         }
 
                         // Recorded as ONE composite, exactly as a Delete is: the

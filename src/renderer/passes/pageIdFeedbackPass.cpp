@@ -253,10 +253,19 @@ namespace renderer {
                 // instant than the LOD on screen and the loop measures its own
                 // latency. See VoxelRenderManager::PageFeedbackBands.
                 const compute::render::PageFeedbackBands& bands = voxelManager->pageFeedbackBands();
-                voxelData.cameraPos    = bands.cameraPos;
-                voxelData.lodMaxWorld0 = bands.lodMaxWorld[0];
-                voxelData.lodMaxWorld1 = bands.lodMaxWorld[1];
-                voxelData.lodMaxWorld2 = bands.lodMaxWorld[2];
+                voxelData.cameraPos = bands.cameraPos;
+
+                // Every cascade, not three named ones. The copy is bounded by
+                // the SMALLER of the two lengths on purpose: the cbuffer's
+                // table is rounded up to whole float4 rows and the engine's is
+                // exactly SVO_MAX_LODS, so neither is allowed to size the loop
+                // on its own. Whatever is left over stays zero, which the
+                // shader reads as "the table ends here".
+                constexpr size_t kRows = sizeof(voxelData.lodMaxWorld) / sizeof(float);
+                const size_t bandCount = std::min<size_t>(kRows, compute::svo::SVO_MAX_LODS);
+                for (size_t lod = 0; lod < bandCount; ++lod) {
+                    voxelData.lodMaxWorld[lod] = bands.lodMaxWorld[lod];
+                }
 
                 // Which cascades index their page table by GROUP. Published with
                 // the bands and for the same reason: the identity this pass

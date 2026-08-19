@@ -25,6 +25,10 @@
  * eviction stage sees the smallest footprint the quality policy allows, so it
  * evicts fewer whole chunks than it would have.
  *
+ * ⚠️ AND DEMOTION NEVER TAKES A CHUNK'S LAST BLOCK, at any chain depth. That
+ * was implicit while there were three cascades and had to be made explicit at
+ * eleven -- see the guard in planMeshBudget()'s stage 1.
+ *
  * ============================================================================
  * THE ORDER WITHIN EVICTION, AND WHY IT IS NOT SIMPLY "FURTHEST FIRST"
  * ============================================================================
@@ -57,17 +61,52 @@ namespace compute::memory {
     /// being the same one. VoxelMeshCache works in LOD0 voxels, matching
     /// buildDrawLists(), so the editor converts its authored metres once.
     struct MeshBudgetRings {
-        /// Past this a chunk keeps no LOD0 block.
-        float lod0MaxDistance = 256.0f;
-
-        /// ...and past this, no LOD1 either: LOD2 only.
-        float lod1MaxDistance = 512.0f;
+        // ══ ONE EDGE PER CASCADE, AND THE LAST ONE IS NOT AN EDGE ═══════════
+        //
+        // Past lodMaxDistance[l] a chunk keeps no block at cascade l. So the
+        // table is the same shape as the draw's own band table
+        // (VoxelRenderExtractionConfig::lodMaxDist) and means the same thing --
+        // deliberately, because a chunk demoted here to a cascade the draw does
+        // not select is geometry that is resident and invisible.
+        //
+        // ⚠️ TWO NAMED FIELDS BECAME AN ARRAY WHEN THE CHAIN REACHED ELEVEN.
+        // `lod0MaxDistance` / `lod1MaxDistance` carried three cascades because
+        // the third had nowhere coarser to go; with eleven, a fixed pair would
+        // demote everything past 512 units to LOD2 and leave the eight cascades
+        // that exist to be cheaper than LOD2 permanently unused. The whole
+        // point of the deep chain is that the far field keeps getting cheaper,
+        // and that is a ring per cascade or it is nothing.
+        //
+        // The coarsest cascade has no outer ring: it is the fallback, and a
+        // chunk past every edge keeps it. Its entry is therefore ignored, and
+        // makeCascadeRings() leaves it effectively infinite so a reader who
+        // does look at it is not misled.
+        float lodMaxDistance[svo::SVO_MAX_LODS] = {};
 
         /// Hard ceiling on resident geometry, in vertices. Zero means no
         /// ceiling, which leaves the rings running on their own -- a legitimate
         /// configuration for a world small enough to fit whole.
         uint64_t budgetVertices = 0;
     };
+
+    /**
+     * @brief Rings that double outward from two authored edges.
+     *
+     * The scene authors two numbers -- where LOD0 stops and where LOD1 stops
+     * (core::GlobalVoxelSettings) -- and the rest of the chain is DERIVED by
+     * doubling, because a cascade's voxel is twice the previous one's and the
+     * distance at which it stops being resolvable doubles with it. Deriving
+     * rather than authoring eleven numbers is what keeps a deeper chain from
+     * being a scene-format change, and what keeps the rings in step with
+     * VoxelRenderExtractionConfig's bands, which double for the same reason.
+     *
+     * @param lod0Max where cascade 0 stops, in the caller's units.
+     * @param lod1Max where cascade 1 stops. Raised to @p lod0Max if it is
+     *        below it: a band of negative width would put every chunk past
+     *        lod0Max straight into cascade 2, skipping one for no reason a
+     *        reader of the scene file could see.
+     */
+    MeshBudgetRings makeCascadeRings(float lod0Max, float lod1Max, uint64_t budgetVertices);
 
     /// One resident chunk, as the planner needs to see it.
     struct MeshBudgetCandidate {
@@ -131,8 +170,13 @@ namespace compute::memory {
                                   const MeshBudgetRings& rings);
 
     /**
-     * @brief The coarsest LOD a chunk at @p distance is allowed to keep, or
-     *        SVO_MAX_LODS when it is past every ring.
+     * @brief The FINEST cascade a chunk at @p distance is allowed to keep --
+     *        i.e. every cascade below it is surrendered.
+     *
+     * Returns SVO_MAX_LODS only for a non-finite distance, which is a chunk
+     * whose position is garbage and which keeps nothing at all. A finite
+     * distance past every ring returns the coarsest cascade, because that one
+     * is the world's fallback and dropping it is a hole.
      *
      * Exposed because the bake pipeline wants the same answer when deciding
      * which LODs to produce in the first place -- baking a LOD0 block that the

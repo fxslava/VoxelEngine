@@ -131,12 +131,25 @@ namespace core {
         uint64_t chunksSuperseded = 0;  ///< High during a drag is correct.
         uint64_t allocFailures    = 0;
 
-        // This frame's draw, per LOD.
-        uint32_t shellCommands[3]  = {0};  ///< ExecuteIndirect commands, i.e. chunks drawn.
-        uint32_t drawnInstances[3] = {0};  ///< Cubes behind them.
+        // ── This frame's draw, per cascade ──────────────────────────────
+        //
+        // ⚠️ ELEVEN, AND THE THREE THEY REPLACE WERE WHY THE OOM WAS HARD TO
+        // SEE. The heartbeat printed LOD0/1/2 and nothing else, so "the far
+        // field is being drawn at a cascade that costs 64x what it should" had
+        // no number attached to it -- what showed instead was `allocFail`
+        // climbing, which reads as a pool too small rather than as a chain too
+        // shallow.
+        //
+        // engine_core cannot see compute::svo::SVO_MAX_LODS, so this is its
+        // own constant; VoxelRenderManager::geometryCacheMetrics() copies the
+        // smaller of the two lengths and the surplus stays zero.
+        static constexpr uint32_t kCascades = 11;
 
-        uint32_t meshCommands[3]  = {0};   ///< The same, for the Marching Cubes mesh.
-        uint32_t drawnVertices[3] = {0};   ///< Triangle vertices behind them.
+        uint32_t shellCommands[kCascades]  = {0};  ///< ExecuteIndirect commands, i.e. chunks drawn.
+        uint32_t drawnInstances[kCascades] = {0};  ///< Cubes behind them.
+
+        uint32_t meshCommands[kCascades]  = {0};   ///< The same, for the Marching Cubes mesh.
+        uint32_t drawnVertices[kCascades] = {0};   ///< Triangle vertices behind them.
 
         /// True when the cached mesh is what IndirectVoxelPass actually drew
         /// this frame -- and therefore also that the per-frame re-mesh was

@@ -434,7 +434,25 @@ protected:
     /// predicate itself. That is what makes this a fair reference rather than
     /// a second implementation.
     std::vector<renderer::ShellInstance> extractShellPerFrame(uint32_t cx, uint32_t cy, uint32_t cz, uint32_t lod) {
-        const uint32_t lodDim = compute::svo::SVO_LOD_DIM[lod];
+        // ⚠️ THE PER-FRAME PATH IS THREE CASCADES DEEP AND THE CHAIN IS ELEVEN.
+        //
+        // extract_shell_voxels_lod_kernel reads a PER-CHUNK MIP PAGE off the
+        // shared page table, and only cascades 0..2 have one -- getVoxelPool()
+        // answers 0 past that and SVO_LOD_DIM has no entry to read. Launching
+        // anyway is a null pool with a garbage stride, i.e.
+        // CUDA_ERROR_ILLEGAL_ADDRESS; and because CUDA context errors are
+        // sticky, that one launch turns every later call in the PROCESS into
+        // error 700, which is how a three-line loop takes out four ctest
+        // entries with failures that point nowhere near it.
+        //
+        // Refused rather than clamped: "the per-frame reference for cascade 7"
+        // is not a thing that exists, and answering with cascade 2's would make
+        // the comparison below pass by comparing the wrong pair.
+        EXPECT_LT(lod, compute::svo::SVO_LEGACY_LODS)
+            << "the per-frame extraction has no representation at cascade " << lod;
+        if (lod >= compute::svo::SVO_LEGACY_LODS) return {};
+
+        const uint32_t lodDim = compute::svo::getLegacyLodDim(lod);
         const uint32_t maxOut = 1u << 16;
 
         CUdeviceptr dArgs = 0, dOut = 0;
@@ -550,8 +568,11 @@ TEST_F(VoxelBakePipelineTest, CachedShellInstancesMatchThePerFrameExtraction) {
     const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
     ASSERT_NE(record, nullptr) << "nothing was published for the edited chunk";
 
+    // SVO_LEGACY_LODS, because the reference is the per-frame path and that path
+    // exists for three cascades only -- see extractShellPerFrame(). The deep
+    // cascades are checked separately below.
     bool checkedAnyLod = false;
-    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+    for (uint32_t lod = 0; lod < compute::svo::SVO_LEGACY_LODS; ++lod) {
         std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, lod);
 
         // A chunk with no exposed faces at this LOD legitimately caches
@@ -582,6 +603,19 @@ TEST_F(VoxelBakePipelineTest, CachedShellInstancesMatchThePerFrameExtraction) {
     }
 
     EXPECT_TRUE(checkedAnyLod) << "the scene produced no cubes at any LOD -- the test proved nothing";
+
+    // ⚠️ AND NOTHING IS CACHED PAST THE LEGACY CASCADES, because this fixture
+    // brings up no CoarsePager: cascades 3..10 have no page table and no pool,
+    // so the bake must decline them rather than launch against a null one. That
+    // is VoxelBakePipeline::bakeableAt(), asserted from outside -- a cached
+    // block out here would mean the bake found something to read where there is
+    // nothing, which is the fault this whole guard exists to prevent.
+    for (uint32_t lod = compute::svo::SVO_LEGACY_LODS; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        EXPECT_FALSE(record->shell[lod].valid())
+            << "LOD" << lod << " has no page table in this fixture, but a block was cached";
+        EXPECT_FALSE(record->lod[lod].valid())
+            << "LOD" << lod << " has no page table in this fixture, but a mesh was cached";
+    }
 }
 
 // The instances are in GLOBAL voxel coordinates, and a chunk away from the
@@ -914,6 +948,17 @@ TEST_F(VoxelBakePipelineTest, AllThreeLodsAreBaked) {
     EXPECT_GT(withLod[0], 0u);
     EXPECT_GT(withLod[1], 0u) << "LOD1 was never baked -- chunks will vanish at the first band change";
     EXPECT_GT(withLod[2], 0u) << "LOD2 was never baked";
+
+    // ⚠️ AND NOTHING PAST THEM, in a fixture with no CoarsePager. The bake's
+    // permission mask is every cascade; what it can actually schedule is the
+    // AND of that with "this cascade has a page table and a pool"
+    // (VoxelBakePipeline::bakeableAt). Without the guard these would be baked
+    // against a null pool -- which is an illegal address rather than a wrong
+    // number, and takes the whole CUDA context with it.
+    for (uint32_t lod = compute::svo::SVO_LEGACY_LODS; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        EXPECT_EQ(withLod[lod], 0u)
+            << "LOD" << lod << " was baked, but this fixture never brought that cascade up";
+    }
 }
 
 // ===========================================================================
@@ -1672,8 +1717,9 @@ TEST_F(CubesOnlyCacheTest, CubesAreUnchangedByTheMissingMeshPool) {
     const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
     ASSERT_NE(record, nullptr);
 
+    // SVO_LEGACY_LODS, for the reason extractShellPerFrame() gives.
     bool checkedAnyLod = false;
-    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+    for (uint32_t lod = 0; lod < compute::svo::SVO_LEGACY_LODS; ++lod) {
         std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, lod);
         if (reference.empty()) {
             EXPECT_FALSE(record->shell[lod].valid());

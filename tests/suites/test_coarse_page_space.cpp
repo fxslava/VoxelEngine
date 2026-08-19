@@ -160,9 +160,20 @@ TEST(CoarsePageSpaceTest, GroupsPartitionTheGridWithNoOverlapAndNoGaps) {
         }
 
         // 16x16 chunks over kGy layers, folded by the group span on each axis.
+        //
+        // ⚠️ CEIL ON EVERY AXIS, WHICH IS WHAT THE DEEP CASCADES EXPOSED. This
+        // read `16 / span` on x and z and ceil only on y, which agrees with
+        // coarseGroupOf() for every span up to 16 and then says ZERO groups for
+        // span 32 and beyond -- while the code correctly answers one. The
+        // expectation was wrong, not the arithmetic: a partial group is still a
+        // group, which is the whole reason coarseGridFor() ceils, and a span
+        // wider than the sampled extent is the ordinary case at cascade 5 and
+        // deeper.
         const uint32_t span = coarseGroupSpan(lod);
-        const size_t expected = size_t(16 / span) * size_t(16 / span)
-                              * size_t((kGy + span - 1) / span);
+        const auto ceilDiv = [](uint32_t a, uint32_t b) -> size_t {
+            return size_t(a / b) + ((a % b) ? 1u : 0u);
+        };
+        const size_t expected = ceilDiv(16, span) * ceilDiv(16, span) * ceilDiv(kGy, span);
         EXPECT_EQ(seen.size(), expected)
             << "LOD " << lod << ": " << chunksVisited << " chunks collapsed to " << seen.size()
             << " groups, which is not the " << expected << " the span implies";
@@ -198,8 +209,14 @@ TEST(CoarsePageSpaceTest, CoordinatesOutsideTheGridAreRefusedNotWrapped) {
 // quietly made sharing look cheap would have to argue with a test.
 // ---------------------------------------------------------------------------
 TEST(CoarsePageSpaceTest, SeparateCoarsePoolsAreWhatSavesTheHalfGigabyte) {
+    // ⚠️ THE THREE-CASCADE CHAIN, PRICED EXPLICITLY. This is the decision
+    // record: 476 MiB is the figure §0.8.5 argued against the shared design on
+    // and the one the developer decided against in shift 18. Pricing the
+    // SHIPPED chain here instead would give a much larger number and would read
+    // as the record drifting rather than as the chain getting deeper -- so both
+    // are asserted, and this one is pinned at three cascades forever.
     size_t shared = 0, separate = 0;
-    coarsePoolComparison(/*slots*/ 8192, shared, separate);
+    coarsePoolComparison(/*slots*/ 8192, shared, separate, /*cascades*/ 3);
 
     // 8192 slots x 3 pools x 32 KiB.
     EXPECT_EQ(shared, 768ull * 1024ull * 1024ull);
@@ -223,6 +240,55 @@ TEST(CoarsePageSpaceTest, SeparateCoarsePoolsAreWhatSavesTheHalfGigabyte) {
         << "a LOD2 table should be ~1/64th of the fine one; it is " << coarse << " against " << fine;
 }
 
+// ---------------------------------------------------------------------------
+// ⚠️ AND THE DEEP CHAIN IS THE SAME ARGUMENT, MORE SO.
+//
+// The shared-index design is LINEAR in the cascade count -- every slot reserves
+// a full 32 KiB page in every pool -- so deepening the chain from three to
+// eleven makes it 3.7x worse. The separate design's per-cascade term falls 8x a
+// level, so the eight new cascades add well under a tenth of what cascade 1
+// alone costs, and past the point where the whole residency fits in one group
+// a cascade costs exactly ONE page however many more there are.
+//
+// That convergence is what makes "extend the chain to LOD10" a constant rather
+// than a design, and it is asserted rather than asserted-about.
+// ---------------------------------------------------------------------------
+TEST(CoarsePageSpaceTest, TheDeepChainConvergesInsteadOfCompounding) {
+    size_t sharedAt3 = 0, separateAt3 = 0;
+    coarsePoolComparison(/*slots*/ 8192, sharedAt3, separateAt3, /*cascades*/ 3);
+
+    size_t sharedAtMax = 0, separateAtMax = 0;
+    coarsePoolComparison(/*slots*/ 8192, sharedAtMax, separateAtMax, SVO_MAX_LODS);
+
+    // The shared design pays in full for every cascade added.
+    EXPECT_EQ(sharedAtMax, sharedAt3 / 3ull * SVO_MAX_LODS);
+
+    // The separate one barely notices: cascades 3..10 together cost less than
+    // cascade 1 did on its own (8192/8 = 1024 pages).
+    const size_t addedPages = (separateAtMax - separateAt3) / 32768ull;
+    EXPECT_GT(addedPages, 0u) << "the deep cascades must cost SOMETHING, or they are not there";
+    EXPECT_LT(addedPages, 1024u)
+        << "cascades 3.." << (SVO_MAX_LODS - 1) << " added " << addedPages
+        << " pages, which is more than cascade 1 costs on its own -- the 8x-a-level "
+           "decay that makes a deep chain affordable is not happening";
+
+    // ...and the tail really does bottom out at one page per cascade. Every
+    // cascade whose group covers more chunks than the residency has slots must
+    // cost exactly one, or the schedule is sized by something other than
+    // coverage.
+    for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+        if (coarseGroupChunks(lod) < 8192u) continue;
+
+        size_t sharedHere = 0, thisMany = 0, oneFewer = 0, unused = 0;
+        coarsePoolComparison(8192, sharedHere, thisMany, lod + 1);
+        coarsePoolComparison(8192, unused,     oneFewer, lod);
+
+        EXPECT_EQ((thisMany - oneFewer) / 32768ull, 1u)
+            << "cascade " << lod << " covers " << coarseGroupChunks(lod)
+            << " chunks per group, which is past the residency -- it must cost one page";
+    }
+}
+
 // ===========================================================================
 // THE VOXEL-SPACE HALF -- WHAT THE SAMPLER WILL DO
 //
@@ -243,10 +309,17 @@ TEST(CoarsePageSpaceTest, SeparateCoarsePoolsAreWhatSavesTheHalfGigabyte) {
 // the same metres either way. That is what makes this a change to the second
 // half of the sampler's arithmetic only.
 TEST(CoarsePageSpaceTest, TheGlobalVoxelGridIsUnchangedByTheMigration) {
-    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+    // ⚠️ SVO_LEGACY_LODS, NOT SVO_MAX_LODS, AND THE BOUND IS THE CLAIM'S OWN.
+    // "Unchanged" needs a BEFORE to be unchanged from, and only cascades 0..2
+    // ever had one -- they are the ones with a per-chunk mip page of
+    // SVO_LOD_DIM[lod] voxels. Cascade 3 and deeper have never existed in any
+    // other form, so there is nothing here for them to agree with; what they
+    // must satisfy is the doubling below, which is asserted separately.
+    for (uint32_t lod = 0; lod < SVO_LEGACY_LODS; ++lod) {
         const CoarseVoxelGrid after = coarseVoxelGrid(kGx, kGy, kGz, lod);
 
-        // What the engine has today: gridX chunks x SVO_LOD_DIM[lod] voxels.
+        // What the engine had before the migration: gridX chunks x
+        // SVO_LOD_DIM[lod] voxels.
         EXPECT_EQ(after.x, kGx * SVO_LOD_DIM[lod]) << "cascade " << lod;
         EXPECT_EQ(after.z, kGz * SVO_LOD_DIM[lod]) << "cascade " << lod;
 
@@ -266,6 +339,42 @@ TEST(CoarsePageSpaceTest, TheGlobalVoxelGridIsUnchangedByTheMigration) {
     const CoarseVoxelGrid ragged = coarseVoxelGrid(129, 129, 129, 2);
     EXPECT_EQ(ragged.x, 33u * kCoarsePageDim)
         << "129 chunks at LOD2 needs 33 groups; flooring to 32 loses the last chunk";
+}
+
+// ---------------------------------------------------------------------------
+// ⚠️ AND WHAT THE DEEP CASCADES HAVE INSTEAD: the world spans the SAME METRES
+// at every cascade, in half as many voxels each level.
+//
+// This is the statement the legacy comparison above was making for cascades
+// 0..2, freed of the per-chunk mip page it happened to be spelled in terms of.
+// It is what makes "one page covers 2^lod chunks" and "one voxel covers 2^lod
+// LOD0 voxels" the same fact, and it is the one a caller computing a voxel
+// coordinate at cascade 7 depends on.
+//
+// A grid whose axes are ragged at several levels, so that no accidental
+// divisibility can carry a wrong formula through.
+// ---------------------------------------------------------------------------
+TEST(CoarsePageSpaceTest, EveryCascadeSpansTheSameWorldInHalfTheVoxels) {
+    constexpr uint32_t gx = 130, gy = 21, gz = 67;
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        const CoarseVoxelGrid grid = coarseVoxelGrid(gx, gy, gz, lod);
+        const uint32_t span = coarseGroupSpan(lod);
+
+        // The authored world in cascade-lod voxels, rounded up to whole pages.
+        // Never SMALLER than the world, and never larger by a whole page -- the
+        // ceil-division slack is at most one page on each axis, and it is what
+        // stops the maximum corner having no coarse page at all.
+        const auto expectAxis = [&](uint32_t voxels, uint32_t chunks, const char* axis) {
+            const uint32_t authored = (chunks * kCoarsePageDim + span - 1u) / span;
+            EXPECT_GE(voxels, authored) << "cascade " << lod << ", axis " << axis;
+            EXPECT_LT(voxels - authored, kCoarsePageDim) << "cascade " << lod << ", axis " << axis;
+        };
+
+        expectAxis(grid.x, gx, "x");
+        expectAxis(grid.y, gy, "y");
+        expectAxis(grid.z, gz, "z");
+    }
 }
 
 // ⚠️ THE CROSS-CHECK, AND IT IS WHY THE VOXEL HALF IS IN THIS MODULE AT ALL.
@@ -289,7 +398,7 @@ TEST(CoarsePageSpaceTest, TheVoxelRouteAndTheChunkRouteNameTheSameGroup) {
 
     for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
         const CoarseVoxelGrid voxels = coarseVoxelGrid(gx, gy, gz, lod);
-        const uint32_t lodDim = SVO_LOD_DIM[lod];
+        const uint32_t span = coarseGroupSpan(lod);
         uint32_t checked = 0;
 
         for (uint32_t vy = 0; vy < voxels.y; ++vy)
@@ -301,7 +410,20 @@ TEST(CoarsePageSpaceTest, TheVoxelRouteAndTheChunkRouteNameTheSameGroup) {
                                  << vz << " inside the cascade's own grid was refused";
 
             // The chunk this voxel lies in, at THIS cascade's resolution.
-            const uint32_t cx = vx / lodDim, cy = vy / lodDim, cz = vz / lodDim;
+            //
+            // ⚠️ `vx * span / 32`, NOT `vx / SVO_LOD_DIM[lod]`. The two agree
+            // for cascades 0..2 and the second one stops existing after that:
+            // SVO_LOD_DIM is the legacy per-chunk MIP dimension, it has three
+            // entries, and 32 / 2^lod goes below one voxel at cascade 5 -- past
+            // which a single cascade voxel spans more than a whole chunk and
+            // "divide by the voxels per chunk" is not a mapping any more.
+            //
+            // Multiplying instead is the general form: a cascade voxel is
+            // `span` LOD0 voxels across, a chunk is 32, so the chunk containing
+            // this voxel's minimum corner is (vx * span) / 32 at every cascade.
+            const uint32_t cx = (vx * span) / kCoarsePageDim;
+            const uint32_t cy = (vy * span) / kCoarsePageDim;
+            const uint32_t cz = (vz * span) / kCoarsePageDim;
 
             // Voxels past the authored world exist -- see the ceil note above --
             // and have no chunk to be compared against. Not a disagreement.
@@ -396,7 +518,13 @@ TEST(CoarsePageSpaceTest, TheFillsWorldOriginMatchesTheAnchorChunks) {
         const size_t cells = coarseTableCells(kGx, kGy, kGz, lod);
         ASSERT_GT(cells, 0u);
 
+        // The fixed probes are skipped where the cascade does not have that many
+        // groups -- a deep cascade over this grid is a handful of groups and at
+        // LOD10 it is exactly one, which is the chain bottoming out rather than
+        // a gap. `cells - 1` always exists, so every cascade is still probed.
         for (uint32_t g : { 0u, 1u, 7u, (uint32_t)(cells / 2), (uint32_t)(cells - 1) }) {
+            if (g >= cells) continue;
+
             const CoarseFillLaunch fill = coarseFillFor(g, lod, kGx, kGy, kGz, baseVoxel);
             ASSERT_TRUE(fill.valid) << "group " << g << " at cascade " << lod;
 

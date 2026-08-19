@@ -7,6 +7,9 @@
 
 #include "compute/cudaManager.h"
 #include "compute/svo/mcContracts.h"
+// For the one static_assert below that pins SVO_MAX_LODS to the width of the
+// screen-space feedback's cascade nibble. engine_core, header-only, no cost.
+#include "core/pageIdFeedback.h"
 #include <cuda.h>
 #include <cstdint>
 #include <DirectXMath.h>
@@ -96,17 +99,117 @@ namespace compute::svo {
     static_assert(svoPageIsSentinel(SVO_PAGE_COMPRESSED) && svoPageIsSentinel(SVO_PAGE_EMPTY),
                   "every sentinel must read as a sentinel");
 
-    /** @brief Maximum number of Level of Detail (LOD) cascades. */
-    static constexpr uint32_t SVO_MAX_LODS = 3;
-    
-    /** @brief Dimensions of a macro-chunk page at each LOD level. */
-    static constexpr uint32_t SVO_LOD_DIM[SVO_MAX_LODS] = { 32, 16, 8 };
-    
+    // ═══════════════════════════════════════════════════════════════════════
+    // TWO CASCADE COUNTS, AND CONFUSING THEM IS A GIGABYTE
+    //
+    // SVO_MAX_LODS is how deep the CASCADE CHAIN goes: how many uniform-32^3
+    // page tables exist, how many rings buildDrawLists() descends, how many
+    // bands the feedback can name. Under the coarse-page migration a cascade
+    // costs a page table over ceil(grid / 2^lod) groups, which SHRINKS BY 8x per
+    // level -- so cascade 10 over the editor's 128x20x128 world is a single
+    // group and a handful of bytes.
+    //
+    // SVO_LEGACY_LODS is how many cascades still have a PER-CHUNK MIP PAGE in
+    // the parallel pools SvoManager allocates at initialize(). Those are the
+    // pre-migration 32^3 / 16^3 / 8^3 pages, they are indexed by the shared
+    // macro page table, and they cost maxPages * dim^3 EACH. They are what the
+    // per-frame smooth-mesh path and generate_brick_mip_kernel read, and both of
+    // those are hard-wired to a 32->16->8 chain.
+    //
+    // ⚠️ THEY ARE DELIBERATELY NOT THE SAME NUMBER ANY MORE. Deepening the
+    // cascade chain to 11 while leaving them equal would allocate eight more
+    // per-chunk mip pools, ask generate_brick_mip_kernel for a 0-dimension mip,
+    // and index SVO_LOD_DIM out of bounds -- for cascades that have no legacy
+    // representation at all, because a LOD3+ page has only ever existed as a
+    // coarse group.
+    // ═══════════════════════════════════════════════════════════════════════
+
     /**
-     * @brief Helper function to get the volume of a page in voxels (bytes) for a specific LOD.
+     * @brief Cascades in the chain: LOD0 (fine) through LOD10.
+     *
+     * ══ WHY ELEVEN, AND WHY THE CHAIN HAD TO GET DEEPER ════════════════════
+     *
+     * At three cascades the coarsest page covers a 4x4x4 chunk group -- 128 m at
+     * 1 m voxels -- so a mountain two kilometres away is still meshed sixteen
+     * groups across. `Big.scene` at the 384 MiB geometry budget exhausted both
+     * pools doing exactly that: `allocFail 2102` and `Arena: 2048/2048 slots
+     * used`, with the far field consuming the residency the near field needed.
+     * The chain was not too small a budget, it was too SHALLOW: there was no
+     * representation cheap enough for distant geometry to fall back to.
+     *
+     * A cascade covers 2^lod chunks per axis (coarseGroupSpan), so cascade 10 is
+     * a 1024^3 chunk group -- 32 km at 1 m voxels, which is past any world this
+     * engine addresses, and is the point: the chain now bottoms out in "the
+     * whole world, one page" for every grid, rather than in a fixed 128 m.
+     *
+     * The cost of the extra eight is close to nothing, and that is what makes
+     * this a constant rather than a design: each cascade's page table is over
+     * ceil(grid / 2^lod) groups, so cascades 3..10 together are under 15% of
+     * cascade 2's table, and their page POOLS are a residency the config sizes
+     * (see core::VoxelMemoryBudget::coarsePages).
+     *
+     * ⚠️ ELEVEN IS ALSO THE CEILING SEVERAL PACKINGS ALLOW, and they are checked
+     * rather than assumed: the feedback wire format gives the cascade four bits
+     * (core::pageIdFeedback.h), the L2 store key gives it four
+     * (sectorSpace.h), and an owed-LOD mask is a uint16_t
+     * (VoxelBakePipeline). A twelfth cascade fits all three; a seventeenth does
+     * not, and every one of those files says so in a static_assert.
+     */
+    static constexpr uint32_t SVO_MAX_LODS = 11;
+
+    /**
+     * @brief Cascades with a legacy per-chunk mip page. See the block above.
+     *
+     * Three, forever, unless the per-frame smooth-mesh path and
+     * generate_brick_mip_kernel are rewritten -- both assume a 32 -> 16 -> 8
+     * chain of per-chunk mips off the shared page table, which is a different
+     * thing from a cascade and always was.
+     */
+    static constexpr uint32_t SVO_LEGACY_LODS = 3;
+
+    /** @brief Dimensions of a legacy per-chunk mip page at each of those LODs. */
+    static constexpr uint32_t SVO_LOD_DIM[SVO_LEGACY_LODS] = { 32, 16, 8 };
+
+    /**
+     * @brief Volume in voxels (bytes) of a LEGACY per-chunk mip page.
+     *
+     * ⚠️ ZERO PAST SVO_LEGACY_LODS, RATHER THAN AN OUT-OF-BOUNDS READ. There is
+     * no legacy page at cascade 3 and above -- those cascades exist only as
+     * coarse groups, whose page is a uniform kCoarsePageBytes. A caller that
+     * reaches here for a deep cascade is asking the wrong question, and a zero
+     * makes the allocation it was about to size collapse to nothing instead of
+     * reading past the array.
      */
     inline constexpr uint32_t getLodPageBytes(uint32_t lod) {
-        return SVO_LOD_DIM[lod] * SVO_LOD_DIM[lod] * SVO_LOD_DIM[lod];
+        return (lod < SVO_LEGACY_LODS)
+             ? SVO_LOD_DIM[lod] * SVO_LOD_DIM[lod] * SVO_LOD_DIM[lod]
+             : 0u;
+    }
+
+    static_assert(SVO_LEGACY_LODS <= SVO_MAX_LODS,
+                  "the legacy mip chain is a prefix of the cascade chain, never longer than it");
+
+    // ⚠️ THE CASCADE CHAIN MUST FIT THE FEEDBACK'S NIBBLE. A packed feedback id
+    // is (lod << 28) | macroIdx and 0xF is the "no chunk" sentinel, so a chain
+    // that reached LOD15 would have its deepest cascade decode as sky --
+    // silently, in the one path that decides what gets paged in. Asserted here
+    // rather than in core/pageIdFeedback.h because that file is engine_core and
+    // may not know this constant exists.
+    static_assert(SVO_MAX_LODS <= core::kPageIdMaxCascades,
+                  "a cascade past this aliases onto kPageIdNone -- the far field would "
+                  "report itself as sky and never be requested");
+
+    /**
+     * @brief Voxels per axis of the LEGACY per-chunk mip page at @p lod.
+     *
+     * The bounds-checked spelling of `SVO_LOD_DIM[lod]`, and the only one that
+     * should appear with a runtime `lod`. Zero past SVO_LEGACY_LODS for the same
+     * reason getLodPageBytes() is: there is no legacy page out there, and a
+     * kernel handed a zero dimension launches over nothing instead of striding
+     * through a pool that does not exist.
+     */
+    inline constexpr uint32_t getLegacyLodDim(uint32_t lod) {
+        return (lod < SVO_LEGACY_LODS) ? SVO_LOD_DIM[lod] : 0u;
     }
 
     // Legacy constants pointing to LOD 0
@@ -764,7 +867,10 @@ namespace compute::svo {
         /**
          * @brief Retrieves the voxel memory pool for a specific LOD level.
          */
-        CUdeviceptr getVoxelPool(uint32_t lod = 0) const { return (lod < SVO_MAX_LODS) ? m_lodPools[lod] : 0; }
+        /// The LEGACY per-chunk mip pool for @p lod. Zero past SVO_LEGACY_LODS,
+        /// because a deep cascade has no per-chunk page -- ask samplingFor() or
+        /// getCoarsePool() for those.
+        CUdeviceptr getVoxelPool(uint32_t lod = 0) const { return (lod < SVO_LEGACY_LODS) ? m_lodPools[lod] : 0; }
 
         uint32_t getMaxPages() const { return m_maxPages; }
         bool pageExists(int32_t cx, int32_t cy, int32_t cz) const;
@@ -793,9 +899,11 @@ namespace compute::svo {
         CudaManager* m_cuda    = nullptr;
         SvoWorldConfig m_config;
         
-        // Parallel pools for different Level of Detail (LOD)
-        CUdeviceptr  m_lodPools[SVO_MAX_LODS] = { 0 };
-        size_t       m_lodCapacities[SVO_MAX_LODS] = { 0 };
+        // Parallel per-chunk mip pools, LEGACY LODS ONLY -- see the block over
+        // SVO_LEGACY_LODS. Sizing these by SVO_MAX_LODS would allocate eight
+        // more pools for cascades that have never had a per-chunk page.
+        CUdeviceptr  m_lodPools[SVO_LEGACY_LODS] = { 0 };
+        size_t       m_lodCapacities[SVO_LEGACY_LODS] = { 0 };
         
         uint32_t     m_nextFreePageIndex = 0;
         uint32_t     m_maxPages = 128 * 128;

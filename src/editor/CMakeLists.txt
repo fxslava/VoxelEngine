@@ -31,6 +31,13 @@ set(EDITOR_SOURCES
     # (cmake/ProjectSources.cmake, TEST_EDITOR_SOURCES).
     treemapLayout.h     treemapLayout.cpp
 
+    # Which registered voxel layers no scene entity claims any more. Free of
+    # ImGui, of entt and of every engine header for the same reason
+    # treemapLayout is: it decides what gets DELETED, so the rule is compiled
+    # into the test binary and asserted directly rather than only through
+    # EditorVoxelWorld, which cannot run without CUDA and a world.
+    voxelLayerReconcile.h  voxelLayerReconcile.cpp
+
     # Undo/redo. The Command pattern, one edit per object: iEditorCommand is the
     # contract, editorCommands the concrete edits, commandHistory the two stacks,
     # and editorUndo the face the panels see -- it is the only one of the four

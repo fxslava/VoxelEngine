@@ -59,9 +59,11 @@
 //
 //   bits 0..27   macro-chunk index -- 268 million chunks, against the editor
 //                world's 327,680 and a 32,768-page pool. Nothing is close.
-//   bits 28..31  cascade, 0..2. 0xF is the no-page nibble, which is what makes
-//                the old kNoPage == 0xFFFFFFFF sentinel keep working unchanged:
-//                it is simply the invalid chunk at the invalid cascade.
+//   bits 28..31  cascade, 0..10 as of the deep chain. 0xF is the no-page
+//                nibble, which is what makes the old kNoPage == 0xFFFFFFFF
+//                sentinel keep working unchanged: it is simply the invalid
+//                chunk at the invalid cascade. Deepening the chain from three
+//                cascades to eleven changed no bit of this layout.
 //
 // These four lines are mirrored in src/core/pageIdFeedback.h, which is the host
 // side and carries the reasoning. Two files rather than one because HLSL and
@@ -95,18 +97,39 @@ uint PackPageId(uint macroIdx, uint lod)
 // pass has both.
 //
 // Bands that have never been published read as zero, and a zero-length LOD0
-// band would put every pixel at LOD2. So an unpublished table falls back to
-// LOD0 -- the direction that over-reports detail, which costs a bake and never
-// hides one.
+// band would put every pixel at the coarsest cascade. So an unpublished table
+// falls back to LOD0 -- the direction that over-reports detail, which costs a
+// bake and never hides one.
+//
+// ⚠️ A LOOP RATHER THAN A CHAIN OF COMPARES, BECAUSE THERE ARE ELEVEN OF THEM.
+// The three-cascade version was three `if`s and read fine; eleven would be a
+// wall no one checks against the host's table. The loop also handles the
+// TRUNCATED table for free: a build whose deeper cascades were never brought up
+// publishes zeros past the last live band, and the `<= 0` test below stops
+// there and answers with that band rather than falling off the end into the
+// coarsest cascade the packing allows.
 // ============================================================================
+static const uint kPageIdCascades = 11u;
+
 uint DesiredLodFor(float3 worldPos)
 {
-    if (lodMaxWorld0 <= 0.0f) return 0u;
+    if (LodMaxWorld(0u) <= 0.0f) return 0u;
 
     const float d = length(worldPos - voxelCameraPos);
-    if (d <= lodMaxWorld0) return 0u;
-    if (d <= lodMaxWorld1 || lodMaxWorld1 <= 0.0f) return 1u;
-    return 2u;
+
+    for (uint lod = 0u; lod < kPageIdCascades; ++lod)
+    {
+        const float edge = LodMaxWorld(lod);
+
+        // A zero edge is the end of the published table, not a band of zero
+        // width. Everything past it belongs to the last cascade that was
+        // published, which is this one's predecessor -- or this one, when the
+        // table stopped at cascade 0 and the guard above already returned.
+        if (edge <= 0.0f) return lod > 0u ? lod - 1u : 0u;
+        if (d <= edge)    return lod;
+    }
+
+    return kPageIdCascades - 1u;
 }
 
 [numthreads(8, 8, 1)]
@@ -152,8 +175,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     // A CHUNK.
     //
     // Under the uniform-page migration a coarse cascade's page table is indexed
-    // by GROUP -- 2x2x2 chunks at LOD1, 4x4x4 at LOD2 -- so "chunk 4,102 wants
-    // LOD2" names an index that cascade's table does not have. The host would
+    // by GROUP -- 2x2x2 chunks at LOD1, 4x4x4 at LOD2, 1024^3 at LOD10 -- so
+    // "chunk 4,102 wants LOD2" names an index that cascade's table does not
+    // have. The host would
     // then either look it up in the wrong table or, worse, look it up in the
     // RIGHT table and get whichever group happens to sit at that index, marking
     // a region on the other side of the world as visible.

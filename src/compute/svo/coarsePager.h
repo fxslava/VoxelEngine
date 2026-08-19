@@ -84,12 +84,21 @@ namespace compute::svo {
         /// against a fine arena that is 256 MiB for 8,192 chunks. That ratio is
         /// the migration's whole point restated as memory: the far field costs
         /// almost nothing because a page out there covers 64 chunks.
-        uint32_t pagesPerCascade[SVO_MAX_LODS] = { 0, 2048, 1024 };
+        /// ⚠️ THE SCHEDULE HALVES WHILE COVERAGE OCTUPLES, which is what makes
+        /// a deep chain nearly free: a page at cascade l covers 8x the world of
+        /// one at l-1, so halving the count still QUADRUPLES what the cascade
+        /// reaches. Mirrors core::VoxelMemoryBudget::coarsePages, which is what
+        /// the engine actually passes; these defaults are for a caller that
+        /// constructs a pager directly (the tests, and the tools).
+        uint32_t pagesPerCascade[SVO_MAX_LODS] = {
+            0, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 8
+        };
     };
 
     struct CoarsePagerStats {
         /// Groups made resident, per cascade: a slot taken and a fill launched.
         uint64_t fills[SVO_MAX_LODS]      = { 0 };
+
         /// ...of which came out of L2 rather than out of the CSG stack. THE
         /// VOXELIZED HALF OF THE HYBRID AT THIS CASCADE, and the number that says
         /// objective 3 is real: a coarse page decoded from its OWN sector, never

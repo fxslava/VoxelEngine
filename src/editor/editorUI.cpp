@@ -1217,11 +1217,19 @@ namespace editor {
         // --- What that costs this frame --------------------------------------
         ImGui::SeparatorText("This frame");
         ImGui::Text("Chunks cached:  %u", m.cachedChunks);
-        for (uint32_t lod = 0; lod < 3; ++lod) {
+        // Every cascade, but only the ones with something in them. Eleven rows
+        // of zeros would push the pool figures below the fold on a small world,
+        // and a cascade drawing nothing is the normal state for most of the
+        // chain most of the time -- see VoxelRenderExtractionConfig's bands.
+        bool anyCascadeDrawn = false;
+        for (uint32_t lod = 0; lod < core::GeometryCacheMetrics::kCascades; ++lod) {
+            if (m.shellCommands[lod] == 0 && m.meshCommands[lod] == 0) continue;
+            anyCascadeDrawn = true;
             ImGui::Text("LOD%u:  %6u cube draws %8u cubes  |  %6u mesh draws %8u verts",
                         lod, m.shellCommands[lod], m.drawnInstances[lod],
                         m.meshCommands[lod], m.drawnVertices[lod]);
         }
+        if (!anyCascadeDrawn) ImGui::TextDisabled("No cascade drew anything this frame.");
         if (!cached) {
             ImGui::TextDisabled("(cache suppressed; these are what it WOULD draw)");
         }

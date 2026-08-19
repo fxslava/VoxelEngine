@@ -269,9 +269,17 @@ namespace compute::svo {
                      m_cache->shellPoolInstances());
         }
 
-        LOG_INFO("[VoxelBake] Ready: {} chunks/job, {} jobs in flight ({} chunk-LOD pairs), LOD mask 0x{:X}",
+        // BOTH masks, because they routinely differ and the difference is the
+        // thing worth seeing: `wanted` is what the caller asked for and `live`
+        // is what has a page table behind it. A live mask of 0x7 under a wanted
+        // mask of 0x7FF is the normal state for a world whose deep cascades
+        // have not been brought up, and is not an error -- but it is also the
+        // answer to "why is the far field not meshing".
+        LOG_INFO("[VoxelBake] Ready: {} chunks/job, {} jobs in flight ({} chunk-LOD pairs), "
+                 "LOD mask wanted 0x{:X}, live 0x{:X}",
                  m_config.maxChunksPerJob, m_config.maxJobsInFlight,
-                 m_config.maxChunksPerJob * m_config.maxJobsInFlight, m_config.lodMask);
+                 m_config.maxChunksPerJob * m_config.maxJobsInFlight,
+                 m_config.lodMask, m_liveLodMask);
 
         warnIfArenaCannotFeedTheQueue();
         return true;
@@ -316,11 +324,11 @@ namespace compute::svo {
         // chunk. Split from the group-owed mask below because the two are owed
         // by different things: a per-chunk cascade is owed by this chunk, a
         // group cascade is owed by the group's anchor.
-        uint8_t chunkMask = 0;
-        uint8_t groupMask = 0;
+        uint16_t chunkMask = 0;
+        uint16_t groupMask = 0;
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if ((m_config.lodMask & (1u << lod)) == 0) continue;
-            (coarseAt(lod) ? groupMask : chunkMask) |= static_cast<uint8_t>(1u << lod);
+            if (!bakeableAt(lod)) continue;
+            (coarseAt(lod) ? groupMask : chunkMask) |= static_cast<uint16_t>(1u << lod);
         }
 
         for (int32_t dz = -1; dz <= 0; ++dz) {
@@ -347,7 +355,7 @@ namespace compute::svo {
                     // owing nothing: never schedulable, never erased, and
                     // counted in the backlog forever.
                     if (chunkMask != 0) {
-                        uint8_t& owed = m_dirty[macroIdx];
+                        uint16_t& owed = m_dirty[macroIdx];
                         const bool wasNew = (owed == 0);
                         owed |= chunkMask;
 
@@ -410,9 +418,9 @@ namespace compute::svo {
                         // the loop above bumped.
                         ++m_generation[anchorIdx];
 
-                        uint8_t& owed = m_dirty[anchorIdx];
+                        uint16_t& owed = m_dirty[anchorIdx];
                         const bool wasNew = (owed == 0);
-                        owed |= static_cast<uint8_t>(1u << lod);
+                        owed |= static_cast<uint16_t>(1u << lod);
                         if (wasNew) ++m_stats.haloChunks;
 
                         m_cache->markStale(anchorIdx);
@@ -423,8 +431,21 @@ namespace compute::svo {
     }
 
     void VoxelBakePipeline::refreshSampling() {
+        m_liveLodMask = 0;
+
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             m_sampling[lod] = m_svo ? m_svo->samplingFor(lod) : SvoManager::LodSampling{};
+
+            // ⚠️ THE POOL AND THE STRIDE, NOT THE PERMISSION. See bakeableAt():
+            // a cascade nothing brought up answers with a zeroed sampling, and
+            // scheduling it launches the mesher at address 0 with stride 0.
+            // That is an illegal address, and CUDA context errors are sticky --
+            // one such launch turns every later call in the process into
+            // error 700, from code nowhere near here.
+            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+            if (m_sampling[lod].pool == 0 || m_sampling[lod].dim == 0) continue;
+
+            m_liveLodMask |= (1u << lod);
         }
     }
 
@@ -461,13 +482,56 @@ namespace compute::svo {
         m_stats.dirtyChunks = static_cast<uint32_t>(m_dirty.size());
     }
 
-    void VoxelBakePipeline::invalidateAll() {
-        if (m_config.lodMask == 0) return;
+    bool VoxelBakePipeline::requestUnit(uint32_t lod, uint32_t unitIndex) {
+        if (!bakeableAt(lod)) return false;
 
-        uint8_t chunkMask = 0;
+        // Cascade 0's unit IS the chunk, so the index needs no translation --
+        // and the fine cascade is not the scout's main business anyway: those
+        // requests go to the streamer, which makes them RESIDENT, and residency
+        // is what announces them to this. Accepted here regardless, so a caller
+        // that has one does not have to know which of the two paths it is on.
+        if (!coarseAt(lod)) {
+            // ⚠️ AGAINST THE GRID, NOT AGAINST m_generation.size(). That map
+            // holds only the chunks something has already touched -- it is empty
+            // on the first tick -- so bounding by it would refuse every request
+            // until an unrelated edit happened to populate it.
+            const size_t cells = (size_t)m_gridX * m_gridY * m_gridZ;
+            if (unitIndex >= cells) return false;
+
+            m_dirty[unitIndex] |= static_cast<uint16_t>(1u << lod);
+            m_stats.dirtyChunks = static_cast<uint32_t>(m_dirty.size());
+            return true;
+        }
+
+        // ⚠️ THE GROUP IS NAMED BY ITS ANCHOR CHUNK, throughout this class. See
+        // the block over setCoarsePager(): m_dirty, m_generation and the mesh
+        // cache's records stay keyed by MACRO INDEX and a coarse cascade's bit
+        // is only ever set on the group's minimum-corner chunk. Writing the
+        // GROUP index into m_dirty instead would mark some unrelated chunk
+        // dirty and leave the group itself never baked -- with both halves
+        // looking normal.
+        const GroupAnchor anchor = coarseGroupAnchor(unitIndex, lod, m_gridX, m_gridY, m_gridZ);
+        if (!anchor.valid) return false;
+
+        // No bound test on the anchor: coarseGroupAnchor() only returns valid
+        // for a group index inside the cascade's table, and ceil division puts
+        // every such group's minimum corner inside the chunk grid by
+        // construction (coarsePageSpace.h). A test here would be a second,
+        // weaker statement of that.
+        const uint32_t anchorIdx = macroIndex(anchor.cx, anchor.cy, anchor.cz);
+
+        m_dirty[anchorIdx] |= static_cast<uint16_t>(1u << lod);
+        m_stats.dirtyChunks = static_cast<uint32_t>(m_dirty.size());
+        return true;
+    }
+
+    void VoxelBakePipeline::invalidateAll() {
+        if (m_liveLodMask == 0) return;
+
+        uint16_t chunkMask = 0;
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if ((m_config.lodMask & (1u << lod)) == 0) continue;
-            if (!coarseAt(lod)) chunkMask |= static_cast<uint8_t>(1u << lod);
+            if (!bakeableAt(lod)) continue;
+            if (!coarseAt(lod)) chunkMask |= static_cast<uint16_t>(1u << lod);
         }
 
         for (uint32_t cy = 0; cy < m_gridY; ++cy) {
@@ -485,7 +549,7 @@ namespace compute::svo {
         // which for the editor's 327,680-chunk grid is the difference between
         // three full sweeps and one plus a rounding error.
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if ((m_config.lodMask & (1u << lod)) == 0) continue;
+            if (!bakeableAt(lod)) continue;
             if (!coarseAt(lod)) continue;
 
             const SvoManager::LodSampling& s = m_sampling[lod];
@@ -497,7 +561,7 @@ namespace compute::svo {
 
                 const uint32_t anchorIdx = macroIndex(anchor.cx, anchor.cy, anchor.cz);
                 ++m_generation[anchorIdx];
-                m_dirty[anchorIdx] |= static_cast<uint8_t>(1u << lod);
+                m_dirty[anchorIdx] |= static_cast<uint16_t>(1u << lod);
             }
         }
 
@@ -1016,7 +1080,7 @@ namespace compute::svo {
                 // was. expandHalo() has already re-owed them; this covers the
                 // case where the chunk's other LODs were mid-flight in a
                 // different job that will make the same decision.
-                m_dirty[chunk.macroIdx] |= static_cast<uint8_t>(m_config.lodMask);
+                m_dirty[chunk.macroIdx] |= static_cast<uint16_t>(m_liveLodMask);
                 continue;
             }
 
@@ -1294,7 +1358,7 @@ namespace compute::svo {
             // boundary. Mixing them would be legal but would put a LOD0 chunk's
             // 19k-vertex allocation in the same job as the coarse pass it is
             // supposed to come after.
-            job.lodMask = static_cast<uint8_t>(1u << m_scheduleOrder[nextInOrder].lod);
+            job.lodMask = static_cast<uint16_t>(1u << m_scheduleOrder[nextInOrder].lod);
 
             // Where the job is in chunk space, set from the first chunk that
             // actually gets in. NOT from the seed ENTRY: a seed whose LOD turned
@@ -1371,7 +1435,7 @@ namespace compute::svo {
                 if (owed == m_dirty.end()) continue;
                 if ((owed->second & (1u << entry.lod)) == 0) continue;
 
-                owed->second &= static_cast<uint8_t>(~(1u << entry.lod));
+                owed->second &= static_cast<uint16_t>(~(1u << entry.lod));
                 if (owed->second == 0) m_dirty.erase(owed);
 
                 JobChunk chunk;

@@ -183,13 +183,13 @@ namespace {
             return;
         }
 
-        if (lod >= compute::svo::SVO_MAX_LODS) {
+        if (lod >= compute::svo::SVO_LEGACY_LODS) {
             std::cerr << "[Debug] Invalid LOD level requested.\n";
             return;
         }
 
         // Get the chunk dimension for the requested LOD (32, 16, or 8)
-        uint32_t lodDim = compute::svo::SVO_LOD_DIM[lod];
+        uint32_t lodDim = compute::svo::getLegacyLodDim(lod);
         uint32_t lodPageBytes = compute::svo::getLodPageBytes(lod);
 
         uint32_t gridX = svo->getGridX();

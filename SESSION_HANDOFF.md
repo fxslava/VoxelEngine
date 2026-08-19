@@ -1,9 +1,160 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-19, end of shift 24
-**Branch:** `develop` · **Last commit:** `2b914be` (assets only — shift 24 is UNCOMMITTED)
-**Build:** clean, zero `/W4` warnings · **Tests:** 41/41 ctest entries pass (40 + `VoxelLayerIo`)
-**Uncommitted:** all of shift 24 — §0.16. 24 files modified, 3 new.
+**Last updated:** 2026-08-19, end of shift 25 (deep cascades & the scout pass)
+**Branch:** `develop` · **Last commit:** `4797df5`
+**Build:** clean, zero `/W4` warnings · **Tests:** 43/43 ctest entries pass
+**Uncommitted:** shift 25 — §0.17. 38 files modified, 7 new.
+
+> ⚠️ **THE SHIFT NUMBERING IN THIS DOCUMENT IS OFF BY ONE AND IT ARRIVED THAT WAY.** The header
+> above previously read "end of shift 24 · last commit `2b914be`" while `git log` had two commits
+> past that (`a859aaf`, `4797df5`), and the work it called shift 24 is committed. This shift is
+> the one the developer called 24; its section is numbered §0.17 to follow §0.16 rather than to
+> match a shift number, because the section numbers are the thing every cross-reference in this
+> file uses. Left recorded rather than silently renumbered — §0.11.0's lesson.
+
+## §0.17 — DEEP CASCADES, THE SCOUT PASS, AND A VOXELIZE THAT SURVIVES ITS OWN CALLBACK
+
+> ⚠️ **THE VOXELIZE BUG WAS A PARAMETER NAME, AND IT COST THE WHOLE PASS.** "Voxelize Procedural
+> Layer" mints TWO uuids — the source layer and the baked result — and `tickVoxelize()` handed the
+> BAKED one to a completion callback whose parameter was named `sourceUuid`. Both are `uint64_t`,
+> so it compiled and ran; the callback looked the baked uuid up in the scene, found nothing
+> (creating that entity is the callback's own job), and returned before registering anything. One
+> frame later `syncVoxelLayers()` collected a layer nothing claimed:
+>
+>     [Editor] Voxel layer <uuid> has no entity in the scene any more; unregistering it
+>              and repainting its footprint.
+>
+> The reconcile was right. The claim it was given was wrong, and the log line for a total loss of
+> the pass's output reads like a tidy-up. §0.17.1.
+>
+> ⚠️ **FIXED STRUCTURALLY, NOT BY SWAPPING THE ARGUMENT.** The callback now takes a
+> `VoxelizeOutcome { sourceUuid, bakedUuid }`, so the mistake is unspellable rather than merely
+> corrected — and the entity is registered FIRST and unconditionally, because every early return
+> in front of that registration is a silent data loss.
+
+> ⚠️ **THE CASCADE CHAIN IS ELEVEN DEEP AND THE COST IS 20.8 MiB.** `SVO_MAX_LODS` is 11; a LOD10
+> page covers a 1024³ chunk group (32 km at 1 m voxels), so the chain now bottoms out at "the
+> whole world, one page" for every grid rather than at a fixed 128 m. Measured on `Big.scene`:
+>
+>     LOD1 2048 pages · LOD2 1024 · LOD3 512 · LOD4 128 · LOD5 16 · LOD6 4 · LOD7..10 1 each
+>     96.0 MiB (3 cascades)  ->  116.8 MiB (11 cascades)
+>
+> The tail is nearly free because `initializeCoarseCascade()` now clamps a cascade's pool to its
+> GROUP COUNT, and a deep cascade over a real world has almost no groups. §0.17.2.
+>
+> ⚠️ **AND IT DID *NOT* FIX `allocFail` ON `Big.scene`. READ THIS BEFORE QUOTING THE SHIFT.**
+> A/B, 900 frames, one build, one flag (`coarsePagesLod3..10`):
+>
+> | | shallow (LOD0-2) | deep (LOD0-10) |
+> |---|---|---|
+> | coarse pools | 96.0 MiB | 116.8 MiB |
+> | bakes | L0 13920 / L1 1890 / L2 288 | **identical**, plus L3 70 · L4 16 · L5 9 · L6 4 · L7..L10 1 each |
+> | cached chunks | 793 | 770 |
+> | draw cmds | L0 410 / L1 282 / L2 1 | L0 382 / L1 284 / L2 1 |
+> | L0 vertices | 2,670,999 | 2,465,439 (−8%) |
+> | `allocFail` | **2104** | **2158** |
+> | arena | 2048/2048, 12 refusals | 2048/2048, 12 refusals |
+> | frame | 20.00 ms | 20.00 ms |
+>
+> `allocFail` is a COLD-START TRANSIENT, not steady-state exhaustion: it climbs during the bake
+> storm (197 → 985 → 1737 → 2158) and is flat from the tick the backlog drains. The deep chain
+> does not touch it because the pool is exhausted by NEAR-FIELD LOD0 baking, and the LOD0 band is
+> unchanged. What the deep chain buys is a cheap representation for geometry that is far away —
+> and in a static headless view of this scene, almost nothing IS far away: `draw cmds L2:1` says
+> even the third cascade barely draws. §0.17.3.
+>
+> ⚠️ **`Untitled.scene` IS UNCHANGED, WHICH IS THE RESULT THAT MATTERS FOR REGRESSION.** Against
+> this document's own shift-23 figures: bakes L0/L1/L2 **3277 / 506 / 81 — identical**, draw cmds
+> **290 / 96 / 0 — identical**, `allocFail 0`, 20.00 ms, 760 cached chunks against 749. The eight
+> new cascades cost 47 group bakes on that fixture and change nothing else.
+
+> ⚠️ **THE BOOTSTRAP SHELL IS GONE AND A RAY MARCH REPLACED IT.** `l1BootstrapRadius` and
+> `l1BootstrapMaxChunks` are deleted. `SvoScout` (`src/kernels/svo_scout.cu`, `svoScout.h`) casts
+> one ray per 8×8 pixels at 1080p through the cascade chain and reports the first page along each
+> ray that exists and is not resident, at the cascade the RAY CONE justifies.
+>
+> The shell could not scale for a reason that is arithmetic rather than tuning: whatever a metre
+> radius names, it names FINE chunks near the viewer, and the thing a camera looking two
+> kilometres down a valley needs is one LOD6 page out there. §0.17.4.
+>
+> ⚠️ **IT IS CUDA AND NOT HLSL, AND THAT IS THE ONE STRUCTURAL DECISION.** The cascade page tables
+> and pools are `cuMemAlloc` allocations; a D3D12 shader cannot read a CUDA device pointer.
+> Making it HLSL would mean mirroring eleven page tables into DX12 buffers every frame — a second
+> source of truth about residency, kept in step with a pager that mutates it per chunk. It also
+> means the scout needs no G-buffer, which is the property the shell was bought for.
+>
+> ⚠️ **AND IT FOUND A REAL BUG IN ITSELF, WHICH IS THE PART WORTH READING.** `samplingFor()`
+> answers for cascades 1 and 2 even when no coarse pool was brought up — it hands back the LEGACY
+> per-chunk mip layout, indexed by THE SAME SHARED CHUNK TABLE cascade 0 uses. That is a second
+> VIEW of cascade 0, not a cascade. The cone widens monotonically, so once a ray reached the
+> distance at which such a cascade was the ideal LOD it read that table from then on — and that
+> table reports the FINE chunk's state. Measured: with a compressed band 512 m out, the band was
+> reported from a camera at 400 m and **never reported at all** from 300 m, because every ray
+> flipped to cascade 2's view of the chunk table at t=256 and saw EMPTY. A residency horizon that
+> moves with the camera, with no counter attached to it. The fix is one line — `if (lod > 0 &&
+> !s.coarse) continue;` — and `SvoScoutTest.EmptyPagesAreSkippedRatherThanWalked` is what caught
+> it. §0.17.5.
+
+> ⚠️ **WHAT A HEADLESS RUN PROVED AND WHAT IT CANNOT.** Both fixtures run clean — no illegal
+> address on `Big.scene`, which is the scene that cost shift 23 a session, and the backlog drains
+> to `dirty 0` on both. The scout served 8 fine requests on `Untitled.scene` and 60 on
+> `Big.scene` during the cold start and then correctly reports nothing: in a fully baked static
+> view every ray stops on resident geometry, so there is nothing missing to ask for.
+>
+> **The far field is therefore still unexercised.** Nothing here says whether the deep cascades
+> fix the OOM under a MOVING camera, which is the case the brief describes and the one no
+> headless run produces. That needs a human flying `Big.scene` with the `Scout:` and
+> `Screen-space L1:` heartbeat lines open. §0.17.6.
+
+> ⚠️ **A DEGENERATE VIEWPORT ASPECT SILENTLY COLLAPSED THE SCOUT, AND THE FIX IS A CLAMP.**
+> Measured on `Big.scene` headless: the editor's scene target settled at an aspect of ~0.06, which
+> turned a 240×135 ray grid into **8×135** — 32,400 rays down to 1,080, with no counter reading as
+> an error. The ray grid is now a FIXED `rayRows` (135) with the aspect clamped to [0.25, 4.0],
+> and deliberately does not follow the viewport at all: a residency policy that changes when you
+> drag a window edge is not a policy. §0.17.7.
+
+> ⚠️ **THREE THINGS THE DEEP CHAIN BROKE THAT WERE ALREADY BUGS.**
+> 1. `PendingChunkMesh::lodMask` and the bake's `m_dirty` value were `uint8_t`. `(1u << 11) - 1`
+>    truncates to `0xFF`, so cascades 8, 9 and 10 would have read as "nothing owed" the instant
+>    they were marked. Both are `uint16_t` now, with a `static_assert` at 16.
+> 2. `core::pageIdIsValid()` tested `lod < 3u` — the cascade count wearing a packing's clothes.
+>    Every request from LOD3 outward would have been discarded as sky. The bound is the PACKING's
+>    (15), and the four cascade bits never changed.
+> 3. `planMeshBudget()`'s demotion stage could evict a chunk outright. The invariant "a ring never
+>    produces a hole" was implicit while the deepest ring could only demand cascade 2 — which
+>    every chunk with any blocks holds. At eleven cascades a chunk 5,000 units away is permitted
+>    cascade 5 and typically holds nothing past 2, so the loop walked past every block it owned.
+>    Guarded explicitly. §0.17.8.
+
+> ⚠️ **`SVO_MAX_LODS` AND `SVO_LEGACY_LODS` ARE TWO DIFFERENT NUMBERS NOW.** The first is how deep
+> the cascade chain goes (11); the second is how many cascades still have a PER-CHUNK MIP PAGE in
+> the parallel pools (3, forever). Confusing them allocates eight more per-chunk mip pools, asks
+> `generate_brick_mip_kernel` for a 0-dimension mip, and indexes `SVO_LOD_DIM` out of bounds. The
+> per-frame smooth-mesh path is legacy-only and is clamped to it; the cached path is where the
+> deep cascades pay. Reading `SVO_LOD_DIM[lod]` with a runtime `lod` is now `getLegacyLodDim()`,
+> which answers 0 past the third rather than reading off the end. §0.17.9.
+
+> ⚠️ **AND THE PER-CASCADE DRAW COMMAND BUFFERS GOT *CHEAPER* WITH ELEVEN CASCADES.** They were
+> sized at the whole chunk grid EACH, on the argument that a chunk is only ever in one cascade's
+> list — which is an argument for the SUM being bounded by the grid, not for each buffer being.
+> Sizing each by that cascade's own group count: on the editor's world, 983,040 commands (3
+> cascades) → 374,861 (11), i.e. 30.0 MiB → 11.4 MiB of mesh command buffers. §0.17.10.
+
+### What is NOT done, and what to look at first
+
+1. **The moving-camera case is unmeasured.** Everything above is a static headless view. Fly
+   `Big.scene` and watch `Scout:` — if `coarse served` stays at 0 while the far field is visibly
+   coarse or missing, the requests are arriving and the bake is not acting on them.
+2. **`GlobalVoxelSettings::lod0MaxDistance` / `lod1MaxDistance` are authored, serialised, shown in
+   the inspector, and consumed by NOTHING.** Pre-existing, found while generalising
+   `MeshBudgetRings`: the effective bands are `VoxelRenderExtractionConfig`'s defaults. Either
+   wire them or delete them; a slider that does nothing is worse than no slider.
+3. **`enforceBudget()` is only called from tests.** The mesh pool is managed by the allocator and
+   the bake's own eviction, so `MeshBudgetRings` — now generalised to a ring per cascade — is
+   still policy nothing runs. That is where the `allocFail` transient would be addressed.
+4. **The scout does not drive `CoarsePager` directly.** It publishes coarse requests and the
+   editor's tick marks the group's anchor dirty (`VoxelBakePipeline::requestUnit`); the bake then
+   acquires coarse residency itself. A runtime with no editor tick gets no coarse scouting.
 
 > ⚠️ **A VOXELIZED LAYER NOW SURVIVES A RELOAD, AND THE FILE IT SURVIVES IN IS ALSO THE TIER
 > BELOW L2.** `.voxel` carries a sector directory, so `openFile()` reads a header and stops and

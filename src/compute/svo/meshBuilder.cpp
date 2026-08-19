@@ -57,7 +57,7 @@ void MeshBuilder::estimateGeometryAsync(
         gridDimX, 1, 1,  kBlockSize, 1, 1,  stream,
         voxelInstances, instanceCount,
         svo->getPageTable(), svo->getVoxelPool(lod),
-        svo->getGridX(), svo->getGridY(), svo->getGridZ(), svo::SVO_LOD_DIM[lod],
+        svo->getGridX(), svo->getGridY(), svo->getGridZ(), svo::getLegacyLodDim(lod),
         outCounts
     );
 }
@@ -130,7 +130,7 @@ RawMeshResult MeshBuilder::generateMesh(
     CUdeviceptr pageTable = svo->getPageTable();
     CUdeviceptr lodPool = svo->getVoxelPool(lod);
     auto worldConfig = svo->getWorldConfig();
-    int lodDim      = svo::SVO_LOD_DIM[lod];
+    int lodDim      = static_cast<int>(svo::getLegacyLodDim(lod));
 
     uint32_t blockSize = 256;
     uint32_t gridDimX = (instanceCount + blockSize - 1) / blockSize;

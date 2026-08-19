@@ -176,17 +176,29 @@ namespace compute {
          *        afterwards; the size cannot.
          */
         /**
-         * @param coarsePagesLod1,coarsePagesLod2 0 -- the default -- leaves the
-         *        coarse cascades on the PRE-MIGRATION layout: per-chunk 16^3 and
-         *        8^3 mip pages off the shared page table, exactly as every build
-         *        before the uniform-page migration. Non-zero brings up that
-         *        cascade's own page table and pool and pages GROUPS through it,
-         *        so a LOD1 page covers 2x2x2 chunks (64 m) and a LOD2 page
-         *        4x4x4 (128 m).
+         * @param coarsePages  pages each cascade's pool holds, indexed by
+         *        cascade. Null -- the default -- or all zero leaves every coarse
+         *        cascade dormant: LOD1 and LOD2 fall back to the PRE-MIGRATION
+         *        per-chunk 16^3 and 8^3 mip pages off the shared page table, and
+         *        LOD3 and deeper simply do not exist, having never had a
+         *        per-chunk representation to fall back to. Non-zero brings up
+         *        that cascade's own page table and pool and pages GROUPS through
+         *        it, so a LOD1 page covers 2x2x2 chunks (64 m), a LOD2 page
+         *        4x4x4 (128 m), and a LOD10 page 1024^3 (32 km).
+         *
+         *        Entry 0 is ignored: LOD0 is the fine cascade and its residency
+         *        is @p densityArenaSlots.
          *
          *        These are a RESIDENCY, not a capacity: full LOD1 residency over
          *        the editor's grid is 1.28 GiB, which is more than the paging
-         *        work reclaims. See CoarsePagerConfig.
+         *        work reclaims. See CoarsePagerConfig and
+         *        core::VoxelMemoryBudget::coarsePages.
+         *
+         * @param cascadeCount entries in @p coarsePages. Entries past the
+         *        engine's own SVO_MAX_LODS are ignored rather than refused --
+         *        this header cannot see that constant (it forward-declares every
+         *        svo type), and a config written for a deeper build should
+         *        degrade rather than fail to open a scene.
          *
          *        ⚠️ REQUIRES @p densityArenaSlots. The coarse cascades page
          *        against a world whose fine cascade is paged; bringing them up
@@ -197,8 +209,8 @@ namespace compute {
                            uint32_t maxPages  = 32768,
                            uint32_t maxChunks = 256 * 256 * 128,
                            uint32_t densityArenaSlots = 0,
-                           uint32_t coarsePagesLod1 = 0,
-                           uint32_t coarsePagesLod2 = 0);
+                           const uint32_t* coarsePages = nullptr,
+                           uint32_t cascadeCount = 0);
 
         // SVO render-side initialization (CUDA + DX12 interop).
         // Called after renderer.initializePipelines().

@@ -1,5 +1,7 @@
 #include "editor/editorVoxelWorld.h"
 
+#include "editor/voxelLayerReconcile.h"
+
 #include "assets/assetManager.h"
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityPager.h"
@@ -212,17 +214,16 @@ namespace editor {
                                   : 0u;
 
         // The coarse cascades, on the same terms as the arena: a hardware policy
-        // out of engineConfig, and zero when paging is off because a coarse
+        // out of engineConfig, and all zero when paging is off because a coarse
         // group cannot page against a fully-resident fine cascade. See
-        // core::VoxelMemoryBudget::coarsePagesLod1 for what the numbers buy.
-        const uint32_t coarse1 = engineConfig.voxelMemory.densityPagingEnabled
-                               ? engineConfig.voxelMemory.coarsePagesLod1 : 0u;
-        const uint32_t coarse2 = engineConfig.voxelMemory.densityPagingEnabled
-                               ? engineConfig.voxelMemory.coarsePagesLod2 : 0u;
+        // core::VoxelMemoryBudget::coarsePages for what the schedule buys.
+        const uint32_t* coarse = engineConfig.voxelMemory.densityPagingEnabled
+                               ? engineConfig.voxelMemory.coarsePages : nullptr;
 
         if (!simEngine.initializeSvo(makeWorldConfig(), /*maxPages*/ 32768,
                                      /*maxChunks*/ 256 * 256 * 128, arenaSlots,
-                                     coarse1, coarse2)) {
+                                     coarse,
+                                     core::VoxelMemoryBudget::kCascades)) {
             LOG_ERROR("[Editor] SVO storage failed to initialise; voxel editing is disabled.");
             simEngine.destroy();
             cuda.destroy();
@@ -1064,7 +1065,92 @@ namespace editor {
         lastEye = eye;
 
         if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+            // ══ THE SCOUT'S VIEW, PUSHED BEFORE THE TICK THAT MARCHES IT ═════
+            //
+            // The streamer is handed a POSITION and nothing else, because until
+            // this shift nothing it did depended on where the camera was
+            // pointing -- a radius is a sphere. The scout marches rays, so it
+            // needs an orientation and a field of view, and it has to be THIS
+            // frame's: a march against last frame's basis reports what was
+            // needed for a picture that has already been drawn, which turns a
+            // fast rotation into a permanent one-frame lag.
+            //
+            // The basis is taken from the camera this function already built,
+            // so the scout, the extraction and the draw are all looking at the
+            // same thing. Deriving it a second time here is how the three end
+            // up disagreeing by a frame.
+            compute::svo::ScoutView view;
+            view.eye     = eye;
+            view.forward = camera.getForward();
+            view.fovY    = fovY;
+            view.aspect  = aspect;
+            view.nearZ   = nearZ;
+
+            // ⚠️ THE BASIS IS COMPLETED THE WAY XMMatrixLookAtLH COMPLETES IT,
+            // which is the one thing that has to match: the camera is
+            // left-handed, so right = normalize(cross(worldUp, forward)) and up
+            // = cross(forward, right). Deriving it right-handed produces a view
+            // that is mirrored horizontally -- and because the scout only
+            // reports RESIDENCY, the symptom is not a mirrored picture but pages
+            // streaming in on the wrong side of the screen, which reads as a
+            // streaming bug rather than as a sign error.
+            {
+                using namespace DirectX;
+                const XMVECTOR fwd = XMVector3Normalize(XMLoadFloat3(&view.forward));
+                const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+
+                XMVECTOR right = XMVector3Cross(worldUp, fwd);
+
+                // Looking straight up or down makes that cross product zero, and
+                // a zero basis vector is a march every ray of which points at
+                // the camera's own position. Any perpendicular will do -- the
+                // roll is arbitrary when the view is vertical -- so X is picked.
+                if (XMVectorGetX(XMVector3LengthSq(right)) < 1e-12f) {
+                    right = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+                }
+                right = XMVector3Normalize(right);
+
+                XMStoreFloat3(&view.right, right);
+                XMStoreFloat3(&view.up, XMVector3Normalize(XMVector3Cross(fwd, right)));
+            }
+
+            // ⚠️ NOT `farZ`, AND THE DIFFERENCE IS THE POINT OF THE DEEP CHAIN.
+            // The far plane bounds what is RASTERISED; the scout bounds what is
+            // REQUESTED, and cascades 3..10 exist precisely so that something
+            // past the far plane can be asked for at a page that costs almost
+            // nothing. Zero means "the world's diagonal", which is what a
+            // deep chain should be allowed to reach.
+            view.scoutDistance = 0.0f;
+
+            streamer->setScoutView(view);
             streamer->update(eye);
+
+            // ══ THE COARSE HALF, HANDED TO THE BAKE ══════════════════════════
+            //
+            // The streamer serves the scout's cascade-0 requests itself -- they
+            // are macro chunks and become resident on its own stream. Everything
+            // deeper is a GROUP, and turning one into something visible is two
+            // steps this layer does not own: CoarsePager makes the page
+            // resident and the bake turns it into geometry. Marking the group
+            // owed is what starts both, because the bake acquires coarse
+            // residency itself when it builds the job (see acquireResidency).
+            //
+            // ⚠️ DRAINED HERE RATHER THAN INSIDE THE STREAMER, and not for want
+            // of a pointer. A coarse fill runs `CsgEvaluator`, which reuses one
+            // program buffer and one chunk list -- safe per STREAM, and shift 23
+            // paid a session for a fourth driver on a stream that already had
+            // one (CUDA_ERROR_ILLEGAL_ADDRESS on `Big.scene`). Requesting is not
+            // filling: this only sets a bit, and the bake's own tick does the
+            // work on the bake's own stream.
+            if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
+                if (compute::svo::VoxelBakePipeline* bake = rm->bakePipeline()) {
+                    if (streamer->takeCoarseScoutRequests(scoutCoarseScratch) > 0) {
+                        for (const compute::svo::SvoScout::CoarseRequest& request : scoutCoarseScratch) {
+                            bake->requestUnit(request.lod, request.groupIndex);
+                        }
+                    }
+                }
+            }
         }
 
         // ...and one packet-streaming tick, from the same eye. It harvests
@@ -1163,21 +1249,50 @@ namespace editor {
             // panel, so this costs a struct copy every two seconds.
             const core::GeometryCacheMetrics cacheMetrics = renderManager->geometryCacheMetrics();
             if (cacheMetrics.available) {
-                LOG_INFO("[Editor] Cache: {} chunks, drawing {} | cmds L0/L1/L2 {}/{}/{} "
-                         "verts {}/{}/{}",
+                // ══ EVERY CASCADE, NOT THE FIRST THREE ═══════════════════════
+                //
+                // ⚠️ THIS LINE IS WHY THE OOM READ AS A BUDGET PROBLEM. It used
+                // to print L0/L1/L2 and stop, so a far field being drawn at a
+                // cascade sixty-four times more expensive than it needed had no
+                // number against it -- what showed instead was `allocFail`
+                // climbing, which reads as "the pool is too small" rather than
+                // "the chain is too shallow". A cascade with nothing in it is
+                // skipped, so the line stays short on a small world and gets
+                // longer exactly when there is something to see.
+                const auto perCascade = [](const uint32_t* values, uint32_t count) {
+                    std::string out;
+                    for (uint32_t lod = 0; lod < count; ++lod) {
+                        if (values[lod] == 0) continue;
+                        if (!out.empty()) out += ' ';
+                        out += "L" + std::to_string(lod) + ":" + std::to_string(values[lod]);
+                    }
+                    return out.empty() ? std::string("none") : out;
+                };
+
+                constexpr uint32_t kCascades = core::GeometryCacheMetrics::kCascades;
+
+                LOG_INFO("[Editor] Cache: {} chunks, drawing {} | draw cmds [{}] | verts [{}]",
                          cacheMetrics.cachedChunks,
                          cacheMetrics.drawingCachedMesh ? "cached mesh" : "per-frame pool",
-                         cacheMetrics.meshCommands[0], cacheMetrics.meshCommands[1], cacheMetrics.meshCommands[2],
-                         cacheMetrics.drawnVertices[0], cacheMetrics.drawnVertices[1], cacheMetrics.drawnVertices[2]);
+                         perCascade(cacheMetrics.meshCommands, kCascades),
+                         perCascade(cacheMetrics.drawnVertices, kCascades));
+
+                const compute::svo::VoxelBakeStats& bakeStats = renderManager->bakePipeline()->stats();
+                std::string baked;
+                for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                    if (bakeStats.bakedAtLod[lod] == 0) continue;
+                    if (!baked.empty()) baked += ' ';
+                    baked += "L" + std::to_string(lod) + ":"
+                           + std::to_string(bakeStats.bakedAtLod[lod]);
+                }
+                if (baked.empty()) baked = "none";
+
                 LOG_INFO("[Editor] Bake: dirty {} chunks ({} pairs), near field {}, "
-                         "draining LOD {}, jobs {}/{}, baked L0/L1/L2 {}/{}/{}, allocFail {}",
+                         "draining LOD {}, jobs {}/{}, baked [{}], allocFail {}",
                          cacheMetrics.dirtyChunks, cacheMetrics.dirtyLodPairs,
                          cacheMetrics.nearFieldChunks, cacheMetrics.schedulingLod,
                          cacheMetrics.jobsInFlight, cacheMetrics.maxJobsInFlight,
-                         renderManager->bakePipeline()->stats().bakedAtLod[0],
-                         renderManager->bakePipeline()->stats().bakedAtLod[1],
-                         renderManager->bakePipeline()->stats().bakedAtLod[2],
-                         cacheMetrics.allocFailures);
+                         baked, cacheMetrics.allocFailures);
 
                 // ⚠️ THE COST OF THE BAKE TO THE EDITOR THREAD, WHICH IS NOT
                 // THE COST OF THE BAKE. update() issues the work: several
@@ -1271,16 +1386,50 @@ namespace editor {
                 // invisible in every other counter here (the arena would simply
                 // read as quiet).
                 //
-                // `shell` is the bootstrap: a hundred-odd chunks around the
-                // camera that exist so the feedback has something to start from
-                // (voxelStreamer.h). If it is the ONLY thing in the arena, the
-                // screen-space path is not running at all.
+                // ⚠️ AND THE SCOUT IS THE OTHER HALF OF THE SAME QUESTION, which
+                // is why the two are on one line. The screen can only confirm
+                // what it is already drawing; the SCOUT is the only thing that
+                // can ask for a page nothing is drawing yet, so on a cold start
+                // or a fast rotation the scout's numbers move first and the
+                // screen's follow. Both at zero with an empty picture is the
+                // empty-world fixed point (voxelStreamer.h); the scout finding
+                // things while the screen stays at zero means the requests are
+                // arriving and the geometry is not being built from them.
                 if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
                     const compute::svo::VoxelStreamingStats& ss = streamer->stats();
                     LOG_INFO("[Editor] Screen-space L1: {} requested / {} loaded this tick | "
-                             "shell {} chunks | L2 sectors {} asked, {} read, {} already held",
-                             ss.visibleRequested, ss.visibleLoaded, ss.bootstrapChunks,
+                             "scout {} requested / {} loaded | "
+                             "L2 sectors {} asked, {} read, {} already held",
+                             ss.visibleRequested, ss.visibleLoaded,
+                             ss.scoutRequested, ss.scoutLoaded,
                              ss.sectorsRequested, ss.sectorsFaulted, ss.sectorsAlreadyResident);
+
+                    // ══ WHERE THE SCOUT'S ATTENTION WENT, PER CASCADE ═════════
+                    //
+                    // ⚠️ THIS IS THE READING THAT SAYS THE DEEP CASCADES ARE
+                    // BEING REACHED AT ALL, and nothing else here can say it.
+                    // Every other counter in this heartbeat is about L1, and the
+                    // whole argument for the deep chain is that the far field
+                    // stops arriving in L1 -- so a chain that is working shows
+                    // up HERE, as requests at cascades 3 and beyond, and shows
+                    // up everywhere else as an absence.
+                    if (streamer->scoutReady()) {
+                        const compute::svo::SvoScoutStats& sc = streamer->scoutStats();
+
+                        std::string byLod;
+                        for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                            if (sc.foundByLod[lod] == 0) continue;
+                            if (!byLod.empty()) byLod += ' ';
+                            byLod += "L" + std::to_string(lod) + ":"
+                                   + std::to_string(sc.foundByLod[lod]);
+                        }
+                        if (byLod.empty()) byLod = "none";
+
+                        LOG_INFO("[Editor] Scout: {} rays, {} unique pages last march [{}] | "
+                                 "{} fine + {} coarse served, {} list overflows",
+                                 sc.rays, sc.lastFound, byLod,
+                                 sc.fineServed, sc.coarseServed, sc.overflowed);
+                    }
                 }
 
                 // ══ THE HYBRID, AS TWO RATIOS ═════════════════════════════════
@@ -1587,7 +1736,7 @@ namespace editor {
 
     bool EditorVoxelWorld::beginVoxelize(entt::registry& registry, uint64_t sourceUuid,
                                          uint64_t bakedUuid,
-                                         std::function<void(uint64_t)> onComplete) {
+                                         std::function<void(const VoxelizeOutcome&)> onComplete) {
         if (!available || sourceUuid == 0) return false;
 
         // The baked uuid is what the layer is KEYED BY, so a zero would produce a
@@ -1665,8 +1814,9 @@ namespace editor {
             return false;
         }
 
-        voxelizingUuid   = bakedUuid;
-        voxelizeComplete = std::move(onComplete);
+        voxelizingUuid       = bakedUuid;
+        voxelizingSourceUuid = layerUuid;
+        voxelizeComplete     = std::move(onComplete);
         return true;
     }
 
@@ -1705,26 +1855,37 @@ namespace editor {
             claimed.push_back(view.get<const core::UUIDComponent>(entity).value);
         }
 
-        // ⚠️ THE ONE IN FLIGHT IS NOT ORPHANED, IT IS UNBORN. Its entity is
-        // created by the completion callback, so between begin() and that call
-        // nothing in the scene claims it -- and dropping it here would delete the
-        // layer the pass is still writing into, mid-encode.
-        const uint64_t inFlight = voxelizingUuid;
+        std::vector<uint64_t> registered;
+        registered.reserve(layers->layers().size());
+        for (const auto& layer : layers->layers()) {
+            if (layer) registered.push_back(layer->uuid());
+        }
+
+        // ⚠️ THE RULE ITSELF LIVES IN voxelLayerReconcile.h, WHICH NEEDS NO
+        // ENGINE. It decides what gets DELETED, and shift 24 lost a whole
+        // voxelize pass to it being fed a claim list built from the wrong uuid,
+        // so the decision is asserted directly rather than only through this
+        // function -- which cannot run without CUDA and a world. `voxelizingUuid`
+        // is the in-flight exemption: between begin() and the completion
+        // callback nothing in the scene claims that layer and it is not an
+        // orphan, it is unborn.
+        const std::vector<uint64_t> collect =
+            planVoxelLayerReconcile(registered, claimed, voxelizingUuid);
+        if (collect.empty()) return;
 
         // The footprint is captured BEFORE the removal, because it is the thing
         // that has to be repainted and the layer is what knows it.
         struct Orphan { uint64_t uuid; compute::svo::WorldBounds region; };
         std::vector<Orphan> orphaned;
+        orphaned.reserve(collect.size());
 
         compute::svo::SvoManager* svo = simEngine.getSvoManager();
         const compute::svo::SvoWorldConfig config =
             svo ? svo->getWorldConfig() : compute::svo::SvoWorldConfig{};
 
-        for (const auto& layer : layers->layers()) {
+        for (const uint64_t uuid : collect) {
+            const compute::svo::VoxelLayer* layer = layers->find(uuid);
             if (!layer) continue;
-            const uint64_t uuid = layer->uuid();
-            if (uuid == inFlight) continue;
-            if (std::find(claimed.begin(), claimed.end(), uuid) != claimed.end()) continue;
 
             const compute::svo::VoxelLayerDesc& desc = layer->desc();
             const float sx = config.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
@@ -1741,8 +1902,6 @@ namespace editor {
 
             orphaned.push_back({ uuid, region });
         }
-
-        if (orphaned.empty()) return;
 
         for (const Orphan& orphan : orphaned) {
             LOG_INFO("[Editor] Voxel layer {:016x} has no entity in the scene any more; "
@@ -1935,8 +2094,9 @@ namespace editor {
                  100.0f * voxelizeJob.progress());
 
         voxelizeJob.cancel();
-        voxelizingUuid = 0;
-        voxelizeComplete = nullptr;
+        voxelizingUuid       = 0;
+        voxelizingSourceUuid = 0;
+        voxelizeComplete     = nullptr;
     }
 
     void EditorVoxelWorld::tickVoxelize() {
@@ -1951,18 +2111,31 @@ namespace editor {
         // had not migrated yet, and the two produced identical density -- which is
         // why nothing flickered while the pass ran. Destroying them before the
         // last page had migrated would have left those chunks evaluating to air.
-        const uint64_t layer = voxelizingUuid;
+        // ⚠️ BOTH UUIDS, AND THE CALLBACK NEEDS BOTH. `voxelizingUuid` is what the
+        // engine keyed the new VoxelLayer by and is what the entity the callback
+        // creates has to carry; `voxelizingSourceUuid` names the CSG subtree the
+        // callback destroys. Handing over only the first -- which is what this
+        // did -- makes the callback look the baked uuid up in the scene, find
+        // nothing (its entity does not exist yet, and creating it is the
+        // callback's whole job), give up, and leave a freshly encoded layer that
+        // syncVoxelLayers() collects on the next frame. See VoxelizeOutcome.
+        VoxelizeOutcome outcome;
+        outcome.sourceUuid = voxelizingSourceUuid;
+        outcome.bakedUuid  = voxelizingUuid;
+
         auto done = std::move(voxelizeComplete);
 
-        voxelizingUuid = 0;
-        voxelizeComplete = nullptr;
+        voxelizingUuid       = 0;
+        voxelizingSourceUuid = 0;
+        voxelizeComplete     = nullptr;
 
-        LOG_INFO("[Editor] Voxelize complete for layer {}: the layer is now on the codec's "
-                 "rails. LOD0 {}, LOD1 {}, LOD2 {} pages written across {} coarse sectors.",
-                 layer, voxelizeJob.stats().written[0], voxelizeJob.stats().written[1],
+        LOG_INFO("[Editor] Voxelize complete: source layer {:016x} is now the codec-backed layer "
+                 "{:016x}. LOD0 {}, LOD1 {}, LOD2 {} pages written across {} coarse sectors.",
+                 outcome.sourceUuid, outcome.bakedUuid,
+                 voxelizeJob.stats().written[0], voxelizeJob.stats().written[1],
                  voxelizeJob.stats().written[2], voxelizeJob.stats().coarseSectors);
 
-        if (done) done(layer);
+        if (done) done(outcome);
     }
 
     // ==========================================================================

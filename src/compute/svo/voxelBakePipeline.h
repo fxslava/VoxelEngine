@@ -139,13 +139,26 @@ namespace compute::svo {
         /// worst case (~19k vertices at LOD0, roughly 6.4k cells) with headroom.
         uint32_t maxCellsPerChunk = 32768;
 
-        /// Bake every LOD, or only the ones a chunk is likely to be drawn at.
-        /// All three is the correct default -- LOD1 and LOD2 together cost 31%
-        /// of LOD0 (measured), so the saving from skipping them is small and the
+        /// Bake every cascade, or only the ones a chunk is likely to be drawn
+        /// at. All of them is the correct default -- LOD1 and LOD2 together cost
+        /// 31% of LOD0 (measured) and every cascade past that is 8x cheaper than
+        /// the one before it, so the saving from skipping them is small and the
         /// cost of not having them is a chunk that vanishes when the camera
         /// pulls back.
-        uint32_t lodMask = 0x7;
+        ///
+        /// ⚠️ THE DEFAULT IS DERIVED FROM SVO_MAX_LODS AND NOT WRITTEN AS 0x7.
+        /// It was 0x7 while there were three cascades, and a literal here is how
+        /// eight new cascades would come up permanently unbaked with nothing
+        /// reporting it -- the far field would simply never appear, which reads
+        /// as a streaming bug rather than as a mask.
+        uint32_t lodMask = (1u << SVO_MAX_LODS) - 1u;
     };
+
+    /// Every owed-LOD mask in this file is a uint16_t (BakeJob::lodMask and
+    /// m_dirty's value). Sixteen cascades fit; a seventeenth silently truncates
+    /// to "nothing owed", which presents as a far field that never meshes.
+    static_assert(SVO_MAX_LODS <= 16,
+                  "an owed-LOD mask is a uint16_t -- widen BakeJob::lodMask and m_dirty together");
 
     struct VoxelBakeStats {
         uint32_t dirtyChunks     = 0;  ///< Waiting to be scheduled.
@@ -273,6 +286,12 @@ namespace compute::svo {
             const uint32_t perJob = m_config.maxChunksPerJob;
             m_config = config;
             if (isReady()) { m_config.maxJobsInFlight = jobs; m_config.maxChunksPerJob = perJob; }
+
+            // lodMask is one of the fields this can change, and m_liveLodMask is
+            // derived from it. Leaving the derived copy stale would let a caller
+            // widen the mask and have nothing happen -- or narrow it and have
+            // the bake keep scheduling what it was told to stop.
+            refreshSampling();
         }
         const VoxelBakeConfig& config() const { return m_config; }
 
@@ -429,6 +448,43 @@ namespace compute::svo {
         /// the halo is computed in grid space.
         void invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
+        /**
+         * @brief Asks for one cascade's UNIT to be baked -- a chunk at cascade
+         *        0, a GROUP at any other.
+         *
+         * ══ WHY THIS EXISTS, AND WHY IT IS NOT invalidate() ═════════════════
+         *
+         * Everything else that fills the dirty set is an INVALIDATION: the world
+         * changed here, so whatever was baked is now wrong. This is a REQUEST:
+         * nothing changed, somebody would simply like to be able to see it. The
+         * scout raymarcher is that somebody -- it reports the first page along
+         * each ray that exists and is not resident, and a coarse one of those is
+         * a group nothing has ever asked for (svoScout.h).
+         *
+         * The difference is visible in what the two do to the generation
+         * counter. invalidate() BUMPS it, which supersedes any job already
+         * carrying the chunk -- correct when the density under it moved, and
+         * actively harmful here: a scout request arriving while the group is
+         * mid-bake would throw that bake away and ask for it again, every tick,
+         * for as long as the camera kept looking at it. So this leaves the
+         * generation alone and only adds the owed bit.
+         *
+         * ⚠️ AND IT IS A NO-OP FOR A CASCADE THAT IS ALREADY BAKED, because the
+         * owed bit is cleared when the bake publishes. A request for something
+         * already in the cache costs one hash lookup, which is what lets the
+         * scout re-report the same page every tick without cost until it lands.
+         *
+         * @param lod   the cascade. Refused when it is not currently bakeable
+         *              (no page table, or masked out) -- see bakeableAt().
+         * @param unitIndex a MACRO CHUNK index at cascade 0, and an index into
+         *              that cascade's own GROUP table otherwise. The two index
+         *              spaces are not interchangeable and this is the boundary
+         *              where the caller's is turned into the anchor chunk the
+         *              dirty set is keyed by.
+         * @return true when the unit was marked or was already owed.
+         */
+        bool requestUnit(uint32_t lod, uint32_t unitIndex);
+
         /// Everything currently cached, for a world wipe or a grid change.
         void invalidateAll();
 
@@ -543,7 +599,11 @@ namespace compute::svo {
             /// keeps the `for (lod) if (mask & bit)` shape it already had, and
             /// so a future scheduler that wants to fuse two LODs into one job
             /// costs nothing here.
-            uint8_t lodMask = 0;
+            /// uint16_t rather than uint8_t: at eleven cascades a bit for
+            /// LOD10 does not fit in a byte, and the truncation is silent --
+            /// `1u << 8` narrowed to uint8_t is 0, i.e. a job that owes nothing
+            /// and is retired without baking anything.
+            uint16_t lodMask = 0;
 
             // ══ THE JOB'S RESIDENCY SET, DEDUPLICATED ════════════════════════
             //
@@ -721,10 +781,37 @@ namespace compute::svo {
         /// the chunk->group mapping cannot be spelled two ways.
         void resolveUnit(JobChunk& chunk, uint32_t lod) const;
 
-        /// Re-reads every cascade's sampling parameters from the SvoManager.
-        /// Called by initialize() and by setCoarsePager(), which are the only
-        /// two moments the answer can change.
+        /// Re-reads every cascade's sampling parameters from the SvoManager,
+        /// and recomputes m_liveLodMask from them. Called by initialize() and by
+        /// setCoarsePager(), which are the only two moments the answer can
+        /// change.
         void refreshSampling();
+
+        // ══ ⚠️ THE CASCADES THAT CAN ACTUALLY BE BAKED, WHICH IS NOT lodMask ══
+        //
+        // `VoxelBakeConfig::lodMask` is PERMISSION -- which cascades the caller
+        // is willing to pay for. Whether a cascade can be baked at all is a
+        // different question: a coarse cascade that was never brought up has no
+        // page table and no pool, and past SVO_LEGACY_LODS there is no
+        // per-chunk mip page to fall back to either. samplingFor() answers such
+        // a cascade with a zeroed struct.
+        //
+        // Scheduling one anyway launches the mesher against pool address 0 with
+        // a stride of 0, which is a CUDA_ERROR_ILLEGAL_ADDRESS -- and CUDA
+        // context errors are sticky, so the first faulting launch takes down
+        // every subsequent call in the process. The symptom is a wall of
+        // "error 700" from code nowhere near the bake.
+        //
+        // This is the AND of the two, recomputed whenever the sampling is, and
+        // it is what every scheduling decision below consults. lodMask itself is
+        // only read here.
+        uint32_t m_liveLodMask = 0;
+
+        /// True when @p lod may be scheduled: permitted by the config AND
+        /// backed by a readable page table and pool. The one sanctioned test.
+        bool bakeableAt(uint32_t lod) const {
+            return lod < SVO_MAX_LODS && (m_liveLodMask & (1u << lod)) != 0;
+        }
 
         CudaManager*            m_cuda  = nullptr;
         SvoManager*             m_svo   = nullptr;
@@ -830,7 +917,7 @@ namespace compute::svo {
         /// five-chunks-of-sixty-four state StarvedMeshPoolTest measures --
         /// inverting the comparator alone changes nothing, which is how the
         /// first version of that test was found to be vacuous.
-        static uint32_t coarsestOwed(uint8_t owedMask) {
+        static uint32_t coarsestOwed(uint16_t owedMask) {
             for (uint32_t lod = SVO_MAX_LODS; lod-- > 0; ) {
                 if (owedMask & (1u << lod)) return lod;
             }
@@ -840,7 +927,7 @@ namespace compute::svo {
         /// Puts @p lod back in the owed mask of @p macroIdx. For every path that
         /// takes a bit out of m_dirty and then cannot spend it.
         void requeue(uint32_t macroIdx, uint32_t lod) {
-            m_dirty[macroIdx] |= static_cast<uint8_t>(1u << lod);
+            m_dirty[macroIdx] |= static_cast<uint16_t>(1u << lod);
         }
 
         // ⚠️ dirtyLodPairs and schedulingLod are counted by selectScheduleOrder()
@@ -883,7 +970,12 @@ namespace compute::svo {
         ///
         /// An entry is erased when its mask reaches zero, so `size()` remains
         /// "chunks owed a bake" exactly as it did.
-        std::unordered_map<uint32_t, uint8_t> m_dirty;
+        /// ⚠️ THE VALUE IS A uint16_t BECAUSE THERE ARE ELEVEN CASCADES. A
+        /// uint8_t held the owed-LOD mask for three; past the eighth every
+        /// `|= 1 << lod` narrows to zero, so the deep cascades would read as
+        /// "nothing owed" the instant they were marked. The static_assert
+        /// beside VoxelBakeConfig::lodMask is what stops that recurring.
+        std::unordered_map<uint32_t, uint16_t> m_dirty;
 
         std::deque<BakeJob> m_jobs;
         std::vector<JobSlot> m_slots;

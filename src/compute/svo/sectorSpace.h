@@ -114,14 +114,34 @@ namespace compute::svo {
     static constexpr uint32_t kSectorKeyTag = 1u << 31;
 
     /// Bits the cascade occupies, immediately below the tag.
-    static constexpr uint32_t kSectorKeyLodBits = 2;
+    ///
+    /// ══ FOUR, AS OF THE DEEP CASCADES ══════════════════════════════════════
+    ///
+    /// Two bits carried three cascades and the note here said a fourth would
+    /// need a third bit. Eleven need four, and four is what is spent -- one more
+    /// than the minimum -- because the next thing to move this is another
+    /// cascade and widening it again is a change to every key in flight.
+    ///
+    /// ⚠️ WHAT THIS DOES *NOT* CHANGE IS THE `.voxel` FILE. Its directory stores
+    /// `(lod, sectorIndex)` as separate fields (voxelLayerFile.h), never a
+    /// packed key, so a sidecar written before this change reads back
+    /// identically. What DOES change is the in-memory BitstreamArena key space,
+    /// which lives for one session and is rebuilt from the file on the next.
+    ///
+    /// The cost is 29 bits of sector index instead of 31, i.e. 536 million
+    /// sectors per cascade against 2.1 billion. A sector is 4x4x4 chunks, so
+    /// that is 34 billion chunks -- past what the 28-bit feedback packing and
+    /// the page table's own uint32 can address, which is the bound that
+    /// actually binds.
+    static constexpr uint32_t kSectorKeyLodBits = 4;
     static constexpr uint32_t kSectorKeyLodShift = 31u - kSectorKeyLodBits;
 
     /// Sectors one cascade may address. See the header on why this is checked.
     static constexpr uint32_t kMaxSectorsPerCascade = 1u << kSectorKeyLodShift;
 
     static_assert(SVO_MAX_LODS <= (1u << kSectorKeyLodBits),
-                  "a fourth cascade needs a third bit here, and every stored key changes with it");
+                  "a seventeenth cascade needs a fifth bit here, and every key in flight "
+                  "changes with it -- see the note above on what that does and does not touch");
 
     /// The store key for one cascade's sector. kInvalidSector when the cascade or
     /// the index is out of range -- and note that kInvalidSector (UINT32_MAX) has

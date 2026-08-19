@@ -7,7 +7,9 @@
 #include "compute/svo/densityPager.h"
 #include "compute/svo/densityCompositor.h"  // and voxelLayer.h, which it includes
 #include "compute/svo/tieredBitstreamStore.h"   // and bitstreamArena.h, which it includes
+#include "compute/svo/coarsePager.h"          // and coarsePageSpace.h, for the cascade schedule
 #include "core/debugVariable.h"
+#include "core/engineConfig.h"                 // VoxelMemoryBudget::kCascades, pinned below
 #include "core/logger.h"
 #include "scene/components.h"
 
@@ -98,9 +100,29 @@ namespace compute {
                                          uint32_t maxPages,
                                          uint32_t maxChunks,
                                          uint32_t densityArenaSlots,
-                                         uint32_t coarsePagesLod1,
-                                         uint32_t coarsePagesLod2) {
+                                         const uint32_t* coarsePages,
+                                         uint32_t cascadeCount) {
         if (!m_cuda || !m_cuda->isAvailable()) return false;
+
+        // The engine config's cascade count and the SVO's are two spellings of
+        // one number, and this is the only translation unit that can see both.
+        // They drift the moment somebody deepens the chain and forgets the
+        // budget struct, and the symptom is the deepest cascades coming up with
+        // a zero page count -- a far field that never appears, with nothing
+        // reporting a refusal.
+        static_assert(core::VoxelMemoryBudget::kCascades == svo::SVO_MAX_LODS,
+                      "core::VoxelMemoryBudget::coarsePages must have one entry per cascade");
+
+        // The caller's schedule, clamped to what this build addresses.
+        uint32_t pagesPerCascade[svo::SVO_MAX_LODS] = {};
+        bool anyCoarse = false;
+        if (coarsePages) {
+            const uint32_t n = std::min<uint32_t>(cascadeCount, svo::SVO_MAX_LODS);
+            for (uint32_t lod = 1; lod < n; ++lod) {
+                pagesPerCascade[lod] = coarsePages[lod];
+                if (pagesPerCascade[lod] > 0) anyCoarse = true;
+            }
+        }
 
         // ==================================================================
         // THE POOL IS SIZED BY THE ARENA, AND THAT IS THE WHOLE PAYOFF.
@@ -328,6 +350,27 @@ namespace compute {
                 // which is the correct answer for a world with no compressed
                 // density in it -- see voxelStreamer.h.
                 m_streamer->setLayerRegistry(m_voxelLayers.get());
+
+                // ══ THE SCOUT, AND WHY IT COMES UP HERE AND NOT IN THE EDITOR ══
+                //
+                // Gated on `paging` with everything else in this block, because
+                // it exists to fill an ARENA: with the pool fully resident there
+                // is nothing to fault in and nothing for a request to mean. That
+                // is the same gate the coarse cascades are behind and for the
+                // same reason.
+                //
+                // ⚠️ AND IT IS THE THING THAT REPLACED THE BOOTSTRAP SHELL, so a
+                // failure here is not cosmetic: without it nothing can ask for a
+                // page that is not already being drawn, and a cold start has no
+                // way to begin (voxelStreamer.h's empty-world fixed point). Not
+                // fatal, because a build that cannot bring it up should still
+                // open a scene and say why -- bringUpScout() logs it.
+                //
+                // The VIEW is not set here. This layer has no camera; the frame
+                // that knows where it is looking calls setScoutView() before its
+                // streaming tick, and a scout that has never been given one
+                // simply does not dispatch.
+                m_streamer->bringUpScout();
             }
 
             LOG_INFO("SimulationEngine: density paging ON -- {} arena slots ({:.1f} MiB of LOD0), "
@@ -354,10 +397,11 @@ namespace compute {
         // proceed from. Refusing is the safe direction: the cascades stay
         // dormant and samplingFor() keeps answering with the legacy layout.
         // ==================================================================
-        if (paging && (coarsePagesLod1 > 0 || coarsePagesLod2 > 0)) {
+        if (paging && anyCoarse) {
             svo::CoarsePagerConfig coarse;
-            coarse.pagesPerCascade[1] = coarsePagesLod1;
-            coarse.pagesPerCascade[2] = coarsePagesLod2;
+            for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
+                coarse.pagesPerCascade[lod] = pagesPerCascade[lod];
+            }
 
             auto pager = std::make_unique<svo::CoarsePager>();
             if (pager->initialize(m_cuda, m_svoManager.get(), coarse)) {
@@ -377,9 +421,25 @@ namespace compute {
                 // DensityPager::notePageVisibility().
                 m_densityPager->setCoarseKeyed(true);
 
-                LOG_INFO("SimulationEngine: coarse cascades ON -- LOD1 {} pages (2x2x2 chunks, "
-                         "64 m each), LOD2 {} pages (4x4x4 chunks, 128 m each).",
-                         m_svoManager->getCoarsePageCount(1), m_svoManager->getCoarsePageCount(2));
+                // Per cascade rather than two named ones: with eleven of them a
+                // hard-coded pair is how a cascade comes up empty and nothing
+                // says so. The count reported is what SvoManager actually
+                // ALLOCATED, which is the asked-for count clamped to the
+                // cascade's group count -- so a deep cascade over a small world
+                // legitimately reads as one page, and that is the clamp working
+                // rather than a refusal.
+                size_t coarseBytes = 0;
+                std::string chain;
+                for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
+                    const uint32_t pages = m_svoManager->getCoarsePageCount(lod);
+                    if (pages == 0) continue;
+                    coarseBytes += static_cast<size_t>(pages) * svo::kCoarsePageBytes;
+                    chain += "  LOD" + std::to_string(lod) + ": " + std::to_string(pages)
+                           + " pages, " + std::to_string(svo::coarseGroupSpan(lod))
+                           + "^3 chunks each\n";
+                }
+                LOG_INFO("SimulationEngine: coarse cascades ON, {:.1f} MiB over {} cascades:\n{}",
+                         coarseBytes / (1024.0 * 1024.0), svo::SVO_MAX_LODS - 1, chain);
             } else {
                 // Not fatal, and deliberately so: a failed coarse bring-up leaves
                 // every cascade dormant, and dormant is the pre-migration engine
@@ -387,7 +447,7 @@ namespace compute {
                 LOG_ERROR("SimulationEngine: coarse cascade bring-up failed; staying on the "
                           "per-chunk mip pools.");
             }
-        } else if (coarsePagesLod1 > 0 || coarsePagesLod2 > 0) {
+        } else if (anyCoarse) {
             LOG_WARN("SimulationEngine: coarse cascades were asked for without a density arena. "
                      "Refused -- see initializeSvo().");
         }

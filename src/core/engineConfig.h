@@ -288,30 +288,93 @@ namespace core {
         // coverage and 65,536 of LOD2. Read against densityArenaSlots' 8,192
         // chunks for 256 MiB: the far field is nearly free, which is the point.
         //
-        // Zero on either leaves that cascade on the PRE-MIGRATION layout -- a
-        // per-chunk 16^3 or 8^3 mip page off the shared page table. Both zero is
-        // byte-for-byte the engine before the migration, which is what makes
-        // this a setting rather than a rewrite.
+        // Zero on a cascade leaves it on the PRE-MIGRATION layout where one
+        // exists -- a per-chunk 16^3 or 8^3 mip page off the shared page table
+        // -- and simply dormant past LOD2, which has never had a per-chunk
+        // representation. All zero is byte-for-byte the engine before the
+        // migration, which is what makes this a setting rather than a rewrite.
         //
         // Ignored unless densityPagingEnabled: coarse groups page against a
         // world whose fine cascade is paged, and bringing them up over a fully
         // resident pool is the half-migrated page table two shifts have warned
         // is the one state nothing else can proceed from.
+        //
+        // ══ ⚠️ ELEVEN CASCADES AS OF SHIFT 24, AND THE SHALLOW CHAIN IS WHAT
+        //    RAN THE POOLS OUT ═══════════════════════════════════════════════
+        //
+        // At three cascades the coarsest page covers 4x4x4 chunks -- 128 m --
+        // so `Big.scene`'s distant mountains were still being meshed at a
+        // resolution nothing on screen could resolve. The result was total
+        // exhaustion of BOTH pools at once: `allocFail 2102` and
+        // `Arena: 2048/2048 slots used`. The budgets were not too small; there
+        // was nothing cheap enough for the far field to fall back TO.
+        //
+        // The schedule below halves the page count per level while each page
+        // covers 8x more world, so coverage grows 4x per level for half the
+        // memory:
+        //
+        //   | cascade | pages | chunks covered | world span of one page | pool  |
+        //   |---------|-------|----------------|------------------------|-------|
+        //   | 1       |  2048 |         16,384 |    64 m                | 64 MiB|
+        //   | 2       |  1024 |         65,536 |   128 m                | 32 MiB|
+        //   | 3       |   512 |        262,144 |   256 m                | 16 MiB|
+        //   | 4       |   256 |      1,048,576 |   512 m                |  8 MiB|
+        //   | 5       |   128 |      4,194,304 |     1 km               |  4 MiB|
+        //   | 6..10   |  <=64 |   the whole world, several times over   | <4 MiB|
+        //
+        // ⚠️ AND IT IS SELF-LIMITING, WHICH IS WHY THE TAIL IS NOT WASTE.
+        // SvoManager::initializeCoarseCascade() clamps a cascade's pool to its
+        // GROUP COUNT, and a deep cascade over a real world has almost no
+        // groups: on the editor's 128x20x128 grid cascade 5 is 4x1x4 = 16
+        // groups and cascades 7..10 are one group each. The whole chain costs
+        // ~117 MiB there against the 96 MiB the three-cascade chain cost -- 21
+        // MiB to make the far field free.
+        //
+        // Index 0 is unused and must stay zero: LOD0 is the fine cascade and
+        // belongs to the density arena, not here.
         // ======================================================================
-        uint32_t coarsePagesLod1 = 2048;
-        uint32_t coarsePagesLod2 = 1024;
+
+        /// Cascades the chain addresses. ⚠️ MUST EQUAL compute::svo::SVO_MAX_LODS,
+        /// which is asserted in simulationEngine.cpp -- this header is
+        /// engine_core and may not include the SVO's.
+        static constexpr uint32_t kCascades = 11;
+
+        uint32_t coarsePages[kCascades] = {
+            0,     // LOD0 -- the fine cascade. Not one of these.
+            2048,  // LOD1   2x2x2 chunks,   64 m a page
+            1024,  // LOD2   4x4x4,         128 m
+            512,   // LOD3   8x8x8,         256 m
+            256,   // LOD4   16^3,          512 m
+            128,   // LOD5   32^3,            1 km
+            64,    // LOD6   64^3,            2 km
+            32,    // LOD7   128^3,           4 km
+            16,    // LOD8   256^3,           8 km
+            8,     // LOD9   512^3,          16 km
+            8,     // LOD10  1024^3,         32 km -- one page is most worlds
+        };
 
         bool operator==(const VoxelMemoryBudget& other) const {
+            for (uint32_t lod = 0; lod < kCascades; ++lod) {
+                if (coarsePages[lod] != other.coarsePages[lod]) return false;
+            }
             return meshPoolMB   == other.meshPoolMB
                 && cubesPoolMB  == other.cubesPoolMB
                 && smoothPoolMB == other.smoothPoolMB
                 && densityArenaSlots == other.densityArenaSlots
                 && maxInFlightBakes == other.maxInFlightBakes
-                && densityPagingEnabled == other.densityPagingEnabled
-                && coarsePagesLod1 == other.coarsePagesLod1
-                && coarsePagesLod2 == other.coarsePagesLod2;
+                && densityPagingEnabled == other.densityPagingEnabled;
         }
         bool operator!=(const VoxelMemoryBudget& other) const { return !(*this == other); }
+
+        /// True when any cascade is asked for. The gate SimulationEngine uses,
+        /// spelled once rather than as a chain of `|| coarsePagesLodN > 0`
+        /// that a new cascade would have to be added to.
+        bool anyCoarseCascade() const {
+            for (uint32_t lod = 1; lod < kCascades; ++lod) {
+                if (coarsePages[lod] > 0) return true;
+            }
+            return false;
+        }
     };
 
     /// The floor is a real chunk, not a token: below about 8 MiB the mesh pool

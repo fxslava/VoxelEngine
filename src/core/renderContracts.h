@@ -197,9 +197,6 @@ namespace renderer {
         // Zero-initialised everywhere else, which the shader reads as "no bands
         // published", not as an error.
         DirectX::XMFLOAT3 cameraPos{ 0.0f, 0.0f, 0.0f };
-        float lodMaxWorld0 = 0.0f;
-        float lodMaxWorld1 = 0.0f;
-        float lodMaxWorld2 = 0.0f;
 
         // ══ WHICH CASCADES ARE ADDRESSED BY GROUP RATHER THAN BY CHUNK ══════
         //
@@ -209,24 +206,51 @@ namespace renderer {
         // pre-migration layout and is what every pass but PageIdFeedbackPass
         // leaves here.
         //
-        // Takes the FIRST of the two reserved pad words rather than appending,
-        // so nothing above it moves and the two static_asserts below still
-        // stand. A uint in a float row is legal: HLSL packs by 4-byte slot and
-        // the shader declares its half as a uint.
+        // Shares cameraPos's 16-byte row, which is what keeps the band table
+        // below starting on a row boundary. A uint in a float row is legal:
+        // HLSL packs by 4-byte slot and the shader declares its half as a uint.
         uint32_t coarseCascadeMask = 0u;
-        float voxelWorldPad = 0.0f;
+
+        // ══ THE BAND TABLE, AND WHY IT IS float4 ROWS RATHER THAN float[11] ══
+        //
+        // Outer edge of each cascade, in WORLD units, cascade 0 first. With
+        // eleven cascades the three named scalars this replaced would have had
+        // to become eleven, and the packing is what makes the array form
+        // cheaper than that rather than more expensive: HLSL gives every
+        // element of a `float arr[11]` cbuffer array its own 16-byte row --
+        // 176 bytes for 44 bytes of data -- whereas three float4s are 48 bytes
+        // and index as `rows[l >> 2][l & 3]`.
+        //
+        // Twelve slots for eleven cascades. The twelfth is padding and is never
+        // read; sizing the array to ceil(SVO_MAX_LODS / 4) is what keeps a
+        // twelfth cascade from silently reading off the end.
+        //
+        // ⚠️ A ZERO ENTRY MEANS "NEVER PUBLISHED", NOT "A BAND OF ZERO WIDTH".
+        // The shader treats a zero cascade-0 edge as "everything is LOD0",
+        // which over-reports detail -- the direction that costs a bake and
+        // never hides one. Every consumer of this leans the same way.
+        float lodMaxWorld[12] = {};
     };
 
     // The whole struct is memcpy'd into the b4 CBV, so C++'s idea of where a
     // field sits has to be HLSL's. HLSL packs a float3 followed by a float into
-    // one 16-byte row, which is what puts cameraPos at 32 and lodMaxWorld1 at
-    // 48 -- a field inserted above them rather than appended moves one side and
-    // not the other, and the symptom is a feedback pass that reads a band edge
-    // as a camera coordinate.
+    // one 16-byte row, which is what puts cameraPos at 32 and coarseCascadeMask
+    // at 44 -- a field inserted above them rather than appended moves one side
+    // and not the other, and the symptom is a feedback pass that reads a band
+    // edge as a camera coordinate.
+    //
+    // The band table has to start on a 16-byte boundary because HLSL aligns a
+    // float4 array to one. That is the whole reason coarseCascadeMask sits in
+    // cameraPos's row rather than after it.
     static_assert(offsetof(VoxelWorldData, cameraPos) == 32,
                   "VoxelWorldData::cameraPos has drifted from cbuffer VoxelWorldData in common.hlsli");
-    static_assert(offsetof(VoxelWorldData, lodMaxWorld1) == 48,
-                  "VoxelWorldData::lodMaxWorld1 has drifted from cbuffer VoxelWorldData in common.hlsli");
+    static_assert(offsetof(VoxelWorldData, coarseCascadeMask) == 44,
+                  "coarseCascadeMask must share cameraPos's row -- see cbuffer VoxelWorldData");
+    static_assert(offsetof(VoxelWorldData, lodMaxWorld) == 48,
+                  "the band table must start on a 16-byte row, where HLSL aligns a float4 array");
+    static_assert(sizeof(VoxelWorldData::lodMaxWorld) / sizeof(float) % 4 == 0,
+                  "the band table is float4 ROWS -- a length that is not a multiple of four "
+                  "reads past the last row in the shader");
 
     // ==========================================
     // Register: b3 (shares the LightingData slot)

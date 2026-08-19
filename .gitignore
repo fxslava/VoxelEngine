@@ -89,6 +89,12 @@ engineConfig.json
 docs/voxelEncoder/waveca_iter_*.png
 docs/voxelEncoder/photo_*.jpg
 
+# Repomix's packed-repository dump: every source file in the tree concatenated
+# into one XML for feeding to a model. 6.4 MB, regenerated on demand, and a
+# duplicate of the very history it would be committed into -- so every clone
+# would carry a second copy of the codebase per revision of it.
+repomix-output.xml
+
 
 .claude/
 desktop.ini

@@ -1,0 +1,453 @@
+{
+  "entities": [
+    {
+      "name": "Smooth Union",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "1eba1fc130b5d152",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelOperator": {
+        "blendRadius": 7.880000114440918,
+        "op": 3,
+        "operandA": "7f74e24941e48103",
+        "operandB": "167dadaf6051dee6"
+      }
+    },
+    {
+      "name": "Smooth Union",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          10.995798110961914
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "167dadaf6051dee6",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelOperator": {
+        "blendRadius": 2.0,
+        "op": 3,
+        "operandA": "d07fc9b7f4c2c617",
+        "operandB": "fa7be855c677119b"
+      }
+    },
+    {
+      "name": "Smooth Union",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "e7b3f0ace8d0eb24",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelOperator": {
+        "blendRadius": 7.960000038146973,
+        "op": 3,
+        "operandA": "7bcc84a1f9c25eff",
+        "operandB": "1eba1fc130b5d152"
+      }
+    },
+    {
+      "name": "Smooth Union",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "7f74e24941e48103",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelOperator": {
+        "blendRadius": 2.0,
+        "op": 3,
+        "operandA": "05afc04d0d9b9268",
+        "operandB": "be2437400319a950"
+      }
+    },
+    {
+      "name": "Rock Copy Copy Copy Copy",
+      "transform": {
+        "position": [
+          12.51043701171875,
+          -0.000244140625,
+          -314.4841613769531
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "be2437400319a950",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 1
+      },
+      "voxelRock": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "layerOrder": 0,
+        "noiseFrequency": 0.01899999938905239,
+        "octaves": 5,
+        "radius": 100.0,
+        "ridgeAmplitude": 0.07000000029802322,
+        "seed": 4265390144,
+        "warpStrength": 0.4699999988079071
+      }
+    },
+    {
+      "name": "Rock Copy Copy Copy",
+      "transform": {
+        "position": [
+          12.51043701171875,
+          -0.000244140625,
+          -147.8193817138672
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "d07fc9b7f4c2c617",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 1
+      },
+      "voxelRock": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "layerOrder": 0,
+        "noiseFrequency": 0.01899999938905239,
+        "octaves": 5,
+        "radius": 100.0,
+        "ridgeAmplitude": 0.07000000029802322,
+        "seed": 4265390144,
+        "warpStrength": 0.4699999988079071
+      }
+    },
+    {
+      "name": "Rock Copy Copy",
+      "transform": {
+        "position": [
+          180.74252319335938,
+          -0.000244140625,
+          -143.97000122070313
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "05afc04d0d9b9268",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 1
+      },
+      "voxelRock": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "layerOrder": 0,
+        "noiseFrequency": 0.01899999938905239,
+        "octaves": 5,
+        "radius": 100.0,
+        "ridgeAmplitude": 0.07000000029802322,
+        "seed": 4265390144,
+        "warpStrength": 0.4699999988079071
+      }
+    },
+    {
+      "name": "Rock Copy",
+      "transform": {
+        "position": [
+          174.408203125,
+          0.0,
+          14.845062255859375
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "fa7be855c677119b",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 1
+      },
+      "voxelRock": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "layerOrder": 0,
+        "noiseFrequency": 0.01899999938905239,
+        "octaves": 5,
+        "radius": 100.0,
+        "ridgeAmplitude": 0.07000000029802322,
+        "seed": 4265390144,
+        "warpStrength": 0.4699999988079071
+      }
+    },
+    {
+      "name": "Smooth Subtract",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "7bcc84a1f9c25eff",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelOperator": {
+        "blendRadius": 7.860000133514404,
+        "op": 4,
+        "operandA": "f862bb91fe3cb040",
+        "operandB": "68ccb0028688256e"
+      }
+    },
+    {
+      "name": "Rock",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          9.506753921508789
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "f862bb91fe3cb040",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 1
+      },
+      "voxelRock": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "layerOrder": 0,
+        "noiseFrequency": 0.01899999938905239,
+        "octaves": 5,
+        "radius": 100.0,
+        "ridgeAmplitude": 0.07000000029802322,
+        "seed": 4265390144,
+        "warpStrength": 0.4699999988079071
+      }
+    },
+    {
+      "name": "Layer: Smooth Union",
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "e7b3f0ace8d0eb24",
+        "layerOrder": 0
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "aa3069922055c826",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      }
+    },
+    {
+      "name": "Sphere",
+      "transform": {
+        "position": [
+          111.08135223388672,
+          9.0,
+          0.0
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "68ccb0028688256e",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      },
+      "voxelPrimitive": {
+        "kind": 0
+      },
+      "voxelSphere": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "centreOffset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "layerOrder": 0,
+        "radius": 35.275001525878906
+      }
+    }
+  ],
+  "format": "dx12engine.scene",
+  "name": "Big",
+  "version": 1,
+  "voxelWorld": {
+    "gridX": 128,
+    "gridY": 20,
+    "gridZ": 128,
+    "heightmapHeight": 4097,
+    "heightmapUri": "",
+    "heightmapWidth": 4097,
+    "lod0MaxDistance": 256.0,
+    "lod1MaxDistance": 512.0,
+    "meshCacheBudgetMB": 1024,
+    "renderMode": 1,
+    "streamingEnabled": true,
+    "streamingEvictMargin": 128.0,
+    "streamingRadius": 512.0,
+    "terrainHeight": 300.0,
+    "worldMax": [
+      1000.0,
+      250.0,
+      1000.0
+    ],
+    "worldMin": [
+      -1000.0,
+      -50.0,
+      -1000.0
+    ]
+  }
+}

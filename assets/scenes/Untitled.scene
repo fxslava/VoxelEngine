@@ -4,14 +4,14 @@
       "name": "Sphere",
       "transform": {
         "position": [
-          113.00010681152344,
-          16.040122985839844,
-          -8.228723526000977
+          111.08135223388672,
+          9.0,
+          0.0
         ],
         "rotation": [
+          -0.0,
           0.0,
-          0.0,
-          0.0
+          -0.0
         ],
         "scale": [
           1.0,
@@ -40,11 +40,11 @@
       }
     },
     {
-      "name": "Layer: Sphere",
+      "name": "Layer: Smooth Subtract",
       "proceduralLayer": {
-        "blendMode": 4,
-        "blendRadius": 1.9199999570846558,
-        "content": "68ccb0028688256e",
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "7bcc84a1f9c25eff",
         "layerOrder": 0
       },
       "transform": {
@@ -64,7 +64,7 @@
           1.0
         ]
       },
-      "uuid": "890211e8f72bfd5d",
+      "uuid": "7bf5bcbc570dbae7",
       "voxelNode": {
         "enabled": true,
         "expanded": true
@@ -79,9 +79,9 @@
           0.0
         ],
         "rotation": [
+          -0.0,
           0.0,
-          0.0,
-          0.0
+          -0.0
         ],
         "scale": [
           1.0,
@@ -110,13 +110,7 @@
       }
     },
     {
-      "name": "Layer: Rock",
-      "proceduralLayer": {
-        "blendMode": 0,
-        "blendRadius": 0.0,
-        "content": "f862bb91fe3cb040",
-        "layerOrder": 0
-      },
+      "name": "Smooth Subtract",
       "transform": {
         "position": [
           0.0,
@@ -134,10 +128,16 @@
           1.0
         ]
       },
-      "uuid": "4289320c280bb256",
+      "uuid": "7bcc84a1f9c25eff",
       "voxelNode": {
         "enabled": true,
         "expanded": true
+      },
+      "voxelOperator": {
+        "blendRadius": 2.0,
+        "op": 4,
+        "operandA": "f862bb91fe3cb040",
+        "operandB": "68ccb0028688256e"
       }
     }
   ],

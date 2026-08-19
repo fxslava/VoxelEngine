@@ -54,6 +54,7 @@
 #include "compute/svo/svoManager.h"   // SVO_PAGE_VOXELS
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace compute::svo {
@@ -73,6 +74,12 @@ namespace compute::svo {
         uint64_t evictions = 0;
         uint64_t misses = 0;        ///< the layer does not hold this chunk at all
         uint64_t refusals = 0;      ///< every slot pinned; the caller retries
+
+        /// Acquires that had to go below L2 -- i.e. the sector had been dropped
+        /// (or never read) and the layer's `.voxel` produced it. Non-zero is the
+        /// bounded L2 working; a figure climbing every frame in a stationary view
+        /// is the L2 budget being smaller than the visible set.
+        uint64_t sectorFaults = 0;
     };
 
     /**
@@ -106,6 +113,27 @@ namespace compute::svo {
          * has to.
          */
         CUdeviceptr acquire(uint32_t macroIdx, CUstream stream);
+
+        /**
+         * @brief What to call when the layer's store does not hold a sector this
+         *        cache has been asked for.
+         *
+         * THE TIER BELOW L2, AS ONE FUNCTION. Returning true means "it is in the
+         * store now"; the acquire then proceeds exactly as if it always had been.
+         *
+         * WARNING: THIS IS NOT AN OPTIONAL OPTIMISATION ONCE L2 IS BOUNDED. A
+         * file-backed layer files its sectors Warm, so the pool may drop one at
+         * any time -- and without this hook the very next acquire for that region
+         * reports the layer as not covering it, and the chunk composites to air.
+         * `VoxelLayer` installs it; a layer with no file installs nothing, which
+         * is correct because there is nothing below it.
+         *
+         * Set to null (the default) restores the pre-persistence behaviour
+         * exactly: a miss is a miss.
+         */
+        void setSectorFaultHandler(std::function<bool(uint32_t lod, uint32_t sectorIndex)> fn) {
+            m_onSectorMiss = std::move(fn);
+        }
 
         /// Refcounted, exactly as the global arena's. A pinned page is never the
         /// eviction victim, which is what lets a caller acquire several layers'
@@ -141,6 +169,9 @@ namespace compute::svo {
 
         VoxelLayerCacheConfig m_config;
         VoxelLayerCacheStats  m_stats;
+
+        /// See setSectorFaultHandler().
+        std::function<bool(uint32_t, uint32_t)> m_onSectorMiss;
 
         DensityArena m_arena;
         SectorDecoder m_decoder;

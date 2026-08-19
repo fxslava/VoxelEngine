@@ -290,6 +290,7 @@ namespace editor {
         if (showGeometryCache)    drawGeometryCache();
         if (showCacheTreemap)     drawCacheTreemapWindow();
         if (showDensityCache)     drawDensityCache();
+        if (showBitstreamCache)   drawBitstreamCache();
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         // Last, and that is load-bearing twice over. The Viewport's focus flag
@@ -483,6 +484,12 @@ namespace editor {
             // which is why neither is docked inside a panel that is always up.
             ImGui::MenuItem("Geometry Cache Treemap", nullptr, &showCacheTreemap);
             ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);
+
+            // ...and the tier BELOW both of those. The two above are L1 --
+            // uncompressed density and baked geometry, both now filled by what is
+            // on screen. This is L2: compressed sectors, filled by the radius,
+            // and the only place the radius's work is visible at all.
+            ImGui::MenuItem("Bitstream Cache (L2)", nullptr, &showBitstreamCache);
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();
@@ -2120,6 +2127,294 @@ namespace editor {
     //      arena's holes cluster; holes scattered evenly through the grid mean
     //      slots are being returned from all over, which is churn.
     // ==========================================================================
+    // ==========================================================================
+    // THE L2 BITSTREAM CACHE
+    //
+    // ══ WHY THIS IS A THIRD WINDOW AND NOT A TAB OF EITHER OTHER ONE ═════════
+    //
+    // The Geometry Cache treemap and the Density Cache grid are both about L1 --
+    // baked triangles and uncompressed density -- and as of shift 23 both are
+    // filled by the SCREEN. Neither can say anything about the radius, because
+    // the radius no longer puts anything in either of them.
+    //
+    // This is the tier it does fill: compressed 4x4x4 sectors, read out of a
+    // layer's `.voxel` into a pool that layer owns. And the question it exists
+    // for cannot be answered by a number:
+    //
+    //     "the pool holds 340 sectors" is true of a radius that works and true
+    //     of one that loads everything the camera has ever flown past.
+    //
+    // What separates them is WHERE those sectors are, so the default colouring is
+    // distance from the viewer and the streamer's current load radius is drawn on
+    // the legend as the scale. A ball is correct. A scatter with cold sectors far
+    // outside the radius means residency is not being reclaimed -- which for a
+    // layer that has never been saved is not a bug but the design (its sectors
+    // are the only copy and may not be dropped), and the "in memory only" badge
+    // is what says so.
+    //
+    // ══ A TREEMAP, FOR THE SAME REASON THE GEOMETRY ONE IS ══════════════════
+    //
+    // Entries here are variable-size by an order of magnitude: §0.12.5 measured
+    // ~1,970 B a chunk, so a dense 64-chunk sector lands near 126 KiB and an air
+    // sector near 7 KiB. Area therefore has to mean bytes. (The density arena's
+    // slots are uniform 32,768 B at every cascade, which is exactly why THAT
+    // window is a grid and this one is not.)
+    // ==========================================================================
+    void EditorUI::drawBitstreamCache() {
+        ImGui::SetNextWindowSize(ImVec2(660.0f, 560.0f), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Bitstream Cache (L2)", &showBitstreamCache)) {
+            ImGui::End();
+            return;
+        }
+
+        if (!context || !context->queryBitstreamCache) {
+            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "No voxel world.");
+            ImGui::TextWrapped("CUDA is not running, so there are no layers and no L2.");
+            ImGui::End();
+            return;
+        }
+
+        BitstreamCacheView& bv = bitstreamCache;
+        if (!bv.frozen) context->queryBitstreamCache(bv.snapshot);
+
+        const core::BitstreamCacheView& snap = bv.snapshot;
+
+        if (!snap.available) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "No voxelized layers.");
+            ImGui::TextWrapped(
+                "L2 holds COMPRESSED sectors for voxelized layers, and this world has none. "
+                "That is the normal state for a purely procedural scene: live CSG has no "
+                "compressed form worth keeping -- shift 21 measured banking it and got 7 "
+                "decodes out of 7,669 -- so its fault-in is a kernel rather than a decode, and "
+                "the radius streamer has nothing to fault in here.\n\n"
+                "Voxelize a layer (right-click it in the Outliner) and this fills up.");
+            ImGui::End();
+            return;
+        }
+
+        // --- Per layer --------------------------------------------------------
+        //
+        // A row each rather than a total, because each layer owns its own pool
+        // and its own budget: a total would answer "how much RAM" and hide "which
+        // layer", which is the only actionable half.
+        for (const core::BitstreamCacheLayer& L : snap.layers) {
+            char stored[32], budget[32], onDisk[32];
+            formatBytes(L.storedBytes, stored, sizeof(stored));
+            formatBytes(L.budgetBytes, budget, sizeof(budget));
+            formatBytes(L.fileBytes,   onDisk, sizeof(onDisk));
+
+            ImGui::SeparatorText(L.name.empty() ? "(unnamed layer)" : L.name.c_str());
+
+            if (L.fileBacked) {
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
+                                   "On disk: %u sector(s), %s", L.fileSectors, onDisk);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "The layer has a .voxel behind it, so its sectors are WARM: the pool\n"
+                        "may drop one and get it back with a read. That is what makes this a\n"
+                        "cache and what makes radius streaming bounded.");
+                }
+            } else {
+                ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                                   "In memory only -- never saved");
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "No .voxel behind this layer, so every sector it holds is the ONLY\n"
+                        "copy of that density and the pool is forbidden to drop one. The\n"
+                        "residency can therefore only grow, and it will grow to the whole\n"
+                        "layer.\n\n"
+                        "Save the scene: the layer is written beside it and its sectors are\n"
+                        "re-filed as droppable in the same step.");
+                }
+            }
+
+            const float used = L.budgetBytes
+                             ? (float)((double)L.storedBytes / (double)L.budgetBytes) : 0.0f;
+            char overlay[64];
+            snprintf(overlay, sizeof(overlay), "%s / %s -- %u sector(s), %u chunk(s)",
+                     stored, budget, L.residentSectors, L.residentChunks);
+            ImGui::ProgressBar(std::min(used, 1.0f), ImVec2(-FLT_MIN, 0.0f), overlay);
+
+            ImGui::TextDisabled("Faults %llu | Evictions %llu | Unpack %llu hit / %llu decode",
+                                (unsigned long long)L.sectorFaults,
+                                (unsigned long long)L.poolEvictions,
+                                (unsigned long long)L.unpackHits,
+                                (unsigned long long)L.unpackDecodes);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Faults are reads off disk into L2; evictions are sectors the budget\n"
+                    "dropped. BOTH climbing steadily while the camera moves is the tier\n"
+                    "working. Evictions climbing with a stationary camera means the budget\n"
+                    "is smaller than one view's worth of sectors.\n\n"
+                    "Unpack is the layer's own decode cache, one tier further in: hits\n"
+                    "vastly outnumbering decodes means the compositor is walking sectors\n"
+                    "in order, which is what a 64-chunk decode is for.");
+            }
+
+            // ⚠️ THE ONE NUMBER HERE THAT IS A FAULT RATHER THAN A COST. A miss
+            // is a sector the file's own directory claims and the read could not
+            // produce: a layer that covers a region and cannot draw it.
+            if (L.sectorMisses > 0) {
+                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f),
+                                   "Sector read failures: %llu -- density this layer claims and "
+                                   "cannot produce.", (unsigned long long)L.sectorMisses);
+            }
+        }
+
+        // --- Controls ---------------------------------------------------------
+        static const char* kColourNames[] = { "Distance", "Layer", "Size" };
+        static_assert(IM_ARRAYSIZE(kColourNames) == static_cast<int>(BitstreamCacheView::Colour::Count),
+                      "colour mode names out of step with the enum");
+
+        ImGui::SeparatorText("Resident sectors");
+        int colourIdx = static_cast<int>(bv.colour);
+        ImGui::SetNextItemWidth(140.0f);
+        if (ImGui::Combo("##l2Colour", &colourIdx, kColourNames, IM_ARRAYSIZE(kColourNames))) {
+            bv.colour = static_cast<BitstreamCacheView::Colour>(colourIdx);
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Freeze", &bv.frozen);
+
+        if (bv.colour == BitstreamCacheView::Colour::Distance) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("| green = at the camera, red = past the %.0f m load radius",
+                                snap.loadRadius);
+        }
+
+        // --- The map ----------------------------------------------------------
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImVec2 avail = ImGui::GetContentRegionAvail();
+        avail.x = std::max(avail.x, 64.0f);
+        avail.y = std::max(avail.y, 120.0f);
+
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
+                            ImGui::GetColorU32(kSurface0));
+        ImGui::InvisibleButton("##l2Canvas", avail);
+        const bool canvasHovered = ImGui::IsItemHovered();
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+
+        if (snap.sectors.empty()) {
+            draw->AddText(ImVec2(origin.x + 8.0f, origin.y + 8.0f),
+                          ImGui::GetColorU32(kTextDim),
+                          "No sectors resident. Fly towards the layer.");
+            draw->AddRect(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
+                          ImGui::GetColorU32(kBorder));
+            ImGui::End();
+            return;
+        }
+
+        // ⚠️ SORTED DESCENDING BY BYTES BEFORE THE LAYOUT, WHICH IS A
+        // REQUIREMENT AND NOT A PREFERENCE: squarifiedTreemap() documents its
+        // weights as having to be non-increasing, and an unsorted run produces
+        // cells that overlap.
+        bv.order.resize(snap.sectors.size());
+        for (uint32_t i = 0; i < bv.order.size(); ++i) bv.order[i] = i;
+        std::sort(bv.order.begin(), bv.order.end(), [&](uint32_t a, uint32_t b) {
+            return snap.sectors[a].bytes > snap.sectors[b].bytes;
+        });
+
+        bv.weights.resize(bv.order.size());
+        for (size_t i = 0; i < bv.order.size(); ++i) {
+            bv.weights[i] = (double)std::max(1u, snap.sectors[bv.order[i]].bytes);
+        }
+
+        const TreemapRect bounds{ origin.x, origin.y, origin.x + avail.x, origin.y + avail.y };
+        squarifiedTreemap(bv.weights, bounds, bv.rects);
+
+        // The distance scale. The load radius when the streamer has published
+        // one, and otherwise the furthest resident sector -- normalising to the
+        // data is a fallback rather than the rule, because a scale that re-fits
+        // itself every frame makes the same colour mean a different distance from
+        // one frame to the next.
+        float scale = snap.loadRadius;
+        if (!(scale > 1.0f)) {
+            for (const core::BitstreamCacheSector& c : snap.sectors) {
+                scale = std::max(scale, c.distance);
+            }
+            scale = std::max(scale, 1.0f);
+        }
+
+        uint32_t hovered = UINT32_MAX;
+
+        for (size_t i = 0; i < bv.order.size(); ++i) {
+            const core::BitstreamCacheSector& c = snap.sectors[bv.order[i]];
+            const TreemapRect& r = bv.rects[i];
+            if (r.width() < 1.0f || r.height() < 1.0f) continue;
+
+            float h = 0.33f, sat = 0.60f, v = 0.80f;
+            switch (bv.colour) {
+                case BitstreamCacheView::Colour::Distance: {
+                    // Green at the viewer through amber to red past the radius,
+                    // saturating rather than wrapping -- hue is circular and a
+                    // ramp allowed to run past red comes back to green, which
+                    // would paint the furthest sector as the nearest one.
+                    const float t = std::min(1.0f, c.distance / scale);
+                    h   = 0.33f * (1.0f - t);
+                    sat = 0.70f;
+                    v   = 0.85f;
+                    break;
+                }
+                case BitstreamCacheView::Colour::Layer: {
+                    h   = std::fmod(0.13f + 0.37f * (float)c.layer, 1.0f);
+                    sat = 0.65f;
+                    v   = 0.85f;
+                    break;
+                }
+                case BitstreamCacheView::Colour::Size: {
+                    // Against a full dense sector: 64 chunks at the ~1,970 B a
+                    // chunk §0.12.5 measured is ~126 KiB.
+                    const float t = std::min(1.0f, (float)c.bytes / (126.0f * 1024.0f));
+                    h   = 0.58f;
+                    sat = 0.25f + 0.55f * t;
+                    v   = 0.45f + 0.45f * t;
+                    break;
+                }
+                case BitstreamCacheView::Colour::Count:
+                    break;
+            }
+
+            const ImVec2 p0(r.x0, r.y0);
+            const ImVec2 p1(std::max(r.x0, r.x1 - 1.0f), std::max(r.y0, r.y1 - 1.0f));
+            draw->AddRectFilled(p0, p1, hsvColour(h, sat, v, 1.0f));
+
+            if (canvasHovered && r.contains(mouse.x, mouse.y)) hovered = (uint32_t)i;
+        }
+
+        draw->AddRect(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
+                      ImGui::GetColorU32(kBorder));
+
+        if (hovered != UINT32_MAX) {
+            const core::BitstreamCacheSector& c = snap.sectors[bv.order[hovered]];
+            const TreemapRect& r = bv.rects[hovered];
+            draw->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1 - 1.0f, r.y1 - 1.0f),
+                          ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
+
+            char bytes[32];
+            formatBytes(c.bytes, bytes, sizeof(bytes));
+
+            ImGui::BeginTooltip();
+            ImGui::Text("Sector %u of LOD%u", c.sectorIndex, c.lod);
+            if (c.layer < snap.layers.size()) {
+                ImGui::TextDisabled("%s", snap.layers[c.layer].name.c_str());
+            }
+            ImGui::Separator();
+            ImGui::Text("Chunks (%u, %u, %u) .. (%u, %u, %u)",
+                        c.ox, c.oy, c.oz, c.ox + 3, c.oy + 3, c.oz + 3);
+            ImGui::Text("%u of 64 slot(s) stored", c.chunks);
+            ImGui::Text("%s -- %.0f B per chunk", bytes,
+                        c.chunks ? (double)c.bytes / (double)c.chunks : 0.0);
+            ImGui::Separator();
+            ImGui::Text("%.0f m from the camera", c.distance);
+            if (snap.loadRadius > 1.0f && c.distance > snap.loadRadius) {
+                ImGui::TextDisabled("Past the load radius -- held until the budget wants it.");
+            }
+            ImGui::EndTooltip();
+        }
+
+        ImGui::End();
+    }
+
     void EditorUI::drawDensityCache() {
         ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Density Cache", &showDensityCache)) {

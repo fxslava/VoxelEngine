@@ -71,12 +71,50 @@ namespace core {
         /// Cached Marching Cubes vertices, in MiB. 60 bytes per vertex and
         /// ~10,000 vertices for a chunk across all three LODs, so roughly 1.7
         /// fully-detailed chunks per MB.
-        uint32_t meshPoolMB = 512;
+        ///
+        /// ══ 384 RATHER THAN 512, AND THE NUMBER IS MEASURED RATHER THAN CHOSEN ══
+        ///
+        /// This pool holds geometry for chunks that HAVE DENSITY, and as of shift
+        /// 23 a chunk only has density because a pixel asked for it (see
+        /// `densityArenaSlots` below and voxelStreamer.h). So the population it
+        /// has to cover stopped being "everything inside the load radius" and
+        /// became "everything on screen, plus a margin for the camera moving",
+        /// which is a smaller number.
+        ///
+        /// ⚠️ BUT NOT AS MUCH SMALLER AS THE ARENA'S, AND 256 WAS MEASURED TOO
+        /// SMALL. A/B on `Untitled.scene`, 900 frames, one build, three runs:
+        ///
+        ///   | meshPoolMB | cached chunks | draw cmds L0/L1/L2 | allocFail |
+        ///   |---|---|---|---|
+        ///   | 512 (before) | 749 | 211 / 115 / 0 | 0 |
+        ///   | 256          | 577 | 118 / 112 / 7 | **194** |
+        ///   | 384          | 749 | 290 /  96 / 0 | 0 |
+        ///
+        /// The 256 row is what running out looks like: 194 refused block
+        /// allocations, a third of the cached geometry gone, and seven chunks
+        /// falling back to a LOD2 draw because their LOD0 mesh could not be
+        /// stored. Frame time is 20.00 ms in all three -- the cost is picture,
+        /// not milliseconds, which is exactly the kind of regression a frame
+        /// counter does not show.
+        ///
+        /// At the 592 KiB per surface chunk measured by `MeshCacheSizing*` (all
+        /// three LODs, 60 B a vertex), 384 MiB is ~660 chunks. The scene wants
+        /// 749 and fits because not every cached chunk carries all three LODs.
+        ///
+        /// ⚠️ IF GEOMETRY VISIBLY POPS IN AND OUT WHILE THE CAMERA PANS, THIS IS
+        /// THE NUMBER -- not the density arena, and `allocFail` in the editor's
+        /// bake heartbeat is how to tell. The two run out with different
+        /// symptoms: an exhausted mesh pool drops the geometry of chunks whose
+        /// density is still resident, so the world coarsens where it was
+        /// detailed a moment ago; an exhausted arena defers the fault-in, so the
+        /// world arrives late instead of leaving.
+        uint32_t meshPoolMB = 384;
 
         /// Cached Cubes instances, in MiB. 8 bytes each -- seven and a half
         /// times cheaper -- which is why the default is a fraction of the above
-        /// and still covers far more chunks.
-        uint32_t cubesPoolMB = 64;
+        /// and still covers far more chunks. Halved alongside it for the same
+        /// reason, and still covering several thousand chunks.
+        uint32_t cubesPoolMB = 32;
 
         /// The per-frame smooth mesh pool, in MiB. Vertices and indices
         /// together: mc.cu emits one 4-byte index per 60-byte vertex, so a
@@ -129,7 +167,61 @@ namespace core {
         // for a camera that can see a long way. Raise it further if
         // `workingSetRefusals` climbs during ordinary navigation; that counter
         // exists precisely so this number can be set from evidence.
-        uint32_t densityArenaSlots = 8192;
+        //
+        // ══ ⚠️ 2048 AS OF SHIFT 23, AND THE REASON IS NOT THAT 8192 WAS WRONG ══
+        //
+        // 8192 was sized for the population the RADIUS STREAMER asked for: every
+        // chunk inside a 512 m sphere, tens of thousands of them, of which the
+        // arena held whatever fraction it could. That population is gone. The
+        // radius now faults COMPRESSED sectors into L2 (voxelStreamer.h) and the
+        // only things that put uncompressed density in this arena are:
+        //
+        //     the screen              PageIdFeedback, capped at 4,096 unique
+        //                             (chunk, cascade) requests a frame by
+        //                             pageIdFeedback.h -- and only the LOD0 ones
+        //                             take a slot here
+        //     the bootstrap shell     ~110 chunks around the camera
+        //     an edit                 one pass's worth
+        //     a bake's halo           11 slots per chunk it is meshing, pinned
+        //
+        // 2048 slots is 64 MiB of LOD0 and ~75 MiB with the mips. Against a
+        // frame's real LOD0 request count -- a few hundred at the editor's bands
+        // -- that is several times the visible set, which is the margin the
+        // camera needs and not a working set.
+        //
+        // ⚠️ MEASURED, NOT REASONED. A/B on `Untitled.scene`, 900 frames, one
+        // build:
+        //
+        //   | | 8192 slots | 2048 slots |
+        //   |---|---|---|
+        //   | frame | 20.00 ms | 20.00 ms |
+        //   | bake backlog | dirty 0, drained | dirty 0, drained |
+        //   | bakes L0/L1/L2 | 3277 / 506 / 81 | **identical** |
+        //   | arena | 4016 of 8192 used | 2048 of 2048 used |
+        //   | acquire refusals | 0 | **2**, over 900 frames |
+        //   | victim walk | 0.0 slots (never searched) | 19.3 slots avg |
+        //
+        // The bake counts being IDENTICAL is the reading that matters: shrinking
+        // the arena by 4x changed nothing about what the world meshes, because
+        // what the world meshes is no longer a function of the arena's size. Two
+        // refusals in 900 frames is the whole cost.
+        //
+        // The victim walk is the honest other side: it was never exercised at
+        // 8192 on this scene (§0.12.10 said as much) and now runs ~20 nodes per
+        // search. That is 20 nodes of an intrusive list, not 20 slots of a scan,
+        // and it is what a cache that is actually full looks like.
+        //
+        // ⚠️ THE BAKE IS WHAT THIS COLLIDES WITH FIRST, NOT THE CAMERA. N jobs of
+        // k chunks pin up to 11*N*k slots, so `maxInFlightBakes` * 32 * 11 must
+        // stay under this or acquires are refused and jobs deferred --
+        // VoxelBakePipeline::initialize() warns with both numbers. At the default
+        // 16 that is 5,632 against 2,048, so the pipeline WILL defer under a
+        // heavy backlog; deferral is graceful (nothing is lost, the pair stays
+        // owed) and is the trade this shift is making. Watch `deferredThisTick`
+        // and `workingSetRefusals` together: the first rising while the second
+        // does not is the bake queueing, which is fine, and both rising is an
+        // arena genuinely too small for what is on screen.
+        uint32_t densityArenaSlots = 2048;
 
         // ======================================================================
         // BAKE THROUGHPUT -- HOW MANY MESHING JOBS MAY BE OUTSTANDING AT ONCE

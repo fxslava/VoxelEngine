@@ -1,6 +1,7 @@
 #include "compute/svo/voxelStreamer.h"
 
 #include "compute/svo/densityPager.h"
+#include "compute/svo/voxelLayer.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "core/logger.h"
 
@@ -105,6 +106,9 @@ void VoxelStreamer::reset() {
     m_resident.clear();
     m_desired.clear();
     m_loadQueue.clear();
+    m_bootstrapQueue.clear();
+    m_bootstrapResident.clear();
+    m_visibleQueue.clear();
     m_evictQueue.clear();
     m_retired.clear();
     m_stats = {};
@@ -231,6 +235,12 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         m_lastCamCy = camCy;
         m_lastCamCz = camCz;
         rebuildDesiredSet(camCx, camCy, camCz);
+
+        // The shell is rebuilt on the SAME crossing and not on the ramp, because
+        // it does not ramp: it is a fixed few chunks around the camera and its
+        // whole job is to exist from the first tick. See the header on why the
+        // engine has no picture at all without it.
+        if (crossedBoundary) rebuildBootstrapSet(camCx, camCy, camCz);
     }
 
     // POINT 2: one budget, split between the two directions. Eviction is served
@@ -247,7 +257,45 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     budget -= std::min(budget, evicted);
 
     m_stats.deferredThisTick = 0;
-    const uint32_t loaded = m_pager ? loadChunksPaged(budget) : loadChunks(budget);
+    m_stats.sectorsRequested = 0;
+    m_stats.sectorsFaulted = 0;
+    m_stats.sectorsAlreadyResident = 0;
+
+    uint32_t loaded = 0;
+    if (!m_pager) {
+        loaded = loadChunks(budget);
+    } else if (m_config.target == StreamTarget::DensityL1) {
+        loaded = loadChunksPaged(m_loadQueue, budget);
+    } else {
+        // ══ THREE SOURCES, ONE STREAM, ONE PIN SCOPE EACH ═══════════════════
+        //
+        // ⚠️ THE SHELL IS SERVED FIRST AND OUT OF ITS OWN SHARE OF THE BUDGET.
+        // It is a hundred chunks against queues of tens of thousands, and it is
+        // the only thing standing between the engine and a black screen (see the
+        // header) -- so it must not be starvable by either of the others. A
+        // quarter refills the whole shell in a handful of ticks and never
+        // becomes the dominant cost of a tick.
+        const uint32_t shellBudget = std::max(1u, budget / 4);
+        const uint32_t shellLoaded = loadChunksPaged(m_bootstrapQueue, shellBudget);
+
+        // ...and the rest goes to what the SCREEN asked for, which is the
+        // primary L1 driver. The shell's unspent share rolls in, exactly as the
+        // evict budget rolls into loading above.
+        const uint32_t shellSpent = std::min(shellBudget, shellLoaded);
+        rebuildVisibleQueue();
+        const uint32_t visibleLoaded = loadChunksPaged(m_visibleQueue, budget - shellSpent);
+
+        m_stats.visibleLoaded = visibleLoaded;
+        loaded = shellLoaded + visibleLoaded;
+
+        // ⚠️ AND L2 GETS ITS OWN BUDGET RATHER THAN THE LEFTOVERS. It bounds
+        // DISK READS, not arena slots or launches, so a tick that spent all of
+        // maxChunkOpsPerTick on residency must not thereby stop the radius
+        // prefetching -- the two do not compete for anything.
+        streamSectorsL2(m_config.maxSectorReadsPerTick);
+    }
+
+    m_stats.bootstrapChunks = static_cast<uint32_t>(m_bootstrapResident.size());
 
     m_stats.residentChunks  = static_cast<uint32_t>(m_resident.size());
     m_stats.desiredChunks   = static_cast<uint32_t>(m_desired.size());
@@ -276,6 +324,21 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
 size_t VoxelStreamer::desiredChunkCap() const {
     if (m_config.maxDesiredChunks > 0) return m_config.maxDesiredChunks;
     if (!m_pager) return SIZE_MAX;   // no arena, no ceiling -- the historical behaviour
+
+    // ⚠️ UNDER L2 TARGETING THE ARENA IS NOT THE CEILING, AND USING IT WOULD BE
+    // THE OLD REASONING APPLIED TO THE WRONG TIER. The treadmill the cap exists
+    // to prevent is about L1 slots, which this no longer asks for; what the
+    // radius now costs is sector reads into a budgeted pool that is allowed to
+    // forget, and 64 chunks share each one. So the cap here is about the QUEUE
+    // -- how much work may be outstanding -- rather than about residency.
+    //
+    // 64 sectors' worth. Past that the sphere is being enumerated faster than
+    // any camera moves through it and the surplus would be re-derived on the
+    // next boundary crossing anyway.
+    if (m_config.target == StreamTarget::BitstreamL2) {
+        return size_t(kPagesPerSector) * 64;
+    }
+
     const size_t slots = m_pager->arena().config().slotCount;
     return std::max<size_t>(1, slots * 3 / 4);
 }
@@ -345,6 +408,30 @@ void VoxelStreamer::rebuildDesiredSet(int32_t camCx, int32_t camCy, int32_t camC
     // placement reaches into would spend the pool on guaranteed air -- which is
     // what the page table's EMPTY state already represents for free.
     std::vector<ChunkRef> wanted = m_modifiers->chunksCoveredByPlacements(candidates);
+
+    // ══ AND THE LAYERS, WHICH THE PLACEMENT FILTER CANNOT SEE ═══════════════
+    //
+    // `chunksCoveredByPlacements()` answers from the CSG registry, and a
+    // voxelized layer is precisely the thing that is NOT in it -- its primitives
+    // were destroyed when it was baked (§0.13.6). So a layer-only region would be
+    // filtered out of the desired set entirely and its sectors would never be
+    // asked for, which is the same class of bug as §0.14's disappearing layer,
+    // reached from the streamer instead of from the compositor.
+    //
+    // A second pass rather than a merged filter: the two coverage sources are
+    // genuinely different questions and `chunksCoveredByPlacements()` belongs to
+    // a system that has no business knowing layers exist.
+    if (m_layers && !m_layers->empty()) {
+        std::unordered_set<uint32_t> already;
+        already.reserve(wanted.size() * 2);
+        for (const ChunkRef& ref : wanted) already.insert(ref.macroIdx);
+
+        for (const ChunkRef& ref : candidates) {
+            if (already.count(ref.macroIdx)) continue;
+            if (!m_layers->anyCovers(ref.cx, ref.cy, ref.cz)) continue;
+            wanted.push_back(ref);
+        }
+    }
 
     // Nearest first. The budget means only part of the queue is served this
     // tick, so the order decides what the user sees appear first, and it should
@@ -580,10 +667,10 @@ uint32_t VoxelStreamer::loadChunks(uint32_t budget) {
 // same class of bug as shift 14's, and it is invisible: the geometry lands in a
 // real page, for a real chunk, that nothing ever authored.
 // ===========================================================================
-uint32_t VoxelStreamer::loadChunksPaged(uint32_t budget) {
-    if (budget == 0 || m_loadQueue.empty()) return 0;
+uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t budget) {
+    if (budget == 0 || queue.empty()) return 0;
 
-    const uint32_t take = std::min<uint32_t>(budget, static_cast<uint32_t>(m_loadQueue.size()));
+    const uint32_t take = std::min<uint32_t>(budget, static_cast<uint32_t>(queue.size()));
 
     m_tickChunks.clear();
     m_tickParams.clear();
@@ -607,7 +694,7 @@ uint32_t VoxelStreamer::loadChunksPaged(uint32_t budget) {
     uint32_t residentNow = 0; ///< chunks that have density behind them after this
 
     for (uint32_t i = 0; i < take; ++i) {
-        const ChunkRef& ref = m_loadQueue[i];
+        const ChunkRef& ref = queue[i];
 
         uint32_t pageIndex = UINT32_MAX;
         const ResidencyStatus st = m_pager->makeResident(
@@ -630,6 +717,7 @@ uint32_t VoxelStreamer::loadChunksPaged(uint32_t budget) {
         m_pinnedThisTick.push_back(ref);
 
         m_resident.insert(ref.macroIdx);
+        if (&queue == &m_bootstrapQueue) m_bootstrapResident.insert(ref.macroIdx);
         ++residentNow;
 
         // Already filled, by the decoder or by the regenerator. See point 2.
@@ -647,8 +735,8 @@ uint32_t VoxelStreamer::loadChunksPaged(uint32_t budget) {
         m_tickChunks.push_back(ref);
     }
 
-    m_loadQueue.erase(m_loadQueue.begin(), m_loadQueue.begin() + served);
-    m_stats.deferredThisTick = deferred;
+    queue.erase(queue.begin(), queue.begin() + served);
+    m_stats.deferredThisTick += deferred;
 
     const uint32_t chunkCount = static_cast<uint32_t>(m_tickParams.size());
     if (chunkCount == 0) return residentNow;
@@ -694,6 +782,238 @@ uint32_t VoxelStreamer::loadChunksPaged(uint32_t budget) {
     }
 
     return residentNow;
+}
+
+// ===========================================================================
+// THE L2 TARGET -- WHAT THE RADIUS ACTUALLY ASKS FOR NOW
+//
+// One queue entry is a CHUNK and one read is a SECTOR of 64 of them, so this
+// loop is mostly a hash lookup that says "already have it". That ratio is the
+// whole argument for aiming the radius here: the same sphere that cost tens of
+// thousands of 32 KiB residency requests costs a few hundred reads of ~126 KiB
+// containers, into a pool that is allowed to forget them again.
+//
+// ⚠️ AND NOTHING HERE TOUCHES L1, WHICH IS THE POINT AND ALSO THE RISK. A
+// sector in L2 is not a chunk anybody can draw; it becomes drawable when
+// something asks the compositor for it, and under this shift the only things
+// that ask are the screen-space feedback and the bootstrap shell. If the world
+// is streaming (sectorsFaulted climbing) and the picture is empty, the fault is
+// downstream of here -- see DensityPager::notePageVisibility().
+// ===========================================================================
+uint32_t VoxelStreamer::streamSectorsL2(uint32_t budget) {
+    if (m_loadQueue.empty()) return 0;
+
+    // No compressed density in this world at all. Retiring the queue rather than
+    // carrying it is deliberate: it would be rebuilt identically on the next
+    // boundary crossing, and leaving it non-empty would hold the priming ramp
+    // shut forever -- the ramp grows only while the queue is drained, so a queue
+    // nothing can serve would pin the active radius at its starting value.
+    if (!m_layers || m_layers->empty()) {
+        const uint32_t retired = static_cast<uint32_t>(m_loadQueue.size());
+        m_loadQueue.clear();
+        return retired;
+    }
+
+    // The scan bound. See the declaration: the BUDGET counts reads, but a queue
+    // whose sectors are all resident would otherwise be walked end to end in one
+    // tick, and after a teleport that is tens of thousands of entries.
+    const uint32_t maxScan = budget * kPagesPerSector;
+    const uint32_t take = std::min<uint32_t>(maxScan, static_cast<uint32_t>(m_loadQueue.size()));
+
+    uint32_t served = 0;
+    uint32_t reads = 0;
+
+    for (uint32_t i = 0; i < take && reads < budget; ++i) {
+        const ChunkRef& ref = m_loadQueue[i];
+
+        for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
+            VoxelLayer* layer = owned.get();
+            if (!layer || !layer->covers(ref.cx, ref.cy, ref.cz)) continue;
+
+            const uint32_t sector = layer->sectorOfChunk(ref.macroIdx);
+            if (sector == kInvalidSector) continue;
+
+            ++m_stats.sectorsRequested;
+
+            // The cheap question first, and it is the one that is asked 63 times
+            // out of 64. `ensureSectorResident()` would answer it identically;
+            // asking here is what lets the read budget mean reads.
+            if (layer->store().hasSector(0, sector)) {
+                ++m_stats.sectorsAlreadyResident;
+                continue;
+            }
+
+            if (layer->ensureSectorResident(0, sector)) {
+                ++m_stats.sectorsFaulted;
+                ++reads;
+            }
+        }
+
+        ++served;
+    }
+
+    m_loadQueue.erase(m_loadQueue.begin(), m_loadQueue.begin() + served);
+    return served;
+}
+
+// ===========================================================================
+// WHAT THE SCREEN ASKED FOR
+//
+// The pager receives the PageID readback and knows exactly which chunks the
+// frame drew and does not have resident. It hands them here rather than faulting
+// them in itself, and the reason is not layering -- read the section in this
+// file's header, and DensityPager::takeVisibilityRequests(). In one line: a
+// fault-in runs the CSG evaluator, whose single scratch buffers are safe only
+// per stream, and the pager's tick is on a different one.
+//
+// Served through loadChunksPaged() like everything else here, so these chunks
+// get the same pin scope, the same announcement (`Requested`, which is what
+// puts them in front of the bake) and the same stream as the shell.
+// ===========================================================================
+void VoxelStreamer::rebuildVisibleQueue() {
+    m_visibleQueue.clear();
+    m_stats.visibleRequested = 0;
+    if (!m_pager) return;
+
+    const int32_t gridX = static_cast<int32_t>(m_svo->getGridX());
+    const int32_t gridY = static_cast<int32_t>(m_svo->getGridY());
+    const int32_t gridZ = static_cast<int32_t>(m_svo->getGridZ());
+    if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return;
+
+    // The whole tick budget as the ceiling. The pager applies its own
+    // maxRequestsPerTick on top, so the smaller of the two wins and neither has
+    // to know about the other.
+    const uint32_t taken = m_pager->takeVisibilityRequests(m_visibleScratch,
+                                                           m_config.maxChunkOpsPerTick);
+    if (taken == 0) return;
+
+    m_visibleQueue.reserve(taken);
+    for (const uint32_t macroIdx : m_visibleScratch) {
+        const int32_t cy = static_cast<int32_t>(macroIdx / (uint32_t)(gridX * gridZ));
+        const int32_t cz = static_cast<int32_t>((macroIdx / (uint32_t)gridX) % (uint32_t)gridZ);
+        const int32_t cx = static_cast<int32_t>(macroIdx % (uint32_t)gridX);
+
+        if (cx >= gridX || cy >= gridY || cz >= gridZ) continue;
+
+        ChunkRef ref{};
+        ref.cx = cx; ref.cy = cy; ref.cz = cz;
+        ref.macroIdx = macroIdx;
+        m_visibleQueue.push_back(ref);
+    }
+
+    m_stats.visibleRequested = static_cast<uint32_t>(m_visibleQueue.size());
+}
+
+// ===========================================================================
+// THE BOOTSTRAP SHELL
+//
+// Read voxelStreamer.h's section on this before touching it. In one sentence:
+// screen-space feedback reads the G-buffer, so it can only ask for chunks that
+// are already drawn, so a purely feedback-driven L1 has "empty world" as a fixed
+// point -- and this is the handful of chunks that makes the loop start.
+//
+// Everything about it is deliberately small. It is rebuilt only on a boundary
+// crossing, it does not ramp, it is filtered by the same coverage tests the
+// desired set uses, and at the default radius it names around a hundred chunks.
+// ===========================================================================
+void VoxelStreamer::rebuildBootstrapSet(int32_t camCx, int32_t camCy, int32_t camCz) {
+    m_bootstrapQueue.clear();
+
+    if (!m_pager || !(m_config.l1BootstrapRadius > 0.0f)) {
+        m_bootstrapResident.clear();
+        return;
+    }
+
+    const SvoWorldConfig config = m_svo->getWorldConfig();
+
+    const int32_t gridX = static_cast<int32_t>(m_svo->getGridX());
+    const int32_t gridY = static_cast<int32_t>(m_svo->getGridY());
+    const int32_t gridZ = static_cast<int32_t>(m_svo->getGridZ());
+    if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return;
+
+    const float chunkSizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
+    const float chunkSizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
+    const float chunkSizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
+    if (!(chunkSizeX > 0.0f) || !(chunkSizeY > 0.0f) || !(chunkSizeZ > 0.0f)) return;
+
+    const DirectX::XMFLOAT3 anchor{
+        config.worldMin.x + (camCx + 0.5f) * chunkSizeX,
+        config.worldMin.y + (camCy + 0.5f) * chunkSizeY,
+        config.worldMin.z + (camCz + 0.5f) * chunkSizeZ
+    };
+
+    const float radius = m_config.l1BootstrapRadius;
+    const float radiusSq = radius * radius;
+
+    const int32_t rx = static_cast<int32_t>(std::ceil(radius / chunkSizeX));
+    const int32_t ry = static_cast<int32_t>(std::ceil(radius / chunkSizeY));
+    const int32_t rz = static_cast<int32_t>(std::ceil(radius / chunkSizeZ));
+
+    std::vector<ChunkRef> candidates;
+
+    for (int32_t cy = std::max(0, camCy - ry); cy <= std::min(gridY - 1, camCy + ry); ++cy) {
+        for (int32_t cz = std::max(0, camCz - rz); cz <= std::min(gridZ - 1, camCz + rz); ++cz) {
+            for (int32_t cx = std::max(0, camCx - rx); cx <= std::min(gridX - 1, camCx + rx); ++cx) {
+                if (distanceSqToChunkCentre(config, cx, cy, cz, anchor) > radiusSq) continue;
+
+                ChunkRef ref{};
+                ref.cx = cx; ref.cy = cy; ref.cz = cz;
+                ref.macroIdx = static_cast<uint32_t>(cy) * gridX * gridZ
+                             + static_cast<uint32_t>(cz) * gridX
+                             + static_cast<uint32_t>(cx);
+                candidates.push_back(ref);
+            }
+        }
+    }
+
+    std::vector<ChunkRef> wanted = m_modifiers->chunksCoveredByPlacements(candidates);
+
+    // Same second source as the desired set, and for the same reason: a
+    // voxelized layer is not in the placement registry, and a shell that could
+    // not see one would leave the camera standing inside an invisible world.
+    if (m_layers && !m_layers->empty()) {
+        std::unordered_set<uint32_t> already;
+        already.reserve(wanted.size() * 2);
+        for (const ChunkRef& ref : wanted) already.insert(ref.macroIdx);
+
+        for (const ChunkRef& ref : candidates) {
+            if (already.count(ref.macroIdx)) continue;
+            if (!m_layers->anyCovers(ref.cx, ref.cy, ref.cz)) continue;
+            wanted.push_back(ref);
+        }
+    }
+
+    std::sort(wanted.begin(), wanted.end(),
+              [&](const ChunkRef& a, const ChunkRef& b) {
+                  return distanceSqToChunkCentre(config, a.cx, a.cy, a.cz, anchor)
+                       < distanceSqToChunkCentre(config, b.cx, b.cy, b.cz, anchor);
+              });
+
+    // ...AND THEN THE COUNT, which is why the sort has to come first: what the
+    // cap drops must be the furthest chunks of the shell and not an arbitrary
+    // tail. Same argument desiredChunkCap() makes one queue along. See
+    // l1BootstrapMaxChunks for why a radius alone is not a bound.
+    if (m_config.l1BootstrapMaxChunks > 0 && wanted.size() > m_config.l1BootstrapMaxChunks) {
+        wanted.resize(m_config.l1BootstrapMaxChunks);
+    }
+
+    // ⚠️ THE MIRROR IS REBUILT, NOT APPENDED TO. A chunk that has left the shell
+    // is no longer this type's concern -- it is the arena's, by heat -- and a set
+    // that only ever grew would report a shell of thousands after a walk across
+    // the world and would make the "is the feedback loop closing" reading
+    // useless.
+    std::unordered_set<uint32_t> stillHere;
+    stillHere.reserve(wanted.size());
+
+    for (const ChunkRef& ref : wanted) {
+        if (m_pager->arena().isResident(ref.macroIdx)) {
+            stillHere.insert(ref.macroIdx);
+        } else {
+            m_bootstrapQueue.push_back(ref);
+        }
+    }
+
+    m_bootstrapResident.swap(stillHere);
 }
 
 // ===========================================================================

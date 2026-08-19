@@ -96,12 +96,31 @@ namespace compute::svo {
     CUdeviceptr VoxelLayerCache::acquire(uint32_t macroIdx, CUstream stream) {
         if (!isReady()) return 0;
 
-        // The layer simply does not reach here. Not an error and not a miss worth
-        // retrying -- it is the ordinary answer for most of the world, since a
-        // layer's footprint is a box inside a much larger grid.
+        // ═══════════════════════════════════════════════════════════════════
+        // TWO DIFFERENT "NO"s, AND TELLING THEM APART IS THE WHOLE POINT
+        //
+        // "the layer's footprint does not reach here"   -- the ordinary answer
+        //     for most of the world, since a footprint is a box inside a much
+        //     larger grid. Not an error and nothing to retry.
+        //
+        // "the bytes are not in L2 AT THE MOMENT"       -- which did not exist
+        //     as a state until the pool was allowed to drop a layer's sectors.
+        //     It is answered by going below L2, and answering it as the first
+        //     case would composite the chunk to air.
+        //
+        // The handler is what separates them. A layer with no `.voxel` installs
+        // none, and the two collapse back into one -- which is the pre-
+        // persistence behaviour exactly.
+        // ═══════════════════════════════════════════════════════════════════
         if (!m_store->hasPage(0, macroIdx)) {
-            ++m_stats.misses;
-            return 0;
+            const uint32_t sector = m_space->sectorOf(macroIdx);
+            if (!m_onSectorMiss || sector == kInvalidSector
+                || !m_onSectorMiss(0, sector)
+                || !m_store->hasPage(0, macroIdx)) {
+                ++m_stats.misses;
+                return 0;
+            }
+            ++m_stats.sectorFaults;
         }
 
         uint32_t slot = kInvalidSlot, evicted = UINT32_MAX;

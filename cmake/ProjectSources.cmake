@@ -223,6 +223,7 @@ set(SOURCE_COMPUTE_SVO
     # See densityCompositor.h for why that ordering is the whole design.
     src/compute/svo/voxelLayer.h src/compute/svo/voxelLayer.cpp
     src/compute/svo/voxelLayerCache.h src/compute/svo/voxelLayerCache.cpp
+    src/compute/svo/voxelLayerFile.h src/compute/svo/voxelLayerFile.cpp
     src/compute/svo/densityCompositor.h src/compute/svo/densityCompositor.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
@@ -439,6 +440,7 @@ set(TEST_SUITES
     # thing that can prove the compressor and the decompressor agree).
     tests/suites/test_bitstream_l2.cpp
     tests/suites/test_compositor.cpp
+    tests/suites/test_voxel_layer_io.cpp
     tests/suites/test_sector_space.cpp
     tests/suites/test_packet_space.cpp
     # Device-free: merging the pager's one-chunk containers into a packet's, by

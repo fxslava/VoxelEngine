@@ -102,6 +102,11 @@ namespace compute::svo {
         /// sector this space does not have. MUST STAY ZERO -- each one is
         /// voxelized density that nothing can rebuild, discarded.
         uint64_t rejects = 0;
+
+        /// Sectors the POOL dropped for budget, behind this class's back. Zero
+        /// unless a file-backed layer is filing Warm entries; non-zero is the L2
+        /// residency doing its job, not an error. See notePoolEvicted().
+        uint64_t poolEvictions = 0;
     };
 
     /**
@@ -140,9 +145,12 @@ namespace compute::svo {
          *        is not possible: zero is a legal, meaningful occupancy. The
          *        batched encode path is the only caller and it always passes a
          *        real mask.
-         * @param cls Voxelized for a voxelized layer, Durable for save-format
-         *        bytes. Never Warm: a sector nobody can rebuild must not be
-         *        forgettable, and this class does not check that for the caller.
+         * @param cls Voxelized for a layer that exists only in memory, Durable for
+         *        save-format bytes, Warm ONLY when something can produce the bytes
+         *        again -- which for a layer means its `.voxel` file is on disk and
+         *        `VoxelLayer` has a backing attached. A sector nobody can rebuild
+         *        must not be forgettable, and this class does not check that for
+         *        the caller: it cannot see whether a file exists.
          *
          * @return false when the container could not be read or the sector does
          *         not exist, in which case `rejects` moves and NOTHING is stored.
@@ -179,6 +187,22 @@ namespace compute::svo {
             return lod < SVO_MAX_LODS && m_counters.sectors[lod] > 0;
         }
 
+        /// True when @p sectorIndex's container is in the pool right now. NOT
+        /// the same question as hasPage(): this is about the SECTOR and it is
+        /// what the L2 residency check asks before deciding to read a `.voxel`
+        /// off disk.
+        bool hasSector(uint32_t lod, uint32_t sectorIndex) const;
+
+        /**
+         * @brief Every sector key this store holds, in unspecified order.
+         *
+         * For the serializer -- which has to walk what a layer owns and write it
+         * -- and for the L2 debug view. The KEY rather than the pair, because
+         * `sectorKeyLod()`/`sectorKeyIndex()` decompose it and a vector of pairs
+         * would make the two spaces sectorSpace.h keeps apart look like one.
+         */
+        void collectSectors(std::vector<uint32_t>& outKeys) const;
+
         /**
          * @brief Lifts one page's bytes out into a container of its own.
          *
@@ -206,6 +230,37 @@ namespace compute::svo {
          * @return false when nothing was stored for that page.
          */
         bool erasePage(uint32_t lod, uint32_t pageIndex);
+
+        /**
+         * @brief The pool dropped @p key for budget; forget the mirror entry.
+         *
+         * ⚠️ WITHOUT THIS A BOUNDED L2 MAKES `hasPage()` LIE HIGH, which is the
+         * failure this file's header calls "asking the decoder for a slot that is
+         * not there". Wired by whoever owns both halves -- `VoxelLayer` does it in
+         * initialize() -- through `BitstreamArena::setEvictionCallback()`.
+         *
+         * Keys that are not ours are ignored: the pool may be shared with the
+         * chunk-keyed tier, and an eviction there is none of this class's
+         * business.
+         *
+         * ⚠️ AND THE PAGES ARE STILL THE LAYER'S. This says the BYTES are gone,
+         * not that the layer stopped covering those chunks -- the durable answer
+         * to "does this layer hold chunk k" is the `.voxel` file's directory, and
+         * `VoxelLayer::holds()` asks both. A caller that treated this as "the
+         * layer no longer covers it" would punch a hole in the world every time
+         * the camera flew far enough for the budget to bite.
+         */
+        void notePoolEvicted(uint32_t key);
+
+        /**
+         * @brief Re-files every sector this store holds under @p cls.
+         *
+         * The one caller is `VoxelLayer::saveTo()`, at the instant the layer's
+         * bytes stop being their own only copy. See
+         * `BitstreamArena::setClass()` for what the promise means and why making
+         * it wrongly is data loss rather than a policy slip.
+         */
+        void reclassify(BitstreamClass cls);
 
         /// Forgets every sector of every cascade. For a world wipe -- every index
         /// this holds has stopped meaning anything, and §0.12.11 is what happens

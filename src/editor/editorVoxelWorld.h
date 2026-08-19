@@ -282,6 +282,53 @@ namespace editor {
          */
         void syncVoxelLayers(entt::registry& registry);
 
+        // ══════════════════════════════════════════════════════════════════
+        // PERSISTENCE -- THE SIDECARS BESIDE A .scene
+        //
+        // A voxelized layer's density is hundreds of megabytes of compressed
+        // sectors. It does not go in the `.scene`, which is a hand-diffable JSON
+        // document (sceneSerializer.h is explicit about that being the whole
+        // reason it is written field by field), and it does not go in the
+        // registry, which `engine_core` owns and which may not name a type from
+        // the compute layer.
+        //
+        // So it goes BESIDE the scene, one `.voxel` per layer, in a directory
+        // named after the scene:
+        //
+        //     assets/scenes/Big.scene
+        //     assets/scenes/Big.layers/00000000deadbeef.voxel
+        //
+        // ⚠️ THE FILE IS NAMED BY THE UUID AND NOT BY THE LAYER'S NAME. The uuid
+        // is what the scene entity carries and what the engine layer is keyed by
+        // (§0.15.5b), it is stable across a rename, and it cannot collide. A
+        // name can do none of those three.
+        // ══════════════════════════════════════════════════════════════════
+
+        /// The sidecar directory for @p scenePath. Public because the tests and
+        /// the UI both want to be able to say where a layer went.
+        static std::string layerDirectoryFor(const std::string& scenePath);
+
+        /**
+         * @brief Writes every registered layer beside @p scenePath.
+         *
+         * Called from EditorScene's post-save hook. A layer that is already
+         * file-backed and already in the right place costs a path comparison;
+         * one that has moved (Save As) costs a file copy; one that has never
+         * been saved is serialised out of its store -- see VoxelLayer::saveTo().
+         */
+        void saveVoxelLayers(entt::registry& registry, const std::string& scenePath);
+
+        /**
+         * @brief Opens the sidecars beside @p scenePath for every entity that
+         *        claims a layer and has no engine layer yet.
+         *
+         * ⚠️ READS NO DENSITY. `VoxelLayer::openFile()` takes the header and the
+         * sector directory and stops, so a scene carrying a world-covering layer
+         * loads at the same speed as one carrying none. The containers arrive
+         * afterwards, by radius, through the streamer.
+         */
+        void loadVoxelLayers(entt::registry& registry, const std::string& scenePath);
+
         bool voxelizeRunning() const { return voxelizeJob.isRunning(); }
         float voxelizeProgress() const { return voxelizeJob.progress(); }
         uint64_t voxelizeLayer() const { return voxelizingUuid; }
@@ -628,6 +675,18 @@ namespace editor {
         // driven, so it is bounded by the same frame the rest of the world is.
         compute::svo::VoxelizeJob voxelizeJob;
         uint64_t voxelizingUuid = 0;
+
+        /// Where this scene's `.voxel` sidecars live, or empty for a scene that
+        /// has never been saved. Set by save and by load; read by the voxelize
+        /// completion path, which writes a freshly baked layer out immediately
+        /// rather than waiting for the next Ctrl+S -- see saveVoxelLayers().
+        std::string layerDirectory;
+
+        /// Where the camera was on the last extractForCamera(). Kept only so the
+        /// L2 debug view can report each resident sector's distance from the
+        /// viewer -- which is the one reading that says whether radius-based
+        /// sector streaming is working, and which no counter can give.
+        DirectX::XMFLOAT3 lastEye{ 0.0f, 0.0f, 0.0f };
 
         /// Called ONCE, when the last page has migrated. This is where the caller
         /// destroys the primitives -- see beginVoxelize() on why it cannot happen

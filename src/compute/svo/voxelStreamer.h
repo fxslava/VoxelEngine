@@ -79,6 +79,75 @@
  * the fact that the desired set is only recomputed on a boundary crossing. Those
  * decide what is *asked for* and how fast, which is prefetching, and prefetching
  * is what a streamer is for once it is not also an allocator.
+ *
+ * == AND THE PREFETCHER NOW AIMS AT L2, NOT AT L1 =============================
+ *
+ * The radius was still asking for UNCOMPRESSED density, which is the most
+ * expensive tier in the engine and the one with the least reason to be sized by
+ * a distance. A sphere of radius 512 m is tens of thousands of chunks; each is
+ * 32,768 bytes of L1 and each is meshed on arrival. Nothing in that pipeline
+ * knows whether a single pixel of it is on screen.
+ *
+ *   | | before | now |
+ *   |---|---|---|
+ *   | radius streaming targets | L1 `DensityArena` (32 KiB a chunk) | L2 sectors (~2 KiB a chunk, 64 chunks a read) |
+ *   | what fills L1            | this, by distance                  | `PageIdFeedback`, by pixel |
+ *   | what meshes              | whatever this made resident        | whatever gained density, i.e. what is visible |
+ *
+ * A sector is 4x4x4 chunks, so the same sphere costs a few hundred READS rather
+ * than tens of thousands of residency requests, and each read is compressed. The
+ * source is the layer's `.voxel` (voxelLayerFile.h) and the destination is its
+ * `BitstreamArena`, which is allowed to forget -- so the residency is bounded by
+ * a budget instead of by how far the user has flown.
+ *
+ * ⚠️ CHUNKS NO LAYER COVERS COST NOTHING HERE, AND THAT IS CORRECT RATHER THAN A
+ * GAP. Procedural density has no compressed form to fault in: shift 21 measured
+ * banking it and it returned 7 decodes out of 7,669 (§0.12.10). Its "L2" is the
+ * CSG stack, which is already resident, and its fault-in is a kernel. So for a
+ * purely procedural world this path does nothing at all and the world is served
+ * entirely by the two drivers below.
+ *
+ * == ⚠️ THE BOOTSTRAP SHELL, AND WHY LEAVING IT OUT DEADLOCKS THE ENGINE ======
+ *
+ * `PageIdFeedbackPass` derives its requests from the G-BUFFER: it reads the
+ * world position of visible surfaces and turns each into a chunk id (see
+ * pageid_feedback.hlsl). So it can only ever ask for chunks that are ALREADY
+ * being drawn -- and if nothing is drawn, nothing is asked for, nothing becomes
+ * resident, nothing is meshed, and nothing is drawn. A screen-space-only L1 is
+ * a fixed point at "empty world", and the engine would come up black with every
+ * counter reading zero and nothing obviously broken.
+ *
+ * `l1BootstrapRadius` is what breaks that. It is a SMALL shell around the camera
+ * -- the chunk it is in plus a ring or two -- served into L1 exactly as the old
+ * radius was, and it is the only thing here that still touches L1. It is also
+ * the "coarse fallback for a fast rotation": a camera that spins faster than the
+ * feedback's few-frame latency reveals screen area that has never reported
+ * anything, and the near shell is what is already standing there when it does.
+ *
+ * It is deliberately not tunable up into a replacement for the old behaviour by
+ * accident: at the default it is ~1% of the chunks the load radius names.
+ *
+ * == ⚠️ AND THE SCREEN'S OWN REQUESTS ARE SERVED HERE TOO, NOT IN THE PAGER ===
+ *
+ * `DensityPager` receives the readback and knows exactly which chunks the frame
+ * wanted and does not have. The obvious thing is for it to fault them in itself.
+ * That was written, and it produced a **CUDA_ERROR_ILLEGAL_ADDRESS** on
+ * `Big.scene` within a few hundred frames.
+ *
+ * A fault-in that has to rebuild a chunk runs the regenerator, which reaches
+ * `CsgEvaluator::evaluateChunks()` -- and that reuses ONE device program buffer
+ * and ONE device chunk list across every group, on the argument (its own
+ * comment) that "every copy and every launch is on `stream`, and a stream
+ * serialises". True, and true PER STREAM. The bake, this streamer and the edit
+ * path were already three drivers; a fourth on the async stream means one
+ * stream's upload into those buffers can land inside another stream's kernel,
+ * and `ensureProgramCapacity()` can free and reallocate a buffer a queued launch
+ * already names.
+ *
+ * So the pager HANDS OUT its pending set (`takeVisibilityRequests()`) and this
+ * type faults them in -- on the stream it already owns, inside the pin scope it
+ * already has, from the tick it already runs. The feedback becomes another
+ * SOURCE of what to ask for, which is what a prefetcher is for.
  */
 
 #pragma once
@@ -98,11 +167,73 @@ namespace compute::svo {
 
     class RockModifierSystem;
     class DensityPager;
+    class VoxelLayerRegistry;
+
+    /// What the radius actually asks for. See the table in this file's header.
+    enum class StreamTarget : uint8_t {
+        /// The default. Radius requests fault COMPRESSED 4x4x4 sectors into each
+        /// covering layer's bitstream cache, and L1 is left to the feedback.
+        BitstreamL2 = 0,
+
+        /// The pre-shift-23 behaviour: the radius asks for uncompressed L1
+        /// residency directly. Kept because the two configurations fail in
+        /// completely different ways -- an empty world under L2 targeting means
+        /// the feedback loop is not closing, and being able to rule that in or
+        /// out without a rebuild is worth one branch.
+        DensityL1,
+    };
 
     struct VoxelStreamingConfig {
         /// Chunks whose centre is within this many metres of the camera are
         /// made resident.
         float loadRadius = 512.0f;
+
+        /// See StreamTarget. Only consulted when a pager is attached -- with no
+        /// pager this type still owns pages and there is no L2 to aim at.
+        StreamTarget target = StreamTarget::BitstreamL2;
+
+        // ══ THE BOOTSTRAP SHELL -- READ THE HEADER BEFORE CHANGING THIS ═════
+        //
+        // The ONLY L1 residency this type still asks for under L2 targeting, and
+        // it exists because screen-space feedback cannot start itself: it reads
+        // the G-buffer, so it can only request chunks that are already drawn.
+        //
+        // ⚠️ AND IT IS BOUNDED BY BOTH A RADIUS AND A COUNT, WHICH IS NOT
+        // BELT-AND-BRACES. A metre radius names wildly different numbers of
+        // chunks in different worlds: the editor's default world is 2,000 m over
+        // 128 chunks, so a chunk is 15.6 m and 96 m reaches six chunks out --
+        // MEASURED at 534 chunks, a quarter of a 2,048-slot arena. The same 96 m
+        // in a world of 32 m chunks is ~110. A shell whose share of the arena
+        // depends on the scene's grid is not insurance, it is a leak with a
+        // distance unit on it.
+        //
+        // So the radius says WHERE and the count says HOW MUCH. The set is
+        // sorted nearest-first before the cap, so what survives is the closest
+        // shell in either case.
+        float l1BootstrapRadius = 96.0f;
+
+        /// Hard ceiling on the shell, whatever the radius implies. 192 chunks is
+        /// ~9% of the default 2,048-slot arena -- enough to stand in and look
+        /// around from, and small enough that it is never the reason the arena
+        /// is full.
+        ///
+        /// ⚠️ MEASURED NOT TO MATTER IN A STATIC VIEW, WHICH IS THE HONEST
+        /// CAVEAT. On `Untitled.scene` at 900 frames a 534-chunk shell and an
+        /// 82-chunk shell produce IDENTICAL pictures -- 749 cached chunks, the
+        /// same draw commands, the same vertex counts -- because in a fully
+        /// baked, stationary view neither this nor the screen-space path is
+        /// filling the arena: the BAKE is, through its own residency acquires.
+        /// What this bounds is the cold start and the fast rotation, and no
+        /// headless run produces either.
+        uint32_t l1BootstrapMaxChunks = 192;
+
+        /// Sector READS per tick for the L2 target. A separate budget from
+        /// `maxChunkOpsPerTick` because it is a separate resource: that one
+        /// bounds arena slots and kernel launches, this one bounds disk I/O, and
+        /// a tick that spends its whole allowance on L1 residency must not
+        /// thereby stop the radius prefetching. Each read carries up to 64
+        /// chunks, so 8 is ~512 chunks of world per tick.
+        uint32_t maxSectorReadsPerTick = 8;
 
         /// ...and are evicted once they pass this. Strictly greater than
         /// loadRadius: with one radius, a camera hovering exactly on the
@@ -196,6 +327,33 @@ namespace compute::svo {
         /// zero means the radius is asking for more than the arena can hold and
         /// the streamer is deliberately not asking for the surplus.
         uint32_t desiredChunksCapped = 0;
+
+        // ══ THE L2 HALF ═════════════════════════════════════════════════════
+
+        /// Sector residency requests made this tick, and how many of those had
+        /// to go to disk. The first is what the radius asked for; the second is
+        /// what it COST, and the two differ by however much of the working set
+        /// L2 was already holding -- which is the whole reason the tier exists.
+        uint32_t sectorsRequested = 0;
+        uint32_t sectorsFaulted   = 0;
+
+        /// Queue entries the L2 pass retired without a read, because their sector
+        /// was already resident. A sector covers 64 chunks, so this is normally
+        /// ~63x `sectorsFaulted` and a run where it is not means the queue is
+        /// arriving in an order that defeats the batching.
+        uint32_t sectorsAlreadyResident = 0;
+
+        /// Chunks the bootstrap shell holds in L1. Small by construction -- see
+        /// VoxelStreamingConfig::l1BootstrapRadius. If this is the only thing in
+        /// the arena, the feedback loop is not closing.
+        uint32_t bootstrapChunks = 0;
+
+        /// Chunks the SCREEN asked for this tick, and how many of those gained
+        /// density. The primary L1 fill rate as of shift 24 -- everything else
+        /// is the shell and the edit path. The two differing persistently means
+        /// the arena is refusing, which is `deferredThisTick`.
+        uint32_t visibleRequested = 0;
+        uint32_t visibleLoaded    = 0;
     };
 
     class VoxelStreamer {
@@ -222,6 +380,21 @@ namespace compute::svo {
          */
         void setDensityPager(DensityPager* pager) { m_pager = pager; }
         DensityPager* densityPager() const { return m_pager; }
+
+        /**
+         * @brief The layers whose sectors the radius faults in.
+         *
+         * WITHOUT THIS, L2 TARGETING IS A NO-OP -- and correctly so: there is
+         * nothing to fault. A purely procedural world has no compressed density
+         * anywhere (see the header), so a streamer with no registry attached
+         * spends its budget confirming that and the world is served by the
+         * bootstrap shell and the screen-space feedback alone.
+         *
+         * Null is the historical configuration and is what every existing test
+         * runs in.
+         */
+        void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
+        VoxelLayerRegistry* layerRegistry() const { return m_layers; }
 
         /**
          * @brief One streaming tick. Call once per frame with the camera's world
@@ -278,7 +451,35 @@ namespace compute::svo {
         /// branched inside, because the two share only the queue: one allocates
         /// pages and stamps every chunk, the other asks for residency and stamps
         /// only the chunks the pager left empty.
-        uint32_t loadChunksPaged(uint32_t budget);
+        ///
+        /// Takes its queue by reference because there are now two: the radius
+        /// queue (only under DensityL1 targeting) and the bootstrap shell.
+        uint32_t loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t budget);
+
+        /**
+         * @brief Faults each queued chunk's SECTOR into every layer that covers
+         *        it. The L2 target's whole implementation.
+         *
+         * ⚠️ THE BUDGET IS COUNTED IN READS, NOT IN QUEUE ENTRIES, and that is
+         * the difference between this and every other path here. A sector holds
+         * 64 chunks, so 64 consecutive queue entries normally cost ONE read and
+         * 63 hash lookups -- budgeting by entries would mean spending a whole
+         * tick's allowance to fault a single sector. The scan is still bounded
+         * (`budget * kPagesPerSector` entries) so an entirely-resident queue
+         * cannot turn one tick into a walk of the whole sphere.
+         */
+        uint32_t streamSectorsL2(uint32_t budget);
+
+        /// Rebuilds m_bootstrapQueue from the small L1 shell around the camera.
+        /// Called from the same boundary crossing that rebuilds the desired set.
+        void rebuildBootstrapSet(int32_t camCx, int32_t camCy, int32_t camCz);
+
+        /// Pulls this tick's screen-space requests out of the pager and turns
+        /// them into ChunkRefs. Rebuilt EVERY tick rather than accumulated: the
+        /// pending set is what the last readback says is visible and missing, so
+        /// carrying yesterday's would have the streamer chasing a view the camera
+        /// has already left.
+        void rebuildVisibleQueue();
 
         /// Retires up to `budget` chunks from m_evictQueue.
         uint32_t evictChunks(uint32_t budget);
@@ -302,6 +503,10 @@ namespace compute::svo {
         /// eviction from "past evictRadius" to "never", not merely where pages
         /// come from.
         DensityPager*       m_pager     = nullptr;
+
+        /// Optional. See setLayerRegistry() -- null means there is no compressed
+        /// density in this world and the L2 target has nothing to do.
+        VoxelLayerRegistry* m_layers    = nullptr;
 
         VoxelStreamingConfig m_config;
         VoxelStreamingStats  m_stats;
@@ -328,6 +533,21 @@ namespace compute::svo {
 
         std::vector<ChunkRef> m_loadQueue;
         std::vector<ChunkRef> m_evictQueue;
+
+        /// The small L1 shell. A SEPARATE queue rather than the head of the load
+        /// queue, because the two are served differently (residency against
+        /// sector faults) and because the shell must not be starved by a load
+        /// queue that is thousands of entries long -- which is exactly what
+        /// sharing one queue would do on the tick after a teleport.
+        std::vector<ChunkRef> m_bootstrapQueue;
+        std::unordered_set<uint32_t> m_bootstrapResident;
+
+        /// This tick's screen-space requests. A third queue rather than a merge
+        /// into either of the others, because it has a different lifetime: the
+        /// desired set survives until the camera crosses a chunk boundary, the
+        /// shell survives with it, and this is discarded and rebuilt every tick.
+        std::vector<ChunkRef> m_visibleQueue;
+        std::vector<uint32_t> m_visibleScratch;
 
         /// Host and device scratch for one tick's chunk list.
         std::vector<ChunkRef>        m_tickChunks;

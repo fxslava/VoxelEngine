@@ -162,6 +162,15 @@ namespace compute::svo {
         /// user flew a long way and sculpted a little.
         uint64_t discards = 0;
 
+        /// Chunks handed to the streamer because the SCREEN asked for them.
+        /// Under shift 24 this is very nearly the whole of L1's fill rate --
+        /// everything else is edits and the bootstrap shell -- so a zero here in
+        /// a scene that is visibly streaming means the feedback loop is not
+        /// closing and something else is doing the work. What was actually made
+        /// resident is `VoxelStreamingStats::visibleLoaded`, because the streamer
+        /// is what does it; see takeVisibilityRequests().
+        uint64_t visibilityRequests = 0;
+
         // `warmBanked` was here, and it counted procedural chunks banked into the
         // warm cache. Removed rather than left reading zero forever: the hybrid
         // rule stopped banking procedural density (§0.12.10 measured it returning
@@ -382,6 +391,101 @@ namespace compute::svo {
          * ⚠️ NOTHING IS EVICTED BY THIS. See DensityArena::noteVisible().
          */
         void notePageVisibility(const uint32_t* packedIds, uint32_t count);
+
+        // ═══════════════════════════════════════════════════════════════════
+        // ⚠️ THE FEEDBACK IS NOW A RESIDENCY DRIVER, NOT ONLY A HEAT SOURCE
+        //
+        // It used to do one thing: refresh the eviction rank of chunks the frame
+        // had drawn. It could not do more, because something else -- the radius
+        // streamer -- decided what was resident, and the feedback's job was to
+        // stop that decision throwing away what was on screen.
+        //
+        // With the radius aimed at L2 (voxelStreamer.h) nothing else fills L1 at
+        // all, so the same signal has to ASK as well as rank:
+        //
+        //     notePageVisibility()          the frame wants these chunks
+        //     serviceVisibilityRequests()   ...and this is a tick of getting them
+        //
+        // The two are separate calls because they run at different points and on
+        // different streams: the note is a readback drain with no device work in
+        // it, and the service issues fault-ins. Folding them together would put
+        // a decode inside a readback callback.
+        //
+        // ⚠️ AND THE REQUEST IS REBUILT EACH FRAME RATHER THAN QUEUED. The
+        // feedback re-reports a chunk for as long as it is on screen, so a
+        // pending list is the CURRENT frame's visible-and-not-resident set and
+        // nothing else. That is what makes a refusal self-correcting -- an
+        // arena-full tick simply leaves the chunk in next frame's set -- and it
+        // is what stops a fast camera accumulating a queue of chunks nobody can
+        // see any more.
+        // ═══════════════════════════════════════════════════════════════════
+
+        struct VisibilityResidencyConfig {
+            /// False restores the pre-shift-23 behaviour exactly: the feedback
+            /// ranks and nothing else. Only sane alongside a radius streamer
+            /// aimed at L1 -- with both off, nothing fills the arena.
+            bool enabled = true;
+
+            /// Fault-ins issued per service tick. The ceiling on what a camera
+            /// turning to face an unstreamed region costs in one frame; the rest
+            /// of its requests survive into the next frame's set for free.
+            uint32_t maxRequestsPerTick = 192;
+        };
+
+        void setVisibilityResidency(const VisibilityResidencyConfig& config) {
+            m_visibility = config;
+        }
+        const VisibilityResidencyConfig& visibilityResidency() const { return m_visibility; }
+
+        /**
+         * @brief Hands out up to @p max of what the last readback said was on
+         *        screen and not resident. THE CALLER faults them in.
+         *
+         * ══ ⚠️ WHY THIS HANDS OUT INSTEAD OF SERVING, WHICH IT DID FIRST ═════
+         *
+         * The obvious shape is `serviceVisibilityRequests(stream)` -- this class
+         * has the pending set and `makeResident()` is right here. It was written
+         * that way, driven from `tickDensityPaging()` on the async stream, and it
+         * produced a **CUDA_ERROR_ILLEGAL_ADDRESS** on `Big.scene` within a few
+         * hundred frames.
+         *
+         * The reason is not in this file. A fault-in that has to rebuild a chunk
+         * runs the regenerator, which reaches `CsgEvaluator::evaluateChunks()` --
+         * and that uses ONE device program buffer and ONE device chunk list,
+         * reused across every group, on the argument (its own comment) that
+         * "every copy and every launch is on `stream`, and a stream serialises".
+         *
+         * That argument is exactly true and it is per stream. Adding a driver on
+         * a FOURTH stream -- the bake, the streamer and the edit path were
+         * already three -- means one stream's `cuMemcpyHtoDAsync` into those
+         * buffers can land while another stream's kernel is still reading them,
+         * and `ensureProgramCapacity()` can free and reallocate the buffer a
+         * queued launch already names. The second is an illegal address by
+         * construction.
+         *
+         * So the requests are handed to `VoxelStreamer`, which already owns a
+         * stream, already calls `makeResident()` on it, and already pins for the
+         * tick. The feedback becomes another SOURCE of what to ask for, which is
+         * what the streamer is for, rather than a second engine for asking.
+         *
+         * ⚠️ AND THE CALLER MUST ANNOUNCE THEM AS `Requested`, not
+         * `BoundarySample`. These chunks are on screen; the announcement is the
+         * entire mechanism by which the screen drives meshing.
+         *
+         * @return how many were handed out. They are REMOVED from the pending
+         *         set -- a request the caller then refuses is not lost, because
+         *         the next readback rebuilds the set from what is still visible
+         *         and still not resident.
+         */
+        uint32_t takeVisibilityRequests(std::vector<uint32_t>& outMacroIdx, uint32_t max);
+
+        /// Chunks the last readback named that the arena is not holding. The
+        /// honest reading of "how far behind is the screen-space loop"; a figure
+        /// that stays high while `visibilityDeferred` climbs is an arena smaller
+        /// than one frame's visible set.
+        uint32_t pendingVisibilityRequests() const {
+            return static_cast<uint32_t>(m_visibleWanted.size());
+        }
 
         /// How many of the last frame's requests named each cascade. Purely
         /// diagnostic -- the arena's policy does not read the cascade yet -- and
@@ -746,6 +850,16 @@ namespace compute::svo {
 
         /// See setCoarseKeyed(). False is the pre-migration behaviour.
         bool m_coarseKeyed = false;
+
+        /// See setVisibilityResidency(). Non-const because a service tick
+        /// consumes from the pending set.
+        VisibilityResidencyConfig m_visibility;
+
+        /// This frame's visible-and-not-resident chunks, rebuilt by every
+        /// notePageVisibility() and consumed by serviceVisibilityRequests().
+        /// A vector rather than a set: it is written once and walked once, and
+        /// the dedup was already done on the GPU (pageid_feedback.hlsl).
+        std::vector<uint32_t> m_visibleWanted;
 
         /// Per-cascade request counts from the LAST notePageVisibility(), not
         /// accumulated: the histogram is a picture of the frame on screen, and a

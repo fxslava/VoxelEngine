@@ -291,6 +291,13 @@ bool BitstreamArena::evictColdestWarm() {
     const uint32_t victim = m_lruHead;
     ++m_counters.warmEvictions;
     dropEntry(victim);
+
+    // AFTER the drop, so a callback that immediately re-reads the key from disk
+    // finds the pool in the state the eviction left it rather than mid-way
+    // through it. See setEvictionCallback(): the one listener is the sector
+    // store's occupancy mirror, and a mirror updated before the entry actually
+    // went would be wrong in the other direction for the length of this call.
+    if (m_onEvict) m_onEvict(victim);
     return true;
 }
 
@@ -426,6 +433,44 @@ bool BitstreamArena::classOf(uint32_t macroIdx, BitstreamClass& outClass) const 
     const auto it = m_entries.find(macroIdx);
     if (it == m_entries.end()) return false;
     outClass = it->second.cls;
+    return true;
+}
+
+size_t BitstreamArena::bytesOf(uint32_t macroIdx) const {
+    const auto it = m_entries.find(macroIdx);
+    return it == m_entries.end() ? 0 : it->second.bytes;
+}
+
+bool BitstreamArena::setClass(uint32_t macroIdx, BitstreamClass cls) {
+    const auto it = m_entries.find(macroIdx);
+    if (it == m_entries.end()) return false;
+
+    Entry& e = it->second;
+    if (e.cls == cls) return true;
+
+    // The LRU list holds the warm entries and ONLY the warm entries -- see
+    // validate(), which walks it and asserts exactly that. So a class change is
+    // a membership change first and a counter adjustment second.
+    if (e.cls == BitstreamClass::Warm) lruUnlink(macroIdx, e);
+
+    switch (e.cls) {
+        case BitstreamClass::Warm:      --m_counters.warmEntries;      break;
+        case BitstreamClass::Durable:   --m_counters.durableEntries;   break;
+        case BitstreamClass::Voxelized: --m_counters.voxelizedEntries; break;
+    }
+
+    e.cls = cls;
+
+    switch (cls) {
+        case BitstreamClass::Warm:      ++m_counters.warmEntries;      break;
+        case BitstreamClass::Durable:   ++m_counters.durableEntries;   break;
+        case BitstreamClass::Voxelized: ++m_counters.voxelizedEntries; break;
+    }
+
+    // At the HOT end. An entry that has just been written to disk is one the
+    // session was using a moment ago, and linking it at the cold end would make
+    // the very next allocation drop the layer the user is standing in.
+    if (cls == BitstreamClass::Warm) lruPushBack(macroIdx, e);
     return true;
 }
 

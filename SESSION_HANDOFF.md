@@ -1,10 +1,43 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-17, end of shift 22
-**Branch:** `develop` · **Last commit:** `db7151d` (shift 21's L2 warm cache, which THIS shift
-measured out again — see §0.13.0; the flag it added is gone and the tier it added is re-aimed)
-**Build:** clean, zero `/W4` warnings · **Tests:** 38/38 ctest entries pass (37 + `SectorSpace`)
-**Uncommitted:** nothing of shift 22 — it is all in the commit this line was written for.
+**Last updated:** 2026-08-19, end of shift 24
+**Branch:** `develop` · **Last commit:** `2b914be` (assets only — shift 24 is UNCOMMITTED)
+**Build:** clean, zero `/W4` warnings · **Tests:** 41/41 ctest entries pass (40 + `VoxelLayerIo`)
+**Uncommitted:** all of shift 24 — §0.16. 24 files modified, 3 new.
+
+> ⚠️ **A VOXELIZED LAYER NOW SURVIVES A RELOAD, AND THE FILE IT SURVIVES IN IS ALSO THE TIER
+> BELOW L2.** `.voxel` carries a sector directory, so `openFile()` reads a header and stops and
+> the containers arrive later by radius. That is what makes a layer's L2 entries `Warm` —
+> droppable and re-readable — instead of `Voxelized`, which the pool may never drop. Streaming
+> into a tier that cannot forget is loading with extra steps. §0.16.0.
+>
+> ⚠️ **AND THE RADIUS STREAMER NOW AIMS AT THAT TIER RATHER THAN AT L1.**
+>
+> | | before | now |
+> |---|---|---|
+> | radius targets | L1 density, 32 KiB a chunk | L2 sectors, ~2 KiB a chunk, **64 chunks a read** |
+> | what fills L1 | the streamer, by distance | `PageIdFeedback`, by pixel |
+>
+> §0.16.2. A purely procedural world faults nothing here and that is correct — §0.12.10 measured
+> banking live CSG and got 7 decodes out of 7,669.
+>
+> ⚠️ **THE ONE REAL BUG WAS A FOURTH CUDA STREAM, AND IT COST 270,000 LOG LINES OF SYMPTOM.**
+> Serving the screen's requests from `DensityPager` on the async stream produced a
+> `CUDA_ERROR_ILLEGAL_ADDRESS` on `Big.scene`. `CsgEvaluator` reuses one program buffer and one
+> chunk list, safe because "every copy and every launch is on `stream`, and a stream serialises"
+> — true, and true PER STREAM. The requests are now handed to `VoxelStreamer`, which already
+> owns one. **The latent race is still there for the other three callers.** §0.16.5.
+>
+> ⚠️ **AND THE SHRINK THAT LOOKED FREE ON A FRAME COUNTER WAS NOT.** `meshPoolMB` at 256 keeps
+> 20.00 ms and loses a third of the cached geometry (194 `allocFail`, seven chunks falling back
+> to a LOD2 draw). Shipped at 384. The density arena took the same 4x cut for **two acquire
+> refusals in 900 frames and identical bake counts**. §0.16.4.
+>
+> ⚠️ **READ §0.16.3 BEFORE TRUSTING ANY OF THIS SHIFT'S EVIDENCE ABOUT THE FEEDBACK LOOP.** In a
+> fully baked, stationary headless view neither the screen-space path nor the bootstrap shell
+> fills the arena — the BAKE does. A 534-chunk shell and an 82-chunk shell produce identical
+> pictures. What the two new drivers bound is the cold start and the moving camera, and no
+> headless run produces either.
 
 > ⚠️ **THE PARADIGM SHIFT, IN ONE TABLE.** Shift 21 banked procedural density and §0.12.10
 > measured it returning 7 decodes out of 7,669. Shift 22 stopped aiming the codec at that
@@ -3667,6 +3700,242 @@ knowing before someone measures it: a redo costs a full migration.
 4. **Persistence**, once the ordering is right: a layer that is lost on reload is a feature
    users will not trust.
 5. Everything in §0.11's, §0.12's, §0.13's and §0.14's lists that is still open.
+
+---
+
+## 0.16 Completed in shift 24 — PERSISTENCE, THE RADIUS RE-AIMED AT L2, AND A FOURTH STREAM
+
+§0.15.5's item 3 said "a voxelized layer is still lost on reload" and item 4 of its next-shift
+list called that "a feature users will not trust". Fixing it turned out to be the smaller half
+of what a `.voxel` file buys, and the shift's most expensive finding had nothing to do with
+files at all — see §0.16.5.
+
+### 0.16.0 ⚠️ THE FILE IS NOT ONLY THE SAVE — IT IS THE TIER BELOW L2
+
+The obvious persistence is: write the layer's containers out, read them all back on load. That
+fixes reload and makes a second problem permanent. A layer covering a real region of the
+editor's 128x20x128 world is hundreds of megabytes of compressed sectors, and loading a scene
+would page every byte of it into RAM before the first frame.
+
+So `.voxel` carries a **sector directory** — `(lod, sectorIndex, occupancy, offset, bytes)` —
+and `VoxelLayer::openFile()` reads the header and that directory and **stops**. Which makes the
+file also the thing a radius streamer can fault sectors out of:
+
+```
+radius streaming  ->  read sector from .voxel  ->  L2 (BitstreamArena)
+screen-space L1   ->  decode sector            ->  the layer's unpack cache
+```
+
+⚠️ **AND THAT IS WHAT MAKES L2 EVICTABLE AT ALL, WHICH IS THE HEADLINE.** A layer with no file
+behind it files its sectors as `Voxelized`, which the arena is **forbidden** to drop, because
+dropping them destroys the only copy. Streaming into a tier that cannot forget is not streaming
+— it is loading with extra steps, and the residency would grow to the whole layer. A saved
+layer's sectors are re-readable, so they are filed `Warm` and the budget can bite.
+
+`VoxelLayer::saveTo()` therefore does two things and the second is not a side effect:
+
+| | before the save | after |
+|---|---|---|
+| class | `Voxelized` | `Warm` |
+| the pool may drop one | **no** | **yes** |
+| a miss costs | nothing can produce it | one seek and one read |
+
+Both polarities are asserted — `AnUnsavedLayerIsNeverDropped` and
+`AnEvictedSectorIsStillHeldAndComesBackFromDisk` — because either alone passes against a build
+with the polarity backwards.
+
+### 0.16.1 ⚠️ ONCE L2 IS BOUNDED, "RESIDENT" AND "COVERED" STOP BEING THE SAME STATEMENT
+
+This is the way the persistence work could have been got wrong and stayed green everywhere
+else. `SectorBitstreamStore` mirrors each sector's occupancy so `hasPage()` costs eight bytes
+instead of a 126 KiB container copy. That mirror was correct for as long as nothing left the
+pool behind its back — true while every entry was `Voxelized`.
+
+Three things had to be added **together**, and leaving out any one produces *a hole in the world
+minutes after the eviction that caused it*:
+
+1. `BitstreamArena::setEvictionCallback()` → `SectorBitstreamStore::notePoolEvicted()`, or
+   `hasPage()` lies high and the decoder is handed a slot the pool no longer has.
+2. `VoxelLayer::holds()` asks the **file's directory** as well as the store, or the compositor
+   skips every sector the budget dropped and composites the chunk to air.
+3. `VoxelLayerCache::setSectorFaultHandler()`, so an acquire that misses L2 can go *below* it.
+
+Item 2 is the one that reads as a streaming bug rather than as a missing question: a chunk that
+is correct until you fly away and come back.
+
+### 0.16.2 THE RADIUS NOW AIMS AT L2, AND CHUNKS NO LAYER COVERS COST NOTHING
+
+| | before | now |
+|---|---|---|
+| radius streaming targets | L1 `DensityArena`, 32 KiB a chunk | L2 sectors, ~2 KiB a chunk, **64 chunks a read** |
+| what fills L1 | the streamer, by distance | `PageIdFeedback`, by pixel |
+| what meshes | whatever the streamer made resident | whatever gained density |
+
+`VoxelStreamingConfig::target` is the switch and `BitstreamL2` is the default. The budget in
+`streamSectorsL2()` counts **reads, not queue entries** — a sector holds 64 chunks, so 64
+consecutive entries normally cost one read and 63 hash lookups, and budgeting by entries would
+spend a whole tick's allowance faulting a single sector. It also gets its own knob
+(`maxSectorReadsPerTick`) rather than a share of `maxChunkOpsPerTick`, because the two bound
+different resources — disk I/O against arena slots — and do not compete.
+
+⚠️ **A PURELY PROCEDURAL WORLD STREAMS NOTHING HERE, AND THAT IS CORRECT.** Live CSG has no
+compressed form worth keeping — §0.12.10 measured banking it and got 7 decodes out of 7,669 —
+so its fault-in is a kernel, not a decode. On both fixture scenes the L2 path is a complete
+no-op (`L2 sectors 0 asked` in the heartbeat) and the world is served entirely by the drivers
+below.
+
+⚠️ **AND THE COVERAGE FILTER NEEDED A SECOND SOURCE.** `chunksCoveredByPlacements()` answers
+from the CSG registry, and a voxelized layer is exactly what is not in it — its primitives were
+destroyed when it was baked. A layer-only region would have been filtered out of the desired set
+and its sectors never asked for: §0.14's disappearing layer, reached from the streamer instead
+of from the compositor.
+
+### 0.16.3 SCREEN-SPACE L1, AND WHY IT CANNOT START ITSELF
+
+`PageIdFeedbackPass` derives its requests from the **G-buffer**: it reads the world position of
+visible surfaces and turns each into a chunk id. So it can only ever ask for chunks that are
+already being drawn. If nothing is drawn, nothing is asked for, nothing becomes resident,
+nothing is meshed, and nothing is drawn. **A screen-space-only L1 has "empty world" as a fixed
+point**, and the engine would come up black with every counter reading zero.
+
+`VoxelStreamingConfig::l1BootstrapRadius` is what breaks that — a small shell around the camera,
+served into L1 exactly as the old radius was, and also the "coarse fallback for a fast rotation"
+a camera that spins faster than the feedback's few-frame latency needs.
+
+⚠️ **IT IS BOUNDED BY A COUNT AS WELL AS A RADIUS, AND THAT IS NOT BELT-AND-BRACES.** A metre
+radius names wildly different numbers of chunks in different worlds. The editor's default world
+is 2,000 m over 128 chunks — **15.6 m a chunk**, not the 32 m the first draft assumed — so 96 m
+reaches six chunks out and **measured 534 chunks, a quarter of a 2,048-slot arena**. The same
+96 m in a 32 m-chunk world is ~110. `l1BootstrapMaxChunks` (192) is the real bound; the radius
+says where and the count says how much, and the set is sorted nearest-first before the cap.
+
+The asking half is new: `DensityPager::notePageVisibility()` records the
+visible-and-not-resident set and hands it out per tick, announcing every chunk it gains density
+for as `Requested` — **the entire mechanism by which the screen now drives meshing**. The
+pending set is rebuilt from each readback rather than queued, so a refusal is self-correcting
+and a fast camera cannot accumulate a queue of chunks nobody can see any more.
+
+⚠️ **AND HERE IS THE HONEST CAVEAT, MEASURED RATHER THAN GUESSED.** On `Untitled.scene` at 900
+frames, a **534-chunk shell and an 82-chunk shell produce identical pictures** — 749 cached
+chunks, `cmds L0/L1/L2 290/96/0`, the same vertex counts, `allocFail 0`. So in a fully baked,
+stationary view *neither* the shell nor the screen-space path is filling the arena: **the bake
+is**, through its own residency acquires and their ghost halo. What the two new drivers bound is
+the cold start and the moving camera, and **no headless run produces either**. The new
+`Screen-space L1:` heartbeat line exists so that a human flying around can see whether the loop
+closes; nothing in this shift's automated evidence can.
+
+### 0.16.4 THE BUDGETS — MEASURED, AND ONE OF THE TWO CUTS WAS TOO DEEP
+
+A/B on `Untitled.scene`, 900 frames, one build:
+
+| | 8192 slots | 2048 slots |
+|---|---|---|
+| frame | 20.00 ms | 20.00 ms |
+| bake backlog | dirty 0, drained | dirty 0, drained |
+| bakes L0/L1/L2 | 3277 / 506 / 81 | **identical** |
+| arena | 4016 of 8192 used | 2048 of 2048 used |
+| acquire refusals | 0 | **2**, over 900 frames |
+| victim walk | never searched | ~22 slots avg |
+
+**The bake counts being identical is the reading that matters:** shrinking the arena 4x changed
+nothing about what the world meshes, because what the world meshes is no longer a function of
+the arena's size.
+
+⚠️ **THE GEOMETRY POOL DID NOT SURVIVE THE SAME CUT, AND A FRAME COUNTER WOULD NOT HAVE SAID SO:**
+
+| `meshPoolMB` | cached chunks | draw cmds L0/L1/L2 | `allocFail` | frame |
+|---|---|---|---|---|
+| 512 (before) | 749 | 211 / 115 / 0 | 0 | 20.00 ms |
+| **256** | **577** | **118 / 112 / 7** | **194** | 20.00 ms |
+| 384 (shipped) | 749 | 290 / 96 / 0 | 0 | 20.00 ms |
+
+The 256 row is what running out looks like: a third of the cached geometry gone and seven chunks
+falling back to a LOD2 draw because their LOD0 mesh could not be stored. **The cost is picture,
+not milliseconds** — which is exactly the kind of regression a frame counter does not show.
+
+⚠️ **`Big.scene` OVERFLOWS THE GEOMETRY POOL AT EVERY BUDGET TESTED**, including the old 512 MiB
+default (`allocFail 1788` at 512, `2104` at 384; 1,060 cached chunks against 793). It is the
+scene to size that pool against next, and it was never run before this shift.
+
+Shipped defaults: `densityArenaSlots` 2048, `meshPoolMB` 384, `cubesPoolMB` 32.
+
+### 0.16.5 ⚠️ THE ONE REAL BUG, AND IT WAS A FOURTH CUDA STREAM
+
+The first wiring put the screen-space fault-ins where they obviously belong — in `DensityPager`,
+which receives the readback and owns `makeResident()` — driven from `tickDensityPaging()` on the
+**async stream**. It produced a **`CUDA_ERROR_ILLEGAL_ADDRESS` on `Big.scene` within a few
+hundred frames**, and then 270,000 sticky-error log lines behind it.
+
+The cause is not in `densityPager.cpp`. A fault-in that has to rebuild a chunk runs the
+regenerator, which reaches `CsgEvaluator::evaluateChunks()` — and that reuses **one** device
+program buffer and **one** device chunk list across every group, on an argument its own comment
+states plainly:
+
+> "Safe to reuse the one buffer across groups: every copy and every launch is on `stream`, and
+> a stream serialises."
+
+That is exactly true, and it is true **per stream**. The bake, the streamer and the edit path
+were already three drivers of that code on three streams; a fourth at up to 192 chunks a tick
+tips a latent race into a reproducible fault — one stream's `cuMemcpyHtoDAsync` landing inside
+another's kernel, and `ensureProgramCapacity()` free-and-reallocating a buffer a queued launch
+already names. The second is an illegal address by construction.
+
+**The fix is architectural, not a lock.** `DensityPager::takeVisibilityRequests()` hands the
+pending set *out*; `VoxelStreamer` faults them in — on the stream it already owns, inside the
+pin scope it already has, from the tick it already runs. The feedback becomes another SOURCE of
+what to ask for, which is what a prefetcher is for.
+
+⚠️ **HOW IT WAS FOUND IS WORTH KEEPING.** Three runs: the change on `Big.scene` (faults), the
+change with only that one call commented out (clean), and `HEAD` built in a throwaway worktree
+(clean). Nothing smaller than the third run could have told a regression from a scene that had
+simply never been driven — `Big.scene` was added by the previous commit and this shift is the
+first time anything ran it.
+
+⚠️ **AND THE LATENT RACE IS STILL THERE FOR THE OTHER THREE.** Nothing about this fix makes
+`CsgEvaluator` safe for concurrent streams; it removes the fourth caller. **Do not add a fifth**
+without either giving the evaluator per-stream scratch or serialising the callers.
+
+### 0.16.6 Files
+
+| file | what |
+|---|---|
+| `src/compute/svo/voxelLayerFile.h/.cpp` | **new.** The `.voxel`: header, sector directory, atomic write, lazy read. Every directory offset checked against the real file length before it is trusted. |
+| `src/compute/svo/voxelLayer.h/.cpp` | `openFile()`, `saveTo()`, `ensureSectorResident()`, `holds()` from two sources, the two callback wires, `pool()`. Pool config is now a whole `BitstreamArenaConfig` — `segmentBytes` is what makes eviction reachable at all. |
+| `src/compute/svo/bitstreamArena.h/.cpp` | `setEvictionCallback()`, `setClass()`, `bytesOf()`. |
+| `src/compute/svo/sectorBitstreamStore.h/.cpp` | `notePoolEvicted()`, `reclassify()`, `collectSectors()`, `hasSector()`. |
+| `src/compute/svo/voxelLayerCache.h/.cpp` | `setSectorFaultHandler()` — the tier below L2, as one function. |
+| `src/compute/svo/voxelStreamer.h/.cpp` | `StreamTarget`, the bootstrap shell (radius **and** count), `streamSectorsL2()`, `rebuildVisibleQueue()`, layer coverage in the desired set. |
+| `src/compute/svo/densityPager.h/.cpp` | `VisibilityResidencyConfig`, `takeVisibilityRequests()` — and read its comment before moving it back. |
+| `src/editor/editorScene.h/.cpp` | post-save / post-load hooks, for state that lives *beside* the document rather than in it. |
+| `src/editor/editorVoxelWorld.h/.cpp` | `saveVoxelLayers()` / `loadVoxelLayers()` — `<scene stem>.layers/<uuid>.voxel` — the L2 query hook, and the `Screen-space L1:` heartbeat. |
+| `src/editor/editorUI.h/.cpp` | the **Bitstream Cache (L2)** window: a treemap of resident sectors, coloured by distance from the camera against the load radius. |
+| `src/core/engineConfig.h` | the two shrunk budgets, with the A/B tables in the comments. |
+| `tests/suites/test_voxel_layer_io.cpp` | **new.** 6 cases, own ctest entry `VoxelLayerIo`. |
+
+### 0.16.7 What this landing deliberately does NOT do
+
+1. **THE VOXELIZE TOOL IS STILL UNPRESSED BY A HUMAN.** Owed since §0.13.6 and now owed against
+   a third architecture. Everything under it is tested and both fixtures run clean, but a real
+   baked layer has never been saved, reloaded and streamed through the UI — and §0.16.3 says why
+   no headless run can stand in for that.
+2. **COARSE CASCADES ARE STILL SERVED BY THE GLOBAL TIER.** A `.voxel` has room for LOD1/LOD2
+   sectors in its directory and `VoxelizeJob` only files LOD0 into the layer, so a file-backed
+   layer's coarse pages still come from `CoarsePager` out of the global sector store. §0.14.5's
+   unasserted refill fix is still load-bearing.
+3. **NOTHING REQUESTS COARSE PAGES BY VISIBILITY.** `notePageVisibility()` drops LOD1/LOD2
+   entries when the pager is coarse-keyed (they carry group indices, not macro indices), so the
+   screen drives the fine arena only.
+4. **`CSG_OP_PUSH_LAYER` IS STILL OPEN** — §0.15.5's item 1, and still the largest one.
+
+### ⚠️ Do this first next shift
+
+1. **DRIVE THE VOXELIZE TOOL THROUGH THE UI**, then save, quit, reload, and fly at the layer
+   with the **Bitstream Cache (L2)** window open. That single manual pass exercises every line
+   this shift added and is the only thing that can — see §0.16.3.
+2. **SIZE `meshPoolMB` AGAINST `Big.scene`**, which overflows it at every budget tested.
+3. **`CSG_OP_PUSH_LAYER`.**
+4. **A coarse pager fixture.** Three shifts running.
+5. Everything in §0.11–§0.15's lists that is still open.
 
 ---
 

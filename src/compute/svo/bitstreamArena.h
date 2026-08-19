@@ -102,6 +102,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -306,9 +307,61 @@ namespace compute::svo {
         ///         confuse here.
         bool classOf(uint32_t macroIdx, BitstreamClass& outClass) const;
 
+        /**
+         * @brief Moves an entry between classes without touching its bytes.
+         *
+         * FOR EXACTLY ONE EVENT: a layer that existed only in RAM has just been
+         * written to a `.voxel`, so every sector of it stopped being
+         * irreplaceable and became re-readable. Before the save those entries are
+         * `Voxelized` and this arena may not drop one; after it they are `Warm`
+         * and it may. Doing that by re-putting each container would copy the whole
+         * layer through the pool a second time for a bookkeeping change.
+         *
+         * WARNING: DEMOTING TO Warm IS A PROMISE. It says something else can
+         * produce these bytes. Making it while nothing can is silent data loss the
+         * moment the budget bites, which is why the only caller is the one that
+         * has just finished writing the file.
+         *
+         * @return false when @p macroIdx is not held.
+         */
+        bool setClass(uint32_t macroIdx, BitstreamClass cls);
+
+        /// Container bytes stored for @p macroIdx, or 0 when it is not held.
+        /// For the L2 debug view, which needs a per-entry size and must not pay
+        /// a `get()` -- that would copy every container into the scratch vector
+        /// to read one integer off each.
+        size_t bytesOf(uint32_t macroIdx) const;
+
         /// Entries held, coldest warm entry first, then the durable ones in an
         /// unspecified order. For tests and the metrics panel.
         std::vector<uint32_t> heldChunks() const;
+
+        /**
+         * @brief Called with a key the instant the budget drops it.
+         *
+         * ══ ⚠️ WITHOUT THIS, A BOUNDED L2 MAKES `hasPage()` LIE ══════════════
+         *
+         * `SectorBitstreamStore` mirrors each sector's occupancy so that "do you
+         * hold this page" costs eight bytes instead of a 126 KiB container copy
+         * (see its header). The mirror is correct for as long as nothing leaves
+         * the pool behind its back -- which was true while every entry a layer
+         * filed was `Voxelized`, i.e. never a victim.
+         *
+         * A FILE-BACKED layer files `Warm`, because its bytes can be read again
+         * from the `.voxel` on disk, and that is the whole reason radius
+         * streaming into L2 is bounded rather than a one-way accumulation. So
+         * entries now DO leave, and a mirror that did not hear about it would
+         * report a page as stored, hand the decoder a sector the pool no longer
+         * has, and composite the chunk as air -- a hole in the world several
+         * minutes after the eviction that caused it.
+         *
+         * Fired ONLY for budget evictions. A `put()` that replaces an entry and
+         * an explicit `erase()` are the caller's own doing and it already knows;
+         * announcing those would make every re-put look like a loss.
+         */
+        void setEvictionCallback(std::function<void(uint32_t)> callback) {
+            m_onEvict = std::move(callback);
+        }
 
         /**
          * @brief Recomputes every derived figure from the entries and the pool
@@ -418,6 +471,10 @@ namespace compute::svo {
 
         /// What get() returns a pointer into. See its contract.
         mutable std::vector<uint8_t> m_view;
+
+        /// See setEvictionCallback(). Not mutable: get() refreshes heat but
+        /// never drops anything, so nothing on a const path can fire this.
+        std::function<void(uint32_t)> m_onEvict;
     };
 
 } // namespace compute::svo

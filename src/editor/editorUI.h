@@ -214,6 +214,28 @@ namespace editor {
          */
         void drawDensityCache();
 
+        /**
+         * @brief The L2 bitstream cache: which compressed sectors are resident,
+         *        how big each is, and how far it is from the camera.
+         *
+         * ══ THE ONE QUESTION IT ANSWERS THAT NOTHING ELSE CAN ═══════════════
+         *
+         * As of shift 23 the radius streamer aims at L2 rather than at L1
+         * (voxelStreamer.h), and "is radius-based sector loading working" has no
+         * counter that answers it. The pool's byte total rises either way. What
+         * distinguishes a working radius from a broken one is the SHAPE of the
+         * residency -- a ball around the viewer against a scatter of whatever the
+         * camera has ever flown past -- so the default colouring is distance, and
+         * the load radius is drawn on the legend as the scale.
+         *
+         * A treemap rather than the grid the Density Cache window uses, and for
+         * the reason stated over drawCacheTreemap(): these entries are
+         * variable-size by an order of magnitude (an air sector against a dense
+         * one), so area has to mean bytes. The density arena's cells are uniform
+         * and a grid shows that pool completely.
+         */
+        void drawBitstreamCache();
+
         // --- scene file commands, driven from the File menu --------------------
         void newScene();
         void openScene();
@@ -280,6 +302,7 @@ namespace editor {
         // when nobody is reading it, and a shut window costs nothing at all.
         bool showCacheTreemap    = false;
         bool showDensityCache    = false;
+        bool showBitstreamCache  = false;
 
         bool showDemoWindow      = false;
 
@@ -410,6 +433,39 @@ namespace editor {
         };
 
         DensityCacheView densityCache;
+
+        // ----------------------------------------------------------------------
+        // THE L2 BITSTREAM CACHE VIEW
+        //
+        // Between the other two in the amount of state it needs: a treemap's
+        // layout scratch, but only ONE level of it -- sectors are grouped by
+        // layer, and a scene has a handful of layers rather than the hundreds of
+        // chunks the geometry cache groups by, so the outer level is a row of
+        // headers rather than a nested map.
+        // ----------------------------------------------------------------------
+        struct BitstreamCacheView {
+            enum class Colour : int {
+                Distance = 0,   ///< The default. Metres from the camera.
+                Layer,          ///< Hue per layer, for a scene with several.
+                Size,           ///< Container bytes -- air sectors against dense ones.
+                Count
+            };
+
+            Colour colour = Colour::Distance;
+
+            /// Same argument as the other two views': a sector faulting in under
+            /// the cursor moves the cell out from under it.
+            bool frozen = false;
+
+            core::BitstreamCacheView snapshot;
+
+            /// Layout scratch, reused frame to frame.
+            std::vector<uint32_t>    order;
+            std::vector<double>      weights;
+            std::vector<TreemapRect> rects;
+        };
+
+        BitstreamCacheView bitstreamCache;
 
         bool layoutResetRequested = false;
         bool exitRequested        = false;

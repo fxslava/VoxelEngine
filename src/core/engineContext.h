@@ -281,6 +281,98 @@ namespace core {
         uint64_t age = 0;
     };
 
+    // ==========================================================================
+    // THE L2 BITSTREAM CACHE, AS A PICTURE
+    //
+    // The two windows that already exist are about L1: uncompressed density
+    // (DensityArenaSlot, above) and baked geometry (GeometryCacheBlock). Both are
+    // filled by what is ON SCREEN as of shift 23, and both are small.
+    //
+    // L2 is the tier the RADIUS now streams into -- compressed 4x4x4 sectors,
+    // read out of a layer's `.voxel` and held in its own budgeted pool. It is
+    // where the question "is radius-based loading actually working" is answered,
+    // and no counter answers it: the pool's byte total goes up either way. What
+    // says it is working is WHERE the resident sectors are, which is why the
+    // structure below carries each sector's distance from the camera.
+    //
+    // ⚠️ ONE ENTRY IS 64 CHUNKS, WHICH IS WHY THIS IS A DIFFERENT PICTURE FROM
+    // THE DENSITY GRID. The arena's cells are interchangeable and uniform, so a
+    // flat grid shows it completely. Sector containers are variable-size by an
+    // order of magnitude (an air sector against a dense one), so area has to
+    // mean something -- hence a treemap, exactly as with the geometry cache.
+    // ==========================================================================
+
+    /// One VoxelLayer's L2, summarised. The layer is the unit of ownership: each
+    /// has its own pool, its own budget and its own file, so a total across them
+    /// would hide the one thing worth seeing (which layer is spending the RAM).
+    struct BitstreamCacheLayer {
+        uint64_t uuid = 0;
+        std::string name;
+
+        /// False for a layer that has never been saved. THE FIELD THAT DECIDES
+        /// WHETHER ANYTHING HERE IS A CACHE: without a file the sectors are the
+        /// only copy, cannot be dropped, and the residency only grows.
+        bool fileBacked = false;
+
+        uint32_t residentSectors = 0;
+        uint32_t residentChunks  = 0;
+
+        /// Sectors and bytes the layer's `.voxel` holds. Against the two above,
+        /// the share of the layer that is currently in RAM.
+        uint32_t fileSectors = 0;
+        uint64_t fileBytes   = 0;
+
+        uint64_t storedBytes = 0;   ///< container bytes held
+        uint64_t heldBytes   = 0;   ///< ...charged to size-class blocks
+        uint64_t pooledBytes = 0;   ///< ...including free blocks in retained segments
+        uint64_t budgetBytes = 0;
+
+        uint64_t sectorFaults   = 0;   ///< reads off disk into L2
+        uint64_t sectorMisses   = 0;   ///< ...that failed. MUST STAY ZERO.
+        uint64_t poolEvictions  = 0;   ///< sectors the budget dropped
+
+        /// The layer's unpack cache (L1 for the layer). Its hit rate against the
+        /// decode count is what says whether the compositing pass is walking
+        /// sectors in order or thrashing.
+        uint64_t unpackHits    = 0;
+        uint64_t unpackDecodes = 0;
+    };
+
+    /// One resident sector.
+    struct BitstreamCacheSector {
+        uint32_t layer = 0;         ///< index into BitstreamCacheView::layers
+        uint32_t lod = 0;
+        uint32_t sectorIndex = 0;
+
+        /// Chunks the container carries -- popcount of the occupancy. Up to 64,
+        /// and fewer at a footprint's edge.
+        uint32_t chunks = 0;
+        uint32_t bytes  = 0;
+
+        /// Minimum-corner CHUNK coordinates of the sector in the global grid.
+        uint32_t ox = 0, oy = 0, oz = 0;
+
+        /// Metres from the camera to the sector's centre, at snapshot time. THE
+        /// FIELD THE WINDOW EXISTS FOR: sectors should be a ball around the
+        /// viewer, and a scatter of distant ones is residency that is not being
+        /// reclaimed.
+        float distance = 0.0f;
+    };
+
+    struct BitstreamCacheView {
+        /// False when there is no compositor, no layer registry, or no layers --
+        /// which for a purely procedural world is the normal, correct state.
+        bool available = false;
+
+        /// What the streamer is currently asking for, so the distance colouring
+        /// has a scale that means something rather than being normalised to
+        /// whatever happens to be furthest.
+        float loadRadius = 0.0f;
+
+        std::vector<BitstreamCacheLayer>  layers;
+        std::vector<BitstreamCacheSector> sectors;
+    };
+
     /// The counters beside that grid. Everything here is cheap to read and none
     /// of it requires the slot vector, so a collapsed window costs nothing.
     struct DensityArenaMetrics {
@@ -502,6 +594,12 @@ namespace core {
         /// should not pay for it. Fills a caller-owned vector for the same
         /// reason queryGeometryCacheBlocks does.
         std::function<void(std::vector<DensityArenaSlot>&)> queryDensityArenaSlots;
+
+        /// The L2 bitstream cache, layer by layer and sector by sector. O(resident
+        /// sectors), which is hundreds rather than the arena's thousands -- but
+        /// still filled only while the window is open, for the same reason the
+        /// slot vector is. Fills a caller-owned view.
+        std::function<void(BitstreamCacheView&)> queryBitstreamCache;
 
         /// Flips r_voxelCachedGeometry, so the panel can A/B the cached
         /// representation against the per-frame one without a restart. A

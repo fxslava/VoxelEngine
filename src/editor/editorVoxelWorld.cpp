@@ -8,6 +8,8 @@
 #include "compute/svo/terrainCanvas.h"
 #include "compute/svo/terrainFootprint.h"
 #include "compute/svo/voxelRenderManager.h"
+#include "compute/streaming/voxelPacket.h"
+#include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/voxelizer.h"
 #include "scene/camera.h"
@@ -19,6 +21,8 @@
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
+
+#include <filesystem>
 
 #include <cmath>
 
@@ -354,6 +358,110 @@ namespace editor {
                                     ? core::DensitySlotKind::GhostNeighbour
                                     : core::DensitySlotKind::Resident;
                     out.push_back(cell);
+                }
+            };
+            // ══════════════════════════════════════════════════════════════
+            // THE L2 BITSTREAM CACHE
+            //
+            // ⚠️ EVERY FIGURE HERE IS PER LAYER, because every layer has its own
+            // pool, budget and file. A total would answer "how much RAM is L2
+            // using" and would hide the only question the window is for -- which
+            // layer, and WHERE around the camera.
+            //
+            // The distance is computed here rather than in the UI because this is
+            // the side that knows the world's metres-per-chunk; handing the panel
+            // an SvoWorldConfig so it could do the arithmetic would be the second
+            // place that arithmetic lives.
+            // ══════════════════════════════════════════════════════════════
+            ctx->queryBitstreamCache = [this](core::BitstreamCacheView& out) {
+                out.layers.clear();
+                out.sectors.clear();
+                out.available = false;
+                out.loadRadius = 0.0f;
+
+                compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
+                compute::svo::SvoManager* svo = simEngine.getSvoManager();
+                if (!layers || !svo || layers->empty()) return;
+
+                out.available = true;
+                if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+                    out.loadRadius = streamer->stats().activeLoadRadius;
+                }
+
+                const compute::svo::SvoWorldConfig config = svo->getWorldConfig();
+                const float sx = config.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
+                const float sy = config.getVoxelSizeY() * compute::svo::SVO_PAGE_DIM;
+                const float sz = config.getVoxelSizeZ() * compute::svo::SVO_PAGE_DIM;
+
+                uint32_t layerIndex = 0;
+                for (const auto& owned : layers->layers()) {
+                    compute::svo::VoxelLayer* layer = owned.get();
+                    if (!layer || !layer->isReady()) continue;
+
+                    const compute::svo::VoxelLayerStats ls = layer->stats();
+                    const compute::svo::BitstreamArenaStats as = layer->pool().stats();
+                    const compute::svo::SectorStoreStats ss = layer->store().stats();
+                    const compute::svo::VoxelLayerCacheStats cs = layer->cache().stats();
+
+                    core::BitstreamCacheLayer row;
+                    row.uuid            = layer->uuid();
+                    row.name            = layer->desc().name;
+                    row.fileBacked      = layer->isFileBacked();
+                    row.residentSectors = as.entries;
+                    row.residentChunks  = ls.storedChunks;
+                    row.fileSectors     = ls.fileSectors;
+                    row.fileBytes       = ls.fileBytes;
+                    row.storedBytes     = as.storedBytes;
+                    row.heldBytes       = as.heldBytes;
+                    row.pooledBytes     = as.pooledBytes;
+                    row.budgetBytes     = layer->pool().config().budgetBytes;
+                    row.sectorFaults    = ls.sectorFaults;
+                    row.sectorMisses    = ls.sectorMisses;
+                    row.poolEvictions   = ss.poolEvictions;
+                    row.unpackHits      = cs.hits;
+                    row.unpackDecodes   = cs.decodes;
+                    out.layers.push_back(std::move(row));
+
+                    std::vector<uint32_t> keys;
+                    layer->store().collectSectors(keys);
+
+                    for (const uint32_t key : keys) {
+                        const uint32_t lod = compute::svo::sectorKeyLod(key);
+                        const uint32_t idx = compute::svo::sectorKeyIndex(key);
+
+                        const compute::svo::SectorSpace* space = layer->space().isValid()
+                            ? &layer->space() : nullptr;
+                        if (!space || lod != 0) continue;   // one cascade per layer today
+
+                        core::BitstreamCacheSector cell;
+                        cell.layer       = layerIndex;
+                        cell.lod         = lod;
+                        cell.sectorIndex = idx;
+                        cell.bytes       = static_cast<uint32_t>(layer->pool().bytesOf(key));
+                        cell.chunks      = static_cast<uint32_t>(
+                            compute::streaming::popcount64(layer->store().occupancyOf(lod, idx)));
+
+                        uint32_t ox = 0, oy = 0, oz = 0;
+                        if (space->sectorOrigin(idx, ox, oy, oz)) {
+                            cell.ox = ox; cell.oy = oy; cell.oz = oz;
+
+                            // The sector's centre: its min corner plus two chunks
+                            // (a sector is 4x4x4 pages, and at LOD0 a page is a
+                            // chunk).
+                            const float cxm = config.worldMin.x + (ox + 2.0f) * sx;
+                            const float cym = config.worldMin.y + (oy + 2.0f) * sy;
+                            const float czm = config.worldMin.z + (oz + 2.0f) * sz;
+
+                            const float dx = cxm - lastEye.x;
+                            const float dy = cym - lastEye.y;
+                            const float dz = czm - lastEye.z;
+                            cell.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        }
+
+                        out.sectors.push_back(cell);
+                    }
+
+                    ++layerIndex;
                 }
             };
             ctx->queryGeometryCacheBlocks = [this](std::vector<core::GeometryCacheBlock>& out) {
@@ -953,6 +1061,8 @@ namespace editor {
         // touching the device, so the cost here is a few integer comparisons in
         // the common case -- see VoxelStreamer's header for the three separate
         // mechanisms that keep it that way.
+        lastEye = eye;
+
         if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
             streamer->update(eye);
         }
@@ -1150,6 +1260,29 @@ namespace editor {
                          byLod[0] + byLod[1] + byLod[2], byLod[0], byLod[1], byLod[2],
                          arena.visibleHits, arena.visibleMisses);
 
+                // ══ ...AND WHAT THAT FEEDBACK ACTUALLY GOT, WHICH IS THE
+                //    READING SHIFT 24 ADDED AND THE ONE THAT SAYS THE LOOP IS
+                //    CLOSING ═══════════════════════════════════════════════════
+                //
+                // The line above says what the screen ASKED for. Since the
+                // radius streamer was re-aimed at L2, this is very nearly the
+                // whole of L1's fill rate -- so `loaded` sitting at zero while
+                // `requested` climbs is the loop failing to close, and it is
+                // invisible in every other counter here (the arena would simply
+                // read as quiet).
+                //
+                // `shell` is the bootstrap: a hundred-odd chunks around the
+                // camera that exist so the feedback has something to start from
+                // (voxelStreamer.h). If it is the ONLY thing in the arena, the
+                // screen-space path is not running at all.
+                if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+                    const compute::svo::VoxelStreamingStats& ss = streamer->stats();
+                    LOG_INFO("[Editor] Screen-space L1: {} requested / {} loaded this tick | "
+                             "shell {} chunks | L2 sectors {} asked, {} read, {} already held",
+                             ss.visibleRequested, ss.visibleLoaded, ss.bootstrapChunks,
+                             ss.sectorsRequested, ss.sectorsFaulted, ss.sectorsAlreadyResident);
+                }
+
                 // ══ THE HYBRID, AS TWO RATIOS ═════════════════════════════════
                 //
                 // ⚠️ `decodes` AGAINST `regenerations` NO LONGER MEASURES A CACHE
@@ -1300,6 +1433,7 @@ namespace editor {
             ctx->queryPageFeedbackMetrics = nullptr;
             ctx->queryDensityArenaMetrics = nullptr;
             ctx->queryDensityArenaSlots   = nullptr;
+            ctx->queryBitstreamCache      = nullptr;
             ctx->cuda       = nullptr;
             ctx->sim        = nullptr;
             ctx->svoManager = nullptr;
@@ -1630,6 +1764,158 @@ namespace editor {
         // same pass that serviced it.
         if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
             for (const Orphan& orphan : orphaned) rocks->markDensityDirty(orphan.region);
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // PERSISTENCE
+    //
+    // Read the block over the declarations in editorVoxelWorld.h first: one
+    // `.voxel` per layer, in a `<scene stem>.layers` directory beside the
+    // `.scene`, named by the layer's uuid.
+    // ══════════════════════════════════════════════════════════════════════
+
+    std::string EditorVoxelWorld::layerDirectoryFor(const std::string& scenePath) {
+        if (scenePath.empty()) return {};
+
+        const std::filesystem::path scene(scenePath);
+        std::filesystem::path dir = scene.parent_path();
+        dir /= scene.stem().string() + ".layers";
+        return dir.string();
+    }
+
+    namespace {
+        /// `<dir>/<uuid as 16 hex digits>.voxel`. One place, because a save that
+        /// spells this differently from the load is a layer that vanishes on
+        /// reload with both halves looking correct.
+        std::string layerFilePath(const std::string& dir, uint64_t uuid) {
+            char name[32] = {};
+            std::snprintf(name, sizeof(name), "%016llx.voxel",
+                          static_cast<unsigned long long>(uuid));
+            return (std::filesystem::path(dir) / name).string();
+        }
+    } // namespace
+
+    void EditorVoxelWorld::saveVoxelLayers(entt::registry& registry,
+                                           const std::string& scenePath) {
+        compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
+        if (!layers || layers->empty()) return;
+
+        const std::string dir = layerDirectoryFor(scenePath);
+        if (dir.empty()) return;
+
+        layerDirectory = dir;
+
+        // ⚠️ ONLY THE LAYERS THE DOCUMENT STILL CLAIMS. An engine layer with no
+        // entity is one syncVoxelLayers() is about to collect (an undone
+        // voxelize, a cancelled one), and writing it would put a file on disk
+        // that the very next load would find, register, and composite -- reviving
+        // a layer the user deleted, which for a Subtract removes what it should
+        // have kept. The same "does a live entity claim this" question the
+        // reconcile asks, asked at the other end of the layer's life.
+        std::vector<uint64_t> claimed;
+        auto view = registry.view<const core::VoxelLayerComponent, const core::UUIDComponent>();
+        for (const entt::entity entity : view) {
+            claimed.push_back(view.get<const core::UUIDComponent>(entity).value);
+        }
+
+        uint32_t written = 0, failed = 0;
+        for (const auto& layer : layers->layers()) {
+            if (!layer) continue;
+            if (std::find(claimed.begin(), claimed.end(), layer->uuid()) == claimed.end()) continue;
+
+            if (layer->saveTo(layerFilePath(dir, layer->uuid()))) ++written; else ++failed;
+        }
+
+        if (written || failed) {
+            LOG_INFO("[Editor] Voxel layer sidecars for '{}': {} written, {} failed, into '{}'.",
+                     scenePath, written, failed, dir);
+        }
+    }
+
+    void EditorVoxelWorld::loadVoxelLayers(entt::registry& registry,
+                                           const std::string& scenePath) {
+        compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (!layers || !svo) return;
+
+        const std::string dir = layerDirectoryFor(scenePath);
+        if (dir.empty()) return;
+
+        layerDirectory = dir;
+
+        std::error_code error;
+        if (!std::filesystem::exists(dir, error)) return;
+
+        const uint32_t gridX = svo->getGridX();
+        const uint32_t gridY = svo->getGridY();
+        const uint32_t gridZ = svo->getGridZ();
+
+        uint32_t opened = 0, missing = 0;
+
+        auto view = registry.view<const core::VoxelLayerComponent, const core::UUIDComponent>();
+        for (const entt::entity entity : view) {
+            const uint64_t uuid = view.get<const core::UUIDComponent>(entity).value;
+
+            // ⚠️ ONLY Frozen LAYERS HAVE DENSITY OF THEIR OWN. A Canvas layer is
+            // the terrain substrate and is described by the scene; asking for a
+            // `.voxel` for one would look for a file that correctly does not
+            // exist and log a miss for every scene ever authored.
+            if (view.get<const core::VoxelLayerComponent>(entity).source
+                != core::VoxelLayerSource::Frozen) {
+                continue;
+            }
+
+            if (layers->find(uuid)) continue;   // already registered; a reload of the same scene
+
+            const std::string path = layerFilePath(dir, uuid);
+            if (!std::filesystem::exists(path, error)) {
+                // A Frozen layer entity with no sidecar. Not fatal and worth a
+                // line: it is what a scene saved by a build before this shift
+                // looks like, and what a hand-copied `.scene` without its
+                // `.layers` directory looks like. The entity stays, the outliner
+                // shows it, and it composites nothing.
+                ++missing;
+                LOG_WARN("[Editor] Voxel layer {:016x} has no '{}'. The entity is in the scene "
+                         "and its density is not; it will composite nothing.", uuid, path);
+                continue;
+            }
+
+            auto owned = std::make_unique<compute::svo::VoxelLayer>();
+            if (!owned->openFile(&cuda, path, gridX, gridY, gridZ)) continue;
+
+            const compute::svo::VoxelLayerDesc desc = owned->desc();
+            if (!layers->add(std::move(owned))) continue;
+            ++opened;
+
+            // ⚠️ AND THE FOOTPRINT IS REPAINTED, exactly as removing a layer
+            // repaints it. Adding an input is as much a change as removing one,
+            // and the CSG tree cannot notice because nothing in it refers to the
+            // layer -- so any chunk of that region already resident would keep
+            // compositing without it until something happened to evict it. The
+            // mirror image of syncVoxelLayers()' removal half, and the same
+            // failure if it is left out.
+            if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
+                const compute::svo::SvoWorldConfig config = svo->getWorldConfig();
+                const float sx = config.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
+                const float sy = config.getVoxelSizeY() * compute::svo::SVO_PAGE_DIM;
+                const float sz = config.getVoxelSizeZ() * compute::svo::SVO_PAGE_DIM;
+
+                compute::svo::WorldBounds region;
+                region.min = { config.worldMin.x + desc.minCx * sx,
+                               config.worldMin.y + desc.minCy * sy,
+                               config.worldMin.z + desc.minCz * sz };
+                region.max = { config.worldMin.x + (desc.maxCx + 1) * sx,
+                               config.worldMin.y + (desc.maxCy + 1) * sy,
+                               config.worldMin.z + (desc.maxCz + 1) * sz };
+                rocks->markDensityDirty(region);
+            }
+        }
+
+        if (opened || missing) {
+            LOG_INFO("[Editor] Voxel layer sidecars for '{}': {} opened, {} missing, from '{}'. "
+                     "No density has been read -- the streamer faults sectors in by radius.",
+                     scenePath, opened, missing, dir);
         }
     }
 

@@ -318,7 +318,17 @@ namespace compute {
             // The streamer stops owning pages and becomes a prefetcher -- and
             // stops evicting by distance, which is the behaviour change rather
             // than the plumbing. See voxelStreamer.h's table.
-            if (m_streamer) m_streamer->setDensityPager(m_densityPager.get());
+            if (m_streamer) {
+                m_streamer->setDensityPager(m_densityPager.get());
+
+                // ...and its radius stops aiming at L1. The registry is what
+                // gives it something to fault: a layer's sectors, out of that
+                // layer's own .voxel, into that layer's own bitstream cache.
+                // Null (no compositor, see above) leaves the L2 target a no-op,
+                // which is the correct answer for a world with no compressed
+                // density in it -- see voxelStreamer.h.
+                m_streamer->setLayerRegistry(m_voxelLayers.get());
+            }
 
             LOG_INFO("SimulationEngine: density paging ON -- {} arena slots ({:.1f} MiB of LOD0), "
                      "page pool sized to match instead of {} pages.",
@@ -418,6 +428,17 @@ namespace compute {
         }
 
         m_densityPager->update(m_cuda->getAsyncStream(), underPressure);
+
+        // ⚠️ AND NOTHING HERE FAULTS IN WHAT THE SCREEN ASKED FOR, WHICH IS
+        // DELIBERATE AND WAS FOUND THE HARD WAY. The first wiring called
+        // `serviceVisibilityRequests()` on this stream, and it produced a
+        // CUDA_ERROR_ILLEGAL_ADDRESS on Big.scene: a regenerating fault-in
+        // reaches CsgEvaluator, whose one program buffer and one chunk list are
+        // safe only because "every copy and every launch is on `stream`, and a
+        // stream serialises" -- an argument that is per stream and that a fourth
+        // concurrent driver breaks. See DensityPager::takeVisibilityRequests(),
+        // which is where the requests go instead: to the streamer, which already
+        // owns a stream and already pins for the tick.
 
         // The coarse arenas' clocks. No update() of its own: there is no encode
         // to poll, no debounce to advance and no store to write -- which is the

@@ -325,6 +325,29 @@ namespace editor {
             preSave = std::move(hook);
         }
 
+        /**
+         * @brief Run after a successful save, with the path that was written.
+         *
+         * ⚠️ NOT THE SAME HOOK AS preSave WITH A DIFFERENT ARGUMENT. preSave
+         * folds out-of-registry state INTO the document so the serialiser can
+         * see it. This is for state that does not go in the document at all and
+         * has to be written BESIDE it -- today exactly one thing: a voxel
+         * layer's density, which is hundreds of megabytes of compressed sectors
+         * and belongs in a `.voxel` next to the scene rather than in it.
+         *
+         * The path is passed because a Save As has to put the sidecars beside
+         * the NEW file, and `currentPath()` has only just become that.
+         */
+        void setPostSaveHook(std::function<void(entt::registry&, const std::string&)> hook) {
+            postSave = std::move(hook);
+        }
+
+        /// The mirror image: run after a successful load, with the path read.
+        /// Where the sidecars beside a scene are opened.
+        void setPostLoadHook(std::function<void(entt::registry&, const std::string&)> hook) {
+            postLoad = std::move(hook);
+        }
+
         bool saveToFile(const std::string& path);
         bool loadFromFile(const std::string& path);
 
@@ -383,6 +406,10 @@ namespace editor {
         std::function<void(entt::registry&)> preSave;
 
         std::string scenePath;
+
+        /// See setPostSaveHook() / setPostLoadHook().
+        std::function<void(entt::registry&, const std::string&)> postSave;
+        std::function<void(entt::registry&, const std::string&)> postLoad;
         std::string snapshot;
 
         // The selection at the moment captureSnapshot() ran, held as an id

@@ -4,6 +4,8 @@
 #include "compute/streaming/voxelPacket.h"   // popcount64
 #include "core/logger.h"
 
+#include <algorithm>
+
 namespace compute::svo {
 
     using compute::streaming::ContainerStatus;
@@ -156,6 +158,49 @@ namespace compute::svo {
 
         ++m_counters.sectorHits;
         return held;
+    }
+
+    bool SectorBitstreamStore::hasSector(uint32_t lod, uint32_t sectorIndex) const {
+        const uint32_t key = makeSectorKey(lod, sectorIndex);
+        return key != kInvalidSector && m_sectors.find(key) != m_sectors.end();
+    }
+
+    void SectorBitstreamStore::collectSectors(std::vector<uint32_t>& outKeys) const {
+        outKeys.clear();
+        outKeys.reserve(m_sectors.size());
+        for (const auto& [key, entry] : m_sectors) {
+            (void)entry;
+            outKeys.push_back(key);
+        }
+    }
+
+    void SectorBitstreamStore::reclassify(BitstreamClass cls) {
+        if (!isReady()) return;
+        for (auto& [key, entry] : m_sectors) {
+            entry.cls = cls;
+            m_pool->setClass(key, cls);
+        }
+    }
+
+    void SectorBitstreamStore::notePoolEvicted(uint32_t key) {
+        // Not ours. The pool is shared with the chunk-keyed tier and an eviction
+        // there names a macro index, which has no sector-key tag -- see
+        // sectorSpace.h on why the two spaces are disjoint by construction.
+        if (!isSectorKey(key)) return;
+
+        const auto it = m_sectors.find(key);
+        if (it == m_sectors.end()) return;
+
+        const uint32_t lod = sectorKeyLod(key);
+        if (lod < SVO_MAX_LODS) {
+            const uint32_t pages =
+                static_cast<uint32_t>(compute::streaming::popcount64(it->second.occupancy));
+            m_counters.pages[lod] -= std::min(m_counters.pages[lod], pages);
+            if (m_counters.sectors[lod] > 0) --m_counters.sectors[lod];
+        }
+
+        m_sectors.erase(it);
+        ++m_counters.poolEvictions;
     }
 
     uint64_t SectorBitstreamStore::occupancyOf(uint32_t lod, uint32_t sectorIndex) const {

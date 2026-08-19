@@ -750,6 +750,13 @@ void DensityPager::resetResidency() {
 
 void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count) {
     for (uint32_t& n : m_visibleByLod) n = 0;
+
+    // ⚠️ CLEARED UNCONDITIONALLY, INCLUDING ON A NULL READBACK. The pending set
+    // is "what THIS frame wants and does not have", so carrying the previous
+    // frame's answer past a frame that reported nothing would have the pager
+    // faulting in a view the camera has already left. See the header.
+    m_visibleWanted.clear();
+
     if (!packedIds) return;
 
     const uint32_t gridCells = m_gridX * m_gridY * m_gridZ;
@@ -800,7 +807,49 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
         if (macroIdx >= gridCells) continue;
 
         m_arena.noteVisible(macroIdx);
+
+        // ...AND THE ASKING HALF. noteVisible() above ranks a chunk the arena is
+        // already holding; this is what gets one that it is not. Under shift 23
+        // nothing else fills L1 by distance, so a chunk on screen with no slot
+        // stays invisible until this asks for it.
+        //
+        // The resident test is here rather than in the service tick so the
+        // pending count reads as "how much of the screen is missing" rather than
+        // as "how many ids the readback carried".
+        if (m_visibility.enabled && !m_arena.isResident(macroIdx)) {
+            m_visibleWanted.push_back(macroIdx);
+        }
     }
+}
+
+// ===========================================================================
+// HANDING THE SCREEN'S REQUESTS TO THE STREAMER
+//
+// Read the contract on takeVisibilityRequests() before changing this. In one
+// line: this class knows WHICH chunks the frame wanted and must not be the
+// thing that faults them in, because a fourth stream driving the CSG
+// evaluator's single scratch buffers is an illegal address waiting for a scene
+// big enough to reach it.
+//
+// No order is imposed. There is nothing here to order BY -- the pager has no
+// camera, and the readback has already thrown away everything except which
+// chunks put a pixel somewhere. Ordering by distance would mean handing this
+// class a viewer position, which is the coupling the feedback design exists to
+// avoid.
+// ===========================================================================
+uint32_t DensityPager::takeVisibilityRequests(std::vector<uint32_t>& outMacroIdx, uint32_t max) {
+    outMacroIdx.clear();
+    if (!m_visibility.enabled || m_visibleWanted.empty() || max == 0) return 0;
+
+    const uint32_t take = std::min<uint32_t>(
+        std::min<uint32_t>(max, m_visibility.maxRequestsPerTick),
+        static_cast<uint32_t>(m_visibleWanted.size()));
+
+    outMacroIdx.assign(m_visibleWanted.begin(), m_visibleWanted.begin() + take);
+    m_visibleWanted.erase(m_visibleWanted.begin(), m_visibleWanted.begin() + take);
+
+    m_stats.visibilityRequests += take;
+    return take;
 }
 
 void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz, WriteSource source) {

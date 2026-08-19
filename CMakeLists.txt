@@ -487,6 +487,14 @@ add_test(NAME DensityPager COMMAND CudaAlgoTests
 # "Voxelize Procedural Layer" leaves behind and the one the engine used to read
 # as empty.
 add_test(NAME Compositor COMMAND CudaAlgoTests --gtest_filter=CompositorTest*)
+
+# The persistence half of the same architecture: a layer written to a .voxel,
+# read back into a fresh object, and composited byte-for-byte -- plus the two
+# polarities of what a file does to L2 (a saved layer's sectors are droppable, an
+# unsaved layer's are not). Registered as its own entry rather than folded into
+# Compositor above so that "persistence is red" and "compositing is red" are
+# distinguishable from the ctest summary alone.
+add_test(NAME VoxelLayerIo COMMAND CudaAlgoTests --gtest_filter=VoxelLayerIoTest*)
 add_test(NAME BitstreamL2 COMMAND CudaAlgoTests
          --gtest_filter=BitstreamArenaTest*:TieredBitstreamStoreTest*:ForcedEvictionTest*)
 # Device-free: the 4x4x4 addressing every cascade's sectors are keyed by, and the

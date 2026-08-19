@@ -785,6 +785,10 @@ namespace editor {
 
         scenePath = path;
         dirty = false;
+
+        // AFTER the path has moved, so a Save As writes its sidecars beside the
+        // new file rather than beside the old one.
+        if (postSave) postSave(world, path);
         return true;
     }
 
@@ -801,6 +805,11 @@ namespace editor {
 
         scenePath = path;
         dirty = false;
+
+        // AFTER the registry has been replaced, because what the hook does is
+        // reconcile engine-side assets against the entities that claim them --
+        // and every one of those entities has only just been created.
+        if (postLoad) postLoad(world, path);
         return true;
     }
 

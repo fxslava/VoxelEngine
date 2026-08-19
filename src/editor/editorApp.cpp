@@ -155,6 +155,22 @@ namespace editor {
             voxelWorld.captureSculptInto(registry);
         });
 
+        // ── AND THE SIDECARS, EITHER SIDE OF THE DOCUMENT ────────────────────
+        //
+        // A voxelized layer's density is not in the .scene and cannot be: it is
+        // hundreds of megabytes of compressed sectors, and the serialiser sits
+        // below the compute layer and may not name a VoxelLayer. So it is written
+        // beside the scene and read back beside it -- see
+        // EditorVoxelWorld::saveVoxelLayers(). Installed here for the reason the
+        // hook above is: EditorUI triggers the save and owns neither world.
+        scene.setPostSaveHook([this](entt::registry& registry, const std::string& path) {
+            voxelWorld.saveVoxelLayers(registry, path);
+        });
+
+        scene.setPostLoadHook([this](entt::registry& registry, const std::string& path) {
+            voxelWorld.loadVoxelLayers(registry, path);
+        });
+
         // ----------------------------------------------------------------------
         // WORLD-LEVEL VOXEL COMMANDS
         //

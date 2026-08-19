@@ -406,6 +406,26 @@ namespace compute::svo {
         void clearDirty() { m_dirtyRects.clear(); }
 
         /**
+         * @brief Declares a world region's density stale, without any node having
+         *        moved.
+         *
+         * Every other dirty rect comes from a node appearing, moving, changing
+         * shape or being deleted -- rebuild() derives them by comparing the tree
+         * against its previous state. This is for a change the TREE CANNOT SEE:
+         * a VoxelLayer being unregistered.
+         *
+         * A layer is an input to the composite exactly as the CSG stack is, so
+         * removing one is exactly as much a change as moving a node -- and the
+         * tree has no way to notice, because nothing in it referred to the layer.
+         * Without this the chunks it was compositing into keep its density until
+         * something happens to evict them, which is the "wrong until you fly away
+         * and come back" failure that reads as a streaming bug.
+         */
+        void markRegionDirty(const WorldBounds& region) {
+            if (!region.isEmpty()) m_dirtyRects.push_back(region);
+        }
+
+        /**
          * @brief Every chunk the tree can write something other than air into,
          *        whether or not anything is there now.
          *

@@ -1347,6 +1347,12 @@ namespace editor {
 
         syncRocks(registry);
 
+        // AFTER syncRocks(), because it is the pass that raises the dirty rects
+        // this one adds to -- and BEFORE tickVoxelize(), because a layer the user
+        // has just undone must not be composited into the chunks the migration is
+        // about to read.
+        syncVoxelLayers(registry);
+
         // LAST, and after syncRocks() specifically: the migration reads chunks
         // through the regenerator, which is RockModifierSystem's stamp path, and
         // that path is only correct once this frame's edits have been composited.
@@ -1362,6 +1368,52 @@ namespace editor {
     // need the EDITOR: which layer, what it will cost, and who destroys the
     // primitives at the end.
     // ==========================================================================
+
+    namespace {
+        /// The entity carrying @p uuid, or entt::null. A linear scan over the
+        /// UUID pool, which is tens of entries and runs once per voxelize -- the
+        /// editor has no uuid index and building one for this would be a cache to
+        /// keep in step for no measurable gain.
+        entt::entity entityWithUuid(const entt::registry& registry, uint64_t uuid) {
+            auto view = registry.view<const core::UUIDComponent>();
+            for (const entt::entity entity : view) {
+                if (view.get<const core::UUIDComponent>(entity).value == uuid) return entity;
+            }
+            return entt::null;
+        }
+    }
+
+    std::string EditorVoxelWorld::layerName(const entt::registry& registry, uint64_t uuid) {
+        const entt::entity entity = entityWithUuid(registry, uuid);
+        if (entity != entt::null && registry.all_of<core::NameComponent>(entity)) {
+            return registry.get<core::NameComponent>(entity).name;
+        }
+        return "Voxel Layer";
+    }
+
+    // ⚠️ THE BLEND COMES FROM THE LAYER BEING VOXELIZED, NOT FROM A DEFAULT.
+    //
+    // A voxelized layer has to composite exactly as its procedural ancestor
+    // composited, or pressing the button changes the picture -- which is the one
+    // thing the migration promises it does not (§0.13.7). Union is the fallback
+    // only for a root that is not a ProceduralLayer at all, where there was no
+    // authored blend to preserve.
+    core::VoxelBlendMode EditorVoxelWorld::layerBlendMode(const entt::registry& registry,
+                                                          uint64_t uuid,
+                                                          float& outRadius, int32_t& outOrder) {
+        outRadius = 0.0f;
+        outOrder  = 0;
+
+        const entt::entity entity = entityWithUuid(registry, uuid);
+        if (entity == entt::null || !registry.all_of<core::ProceduralLayerComponent>(entity)) {
+            return core::VoxelBlendMode::Union;
+        }
+
+        const auto& layer = registry.get<core::ProceduralLayerComponent>(entity);
+        outRadius = layer.blendRadius;
+        outOrder  = layer.layerOrder;
+        return layer.blendMode;
+    }
 
     bool EditorVoxelWorld::estimateVoxelize(entt::registry& registry, uint64_t layerUuid,
                                             uint64_t& outPages, uint64_t& outBytes) {
@@ -1383,12 +1435,15 @@ namespace editor {
         const compute::svo::WorldBounds bounds = tree.influenceBounds(layerUuid);
         if (bounds.isEmpty()) return false;
 
-        // ⚠️ PLANNED AND THROWN AWAY. begin() is the only thing that knows how the
+        // ⚠️ PLANNED AND THROWN AWAY. plan() is the only thing that knows how the
         // footprint divides into sectors at three cascades, so the estimate asks
         // IT rather than reimplementing the arithmetic -- a second derivation is
         // how the dialog ends up quoting a number the pass does not spend.
+        //
+        // plan() and not begin(), because there is no layer yet and there must
+        // not be: the user has not agreed to anything. A planned job cannot run.
         compute::svo::VoxelizeJob probe;
-        if (!probe.begin(pager, simEngine.getCoarsePager(), svo, space, bounds)) return false;
+        if (!probe.plan(pager, simEngine.getCoarsePager(), svo, space, bounds)) return false;
 
         outPages = probe.totalPages();
         outBytes = probe.estimatedBytes();
@@ -1396,9 +1451,21 @@ namespace editor {
         return true;
     }
 
-    bool EditorVoxelWorld::beginVoxelize(entt::registry& registry, uint64_t layerUuid,
+    bool EditorVoxelWorld::beginVoxelize(entt::registry& registry, uint64_t sourceUuid,
+                                         uint64_t bakedUuid,
                                          std::function<void(uint64_t)> onComplete) {
-        if (!available || layerUuid == 0) return false;
+        if (!available || sourceUuid == 0) return false;
+
+        // The baked uuid is what the layer is KEYED BY, so a zero would produce a
+        // layer nothing can ever name -- unremovable, and composited forever. See
+        // the header on why the two uuids are separate.
+        if (bakedUuid == 0) {
+            LOG_ERROR("[Editor] Cannot voxelize: no uuid was minted for the baked entity. The "
+                      "layer would be unreachable from the scene and could never be undone.");
+            return false;
+        }
+
+        const uint64_t layerUuid = sourceUuid;
 
         if (voxelizeJob.isRunning()) {
             LOG_WARN("[Editor] A layer is already being voxelized; refusing to start another. "
@@ -1410,9 +1477,15 @@ namespace editor {
         compute::svo::DensityPager* pager = simEngine.getDensityPager();
         compute::svo::SvoManager*   svo   = simEngine.getSvoManager();
         const compute::svo::CascadeSectorSpace* space = simEngine.getSectorSpace();
-        if (!pager || !svo || !space || !simEngine.getSectorStore()) {
-            LOG_ERROR("[Editor] Cannot voxelize: this world has no sector tier, so the density "
-                      "would be written, marked irreproducible, and then have nowhere to go.");
+        compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
+
+        // The registry, not the global sector tier, is what a voxelize now needs:
+        // the bytes go to the layer. Its absence means the compositor did not come
+        // up, and without a compositor nothing could rebuild a layer's chunks --
+        // so refusing here is refusing to create data the engine cannot serve.
+        if (!pager || !svo || !space || !layers) {
+            LOG_ERROR("[Editor] Cannot voxelize: this world has no compositing pipeline, so the "
+                      "density would be evaluated and then have nowhere to live.");
             return false;
         }
 
@@ -1420,21 +1493,159 @@ namespace editor {
         tree.rebuild(registry, compute::svo::csgContextFromSettings(settings));
         const compute::svo::WorldBounds bounds = tree.influenceBounds(layerUuid);
 
-        if (!voxelizeJob.begin(pager, simEngine.getCoarsePager(), svo, space, bounds)) {
+        // ══ THE LAYER IS CREATED FIRST, AND IT IS THE DESTINATION ═══════════
+        //
+        // Not after the pass and not by the completion callback: the job files
+        // each sector as it encodes it, so the store has to exist before the
+        // first step. Creating it here also means a failure to bring it up stops
+        // the pass BEFORE any density has been evaluated, rather than half way
+        // through with nowhere to put the rest.
+        //
+        // The footprint comes from the planned job rather than being re-derived
+        // from the bounds -- it is the same box the pass will actually walk, and
+        // two derivations of one footprint is how a layer ends up claiming
+        // coverage of a chunk it never stored.
+        compute::svo::VoxelizeJob planned;
+        if (!planned.plan(pager, simEngine.getCoarsePager(), svo, space, bounds)) return false;
+
+        compute::svo::VoxelLayerDesc desc;
+        desc.uuid  = bakedUuid;                       // keyed to the SCENE ENTITY
+        desc.name  = layerName(registry, layerUuid);  // ...named after its ancestor
+        desc.blend = layerBlendMode(registry, layerUuid, desc.blendRadius, desc.order);
+        planned.fineFootprint(desc.minCx, desc.minCy, desc.minCz,
+                              desc.maxCx, desc.maxCy, desc.maxCz);
+        planned.cancel();
+
+        auto layer = std::make_unique<compute::svo::VoxelLayer>();
+        if (!layer->initialize(&cuda, desc, svo->getGridX(), svo->getGridY(), svo->getGridZ())) {
+            LOG_ERROR("[Editor] Could not create the voxel layer; nothing has been evaluated "
+                      "and the CSG stack is untouched.");
             return false;
         }
 
-        voxelizingUuid   = layerUuid;
+        compute::svo::VoxelLayer* owned = layers->add(std::move(layer));
+        if (!owned) return false;
+
+        if (!voxelizeJob.begin(owned, pager, simEngine.getCoarsePager(), svo, space, bounds)) {
+            layers->remove(bakedUuid);
+            return false;
+        }
+
+        voxelizingUuid   = bakedUuid;
         voxelizeComplete = std::move(onComplete);
         return true;
+    }
+
+    // ==========================================================================
+    // THE LAYER'S LIFETIME IS THE SCENE ENTITY'S
+    //
+    // An engine VoxelLayer is not a thing the user can see. What they can see is
+    // an entity in the outliner carrying VoxelLayerComponent, and every way they
+    // have of getting rid of one -- Delete, Ctrl+Z over the voxelize itself, a
+    // scene load, Stop after a Play snapshot -- ends with that entity gone.
+    //
+    // ⚠️ THE UNDO CASE IS THE ONE THIS EXISTS FOR. Ctrl+Z revives the CSG
+    // primitives. If the engine layer survived that, the region would be
+    // described TWICE -- once by the restored expression and once by the layer --
+    // which for a Union is invisible and for a Subtract removes what it should
+    // have kept. That is not a stale cache; it is two live authorities over one
+    // volume, which is the same class of bug as the phantom CSG orphan.
+    //
+    // A reconcile rather than an entt::on_destroy hook, for the reason syncRocks()
+    // reconciles: the undo stack, the Play/Stop snapshot and a scene load all
+    // replace entities wholesale, and the signal fires for each in ways that are
+    // hard to tell apart from a real delete. "Does a live entity still claim this
+    // layer" answers all of them the same way and cannot be forgotten by a new
+    // code path.
+    // ==========================================================================
+    void EditorVoxelWorld::syncVoxelLayers(entt::registry& registry) {
+        compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
+        if (!layers || layers->empty()) return;
+
+        // The uuids the scene still claims. Gathered once rather than searched
+        // per layer: the registry holds a handful of layers and the view is a
+        // few tens of entities, so this is one pass over each.
+        std::vector<uint64_t> claimed;
+        auto view = registry.view<const core::VoxelLayerComponent, const core::UUIDComponent>();
+        for (const entt::entity entity : view) {
+            claimed.push_back(view.get<const core::UUIDComponent>(entity).value);
+        }
+
+        // ⚠️ THE ONE IN FLIGHT IS NOT ORPHANED, IT IS UNBORN. Its entity is
+        // created by the completion callback, so between begin() and that call
+        // nothing in the scene claims it -- and dropping it here would delete the
+        // layer the pass is still writing into, mid-encode.
+        const uint64_t inFlight = voxelizingUuid;
+
+        // The footprint is captured BEFORE the removal, because it is the thing
+        // that has to be repainted and the layer is what knows it.
+        struct Orphan { uint64_t uuid; compute::svo::WorldBounds region; };
+        std::vector<Orphan> orphaned;
+
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        const compute::svo::SvoWorldConfig config =
+            svo ? svo->getWorldConfig() : compute::svo::SvoWorldConfig{};
+
+        for (const auto& layer : layers->layers()) {
+            if (!layer) continue;
+            const uint64_t uuid = layer->uuid();
+            if (uuid == inFlight) continue;
+            if (std::find(claimed.begin(), claimed.end(), uuid) != claimed.end()) continue;
+
+            const compute::svo::VoxelLayerDesc& desc = layer->desc();
+            const float sx = config.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
+            const float sy = config.getVoxelSizeY() * compute::svo::SVO_PAGE_DIM;
+            const float sz = config.getVoxelSizeZ() * compute::svo::SVO_PAGE_DIM;
+
+            compute::svo::WorldBounds region;
+            region.min = { config.worldMin.x + desc.minCx * sx,
+                           config.worldMin.y + desc.minCy * sy,
+                           config.worldMin.z + desc.minCz * sz };
+            region.max = { config.worldMin.x + (desc.maxCx + 1) * sx,
+                           config.worldMin.y + (desc.maxCy + 1) * sy,
+                           config.worldMin.z + (desc.maxCz + 1) * sz };
+
+            orphaned.push_back({ uuid, region });
+        }
+
+        if (orphaned.empty()) return;
+
+        for (const Orphan& orphan : orphaned) {
+            LOG_INFO("[Editor] Voxel layer {:016x} has no entity in the scene any more; "
+                     "unregistering it and repainting its footprint. Whatever the CSG stack "
+                     "says about that region takes over again.", orphan.uuid);
+            layers->remove(orphan.uuid);
+        }
+
+        // ⚠️ AND THE FOOTPRINT HAS TO BE REPAINTED, or the chunks the layer was
+        // compositing into keep its density until something happens to evict
+        // them -- the "wrong until you fly away and come back" failure that reads
+        // as a streaming bug. Removing an input is exactly as much a change as
+        // moving a node, and the tree has no way to notice because nothing in it
+        // ever referred to the layer.
+        //
+        // ⚠️ AFTER the removal, not before: applyCsgEdits() ends by compositing
+        // every REGISTERED layer back over the chunks it repainted, so a rect
+        // raised while the layer was still in the registry would be undone by the
+        // same pass that serviced it.
+        if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
+            for (const Orphan& orphan : orphaned) rocks->markDensityDirty(orphan.region);
+        }
     }
 
     void EditorVoxelWorld::cancelVoxelize() {
         if (!voxelizeJob.isRunning()) return;
 
-        LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. What has already migrated STAYS "
-                 "voxelized -- those chunks are byte-identical to what the CSG produces, so "
-                 "the picture does not change and the layer keeps rendering.",
+        // ⚠️ AND THE PARTIAL LAYER GOES WITH IT, which is a behaviour change from
+        // shift 22 and a correction rather than a regression. Back then the bytes
+        // were in the global tier and simply stayed there; now they belong to a
+        // layer no scene entity will ever claim, because the completion callback
+        // that would have created it never runs. syncVoxelLayers() collects it on
+        // the next frame -- and the picture does not change, because the CSG
+        // primitives were never destroyed.
+        LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. The partial layer is dropped and "
+                 "the CSG stack keeps describing the region, exactly as it did before the "
+                 "pass started.",
                  100.0f * voxelizeJob.progress());
 
         voxelizeJob.cancel();

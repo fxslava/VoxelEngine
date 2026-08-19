@@ -19,9 +19,33 @@ namespace compute::svo {
         }
     }
 
-    bool VoxelizeJob::begin(DensityPager* pager, CoarsePager* coarse, SvoManager* svo,
+    bool VoxelizeJob::begin(VoxelLayer* layer, DensityPager* pager, CoarsePager* coarse,
+                            SvoManager* svo,
                             const CascadeSectorSpace* space, const WorldBounds& bounds,
                             const VoxelizeJobConfig& config) {
+        // ⚠️ NO LAYER, NO PASS. There is deliberately no fallback to the global
+        // sector tier: that fallback is what shift 22 shipped, and it is what put
+        // the only copy of a layer into a cache the engine was free to overwrite.
+        // A caller with nowhere to put the bytes must not be allowed to produce
+        // them.
+        if (!layer || !layer->isReady()) {
+            LOG_ERROR("[VoxelizeJob] Refusing: no destination layer. The density would be "
+                      "evaluated and then have nowhere to live.");
+            return false;
+        }
+
+        if (!plan(pager, coarse, svo, space, bounds, config)) return false;
+
+        m_layer = layer;
+        LOG_INFO("[VoxelizeJob] Destination: layer '{}' (uuid {:016x}), which owns its own "
+                 "bitstreams -- the global arena stays reproducible.",
+                 layer->desc().name, layer->uuid());
+        return true;
+    }
+
+    bool VoxelizeJob::plan(DensityPager* pager, CoarsePager* coarse, SvoManager* svo,
+                           const CascadeSectorSpace* space, const WorldBounds& bounds,
+                           const VoxelizeJobConfig& config) {
         *this = VoxelizeJob{};
 
         if (!pager || !svo || !space || !space->isValid() || bounds.isEmpty()) {
@@ -157,35 +181,99 @@ namespace compute::svo {
         m_pager = nullptr;
     }
 
-    // ── One chunk ───────────────────────────────────────────────────────────
+    // ── One fine sector ─────────────────────────────────────────────────────
 
-    bool VoxelizeJob::writeChunk(int32_t cx, int32_t cy, int32_t cz, CUstream stream) {
-        uint32_t page = UINT32_MAX;
+    bool VoxelizeJob::runFineSector(uint32_t sectorIndex, CUstream stream) {
+        const SectorSpace* cascade = m_space->cascade(0);
+        if (!cascade) return false;
 
-        // ⚠️ Forced, and that is what drives the whole compression pipeline. A
-        // Forced acquire that cannot find a slot calls flushDirtyForSpace(), which
-        // batch-encodes a SECTOR and banks it -- so the arena filling up is not an
-        // obstacle to this pass, it is the mechanism of it. See the header.
-        const ResidencyStatus status = m_pager->makeResident(
-            cx, cy, cz, page, stream, DensityPager::ResidencyMode::Forced);
+        const PageBox& box = m_box[0];
 
-        if (status == ResidencyStatus::ArenaFull || status == ResidencyStatus::Invalid) {
-            ++m_stats.deferred;
-            return false;
+        SectorEncodeRequest request;
+        request.poolBase    = m_svo->getVoxelPool(0);
+        request.lod         = 0;
+        request.sectorIndex = sectorIndex;
+        request.cls         = BitstreamClass::Voxelized;
+
+        m_finePinned.clear();
+
+        // ⚠️ ASCENDING SLOT ORDER, WHICH IS ALSO ASCENDING MACRO INDEX. The codec
+        // pairs container index i with the i-th SET BIT of the occupancy, so the
+        // page list and the mask have to be built in one pass and in this order --
+        // see SectorEncodeRequest. Same requirement runCoarseSector() satisfies.
+        for (uint32_t slot = 0; slot < kPagesPerSector; ++slot) {
+            const uint32_t page = cascade->pageAt(sectorIndex, slot);
+            if (page == UINT32_MAX) continue;
+
+            const uint32_t cx = page % cascade->pageGridX();
+            const uint32_t cz = (page / cascade->pageGridX()) % cascade->pageGridZ();
+            const uint32_t cy = page / (cascade->pageGridX() * cascade->pageGridZ());
+
+            // Only the chunks inside the layer's footprint. A sector straddling
+            // the edge would otherwise voxelize world the layer never touched --
+            // correct, and it would cost bytes for density the remaining CSG
+            // stack still describes perfectly well.
+            if (cx < box.minX || cx > box.maxX) continue;
+            if (cy < box.minY || cy > box.maxY) continue;
+            if (cz < box.minZ || cz > box.maxZ) continue;
+
+            uint32_t pageIndex = UINT32_MAX;
+
+            // ⚠️ FORCED, because the alternative is a hole. A NonBlocking acquire
+            // that hits a full arena would silently drop this chunk from the
+            // container, and the layer would be missing a 32 m cube in a place
+            // nothing will ever ask to have filled again. Forced drives the
+            // encodes that free a slot; it never evicts anything irreproducible.
+            const ResidencyStatus status = m_pager->makeResident(
+                (int32_t)cx, (int32_t)cy, (int32_t)cz, pageIndex, stream,
+                DensityPager::ResidencyMode::Forced);
+
+            if (status == ResidencyStatus::ArenaFull || status == ResidencyStatus::Invalid) {
+                ++m_stats.deferred;
+                continue;
+            }
+
+            // PINNED until the encode has read it. The gather below reads every
+            // one of these pages after all of them are resident, so without the
+            // pin the first chunks of a large sector would be gone by the time
+            // the last were in -- and the arena is under exactly the pressure
+            // this pass creates.
+            if (m_pager->pin((int32_t)cx, (int32_t)cy, (int32_t)cz)) {
+                m_finePinned.push_back({ (int32_t)cx, (int32_t)cy, (int32_t)cz });
+            }
+
+            request.pageIndices.push_back(pageIndex);
+            request.occupancy |= (1ull << slot);
         }
 
-        // ══ THE ONE LINE THE WHOLE FEATURE IS ═════════════════════════════════
-        //
-        // The page now holds the CSG stack's evaluation -- either the regenerator
-        // just produced it, or it was already resident and the bake did. Declaring
-        // it Voxelized says: nothing will be able to rebuild this, so it may never
-        // be discarded and its bytes belong in the sector tier.
-        //
-        // Note what is NOT done here: no encode, no eviction, no bookkeeping about
-        // which chunks are pending. The arena's one rule and the sector batch take
-        // it from here, and they were both already built.
-        m_pager->markWritten(cx, cy, cz, WriteSource::Voxelized);
-        return true;
+        bool ok = false;
+        if (!request.pageIndices.empty()) {
+            // ══ INTO THE LAYER'S STORE, AND THAT IS THE WHOLE OWNERSHIP CHANGE ══
+            //
+            // Shift 22 filed this container in the engine's one global sector
+            // tier, keyed by macro index, sharing a budget with every other
+            // layer and outliving nothing. Here it goes into the store the layer
+            // owns and destroys with itself.
+            //
+            // Note what is NOT done any more: no markWritten(Voxelized). The
+            // global page keeps whatever tag the CSG evaluation gave it, stays
+            // reproducible, and is free to be discarded on eviction -- because
+            // the compositor can now rebuild it from these bytes.
+            ok = m_pager->encodeSectorNow(request, stream, &m_layer->store());
+
+            if (ok) {
+                m_stats.written[0] += request.pageIndices.size();
+            } else {
+                ++m_stats.coarseFailures;
+                LOG_ERROR("[VoxelizeJob] LOD0 sector {} would not encode; {} chunk(s) of this "
+                          "layer have no copy and will composite as air.",
+                          sectorIndex, request.pageIndices.size());
+            }
+        }
+
+        for (const auto& ref : m_finePinned) m_pager->unpin(ref[0], ref[1], ref[2]);
+        m_finePinned.clear();
+        return ok;
     }
 
     // ── One coarse sector ───────────────────────────────────────────────────
@@ -262,7 +350,10 @@ namespace compute::svo {
     // ── The step ────────────────────────────────────────────────────────────
 
     uint32_t VoxelizeJob::step(CUstream stream) {
-        if (m_complete || !m_pager) return 0;
+        // A PLANNED job has no layer and must never run: it was built to answer
+        // the dialog's estimate, and running it would evaluate the whole
+        // footprint and then have nowhere to file the result.
+        if (m_complete || !m_pager || !m_layer) return 0;
 
         uint32_t written = 0;
 
@@ -297,42 +388,17 @@ namespace compute::svo {
                 continue;
             }
 
-            // ── LOD0: chunk by chunk, in sector order ────────────────────────
-            const SectorSpace* cascade = m_space->cascade(0);
-            const uint32_t page = cascade->pageAt(sector, m_slotCursor);
-
-            bool advance = true;
-            if (page != UINT32_MAX) {
-                const PageBox& box = m_box[0];
-                const uint32_t cx = page % cascade->pageGridX();
-                const uint32_t cz = (page / cascade->pageGridX()) % cascade->pageGridZ();
-                const uint32_t cy = page / (cascade->pageGridX() * cascade->pageGridZ());
-
-                const bool inside = cx >= box.minX && cx <= box.maxX
-                                 && cy >= box.minY && cy <= box.maxY
-                                 && cz >= box.minZ && cz <= box.maxZ;
-
-                if (inside) {
-                    if (writeChunk((int32_t)cx, (int32_t)cy, (int32_t)cz, stream)) {
-                        ++m_stats.written[0];
-                        ++m_donePages;
-                        ++written;
-                    } else {
-                        // ⚠️ THE CURSOR DOES NOT ADVANCE. A chunk the arena refused
-                        // is retried on the next step; skipping it would leave a
-                        // hole nothing ever comes back for, and the refusal is
-                        // transient by construction -- flushDirtyForSpace() has
-                        // just been driven and a slot is about to free up.
-                        advance = false;
-                        return written;
-                    }
-                }
-            }
-
-            if (advance && ++m_slotCursor >= kPagesPerSector) {
-                m_slotCursor = 0;
-                ++m_sectorCursor;
-            }
+            // ── LOD0: a whole sector at a time, like the coarse cascades ─────
+            //
+            // Never split across steps, because the encode needs every one of the
+            // sector's pages resident TOGETHER -- see runFineSector(). That used
+            // to be true only of the coarse path; making LOD0 the same shape is
+            // what lets the bytes go straight into the layer instead of being
+            // squeezed out of the global arena by pressure.
+            runFineSector(sector, stream);
+            ++m_sectorCursor;
+            written += kPagesPerSector;
+            m_donePages += kPagesPerSector;
         }
 
         return written;

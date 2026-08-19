@@ -497,43 +497,6 @@ namespace compute::svo {
 
         SectorBitstreamStore* sectorStore() const { return m_sectorStore; }
 
-        /**
-         * @brief True when this chunk has been VOXELIZED: its density was
-         *        migrated off the CSG stack and the primitives are gone.
-         *
-         * ══ THE QUESTION THE REPAINT PATH HAS TO ASK BEFORE IT ZEROES A PAGE ══
-         *
-         * `RockModifierSystem::applyCsgEdits()` repaints the volume a CSG node's
-         * influence covers: restore the base field, then re-stamp the stack over
-         * it. That is exactly right for density the stack produced, and it is
-         * DESTRUCTIVE for density it did not -- and deleting a voxelized layer
-         * pushes precisely that box as a dirty rect, over precisely those chunks,
-         * with an AST that no longer has anything to stamp. The repaint would
-         * zero them, mark them dirty, and the encoder would then bank air over
-         * their own L2 copy. The only copy of the layer, overwritten by the pass
-         * that was trying to keep the world consistent with the scene.
-         *
-         * ⚠️ VOXELIZED AND NOT `irreproducible()`, WHICH WOULD BE THE OBVIOUS
-         * PREDICATE AND IS TOO WIDE. `irreproducible()` is `edited || voxelized`,
-         * and `edited` is set by every write in a build with NO REGENERATOR --
-         * markWritten() upgrades an unbacked Procedural tag to UserEdit, because
-         * a promise nothing can keep must not be believed. Keying the repaint on
-         * it would therefore mean that in such a build the FIRST CSG edit makes
-         * every chunk it touches permanently unrepaintable, and moving a node
-         * would stop updating the world. The narrow flag says the one thing this
-         * caller needs and says it in every configuration.
-         *
-         * ⚠️ AND IT IS NOT THE ARENA'S FLAG ON ITS OWN either. A voxelized chunk
-         * that has been evicted holds no slot, so there is no flag left to
-         * report and the repaint would find it repaintable -- faulting the L2
-         * bytes in and zeroing them a microsecond later. The sector tier is
-         * asked as well, and it is the durable half of the answer: bytes filed
-         * there outlive any slot.
-         *
-         * Cheap enough for a per-chunk filter: a slot lookup, then a hash probe
-         * that only runs for chunks the arena does not hold.
-         */
-        bool isVoxelizedChunk(int32_t cx, int32_t cy, int32_t cz) const;
 
         /**
          * @brief Encodes one sector of ANY cascade and files it, blocking until
@@ -562,7 +525,21 @@ namespace compute::svo {
          * @return false when the encoder refused, the encode was lossy, or the
          *         store rejected the container. Nothing is stored in any of those.
          */
-        bool encodeSectorNow(const SectorEncodeRequest& request, CUstream stream);
+        /// @param destination where the container is filed. Null means this
+        ///        pager's own sector store -- the historical behaviour, and what
+        ///        the global L2 wants.
+        ///
+        /// ⚠️ A VOXELIZE PASS PASSES THE LAYER'S STORE, and that is the whole
+        /// ownership change of shift 23. The bytes of a voxelized layer belong
+        /// to the layer, not to the engine's one global tier: filed globally
+        /// they were keyed by macro index, shared a budget with every other
+        /// layer, and outlived nothing -- which is why deleting the primitives
+        /// looked like data loss. Filed into the layer they are the layer.
+        ///
+        /// The ENCODER is still this pager's, and still single-flight for the
+        /// whole engine (design.md R4). Only the filing moves.
+        bool encodeSectorNow(const SectorEncodeRequest& request, CUstream stream,
+                             SectorBitstreamStore* destination = nullptr);
 
         /// The batched encoder, so a caller driving encodeSectorNow() can report
         /// what it cost. Never null once initialised.

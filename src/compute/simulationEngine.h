@@ -3,6 +3,8 @@
 #include "compute/graph/simGraph.h"
 #include "core/engineConfig.h"       // core::VoxelMemoryBudget
 #include "scene/sceneComponents.h"   // core::VoxelRenderMode
+#include "compute/svo/voxelLayer.h"
+#include "compute/svo/densityCompositor.h"
 #include "scene/simComponents.h"
 #include <entt/entt.hpp>
 #include <vector>
@@ -18,6 +20,7 @@ namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuil
                                class BitstreamArena; class TieredBitstreamStore;
                                class CoarsePager;
                                class SectorBitstreamStore; class CascadeSectorSpace;
+                               class DensityCompositor; class VoxelLayerRegistry;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
 namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent;
@@ -82,6 +85,20 @@ namespace compute {
         /// densityPagingEnabled in core::VoxelMemoryBudget -- null is the
         /// pre-shift-15 behaviour byte for byte.
         std::unique_ptr<svo::DensityPager>          m_densityPager;
+
+        // ══ THE COMPOSITING PIPELINE ════════════════════════════════════════
+        //
+        // The registry is every voxelized layer in the world -- each owning its
+        // own bitstreams and its own unpack cache -- and the compositor is what
+        // the pager's regenerator now points at. Together they are what makes a
+        // global density page OUTPUT rather than storage, which is the property
+        // that lets the arena discard anything and rebuild it.
+        //
+        // Owned here rather than by the editor because they must outlive a scene
+        // load exactly as the pager does, and because SimulationEngine is what
+        // installs the regenerator that captures them.
+        std::unique_ptr<svo::VoxelLayerRegistry>    m_voxelLayers;
+        std::unique_ptr<svo::DensityCompositor>     m_compositor;
 
         // ══ THE PAGER'S ONE STORE SLOT, AND THE TWO TIERS BEHIND IT ═══════════
         //
@@ -311,6 +328,8 @@ namespace compute {
         svo::RockModifierSystem*    getRockSystem()    const { return m_rockSystem.get(); }
         svo::VoxelStreamer*         getStreamer()      const { return m_streamer.get(); }
         svo::DensityPager*          getDensityPager()  const { return m_densityPager.get(); }
+        svo::DensityCompositor*     getCompositor()    const { return m_compositor.get(); }
+        svo::VoxelLayerRegistry*    getVoxelLayers()   const { return m_voxelLayers.get(); }
         svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }
 
         /// L2's sector tier and its addressing. Both null unless paging is on and

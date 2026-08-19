@@ -216,6 +216,14 @@ set(SOURCE_COMPUTE_SVO
     # irreproducible. It compresses NOTHING itself -- ordinary arena pressure and
     # the sector batch do that, which is the whole point.
     src/compute/svo/voxelizeJob.h src/compute/svo/voxelizeJob.cpp
+
+    # ── THE COMPOSITING PIPELINE ────────────────────────────────────────────
+    # A voxelized layer owns its own bitstreams and its own unpack cache, and
+    # the global density arena becomes composited OUTPUT rather than a store.
+    # See densityCompositor.h for why that ordering is the whole design.
+    src/compute/svo/voxelLayer.h src/compute/svo/voxelLayer.cpp
+    src/compute/svo/voxelLayerCache.h src/compute/svo/voxelLayerCache.cpp
+    src/compute/svo/densityCompositor.h src/compute/svo/densityCompositor.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
     # index and SVO_PAGE_COMPRESSED.
@@ -430,6 +438,7 @@ set(TEST_SUITES
     # half needing CUDA (the forced L1 -> L2 -> L1 round trip, which is the only
     # thing that can prove the compressor and the decompressor agree).
     tests/suites/test_bitstream_l2.cpp
+    tests/suites/test_compositor.cpp
     tests/suites/test_sector_space.cpp
     tests/suites/test_packet_space.cpp
     # Device-free: merging the pager's one-chunk containers into a packet's, by
@@ -497,6 +506,10 @@ set(CUDA_KERNELS
     "src/kernels/sphere.cu"
     "src/kernels/cave.cu"
     "src/kernels/terrain_canvas.cu"
+    # Blends one VoxelLayer's unpacked page into the global canvas page. Shares
+    # density_csg.cuh's combine with csg_eval.cu, deliberately: voxelizing a
+    # layer must not change what unioning it meant.
+    "src/kernels/composite.cu"
 )
 
 set(HLSL_SHADER_SOURCES

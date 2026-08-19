@@ -1,5 +1,6 @@
 #include "compute/svo/rockModifierSystem.h"
 
+#include "compute/svo/densityCompositor.h"  // the edit path's layer pass
 #include "compute/svo/terrainCanvas.h"   // restoreBaseField() seeds from it
 #include "core/logger.h"
 
@@ -562,62 +563,24 @@ uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
 
     if (dirty.empty()) return 0;
 
-    // ========================================================================
-    // A CHUNK THE SCENE NO LONGER DESCRIBES IS NOT THIS PASS'S TO REPAINT.
+    // ══ THE SHIFT-22 GUARD LIVED HERE, AND THE COMPOSITOR IS WHY IT IS GONE ══
     //
-    // rebuildAndRestamp() means "restore the base field, then re-stamp the
-    // stack over it". That reproduces exactly what the stack produced, which is
-    // the whole contract -- and it is a DESTRUCTIVE no-op for density the stack
-    // did not produce and cannot produce again.
+    // It filtered voxelized chunks out of this dirty set, because repainting one
+    // meant restoring the base field over the only copy of a layer and then
+    // banking the resulting air over its own bitstream. That was a true hazard
+    // and the guard was a workaround for it: the repaint was destructive only
+    // because the global arena was the layer's STORE.
     //
-    // Deleting a voxelized layer is precisely that case, and it is the one this
-    // guard was written for. The delete pushes the layer's old influence box as
-    // a dirty rect (csgTree.cpp: "its old box is still holding density that
-    // nothing will write over otherwise"), which is correct reasoning about
-    // live CSG and exactly wrong here: something DID write over it -- the
-    // voxelize pass -- and what is in those chunks is now the only copy of the
-    // layer. Without this filter the sequence was
+    // It is not any more. A layer owns its bytes, and rebuildAndRestamp() now
+    // ends by compositing every layer back over the chunk it just repainted --
+    // so invalidating a chunk whose primitives were deleted is not merely safe,
+    // it is the correct thing to do and produces the right picture on the same
+    // frame. See applyEditBatch() and DensityCompositor::compositeLayers().
     //
-    //     restoreBaseField()   the voxelized density becomes air
-    //     stampPlacementsInto() nothing to stamp; the AST is gone
-    //     markWritten()        the air is dirty, so the encoder banks it
-    //
-    // ...and the third line is the one that makes it unrecoverable: the air is
-    // written over the layer's own L2 sector. The layer then disappears from
-    // the viewport, the geometry cache empties as every chunk re-bakes to
-    // nothing, and the density cache still reads full -- because it is full,
-    // of zeroes.
-    //
-    // ⚠️ THE LIVE CSG PATH IS UNTOUCHED, and that is what makes this safe. The
-    // test is VOXELIZED and not the wider "irreproducible" -- see
-    // DensityPager::isVoxelizedChunk() for why the wider one would freeze the
-    // whole world in a build with no regenerator -- so a chunk only stops being
-    // repaintable once a migration has explicitly said its primitives are going
-    // away. Every moved, reshaped or deleted LIVE node repaints exactly as
-    // before.
-    //
-    // Detached -- no pager -- nothing can have been voxelized, there is no L2 to
-    // have banked anything, and the loop is skipped rather than run to no
-    // effect.
-    // ========================================================================
-    if (m_pager) {
-        const size_t before = dirty.size();
-
-        dirty.erase(std::remove_if(dirty.begin(), dirty.end(),
-                                   [this](const ChunkRef& ref) {
-                                       return m_pager->isVoxelizedChunk(ref.cx, ref.cy, ref.cz);
-                                   }),
-                    dirty.end());
-
-        if (dirty.size() != before) {
-            LOG_INFO("[RockModifier] {} of {} chunk(s) in the CSG dirty set have been "
-                     "voxelized; they are left alone. Repainting them would erase the "
-                     "layer the migration just banked.",
-                     static_cast<uint32_t>(before - dirty.size()), static_cast<uint32_t>(before));
-        }
-
-        if (dirty.empty()) return 0;
-    }
+    // ⚠️ THE ORDERING MATTERS IF THIS IS EVER REVISITED: the guard could only be
+    // removed AFTER the edit path learned to composite. Removing it first leaves
+    // a repainted chunk as air until something happens to evict it, which reads
+    // as a streaming bug rather than as a missing pass.
 
     if (!rebuildAndRestamp(dirty, stream)) return 0;
 
@@ -626,7 +589,8 @@ uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
 
 void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
                                              const std::vector<RockChunkParams>& chunkParams,
-                                             const std::vector<ChunkRef>& chunks, CUstream stream) {
+                                             const std::vector<ChunkRef>& chunks, CUstream stream,
+                                             bool withMips) {
     const uint32_t chunkCount = static_cast<uint32_t>(chunkParams.size());
     if (!m_cuda || !m_svo || chunkCount == 0 || !dChunkList) return;
 
@@ -790,7 +754,11 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
         }
     }
 
-    regenerateMips(dChunkList, chunkCount, stream);
+    // ⚠️ SUPPRESSED FOR THE COMPOSITOR, AND ONLY FOR IT. LOD1 and LOD2 have to
+    // be a downsample of the FINAL field; a compositor that let this run would
+    // mip the CSG-only result and then blend its layers into LOD0 alone, giving
+    // a chunk that is right up close and missing its layers at distance.
+    if (withMips) regenerateMips(dChunkList, chunkCount, stream);
 }
 
 // ===========================================================================
@@ -806,7 +774,8 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
 // is still correct).
 // ===========================================================================
 bool RockModifierSystem::regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
-                                         uint32_t pageIndex, CUstream stream) {
+                                         uint32_t pageIndex, CUstream stream,
+                                         bool withMips) {
     if (!isReady() || pageIndex == UINT32_MAX) return false;
 
     const SvoWorldConfig config = m_svo->getWorldConfig();
@@ -874,7 +843,7 @@ bool RockModifierSystem::regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
     // The AST, then the placements, then the mips -- the same call and the same
     // order an edit uses, which is what makes "re-running this reproduces those
     // voxels" true rather than nearly true.
-    stampPlacementsInto(m_dRegenChunk, m_regenParams, m_regenChunks, stream);
+    stampPlacementsInto(m_dRegenChunk, m_regenParams, m_regenChunks, stream, withMips);
     return true;
 }
 
@@ -893,29 +862,23 @@ std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
     std::vector<ChunkRef> treeCoverage;
     m_csg.tree().collectCoveredChunks(m_svo->getWorldConfig(), treeCoverage);
 
-    // ── ...AND THE DENSITY THAT IS ALREADY THERE ────────────────────────────
+    // ── ...AND THE VOXELIZED LAYERS, WHICH ARE IN THE SCENE TOO ─────────────
     //
-    // Read once, outside the loop: the table is a flat array indexed by macro
-    // index, so this is the same lookup the two coverage lists cost a binary
-    // search and a linear scan for. Null only before the world is up, in which
-    // case there is no density to find and the two authored sources are the
-    // whole answer -- which is what this function did before.
-    const uint32_t* pageTable = m_svo->getHostPageTable();
-    const size_t    tableCells = pageTable
-        ? (size_t)m_svo->getGridX() * m_svo->getGridY() * m_svo->getGridZ()
-        : 0;
-
+    // Shift 22 asked the PAGE TABLE here -- "does this chunk have density
+    // resident or compressed" -- because a voxelized layer was described by
+    // nothing else. That worked and it was the wrong question: it answered for
+    // where density HAPPENS TO BE rather than for where the world IS, so a chunk
+    // the arena had never faulted in read as empty, and a chunk holding an
+    // unrelated eviction read as covered.
+    //
+    // A VoxelLayer is a scene object with a footprint, so the question goes back
+    // to being the one this function was always asking. Same shape as the tree's
+    // coverage and the placements': bounds-derived, so a chunk of open air inside
+    // a layer's box is covered before anything has ever been written there.
     for (const ChunkRef& chunk : candidates) {
-        // THE PAGE TABLE FIRST, because it is the cheapest of the three and
-        // because it is the one that answers for density the scene no longer
-        // describes. See the header on why "no AST" is not "no world".
-        if (chunk.macroIdx < tableCells) {
-            const uint32_t state = pageTable[chunk.macroIdx];
-            if (svoPageIsResident(state) || state == SVO_PAGE_SOLID
-                                         || state == SVO_PAGE_COMPRESSED) {
-                covered.push_back(chunk);
-                continue;
-            }
+        if (m_compositor && m_compositor->anyLayerCovers(chunk.cx, chunk.cy, chunk.cz)) {
+            covered.push_back(chunk);
+            continue;
         }
 
         const auto inTree = std::lower_bound(
@@ -1105,7 +1068,25 @@ bool RockModifierSystem::applyEditBatch(const std::vector<ChunkRef>& affected, s
     // become two copies of the same loop.
     // m_chunkRefs, not `affected`: a chunk that could not be given a page is in
     // one and not the other, and the AST evaluator pairs the two by index.
-    stampPlacementsInto(m_dChunkList, m_chunkParams, m_chunkRefs, stream);
+    // ══ SUBSTRATE, CSG, LAYERS -- THE SAME THREE STEPS, IN THE SAME ORDER ═══
+    //
+    // The fault-in path spells this as DensityCompositor::regenerate(); this is
+    // the in-place half, for chunks that are already resident when the CSG stack
+    // changes. Leaving it out is what makes deleting a layer's primitives repaint
+    // its chunks to air and leave them that way until something evicts them --
+    // see DensityCompositor::compositeLayers().
+    //
+    // The mips are suppressed and run below, because LOD1/LOD2 must be a
+    // downsample of the FINAL field rather than of the CSG's intermediate.
+    const bool composites = m_compositor != nullptr;
+
+    stampPlacementsInto(m_dChunkList, m_chunkParams, m_chunkRefs, stream,
+                        /*withMips*/ !composites);
+
+    if (composites) {
+        m_compositor->compositeLayers(m_chunkRefs, m_chunkParams, stream);
+        regenerateMips(m_dChunkList, chunkCount, stream);
+    }
 
     // --- 4. Tell the arena this density is new and unencoded ---------------
     //

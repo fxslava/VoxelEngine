@@ -170,6 +170,8 @@ namespace compute::svo {
         Cave      = 2
     };
 
+    class DensityCompositor;
+
     class RockModifierSystem {
     public:
         /// Told which chunks an edit rewrote, after the density has landed.
@@ -215,6 +217,22 @@ namespace compute::svo {
          * Edits acquire with ResidencyMode::Forced: an edit is synchronous and
          * cannot be deferred to the next tick the way a bake can.
          */
+        /**
+         * @brief The compositor, so an in-place repaint ends with the same three
+         *        steps a fault-in does.
+         *
+         * ⚠️ WITHOUT IT, DELETING A LAYER'S PRIMITIVES LEAVES ITS CHUNKS AIR
+         * UNTIL THEY HAPPEN TO BE EVICTED. applyCsgEdits() repaints resident
+         * chunks in place and never touches the pager, so the compositor's
+         * fault-in path cannot see them -- see
+         * DensityCompositor::compositeLayers().
+         *
+         * Optional. Null is a world with no voxelized layers, where the CSG stack
+         * is the whole answer and this pass has nothing to add.
+         */
+        void setCompositor(DensityCompositor* compositor) { m_compositor = compositor; }
+        DensityCompositor* compositor() const { return m_compositor; }
+
         void setDensityPager(DensityPager* pager) { m_pager = pager; }
         DensityPager* densityPager() const { return m_pager; }
 
@@ -324,9 +342,13 @@ namespace compute::svo {
          * @param chunks     Sorted-unique by macro index -- it is what the
          *                   placement overlap test reads.
          */
+        /// @param withMips regenerate LOD1/LOD2 from the result. See
+        ///        regenerateChunk()'s note: only the compositor passes false,
+        ///        because only it has more to write on top.
         void stampPlacementsInto(CUdeviceptr dChunkList,
                                  const std::vector<RockChunkParams>& chunkParams,
-                                 const std::vector<ChunkRef>& chunks, CUstream stream);
+                                 const std::vector<ChunkRef>& chunks, CUstream stream,
+                                 bool withMips = true);
 
         /**
          * @brief Rebuilds ONE chunk's procedural density into a page the caller
@@ -360,12 +382,29 @@ namespace compute::svo {
          * @param pageIndex the page to fill. ALREADY ZEROED by the pager, which
          *        is why the air branch of the base-field restore is a no-op
          *        here rather than a memset.
+         *
+         * @param withMips regenerate LOD1 and LOD2 from the result. TRUE for
+         *        every caller that is finished with the page, and FALSE for
+         *        exactly one: `DensityCompositor`, which has VoxelLayers still to
+         *        blend on top and must not downsample an intermediate field. A
+         *        chunk whose coarse LODs are a mip of the CSG-only result is
+         *        correct up close and missing its layers at distance -- which
+         *        reads as an LOD-selection bug and is not one.
+         *
          * @return false if the system is not ready or the chunk is outside the
          *         grid; the page is then left empty, which is what the pager did
          *         before any regenerator existed.
          */
         bool regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
-                             uint32_t pageIndex, CUstream stream);
+                             uint32_t pageIndex, CUstream stream,
+                             bool withMips = true);
+
+        /// LOD0 -> LOD1 -> LOD2 for chunks the caller has finished writing.
+        /// Public for `DensityCompositor`, which owns the tail of the chain that
+        /// regenerateChunk() used to own all of; see the `withMips` note above.
+        void regenerateMipsFor(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream) {
+            regenerateMips(dChunkList, chunkCount, stream);
+        }
 
         /**
          * @brief The subset of @p candidates that something would write to --
@@ -379,26 +418,21 @@ namespace compute::svo {
          * ══ THE THIRD SOURCE, AND IT IS WHAT MAKES A VOXELIZED LAYER VISIBLE ══
          *
          * The first two sources -- the CSG tree's coverage and the legacy
-         * placement registry -- both answer "what does the SCENE describe here".
+         * placement registry -- both answer "does the SCENE describe this chunk".
          * That was the whole answer while the scene was the only source of
          * density, and it stopped being the whole answer the moment "Voxelize
          * Procedural Layer" shipped: that pass migrates a layer onto the codec's
-         * rails and then DESTROYS its primitives, so the chunks holding it are
-         * described by no node and no placement and were filtered out here.
+         * rails and then DESTROYS its primitives.
          *
-         * The consequence was not subtle and was not a rendering artefact. The
-         * desired set went empty, so the streamer asked for nothing, so nothing
-         * faulted in from L2, so nothing was announced as meshable, so the
-         * geometry cache emptied -- with the density sitting in the arena the
-         * whole time. "No AST" was being read as "no world".
+         * The consequence was not subtle. The desired set went empty, so the
+         * streamer asked for nothing, so nothing faulted in, so nothing was
+         * announced as meshable, so the geometry cache emptied -- with the
+         * density sitting in the arena the whole time.
          *
-         * So the page table is asked as well, and it is the authority the other
-         * two are not: `svoPageIsResident` means the density is in a slot right
-         * now, SOLID means it is uniform rock, and COMPRESSED means real density
-         * exists and is not resident -- which is exactly the state a voxelized
-         * chunk sits in between evictions. EMPTY, and only EMPTY, still means
-         * "there was never anything here", which is the answer this filter
-         * exists to act on.
+         * So VOXEL LAYERS are asked as well, through the compositor. They are
+         * scene objects with footprints, exactly as a CSG node is, which is why
+         * this stays a question about the world rather than becoming a question
+         * about what the pager happens to be holding.
          */
         std::vector<ChunkRef> chunksCoveredByPlacements(const std::vector<ChunkRef>& candidates) const;
 
@@ -460,6 +494,11 @@ namespace compute::svo {
          * @return Chunks rebuilt.
          */
         uint32_t applyCsgEdits(CUstream stream);
+
+        /// Declares a world region's density stale so the next applyCsgEdits()
+        /// repaints it. For a change no node made -- see CsgTree::markRegionDirty(),
+        /// whose only caller is a VoxelLayer being unregistered.
+        void markDensityDirty(const WorldBounds& region) { m_csg.tree().markRegionDirty(region); }
 
         /// What the last AST dispatch did -- launches issued, chunks skipped,
         /// distinct programs. The number that matters is `skipped`: it is the
@@ -728,6 +767,7 @@ namespace compute::svo {
 
         /// Optional. See setDensityPager().
         DensityPager* m_pager = nullptr;
+        DensityCompositor*  m_compositor = nullptr;
 
         /// Chunks this edit has pinned in the arena, released by
         /// rebuildAndRestamp's scope guard on every path out.

@@ -480,6 +480,13 @@ add_test(NAME DensityPager COMMAND CudaAlgoTests
 # back as procedural terrain.
 #
 # ⚠️ ALL THREE FIXTURES NAMED, per §0.5.5.
+# Needs CUDA. THE COMPOSITING PIPELINE: a VoxelLayer owns its own bitstreams and
+# its own unpack cache, and the global density arena is composited OUTPUT rather
+# than a store. The fixture passes nullptr for RockModifierSystem deliberately --
+# no CSG stack, no evaluator, nothing in the scene, which is exactly the world
+# "Voxelize Procedural Layer" leaves behind and the one the engine used to read
+# as empty.
+add_test(NAME Compositor COMMAND CudaAlgoTests --gtest_filter=CompositorTest*)
 add_test(NAME BitstreamL2 COMMAND CudaAlgoTests
          --gtest_filter=BitstreamArenaTest*:TieredBitstreamStoreTest*:ForcedEvictionTest*)
 # Device-free: the 4x4x4 addressing every cascade's sectors are keyed by, and the

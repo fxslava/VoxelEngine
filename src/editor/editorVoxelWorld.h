@@ -238,8 +238,49 @@ namespace editor {
         /// finishes, at which point @p onComplete is called ONCE -- and that is
         /// where the caller destroys the primitives, because it is the first
         /// instant at which nothing needs them any more.
-        bool beginVoxelize(entt::registry& registry, uint64_t layerUuid,
+        /// The authored name and blend of the layer being voxelized, so the
+        /// VoxelLayer composites exactly as its procedural ancestor did.
+        static std::string layerName(const entt::registry& registry, uint64_t uuid);
+        static core::VoxelBlendMode layerBlendMode(const entt::registry& registry, uint64_t uuid,
+                                                   float& outRadius, int32_t& outOrder);
+
+        /**
+         * @brief Migrates a procedural layer onto the codec's rails.
+         *
+         * @param sourceUuid the LAYER BEING VOXELIZED. Its influence box is the
+         *        footprint, and its name and blend are what the result inherits --
+         *        a voxelized layer has to composite exactly as its ancestor did,
+         *        or pressing the button changes the picture.
+         *
+         * @param bakedUuid the uuid of the entity that will REPRESENT the result,
+         *        minted by the caller BEFORE this runs.
+         *
+         * ⚠️ TWO UUIDS, AND THE SECOND ONE IS WHAT KEEPS UNDO HONEST. The engine's
+         * VoxelLayer is keyed by `bakedUuid`, so the scene entity the callback
+         * creates and the layer it stands for are the same object under two
+         * views: the outliner can resolve it, and destroying the entity -- which
+         * is what Ctrl+Z does -- unregisters the layer through
+         * syncVoxelLayers().
+         *
+         * Keying it by `sourceUuid` instead (which is what the first version did)
+         * leaves the two unrelated: undo revives the primitives, the layer stays
+         * registered because nothing names it, and the region composites TWICE.
+         * Invisible for a Union and destructive for a Subtract.
+         */
+        bool beginVoxelize(entt::registry& registry, uint64_t sourceUuid, uint64_t bakedUuid,
                            std::function<void(uint64_t)> onComplete);
+
+        /**
+         * @brief Drops engine layers whose scene entity has gone.
+         *
+         * ⚠️ RECONCILIATION AND NOT A DESTRUCTION HOOK, for the reason syncRocks()
+         * reconciles: the undo stack, the Play/Stop snapshot and a scene load all
+         * replace entities wholesale, and an entt::on_destroy signal fires for
+         * each of those in ways that are hard to tell apart from a real delete.
+         * Asking "does a live entity still claim this layer" once a frame answers
+         * all of them the same way and cannot be forgotten by a new code path.
+         */
+        void syncVoxelLayers(entt::registry& registry);
 
         bool voxelizeRunning() const { return voxelizeJob.isRunning(); }
         float voxelizeProgress() const { return voxelizeJob.progress(); }

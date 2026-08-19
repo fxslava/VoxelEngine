@@ -1,4 +1,5 @@
-﻿#include "editor/editorApp.h"
+﻿#include "scene/uuid.h"   // core::makeUUID for the baked layer entity
+#include "editor/editorApp.h"
 
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
@@ -711,19 +712,50 @@ namespace editor {
                 // migrated the CSG stack is still the fallback for every chunk
                 // that has not, and the two produce identical density, which is
                 // why nothing flickers while the pass runs.
+                //
+                // ══ THE BAKED UUID IS MINTED HERE, BEFORE ANYTHING RUNS ═══════
+                //
+                // The engine's VoxelLayer is keyed by it, and so is the entity the
+                // callback creates -- so the two are one object under two views.
+                // That is what makes the outliner able to name the layer and, more
+                // importantly, what makes Ctrl+Z work: undo destroys the baked
+                // entity, EditorVoxelWorld::syncVoxelLayers() sees no entity
+                // claiming that uuid, and the engine layer is unregistered.
+                //
+                // Keying the layer by the SOURCE layer's uuid instead leaves the
+                // two unrelated: undo revives the primitives, the layer stays
+                // registered because nothing names it, and the region is described
+                // twice -- invisible for a Union and destructive for a Subtract.
+                const uint64_t bakedUuid = core::makeUUID();
+
                 EditorScene* doc = &scene;
                 EditorUndo*  history = &undoHistory;
-                voxelWorld.beginVoxelize(scene.registry(), confirmed,
-                    [doc, history](uint64_t layer) {
-                        const entt::entity entity = doc->findByUUID(layer);
-                        if (entity == entt::null) return;
+                voxelWorld.beginVoxelize(scene.registry(), confirmed, bakedUuid,
+                    [doc, history, bakedUuid](uint64_t sourceUuid) {
+                        entt::registry& reg = doc->registry();
+
+                        const entt::entity oldEntity = doc->findByUUID(sourceUuid);
+                        if (oldEntity == entt::null) return;
+
+                        // The entity that STANDS FOR the layer, carrying the uuid
+                        // the engine keyed it by. Created before the destroy so a
+                        // failure here leaves the primitives intact.
+                        const entt::entity baked = reg.create();
+                        reg.emplace<core::UUIDComponent>(baked, core::UUIDComponent{ bakedUuid });
+
+                        auto& layerComp = reg.emplace<core::VoxelLayerComponent>(baked);
+                        layerComp.source = core::VoxelLayerSource::Frozen;
+
+                        if (auto* oldName = reg.try_get<core::NameComponent>(oldEntity)) {
+                            reg.emplace<core::NameComponent>(baked, oldName->name + " (Voxelized)");
+                        } else {
+                            reg.emplace<core::NameComponent>(baked, "Voxelized Layer");
+                        }
 
                         // Recorded as ONE composite, exactly as a Delete is: the
-                        // subtree goes together or not at all. Ctrl+Z brings the
-                        // primitives back -- and the voxelized density stays in
-                        // L2, which is harmless, because the two are identical
-                        // and the restored CSG simply takes over again.
-                        history->recordDestroyTree(entity, "Voxelize Procedural Layer");
+                        // subtree goes together or not at all.
+                        history->recordDestroyTree(oldEntity, "Voxelize Procedural Layer");
+                        doc->markDirty();
                     });
             }
 

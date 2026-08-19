@@ -63,10 +63,12 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/densityPager.h"
+#include "compute/svo/voxelLayer.h"
 #include "compute/svo/rockModifier.h"      // WorldBounds
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorSpace.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -118,7 +120,28 @@ namespace compute::svo {
          * @return false when the bounds are empty or nothing is paged, in which
          *         case the job is inert and isComplete() is immediately true.
          */
-        bool begin(DensityPager* pager, CoarsePager* coarse, SvoManager* svo,
+        /**
+         * @brief Works out the footprint, the sector lists and the totals --
+         *        everything begin() does except commit to a destination.
+         *
+         * For the confirmation dialog's estimate, which has to quote a page count
+         * and a byte figure BEFORE the user agrees to anything and therefore
+         * before any layer exists. Asking this rather than reimplementing the
+         * arithmetic is what stops the dialog quoting a number the pass does not
+         * spend -- a second derivation of the same footprint is exactly the drift
+         * coarsePageSpace.h exists to prevent.
+         *
+         * A planned job is NOT runnable: step() refuses without a layer.
+         */
+        bool plan(DensityPager* pager, CoarsePager* coarse, SvoManager* svo,
+                  const CascadeSectorSpace* space, const WorldBounds& bounds,
+                  const VoxelizeJobConfig& config = {});
+
+        /// @param layer WHERE THE BYTES GO. The layer owns them; this pass only
+        ///        produces them. Null is refused rather than falling back to the
+        ///        global tier -- that fallback is exactly what shift 22 did, and
+        ///        it is what made the primitives' deletion look like data loss.
+        bool begin(VoxelLayer* layer, DensityPager* pager, CoarsePager* coarse, SvoManager* svo,
                    const CascadeSectorSpace* space, const WorldBounds& bounds,
                    const VoxelizeJobConfig& config = {});
 
@@ -126,7 +149,7 @@ namespace compute::svo {
         /// condition under which the caller may destroy the primitives.
         bool isComplete() const { return m_complete; }
 
-        bool isRunning() const { return m_pager != nullptr && !m_complete; }
+        bool isRunning() const { return m_pager != nullptr && m_layer != nullptr && !m_complete; }
 
         /// Fraction migrated, 0..1. For a progress bar, and it is honest about
         /// all three cascades rather than about LOD0 alone.
@@ -171,10 +194,35 @@ namespace compute::svo {
 
         const VoxelizeJobStats& stats() const { return m_stats; }
 
+        /// The LOD0 chunk box this job covers, inclusive. THE LAYER'S FOOTPRINT,
+        /// handed out so the layer is described by the box the pass will actually
+        /// walk rather than by a second rounding of the same world bounds -- two
+        /// derivations is how a layer claims coverage of a chunk it never stored,
+        /// which the compositor would then blend as air.
+        void fineFootprint(uint32_t& minCx, uint32_t& minCy, uint32_t& minCz,
+                           uint32_t& maxCx, uint32_t& maxCy, uint32_t& maxCz) const {
+            const PageBox& box = m_box[0];
+            minCx = box.minX; minCy = box.minY; minCz = box.minZ;
+            maxCx = box.maxX; maxCy = box.maxY; maxCz = box.maxZ;
+        }
+
     private:
         /// Writes one LOD0 chunk and declares it voxelized. False when the arena
         /// refused, which the caller retries rather than skipping.
-        bool writeChunk(int32_t cx, int32_t cy, int32_t cz, CUstream stream);
+        /// Makes every chunk of one LOD0 sector resident, encodes them as one
+        /// container, and files it in the LAYER's store.
+        ///
+        /// ⚠️ THE SAME SHAPE AS runCoarseSector(), AND THAT IS THE POINT. Shift
+        /// 22's LOD0 path went chunk by chunk and relied on ARENA PRESSURE to
+        /// batch the encodes -- markWritten(Voxelized) made a chunk dirty and
+        /// irreproducible, a full arena drove flushDirtyForSpace(), and the
+        /// sector batch fell out. That worked, and it is what put irreproducible
+        /// density in the global arena in the first place.
+        ///
+        /// Encoding straight into the layer needs none of it: the pass takes
+        /// what the CSG evaluated, files it where the layer keeps it, and leaves
+        /// the global page exactly as reproducible as it found it.
+        bool runFineSector(uint32_t sectorIndex, CUstream stream);
 
         /**
          * @brief Makes one coarse sector's groups resident and encodes them.
@@ -200,10 +248,19 @@ namespace compute::svo {
          */
         bool runCoarseSector(uint32_t lod, uint32_t sectorIndex, CUstream stream);
 
+        /// The destination. See begin() -- this is the ownership change.
+        VoxelLayer*   m_layer  = nullptr;
+
         DensityPager* m_pager  = nullptr;
         CoarsePager*  m_coarse = nullptr;
         SvoManager*   m_svo    = nullptr;
         const CascadeSectorSpace* m_space = nullptr;
+
+        /// Chunks runFineSector() has pinned for the encode in progress, as
+        /// {cx,cy,cz}. Released on every path out -- a pin leaked here strands an
+        /// arena slot for the session, and the symptom is edits that stop working
+        /// some minutes later, nowhere near this code.
+        std::vector<std::array<int32_t, 3>> m_finePinned;
 
         VoxelizeJobConfig m_config;
         VoxelizeJobStats  m_stats;

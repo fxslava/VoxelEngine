@@ -819,27 +819,6 @@ void DensityPager::markWritten(int32_t cx, int32_t cy, int32_t cz, WriteSource s
     m_arena.markWritten(macroIndex(cx, cy, cz), source);
 }
 
-bool DensityPager::isVoxelizedChunk(int32_t cx, int32_t cy, int32_t cz) const {
-    if (!inGrid(cx, cy, cz)) return false;
-
-    const uint32_t macroIdx = macroIndex(cx, cy, cz);
-
-    // The resident half. Covers a chunk the voxelize pass has just written and
-    // not yet banked, which is the whole population for the duration of the pass
-    // and is exactly when the primitives are destroyed.
-    if (m_arena.isVoxelized(macroIdx)) return true;
-
-    // ...and the banked half, for the chunk that has since been evicted and has
-    // no slot left to carry a flag. The SECTOR tier answers it because that is
-    // where the hybrid rule sends bulk irreproducible density (§0.13.0) -- bytes
-    // filed there mean a voxelize pass put them there and the primitives that
-    // produced them are gone.
-    //
-    // The chunk-keyed durable store is deliberately not consulted. Its entries
-    // are the save format and include chunks that are merely ENCODED rather than
-    // irreproducible, so reading it here would answer the wrong question.
-    return m_sectorStore && m_sectorStore->hasPage(0, macroIdx);
-}
 
 // ── Encoding ────────────────────────────────────────────────────────────────
 
@@ -1041,8 +1020,10 @@ void DensityPager::update(CUstream stream, bool underPressure) {
 // CoarsePager a second three-state encode machine to serve a producer that runs
 // once would be more machinery than the thing it drives.
 // ===========================================================================
-bool DensityPager::encodeSectorNow(const SectorEncodeRequest& request, CUstream stream) {
-    if (!m_cuda || !m_sectorStore) return false;
+bool DensityPager::encodeSectorNow(const SectorEncodeRequest& request, CUstream stream,
+                                   SectorBitstreamStore* destination) {
+    SectorBitstreamStore* store = destination ? destination : m_sectorStore;
+    if (!m_cuda || !store) return false;
 
     // Whatever the background path has in flight finishes first. The encoder is
     // single-flight (design.md R4) and this call is not allowed to abandon
@@ -1069,7 +1050,7 @@ bool DensityPager::encodeSectorNow(const SectorEncodeRequest& request, CUstream 
         return false;
     }
 
-    const bool stored = m_sectorStore->putSector(request.lod, request.sectorIndex,
+    const bool stored = store->putSector(request.lod, request.sectorIndex,
                                                  m_encoder.container(),
                                                  m_encoder.containerBytes(),
                                                  request.cls);

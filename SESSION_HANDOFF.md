@@ -3519,6 +3519,157 @@ checked against the file, per the trap in §5.
 
 ---
 
+## 0.15 Completed in shift 23b — THE COMPOSITING PIPELINE, AND THE FOUR GUARDS IT DELETED
+
+§0.14 fixed the disappearing layer by teaching four call sites that "no AST" is not
+"no world". Every one of those fixes was correct and every one was a workaround, and the
+review that said so was right:
+
+> **Invalidating the global cache when AST nodes are deleted is the CORRECT behaviour.**
+> The real problem is that we lack a compositing pipeline and a standalone `VoxelLayer`.
+
+That is exactly it. §0.14's guards were all consequences of one missing idea.
+
+### 0.15.1 THE IDEA: A GLOBAL PAGE IS OUTPUT, NOT STORAGE
+
+Before this, a global density page had one producer -- the CSG stack -- and the arena's
+central invariant was true by accident: everything could be rebuilt, so anything could be
+discarded. "Voxelize Procedural Layer" broke the *invariant* rather than the code. It put
+density in the arena and destroyed the expression that produced it, so those pages became
+irreproducible, and an arena holding irreproducible data needs:
+
+```
+an encode before every eviction    ...a tier to encode INTO
+a guard on every repaint path      ...a special case in the streamer's coverage filter
+```
+
+Shift 22 built all four. Under the compositing pipeline the layer owns its density and the
+page is composited output:
+
+```
+zero  ->  substrate  ->  CSG stack  ->  blend each VoxelLayer
+```
+
+Every input outlives the primitives, so the output is reproducible again and the four
+special cases are **deleted rather than maintained**.
+
+### 0.15.2 ⚠️ THE ARENA NO LONGER HOLDS ANYTHING IRREPRODUCIBLE, AND THAT IS THE HEADLINE
+
+`CompositorTest::ALayerOnlyChunkIsCompositedRebuiltAndCompositedAgain` asserts a property
+that could not previously be *stated*, because the two halves did not exist apart:
+
+```
+EXPECT_FALSE(pager.arena().isIrreproducible(macroOf(1, 0, 0)));
+forceOut(1, 0, 0);                       // the arena is FREE to throw it away
+... makeResident() ...                   // and the composite reproduces it byte for byte
+```
+
+The fixture passes `nullptr` for `RockModifierSystem`. No CSG stack, no evaluator, nothing
+in the scene at all -- which is exactly the world the voxelize tool leaves behind.
+
+### 0.15.3 Files, and what each one owns
+
+| file | what |
+|---|---|
+| `src/compute/svo/voxelLayer.h/.cpp` | **new.** The asset: its own `BitstreamArena`, its own `SectorSpace` and store, its blend/order/footprint. Plus `VoxelLayerRegistry`, sorted by (order, uuid). |
+| `src/compute/svo/voxelLayerCache.h/.cpp` | **new.** The layer's own small unpack cache: its own page pool, its own `DensityArena`, its own `SectorDecoder`. |
+| `src/compute/svo/densityCompositor.h/.cpp` | **new.** The pass. `regenerate()` is the pager's regenerator; `compositeLayers()` is the edit path's half. |
+| `src/kernels/composite.cu` | **new.** `composite_layer_kernel`, blending through `densityCsgCombine()` so it cannot drift from `csg_eval.cu`. |
+| `src/compute/svo/voxelizeJob.h/.cpp` | LOD0 is now sector-at-a-time like the coarse path, filing into the LAYER's store. `plan()` split out for the dialog's estimate. |
+| `src/compute/svo/densityPager.h/.cpp` | `encodeSectorNow()` takes a destination store. `isVoxelizedChunk()` **deleted**. |
+| `src/compute/svo/rockModifierSystem.h/.cpp` | the repaint guard **deleted**; coverage now asks the layer footprint; the edit path composites. |
+| `src/compute/simulationEngine.h/.cpp` | owns the registry and the compositor; installs it as the regenerator. |
+| `src/editor/editorVoxelWorld.h/.cpp` | creates the layer before the pass, carrying the authored name and blend. |
+| `tests/suites/test_compositor.cpp` | **new.** 5 cases. |
+
+### 0.15.4 ⚠️ THE GUARD COULD ONLY BE REMOVED SECOND, AND THAT IS WORTH REMEMBERING
+
+Deleting §0.14's repaint guard *first* does not restore the bug -- it produces a subtler one.
+`applyCsgEdits()` repaints RESIDENT chunks in place and never touches the pager, so the
+compositor's fault-in path cannot see them. The chunk goes air and **stays air until
+something happens to evict it**, at which point the fault-in composites it correctly.
+
+A chunk that is wrong until you fly away and come back reads as a streaming bug. It is a
+missing pass. So `rebuildAndRestamp()` now ends with `compositeLayers()`, and
+`VoxelizedLayerTest::DeletingALayerRepaintsAndTheCompositorPutsItBack` asserts it with
+**nothing evicted** -- the fixture's arena is sized so the repaint displaces nothing, which
+is what makes it a test of the edit path rather than a second test of the fault-in.
+
+### 0.15.5b THE TWO UUIDS, AND WHY UNDO NEEDED BOTH
+
+The first wiring keyed the engine's `VoxelLayer` by the uuid of the layer being
+voxelized, while the completion callback created a NEW entity for the result. The two were
+therefore unrelated, and the consequence is not a cosmetic outliner problem:
+
+> Ctrl+Z revives the CSG primitives. The engine layer stays registered because nothing in
+> the scene names it. The region is now described **twice** -- once by the restored
+> expression and once by the layer -- which for a Union is invisible and for a Subtract
+> removes what it should have kept.
+
+Two live authorities over one volume, which is the same class of bug as the phantom CSG
+orphan of §0.4. The fix is two lines of plumbing and one pass:
+
+1. **The baked uuid is minted in `editorApp.cpp` BEFORE the pass starts** and handed to
+   `beginVoxelize(registry, sourceUuid, bakedUuid, ...)`. The engine layer and the entity
+   the callback creates are then one object under two views. `beginVoxelize` refuses a zero
+   rather than producing a layer nothing can ever name.
+
+2. **`EditorVoxelWorld::syncVoxelLayers()`** drops any engine layer no live entity claims.
+   A RECONCILE and not an `entt::on_destroy` hook, for the reason `syncRocks()` reconciles:
+   the undo stack, the Play/Stop snapshot and a scene load all replace entities wholesale,
+   and the signal fires for each in ways that are hard to tell apart from a real delete.
+
+⚠️ **AND THE FOOTPRINT IS REPAINTED, WHICH IS THE HALF THAT IS EASY TO MISS.** Removing a
+layer is exactly as much a change as moving a node, and the CSG tree has no way to notice
+because nothing in it ever referred to the layer. So `syncVoxelLayers()` raises the removed
+layer's box through the new `CsgTree::markRegionDirty()` -- **after** the removal, because
+`applyCsgEdits()` ends by compositing every REGISTERED layer back over the chunks it
+repainted, so a rect raised while the layer was still in the registry would be undone by
+the same pass that serviced it.
+
+⚠️ **A CANCELLED VOXELIZE NOW DROPS ITS PARTIAL LAYER**, which is a behaviour change from
+§0.13.6 and a correction rather than a regression: the completion callback never runs, so
+no entity ever claims the layer, and the reconcile collects it. The picture does not change
+because the primitives were never destroyed.
+
+⚠️ **REDO IS NOT FREE.** Undo unregisters the layer and its `BitstreamArena` goes with it,
+so redoing the voxelize re-runs the pass rather than re-attaching bytes. Correct, and worth
+knowing before someone measures it: a redo costs a full migration.
+
+### 0.15.5 What this landing deliberately does NOT do
+
+1. **LAYERS COMPOSITE AFTER THE WHOLE CSG STACK.** They are ordered among themselves, but a
+   voxelized layer at order 1 lands above a live procedural layer at order 2. For Union that
+   is invisible; for a live Subtract over a voxelized layer it is not. The destination is
+   `CSG_OP_PUSH_LAYER` (== 7, reserved in `csgContracts.h` since the tree was written): a
+   layer becomes a LEAF and the compiler's existing stack ordering handles it for free, with
+   no separate pass. **This is the largest open item.**
+2. **GRID-ALIGNED.** A layer's chunk k is the global grid's chunk k, so sampling is a page
+   lookup. Making a layer movable means an inverse affine and a trilinear fetch inside
+   `composite_layer_kernel` -- and nothing else in the pipeline changes.
+3. **IN MEMORY.** `VoxelLayerDesc` carries the fields a `.vxl` header would and `store()`
+   hands out the containers, but nothing writes a file. **A voxelized layer is still lost on
+   reload.**
+4. **The coarse cascades still bank in the GLOBAL sector tier.** `CoarsePager` was not moved
+   onto the layer, so §0.14.5's unasserted refill fix is still load-bearing and still
+   unasserted.
+
+**Build:** clean, zero `/W4` warnings. **Tests: 40/40**, including six `CompositorTest` cases.
+
+### ⚠️ Do this first next shift
+
+1. **DRIVE THE VOXELIZE TOOL THROUGH THE UI.** Owed since §0.13 and now owed against a
+   different architecture. Check that the layer survives the deletion of its primitives on
+   the same frame, and that `layerOnlyChunks` climbs.
+2. **`CSG_OP_PUSH_LAYER`** -- §0.15.5's item 1. It is the difference between a layer that
+   composites and a layer that composites *correctly*.
+3. **A coarse pager fixture**, still. Two shifts running.
+4. **Persistence**, once the ordering is right: a layer that is lost on reload is a feature
+   users will not trust.
+5. Everything in §0.11's, §0.12's, §0.13's and §0.14's lists that is still open.
+
+---
+
 ## 1. Status
 
 | # | Phase | Status |

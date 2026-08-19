@@ -5,6 +5,7 @@
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/densityPager.h"
+#include "compute/svo/densityCompositor.h"  // and voxelLayer.h, which it includes
 #include "compute/svo/tieredBitstreamStore.h"   // and bitstreamArena.h, which it includes
 #include "core/debugVariable.h"
 #include "core/logger.h"
@@ -255,19 +256,63 @@ namespace compute {
             if (m_rockSystem) {
                 m_rockSystem->setDensityPager(m_densityPager.get());
 
-                // THE REGENERATOR, which is also permission to discard. The two
-                // are one call by design -- densityPager.h explains why a build
-                // with one and not the other loses terrain rather than bytes.
+                // ══ THE REGENERATOR IS NOW THE COMPOSITOR ═══════════════════
                 //
-                // It captures the modifier system, which this object owns and
-                // outlives the pager only because destroy() drops the pager
-                // first. That ordering is asserted by nothing, so it is spelled
-                // out at the top of destroy().
-                svo::RockModifierSystem* rocks = m_rockSystem.get();
-                m_densityPager->setRegenerator(
-                    [rocks](int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex, CUstream stream) {
-                        return rocks->regenerateChunk(cx, cy, cz, pageIndex, stream);
-                    });
+                // It used to be a direct call into RockModifierSystem, which made
+                // the CSG stack the only producer a global page could have. That
+                // was true until "Voxelize Procedural Layer" shipped a way to
+                // destroy the stack while keeping its density, at which point the
+                // arena started holding pages nothing could rebuild -- and an
+                // arena holding irreproducible data needs a guard on every path
+                // that might repaint it.
+                //
+                // DensityCompositor puts a layer of indirection exactly where the
+                // extra producer belongs: substrate, CSG stack, then every
+                // VoxelLayer that reaches the chunk. Every input outlives the
+                // primitives, so the output is reproducible again -- and this
+                // call is still what grants permission to discard, because
+                // allowsDiscard() is defined as "a regenerator is installed".
+                //
+                // The capture order matters and is not asserted by anything: the
+                // compositor holds the rock system and the registry, both of
+                // which this object owns, and destroy() drops the pager first so
+                // no fault-in can run against a half-torn-down compositor.
+                m_voxelLayers = std::make_unique<svo::VoxelLayerRegistry>();
+                m_compositor  = std::make_unique<svo::DensityCompositor>();
+
+                if (m_compositor->initialize(m_cuda, m_svoManager.get(),
+                                             m_rockSystem.get(), m_voxelLayers.get())) {
+                    svo::DensityCompositor* compositor = m_compositor.get();
+
+                    // The edit path's half. applyCsgEdits() repaints resident
+                    // chunks in place and never reaches the pager, so without
+                    // this a deleted layer's chunks go air until something
+                    // evicts them -- see DensityCompositor::compositeLayers().
+                    m_rockSystem->setCompositor(compositor);
+
+                    m_densityPager->setRegenerator(
+                        [compositor](int32_t cx, int32_t cy, int32_t cz,
+                                     uint32_t pageIndex, CUstream stream) {
+                            return compositor->regenerate(cx, cy, cz, pageIndex, stream);
+                        });
+                } else {
+                    // The compositor is the only thing that can rebuild a
+                    // voxelized layer, so falling back means voxelizing must be
+                    // refused rather than allowed to lose data -- which is what
+                    // an absent registry expresses to the editor.
+                    LOG_ERROR("SimulationEngine: the density compositor would not initialise. "
+                              "Falling back to CSG-only regeneration; layers cannot be "
+                              "voxelized in this session.");
+                    m_compositor.reset();
+                    m_voxelLayers.reset();
+
+                    svo::RockModifierSystem* rocks = m_rockSystem.get();
+                    m_densityPager->setRegenerator(
+                        [rocks](int32_t cx, int32_t cy, int32_t cz,
+                                uint32_t pageIndex, CUstream stream) {
+                            return rocks->regenerateChunk(cx, cy, cz, pageIndex, stream);
+                        });
+                }
             }
 
             // The streamer stops owning pages and becomes a prefetcher -- and
@@ -378,6 +423,11 @@ namespace compute {
         // to poll, no debounce to advance and no store to write -- which is the
         // whole of what makes the coarse path smaller than the fine one.
         if (m_coarsePager) m_coarsePager->tick();
+
+        // ...and each layer's own unpack cache, for the same reason: its arena
+        // ranks eviction by heat, and a clock that never advances gives every
+        // slot identical heat and degenerates the ranking to insertion order.
+        if (m_compositor) m_compositor->tick();
     }
 
     void SimulationEngine::flushDensityToStore() {
@@ -704,6 +754,15 @@ namespace compute {
         // bug should be assumed to be this shape.
         // ==================================================================
         if (m_densityPager) m_densityPager->setRegenerator(nullptr);
+
+        // ...and the compositor goes with it, for the same reason and in the
+        // same breath: the regenerator captured it, so it is unreachable the
+        // instant the line above runs, and it holds the rock system that the
+        // line below destroys. The layer registry outlives the compositor by
+        // one statement because the compositor reads it while ticking.
+        if (m_rockSystem) m_rockSystem->setCompositor(nullptr);
+        if (m_compositor) { m_compositor->destroy(); m_compositor.reset(); }
+        m_voxelLayers.reset();
 
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
 

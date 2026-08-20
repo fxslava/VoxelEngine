@@ -102,7 +102,32 @@ namespace compute::svo {
      * which looks like a mesher bug and is not one. collectOverlappedChunks()
      * applies the same dilation on the other side of this contract.
      */
-    CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQuery);
+    /**
+     * @param onlyLayerUuid  0 -- the default -- compiles the WHOLE layer stack,
+     *        which is the world. Naming a procedural layer instead compiles that
+     *        layer's CONTENT ALONE, against air, with no substrate beneath it and
+     *        no stack join on top.
+     *
+     * ⚠️ ISOLATION IS WHAT "VOXELIZE THIS LAYER" MEANS, and getting it from the
+     * world program is not possible. A baked `VoxelLayer` carries its ancestor's
+     * blend mode and is composited by `DensityCompositor` AFTER the CSG stack --
+     * so the bytes it holds must be the layer's own contribution and nothing
+     * else. The old pass took its density from the global arena, i.e. from the
+     * finished composite, which meant a voxelized layer contained the terrain and
+     * every other layer inside its box: harmless-looking under Union over static
+     * ground, and destructive the moment the layer's mode is Subtract, because
+     * the frozen copy fills back in exactly what the subtraction removed.
+     *
+     * The stack join is deliberately NOT applied here. `Subtract` alone at the
+     * bottom of a stack folds to EMPTY (see run()), which is right for the world
+     * and wrong for a bake: the volume a Subtract layer removes is precisely what
+     * has to be stored, and the compositor subtracts it later using the mode
+     * recorded on the layer.
+     *
+     * @see offlineVoxelizer.h -- the one caller that passes a non-zero uuid.
+     */
+    CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQuery,
+                                      uint64_t onlyLayerUuid = 0);
 
     /**
      * @brief The chunk's world AABB, dilated for the Marching Cubes stencil.

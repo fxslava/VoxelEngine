@@ -62,6 +62,21 @@ namespace compute::svo {
         /// rather than being carefully scheduled behind a dirty flag.
         void setTree(const entt::registry& registry, const CsgTreeContext& context);
 
+        /**
+         * @brief Adopts an already-built tree instead of deriving one.
+         *
+         * ⚠️ FOR A CALLER THAT MUST NOT TOUCH THE REGISTRY -- which today means
+         * the offline bake, running on a worker thread against a snapshot taken
+         * on the tick thread. `setTree()` above reads the live scene and is
+         * therefore only legal where the scene is owned.
+         *
+         * A COPY, once per bake. The alternative is borrowing, and a borrowed
+         * tree is a lifetime the evaluator cannot see: `evaluateInto()` compiles
+         * against `m_tree` on every dispatch, so a dangling one is a compile
+         * against freed nodes, which produces shapes rather than a crash.
+         */
+        void adoptTree(const CsgTree& tree) { m_tree = tree; }
+
         const CsgTree& tree() const { return m_tree; }
         CsgTree&       tree()       { return m_tree; }
 
@@ -127,6 +142,20 @@ namespace compute::svo {
             /// program is pruned against one volume and evaluated over another
             /// -- which is real geometry standing where nothing was authored.
             uint32_t lod = 0;
+
+            /// 0 -- the default -- evaluates the WHOLE layer stack, which is what
+            /// every live path wants: a global page is the world. Naming one
+            /// procedural layer evaluates that layer's content alone, against
+            /// air, which is what a BAKE wants and what no live path ever does.
+            ///
+            /// It sits in the fill target rather than in a second parameter
+            /// because it is the same kind of thing as `lod` -- a property of the
+            /// destination, not of the scene. A page filled with the world and a
+            /// page filled with one layer are different DESTINATIONS: the first
+            /// is the arena's canvas, the second is a layer's own bytes.
+            ///
+            /// @see compileCsgProgram()'s `onlyLayerUuid`.
+            uint64_t onlyLayerUuid = 0;
         };
 
         /**

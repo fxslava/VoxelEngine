@@ -265,8 +265,25 @@ namespace editor {
 
                 metrics.available = true;
                 const uint32_t* byLod = pager->visibleByLod();
+
+                // ⚠️ THE LOOP BOUND IS THE DESTINATION'S SIZE, NOT SVO_MAX_LODS.
+                // `PageFeedbackMetrics::requestsByLod` has three buckets -- the
+                // three the panel draws, with three colours -- and this loop was
+                // written when SVO_MAX_LODS was also three. The deep cascade
+                // chain made it eleven, and this became eight uint32s written
+                // past the end of the array, over `totalRequests`, `visibleHits`
+                // and `visibleMisses` and off the end of the struct. /W4 caught
+                // it as C4789 and it was a live stack corruption on every frame
+                // the Page Feedback panel was open.
+                //
+                // The TOTAL still counts every cascade: it is a count, not a
+                // bucket, and truncating it would make the panel's percentages
+                // add up to more than 100 the moment a deep cascade is asked for.
+                constexpr uint32_t kBuckets =
+                    static_cast<uint32_t>(std::size(metrics.requestsByLod));
+
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                    metrics.requestsByLod[lod] = byLod[lod];
+                    if (lod < kBuckets) metrics.requestsByLod[lod] = byLod[lod];
                     metrics.totalRequests += byLod[lod];
                 }
                 metrics.visibleHits   = pager->arena().stats().visibleHits;
@@ -1416,18 +1433,22 @@ namespace editor {
                     if (streamer->scoutReady()) {
                         const compute::svo::SvoScoutStats& sc = streamer->scoutStats();
 
-                        std::string byLod;
+                        // Named `perCascade` and not `byLod`: an enclosing lambda
+                        // in this function already has a `byLod`, and /W4's C4456
+                        // is right that two things a hundred lines apart with one
+                        // name is how the wrong one gets read.
+                        std::string perCascade;
                         for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
                             if (sc.foundByLod[lod] == 0) continue;
-                            if (!byLod.empty()) byLod += ' ';
-                            byLod += "L" + std::to_string(lod) + ":"
-                                   + std::to_string(sc.foundByLod[lod]);
+                            if (!perCascade.empty()) perCascade += ' ';
+                            perCascade += "L" + std::to_string(lod) + ":"
+                                        + std::to_string(sc.foundByLod[lod]);
                         }
-                        if (byLod.empty()) byLod = "none";
+                        if (perCascade.empty()) perCascade = "none";
 
                         LOG_INFO("[Editor] Scout: {} rays, {} unique pages last march [{}] | "
                                  "{} fine + {} coarse served, {} list overflows",
-                                 sc.rays, sc.lastFound, byLod,
+                                 sc.rays, sc.lastFound, perCascade,
                                  sc.fineServed, sc.coarseServed, sc.overflowed);
                     }
                 }
@@ -1636,20 +1657,22 @@ namespace editor {
         // about to read.
         syncVoxelLayers(registry);
 
-        // LAST, and after syncRocks() specifically: the migration reads chunks
-        // through the regenerator, which is RockModifierSystem's stamp path, and
-        // that path is only correct once this frame's edits have been composited.
-        // Stepping it first would voxelize the previous frame's density.
+        // LAST. It no longer READS anything the passes above write -- the bake
+        // runs on a worker over its own scratch -- but it is where a finished
+        // bake becomes a registered layer, and registering one is a change to
+        // what the next chunk fault composites. Doing it after this frame's
+        // edits keeps "the layer arrived" ordered behind "the scene changed",
+        // which is the order the completion callback's entity creation assumes.
         tickVoxelize();
     }
 
     // ==========================================================================
     // "VOXELIZE PROCEDURAL LAYER"
     //
-    // The migration from live CSG maths onto the codec's rails. voxelizeJob.h has
-    // the mechanism and the reasoning; what lives here is the three things that
-    // need the EDITOR: which layer, what it will cost, and who destroys the
-    // primitives at the end.
+    // The migration from live CSG maths onto the codec's rails. offlineVoxelizer.h
+    // has the mechanism and the reasoning, and voxelizeTask.h has the threading;
+    // what lives here is the three things that need the EDITOR: which layer, what
+    // it will cost, and who destroys the primitives at the end.
     // ==========================================================================
 
     namespace {
@@ -1704,33 +1727,32 @@ namespace editor {
         outBytes = 0;
         if (!available || layerUuid == 0) return false;
 
-        compute::svo::DensityPager* pager = simEngine.getDensityPager();
-        compute::svo::SvoManager*   svo   = simEngine.getSvoManager();
-        const compute::svo::CascadeSectorSpace* space = simEngine.getSectorSpace();
-        if (!pager || !svo || !space || !simEngine.getSectorStore()) return false;
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (!svo) return false;
 
         // The tree, re-derived from the registry exactly as the fill paths do.
         // Cheap -- tens of nodes -- and it is what makes the influence box the
-        // same one the evaluator would use rather than a second derivation.
+        // same one the bake would use rather than a second derivation.
         compute::svo::CsgTree tree;
         tree.rebuild(registry, compute::svo::csgContextFromSettings(settings));
 
         const compute::svo::WorldBounds bounds = tree.influenceBounds(layerUuid);
         if (bounds.isEmpty()) return false;
 
-        // ⚠️ PLANNED AND THROWN AWAY. plan() is the only thing that knows how the
-        // footprint divides into sectors at three cascades, so the estimate asks
-        // IT rather than reimplementing the arithmetic -- a second derivation is
-        // how the dialog ends up quoting a number the pass does not spend.
-        //
-        // plan() and not begin(), because there is no layer yet and there must
-        // not be: the user has not agreed to anything. A planned job cannot run.
-        compute::svo::VoxelizeJob probe;
-        if (!probe.plan(pager, simEngine.getCoarsePager(), svo, space, bounds)) return false;
+        // ⚠️ THE SAME FUNCTION THE BAKE WALKS, not a second derivation of it.
+        // A dialog quoting a page count the pass does not spend is how a
+        // footprint acquires two authorities -- see voxelizeFootprint.h, whose
+        // whole reason for existing is that this arithmetic used to be written
+        // out at each point of use.
+        compute::svo::VoxelizeFootprint footprint;
+        if (!compute::svo::computeVoxelizeFootprint(svo->getWorldConfig(),
+                                                    compute::svo::SVO_MAX_LODS,
+                                                    bounds, footprint)) {
+            return false;
+        }
 
-        outPages = probe.totalPages();
-        outBytes = probe.estimatedBytes();
-        probe.cancel();
+        outPages = footprint.totalPages();
+        outBytes = compute::svo::estimateBakeBytes(footprint);
         return true;
     }
 
@@ -1748,74 +1770,66 @@ namespace editor {
             return false;
         }
 
-        const uint64_t layerUuid = sourceUuid;
-
-        if (voxelizeJob.isRunning()) {
-            LOG_WARN("[Editor] A layer is already being voxelized; refusing to start another. "
-                     "The encoder is single-flight (design.md R4), so two migrations would "
-                     "interleave into one another's batches.");
+        if (voxelizeTask.isRunning()) {
+            LOG_WARN("[Editor] A layer is already baking; refusing to start another. The "
+                     "voxelizer owns one scratch pool and one encoder.");
             return false;
         }
 
-        compute::svo::DensityPager* pager = simEngine.getDensityPager();
-        compute::svo::SvoManager*   svo   = simEngine.getSvoManager();
-        const compute::svo::CascadeSectorSpace* space = simEngine.getSectorSpace();
+        compute::svo::SvoManager*         svo    = simEngine.getSvoManager();
         compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
 
-        // The registry, not the global sector tier, is what a voxelize now needs:
-        // the bytes go to the layer. Its absence means the compositor did not come
+        // The registry, not the global sector tier, is what a voxelize needs: the
+        // bytes go to the layer. Its absence means the compositor did not come
         // up, and without a compositor nothing could rebuild a layer's chunks --
         // so refusing here is refusing to create data the engine cannot serve.
-        if (!pager || !svo || !space || !layers) {
+        if (!svo || !layers) {
             LOG_ERROR("[Editor] Cannot voxelize: this world has no compositing pipeline, so the "
                       "density would be evaluated and then have nowhere to live.");
             return false;
         }
 
-        compute::svo::CsgTree tree;
-        tree.rebuild(registry, compute::svo::csgContextFromSettings(settings));
-        const compute::svo::WorldBounds bounds = tree.influenceBounds(layerUuid);
-
-        // ══ THE LAYER IS CREATED FIRST, AND IT IS THE DESTINATION ═══════════
+        // ══ THE BAKE IS OFFLINE, SO IT NEEDS ITS OWN MACHINE ════════════════
         //
-        // Not after the pass and not by the completion callback: the job files
-        // each sector as it encodes it, so the store has to exist before the
-        // first step. Creating it here also means a failure to bring it up stops
-        // the pass BEFORE any density has been evaluated, rather than half way
-        // through with nowhere to put the rest.
-        //
-        // The footprint comes from the planned job rather than being re-derived
-        // from the bounds -- it is the same box the pass will actually walk, and
-        // two derivations of one footprint is how a layer ends up claiming
-        // coverage of a chunk it never stored.
-        compute::svo::VoxelizeJob planned;
-        if (!planned.plan(pager, simEngine.getCoarsePager(), svo, space, bounds)) return false;
-
-        compute::svo::VoxelLayerDesc desc;
-        desc.uuid  = bakedUuid;                       // keyed to the SCENE ENTITY
-        desc.name  = layerName(registry, layerUuid);  // ...named after its ancestor
-        desc.blend = layerBlendMode(registry, layerUuid, desc.blendRadius, desc.order);
-        planned.fineFootprint(desc.minCx, desc.minCy, desc.minCz,
-                              desc.maxCx, desc.maxCy, desc.maxCz);
-        planned.cancel();
-
-        auto layer = std::make_unique<compute::svo::VoxelLayer>();
-        if (!layer->initialize(&cuda, desc, svo->getGridX(), svo->getGridY(), svo->getGridZ())) {
-            LOG_ERROR("[Editor] Could not create the voxel layer; nothing has been evaluated "
-                      "and the CSG stack is untouched.");
+        // Brought up lazily: a session that never presses the button never pays
+        // the 2 MiB of scratch or the encoder's pinned staging buffers.
+        if (!offlineVoxelizer.isReady() && !offlineVoxelizer.initialize(&cuda, svo)) {
+            LOG_ERROR("[Editor] Cannot voxelize: the offline voxelizer would not come up.");
             return false;
         }
 
-        compute::svo::VoxelLayer* owned = layers->add(std::move(layer));
-        if (!owned) return false;
+        const compute::svo::CsgTreeContext context = compute::svo::csgContextFromSettings(settings);
 
-        if (!voxelizeJob.begin(owned, pager, simEngine.getCoarsePager(), svo, space, bounds)) {
-            layers->remove(bakedUuid);
+        compute::svo::CsgTree tree;
+        tree.rebuild(registry, context);
+
+        const compute::svo::WorldBounds bounds = tree.influenceBounds(sourceUuid);
+        if (bounds.isEmpty()) {
+            LOG_WARN("[Editor] Layer {:016x} has no influence inside the world; nothing to bake.",
+                     sourceUuid);
+            return false;
+        }
+
+        // ══ WHAT THE RESULT INHERITS, CAPTURED NOW ══════════════════════════
+        //
+        // While the registry is in hand and before a worker touches anything.
+        // The footprint is filled in at the END, from the bake's own footprint,
+        // so the layer is described by the box that was actually walked rather
+        // than by a second rounding of the same world bounds.
+        pendingLayerDesc = compute::svo::VoxelLayerDesc{};
+        pendingLayerDesc.uuid  = bakedUuid;                       // keyed to the SCENE ENTITY
+        pendingLayerDesc.name  = layerName(registry, sourceUuid); // ...named after its ancestor
+        pendingLayerDesc.blend = layerBlendMode(registry, sourceUuid,
+                                                pendingLayerDesc.blendRadius,
+                                                pendingLayerDesc.order);
+
+        if (!voxelizeTask.start(&cuda, &offlineVoxelizer, tree, sourceUuid, bounds,
+                                compute::svo::SVO_MAX_LODS, context.bandMetres)) {
             return false;
         }
 
         voxelizingUuid       = bakedUuid;
-        voxelizingSourceUuid = layerUuid;
+        voxelizingSourceUuid = sourceUuid;
         voxelizeComplete     = std::move(onComplete);
         return true;
     }
@@ -2079,46 +2093,149 @@ namespace editor {
     }
 
     void EditorVoxelWorld::cancelVoxelize() {
-        if (!voxelizeJob.isRunning()) return;
+        if (!voxelizeTask.isRunning()) return;
 
-        // ⚠️ AND THE PARTIAL LAYER GOES WITH IT, which is a behaviour change from
-        // shift 22 and a correction rather than a regression. Back then the bytes
-        // were in the global tier and simply stayed there; now they belong to a
-        // layer no scene entity will ever claim, because the completion callback
-        // that would have created it never runs. syncVoxelLayers() collects it on
-        // the next frame -- and the picture does not change, because the CSG
-        // primitives were never destroyed.
-        LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. The partial layer is dropped and "
-                 "the CSG stack keeps describing the region, exactly as it did before the "
-                 "pass started.",
-                 100.0f * voxelizeJob.progress());
+        // WARNING: NOTHING IS ROLLED BACK, BECAUSE NOTHING WAS COMMITTED. This is
+        // the property the offline bake bought and the old cursor could not have:
+        // a cancelled migration used to leave a half-populated VoxelLayer that no
+        // scene entity would ever claim, plus whatever it had already forced
+        // through the global arena. The bake writes to its own scratch and hands
+        // back host bytes, so cancelling drops a vector -- the world has not been
+        // touched at any point, and the CSG stack is still describing the region
+        // exactly as it did before the button was pressed.
+        LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. Nothing was written to the world.",
+                 100.0f * voxelizeTask.progress());
 
-        voxelizeJob.cancel();
+        voxelizeTask.cancel();
+
+        // The worker is asked to stop and is collected by tickVoxelize() on a
+        // later frame -- joining here would block the editor for up to one
+        // sector's encode. The callback is dropped now so a bake that lands
+        // between the cancel and the collect cannot fire it.
+        voxelizeComplete     = nullptr;
         voxelizingUuid       = 0;
         voxelizingSourceUuid = 0;
-        voxelizeComplete     = nullptr;
+    }
+
+    // ==========================================================================
+    // COLLECTING A BAKE
+    //
+    // WARNING: EVERYTHING HERE IS MAIN THREAD, AND THAT IS THE DIVISION OF
+    // LABOUR. The worker produced host bytes and nothing else; a VoxelLayer needs
+    // the CudaManager, and a SectorBitstreamStore over a BitstreamArena is not
+    // thread-safe. So the layer is CONSTRUCTED here, in one tick, from a result
+    // that is already complete -- which is why there is no moment at which a
+    // half-built layer is registered and no window in which syncVoxelLayers()
+    // could collect one.
+    // ==========================================================================
+    bool EditorVoxelWorld::finishVoxelize(const compute::svo::OfflineBakeResult& result) {
+        compute::svo::SvoManager*         svo    = simEngine.getSvoManager();
+        compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
+        if (!svo || !layers) return false;
+
+        // WARNING: THE FOOTPRINT COMES FROM THE BAKE, not from a second rounding
+        // of the world bounds. It is the box that was actually walked, so the
+        // layer cannot claim coverage of a chunk it never stored -- which
+        // composites as air and is the hole half of the bug this shift opened on.
+        const compute::svo::PageBox& fine = result.footprint.box[0];
+        if (fine.empty) return false;
+
+        compute::svo::VoxelLayerDesc desc = pendingLayerDesc;
+        desc.minCx = fine.minX; desc.maxCx = fine.maxX;
+        desc.minCy = fine.minY; desc.maxCy = fine.maxY;
+        desc.minCz = fine.minZ; desc.maxCz = fine.maxZ;
+
+        auto layer = std::make_unique<compute::svo::VoxelLayer>();
+        if (!layer->initialize(&cuda, desc, svo->getGridX(), svo->getGridY(), svo->getGridZ())) {
+            LOG_ERROR("[Editor] Could not create the voxel layer; the bake is discarded and the "
+                      "CSG stack is untouched.");
+            return false;
+        }
+
+        // WARNING: FILED BEFORE THE LAYER IS REGISTERED. A layer in the registry
+        // is composited from the very next chunk fault, so registering one whose
+        // store is still empty would paint air over the region for however many
+        // frames the install took.
+        if (!compute::svo::installBake(result, layer->store())) {
+            LOG_ERROR("[Editor] The layer's store rejected part of the bake; the whole result is "
+                      "discarded rather than registering a layer with a hole in it.");
+            return false;
+        }
+
+        compute::svo::VoxelLayer* owned = layers->add(std::move(layer));
+        if (!owned) return false;
+
+        // WARNING: AND THE FOOTPRINT HAS TO BE REPAINTED. The chunks the layer
+        // covers were composited before it existed, so they hold the CSG stack's
+        // answer and nothing has told them otherwise. Destroying the primitives
+        // raises its own dirty rect through the tree, but that is the CALLER's
+        // business and may not happen at all -- the source layer can have been
+        // deleted while the bake ran. Raising it here makes the repaint a
+        // property of the layer arriving rather than of what happens afterwards.
+        //
+        // Derived through pageBoxWorldBounds() and not from getVoxelSizeY(): the
+        // grid is uniform in the X-derived voxel size, and a region built the
+        // other way drifts a whole chunk row by mid-height. voxelizeFootprint.h
+        // has the measurement.
+        if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
+            rocks->markDensityDirty(
+                compute::svo::pageBoxWorldBounds(svo->getWorldConfig(), 0, fine));
+        }
+        return true;
     }
 
     void EditorVoxelWorld::tickVoxelize() {
-        if (!voxelizeJob.isRunning()) return;
+        compute::svo::OfflineBakeResult result;
+        if (!voxelizeTask.poll(result)) return;    // still baking, or nothing started
 
-        voxelizeJob.step(cuda.getMainStream());
-        if (!voxelizeJob.isComplete()) return;
+        // A cancelled or failed bake. poll() has joined the worker and released
+        // the tree; there is nothing to undo because nothing was committed.
+        if (!result.ok) {
+            if (voxelizingUuid != 0) {
+                LOG_ERROR("[Editor] The bake of layer {:016x} did not complete; no layer has been "
+                          "created and the CSG stack still describes the region.",
+                          voxelizingSourceUuid);
+            }
+            voxelizingUuid       = 0;
+            voxelizingSourceUuid = 0;
+            voxelizeComplete     = nullptr;
+            return;
+        }
 
-        // ══ THE PRIMITIVES GO NOW AND NOT ONE TICK EARLIER ════════════════════
+        // Cancelled between the worker finishing and this collect: the callback
+        // was dropped by cancelVoxelize() and the result is deliberately thrown
+        // away rather than installed behind the user's back.
+        if (voxelizingUuid == 0 || !voxelizeComplete) {
+            LOG_INFO("[Editor] A completed bake arrived after the request was cancelled; "
+                     "discarding {} sector(s).",
+                     static_cast<uint32_t>(result.sectors.size()));
+            voxelizeComplete = nullptr;
+            return;
+        }
+
+        if (!finishVoxelize(result)) {
+            voxelizingUuid       = 0;
+            voxelizingSourceUuid = 0;
+            voxelizeComplete     = nullptr;
+            return;
+        }
+
+        // == THE PRIMITIVES GO NOW AND NOT ONE TICK EARLIER ====================
         //
-        // Until this instant the CSG stack was the fallback for every chunk that
-        // had not migrated yet, and the two produced identical density -- which is
-        // why nothing flickered while the pass ran. Destroying them before the
-        // last page had migrated would have left those chunks evaluating to air.
-        // ⚠️ BOTH UUIDS, AND THE CALLBACK NEEDS BOTH. `voxelizingUuid` is what the
-        // engine keyed the new VoxelLayer by and is what the entity the callback
-        // creates has to carry; `voxelizingSourceUuid` names the CSG subtree the
-        // callback destroys. Handing over only the first -- which is what this
-        // did -- makes the callback look the baked uuid up in the scene, find
-        // nothing (its entity does not exist yet, and creating it is the
-        // callback's whole job), give up, and leave a freshly encoded layer that
-        // syncVoxelLayers() collects on the next frame. See VoxelizeOutcome.
+        // Until this instant the CSG stack was the only description of the
+        // region, and it was correct. The layer is registered and filed as of the
+        // line above, so the two now describe it identically -- which is the one
+        // moment at which the primitives can be destroyed without anything
+        // flickering.
+        //
+        // WARNING: BOTH UUIDS, AND THE CALLBACK NEEDS BOTH. voxelizingUuid is
+        // what the engine keyed the new VoxelLayer by and is what the entity the
+        // callback creates has to carry; voxelizingSourceUuid names the CSG
+        // subtree the callback destroys. Handing over only the first -- which is
+        // what shift 23 did -- makes the callback look the baked uuid up in the
+        // scene, find nothing (its entity does not exist yet, and creating it is
+        // the callback's whole job), give up, and leave a freshly encoded layer
+        // that syncVoxelLayers() collects on the next frame. See VoxelizeOutcome.
         VoxelizeOutcome outcome;
         outcome.sourceUuid = voxelizingSourceUuid;
         outcome.bakedUuid  = voxelizingUuid;
@@ -2130,10 +2247,10 @@ namespace editor {
         voxelizeComplete     = nullptr;
 
         LOG_INFO("[Editor] Voxelize complete: source layer {:016x} is now the codec-backed layer "
-                 "{:016x}. LOD0 {}, LOD1 {}, LOD2 {} pages written across {} coarse sectors.",
-                 outcome.sourceUuid, outcome.bakedUuid,
-                 voxelizeJob.stats().written[0], voxelizeJob.stats().written[1],
-                 voxelizeJob.stats().written[2], voxelizeJob.stats().coarseSectors);
+                 "{:016x}. {} sectors, LOD0 {}, LOD1 {}, LOD2 {} pages, {:.2f} MiB.",
+                 outcome.sourceUuid, outcome.bakedUuid, result.stats.sectorsEncoded,
+                 result.stats.written[0], result.stats.written[1], result.stats.written[2],
+                 result.stats.bytes / (1024.0 * 1024.0));
 
         if (done) done(outcome);
     }

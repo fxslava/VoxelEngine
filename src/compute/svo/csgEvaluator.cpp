@@ -175,7 +175,7 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
             ? csgChunkQueryBounds(config, ref.cx, ref.cy, ref.cz)
             : csgCoarseQueryBounds(config, ref.cx, ref.cy, ref.cz, fillLod);
 
-        const CsgProgramBuild build = compileCsgProgram(m_tree, query);
+        const CsgProgramBuild build = compileCsgProgram(m_tree, query, target.onlyLayerUuid);
 
         if (build.overflowed) ++stats.overflowed;
         if (build.isEmpty)    ++stats.emptyChunks;

@@ -13,6 +13,27 @@
 
 namespace {
 
+    /// The first procedural layer in the scene, by uuid, or 0.
+    ///
+    /// For `--voxelize-layer` with no argument -- a smoke test wants "whatever
+    /// this scene has" rather than a uuid somebody has to look up and that
+    /// changes with the fixture.
+    uint64_t firstProceduralLayer(const entt::registry& registry) {
+        uint64_t best = 0;
+        const auto view = registry.view<const core::ProceduralLayerComponent,
+                                        const core::UUIDComponent>();
+        for (const entt::entity entity : view) {
+            const uint64_t uuid = view.get<const core::UUIDComponent>(entity).value;
+
+            // The LOWEST uuid rather than the first entity entt hands back:
+            // entt's iteration order changes when a component is added or a pool
+            // is compacted, so "the first layer" has to be a property of the
+            // scene if two runs of the same fixture are to bake the same thing.
+            if (uuid != 0 && (best == 0 || uuid < best)) best = uuid;
+        }
+        return best;
+    }
+
     // ==========================================================================
     // CONTENT ROOT
     //
@@ -622,6 +643,11 @@ namespace editor {
     void EditorApp::run() {
         uint64_t frameCount = 0;
 
+        /// --voxelize-layer fires ONCE. A latch and not an "is it running" test,
+        /// because the bake takes seconds and a not-yet-started worker looks
+        /// exactly like a finished one for the frame in between.
+        bool voxelizeRequested = false;
+
         while (mainWindow.processMessages()) {
             context.executeCommands();
 
@@ -710,12 +736,47 @@ namespace editor {
             // is the requirement the old disabled "Freeze" item stated and never
             // got to keep: a voxelized layer's bytes are the ONLY copy of it and
             // are held for the session, so it must never be a surprise.
+            // ══ ...OR PRESSED BY THE COMMAND LINE ════════════════════════════
+            //
+            // Arms the SAME `pendingVoxelize` the outliner's menu item sets, so
+            // everything below is the production path with the mouse taken out.
+            // See EditorRunOptions::voxelizeOnStartup on why this exists at all:
+            // the bake has unit tests, its editor wiring had a human with an eye.
+            if (runOptions.voxelizeOnStartup && frameCount >= runOptions.voxelizeAfterFrame
+                && !voxelizeRequested) {
+                voxelizeRequested = true;
+
+                const uint64_t target = runOptions.voxelizeLayer != 0
+                                      ? runOptions.voxelizeLayer
+                                      : firstProceduralLayer(scene.registry());
+                if (target == 0) {
+                    LOG_WARN("[Editor] --voxelize-layer: this scene has no procedural layer to "
+                             "bake.");
+                } else {
+                    LOG_INFO("[Editor] --voxelize-layer: pressing 'Voxelize Procedural Layer' on "
+                             "{:016x} at frame {}.", target, frameCount);
+                    editorUI.hierarchy().pendingVoxelize = target;
+                }
+            }
+
             if (const uint64_t requested = editorUI.hierarchy().pendingVoxelize) {
                 editorUI.hierarchy().pendingVoxelize = 0;
 
                 uint64_t pages = 0, bytes = 0;
                 if (voxelWorld.estimateVoxelize(scene.registry(), requested, pages, bytes)) {
-                    editorUI.openVoxelizeConfirm(requested, pages, bytes);
+                    LOG_INFO("[Editor] Voxelize estimate for {:016x}: {} pages, ~{:.1f} MiB.",
+                             requested, pages, bytes / (1024.0 * 1024.0));
+
+                    // ⚠️ THE MODAL IS SKIPPED, NOT FAKED. A headless run has
+                    // nobody to show it to, and leaving it open would stall the
+                    // pass forever behind a click that never comes. The estimate
+                    // is still COMPUTED and logged, because the run's whole point
+                    // is to exercise that call too.
+                    if (runOptions.voxelizeOnStartup) {
+                        editorUI.confirmVoxelizeWithoutPrompting(requested);
+                    } else {
+                        editorUI.openVoxelizeConfirm(requested, pages, bytes);
+                    }
                 } else {
                     LOG_WARN("[Editor] That layer cannot be voxelized: it has no influence "
                              "inside the world, or this world is not paged.");

@@ -29,6 +29,12 @@ namespace {
     //                          switch the Viewport Settings panel flips, exposed
     //                          on the command line so an unattended run can
     //                          exercise both representations.
+    // --voxelize-layer [uuid]: press "Voxelize Procedural Layer" once the scene
+    //                          has settled, on that layer or on the first one in
+    //                          the scene. The only way to exercise the bake's
+    //                          EDITOR wiring without a hand on the mouse -- see
+    //                          EditorRunOptions::voxelizeOnStartup.
+    // --voxelize-after <N>   : how many frames to wait first. Default 120.
     editor::EditorRunOptions parseCommandLine() {
         editor::EditorRunOptions options;
 
@@ -45,6 +51,18 @@ namespace {
                 options.autoPlay = true;
             } else if (wcscmp(argv[i], L"--voxel-smooth") == 0) {
                 options.smoothVoxels = true;
+            } else if (wcscmp(argv[i], L"--voxelize-layer") == 0) {
+                options.voxelizeOnStartup = true;
+
+                // The uuid is OPTIONAL, so the next token is only consumed when
+                // it is not another switch. `--voxelize-layer --exit-after-frame
+                // 400` has to mean "the first layer", not "the layer whose uuid
+                // is --exit-after-frame".
+                if (i + 1 < argc && argv[i + 1][0] != L'-') {
+                    options.voxelizeLayer = _wcstoui64(argv[++i], nullptr, 16);
+                }
+            } else if (wcscmp(argv[i], L"--voxelize-after") == 0 && i + 1 < argc) {
+                options.voxelizeAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
             }
         }
 

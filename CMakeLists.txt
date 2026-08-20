@@ -411,6 +411,14 @@ add_test(NAME TreemapLayout COMMAND CudaAlgoTests --gtest_filter=TreemapLayout*)
 # claimed the layer and the reconcile dropped it -- with a log line that reads
 # like a tidy-up. See the header of test_voxel_layer_reconcile.cpp.
 add_test(NAME VoxelLayerReconcile COMMAND CudaAlgoTests --gtest_filter=VoxelLayerReconcileTest*)
+# The offline bake. Registered as TWO entries because the halves fail for
+# different reasons and a runner with no GPU can still run the first: the
+# footprint arithmetic is pure integer work and is where the coordinate drift
+# that made chunks fly off is pinned, while the bake itself needs a device.
+#
+# BOTH FIXTURES NAMED, per 0.5.5 -- a filter that misses one makes it dark.
+add_test(NAME VoxelizeFootprint COMMAND CudaAlgoTests --gtest_filter=VoxelizeFootprintTest*)
+add_test(NAME OfflineVoxelizer COMMAND CudaAlgoTests --gtest_filter=OfflineVoxelizerTest*)
 # Needs CUDA: the scout raymarcher that replaced the radius bootstrap shell.
 # Asserts identity and direction -- that the page reported is the one the camera
 # is looking at, at the cascade the ray cone justifies -- because a march that

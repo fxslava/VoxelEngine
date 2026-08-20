@@ -13,7 +13,8 @@
 // needed rather than a forward declaration.
 #include "compute/svo/densityArena.h"      // DensityArena::SlotView, for the arena scratch
 #include "compute/svo/terrainFootprint.h"
-#include "compute/svo/voxelizeJob.h"
+#include "compute/svo/offlineVoxelizer.h"
+#include "compute/svo/voxelizeTask.h"
 // By value: the per-tick scratch below holds SvoScout::CoarseRequest, which is a
 // nested type and so cannot be forward-declared.
 #include "compute/svo/svoScout.h"
@@ -361,8 +362,8 @@ namespace editor {
          */
         void loadVoxelLayers(entt::registry& registry, const std::string& scenePath);
 
-        bool voxelizeRunning() const { return voxelizeJob.isRunning(); }
-        float voxelizeProgress() const { return voxelizeJob.progress(); }
+        bool voxelizeRunning() const { return voxelizeTask.isRunning(); }
+        float voxelizeProgress() const { return voxelizeTask.progress(); }
         uint64_t voxelizeLayer() const { return voxelizingUuid; }
         void cancelVoxelize();
 
@@ -701,11 +702,22 @@ namespace editor {
         /// not perturb what it is measuring.
         std::vector<compute::svo::DensityArena::SlotView> arenaSlotScratch;
 
-        // ── The layer migration in progress, if any ──────────────────────────
+        // ── The layer bake in progress, if any ───────────────────────────────
         //
-        // Stepped from update(), which is where every other per-tick voxel job is
-        // driven, so it is bounded by the same frame the rest of the world is.
-        compute::svo::VoxelizeJob voxelizeJob;
+        // ⚠️ DECLARATION ORDER IS THE LIFETIME RULE HERE. The task's destructor
+        // cancels and joins its worker, and that worker holds a raw pointer to
+        // the voxelizer below it. Members are destroyed in REVERSE declaration
+        // order, so declaring the task FIRST is what guarantees the thread is
+        // joined before the scratch pool, the encoder and the stream it is using
+        // are freed. Swapping these two lines is a use-after-free that only
+        // reproduces when the editor is closed mid-bake.
+        compute::svo::VoxelizeTask      voxelizeTask;
+        compute::svo::OfflineVoxelizer  offlineVoxelizer;
+
+        /// The uuid the finished bake will be keyed by, minted by the caller
+        /// before anything ran. Held for the length of the bake because the
+        /// VoxelLayer is not created until the bytes exist -- see
+        /// finishVoxelize().
         uint64_t voxelizingUuid = 0;
 
         /// The layer the pass is READING, as against `voxelizingUuid`, which is
@@ -732,14 +744,30 @@ namespace editor {
         /// sector streaming is working, and which no counter can give.
         DirectX::XMFLOAT3 lastEye{ 0.0f, 0.0f, 0.0f };
 
-        /// Called ONCE, when the last page has migrated. This is where the caller
+        /// Called ONCE, when the bake has landed. This is where the caller
         /// destroys the primitives -- see beginVoxelize() on why it cannot happen
         /// any earlier.
         std::function<void(const VoxelizeOutcome&)> voxelizeComplete;
 
-        /// Advances the migration by one step and fires the completion callback.
-        /// Called from update(); a no-op when nothing is running.
+        /// What the finished layer inherits from its procedural ancestor, captured
+        /// at beginVoxelize() while the registry is in hand.
+        ///
+        /// ⚠️ CAPTURED UP FRONT AND NOT LOOKED UP AT THE END. The bake runs on a
+        /// worker for seconds, during which the user may rename, re-blend or
+        /// delete the source layer -- and a baked layer that picked up a blend
+        /// mode the user changed halfway composites differently from the layer it
+        /// replaced, which is the one thing the migration promises it does not do.
+        compute::svo::VoxelLayerDesc pendingLayerDesc;
+
+        /// Collects a finished bake, builds the layer and fires the completion
+        /// callback. Called from update(); a no-op while the worker is running.
         void tickVoxelize();
+
+        /// The main-thread half: turns an OfflineBakeResult into a registered
+        /// VoxelLayer. False when the result was incomplete or the layer would
+        /// not come up, in which case NOTHING is registered and the CSG stack is
+        /// left describing the region exactly as it did.
+        bool finishVoxelize(const compute::svo::OfflineBakeResult& result);
 
         /// True once the DX12 interop half is up. Extraction before that would
         /// write into buffers that do not exist yet.

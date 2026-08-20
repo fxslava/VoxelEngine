@@ -1,16 +1,174 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-19, end of shift 25 (deep cascades & the scout pass)
-**Branch:** `develop` · **Last commit:** `4797df5`
-**Build:** clean, zero `/W4` warnings · **Tests:** 43/43 ctest entries pass
-**Uncommitted:** shift 25 — §0.17. 38 files modified, 7 new.
+**Last updated:** 2026-08-20, end of shift 26 (offline voxelization)
+**Branch:** `develop` · **Last commit:** `2dd74b5`
+**Build:** clean, zero `/W4` warnings · **Tests:** 45/45 ctest entries pass
+**Uncommitted:** shift 26 — §0.18. 16 files modified, 7 new, 2 deleted.
 
-> ⚠️ **THE SHIFT NUMBERING IN THIS DOCUMENT IS OFF BY ONE AND IT ARRIVED THAT WAY.** The header
-> above previously read "end of shift 24 · last commit `2b914be`" while `git log` had two commits
-> past that (`a859aaf`, `4797df5`), and the work it called shift 24 is committed. This shift is
-> the one the developer called 24; its section is numbered §0.17 to follow §0.16 rather than to
-> match a shift number, because the section numbers are the thing every cross-reference in this
-> file uses. Left recorded rather than silently renumbered — §0.11.0's lesson.
+> ⚠️ **THE SHIFT NUMBERING IN THIS DOCUMENT IS OFF BY ONE AND IT ARRIVED THAT WAY.** §0.17's
+> header explains it. The section numbers are what every cross-reference uses, so this shift's
+> section is §0.18 to follow §0.17 rather than to match the number the developer called it (25).
+
+## §0.18 — THE BAKE MOVES OFF THE FRAME, AND THE COORDINATE BUG WAS ARITHMETIC
+
+> ⚠️ **THE CHUNKS WERE FLYING OFF BECAUSE THE FOOTPRINT USED `getVoxelSizeY()`.** That is the
+> whole of the reported bug's coordinate half, and it is four lines of division.
+>
+> `SvoWorldConfig` offers `getVoxelSizeX/Y/Z()` and they are **not equal in the shipping world**:
+> `Untitled.scene` is 128x20x128 chunks over 2000 x 300 x 2000 m, so X and Z are 0.48828125 m
+> and Y is 0.46875 m — 4% apart. Nothing that PLACES geometry uses the per-axis numbers.
+> `csg_eval_chunk_kernel` takes ONE `voxelSize`; `csgChunkQueryBounds()` says so in its own
+> comment and uses X's on all three axes; `coarseFillFor()` is handed X's. So a chunk `cy`
+> really covers 15.625 m of world and the 15.0 m the per-axis size implies is a volume nothing
+> occupies. `VoxelizeJob::plan()` derived its footprint per axis:
+>
+> | world Y | footprint said | the kernel wrote | |
+> |---|---|---|---|
+> | 0 m | cy 3 | cy 3 | agree |
+> | **100 m** | **cy 10** | **cy 9** | **a row apart** |
+> | **150 m** | **cy 13** | **cy 12** | **a row apart** |
+> | 200 m | cy 16 | cy 16 | agree |
+>
+> A layer therefore claimed rows it never stored (which composite as air — **the holes**) and
+> stored rows it never claimed (which the compositor skips, so the density sits a row from where
+> its author put it — **the chunks flying off**). Nothing faults and every counter reads normal.
+> `voxelizeFootprint.h` §0.18.1.
+>
+> ⚠️ **AND IT IS PINNED BY A TEST THAT WAS RUN AGAINST THE BUG.**
+> `VoxelizeFootprintTest.TheFootprintAgreesWithTheKernelsOwnChunkMapping` walks the whole height
+> of the shipping world in metre steps against `csgChunkQueryBounds()`. Reverting the fix was
+> tried: it goes red from chunk row 1 upward. A regression test nobody has seen fail is a
+> comment.
+
+> ⚠️ **`VoxelizeJob` IS DELETED. THE BAKE IS SYNCHRONOUS, OFFLINE, AND ON SCRATCH NOBODY ELSE
+> CAN SEE.** The cursor made each chunk resident in the GLOBAL density arena, let the compositor
+> fill it, and encoded the page out of that arena — a producer running inside a consumer's
+> cache, which loses three ways and lost all three:
+>
+>   * the arena is an LRU under the camera's control, so a chunk made resident and not yet
+>     encoded is evictable the moment the viewer moves;
+>   * `Forced` residency drives `flushDirtyForSpace()`, so a bake did not merely use the caches,
+>     it **evicted the camera's working set to run**;
+>   * the density it read was the **composite** — see the next block.
+>
+> `OfflineVoxelizer` owns one 2 MiB scratch pool (64 pages, one sector), its own `CsgEvaluator`,
+> its own `SectorEncoder` and its own `CUstream`. It reads `SvoManager` for the world's
+> dimensions and its canvas handle and writes to none of it. `DensityPager`, `DensityArena`,
+> `CoarsePager` and the SVO page tables are not reachable from the file — there is no member that
+> could reach them, and `OfflineVoxelizerTest.ABakeLeavesTheGlobalArenaUntouched` asserts the
+> mandate directly: no regeneration, no eviction, no encode, nothing resident afterwards.
+
+> ⚠️ **THE OLD PASS BAKED THE COMPOSITE, NOT THE LAYER, AND THAT IS A SECOND REAL BUG.**
+> A baked `VoxelLayer` carries its ancestor's blend mode and is composited by `DensityCompositor`
+> **after** the CSG stack. Reading its density out of the global arena means it contained the
+> substrate and every other layer inside its box — invisible-looking under Union over static
+> ground, and **destructive under Subtract**, where the frozen copy fills back in exactly what
+> the subtraction removed.
+>
+> `compileCsgProgram()` grew an `onlyLayerUuid`: naming a procedural layer compiles that layer's
+> CONTENT alone, against air, with no substrate beneath and **no stack join on top** — the fold's
+> first-layer rule folds a lone Subtract to EMPTY, which is right for the world and discards
+> exactly what a bake is asked for. `ABakeCapturesOneLayerAndNotTheStackAroundIt` is the test.
+>
+> This is also what makes the isolation possible at all: reproducing the substrate and the other
+> layers in scratch would mean touching the layer caches, which is the thing the brief forbids.
+
+> ⚠️ **`CsgTree` IS NOW A SELF-CONTAINED VALUE, AND THAT WAS A PREREQUISITE FOR THE THREAD.**
+> `Compiler::fillLeafShape()` used to resolve every leaf through `m_tree.registry()` and
+> `try_get<VoxelSphereComponent>(entity)`. That is safe on the tick that owns the registry and is
+> **undefined behaviour anywhere else**: an `entt` pool reallocates when a component is added, so
+> a background bake compiling a chunk's program while the user drops a rock into the scene reads
+> a dangling pointer. Nothing about that failure points at the registry.
+>
+> `CsgShapeSnapshot` copies the authored scalars into each `CsgNode` at `rebuild()` time, and
+> `isCanvasLayer` replaces the compiler's second registry lookup. A compile is now a pure function
+> of the tree and the query box; `CsgTree::registry()` is diagnostic-only and says so.
+> `TheBackgroundTaskProducesWhatTheSynchronousCoreDoes` edits the scene while the worker runs and
+> compares the containers byte for byte. **The full-to-half size conversion still happens in
+> `csgCompiler.cpp` and nowhere else** — the snapshot deliberately carries authored values.
+
+> ⚠️ **THE RESULT CROSSES THE THREAD AS BYTES, NOT AS A STORE.** `bakeLayer()` fills an
+> `OfflineBakeResult` with one finished container per sector; the main thread creates the
+> `VoxelLayer` and calls `installBake()`. A store is a `BitstreamArena` plus a schema, both
+> documented "not thread-safe", and a layer cannot be built without the `CudaManager` the tick
+> owns. So nothing shared is ever written from two threads, and there is **no moment at which a
+> half-built layer is registered** — which is also why `cancelVoxelize()` now costs nothing: it
+> drops a vector, where the cursor left a half-populated layer plus whatever it had already
+> forced through the global arena.
+
+> ⚠️ **"VOXELIZE PROCEDURAL LAYER" HAS NOW BEEN PRESSED. `--voxelize-layer` PRESSES IT.**
+> §0.13.6 named this item 1 for two shifts running and it stayed unpressed because there was no
+> way to press it without a mouse. `EditorApp.exe --scene <s> --voxelize-layer [uuid]
+> --voxelize-after <N>` arms the same `pendingVoxelize` the outliner's menu item sets and
+> auto-confirms the modal — the production sequence with the hand taken out, not a second path.
+> Measured, both fixtures, on a worker thread while the editor kept drawing:
+>
+> | | `Untitled.scene` | `Big.scene` |
+> |---|---|---|
+> | footprint | 3,156 pages | 17,706 pages |
+> | baked | 74 sectors, 2,907 pages | 259 sectors, 11,035 pages |
+> | | L0 2,475 · L1 384 · L2 48 | L0 9,427 · L1 1,416 · L2 192 |
+> | air pages skipped | 225 | 6,604 |
+> | L2 cost | **34.61 MiB** | **151.90 MiB** |
+> | wall time | < 1 s | ~1 s |
+> | layer survived the reconcile | yes | yes |
+>
+> No errors, no illegal address on `Big.scene`, and the bake backlog drains to `dirty 0` on both.
+
+> ⚠️ **THE ESTIMATE THE USER AGREES TO WAS SIX TIMES LOW, AND THAT IS THE WORST DIRECTION.**
+> The constant was §0.12.5's 1,970 B — a TERRAIN chunk banked out of the global arena, which is a
+> **different population** from an isolated layer's field. `Big.scene` quoted **33.3 MiB** and
+> spent **151.90 MiB**. Re-derived from the two bakes above, over the FOOTPRINT (which is what
+> the estimate multiplies): 11,499 B/page and 8,996 B/page. At 11 KiB the dialog now quotes
+> Untitled at 33.9 MiB against 34.61 actual and Big at **190.2 MiB against 151.90** — erring high,
+> which is the only safe direction for a number whose job is to stop a 150-megabyte irreversible
+> commitment being a surprise. §0.18.7.
+
+> ⚠️ **A PRE-EXISTING BUFFER OVERRUN WAS FIXED IN PASSING, AND `/W4` HAD BEEN REPORTING IT.**
+> `core::PageFeedbackMetrics::requestsByLod` has **three** buckets — the three the panel draws,
+> with three colours — and `editorVoxelWorld.cpp`'s hook filled it with a `lod < SVO_MAX_LODS`
+> loop. That was written when `SVO_MAX_LODS` was also three; §0.17 made it eleven, so it became
+> eight `uint32_t`s written past the end of the array, over `totalRequests`, `visibleHits` and
+> `visibleMisses` and off the end of the struct, **on every frame the Page Feedback panel was
+> open**. C4789 was reporting it and the header above claimed zero `/W4` warnings. The loop bound
+> is the destination's size now; the TOTAL still counts every cascade, because it is a count
+> rather than a bucket. The C4456 `byLod` shadowing in the same file went with it.
+
+### What is NOT done, and what to look at first
+
+1. ⚠️ **THE PICTURE CHANGES WHEN THE BUTTON IS PRESSED, AND I HAVE NOT EXPLAINED IT.** On
+   `Untitled.scene`, settled either side of the voxelize:
+
+       before   Cache 760 chunks · draw cmds [L0:290 L1:96] · verts 1,884,483 + 551,223
+       after    Cache 840 chunks · draw cmds [L0:840]       · verts 5,161,017
+
+   **The density is provably not the cause.** `ACompositedBakeEqualsTheFieldItWasBakedFrom` walks
+   a whole footprint and asserts that what a baked layer composites into a global page is
+   **byte-identical** to what the same expression writes directly — encode, store, decode,
+   composite and all. It passes. Vertices per drawn chunk are also unchanged (6,498 → 6,144), so
+   the surfaces are the same shape; there are simply **2.2x more chunks drawing**, and the L1
+   cascade stops drawing entirely.
+
+   Ruled out: the explicit footprint repaint `finishVoxelize()` raises. A/B with it disabled gives
+   840 draws against 839 — it is not the cause and is kept because a bake must not depend on the
+   caller destroying the primitives to trigger its own repaint.
+
+   Remaining suspects, in order: the mesh pool going over-subscribed (`allocFail` 0 → 23) and
+   evicting the empty-chunk memos that made up the 374-chunk difference in `Cache:`; and the
+   cascade assignment, since `L1:96 → L1:0` says the extraction stopped demoting anything.
+   **This needs a human looking at the viewport before and after** — it may be that the
+   pre-voxelize view was the incomplete one, which the numbers are equally consistent with.
+
+2. **The moving-camera case is still unmeasured**, exactly as §0.17 left it. Everything above is
+   a static headless view.
+
+3. **`GlobalVoxelSettings::lod0MaxDistance` / `lod1MaxDistance` are still consumed by NOTHING**,
+   and `enforceBudget()` is still only called from tests. Both carried over from §0.17.
+
+4. **A voxelized layer is still not written to a `.voxel` by the bake path.** `saveVoxelLayers()`
+   does it on save; until then the layer's sectors are `Voxelized` and the pool may never drop
+   one — which for `Big.scene` is 151.90 MiB held for the session. See §0.16.0 on why the file is
+   what makes them `Warm`.
 
 ## §0.17 — DEEP CASCADES, THE SCOUT PASS, AND A VOXELIZE THAT SURVIVES ITS OWN CALLBACK
 

@@ -77,8 +77,8 @@ namespace {
     // ========================================================================
     class Compiler {
     public:
-        Compiler(const CsgTree& tree, const WorldBounds& query)
-            : m_tree(tree), m_query(query) {}
+        Compiler(const CsgTree& tree, const WorldBounds& query, uint64_t onlyLayer)
+            : m_tree(tree), m_query(query), m_onlyLayer(onlyLayer) {}
 
         CsgProgramBuild run();
 
@@ -101,6 +101,10 @@ namespace {
 
         const CsgTree&    m_tree;
         const WorldBounds m_query;
+
+        /// 0 = the whole stack. Otherwise the one procedural layer this program
+        /// is for -- see compileCsgProgram()'s `onlyLayerUuid`.
+        const uint64_t    m_onlyLayer = 0;
 
         std::vector<LocalNode> m_nodes;
         CsgProgramBuild        m_build;
@@ -144,9 +148,15 @@ namespace {
     }
 
     bool Compiler::fillLeafShape(const CsgNode& node, CsgLeaf& leaf) const {
-        const entt::entity entity = node.entity;
-        const entt::registry* registry = m_tree.registry();
-        if (!registry) return false;
+        // ⚠️ THE TREE, NOT THE REGISTRY. This function used to reach through
+        // `m_tree.registry()` and `try_get<...>(entity)` for every leaf it
+        // resolved, which made a compile only legal on the thread that owns the
+        // scene. `CsgTree::rebuild()` now copies the scalars in (see
+        // CsgShapeSnapshot), so a compile is a pure function of the tree and the
+        // query box -- which is what lets the offline bake run on a worker while
+        // the editor keeps editing.
+        const CsgShapeSnapshot& shape = node.shape;
+        if (!shape.valid) return false;
 
         // ====================================================================
         // FULL SIZES BECOME HALF SIZES HERE, AND NOWHERE ELSE.
@@ -157,96 +167,63 @@ namespace {
         // use would put a `* 0.5f` in the bounds code, here and in the kernel,
         // and the copy that got left out would be a shape twice the size in
         // whichever field forgot it.
+        //
+        // The snapshot deliberately carries the AUTHORED numbers so that this
+        // stays the one place -- see CsgShapeSnapshot.
         // ====================================================================
+        leaf.centre[0] = shape.centre[0];
+        leaf.centre[1] = shape.centre[1];
+        leaf.centre[2] = shape.centre[2];
+
         switch (node.kind) {
-        case core::VoxelPrimitiveKind::Sphere: {
-            if (const auto* sphere = registry->try_get<core::VoxelSphereComponent>(entity)) {
-                leaf.radius    = std::fabs(sphere->radius);
-                leaf.centre[0] = sphere->centreOffset.x;
-                leaf.centre[1] = sphere->centreOffset.y;
-                leaf.centre[2] = sphere->centreOffset.z;
-                return leaf.radius > 0.0f;
-            }
+        case core::VoxelPrimitiveKind::Sphere:
             // A cave carries the same fields under a different component, and
             // means a sphere under a Subtract -- which is what it always meant.
-            if (const auto* cave = registry->try_get<core::VoxelCaveComponent>(entity)) {
-                leaf.radius    = std::fabs(cave->radius);
-                leaf.centre[0] = cave->centreOffset.x;
-                leaf.centre[1] = cave->centreOffset.y;
-                leaf.centre[2] = cave->centreOffset.z;
-                return leaf.radius > 0.0f;
-            }
-            return false;
-        }
-
-        case core::VoxelPrimitiveKind::Rock: {
-            const auto* rock = registry->try_get<core::VoxelRockComponent>(entity);
-            if (!rock) return false;
-
-            leaf.radius         = std::fabs(rock->radius);
-            leaf.ridgeAmplitude = rock->ridgeAmplitude;
-            leaf.noiseFrequency = rock->noiseFrequency;
-            leaf.warpStrength   = rock->warpStrength;
-            leaf.octaves        = std::clamp<uint32_t>(rock->octaves, 1u, 8u);
-            leaf.seed           = rock->seed;
+            // Both arrive here as one snapshot; the tree resolved which.
+            leaf.radius = std::fabs(shape.radius);
             return leaf.radius > 0.0f;
-        }
+
+        case core::VoxelPrimitiveKind::Rock:
+            leaf.radius         = std::fabs(shape.radius);
+            leaf.ridgeAmplitude = shape.ridgeAmplitude;
+            leaf.noiseFrequency = shape.noiseFrequency;
+            leaf.warpStrength   = shape.warpStrength;
+            leaf.octaves        = std::clamp<uint32_t>(shape.octaves, 1u, 8u);
+            leaf.seed           = shape.seed;
+            return leaf.radius > 0.0f;
 
         case core::VoxelPrimitiveKind::Box: {
-            const auto* box = registry->try_get<core::VoxelBoxComponent>(entity);
-            if (!box) return false;
-
-            leaf.extents[0] = std::fabs(box->extents.x) * 0.5f;
-            leaf.extents[1] = std::fabs(box->extents.y) * 0.5f;
-            leaf.extents[2] = std::fabs(box->extents.z) * 0.5f;
+            leaf.extents[0] = std::fabs(shape.extents[0]) * 0.5f;
+            leaf.extents[1] = std::fabs(shape.extents[1]) * 0.5f;
+            leaf.extents[2] = std::fabs(shape.extents[2]) * 0.5f;
 
             // Clamped to half the SMALLEST extent. Past that, sdBox(p, half - r)
             // takes a negative half-extent and the box turns inside out -- a
             // shape that is solid everywhere except where it should be.
             const float smallest = std::min({ leaf.extents[0], leaf.extents[1], leaf.extents[2] });
-            leaf.cornerRadius = std::clamp(std::fabs(box->cornerRadius), 0.0f, smallest);
-
-            leaf.centre[0] = box->centreOffset.x;
-            leaf.centre[1] = box->centreOffset.y;
-            leaf.centre[2] = box->centreOffset.z;
+            leaf.cornerRadius = std::clamp(std::fabs(shape.cornerRadius), 0.0f, smallest);
 
             return leaf.extents[0] + leaf.extents[1] + leaf.extents[2] > 0.0f;
         }
 
-        case core::VoxelPrimitiveKind::Cylinder: {
-            const auto* cylinder = registry->try_get<core::VoxelCylinderComponent>(entity);
-            if (!cylinder) return false;
-
-            leaf.radius     = std::fabs(cylinder->radius);
-            leaf.halfHeight = std::fabs(cylinder->height) * 0.5f;
+        case core::VoxelPrimitiveKind::Cylinder:
+            leaf.radius     = std::fabs(shape.radius);
+            leaf.halfHeight = std::fabs(shape.height) * 0.5f;
 
             // Same clamp, against the smaller of the two dimensions it rounds.
-            leaf.cornerRadius = std::clamp(std::fabs(cylinder->cornerRadius), 0.0f,
+            leaf.cornerRadius = std::clamp(std::fabs(shape.cornerRadius), 0.0f,
                                            std::min(leaf.radius, leaf.halfHeight));
 
-            leaf.centre[0] = cylinder->centreOffset.x;
-            leaf.centre[1] = cylinder->centreOffset.y;
-            leaf.centre[2] = cylinder->centreOffset.z;
-
             return leaf.radius > 0.0f && leaf.halfHeight > 0.0f;
-        }
 
-        case core::VoxelPrimitiveKind::Capsule: {
-            const auto* capsule = registry->try_get<core::VoxelCapsuleComponent>(entity);
-            if (!capsule) return false;
-
-            leaf.radius     = std::fabs(capsule->radius);
+        case core::VoxelPrimitiveKind::Capsule:
+            leaf.radius = std::fabs(shape.radius);
 
             // A height of 0 is legal and is exactly a sphere -- the segment
             // degenerates to a point and the caps become the whole shape.
-            leaf.halfHeight = std::fabs(capsule->height) * 0.5f;
-
-            leaf.centre[0] = capsule->centreOffset.x;
-            leaf.centre[1] = capsule->centreOffset.y;
-            leaf.centre[2] = capsule->centreOffset.z;
+            leaf.halfHeight = std::fabs(shape.height) * 0.5f;
 
             return leaf.radius > 0.0f;
-        }
 
         case core::VoxelPrimitiveKind::Count:
         default:
@@ -306,11 +283,10 @@ namespace {
             // A frozen layer has no opcode yet and folds to EMPTY, which is what
             // an unpopulated layer should compile to anyway.
             if (node->isLayer) {
-                const auto* registry = m_tree.registry();
-                if (!registry) return kNoNode;
-
-                const auto* layer = registry->try_get<core::VoxelLayerComponent>(node->entity);
-                if (!layer || layer->source != core::VoxelLayerSource::Canvas) return kNoNode;
+                // The tree decided which kind of substrate this is at rebuild()
+                // time; asking the registry here is what stopped a compile being
+                // thread-safe. See CsgShapeSnapshot.
+                if (!node->isCanvasLayer) return kNoNode;
 
                 LocalNode canvas;
                 canvas.isLeaf    = true;
@@ -459,7 +435,41 @@ namespace {
         uint32_t accumulator = kNoNode;
         bool     touched     = false;
 
+        // ══ ONE LAYER, ALONE, AGAINST AIR ═══════════════════════════════════
+        //
+        // The bake's path. No substrate, no other layer, and no stack join --
+        // the layer's content IS the expression, and the blend mode travels on
+        // the VoxelLayer for the compositor to apply later. See
+        // compileCsgProgram()'s `onlyLayerUuid` on why the fold below cannot be
+        // reused with a one-element stack: its first-layer rule folds a lone
+        // Subtract to EMPTY, which for a bake discards the very volume being
+        // asked for.
+        if (m_onlyLayer != 0) {
+            const CsgNode* layer = m_tree.find(m_onlyLayer);
+            const uint32_t compiled = !layer                    ? kNoNode
+                                    : layer->isProceduralLayer  ? compileNode(layer->layerContent)
+                                                                : compileNode(m_onlyLayer);
+            if (compiled == kNoNode) {
+                m_build.isBaseOnly = true;
+
+                // EMPTY rather than merely base-only: in isolation there is no
+                // base, so "nothing compiled" is a PROOF the layer writes no
+                // voxel in this box. The bake acts on that -- it is what keeps a
+                // layer from storing air for every chunk of its bounding box.
+                m_build.isEmpty = true;
+                return m_build;
+            }
+            accumulator = compiled;
+            touched     = true;
+        }
+
         for (const uint64_t layerUuid : m_tree.layerStack()) {
+            // The isolation branch above already IS the expression. Breaking
+            // rather than guarding the whole fold keeps `layerStack()` bound by
+            // reference -- a ternary over it would have to copy the vector, once
+            // per chunk compiled, on the hottest path in the evaluator.
+            if (m_onlyLayer != 0) break;
+
             const CsgNode* layer = m_tree.find(layerUuid);
             if (!layer) continue;
 
@@ -604,8 +614,9 @@ namespace {
 
 } // namespace
 
-CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQuery) {
-    Compiler compiler(tree, chunkQuery);
+CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQuery,
+                                  uint64_t onlyLayerUuid) {
+    Compiler compiler(tree, chunkQuery, onlyLayerUuid);
     return compiler.run();
 }
 

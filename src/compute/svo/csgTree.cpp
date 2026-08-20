@@ -17,6 +17,95 @@ namespace {
 
     constexpr uint32_t kNoIndex = UINT32_MAX;
 
+    // =======================================================================
+    // THE SHAPE SCALARS, COPIED OUT OF THE REGISTRY ONCE
+    //
+    // Called from the pre-order emit, which is the last point at which this
+    // class looks at an entity at all. Everything downstream -- the compiler
+    // above all -- reads the copy, so a tree can outlive the registry it was
+    // built from and can be compiled on a thread that does not own it. See
+    // CsgShapeSnapshot.
+    //
+    // ⚠️ FULL SIZES, AS AUTHORED. csgCompiler.cpp halves them and is still the
+    // only place that does; a `* 0.5f` here would be the second copy of that
+    // conversion and the one that drifts.
+    // =======================================================================
+    void fillShapeSnapshot(const entt::registry& registry, entt::entity entity,
+                           core::VoxelPrimitiveKind kind, CsgShapeSnapshot& out) {
+        switch (kind) {
+        case core::VoxelPrimitiveKind::Sphere:
+            // A cave carries the same fields under a different component and has
+            // always meant a sphere under a Subtract. Both resolve here, in the
+            // order fillLeafShape() used to try them.
+            if (const auto* sphere = registry.try_get<core::VoxelSphereComponent>(entity)) {
+                out.radius    = sphere->radius;
+                out.centre[0] = sphere->centreOffset.x;
+                out.centre[1] = sphere->centreOffset.y;
+                out.centre[2] = sphere->centreOffset.z;
+                out.valid     = true;
+            } else if (const auto* cave = registry.try_get<core::VoxelCaveComponent>(entity)) {
+                out.radius    = cave->radius;
+                out.centre[0] = cave->centreOffset.x;
+                out.centre[1] = cave->centreOffset.y;
+                out.centre[2] = cave->centreOffset.z;
+                out.valid     = true;
+            }
+            return;
+
+        case core::VoxelPrimitiveKind::Rock:
+            if (const auto* rock = registry.try_get<core::VoxelRockComponent>(entity)) {
+                out.radius         = rock->radius;
+                out.ridgeAmplitude = rock->ridgeAmplitude;
+                out.noiseFrequency = rock->noiseFrequency;
+                out.warpStrength   = rock->warpStrength;
+                out.octaves        = rock->octaves;
+                out.seed           = rock->seed;
+                out.valid          = true;
+            }
+            return;
+
+        case core::VoxelPrimitiveKind::Box:
+            if (const auto* box = registry.try_get<core::VoxelBoxComponent>(entity)) {
+                out.extents[0]   = box->extents.x;
+                out.extents[1]   = box->extents.y;
+                out.extents[2]   = box->extents.z;
+                out.cornerRadius = box->cornerRadius;
+                out.centre[0]    = box->centreOffset.x;
+                out.centre[1]    = box->centreOffset.y;
+                out.centre[2]    = box->centreOffset.z;
+                out.valid        = true;
+            }
+            return;
+
+        case core::VoxelPrimitiveKind::Cylinder:
+            if (const auto* cylinder = registry.try_get<core::VoxelCylinderComponent>(entity)) {
+                out.radius       = cylinder->radius;
+                out.height       = cylinder->height;
+                out.cornerRadius = cylinder->cornerRadius;
+                out.centre[0]    = cylinder->centreOffset.x;
+                out.centre[1]    = cylinder->centreOffset.y;
+                out.centre[2]    = cylinder->centreOffset.z;
+                out.valid        = true;
+            }
+            return;
+
+        case core::VoxelPrimitiveKind::Capsule:
+            if (const auto* capsule = registry.try_get<core::VoxelCapsuleComponent>(entity)) {
+                out.radius    = capsule->radius;
+                out.height    = capsule->height;
+                out.centre[0] = capsule->centreOffset.x;
+                out.centre[1] = capsule->centreOffset.y;
+                out.centre[2] = capsule->centreOffset.z;
+                out.valid     = true;
+            }
+            return;
+
+        case core::VoxelPrimitiveKind::Count:
+        default:
+            return;
+        }
+    }
+
     /// Exact equality, empty-aware. The bounds compared across rebuilds are
     /// produced by the same code from the same inputs, so an unchanged node
     /// reproduces its box bit for bit and an epsilon would only mask a genuine
@@ -375,8 +464,12 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
             node.blendRadius       = procedural->blendRadius;
             node.layerContent      = procedural->content;
             node.layerOrder        = procedural->layerOrder;
-        } else if (registry.all_of<core::VoxelLayerComponent>(entity)) {
+        } else if (const auto* substrate = registry.try_get<core::VoxelLayerComponent>(entity)) {
             node.isLayer = true;
+
+            // WHICH KIND of substrate, decided here rather than by the compiler
+            // asking the registry a second time. See CsgShapeSnapshot.
+            node.isCanvasLayer = (substrate->source == core::VoxelLayerSource::Canvas);
         } else {
             core::VoxelPrimitiveKind kind = core::VoxelPrimitiveKind::Sphere;
             if (const auto* prim = registry.try_get<core::VoxelPrimitiveComponent>(entity)) {
@@ -386,6 +479,11 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
                 node.isPrimitive = inferPrimitiveKind(registry, entity, kind);
             }
             node.kind = kind;
+
+            // The shape's scalars, copied while the entity is in hand. This is
+            // the LAST read of the registry for this node -- everything after it
+            // works off the tree alone.
+            if (node.isPrimitive) fillShapeSnapshot(registry, entity, kind, node.shape);
         }
 
         // HOW THIS NODE IS JOINED ONTO WHAT IS BENEATH IT: its parent's

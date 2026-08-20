@@ -116,6 +116,21 @@ namespace editor {
             voxelizePrompt.open  = layerUuid != 0;
         }
 
+        /**
+         * @brief Confirms @p layerUuid without opening the modal.
+         *
+         * ⚠️ FOR AN UNATTENDED RUN AND FOR NOTHING ELSE. The modal is the
+         * user's only sight of what a voxelize costs before it is spent, so
+         * skipping it in an interactive session would be exactly the surprise
+         * this whole confirmation exists to prevent -- `--voxelize-layer` is the
+         * one caller, and it has nobody to show a dialog to and nobody to click
+         * it. See EditorRunOptions::voxelizeOnStartup.
+         */
+        void confirmVoxelizeWithoutPrompting(uint64_t layerUuid) {
+            voxelizePrompt = VoxelizePrompt{};
+            voxelizeConfirmed = layerUuid;
+        }
+
         /// The layer the user CONFIRMED, once, or 0. Cleared by the read, so the
         /// caller cannot start the same migration twice by asking twice.
         uint64_t consumeVoxelizeConfirmed() {

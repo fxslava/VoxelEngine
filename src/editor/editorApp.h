@@ -34,6 +34,30 @@ namespace editor {
         // cubes. Only the initial state -- the Viewport Settings panel owns it
         // from the first frame on.
         bool smoothVoxels = false;
+
+        // ══ PRESS "VOXELIZE PROCEDURAL LAYER" UNATTENDED ══════════════════
+        //
+        // ⚠️ THE ONE PATH IN THE VOXEL STACK THAT NO AUTOMATED RUN COULD REACH,
+        // and the one a shift was spent on because a human found it broken by
+        // eye. `test_offline_voxelizer.cpp` proves the bake; what it cannot
+        // prove is the WIRING -- the estimate, the worker, the collect, the
+        // layer's registration, the entity the callback creates, and the
+        // reconcile that would drop it a frame later if any of those disagreed.
+        //
+        // With this set, the run arms the same `pendingVoxelize` the outliner's
+        // menu item sets and auto-confirms the modal. Nothing here is a second
+        // code path: it is the production sequence with the mouse taken out.
+        //
+        // The uuid of a procedural layer, or 0 for "the first one in the scene",
+        // which is what a smoke test wants and what --voxelize-layer with no
+        // argument means.
+        bool     voxelizeOnStartup = false;
+        uint64_t voxelizeLayer     = 0;
+
+        /// Frames to let the world settle before pressing it. The bake reads
+        /// nothing the frame produces, but the SCENE has to be loaded and the
+        /// CSG tree built -- pressing on frame 1 voxelizes an empty registry.
+        uint64_t voxelizeAfterFrame = 120;
     };
 
     // Which navigation gesture currently owns the pointer. Held as a mode rather

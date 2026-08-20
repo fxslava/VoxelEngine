@@ -220,7 +220,16 @@ set(SOURCE_COMPUTE_SVO
     # every cascade, a few chunks a tick, that writes CSG density and declares it
     # irreproducible. It compresses NOTHING itself -- ordinary arena pressure and
     # the sector batch do that, which is the whole point.
-    src/compute/svo/voxelizeJob.h src/compute/svo/voxelizeJob.cpp
+    # Device-free coordinate arithmetic for a bake: world box -> page box per
+    # cascade, and the page-index <-> page-coordinate round trip. Its own file so
+    # a GPU-less runner can walk whole grids through it -- the drift it exists to
+    # prevent was a whole chunk row on the Y axis and shipped for four shifts.
+    src/compute/svo/voxelizeFootprint.h src/compute/svo/voxelizeFootprint.cpp
+    # The bake itself: synchronous, on its own scratch pool, evaluator, encoder
+    # and stream. Reaches no global cache by construction.
+    src/compute/svo/offlineVoxelizer.h src/compute/svo/offlineVoxelizer.cpp
+    # ...and the worker thread that runs it while the editor stays live.
+    src/compute/svo/voxelizeTask.h src/compute/svo/voxelizeTask.cpp
 
     # ── THE COMPOSITING PIPELINE ────────────────────────────────────────────
     # A voxelized layer owns its own bitstreams and its own unpack cache, and
@@ -430,6 +439,13 @@ set(TEST_SUITES
     # uuids a voxelize juggles. The reconcile is the only DELETE in the voxel
     # path driven by an absence rather than by a user action.
     tests/suites/test_voxel_layer_reconcile.cpp
+    # Two halves in one file, and the split is the point. The first needs NO
+    # DEVICE: the world-box -> page-box -> sector -> slot chain, walked
+    # exhaustively, against the shipping world's ANISOTROPIC voxel sizes -- which
+    # is where a whole-chunk-row Y drift lived for four shifts. The second needs
+    # CUDA and proves the bake's bytes come back as the layer's own density, in
+    # the chunk it was authored in, with the global arena untouched.
+    tests/suites/test_offline_voxelizer.cpp
     # Needs CUDA: the scout raymarcher. Its output is only ever a residency
     # request, so a march that reports the WRONG page shows up as pages
     # streaming in where the camera is not looking -- which reads as a streaming

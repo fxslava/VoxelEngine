@@ -95,6 +95,55 @@ namespace compute::svo {
     };
 
     // ========================================================================
+    // ONE NODE'S AUTHORED SHAPE, LIFTED OUT OF THE REGISTRY
+    //
+    // ⚠️ THIS IS WHAT MAKES A CsgTree A SELF-CONTAINED SNAPSHOT, and that is a
+    // THREADING requirement rather than a tidiness one.
+    //
+    // The compiler used to reach back through `CsgTree::registry()` and
+    // `try_get<VoxelSphereComponent>(entity)` every time it resolved a leaf. That
+    // is safe on the tick that owns the registry and is undefined behaviour
+    // anywhere else: an `entt` pool reallocates when a component is added, so a
+    // background bake compiling a chunk's program while the editor drops a rock
+    // into the scene reads a dangling pointer. Nothing about that failure points
+    // at the registry -- it is a shape with garbage parameters, or a crash in a
+    // worker thread with the main thread's stack in the debugger.
+    //
+    // With the scalars copied in at rebuild() time, a tree is a VALUE: copy it,
+    // hand it to a thread, and compile against it for as long as that thread
+    // lives, while the editor edits the scene the next copy will be taken from.
+    // `offlineVoxelizer.h` is the caller that needs this and the reason it exists.
+    //
+    // ⚠️ THE VALUES ARE AS AUTHORED -- FULL sizes, not half. The full-to-half
+    // conversion still happens in csgCompiler.cpp and nowhere else, exactly as
+    // that file's comment insists. This struct is a copy of the components, not a
+    // second place the arithmetic lives.
+    // ========================================================================
+    struct CsgShapeSnapshot {
+        /// Local-space centre offset, applied before the transform.
+        float centre[3] = { 0.0f, 0.0f, 0.0f };
+
+        /// Box FULL extents, as authored.
+        float extents[3] = { 0.0f, 0.0f, 0.0f };
+
+        float radius       = 0.0f;   ///< sphere, cave, rock, cylinder, capsule
+        float height       = 0.0f;   ///< cylinder, capsule -- FULL height
+        float cornerRadius = 0.0f;   ///< box, cylinder
+
+        // --- rock only ------------------------------------------------------
+        float    ridgeAmplitude = 0.0f;
+        float    noiseFrequency = 0.0f;
+        float    warpStrength   = 0.0f;
+        uint32_t octaves        = 1;
+        uint32_t seed           = 0;
+
+        /// False when the entity carried no component for its kind, which the
+        /// compiler treats exactly as it treated a failed `try_get`: the leaf
+        /// does not compile and the node folds away.
+        bool valid = false;
+    };
+
+    // ========================================================================
     // ONE NODE'S RESOLVED VIEW
     //
     // Everything the compiler, the Outliner and the dirty-rect machinery need,
@@ -127,6 +176,16 @@ namespace compute::svo {
 
         /// The primitive's shape. Meaningless unless isPrimitive.
         core::VoxelPrimitiveKind kind = core::VoxelPrimitiveKind::Sphere;
+
+        /// The authored scalars for that shape. Meaningless unless isPrimitive,
+        /// and `valid` is false when the entity carried no matching component.
+        CsgShapeSnapshot shape{};
+
+        /// A base substrate layer that is the TERRAIN CANVAS specifically, as
+        /// against a frozen one. Read by the compiler, which used to ask the
+        /// registry for `VoxelLayerComponent::source` -- see CsgShapeSnapshot on
+        /// why nothing in the compile path may do that any more.
+        bool isCanvasLayer = false;
 
         /// The operator this node APPLIES to its own two operands, and its
         /// fillet width. Meaningless unless isOperator -- contrast joinOp
@@ -246,15 +305,17 @@ namespace compute::svo {
         /**
          * @brief The registry the last rebuild() read, or null before the first.
          *
-         * Held so the compiler can reach a leaf's shape component without being
-         * handed the registry separately -- the alternative is two parameters
-         * that must name the same world, and a caller that eventually passes a
-         * tree built from one registry and a registry that is another.
+         * ⚠️ DIAGNOSTIC ONLY, AND NOTHING ON THE COMPILE PATH MAY READ IT. The
+         * compiler used to resolve every leaf's shape through this pointer,
+         * which made a compile legal only on the thread that owns the scene;
+         * `CsgShapeSnapshot` is what replaced it and why. A tree is now a VALUE
+         * that can be copied to a worker, and a new `try_get` reached through
+         * here would quietly take that back -- the failure is a torn read in a
+         * background bake, which looks like a corrupt shape and points nowhere.
          *
-         * The pointer is only valid while that registry lives. Every caller
-         * rebuilds the tree from the same registry each frame, so this is a
-         * borrowed reference with the same lifetime as the tree's own contents,
-         * not an ownership claim.
+         * The pointer is only valid while that registry lives, and a COPIED tree
+         * carries a pointer into the original's world. That is safe precisely
+         * because nothing dereferences it.
          */
         const entt::registry* registry() const { return m_registry; }
 

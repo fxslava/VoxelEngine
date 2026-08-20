@@ -22,21 +22,14 @@ namespace compute::svo { class VoxelLayerRegistry; }
 
 namespace compute::render {
 
-    // ==========================================================================
-    // A REGION OF THE WORLD, IN MACRO-CHUNKS.
-    //
-    // Inclusive on both bounds, in page-table coordinates -- the same cx/cy/cz a
-    // McChunkRequest carries, so a caller that has a chunk already has a region
-    // of one. Metres are deliberately not accepted here: the mesher's unit of
-    // work IS the macro-chunk, and a world-space box would have to be rounded
-    // out to chunk bounds anyway, at a call site that has no business knowing
-    // how that rounding goes.
-    //
-    // A default-constructed region is empty (min > max) and, per contains(),
-    // matches nothing -- which is why VoxelRenderExtractionConfig holds this
-    // behind an optional rather than relying on a "whole world" sentinel that
-    // every caller would have to remember to write.
-    // ==========================================================================
+    /// A region of the world in MACRO-CHUNKS, inclusive on both bounds and in
+    /// page-table coordinates -- the same cx/cy/cz a McChunkRequest carries, so
+    /// a caller holding a chunk already holds a region of one. Metres are
+    /// deliberately not accepted: the mesher's unit of work IS the macro-chunk.
+    ///
+    /// A default-constructed region is empty (min > max) and matches nothing,
+    /// which is why VoxelRenderExtractionConfig holds it behind an optional
+    /// rather than a "whole world" sentinel every caller must remember to write.
     struct ChunkRegion {
         uint32_t minCx = 1, minCy = 1, minCz = 1;
         uint32_t maxCx = 0, maxCy = 0, maxCz = 0;
@@ -84,28 +77,15 @@ namespace compute::render {
     };
 
     struct VoxelRenderExtractionConfig {
-        // ══ THE CASCADE BANDS, IN LOD0 VOXELS ═══════════════════════════════
+        // Cascade l is drawn between lodMinDist[l] and lodMaxDist[l], in LOD0
+        // voxels. The bands abut -- lodMinDist[l] == lodMaxDist[l-1] -- which
+        // the cross-fade depends on (see MeshLodBlend), and which is why both
+        // tables are written out rather than one derived at the call site.
         //
-        // Cascade l is drawn between lodMinDist[l] and lodMaxDist[l]. The bands
-        // abut -- lodMinDist[l] == lodMaxDist[l-1] -- which the cross-fade
-        // depends on (see MeshLodBlend) and which is why both tables are
-        // written out rather than one being derived at the call site.
-        //
-        // ⚠️ THE PROGRESSION DOUBLES, BECAUSE THE VOXEL DOES. A cascade's voxel
-        // is 2^l LOD0 voxels across, so the distance at which one of its voxels
-        // subtends a pixel doubles with it. Any other progression either draws
-        // a cascade past the point where its detail is resolvable (wasted
-        // vertices, which is what the three-cascade chain did to `Big.scene`)
-        // or switches away from it before it has been seen (visible popping
-        // with memory left over).
-        //
-        // ⚠️ AND THE COARSEST BAND HAS NO OUTER EDGE. It used to: LOD2 ran to
-        // 2,048 voxels and everything past that fell out of every band, at
-        // which point buildDrawLists() had nothing to choose and the geometry
-        // simply stopped. With eleven cascades the last one is the world's
-        // fallback and must catch everything, so its far plane is effectively
-        // infinite. That is what "distant geometry falls back to extremely
-        // cheap macro-chunks" means in one number.
+        // The progression DOUBLES because the voxel does: a cascade's voxel is
+        // 2^l LOD0 voxels across, so the distance at which one of its voxels
+        // subtends a pixel doubles with it. The coarsest band has no outer edge
+        // -- it is the world's fallback and must catch everything.
         float lodMinDist[svo::SVO_MAX_LODS] = {
             0.0f,      256.0f,     512.0f,    1024.0f,   2048.0f,   4096.0f,
             8192.0f,   16384.0f,   32768.0f,  65536.0f,  131072.0f,
@@ -115,23 +95,14 @@ namespace compute::render {
             16384.0f,  32768.0f,  65536.0f,   131072.0f, 1.0e9f,
         };
 
-        /// ══ THE DITHERED LOD CROSS-FADE, IN LOD0 VOXELS ════════════════════
+        /// Half-width, in LOD0 voxels, of the zone either side of a band edge
+        /// over which a chunk is drawn at BOTH cascades and the pixel shader
+        /// screen-doors between them. Zero switches hard.
         ///
-        /// Half-width of the zone either side of a band edge over which a chunk
-        /// is drawn at BOTH cascades and the pixel shader screen-doors between
-        /// them. Zero switches hard, which is what this did before it existed.
-        ///
-        /// 24 voxels against a 256-voxel first band: wide enough that the fade
-        /// takes a second or two of walking rather than a frame, narrow enough
-        /// that the doubled draw covers a thin shell of the world rather than a
-        /// tenth of it. Every chunk in the zone costs one extra draw and its
-        /// coarse block's vertices -- which, being the coarse block, is a few
-        /// per cent of the fine one.
-        ///
-        /// ⚠️ A chunk only fades if BOTH cascades are cached. That is now the
-        /// normal case rather than a lucky one, because the bake builds the
-        /// coarse world first -- which is the other half of why this shift can
-        /// have a cross-fade at all.
+        /// 24 against a 256-voxel first band: wide enough that the fade takes a
+        /// second of walking rather than a frame, narrow enough that the doubled
+        /// draw covers a thin shell of the world. A chunk only fades when BOTH
+        /// cascades are cached.
         float lodBlendVoxels = 24.0f;
 
         // Permission, not intent: these say which representations the caller is
@@ -142,91 +113,58 @@ namespace compute::render {
         bool buildClassicVoxels = true; // Minecraft-style cubes
         bool buildSmoothMesh    = true; // Marching Cubes surface
 
-        // ----------------------------------------------------------------------
-        // MESH ONLY THIS REGION.
+        // Unset -- the default the editor and the runtime both use -- means the
+        // whole world, at whatever LOD the distance bands and the VRAM governor
+        // between them decide. Set, it restricts the request list to chunks
+        // inside the region, which is what measuring one chunk in isolation,
+        // meshing at a fixed LOD for something that is not the camera, or
+        // bisecting an artefact all need.
         //
-        // Unset -- the default, and what the editor and the runtime both use --
-        // means the whole world, at whatever LOD the distance bands and the VRAM
-        // governor between them decide. That is the right default because the
-        // smooth mesh is rebuilt from the density pool every frame: there is no
-        // per-chunk geometry allocation to preserve, so "re-mesh everything
-        // visible" is already the cheap option and a region would only ever
-        // subtract from it.
-        //
-        // Set, it restricts the request list to chunks inside the region, and it
-        // exists for the cases where that subtraction is the point:
-        //
-        //   - measuring what one chunk costs, in isolation, without the rest of
-        //     the world's geometry in the pool confusing the figure;
-        //   - meshing a region at a fixed LOD for something that is not the
-        //     camera -- a collision proxy, a thumbnail, an export;
-        //   - bisecting a meshing artefact down to the chunk that produces it.
-        //
-        // WHAT IT DOES NOT DO, and must not be used for: it is not an
-        // incremental-update mechanism. Restricting extraction to an edited
-        // region does not leave the rest of the world's geometry standing --
-        // extractSmoothMesh() re-packs the shared vertex pool from scratch every
-        // frame, so a region-restricted frame draws THAT REGION AND NOTHING ELSE.
-        // Making it incremental means giving each chunk a stable sub-allocation
-        // in the pool, which is a different design; see the note in
-        // extractSmoothMesh().
-        // ----------------------------------------------------------------------
+        // NOT an incremental-update mechanism. extractSmoothMesh() re-packs the
+        // shared vertex pool from scratch every frame, so a region-restricted
+        // frame draws THAT REGION AND NOTHING ELSE.
         std::optional<ChunkRegion> region;
     };
 
     class VoxelRenderManager {
     public:
-        // maxShellVoxels and maxMcCells are INDEPENDENT budgets:
-        //   maxShellVoxels sizes the classic-cube instance buffers only.
-        //   maxMcCells sizes the Marching Cubes cell buffer, per LOD.
-        // Do not derive one from the other: a shell voxel costs 8 bytes, while an MC
-        // cell costs 8 bytes plus whatever geometry it turns out to produce.
+        // maxShellVoxels and maxMcCells are INDEPENDENT budgets: the first sizes
+        // the classic-cube instance buffers, the second the Marching Cubes cell
+        // buffer per LOD. Do not derive one from the other -- a shell voxel
+        // costs 8 bytes, an MC cell 8 bytes plus whatever geometry it produces.
         //
         // maxTotalSmoothVertices is the GLOBAL smooth-geometry budget, shared by
-        // every LOD instead of reserved per LOD. The old scheme gave each LOD its
-        // own worst case (maxMcCells * 15 vertices), so the vertex buffers alone
-        // cost SVO_MAX_LODS * maxMcCells * 15 * 64 B -- ~190 MiB at the defaults,
-        // and linear in a cell budget the near field wants to raise. Here the
-        // buffers are sized once and VramBudgetManager decides each frame which
-        // chunks may spend from them, coarsening distant chunks when the scene asks
-        // for more than the pool holds. 0 selects the default of maxMcCells * 15,
-        // i.e. one LOD's former allocation for the whole world.
+        // every LOD rather than reserved per LOD; VramBudgetManager decides each
+        // frame which chunks may spend from it, coarsening distant chunks when
+        // the scene asks for more than the pool holds. 0 selects maxMcCells * 15.
         //
-        // cacheBudget and initialRenderMode are taken HERE rather than pushed in
-        // afterwards for one reason: together they decide which geometry-cache
-        // pool is allocated and how large it is, and setting them after the fact
-        // means allocating half a gigabyte at the defaults and immediately
-        // freeing it. The editor reads both -- the budget from the engine config
-        // file, the mode from the scene -- before this is called.
+        // cacheBudget and initialRenderMode are taken here because together they
+        // decide which geometry-cache pool is allocated and how large it is.
+        // Setting them afterwards means allocating half a gigabyte at the
+        // defaults and immediately freeing it.
         bool initialize(rhi::graphicsDevice* device, CudaManager* cuda, svo::SvoManager* svo, svo::MeshBuilder* meshBuilder, renderer::renderTargetManager* rtManager, uint32_t maxTiles, uint32_t maxShellVoxels, uint32_t maxMcCells, uint32_t maxTotalSmoothVertices = 0,
                         const core::VoxelMemoryBudget& cacheBudget = {},
                         core::VoxelRenderMode initialRenderMode = core::VoxelRenderMode::SmoothMesh);
         void destroy();
 
         /**
-         * @brief THE NUKE, render side: every buffer DX12 can draw from is
-         *        zeroed and every count the draw pass reads is set to 0.
+         * @brief The render-side wipe: every buffer DX12 can draw from is zeroed
+         *        and every count the draw pass reads is set to 0.
          *
-         * The SVO half of the wipe (SvoManager::clearAll) removes the density.
-         * This removes what was already extracted FROM that density and is still
-         * sitting in buffers the command list will read: the indirect argument
-         * blocks for both frame slots, the shell and tile instance data, the
-         * shared smooth vertex/index pool, and the CPU-side mesh counts the
-         * draw pass consults through hasSmoothMesh().
+         * SvoManager::clearAll() removes the density; this removes what was
+         * already extracted from it -- the indirect argument blocks for both
+         * frame slots, the shell and tile instance data, the shared smooth
+         * vertex/index pool, and the CPU-side mesh counts hasSmoothMesh() reads.
          *
-         * BOTH FRAME SLOTS, not just the current one. The extraction path only
-         * ever resets the slot it is about to write, on the sound assumption
-         * that the other one is being drawn from and will be reset in its turn.
-         * A wipe cannot make that assumption -- the whole point is that no
-         * further extraction may resurrect what was cleared -- so a slot left
-         * alone here is one full frame of ghost instances.
+         * BOTH frame slots, not just the current one. Extraction resets only the
+         * slot it is about to write, on the assumption that the other is being
+         * drawn from; a wipe cannot make that assumption, and a slot left alone
+         * here is one full frame of ghost instances.
          *
-         * It also drops the candidate-chunk cache. That cache is keyed on the
-         * page table's version and the page table is about to be emptied, so
-         * keeping it would have the next frame mesh a list of chunks that no
-         * longer have pages behind them.
+         * Also drops the candidate-chunk cache, which is keyed on a page-table
+         * version that is about to be emptied.
          *
-         * SYNCHRONISATION IS THE CALLER'S -- see SvoManager::clearAll().
+         * @note Synchronisation is the caller's -- see SvoManager::clearAll().
          */
         void clearAll(CUstream stream);
 
@@ -243,18 +181,12 @@ namespace compute::render {
 
         bool isDataReady() const { return m_dataReady; }
 
-        // ── SCREEN-SPACE PAGE VISIBILITY ──────────────────────────────────────
-        //
-        // A relay, and deliberately nothing more. PageIdFeedbackPass reads which
-        // macro-chunks were on screen; DensityArena wants that as eviction heat.
-        // Neither has any business knowing the other exists -- the pass is a
-        // D3D12 compute dispatch and the arena is device-free bookkeeping that a
-        // headless test drives -- and this is the one object both sides already
-        // hold a pointer to.
-        //
-        // The same shape as RockModifierSystem's chunks-changed callback, for the
-        // same reason: the wiring belongs to whoever owns both ends, which is
-        // SimulationEngine.
+        // Screen-space page visibility, as a relay and nothing more.
+        // PageIdFeedbackPass reads which macro-chunks were on screen and
+        // DensityArena wants that as eviction heat. Neither has any business
+        // knowing the other exists -- the pass is a D3D12 dispatch, the arena is
+        // device-free bookkeeping -- and this is the one object both sides hold
+        // a pointer to. Wired up by SimulationEngine, which owns both ends.
 
         /// @param macroIds every tile's answer, INCLUDING UINT32_MAX for tiles
         ///        that saw sky or geometry outside the grid. Not filtered here:
@@ -267,18 +199,19 @@ namespace compute::render {
         /// build with no pager pays neither the dispatch nor the readback.
         bool wantsPageVisibility() const { return static_cast<bool>(m_onPageVisibility); }
 
-        void submitPageVisibility(const uint32_t* macroIds, uint32_t count) const {
-            if (m_onPageVisibility) m_onPageVisibility(macroIds, count);
-        }
+        /// Relays to the sink AND records the frame's visible set for the mesh
+        /// cache's eviction hierarchy (Rule A). Not const any more for that
+        /// reason: the manager now keeps something.
+        void submitPageVisibility(const uint32_t* macroIds, uint32_t count);
 
         /**
-         * @brief True when the voxel surface is represented by the Marching Cubes
-         *        mesh rather than by shell cubes.
+         * @brief True when the voxel surface is represented by the Marching
+         *        Cubes mesh rather than by shell cubes.
          *
          * The single source of truth for the choice. The draw pass must consult
          * this rather than keep its own copy: the mode gates extraction, so a
-         * pass that disagreed with it would draw a representation nothing filled
-         * in, or two representations of the same surface at once.
+         * pass that disagreed would draw a representation nothing filled in, or
+         * two representations of the same surface at once.
          */
         bool isSmoothMeshEnabled() const { return m_renderMode == core::VoxelRenderMode::SmoothMesh; }
 
@@ -288,9 +221,9 @@ namespace compute::render {
          * @brief Switches which representation is extracted and drawn.
          *
          * A no-op when the mode is unchanged. When it does change, the
-         * representation being LEFT is cleared immediately rather than being
-         * left to expire: see the .cpp. Safe to call every frame, which is what
-         * lets it be driven straight from the authored scene settings.
+         * representation being left is cleared immediately rather than left to
+         * expire. Safe to call every frame, which is what lets it be driven
+         * straight from the authored scene settings.
          *
          * @param stream Where the clearing memsets are issued. They are ordered
          *               against the extraction that follows on the same stream,
@@ -299,18 +232,14 @@ namespace compute::render {
         void setRenderMode(core::VoxelRenderMode mode, CUstream stream);
 
 
-        // ── THE PERSISTENT GEOMETRY CACHE (r_voxelCachedGeometry) ─────────────
+        // The persistent geometry cache (r_voxelCachedGeometry). Off by default,
+        // in which case nothing is allocated, nothing is baked, and the
+        // per-frame extraction above is the only producer.
         //
-        // Off by default, and while it is off this class behaves exactly as it
-        // always has: nothing is allocated, nothing is baked, and the per-frame
-        // extraction above is the only thing that produces geometry.
-        //
-        // Turned on, the cache and its bake pipeline come up alongside the
-        // per-frame path rather than replacing it. BOTH run: the cost is one
-        // extra pool and the bake's own stream, and the benefit is that the two
-        // representations can be compared on the same frame instead of across a
-        // rebuild. Deleting the per-frame path is a later step and wants that
-        // comparison to have happened first.
+        // Turned on, the cache and its bake pipeline come up ALONGSIDE the
+        // per-frame path rather than replacing it: the cost is one extra pool
+        // and the bake's own stream, and the benefit is that the two
+        // representations can be compared on the same frame.
 
         /// True when the pool came up and the bake pipeline is running.
         bool isGeometryCacheEnabled() const { return m_cacheEnabled; }
@@ -323,10 +252,9 @@ namespace compute::render {
          *                            recorded now.
          * @param completedFenceValue What has already been signalled.
          *
-         * The two must come from the SAME fence the draw is ordered against, or
-         * a block is recycled while a submitted command list still names it.
-         * The editor passes the sim fence's signal/wait pair, which is the fence
-         * bracketing the shared buffers this class writes.
+         * Both must come from the SAME fence the draw is ordered against, or a
+         * block is recycled while a submitted command list still names it. The
+         * editor passes the sim fence's signal/wait pair.
          */
         void updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue);
 
@@ -354,20 +282,16 @@ namespace compute::render {
             return lod < svo::SVO_MAX_LODS ? m_meshLodBlend[lod] : MeshLodBlend{};
         }
 
-        // ══════════════════ THE VIEWPORT DEBUG VIEW ══════════════════
+        // The viewport debug view (rule 5): colours every drawn chunk by WHY it
+        // is drawn at the cascade it is drawn at -- green for the detail the
+        // bands asked for, blue for a region that is still live CSG, and a
+        // yellow-to-red ramp for a rule-4 fallback, reddening with how coarse
+        // the substitute is.
         //
-        // Rule 5. Colours every drawn chunk by WHY it is being drawn at the
-        // cascade it is being drawn at: green for the detail the bands asked
-        // for, blue for a region that is still live CSG, and a yellow-to-red
-        // ramp for a rule-4 fallback, reddening with how coarse the substitute
-        // is.
-        //
-        // ⚠️ IT COSTS TWO EXTRA ExecuteIndirects PER CASCADE AND NOTHING
-        // ELSE. The three classes are already a partition of the solid group
-        // (MeshLodBlend), so turning the view on splits one call into three with
-        // the same PSO, the same state and the same commands; turning it off
-        // issues the single call it always did. No second pass, no second PSO,
-        // and no per-chunk root constant.
+        // Costs two extra ExecuteIndirects per cascade and nothing else: the
+        // three classes are already a partition of the solid group
+        // (MeshLodBlend), so the view splits one call into three with the same
+        // PSO, the same state and the same commands.
 
         /// 0 is off. Non-zero is a core::VoxelMeshDebugMode.
         void setMeshDebugMode(uint32_t mode) { m_meshDebugMode = mode; }
@@ -402,12 +326,11 @@ namespace compute::render {
         /// drawing until it does. STALE BEATS EMPTY, one level up.
         bool hasCachedCubes() const;
 
-        /// The same question for the Marching Cubes mesh, and it decides two
-        /// things rather than one: whether IndirectVoxelPass draws the cached
-        /// triangles, AND whether extractRenderData bothers running the
-        /// per-frame re-mesh at all. Both read it in the same frame, after
-        /// buildCachedMeshCommands() has filled the counts, so the picture and
-        /// the work that produced it can never disagree.
+        /// The same question for the Marching Cubes mesh, deciding two things
+        /// rather than one: whether IndirectVoxelPass draws the cached triangles
+        /// AND whether extractRenderData bothers with the per-frame re-mesh.
+        /// Both read it after buildCachedMeshCommands() has filled the counts,
+        /// so the picture and the work that produced it cannot disagree.
         bool hasCachedMesh() const;
 
         /// Whether the cache is up AND r_voxelCachedGeometry currently selects
@@ -424,34 +347,29 @@ namespace compute::render {
         /// with a cache holding nothing, so it needs no separate case.
         void geometryCacheBlocks(std::vector<core::GeometryCacheBlock>& out) const;
 
-        // ── POOL SIZING: EXCLUSIVE, AND LIVE ─────────────────────────────────
+        // ONE CACHE POOL AT A TIME: the cache holds the representation the frame
+        // is DRAWN from and nothing else. Holding both costs 480 MiB of
+        // triangles in a session that renders cubes, or 32 MiB of instances in
+        // one that never does.
         //
-        // ONE CACHE POOL AT A TIME. The cache holds the representation the frame
-        // is DRAWN from and nothing else. Holding both cost 480 MiB of triangles
-        // in a session that renders cubes, or 32 MiB of instances in one that
-        // never does -- and the mesh half of that is large enough to be the
-        // reason a big edit has nowhere left to allocate.
+        // Which pool exists therefore follows m_renderMode, and the mode and
+        // both budgets can change while the engine is running. None of them is
+        // applied where it is set: a rebuild destroys DX12 buffers CUDA has
+        // imported and a command list may still name, so it is DEFERRED to the
+        // top of updateGeometryCache(), the one point in the frame with a fence
+        // pair in hand.
         //
-        // Which pool exists therefore follows m_renderMode, and the mode, the
-        // cache budget and the smooth-pool budget can all change while the
-        // engine is running. NONE of them is applied where it is set: a rebuild
-        // destroys DX12 buffers CUDA has imported and a command list may still
-        // name, so it is DEFERRED to the top of updateGeometryCache(), the one
-        // point in the frame with a fence pair in hand.
-        //
-        // ⚠️ THE SMOOTH POOL IS NOT THE CACHE. It is the per-frame Marching
-        // Cubes pool a SmoothMesh scene is drawn from, it is rebuilt separately,
-        // and it is the number a large sphere runs out of. See
-        // core::VoxelMemoryBudget.
+        // The SMOOTH pool is not the cache. It is the per-frame Marching Cubes
+        // pool a SmoothMesh scene is drawn from, rebuilt separately, and it is
+        // the number a large sphere runs out of. See core::VoxelMemoryBudget.
 
         /// The pool sizes to use, in MiB. Safe before initialize() -- the values
-        /// are simply what the first bring-up uses -- and safe after, where each
+        /// are what the first bring-up uses -- and safe after, where each
         /// changed field schedules only its own pool's rebuild.
         ///
         /// A CACHE rebuild DROPS EVERY CACHED CHUNK; the bake re-fills it from
-        /// the page table over the following frames. That is the developer's
-        /// decision from shift 6, recorded in SESSION_HANDOFF §4: resize by
-        /// re-allocating, with no data migration between pools.
+        /// the page table over the following frames. Resizing re-allocates, with
+        /// no data migration between pools.
         void setVoxelMemoryBudget(const core::VoxelMemoryBudget& budget);
         const core::VoxelMemoryBudget& voxelMemoryBudget() const { return m_cacheBudget; }
 
@@ -504,7 +422,7 @@ namespace compute::render {
 
         DirectX::XMMATRIX getWorldMatrix(uint32_t lod = 0) const;
 
-        // ── NEW METHODS FOR THE SMOOTH MESH (DX12) ───────────────────────────
+        // --- The smooth mesh, as DX12 sees it --------------------------------
 		bool hasSmoothMesh(uint32_t lod) const { 
 		    return lod < svo::SVO_LEGACY_LODS && m_smoothMeshes[lod].indexCount > 0; 
 		}
@@ -579,6 +497,10 @@ namespace compute::render {
 
         // --- The persistent cache, when r_voxelCachedGeometry is on ----------
         VoxelMeshCache        m_meshCache;
+
+        /// Reused by submitPageVisibility() so a per-frame relay allocates
+        /// nothing. Holds macro indices, never packed PageID entries.
+        std::vector<uint32_t> m_visibleScratch;
         svo::VoxelBakePipeline m_bakePipeline;
         bool                  m_cacheEnabled = false;
 
@@ -595,6 +517,14 @@ namespace compute::render {
         /// cached chunk, which is several visible seconds of re-baking.
         bool m_smoothRebuildPending = false;
 
+        /// True once initialize() has run, and nothing else.
+        ///
+        /// NOT `m_maxSmoothVertices > 0`: rebuildSmoothPool() reports a FAILURE
+        /// by zeroing that capacity, so standing in for "the pool has been
+        /// brought up" with it means one refused allocation disables the smooth
+        /// mesh for the session -- including the budget change that would fix it.
+        bool m_smoothPoolBroughtUp = false;
+
         /// Held for the rebuild. initialize() is handed both and the cache can
         /// be torn down and stood back up long afterwards, so keeping them is
         /// what makes the rebuild callable from a frame rather than only from
@@ -606,6 +536,13 @@ namespace compute::render {
         /// the two is non-zero -- that is the whole of the exclusivity rule, in
         /// the one place it is decided.
         void cachePoolSizes(uint32_t& vertices, uint32_t& shellInstances) const;
+
+        /// The same rule priced at an arbitrary budget rather than at the live
+        /// one, so the fallback ladder can ask for a rung without having to
+        /// restate which representation is cached -- which is the one thing this
+        /// pair of functions exists to keep in a single place.
+        void cachePoolSizesFor(uint32_t megabytes, uint32_t& vertices,
+                               uint32_t& shellInstances) const;
 
         /// Allocates the pools, starts the bake and builds the command buffers.
         /// Leaves m_cacheEnabled false and logs on any failure; the caller is
@@ -623,16 +560,42 @@ namespace compute::render {
         /// 64 bytes per vertex, not 60 -- the index pool is sized in lockstep.
         uint32_t smoothPoolVertices() const;
 
+        /// The same arithmetic for an arbitrary figure, so the fallback ladder
+        /// can price a rung it is not currently configured at.
+        static uint32_t verticesForSmoothMB(uint32_t megabytes);
+
         /// Hands m_maxSmoothVertices to VramBudgetManager and logs it. Called
         /// at bring-up and again after every smooth-pool rebuild, because a
         /// governor still holding the old ceiling would grant vertices the pool
         /// no longer has.
         void configureSmoothBudget();
 
-        /// Re-allocates the smooth vertex/index pools at the budgeted size.
-        /// Serviced from updateGeometryCache() for the same reason the cache's
-        /// rebuild is.
+        /// Re-allocates the smooth vertex/index pools at the budgeted size,
+        /// serviced from updateGeometryCache() for the same reason the cache's
+        /// rebuild is. Falls back down a ladder of budgets rather than failing
+        /// outright -- see poolFallbackLadder().
         void rebuildSmoothPool();
+
+        /// Tries to allocate and import the smooth pool at exactly @p vertices.
+        /// @return false having left the pool empty and logged why; the caller
+        ///         decides whether to try a smaller figure.
+        bool trySmoothPoolAt(uint32_t vertices);
+
+        /**
+         * @brief The budget ladder both pools try, in order: what the user asked
+         *        for, the shipped default, then core::kVoxelPoolMinMB.
+         *
+         * A budget the card refuses is a CONFIGURATION problem, and the engine's
+         * job in the face of one is to come up anyway and say so. Duplicates are
+         * skipped, so an already-default budget costs one attempt rather than
+         * two, and the ladder is built rather than hardcoded so the two pools
+         * cannot drift apart in what "the default" means.
+         *
+         * @param wantedMB the user's figure.
+         * @param outMB    receives at least one entry.
+         */
+        static void poolFallbackLadder(uint32_t wantedMB, uint32_t defaultMB,
+                                       uint32_t* outMB, uint32_t& outCount);
 
         /// Queues a bake for every chunk that has gained density since the last
         /// tick and does not already have geometry or a bake owed. See the
@@ -717,21 +680,12 @@ namespace compute::render {
         CUexternalMemory m_extMemPatchIndex = nullptr;
         D3D12_INDEX_BUFFER_VIEW m_patchIbView = {};
 
-        // THE PER-FRAME CUBES EXTRACTION IS GONE.
-        //
-        // Two mechanisms used to live here: a CUDA graph of
-        // memset -> find_active_chunks -> mark -> scan -> pack for LOD2, and
-        // extract_shell_voxels_lod_kernel for LOD0/LOD1, writing into
-        // double-buffered shell instance and indirect-argument buffers. Both ran
-        // over the whole visible world every frame, and both read the density
-        // pool directly -- which is what made freeing that density impossible
+        // The per-frame Cubes extraction is gone. The representation is baked
+        // per chunk into VoxelMeshCache's shell pool and drawn with one
+        // ExecuteIndirect per LOD over m_dxShellCmds; mark/scan/pack survive as
+        // kernels the bake calls. What was deleted read the density pool
+        // directly, which is what made freeing that density impossible
         // (design.md R2).
-        //
-        // The Cubes representation is now baked per chunk into VoxelMeshCache's
-        // shell pool and drawn with one ExecuteIndirect per LOD over
-        // m_dxShellCmds. mark/scan/pack survive as kernels and are what the bake
-        // calls; find_active_chunks and extract_shell_voxels_lod are deleted
-        // outright, along with the graph that drove them.
 
         bool m_dataReady = false;
 
@@ -740,18 +694,15 @@ namespace compute::render {
         PageVisibilityFn m_onPageVisibility;
 
         svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Reference to the global mesher
-        // ══ THE PER-FRAME PATH IS LEGACY-CASCADE ONLY, AND ALWAYS WAS ══════
-        //
         // Everything from here to m_dxMcCells belongs to extractSmoothMesh(),
-        // which reads the shared page table and the parallel per-chunk mip
-        // pools at 32/16/8. It has no notion of a coarse GROUP, so it cannot
-        // draw cascade 3 and deeper at all -- those exist only as groups.
+        // which reads the shared page table and the parallel per-chunk mip pools
+        // at 32/16/8. It has no notion of a coarse GROUP, so it cannot draw
+        // cascade 3 and deeper at all -- those exist only as groups.
         //
-        // Sized by SVO_LEGACY_LODS rather than SVO_MAX_LODS for that reason and
-        // for one more: m_dxMcCells is maxMcCells * 8 bytes PER ENTRY, so
-        // eleven of them would spend VRAM on eight cascades this path can never
-        // fill. buildChunkRequests() clamps a chunk's band to the coarsest
-        // legacy cascade to match.
+        // Hence SVO_LEGACY_LODS rather than SVO_MAX_LODS: m_dxMcCells is
+        // maxMcCells * 8 bytes per entry, so eleven of them would spend VRAM on
+        // eight cascades this path can never fill. buildChunkRequests() clamps a
+        // chunk's band to the coarsest legacy cascade to match.
         svo::RawMeshResult m_smoothMeshes[svo::SVO_LEGACY_LODS] = {}; // [NEW] Mesh cache for drawing
 
         // Capacity of the shared smooth pool, in vertices (== indices).
@@ -775,11 +726,10 @@ namespace compute::render {
 	    uint64_t m_candidateTableVersion = UINT64_MAX;
 
 	    /// One byte per (cx, cz) column: non-zero where the column has been
-	    /// promoted to 3D voxels AND borders a column that has not. Those are the
-	    /// columns whose 3D surface meets a 2.5D fallback tile, and they are
-	    /// pinned to LOD0 -- see buildChunkRequests(). Rebuilt alongside
-	    /// m_candidateChunks and cached against the same table version, because
-	    /// it is derived from exactly the same scan.
+	    /// promoted to 3D voxels AND borders a column that has not. Those columns
+	    /// meet a 2.5D fallback tile and are pinned to LOD0 -- see
+	    /// buildChunkRequests(). Rebuilt alongside m_candidateChunks and cached
+	    /// against the same table version, being derived from the same scan.
 	    std::vector<uint8_t> m_seamColumns;
 
 	    std::vector<svo::McChunkRequest> m_chunkRequests;

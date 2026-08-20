@@ -20,6 +20,7 @@ namespace compute::streaming {
             case ContainerStatus::BlockOutOfRange: return "BlockOutOfRange";
             case ContainerStatus::SlotOutOfRange:  return "SlotOutOfRange";
             case ContainerStatus::NotPresent:      return "NotPresent";
+            case ContainerStatus::FormatMismatch:  return "FormatMismatch";
         }
         return "?";
     }
@@ -63,8 +64,15 @@ namespace compute::streaming {
     uint64_t containerOccupancy(const uint8_t* container, size_t bytes) {
         if (!container || bytes < kVoxelBitstreamHeaderSize) return 0;
         const auto* header = reinterpret_cast<const VoxelBitstreamHeader*>(container);
-        if (!compute::isVoxelStreamTagValid(header->reserved[0], compute::VOXEL_FORMAT_CA)) return 0;
+        if (!compute::isVoxelContainerTag(header->reserved[0])) return 0;
         return compute::packetOccupancy(*header);
+    }
+
+    uint32_t containerFormat(const uint8_t* container, size_t bytes) {
+        if (!container || bytes < kVoxelBitstreamHeaderSize) return 0;
+        const auto* header = reinterpret_cast<const VoxelBitstreamHeader*>(container);
+        if (!compute::isVoxelContainerTag(header->reserved[0])) return 0;
+        return compute::voxelStreamTagFormat(header->reserved[0]);
     }
 
     ContainerStatus readContainer(const uint8_t* container, size_t bytes,
@@ -79,7 +87,7 @@ namespace compute::streaming {
         // it first: any bytes at all have SOME value in their first word, and
         // sizing a TOC walk from it is how a bad read becomes an out-of-bounds
         // one.
-        if (!compute::isVoxelStreamTagValid(header->reserved[0], compute::VOXEL_FORMAT_CA)) {
+        if (!compute::isVoxelContainerTag(header->reserved[0])) {
             return ContainerStatus::BadStreamTag;
         }
 
@@ -145,8 +153,14 @@ namespace compute::streaming {
     // hand it.
     // =======================================================================
     ContainerStatus buildContainer(const std::vector<ContainerChunkView>& chunks,
-                                   std::vector<uint8_t>& out) {
+                                   std::vector<uint8_t>& out, uint32_t format) {
         out.clear();
+
+        // A format this build cannot read would be written once and rejected by
+        // every reader afterwards, including the one in the same process.
+        if (format != compute::VOXEL_FORMAT_CA && format != compute::VOXEL_FORMAT_RAW) {
+            return ContainerStatus::BadStreamTag;
+        }
 
         uint64_t occupancy = 0;
         for (const ContainerChunkView& c : chunks) {
@@ -187,7 +201,7 @@ namespace compute::streaming {
         auto* header = reinterpret_cast<VoxelBitstreamHeader*>(out.data());
         header->chunkCount     = chunkCount;
         header->totalSizeBytes = static_cast<uint32_t>(out.size());
-        header->reserved[0]    = compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_CA);
+        header->reserved[0]    = compute::makeVoxelStreamTag(format);
         header->reserved[1]    = 0;
         compute::setPacketOccupancy(*header, occupancy);
 
@@ -242,6 +256,21 @@ namespace compute::streaming {
             if (st != ContainerStatus::Ok) return st;
         }
 
+        // ⚠️ ONE FORMAT PER CONTAINER. Every operation above this line is
+        // format-blind because a block is opaque bytes of a derivable length --
+        // but a DECODE is not, and it is told the format once for all 64 slots.
+        // Splicing raw blocks into a CA container would produce a container that
+        // parses, merges and persists, and reconstructs garbage for half its
+        // cells. The caller is the only party that can decide whether to drop
+        // the base or re-encode it.
+        const uint32_t baseFormat     = containerFormat(base, baseBytes);
+        const uint32_t incomingFormat = containerFormat(incoming, incomingBytes);
+        const uint32_t format = incomingFormat ? incomingFormat : baseFormat;
+
+        if (!baseChunks.empty() && !incomingChunks.empty() && baseFormat != incomingFormat) {
+            return ContainerStatus::FormatMismatch;
+        }
+
         // INCOMING WINS, and the resolution happens here rather than in
         // buildContainer() because this is the only level that knows one of the
         // two sets is newer. buildContainer refuses duplicates outright, which
@@ -261,7 +290,7 @@ namespace compute::streaming {
         }
         for (const ContainerChunkView& c : incomingChunks) merged.push_back(c);
 
-        return buildContainer(merged, out);
+        return buildContainer(merged, out, format ? format : compute::VOXEL_FORMAT_CA);
     }
 
     ContainerStatus retagSingleChunk(const uint8_t* container, size_t bytes, uint32_t slot,
@@ -279,12 +308,13 @@ namespace compute::streaming {
         if (chunks.size() != 1) return ContainerStatus::CountMismatch;
 
         chunks[0].slot = slot;
+        const uint32_t format = containerFormat(container, bytes);
 
         // Rebuilt rather than patched in place. The occupancy AND the block's
         // rank among set bits both change, and there is exactly one chunk here
         // so the copy is a couple of kilobytes -- cheaper than a second place
         // that knows the layout.
-        return buildContainer(chunks, out);
+        return buildContainer(chunks, out, format);
     }
 
     ContainerStatus removeChunk(const uint8_t* container, size_t bytes, uint32_t slot,
@@ -301,7 +331,7 @@ namespace compute::streaming {
         if (it == chunks.end()) return ContainerStatus::NotPresent;
 
         chunks.erase(it);
-        return buildContainer(chunks, out);
+        return buildContainer(chunks, out, containerFormat(container, bytes));
     }
 
     ContainerStatus extractChunk(const uint8_t* container, size_t bytes, uint32_t slot,
@@ -316,7 +346,7 @@ namespace compute::streaming {
         for (const ContainerChunkView& c : chunks) {
             if (c.slot != slot) continue;
             const std::vector<ContainerChunkView> one{ c };
-            return buildContainer(one, out);
+            return buildContainer(one, out, containerFormat(container, bytes));
         }
         return ContainerStatus::NotPresent;
     }

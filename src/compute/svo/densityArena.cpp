@@ -227,6 +227,7 @@ void DensityArena::initialize(const DensityArenaConfig& config) {
 
     m_slots.assign(m_config.slotCount, Slot{});
     m_residency.clear();
+    m_recentlyEvicted.clear();
     m_residency.reserve(m_config.slotCount);
     m_stats = DensityArenaStats{};
     m_tick = kFirstTick;
@@ -236,6 +237,7 @@ void DensityArena::initialize(const DensityArenaConfig& config) {
 void DensityArena::reset() {
     m_slots.assign(m_config.slotCount, Slot{});
     m_residency.clear();
+    m_recentlyEvicted.clear();
     m_tick = kFirstTick;
     rebuildIndices();
 }
@@ -412,6 +414,14 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
         return AcquireStatus::AlreadyResident;
     }
 
+    // Counted before anything is taken, so a refused acquire still records that
+    // the chunk was asked for again -- a refusal after a needless eviction is
+    // exactly the cycle this measures.
+    if (const auto seen = m_recentlyEvicted.find(macroIdx); seen != m_recentlyEvicted.end()) {
+        if (m_tick - seen->second <= kRefaultWindowTicks) ++m_stats.refaults;
+        m_recentlyEvicted.erase(seen);
+    }
+
     uint32_t slot = findFreeSlot();
     if (slot == kInvalidSlot) {
         slot = findEvictionVictim(ignoreWorkingSetLock);
@@ -434,6 +444,7 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
 
         m_residency.erase(outEvictedMacro);
         ++m_stats.evictions;
+        m_recentlyEvicted[outEvictedMacro] = m_tick;
     }
 
     {
@@ -737,6 +748,13 @@ uint64_t DensityArena::lastSeenTick(uint32_t macroIdx) const {
 
 void DensityArena::tick() {
     ++m_tick;
+
+    // Bounded by pruning rather than by a cap: a cap would silently stop
+    // counting refaults during exactly the storm worth measuring.
+    for (auto it = m_recentlyEvicted.begin(); it != m_recentlyEvicted.end(); ) {
+        if (m_tick - it->second > kRefaultWindowTicks) it = m_recentlyEvicted.erase(it);
+        else ++it;
+    }
 }
 
 void DensityArena::collectResident(std::vector<uint32_t>& outMacroIdx) const {

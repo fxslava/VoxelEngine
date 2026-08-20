@@ -6,7 +6,7 @@ namespace compute::svo {
 
     bool VoxelizeTask::start(CudaManager* cuda, OfflineVoxelizer* voxelizer, const CsgTree& tree,
                              uint64_t layerUuid, const WorldBounds& bounds,
-                             uint32_t maxLod, float bandMetres) {
+                             uint32_t maxLod, float bandMetres, VoxelStorageMode storage) {
         if (isRunning()) {
             LOG_WARN("[VoxelizeTask] A layer is already baking; refusing to start another. The "
                      "voxelizer owns one scratch pool and one encoder, and two bakes would "
@@ -53,6 +53,7 @@ namespace compute::svo {
         m_request.maxLod     = maxLod;
         m_request.bandMetres = bandMetres;
         m_request.cls        = BitstreamClass::Voxelized;
+        m_request.storage    = storage;
 
         m_state.store(State::Running, std::memory_order_release);
         m_thread = std::thread([this] { run(); });

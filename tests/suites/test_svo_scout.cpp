@@ -180,6 +180,13 @@ protected:
         EXPECT_TRUE(ref.valid);
         return ref.index;
     }
+
+    /// Groups cascade @p lod has over this fixture's grid.
+    uint32_t groupCount(uint32_t lod) const {
+        const compute::svo::CoarseGrid grid =
+            compute::svo::coarseGridFor(kGrid, kGrid, kGrid, lod);
+        return grid.x * grid.y * grid.z;
+    }
 };
 
 } // namespace
@@ -254,6 +261,13 @@ TEST_F(SvoScoutTest, APageInFrontOfTheCameraIsRequested) {
 TEST_F(SvoScoutTest, ASingleRayReportsTheGroupItIsPointedAt) {
     SvoScoutConfig config;
     config.rayRows = 1;
+
+    // One hole per ray, which is what makes the identity assertion below exact:
+    // the march now reports a COLUMN of pending pages (see
+    // ARayReportsTheWholeColumnItPassesThrough), and the compacted list is in
+    // hash order rather than in march order, so with a larger budget "the first
+    // request" would not be "the first page the ray met".
+    config.maxHolesPerRay = 1;
     bringUp({ 1 }, config);
 
     const float y = kWorldSpan * 0.5f;
@@ -506,4 +520,62 @@ TEST_F(SvoScoutTest, DeepCascadeIdsSurviveTheFeedbackPacking) {
     }
 
     EXPECT_FALSE(core::pageIdIsValid(core::kPageIdNone));
+}
+
+// ---------------------------------------------------------------------------
+// THE AGGRESSIVE HALF: A RAY REPORTS THE COLUMN, NOT JUST THE FIRST PAGE.
+//
+// The march used to emit its first pending page and return, on the argument
+// that what is behind a missing page cannot be judged until the page arrives.
+// True, and it meant a column n pages deep took n frames to be asked for --
+// which is what a camera turning towards cold geometry sees as holes filling in
+// one layer at a time.
+//
+// Bounded by maxHolesPerRay, or a ray down the length of a cold-loaded layer
+// would emit a page per step for the whole march.
+// ---------------------------------------------------------------------------
+TEST_F(SvoScoutTest, ARayReportsTheWholeColumnItPassesThrough) {
+    SvoScoutConfig config;
+    config.rayRows = 1;
+    config.maxHolesPerRay = 4;
+    bringUp({ 1 }, config);
+
+    const float y = kWorldSpan * 0.5f;
+    const float z = kWorldSpan * 0.5f;
+    march(lookingAlongX(y, z));
+
+    const std::vector<SvoScout::CoarseRequest> requests = coarse();
+
+    EXPECT_GT(requests.size(), 1u)
+        << "one ray through a fully compressed world reported " << requests.size()
+        << " page(s). The march is still stopping at the first hole it meets, so a column "
+           "takes one frame per page to be requested";
+
+    EXPECT_LE(requests.size(), size_t(config.maxHolesPerRay))
+        << "the per-ray budget is not being honoured, so a ray down a cold layer can emit "
+           "a page per step for the whole march";
+
+    // Every one of them is a real group of the cascade that was brought up --
+    // an over-eager march that walked past the end of a page table would report
+    // indices this cascade does not have.
+    for (const SvoScout::CoarseRequest& request : requests) {
+        EXPECT_EQ(request.lod, 1u);
+        EXPECT_LT(request.groupIndex, groupCount(1))
+            << "the march reported a group outside cascade 1's grid";
+    }
+}
+
+// ...and the budget is a per-RAY bound, not a per-frame one: lowering it to one
+// restores exactly the old behaviour, which is what makes the change bisectable.
+TEST_F(SvoScoutTest, AOneHoleBudgetRestoresTheStopAtFirstMarch) {
+    SvoScoutConfig config;
+    config.rayRows = 1;
+    config.maxHolesPerRay = 1;
+    bringUp({ 1 }, config);
+
+    march(lookingAlongX(kWorldSpan * 0.5f, kWorldSpan * 0.5f));
+
+    EXPECT_EQ(coarse().size(), 1u)
+        << "a budget of one still reported more than one page, so the bound is not the "
+           "thing stopping the march";
 }

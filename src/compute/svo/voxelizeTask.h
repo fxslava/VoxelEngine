@@ -94,7 +94,8 @@ namespace compute::svo {
          */
         bool start(CudaManager* cuda, OfflineVoxelizer* voxelizer, const CsgTree& tree,
                    uint64_t layerUuid, const WorldBounds& bounds,
-                   uint32_t maxLod = SVO_MAX_LODS, float bandMetres = 0.0f);
+                   uint32_t maxLod = SVO_MAX_LODS, float bandMetres = 0.0f,
+                   VoxelStorageMode storage = VoxelStorageMode::Compressed);
 
         /// True between a successful start() and the poll() that collects it.
         bool isRunning() const { return m_state.load(std::memory_order_acquire) != State::Idle; }

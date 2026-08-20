@@ -39,6 +39,7 @@
 
 #include "support/test_utils.h"
 
+#include "compute/streaming/packetContainer.h"
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/csgCompiler.h"
@@ -1019,4 +1020,191 @@ TEST_F(OfflineVoxelizerTest, ACancelledBakeYieldsAResultThatMustNotBeInstalled) 
     EXPECT_FALSE(installBake(result, layerObject.store()))
         << "installBake() accepted a result whose `ok` is false";
     EXPECT_EQ(layerObject.store().stats().sectorPuts, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// DUAL STORAGE MODES
+//
+// Compressed and Raw are the same bake with a different payload encoding. Every
+// structural property -- which cascades, which sectors, which slots, how many
+// pages -- must be identical, or the two modes are not comparable and neither
+// can be used to exonerate the other.
+// ---------------------------------------------------------------------------
+TEST_F(OfflineVoxelizerTest, BothStorageModesProduceTheSameStructure) {
+    bringUp();
+
+    BakeScene scene;
+    const uint64_t layer = scene.addLayer(scene.addSphere(20.0f, { 64.0f, 64.0f, 64.0f }));
+    const CsgTree tree = scene.build(band());
+
+    OfflineBakeRequest request = requestFor(tree, layer, SVO_MAX_LODS);
+
+    request.storage = VoxelStorageMode::Compressed;
+    OfflineBakeResult packed;
+    ASSERT_TRUE(voxelizer.bakeLayer(request, packed));
+
+    request.storage = VoxelStorageMode::Raw;
+    OfflineBakeResult raw;
+    ASSERT_TRUE(voxelizer.bakeLayer(request, raw));
+
+    // The per-cascade census, cascade by cascade. Compared as a whole array
+    // rather than summed: a total can agree while two cascades trade pages,
+    // which is exactly the failure this pair of modes exists to detect.
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        EXPECT_EQ(packed.stats.written[lod], raw.stats.written[lod])
+            << "LOD" << lod << " wrote a different number of pages depending on the codec";
+    }
+    EXPECT_EQ(packed.stats.emptyPages, raw.stats.emptyPages);
+    EXPECT_EQ(packed.stats.sectorsEncoded, raw.stats.sectorsEncoded);
+    EXPECT_EQ(packed.sectors.size(), raw.sectors.size());
+
+    // The deep cascades exist at all. Without this the loop above passes on a
+    // pair of bakes that both stop at LOD2.
+    EXPECT_GT(packed.stats.written[0], 0u);
+    uint64_t deepPages = 0;
+    for (uint32_t lod = 3; lod < SVO_MAX_LODS; ++lod) deepPages += packed.stats.written[lod];
+    EXPECT_GT(deepPages, 0u)
+        << "nothing was baked past LOD2 on an " << SVO_MAX_LODS << "-deep chain";
+
+    // Sector for sector: same cascade, same index, same occupancy mask. The mask
+    // is the pairing rule between a container's chunks and the pages they decode
+    // into, so two modes agreeing on it is what makes their payloads comparable.
+    for (size_t i = 0; i < packed.sectors.size() && i < raw.sectors.size(); ++i) {
+        EXPECT_EQ(packed.sectors[i].lod, raw.sectors[i].lod) << "sector " << i;
+        EXPECT_EQ(packed.sectors[i].sectorIndex, raw.sectors[i].sectorIndex) << "sector " << i;
+        EXPECT_EQ(packed.sectors[i].occupancy, raw.sectors[i].occupancy) << "sector " << i;
+    }
+
+    // ...and the payloads really did differ, or the modes are not being applied
+    // and every assertion above is comparing a bake against itself.
+    EXPECT_GT(raw.stats.bytes, packed.stats.bytes)
+        << "the raw bake was no larger than the compressed one, so the storage mode on the "
+           "request is not reaching the encoder";
+
+    for (const BakedSector& sector : raw.sectors) {
+        EXPECT_EQ(compute::streaming::containerFormat(sector.container.data(),
+                                                      sector.container.size()),
+                  uint32_t(compute::VOXEL_FORMAT_RAW))
+            << "a Raw bake produced a container still tagged as codec output";
+    }
+    for (const BakedSector& sector : packed.sectors) {
+        EXPECT_EQ(compute::streaming::containerFormat(sector.container.data(),
+                                                      sector.container.size()),
+                  uint32_t(compute::VOXEL_FORMAT_CA))
+            << "a Compressed bake produced a container tagged raw";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ...AND THE SAME DENSITY COMES BACK OUT.
+//
+// The structural test above proves the two modes agree about WHICH pages exist.
+// This one proves they agree about what is IN them, through the whole read path:
+// install the layer, composite the chunk, compare the bytes.
+// ---------------------------------------------------------------------------
+TEST_F(OfflineVoxelizerTest, BothStorageModesDecodeToTheSameDensity) {
+    bringUp();
+
+    // Centre of chunk (2,1,3), the same cell the headline test authors in.
+    BakeScene scene;
+    const uint64_t layer = scene.addLayer(scene.addSphere(7.0f, { 80.0f, 48.0f, 112.0f }));
+    const CsgTree tree = scene.build(band());
+
+    OfflineBakeRequest request = requestFor(tree, layer);
+
+    auto densityThrough = [&](VoxelStorageMode mode) {
+        request.storage = mode;
+
+        OfflineBakeResult result;
+        EXPECT_TRUE(voxelizer.bakeLayer(request, result));
+
+        // The registry is emptied and the chunk forced out of the arena between
+        // the two runs, or the second composite() is a lookup of the first one's
+        // page and the comparison is a page against itself.
+        layers.clear();
+        forceOut(2, 1, 3);
+        EXPECT_NE(install(result, 0xD00D), nullptr);
+        return composite(2, 1, 3);
+    };
+
+    const std::vector<uint8_t> packed = densityThrough(VoxelStorageMode::Compressed);
+    const std::vector<uint8_t> raw    = densityThrough(VoxelStorageMode::Raw);
+
+    ASSERT_EQ(packed.size(), size_t(SVO_PAGE_VOXELS));
+    ASSERT_EQ(raw.size(), size_t(SVO_PAGE_VOXELS));
+
+    EXPECT_GT(solidVoxels(packed), 0u)
+        << "the compressed bake composited to an empty page, so this test compares two "
+           "kinds of nothing";
+
+    size_t differing = 0;
+    for (size_t i = 0; i < packed.size(); ++i) {
+        if (packed[i] != raw[i]) ++differing;
+    }
+    EXPECT_EQ(differing, 0u)
+        << differing << " of " << packed.size() << " voxels differ between the codec and the "
+           "raw path. The codec reconstructs the bytes it was handed, so a difference here "
+           "is a defect and not a rounding";
+}
+
+// ---------------------------------------------------------------------------
+// COARSE CASCADES COVER THE CORRECT SCALED VOLUME.
+//
+// A cascade page is 32 voxels on a side at that cascade's step, and the step
+// doubles per level -- so a LOD-n page spans 2^n times a LOD0 page on every
+// axis. Everything downstream converts chunk boxes to world boxes through that
+// one relation, and a cascade whose span is wrong puts real geometry in the
+// wrong cubic kilometre while every count still agrees.
+// ---------------------------------------------------------------------------
+TEST_F(OfflineVoxelizerTest, EachCascadeSpansTwiceThePreviousOne) {
+    const SvoWorldConfig cfg = world();
+
+    const float fineStep = bakeVoxelStep(cfg, 0);
+    const float fineSpan = bakePageSpan(cfg, 0);
+
+    EXPECT_FLOAT_EQ(fineSpan, fineStep * float(SVO_PAGE_DIM))
+        << "a page is not 32 voxels of its own cascade's step";
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        const float scale = float(1u << lod);
+
+        EXPECT_FLOAT_EQ(bakeVoxelStep(cfg, lod), fineStep * scale)
+            << "LOD" << lod << " voxel step is not 2^" << lod << " times LOD0";
+        EXPECT_FLOAT_EQ(bakePageSpan(cfg, lod), fineSpan * scale)
+            << "LOD" << lod << " page span is not 2^" << lod << " times LOD0";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ...AND THE FOOTPRINT'S COARSE BOXES REALLY COVER THE FINE ONE.
+//
+// The coarse boxes are derived from the CHUNK box by coarseGroupOf(), so the
+// question a test can answer is whether that derivation still encloses what it
+// came from. A coarse box covering less than the fine one is a layer with a hole
+// in its far field: the region is voxelized, the camera backs away, and the
+// cascade serving it has no page there.
+// ---------------------------------------------------------------------------
+TEST_F(OfflineVoxelizerTest, EveryCoarseCascadeEnclosesTheFineFootprint) {
+    const SvoWorldConfig cfg = world();
+
+    VoxelizeFootprint footprint;
+    const WorldBounds bounds = boxAround({ 64.0f, 64.0f, 64.0f }, 26.0f);
+    ASSERT_TRUE(computeVoxelizeFootprint(cfg, SVO_MAX_LODS, bounds, footprint));
+
+    const WorldBounds fine = pageBoxWorldBounds(cfg, 0, footprint.box[0]);
+
+    for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+        const PageBox& box = footprint.box[lod];
+        if (box.empty) continue;
+
+        const WorldBounds coarse = pageBoxWorldBounds(cfg, lod, box);
+
+        EXPECT_LE(coarse.min.x, fine.min.x + 1e-3f) << "LOD" << lod << " starts inside LOD0 on X";
+        EXPECT_LE(coarse.min.y, fine.min.y + 1e-3f) << "LOD" << lod << " starts inside LOD0 on Y";
+        EXPECT_LE(coarse.min.z, fine.min.z + 1e-3f) << "LOD" << lod << " starts inside LOD0 on Z";
+
+        EXPECT_GE(coarse.max.x, fine.max.x - 1e-3f) << "LOD" << lod << " ends inside LOD0 on X";
+        EXPECT_GE(coarse.max.y, fine.max.y - 1e-3f) << "LOD" << lod << " ends inside LOD0 on Y";
+        EXPECT_GE(coarse.max.z, fine.max.z - 1e-3f) << "LOD" << lod << " ends inside LOD0 on Z";
+    }
 }

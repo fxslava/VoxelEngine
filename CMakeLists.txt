@@ -402,6 +402,10 @@ add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize
 # Device-free: the undo history against a real EditorScene. No GPU and no ImGui
 # -- see the header of test_editor_undo.cpp for where that boundary falls.
 add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)
+# Device-free: the viewport unprojection behind the sculpt brush. Its own entry
+# because the fixture is its own -- EditorUndo* would not match it, and a suite
+# no add_test() names runs nowhere.
+add_test(NAME EditorCameraRay COMMAND CudaAlgoTests --gtest_filter=EditorCameraRayTest*)
 # Device-free: the squarified layout behind the Geometry Cache profiler. The
 # picture is not testable; the claim it makes -- area IS the VRAM share -- is.
 add_test(NAME TreemapLayout COMMAND CudaAlgoTests --gtest_filter=TreemapLayout*)
@@ -444,6 +448,10 @@ add_test(NAME EngineConfig COMMAND CudaAlgoTests --gtest_filter=EngineConfig*)
 # reports anything. The producer is a shader and carries its own copy of the
 # constants; see the file header for what that does and does not pin.
 add_test(NAME PageIdFeedback COMMAND CudaAlgoTests --gtest_filter=PageIdFeedbackTest*)
+# Device-free: the debug views over that same buffer. Registered separately
+# because the fixture is a different one -- PageIdFeedbackTest* would not match
+# it, and a suite no add_test() names runs nowhere (§0.5.5).
+add_test(NAME PageIdVisualiser COMMAND CudaAlgoTests --gtest_filter=PageIdVisualiserTest*)
 # Device-free: which group of chunks a coarse 32^3 page covers, and where its
 # anchor is. The first landed piece of the uniform-page migration, and nothing
 # in the engine calls it yet -- these tests are what make it safe to point the

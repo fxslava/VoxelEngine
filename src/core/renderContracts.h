@@ -44,6 +44,27 @@ namespace renderer {
         /// the wrong cascade or that a whole region reports nothing at all.
         PageId,
 
+        /// The SAME buffer, coloured by the CASCADE alone: one flat, saturated
+        /// colour per LOD, no chunk hash mixed in.
+        ///
+        /// ══ WHY TWO MODES OVER ONE BUFFER ═══════════════════════════════════
+        ///
+        /// They answer different questions and each is nearly useless at the
+        /// other's. PageId hashes the chunk index into the hue, so it shows
+        /// where the chunk BOUNDARIES fall and whether the screen-to-chunk
+        /// mapping is aligned -- and it deliberately makes neighbouring chunks
+        /// unrelated colours, which is exactly what stops you seeing a cascade
+        /// band. This mode throws the identity away and keeps only the cascade,
+        /// so a LOD boundary is a hard edge between two named colours and
+        /// "the far field is being requested at LOD1" is a thing you can read
+        /// off the screen from across the room.
+        ///
+        /// That is the question the paging loop has never had a direct answer
+        /// to. Every other signal is a counter, and a counter cannot distinguish
+        /// "the feedback is asking for the right cascades" from "the feedback is
+        /// asking for the wrong ones consistently".
+        PageLod,
+
         Count
     };
 
@@ -58,7 +79,8 @@ namespace renderer {
         "Roughness",
         "Metallic",
         "Depth",
-        "Page IDs"
+        "Page IDs",
+        "Page LODs"
     };
     static_assert(std::size(kViewportRenderModeNames) == static_cast<size_t>(ViewportRenderMode::Count),
                   "kViewportRenderModeNames is out of step with ViewportRenderMode");
@@ -74,6 +96,15 @@ namespace renderer {
 
     inline constexpr bool isWireframeMode(ViewportRenderMode mode) {
         return mode == ViewportRenderMode::Wireframe;
+    }
+
+    /// True for the modes that read the PageID feedback buffer. Asked in three
+    /// places -- the pass's resource declaration, its execute body and its
+    /// enable predicate -- and they must agree, because declaring the buffer
+    /// without reading it wastes a barrier and reading it without declaring it
+    /// is an unbound descriptor.
+    inline constexpr bool isPageFeedbackMode(ViewportRenderMode mode) {
+        return mode == ViewportRenderMode::PageId || mode == ViewportRenderMode::PageLod;
     }
 
     // ══════════════════ THE VOXEL CACHE DEBUG VIEW ══════════════════

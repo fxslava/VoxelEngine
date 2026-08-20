@@ -4,27 +4,13 @@
  * @brief The 4x4x4 unit the codec batches in, at EVERY cascade, and the key that
  *        tells one cascade's sectors from another's.
  *
- * ══ WHY THE UNIT HAD TO STOP BEING THE CHUNK ═════════════════════════════════
+ * The codec's batch is 64 chunks: one launch of 64 blocks, one scan, one container,
+ * one readback. Per-chunk encoding spends 24 bytes of header and 20 of TOC on ~2.7
+ * KiB of payload and cannot outrun eviction, so the unit of storage is a SECTOR of
+ * 4x4x4 pages -- which makes `maxEncodesPerTick` of 1 mean 64 chunks a tick.
  *
- * §0.12.10 measured the L1 -> L2 banking path and it came back **7 decodes out of
- * 7,669 recoveries**. The premise was never refuted; it was never REACHED.
- * Eviction runs at thousands of chunks a second during a bake storm and banking
- * ran at ONE ENCODE PER TICK, because `VoxelEncoder` has one bitstream buffer and
- * one scratch set (design.md R4) -- so `DensityArenaConfig::maxEncodesPerTick` was
- * 1 and each encode carried exactly one chunk. Two orders of magnitude too slow,
- * and no amount of tuning closes that: the fix is to make one encode carry more.
- *
- * `packetSpace.h` opens by saying per-chunk encoding is "roughly the worst thing
- * you can do with" this codec -- 24 bytes of header and 20 of TOC for ~2.7 KiB of
- * payload, one launch of one block, one device-to-host copy. The batch the encoder
- * was built for is 64 chunks: one launch of 64 blocks, one scan, one container,
- * one readback. So the unit becomes a SECTOR of 4x4x4 pages, and `maxEncodesPerTick`
- * of 1 now means 64 chunks a tick rather than one.
- *
- * ══ WHY THIS IS NOT `PacketSpace`, WHICH IS ALSO 4x4x4 ═══════════════════════
- *
- * They are the same shape over different grids, and merging them would be a
- * coordinate bug waiting for a coarse cascade to arrive:
+ * NOT `PacketSpace`, which is also 4x4x4. They are the same shape over different
+ * grids, and merging them would be a coordinate bug waiting for a coarse cascade:
  *
  *   | | `PacketSpace` | `SectorSpace` (here) |
  *   |---|---|---|
@@ -33,36 +19,23 @@
  *   | exists for | disk and RAM tiers, prefetch by distance | the codec's batch |
  *   | cascades | LOD0 only | one instance per cascade |
  *
- * At LOD0 a page IS a chunk and the two grids coincide exactly -- and that is
- * asserted rather than assumed (`SectorSpaceTest` pins it against `PacketSpace`).
- * At LOD1 a page is a 2x2x2 GROUP of chunks and at LOD2 a 4x4x4 group
- * (coarsePageSpace.h), so a LOD2 sector covers 4x4x4 groups = 16x16x16 chunks of
- * world. Handing a group index to a space built over the chunk grid produces a
- * valid answer about the wrong cell of the world, which is the failure
- * `packetDecodePlan.h` calls the silent one.
+ * At LOD0 a page IS a chunk and the two grids coincide, which `SectorSpaceTest` pins
+ * against `PacketSpace`. At LOD1 a page is a 2x2x2 GROUP of chunks and at LOD2 a
+ * 4x4x4 group, so a LOD2 sector covers 16x16x16 chunks of world. Handing a group
+ * index to a space built over the chunk grid gives a valid answer about the wrong
+ * cell. Hence one `SectorSpace` per cascade, and `CascadeSectorSpace` is the one
+ * place that knows which grid is which.
  *
- * Hence: one `SectorSpace` per cascade, each built from THAT cascade's page grid,
- * and `CascadeSectorSpace` is the one place that knows which grid is which.
+ * `IBitstreamStore` is keyed by a single uint32, so the cascade is packed into the
+ * key's top bits -- see kSectorKeyTag below for the layout and its bounds.
  *
- * ══ THE KEY, AND THE BIT IT SPENDS ═══════════════════════════════════════════
+ * A SECTOR KEY AND A PAGE INDEX ARE BOTH uint32 AND ARE NOT INTERCHANGEABLE. They
+ * are distinct types below for that reason and not for tidiness.
  *
- * `IBitstreamStore` is keyed by a single uint32 and there are now three cascades'
- * worth of sectors to tell apart. Rather than widen the seam -- which would touch
- * every store, including the two that are the save format -- the cascade is packed
- * into the top two bits of the key. That costs a hard bound of 2^30 sectors per
- * cascade, which is 68 billion LOD0 chunks; the shipping grid has 327,680. The
- * bound is checked rather than assumed, because a key that silently wraps files
- * one cascade's bytes under another cascade's index.
- *
- * ⚠️ A SECTOR KEY AND A PAGE INDEX ARE BOTH uint32 AND ARE NOT INTERCHANGEABLE.
- * They are distinct types below for that reason and not for tidiness.
- *
- * ══ DEVICE-FREE, ON PURPOSE ══════════════════════════════════════════════════
- *
- * Integer arithmetic and nothing else, same discipline as `packetSpace`,
- * `coarsePageSpace` and `packetContainer`. The failure this file can cause is
- * geometry standing in a cell nobody authored it in, minutes after the arithmetic
- * that caused it, and a test for that must not need a card.
+ * Device-free: integer arithmetic and nothing else, same discipline as
+ * `packetSpace`, `coarsePageSpace` and `packetContainer`. The failure this file can
+ * cause is geometry standing in a cell nobody authored it in, minutes after the
+ * arithmetic that caused it, and a test for that must not need a card.
  */
 
 #include "compute/svo/coarsePageSpace.h"
@@ -89,50 +62,34 @@ namespace compute::svo {
     /// No slot. Distinct from slot 0.
     static constexpr uint32_t kInvalidSectorSlot = 0xFFFFFFFFu;
 
-    // ── The key ───────────────────────────────────────────────────────────────
+    // --- The key ---
     //
-    // ══ ⚠️ THE TOP BIT IS A TAG, AND IT IS NOT SPARE PARANOIA ═════════════════
-    //
-    // Sector keys and MACRO INDICES share one flat uint32 key space, because they
-    // share one `BitstreamArena` pool: the chunk-keyed tier files a sculpted chunk
-    // under its macro index and the sector tier files a container under its sector
-    // key, into the same map.
-    //
-    // Without a tag those spaces OVERLAP AT THE BOTTOM. Sector 0 of LOD0 would be
-    // key 0, and so is macro index 0 -- so banking the world's first sector would
-    // overwrite the save-format bytes of the world's first chunk, and vice versa,
+    // THE TOP BIT IS A TAG. Sector keys and MACRO INDICES share one flat uint32 key
+    // space because they share one `BitstreamArena` pool: the chunk-keyed tier files
+    // a sculpted chunk under its macro index and the sector tier files a container
+    // under its sector key, into the same map. Untagged, those spaces overlap at the
+    // bottom -- sector 0 of LOD0 and macro index 0 are both key 0, so banking the
+    // world's first sector would overwrite the save-format bytes of its first chunk,
     // with every counter reading normal and `validate()` on both sides agreeing.
-    // Found by a test asserting the two were distinct; it is exactly the "same
-    // uint32, two meanings" failure this file's header warns about, reached from
-    // inside the file that warns about it.
     //
-    // So bit 31 marks a sector key. A macro index never has it set -- 2^31 chunks
-    // is 68 billion cubic metres of world and the page table itself is uint32 --
-    // and the two spaces are disjoint by construction rather than by luck.
+    // So bit 31 marks a sector key. A macro index never has it set, and the two
+    // spaces are disjoint by construction rather than by luck.
 
     /// Marks a key as naming a SECTOR rather than a chunk. See above.
     static constexpr uint32_t kSectorKeyTag = 1u << 31;
 
-    /// Bits the cascade occupies, immediately below the tag.
+    /// Bits the cascade occupies, immediately below the tag. Four rather than the
+    /// minimum three, because the next thing to move this is another cascade and
+    /// widening it changes every key in flight.
     ///
-    /// ══ FOUR, AS OF THE DEEP CASCADES ══════════════════════════════════════
-    ///
-    /// Two bits carried three cascades and the note here said a fourth would
-    /// need a third bit. Eleven need four, and four is what is spent -- one more
-    /// than the minimum -- because the next thing to move this is another
-    /// cascade and widening it again is a change to every key in flight.
-    ///
-    /// ⚠️ WHAT THIS DOES *NOT* CHANGE IS THE `.voxel` FILE. Its directory stores
-    /// `(lod, sectorIndex)` as separate fields (voxelLayerFile.h), never a
-    /// packed key, so a sidecar written before this change reads back
-    /// identically. What DOES change is the in-memory BitstreamArena key space,
+    /// This does NOT change the `.voxel` file, whose directory stores
+    /// `(lod, sectorIndex)` as separate fields (voxelLayerFile.h) rather than a
+    /// packed key. What it changes is the in-memory BitstreamArena key space,
     /// which lives for one session and is rebuilt from the file on the next.
     ///
-    /// The cost is 29 bits of sector index instead of 31, i.e. 536 million
-    /// sectors per cascade against 2.1 billion. A sector is 4x4x4 chunks, so
-    /// that is 34 billion chunks -- past what the 28-bit feedback packing and
-    /// the page table's own uint32 can address, which is the bound that
-    /// actually binds.
+    /// The cost is 27 bits of sector index instead of 31: 134 million sectors per
+    /// cascade, i.e. 8.6 billion chunks -- past what the 28-bit feedback packing
+    /// and the page table's own uint32 can address, which is the bound that binds.
     static constexpr uint32_t kSectorKeyLodBits = 4;
     static constexpr uint32_t kSectorKeyLodShift = 31u - kSectorKeyLodBits;
 
@@ -166,7 +123,7 @@ namespace compute::svo {
         return key & (kMaxSectorsPerCascade - 1u);
     }
 
-    // ── One cascade's sector grid ─────────────────────────────────────────────
+    // --- One cascade's sector grid ---
 
     struct SectorGrid {
         uint32_t x = 0, y = 0, z = 0;
@@ -211,7 +168,7 @@ namespace compute::svo {
         /**
          * @brief Which sector a page index belongs to.
          *
-         * ⚠️ @p pageIndex IS AN INDEX INTO THE CASCADE'S PAGE TABLE -- a macro
+         * @p pageIndex IS AN INDEX INTO THE CASCADE'S PAGE TABLE -- a macro
          * index at LOD0, a coarse group index at LOD1/LOD2. It is not a page
          * POOL index and it is not a chunk coordinate.
          */

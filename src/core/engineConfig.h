@@ -124,6 +124,11 @@ namespace core {
         /// (maxMcCells * 15 vertices). That figure was chosen when it was
         /// reserved PER LOD and was never revisited after the pool became
         /// shared; it is what a large sphere runs out of.
+        ///
+        /// ⚠️ AND IT IS NOT ALLOWED TO SIT ARBITRARILY FAR BELOW meshPoolMB --
+        /// see smoothPoolFloorFor() above, which clamp() enforces. A frame pool
+        /// far smaller than the cache behind it does not degrade gracefully; it
+        /// coarsens LOD0 out of the frame entirely.
         uint32_t smoothPoolMB = 256;
 
         // ======================================================================
@@ -383,6 +388,56 @@ namespace core {
     /// bound on a hand-edited file, not a claim about any card.
     inline constexpr uint32_t kVoxelPoolMinMB = 8;
     inline constexpr uint32_t kVoxelPoolMaxMB = 16384;
+
+    // ==========================================================================
+    // ⚠️ THE ONE COUPLING BETWEEN THE TWO KINDS OF POOL, AND WHY THERE HAD TO BE
+    // ONE
+    //
+    // The header above is at pains to say that the cache pools and the per-frame
+    // smooth pool are DIFFERENT KINDS OF NUMBER, and that is still true: one
+    // decides how much geometry is kept between frames, the other decides how
+    // much a single frame may contain. Nothing about raising the first implies
+    // raising the second.
+    //
+    // What it does imply is a CEILING ON THE RATIO, and that is what was missing.
+    // Because the two are independent and both hand-editable, an installation
+    // can end up asking for a 1024 MiB cache behind a 32 MiB frame -- which is
+    // not a compromise between two settings, it is one setting silently deciding
+    // the other:
+    //
+    //     Engine config loaded: cache 1024 MB mesh ... smooth pool 32 MB
+    //     Smooth geometry over budget: 2344182 vertices requested, 522377 granted
+    //     Per-LOD grant: 0 / 277877 / 244500
+    //
+    // ⚠️ READ THE LAST LINE. LOD0 WAS GRANTED NOTHING. VramBudgetManager is doing
+    // exactly what it is specified to do -- coarsen farthest-first until the
+    // frame fits -- but a frame that has to shed 78% of its vertices coarsens
+    // EVERY chunk off LOD0, including the ones under the camera. The engine bakes
+    // LOD0, fills the cache with it, and then draws none of it. On screen that is
+    // holes and scrambled LODs; in the counters it is a cache working perfectly.
+    //
+    // So the floor below is not a second opinion about how big the frame pool
+    // should be. It is the statement that a frame pool a quarter the size of the
+    // cache behind it cannot draw what that cache is holding, whatever the user
+    // typed. The divisor is calibrated rather than picked: at the shipped
+    // meshPoolMB of 384 it yields 96, which is BELOW the shipped smoothPoolMB of
+    // 256 and therefore changes nothing about a default installation -- and at
+    // the 1024 MiB cache above it yields exactly the 256 that was measured.
+    //
+    // Proportional, deliberately, so a genuinely small card is not dragged
+    // upward: a 64 MiB cache floors the frame pool at 16 MiB, which is what
+    // somebody running that configuration meant.
+    // ==========================================================================
+    inline constexpr uint32_t kSmoothPoolCacheDivisor = 4;
+
+    /// The smallest per-frame smooth pool that can draw what a @p meshPoolMB
+    /// cache holds. See above; this is a floor, never a target.
+    inline constexpr uint32_t smoothPoolFloorFor(uint32_t meshPoolMB) {
+        const uint32_t floorMB = meshPoolMB / kSmoothPoolCacheDivisor;
+        return (floorMB < kVoxelPoolMinMB) ? kVoxelPoolMinMB
+             : (floorMB > kVoxelPoolMaxMB) ? kVoxelPoolMaxMB
+             : floorMB;
+    }
 
     /// The bake reads 11 chunks per chunk it meshes, so an arena below that
     /// cannot serve even a one-chunk job and every bake is deferred forever --

@@ -15,6 +15,7 @@ namespace {
     struct Working {
         uint32_t macroIdx = 0;
         float    distance = 0.0f;
+        bool     visible  = false;
         uint32_t remaining[svo::SVO_MAX_LODS] = {};
 
         uint32_t liveBlocks() const {
@@ -77,6 +78,7 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         Working entry;
         entry.macroIdx = candidate.macroIdx;
         entry.distance = candidate.distance;
+        entry.visible  = candidate.visible;
 
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             entry.remaining[lod] = candidate.lodVertices[lod];
@@ -117,8 +119,13 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         plan.verticesFreed += vertices;
         live -= vertices;
 
-        if (demotion) ++plan.demotions;
-        else          ++plan.evictions;
+        if (demotion) {
+            ++plan.demotions;
+        } else {
+            ++plan.evictions;
+            if (chunk.visible) ++plan.visibleEvictions;
+            else               ++plan.invisibleEvictions;
+        }
     };
 
     // ------------------------------------------------------------------------
@@ -163,35 +170,51 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
     }
 
     // ------------------------------------------------------------------------
-    // STAGE 2a -- surrender LOD0 blocks, furthest first.
+    // STAGE 2 -- THE VISIBILITY HIERARCHY.
     //
-    // The cheap half of eviction: the chunk keeps drawing, one LOD coarser.
-    // Thirty times the memory of a LOD2 block for a refinement that is, by
-    // construction, on the far side of everything the camera is looking at.
+    // Rule A: a chunk absent from this frame's PageID request buffer is
+    // INVISIBLE. Rule B: invisible chunks are surrendered before any visible one
+    // is touched. Rule C: within the invisible population the order is strictly
+    // by resolution -- every invisible LOD0 block goes before any invisible LOD1
+    // block, and so on out to the coarsest cascade.
+    //
+    // The LOD loop is the OUTER one, which is what makes Rule C a rule rather
+    // than a preference: iterating chunks outermost would take one chunk's whole
+    // chain before touching the next chunk's LOD0, which is furthest-first
+    // eviction wearing a hierarchy's clothes.
+    //
+    // Within one (visibility, cascade) bucket the order is still furthest-first,
+    // from the sort above. That is a tie-break and not a fourth rule: it decides
+    // only which of two equally-eligible blocks goes first.
+    //
+    // ⚠️ AND THE LOOP RUNS TO SVO_MAX_LODS, NOT TO 2. The stages this replaced
+    // surrendered LOD0 and LOD1 by name and then went straight to evicting whole
+    // chunks -- so on an eleven-deep chain every block from LOD2 outward was
+    // skipped by the cheap pass and could only be freed by the pass that makes
+    // holes. Same family of bug as a log line that sums three cascades.
     // ------------------------------------------------------------------------
-    for (Working& chunk : working) {
-        if (live <= rings.budgetVertices) break;
-        release(chunk, 0, /*demotion*/ false);
-    }
-
-    // ------------------------------------------------------------------------
-    // STAGE 2b -- ...then LOD1, still furthest first.
-    // ------------------------------------------------------------------------
-    for (Working& chunk : working) {
-        if (live <= rings.budgetVertices) break;
-        release(chunk, 1, /*demotion*/ false);
-    }
-
-    // ------------------------------------------------------------------------
-    // STAGE 2c -- whole chunks. A hole in the world, so it is last.
-    // ------------------------------------------------------------------------
-    for (Working& chunk : working) {
-        if (live <= rings.budgetVertices) break;
-
+    const auto sweep = [&](bool visible) {
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            release(chunk, lod, /*demotion*/ false);
+            for (Working& chunk : working) {
+                if (live <= rings.budgetVertices) return;
+                if (chunk.visible != visible) continue;
+                release(chunk, lod, /*demotion*/ false);
+            }
         }
-    }
+    };
+
+    sweep(/*visible*/ false);
+
+    // ------------------------------------------------------------------------
+    // STAGE 3 -- the visible set, in the same order.
+    //
+    // Reached only when surrendering every invisible block in the cache did not
+    // get under the ceiling, which means the budget is smaller than what the
+    // camera can see. There is no good answer at that point; taking the finest
+    // blocks first is the least-bad one, and `visibleEvictions` is what says it
+    // happened.
+    // ------------------------------------------------------------------------
+    sweep(/*visible*/ true);
 
     plan.verticesAfter = live;
 

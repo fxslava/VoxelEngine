@@ -1,14 +1,377 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-20, end of shift 27 (virtual geometry: discovery + fallback)
-**Branch:** `develop` · **Last commit:** `2edb6a5`
-**Build:** clean, zero `/W4` warnings · **Tests:** 47/47 ctest entries pass
-**Uncommitted:** shift 27 — §0.19. 33 files modified, 4 new.
+**Last updated:** 2026-08-21, end of shift 28 (the codec audit, the cascade census, visibility eviction)
+**Branch:** `develop` · **Baseline before this commit:** `eca6a6a`
+**Build:** clean, zero `/W4` warnings · **Tests:** 49/49 ctest entries pass
+**Uncommitted:** none — shifts 27 and 28 landed together; see §0.20 and §0.21.
 
 > ⚠️ **THE SHIFT NUMBERING IN THIS DOCUMENT IS OFF BY ONE AND IT ARRIVED THAT WAY.** §0.17's
 > header explains it. The section numbers are what every cross-reference uses, so each shift's
 > section follows the previous NUMBER rather than matching the name the developer gave the shift:
-> §0.18 was called shift 25, §0.19 was called shift 26.
+> §0.18 was called shift 25, §0.19 was called shift 26, §0.20 was called shift 27,
+> §0.21 was called shift 28.
+
+## §0.21 — THE CODEC IS EXONERATED, THE BAKE WAS ALWAYS ELEVEN DEEP, AND EVICTION LEARNS WHAT IS ON SCREEN
+
+Opened as a codec investigation on the Lead Architect's reading of the scrambled-LOD artefact.
+It ends with the codec cleared and two real defects found elsewhere — one of them the reason the
+codec looked guilty in the first place.
+
+### 1. The sector codec cannot mix cascades, structurally or in measurement
+
+⚠️ **NOTHING IN THE CODEC TAKES A CASCADE.** Audited end to end:
+
+| | inputs that could carry LOD |
+|---|---|
+| `VoxelEncoder::encodeVolumetric` | none — `(devicePtr, count, stream, occupancy)` |
+| `pack_bitstream_kernel_optimized` | none — every address is relative to `out_bitstream` |
+| `mega_cellular_decoder_kernel_256` | none — writes `out_densities + page_indices[blockIdx.x] * 32768` |
+| `VoxelDecoder::decodeBatchAsync` | none — `(bitstream, poolBase, count, pageIndices, stream)` |
+
+Every cascade decision is made by the **host before the codec is called**, in exactly three
+places: the pool base (`getVoxelPool(0)` vs `getCoarsePool(lod)`), the page-index list, and
+`makeSectorKey(lod, sectorIndex)`. All three are LOD-parameterised and range-checked, and
+`SectorBitstreamStore::putSector()` additionally refuses an occupancy naming slots outside that
+cascade's own `validSlotMask`.
+
+The one genuine cross-cascade hazard the design documents — a shared `SectorDecoder` staging
+buffer driven from two streams — is **not live**: `CoarsePager::makeResident()` has exactly one
+caller (`voxelBakePipeline.cpp:721`), `tick()` issues no decodes, and the other two decoders are
+separate objects.
+
+**And the bypass measured it.** Two `Big.scene` runs, identical but for `--raw-codec`:
+
+```
+                    codec on      bypassed
+sectors / pages     259 / 11,102  259 / 11,102     <- bit-identical
+per-cascade census  identical     identical
+payload             151.90 MiB    347.16 MiB
+coarser than asked  12,10,33,0    20,0,0,0
+HOLES               96,76,73,15   98,2,2,1
+```
+
+⚠️ **THE STRONGER FACT IS THAT THE DECODER IS BARELY IN THE PICTURE.** Both runs logged
+`L2 recovery: 0 decoded` and `Coarse L2: … decoded 0` — the drawn geometry is live CSG plus layer
+blends. A component that decodes nothing cannot corrupt what is drawn, whichever metric you pick
+for the artefact. `BothStorageModesDecodeToTheSameDensity` closes it on the read path too: **zero
+differing voxels of 32,768** through install-and-composite.
+
+What "scrambled LODs" actually is: `coarserUnits` from `VoxelMeshCache::drawResolution()` — the
+mesher's LOD fallback drawing a coarser ancestor while the fine mesh is still baking. Read it
+beside `allocFail` (198 → 3072 over one run) and the bake backlog, not beside the codec.
+
+### 2. ⚠️ THE BAKE ALWAYS WROTE ELEVEN CASCADES. TWO LOG LINES SUMMED THREE.
+
+`OfflineBakeStats::written[]` is `SVO_MAX_LODS` wide; `offlineVoxelizer.cpp` and
+`editorVoxelWorld.cpp` both printed and totalled slots 0, 1 and 2 only:
+
+```
+before:  11035 pages (LOD0 9427, LOD1 1416, LOD2 192)
+after:   11102 pages [L0:9427 L1:1416 L2:192 L3:46 L4:9 L5:4 L6:4 L7:1 L8:1 L9:1 L10:1]
+```
+
+The 67 pages in LOD3..LOD10 are the whole deep field, and their absence from the log is what made
+"the voxelizer cannot generate coarse LODs" look true. The counts are arithmetically right — each
+cascade halves per axis, and LOD7..LOD10 are one page each over the whole world. Both sites now go
+through `formatPerCascade()` + `totalWritten()`, which omit an empty cascade and cannot omit a
+populated one.
+
+⚠️ **THIS IS THE THIRD HARDCODED THREE TO OUTLIVE THE CASCADE CHAIN**, after `PageIdColour()`'s
+`lod >= 3` sky test (§0.20) and `meshBudget`'s stage 2a/2b below. When a number looks like a
+cascade count, check it against `SVO_MAX_LODS`.
+
+**The bake was already independent of the runtime caches** — private scratch, its own evaluator,
+encoder and stream, on a worker. `ABakeLeavesTheGlobalArenaUntouched` already pinned it; verified
+rather than rebuilt.
+
+**`VoxelStorageMode::{Compressed,Raw}` is now a per-request field** on `OfflineBakeRequest`,
+threaded through `VoxelizeTask` to `SectorEncoder`. The process-wide `--raw-codec` switch supplies
+only the default, so the mode travels on the request instead of being read from process state a
+tick after the decision was made — which is what lets the two modes be compared page for page in
+a test rather than by a procedure.
+
+### 3. The scout stops giving up after the first hole
+
+⚠️ **THE MARCH EMITTED ITS FIRST PENDING PAGE AND RETURNED.** The argument was sound — what is
+behind a missing page cannot be judged until it arrives — and it meant a column *n* pages deep
+took *n* frames to be requested. That is what a camera turning towards cold geometry sees as
+holes filling in one layer at a time.
+
+It now emits and marches on, bounded by `SvoScoutConfig::maxHolesPerRay` (4). The cost is requests
+that turn out to be occluded once the nearer page lands; the dedup table bounds the tick's work
+either way.
+
+⚠️ **`SVO_PAGE_FALLBACK` IS STILL SKIPPED, DELIBERATELY.** It means the 2.5D heightmap owns that
+column — there is no 3D page behind it to serve — so emitting it would be a request nothing can
+satisfy, which the same ray re-finds every frame forever. Making fallback cells requestable is a
+topology-stamping change, not a march change.
+
+**Not delivered: the Spike debug view.** The scout's per-tile outcome lives in CUDA memory and the
+debug view reads D3D12 graph buffers; there is no bridge. It needs either CUDA/D3D12 interop for a
+new buffer or a host readback into a persistent upload buffer imported with
+`importResource()`. Approximating it from data the debug view already has was rejected on §0.20's
+own grounds: a debug view that is wrong does not look wrong, it looks like a finding.
+
+### 4. Eviction follows visibility
+
+Three rules, specified by the Lead Architect and implemented in `planMeshBudget()` where they can
+be exercised without a device:
+
+* **Rule A** — a chunk absent from the frame's PageID request buffer is INVISIBLE.
+* **Rule B** — invisible chunks are surrendered before any visible one is touched.
+* **Rule C** — within the invisible population, strictly finest-cascade-first: every invisible
+  LOD0 block before any invisible LOD1 block, out to the coarsest.
+
+⚠️ **THE LOD LOOP IS THE OUTER ONE, AND THAT IS WHAT MAKES RULE C A RULE.** Iterating chunks
+outermost would take one chunk's whole chain before touching the next chunk's LOD0 — furthest-first
+eviction wearing a hierarchy's clothes. Within one (visibility, cascade) bucket the order is still
+furthest-first, which is a tie-break and not a fourth rule.
+
+⚠️ **AND THE SWEEP RUNS TO `SVO_MAX_LODS`.** The stages it replaces surrendered LOD0 and LOD1 **by
+name** and then evicted whole chunks, so on an eleven-deep chain every block from LOD2 outward
+could be freed only by the pass that makes holes.
+
+Feeding Rule A needed care: **a coarse PageID entry carries a GROUP index, not a macro index.**
+`VoxelRenderManager::submitPageVisibility()` resolves it to the group's ANCHOR chunk — the record a
+coarse pixel actually keeps alive — because passing it through raw marks unrelated chunks visible,
+which is the failure `svoScout.h` records `notePageVisibility()` making once.
+
+⚠️ **`DensityArena` ALREADY IMPLEMENTS RULES A AND B, MORE STRICTLY THAN SPECIFIED.**
+`findEvictionVictim()` skips visible slots entirely rather than ranking them last. That was left
+alone: making it evict visible chunks as a last resort would reintroduce the bake-evict loop the
+working-set lock exists to stop, and Rule B as written is already satisfied.
+
+⚠️ **RULE C CANNOT BE EXPRESSED INSIDE A `DensityArena`.** `CoarsePager` holds
+`DensityArena m_arena[SVO_MAX_LODS]` — one arena per cascade — so every slot in a given arena is
+the same LOD, and the cascades do not share a budget to compete over. Cross-cascade ordering would
+need a coordinator that does not exist. Reported rather than written as a no-op loop that looks
+like compliance.
+
+`DensityArenaStats::refaults` is the measurement that was missing: chunks re-acquired within
+`kRefaultWindowTicks` (8) of eviction. The lock stops the tight loop but not the slow cycle — a
+lock expires, the chunk is evicted, the bake asks for it back — and no other counter distinguishes
+that from an arena working correctly. **Not yet on the editor heartbeat.**
+
+### 5. Comment budget, continued
+
+Applied to the sector codec group: `sectorSpace.h` 290→247, `sectorCodec.h` 313→277,
+`sectorBitstreamStore.h` 300→262. Banners became `// --- Name ---`, ⚠️ markers and archaeology
+went. It corrected a stale claim that the sector key leaves **29** index bits — the layout is a tag
+bit plus four cascade bits, so it leaves **27** (134 million sectors per cascade). Stale
+`[SVO_MAX_LODS] = { 0, 0, 0 }` initialisers, which read as if the chain were still three deep,
+became `{}`.
+
+### What the next shift should look at
+
+The artefact is a **scheduling** symptom, not a data one. `allocFail` climbed 198 → 1195 → 1996 →
+3072 across one run with `dirty 11604 chunks` at the first heartbeat; that is the mesh pool
+refusing allocations while the bake backlog grows. Start there and at `HOLES`, which the code's own
+standard says should be zero always and which was non-zero in both runs.
+
+Then: the Spike debug view's interop path, and `refaults` on the heartbeat so a bake storm can be
+watched rather than inferred.
+
+## §0.20 — REFUSALS BECOME nullptr, THE FEEDBACK BECOMES VISIBLE, AND `EditorApp` STOPS BEING A GOD OBJECT
+
+Three pieces, in the order they landed. The first two are the shift's engineering; the third is a
+maintenance pass the Lead Architect asked for on top of them and is the only part that changes no
+behaviour at all.
+
+### 1. An out-of-memory allocation is a `nullptr`, and every caller now checks
+
+⚠️ **A REFUSED ALLOCATION USED TO COME BACK AS A LIVE-LOOKING OBJECT WITH NO D3D12 RESOURCE
+INSIDE IT.** `renderTargetManager` discarded the `bool` from `createWithViews()` and pooled the
+entry anyway, so every `if (!buffer)` in the engine let it through and the failure surfaced a long
+way downstream: `->getSharedHandle()` yielded null, CUDA declined the import, and what got reported
+was "raising the smooth pool budget crashes on boot". `acquire()`, `acquireBuffer()`,
+`getPersistentTarget()` and `getPersistentBuffer()` now return `nullptr`, and their headers say so.
+A failed *rebuild* also forgets the name, so the next call at a smaller size mints a fresh target
+rather than re-failing forever against a poisoned pool entry.
+
+⚠️ **AND THE GUARD RUNS BEFORE D3D12MA IS ASKED, FOR BUFFERS ONLY.** `allocationFits()` refuses a
+request past the adapter's budget (less 256 MiB of headroom for the swap chain, the descriptor
+heaps and everything else outside D3D12MA's accounting) instead of attempting it. Two different
+reasons, and the asymmetry with render targets is the point:
+
+* an attempt that *succeeds* by spilling into system memory is worse than a refusal — these pools
+  are read by CUDA over PCIe, and a "successful" 8 GiB vertex pool on a 6 GiB card is a frame time
+  nobody can diagnose from a counter;
+* an attempt that fails hard can take the **device** with it, which no caller's `if (!buffer)` can
+  fall back from.
+
+Buffers are sized from a user setting and their callers have a smaller budget to fall back to.
+Render targets are sized by the **viewport** — there is no smaller one to ask for, and refusing the
+frame's G-buffer to avoid paging trades a slow frame for no frame. They are attempted, and their
+failure is handled.
+
+**`renderGraph::compile()` now returns `bool`.** False means a transient could not be allocated
+even after `flushRetired(waitForGpu)` gave back everything the pool was holding — i.e. VRAM is
+gone — and the honest answer is to **drop the frame**. Not to throw (nothing above catches, so it
+is a terminate with a stack in the graph rather than at the allocation) and not to carry on (every
+resource a pass reads would be a null dereference one call deeper). ⚠️ **`execute()` must not be
+called on a false return and `clear()` still must be**, or the next frame declares its passes on
+top of this one's. Both call sites — `dx12Renderer` and `EditorRenderer` — do exactly that; the
+viewport keeps showing the previous frame's texture, which is the correct thing for it to show.
+
+`ParticleSystemManager::create()` returns an entity with **neither** component when its buffers are
+refused, which every consumer already reads as "not a particle system" because that is the state
+between `create()` and the `emplace()`s.
+
+### 2. `smoothPoolMB` gains a floor proportional to `meshPoolMB`
+
+⚠️ **A 1024 MiB CACHE BEHIND A 32 MiB FRAME POOL IS NOT A COMPROMISE BETWEEN TWO SETTINGS — IT IS
+ONE SETTING SILENTLY DECIDING THE OTHER.** Measured:
+
+```
+Engine config loaded: cache 1024 MB mesh ... smooth pool 32 MB
+Smooth geometry over budget: 2344182 vertices requested, 522377 granted
+Per-LOD grant: 0 / 277877 / 244500
+```
+
+**LOD0 was granted nothing.** `VramBudgetManager` is doing exactly what it is specified to do —
+coarsen farthest-first until the frame fits — but a frame that has to shed 78% of its vertices
+coarsens *every* chunk off LOD0, including the ones under the camera. The engine bakes LOD0, fills
+the cache with it, and draws none of it: holes and scrambled LODs on screen, a cache working
+perfectly in the counters.
+
+`smoothPoolFloorFor(meshPoolMB)` = `meshPoolMB / 4`, clamped to the pool range, applied by
+`EngineConfig::clamp()` **and** restated in `VoxelRenderManager::setVoxelMemoryBudget()` — a floor
+enforced only on the load path would hold for the editor and not for `core::Engine` or any test,
+which construct a budget directly. Calibrated rather than picked: at the shipped `meshPoolMB` of
+384 it yields 96, below the shipped `smoothPoolMB` of 256, so a default installation is unchanged;
+at the 1024 MiB cache above it yields exactly the 256 that was measured. Proportional so a
+genuinely small card is not dragged upward — a 64 MiB cache floors the frame pool at 16 MiB, which
+is what somebody running that configuration meant.
+
+### 3. The PageID cascade view — the first direct evidence about what the pager asks for
+
+`ViewportRenderMode::PageLod` paints each 8×8 feedback tile with one flat colour per cascade, no
+chunk hash mixed in. It sits beside the existing `PageId` view and they answer different questions:
+`PageId` hashes the chunk index into the hue, which shows where chunk **boundaries** fall and
+deliberately makes neighbours unrelated colours — exactly what stops you seeing a cascade band.
+This throws the identity away and keeps only the cascade, so a LOD boundary is a hard edge between
+two named colours.
+
+That is the question the paging loop has never had a direct answer to: every other signal is a
+counter, and a counter cannot distinguish "the feedback is asking for the right cascades" from "the
+feedback is asking for the wrong ones consistently".
+
+⚠️ **A DEBUG VIEW THAT IS WRONG DOES NOT LOOK WRONG — IT LOOKS LIKE A FINDING.** Two failure modes,
+both invisible on screen, both now pinned by `PageIdVisualiserTest` (`test_page_id_visualizer.cpp`):
+
+1. **It classified a real request as "nothing".** `PageIdColour()` shipped with
+   `if (lod >= 3u) return black`, a correct test of the no-page sentinel while the cascade chain
+   was three deep and, the moment it was eleven deep, a statement that every request from LOD3
+   outward was sky. The whole deep field rendered as "nothing was requested here" — precisely the
+   conclusion somebody staring at it would be trying to reach. `pageIdFeedback.h` records the
+   identical mistake being made and fixed in `pageIdIsValid()`; this is the third copy of that
+   bound and the first one nothing could see going wrong.
+2. **The legend disagreed with the picture.** The key is drawn by C++ and the picture is painted by
+   HLSL, which cannot include the C++ header, so there are necessarily two copies of the palette.
+   The test **parses the deployed `debug_view.hlsl`** and fails if `kCascadeColour` drifts from
+   `core::kPageIdCascadeColour`. A drifted copy lets somebody read "the far field is at LOD4" off a
+   band that is really LOD5, confidently, and go looking in the wrong cascade.
+
+`SVO_MAX_LODS <= core::kPageIdPaletteCascades` is a `static_assert` in `svoManager.h`, so deepening
+the chain again fails the build rather than painting the new cascades a fallback grey.
+
+**`--view-mode <name>`** starts the editor in a viewport mode, matched against the combo's own
+labels case-insensitively with spaces and separators stripped (`pagelods`, `pageids`, `albedo`,
+`depth`). Added because these two views exist to be **looked at**, which meant nothing automated
+could prove the pass still got added to the graph. A name that matches nothing logs a warning and
+starts Lit.
+
+⚠️ **THE `PageID:` HEARTBEAT SWINGS WILDLY BETWEEN RUNS OF THE SAME STATIC SCENE.** Measured 0, 1,
+10, 21, 29, 62 and 82 unique requests on `Untitled.scene` with an identical command line. One
+heartbeat is a single frame's snapshot of an 8×8-downsampled, Halton-jittered read that is also a
+few frames stale, sampled once per 120 frames. **A low or zero sample is not evidence of a
+regression**, and the L0/L1/L2 split moves just as much. This cost three runs chasing a "the debug
+view suppresses the feedback it displays" bug that did not exist.
+
+Also in this piece: `sectorSpace.cpp`'s key-width comment said "two bits" and "thirty" until the
+cascade chain went from three deep to eleven. The numbers moved; the argument — refuse rather than
+wrap, because a wrapped index files one sector's bytes under another's key at the same cascade and
+what comes back out is valid geometry in the wrong cell — did not.
+
+### 4. `EditorApp` stops being a god object
+
+No behaviour change. Four things, all verified by re-running the fixtures below and diffing the log
+lines.
+
+**The voxelize state machine left `run()`.** `VoxelBakeService` (`src/editor/voxelBakeService.{h,cpp}`)
+owns the whole sequence: the command-line arming latch, the estimate, the confirmation, minting the
+baked uuid, and the completion callback that creates the baked entity and records the source
+subtree's destruction as one undoable composite. `run()` calls `voxelBake.update(frameCount)` in one
+line, just ahead of `voxelWorld.update()`, which is what carries a running migration forward.
+`firstProceduralLayer()` moved with it. ⚠️ **The two-uuid discipline moved intact** and is the
+reason this is a class rather than a free function — the engine's `VoxelLayer` is keyed by the
+**baked** uuid and so is the entity the callback creates, which is what makes Ctrl+Z able to
+unregister the layer through `syncVoxelLayers()`. Verified end to end on both fixtures: source
+`7bf5bcbc570dbae7` → baked `ec74c1871b439a99` on `Untitled.scene`, `aa3069922055c826` →
+`754cbdfafa77e488` on `Big.scene`, with no "has no entity in the scene any more" line on either.
+
+**The unprojection left `processSculptInput()`.** `EditorCamera::screenPointToRay(ndcX, ndcY,
+origin, direction)` is the whole of it; `EditorApp` no longer does linear algebra. `direction` is
+returned **unnormalised** — `TerrainCanvas::raycast()` normalises, and stating it in the signature's
+docs is what stops a future caller marching the entire depth range in one step. New suite
+`EditorCameraRay` (5 tests, device-free) pins the centre ray against the view matrix's forward axis,
+the origin on the **near** plane and in front of the eye (unprojecting `z = -1` instead puts it a
+whole near plane behind the camera and flips the ray, which still marches and still hits things),
+and the four NDC corners against the correct sides of the frustum. ⚠️ **The near/far span is
+asserted to half a per cent, not to an epsilon**: reconstructing the far point means unprojecting
+`z = 1`, where a 0.1 / 5000 float depth buffer has almost no resolution left — the measured error is
+7.3 m in 5000, and that is the projection's precision rather than the function's.
+`src/editor/editorCamera.cpp` joins `TEST_EDITOR_SOURCES` (DirectXMath and nothing else — no ImGui,
+no engine header).
+
+**The debug overlay left the viewport panel.** `editor::debug::drawCascadeLegend()` lives in
+`src/editor/panels/debugOverlays.{h,cpp}`. The GPU half was already isolated — `DebugViewPass` is
+only added to the graph by `HybridPipeline` — so the shipping render path carries no diagnostic
+work either way; what this buys is that retiring a debug view takes its overlay with it rather than
+leaving a dead branch in the editing surface.
+
+**`updateCamera()` carries a `// TODO: Refactor into an expanded InputManager`.** Deliberately not
+fixed this shift. The bindings read ImGui directly because the engine's input layer tracks one mouse
+button and no wheel and cannot express these gestures at all.
+
+**Comment cleanup.** The narrative comments, banners and justification essays are gone from the
+three worst files; the docstrings that state a contract or a load-bearing ordering stayed.
+
+| file | lines | comment lines |
+|---|---|---|
+| `editorApp.cpp` | 935 → 613 | 383 → 160 |
+| `voxelRenderManager.cpp` | 2179 → 1964 | 831 → 615 |
+| `voxelRenderManager.h` | 877 → 764 | 498 → 385 |
+
+### Files
+
+30 modified, 6 new. New: `src/editor/voxelBakeService.{h,cpp}`,
+`src/editor/panels/debugOverlays.{h,cpp}`, `tests/suites/test_page_id_visualizer.cpp`,
+`tests/suites/test_editor_camera_ray.cpp`.
+
+### Verification
+
+* Release build clean, zero `/W4` warnings.
+* **49/49 ctest entries pass**, up from 47 — `PageIdVisualiser` and `EditorCameraRay` are new.
+  ⚠️ Both are registered as their own `add_test()` entries: their fixtures are their own, no
+  existing filter would have matched them, and a suite no `add_test()` names runs nowhere.
+* Headless editor runs on **both** fixtures (`Untitled.scene` and `Big.scene`), 400 frames,
+  `--voxelize-layer --voxelize-after 150`, plus `--view-mode pagelods` on the first. No errors, no
+  warnings, the bake completing through the extracted service on both.
+
+### What this shift did NOT do
+
+1. **Nobody has looked at the `Page LODs` view.** It is wired end to end and its palette and
+   classification are pinned by tests, but whether the colours *read* on a real frame is a question
+   only a human in front of the editor can answer.
+2. **The OOM guards have not been exercised by an actual out-of-memory condition.** They were built
+   from a reproduced report and are covered by `EngineConfig`'s clamp tests; the `flushRetired` →
+   retry → drop-the-frame path in `renderGraph::compile()` has never fired in anger.
+3. **`InputManager` is untouched** — see the TODO above.
+4. Everything §0.19 left open is still open: the 52 mesh-pool holes on `Big_Vox.scene` and
+   `enforceBudget()` still being called only from tests (item 2 there), rule 3 requesting ancestors
+   but never descendants (item 5), and `lod0MaxDistance`/`lod1MaxDistance` still consumed by
+   nothing.
 
 ## §0.19 — THE WORLD BECOMES DISCOVERABLE, AND THE FALLBACK MOVES INTO THE MESHER
 

@@ -122,4 +122,62 @@ namespace core {
     static_assert(pageIdLod(kPageIdNone) == kPageIdMaxCascades,
                   "the sentinel occupies the nibble immediately past the last real cascade");
 
+    // ==========================================================================
+    // THE DEBUG PALETTE -- ONE COLOUR PER CASCADE
+    // ==========================================================================
+    //
+    // The viewport's "Page LODs" mode paints each 8x8 feedback tile with the
+    // colour of the cascade that tile asked for. That is the only DIRECT
+    // evidence anywhere about what the paging feedback is requesting: every
+    // other signal is a counter, and a counter cannot tell "the loop is asking
+    // for the right cascades" apart from "the loop is asking for the wrong ones
+    // consistently".
+    //
+    // ⚠️ IT LIVES HERE FOR THE SAME REASON THE PACKING DOES. Three separate
+    // places paint or explain these colours -- the pixel shader, the viewport's
+    // legend, and whatever reads a screenshot afterwards -- and HLSL cannot
+    // include a C++ header. So this is the ONE definition on the C++ side, the
+    // shader carries the matching literals, and PageIdVisualiserTest parses the
+    // .hlsl and fails if the two ever drift. A legend that disagrees with the
+    // picture is strictly worse than no legend: it lets somebody read "the far
+    // field is at LOD4" off a band that is really LOD5, and be confident.
+    //
+    // ── HOW THE COLOURS WERE CHOSEN, WHICH IS NOT "THEY LOOK NICE" ──────────
+    //
+    // The first three are the primaries in cascade order, because the near field
+    // spends its time in LOD0..2 and those three have to be unmistakable at a
+    // glance and in a screenshot on someone else's monitor.
+    //
+    // Past that, each entry is placed to differ from its NEIGHBOURS on two axes
+    // at once -- hue and lightness -- rather than on one. A smooth ramp would be
+    // prettier and would put LOD7 and LOD8 adjacent in both, which is precisely
+    // where a cascade boundary in the wrong place would hide.
+    //
+    // Nothing here approaches black, which is reserved: black means "no page" --
+    // sky, or geometry outside the voxel grid -- and is the one reading that
+    // must never be ambiguous.
+
+    /// Cascades the palette names. Pinned to SVO_MAX_LODS by a static_assert in
+    /// compute/svo/svoManager.h, which is where the two can see each other --
+    /// this file is engine_core and must not reach into the SVO.
+    inline constexpr uint32_t kPageIdPaletteCascades = 11u;
+
+    /// RGB in [0,1]. Indexed by cascade; see above.
+    inline constexpr float kPageIdCascadeColour[kPageIdPaletteCascades][3] = {
+        { 1.00f, 0.10f, 0.10f },   // LOD0  red
+        { 0.10f, 1.00f, 0.10f },   // LOD1  green
+        { 0.20f, 0.35f, 1.00f },   // LOD2  blue
+        { 1.00f, 1.00f, 0.10f },   // LOD3  yellow
+        { 1.00f, 0.10f, 1.00f },   // LOD4  magenta
+        { 0.10f, 1.00f, 1.00f },   // LOD5  cyan
+        { 1.00f, 0.55f, 0.05f },   // LOD6  orange
+        { 0.55f, 0.20f, 0.90f },   // LOD7  violet
+        { 0.60f, 1.00f, 0.30f },   // LOD8  lime
+        { 1.00f, 0.60f, 0.70f },   // LOD9  pink
+        { 1.00f, 1.00f, 1.00f },   // LOD10 white
+    };
+
+    static_assert(kPageIdPaletteCascades < kPageIdMaxCascades,
+                  "the palette must not name the nibble the no-page sentinel occupies");
+
 } // namespace core

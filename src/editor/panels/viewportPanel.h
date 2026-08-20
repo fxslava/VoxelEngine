@@ -165,6 +165,7 @@ namespace editor {
         // front of the render graph -- the panel itself knows nothing about
         // passes or pipelines.
         renderer::ViewportRenderMode renderMode() const { return viewMode; }
+
         void setRenderMode(renderer::ViewportRenderMode mode) { viewMode = mode; }
 
     private:

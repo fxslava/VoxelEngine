@@ -866,7 +866,7 @@ namespace compute::svo {
         /// running total would flatten into whatever the session's average was
         /// and stop responding to the camera. Sized by SVO_MAX_LODS, filled from
         /// core::pageIdLod().
-        uint32_t m_visibleByLod[SVO_MAX_LODS] = { 0, 0, 0 };
+        uint32_t m_visibleByLod[SVO_MAX_LODS] = {};
     };
 
 } // namespace compute::svo

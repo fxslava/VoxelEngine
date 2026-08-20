@@ -48,6 +48,7 @@ namespace compute::svo {
             uint32_t cascadeCount;
             uint32_t maxSteps;
             uint32_t solidThreshold;
+            uint32_t maxHolesPerRay;
         };
 
         // Arrays rather than pointers: KernelID's constructor takes
@@ -304,7 +305,7 @@ namespace compute::svo {
         }
 
         static_assert(sizeof(ScoutCascadeGpu) == 48, "device ScoutCascade in svo_scout.cu must agree");
-        static_assert(sizeof(ScoutParamsGpu) == 104, "device ScoutParams in svo_scout.cu must agree");
+        static_assert(sizeof(ScoutParamsGpu) == 108, "device ScoutParams in svo_scout.cu must agree");
 
         if (live == 0) return;   // nothing brought up; nothing to scout
 
@@ -377,6 +378,7 @@ namespace compute::svo {
         p.cascadeCount   = live;
         p.maxSteps       = std::max(1u, m_config.maxSteps);
         p.solidThreshold = m_config.solidThreshold;
+        p.maxHolesPerRay = std::max(1u, m_config.maxHolesPerRay);
 
         // Clear, march, copy, record -- all on one stream, so the copy cannot
         // read a list the march has not finished writing and the event cannot

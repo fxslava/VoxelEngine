@@ -3,9 +3,10 @@
 //
 // One full-screen triangle that reads a single G-buffer channel and writes it
 // to SceneColor, in place of the lighting resolve. The viewport's Albedo,
-// Normals, Roughness, Metallic and Depth view modes all come out of here; Lit
-// and Wireframe never reach this shader at all, because the C++ side does not
-// add the pass for them.
+// Normals, Roughness, Metallic and Depth view modes all come out of here, as do
+// the two PageID views, which read a compute buffer rather than a G-buffer
+// channel; Lit and Wireframe never reach this shader at all, because the C++
+// side does not add the pass for them.
 //
 // Deliberately does NOT include common.hlsli, for the same reason grid.hlsl
 // does not: DebugViewData occupies register b3, the slot that header gives to
@@ -64,10 +65,30 @@ RWStructuredBuffer<uint> RWUintBuffers[] : register(u0, space3);
 #define MODE_METALLIC  5
 #define MODE_DEPTH     6
 #define MODE_PAGEID    7
+#define MODE_PAGELOD   8
 
 // Mirrors core::kPageIdChunkBits. See src/core/pageIdFeedback.h.
 #define PAGEID_CHUNK_BITS 28u
 #define PAGEID_CHUNK_MASK ((1u << PAGEID_CHUNK_BITS) - 1u)
+
+// ⚠️ MIRRORS core::kPageIdMaxCascades, AND THE VALUE IT REPLACED WAS 3.
+//
+// The cascade nibble has always been four bits wide and, while the chain was
+// three deep, every value above 2 was a sentinel -- so `lod >= 3` was a correct
+// test of "no page" that happened to be spelled as a cascade count. The chain is
+// now eleven deep (SVO_MAX_LODS), and that spelling silently reclassified every
+// request from LOD3 outward as sky.
+//
+// The consequence was specific and bad: this view is the ONLY direct evidence
+// about what the paging feedback is asking for, and it was reporting the entire
+// deep field as "nothing was requested here" -- the exact failure somebody
+// looking at it would be trying to diagnose. pageIdFeedback.h records the same
+// mistake being made and fixed in pageIdIsValid(); this is the second copy of
+// the bound, in the file that could not include the first.
+//
+// The bound belongs to the PACKING, not to the cascade chain: the packing's one
+// invalid value is the nibble the 0xFFFFFFFF sentinel occupies.
+#define PAGEID_MAX_CASCADES 15u
 
 struct VSOutput
 {
@@ -158,7 +179,7 @@ float3 PageIdColour(uint packed)
     const uint lod   = packed >> PAGEID_CHUNK_BITS;
     const uint chunk = packed & PAGEID_CHUNK_MASK;
 
-    if (lod >= 3u) return float3(0.0f, 0.0f, 0.0f);   // no page
+    if (lod >= PAGEID_MAX_CASCADES) return float3(0.0f, 0.0f, 0.0f);   // no page
 
     // Wang hash, the same one the dedup pass uses, for the same reason: the low
     // bits of a macro index are its X coordinate, so anything less would give a
@@ -174,10 +195,74 @@ float3 PageIdColour(uint packed)
                               ((h >> 8) & 255u) / 255.0f,
                               ((h >> 16) & 255u) / 255.0f);
 
-    // LOD0 full, LOD1 two thirds, LOD2 a third -- and never below 0.35, so the
-    // coarsest cascade is still clearly not the black that means "nothing".
-    const float value = max(0.35f, 1.0f - 0.33f * (float) lod);
+    // Brightness falls with the cascade and floors at 0.35, so the coarsest
+    // cascade is still clearly not the black that means "nothing".
+    //
+    // ⚠️ THE RAMP IS OVER ELEVEN CASCADES NOW, NOT THREE. At the old 0.33 a
+    // step, everything from LOD2 outward sat on the 0.35 floor -- eight
+    // cascades rendered at one brightness, i.e. the deep field was
+    // indistinguishable from itself. Spreading the same range over the real
+    // chain keeps consecutive cascades apart. It is still a coarse signal; read
+    // MODE_PAGELOD when the cascade is the actual question.
+    const float value = max(0.35f, 1.0f - (0.65f / 10.0f) * (float) lod);
     return normalize(hue + 0.15f) * value;
+}
+
+// ============================================================================
+// THE CASCADE VIEW
+//
+// ⚠️ kCascadeColour BELOW MIRRORS core::kPageIdCascadeColour IN
+// src/core/pageIdFeedback.h, WHICH IS THE DEFINITION. That header explains why
+// the colours are what they are; this is the copy HLSL needs because it cannot
+// include it. PageIdVisualiserTest parses this file and fails if the two drift,
+// which is the same arrangement the packing constants above are held to.
+//
+// One saturated, named colour per cascade, and nothing else in the pixel. This
+// is the mode that answers "is the screen-space feedback asking for the LODs I
+// think it is", which is a question about a BAND -- a contiguous region of
+// screen -- and therefore a question the chunk-hashed view above actively
+// obstructs, because it is designed to make neighbouring chunks look unrelated.
+//
+// THE PALETTE IS CHOSEN FOR DISCRIMINATION, NOT FOR PRETTINESS. The first three
+// are the primaries, in cascade order, because those are the three the near
+// field spends its time in and they must be unmistakable at a glance and in a
+// screenshot someone else is looking at. After that the entries are picked to
+// stay far apart in hue AND to alternate light and dark, so that adjacent
+// cascades differ on two axes rather than one -- a ramp would put LOD7 and LOD8
+// next to each other in both hue and value, which is precisely where a
+// misaligned band would hide.
+//
+// Black stays reserved for "no page" and nothing in the palette approaches it.
+// ============================================================================
+static const float3 kCascadeColour[11] =
+{
+    float3(1.00f, 0.10f, 0.10f),   // LOD0  red
+    float3(0.10f, 1.00f, 0.10f),   // LOD1  green
+    float3(0.20f, 0.35f, 1.00f),   // LOD2  blue
+    float3(1.00f, 1.00f, 0.10f),   // LOD3  yellow
+    float3(1.00f, 0.10f, 1.00f),   // LOD4  magenta
+    float3(0.10f, 1.00f, 1.00f),   // LOD5  cyan
+    float3(1.00f, 0.55f, 0.05f),   // LOD6  orange
+    float3(0.55f, 0.20f, 0.90f),   // LOD7  violet
+    float3(0.60f, 1.00f, 0.30f),   // LOD8  lime
+    float3(1.00f, 0.60f, 0.70f),   // LOD9  pink
+    float3(1.00f, 1.00f, 1.00f)    // LOD10 white
+};
+
+float3 PageLodColour(uint packed)
+{
+    const uint lod = packed >> PAGEID_CHUNK_BITS;
+
+    // No page: sky, or geometry standing outside the voxel grid.
+    if (lod >= PAGEID_MAX_CASCADES) return float3(0.0f, 0.0f, 0.0f);
+
+    // A cascade the packing can carry but the palette does not name. Cannot
+    // happen while SVO_MAX_LODS is 11 -- and if the chain is deepened without
+    // this table growing, a flat grey that is obviously not one of the eleven
+    // is a far better answer than reading off the end of the array.
+    if (lod >= 11u) return float3(0.45f, 0.45f, 0.45f);
+
+    return kCascadeColour[lod];
 }
 
 float4 PSMain(VSOutput input) : SV_Target
@@ -234,6 +319,7 @@ float4 PSMain(VSOutput input) : SV_Target
     }
 
     case MODE_PAGEID:
+    case MODE_PAGELOD:
     {
         const uint tilesX = pageIdTiles & 0xFFFFu;
         const uint tilesY = pageIdTiles >> 16;
@@ -248,7 +334,14 @@ float4 PSMain(VSOutput input) : SV_Target
         const uint2 tile = (uint2) (input.uv * float2(tilesX, tilesY));
         const uint  at   = min(tile.y, tilesY - 1u) * tilesX + min(tile.x, tilesX - 1u);
 
-        return float4(PageIdColour(RWUintBuffers[pageIdBufferIdx][at]), 1.0f);
+        const uint packed = RWUintBuffers[pageIdBufferIdx][at];
+
+        // Both arms read the same tile of the same buffer; only the decode
+        // differs. Sharing the fetch is what keeps the two views comparable --
+        // toggling between them must not be able to show different data.
+        const float3 rgb = (mode == MODE_PAGELOD) ? PageLodColour(packed)
+                                                  : PageIdColour(packed);
+        return float4(rgb, 1.0f);
     }
 
     default:

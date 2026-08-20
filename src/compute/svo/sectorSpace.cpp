@@ -12,7 +12,7 @@ namespace compute::svo {
         }
     }
 
-    // ── SectorSpace ───────────────────────────────────────────────────────────
+    // --- SectorSpace ---
 
     bool SectorSpace::initialize(uint32_t pageGridX, uint32_t pageGridY, uint32_t pageGridZ) {
         *this = SectorSpace{};
@@ -23,7 +23,7 @@ namespace compute::svo {
         m_pageGrid[1] = pageGridY;
         m_pageGrid[2] = pageGridZ;
 
-        // ⚠️ CEIL, for exactly the reason CoarseGrid's comment gives: a grid axis
+        // CEIL, for exactly the reason CoarseGrid's comment gives: a grid axis
         // that is not a multiple of 4 still has to be covered, and flooring loses
         // the pages at the maximum corner entirely -- a strip of world that can be
         // written into L1 and can never be banked, because no sector addresses it.
@@ -40,11 +40,14 @@ namespace compute::svo {
                              * static_cast<size_t>(pageGridY)
                              * static_cast<size_t>(pageGridZ);
 
-        // The key spends two bits on the cascade, so a cascade that needs more
-        // sectors than the remaining thirty bits address cannot be stored. Refused
-        // here rather than wrapped: a wrapped key files one sector's bytes under
-        // another's index, and the decode that follows is valid geometry in the
-        // wrong cell.
+        // THE KEY SPENDS A TAG BIT AND FOUR CASCADE BITS, leaving 27 for the
+        // sector index -- kMaxSectorsPerCascade, which is what this compares against.
+        //
+        // Refused here rather than wrapped, and that is the whole point of the
+        // check: a wrapped index files one sector's bytes under another sector's
+        // key, at the SAME cascade, and what comes back out is valid geometry in
+        // the wrong cell of the world. Nothing downstream can detect that -- the
+        // container parses, the occupancy agrees, validate() passes.
         if (sectors == 0 || sectors > kMaxSectorsPerCascade) return false;
         if (pages == 0 || pages > 0xFFFFFFFFull) return false;
 
@@ -133,7 +136,7 @@ namespace compute::svo {
         return true;
     }
 
-    // ── CascadeSectorSpace ────────────────────────────────────────────────────
+    // --- CascadeSectorSpace ---
 
     bool CascadeSectorSpace::initialize(uint32_t gridX, uint32_t gridY, uint32_t gridZ) {
         *this = CascadeSectorSpace{};

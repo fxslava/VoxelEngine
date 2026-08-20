@@ -1,7 +1,11 @@
 #include "compute/svo/sectorCodec.h"
 
+#include "compute/streaming/packetContainer.h"
 #include "compute/streaming/voxelPacket.h"   // popcount64
 #include "core/logger.h"
+
+#include <atomic>
+#include <cstdlib>
 
 namespace compute::svo {
 
@@ -14,9 +18,37 @@ namespace compute::svo {
             sizeof(VoxelBitstreamHeader)
             + static_cast<size_t>(kPagesPerSector) * sizeof(VoxelChunkTOCEntry)
             + static_cast<size_t>(kPagesPerSector) * SVO_PAGE_VOXELS * sizeof(uint16_t);
+
+        /// A raw block is the page itself, and a container block is 2s + 2p + 4v
+        /// bytes long -- so the page is spelled as p alone.
+        constexpr uint16_t kRawPayloadCount = static_cast<uint16_t>(SVO_PAGE_VOXELS / 2);
+
+        static_assert(SVO_PAGE_VOXELS % 2 == 0,
+                      "a raw block is counted in uint16 words, as every block is");
+        static_assert(static_cast<size_t>(kRawPayloadCount) * 2u == SVO_PAGE_VOXELS,
+                      "a page must not be longer than one TOC entry's payload count can say");
+        static_assert(static_cast<size_t>(kPagesPerSector) * SVO_PAGE_VOXELS
+                          <= kSectorPayloadCapacity,
+                      "the bypass lands a full sector of raw pages in the pinned staging buffer");
+
+        std::atomic<bool>& bypassFlag() {
+            static std::atomic<bool> flag{ std::getenv("DX12_RAW_CODEC") != nullptr };
+            return flag;
+        }
     }
 
-    // ── SectorEncoder ───────────────────────────────────────────────────────
+    void setSectorCodecBypass(bool enabled) {
+        if (bypassFlag().exchange(enabled) == enabled) return;
+
+        LOG_WARN("[SectorCodec] Compression bypass {}. Sector containers written from now on "
+                 "carry RAW pages ({} B each against ~11 KiB encoded); containers already "
+                 "stored keep the format they were written in.",
+                 enabled ? "ON -- THIS IS A DIAGNOSTIC MODE" : "off", SVO_PAGE_VOXELS);
+    }
+
+    bool sectorCodecBypassed() { return bypassFlag().load(std::memory_order_relaxed); }
+
+    // --- SectorEncoder ---
 
     bool SectorEncoder::initialize(CudaManager* cuda) {
         if (!cuda || !cuda->isAvailable()) return false;
@@ -95,7 +127,7 @@ namespace compute::svo {
             return false;
         }
 
-        // ── The gather ───────────────────────────────────────────────────────
+        // --- The gather ---
         //
         // One D2D copy per page into the contiguous run the encoder consumes, on
         // the caller's stream so it is ordered ahead of the encode without a fence.
@@ -104,6 +136,30 @@ namespace compute::svo {
                 request.poolBase + static_cast<size_t>(request.pageIndices[i]) * SVO_PAGE_VOXELS;
             const CUdeviceptr dst = m_dGather + static_cast<size_t>(i) * SVO_PAGE_VOXELS;
             CUDA_CHECK(cuMemcpyDtoDAsync(dst, src, SVO_PAGE_VOXELS, stream));
+        }
+
+        // VOXELIZED DENSITY ONLY, AND NOT THE SAVE FORMAT. A Durable batch is
+        // split back into per-chunk containers by DensityPager::storeEncoded()
+        // and handed to the waterfall, whose decode plan validates the stream tag
+        // against VOXEL_FORMAT_CA -- so a raw stroke would be stored and then
+        // refused on the way back in. It is also the wrong thing to want: the
+        // durable tier is somebody's save file, the bypass triples it, and the
+        // artefact under investigation is on the voxelize path.
+        m_raw = (request.storage == VoxelStorageMode::Raw || sectorCodecBypassed())
+             && request.cls == BitstreamClass::Voxelized;
+
+        if (m_raw) {
+            // One copy of the gathered run. The container is assembled on the
+            // host in poll(), which is where the bytes have landed.
+            CUDA_CHECK(cuMemcpyDtoHAsync(m_pinnedPayload, m_dGather,
+                                         static_cast<size_t>(count) * SVO_PAGE_VOXELS, stream));
+            CUDA_CHECK(cuEventRecord(m_event, stream));
+
+            m_stage   = Stage::ReadingRaw;
+            m_request = request;
+            m_stream  = stream;
+            m_payloadBytes = 0;
+            return true;
         }
 
         if (!m_encoder.encodeVolumetric(m_dGather, count, stream, request.occupancy)) {
@@ -142,6 +198,16 @@ namespace compute::svo {
         }
 
         const uint32_t count = static_cast<uint32_t>(m_request.pageIndices.size());
+
+        if (m_stage == Stage::ReadingRaw) {
+            if (!buildRawContainer()) {
+                ++m_failures;
+                return Poll::Failed;
+            }
+            ++m_encodes;
+            m_chunksEncoded += count;
+            return Poll::Completed;
+        }
 
         if (m_stage == Stage::ReadingHeader) {
             // Overflow means the encode was LOSSY, and for voxelized density a
@@ -194,14 +260,60 @@ namespace compute::svo {
         return result;
     }
 
+    // --- The bypass's encode, which is a relabelling ---
+    //
+    // Batch entry i is the i-th SET BIT of the occupancy -- the codec's own
+    // pairing rule (voxelCodec.h), and the same one the gather above was ordered
+    // by. Spelled out here rather than taken from a slot list so the raw path
+    // fails the way the encoded one does when a caller's order and mask
+    // disagree, instead of papering over it.
+    bool SectorEncoder::buildRawContainer() {
+        const uint32_t count = static_cast<uint32_t>(m_request.pageIndices.size());
+
+        std::vector<compute::streaming::ContainerChunkView> views;
+        views.reserve(count);
+
+        uint32_t index = 0;
+        for (uint32_t slot = 0; slot < kPagesPerSector && index < count; ++slot) {
+            if ((m_request.occupancy & (1ull << slot)) == 0) continue;
+
+            compute::streaming::ContainerChunkView view;
+            view.slot         = slot;
+            view.seedCount    = 0;
+            view.payloadCount = kRawPayloadCount;
+            view.volumeCount  = 0;
+            view.volumeOffset = 0;
+            view.bytes        = SVO_PAGE_VOXELS;
+            view.data         = m_pinnedPayload + static_cast<size_t>(index) * SVO_PAGE_VOXELS;
+
+            views.push_back(view);
+            ++index;
+        }
+
+        const compute::streaming::ContainerStatus status =
+            compute::streaming::buildContainer(views, m_rawContainer, compute::VOXEL_FORMAT_RAW);
+
+        if (status != compute::streaming::ContainerStatus::Ok) {
+            LOG_ERROR("[SectorEncoder] Sector {} of LOD{}: the raw container would not build ({}).",
+                      m_request.sectorIndex, m_request.lod,
+                      compute::streaming::toString(status));
+            return false;
+        }
+
+        m_payloadBytes = static_cast<uint32_t>(m_rawContainer.size());
+        return true;
+    }
+
     void SectorEncoder::finish() {
         m_stage = Stage::Idle;
         m_stream = nullptr;
         m_payloadBytes = 0;
+        m_raw = false;
+        m_rawContainer.clear();
         m_request = SectorEncodeRequest{};
     }
 
-    // ── SectorDecoder ───────────────────────────────────────────────────────
+    // --- SectorDecoder ---
 
     bool SectorDecoder::initialize(CudaManager* cuda) {
         if (!cuda || !cuda->isAvailable()) return false;
@@ -235,6 +347,10 @@ namespace compute::svo {
         if (count == 0 || count > kPagesPerSector) return false;
         if (poolBase == 0) return false;
 
+        if (compute::streaming::containerFormat(container, bytes) == compute::VOXEL_FORMAT_RAW) {
+            return decodeRaw(container, bytes, poolBase, pageIndices, count, stream);
+        }
+
         if (m_containerCapacity < bytes) {
             if (m_dContainer) cuMemFree(m_dContainer);
             CUDA_CHECK(cuMemAlloc(&m_dContainer, bytes));
@@ -252,6 +368,66 @@ namespace compute::svo {
         m_decoder.decodeBatchAsync(m_dContainer, poolBase, count, m_dPageIndices, stream);
 
         ++m_decodes;
+        m_chunksDecoded += count;
+        return true;
+    }
+
+    // --- The bypass's decode, which is a scatter of memcpys ---
+    //
+    // Chunk i of the container into pageIndices[i], exactly as the kernel does
+    // it: the pairing is the caller's contract either way, so the two paths are
+    // wrong in the same way when a caller gets it wrong.
+    //
+    // AND IT WRITES THE WHOLE PAGE, where a decode writes only the voxels it
+    // reconstructs. That makes the caller's "the destination must already be
+    // zero" precondition unnecessary here and NOT the other way round -- a page
+    // this path fills is a strict superset of the one the codec fills.
+    bool SectorDecoder::decodeRaw(const uint8_t* container, size_t bytes,
+                                  CUdeviceptr poolBase, const uint32_t* pageIndices,
+                                  uint32_t count, CUstream stream) {
+        std::vector<compute::streaming::ContainerChunkView> views;
+        const compute::streaming::ContainerStatus status =
+            compute::streaming::readContainer(container, bytes, views);
+
+        if (status != compute::streaming::ContainerStatus::Ok) {
+            LOG_ERROR("[SectorDecoder] A raw container would not parse ({}).",
+                      compute::streaming::toString(status));
+            return false;
+        }
+
+        // The same count the kernel path launches with. A container holding more
+        // chunks than the caller has destinations for would silently drop the
+        // tail; one holding fewer would leave a destination page holding its
+        // previous occupant.
+        if (views.size() != count) {
+            LOG_ERROR("[SectorDecoder] A raw container holds {} chunk(s) against {} destination "
+                      "page(s); refusing rather than pairing them off.", views.size(), count);
+            return false;
+        }
+
+        for (uint32_t i = 0; i < count; ++i) {
+            if (views[i].bytes != SVO_PAGE_VOXELS) {
+                LOG_ERROR("[SectorDecoder] Raw chunk {} (slot {}) is {} bytes and a page is {}.",
+                          i, views[i].slot, views[i].bytes, SVO_PAGE_VOXELS);
+                return false;
+            }
+
+            CUDA_CHECK(cuMemcpyHtoDAsync(
+                poolBase + static_cast<size_t>(pageIndices[i]) * SVO_PAGE_VOXELS,
+                views[i].data, SVO_PAGE_VOXELS, stream));
+        }
+
+        // Once per decoder, so a diagnostic run can PROVE the bypass reached the
+        // read side. The encoder announces itself on the way in; without this the
+        // only evidence a page was served without the codec is that nothing said
+        // otherwise, which is not evidence.
+        if (m_rawDecodes == 0) {
+            LOG_WARN("[SectorDecoder] Serving pages from RAW containers -- the decoder kernel "
+                     "is not being launched for them.");
+        }
+
+        ++m_decodes;
+        ++m_rawDecodes;
         m_chunksDecoded += count;
         return true;
     }

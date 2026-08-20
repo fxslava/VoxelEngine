@@ -56,6 +56,7 @@
 
 #pragma once
 
+#include "compute/cuda/voxelCodec.h"
 #include "compute/streaming/packetSpace.h"
 
 #include <cstdint>
@@ -77,6 +78,12 @@ namespace compute::streaming {
         BlockOutOfRange, ///< A TOC entry's block lies outside the payload.
         SlotOutOfRange,  ///< A slot past the 64 the occupancy word can address.
         NotPresent,      ///< The container does not hold the requested slot.
+
+        /// Two containers in one operation declare different payload formats.
+        /// Refused rather than resolved: one container carries one format for
+        /// all its blocks, and a merged one could only be read correctly for
+        /// half its slots. See containerFormat().
+        FormatMismatch,
     };
 
     const char* toString(ContainerStatus status);
@@ -116,6 +123,18 @@ namespace compute::streaming {
     uint64_t containerOccupancy(const uint8_t* container, size_t bytes);
 
     /**
+     * @brief Which payload format @p container declares, or 0 if it is not a
+     *        container this build reads.
+     *
+     * `VOXEL_FORMAT_CA` for anything the encoder kernels produced and
+     * `VOXEL_FORMAT_RAW` for the codec bypass. Every operation in this file is
+     * format-blind -- the header, the TOC and the block length are identical --
+     * so this exists for the one party that is not: a DECODE, which has to pick
+     * between launching the decoder kernel and copying the bytes straight in.
+     */
+    uint32_t containerFormat(const uint8_t* container, size_t bytes);
+
+    /**
      * @brief Builds a container holding exactly @p chunks, in slot order.
      *
      * The one emitter. Both the merge and the extract below go through it, so
@@ -128,7 +147,8 @@ namespace compute::streaming {
      *        likely to be right.
      */
     ContainerStatus buildContainer(const std::vector<ContainerChunkView>& chunks,
-                                   std::vector<uint8_t>& out);
+                                   std::vector<uint8_t>& out,
+                                   uint32_t format = compute::VOXEL_FORMAT_CA);
 
     /**
      * @brief Merges @p incoming into @p base, incoming winning on a shared slot.

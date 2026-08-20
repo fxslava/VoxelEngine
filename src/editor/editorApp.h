@@ -1,5 +1,6 @@
 #pragma once
 #include "core/engineContext.h"
+#include "core/renderContracts.h"   // ViewportRenderMode, for the --view-mode switch
 #include "core/window.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/editorCamera.h"
@@ -8,6 +9,7 @@
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
 #include "editor/editorVoxelWorld.h"
+#include "editor/voxelBakeService.h"
 #include "input/inputManager.h"
 
 #include <cstdint>
@@ -35,29 +37,28 @@ namespace editor {
         // from the first frame on.
         bool smoothVoxels = false;
 
-        // ══ PRESS "VOXELIZE PROCEDURAL LAYER" UNATTENDED ══════════════════
+        // Press "Voxelize Procedural Layer" unattended, exercising the WIRING
+        // around the bake -- the estimate, the worker, the collect, the layer's
+        // registration and the entity the callback creates. Not a second code
+        // path: the production sequence with the mouse taken out. See
+        // VoxelBakeService.
         //
-        // ⚠️ THE ONE PATH IN THE VOXEL STACK THAT NO AUTOMATED RUN COULD REACH,
-        // and the one a shift was spent on because a human found it broken by
-        // eye. `test_offline_voxelizer.cpp` proves the bake; what it cannot
-        // prove is the WIRING -- the estimate, the worker, the collect, the
-        // layer's registration, the entity the callback creates, and the
-        // reconcile that would drop it a frame later if any of those disagreed.
-        //
-        // With this set, the run arms the same `pendingVoxelize` the outliner's
-        // menu item sets and auto-confirms the modal. Nothing here is a second
-        // code path: it is the production sequence with the mouse taken out.
-        //
-        // The uuid of a procedural layer, or 0 for "the first one in the scene",
-        // which is what a smoke test wants and what --voxelize-layer with no
-        // argument means.
+        // `voxelizeLayer` is the uuid of a procedural layer, or 0 for "the first
+        // one in the scene", which is what --voxelize-layer with no argument
+        // means.
         bool     voxelizeOnStartup = false;
         uint64_t voxelizeLayer     = 0;
 
-        /// Frames to let the world settle before pressing it. The bake reads
-        /// nothing the frame produces, but the SCENE has to be loaded and the
-        /// CSG tree built -- pressing on frame 1 voxelizes an empty registry.
+        /// Frames to let the world settle before pressing it. The scene has to
+        /// be loaded and the CSG tree built -- pressing on frame 1 voxelizes an
+        /// empty registry.
         uint64_t voxelizeAfterFrame = 120;
+
+        /// Initial viewport view mode, so an unattended run can reach a debug
+        /// view a human would otherwise have to pick out of a combo. The
+        /// Viewport panel owns it from the first frame on; `Count` means "leave
+        /// it alone", so the switch's absence is not itself a setting.
+        renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Count;
     };
 
     // Which navigation gesture currently owns the pointer. Held as a mode rather
@@ -116,7 +117,8 @@ namespace editor {
 
         /// Turns the Viewport panel's dab request into a world-space ray and
         /// hands it to the terrain canvas. Lives here rather than in the panel
-        /// because unprojecting needs the camera, and the camera is EditorApp's.
+        /// because the camera that unprojects it is EditorApp's; the unprojection
+        /// itself is EditorCamera::screenPointToRay().
         void processSculptInput();
 
         /// Drains the shortcuts EditorUI latched but does not own: the history,
@@ -159,6 +161,11 @@ namespace editor {
         // `context`, which both outlive it only if it is torn down first --
         // destroy() is called explicitly from the destructor for that reason.
         EditorVoxelWorld voxelWorld;
+
+        // "Voxelize Procedural Layer", from the outliner's request through the
+        // estimate, the confirmation and the migration to the baked entity.
+        // Declared after everything it is initialized with.
+        VoxelBakeService voxelBake;
 
         // Held as real state in both configurations rather than as a compile-time
         // constant, so the "are we simulating?" test below reads the same either

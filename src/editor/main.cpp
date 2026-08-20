@@ -1,8 +1,10 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <cctype>
 #include <string>
 
+#include "compute/svo/sectorCodec.h"
 #include "core/logger.h"
 #include "editor/editorApp.h"
 
@@ -35,6 +37,45 @@ namespace {
     //                          EDITOR wiring without a hand on the mouse -- see
     //                          EditorRunOptions::voxelizeOnStartup.
     // --voxelize-after <N>   : how many frames to wait first. Default 120.
+    // --view-mode <name>     : start in a viewport debug view. One of the names
+    //                          in renderer::kViewportRenderModeNames, matched
+    //                          case-insensitively with spaces removed, so
+    //                          `pagelods` and "Page LODs" are the same thing.
+    //                          Chiefly for `pagelods`, which is the only direct
+    //                          evidence about what the paging feedback asks for
+    //                          and was otherwise unreachable without a mouse.
+    // --raw-codec            : store voxelized density UNCOMPRESSED, so neither
+    //                          pack_bitstream_kernel nor the decoder runs. A
+    //                          diagnostic that leaves the sector keys, the
+    //                          cascades and the page indices exactly as they
+    //                          are -- see sectorCodec.h. Costs ~3x the L2 bytes.
+    //                          Equivalent to setting DX12_RAW_CODEC.
+
+    /// Lowercased with spaces stripped, so the combo's labels can be typed on a
+    /// command line without quoting.
+    std::string normalizeModeName(const std::string& text) {
+        std::string out;
+        out.reserve(text.size());
+        for (const char c : text) {
+            if (c == ' ' || c == '-' || c == '_') continue;
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        return out;
+    }
+
+    /// The mode @p name selects, or Count when nothing matches -- which is the
+    /// "leave it alone" value, so a typo is a warning rather than a black
+    /// viewport somebody spends ten minutes on.
+    renderer::ViewportRenderMode parseViewMode(const std::string& name) {
+        const std::string wanted = normalizeModeName(name);
+        for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
+            if (normalizeModeName(renderer::kViewportRenderModeNames[i]) == wanted) {
+                return static_cast<renderer::ViewportRenderMode>(i);
+            }
+        }
+        return renderer::ViewportRenderMode::Count;
+    }
+
     editor::EditorRunOptions parseCommandLine() {
         editor::EditorRunOptions options;
 
@@ -63,6 +104,15 @@ namespace {
                 }
             } else if (wcscmp(argv[i], L"--voxelize-after") == 0 && i + 1 < argc) {
                 options.voxelizeAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--raw-codec") == 0) {
+                compute::svo::setSectorCodecBypass(true);
+            } else if (wcscmp(argv[i], L"--view-mode") == 0 && i + 1 < argc) {
+                const std::string name = narrow(argv[++i]);
+                options.viewMode = parseViewMode(name);
+                if (options.viewMode == renderer::ViewportRenderMode::Count) {
+                    LOG_WARN("[Editor] --view-mode '{}' names no viewport mode; starting Lit. "
+                             "The names are the ones in the viewport's combo.", name);
+                }
             }
         }
 

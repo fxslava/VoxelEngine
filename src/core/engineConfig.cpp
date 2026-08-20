@@ -31,6 +31,21 @@ namespace core {
         voxelMemory.cubesPoolMB  = std::clamp(voxelMemory.cubesPoolMB,  kVoxelPoolMinMB, kVoxelPoolMaxMB);
         voxelMemory.smoothPoolMB = std::clamp(voxelMemory.smoothPoolMB, kVoxelPoolMinMB, kVoxelPoolMaxMB);
 
+        // ⚠️ AND THEN RAISED TO WHAT THE CACHE BEHIND IT NEEDS. This is the only
+        // clamp here that reads a second field, and the header says at length
+        // why it has to: the per-frame pool and the cache are independent
+        // settings, and an installation that raises one without the other gets a
+        // frame that coarsens LOD0 away entirely rather than a frame that is
+        // merely smaller. Applied AFTER the range clamp so the floor cannot lift
+        // the value past kVoxelPoolMaxMB.
+        //
+        // The mesh pool, not the live one: this file is loaded before a render
+        // mode exists, and the Cubes pool is a seventh of the size for the same
+        // coverage, so flooring against it would be flooring against the number
+        // that is not the problem.
+        voxelMemory.smoothPoolMB = std::max(voxelMemory.smoothPoolMB,
+                                            smoothPoolFloorFor(voxelMemory.meshPoolMB));
+
         // The floor is the bake's own residency arithmetic rather than a round
         // number: a job of one chunk reads eleven, so an arena below that cannot
         // serve a single bake and every job is deferred forever -- which looks

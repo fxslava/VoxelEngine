@@ -232,6 +232,14 @@ namespace compute::svo {
                   "a cascade past this aliases onto kPageIdNone -- the far field would "
                   "report itself as sky and never be requested");
 
+    // ...and the debug palette must name every one of them, or the viewport's
+    // "Page LODs" mode paints the deepest cascades a fallback grey and the one
+    // view that exists to show which cascade is being requested stops being able
+    // to distinguish the ones that were added last.
+    static_assert(SVO_MAX_LODS <= core::kPageIdPaletteCascades,
+                  "core::kPageIdCascadeColour needs a row for every cascade -- and so does "
+                  "kCascadeColour in src/shaders/debug_view.hlsl, which mirrors it");
+
     /**
      * @brief Voxels per axis of the LEGACY per-chunk mip page at @p lod.
      *

@@ -285,7 +285,7 @@ namespace {
             frame.depth = &depthTarget;
 
             declareDeferredFrame(graph, frame);
-            graph.compile();
+            ASSERT_TRUE(graph.compile()) << "the graph could not allocate this frame's transients";
             graph.execute(&commandList);
             graph.clear();
 

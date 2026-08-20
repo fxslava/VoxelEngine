@@ -5,6 +5,7 @@
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
+#include "editor/panels/debugOverlays.h"
 
 #include <ImGuizmo.h>
 
@@ -201,6 +202,10 @@ namespace editor {
                 }
 
                 drawOverlay(imageTopLeft);
+
+                if (viewMode == renderer::ViewportRenderMode::PageLod) {
+                    debug::drawCascadeLegend(imageTopLeft, imageSize);
+                }
 
                 // Toolbar before the manipulator, so a mode change applies on the
                 // frame it is clicked rather than the next one -- and so that the

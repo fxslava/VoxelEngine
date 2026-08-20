@@ -410,6 +410,17 @@ namespace compute::svo {
         /// distinguishable from "the readback is not running".
         uint64_t visibleMisses = 0;
 
+        /// Chunks acquired again within kRefaultWindowTicks of being evicted.
+        ///
+        /// THE THRASH NUMBER. The working-set lock stops the tight bake-evict
+        /// loop by refusing rather than taking a visible chunk, but it cannot
+        /// stop a slower cycle: a chunk leaves the screen, its lock expires, it
+        /// is evicted, and the bake asks for it back two ticks later. Against
+        /// `evictions` this is the fraction of eviction work that was undone
+        /// immediately, which no other counter here can distinguish from an
+        /// arena doing exactly what it should.
+        uint64_t refaults = 0;
+
         /// How often a dirty EDITED slot was passed over as an eviction victim.
         /// THE SAFETY RULE FIRING. Zero forever is suspicious rather than
         /// reassuring: it means either nothing is ever edited or the rule is not
@@ -675,6 +686,12 @@ namespace compute::svo {
          * are warm, not which pixels are.
          */
         void noteVisible(uint32_t macroIdx);
+
+        /// Ticks within which a re-acquire of an evicted chunk counts as a
+        /// refault. Four times the lock window: long enough to catch the cycle
+        /// the lock's expiry opens, short enough that a chunk legitimately
+        /// revisited after the camera comes back around is not counted.
+        static constexpr uint64_t kRefaultWindowTicks = 8;
 
         /// The tick @p macroIdx was last used, or 0 if it is not resident. For
         /// the metrics panel and for tests -- nothing in the policy reads it
@@ -959,6 +976,11 @@ namespace compute::svo {
 
         std::vector<Slot> m_slots;
         std::unordered_map<uint32_t, uint32_t> m_residency;  ///< macroIdx -> slot
+
+        /// macroIdx -> the tick it was evicted on, for the refault counter.
+        /// Pruned in tick(), so it holds at most kRefaultWindowTicks ticks of
+        /// evictions rather than growing for the life of the session.
+        std::unordered_map<uint32_t, uint64_t> m_recentlyEvicted;
 
         // ====================================================================
         // ⚠️ THE CLOCK STARTS AT 1, AND THAT IS LOAD-BEARING.

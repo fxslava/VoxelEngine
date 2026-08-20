@@ -103,6 +103,19 @@ namespace compute {
     enum VoxelStreamFormat : uint32_t {
         VOXEL_FORMAT_CA        = 1,  ///< Seeds + child masks + densities (encoder/decoder).
         VOXEL_FORMAT_UINT4_TILE = 2, ///< 2x2 tile masks + offsets + dense densities (renderer).
+
+        /// No codec at all: each block is one page's densities verbatim, one
+        /// byte per voxel, and `payloadCount` is half that length so the block
+        /// still measures 2s + 2p + 4v like every other. Written only by the
+        /// codec bypass (sectorCodec.h) and never by the encoder kernels.
+        ///
+        /// ⚠️ IT IS A CONTAINER FORMAT AND NOT A FLAG, so a raw container
+        /// decodes correctly after the bypass is switched off and a CA one
+        /// decodes correctly while it is on. A global mode instead of a tag
+        /// would reconstruct one format's bytes through the other's reader,
+        /// which is the same "real geometry in the wrong cells" this whole
+        /// experiment exists to rule out.
+        VOXEL_FORMAT_RAW       = 3,
     };
 
     /// 'W','C' -- occupies the low 16 bits of the tag.
@@ -141,6 +154,15 @@ namespace compute {
             && voxelStreamTagFormat(tag) == expectedFormat
             && voxelStreamTagVersion(tag) >= kVoxelStreamMinVersion
             && voxelStreamTagVersion(tag) <= kVoxelStreamVersion;
+    }
+
+    /// True if @p tag names a per-slot CONTAINER -- CA or RAW. Both share the
+    /// header, the 20-byte TOC and the 2s + 2p + 4v block length, which is
+    /// everything the host-side splice in packetContainer.h touches; they differ
+    /// only in what the block's bytes mean, which only a decode reads.
+    VOXEL_CODEC_FN bool isVoxelContainerTag(uint32_t tag) {
+        return isVoxelStreamTagValid(tag, VOXEL_FORMAT_CA)
+            || isVoxelStreamTagValid(tag, VOXEL_FORMAT_RAW);
     }
 
     // ── The occupancy word ────────────────────────────────────────────────────

@@ -92,6 +92,19 @@ namespace editor {
         DirectX::XMMATRIX getViewMatrix() const;
         DirectX::XMMATRIX getProjectionMatrix() const;
 
+        /// Unprojects a viewport point into a world-space ray.
+        ///
+        /// @param ndcX,ndcY  Direct3D normalised device coordinates: [-1, 1]
+        ///                   with +Y up.
+        /// @param origin     Receives the point on the near plane.
+        /// @param direction  Receives near-to-far, UNNORMALISED. Callers that
+        ///                   march in metres must normalise it themselves.
+        /// @return false for a degenerate projection -- a zero-sized viewport,
+        ///         which has no ray to offer.
+        bool screenPointToRay(float ndcX, float ndcY,
+                              DirectX::XMFLOAT3& origin,
+                              DirectX::XMFLOAT3& direction) const;
+
         DirectX::XMFLOAT3 getPosition() const { return position; }
 
         /// The point the camera is looking at, focusDistance ahead of the eye.

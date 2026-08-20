@@ -43,7 +43,7 @@ namespace renderer {
         // not declare. Both branch on this one answer, computed before either
         // runs, which is the same discipline IndirectVoxelPass applies to
         // hasCachedMesh().
-        const bool wantsPageIds = ctx.viewMode == ViewportRenderMode::PageId
+        const bool wantsPageIds = isPageFeedbackMode(ctx.viewMode)
                                && voxelManager != nullptr
                                && voxelManager->isDataReady()
                                && voxelManager->wantsPageVisibility();

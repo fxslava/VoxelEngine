@@ -141,6 +141,19 @@ namespace compute::svo {
         /// The mesher's own iso level.
         uint32_t solidThreshold = 128;
 
+        /// Pending pages ONE ray may report before it gives up.
+        ///
+        /// One was the shipping behaviour and it is why a hole behind a hole took
+        /// a frame per layer to be asked for: the march emitted its first find
+        /// and returned. Four fills a column in one frame and still bounds a ray
+        /// down the length of a cold-loaded layer, which would otherwise emit a
+        /// page per step for the whole march.
+        ///
+        /// The cost of raising it is requests for pages that turn out to be
+        /// occluded once the nearer one arrives; the dedup table bounds the list
+        /// either way, so the ceiling on a tick's work does not move.
+        uint32_t maxHolesPerRay = 4;
+
         /// Fine-cascade requests handed to the streamer per tick. Bounded for
         /// the same reason every other queue here is: a teleport must cost a few
         /// ticks of streaming rather than one tick of stall.

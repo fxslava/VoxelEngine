@@ -193,4 +193,24 @@ namespace editor {
     XMMATRIX EditorCamera::getProjectionMatrix() const {
         return XMMatrixPerspectiveFovLH(fovY, aspectRatio, nearPlane, farPlane);
     }
+
+    bool EditorCamera::screenPointToRay(float ndcX, float ndcY,
+                                        XMFLOAT3& origin, XMFLOAT3& direction) const {
+        XMVECTOR determinant{};
+        const XMMATRIX invViewProj = XMMatrixInverse(
+            &determinant, XMMatrixMultiply(getViewMatrix(), getProjectionMatrix()));
+
+        if (XMVectorGetX(XMVectorAbs(determinant)) < 1e-12f) return false;
+
+        // z = 0 is the near plane and z = 1 the far one: D3D's NDC depth range,
+        // not OpenGL's [-1, 1]. Using -1 would put the near point behind the eye.
+        const XMVECTOR nearPoint =
+            XMVector3TransformCoord(XMVectorSet(ndcX, ndcY, 0.0f, 1.0f), invViewProj);
+        const XMVECTOR farPoint =
+            XMVector3TransformCoord(XMVectorSet(ndcX, ndcY, 1.0f, 1.0f), invViewProj);
+
+        XMStoreFloat3(&origin, nearPoint);
+        XMStoreFloat3(&direction, XMVectorSubtract(farPoint, nearPoint));
+        return true;
+    }
 }

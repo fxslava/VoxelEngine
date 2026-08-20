@@ -78,6 +78,134 @@ namespace {
 class PacketContainerTest : public ::testing::Test {};
 
 // ===========================================================================
+// THE RAW FORMAT, WHICH IS THE CODEC BYPASS
+//
+// A raw container is the same header, the same TOC and the same block-length
+// arithmetic; only the meaning of a block's bytes differs. That is what lets
+// the store, the splice and the `.voxel` sidecar carry it unchanged -- and it
+// is also what makes the one thing that CAN go wrong go wrong silently: a
+// container that ends up labelled with the format it is not decodes into
+// plausible garbage in the right cells, which is indistinguishable on screen
+// from the LOD-mixing artefact the bypass exists to rule out.
+//
+// So every operation that rebuilds a container is asserted to preserve the
+// label, and mixing the two in one container is asserted to be refused.
+// ===========================================================================
+
+TEST_F(PacketContainerTest, ARawContainerRoundTripsAndKeepsItsLabel) {
+    std::vector<uint8_t> a, b;
+    const std::vector<ContainerChunkView> chunks{
+        makeChunk(5,  0, 8, 0, a, 0x11),
+        makeChunk(40, 0, 8, 0, b, 0x22),
+    };
+
+    std::vector<uint8_t> container;
+    ASSERT_EQ(buildContainer(chunks, container, compute::VOXEL_FORMAT_RAW),
+              ContainerStatus::Ok);
+
+    EXPECT_EQ(containerFormat(container.data(), container.size()), compute::VOXEL_FORMAT_RAW);
+    EXPECT_EQ(containerOccupancy(container.data(), container.size()),
+              (1ull << 5) | (1ull << 40));
+
+    const auto blocks = blocksBySlot(container);
+    ASSERT_EQ(blocks.size(), 2u);
+    EXPECT_EQ(blocks.at(5),  std::vector<uint8_t>(a.begin(), a.end()));
+    EXPECT_EQ(blocks.at(40), std::vector<uint8_t>(b.begin(), b.end()));
+}
+
+TEST_F(PacketContainerTest, TheDefaultFormatIsStillCa) {
+    std::vector<uint8_t> a;
+    const std::vector<ContainerChunkView> chunks{ makeChunk(0, 2, 6, 0, a, 0x33) };
+
+    std::vector<uint8_t> container;
+    ASSERT_EQ(buildContainer(chunks, container), ContainerStatus::Ok);
+    EXPECT_EQ(containerFormat(container.data(), container.size()), compute::VOXEL_FORMAT_CA);
+}
+
+TEST_F(PacketContainerTest, EverySpliceCarriesTheFormatThroughUnchanged) {
+    // ⚠️ THE ONE THAT MATTERS. buildContainer() is the single emitter, so if it
+    // labelled every container it produced with the default, a raw sector would
+    // come out of the very first merge -- or extract, or erase -- claiming to be
+    // CA, and the decoder would run the wrong reconstruction over the right
+    // bytes for the rest of the session.
+    std::vector<uint8_t> a, b, c;
+    std::vector<uint8_t> base;
+    ASSERT_EQ(buildContainer({ makeChunk(1, 0, 8, 0, a, 0x40),
+                               makeChunk(9, 0, 8, 0, b, 0x50) },
+                             base, compute::VOXEL_FORMAT_RAW),
+              ContainerStatus::Ok);
+
+    std::vector<uint8_t> incoming;
+    ASSERT_EQ(buildContainer({ makeChunk(33, 0, 8, 0, c, 0x60) }, incoming,
+                             compute::VOXEL_FORMAT_RAW),
+              ContainerStatus::Ok);
+
+    std::vector<uint8_t> merged;
+    ASSERT_EQ(mergeContainers(base.data(), base.size(), incoming.data(), incoming.size(), merged),
+              ContainerStatus::Ok);
+    EXPECT_EQ(containerFormat(merged.data(), merged.size()), compute::VOXEL_FORMAT_RAW);
+
+    std::vector<uint8_t> one;
+    ASSERT_EQ(extractChunk(merged.data(), merged.size(), 9, one), ContainerStatus::Ok);
+    EXPECT_EQ(containerFormat(one.data(), one.size()), compute::VOXEL_FORMAT_RAW);
+
+    std::vector<uint8_t> without;
+    ASSERT_EQ(removeChunk(merged.data(), merged.size(), 1, without), ContainerStatus::Ok);
+    EXPECT_EQ(containerFormat(without.data(), without.size()), compute::VOXEL_FORMAT_RAW);
+
+    std::vector<uint8_t> retagged;
+    ASSERT_EQ(retagSingleChunk(one.data(), one.size(), 62, retagged), ContainerStatus::Ok);
+    EXPECT_EQ(containerFormat(retagged.data(), retagged.size()), compute::VOXEL_FORMAT_RAW);
+    EXPECT_EQ(containerOccupancy(retagged.data(), retagged.size()), 1ull << 62);
+}
+
+TEST_F(PacketContainerTest, MixingTheTwoFormatsInOneContainerIsRefused) {
+    // A container is decoded ONE way for all its slots. Splicing raw blocks into
+    // a CA container produces bytes that parse, merge, persist and reconstruct
+    // into the wrong densities for exactly the slots that came from the other
+    // side -- a hole or a wall in some cells and not others, which reads as a
+    // codec bug in a cell that has nothing wrong with it.
+    std::vector<uint8_t> a, b;
+    std::vector<uint8_t> ca;
+    ASSERT_EQ(buildContainer({ makeChunk(2, 2, 6, 0, a, 0x70) }, ca), ContainerStatus::Ok);
+
+    std::vector<uint8_t> raw;
+    ASSERT_EQ(buildContainer({ makeChunk(7, 0, 8, 0, b, 0x80) }, raw, compute::VOXEL_FORMAT_RAW),
+              ContainerStatus::Ok);
+
+    std::vector<uint8_t> merged;
+    EXPECT_EQ(mergeContainers(ca.data(), ca.size(), raw.data(), raw.size(), merged),
+              ContainerStatus::FormatMismatch);
+    EXPECT_EQ(mergeContainers(raw.data(), raw.size(), ca.data(), ca.size(), merged),
+              ContainerStatus::FormatMismatch);
+
+    // An empty base is not a format, so a first put still lands either way.
+    std::vector<uint8_t> fresh;
+    ASSERT_EQ(mergeContainers(nullptr, 0, raw.data(), raw.size(), fresh), ContainerStatus::Ok);
+    EXPECT_EQ(containerFormat(fresh.data(), fresh.size()), compute::VOXEL_FORMAT_RAW);
+}
+
+TEST_F(PacketContainerTest, AFormatThisBuildCannotReadIsNeitherWrittenNorRead) {
+    std::vector<uint8_t> a;
+    std::vector<uint8_t> out;
+    EXPECT_EQ(buildContainer({ makeChunk(0, 2, 6, 0, a, 0x90) }, out,
+                             compute::VOXEL_FORMAT_UINT4_TILE),
+              ContainerStatus::BadStreamTag);
+
+    // And a tile-format stream is not a container: its trailing TOC word means
+    // something else, so reading it here would produce a plausible block length.
+    std::vector<uint8_t> ca;
+    ASSERT_EQ(buildContainer({ makeChunk(0, 2, 6, 0, a, 0x91) }, ca), ContainerStatus::Ok);
+    reinterpret_cast<compute::VoxelBitstreamHeader*>(ca.data())->reserved[0] =
+        compute::makeVoxelStreamTag(compute::VOXEL_FORMAT_UINT4_TILE);
+
+    std::vector<ContainerChunkView> views;
+    EXPECT_EQ(readContainer(ca.data(), ca.size(), views), ContainerStatus::BadStreamTag);
+    EXPECT_EQ(containerFormat(ca.data(), ca.size()), 0u);
+    EXPECT_EQ(containerOccupancy(ca.data(), ca.size()), 0ull);
+}
+
+// ===========================================================================
 // BUILD AND READ
 // ===========================================================================
 

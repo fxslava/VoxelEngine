@@ -13,6 +13,17 @@ namespace renderer {
 
     rgResourceHandle renderGraph::BuilderImpl::createPersistentTexture(const std::string& name, const textureDesc& desc) {
         gpuTexture* texture = graph->rtManager->getPersistentTarget(desc, name);
+
+        // A refused allocation. importResource() is given the null and the
+        // handle it returns names a resource with no physical backing, which
+        // compile() below turns into a dropped frame -- rather than a null
+        // dereference right here, which is what `texture->getState()` was.
+        if (!texture) {
+            LOG_ERROR("[RenderGraph] The persistent target '{}' ({}x{}) could not be allocated; "
+                      "this frame will be dropped.", name, desc.width, desc.height);
+            return importResource(name, nullptr, D3D12_RESOURCE_STATE_COMMON);
+        }
+
         return importResource(name, texture, texture->getState());
     }
 
@@ -106,17 +117,51 @@ namespace renderer {
 	    if (graph->currentBuildingPass) graph->currentBuildingPass->readsIndirect.push_back(handle);
 	}
 
-    void renderGraph::compile() {
+    bool renderGraph::compile() {
         if (!rtManager) throw std::runtime_error("RenderGraph not fully initialized");
 
-       for (auto& res : resources) {
+        for (auto& res : resources) {
             if (!res.isImported && res.physicalResource == nullptr) {
                 if (res.isBuffer) {
                     res.physicalResource = rtManager->acquireBuffer(res.bDesc, res.name);
                 } else {
                     res.physicalResource = rtManager->acquire(res.tDesc, res.name);
                 }
+
+                // ⚠️ ONE RECLAIM, THEN GIVE UP ON THE FRAME. The pool holds every
+                // transient from the last kRetentionFrames plus whatever is
+                // sitting in the retirement queue waiting on a fence, and under
+                // memory pressure that is exactly the memory worth having back.
+                // acquire() already does this for DESCRIPTOR pressure; this is
+                // the same escalation for VRAM, and it is worth a stall for the
+                // same reason -- the alternative is not a slower frame, it is no
+                // frame.
+                if (!res.physicalResource) {
+                    rtManager->flushRetired(/*waitForGpu*/ true);
+
+                    res.physicalResource = res.isBuffer
+                        ? static_cast<gpuResource*>(rtManager->acquireBuffer(res.bDesc, res.name))
+                        : static_cast<gpuResource*>(rtManager->acquire(res.tDesc, res.name));
+                }
+
+                if (!res.physicalResource) {
+                    LOG_ERROR("[RenderGraph] '{}' could not be allocated even after reclaiming "
+                              "every retired transient. Dropping this frame rather than "
+                              "recording passes against a resource that does not exist.",
+                              res.name);
+                    return false;
+                }
+
                 res.currentState = res.physicalResource->getState();
+            }
+
+            // An IMPORTED resource can be null too -- createPersistentTexture()
+            // above imports a refused allocation deliberately, so that the
+            // refusal is handled here rather than at the point it happened.
+            if (res.physicalResource == nullptr) {
+                LOG_ERROR("[RenderGraph] '{}' was imported without a physical resource. "
+                          "Dropping this frame.", res.name);
+                return false;
             }
         }
 
@@ -158,6 +203,8 @@ namespace renderer {
             for (auto handle : record.writesCompute) transition(handle, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             for (auto handle : record.readsIndirect) transition(handle, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         }
+
+        return true;
     }
 
     void renderGraph::execute(d3d12CommandList* cmdList) {

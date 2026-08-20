@@ -379,6 +379,130 @@ TEST_F(SectorStoreTest, TheThreeCascadesDoNotSeeEachOthersSectors) {
     EXPECT_EQ(pool.stats().entries, 0u);
 }
 
+// ⚠️ THE ENTRY COUNT IS NOT THE PROPERTY. The test above proves the cascades
+// occupy eleven DISTINCT pool entries, which rules out one key overwriting
+// another -- and would still pass if `getSector()` handed back the wrong one of
+// the eleven, because the mirror and the pool would both be perfectly consistent
+// about a lookup that reads the wrong row.
+//
+// So this one gives every cascade DIFFERENT BYTES and reads them all back. That
+// is the claim a coarse fault-in actually depends on: not "the cascades were
+// stored separately" but "the bytes this cascade gets are the bytes this cascade
+// stored". The failure it catches is the one nothing else can see -- a coarse
+// page served fine density, which decodes cleanly, fills the page, and puts
+// 64x-too-detailed geometry in a cell nobody authored.
+TEST_F(SectorStoreTest, EachCascadeReadsBackItsOwnBytesAndNotItsNeighbours) {
+    std::vector<std::vector<uint8_t>> written;
+    written.reserve(SVO_MAX_LODS);
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        // The fill byte NAMES the cascade, so a mismatch says which one leaked
+        // rather than merely that one did.
+        written.push_back(chunkContainer(0, static_cast<uint8_t>(0xD0u + lod)));
+        ASSERT_TRUE(store.putSector(lod, 0, written[lod].data(), written[lod].size(),
+                                    BitstreamClass::Voxelized))
+            << "LOD" << lod;
+    }
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        const std::vector<uint8_t>* held = store.getSector(lod, 0);
+        ASSERT_NE(held, nullptr) << "LOD" << lod << " lost its sector";
+        EXPECT_EQ(*held, written[lod])
+            << "LOD" << lod << " read back another cascade's bytes";
+    }
+
+    // ...and the same holds in the other direction: a sector index that exists at
+    // one cascade and not at another must MISS rather than fall through to the
+    // cascade that has it. The coarse cascades have far fewer sectors (a LOD2
+    // sector spans 16x16x16 chunks), so a LOD0 index near the top of the fine
+    // grid names nothing at all up the chain.
+    const SectorSpace* fine   = space.cascade(0);
+    const SectorSpace* coarse = space.cascade(SVO_MAX_LODS - 1);
+    ASSERT_NE(fine, nullptr);
+    ASSERT_NE(coarse, nullptr);
+    ASSERT_GT(fine->sectorCount(), coarse->sectorCount());
+
+    const uint32_t beyondCoarse = coarse->sectorCount();   // valid at LOD0, not up there
+    const std::vector<uint8_t> edge = chunkContainer(0, 0xEE);
+    ASSERT_TRUE(store.putSector(0, beyondCoarse, edge.data(), edge.size(),
+                                BitstreamClass::Voxelized));
+
+    EXPECT_FALSE(store.hasSector(SVO_MAX_LODS - 1, beyondCoarse))
+        << "a sector index outside the coarse cascade's grid resolved to the fine "
+           "cascade's sector -- the cascades are sharing a key space";
+    EXPECT_EQ(store.getSector(SVO_MAX_LODS - 1, beyondCoarse), nullptr);
+    EXPECT_TRUE(store.validate());
+}
+
+// The other half of the same guarantee, at the level of the key rather than the
+// store: writing every cascade's sector 0 must produce eleven keys that differ
+// in the CASCADE FIELD and agree on the index. A packing that dropped the
+// cascade -- or shifted it by the wrong amount -- gives eleven keys that are
+// still distinct (so the entry count above stays right) while naming the wrong
+// cascades, which is exactly the failure that survives a counter.
+TEST_F(SectorStoreTest, TheKeyOfEveryCascadeDecodesBackToThatCascade) {
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        for (uint32_t sector : { 0u, 1u, 63u, 4095u }) {
+            const uint32_t key = makeSectorKey(lod, sector);
+            ASSERT_NE(key, kInvalidSector) << "LOD" << lod << " sector " << sector;
+
+            EXPECT_TRUE(isSectorKey(key));
+            EXPECT_EQ(sectorKeyLod(key), lod)     << "LOD" << lod << " sector " << sector;
+            EXPECT_EQ(sectorKeyIndex(key), sector) << "LOD" << lod << " sector " << sector;
+
+            // The index must not be able to reach into the cascade field. This is
+            // the arithmetic that decides whether two cascades can collide, and
+            // it is one shift away from being wrong.
+            EXPECT_LT(sector, kMaxSectorsPerCascade);
+            EXPECT_EQ(key & (kMaxSectorsPerCascade - 1u), sector);
+            EXPECT_EQ((key & ~kSectorKeyTag) >> kSectorKeyLodShift, lod);
+        }
+    }
+}
+
+// The claim the whole sector tier rests on, stated as the question somebody
+// staring at mixed-up LODs would actually ask: can density stored for ONE
+// cascade come back out as another cascade's?
+//
+// It cannot, and the reason is that the cascade is in the KEY rather than in the
+// bytes -- the codec is handed a pool base and a page list and has no cascade
+// input at all (voxelCodec.h has no LOD in it, and neither kernel does). So the
+// isolation is decided here, by the key packing and by each cascade owning its
+// own SectorSpace over its own page grid, and this walks all eleven of them.
+TEST_F(SectorStoreTest, DensityStoredAtOneCascadeIsInvisibleAtEveryOther) {
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        const SectorSpace* cascade = space.cascade(lod);
+        ASSERT_NE(cascade, nullptr) << "LOD" << lod;
+        ASSERT_TRUE(cascade->isValid()) << "LOD" << lod;
+
+        // Page 0 exists in every cascade's grid, so the same NUMBER is a live
+        // page at all eleven -- which is the case a shared key space would pass
+        // and a per-cascade one has to refuse.
+        const uint32_t page = 0;
+        const uint32_t sector = cascade->sectorOf(page);
+        const uint32_t slot   = cascade->slotOf(page);
+        ASSERT_NE(sector, kInvalidSector) << "LOD" << lod;
+        ASSERT_LT(slot, kPagesPerSector)  << "LOD" << lod;
+
+        const std::vector<uint8_t> container =
+            chunkContainer(slot, static_cast<uint8_t>(0xC0 + lod));
+        ASSERT_TRUE(store.putSector(lod, sector, container.data(), container.size(),
+                                    BitstreamClass::Voxelized)) << "LOD" << lod;
+
+        for (uint32_t other = 0; other < SVO_MAX_LODS; ++other) {
+            if (other == lod) continue;
+            EXPECT_FALSE(store.hasPage(other, page))
+                << "density stored at LOD" << lod << " is readable at LOD" << other
+                << " -- the cascades are sharing a key space";
+        }
+        EXPECT_TRUE(store.hasPage(lod, page)) << "LOD" << lod;
+
+        ASSERT_TRUE(store.erasePage(lod, page)) << "LOD" << lod;
+    }
+
+    EXPECT_TRUE(store.validate());
+}
+
 TEST_F(SectorStoreTest, ASlotOutsideTheGridIsRefusedRatherThanStored) {
     // An edge sector legitimately addresses cells past the maximum corner (the
     // ceil), so a container claiming one would be stored, found by hasPage() for a

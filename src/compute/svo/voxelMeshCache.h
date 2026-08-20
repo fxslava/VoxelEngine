@@ -41,6 +41,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace compute::svo { class VoxelLayerRegistry; }
@@ -294,6 +295,21 @@ namespace compute::render {
         /// The whole record table, for a caller that needs to walk it rather
         /// than look one chunk up -- today, the profiler panel's treemap.
         ///
+        /// RULE A -- the frame's visible set, replaced wholesale each call.
+        ///
+        /// @param macroIds chunk indices ALREADY resolved from the packed PageID
+        ///        entries. A coarse entry carries a GROUP index, which is not a
+        ///        macro index; resolving that is the caller's job because only it
+        ///        knows the grid. See VoxelRenderManager::submitPageVisibility().
+        ///
+        /// Replaced rather than accumulated: "visible" means THIS frame, so a
+        /// union with previous frames would slowly mark the whole world visible
+        /// and turn Rule B off without any counter moving.
+        void setVisibleChunks(const uint32_t* macroIds, uint32_t count);
+
+        /// Chunks in the last visible set. For the heartbeat and for tests.
+        size_t visibleChunkCount() const { return m_visibleChunks.size(); }
+
         /// Read-only and not stable across a publish(), an evict() or a clear().
         /// Anything holding on to it past the call that got it is holding a
         /// dangling reference into a map the bake mutates every frame; the
@@ -709,6 +725,11 @@ namespace compute::render {
 
         /// Records that @p macroIdx is in a band and drew nothing.
         void noteHole(uint32_t macroIdx);
+
+        /// RULE A. Rebuilt every frame from the PageID readback; empty when the
+        /// readback is not running, which makes every chunk invisible and leaves
+        /// the planner on its furthest-first tie-break alone.
+        std::unordered_set<uint32_t> m_visibleChunks;
 
         /// The label for a block at @p lod over the chunk at (@p cx,@p cy,@p cz).
         DrawLabel labelFor(const ChunkMeshRecord& record, uint32_t lod,

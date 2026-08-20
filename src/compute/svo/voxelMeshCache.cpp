@@ -223,6 +223,7 @@ namespace compute::render {
         // the priming of a world loaded afterwards into the same grid.
         m_emptyChunks.clear();
         m_deferred.clear();
+        m_visibleChunks.clear();
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
         for (auto& list : m_shellDrawLists) list.clear();
@@ -247,6 +248,14 @@ namespace compute::render {
             }
         }
         m_deferred.resize(write);
+    }
+
+    void VoxelMeshCache::setVisibleChunks(const uint32_t* macroIds, uint32_t count) {
+        m_visibleChunks.clear();
+        if (!macroIds) return;
+
+        m_visibleChunks.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) m_visibleChunks.insert(macroIds[i]);
     }
 
     // ==========================================================================
@@ -279,6 +288,7 @@ namespace compute::render {
 
             memory::MeshBudgetCandidate candidate;
             candidate.macroIdx = macroIdx;
+            candidate.visible  = m_visibleChunks.count(macroIdx) != 0;
 
             // Chunk centre, in LOD0 voxels. The same expression buildDrawLists()
             // uses, deliberately: the governor and the draw path must agree on

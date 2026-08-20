@@ -47,7 +47,7 @@ namespace compute::svo {
         m_space = nullptr;
     }
 
-    // ── Writing ─────────────────────────────────────────────────────────────
+    // --- Writing ---
 
     bool SectorBitstreamStore::putSector(uint32_t lod, uint32_t sectorIndex,
                                          const uint8_t* container, size_t bytes,
@@ -67,7 +67,7 @@ namespace compute::svo {
 
         const uint64_t incoming = compute::streaming::containerOccupancy(container, bytes);
 
-        // ⚠️ EVERY INCOMING SLOT MUST EXIST IN THIS CASCADE'S GRID. An edge sector
+        // EVERY INCOMING SLOT MUST EXIST IN THIS CASCADE'S GRID. An edge sector
         // legitimately addresses cells past the maximum corner (sectorSpace.h's
         // ceil), and a container claiming one of those would be stored, found by
         // hasPage() for a page that does not exist, and handed to the decoder with
@@ -102,9 +102,16 @@ namespace compute::svo {
             : compute::streaming::mergeContainers(nullptr, 0, container, bytes, m_merged);
 
         if (status != ContainerStatus::Ok) {
+            // FormatMismatch is the codec bypass meeting bytes written the other
+            // way round. Named explicitly because the fix is procedural rather
+            // than in the code: L2 must be re-baked under one format.
             LOG_ERROR("[SectorBitstreamStore] Sector {} of LOD{} failed to splice ({}); "
-                      "{} bytes of voxelized density are being dropped.",
-                      sectorIndex, lod, compute::streaming::toString(status), bytes);
+                      "{} bytes of voxelized density are being dropped.{}",
+                      sectorIndex, lod, compute::streaming::toString(status), bytes,
+                      status == ContainerStatus::FormatMismatch
+                          ? " The sector already holds containers in the other codec format --"
+                            " re-bake the layer with the bypass in one position."
+                          : "");
             ++m_counters.mergeFailures;
             ++m_counters.rejects;
             return false;
@@ -131,7 +138,7 @@ namespace compute::svo {
         return true;
     }
 
-    // ── Reading ─────────────────────────────────────────────────────────────
+    // --- Reading ---
 
     const std::vector<uint8_t>* SectorBitstreamStore::getSector(uint32_t lod,
                                                                uint32_t sectorIndex) const {
@@ -255,7 +262,7 @@ namespace compute::svo {
         return true;
     }
 
-    // ── Invalidation ────────────────────────────────────────────────────────
+    // --- Invalidation ---
 
     bool SectorBitstreamStore::erasePage(uint32_t lod, uint32_t pageIndex) {
         if (!hasPage(lod, pageIndex)) return false;
@@ -318,8 +325,8 @@ namespace compute::svo {
         if (!isReady()) return true;
 
         bool ok = true;
-        uint32_t sectors[SVO_MAX_LODS] = { 0, 0, 0 };
-        uint32_t pages[SVO_MAX_LODS]   = { 0, 0, 0 };
+        uint32_t sectors[SVO_MAX_LODS] = {};
+        uint32_t pages[SVO_MAX_LODS]   = {};
 
         for (const auto& [key, entry] : m_sectors) {
             const uint32_t lod = sectorKeyLod(key);

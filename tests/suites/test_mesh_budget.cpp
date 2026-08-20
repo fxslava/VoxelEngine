@@ -397,3 +397,183 @@ TEST(MeshBudgetCeiling, TiesBreakDeterministically) {
         EXPECT_EQ(a.drops[i].lod,      b.drops[i].lod)      << "drop " << i;
     }
 }
+
+// ============================================================================
+// THE VISIBILITY HIERARCHY -- RULES A, B AND C
+//
+// Rule A  a chunk absent from the frame's PageID request buffer is INVISIBLE.
+// Rule B  invisible chunks are surrendered before any visible one is touched.
+// Rule C  within the invisible population the order is strictly by resolution:
+//         every invisible LOD0 block before any invisible LOD1 block, and so on.
+//
+// These are ordering rules, so every test below asserts on the ORDER or on the
+// membership of the drop list rather than on the total freed -- a plan can free
+// exactly the right number of vertices from exactly the wrong blocks.
+// ============================================================================
+
+namespace {
+
+/// Same shape as makeChunk, with the visibility flag Rule A keys on.
+MeshBudgetCandidate makeSeenChunk(uint32_t macroIdx, float distance, bool visible) {
+    MeshBudgetCandidate candidate = makeChunk(macroIdx, distance);
+    candidate.visible = visible;
+    return candidate;
+}
+
+/// Position of the first drop naming @p macroIdx at @p lod, or SIZE_MAX.
+size_t dropIndex(const MeshBudgetPlan& plan, uint32_t macroIdx, uint32_t lod) {
+    for (size_t i = 0; i < plan.drops.size(); ++i) {
+        if (plan.drops[i].macroIdx == macroIdx && plan.drops[i].lod == lod) return i;
+    }
+    return SIZE_MAX;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// RULE B. A visible chunk under the camera keeps its geometry while anything
+// invisible still has some to give -- even when the invisible chunk is NEARER,
+// which is the case furthest-first alone gets wrong.
+// ---------------------------------------------------------------------------
+TEST(MeshBudgetVisibility, InvisibleChunksAreSurrenderedFirst) {
+    std::vector<MeshBudgetCandidate> chunks;
+
+    // The invisible one is CLOSER. Under the old furthest-first rule it would
+    // have been the last thing touched.
+    chunks.push_back(makeSeenChunk(1, 100.0f, /*visible*/ false));
+    chunks.push_back(makeSeenChunk(2, 400.0f, /*visible*/ true));
+
+    // Rings wide enough that stage 1 demotes nothing: this test is about the
+    // ceiling, and a demotion would free blocks before the hierarchy ran.
+    const MeshBudgetRings rings = makeRings(10000.0f, 20000.0f,
+                                            totalVertices(chunks) - 1000u);
+
+    const MeshBudgetPlan plan = planMeshBudget(chunks, rings);
+
+    EXPECT_TRUE(dropped(plan, 1, 0))
+        << "the invisible chunk kept its LOD0 block while the budget was over";
+    EXPECT_FALSE(dropped(plan, 2, 0))
+        << "a VISIBLE chunk was evicted while an invisible one still held geometry, which "
+           "is Rule B inverted -- and it is what makes the chunk under the camera pop";
+
+    EXPECT_EQ(plan.visibleEvictions, 0u);
+    EXPECT_GT(plan.invisibleEvictions, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// RULE C. Strictly by resolution across the whole invisible population -- NOT
+// chunk by chunk. Every invisible LOD0 goes before any invisible LOD1, so a
+// second invisible chunk's LOD0 is taken before the first one's LOD1.
+// ---------------------------------------------------------------------------
+TEST(MeshBudgetVisibility, InvisibleBlocksGoFinestFirstAcrossAllChunks) {
+    std::vector<MeshBudgetCandidate> chunks;
+    chunks.push_back(makeSeenChunk(1, 500.0f, /*visible*/ false));
+    chunks.push_back(makeSeenChunk(2, 100.0f, /*visible*/ false));
+
+    // Tight enough to reach past the LOD0 blocks and into the LOD1s.
+    const MeshBudgetRings rings = makeRings(10000.0f, 20000.0f, 1000u);
+
+    const MeshBudgetPlan plan = planMeshBudget(chunks, rings);
+
+    const size_t lod0Far  = dropIndex(plan, 1, 0);
+    const size_t lod0Near = dropIndex(plan, 2, 0);
+    const size_t lod1Far  = dropIndex(plan, 1, 1);
+    const size_t lod1Near = dropIndex(plan, 2, 1);
+
+    ASSERT_NE(lod0Far,  SIZE_MAX);
+    ASSERT_NE(lod0Near, SIZE_MAX);
+    ASSERT_NE(lod1Far,  SIZE_MAX);
+    ASSERT_NE(lod1Near, SIZE_MAX);
+
+    EXPECT_LT(lod0Near, lod1Far)
+        << "the far chunk's LOD1 block was taken before the near chunk's LOD0. That is "
+           "furthest-first over whole chunks, not Rule C -- it sheds the coarse fallback "
+           "that keeps the horizon while a 7,700-vertex block nobody can see survives";
+    EXPECT_LT(lod0Far, lod1Near);
+    EXPECT_LT(lod0Far, lod1Far);
+}
+
+// ---------------------------------------------------------------------------
+// ...AND THE DEEP CASCADES ARE IN THE SWEEP.
+//
+// The stages this replaced surrendered LOD0 and LOD1 by name and then evicted
+// whole chunks, so on an eleven-deep chain every block from LOD2 outward could
+// only be freed by the pass that makes holes.
+// ---------------------------------------------------------------------------
+TEST(MeshBudgetVisibility, EveryCascadeIsReachableByTheCheapPass) {
+    ASSERT_GT(compute::svo::SVO_MAX_LODS, 3u) << "this test assumes a deep chain";
+
+    MeshBudgetCandidate deep;
+    deep.macroIdx = 9;
+    deep.distance = 50.0f;
+    deep.visible  = false;
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        deep.lodVertices[lod] = 1000u;
+    }
+
+    const std::vector<MeshBudgetCandidate> chunks{ deep };
+
+    // Room for one block only, so the sweep has to walk the entire chain.
+    const MeshBudgetPlan plan = planMeshBudget(chunks, makeRings(10000.0f, 20000.0f, 1000u));
+
+    for (uint32_t lod = 0; lod + 1 < compute::svo::SVO_MAX_LODS; ++lod) {
+        EXPECT_TRUE(dropped(plan, 9, lod))
+            << "LOD" << lod << " was never surrendered, so the sweep does not reach it";
+    }
+
+    // The drops are in ascending cascade order, which is Rule C stated directly.
+    uint32_t previous = 0;
+    for (const compute::memory::MeshBudgetDrop& drop : plan.drops) {
+        EXPECT_GE(drop.lod, previous) << "the sweep went back to a finer cascade";
+        previous = drop.lod;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RULE B's LAST RESORT. When the invisible population is exhausted and the
+// budget is still not met, the visible set is reached into -- and that is the
+// condition worth reporting, because no eviction order is a good one there.
+// ---------------------------------------------------------------------------
+TEST(MeshBudgetVisibility, TheVisibleSetIsReachedIntoOnlyWhenNothingElseIsLeft) {
+    std::vector<MeshBudgetCandidate> chunks;
+    chunks.push_back(makeSeenChunk(1, 100.0f, /*visible*/ false));
+    chunks.push_back(makeSeenChunk(2, 200.0f, /*visible*/ true));
+
+    // Below one chunk's worth, so everything invisible goes and it is still over.
+    const MeshBudgetPlan plan = planMeshBudget(chunks, makeRings(10000.0f, 20000.0f, 500u));
+
+    EXPECT_GT(plan.invisibleEvictions, 0u);
+    EXPECT_GT(plan.visibleEvictions, 0u)
+        << "the budget could not be met without touching the visible set, and the plan "
+           "reports having touched none of it";
+
+    // Every invisible drop precedes every visible one.
+    size_t lastInvisible = 0;
+    size_t firstVisible  = SIZE_MAX;
+    for (size_t i = 0; i < plan.drops.size(); ++i) {
+        if (plan.drops[i].macroIdx == 1) lastInvisible = i;
+        if (plan.drops[i].macroIdx == 2 && firstVisible == SIZE_MAX) firstVisible = i;
+    }
+    ASSERT_NE(firstVisible, SIZE_MAX);
+    EXPECT_LT(lastInvisible, firstVisible)
+        << "a visible block was taken before the invisible population was exhausted";
+}
+
+// ---------------------------------------------------------------------------
+// RULE A's DEFAULT. A caller that supplies no visibility -- the readback not
+// running, or a test -- must not have the whole cache treated as on screen,
+// which would make Rule B refuse every eviction and the budget unenforceable.
+// ---------------------------------------------------------------------------
+TEST(MeshBudgetVisibility, NoVisibilitySignalStillMeetsTheBudget) {
+    std::vector<MeshBudgetCandidate> chunks;
+    for (uint32_t i = 0; i < 8; ++i) chunks.push_back(makeChunk(i, 100.0f + float(i)));
+
+    const uint64_t budget = totalVertices(chunks) / 4;
+    const MeshBudgetPlan plan = planMeshBudget(chunks, makeRings(10000.0f, 20000.0f, budget));
+
+    EXPECT_TRUE(plan.withinBudget)
+        << "with no visibility signal the planner freed nothing and left the cache over "
+           "budget, which is an acquire() that returns invalid and a visible hole";
+    EXPECT_LE(plan.verticesAfter, budget);
+    EXPECT_EQ(plan.visibleEvictions, 0u) << "nothing was marked visible, so nothing can be";
+}

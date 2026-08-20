@@ -119,6 +119,15 @@ namespace compute::memory {
         /// than assumed, because a chunk that has been demoted once already has
         /// holes in this array and must not be charged for them twice.
         uint32_t lodVertices[svo::SVO_MAX_LODS] = {};
+
+        /// RULE A. True when this chunk appeared in the frame's PageID request
+        /// buffer. Everything else is INVISIBLE and is surrendered first.
+        ///
+        /// Defaults to false, which is the safe direction for a caller that does
+        /// not supply visibility: the planner then behaves as it did before the
+        /// rule existed -- furthest-first over one population -- rather than
+        /// treating the whole cache as on screen and refusing to free anything.
+        bool visible = false;
     };
 
     /// One block to hand back.
@@ -150,6 +159,14 @@ namespace compute::memory {
         /// small for the streaming radius.
         uint32_t demotions = 0;
         uint32_t evictions = 0;
+
+        /// Evictions that took an INVISIBLE chunk's block, and ones that had to
+        /// reach into the visible set because the invisible population was
+        /// already exhausted. The second climbing is the signal that the budget
+        /// is smaller than what the camera can actually see -- the condition
+        /// under which no eviction order is a good one.
+        uint32_t invisibleEvictions = 0;
+        uint32_t visibleEvictions   = 0;
 
         /// False when even evicting everything would not fit -- which can only
         /// happen with a budget smaller than a single chunk's LOD2 block, and is

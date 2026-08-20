@@ -171,6 +171,7 @@ namespace compute::svo {
         encode.lod         = lod;
         encode.sectorIndex = sectorIndex;
         encode.cls         = request.cls;
+        encode.storage     = request.storage;
 
         m_params.clear();
         m_refs.clear();
@@ -272,6 +273,16 @@ namespace compute::svo {
         ++out.stats.sectorsEncoded;
         out.sectors.push_back(std::move(baked));
         return true;
+    }
+
+    std::string formatPerCascade(const uint64_t (&perLod)[SVO_MAX_LODS]) {
+        std::string out;
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (perLod[lod] == 0) continue;
+            if (!out.empty()) out += ' ';
+            out += "L" + std::to_string(lod) + ":" + std::to_string(perLod[lod]);
+        }
+        return out.empty() ? std::string("none") : out;
     }
 
     // =======================================================================
@@ -382,12 +393,11 @@ namespace compute::svo {
         // a layer that is almost right.
         out.ok = ok && out.stats.encodeFailures == 0;
 
-        LOG_INFO("[OfflineVoxelizer] Layer {:016x} baked: {} sectors, {} pages "
-                 "(LOD0 {}, LOD1 {}, LOD2 {}), {} empty pages skipped, {:.2f} MiB. {}",
-                 request.layerUuid, out.stats.sectorsEncoded,
-                 out.stats.written[0] + out.stats.written[1] + out.stats.written[2],
-                 out.stats.written[0], out.stats.written[1], out.stats.written[2],
-                 out.stats.emptyPages, out.stats.bytes / (1024.0 * 1024.0),
+        LOG_INFO("[OfflineVoxelizer] Layer {:016x} baked: {} sectors, {} pages [{}], {} empty "
+                 "pages skipped, {:.2f} MiB. {}",
+                 request.layerUuid, out.stats.sectorsEncoded, out.stats.totalWritten(),
+                 formatPerCascade(out.stats.written), out.stats.emptyPages,
+                 out.stats.bytes / (1024.0 * 1024.0),
                  out.ok ? "Complete." : "INCOMPLETE -- the result must be discarded.");
 
         return out.ok;

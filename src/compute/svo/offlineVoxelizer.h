@@ -77,6 +77,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace compute::svo {
@@ -121,6 +122,11 @@ namespace compute::svo {
         /// How the containers are filed. `Voxelized` for a layer whose bytes are
         /// its only copy; `Warm` only once a `.voxel` exists to re-read them from.
         BitstreamClass cls = BitstreamClass::Voxelized;
+
+        /// Codec or raw blocks. Every other property of the bake -- which pages are
+        /// walked, which cascades, the sector keys, the occupancy -- is identical
+        /// either way, which is what lets the two modes be compared page for page.
+        VoxelStorageMode storage = VoxelStorageMode::Compressed;
     };
 
     /// One sector's finished container, ready for `SectorBitstreamStore::putSector`.
@@ -153,7 +159,19 @@ namespace compute::svo {
 
         /// Bytes across every container produced.
         uint64_t bytes = 0;
+
+        /// Pages written across EVERY cascade. Summing three of them by hand is
+        /// how LOD3..LOD10 went unreported while the chain was eleven deep.
+        uint64_t totalWritten() const {
+            uint64_t total = 0;
+            for (const uint64_t n : written) total += n;
+            return total;
+        }
     };
+
+    /// "L0:9427 L1:1416 L2:192" -- cascades that wrote nothing are omitted, and
+    /// no cascade is omitted because a format string ran out of placeholders.
+    std::string formatPerCascade(const uint64_t (&perLod)[SVO_MAX_LODS]);
 
     struct OfflineBakeResult {
         VoxelizeFootprint        footprint;

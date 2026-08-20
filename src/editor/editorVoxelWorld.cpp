@@ -1995,8 +1995,15 @@ namespace editor {
                                                 pendingLayerDesc.blendRadius,
                                                 pendingLayerDesc.order);
 
+        // The mode is chosen HERE and travels on the request, so the worker does not
+        // read process state a tick later than the decision was made. The global
+        // bypass supplies the default, which is what keeps `--raw-codec` end to end.
+        const compute::svo::VoxelStorageMode storage =
+            compute::svo::sectorCodecBypassed() ? compute::svo::VoxelStorageMode::Raw
+                                                : compute::svo::VoxelStorageMode::Compressed;
+
         if (!voxelizeTask.start(&cuda, &offlineVoxelizer, tree, sourceUuid, bounds,
-                                compute::svo::SVO_MAX_LODS, context.bandMetres)) {
+                                compute::svo::SVO_MAX_LODS, context.bandMetres, storage)) {
             return false;
         }
 
@@ -2476,9 +2483,10 @@ namespace editor {
         voxelizeComplete     = nullptr;
 
         LOG_INFO("[Editor] Voxelize complete: source layer {:016x} is now the codec-backed layer "
-                 "{:016x}. {} sectors, LOD0 {}, LOD1 {}, LOD2 {} pages, {:.2f} MiB.",
+                 "{:016x}. {} sectors, {} pages [{}], {:.2f} MiB.",
                  outcome.sourceUuid, outcome.bakedUuid, result.stats.sectorsEncoded,
-                 result.stats.written[0], result.stats.written[1], result.stats.written[2],
+                 result.stats.totalWritten(),
+                 compute::svo::formatPerCascade(result.stats.written),
                  result.stats.bytes / (1024.0 * 1024.0));
 
         if (done) done(outcome);

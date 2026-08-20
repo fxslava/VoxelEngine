@@ -112,8 +112,50 @@ namespace renderer {
 
         uint64_t frameCounter = 1;
 
+        /// Mints a texture, or an entry whose `texture` is NULL when the
+        /// allocation was refused. See the note on allocationFits().
         PooledTexture createTextureInternal(const textureDesc& desc, const std::string& name);
+
+        /// The same for a buffer.
         PooledBuffer createBufferInternal(const bufferDesc& desc, const std::string& name);
+
+        // ======================================================================
+        // ⚠️ THE BOUNDS CHECK THAT RUNS *BEFORE* D3D12MA IS ASKED
+        //
+        // A request past the adapter's budget is refused here rather than
+        // attempted, for two reasons that are not the same reason:
+        //
+        //   * An attempt that succeeds by spilling into system memory is worse
+        //     than a refusal. The pools this class hands out are read by CUDA
+        //     kernels over PCIe; a "successful" 8 GiB vertex pool on a 6 GiB
+        //     card is a frame time nobody can diagnose from a counter.
+        //   * An attempt that fails hard can take the DEVICE with it rather than
+        //     just the allocation, and a removed device is not something the
+        //     caller's `if (!buffer)` can fall back from.
+        //
+        // Deliberately advisory-conservative: it uses D3D12MA's own budget,
+        // which is IDXGIAdapter3::QueryVideoMemoryInfo when the runtime provides
+        // it, and passes everything when it is not available. It is a guard
+        // against an order-of-magnitude mistake (a hand-edited config asking for
+        // 16 GiB), not a precise accountant.
+        //
+        // ⚠️ BUFFERS ONLY, AND THE ASYMMETRY IS THE POINT. The buffers this
+        // guards are the pools sized from a USER SETTING -- a hand-edited
+        // engineConfig.json can ask for 16 GiB -- and their callers have a
+        // smaller budget to fall back to. Render targets are sized by the
+        // VIEWPORT: there is no smaller one to ask for, and refusing the frame's
+        // G-buffer to avoid paging would trade a slow frame for no frame. They
+        // are attempted and their failure is handled, not predicted.
+        //
+        // @return false when @p bytes cannot plausibly be met, having logged why.
+        // ======================================================================
+        bool allocationFits(uint64_t bytes, const std::string& name) const;
+
+        /// Headroom, in bytes, the guard insists on leaving unclaimed. The swap
+        /// chain, the descriptor heaps and every driver-side object live outside
+        /// D3D12MA's accounting, so an allocation that exactly fills the budget
+        /// is already over it.
+        static constexpr uint64_t kBudgetHeadroomBytes = 256ull * 1024ull * 1024ull;
 
         /// Fence value a resource retired right now must be held past. Signals
         /// the queue, so everything submitted before this call is covered.
@@ -168,11 +210,21 @@ namespace renderer {
         /// buffers here are shared with CUDA and imported by pointer elsewhere.
         void clearAll();
 
+        /// @return nullptr when the allocation was refused or failed. Callers
+        ///         must check: an out-of-memory target used to come back as a
+        ///         non-null object with no D3D12 resource inside it, which
+        ///         every guard in the engine let through -- see the note at the
+        ///         top of the .cpp.
         gpuTexture* acquire(const textureDesc& desc, const std::string& name);
+
+        /// @return nullptr on failure, as acquire() does. A failed REBUILD also
+        ///         forgets the name, so the next call at a smaller size mints a
+        ///         fresh target rather than re-failing forever.
         gpuTexture* getPersistentTarget(const textureDesc& desc, const std::string& name);
         void release(gpuTexture* texture);
         void clearPersistent();
 
+        /// @return nullptr on failure. See acquire().
         gpuBuffer* acquireBuffer(const bufferDesc& desc, const std::string& name);
 
         /// Looked up by NAME, but the description still has to match: a request
@@ -184,6 +236,12 @@ namespace renderer {
         /// shared handle, so anything holding a CUexternalMemory over the old
         /// one must destroy it BEFORE asking for the new size. VoxelMeshCache
         /// does this by destroy()-ing before it re-initialises.
+        ///
+        /// @return nullptr when the allocation was refused or failed -- which
+        ///         for THIS function is the load-bearing case, because it is the
+        ///         one a user-settable pool size flows through. A failed rebuild
+        ///         forgets the name, so a caller that comes back with a smaller
+        ///         budget gets a fresh buffer instead of the same refusal.
         gpuBuffer* getPersistentBuffer(const bufferDesc& desc, const std::string& name);
 
         /// Gives up a persistent buffer entirely: it is retired against the

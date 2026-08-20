@@ -204,6 +204,18 @@ struct ScoutParams {
     /// threshold, passed rather than assumed so the scout stops where geometry
     /// actually is.
     uint32_t solidThreshold;
+
+    /// How many pending pages ONE ray may report before it gives up and stops.
+    ///
+    /// The march used to emit the first hole it met and return, on the argument
+    /// that what is behind a missing page cannot be judged until the page is
+    /// here. That is true and it is also why a hole behind a hole took one frame
+    /// per layer to be asked for. Emitting several and marching on trades a few
+    /// requests that turn out to be occluded for filling a column in one frame.
+    ///
+    /// Bounded rather than unlimited: a ray down the length of a cold-loaded
+    /// layer would otherwise emit a page per step for the whole march.
+    uint32_t maxHolesPerRay;
 };
 
 // ---------------------------------------------------------------------------
@@ -361,7 +373,7 @@ __device__ __forceinline__ bool scoutClipToWorld(const ScoutParams& p,
 // is small, and the pass is meant to be a rounding error on the frame -- at
 // 1920x1080 in 8x8 tiles this is 32,400 threads, i.e. one small dispatch.
 // ===========================================================================
-static_assert(sizeof(ScoutParams) == 104, "host ScoutParamsGpu in svoScout.cpp must agree");
+static_assert(sizeof(ScoutParams) == 108, "host ScoutParamsGpu in svoScout.cpp must agree");
 
 extern "C" __global__ void svo_scout_kernel(ScoutParams params,
                                             const ScoutCascade* __restrict__ cascades,
@@ -393,6 +405,9 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
 
     // A camera inside the world starts at tMin rather than at the box entry.
     t = fmaxf(t, params.tMin);
+
+    // Pending pages this ray has reported. See ScoutParams::maxHolesPerRay.
+    uint32_t emitted = 0;
 
     for (uint32_t step = 0; step < params.maxSteps && t < tExit; ++step) {
         const float px = params.ox + dx * t;
@@ -461,7 +476,24 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
             // being added to one predicate rather than to this branch.
             scoutEmit((lod << SCOUT_PAGEID_CHUNK_BITS) | (page & SCOUT_PAGEID_CHUNK_MASK),
                       hashTable, outList);
-            return;
+
+            // --- AND KEEP GOING, WHICH IS THE AGGRESSIVE HALF ---
+            //
+            // Stopping here was correct and slow: what is behind a missing page
+            // genuinely cannot be judged until the page arrives, so the ray
+            // stopped and the page behind it waited for the next frame. A column
+            // n pages deep therefore took n frames to be asked for, and a camera
+            // turning towards cold geometry saw the holes fill in one layer at a
+            // time.
+            //
+            // Marching on reports the whole column at once. The requests behind
+            // the first may turn out to be occluded once it lands -- that is the
+            // price, and it is bounded by maxHolesPerRay and by the dedup table
+            // the emit goes through.
+            if (++emitted >= params.maxHolesPerRay) return;
+
+            t += fmaxf(pageSpan, 1e-3f);
+            continue;
         }
 
         if (state == SVO_PAGE_SOLID) return;         // opaque; nothing behind it matters

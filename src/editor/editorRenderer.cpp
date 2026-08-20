@@ -420,8 +420,17 @@ namespace editor {
         ctx.viewMode          = viewMode;
 
         activePipeline->addToGraph(frameGraph, ctx);
-        frameGraph.compile();
-        frameGraph.execute(&frameList);
+
+        // ⚠️ A DROPPED FRAME IS THE FALLBACK, AND clear() STILL RUNS. compile()
+        // returns false only when a transient could not be allocated even after
+        // the pool gave back everything it was holding -- i.e. VRAM is gone.
+        // Executing anyway would record passes against resources that do not
+        // exist; skipping clear() would leave this frame's pass declarations
+        // stacked under the next one's. The viewport keeps showing the previous
+        // frame's texture, which is the correct thing for it to show.
+        if (frameGraph.compile()) {
+            frameGraph.execute(&frameList);
+        }
 
         // Returns this frame's transients to the pool. Retiring them is NOT done
         // here: the command list they were just recorded into has not been closed

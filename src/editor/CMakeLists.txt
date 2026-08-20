@@ -38,6 +38,11 @@ set(EDITOR_SOURCES
     # EditorVoxelWorld, which cannot run without CUDA and a world.
     voxelLayerReconcile.h  voxelLayerReconcile.cpp
 
+    # "Voxelize Procedural Layer", start to finish. Out of the frame loop
+    # because the migration runs against the pagers and spans seconds of ticks;
+    # out of the outliner because a panel's state does not.
+    voxelBakeService.h  voxelBakeService.cpp
+
     # Undo/redo. The Command pattern, one edit per object: iEditorCommand is the
     # contract, editorCommands the concrete edits, commandHistory the two stacks,
     # and editorUndo the face the panels see -- it is the only one of the four
@@ -58,6 +63,11 @@ set(EDITOR_SOURCES
     panels/assetBrowser.h    panels/assetBrowser.cpp
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
+
+    # Diagnostic overlays drawn over the viewport image. Separate from the panel
+    # so retiring a debug view takes its overlay with it rather than leaving a
+    # dead branch in the editing surface.
+    panels/debugOverlays.h   panels/debugOverlays.cpp
 )
 
 # WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.

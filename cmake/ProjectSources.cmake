@@ -438,6 +438,10 @@ set(TEST_SUITES
     tests/suites/test_cave_kernel.cpp
     tests/suites/test_editor_rock_world.cpp
     tests/suites/test_editor_undo.cpp
+    # Device-free: the viewport unprojection the sculpt brush marches along.
+    # Moved out of EditorApp in shift 27; a wrong ray does not fail, it puts the
+    # dab somewhere else.
+    tests/suites/test_editor_camera_ray.cpp
     tests/suites/test_viewport_resize.cpp
     # Device-free, and the only part of the geometry-cache profiler a machine
     # can check: that a cell's area really is its block's share of the pool.
@@ -474,6 +478,12 @@ set(TEST_SUITES
     # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
     tests/suites/test_engine_config.cpp
     tests/suites/test_page_id_feedback.cpp
+    # Device-free: the two PageID DEBUG VIEWS. A debug view that is wrong does not
+    # look wrong -- it looks like a finding -- and this is the only direct evidence
+    # anywhere about what the paging feedback is asking for. Pins the no-page bound
+    # (which shipped as a cascade count and reported the whole deep field as sky)
+    # and parses the shader's palette against the C++ one the legend draws from.
+    tests/suites/test_page_id_visualizer.cpp
     tests/suites/test_benchmarks.cpp
     # The waterfall, one suite per tier. See the file headers for which of them
     # need a device: only test_packet_vram.cpp does.
@@ -531,6 +541,10 @@ set(TEST_EDITOR_SOURCES
     # -- shift 24 lost a whole pass to it being fed a claim list built from the
     # wrong uuid. See src/editor/voxelLayerReconcile.h.
     src/editor/voxelLayerReconcile.cpp
+    # The viewport camera. DirectXMath and nothing else -- no ImGui, no engine
+    # header -- which is what lets the unprojection the sculpt brush depends on
+    # be asserted directly rather than only through a running editor.
+    src/editor/editorCamera.cpp
 )
 
 set(TEST_SOURCES

@@ -267,8 +267,14 @@ namespace renderer {
             activePipeline->addToGraph(frameGraph, ctx);
         }
 
-        frameGraph.compile();
-        frameGraph.execute(&mainList);
+        // See EditorRenderer's copy of this: false means a transient could not be
+        // allocated, and the frame is dropped rather than recorded against
+        // resources that do not exist. The command list is still closed and
+        // submitted -- it holds the descriptor-heap binding and, on the frames
+        // that got this far, the barriers the swap chain needs.
+        if (frameGraph.compile()) {
+            frameGraph.execute(&mainList);
+        }
         mainList.close();
 
         // [NEW] 1. Make DX12 wait for the CUDA simulation to finish

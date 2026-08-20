@@ -1,4 +1,6 @@
 #include "compute/svo/coarsePager.h"
+
+#include "compute/svo/voxelLayer.h"
 #include "core/logger.h"
 
 namespace compute::svo {
@@ -37,6 +39,18 @@ namespace compute::svo {
             LOG_ERROR("[CoarsePager] The sector decoder would not initialise; a voxelized "
                       "layer's coarse pages could not be streamed and would come back as air.");
             return false;
+        }
+
+        // One coarse page of scratch for the layer blend, taken once. A fill
+        // must not allocate: makeResident() is called from the bake's job
+        // building loop and from the scout's service path, and a cuMemAlloc
+        // there is a driver-wide serialisation point in the middle of both.
+        if (cuMemAlloc(&m_dLayerScratch, kCoarsePageBytes) != CUDA_SUCCESS) {
+            LOG_WARN("[CoarsePager] Could not take a {} B blend scratch page; a voxelized "
+                     "layer's coarse cascades will fall back to the CSG stack, which for a "
+                     "layer whose primitives are gone means air in the far field.",
+                     kCoarsePageBytes);
+            m_dLayerScratch = 0;
         }
 
         m_fillParams.resize(1);
@@ -137,6 +151,8 @@ namespace compute::svo {
         m_decodeScratch.clear();
         m_decodeScratch.shrink_to_fit();
         m_sectorStore = nullptr;
+        m_layers = nullptr;
+        if (m_dLayerScratch) { cuMemFree(m_dLayerScratch); m_dLayerScratch = 0; }
         m_sectorSpace = nullptr;
         m_fillParams.clear();
         m_fillRefs.clear();
@@ -253,6 +269,7 @@ namespace compute::svo {
                 ++m_stats.decodes[lod];
             } else {
                 fillGroup(lod, groupIndex, page, stream);
+                blendLayersInto(lod, groupIndex, page, stream);
                 m_slotFillGen[lod][slot] = m_fillGeneration;
             }
             ++m_stats.refills[lod];
@@ -294,6 +311,13 @@ namespace compute::svo {
             ++m_stats.decodes[lod];
         } else {
             fillGroup(lod, groupIndex, page, stream);
+            blendLayersInto(lod, groupIndex, page, stream);
+
+            // The generation, NOT kVoxelizedFillGen, even when a layer
+            // contributed. A composited page has a CSG half as well, and that
+            // half goes stale when the tree moves -- filing it as "never
+            // re-fill" would freeze the live part of the world at whatever it
+            // was when the far field was first looked at.
             m_slotFillGen[lod][slot] = m_fillGeneration;
         }
 
@@ -331,6 +355,94 @@ namespace compute::svo {
         // lets the same decoder serve both without knowing which it is.
         return m_decoder.decode(m_decodeScratch.data(), m_decodeScratch.size(),
                                 m_svo->getCoarsePool(lod), &pageIndex, 1, stream);
+    }
+
+    // ══════════════════ THE LAYER HALF OF A COARSE PAGE ══════════════════
+    //
+    // See setLayerRegistry() for what its absence cost. In one line: voxelizing
+    // a layer destroys its primitives, so `fillGroup()` has nothing to evaluate
+    // and publishes an empty page -- and an empty RESIDENT page is worse than a
+    // missing one, because it stops every scout ray that reaches it and stops
+    // the group being asked for again.
+    //
+    // ⚠️ ONE SCRATCH PAGE, REUSED, AND THAT IS SAFE FOR EXACTLY ONE REASON:
+    // every decode and every composite below is issued on `stream`, and a stream
+    // serialises. The composite of layer N is ordered ahead of the decode of
+    // layer N+1 into the same scratch. Two streams here would need two scratches
+    // and a fence, which is the shape CsgEvaluator's single-scratch hazard took
+    // in shift 23.
+    uint32_t CoarsePager::blendLayersInto(uint32_t lod, uint32_t groupIndex,
+                                          uint32_t pageIndex, CUstream stream) {
+        if (!m_layers || m_layers->empty() || !m_decoder.isReady()) return 0;
+        if (!m_dLayerScratch) return 0;
+
+        const GroupAnchor anchor = coarseGroupAnchor(groupIndex, lod,
+                                                     m_svo->getGridX(), m_svo->getGridY(),
+                                                     m_svo->getGridZ());
+        if (!anchor.valid) return 0;
+
+        const SvoWorldConfig& config = m_svo->getWorldConfig();
+
+        // The cascade's own step, derived the same way fillGroup() derives it --
+        // and the band has to match, because the stored bytes are quantised
+        // distances and dequantising them against a different band is a surface
+        // in the wrong place rather than a wrong shade.
+        const float voxelStep  = coarseWorldStep(config.getVoxelSizeX(), lod);
+        const float bandMetres = kDensityBandVoxels * voxelStep;
+
+        uint32_t blended = 0;
+
+        for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
+            VoxelLayer* layer = owned.get();
+
+            // ⚠️ THE ANCHOR'S COVERAGE STANDS FOR THE GROUP'S, and it is the
+            // conservative direction only by accident of the footprint being a
+            // box -- a group whose anchor is outside a layer's box cannot have
+            // any part of the layer in it, because the box is convex and the
+            // anchor is its minimum corner in every axis.
+            if (!layer || !layer->covers(anchor.cx, anchor.cy, anchor.cz)) continue;
+
+            const SectorSpace* space = layer->cascades().cascade(lod);
+            if (!space || !space->isValid()) continue;
+
+            const uint32_t sector = space->sectorOf(groupIndex);
+            if (sector == kInvalidSector) continue;
+
+            // Faults the sector off disk if L2 has dropped it. Cheap and
+            // idempotent when it is already there, which is the common case
+            // once the camera has settled.
+            if (!layer->store().hasSector(lod, sector) &&
+                !layer->ensureSectorResident(lod, sector)) {
+                continue;
+            }
+
+            if (!layer->store().hasPage(lod, groupIndex)) continue;
+            if (!layer->store().extractPage(lod, groupIndex, m_decodeScratch)) continue;
+
+            uint32_t scratchPage = 0;
+            if (!m_decoder.decode(m_decodeScratch.data(), m_decodeScratch.size(),
+                                  m_dLayerScratch, &scratchPage, 1, stream)) {
+                continue;
+            }
+
+            const VoxelLayerDesc& desc = layer->desc();
+
+            m_cuda->launchKernel("shaders/composite.ptx|composite_layer_kernel",
+                1, 1, 1,
+                kCoarsePageDim, kCoarsePageDim, 1,
+                stream,
+                m_svo->getCoarsePool(lod), pageIndex,
+                m_dLayerScratch,
+                kCoarsePageDim,
+                static_cast<uint32_t>(desc.blend),
+                desc.blendRadius,
+                bandMetres
+            );
+            ++blended;
+        }
+
+        if (blended > 0) ++m_stats.layerBlends[lod];
+        return blended;
     }
 
     bool CoarsePager::fillGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex,

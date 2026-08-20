@@ -2,9 +2,9 @@
 //
 // The page-table sentinels, and the ONE predicate that decides whether an entry
 // is a pool index or a sentinel. Included by svo_sampler.cuh, render.cu and
-// mc.cu so the four states cannot drift between them -- render.cu used to carry
+// mc.cu so the five states cannot drift between them -- render.cu used to carry
 // its own copy of the #defines, which is exactly the kind of duplication that
-// survives right up until a fifth state is added.
+// survives right up until another state is added.
 //
 // ── WHY THE PREDICATE EXISTS, AND WHY OPEN-CODING IT IS A BUG ────────────────
 //
@@ -21,8 +21,8 @@
 //
 // svoPageIsResident() is the only sanctioned spelling. Sentinels are allocated
 // DOWNWARD from 0xFFFFFFFF so the test stays a single unsigned compare against
-// the lowest one, and adding a fifth costs one line here and nothing anywhere
-// else.
+// the lowest one, and adding another costs one line here and nothing anywhere
+// else. SVO_PAGE_L2_AVAILABLE was the fifth and cost exactly that.
 #pragma once
 
 #include <stdint.h>
@@ -48,10 +48,43 @@
 #define SVO_PAGE_COMPRESSED 0xFFFFFFFCu
 
 /**
+ * A VoxelLayer's compressed bitstream covers this page. It is in L2, or it is
+ * on disk one seek below L2, and it has NOT been unpacked into L1.
+ *
+ * ── WHY THIS IS NOT JUST COMPRESSED, WHICH SOUNDS IDENTICAL ───────────────
+ *
+ * To a SAMPLER it is identical: both answer 0, and a kernel reading density has
+ * no use for the difference. What differs is WHO WROTE IT, and what that
+ * implies about who can serve the request.
+ *
+ * COMPRESSED is the EVICTOR's word. It means "this page was resident a moment
+ * ago, I took its slot, and the stores can produce it again", and it is only
+ * ever written over a cell the writer already owned.
+ *
+ * L2_AVAILABLE is TOPOLOGY STAMPING's word, about cells nothing has ever made
+ * resident. It is the answer to the cold-load question: a scene whose geometry
+ * lives entirely in a `.voxel` comes up with a page table full of EMPTY, EMPTY
+ * means "there was never anything here", so every scout ray skips the whole
+ * world and nothing is ever asked for. Stamping the layer's sector directory
+ * into the table is what turns that silence into a request.
+ *
+ * Keeping the two distinct is also what makes the picture legible.
+ * L2_AVAILABLE cells are a layer's OWN topology and their count is its
+ * footprint; COMPRESSED cells are churn. Merged, "how much of the world do we
+ * know about" and "how much did we just evict" would be one number.
+ *
+ * ⚠️ IT IS A PROMISE, AND RULE 3 RESTS ON IT. Marking a page L2_AVAILABLE
+ * asserts that something can produce it on demand. A stamp for a sector the
+ * directory does not list is a request nothing can serve -- and the ray that
+ * found it will find it again, every frame, forever.
+ */
+#define SVO_PAGE_L2_AVAILABLE 0xFFFFFFFBu
+
+/**
  * The lowest sentinel. Everything below it is a physical pool index; everything
  * at or above it is a state. NEW SENTINELS GO BELOW THIS AND MOVE IT DOWN.
  */
-#define SVO_PAGE_FIRST_SENTINEL SVO_PAGE_COMPRESSED
+#define SVO_PAGE_FIRST_SENTINEL SVO_PAGE_L2_AVAILABLE
 
 // The values are pinned as literals HERE and again in svoManager.h. The two
 // files cannot include each other -- one is compiled by nvcc, the other by
@@ -62,10 +95,29 @@ static_assert(SVO_PAGE_EMPTY      == 0xFFFFFFFFu, "host mirror in svoManager.h m
 static_assert(SVO_PAGE_SOLID      == 0xFFFFFFFEu, "host mirror in svoManager.h must agree");
 static_assert(SVO_PAGE_FALLBACK   == 0xFFFFFFFDu, "host mirror in svoManager.h must agree");
 static_assert(SVO_PAGE_COMPRESSED == 0xFFFFFFFCu, "host mirror in svoManager.h must agree");
+static_assert(SVO_PAGE_L2_AVAILABLE == 0xFFFFFFFBu, "host mirror in svoManager.h must agree");
 
 /// True when @p state is a physical index into the LOD pool.
 __device__ __host__ __forceinline__ bool svoPageIsResident(uint32_t state) {
     return state < SVO_PAGE_FIRST_SENTINEL;
+}
+
+/**
+ * True when @p state means "geometry exists here and you cannot read it yet".
+ *
+ * ⚠️ THE SCOUT'S WHOLE EMIT TEST, AND DELIBERATELY NOT A RESIDENCY TEST.
+ * Rule 2 is that discovery answers about EXISTENCE: a ray stops at a node
+ * because something is there, not because of which cache happens to be holding
+ * it this frame. A march that asked "is this in L1" would report a different
+ * world every time the arena churned, and the far field would appear and
+ * disappear with the camera's own working set.
+ *
+ * EMPTY and FALLBACK are excluded because there is nothing to fetch. SOLID is
+ * excluded because it already answers with density. Everything else means
+ * "exists, not readable", which is exactly a request.
+ */
+__device__ __host__ __forceinline__ bool svoPageIsPending(uint32_t state) {
+    return state == SVO_PAGE_COMPRESSED || state == SVO_PAGE_L2_AVAILABLE;
 }
 
 /// True when @p state is one of the sentinels -- i.e. the chunk is uniform or

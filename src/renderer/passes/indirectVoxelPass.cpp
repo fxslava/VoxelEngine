@@ -427,17 +427,58 @@ namespace renderer {
                         // and is not a fix for.
                         const compute::render::MeshLodBlend blend = voxelManager->meshLodBlend(lod);
 
-                        struct Group { uint32_t first, count, side; float boundary; ID3D12PipelineState* pso; };
-                        const Group groups[3] = {
-                            { 0, blend.solidCount, 0u, 0.0f,
-                              wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get() },
-                            { blend.solidCount, blend.fadeOutCount, 1u, blend.fadeOutBoundary,
-                              wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get() },
-                            { blend.solidCount + blend.fadeOutCount, blend.fadeInCount, 2u, blend.fadeInBoundary,
-                              wireframe ? shellMeshCoarseFadeWireframePSO.Get() : shellMeshCoarseFadePSO.Get() },
+                        // ══════════════════ RULE 5: THE SOLID GROUP SPLITS IN THREE ══════════════════
+                        //
+                        // ...and ONLY when the debug view is on. The solid run
+                        // is already ordered [PROCEDURAL | LAYER | FALLBACK] by
+                        // VoxelMeshCache::finishLists(), so the split costs two
+                        // extra ExecuteIndirects over the same buffer with the
+                        // same PSO and the same state -- and with the view off
+                        // it is the single call it has always been, byte for
+                        // byte. That is what makes the diagnosis free in the
+                        // shipping path rather than merely cheap.
+                        //
+                        // ⚠️ THE FADE GROUPS ARE NOT SPLIT AND MUST NOT BE. Both
+                        // halves of a fade have to carry the SAME extraData or
+                        // the two would tint differently on complementary halves
+                        // of one dither pattern, which reads as noise rather
+                        // than as a fade. They are labelled by their cascade
+                        // alone, with the class left at procedural.
+                        const uint32_t debugMode = voxelManager->meshDebugMode();
+
+                        struct Group {
+                            uint32_t first, count, side;
+                            float boundary;
+                            ID3D12PipelineState* pso;
+                            uint32_t drawClass;
                         };
 
-                        for (const Group& group : groups) {
+                        Group groups[5] = {};
+                        uint32_t groupCount = 0;
+
+                        ID3D12PipelineState* const solidPso =
+                            wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get();
+
+                        if (debugMode == 0) {
+                            groups[groupCount++] = { 0, blend.solidCount, 0u, 0.0f, solidPso, 0u };
+                        } else {
+                            const uint32_t layerFirst    = blend.proceduralCount;
+                            const uint32_t fallbackFirst = layerFirst + blend.layerCount;
+
+                            groups[groupCount++] = { 0,             blend.proceduralCount, 0u, 0.0f, solidPso, 0u };
+                            groups[groupCount++] = { layerFirst,    blend.layerCount,      0u, 0.0f, solidPso, 1u };
+                            groups[groupCount++] = { fallbackFirst, blend.fallbackCount,   0u, 0.0f, solidPso, 2u };
+                        }
+
+                        groups[groupCount++] = {
+                            blend.solidCount, blend.fadeOutCount, 1u, blend.fadeOutBoundary,
+                            wireframe ? shellMeshWireframePSO.Get() : shellMeshPSO.Get(), 0u };
+                        groups[groupCount++] = {
+                            blend.solidCount + blend.fadeOutCount, blend.fadeInCount, 2u, blend.fadeInBoundary,
+                            wireframe ? shellMeshCoarseFadeWireframePSO.Get() : shellMeshCoarseFadePSO.Get(), 0u };
+
+                        for (uint32_t g = 0; g < groupCount; ++g) {
+                            const Group& group = groups[g];
                             if (group.count == 0) continue;
 
                             cmdList.setPipelineState(group.pso);
@@ -450,6 +491,8 @@ namespace renderer {
                             // that is not undefined.
                             std::memcpy(&meshConstants.chunkId,    &group.boundary,  sizeof(float));
                             std::memcpy(&meshConstants.materialId, &blend.halfWidth, sizeof(float));
+                            meshConstants.extraData = packVoxelMeshDebug(
+                                static_cast<VoxelMeshDebugMode>(debugMode), lod, group.drawClass);
                             cmdList.pushGraphicsConstants(meshConstants);
 
                             cmdList.executeIndirect(cmdSigDrawInstanced.Get(), group.count, cmdBuf,

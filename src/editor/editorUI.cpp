@@ -1354,7 +1354,81 @@ namespace editor {
         ImGui::SameLine();
         if (ImGui::Button("Density Cache"))          showDensityCache = true;
 
+        drawFallbackDebugControls();
+
         ImGui::End();
+    }
+
+    // ══════════════════ RULE 5: THE VIEWPORT'S OWN INSTRUMENT ══════════════════
+    //
+    // ⚠️ THE COUNTERS AND THE COLOURS BELONG TOGETHER, and separating them
+    // was the temptation. `holes: 0` is a claim about the whole frame and says
+    // nothing about WHERE; the tint says where and nothing about how much. Each
+    // on its own is the shape of number that gets glanced at and believed.
+    //
+    // Everything here reads through the context hooks rather than through a
+    // local copy, because the mode decides how the draw pass groups its
+    // ExecuteIndirects -- a copy owned by this panel could disagree with the
+    // pass for a frame, and that frame would colour the fallback run wrongly.
+    void EditorUI::drawFallbackDebugControls() {
+        if (!context || !context->queryVoxelFallback) return;
+
+        const core::EngineContext::VoxelFallbackMetrics m = context->queryVoxelFallback();
+        if (!m.available) return;
+
+        ImGui::SeparatorText("Fallback (rule 4)");
+
+        if (context->queryVoxelMeshDebugMode && context->cmdSetVoxelMeshDebugMode) {
+            int mode = static_cast<int>(context->queryVoxelMeshDebugMode());
+            ImGui::SetNextItemWidth(140.0f);
+            if (ImGui::Combo("##voxelMeshDebug", &mode,
+                             renderer::kVoxelMeshDebugModeNames,
+                             IM_ARRAYSIZE(renderer::kVoxelMeshDebugModeNames))) {
+                context->cmdSetVoxelMeshDebugMode(static_cast<uint32_t>(mode));
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Tints the voxel surface in the viewport -- it does NOT replace the\n"
+                    "picture, because the question is which parts of what you are looking\n"
+                    "at are not the detail you asked for.\n\n"
+                    "  Cache class   green  drawn at the cascade the bands asked for\n"
+                    "                blue   a baked layer's region, drawn exactly\n"
+                    "                yellow->red  a FALLBACK, redder the coarser it is\n"
+                    "  Cascade       hue by the cascade drawn, ignoring why\n\n"
+                    "Costs two extra ExecuteIndirects per cascade while on, and nothing\n"
+                    "at all while off: the draw lists are already grouped by these classes.");
+            }
+            ImGui::SameLine();
+        }
+
+        ImGui::Text("%u exact | %u coarser | %u plugged", m.exactUnits, m.coarserUnits, m.plugUnits);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("`coarser` is a chunk drawn at a cascade its distance did not ask\n"
+                              "for, because no finer block exists.\n\n"
+                              "`plugged` is rule 4: the chunk's OWN density was missing, so the\n"
+                              "mesher read its resident coarse parent instead and produced a\n"
+                              "blockier surface confined to this chunk's own cells. It should\n"
+                              "rise during a bake storm and fall back to zero as things settle.");
+        }
+
+        // ⚠️ THE ONE NUMBER ON THIS PANEL THAT IS AN ERROR RATHER THAN A
+        // READING. A hole draws no pixel, raises no error and reports no PageID
+        // sample -- so it is invisible in every other counter here, and the
+        // chunk it leaves behind is ranked coldest by every cache it touches.
+        // It does not heal on its own; it competes to stay.
+        if (m.holeUnits > 0) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                               "%u HOLE(S) -- a chunk in a band drew nothing", m.holeUnits);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("A chunk in a band that selected no block at any cascade it is\n"
+                                  "allowed to draw from. Rule 4 should make this unreachable:\n"
+                                  "the mesher plugs a missing chunk from its resident parent, and\n"
+                                  "rule 3 promises that parent exists.");
+            }
+        } else {
+            ImGui::TextDisabled("0 holes");
+        }
+
     }
 
     // ==========================================================================
@@ -2423,6 +2497,110 @@ namespace editor {
         ImGui::End();
     }
 
+    // ══════════════════ THE CASCADE STRIP ══════════════════
+    //
+    // One row per live cascade, coarsest question first: is there anything
+    // resident up there to fall back to?
+    //
+    // ⚠️ THIS IS THE HALF OF THE WINDOW THAT RULE 4 MADE NECESSARY. The
+    // grid below shows one arena in detail and answers "is it full". The walk up
+    // the tree crosses ELEVEN arenas, and a hole in the picture means it found
+    // nothing in any of them -- which a single arena's occupancy cannot
+    // distinguish from a bake that never ran. Read as a column, `in use` at
+    // LOD1..LOD2 is what says a plug had somewhere to come from.
+    //
+    // ⚠️ AND THE `blends` COLUMN IS THE ONE TO READ ON A BAKED SCENE. A
+    // coarse group of a frozen layer is served by decoding that layer's own
+    // bitstream; `fills` climbing while `blends` stays at 0 means every group
+    // was evaluated against a CSG stack the voxelize destroyed, i.e. the far
+    // field is fully resident and made of air.
+    void EditorUI::drawDensityCascades(const core::DensityArenaMetrics& metrics) {
+        ImGui::SeparatorText("Cascades");
+
+        if (!ImGui::BeginTable("##densityCascades", 6,
+                               ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+            return;
+        }
+
+        ImGui::TableSetupColumn("LOD",      ImGuiTableColumnFlags_WidthFixed, 44.0f);
+        ImGui::TableSetupColumn("Slots",    ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableSetupColumn("Covers",   ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Fills",    ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableSetupColumn("Blends",   ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableSetupColumn("Full",     ImGuiTableColumnFlags_WidthStretch, 0.7f);
+        ImGui::TableHeadersRow();
+
+        for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
+            const core::DensityCascadeResidency& c = metrics.cascade[lod];
+            if (!c.live) continue;
+
+            ImGui::TableNextRow();
+
+            ImGui::TableNextColumn();
+            char label[16];
+            snprintf(label, sizeof(label), "LOD%u", lod);
+            if (ImGui::Selectable(label, densityCache.cascade == lod,
+                                  ImGuiSelectableFlags_SpanAllColumns)) {
+                densityCache.cascade = lod;
+            }
+
+            ImGui::TableNextColumn();
+            {
+                const float used = c.slots ? (float)c.inUse / (float)c.slots : 0.0f;
+                char overlay[40];
+                snprintf(overlay, sizeof(overlay), "%u / %u", c.inUse, c.slots);
+                ImGui::ProgressBar(used, ImVec2(-FLT_MIN, 0.0f), overlay);
+            }
+
+            // ⚠️ THE SCALE, WITHOUT WHICH THE BAR LIES. 15 of 16 slots at LOD5
+            // is not "nearly full" -- it is the entire world resident, because
+            // that cascade has sixteen groups in it and each one covers 32,768
+            // chunks. initializeCoarseCascade() clamps a pool to its group
+            // count, so a deep cascade being at 100% is the correct steady
+            // state and not a warning.
+            ImGui::TableNextColumn();
+            if (c.chunksPerGroup > 1) {
+                ImGui::Text("%llu grp x%llu",
+                            (unsigned long long)c.groups, (unsigned long long)c.chunksPerGroup);
+            } else {
+                ImGui::Text("%llu chunk", (unsigned long long)c.groups);
+            }
+
+            ImGui::TableNextColumn();
+            ImGui::Text("%llu", (unsigned long long)c.fills);
+
+            ImGui::TableNextColumn();
+            if (lod == 0) {
+                ImGui::TextDisabled("--");
+            } else if (c.fills > 0 && c.layerBlends == 0) {
+                // Amber rather than red: it is correct and expected in a purely
+                // procedural world, and it is the whole diagnosis in a baked one.
+                ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "0");
+            } else {
+                ImGui::Text("%llu", (unsigned long long)c.layerBlends);
+            }
+
+            ImGui::TableNextColumn();
+            if (c.arenaFull > 0) {
+                ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.35f, 1.0f),
+                                   "%llu", (unsigned long long)c.arenaFull);
+            } else {
+                ImGui::TextDisabled("0");
+            }
+        }
+
+        ImGui::EndTable();
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Every pageable cascade, which is what rule 4's fallback walks up.\n\n"
+                              "Blends: coarse groups a VoxelLayer's own bitstream went into. Zero\n"
+                              "with fills climbing, on a scene whose terrain is a baked layer,\n"
+                              "means the far field is resident and made of air.\n\n"
+                              "Covers says the SCALE: 15/16 slots at LOD5 is the whole world\n"
+                              "resident, not a cascade about to run out.");
+        }
+    }
+
     void EditorUI::drawDensityCache() {
         ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Density Cache", &showDensityCache)) {
@@ -2511,6 +2689,8 @@ namespace editor {
             }
         }
 
+        drawDensityCascades(m);
+
         // --- Controls ---------------------------------------------------------
         static const char* kColourNames[] = { "Status", "Age", "Hold" };
         static_assert(IM_ARRAYSIZE(kColourNames) == static_cast<int>(DensityCacheView::Colour::Count),
@@ -2523,6 +2703,26 @@ namespace editor {
             dv.colour = static_cast<DensityCacheView::Colour>(colourIdx);
         }
         ImGui::SameLine();
+        ImGui::SetNextItemWidth(90.0f);
+        {
+            // ⚠️ THE GRID BELOW IS ONE CASCADE AT A TIME, AND WHICH ONE HAS TO
+            // BE SAID. A coarse slot holds a GROUP, not a chunk, so its
+            // coordinates are cells of that cascade's own table -- reading them
+            // as macro-chunks would put every tooltip somewhere else in the
+            // world. The label is the whole product here.
+            char label[32];
+            snprintf(label, sizeof(label), "LOD%u", dv.cascade);
+            if (ImGui::BeginCombo("##densityCascade", label)) {
+                for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
+                    if (!m.cascade[lod].live) continue;
+                    char row[32];
+                    snprintf(row, sizeof(row), "LOD%u", lod);
+                    if (ImGui::Selectable(row, dv.cascade == lod)) dv.cascade = lod;
+                }
+                ImGui::EndCombo();
+            }
+        }
+        ImGui::SameLine();
         ImGui::Checkbox("Freeze", &dv.frozen);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Stops re-reading the arena. A bake churns hundreds of slots a\n"
@@ -2531,7 +2731,7 @@ namespace editor {
 
         // --- This frame's snapshot -------------------------------------------
         if (!dv.frozen) {
-            if (context->queryDensityArenaSlots) context->queryDensityArenaSlots(dv.slots);
+            if (context->queryDensityArenaSlots) context->queryDensityArenaSlots(dv.cascade, dv.slots);
             else                                 dv.slots.clear();
         }
 

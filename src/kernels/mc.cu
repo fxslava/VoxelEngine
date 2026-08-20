@@ -380,20 +380,27 @@ __device__ inline void normalize3(float& x, float& y, float& z) {
 // ---------------------------------------------------------------------------
 
 /// Cube corner mask for the cell whose minimum corner is (gx, gy, gz).
+///
+/// ⚠️ THE PLUG CHAIN IS A PARAMETER AND NOT A GLOBAL, so that the counting
+/// pass, the estimator and the generation pass are all handed the SAME one by
+/// the same caller. Reading it from anywhere else would let two of the three
+/// disagree about how much geometry a cell produces, which is the one class of
+/// bug the VRAM governor cannot recover from -- see this file's header.
 __device__ __forceinline__ uint8_t mcCubeIndex(
     int gx, int gy, int gz,
     const uint32_t* pageTable, const uint8_t* lodPool,
-    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim)
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    const SvoParentCascade* parents, uint32_t parentCount)
 {
     const uint8_t d[8] = {
-        getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
-        getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
-        getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim),
-        getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim),
-        getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
-        getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim),
-        getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim),
-        getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim)
+        getVoxelDensityPlugged(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount),
+        getVoxelDensityPlugged(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount),
+        getVoxelDensityPlugged(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount),
+        getVoxelDensityPlugged(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount),
+        getVoxelDensityPlugged(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount),
+        getVoxelDensityPlugged(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount),
+        getVoxelDensityPlugged(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount),
+        getVoxelDensityPlugged(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount)
     };
 
     uint8_t cubeIndex = 0;
@@ -431,7 +438,8 @@ extern "C" __global__ void mc_shell_count_kernel(
     const uint32_t* __restrict__ pageTable,
     const uint8_t* __restrict__ lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
-    uint32_t* __restrict__ out_vertexCounts) 
+    uint32_t* __restrict__ out_vertexCounts,
+    const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
 {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= instanceCount) return;
@@ -439,7 +447,8 @@ extern "C" __global__ void mc_shell_count_kernel(
     ShellInstance shell = instances[idx];
 
     const uint8_t cubeIndex = mcCubeIndex(shell.x, shell.y, shell.z,
-                                          pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                                          pageTable, lodPool, gridX, gridY, gridZ, lodDim,
+                                          parents, parentCount);
 
     // Write the vertex count (triangles * 3) for the subsequent Prefix Scan
     out_vertexCounts[idx] = mcVertexCount(cubeIndex);
@@ -459,7 +468,8 @@ extern "C" __global__ void mc_shell_generate_kernel(
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
     McVertex* __restrict__ out_vertices,
     uint32_t* __restrict__ out_indices,
-    uint32_t maxOutVertices)
+    uint32_t maxOutVertices,
+    const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
 {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= instanceCount) return;
@@ -474,14 +484,14 @@ extern "C" __global__ void mc_shell_generate_kernel(
 
     // Repeat the sampling (into registers)
     float fd[8];
-    fd[0] = (float)getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[1] = (float)getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[2] = (float)getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[3] = (float)getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[4] = (float)getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[5] = (float)getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[6] = (float)getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-    fd[7] = (float)getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+    fd[0] = (float)getVoxelDensityPlugged(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+    fd[1] = (float)getVoxelDensityPlugged(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+    fd[2] = (float)getVoxelDensityPlugged(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+    fd[3] = (float)getVoxelDensityPlugged(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+    fd[4] = (float)getVoxelDensityPlugged(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+    fd[5] = (float)getVoxelDensityPlugged(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+    fd[6] = (float)getVoxelDensityPlugged(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+    fd[7] = (float)getVoxelDensityPlugged(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
 
     uint8_t cubeIndex = 0;
     #pragma unroll
@@ -612,7 +622,8 @@ extern "C" __global__ void mc_count_active_cells_kernel(
     const uint32_t* __restrict__ pageTable,
     const uint8_t* __restrict__ lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
-    uint32_t* __restrict__ out_counts)
+    uint32_t* __restrict__ out_counts,
+    const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
 {
     uint32_t activeCells = 0;
     uint32_t vertexCount = 0;
@@ -624,7 +635,8 @@ extern "C" __global__ void mc_count_active_cells_kernel(
     for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < instanceCount; idx += stride) {
         const ShellInstance shell = instances[idx];
         const uint8_t cubeIndex = mcCubeIndex(shell.x, shell.y, shell.z,
-                                              pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                                              pageTable, lodPool, gridX, gridY, gridZ, lodDim,
+                                              parents, parentCount);
         const uint32_t verts = mcVertexCount(cubeIndex);
         if (verts > 0) {
             ++activeCells;
@@ -659,7 +671,8 @@ extern "C" __global__ void mc_estimate_chunk_cost_kernel(
     const uint8_t* __restrict__ lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
     uint32_t* __restrict__ out_activeCells,
-    uint32_t* __restrict__ out_vertices)
+    uint32_t* __restrict__ out_vertices,
+    const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
 {
     __shared__ uint32_t sActiveCells;
     __shared__ uint32_t sVertices;
@@ -676,10 +689,21 @@ extern "C" __global__ void mc_estimate_chunk_cost_kernel(
     const uint32_t cx = req.cx, cy = req.cy, cz = req.cz;
 
     const uint32_t pageState = pageTable[(size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx];
+
     // Every sentinel, COMPRESSED included. The interior of a non-resident chunk
     // has no cells to estimate; only its boundary can produce geometry, and that
     // comes from the resident neighbours the halo rule guarantees.
-    const bool isUniformChunk = svoPageIsSentinel(pageState);
+    //
+    // ⚠️ ...UNLESS IT IS ABOUT TO BE PLUGGED, AND THIS IS WHAT UNLOCKS THE
+    // PLUG. A chunk whose ancestor can stand in for it is NOT uniform -- its
+    // interior is whatever that ancestor holds, and that interior is the whole
+    // of the geometry rule 4 exists to produce. Leaving this test as it was
+    // gives a plug that meshes only the chunk's three outer faces: a hollow
+    // shell of a chunk, which reads as a mesher bug rather than as a missing
+    // condition.
+    const bool isUniformChunk = svoPageIsSentinel(pageState)
+                             && !svoChunkHasPlug(cx, cy, cz, pageTable, gridX, gridY, gridZ,
+                                                 (uint32_t)lodDim, parents, parentCount);
 
     uint32_t activeCells = 0;
     uint32_t vertexCount = 0;
@@ -699,7 +723,8 @@ extern "C" __global__ void mc_estimate_chunk_cost_kernel(
                 const int gz = (int)(cz * lodDim + lz);
 
                 const uint8_t cubeIndex = mcCubeIndex(gx, gy, gz, pageTable, lodPool,
-                                                      gridX, gridY, gridZ, lodDim);
+                                                      gridX, gridY, gridZ, lodDim,
+                                                      parents, parentCount);
                 const uint32_t verts = mcVertexCount(cubeIndex);
                 if (verts > 0) {
                     ++activeCells;

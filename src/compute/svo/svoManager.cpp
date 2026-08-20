@@ -74,6 +74,8 @@ namespace compute::svo {
         }
 
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (m_dParentChain[lod])      { cuMemFree(m_dParentChain[lod]);           m_dParentChain[lod] = 0; }
+            m_parentChainCount[lod] = 0;
             if (m_coarsePool[lod])        { cuMemFree(m_coarsePool[lod]);              m_coarsePool[lod] = 0; }
             if (m_coarseDeviceTable[lod]) { cuMemFree(m_coarseDeviceTable[lod]);       m_coarseDeviceTable[lod] = 0; }
             if (m_coarseHostTable[lod])   { cuMemFreeHost(m_coarseHostTable[lod]);     m_coarseHostTable[lod] = nullptr; }
@@ -594,6 +596,8 @@ namespace compute::svo {
             s.gridZ     = m_gridZ;
             s.dim       = SVO_LOD_DIM[lod];
             s.coarse    = false;
+            s.parents      = m_dParentChain[lod];
+            s.parentCount  = m_parentChainCount[lod];
             return s;
         }
 
@@ -604,7 +608,82 @@ namespace compute::svo {
         s.gridZ     = m_coarseGrid[lod][2];
         s.dim       = kCoarsePageDim;
         s.coarse    = true;
+        s.parents      = m_dParentChain[lod];
+        s.parentCount  = m_parentChainCount[lod];
         return s;
+    }
+
+    // ══════════════════ RULE 4's PLUG CHAINS ══════════════════
+    //
+    // For each base cascade, the cascades above it, in ascending order, on the
+    // device. The mesher walks one of these when a sample lands in a chunk whose
+    // page is not readable; see svo_sampler.cuh.
+    //
+    // ⚠️ ASCENDING, AND THE ORDER IS THE POLICY. The walk stops at the FIRST
+    // entry that answers, so ascending means "the finest ancestor that can" --
+    // which is the whole of rule 4's quality argument. Descending would plug
+    // every hole with the coarsest thing in the world.
+    void SvoManager::refreshParentChains(CUstream stream) {
+        // ⚠️ MIRRORS SvoParentCascade IN svo_sampler.cuh, FIELD FOR FIELD.
+        // Two compilers, no shared declaration -- the same situation the page
+        // states are in. The size assert on both sides is the one cross-check
+        // available, and a field reordered on one side is a kernel reading a
+        // grid dimension as a pointer.
+        struct ParentGpu {
+            CUdeviceptr pageTable;
+            CUdeviceptr pool;
+            uint32_t gridX, gridY, gridZ;
+            uint32_t pageDim;
+            uint32_t shift;
+        };
+        static_assert(sizeof(ParentGpu) == 40, "device SvoParentCascade in svo_sampler.cuh must agree");
+
+        for (uint32_t base = 0; base < SVO_MAX_LODS; ++base) {
+            ParentGpu chain[SVO_MAX_LODS] = {};
+            uint32_t count = 0;
+
+            for (uint32_t lod = base + 1; lod < SVO_MAX_LODS; ++lod) {
+                // ⚠️ ONLY A CASCADE WITH A TABLE OF ITS OWN. A dormant coarse
+                // cascade's samplingFor() hands back a second VIEW of cascade 0
+                // -- the shared chunk table at a legacy mip stride -- so
+                // marching it would have the plug walk ask cascade 0 whether
+                // cascade 0 is resident, get "no" (that is why we are here), and
+                // report the FINE chunk's state as an ancestor's. The same trap
+                // the scout fell into and paid for in §0.17.5.
+                if (!coarseCascadeReady(lod)) continue;
+
+                ParentGpu& p = chain[count++];
+                p.pageTable = m_coarseDeviceTable[lod];
+                p.pool      = m_coarsePool[lod];
+                p.gridX     = m_coarseGrid[lod][0];
+                p.gridY     = m_coarseGrid[lod][1];
+                p.gridZ     = m_coarseGrid[lod][2];
+                p.pageDim   = kCoarsePageDim;
+
+                // Relative, not absolute: a voxel of cascade l is 2^l base-world
+                // voxels, so a coordinate at cascade `base` maps to l by
+                // `>> (l - base)`. A coarse bake job (base 2, say) therefore uses
+                // the same walk as a fine one with no special case.
+                p.shift     = lod - base;
+            }
+
+            m_parentChainCount[base] = count;
+            if (count == 0) continue;
+
+            if (m_dParentChain[base] == 0) {
+                if (cuMemAlloc(&m_dParentChain[base], sizeof(ParentGpu) * SVO_MAX_LODS) != CUDA_SUCCESS) {
+                    LOG_WARN("[SvoManager] Could not take the plug chain for cascade {}; a chunk "
+                             "whose density is missing will mesh to nothing there rather than "
+                             "being filled from its parent.", base);
+                    m_dParentChain[base] = 0;
+                    m_parentChainCount[base] = 0;
+                    continue;
+                }
+            }
+
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dParentChain[base], chain,
+                                         sizeof(ParentGpu) * count, stream));
+        }
     }
 
     uint32_t SvoManager::reserveCoarsePageIndex(uint32_t lod, CUstream stream) {
@@ -764,6 +843,95 @@ namespace compute::svo {
             markTableEntryDirty(macroIdx);
             ++m_tableVersion;
         }
+    }
+
+    // ════════════════════════════════════════
+    // TOPOLOGY STAMPING -- THE DISCOVERY HALF, WHICH IS NOT THE EVICTION HALF
+    //
+    // markPageCompressed() above writes unconditionally because its caller owns
+    // the cell it is writing. These two do not: they are called by a pass that
+    // has just read a layer's directory and knows what the LAYER covers while
+    // knowing nothing at all about what the page table currently holds for those
+    // cells. The guards are therefore the whole substance of the functions.
+    // ════════════════════════════════════════
+
+    bool SvoManager::stampPageTopology(int32_t cx, int32_t cy, int32_t cz, uint32_t state) const {
+        // Refused rather than clamped. A stamp is a claim about a specific cell;
+        // a caller whose arithmetic put it outside the grid has a different bug
+        // and silently moving the claim to the nearest legal cell would hide it.
+        if (cx < 0 || cx >= (int)m_gridX || cy < 0 || cy >= (int)m_gridY ||
+            cz < 0 || cz >= (int)m_gridZ) {
+            return false;
+        }
+
+        // Only a PENDING state. This entry point exists to say "geometry is here
+        // and not readable"; letting it write SOLID would make it a second,
+        // unguarded markPageSolid(), and letting it write a pool index would let
+        // a discovery pass hand out arena slots.
+        if (!svoPageIsPending(state)) return false;
+
+        const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+
+        // EMPTY, OR FALLBACK. Everything else is somebody's claim about THIS
+        // chunk: a pool index is the arena's, SOLID is the voxelizer's, and
+        // COMPRESSED is the evictor's.
+        //
+        // ⚠️ FALLBACK IS THE ONE THAT MATTERS IN THE SHIPPING ENGINE, and
+        // leaving it out made this function a no-op there. initGlobalCanvas()
+        // marks every cell of every column FALLBACK, so a world with a terrain
+        // canvas has no EMPTY cells for a stamp to find -- measured on
+        // `Big_Vox.scene`, where all 9,427 fine cells came back "already
+        // claimed" and the near field stayed invisible.
+        //
+        // And it is not somebody's claim about this chunk anyway: it is the
+        // canvas's blanket statement that the COLUMN has no 3D density, made
+        // before the layer was opened. See the header.
+        const uint32_t previous = m_hostPageTable[macroIdx];
+        if (previous != SVO_PAGE_EMPTY && previous != SVO_PAGE_FALLBACK) return false;
+
+        m_hostPageTable[macroIdx] = state;
+        markTableEntryDirty(macroIdx);
+        ++m_tableVersion;
+
+        // ⚠️ NO noteChunkGainedDensity(). That queue drives the geometry
+        // cache's priming scan, which expands each entry into its neighbourhood
+        // at every cascade -- and a stamp is not density ARRIVING, it is density
+        // being ANNOUNCED. Announcing a whole layer's footprint here would
+        // manufacture a bake backlog the size of the layer before a single byte
+        // had been read, which is precisely the treadmill setPageIndexForChunk()
+        // documents at length. The announcement happens where it always did:
+        // when the page actually becomes resident.
+        return true;
+    }
+
+    bool SvoManager::stampCoarseTopology(uint32_t lod, uint32_t groupIndex, uint32_t state) {
+        if (!coarseCascadeReady(lod)) return false;
+        if (groupIndex >= m_coarseTableCells[lod]) return false;
+        if (!svoPageIsPending(state)) return false;
+
+        const uint32_t previous = m_coarseHostTable[lod][groupIndex];
+
+        // A live page is the coarse arena's; leave it alone. Its contents may be
+        // stale, but that is invalidateFills()' business and not a table write.
+        if (svoPageIsResident(previous)) return false;
+
+        // ⚠️ COMPRESSED IS RE-STAMPABLE HERE AND IS NOT AT THE FINE CASCADE,
+        // and the asymmetry is deliberate. A coarse table initialises to
+        // COMPRESSED everywhere, which asserts "the CSG stack can produce this
+        // group" -- true of a procedural world, and a lie about a group whose
+        // only geometry is a frozen layer's. Left uncorrected, the fill asks the
+        // CSG, gets air, publishes the group resident-and-empty, and the far
+        // field is blank forever with every counter reading normal.
+        //
+        // The reverse is refused: L2_AVAILABLE is a stronger statement (there
+        // are BYTES) and nothing may quietly weaken it back to COMPRESSED.
+        if (previous == SVO_PAGE_L2_AVAILABLE && state != SVO_PAGE_L2_AVAILABLE) return false;
+        if (previous == state) return false;
+        if (previous != SVO_PAGE_COMPRESSED && previous != SVO_PAGE_EMPTY) return false;
+
+        m_coarseHostTable[lod][groupIndex] = state;
+        markCoarseEntryDirty(lod, groupIndex);
+        return true;
     }
 
     // ===========================================================================

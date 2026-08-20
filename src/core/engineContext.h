@@ -386,6 +386,38 @@ namespace core {
         std::vector<BitstreamCacheSector> sectors;
     };
 
+    // ══════════════════ THE DENSITY CACHE IS ELEVEN CACHES, AND IT USED TO SHOW ONE ══════════════════
+    //
+    // The window was written when the fine arena was the only pageable density
+    // there was. Since the cascade chain went eleven deep there are ELEVEN
+    // arenas -- the fine one plus a CoarsePager arena per live cascade -- and
+    // they are the thing rule 4 walks up.
+    //
+    // ⚠️ WHICH MAKES A ONE-CASCADE VIEW ACTIVELY MISLEADING NOW. "The arena is
+    // 2048/2048 and the picture has holes in it" reads as a sizing problem, and
+    // the question it cannot answer is the one that matters: is there anything
+    // COARSER resident to fall back to? A hole means the walk up the tree found
+    // nothing, and nothing about the fine arena can say whether that is because
+    // the parents were never baked or because they were and were dropped.
+    struct DensityCascadeResidency {
+        bool     live = false;      ///< false for a cascade nothing brought up
+        uint32_t slots = 0;
+        uint32_t inUse = 0;
+        uint32_t pinned = 0;
+
+        /// Groups this cascade covers, and chunks per group. The scale, which is
+        /// what makes 15/16 slots at LOD5 read as "the whole world" rather than
+        /// as "nearly full".
+        uint64_t groups = 0;
+        uint64_t chunksPerGroup = 1;
+
+        uint64_t fills = 0;
+        uint64_t decodes = 0;      ///< ...served out of a sector rather than the CSG
+        uint64_t layerBlends = 0;  ///< ...into which a VoxelLayer's own bytes went
+        uint64_t evictions = 0;
+        uint64_t arenaFull = 0;
+    };
+
     /// The counters beside that grid. Everything here is cheap to read and none
     /// of it requires the slot vector, so a collapsed window costs nothing.
     struct DensityArenaMetrics {
@@ -426,6 +458,11 @@ namespace core {
         /// pair says the suppression is a deferral and not a loss.
         uint64_t boundarySampleFaults = 0;
         uint64_t deferredAnnouncements = 0;
+
+        /// Cascade 0 is the fine arena above, restated so one loop can draw all
+        /// eleven; 1..10 are the CoarsePager's.
+        static constexpr uint32_t kCascades = 11;
+        DensityCascadeResidency cascade[kCascades];
     };
 
     struct WaterfallMetrics {
@@ -606,7 +643,16 @@ namespace core {
         /// at the shipping defaults -- and a window showing only the numbers
         /// should not pay for it. Fills a caller-owned vector for the same
         /// reason queryGeometryCacheBlocks does.
-        std::function<void(std::vector<DensityArenaSlot>&)> queryDensityArenaSlots;
+        /// One cascade's slots, in slot order. Cascade 0 is the fine arena; 1..10
+        /// are the coarse ones, whose "chunk" coordinates are GROUP coordinates
+        /// in that cascade's own grid.
+        ///
+        /// ⚠️ THE INDEX SPACE CHANGES WITH THE CASCADE AND THE PANEL SAYS SO.
+        /// Reading a coarse slot's cx/cy/cz as macro-chunk coordinates is the
+        /// same confusion that once fed a LOD2 group index to an arena keyed by
+        /// chunks; here it would only mislabel a tooltip, but the label is the
+        /// whole product.
+        std::function<void(uint32_t, std::vector<DensityArenaSlot>&)> queryDensityArenaSlots;
 
         /// The L2 bitstream cache, layer by layer and sector by sector. O(resident
         /// sectors), which is hundreds rather than the arena's thousands -- but
@@ -620,6 +666,41 @@ namespace core {
         /// the variable when deciding what to draw, and a copy here would be a
         /// second opinion for it to disagree with.
         std::function<void(bool)> cmdSetCachedGeometry;
+
+        // ══════════════════ THE VOXEL CACHE DEBUG VIEW ══════════════════
+        //
+        // Rule 5. Colours every drawn chunk by why it is being drawn at the
+        // cascade it is being drawn at -- green for the detail the bands asked
+        // for, blue for live CSG, and a yellow-to-red ramp for a rule-4
+        // fallback.
+        //
+        // ⚠️ NOT A ViewportRenderMode, AND THE DIFFERENCE IS THE WHOLE
+        // POINT. Those replace the picture with one G-buffer channel; this one
+        // TINTS the lit scene, because the question it answers -- "which parts
+        // of what I am looking at are not the detail I asked for" -- is
+        // meaningless without the scene around it. It is also the only way to
+        // read the fallback while FLYING, which is the case that produces it.
+
+        /// A renderer::VoxelMeshDebugMode. Null when there is no voxel world.
+        std::function<uint32_t()> queryVoxelMeshDebugMode;
+        std::function<void(uint32_t)> cmdSetVoxelMeshDebugMode;
+
+        /// What the last draw-list build resolved: units drawn exactly, units
+        /// drawn coarser than asked, units that could not be drawn at all, and
+        /// the outstanding debt behind them.
+        ///
+        /// ⚠️ `holes` MUST BE ZERO. A hole draws no pixel, raises no error
+        /// and reports no PageID sample, so it is invisible in every other
+        /// number the panels show. This is the only place it is counted.
+        struct VoxelFallbackMetrics {
+            bool available = false;
+
+            uint32_t exactUnits   = 0;   ///< drawn at the cascade the bands asked for
+            uint32_t coarserUnits = 0;   ///< drawn coarser: no finer block exists
+            uint32_t plugUnits    = 0;   ///< ...whose mesh was plugged from a parent's density
+            uint32_t holeUnits    = 0;   ///< drew nothing at all
+        };
+        std::function<VoxelFallbackMetrics()> queryVoxelFallback;
 
         // ------------------------------------------------------------------------
         // THE GEOMETRY CACHE'S POOL SIZES

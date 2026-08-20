@@ -229,6 +229,15 @@ namespace editor {
          */
         void drawDensityCache();
 
+        /// The cascade strip at the top of the Density Cache window: one row per
+        /// live cascade, showing what rule 4's walk up the tree would find.
+        void drawDensityCascades(const core::DensityArenaMetrics& metrics);
+
+        /// Rule 5's control and rule 4's counters, drawn together at the bottom
+        /// of the Voxel Cache panel. See the definition for why they are not two
+        /// separate things.
+        void drawFallbackDebugControls();
+
         /**
          * @brief The L2 bitstream cache: which compressed sectors are resident,
          *        how big each is, and how far it is from the camera.
@@ -441,6 +450,16 @@ namespace editor {
             /// cursor while a bake churns the arena, and studying one slot needs
             /// the picture to hold still.
             bool frozen = false;
+
+            /// Which cascade's arena the grid below is showing.
+            ///
+            /// ⚠️ AND THE GRID IS ONE CASCADE AT A TIME BY CHOICE. Eleven
+            /// grids side by side would be eleven pictures of eleven different
+            /// index spaces at eleven different scales, and the cell under the
+            /// cursor would mean a chunk in one and a 32,768-chunk group in
+            /// another. The strip above carries the comparison; this carries the
+            /// detail, of one thing at a time.
+            uint32_t cascade = 0;
 
             /// Snapshot, refilled each unfrozen frame. Reserved once; the arena's
             /// slot count does not change without a re-initialise.

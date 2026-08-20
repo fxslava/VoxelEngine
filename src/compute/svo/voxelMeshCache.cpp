@@ -1,5 +1,7 @@
 #include "compute/svo/voxelMeshCache.h"
 
+#include "compute/svo/voxelLayer.h"
+
 #include "core/logger.h"
 
 #include <algorithm>
@@ -150,6 +152,15 @@ namespace compute::render {
 
             record.lod[lod]   = pending.lod[lod];
             record.shell[lod] = pending.shell[lod];
+
+            // ⚠️ PER CASCADE, AND ONLY FOR THE ONES THIS PUBLICATION SPEAKS FOR.
+            // A job is one chunk at ONE cascade since the coarse-first
+            // scheduler, so assigning the whole mask would clear the record of
+            // what the OTHER cascades were meshed from -- and a plug that stops
+            // reporting itself as one is a debug view that quietly lies.
+            const uint16_t bit = static_cast<uint16_t>(1u << lod);
+            if (pending.fallbackMask & bit) record.fallbackMask |= bit;
+            else                            record.fallbackMask &= static_cast<uint16_t>(~bit);
         }
 
         record.macroIdx   = pending.macroIdx;
@@ -340,6 +351,82 @@ namespace compute::render {
         return record ? record->state : ChunkMeshState::Empty;
     }
 
+    // ══════════════════ THE LABEL RUNS ══════════════════
+    //
+    // A cascade's list is [SOLID | FADING OUT | FADING IN], and the solid group
+    // is itself [PROCEDURAL | LAYER | FALLBACK]. The draw pass reaches each run
+    // by a byte offset into the command buffer it already builds.
+    //
+    // ⚠️ THIS IS A REORDERING AND NOTHING MORE. Every caller below has already
+    // chosen which block covers which volume, by exactly the rules that were in
+    // place before this shift. Nothing here may change that choice -- the
+    // design that let the draw side react to a missing block by substituting
+    // its coarse parent draws one parent mesh over eight children's volume and
+    // z-fights with every child that IS resident. The substitution belongs in
+    // the mesher, confined to the missing child's own cells (mc.cu).
+    void VoxelMeshCache::pushLabelled(uint32_t lod, const memory::MeshBlockAlloc& block,
+                                      DrawLabel label) {
+        if (lod >= svo::SVO_MAX_LODS || !block.valid()) return;
+
+        switch (label) {
+            case DrawLabel::Fallback: m_fallbackRun[lod].push_back({ block.vertexCount, block.firstVertex }); break;
+            case DrawLabel::Layer:    m_layerRun[lod].push_back({ block.vertexCount, block.firstVertex });    break;
+            case DrawLabel::Procedural:
+            default:                  m_drawLists[lod].push_back({ block.vertexCount, block.firstVertex });   break;
+        }
+
+        m_drawnVertices[lod] += block.vertexCount;
+    }
+
+    // ⚠️ COUNTED AND NOT ACTED ON, WHICH WAS MEASURED RATHER THAN ASSUMED.
+    // Turning each hole into a bake request was built and reverted: the holes on
+    // `Big_Vox.scene` are the MESH POOL refusing blocks, not density missing, so
+    // every request came back with nothing allocated and the same chunk was
+    // asked for again the next frame. Measured: 80,555 LOD0 bakes and climbing,
+    // `allocFail` 10,213 and climbing, and the same 52 holes -- work
+    // proportional to the failure rather than to the world. The counter is the
+    // half that was worth keeping.
+    void VoxelMeshCache::noteHole(uint32_t macroIdx) {
+        (void)macroIdx;
+        ++m_drawResolution.holeUnits;
+    }
+
+    void VoxelMeshCache::noteResolution(const ChunkMeshRecord& record, uint32_t chosen,
+                                        uint32_t desired) {
+        if (chosen >= svo::SVO_MAX_LODS) { noteHole(record.macroIdx); return; }
+
+        if (chosen > desired) ++m_drawResolution.coarserUnits;
+        else                  ++m_drawResolution.exactUnits;
+
+        if (record.fallbackMask & (1u << chosen)) ++m_drawResolution.plugUnits;
+    }
+
+    void VoxelMeshCache::sealSolidRuns() {
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            m_drawProcedural[lod] = static_cast<uint32_t>(m_drawLists[lod].size());
+            m_drawLayer[lod]      = static_cast<uint32_t>(m_layerRun[lod].size());
+            m_drawFallback[lod]   = static_cast<uint32_t>(m_fallbackRun[lod].size());
+
+            m_drawLists[lod].insert(m_drawLists[lod].end(),
+                                    m_layerRun[lod].begin(), m_layerRun[lod].end());
+            m_drawLists[lod].insert(m_drawLists[lod].end(),
+                                    m_fallbackRun[lod].begin(), m_fallbackRun[lod].end());
+        }
+    }
+
+    VoxelMeshCache::DrawLabel VoxelMeshCache::labelFor(const ChunkMeshRecord& record, uint32_t lod,
+                                                       const CoarseDrawGrid& grid) const {
+        // ⚠️ THE PLUG OUTRANKS EVERYTHING. "This surface is coarser than it
+        // looks" is a more urgent fact about a draw than what produced the
+        // density, and a view that painted a plug blue because it happened to be
+        // layer-backed would hide the one thing it exists to show.
+        if (lod < svo::SVO_MAX_LODS && (record.fallbackMask & (1u << lod))) return DrawLabel::Fallback;
+
+        if (!grid.layers) return DrawLabel::Procedural;
+        return grid.layers->anyCovers((int32_t)record.cx, (int32_t)record.cy, (int32_t)record.cz)
+             ? DrawLabel::Layer : DrawLabel::Procedural;
+    }
+
     void VoxelMeshCache::buildDrawLists(float camVoxX, float camVoxY, float camVoxZ,
                                         const float* lodMinDist, const float* lodMaxDist,
                                         float blendVoxels,
@@ -350,10 +437,17 @@ namespace compute::render {
         for (auto& v : m_drawnInstances) v = 0;
         for (auto& list : m_fadeOut) list.clear();
         for (auto& list : m_fadeIn)  list.clear();
+        for (auto& list : m_layerRun)    list.clear();
+        for (auto& list : m_fallbackRun) list.clear();
+        for (auto& n : m_drawProcedural) n = 0;
+        for (auto& n : m_drawLayer)      n = 0;
+        for (auto& n : m_drawFallback)   n = 0;
+        m_drawResolution = DrawResolution{};
 
         if (coarseGrid.any()) {
             buildCoarseDrawLists(camVoxX, camVoxY, camVoxZ, lodMinDist, lodMaxDist, coarseGrid);
 
+            sealSolidRuns();
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 m_drawSolid[lod]   = static_cast<uint32_t>(m_drawLists[lod].size());
                 m_drawFadeOut[lod] = 0;
@@ -428,9 +522,12 @@ namespace compute::render {
                     m_drawnVertices[chosen]  += block.vertexCount;
                     m_drawnVertices[partner] += coarse.vertexCount;
                 } else {
-                    m_drawLists[chosen].push_back({ block.vertexCount, block.firstVertex });
-                    m_drawnVertices[chosen] += block.vertexCount;
+                    pushLabelled(chosen, block, labelFor(record, chosen, coarseGrid));
                 }
+
+                noteResolution(record, chosen, desired);
+            } else {
+                noteHole(record.macroIdx);
             }
 
             const uint32_t chosenShell = select(record.shell);
@@ -450,6 +547,8 @@ namespace compute::render {
         // seams. One contiguous buffer per LOD is what lets the pass reach each
         // group with an offset into the command buffer it already builds,
         // instead of three buffers or a per-chunk root constant.
+        sealSolidRuns();
+
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             m_drawSolid[lod]   = static_cast<uint32_t>(m_drawLists[lod].size());
             m_drawFadeOut[lod] = static_cast<uint32_t>(m_fadeOut[lod].size());
@@ -592,9 +691,8 @@ namespace compute::render {
                 // remove, reintroduced on the draw side.
                 auto [it, fresh] = m_groupEmitted[lod].emplace(entry.group[lod], 1u);
                 if (fresh) {
-                    const memory::MeshBlockAlloc& block = anchor->lod[lod];
-                    m_drawLists[lod].push_back({ block.vertexCount, block.firstVertex });
-                    m_drawnVertices[lod] += block.vertexCount;
+                    pushLabelled(lod, anchor->lod[lod], labelFor(*anchor, lod, grid));
+                    noteResolution(*anchor, lod, entry.desired);
                 }
                 covered = true;
                 break;
@@ -620,9 +718,15 @@ namespace compute::render {
             }
 
             if (chosen < svo::SVO_MAX_LODS) {
-                const memory::MeshBlockAlloc& block = entry.record->lod[chosen];
-                m_drawLists[chosen].push_back({ block.vertexCount, block.firstVertex });
-                m_drawnVertices[chosen] += block.vertexCount;
+                pushLabelled(chosen, entry.record->lod[chosen],
+                             labelFor(*entry.record, chosen, grid));
+                noteResolution(*entry.record, chosen, entry.desired);
+            } else {
+                // Nothing at any cascade this record is allowed to draw from.
+                // A hole -- see DrawResolution::holeUnits for why it is counted
+                // rather than shrugged off, and noteHole() for why counting is
+                // all that is done about it.
+                noteHole(entry.record->macroIdx);
             }
 
             // The Cubes list, on the same decision. It has no cross-fade and no

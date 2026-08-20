@@ -123,6 +123,21 @@ namespace compute::svo {
         }
     };
 
+    /**
+     * @brief One sector of a layer's OWN topology: which cascade, which sector,
+     *        and which of its 64 slots carry a page.
+     *
+     * The unit the SVO topology stamp walks (svoLayerTopology.h). Deliberately
+     * carries the occupancy rather than a chunk list: the whole point of the
+     * stamp is that it costs a directory read and no payload read, and 64 bits
+     * is what the directory already holds.
+     */
+    struct VoxelLayerSectorRef {
+        uint32_t lod = 0;
+        uint32_t sectorIndex = kInvalidSector;
+        uint64_t occupancy = 0;
+    };
+
     struct VoxelLayerStats {
         /// Chunks the layer actually stores, which is <= the footprint: a sector
         /// straddling the edge stores only the chunks inside it.
@@ -318,6 +333,45 @@ namespace compute::svo {
         uint32_t sectorOfChunk(uint32_t macroIdx) const {
             return m_space.isValid() ? m_space.sectorOf(macroIdx) : kInvalidSector;
         }
+
+        /**
+         * @brief Every sector this layer OWNS, at every cascade -- its LOCAL SVO.
+         *
+         * ⚠️ THE DIRECTORY FIRST, THE STORE ONLY AS A FALLBACK, and reading
+         * that the other way round is a hole in the world. The store answers for
+         * what L2 is holding RIGHT NOW, which for a file-backed layer is a
+         * moving subset that shrinks when the camera flies away. The directory
+         * answers for what the layer covers, full stop. A topology stamp built
+         * from the store would therefore describe the world as whatever the
+         * budget last happened to keep -- and since a stamp only ever writes
+         * over EMPTY, the cells it missed would stay EMPTY, i.e. permanently
+         * invisible to discovery.
+         *
+         * An in-memory layer (never saved) has no directory, and there the store
+         * IS the complete record -- its sectors are Voxelized and the pool may
+         * not drop one, which is exactly what makes that reading safe.
+         *
+         * Costs a walk of the directory and no payload read at either cascade.
+         */
+        void collectTopology(std::vector<VoxelLayerSectorRef>& out) const;
+
+        /// The layer's per-cascade sector spaces. What turns a
+        /// (lod, sector, slot) triple from collectTopology() into a page index
+        /// in that cascade's own grid -- a MACRO index at LOD0 and a GROUP index
+        /// above it. Exposed for the topology stamp, which has to do exactly
+        /// that mapping and must do it with the LAYER's spaces rather than
+        /// rebuilding its own.
+        const CascadeSectorSpace& cascades() const { return m_cascades; }
+
+        /// Bit l set means the layer's topology reaches cascade l.
+        ///
+        /// ⚠️ A GAP IN THIS MASK IS A GAP IN RULE 3's HIERARCHY GUARANTEE.
+        /// The fallback chain assumes a visible chunk's parents exist all the
+        /// way up; a layer baked with a shallow `maxLod` has ancestors that
+        /// nothing can produce, and the renderer's walk up the tree runs off the
+        /// top and draws nothing. Reported so the load path can say so once,
+        /// rather than leaving it to be found as a hole.
+        uint32_t cascadeMask() const;
 
         /// True when a `.voxel` is open behind this layer. False means every byte
         /// it has is in RAM and nothing may drop one.

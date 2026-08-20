@@ -430,8 +430,36 @@ namespace compute::svo {
         }
     }
 
+    // ⚠️ "READABLE", NOT "RESIDENT", AND THE TWO DIFFER AT EVERY CASCADE
+    // BUT ZERO. A fine chunk is readable when its page table entry is a pool
+    // index. A coarse GROUP is readable when ITS cascade's entry is -- and the
+    // unit's coarse index is not its macro index, which is the confusion
+    // coarsePageSpace.h exists to prevent. Asking the wrong table would report
+    // every coarse bake as a plug.
+    bool VoxelBakePipeline::unitDensityReadable(uint32_t lod, const JobChunk& chunk) const {
+        if (!m_svo) return true;
+
+        if (!m_sampling[lod].coarse) {
+            const uint32_t* table = m_svo->getHostPageTable();
+            if (!table) return true;
+
+            const size_t cells = (size_t)m_gridX * m_gridY * m_gridZ;
+            if (chunk.macroIdx >= cells) return true;
+            return svoPageIsResident(table[chunk.macroIdx]);
+        }
+
+        return svoPageIsResident(m_svo->coarsePageState(lod, chunk.unitIdx));
+    }
+
     void VoxelBakePipeline::refreshSampling() {
         m_liveLodMask = 0;
+
+        // ⚠️ THE PLUG CHAINS FIRST, BECAUSE samplingFor() HANDS THEM OUT. The
+        // chains are what a mesher walks when a chunk's own density is missing
+        // (rule 4), and they hold device pointers into the coarse pools -- so
+        // they have to be re-uploaded before any sampling that quotes them is
+        // taken, and on THIS stream, which is the one the mesh launches use.
+        if (m_svo) m_svo->refreshParentChains(m_stream);
 
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             m_sampling[lod] = m_svo ? m_svo->samplingFor(lod) : SvoManager::LodSampling{};
@@ -810,7 +838,14 @@ namespace compute::svo {
                     slot.dRequests, lod * chunkCount, chunkCount,
                     s.pageTable, s.pool,
                     s.gridX, s.gridY, s.gridZ, static_cast<int>(s.dim),
-                    slot.dCells, slot.dVertices);
+                    slot.dCells, slot.dVertices,
+                    // ⚠️ RULE 4's CHAIN, AND THE ESTIMATE HAS TO SEE IT FIRST.
+                    // This pass sizes the vertex range the extraction and the
+                    // generation will then fill. If it did not know about the
+                    // plug it would size a chunk whose density is missing at
+                    // zero, no block would be reserved, and the generation would
+                    // have nowhere to put the geometry it now produces.
+                    s.parents, s.parentCount);
             }
         }
 
@@ -982,12 +1017,23 @@ namespace compute::svo {
                 const CUdeviceptr args = slot.dCellArgs + at * kCellArgsWords * sizeof(uint32_t);
                 CUDA_CHECK(cuMemsetD32Async(args, 0, kCellArgsWords, m_stream));
 
+                // ══════════════════ RULE 4, RECORDED ══════════════════
+                //
+                // Asked BEFORE the extraction rather than after it, because the
+                // extraction is asynchronous: reading the table afterwards would
+                // race the pager's next fault-in and answer for a world the
+                // kernel did not see.
+                if (!unitDensityReadable(lod, chunk)) {
+                    chunk.pluggedMask |= static_cast<uint16_t>(1u << lod);
+                }
+
                 m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
                     1, 1, 1,  block, block, 1,  m_stream,
                     s.pageTable, s.pool,
                     s.gridX, s.gridY, s.gridZ, static_cast<int>(s.dim),
                     slot.dRequests, static_cast<uint32_t>(at), 1u,
-                    args, slot.dCellList, m_config.maxCellsPerChunk);
+                    args, slot.dCellList, m_config.maxCellsPerChunk,
+                    s.parents, s.parentCount);
 
                 m_mesher.generateMeshAsync(
                     slot.dCellList, chunk.cells[lod],
@@ -1091,6 +1137,7 @@ namespace compute::svo {
             pending.cz         = chunk.cz;
             pending.generation = chunk.generation;
             pending.lodMask    = job.lodMask;   // ...and ONLY these LODs are replaced
+            pending.fallbackMask = chunk.pluggedMask;
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 pending.lod[lod]   = chunk.block[lod];
                 pending.shell[lod] = chunk.shellBlock[lod];

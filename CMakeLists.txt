@@ -425,6 +425,15 @@ add_test(NAME OfflineVoxelizer COMMAND CudaAlgoTests --gtest_filter=OfflineVoxel
 # reports the wrong page produces no error anywhere, only residency arriving
 # where nobody is looking. See the header of test_svo_scout.cpp.
 add_test(NAME SvoScout COMMAND CudaAlgoTests --gtest_filter=SvoScoutTest*)
+
+# BOTH fixtures, and the pair is not optional. SvoAncestorTest is the device-free
+# algebra; SvoLayerTopologyTest is the stamp and the scout over it. A filter
+# naming only the second would leave rule 3's arithmetic dark -- see
+# [[test-filters-can-hide-suites]] in the handoff.
+add_test(NAME SvoLayerTopology COMMAND CudaAlgoTests
+         --gtest_filter=SvoLayerTopologyTest*:SvoAncestorTest*)
+
+add_test(NAME MesherPlug COMMAND CudaAlgoTests --gtest_filter=MesherPlugTest*)
 # Device-free: the engine config file. Small suite, but it is the only thing
 # standing between a hand-edited "meshPoolMB: 0" and a cache that can never
 # allocate -- a failure whose symptom is silence, not an error.

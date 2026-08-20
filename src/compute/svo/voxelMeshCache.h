@@ -43,6 +43,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace compute::svo { class VoxelLayerRegistry; }
+
 namespace compute::render {
 
     /// Where a chunk stands with respect to its cached geometry.
@@ -74,6 +76,18 @@ namespace compute::render {
         uint32_t macroIdx = 0;
         memory::MeshBlockAlloc lod[svo::SVO_MAX_LODS];
         memory::MeshBlockAlloc shell[svo::SVO_MAX_LODS];
+
+        /// Bit l set means the block at cascade l was meshed from a COARSER
+        /// parent's density because this chunk's own was not resident -- a
+        /// rule-4 plug (mc.cu's fallback sampler).
+        ///
+        /// ⚠️ A PROPERTY OF THE MESH, NOT OF THE DRAW. The substitution happened
+        /// at bake time, inside the marching cubes, and the vertices it produced
+        /// are confined to this chunk's own cells. Nothing downstream may treat
+        /// this as licence to draw a different block: the geometry is already
+        /// the right size and in the right place, it is merely blockier than it
+        /// would have been. The flag exists so the debug view can SAY so.
+        uint16_t fallbackMask = 0;
 
         ChunkMeshState state      = ChunkMeshState::Empty;
         uint64_t       generation = 0;  ///< Bake generation these blocks came from.
@@ -119,6 +133,11 @@ namespace compute::render {
         /// silently dropped cascades 8, 9 and 10 -- which presents as the far
         /// field never gaining geometry, with the bake counters saying it did.
         uint16_t lodMask = static_cast<uint16_t>((1u << svo::SVO_MAX_LODS) - 1u);
+
+        /// Bit l set means cascade l's block was meshed through the fallback
+        /// sampler -- this chunk's density was missing and a coarser parent's
+        /// was read instead. See ChunkMeshRecord::fallbackMask.
+        uint16_t fallbackMask = 0;
     };
 
     /// One `DrawInstanced` worth of work, resolved from a record.
@@ -139,6 +158,21 @@ namespace compute::render {
         uint32_t solidCount   = 0;
         uint32_t fadeOutCount = 0;
         uint32_t fadeInCount  = 0;
+
+        // ══════════════════ THE SOLID GROUP'S THREE LABEL RUNS ══════════════════
+        //
+        // solidCount spans all three; these say where the seams are, in the
+        // order [PROCEDURAL | LAYER | FALLBACK].
+        //
+        // ⚠️ LABELS, NOT DECISIONS. Which block covers which volume is decided
+        // exactly as it was before this shift and is not a function of these --
+        // they only reorder commands WITHIN one group so the debug view can
+        // address each kind as a range instead of per draw. With the view off
+        // the pass issues the whole solid group as one ExecuteIndirect and never
+        // reads them.
+        uint32_t proceduralCount = 0;
+        uint32_t layerCount      = 0;
+        uint32_t fallbackCount   = 0;
 
         /// Where this LOD hands over to the next coarser one. Used by the
         /// FADING OUT group, which is this LOD losing pixels across it.
@@ -382,6 +416,17 @@ namespace compute::render {
             /// The chunk grid, for the chunk->group arithmetic.
             uint32_t gridX = 0, gridY = 0, gridZ = 0;
 
+            /// Optional, and ONLY the debug view's LABELLING reads it: which
+            /// regions are a baked layer's and which are still live CSG. Null
+            /// means "do not classify", and every draw is labelled procedural --
+            /// which is the truth for a world with no layers in it.
+            ///
+            /// ⚠️ IT MUST NOT REACH THE DESCENT. A coverage source that decided
+            /// anything would make the picture depend on the layer registry, and
+            /// a layer removed mid-frame would move geometry rather than merely
+            /// re-colour it.
+            const svo::VoxelLayerRegistry* layers = nullptr;
+
             /// Whether each cascade's blocks cover a GROUP rather than a chunk.
             /// Index 0 is always false: LOD0 is the fine cascade.
             bool coarse[svo::SVO_MAX_LODS] = {};
@@ -431,6 +476,39 @@ namespace compute::render {
         uint32_t drawFadeInCount(uint32_t lod) const {
             return static_cast<uint32_t>(m_drawLists[lod].size()) - m_drawSolid[lod] - m_drawFadeOut[lod];
         }
+
+        // ⚠️ THE SOLID GROUP'S LABEL RUNS. See MeshLodBlend: [PROCEDURAL |
+        // LAYER | FALLBACK], summing to drawSolidCount(). Reordering only --
+        // which block covers which volume is not a function of these.
+        uint32_t drawProceduralCount(uint32_t lod) const { return m_drawProcedural[lod]; }
+        uint32_t drawLayerCount(uint32_t lod) const { return m_drawLayer[lod]; }
+        uint32_t drawFallbackCount(uint32_t lod) const { return m_drawFallback[lod]; }
+
+        /// What the last build resolved, as pure observation.
+        ///
+        /// ⚠️ NOTHING HERE FEEDS BACK INTO THE SELECTION, and that is the whole
+        /// difference from the design this replaced. An earlier attempt let the
+        /// draw side react to a missing block by holding the region at its
+        /// coarse parent, which draws one parent mesh over the volume of eight
+        /// children -- so seven resident children z-fight with it -- and, worse,
+        /// suppressed the fine requests that would have refined the region.
+        /// Measured on `Big_Vox.scene`: the picture stalled at 29 chunks and 4
+        /// draw commands and never recovered. The substitution belongs in the
+        /// MESHER, where a plug can be confined to the missing child's own
+        /// cells; see mc.cu's fallback sampler.
+        struct DrawResolution {
+            uint32_t exactUnits    = 0;   ///< drawn at the cascade the bands asked for
+            uint32_t coarserUnits  = 0;   ///< drawn coarser, because no finer block exists
+            uint32_t plugUnits     = 0;   ///< ...whose mesh is a mesher-level plug
+
+            /// Units in a band that selected no block at all.
+            ///
+            /// ⚠️ A HOLE. It draws no pixel, raises no error and reports no
+            /// PageID sample, so it appears in no other counter in the engine.
+            uint32_t holeUnits     = 0;
+        };
+        const DrawResolution& drawResolution() const { return m_drawResolution; }
+
 
         uint32_t drawnVertices(uint32_t lod) const { return m_drawnVertices[lod]; }
 
@@ -539,13 +617,24 @@ namespace compute::render {
         uint32_t m_drawnVertices[svo::SVO_MAX_LODS] = {0};
 
         /// Group boundaries inside m_drawLists -- see drawSolidCount().
-        uint32_t m_drawSolid[svo::SVO_MAX_LODS]   = {0};
-        uint32_t m_drawFadeOut[svo::SVO_MAX_LODS] = {0};
+        uint32_t m_drawSolid[svo::SVO_MAX_LODS]      = {0};
+        uint32_t m_drawFadeOut[svo::SVO_MAX_LODS]    = {0};
+        uint32_t m_drawProcedural[svo::SVO_MAX_LODS] = {0};
+        uint32_t m_drawLayer[svo::SVO_MAX_LODS]      = {0};
+        uint32_t m_drawFallback[svo::SVO_MAX_LODS]   = {0};
+
+        DrawResolution m_drawResolution;
+
 
         /// Scratch for the two fading groups while the solid one is being filled
         /// in place. Members so a frame's list build does not allocate.
         std::vector<MeshDrawItem> m_fadeOut[svo::SVO_MAX_LODS];
         std::vector<MeshDrawItem> m_fadeIn[svo::SVO_MAX_LODS];
+
+        /// Staging for the two trailing LABEL runs of the solid group. The
+        /// leading one (procedural) goes straight into m_drawLists.
+        std::vector<MeshDrawItem> m_layerRun[svo::SVO_MAX_LODS];
+        std::vector<MeshDrawItem> m_fallbackRun[svo::SVO_MAX_LODS];
 
         std::vector<ShellDrawItem> m_shellDrawLists[svo::SVO_MAX_LODS];
         uint32_t m_drawnInstances[svo::SVO_MAX_LODS] = {0};
@@ -593,6 +682,37 @@ namespace compute::render {
         void buildCoarseDrawLists(float camVoxX, float camVoxY, float camVoxZ,
                                   const float* lodMinDist, const float* lodMaxDist,
                                   const CoarseDrawGrid& grid);
+
+        /// How a draw is LABELLED for the debug view. Mutually exclusive, and
+        /// the priority is deliberate: a plug is a plug whatever produced the
+        /// density around it, because "this surface is coarser than it looks"
+        /// is the more urgent fact about it.
+        enum class DrawLabel : uint8_t { Procedural = 0, Layer = 1, Fallback = 2 };
+
+        /// Appends one already-CHOSEN block to @p lod's solid group, in the run
+        /// its label puts it in.
+        ///
+        /// ⚠️ IT TAKES THE BLOCK, IT DOES NOT PICK ONE. Every caller has already
+        /// decided what to draw by exactly the rules that were in place before
+        /// this shift; this only decides which of three contiguous runs the
+        /// command lands in.
+        void pushLabelled(uint32_t lod, const memory::MeshBlockAlloc& block, DrawLabel label);
+
+        /// Concatenates [PROCEDURAL | LAYER | FALLBACK] and records the seams.
+        /// Called by both paths before the fade groups are appended.
+        void sealSolidRuns();
+
+        /// Records what one already-made choice cost, for the counters. Pure
+        /// observation: it is called AFTER the block has been pushed and
+        /// influences nothing.
+        void noteResolution(const ChunkMeshRecord& record, uint32_t chosen, uint32_t desired);
+
+        /// Records that @p macroIdx is in a band and drew nothing.
+        void noteHole(uint32_t macroIdx);
+
+        /// The label for a block at @p lod over the chunk at (@p cx,@p cy,@p cz).
+        DrawLabel labelFor(const ChunkMeshRecord& record, uint32_t lod,
+                           const CoarseDrawGrid& grid) const;
 
         /// The record holding @p groupIndex's coarse blocks -- its ANCHOR
         /// chunk's, which is where VoxelBakePipeline publishes them. Null when

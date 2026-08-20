@@ -76,6 +76,43 @@ namespace renderer {
         return mode == ViewportRenderMode::Wireframe;
     }
 
+    // ══════════════════ THE VOXEL CACHE DEBUG VIEW ══════════════════
+    //
+    // Rule 5 of the virtual-geometry pipeline. Not a ViewportRenderMode: those
+    // replace the whole picture with one G-buffer channel, and this one has to
+    // be readable AGAINST the lit scene -- the question it answers is "which
+    // parts of what I am looking at are not the detail I asked for", which is
+    // meaningless without the scene around it.
+    //
+    // ⚠️ IT TINTS, IT DOES NOT REPLACE, and that is why it lives in the
+    // voxel shader rather than in DebugViewPass. Every voxel draw is already
+    // grouped by class (VoxelMeshCache::MeshLodBlend), so the mode is one push
+    // constant per group and costs two extra ExecuteIndirects per cascade.
+    enum class VoxelMeshDebugMode : uint32_t {
+        /// The shipping path. The solid group is ONE ExecuteIndirect and the
+        /// shader's branch is never taken.
+        Off = 0,
+
+        /// Green where the cascade drawn is the cascade the bands asked for,
+        /// blue where the region is still live CSG, and a yellow-to-red ramp on
+        /// a rule-4 fallback -- redder the coarser the substitute.
+        Class,
+
+        /// Hue by the cascade actually drawn, ignoring class. For reading the
+        /// LOD transitions themselves rather than the failures.
+        Cascade,
+
+        Count
+    };
+
+    inline constexpr const char* kVoxelMeshDebugModeNames[] = {
+        "Off",
+        "Cache class",
+        "Cascade"
+    };
+    static_assert(std::size(kVoxelMeshDebugModeNames) == static_cast<size_t>(VoxelMeshDebugMode::Count),
+                  "kVoxelMeshDebugModeNames is out of step with VoxelMeshDebugMode");
+
     // ==========================================
     // Register: b0 (Root Constants / Push Constants)
     // Size: strictly 16 bytes (4 x uint32_t)
@@ -86,6 +123,29 @@ namespace renderer {
         uint32_t materialId;  // Material ID (or outUavIdx for compute)
         uint32_t extraData;   // Free slot for padding or custom logic
     };
+
+    // ══════════════════ extraData, FOR THE CACHED-MESH DRAWS ══════════════════
+    //
+    // b0 is four uints and the other three are spoken for on this path (see
+    // voxel_shell.hlsl's header). extraData was the one free slot and this is
+    // what it now carries:
+    //
+    //     bits 0..3    VoxelMeshDebugMode. Zero means the shader returns
+    //                  immediately, which is the shipping path.
+    //     bits 4..7    the cascade actually being drawn, 0..10.
+    //     bits 8..9    VoxelMeshCache::DrawClass -- procedural, layer, fallback.
+    //
+    // ⚠️ PACKED HERE AND UNPACKED IN HLSL, WITH NO SHARED DECLARATION. The
+    // same situation svo_page_state.cuh is in and handled the same way: matching
+    // literals on both sides, so a shift can only change by two deliberate
+    // edits. A mismatch is not a crash -- it is a debug view that quietly
+    // reports the wrong cascade, which is worse than one that does not draw.
+    inline constexpr uint32_t packVoxelMeshDebug(VoxelMeshDebugMode mode,
+                                                 uint32_t cascade, uint32_t drawClass) {
+        return (static_cast<uint32_t>(mode) & 0xFu)
+             | ((cascade   & 0xFu) << 4)
+             | ((drawClass & 0x3u) << 8);
+    }
 
     // ==========================================
     // HLSL constant buffers (b1..b4).

@@ -445,3 +445,121 @@ TEST(CoarseDrawTest, TheFinalPartialGroupStillDraws) {
     ASSERT_FALSE(cache.drawList(2).empty());
     EXPECT_EQ(cache.drawList(2)[0].firstVertex, 7000u);
 }
+
+// ===========================================================================
+// RULE 5: THE LABEL RUNS ARE A PARTITION, AND THE DRAW PASS INDEXES BY THEM
+// ===========================================================================
+
+// ⚠️ THESE COUNTS BECOME BYTE OFFSETS INTO A COMMAND BUFFER. The draw pass
+// issues the solid group as three ExecuteIndirects at
+// [0, procedural), [procedural, +layer), [procedural+layer, +fallback) -- so a
+// sum that overshoots drawSolidCount() reads commands belonging to the FADING
+// groups, which are drawn with a different pipeline and a push constant that
+// makes them clip. The symptom would be geometry vanishing in the debug view
+// only, which is the hardest kind of wrong to attribute.
+//
+// ⚠️ AND THE PARTITION MUST NOT CHANGE WHAT IS DRAWN. It is a reordering
+// inside one group: the same commands, in a different order, so the picture is
+// identical with the view on and off. That is the property the reverted
+// draw-side fallback did NOT have, and the reason this partition was allowed to
+// stay when that was removed.
+TEST(CoarseDrawTest, TheSolidGroupsLabelRunsPartitionItExactly) {
+    VoxelMeshCache cache;
+
+    publishAt(cache, 0, 0, 0, 1, blockAt(1000));       // the group block
+    for (uint32_t dz = 0; dz < 2; ++dz) {
+        for (uint32_t dy = 0; dy < 2; ++dy) {
+            for (uint32_t dx = 0; dx < 2; ++dx) {
+                publishAt(cache, dx, dy, dz, 0, blockAt(2000 + dz * 4 + dy * 2 + dx));
+            }
+        }
+    }
+
+    const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e8f, 1.0e9f };
+    const float lodMax[SVO_MAX_LODS] = { 1.0e7f, 1.0e8f, 1.0e9f };
+
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, 0.0f, migratedGrid());
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        const uint32_t sum = cache.drawProceduralCount(lod)
+                           + cache.drawLayerCount(lod)
+                           + cache.drawFallbackCount(lod);
+        EXPECT_EQ(sum, cache.drawSolidCount(lod)) << "cascade " << lod;
+
+        // ...and the solid group plus the two fades is the whole list, so no
+        // command is unreachable and none is reachable twice.
+        const uint32_t total = cache.drawSolidCount(lod)
+                             + cache.drawFadeOutCount(lod)
+                             + cache.drawFadeInCount(lod);
+        EXPECT_EQ(total, cache.drawList(lod).size()) << "cascade " << lod;
+    }
+
+    // With no layer registry attached every draw is labelled procedural, which
+    // is the truth for a world with no layers and is what a build that never
+    // opens the debug view sees.
+    EXPECT_EQ(cache.drawProceduralCount(0), 8u);
+    EXPECT_EQ(cache.drawLayerCount(0), 0u);
+    EXPECT_EQ(cache.drawFallbackCount(0), 0u);
+}
+
+// ⚠️ A PLUG IS LABELLED FROM THE RECORD, NOT FROM THE DRAW. The mesher
+// decided it, at bake time, and wrote it into the publication; the draw side
+// only reads it. Which is why a plugged chunk is drawn at its OWN cascade like
+// any other -- the substitution already happened, inside its own cells.
+TEST(CoarseDrawTest, APluggedChunkIsLabelledAsOneAndStillDrawsItself) {
+    VoxelMeshCache cache;
+
+    PendingChunkMesh pending;
+    pending.macroIdx = macroOf(0, 0, 0);
+    pending.cx = 0; pending.cy = 0; pending.cz = 0;
+    pending.lodMask = 0x1;
+    pending.lod[0] = blockAt(4000);
+    pending.fallbackMask = 0x1;              // cascade 0 was meshed from a parent
+    cache.publish(pending, 0);
+
+    const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e8f, 1.0e9f };
+    const float lodMax[SVO_MAX_LODS] = { 1.0e7f, 1.0e8f, 1.0e9f };
+
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, 0.0f, migratedGrid());
+
+    EXPECT_EQ(cache.drawFallbackCount(0), 1u);
+    EXPECT_EQ(cache.drawProceduralCount(0), 0u);
+    EXPECT_EQ(cache.drawSolidCount(0), 1u);
+
+    // Its own block, at its own cascade. The plug is in the vertices, not in
+    // which block was chosen.
+    ASSERT_EQ(cache.drawList(0).size(), 1u);
+    EXPECT_EQ(cache.drawList(0)[0].firstVertex, 4000u);
+
+    EXPECT_EQ(cache.drawResolution().plugUnits, 1u);
+    EXPECT_EQ(cache.drawResolution().holeUnits, 0u);
+}
+
+// ⚠️ AND A RE-PUBLICATION AT THE SAME CASCADE CLEARS THE LABEL. A chunk
+// whose density has since arrived is meshed from its own bytes, and a flag left
+// standing would keep reporting it as a plug for the rest of the session -- a
+// debug view that says the world never recovers.
+TEST(CoarseDrawTest, ArrivingDensityClearsThePlugLabel) {
+    VoxelMeshCache cache;
+
+    PendingChunkMesh plugged;
+    plugged.macroIdx = macroOf(0, 0, 0);
+    plugged.cx = 0; plugged.cy = 0; plugged.cz = 0;
+    plugged.lodMask = 0x1;
+    plugged.lod[0] = blockAt(4000);
+    plugged.fallbackMask = 0x1;
+    cache.publish(plugged, 0);
+
+    PendingChunkMesh real = plugged;
+    real.lod[0] = blockAt(4100);
+    real.fallbackMask = 0;                   // its own density this time
+    cache.publish(real, 0);
+
+    const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e8f, 1.0e9f };
+    const float lodMax[SVO_MAX_LODS] = { 1.0e7f, 1.0e8f, 1.0e9f };
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, 0.0f, migratedGrid());
+
+    EXPECT_EQ(cache.drawFallbackCount(0), 0u);
+    EXPECT_EQ(cache.drawProceduralCount(0), 1u);
+    EXPECT_EQ(cache.drawResolution().plugUnits, 0u);
+}

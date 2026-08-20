@@ -557,6 +557,20 @@ namespace compute::svo {
             uint32_t macroIdx = 0;
             uint32_t cx = 0, cy = 0, cz = 0;
 
+            /// Bit l set means this unit's OWN density was not readable when
+            /// cascade l was extracted, so the mesher plugged it from a coarser
+            /// ancestor (rule 4, mc.cu). Recorded here and carried into the
+            /// cache's record, where the debug view reads it.
+            ///
+            /// ⚠️ SAMPLED ON THE HOST, FROM THE SAME SHADOW TABLE THE KERNEL
+            /// READS. The alternative is a per-chunk flag written by the kernel
+            /// and read back, which is a device-to-host round trip per chunk per
+            /// cascade for a diagnostic. The page tables' host shadow is
+            /// authoritative and free -- the pager writes it before it flushes
+            /// -- so the two cannot disagree about a chunk the bake is not
+            /// concurrently making resident, and the bake is single-threaded.
+            uint16_t pluggedMask = 0;
+
             // ── THE UNIT'S IDENTITY: the CASCADE's own space ─────────────────
             //
             // What the kernels and the residency pager are given. Equal to the
@@ -584,6 +598,10 @@ namespace compute::svo {
             uint32_t shellInstances[SVO_MAX_LODS] = {0};
             memory::MeshBlockAlloc shellBlock[SVO_MAX_LODS];
         };
+
+        /// True when the unit's OWN density was a pool index at extraction time
+        /// -- i.e. the mesher read it rather than plugging it from an ancestor.
+        bool unitDensityReadable(uint32_t lod, const JobChunk& chunk) const;
 
         struct BakeJob {
             uint64_t id = 0;

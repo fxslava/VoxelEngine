@@ -73,6 +73,8 @@
 
 namespace compute::svo {
 
+    class VoxelLayerRegistry;
+
     struct CoarsePagerConfig {
         /// Pages each coarse cascade's pool holds. Index 0 is unused -- LOD0 is
         /// the fine cascade and belongs to DensityPager.
@@ -113,6 +115,15 @@ namespace compute::svo {
         uint64_t arenaFull[SVO_MAX_LODS]  = { 0 };
         /// Resident groups re-filled because the world changed under them.
         uint64_t refills[SVO_MAX_LODS]    = { 0 };
+
+        /// Fills into which at least one VoxelLayer's own bitstream was blended.
+        ///
+        /// ⚠️ ZERO ON A SCENE WHOSE TERRAIN IS A BAKED LAYER MEANS THE FAR
+        /// FIELD IS AIR. `fills` climbing while this stays at 0 is precisely the
+        /// state `Big_Vox.scene` was in: every group paged, every group
+        /// evaluated against a CSG stack the voxelize had destroyed, and a fully
+        /// resident cascade chain made of nothing. See setLayerRegistry().
+        uint64_t layerBlends[SVO_MAX_LODS] = { 0 };
     };
 
     enum class CoarseResidency : uint8_t {
@@ -267,6 +278,38 @@ namespace compute::svo {
         }
 
         /**
+         * @brief Attaches the layer registry, so a coarse group can be filled
+         *        from a VoxelLayer's OWN bitstreams.
+         *
+         * ⚠️ WITHOUT THIS THE FAR FIELD OF A BAKED SCENE IS AIR, AND EVERY
+         * COUNTER READS NORMAL. Measured on `Big_Vox.scene`: `Coarse L1: 210
+         * fills`, `0 decoded`, and a viewport with one chunk in it.
+         *
+         * The chain is short and each link looked right. `fillGroup()` evaluates
+         * the CSG stack -- but voxelizing a layer DESTROYS its primitives, so on
+         * a scene whose terrain is one baked `.voxel` there is no stack left and
+         * the evaluation writes nothing. The page is published resident and
+         * empty. `decodeGroup()` exists for exactly this and asks the GLOBAL
+         * sector store, which is shift 22's tier; since shift 23 a layer's bytes
+         * live in the LAYER's store (densityCompositor.h), so the global one has
+         * never heard of them.
+         *
+         * The result is a cascade chain that is fully resident, fully paged, and
+         * made of air -- which is worse than one that is missing, because a
+         * resident page stops every scout ray that reaches it and stops it
+         * being asked for again.
+         *
+         * ⚠️ AND IT COMPOSITES RATHER THAN REPLACING. The fine cascade's
+         * regenerator (DensityCompositor) is `substrate -> CSG -> each layer`,
+         * and a coarse page has to be the same field at a coarser step or the
+         * far view is a different world from the near one. So this blends AFTER
+         * fillGroup(), with the same densityCsgCombine() the fine path uses.
+         *
+         * Null is the purely procedural engine and is the default.
+         */
+        void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
+
+        /**
          * @brief Forgets which group is in which slot, KEEPING the slots and
          *        their pages.
          *
@@ -306,6 +349,20 @@ namespace compute::svo {
         /// @return false when L2 does not hold it, which is the ordinary answer
         ///         for a live procedural layer and sends the caller to fillGroup().
         bool decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
+
+        /// Blends every VoxelLayer that reaches this group into the page, on top
+        /// of whatever fillGroup() left there. See setLayerRegistry().
+        /// @return how many layers contributed.
+        uint32_t blendLayersInto(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex,
+                                 CUstream stream);
+
+        /// Borrowed. Null is the purely procedural engine.
+        VoxelLayerRegistry* m_layers = nullptr;
+
+        /// One coarse page of scratch, for decoding a layer's container into
+        /// before it is composited. A member because a fill must not allocate,
+        /// and ONE because the blend loop is strictly sequential on one stream.
+        CUdeviceptr m_dLayerScratch = 0;
 
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;

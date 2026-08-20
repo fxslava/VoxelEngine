@@ -71,8 +71,27 @@ namespace compute::svo {
      */
     static constexpr uint32_t SVO_PAGE_COMPRESSED = 0xFFFFFFFC;
 
+    /**
+     * @brief A VoxelLayer's compressed bitstream covers this page, and it has
+     *        NOT been unpacked into L1.
+     *
+     * Indistinguishable from COMPRESSED to a sampler; what differs is who wrote
+     * it. COMPRESSED is the EVICTOR's word about a cell it already owned. This
+     * is TOPOLOGY STAMPING's word about a cell nothing has ever made resident --
+     * which is the whole of the cold-load story: a scene whose geometry lives in
+     * a `.voxel` comes up with a page table full of EMPTY, EMPTY means "there
+     * was never anything here", and so every scout ray skips the world and
+     * nothing is ever requested. See svoLayerTopology.h.
+     *
+     * ⚠️ IT IS A PROMISE. Marking a page L2_AVAILABLE asserts something can
+     * produce it on demand. A stamp for a sector the layer's directory does not
+     * list is a request nothing can serve, and the ray that found it finds it
+     * again every frame forever.
+     */
+    static constexpr uint32_t SVO_PAGE_L2_AVAILABLE = 0xFFFFFFFB;
+
     /// The lowest sentinel. New sentinels go below this and move it down.
-    static constexpr uint32_t SVO_PAGE_FIRST_SENTINEL = SVO_PAGE_COMPRESSED;
+    static constexpr uint32_t SVO_PAGE_FIRST_SENTINEL = SVO_PAGE_L2_AVAILABLE;
 
     /// True when @p state is a physical index into the LOD pool rather than a
     /// state. The only sanctioned way to ask.
@@ -85,6 +104,14 @@ namespace compute::svo {
         return state >= SVO_PAGE_FIRST_SENTINEL;
     }
 
+    /// True when @p state means "geometry exists here and you cannot read it
+    /// yet" -- i.e. the page is worth ASKING FOR. The scout's emit test, and
+    /// deliberately NOT a residency test (rule 2: discovery answers about
+    /// existence). Mirrored by svoPageIsPending() in svo_page_state.cuh.
+    inline constexpr bool svoPageIsPending(uint32_t state) {
+        return state == SVO_PAGE_COMPRESSED || state == SVO_PAGE_L2_AVAILABLE;
+    }
+
     // Pinned as literals here and again in src/kernels/svo_page_state.cuh. The
     // two cannot include each other (different compilers, and the macro names
     // there collide with these constants), so matching literal asserts are what
@@ -94,10 +121,16 @@ namespace compute::svo {
     static_assert(SVO_PAGE_SOLID      == 0xFFFFFFFEu, "device mirror in svo_page_state.cuh must agree");
     static_assert(SVO_PAGE_FALLBACK   == 0xFFFFFFFDu, "device mirror in svo_page_state.cuh must agree");
     static_assert(SVO_PAGE_COMPRESSED == 0xFFFFFFFCu, "device mirror in svo_page_state.cuh must agree");
-    static_assert(svoPageIsResident(0u) && svoPageIsResident(SVO_PAGE_COMPRESSED - 1u),
+    static_assert(SVO_PAGE_L2_AVAILABLE == 0xFFFFFFFBu, "device mirror in svo_page_state.cuh must agree");
+    static_assert(svoPageIsResident(0u) && svoPageIsResident(SVO_PAGE_L2_AVAILABLE - 1u),
                   "a physical page index must read as resident");
-    static_assert(svoPageIsSentinel(SVO_PAGE_COMPRESSED) && svoPageIsSentinel(SVO_PAGE_EMPTY),
+    static_assert(svoPageIsSentinel(SVO_PAGE_L2_AVAILABLE) && svoPageIsSentinel(SVO_PAGE_COMPRESSED)
+                  && svoPageIsSentinel(SVO_PAGE_EMPTY),
                   "every sentinel must read as a sentinel");
+    static_assert(svoPageIsPending(SVO_PAGE_COMPRESSED) && svoPageIsPending(SVO_PAGE_L2_AVAILABLE)
+                  && !svoPageIsPending(SVO_PAGE_EMPTY) && !svoPageIsPending(SVO_PAGE_SOLID)
+                  && !svoPageIsPending(SVO_PAGE_FALLBACK),
+                  "pending is exactly the 'exists but not readable' states");
 
     // ═══════════════════════════════════════════════════════════════════════
     // TWO CASCADE COUNTS, AND CONFUSING THEM IS A GIGABYTE
@@ -457,6 +490,58 @@ namespace compute::svo {
         void markPageCompressed(int32_t cx, int32_t cy, int32_t cz) const;
 
         /**
+         * @brief Publishes "something exists here" for a chunk NOTHING HAS EVER
+         *        MADE RESIDENT -- the topology half of the page table.
+         *
+         * ══ WHY THIS IS A SEPARATE CALL AND NOT markPageCompressed() ══════════
+         *
+         * markPageCompressed() is the EVICTION path: a page that was resident
+         * stops being so, and overwriting whatever is in the cell is exactly
+         * right because the caller is the thing that owned it. This is the
+         * DISCOVERY path, and it is called about cells whose current occupant it
+         * knows nothing about. Overwriting there is a whole class of bug:
+         *
+         *   * over a POOL INDEX it strands a live page -- the arena still thinks
+         *     it owns the slot, and every read of that chunk answers air until
+         *     the slot is recycled;
+         *   * over SOLID it discards a classification the voxelizer
+         *     established, which is geometry changing shape for no authored
+         *     reason;
+         *   * over COMPRESSED it re-labels a cell the evictor owns, which moves
+         *     nothing but makes the two counters lie about each other.
+         *
+         * So this writes over EMPTY -- the cell nobody has ever claimed, which
+         * is precisely the cell a discovery pass has something to say about --
+         * and over exactly one other state.
+         *
+         * ⚠️ ...AND OVER FALLBACK, WHICH IS NOT AN EXCEPTION BUT THE MAIN CASE.
+         *
+         * `initGlobalCanvas()` marks EVERY cell of EVERY column FALLBACK, so a
+         * world with a terrain canvas -- which is every editor world -- has no
+         * EMPTY cells at all. An "EMPTY only" stamp is therefore a no-op at
+         * cascade 0 in the shipping engine, and measures as one: on
+         * `Big_Vox.scene` it stamped cascades 1..10 and reported all 9,427 fine
+         * cells as already claimed, leaving the near field exactly as invisible
+         * as it was before the stamp existed.
+         *
+         * FALLBACK is not somebody's claim about this chunk. It is the canvas's
+         * blanket statement that the COLUMN has no 3D density, made before any
+         * layer was opened and true of the world it was made about. A layer's
+         * sector directory is direct evidence to the contrary, and superseding
+         * it is exactly the promotion `mark_and_compact_2d_tiles_kernel` already
+         * performs the moment a page becomes pending or resident (render.cu) --
+         * this only makes it happen a fault earlier, which is what discovery
+         * needs in order to ask for the fault at all.
+         *
+         * @param state must be a PENDING state -- SVO_PAGE_COMPRESSED or
+         *        SVO_PAGE_L2_AVAILABLE (svoPageIsPending()). Anything else is
+         *        refused: this call cannot declare geometry solid, free a page,
+         *        or hand out a pool index.
+         * @return true when the cell was EMPTY and now carries @p state.
+         */
+        bool stampPageTopology(int32_t cx, int32_t cy, int32_t cz, uint32_t state) const;
+
+        /**
          * @brief Takes a page index out of the pool WITHOUT binding it to a chunk.
          *
          * allocPage() couples "give me a page" to "this chunk owns it", and
@@ -744,9 +829,45 @@ namespace compute::svo {
             /// bake pipeline keys its coarse work on GROUPS when this is set and
             /// on chunks when it is not.
             bool coarse = false;
+
+            // ══════════════════ RULE 4: THE PLUG CHAIN ══════════════════
+            //
+            // Every cascade COARSER than this one, on the device, as an array of
+            // `SvoParentCascade` (svo_sampler.cuh). The mesher walks it when a
+            // sample lands in a chunk whose own page is not readable, and meshes
+            // the finest resident ancestor's density INSIDE THAT CHUNK'S OWN
+            // CELLS -- a plug, sized and placed for the hole it fills.
+            //
+            // ⚠️ IT BELONGS ON THE SAMPLING RATHER THAN ON THE CALL, because
+            // samplingFor() is already the one answer to "how do I read cascade
+            // l", and the estimate, the extraction and the generation must all
+            // read a cell identically or the VRAM governor is promised a vertex
+            // count it does not get. One struct threaded through all three is
+            // what makes that true by construction.
+            //
+            // Zero and 0 when nothing coarser is up, which is the pre-rule-4
+            // behaviour exactly -- the sampler's fast path is the same
+            // instruction sequence it always was.
+            CUdeviceptr parents = 0;
+            uint32_t    parentCount = 0;
         };
 
         LodSampling samplingFor(uint32_t lod) const;
+
+        /**
+         * @brief Rebuilds the per-cascade plug chains on the device.
+         *
+         * Call once a tick, before anything meshes. Cheap: eleven arrays of at
+         * most eleven 40-byte entries, uploaded unconditionally.
+         *
+         * %s UNCONDITIONALLY RATHER THAN WHEN SOMETHING MOVED, for the reason
+         * SvoScout::dispatch() gives about its own table: the alternative is
+         * tracking every event that can change a pool pointer -- a cascade
+         * brought up, a world cleared, a pool reallocated by a settings change --
+         * and a stale pointer here is a kernel reading freed device memory. Half
+         * a kilobyte of PCIe traffic a tick is not worth that class of bug.
+         */
+        void refreshParentChains(CUstream stream);
 
         /**
          * @brief Takes a coarse page out of @p lod's pool, zeroed, bound to
@@ -776,6 +897,28 @@ namespace compute::svo {
         /// always true rather than conditionally so: a coarse page is CSG
         /// re-evaluated, so it can always be produced again.
         void markCoarsePageCompressed(uint32_t lod, uint32_t groupIndex);
+
+        /**
+         * @brief The coarse twin of stampPageTopology().
+         *
+         * Same "never over a pool index, never over SOLID/FALLBACK" rule, and
+         * one deliberate difference: a coarse cell that is already COMPRESSED
+         * MAY be re-stamped L2_AVAILABLE.
+         *
+         * ⚠️ AND THAT ASYMMETRY IS THE WHOLE REASON THIS EXISTS. A coarse
+         * table initialises to COMPRESSED everywhere -- "the CSG stack can
+         * produce this group whenever you ask" -- which is true of a procedural
+         * world and is a LIE about a group whose only geometry is a frozen
+         * layer's. Asking the CSG for that group returns air, the group is
+         * published resident-and-empty, and the far field is then permanently
+         * blank with every counter reading normal. Re-labelling the cell
+         * L2_AVAILABLE is what routes the fill to the layer's own bitstream
+         * instead. See CoarsePager::decodeGroup().
+         *
+         * The reverse is refused: nothing may quietly downgrade an
+         * L2_AVAILABLE cell back to COMPRESSED.
+         */
+        bool stampCoarseTopology(uint32_t lod, uint32_t groupIndex, uint32_t state);
 
         /// Copies @p lod's changed table entries to the device. Same dirty-span
         /// discipline as flushTableToGPU(), and for the same reason: the coarse
@@ -959,6 +1102,11 @@ namespace compute::svo {
         CUdeviceptr m_coarsePool[SVO_MAX_LODS]        = { 0 };
         uint32_t    m_coarsePageCount[SVO_MAX_LODS]   = { 0 };
         uint32_t    m_coarseNextPage[SVO_MAX_LODS]    = { 0 };
+
+        /// Rule 4's plug chains: for each base cascade, the cascades above it,
+        /// on the device. See LodSampling::parents.
+        CUdeviceptr m_dParentChain[SVO_MAX_LODS]      = { 0 };
+        uint32_t    m_parentChainCount[SVO_MAX_LODS]  = { 0 };
 
         /// Per-cascade half-open dirty span, exactly as m_dirtyBegin/End is for
         /// the fine table. Empty is begin > end.

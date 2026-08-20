@@ -1244,6 +1244,11 @@ namespace compute::render {
             coarseGrid.gridX = m_svo->getGridX();
             coarseGrid.gridY = m_svo->getGridY();
             coarseGrid.gridZ = m_svo->getGridZ();
+
+            // ⚠️ LABELLING ONLY. The descent must not read this -- see
+            // CoarseDrawGrid::layers. It decides which draws are coloured as a
+            // baked layer's and which as live CSG, and nothing else.
+            coarseGrid.layers = m_voxelLayers;
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 coarseGrid.coarse[lod] = m_svo->samplingFor(lod).coarse;
             }
@@ -1251,6 +1256,7 @@ namespace compute::render {
             m_meshCache.buildDrawLists(camVoxX, camVoxY, camVoxZ,
                                        config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
                                        coarseGrid);
+
             buildCachedShellCommands(stream);
             buildCachedMeshCommands(stream);
 
@@ -1271,6 +1277,13 @@ namespace compute::render {
                 blend.fadeOutCount = m_meshCache.drawFadeOutCount(lod);
                 blend.fadeInCount  = m_meshCache.drawFadeInCount(lod);
                 blend.halfWidth    = config.lodBlendVoxels * toWorld;
+
+                // The solid group's three sub-runs, for the debug view. Read
+                // even when it is off: they cost three loads and keep the pass
+                // from having to ask the cache anything of its own.
+                blend.proceduralCount = m_meshCache.drawProceduralCount(lod);
+                blend.layerCount      = m_meshCache.drawLayerCount(lod);
+                blend.fallbackCount   = m_meshCache.drawFallbackCount(lod);
 
                 // This LOD's outer edge, and the outer edge of the LOD one
                 // finer -- which is the SAME boundary its partner group is
@@ -1441,8 +1454,14 @@ namespace compute::render {
         // one. Classified as air it behaves exactly as EMPTY does, which is what
         // the device already does with it.
         auto uniformClass = [](uint32_t state) -> int {
+            // Every PENDING state classifies as air, for the reason above and
+            // for one more: what makes COMPRESSED dangerous here is that it
+            // answers 0 on the device while reading as "has density" on the
+            // host, and SVO_PAGE_L2_AVAILABLE is the same shape exactly. Naming
+            // the states individually is what let the first one be missed, so
+            // the predicate is asked instead.
             if (state == svo::SVO_PAGE_EMPTY || state == svo::SVO_PAGE_FALLBACK ||
-                state == svo::SVO_PAGE_COMPRESSED) return 0;
+                svo::svoPageIsPending(state)) return 0;
             if (state == svo::SVO_PAGE_SOLID) return 1;
             return -1; // resident page — must always be visited
         };
@@ -1767,7 +1786,16 @@ namespace compute::render {
                 m_dChunkRequests, m_lodRequestOffset[lod], m_lodRequestCount[lod],
                 m_svo->getPageTable(), m_svo->getVoxelPool(lod),
                 gridX, gridY, gridZ, static_cast<int>(lodDim),
-                m_dChunkActiveCells, m_dChunkVertices
+                m_dChunkActiveCells, m_dChunkVertices,
+                // ⚠️ NO PLUG ON THE PER-FRAME PATH. It meshes out of the
+                // parallel per-chunk mip pools, which are a second VIEW of
+                // cascade 0 rather than cascades of their own, so a chain here
+                // would have the walk ask cascade 0 whether cascade 0 is
+                // resident -- the same trap the scout paid for in §0.17.5. The
+                // path is also re-meshed from scratch every frame out of an
+                // already-resident world, so there is no eviction for a plug to
+                // cover. Rule 4 lives on the CACHED path.
+                (CUdeviceptr)0, 0u
             );
         }
 
@@ -1818,7 +1846,8 @@ namespace compute::render {
                 m_svo->getPageTable(), m_svo->getVoxelPool(lod),
                 gridX, gridY, gridZ, static_cast<int>(lodDim),
                 m_dChunkRequests, m_lodRequestOffset[lod], m_lodRequestCount[lod],
-                m_dMcIndirectArgs[lod], m_dMcCells[lod], m_maxMcCells
+                m_dMcIndirectArgs[lod], m_dMcCells[lod], m_maxMcCells,
+                (CUdeviceptr)0, 0u
             );
 
             // [FIX] Clamp before the readback: generateMesh must not read cells

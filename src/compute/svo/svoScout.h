@@ -64,10 +64,12 @@
  */
 
 #include "compute/cudaManager.h"
+#include "compute/svo/svoLayerTopology.h"
 #include "compute/svo/svoManager.h"
 
 #include <DirectXMath.h>
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 namespace compute::svo {
@@ -148,6 +150,32 @@ namespace compute::svo {
         /// request is cheap on both sides -- one slot and one CSG evaluation,
         /// covering 8 to a million chunks.
         uint32_t maxCoarseRequestsPerTick = 128;
+
+        // ════════════════════ RULE 3 -- THE HIERARCHY GUARANTEE ════════════════════
+        //
+        // Every request the march produces is expanded into that chunk's
+        // ANCESTORS, at every cascade above the one asked for, and the parents
+        // are queued alongside it.
+        //
+        // ⚠️ THIS IS WHAT MAKES RULE 4 SAFE, AND WITHOUT IT RULE 4 IS A HOLE.
+        // The renderer's fallback is "if the mesh for LOD X is not in the cache,
+        // draw the nearest resident coarse parent instead". That is only a
+        // fallback if a parent is THERE. Requesting a chunk without its parents
+        // means the first time its mesh is evicted -- which is a normal Tuesday
+        // for a 384 MiB pool under a moving camera -- the walk up the tree finds
+        // nothing at any cascade and the renderer draws a hole. Worse, it draws
+        // it exactly where the camera is looking, because that is where the
+        // eviction pressure is.
+        //
+        // ⚠️ AND THE COST IS SHARING, NOT MULTIPLICATION. Ten ancestors per
+        // request is not eleven times the work: a LOD5 group covers 32x32x32
+        // chunks, so the whole near field shares one, and past LOD7 the world is
+        // a handful of groups. Measured as a ratio it collapses towards 1 as the
+        // request set grows, which is the opposite of how it reads.
+        //
+        // Off is for A/B measurement only. A build with this false has rule 4
+        // drawing holes, by construction.
+        bool hierarchyGuarantee = true;
     };
 
     struct SvoScoutStats {
@@ -169,6 +197,16 @@ namespace compute::svo {
         /// Where the last readback's requests fell. The one reading that says
         /// whether the deep cascades are being reached at all.
         uint32_t foundByLod[SVO_MAX_LODS] = {};
+
+        /// Parent requests rule 3 added that the march itself did not report.
+        ///
+        /// ⚠️ READ IT AS A RATIO AGAINST requestsFound, NOT AS A LEVEL. A
+        /// large absolute number with a small ratio is the guarantee working:
+        /// ancestors are shared, so a settled view adds a handful of groups for
+        /// hundreds of chunks. A ratio near 10 means almost nothing is sharing a
+        /// parent, i.e. the requests are scattered across the whole world --
+        /// which is a scout aiming badly, not a hierarchy problem.
+        uint64_t ancestorsAdded = 0;
     };
 
     /**
@@ -262,10 +300,33 @@ namespace compute::svo {
 
         uint32_t m_slot = 0;
 
+        /// Appends every ancestor of one harvested request to m_coarse, deduped
+        /// against what this harvest has already added. Rule 3.
+        void addAncestors(uint32_t lod, uint32_t index);
+
         /// The last harvest's requests, split. Members rather than locals so the
         /// steady state allocates nothing.
         std::vector<uint32_t>      m_fine;
         std::vector<CoarseRequest> m_coarse;
+
+        /// Scratch for one request's ancestors, reused across the harvest.
+        std::vector<AncestorRequest> m_ancestors;
+
+        /// (lod << 28 | index) for everything THIS harvest has added, fine and
+        /// coarse alike.
+        ///
+        /// ⚠️ A SET RATHER THAN THE LINEAR SCAN IT REPLACES, AND RULE 3 IS WHY.
+        /// The scan was quadratic over at most 4,096 entries, which was slow and
+        /// survivable. Ancestor expansion makes the count up to eleven times
+        /// larger and, worse, makes almost every insert a DUPLICATE -- ancestors
+        /// are shared, so the common case became the one that walks the entire
+        /// list before failing to find a match.
+        ///
+        /// ⚠️ CLEARED PER HARVEST, NEVER KEPT ACROSS TICKS. Deduping against
+        /// earlier ticks would look like an optimisation and would drop the
+        /// re-request for a page that has since been evicted AGAIN -- a hole
+        /// that never heals, in a queue whose whole job is to heal holes.
+        std::unordered_set<uint32_t> m_harvestSeen;
     };
 
 } // namespace compute::svo

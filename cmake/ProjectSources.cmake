@@ -238,6 +238,13 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/voxelLayer.h src/compute/svo/voxelLayer.cpp
     src/compute/svo/voxelLayerCache.h src/compute/svo/voxelLayerCache.cpp
     src/compute/svo/voxelLayerFile.h src/compute/svo/voxelLayerFile.cpp
+    # ...and the merge of a layer's LOCAL SVO into the GLOBAL page tables, which
+    # is what stops a cold-loaded `.voxel` being invisible: an unstamped layer
+    # leaves the table EMPTY, EMPTY means "there was never anything here", and
+    # every scout ray takes the empty-space skip over the whole world. Also
+    # holds rule 3's ancestor expansion and rule 4's walk up the tree, because
+    # the two must agree about which group a chunk belongs to.
+    src/compute/svo/svoLayerTopology.h src/compute/svo/svoLayerTopology.cpp
     src/compute/svo/densityCompositor.h src/compute/svo/densityCompositor.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
@@ -451,6 +458,18 @@ set(TEST_SUITES
     # streaming in where the camera is not looking -- which reads as a streaming
     # bug rather than as a ray that went the wrong way.
     tests/suites/test_svo_scout.cpp
+    # The cold-load fixed point, and the two walks of the cascade chain that
+    # rules 3 and 4 make in opposite directions. The ancestor algebra half needs
+    # no device; the stamp half does, because the thing under test is a REAL
+    # bake's directory transcribed into a REAL page table. Its headline case
+    # marches the scout before and after the stamp -- the before half is the bug.
+    tests/suites/test_svo_layer_topology.cpp
+    # Needs CUDA: rule 4's mesher plug. A chunk whose density is missing, meshed
+    # from its resident coarse parent, and every vertex of the result inside the
+    # missing chunk's own AABB -- which is the property a draw-side fallback
+    # cannot have and is why that design was reverted. Also pins the depth bound,
+    # whose absence shipped for one build as chunk-sized plates.
+    tests/suites/test_mesher_plug.cpp
     # Device-free: the settings file the cache's pool sizes are read from, and
     # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
     tests/suites/test_engine_config.cpp

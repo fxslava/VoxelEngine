@@ -58,7 +58,15 @@ void MeshBuilder::estimateGeometryAsync(
         voxelInstances, instanceCount,
         svo->getPageTable(), svo->getVoxelPool(lod),
         svo->getGridX(), svo->getGridY(), svo->getGridZ(), svo::getLegacyLodDim(lod),
-        outCounts
+        outCounts,
+        // ⚠️ NO PLUG HERE, AND launchKernel() WOULD NOT HAVE TOLD US. It packs
+        // its arguments into a void* array with no type checking, so a call two
+        // arguments short compiles, launches, and reads whatever was next on the
+        // stack as a pointer. Passed explicitly rather than omitted for exactly
+        // that reason -- this estimator serves the LEGACY per-chunk mip pools,
+        // which are a second view of cascade 0 rather than cascades of their
+        // own, and have no ancestors to walk.
+        (CUdeviceptr)0, 0u
     );
 }
 
@@ -96,7 +104,13 @@ void MeshBuilder::generateMeshAsync(
         voxelInstances, cellCount,
         sampling.pageTable, sampling.pool,
         sampling.gridX, sampling.gridY, sampling.gridZ, lodDim,
-        m_dVertexCounts
+        m_dVertexCounts,
+        // ⚠️ THE SAME CHAIN THE GENERATION PASS BELOW GETS, AND THE SAME ONE
+        // the estimator was handed. All three classify the same cells, so a
+        // plug visible to one and not the others is an estimate that promises a
+        // vertex count the generation does not deliver -- see mc.cu's header on
+        // why that is the one failure the VRAM governor cannot recover from.
+        sampling.parents, sampling.parentCount
     );
 
     compute::algo::exclusiveScan(m_cuda, stream, m_dVertexCounts, m_dVertexOffsets, cellCount, m_dCubTempStorage);
@@ -109,7 +123,8 @@ void MeshBuilder::generateMeshAsync(
         voxelInstances, cellCount,
         m_dVertexOffsets, sampling.pageTable, sampling.pool,
         sampling.gridX, sampling.gridY, sampling.gridZ, lodDim,
-        outVertices, noIndices, maxOutVertices
+        outVertices, noIndices, maxOutVertices,
+        sampling.parents, sampling.parentCount
     );
 }
 
@@ -144,7 +159,15 @@ RawMeshResult MeshBuilder::generateMesh(
         voxelInstances, instanceCount,
         pageTable, lodPool,
         gridX, gridY, gridZ, lodDim,
-        m_dVertexCounts
+        m_dVertexCounts,
+        // ⚠️ NO PLUG ON THE LEGACY PATH, DELIBERATELY. This is the
+        // synchronous per-frame re-mesh and the .obj exporter: both are handed a
+        // world they have already made resident, and neither has a cascade chain
+        // to walk -- it meshes out of the parallel per-chunk mip pools, which
+        // are a second VIEW of cascade 0 rather than cascades of their own. A
+        // chain here would have the walk ask cascade 0 whether cascade 0 is
+        // resident. Passing nothing keeps this path byte-for-byte what it was.
+        (CUdeviceptr)0, 0u
     );
 
     // ==========================================================
@@ -181,7 +204,8 @@ RawMeshResult MeshBuilder::generateMesh(
         voxelInstances, instanceCount,
         m_dVertexOffsets, pageTable, lodPool,
         gridX, gridY, gridZ, lodDim,
-        outVertices, outIndices, maxOutVertices
+        outVertices, outIndices, maxOutVertices,
+        (CUdeviceptr)0, 0u
     );
 
     // Return the raw result. The caller (renderer or exporter)

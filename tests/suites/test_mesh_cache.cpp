@@ -903,7 +903,12 @@ TEST_F(VoxelBakePipelineTest, PublishedBlocksMatchTheMeshersOwnCount) {
                     svo.getPageTable(), svo.getVoxelPool(0),
                     kGrid, kGrid, kGrid, 32,
                     dRequest, 0u, 1u,
-                    dArgs, dCells, 32768u);
+                    dArgs, dCells, 32768u,
+                    // No plug chain: this fixture is about the extraction's own
+                    // cell classification, and launchKernel() is variadic, so
+                    // the two trailing arguments have to be spelled rather than
+                    // left off.
+                    (CUdeviceptr)0, 0u);
 
                 uint32_t cellCount = 0;
                 ASSERT_EQ(cuMemcpyDtoHAsync(&cellCount, dArgs + sizeof(uint32_t), sizeof(uint32_t), stream), CUDA_SUCCESS);
@@ -2234,7 +2239,12 @@ TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount)
                     svo.getPageTable(), svo.getVoxelPool(0),
                     kGrid, kGrid, kGrid, 32,
                     dRequest, 0u, 1u,
-                    dArgs, dCells, 32768u);
+                    dArgs, dCells, 32768u,
+                    // No plug chain: this fixture is about the extraction's own
+                    // cell classification, and launchKernel() is variadic, so
+                    // the two trailing arguments have to be spelled rather than
+                    // left off.
+                    (CUdeviceptr)0, 0u);
 
                 uint32_t cellCount = 0;
                 ASSERT_EQ(cuMemcpyDtoHAsync(&cellCount, dArgs + sizeof(uint32_t), sizeof(uint32_t), stream), CUDA_SUCCESS);

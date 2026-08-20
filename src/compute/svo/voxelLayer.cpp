@@ -271,6 +271,59 @@ namespace compute::svo {
         return true;
     }
 
+    // ⚠️ THE DIRECTORY IS THE RECORD AND L2 IS A VIEW OF IT. See the header;
+    // the short version is that building a topology stamp out of the store would
+    // describe the world as whatever the budget last happened to keep, and the
+    // cells it missed would stay EMPTY -- which is invisible to discovery, which
+    // is the exact bug the stamp exists to fix.
+    void VoxelLayer::collectTopology(std::vector<VoxelLayerSectorRef>& out) const {
+        out.clear();
+        if (!m_cascades.isValid()) return;
+
+        if (m_file.isOpen()) {
+            const std::vector<VoxelLayerFileEntry>& entries = m_file.entries();
+            out.reserve(entries.size());
+            for (const VoxelLayerFileEntry& e : entries) {
+                if (e.lod >= SVO_MAX_LODS || e.sectorIndex == kInvalidSector) continue;
+                if (e.occupancy == 0) continue;   // a directory row carrying nothing
+                out.push_back({ e.lod, e.sectorIndex, e.occupancy });
+            }
+            return;
+        }
+
+        // Never saved: the store holds every byte the layer has and is forbidden
+        // to drop one (storageClass() files them Voxelized), so it is complete.
+        std::vector<uint32_t> keys;
+        m_store.collectSectors(keys);
+        out.reserve(keys.size());
+        for (const uint32_t key : keys) {
+            if (!isSectorKey(key)) continue;
+            const uint32_t lod = sectorKeyLod(key);
+            const uint32_t sectorIndex = sectorKeyIndex(key);
+            if (lod >= SVO_MAX_LODS) continue;
+
+            const uint64_t occupancy = m_store.occupancyOf(lod, sectorIndex);
+            if (occupancy == 0) continue;
+            out.push_back({ lod, sectorIndex, occupancy });
+        }
+    }
+
+    uint32_t VoxelLayer::cascadeMask() const {
+        uint32_t mask = 0;
+
+        if (m_file.isOpen()) {
+            for (const VoxelLayerFileEntry& e : m_file.entries()) {
+                if (e.lod < SVO_MAX_LODS && e.occupancy != 0) mask |= (1u << e.lod);
+            }
+            return mask;
+        }
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (m_store.cascadeHasAny(lod)) mask |= (1u << lod);
+        }
+        return mask;
+    }
+
     bool VoxelLayer::holds(uint32_t macroIdx) const {
         if (m_store.hasPage(0, macroIdx)) return true;
 

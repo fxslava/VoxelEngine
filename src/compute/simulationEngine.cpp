@@ -416,6 +416,15 @@ namespace compute {
                     m_coarsePager->setSectorStore(m_sectorStore.get(), m_sectorSpace.get());
                 }
 
+                // ⚠️ ...AND THE LAYERS, WHICH IS WHERE A BAKED LAYER'S COARSE
+                // PAGES ACTUALLY LIVE SINCE SHIFT 23. The line above is shift
+                // 22's GLOBAL tier and has never heard of them, so without this
+                // every coarse group of a voxelized scene falls through to a CSG
+                // evaluation whose primitives the voxelize destroyed -- a fully
+                // resident cascade chain made of air, with every counter normal.
+                // See CoarsePager::setLayerRegistry().
+                m_coarsePager->setLayerRegistry(m_voxelLayers.get());
+
                 // The PageID entries for cascades 1 and 2 now carry GROUP
                 // indices, which are not the fine arena's to consume. See
                 // DensityPager::notePageVisibility().
@@ -583,6 +592,14 @@ namespace compute {
             LOG_ERROR("SimulationEngine: VoxelRenderManager init failed");
             return false;
         }
+
+        // ⚠️ LABELLING ONLY, and the debug view is its only reader. The draw
+        // lists must not depend on the layer registry -- see
+        // VoxelMeshCache::CoarseDrawGrid::layers -- so this decides which chunks
+        // are COLOURED as a baked layer's and changes nothing about which are
+        // drawn. Connected here for the same reason the callback below is: this
+        // is the one object that owns both ends.
+        m_voxelRenderer->setVoxelLayers(m_voxelLayers.get());
 
         // Edits invalidate cached geometry. Connected HERE, in the one place
         // that owns both ends, rather than either party finding the other:
@@ -843,6 +860,13 @@ namespace compute {
         // one statement because the compositor reads it while ticking.
         if (m_rockSystem) m_rockSystem->setCompositor(nullptr);
         if (m_compositor) { m_compositor->destroy(); m_compositor.reset(); }
+
+        // ⚠️ THE RENDERER'S BORROWED POINTER GOES FIRST. It is destroyed two
+        // statements below, and between here and there it would be holding a
+        // registry that no longer exists -- which is only safe as long as
+        // nothing in its teardown builds a draw list. That is true today and is
+        // not a property worth depending on.
+        if (m_voxelRenderer) m_voxelRenderer->setVoxelLayers(nullptr);
         m_voxelLayers.reset();
 
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }

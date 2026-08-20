@@ -1,13 +1,179 @@
 # Session Handoff — Voxel Engine Roadmap
 
-**Last updated:** 2026-08-20, end of shift 26 (offline voxelization)
-**Branch:** `develop` · **Last commit:** `2dd74b5`
-**Build:** clean, zero `/W4` warnings · **Tests:** 45/45 ctest entries pass
-**Uncommitted:** shift 26 — §0.18. 16 files modified, 7 new, 2 deleted.
+**Last updated:** 2026-08-20, end of shift 27 (virtual geometry: discovery + fallback)
+**Branch:** `develop` · **Last commit:** `2edb6a5`
+**Build:** clean, zero `/W4` warnings · **Tests:** 47/47 ctest entries pass
+**Uncommitted:** shift 27 — §0.19. 33 files modified, 4 new.
 
 > ⚠️ **THE SHIFT NUMBERING IN THIS DOCUMENT IS OFF BY ONE AND IT ARRIVED THAT WAY.** §0.17's
-> header explains it. The section numbers are what every cross-reference uses, so this shift's
-> section is §0.18 to follow §0.17 rather than to match the number the developer called it (25).
+> header explains it. The section numbers are what every cross-reference uses, so each shift's
+> section follows the previous NUMBER rather than matching the name the developer gave the shift:
+> §0.18 was called shift 25, §0.19 was called shift 26.
+
+## §0.19 — THE WORLD BECOMES DISCOVERABLE, AND THE FALLBACK MOVES INTO THE MESHER
+
+### The five rules this shift implements
+
+1. a layer streams into L2 by radius and does **not** unpack into L1 by itself;
+2. discovery answers about **existence**, not about residency;
+3. a request carries its **ancestors**;
+4. a chunk whose density is missing is **plugged from its parent, inside its own cells**;
+5. the viewport can be asked **why** each chunk is drawn at the cascade it is drawn at.
+
+> ⚠️ **COLD LOAD BLINDNESS WAS A TOPOLOGY BUG, AND EVERY STEP OF THE CHAIN WAS CORRECT.**
+> `Big_Vox.scene` — a scene whose entire terrain is one baked `.voxel` — loaded to an empty
+> viewport with every counter normal. Four correct steps:
+>
+> 1. `openFile()` reads a header and a directory and **stops**. That is the lazy load working.
+> 2. So nothing writes the global page table, which `initialize()` filled with `SVO_PAGE_EMPTY`.
+> 3. EMPTY does not mean "not resident", it means **there was never anything here** — so
+>    `svo_scout.cu` takes the empty-space skip, the optimisation that makes a 32 km march
+>    affordable, and jumps the page.
+> 4. A ray that skips every page reports nothing. Nothing requested → nothing resident → nothing
+>    drawn → the next frame's rays see the same empty world.
+>
+> It is a **fixed point**, not a transient: no amount of waiting, flying or re-baking moves it.
+> `svoLayerTopology.h` transcribes a layer's sector directory — already a sparse hierarchical
+> description of where it has geometry, at eleven resolutions — into the page tables, reading no
+> payload. Measured on `Big_Vox.scene`: **11,102 pages stamped across cascades 0x7ff from 259
+> sectors**, in microseconds, and the world stops being invisible.
+
+> ⚠️ **AND THE STAMP WAS A NO-OP FOR ITS FIRST BUILD, BECAUSE OF `SVO_PAGE_FALLBACK`.**
+> The first version wrote only over EMPTY, which is the right rule for every other state.
+> `initGlobalCanvas()` marks **every cell of every column** FALLBACK, so a world with a terrain
+> canvas — which is every editor world — has no EMPTY cells at all. Measured: cascades 1..10
+> stamped, **all 9,427 fine cells reported "already claimed"**, and the near field exactly as
+> invisible as before.
+>
+> FALLBACK is not a claim about the chunk. It is the canvas's blanket statement that the COLUMN
+> has no 3D density, made before any layer was opened. A layer's directory is direct evidence to
+> the contrary, and superseding it is the same promotion `mark_and_compact_2d_tiles_kernel`
+> already performs — this only makes it happen one fault earlier, which is what discovery needs
+> in order to ask for the fault at all. After the fix: **11,102 stamped, 0 already claimed.**
+
+> ⚠️ **THE FAR FIELD WAS RESIDENT AND MADE OF AIR, WHICH IS WORSE THAN MISSING.**
+> With the stamp in, the scout found the world and the near field appeared — and the distance
+> stayed empty. `Coarse L1: 210 fills, 0 decoded`, and one chunk drawn.
+>
+> `CoarsePager::fillGroup()` evaluates the CSG stack. Voxelizing a layer **destroys its
+> primitives**, so on a scene whose terrain is one baked `.voxel` there is no stack left and the
+> evaluation writes nothing. `decodeGroup()` exists for exactly this and asks the **global**
+> sector store — shift 22's tier; since shift 23 a layer's bytes live in the **layer's** store,
+> which the global one has never heard of. So every group was paged, evaluated against nothing,
+> and published resident-and-empty.
+>
+> A resident empty page is worse than a missing one: it **stops every scout ray that reaches it**,
+> so the group is never asked for again. `CoarsePager::setLayerRegistry()` blends each covering
+> layer's own coarse bitstream after the CSG fill, with the same `densityCsgCombine()` the fine
+> compositor uses. Measured: **Coarse L1 190 blends of 198 fills**, and the picture went from 1
+> cached chunk to 251.
+
+> ⚠️ **RULE 4 WAS BUILT ON THE DRAW SIDE FIRST, AND IT IS THE PART TO READ.**
+> The obvious repair for a missing mesh is to draw its coarse **parent** instead. It was built,
+> reviewed, and reverted, and both reasons are worth keeping:
+>
+> * **GEOMETRICALLY.** A LOD1 block covers the volume of eight LOD0 chunks. With seven resident
+>   and one missing, drawing the parent puts a second surface over all seven — two runs of
+>   marching cubes over one volume at two scales, z-fighting across every face of the overlap. A
+>   block is a contiguous vertex range in a pool; there is no way to draw part of one.
+> * **AND AS A FEEDBACK LOOP**, which does not announce itself. Holding a region at its parent
+>   means the fine chunks inside stop being DRAWN, so they stop being reported by the
+>   screen-space feedback, so they stop being requested, so they never arrive. **Measured before
+>   the revert: the picture stalled at 29 cached chunks and 4 draw commands and stayed there.**
+>
+> So the substitution moved into the **mesher**, where the cell list is already the chunk's own
+> and nothing can spill outside it. `getVoxelDensityPlugged()` answers a sample in an unreadable
+> chunk from the finest resident ancestor; the marching cubes then runs exactly where it always
+> would and produces a blockier surface **in the right place at the right size**.
+> `MesherPlugTest.AResidentParentPlugsTheChunkAndTheGeometryStaysInsideIt` asserts every vertex
+> inside the missing chunk's AABB — the property the draw-side design could not have.
+
+> ⚠️ **AND THE UNBOUNDED WALK SHIPPED FOR ONE BUILD AS CHUNK-SIZED PLATES.**
+> Left to climb, the walk **always succeeds**: the deep cascades are one page each over the whole
+> world (§0.17.2), so LOD7..LOD10 are permanently resident. Every pending chunk therefore found
+> an "ancestor" — at LOD10, whose 32 voxels span kilometres. Sampling that inside a 32 m chunk is
+> nearly constant, so the mesher emitted one flat quad where the iso happened to cross: chunk-sized
+> plates and slabs at every angle through the near field. It reads as geometry in the wrong PLACE
+> and it is geometry at the wrong SCALE.
+>
+> `SVO_MAX_PLUG_DEPTH` is 2. Past that the ancestor is not a coarser version of the chunk, it is a
+> different object, and the right representation for the region is the coarse cascade's own mesh —
+> which answering with the sentinel hands it back to.
+> `MesherPlugTest.AnAncestorTooCoarseToMeanAnythingIsRefused` is the regression test.
+
+> ⚠️ **`render.cu`'s PRIVATE COPY OF THE SAMPLER IS DELETED, AND IT HAD TO BE.**
+> It was a second, int-typed transcription of the eight lines `svo_sampler.cuh` already carried —
+> exactly the duplication the sentinel header opens by warning about, one level up. It survived
+> four shifts of sentinel changes by luck. Rule 4 is where the luck ran out: the plug walk has to
+> live in the sampler, and a file with its own sampler would have had the fallback in the kernels
+> that were edited and not in the ones that were not.
+
+> ⚠️ **`launchKernel()` IS VARIADIC AND TYPE-BLIND, SO EVERY CALL SITE WAS AUDITED.**
+> It packs arguments into a `void*` array with no checking: a call two arguments short compiles,
+> launches, and reads whatever is next on the stack as a pointer. Six sites (three in the engine,
+> two in tests, one in the bake) pass `(CUdeviceptr)0, 0u` **explicitly** rather than omitting the
+> chain — the legacy per-frame path and the exporter mesh out of the parallel per-chunk mip pools,
+> which are a second VIEW of cascade 0 rather than cascades of their own.
+
+> ⚠️ **A FIFTH SENTINEL, AND THE SCOUT WOULD HAVE READ IT AS A POOL INDEX.**
+> `SVO_PAGE_L2_AVAILABLE` (0xFFFFFFFB) is what topology stamping writes; COMPRESSED stays the
+> evictor's word about a cell it already owned. The scout's emit test named one sentinel by value,
+> so the new one fell through every branch to the resident read — 0xFFFFFFFB × 32768, sixteen
+> terabytes past the pool. `svoPageIsPending()` is the predicate now, which is also rule 2: the
+> question a discovery pass is entitled to ask is about EXISTENCE, not about which cache is
+> holding something this frame.
+
+### Measured
+
+| | `Untitled.scene` | `Big.scene` | `Big_Vox.scene` |
+|---|---|---|---|
+| cached chunks | 760 | 773 | 21–305 (see below) |
+| draw cmds | L0:290 L1:96 | L0:386 L1:284 L2:1 | L0:64 L1:37 L2:23 L3:2 |
+| vertices | 1,884,483 + 551,223 | 2,512,923 + 1,939,161 | ~1.57 M |
+| `allocFail` | 0 | 2,372 | 0–2,626 |
+| backlog | `dirty 0` | `dirty 0` | `dirty 0` |
+| errors | none | none | none |
+
+**`Untitled.scene` is byte-identical to §0.18's figures** — draw cmds 290/96 and vertices
+1,884,483 + 551,223, both exact. That is the regression statement this shift is made against.
+`Big.scene` matches §0.17's deep-cascade column within noise.
+
+`Big_Vox.scene` went from **an empty viewport to a rendering world**: 11,102 pages stamped, 1,843
+layer blends with 0 refusals, 190/198 coarse groups served from the layer's own bitstreams.
+
+### What is NOT done, and what to look at first
+
+1. ⚠️ **THE PLUG HAS NEVER FIRED IN A HEADLESS RUN, AND THAT IS CORRECT RATHER THAN
+   SUSPICIOUS.** `plugged from a parent: 0` on all three fixtures. The bake makes a chunk resident
+   before meshing it, so the plug is only reachable when residency acquisition FAILS — and on a
+   static camera it never does (`refusals 0`). It is proven by `MesherPlugTest` (6 cases) and by
+   nothing else. **It needs a human flying `Big_Vox.scene` with the Fallback panel open.**
+
+2. ⚠️ **THE REMAINING HOLES ARE THE MESH POOL, NOT DENSITY, AND THIS WAS MEASURED THE
+   HARD WAY.** `Draw resolution: ... 52 HOLES` persists on `Big_Vox.scene`. A hole is a record in a
+   band whose group subdivided and which has no fine block. Turning each one into a bake request
+   was built and reverted: **80,555 LOD0 bakes and climbing, `allocFail` 10,213 and climbing, and
+   the same 52 holes** — the mesh pool refuses the block, so the chunk is asked for again the next
+   frame. Work proportional to the failure. This is where §0.17's item 3 (`enforceBudget()` is
+   still called only from tests) would be addressed; the counter now makes it visible.
+
+3. ⚠️ **`Big_Vox.scene`'s HEADLESS NUMBERS SWING 10x BETWEEN RUNS, AND IT IS THE SCOUT'S
+   RAY COUNT.** Runs alternate between `4590 rays` and `31455 rays` — the viewport aspect settling
+   at the clamp floor (0.25) or near 1.7. §0.17.7 clamped the aspect and did not remove the
+   dependence. **Any headless figure for that scene is only as good as which side of the coin it
+   landed on**; the `Untitled`/`Big` figures above are stable and are the ones to regress against.
+
+4. **The viewport debug view has not been looked at by a human.** It is wired end to end —
+   `VoxelMeshDebugMode`, three ExecuteIndirects over label runs the tests pin, a tint in
+   `PSMainMesh`/`PSMainMeshSolid` — and no headless run can say whether the colours read.
+
+5. **Rule 3 requests ancestors, never descendants.** A group anchor whose own fine block was never
+   requested has no LOD0 mesh, and if a sibling causes the group to subdivide it draws nothing.
+   That is one identified source of item 2's holes and is not addressed.
+
+6. Carried over from §0.17/§0.18: `lod0MaxDistance`/`lod1MaxDistance` are still consumed by
+   nothing, and the coarse cascades of a layer are still served only where the bake produced
+   sectors for them.
 
 ## §0.18 — THE BAKE MOVES OFF THE FRAME, AND THE COORDINATE BUG WAS ARITHMETIC
 

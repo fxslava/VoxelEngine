@@ -432,19 +432,47 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
             continue;
         }
 
-        if (state == SVO_PAGE_COMPRESSED) {
-            // ══ THE WHOLE POINT OF THE PASS ═══════════════════════════════════
+        if (svoPageIsPending(state)) {
+            // ══ THE WHOLE POINT OF THE PASS ════════════════════════════════════
             //
-            // Density exists here and is not resident, and a ray from the eye
+            // Geometry exists here and is not readable, and a ray from the eye
             // reached it -- so it is both real and wanted, which is exactly the
             // pair the radius shell could only guess at. Emit and stop: what is
             // behind this page cannot be judged until this page is here.
+            //
+            // ⚠️ svoPageIsPending() AND NOT `state == SVO_PAGE_COMPRESSED`,
+            // WHICH IS RULE 2 AND ALSO A CRASH THAT WOULD HAVE HAPPENED.
+            //
+            // Two things are wrong with naming one sentinel here. The first is
+            // the one svo_page_state.cuh's header warns about in the abstract:
+            // a sentinel this chain does not name falls THROUGH every branch and
+            // is used below as a pool index, so SVO_PAGE_L2_AVAILABLE would have
+            // been multiplied by the page stride -- 0xFFFFFFFB * 32768, a read
+            // sixteen terabytes past the pool.
+            //
+            // The second is the one that matters even with the bounds fixed.
+            // "Is this COMPRESSED" is a question about the CACHE: it asks
+            // whether the evictor put the page there. A cold-loaded `.voxel` has
+            // never been in any cache -- its topology is stamped L2_AVAILABLE
+            // and nothing has evicted anything -- so the honest answer is no,
+            // and the ray would march straight through a mountain it can see.
+            // The question this pass is entitled to ask is about EXISTENCE, and
+            // that is what pending means. A tier added later joins the set by
+            // being added to one predicate rather than to this branch.
             scoutEmit((lod << SCOUT_PAGEID_CHUNK_BITS) | (page & SCOUT_PAGEID_CHUNK_MASK),
                       hashTable, outList);
             return;
         }
 
         if (state == SVO_PAGE_SOLID) return;         // opaque; nothing behind it matters
+
+        // ⚠️ THE SANCTIONED SPELLING, AS A FLOOR UNDER THE CHAIN ABOVE. Every
+        // sentinel is handled by now, so this can only be false if a sixth state
+        // is added and this chain is not updated -- and the whole point of the
+        // predicate is that such a state must never reach the multiply below.
+        // Returning is the safe direction: one ray reports nothing for one
+        // frame, against a read of unmapped memory.
+        if (!svoPageIsResident(state)) return;
 
         // Resident. Read the density and stop on the surface.
         const size_t offset = (size_t)state * ((size_t)c.pageDim * c.pageDim * c.pageDim)

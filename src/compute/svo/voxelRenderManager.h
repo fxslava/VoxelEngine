@@ -18,6 +18,8 @@
 
 #include "scene/camera.h"
 
+namespace compute::svo { class VoxelLayerRegistry; }
+
 namespace compute::render {
 
     // ==========================================================================
@@ -352,6 +354,37 @@ namespace compute::render {
             return lod < svo::SVO_MAX_LODS ? m_meshLodBlend[lod] : MeshLodBlend{};
         }
 
+        // ══════════════════ THE VIEWPORT DEBUG VIEW ══════════════════
+        //
+        // Rule 5. Colours every drawn chunk by WHY it is being drawn at the
+        // cascade it is being drawn at: green for the detail the bands asked
+        // for, blue for a region that is still live CSG, and a yellow-to-red
+        // ramp for a rule-4 fallback, reddening with how coarse the substitute
+        // is.
+        //
+        // ⚠️ IT COSTS TWO EXTRA ExecuteIndirects PER CASCADE AND NOTHING
+        // ELSE. The three classes are already a partition of the solid group
+        // (MeshLodBlend), so turning the view on splits one call into three with
+        // the same PSO, the same state and the same commands; turning it off
+        // issues the single call it always did. No second pass, no second PSO,
+        // and no per-chunk root constant.
+
+        /// 0 is off. Non-zero is a core::VoxelMeshDebugMode.
+        void setMeshDebugMode(uint32_t mode) { m_meshDebugMode = mode; }
+        uint32_t meshDebugMode() const { return m_meshDebugMode; }
+
+        /// The layer registry the debug view classifies against. Borrowed;
+        /// null means every draw is labelled procedural, which is the truth for
+        /// a world with no layers.
+        void setVoxelLayers(const svo::VoxelLayerRegistry* layers) { m_voxelLayers = layers; }
+
+        /// What the last draw-list build resolved -- exact, fallback and hole
+        /// counts. The instrument rule 4 is read through.
+        const VoxelMeshCache::DrawResolution& drawResolution() const {
+            return m_meshCache.drawResolution();
+        }
+
+
         /// Where the camera was and where the cascades hand over, in WORLD
         /// units, as of the last extractRenderData(). PageIdFeedbackPass needs
         /// both to answer "which cascade does this pixel want" -- see
@@ -611,6 +644,12 @@ namespace compute::render {
         /// Filled beside buildDrawLists() so the two cannot describe different
         /// frames.
         MeshLodBlend m_meshLodBlend[svo::SVO_MAX_LODS];
+
+        /// Borrowed, for the debug view's classification only. Null is the
+        /// ordinary state for a purely procedural world and for every test.
+        const svo::VoxelLayerRegistry* m_voxelLayers = nullptr;
+
+        uint32_t m_meshDebugMode = 0;
         PageFeedbackBands m_pageFeedbackBands;
 
         /// The drained list, held so the per-frame prime does not allocate. It

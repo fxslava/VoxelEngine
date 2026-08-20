@@ -4,8 +4,12 @@
 
 #include "assets/assetManager.h"
 #include "compute/svo/bitstreamArena.h"
+#include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/coarsePager.h"
+#include "compute/svo/densityCompositor.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/rockModifierSystem.h"
+#include "compute/svo/svoLayerTopology.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/terrainCanvas.h"
 #include "compute/svo/terrainFootprint.h"
@@ -327,19 +331,94 @@ namespace editor {
 
                 m.boundarySampleFaults  = p.boundarySampleFaults;
                 m.deferredAnnouncements = p.deferredAnnouncements;
+
+                // ══════════════════ ALL ELEVEN CASCADES ══════════════════
+                //
+                // The window used to show the fine arena alone, which was the
+                // whole truth when there was one pageable cascade. It is now
+                // actively misleading: rule 4's walk up the tree crosses these
+                // arenas, and "2048/2048 and the picture has holes" reads as a
+                // sizing problem when what it may mean is that nothing COARSER
+                // is resident to fall back to. Only the eleven together can tell
+                // those apart.
+                core::DensityCascadeResidency& fine = m.cascade[0];
+                fine.live           = true;
+                fine.slots          = m.slotCount;
+                fine.inUse          = m.slotsInUse;
+                fine.pinned         = m.pinnedSlots;
+                fine.chunksPerGroup = 1;
+                fine.evictions      = a.evictions;
+                fine.arenaFull      = a.acquireFailures;
+
+                if (compute::svo::SvoManager* svo = simEngine.getSvoManager()) {
+                    fine.groups = (uint64_t)svo->getGridX() * svo->getGridY() * svo->getGridZ();
+
+                    if (compute::svo::CoarsePager* cp = simEngine.getCoarsePager()) {
+                        const compute::svo::CoarsePagerStats& cs = cp->stats();
+
+                        for (uint32_t lod = 1; lod < core::DensityArenaMetrics::kCascades; ++lod) {
+                            const compute::svo::DensityArena* arena = cp->arena(lod);
+                            if (!arena || !cp->handles(lod)) continue;
+
+                            const compute::svo::DensityArenaStats& as = arena->stats();
+                            core::DensityCascadeResidency& c = m.cascade[lod];
+
+                            c.live           = true;
+                            c.slots          = as.slotsInUse + as.freeSlots;
+                            c.inUse          = as.slotsInUse;
+                            c.pinned         = as.pinnedSlots;
+                            c.groups         = (uint64_t)svo->getCoarseGridX(lod)
+                                             * svo->getCoarseGridY(lod)
+                                             * svo->getCoarseGridZ(lod);
+                            c.chunksPerGroup = compute::svo::coarseGroupChunks(lod);
+                            c.fills          = cs.fills[lod];
+                            c.decodes        = cs.decodes[lod];
+                            c.layerBlends    = cs.layerBlends[lod];
+                            c.evictions      = cs.evictions[lod];
+                            c.arenaFull      = cs.arenaFull[lod];
+                        }
+                    }
+                }
                 return m;
             };
-            ctx->queryDensityArenaSlots = [this](std::vector<core::DensityArenaSlot>& out) {
+            ctx->queryDensityArenaSlots = [this](uint32_t lod,
+                                                 std::vector<core::DensityArenaSlot>& out) {
                 out.clear();
                 const compute::svo::DensityPager* pager = simEngine.getDensityPager();
                 compute::svo::SvoManager* svo = simEngine.getSvoManager();
                 if (!pager || !svo) return;
 
-                pager->arena().collectSlots(arenaSlotScratch);
+                // ══════════════════ ONE WINDOW, ELEVEN ARENAS ══════════════════
+                //
+                // The fine arena is DensityPager's; every coarse cascade has one
+                // of its own inside CoarsePager. They are the same class with
+                // the same slot states, which is what lets one grid draw any of
+                // them -- and the reason they must all be drawable is rule 4:
+                // the walk up the tree is a walk across these, and a hole means
+                // it found nothing in any of them.
+                const compute::svo::DensityArena* arena = nullptr;
+                bool coarse = false;
+
+                if (lod == 0) {
+                    arena = &pager->arena();
+                } else if (compute::svo::CoarsePager* cp = simEngine.getCoarsePager()) {
+                    arena = cp->arena(lod);
+                    coarse = true;
+                }
+                if (!arena) return;
+
+                arena->collectSlots(arenaSlotScratch);
                 out.reserve(arenaSlotScratch.size());
 
-                const uint32_t gridX = svo->getGridX(), gridZ = svo->getGridZ();
-                const uint64_t now = pager->arena().currentTick();
+                // ⚠️ THE COARSE GRID FOR A COARSE CASCADE. A coarse slot holds a
+                // GROUP, and its index is a cell of that cascade's own table --
+                // decoding it against the macro-chunk grid would put the tooltip
+                // in an unrelated part of the world. Same index-space rule the
+                // scout's split is about; here it costs a label rather than
+                // residency, and the label is the whole product.
+                const uint32_t gridX = coarse ? svo->getCoarseGridX(lod) : svo->getGridX();
+                const uint32_t gridZ = coarse ? svo->getCoarseGridZ(lod) : svo->getGridZ();
+                const uint64_t now = arena->currentTick();
 
                 for (uint32_t s = 0; s < arenaSlotScratch.size(); ++s) {
                     const compute::svo::DensityArena::SlotView& v = arenaSlotScratch[s];
@@ -370,9 +449,16 @@ namespace editor {
                     // further than the arena wants to pay for). Showing the
                     // actionable state under the transient one would hide it
                     // for exactly the frames the arena is busiest.
+                    // ⚠️ THE GHOST TEST IS THE FINE PAGER'S AND ONLY THE FINE
+                    // PAGER'S. It asks whether slot s of ITS arena was taken for
+                    // a neighbour's boundary sampling; asked about a coarse
+                    // cascade's slot index it would answer about an unrelated
+                    // fine chunk. A coarse group is never a ghost -- the coarse
+                    // pager has no halo -- so the honest answer there is
+                    // Resident.
                     cell.kind = v.state == compute::svo::SlotState::Encoding
                                     ? core::DensitySlotKind::Encoding
-                              : pager->slotIsGhostNeighbour(s)
+                              : (!coarse && pager->slotIsGhostNeighbour(s))
                                     ? core::DensitySlotKind::GhostNeighbour
                                     : core::DensitySlotKind::Resident;
                     out.push_back(cell);
@@ -530,6 +616,42 @@ namespace editor {
                     var->set(on);
                 }
             };
+
+            // ⚠️ THE MODE LIVES ON THE RENDERER, NOT ON THE PANEL. It decides
+            // how the draw pass GROUPS its ExecuteIndirects, so a copy owned by
+            // the UI would be a second opinion the pass could disagree with for
+            // a frame -- and the frame it disagreed on would draw the fallback
+            // run with the wrong push constant, i.e. the wrong colour, which is
+            // exactly the kind of wrong a debug view must never be.
+            {
+                EditorVoxelWorld* self = this;
+
+                ctx->queryVoxelMeshDebugMode = [self]() -> uint32_t {
+                    compute::render::VoxelRenderManager* rm = self->simEngine.getVoxelRenderer();
+                    return rm ? rm->meshDebugMode() : 0u;
+                };
+
+                ctx->cmdSetVoxelMeshDebugMode = [self](uint32_t mode) {
+                    if (compute::render::VoxelRenderManager* rm = self->simEngine.getVoxelRenderer()) {
+                        rm->setMeshDebugMode(mode);
+                    }
+                };
+
+                ctx->queryVoxelFallback = [self]() {
+                    core::EngineContext::VoxelFallbackMetrics out;
+
+                    compute::render::VoxelRenderManager* rm = self->simEngine.getVoxelRenderer();
+                    if (!rm) return out;
+
+                    const compute::render::VoxelMeshCache::DrawResolution& res = rm->drawResolution();
+                    out.available    = true;
+                    out.exactUnits   = res.exactUnits;
+                    out.coarserUnits = res.coarserUnits;
+                    out.plugUnits    = res.plugUnits;
+                    out.holeUnits    = res.holeUnits;
+                    return out;
+                };
+            }
         }
 
         // After the SVO, because the packet space is derived from the same grid
@@ -1294,6 +1416,50 @@ namespace editor {
                          perCascade(cacheMetrics.meshCommands, kCascades),
                          perCascade(cacheMetrics.drawnVertices, kCascades));
 
+                // ⚠️ WHERE A COMPOSITED PAGE'S DENSITY ACTUALLY CAME FROM, and
+                // it is the line that tells a working layer from a silent one.
+                // Every other counter in this heartbeat reads identically
+                // whether a baked layer is compositing or is being skipped:
+                // chunks go resident, mips are built, the bake meshes them and
+                // finds air, and the picture is empty with `dirty 0`.
+                //
+                // `blends` is what the layers contributed. `misses` is the
+                // footprint box over-reaching its own directory, which is normal
+                // at a layer's edge and must NOT be the majority. `refusals` is
+                // the layer's unpack cache declining -- fully pinned, or a
+                // decode that failed -- and is a stale picture rather than a
+                // lost one, but a figure that climbs is a cache too small for
+                // the chunk rate.
+                if (compute::svo::DensityCompositor* comp = simEngine.getCompositor()) {
+                    const compute::svo::DensityCompositorStats& cs = comp->stats();
+                    if (cs.chunksComposited > 0) {
+                        LOG_INFO("[Editor] Composite: {} chunk(s) | {} CSG evaluation(s), "
+                                 "{} layer blend(s) ({} layer-only) | {} miss, {} refusal",
+                                 cs.chunksComposited, cs.csgEvaluations, cs.layerBlends,
+                                 cs.layerOnlyChunks, cs.layerMisses, cs.layerRefusals);
+                    }
+                }
+
+                // ⚠️ RULE 4, AND THE ONLY LINE THAT CAN REPORT A HOLE. A hole
+                // draws no pixel, raises no error, reports no PageID sample and
+                // is ranked coldest by every cache it touches -- so it is
+                // invisible in every other number on this heartbeat.
+                //
+                // `plugged` is rule 4 working: a chunk whose own density was
+                // missing, meshed from its resident coarse parent and confined
+                // to its own cells. It should rise during a bake storm and fall
+                // to zero as the world settles. `HOLES` should be zero always.
+                {
+                    const compute::render::VoxelMeshCache::DrawResolution& res =
+                        renderManager->drawResolution();
+
+                    if (res.coarserUnits || res.plugUnits || res.holeUnits) {
+                        LOG_INFO("[Editor] Draw resolution: {} exact, {} coarser than asked, "
+                                 "{} plugged from a parent, {} HOLES",
+                                 res.exactUnits, res.coarserUnits, res.plugUnits, res.holeUnits);
+                    }
+                }
+
                 const compute::svo::VoxelBakeStats& bakeStats = renderManager->bakePipeline()->stats();
                 std::string baked;
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
@@ -1570,12 +1736,18 @@ namespace editor {
                                         * svoManager->getCoarseGridY(lod)
                                         * svoManager->getCoarseGridZ(lod);
 
+                    // ⚠️ `blends` IS THE ONE TO READ ON A BAKED SCENE. `fills`
+                    // climbing while it stays at 0 means every group of this
+                    // cascade was evaluated against a CSG stack that no longer
+                    // exists, i.e. the far field is resident and empty.
                     LOG_INFO("[Editor] Coarse L{}: {}/{} slots hold {} groups ({} chunks each) | "
-                             "fills {} refills {} hits {} evictions {} full {}",
+                             "fills {} refills {} hits {} evictions {} full {} | decoded {} "
+                             "blends {}",
                              lod, as.slotsInUse, as.slotsInUse + as.freeSlots, groups,
                              compute::svo::coarseGroupChunks(lod),
                              cs.fills[lod], cs.refills[lod], cs.hits[lod],
-                             cs.evictions[lod], cs.arenaFull[lod]);
+                             cs.evictions[lod], cs.arenaFull[lod],
+                             cs.decodes[lod], cs.layerBlends[lod]);
                 }
             }
         }
@@ -2085,6 +2257,50 @@ namespace editor {
             }
         }
 
+        // ⚠️ AND THE TOPOLOGY IS MERGED INTO THE GLOBAL TABLES, WHICH IS THE
+        // DIFFERENCE BETWEEN A LOADED SCENE AND A VISIBLE ONE.
+        //
+        // Everything above deliberately reads no density: `openFile()` takes a
+        // header and a directory and stops, which is what lets a world-covering
+        // layer load instantly. The cost of that is a page table still full of
+        // SVO_PAGE_EMPTY -- and EMPTY does not mean "not resident", it means
+        // "there was never anything here", so `svo_scout.cu` takes the
+        // empty-space skip over the entire world, reports nothing, and the next
+        // frame's rays see the same empty world. `Big_Vox.scene` sat in that
+        // fixed point with every counter reading normal.
+        //
+        // Stamping the directories breaks it. It reads no payload either -- it
+        // transcribes what the file already told us -- so the instant load is
+        // preserved and the world becomes discoverable. See svoLayerTopology.h.
+        if (opened > 0) {
+            const compute::svo::LayerTopologyStamp stamp =
+                compute::svo::stampAllLayerTopology(*svo, *layers);
+
+            LOG_INFO("[Editor] Layer topology merged into the SVO: {} page(s) stamped across "
+                     "cascades 0x{:03x} (placeable 0x{:03x}) from {} sector(s); {} cell(s) were "
+                     "already claimed.",
+                     stamp.totalStamped(), stamp.stampedCascades, stamp.placeableCascades,
+                     stamp.sectorsWalked, stamp.alreadyClaimed);
+
+            // ⚠️ A CASCADE GAP IS A GAP IN THE FALLBACK CHAIN. Rule 4 walks UP
+            // the cascade chain when a mesh is missing, and it can only find a
+            // parent that something was asked to produce. A layer whose file
+            // stops at cascade 2 has no ancestors above it, so the walk runs off
+            // the top and the renderer draws nothing -- which looks like a
+            // meshing bug and is a bake that was run with a shallow maxLod.
+            const uint32_t gaps = stamp.layerCascades & ~stamp.placeableCascades;
+            if (gaps != 0) {
+                LOG_WARN("[Editor] Cascades 0x{:03x} exist in a layer's file and were not "
+                         "stamped -- those cascades are dormant in this build. The renderer's "
+                         "walk up the tree has nothing to find there.", gaps);
+            }
+
+            if (stamp.unplaceable > 0) {
+                LOG_WARN("[Editor] {} stamped page(s) could not be placed in this world.",
+                         stamp.unplaceable);
+            }
+        }
+
         if (opened || missing) {
             LOG_INFO("[Editor] Voxel layer sidecars for '{}': {} opened, {} missing, from '{}'. "
                      "No density has been read -- the streamer faults sectors in by radius.",
@@ -2164,6 +2380,19 @@ namespace editor {
 
         compute::svo::VoxelLayer* owned = layers->add(std::move(layer));
         if (!owned) return false;
+
+        // ⚠️ THE SAME STAMP THE LOAD PATH MAKES, FOR THE SAME REASON, AND IT IS
+        // NOT REDUNDANT HERE. A freshly baked layer's chunks were composited
+        // from the CSG stack a moment ago, so many of their cells hold live page
+        // indices and the stamp leaves those alone. The ones it does write are
+        // the pages the bake produced that nothing had made resident -- the
+        // whole far half of the footprint, which is exactly the part a camera
+        // has to be able to discover once it turns towards it. Without this the
+        // layer would only ever be visible where it happened to already be.
+        const compute::svo::LayerTopologyStamp stamp =
+            compute::svo::stampLayerTopology(*svo, *owned);
+        LOG_INFO("[Editor] Baked layer topology merged: {} page(s) stamped, {} already claimed.",
+                 stamp.totalStamped(), stamp.alreadyClaimed);
 
         // WARNING: AND THE FOOTPRINT HAS TO BE REPAINTED. The chunks the layer
         // covers were composited before it existed, so they hold the CSG stack's

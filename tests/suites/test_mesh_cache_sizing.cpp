@@ -329,7 +329,10 @@ protected:
             d_requests, 0u, n,
             svo.getPageTable(), svo.getVoxelPool(lod),
             kGridX, kGridY, kGridZ, static_cast<int>(lodDim),
-            d_activeCells, d_vertices);
+            d_activeCells, d_vertices,
+            // No plug chain -- see the note on the fixture. launchKernel() is
+            // variadic, so these cannot be omitted.
+            (CUdeviceptr)0, 0u);
 
         std::vector<uint32_t> counts(n, 0);
         EXPECT_EQ(cuMemcpyDtoHAsync(counts.data(), d_vertices, n * sizeof(uint32_t), stream), CUDA_SUCCESS);

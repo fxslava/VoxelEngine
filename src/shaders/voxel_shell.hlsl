@@ -132,11 +132,90 @@ struct GBufferOutput {
     float2 Velocity        : SV_Target4;
 };
 
+// ============================================================================
+// THE CACHE DEBUG VIEW -- RULE 5
+//
+// Colours a drawn chunk by WHY it is being drawn at the cascade it is being
+// drawn at. Everything it needs arrives in ONE push constant, because the draw
+// lists are already partitioned by exactly these classes on the CPU
+// (VoxelMeshCache::MeshLodBlend) -- so there is no per-chunk constant, no second
+// pass and no extra buffer, and with the mode off the branch below is not taken.
+//
+// The packing is core::packVoxelMeshDebug() in src/core/renderContracts.h, and
+// the two have no shared declaration -- same situation as svo_page_state.cuh and
+// handled the same way, with matching literals. A mismatch here does not crash;
+// it reports the wrong cascade, which is worse than not drawing.
+//
+//   bits 0..3   mode:  0 off, 1 class, 2 cascade
+//   bits 4..7   the cascade actually drawn, 0..10
+//   bits 8..9   class: 0 procedural, 1 layer, 2 fallback
+// ============================================================================
+static const uint kVoxelDebugModeOff     = 0u;
+static const uint kVoxelDebugModeClass   = 1u;
+static const uint kVoxelDebugModeCascade = 2u;
+
+static const uint kVoxelDebugClassProcedural = 0u;
+static const uint kVoxelDebugClassLayer      = 1u;
+static const uint kVoxelDebugClassFallback   = 2u;
+
+/// A hue ramp with no texture behind it: 0 red, 1/3 green, 2/3 blue.
+float3 DebugHue(float h)
+{
+    const float3 k = float3(3.0f, 2.0f, 1.0f) / 3.0f;
+    return saturate(abs(frac(h + k) * 6.0f - 3.0f) - 1.0f);
+}
+
+/// The colour a drawn chunk is tinted with, or -1 in x when the mode is off.
+float3 VoxelDebugColour(uint packed)
+{
+    const uint mode = packed & 0xFu;
+    if (mode == kVoxelDebugModeOff) return float3(-1.0f, 0.0f, 0.0f);
+
+    const uint cascade   = (packed >> 4) & 0xFu;
+    const uint drawClass = (packed >> 8) & 0x3u;
+
+    // SVO_MAX_LODS - 1. Written as a literal because the shader has no access to
+    // the constant, and used only to normalise a hue -- a value past it clamps
+    // rather than wrapping, so a deeper chain reads as "as coarse as it gets"
+    // instead of wrapping back round to green.
+    const float deepest = 10.0f;
+    const float t = saturate((float) cascade / deepest);
+
+    if (mode == kVoxelDebugModeCascade)
+    {
+        // Green through cyan to magenta as the cascade deepens. Not the class
+        // ramp: this mode is for reading the LOD transitions themselves, so it
+        // must not be confusable with the failure colours.
+        return DebugHue(lerp(1.0f / 3.0f, 5.0f / 6.0f, t));
+    }
+
+    if (drawClass == kVoxelDebugClassFallback)
+    {
+        // ⚠️ YELLOW TO RED BY HOW COARSE THE SUBSTITUTE IS, and the ramp is the
+        // whole point of the mode. A field of pale yellow is the fallback doing
+        // its job one cascade down; deep red is the walk having climbed most of
+        // the tree, which means the near field is being served by geometry
+        // measured in kilometres and the bake is not keeping up at all.
+        return DebugHue(lerp(1.0f / 6.0f, 0.0f, t));
+    }
+
+    if (drawClass == kVoxelDebugClassLayer) return float3(0.15f, 0.45f, 0.95f);  // baked layer
+    return float3(0.20f, 0.85f, 0.30f);                                          // live CSG, exact
+}
+
 GBufferOutput ShadeVoxelSurface(VSOutput input) {
     GBufferOutput output;
 
     // Voxels are matte (roughness = 0.8) and non-metallic
     output.AlbedoMetallic = float4(0.5f, 0.5f, 0.5f, 0.0f);// = float4(input.color, 0.0f);
+
+    // ⚠️ THE ALBEDO AND NOTHING ELSE. The normal, the world position and the
+    // velocity stay exactly what they were, so the deferred resolve, TAA and
+    // every screen-space effect keep working on a real surface -- the view is
+    // readable against the lit scene, which is the property that makes it usable
+    // while flying rather than only in a still.
+    const float3 debugTint = VoxelDebugColour(extraData);
+    if (debugTint.x >= 0.0f) output.AlbedoMetallic = float4(debugTint, 0.0f);
     output.NormalRoughness = float4(input.normal * 0.5f + 0.5f, 0.8f);
 
     // No emissive, Ambient Occlusion = 1.0 (AO can be baked into color in the future)
@@ -182,7 +261,8 @@ GBufferOutput PSMain(VSOutput input) {
 //   vbIdx      -- blend side: 0 solid (never clips), 1 fading out, 2 fading in
 //   chunkId    -- asuint(boundary), the world distance the two cascades meet at
 //   materialId -- asuint(blendHalfWidth) in world units; 0 also means solid
-//   extraData  -- unused
+//   extraData  -- the cache debug view: mode, cascade and class. See
+//                 VoxelDebugColour() above and core::packVoxelMeshDebug().
 // ============================================================================
 
 /// Ordered 4x4 Bayer, normalised to [0, 1). The classic matrix rather than a

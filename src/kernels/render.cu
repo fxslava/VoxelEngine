@@ -8,6 +8,7 @@
 // them in four places, and a copy is how a fourth state gets handled in the
 // sampler and missed in the culler.
 #include "svo_page_state.cuh"
+#include "svo_sampler.cuh"
 
 // 16 bytes - for classic DrawInstanced (voxels)
 struct DrawIndirectArgs {
@@ -91,11 +92,15 @@ extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
 
         if (state == SVO_PAGE_FALLBACK) {
             hasFallback = true;
-        } else if (svoPageIsResident(state) || state == SVO_PAGE_COMPRESSED) {
-            // The 3D mesher owns this column from here on. COMPRESSED counts:
-            // the chunk HAS density, it is merely not resident this instant, and
-            // treating it as absent would hand the column back to the heightmap
-            // and draw the 2.5D surface straight through the 3D geometry.
+        } else if (svoPageIsResident(state) || svoPageIsPending(state)) {
+            // The 3D mesher owns this column from here on. A PENDING state
+            // counts: the chunk HAS geometry, it is merely not readable this
+            // instant, and treating it as absent would hand the column back to
+            // the heightmap and draw the 2.5D surface straight through the 3D
+            // geometry. That is true of an evicted chunk (COMPRESSED) and just
+            // as true of a cold-loaded layer's (L2_AVAILABLE) -- and the second
+            // is the whole world on a scene like Big_Vox, so naming only the
+            // first here would promote nothing at all.
             isPromoted = true;
             break;
         }
@@ -109,25 +114,18 @@ extern "C" __global__ void mark_and_compact_2d_tiles_kernel(
     }
 }
 
-// Helper for checking the neighbors
-__device__ inline uint8_t getVoxelDensityLOD(
-    int gx, int gy, int gz, 
-    const uint32_t* pageTable, const uint8_t* lodPool, 
-    int gridX, int gridY, int gridZ, int lodDim) 
-{
-    if (gx < 0 || gy < 0 || gz < 0) return 0;
-    
-    int cx = gx / lodDim; int cy = gy / lodDim; int cz = gz / lodDim;
-    if (cx >= gridX || cy >= gridY || cz >= gridZ) return 0;
-
-    uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
-
-    // One test for every sentinel; see svo_page_state.cuh.
-    if (svoPageIsSentinel(pageState)) return svoSentinelDensity(pageState);
-
-    int lx = gx % lodDim; int ly = gy % lodDim; int lz = gz % lodDim;
-    return lodPool[pageState * (lodDim*lodDim*lodDim) + ly * (lodDim*lodDim) + lz * lodDim + lx];
-}
+// ⚠️ THIS FILE'S PRIVATE COPY OF getVoxelDensityLOD IS GONE, AND ITS
+// ABSENCE IS THE POINT. It was a second, int-typed transcription of the same
+// eight lines that svo_sampler.cuh already carried -- exactly the duplication
+// the sentinel header opens by warning about, one level up. It survived four
+// shifts of sentinel changes by luck: each one happened to be expressible as
+// svoPageIsSentinel(), which both copies called.
+//
+// Rule 4 is where the luck would have run out. The plug walk has to be in the
+// sampler, and a file with its own sampler would have had the fallback in the
+// kernels that were edited and not in the ones that were not -- a mesher that
+// plugs a hole for the extraction and leaves it open for the marking, which
+// produces cells whose corners disagree about whether there is anything there.
 
 // ===========================================================================
 // extract_shell_voxels_lod_kernel -- THE TEST ORACLE
@@ -417,7 +415,8 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
     const McChunkRequest* requests, uint32_t requestOffset, uint32_t requestCount,
     DrawIndirectArgs* mcArgs,
-    ShellInstance* outCells, uint32_t maxCells)
+    ShellInstance* outCells, uint32_t maxCells,
+    const SvoParentCascade* parents, uint32_t parentCount)
 {
     if (blockIdx.x >= requestCount) return;
 
@@ -429,7 +428,15 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
     // Fast rejection of empty/solid macro-chunks
     uint32_t pageState = pageTable[(cy * gridX * gridZ) + (cz * gridX) + cx];
 
-    bool isUniformChunk = svoPageIsSentinel(pageState);
+    // ⚠️ ...UNLESS AN ANCESTOR CAN STAND IN FOR IT (RULE 4). A chunk about
+    // to be PLUGGED is not uniform: its interior is whatever the finest resident
+    // ancestor holds, and that interior is the entire point of the plug. Taking
+    // the uniform fast path here would emit only the three outer faces' cells --
+    // a hollow shell of a chunk, which reads as a mesher bug and is a missing
+    // condition. See svoChunkHasPlug() in svo_sampler.cuh.
+    bool isUniformChunk = svoPageIsSentinel(pageState)
+                       && !svoChunkHasPlug(cx, cy, cz, pageTable, gridX, gridY, gridZ,
+                                           (uint32_t)lodDim, parents, parentCount);
 
     // [FIX] Grid-stride loops added to process all 32x32 columns
     // even when the thread block is limited to 16x16!
@@ -448,14 +455,14 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
                 int gz = cz * lodDim + lz;
 
                 // Fetch the cell's 8 corners (Paul Bourke standard)
-                uint8_t d0 = getVoxelDensityLOD(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                uint8_t d1 = getVoxelDensityLOD(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                uint8_t d2 = getVoxelDensityLOD(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                uint8_t d3 = getVoxelDensityLOD(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                uint8_t d4 = getVoxelDensityLOD(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                uint8_t d5 = getVoxelDensityLOD(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                uint8_t d6 = getVoxelDensityLOD(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
-                uint8_t d7 = getVoxelDensityLOD(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim);
+                uint8_t d0 = getVoxelDensityPlugged(gx,   gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+                uint8_t d1 = getVoxelDensityPlugged(gx+1, gy,   gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+                uint8_t d2 = getVoxelDensityPlugged(gx+1, gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+                uint8_t d3 = getVoxelDensityPlugged(gx,   gy+1, gz,   pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+                uint8_t d4 = getVoxelDensityPlugged(gx,   gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+                uint8_t d5 = getVoxelDensityPlugged(gx+1, gy,   gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+                uint8_t d6 = getVoxelDensityPlugged(gx+1, gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
+                uint8_t d7 = getVoxelDensityPlugged(gx,   gy+1, gz+1, pageTable, lodPool, gridX, gridY, gridZ, lodDim, parents, parentCount);
 
                 bool hasSolid = (d0>127)||(d1>127)||(d2>127)||(d3>127)||(d4>127)||(d5>127)||(d6>127)||(d7>127);
                 bool hasEmpty = (d0<=127)||(d1<=127)||(d2<=127)||(d3<=127)||(d4<=127)||(d5<=127)||(d6<=127)||(d7<=127);

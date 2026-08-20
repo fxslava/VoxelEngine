@@ -1,6 +1,9 @@
 #include "compute/svo/svoScout.h"
 
 #include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/svoLayerTopology.h"
+
+#include "compute/svo/coarsePageSpace.h"
 #include "core/logger.h"
 #include "core/pageIdFeedback.h"
 
@@ -162,8 +165,15 @@ namespace compute::svo {
         // away would make a saturated scout re-derive the same backlog every
         // tick and serve only the head of it. The queues are bounded by the
         // dedup below, which is what stops the append growing without limit.
-        const size_t fineBefore = m_fine.size();
-        const size_t coarseBefore = m_coarse.size();
+        //
+        // ⚠️ THE DEDUP IS A SET SCOPED TO THIS HARVEST, and both halves of
+        // that matter. A SET because rule 3 makes duplicates the common case
+        // rather than the exception -- ancestors are shared, so the linear scan
+        // this replaces would walk the whole list on almost every insert. SCOPED
+        // TO THIS HARVEST because a page requested two ticks ago and evicted
+        // since has to be requestable again; a set that remembered across ticks
+        // would silently make that hole permanent.
+        m_harvestSeen.clear();
 
         for (uint32_t i = 0; i < taken; ++i) {
             const uint32_t packed = list[1u + i];
@@ -175,6 +185,8 @@ namespace compute::svo {
 
             ++m_stats.foundByLod[lod];
 
+            if (!m_harvestSeen.insert(packed).second) continue;
+
             // ══ THE SPLIT, MADE ONCE AND HERE ═══════════════════════════════
             //
             // Cascade 0's index is a MACRO CHUNK and everything deeper is a
@@ -182,19 +194,25 @@ namespace compute::svo {
             // the table of what differs; the short version is that feeding one
             // to the machinery that expects the other holds an unrelated region
             // of the world resident, silently.
-            if (lod == 0) {
-                if (std::find(m_fine.begin() + fineBefore, m_fine.end(), index) == m_fine.end()) {
-                    m_fine.push_back(index);
-                }
-            } else {
-                const auto same = [&](const CoarseRequest& r) {
-                    return r.lod == lod && r.groupIndex == index;
-                };
-                if (std::find_if(m_coarse.begin() + coarseBefore, m_coarse.end(), same)
-                    == m_coarse.end()) {
-                    m_coarse.push_back({ lod, index });
-                }
-            }
+            if (lod == 0) m_fine.push_back(index);
+            else          m_coarse.push_back({ lod, index });
+
+            // ══════════════════ RULE 3 ══════════════════
+            //
+            // ...and the same request's PARENTS, at every cascade above it.
+            //
+            // ⚠️ HERE AND NOT AT THE CONSUMER, because the consumers are two
+            // (the streamer serves cascade 0, the bake serves the rest) and the
+            // guarantee has to hold across both. A parent queued by one and not
+            // the other is a fallback chain with a gap exactly where the two
+            // populations meet, which is the middle distance -- the part of the
+            // screen with the most chunks in it.
+            //
+            // Placed after the push so the ancestor set is derived from a
+            // request that was actually accepted; expanding a duplicate would
+            // re-derive parents that are already in m_harvestSeen and cost the
+            // walk for nothing.
+            if (m_config.hierarchyGuarantee) addAncestors(lod, index);
         }
 
         // A carried-over queue plus a fresh readback can hold the same page
@@ -378,6 +396,62 @@ namespace compute::svo {
         m_slotInFlight[slot] = true;
         ++m_stats.dispatches;
         m_stats.rays = tilesX * tilesY;
+    }
+
+    // ══════════════════ RULE 3: THE HIERARCHY GUARANTEE ══════════════════
+    //
+    // One request in, every ancestor of it out. See SvoScoutConfig::
+    // hierarchyGuarantee for why rule 4's fallback is a hole without this, and
+    // svoLayerTopology.h for why the walk itself lives over there -- the
+    // renderer walks the SAME chain UPWARD looking for a parent to draw, and if
+    // the two disagreed about which group a chunk belongs to it would look for
+    // a parent nobody was ever asked to produce.
+    void SvoScout::addAncestors(uint32_t lod, uint32_t index) {
+        const uint32_t gridX = m_svo->getGridX();
+        const uint32_t gridY = m_svo->getGridY();
+        const uint32_t gridZ = m_svo->getGridZ();
+        if (gridX == 0 || gridY == 0 || gridZ == 0) return;
+
+        // ⚠️ THE ANCHOR CHUNK, WHICH IS THE ONLY THING THE TWO CASES SHARE.
+        // A cascade-0 request already names a chunk. A coarse one names a GROUP,
+        // and a group index means nothing to the cascade above it -- LOD2 group
+        // 5 is not LOD3 group 5. Converting through the anchor puts both cases
+        // in chunk space, which is the one space every cascade can be derived
+        // from, and is exactly the conversion coarsePageSpace.h exists to keep
+        // in one place.
+        int32_t cx = 0, cy = 0, cz = 0;
+
+        if (lod == 0) {
+            const uint32_t layer = gridX * gridZ;
+            if (layer == 0 || index >= layer * gridY) return;
+            cy = static_cast<int32_t>(index / layer);
+            const uint32_t rem = index % layer;
+            cz = static_cast<int32_t>(rem / gridX);
+            cx = static_cast<int32_t>(rem % gridX);
+        } else {
+            const GroupAnchor anchor = coarseGroupAnchor(index, lod, gridX, gridY, gridZ);
+            if (!anchor.valid) return;
+            cx = anchor.cx; cy = anchor.cy; cz = anchor.cz;
+        }
+
+        m_ancestors.clear();
+        expandAncestors(cx, cy, cz, lod, SVO_MAX_LODS, gridX, gridY, gridZ, m_ancestors);
+
+        for (const AncestorRequest& parent : m_ancestors) {
+            // ⚠️ A DORMANT CASCADE IS NOT AN ANCESTOR. expandAncestors() is pure
+            // arithmetic over the grid and answers for every cascade the world
+            // COULD have; a build with three cascades up has no table behind the
+            // rest, so queueing one is a request nothing can serve -- and an
+            // unservable request is not merely wasted, it is permanent, because
+            // the next march derives it again from the same geometry.
+            if (!m_svo->coarseCascadeReady(parent.lod)) continue;
+
+            const uint32_t packed = core::packPageId(parent.groupIndex, parent.lod);
+            if (!m_harvestSeen.insert(packed).second) continue;
+
+            m_coarse.push_back({ parent.lod, parent.groupIndex });
+            ++m_stats.ancestorsAdded;
+        }
     }
 
     uint32_t SvoScout::takeFineRequests(std::vector<uint32_t>& out) {

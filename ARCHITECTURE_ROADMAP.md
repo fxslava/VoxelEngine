@@ -292,11 +292,12 @@ than incidental.
 > live set at 60 Hz is 30 GB/s spent moving data that did not change. The lazy form is what
 > is built and device-tested; flag it if the every-frame form was meant literally.
 
-### 1f. BLOCKER — `VoxelMeshCache` and `PingPongMeshCache` are not peers
+### 1f. The split — STEP 1 DONE, step 2 next
 
-The cut-over cannot be "delete one, substitute the other". They are different layers:
+`PingPongMeshCache` and `VoxelMeshCache` were never peers, which is why the cut-over is a
+SPLIT and not a substitution:
 
-| | `PingPongMeshCache` | `VoxelMeshCache` |
+| | `PingPongMeshCache` | `VoxelMeshCache` (before the split) |
 |---|---|---|
 | storage | ping-pong buffers, scratch, compaction | pool + `MeshBlockAllocator` size classes |
 | `(macroIdx, lod)` to slice | yes | yes |
@@ -307,24 +308,60 @@ The cut-over cannot be "delete one, substitute the other". They are different la
 | **holes** (`noteHole`) | **no** | yes |
 | **LOD cross-fade** (`m_fadeIn` / `m_fadeOut`) | **no** | yes |
 
-`PingPongMeshCache` is **storage**. `VoxelMeshCache` is storage **plus the draw-resolution
-layer**, and that layer is what produces the heartbeat line
-`Draw resolution: 880 exact, 5 coarser than asked, 0 plugged from a parent, 112 HOLES`.
-Substituting one for the other deletes LOD fallback, plugs, holes and fades outright, with
-nothing to take them over.
+Everything in the second column below `(macroIdx, lod)` is now `MeshResolution`
+(`meshResolution.h` / `.cpp`, 419 + 539 lines, device-free). `VoxelMeshCache` is storage plus
+a forwarder and fell from 1,532 lines to 504.
 
-**The corrected step 3 is a SPLIT, not a delete:**
+**1. Extract `MeshResolution` — DONE.**
 
-1. Extract the resolution layer out of `VoxelMeshCache` — records, `buildDrawLists()`, the
-   `DrawLabel` classification, fades, hole accounting — into a storage-agnostic
-   `MeshResolution`. Behaviour-preserving, verifiable on its own.
-2. Re-point it at `PingPongMeshCache` for storage. This is where the 16 bake call sites and
-   the CPU command loop move; the command itself is
-   `DrawIndirectArgs{vertexCount, 1, firstVertex, 0}` built from what is already a
-   `MeshSlice`, so that half is a substitution.
-3. **Then** `VoxelMeshCache` and `MeshBlockAllocator` delete cleanly, taking ~200 lines of
-   shell code with them.
-4. **Then** `smoothPool` (~215 lines).
+The layer is storage-agnostic by construction: it holds `MeshRun`s, not blocks.
+
+```
+struct MeshRun { uint32_t firstVertex, vertexCount, capacity, storageTag; };
+```
+
+`storageTag` is **opaque to the resolution layer** and is what removes the shadow table the
+split would otherwise need — `MeshBlockAllocator` puts its `sizeClass` there,
+`PingPongMeshCache` will put its table handle. The field-for-field map onto
+`MeshBlockAlloc` (`sizeClass` → `storageTag`) is what makes the extraction checkable as a
+rename rather than as a rewrite.
+
+Releasing is **returned, not performed**: `publish()`, `evict()` and `enforceBudget()`
+append to a caller-supplied `std::vector<ReleasedRun>`, and the storage decides what release
+means. `VoxelMeshCache` moves them to its deferred-free queue against the frame fence;
+`PingPongMeshCache` will call `invalidateMesh()`. The resolution layer knows about no fence,
+no stream and no device pointer.
+
+> ⚠️ **THE RELEASE ORDER IS PART OF THE CONTRACT.** `evict()` releases every mesh run before
+> any shell run, and not interleaved per cascade, because the order reaches a segregated free
+> list and a list handed its blocks back in a different order hands different offsets out
+> afterwards. Mechanically invisible, and it changes which `firstVertex` a later bake gets.
+
+**The shell path came along**, against the earlier note in 1d that it would die with
+`VoxelMeshCache`. Splitting it out by hand first would have been a behaviour change inside a
+behaviour-preserving step, so `MeshResolution` carries the retired Cubes arrays and they die
+at step 3 instead — with `MeshResolution`'s `shell[]`, `m_shellDrawLists` and
+`m_drawnInstances`, not with the storage.
+
+Verified: 51/51 ctest, both scene fixtures headless to exit 0 with zero errors, and the draw
+side reproduces its recorded baseline exactly — `Big.scene` converges to
+`draw cmds [L0:539 L1:313 L2:33]` with `880 exact, 5 coarser than asked, 0 plugged from a
+parent`, and `Untitled.scene`'s first cached heartbeat is byte-identical to the pre-split
+run (`760 chunks, L0:266 L1:104`, `368 exact, 2 coarser, 0 plugged, 61 HOLES`). Hole counts
+move by a few between frames; they are a per-frame snapshot, not a converged number.
+
+Two edits fell outside the two files: the treemap's `emit` lambda in
+`voxelRenderManager.cpp` and `readCachedShell()` in `test_mesh_cache.cpp` both took a
+`MeshBlockAlloc` read out of a record, and now take a `MeshRun`. `blockAddress()` and
+`shellBlockAddress()` gained `MeshRun` overloads so no other call site moved.
+
+**2. Re-point it at `PingPongMeshCache` — NEXT.** The 16 bake call sites and the CPU command
+loop move here; the command itself is `DrawIndirectArgs{vertexCount, 1, firstVertex, 0}`
+built from what is already a `MeshSlice`, so that half is a substitution. `VoxelBakePipeline`
+writes into `PendingMesh::writeAddress` within one tick and Phase 3 promotes.
+
+**3. Then** `VoxelMeshCache` and `MeshBlockAllocator` delete cleanly, taking ~200 lines of
+shell code with them. **4. Then** `smoothPool` (~215 lines).
 
 **Test cost, counted:** 35 `VoxelMeshCache` references across 5 test files. The
 `MeshBlockAllocator` suite (11 cases) and `CubesOnlyCache` (2) die with their subjects; ~5

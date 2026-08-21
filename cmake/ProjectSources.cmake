@@ -185,6 +185,10 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/mcContracts.h
     src/compute/svo/voxelRenderManager.h src/compute/svo/voxelRenderManager.cpp
     src/compute/svo/voxelMeshCache.h src/compute/svo/voxelMeshCache.cpp
+    # Draw resolution over cached geometry -- LOD selection, coarsening
+    # fallbacks, plugs, cross-fades and hole accounting. Storage-agnostic and
+    # device-free: it holds runs, not device pointers.
+    src/compute/svo/meshResolution.h src/compute/svo/meshResolution.cpp
     # The transient density arena's bookkeeping: who holds a slot, who has
     # written to it, and which ones may be taken away. No CUDA, deliberately --
     # the residency policy is the provable half and its test must not need a GPU.

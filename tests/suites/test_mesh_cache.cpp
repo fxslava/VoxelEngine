@@ -417,7 +417,7 @@ protected:
     }
 
     /// Reads a published shell block back out of the Cubes pool.
-    std::vector<renderer::ShellInstance> readCachedShell(const compute::memory::MeshBlockAlloc& block) {
+    std::vector<renderer::ShellInstance> readCachedShell(const compute::render::MeshRun& block) {
         std::vector<renderer::ShellInstance> out(block.vertexCount);
         if (out.empty()) return out;
         EXPECT_EQ(cuMemcpyDtoH(out.data(), cache.shellBlockAddress(block),

@@ -975,7 +975,7 @@ namespace compute::render {
         out.reserve(records.size() * 2);
 
         for (const auto& [macroIdx, rec] : records) {
-            const auto emit = [&](const memory::MeshBlockAlloc& block, uint32_t lod, bool shell) {
+            const auto emit = [&](const MeshRun& block, uint32_t lod, bool shell) {
                 if (!block.valid()) return;
                 const uint64_t stride = shell ? VoxelMeshCache::kShellStride : VoxelMeshCache::kVertexStride;
 

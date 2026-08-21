@@ -195,6 +195,31 @@ namespace compute::render {
 
         void setPageVisibilitySink(PageVisibilityFn fn) { m_onPageVisibility = std::move(fn); }
 
+        // --- The Spike view's source ---
+        //
+        // A relay, like the sink above and for the same reason: the scout is
+        // brought up with the density pager and the debug pass only ever sees
+        // this manager. Set by SimulationEngine once both ends exist.
+        //
+        // The GRID is asked for per frame rather than stored, because it follows
+        // the viewport's aspect and a cached copy would let the view index last
+        // frame's lattice after a resize.
+        using ScoutTileGridFn = std::function<void(uint32_t& outX, uint32_t& outY)>;
+
+        void setScoutTileSource(rhi::gpuBuffer* buffer, ScoutTileGridFn grid) {
+            m_scoutTiles = buffer;
+            m_onScoutTileGrid = std::move(grid);
+        }
+
+        rhi::gpuBuffer* scoutTileBuffer() const { return m_scoutTiles; }
+
+        /// The scout's last ray grid, or (0,0) when it has not dispatched with a
+        /// buffer attached -- which the Spike view draws as unavailable.
+        void scoutTileGrid(uint32_t& outX, uint32_t& outY) const {
+            outX = outY = 0;
+            if (m_onScoutTileGrid) m_onScoutTileGrid(outX, outY);
+        }
+
         /// Whether anything is listening. The feedback pass gates on this, so a
         /// build with no pager pays neither the dispatch nor the readback.
         bool wantsPageVisibility() const { return static_cast<bool>(m_onPageVisibility); }
@@ -692,6 +717,9 @@ namespace compute::render {
         /// Installed by SimulationEngine when a pager exists. See
         /// setPageVisibilitySink().
         PageVisibilityFn m_onPageVisibility;
+
+        rhi::gpuBuffer*  m_scoutTiles = nullptr;
+        ScoutTileGridFn  m_onScoutTileGrid;
 
         svo::MeshBuilder* m_meshBuilder = nullptr; // [NEW] Reference to the global mesher
         // Everything from here to m_dxMcCells belongs to extractSmoothMesh(),

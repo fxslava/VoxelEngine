@@ -54,6 +54,9 @@ namespace compute::svo {
         // Arrays rather than pointers: KernelID's constructor takes
         // `const char (&)[N]` so that the path is hashed at compile time, and a
         // `const char*` does not bind to it.
+        /// The persistent buffer's name, and the one the debug pass imports by.
+        constexpr const char* kTileBufferName = "SvoScoutSpikeTiles";
+
         constexpr char kMarchKernel[] = "shaders/svo_scout.ptx|svo_scout_kernel";
         constexpr char kClearKernel[] = "shaders/svo_scout.ptx|svo_scout_clear_kernel";
 
@@ -102,7 +105,68 @@ namespace compute::svo {
         return true;
     }
 
+    // =======================================================================
+    // THE SPIKE VIEW'S TILE BUFFER
+    //
+    // The same interop VoxelMeshCache uses for its vertex pool: a D3D12
+    // structured buffer, its shared handle imported into CUDA, written by a
+    // kernel and read by a pixel shader with no copy in either direction.
+    //
+    // Separate from initialize() because the two ends come up in different
+    // phases -- the scout during density paging, the renderTargetManager with
+    // the renderer -- which is the same reason setPageVisibilitySink() is wired
+    // where it is rather than at construction.
+    // =======================================================================
+    bool SvoScout::attachTileBuffer(renderer::renderTargetManager* rtManager) {
+        if (!m_cuda || !rtManager) return false;
+        if (m_dTiles) return true;                    // idempotent
+
+        const uint32_t rows = std::max(1u, m_config.rayRows);
+        const uint32_t cols = static_cast<uint32_t>(
+            std::lround(static_cast<double>(rows) * static_cast<double>(kMaxTileAspect)));
+
+        m_tileCapacity = rows * cols;
+
+        renderer::bufferDesc desc =
+            renderer::bufferDesc::structured(m_tileCapacity, sizeof(uint32_t), true, true);
+
+        m_dxTiles = rtManager->getPersistentBuffer(desc, kTileBufferName);
+        if (!m_dxTiles) {
+            LOG_WARN("[SvoScout] The Spike view's tile buffer ({} KiB) was refused; the march "
+                     "runs unchanged and the view draws as unavailable.",
+                     (m_tileCapacity * sizeof(uint32_t)) / 1024);
+            m_tileCapacity = 0;
+            return false;
+        }
+
+        m_dTiles = m_cuda->importDx12Buffer(m_dxTiles->getSharedHandle(),
+                                            static_cast<size_t>(m_tileCapacity) * sizeof(uint32_t),
+                                            &m_tilesExtMem);
+        if (!m_dTiles) {
+            LOG_WARN("[SvoScout] CUDA declined the Spike tile buffer; the march runs unchanged.");
+            rtManager->releasePersistentBuffer(kTileBufferName);
+            m_dxTiles = nullptr;
+            m_tileCapacity = 0;
+            return false;
+        }
+
+        m_rtManager = rtManager;
+
+        LOG_INFO("[SvoScout] Spike tile buffer attached: {} tiles ({:.0f} KiB), shared with D3D12 "
+                 "-- the march now records what every ray found.",
+                 m_tileCapacity, (m_tileCapacity * sizeof(uint32_t)) / 1024.0);
+        return true;
+    }
+
     void SvoScout::destroy() {
+        if (m_tilesExtMem) { cuDestroyExternalMemory(m_tilesExtMem); m_tilesExtMem = nullptr; }
+        m_dTiles = 0;
+        if (m_dxTiles && m_rtManager) m_rtManager->releasePersistentBuffer(kTileBufferName);
+        m_dxTiles = nullptr;
+        m_rtManager = nullptr;
+        m_tileCapacity = 0;
+        m_tilesX = m_tilesY = 0;
+
         for (uint32_t slot = 0; slot < kSlots; ++slot) {
             if (m_copyDone[slot])    { cuEventDestroy(m_copyDone[slot]);    m_copyDone[slot] = nullptr; }
             if (m_hostOutList[slot]) { cuMemFreeHost(m_hostOutList[slot]);  m_hostOutList[slot] = nullptr; }
@@ -387,9 +451,25 @@ namespace compute::svo {
                              (kHashSlots + 63u) / 64u, 1, 1, 64, 1, 1, stream,
                              m_dHashTable[slot], m_dOutList[slot]);
 
+        // Null when nothing attached a buffer, and null again if a grid somehow
+        // outgrew the allocation -- the march then skips the record entirely
+        // rather than writing past the end of a buffer D3D12 is about to read.
+        // The clamp above bounds tilesX at 4 * tilesY, which is what
+        // kMaxTileAspect sized this for, so the second case is unreachable
+        // rather than merely unlikely; it is checked because "unreachable" is
+        // one aspect-clamp edit away from being false.
+        const CUdeviceptr tiles =
+            (m_dTiles && tilesX * tilesY <= m_tileCapacity) ? m_dTiles : 0;
+
         m_cuda->launchKernel(kMarchKernel,
                              (tilesX + 7u) / 8u, (tilesY + 7u) / 8u, 1, 8, 8, 1, stream,
-                             p, m_dCascades, m_dHashTable[slot], m_dOutList[slot]);
+                             p, m_dCascades, m_dHashTable[slot], m_dOutList[slot], tiles);
+
+        // The grid the view has to index by. Published only when the march
+        // actually recorded into it, so a refused attach leaves these zero and
+        // the shader reads that as "the pass did not run".
+        m_tilesX = tiles ? tilesX : 0;
+        m_tilesY = tiles ? tilesY : 0;
 
         CUDA_CHECK(cuMemcpyDtoHAsync(m_hostOutList[slot], m_dOutList[slot],
                                      (size_t)kOutListUints * sizeof(uint32_t), stream));

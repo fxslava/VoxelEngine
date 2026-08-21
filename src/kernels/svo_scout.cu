@@ -219,6 +219,34 @@ struct ScoutParams {
 };
 
 // ---------------------------------------------------------------------------
+// THE SPIKE RECORD -- one uint per ray, read by debug_view.hlsl
+//
+// What the ray ENDED on, plus how many pending pages it reported on the way.
+// Written to a D3D12 buffer imported into CUDA, so the debug view reads the
+// march's own answer rather than an approximation of it reconstructed from a
+// counter.
+//
+// Layout, and it is mirrored in debug_view.hlsl's SpikeOutcome():
+//
+//   bits 28..31   outcome, one of SCOUT_TILE_*
+//   bits  8..27   holes this ray emitted
+//   bits  0.. 7   the cascade the outcome was found at
+//
+// SCOUT_TILE_NONE is zero so that a buffer nothing wrote reads as "no ray came
+// here", which is the honest answer for a tile outside the dispatch.
+// ---------------------------------------------------------------------------
+#define SCOUT_TILE_NONE     0u   // left the world, or no live cascade
+#define SCOUT_TILE_RESIDENT 1u   // stopped on geometry that is readable
+#define SCOUT_TILE_SOLID    2u   // stopped on a uniformly solid page
+#define SCOUT_TILE_SPIKE    3u   // found pending geometry and REQUESTED it
+#define SCOUT_TILE_FALLBACK 4u   // the 2.5D heightmap owns this column
+#define SCOUT_TILE_EXHAUSTED 5u  // ran out of steps with nothing decided
+
+__device__ __forceinline__ uint32_t scoutTile(uint32_t outcome, uint32_t holes, uint32_t lod) {
+    return (outcome << 28) | ((holes & 0xFFFFFu) << 8) | (lod & 0xFFu);
+}
+
+// ---------------------------------------------------------------------------
 // THE DEDUP TABLE -- identical in shape to pageid_feedback.hlsl's
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t scoutHash(uint32_t value) {
@@ -378,10 +406,20 @@ static_assert(sizeof(ScoutParams) == 108, "host ScoutParamsGpu in svoScout.cpp m
 extern "C" __global__ void svo_scout_kernel(ScoutParams params,
                                             const ScoutCascade* __restrict__ cascades,
                                             uint32_t* __restrict__ hashTable,
-                                            uint32_t* __restrict__ outList) {
+                                            uint32_t* __restrict__ outList,
+                                            uint32_t* __restrict__ outTiles) {
     const uint32_t tx = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t ty = blockIdx.y * blockDim.y + threadIdx.y;
     if (tx >= params.tilesX || ty >= params.tilesY) return;
+
+    const uint32_t tile = ty * params.tilesX + tx;
+
+    // Written BEFORE any early return below, so every tile inside the dispatch
+    // carries this ray's answer and never the previous frame's. That is what
+    // lets the buffer go uncleared between dispatches -- one write per thread,
+    // every thread, rather than a clear pass over a quarter of a megabyte.
+    if (outTiles) outTiles[tile] = scoutTile(SCOUT_TILE_NONE, 0u, 0u);
+
     if (params.cascadeCount == 0u) return;
 
     // Normalised device coordinates at the tile's CENTRE. Centre rather than
@@ -396,7 +434,7 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
     float dz = params.fz + ndcX * params.rz + ndcY * params.uz;
 
     const float len = sqrtf(dx * dx + dy * dy + dz * dz);
-    if (!(len > 1e-8f)) return;
+    if (!(len > 1e-8f)) return;   // the NONE written above stands
     dx /= len; dy /= len; dz /= len;
 
     float t = params.tMin;
@@ -409,6 +447,18 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
     // Pending pages this ray has reported. See ScoutParams::maxHolesPerRay.
     uint32_t emitted = 0;
 
+    // The deepest cascade the ray touched, so the record names where it was
+    // looking rather than always naming cascade 0.
+    uint32_t lastLod = 0;
+
+    // Whether the ray passed through a column the heightmap owns. See below.
+    uint32_t sawFallback = 0;
+
+    // A ray that emitted anything is a SPIKE whatever it stopped on afterwards:
+    // "this column is missing geometry and I asked for it" is the finding, and
+    // stopping on a solid page one step later does not undo it.
+#define SCOUT_RECORD(outcome)     do { if (outTiles) outTiles[tile] =         scoutTile(emitted ? SCOUT_TILE_SPIKE : (outcome), emitted, lastLod); } while (0)
+
     for (uint32_t step = 0; step < params.maxSteps && t < tExit; ++step) {
         const float px = params.ox + dx * t;
         const float py = params.oy + dy * t;
@@ -418,8 +468,9 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         const float coneRadius = params.coneSlope * t;
         const uint32_t lod = scoutIdealLod(cascades, params.cascadeCount, coneRadius);
         const ScoutCascade& c = cascades[lod];
+        lastLod = lod;
 
-        if (c.pageTable == nullptr) return;          // no live cascade at all
+        if (c.pageTable == nullptr) { SCOUT_RECORD(SCOUT_TILE_NONE); return; }
 
         // The page's span on its SHORTEST axis. Skipping by that can never jump
         // past a page on any axis, which is what makes the empty-space skip an
@@ -437,6 +488,13 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         }
 
         const uint32_t state = c.pageTable[page];
+
+        // Recorded, though still skipped. The 2.5D heightmap owns a FALLBACK
+        // column so there is no 3D page to request -- but a far field that is
+        // entirely fallback and a far field that is entirely air are the same
+        // picture to every counter, and they mean opposite things about whether
+        // topology stamping ran.
+        if (state == SVO_PAGE_FALLBACK) sawFallback = 1u;
 
         if (state == SVO_PAGE_EMPTY || state == SVO_PAGE_FALLBACK) {
             // ⚠️ THE EMPTY-SPACE SKIP, AND IT IS WHAT MAKES A 32 km MARCH CHEAP.
@@ -490,13 +548,14 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
             // the first may turn out to be occluded once it lands -- that is the
             // price, and it is bounded by maxHolesPerRay and by the dedup table
             // the emit goes through.
-            if (++emitted >= params.maxHolesPerRay) return;
+            if (++emitted >= params.maxHolesPerRay) { SCOUT_RECORD(SCOUT_TILE_SPIKE); return; }
 
             t += fmaxf(pageSpan, 1e-3f);
             continue;
         }
 
-        if (state == SVO_PAGE_SOLID) return;         // opaque; nothing behind it matters
+        // Opaque; nothing behind it matters.
+        if (state == SVO_PAGE_SOLID) { SCOUT_RECORD(SCOUT_TILE_SOLID); return; }
 
         // ⚠️ THE SANCTIONED SPELLING, AS A FLOOR UNDER THE CHAIN ABOVE. Every
         // sentinel is handled by now, so this can only be false if a sixth state
@@ -504,12 +563,15 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         // predicate is that such a state must never reach the multiply below.
         // Returning is the safe direction: one ray reports nothing for one
         // frame, against a read of unmapped memory.
-        if (!svoPageIsResident(state)) return;
+        if (!svoPageIsResident(state)) { SCOUT_RECORD(SCOUT_TILE_NONE); return; }
 
         // Resident. Read the density and stop on the surface.
         const size_t offset = (size_t)state * ((size_t)c.pageDim * c.pageDim * c.pageDim)
                             + (size_t)voxel;
-        if ((uint32_t)c.pool[offset] >= params.solidThreshold) return;
+        if ((uint32_t)c.pool[offset] >= params.solidThreshold) {
+            SCOUT_RECORD(SCOUT_TILE_RESIDENT);
+            return;
+        }
 
         // Empty-ish voxel of a resident page: step by one voxel of THIS cascade.
         // Not by a fixed amount -- the step has to follow the cascade the cone
@@ -517,6 +579,13 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         // kilometre of resident air.
         t += fmaxf(c.voxelMin, 1e-3f);
     }
+
+    // The march ended without deciding: out of steps, or out of world. A ray
+    // that only ever crossed heightmap columns says so, which is what separates
+    // "nothing is there" from "nothing 3D is there".
+    SCOUT_RECORD(sawFallback ? SCOUT_TILE_FALLBACK : SCOUT_TILE_EXHAUSTED);
+
+#undef SCOUT_RECORD
 }
 
 // ---------------------------------------------------------------------------

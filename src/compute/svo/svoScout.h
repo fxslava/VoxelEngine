@@ -66,6 +66,8 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/svoLayerTopology.h"
 #include "compute/svo/svoManager.h"
+#include "rhi/memory/renderTargetManager.h"
+#include "rhi/resources/gpuResource.h"
 
 #include <DirectXMath.h>
 #include <cstdint>
@@ -276,6 +278,27 @@ namespace compute::svo {
 
         const SvoScoutStats& stats() const { return m_stats; }
 
+        /**
+         * @brief Gives the march somewhere to record what each ray found, as a
+         *        buffer D3D12 can read directly.
+         *
+         * Optional and idempotent. Called once the renderer exists; without it
+         * the scout behaves exactly as before and the Spike view draws its
+         * "the pass did not run" colour rather than indexing an unbound buffer.
+         *
+         * @return false when the buffer could not be created or CUDA declined
+         *         the import, in which case the scout is left unattached.
+         */
+        bool attachTileBuffer(renderer::renderTargetManager* rtManager);
+
+        /// The imported buffer, for the pass that reads it. Null until attached.
+        rhi::gpuBuffer* tileBuffer() const { return m_dxTiles; }
+
+        /// The grid the LAST dispatch actually used. Zero before the first one,
+        /// which is the debug view's signal that there is nothing to read.
+        uint32_t tilesX() const { return m_tilesX; }
+        uint32_t tilesY() const { return m_tilesY; }
+
         /// Slots in the device probe table and entries in its output list.
         /// ⚠️ MIRRORED IN src/kernels/svo_scout.cu, which cannot include this
         /// header. Same discipline as the page-state sentinels: matching
@@ -300,6 +323,32 @@ namespace compute::svo {
         SvoManager*  m_svo  = nullptr;
         SvoScoutConfig m_config;
         SvoScoutStats  m_stats;
+
+        // --- THE SPIKE VIEW'S TILE BUFFER ---
+        //
+        // A D3D12 buffer imported into CUDA, exactly as VoxelMeshCache imports
+        // its vertex pool: the march writes one uint per ray and the debug view
+        // reads the same memory as an SRV, with no readback and no upload.
+        //
+        // Attached AFTER initialize(), because the scout is brought up during
+        // density-paging setup and the renderTargetManager does not exist until
+        // the renderer is. Null until then, and the march simply passes null --
+        // which is also what a build with no debug view pays.
+        //
+        // SIZED FOR AN ASPECT OF kMaxTileAspect, because tilesX follows the
+        // window's aspect ratio per dispatch (see dispatch()) while this
+        // allocation cannot. A dispatch whose grid would not fit passes null
+        // rather than writing past the end.
+        static constexpr float kMaxTileAspect = 4.0f;
+
+        rhi::gpuBuffer*  m_dxTiles = 0;
+        CUexternalMemory m_tilesExtMem = nullptr;
+        CUdeviceptr      m_dTiles = 0;
+        uint32_t         m_tileCapacity = 0;
+        uint32_t         m_tilesX = 0;   ///< of the LAST dispatch
+        uint32_t         m_tilesY = 0;
+
+        renderer::renderTargetManager* m_rtManager = nullptr;
 
         CUdeviceptr m_dCascades = 0;    ///< ScoutCascade[SVO_MAX_LODS]
         CUdeviceptr m_dHashTable[kSlots] = { 0, 0 };

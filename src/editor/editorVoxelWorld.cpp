@@ -1470,12 +1470,24 @@ namespace editor {
                 }
                 if (baked.empty()) baked = "none";
 
+                // ⚠️ THE DELTA, NOT JUST THE TOTAL -- see lastAllocFailures.
+                // `allocFail` counts MESH POOL block refusals (meshPoolMB), it
+                // is cumulative and never reset, and it is NOT the density
+                // arena; the two run out with different symptoms and
+                // engineConfig.h documents which is which. A big total with
+                // `+0` is a cold-start transient that has already drained,
+                // which is the opposite of the fault a big total looks like.
+                const uint64_t allocFailDelta =
+                    cacheMetrics.allocFailures - lastAllocFailures;
+                lastAllocFailures = cacheMetrics.allocFailures;
+
                 LOG_INFO("[Editor] Bake: dirty {} chunks ({} pairs), near field {}, "
-                         "draining LOD {}, jobs {}/{}, baked [{}], allocFail {}",
+                         "draining LOD {}, jobs {}/{}, baked [{}], "
+                         "allocFail {} (+{} since last heartbeat, mesh pool)",
                          cacheMetrics.dirtyChunks, cacheMetrics.dirtyLodPairs,
                          cacheMetrics.nearFieldChunks, cacheMetrics.schedulingLod,
                          cacheMetrics.jobsInFlight, cacheMetrics.maxJobsInFlight,
-                         baked, cacheMetrics.allocFailures);
+                         baked, cacheMetrics.allocFailures, allocFailDelta);
 
                 // ⚠️ THE COST OF THE BAKE TO THE EDITOR THREAD, WHICH IS NOT
                 // THE COST OF THE BAKE. update() issues the work: several
@@ -1514,9 +1526,18 @@ namespace editor {
                 const compute::svo::DensityArenaStats& arena = pager->arena().stats();
                 const double avgScan = arena.evictionSearches
                     ? (double)arena.evictionScanSteps / (double)arena.evictionSearches : 0.0;
-                LOG_INFO("[Editor] Arena: {}/{} slots used, {} pinned, {} dirty | refusals {} "
+                // ⚠️ `slotsInUse == capacity` IS THE HEALTHY STEADY STATE AND
+                // HAS BEEN READ AS A DEADLOCK. An LRU cache that is not full is
+                // one that is wasting the memory it was given; the number that
+                // says the arena is actually in trouble is `refusals`, beside
+                // it, and the scan average that says a victim was found. The
+                // word is in the line so the pair cannot be split apart again.
+                LOG_INFO("[Editor] Arena: {}/{} slots used [{}], {} pinned, {} dirty | refusals {} "
                          "(working set {}) | victim search {:.1f} slots avg over {} searches",
                          arena.slotsInUse, arena.slotsInUse + arena.freeSlots,
+                         arena.freeSlots == 0
+                             ? "FULL is the healthy steady state for an LRU -- refusals is the fault signal"
+                             : "has headroom",
                          arena.pinnedSlots, arena.dirtySlots,
                          arena.acquireFailures, arena.workingSetRefusals,
                          avgScan, arena.evictionSearches);

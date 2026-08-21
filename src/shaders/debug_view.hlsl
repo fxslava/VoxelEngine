@@ -44,7 +44,12 @@ cbuffer DebugViewData : register(b3)
     float farZ;
     uint  pageIdBufferIdx;   // UAV index of the per-tile feedback buffer
     uint  pageIdTiles;       // tilesX in the low 16 bits, tilesY in the high
-    float debugPad;
+    uint  spikeBufferIdx;    // UAV index of the scout's per-ray buffer
+
+    uint  spikeTiles;        // the SCOUT's ray grid, packed as pageIdTiles is
+    uint  spikePad0;
+    uint  spikePad1;
+    uint  spikePad2;
 };
 
 Texture2D<float4> Textures[] : register(t0, space0);
@@ -66,6 +71,7 @@ RWStructuredBuffer<uint> RWUintBuffers[] : register(u0, space3);
 #define MODE_DEPTH     6
 #define MODE_PAGEID    7
 #define MODE_PAGELOD   8
+#define MODE_SPIKE     9
 
 // Mirrors core::kPageIdChunkBits. See src/core/pageIdFeedback.h.
 #define PAGEID_CHUNK_BITS 28u
@@ -249,6 +255,41 @@ static const float3 kCascadeColour[11] =
     float3(1.00f, 1.00f, 1.00f)    // LOD10 white
 };
 
+// ⚠️ kSpikeColour MIRRORS renderer::kSpikeOutcome IN src/core/renderContracts.h.
+// HLSL cannot include that header, so there are necessarily two copies of the
+// palette; SpikeVisualiserTest parses this file and fails if they drift. A
+// drifted copy lets somebody read "the far field is all heightmap" off a band
+// that is really an out-of-steps march.
+//
+// Indexed by the outcome in bits 28..31 of a scout tile record -- SCOUT_TILE_*
+// in src/kernels/svo_scout.cu.
+static const float3 kSpikeColour[6] =
+{
+    float3(0.05f, 0.06f, 0.10f),   // No ray -- outside the dispatch, or the sky
+    float3(0.16f, 0.42f, 0.20f),   // Resident -- stopped on readable geometry
+    float3(0.30f, 0.30f, 0.34f),   // Solid -- a uniformly solid page
+    float3(1.00f, 0.15f, 0.10f),   // SPIKE -- pending geometry, and it was requested
+    float3(0.20f, 0.35f, 0.62f),   // Heightmap -- a FALLBACK column, nothing volumetric to ask for
+    float3(0.75f, 0.55f, 0.10f),   // Out of steps -- the march gave up undecided
+};
+
+// The outcome's colour, brightened by how many holes the ray reported. One
+// spike and four spikes are both findings, and a flat colour would make a ray
+// that asked for a whole column look like one that asked for a single page.
+float3 SpikeColour(uint packed)
+{
+    const uint outcome = packed >> 28;
+    const uint holes   = (packed >> 8) & 0xFFFFFu;
+
+    const float3 base = kSpikeColour[min(outcome, 5u)];
+    if (holes <= 1u) return base;
+
+    // Saturating well before the per-ray budget, so the scale stays readable if
+    // maxHolesPerRay is raised.
+    const float boost = saturate((float) (holes - 1u) / 3.0f);
+    return lerp(base, float3(1.0f, 1.0f, 0.85f), boost * 0.6f);
+}
+
 float3 PageLodColour(uint packed)
 {
     const uint lod = packed >> PAGEID_CHUNK_BITS;
@@ -342,6 +383,27 @@ float4 PSMain(VSOutput input) : SV_Target
         const float3 rgb = (mode == MODE_PAGELOD) ? PageLodColour(packed)
                                                   : PageIdColour(packed);
         return float4(rgb, 1.0f);
+    }
+
+    case MODE_SPIKE:
+    {
+        const uint tilesX = spikeTiles & 0xFFFFu;
+        const uint tilesY = spikeTiles >> 16;
+
+        // Zero means the scout never dispatched with a buffer attached -- no
+        // paging, no renderTargetManager when it came up, or the import was
+        // refused. Same dark blue the PageID views use for the same situation.
+        if (tilesX == 0u || tilesY == 0u) return float4(0.0f, 0.0f, 0.15f, 1.0f);
+
+        const uint2 tile = (uint2) (input.uv * float2(tilesX, tilesY));
+        const uint  at   = min(tile.y, tilesY - 1u) * tilesX + min(tile.x, tilesX - 1u);
+
+        // Through RWUintBuffers[] for the same reason the PageID views do: it is
+        // the one bindless space holding stride-4 uint buffers, and every SRV
+        // space is already spoken for by a structured type of a different
+        // stride. Reading one of those as uint would be a stride mismatch, which
+        // is undefined rather than merely untidy.
+        return float4(SpikeColour(RWUintBuffers[spikeBufferIdx][at]), 1.0f);
     }
 
     default:

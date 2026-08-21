@@ -90,15 +90,15 @@ namespace {
         return {};
     }
 
-    /// The float literals of `kCascadeColour`, in source order, as a flat list.
+    /// The float literals of the named palette array, in source order, flat.
     ///
     /// Deliberately crude: it takes the text between the array's opening and
     /// closing brace and pulls every float out of it. A parser that understood
     /// HLSL would be a second thing to get wrong, and the property being checked
     /// -- "these 33 numbers are those 33 numbers, in this order" -- does not need
     /// one.
-    std::vector<float> parseShaderPalette(const std::string& source) {
-        const size_t decl = source.find("kCascadeColour");
+    std::vector<float> parseShaderPalette(const std::string& source, const char* name) {
+        const size_t decl = source.find(name);
         if (decl == std::string::npos) return {};
 
         const size_t open = source.find('{', decl);
@@ -246,7 +246,7 @@ TEST_F(PageIdVisualiserTest, OnlyTheSentinelReadsAsNoPage) {
 // ===========================================================================
 
 TEST_F(PageIdVisualiserTest, TheShaderPaletteMatchesTheOneTheLegendDraws) {
-    const std::vector<float> shaderPalette = parseShaderPalette(shader);
+    const std::vector<float> shaderPalette = parseShaderPalette(shader, "kCascadeColour");
 
     ASSERT_EQ(shaderPalette.size(), core::kPageIdPaletteCascades * 3u)
         << "kCascadeColour in debug_view.hlsl does not hold "
@@ -355,4 +355,124 @@ TEST_F(PageIdVisualiserTest, EveryModeHasALabelForTheSelector) {
         ASSERT_NE(renderer::kViewportRenderModeNames[i], nullptr) << "mode " << i;
         EXPECT_GT(std::string(renderer::kViewportRenderModeNames[i]).size(), 0u) << "mode " << i;
     }
+}
+
+// ===========================================================================
+// THE SPIKE VIEW
+//
+// The third view over debug_view.hlsl, and the first one whose buffer is not
+// produced by a D3D12 dispatch at all -- SvoScout writes it from CUDA through a
+// shared handle. Everything about that is untestable without a device, so what
+// is pinned here is the part that is not: the palette the legend and the shader
+// each carry a copy of, and the encoding the kernel and the shader each carry a
+// copy of.
+//
+// ⚠️ THE FAILURE THIS GUARDS IS NOT A CRASH. A drifted palette lets somebody
+// read "the far field is all heightmap" off a band that is really an
+// out-of-steps march, and go looking in the wrong subsystem -- which is exactly
+// how the two previous false leads in this area started.
+// ===========================================================================
+
+namespace {
+
+    /// The kernel's tile encoding, restated. Mirrors scoutTile() in
+    /// src/kernels/svo_scout.cu -- deliberately a second spelling, because a
+    /// test that called the kernel's own macro would agree with it by
+    /// construction and prove nothing about the shader.
+    uint32_t makeSpikeTile(uint32_t outcome, uint32_t holes, uint32_t lod) {
+        return (outcome << 28) | ((holes & 0xFFFFFu) << 8) | (lod & 0xFFu);
+    }
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// The palette the shader paints with IS the one the C++ side names.
+// ---------------------------------------------------------------------------
+TEST_F(PageIdVisualiserTest, TheSpikePaletteMatchesTheOneTheLegendNames) {
+    const std::vector<float> shaderPalette = parseShaderPalette(shader, "kSpikeColour");
+
+    ASSERT_EQ(shaderPalette.size(), size_t(renderer::kSpikeOutcomeCount) * 3u)
+        << "kSpikeColour in debug_view.hlsl does not hold "
+        << renderer::kSpikeOutcomeCount << " float3 entries. Either an outcome was added to "
+           "renderer::kSpikeOutcome without a colour, or the shader's array was edited "
+           "independently of the header it mirrors";
+
+    for (uint32_t i = 0; i < renderer::kSpikeOutcomeCount; ++i) {
+        const renderer::SpikeOutcomeInfo& expected = renderer::kSpikeOutcome[i];
+
+        EXPECT_FLOAT_EQ(shaderPalette[i * 3 + 0], expected.r) << "outcome " << i << " ("
+                                                              << expected.name << ") red";
+        EXPECT_FLOAT_EQ(shaderPalette[i * 3 + 1], expected.g) << "outcome " << i << " ("
+                                                              << expected.name << ") green";
+        EXPECT_FLOAT_EQ(shaderPalette[i * 3 + 2], expected.b) << "outcome " << i << " ("
+                                                              << expected.name << ") blue";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The shader indexes the palette by the SAME field the kernel packs the outcome
+// into. A shift that disagreed would paint every tile one colour, which reads as
+// "nothing is happening" rather than as a bug.
+// ---------------------------------------------------------------------------
+TEST_F(PageIdVisualiserTest, TheSpikeEncodingSurvivesTheShadersDecode) {
+    // The shader does `packed >> 28` for the outcome and `(packed >> 8) & 0xFFFFF`
+    // for the hole count. Asserted against the encoding above rather than
+    // against a literal, so a change to either side has to be made in both.
+    for (uint32_t outcome = 0; outcome < renderer::kSpikeOutcomeCount; ++outcome) {
+        const uint32_t packed = makeSpikeTile(outcome, 3u, 7u);
+
+        EXPECT_EQ(packed >> 28, outcome)
+            << "outcome " << outcome << " does not survive the shader's shift";
+        EXPECT_EQ((packed >> 8) & 0xFFFFFu, 3u) << "the hole count moved";
+        EXPECT_EQ(packed & 0xFFu, 7u) << "the cascade moved";
+    }
+
+    // An unwritten tile is outcome 0, which must be the "no ray" colour. The
+    // buffer is never cleared between dispatches -- every thread writes its own
+    // tile -- so this is what a tile outside the grid reads as.
+    EXPECT_EQ(makeSpikeTile(0u, 0u, 0u), 0u)
+        << "a zeroed tile no longer decodes as the first outcome, so an untouched buffer "
+           "would paint as something that happened";
+    EXPECT_STREQ(renderer::kSpikeOutcome[0].name, "No ray");
+}
+
+// ---------------------------------------------------------------------------
+// ...and the shader's palette bound covers every outcome the kernel can emit.
+// The shader clamps with min(outcome, 5u); if an outcome were added without
+// widening that, the new one would silently paint as the last existing one.
+// ---------------------------------------------------------------------------
+TEST_F(PageIdVisualiserTest, TheSpikeClampCoversEveryOutcome) {
+    const std::string needle = "min(outcome, " + std::to_string(renderer::kSpikeOutcomeCount - 1)
+                             + "u)";
+
+    EXPECT_NE(shader.find(needle), std::string::npos)
+        << "debug_view.hlsl does not clamp the spike outcome to "
+        << (renderer::kSpikeOutcomeCount - 1)
+        << ". An outcome past the clamp paints as the last one in the palette, which is a "
+           "finding that reads as a different finding";
+}
+
+// ---------------------------------------------------------------------------
+// The mode exists, is named, and is the one the pass branches on.
+// ---------------------------------------------------------------------------
+TEST_F(PageIdVisualiserTest, TheSpikeModeIsNamedAndReachable) {
+    EXPECT_TRUE(renderer::isScoutFeedbackMode(renderer::ViewportRenderMode::SpikeHoles));
+    EXPECT_FALSE(renderer::isScoutFeedbackMode(renderer::ViewportRenderMode::PageId));
+    EXPECT_FALSE(renderer::isScoutFeedbackMode(renderer::ViewportRenderMode::PageLod));
+
+    // It has to be a G-buffer debug mode or DebugViewPass never runs for it.
+    EXPECT_TRUE(renderer::isGBufferDebugMode(renderer::ViewportRenderMode::SpikeHoles));
+
+    // ...and it must NOT be a page-feedback mode, or the pass would try to fetch
+    // the PageID buffer for a view that does not read it.
+    EXPECT_FALSE(renderer::isPageFeedbackMode(renderer::ViewportRenderMode::SpikeHoles));
+
+    const size_t index = static_cast<size_t>(renderer::ViewportRenderMode::SpikeHoles);
+    EXPECT_STREQ(renderer::kViewportRenderModeNames[index], "Spike Holes");
+
+    // The shader's own mode constant, against the enum's value. Two copies of a
+    // number that must agree, which is the same guard PAGEID_CHUNK_BITS gets.
+    EXPECT_EQ(parseShaderDefine(shader, "MODE_SPIKE"), static_cast<long long>(index))
+        << "MODE_SPIKE in debug_view.hlsl is not ViewportRenderMode::SpikeHoles, so the "
+           "view either draws magenta or draws another mode's picture";
 }

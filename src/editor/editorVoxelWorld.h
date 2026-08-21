@@ -714,6 +714,18 @@ namespace editor {
         compute::svo::VoxelizeTask      voxelizeTask;
         compute::svo::OfflineVoxelizer  offlineVoxelizer;
 
+        /// `allocFailures` as of the PREVIOUS heartbeat, so the bake line can
+        /// print a DELTA beside the running total.
+        ///
+        /// ⚠️ THE TOTAL ALONE IS UNREADABLE AND HAS BEEN MISREAD. `allocFail` is
+        /// cumulative and never reset, so a cold start that refused a thousand
+        /// blocks and then settled prints the same large number forever -- which
+        /// reads as "climbing" to anyone who does not diff two heartbeats by
+        /// hand. Shift 29 lost a session to exactly that reading. The delta is
+        /// the number that answers the question actually being asked, and `+0`
+        /// beside a big total is the shape of a drained backlog.
+        uint64_t lastAllocFailures = 0;
+
         /// The uuid the finished bake will be keyed by, minted by the caller
         /// before anything ran. Held for the length of the bake because the
         /// VoxelLayer is not created until the bytes exist -- see

@@ -106,11 +106,32 @@ column — there is no 3D page behind it to serve — so emitting it would be a 
 satisfy, which the same ray re-finds every frame forever. Making fallback cells requestable is a
 topology-stamping change, not a march change.
 
-**Not delivered: the Spike debug view.** The scout's per-tile outcome lives in CUDA memory and the
-debug view reads D3D12 graph buffers; there is no bridge. It needs either CUDA/D3D12 interop for a
-new buffer or a host readback into a persistent upload buffer imported with
-`importResource()`. Approximating it from data the debug view already has was rejected on §0.20's
-own grounds: a debug view that is wrong does not look wrong, it looks like a finding.
+**And the Spike debug view is on screen**, over the engine's existing CUDA/D3D12 interop rather
+than a new one. `SvoScout` now owns a `bufferDesc::structured(..., isShared)` persistent buffer,
+imports it with `CudaManager::importDx12Buffer()` — the same two calls `VoxelMeshCache` makes for
+its vertex pool — and the march writes one uint per ray into it. `ViewportRenderMode::SpikeHoles`
+reads that memory directly: no readback, no upload, no copy in either direction.
+
+⚠️ **THE BUFFER IS ATTACHED AFTER `bringUpScout()`, NOT INSIDE IT.** The scout comes up with
+density paging and the `renderTargetManager` with the renderer, so there is no single moment both
+exist — `SimulationEngine` wires them where it already wires the page-visibility sink. A refused
+attach is not fatal: the view draws its "the pass did not run" blue.
+
+⚠️ **AND IT IS READ THROUGH `RWUintBuffers[]`, WHICH IS NOT A PREFERENCE.** The root signature
+declares SRV spaces 0..5 and every one is already a structured type of a different stride; a uint
+view over any of them is a stride mismatch, i.e. undefined. `u0, space3` is the one bindless space
+holding stride-4 uint buffers, which is why the PageID views read through it too.
+
+Measured end to end by reading the buffer back at teardown on `Big.scene`:
+
+```
+233x135 -> none 0  resident 31455  solid 0  SPIKE 0  heightmap 0  exhausted 0
+```
+
+31,455 is exactly the ray count the heartbeat reports, so every tile was written by CUDA and read
+back intact. **Zero SPIKEs is this fixture being right, not the view being broken**: a fully baked
+static view has no holes, which is the same reason the scout reports `0 unique pages last march`
+here. Seeing red needs a moving camera, which a headless run cannot provide.
 
 ### 4. Eviction follows visibility
 
@@ -168,8 +189,9 @@ The artefact is a **scheduling** symptom, not a data one. `allocFail` climbed 19
 refusing allocations while the bake backlog grows. Start there and at `HOLES`, which the code's own
 standard says should be zero always and which was non-zero in both runs.
 
-Then: the Spike debug view's interop path, and `refaults` on the heartbeat so a bake storm can be
-watched rather than inferred.
+Then: `refaults` on the editor heartbeat so a bake storm can be watched rather than inferred, and
+a human flying around `Big.scene` in `Spike Holes` — the one thing no headless run can produce is a
+camera turning towards cold geometry, which is the only way to see the view's SPIKE colour fire.
 
 ## §0.20 — REFUSALS BECOME nullptr, THE FEEDBACK BECOMES VISIBLE, AND `EditorApp` STOPS BEING A GOD OBJECT
 

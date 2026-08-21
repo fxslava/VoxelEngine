@@ -431,6 +431,18 @@ namespace compute::svo {
         // about to draw rather than the previous one.
         bool bringUpScout(const SvoScoutConfig& config = {});
 
+        /// Gives the scout a D3D12-shared buffer to record what each ray found,
+        /// for the Spike debug view. Optional; see SvoScout::attachTileBuffer().
+        bool attachScoutTileBuffer(renderer::renderTargetManager* rtManager) {
+            return m_scout.attachTileBuffer(rtManager);
+        }
+
+        /// The scout's per-ray buffer and the grid it last wrote. Null / zero
+        /// until something attaches one and the scout dispatches.
+        rhi::gpuBuffer* scoutTileBuffer() const { return m_scout.tileBuffer(); }
+        uint32_t scoutTilesX() const { return m_scout.tilesX(); }
+        uint32_t scoutTilesY() const { return m_scout.tilesY(); }
+
         void setScoutView(const ScoutView& view) { m_scoutView = view; }
 
         /// Cascade-1-and-deeper requests the scout found and this type does not

@@ -11,15 +11,43 @@ function(setup_runtime_environment TARGET_NAME)
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
     )
 
+    # ==========================================================================
     # Deploy HLSL shader sources
-    foreach(_shader ${HLSL_SHADER_SOURCES})
-        get_filename_component(_shader_name ${_shader} NAME)
-        add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_SOURCE_DIR}/${_shader}"
-                "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders/${_shader_name}"
+    #
+    # AN ALWAYS-RUN TARGET, for exactly the reason the PTX block below spells
+    # out -- and this had the bug that block was written to fix. HLSL is loaded
+    # and compiled at RUN time, so editing a .hlsl touches no C++ translation
+    # unit, the executable stays up to date, POST_BUILD never fires, and the
+    # runtime keeps reading the previous copy out of shaders/.
+    #
+    # Observed: a debug_view.hlsl palette edit did not reach the test binary, and
+    # the shader-parsing test correctly failed against a file sixteen minutes
+    # older than the source. That test is the only reason it was noticed rather
+    # than being measured as "the new debug view paints the wrong colours".
+    # ==========================================================================
+    if(HLSL_SHADER_SOURCES)
+        set(_hlsl_deploy_target "deploy_hlsl_${TARGET_NAME}")
+
+        set(_hlsl_sources "")
+        set(_hlsl_commands "")
+        foreach(_shader ${HLSL_SHADER_SOURCES})
+            get_filename_component(_shader_name "${_shader}" NAME)
+            list(APPEND _hlsl_sources "${CMAKE_SOURCE_DIR}/${_shader}")
+            list(APPEND _hlsl_commands
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_SOURCE_DIR}/${_shader}"
+                    "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders/${_shader_name}")
+        endforeach()
+
+        add_custom_target(${_hlsl_deploy_target} ALL
+            COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_FILE_DIR:${TARGET_NAME}>/shaders"
+            ${_hlsl_commands}
+            DEPENDS ${_hlsl_sources}
+            COMMENT "Deploying HLSL shaders next to ${TARGET_NAME}"
+            VERBATIM
         )
-    endforeach()
+    endif()
 
     # ==========================================================================
     # Deploy compiled CUDA PTX

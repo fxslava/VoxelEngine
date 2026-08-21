@@ -47,10 +47,35 @@ namespace renderer {
         return rgResourceHandle(id);
     }
 
+    // ⚠️ AN IMPORT MUST CLASSIFY WHAT IT IS HANDED, AND FOR A LONG TIME IT DID
+    // NOT. `VirtualResource::isBuffer` defaults to false and only createBuffer()
+    // ever set it, so EVERY imported buffer was filed as a texture. Three things
+    // read that flag and all three were wrong for imports: getBuffer() could not
+    // find them, and getSrvIndex()/getUavIndex() took the texture branch --
+    // static_cast<gpuTexture*> over a gpuBuffer, then getUav() on the result.
+    //
+    // That is a type confusion rather than a bad pointer, which is why it read
+    // as `Access violation reading 0xFFFFFFFFFFFFFFFF` and why no null check
+    // anywhere on the calling side could have caught it. It went unseen because
+    // IndirectVoxelPass, the only importer of buffers until now, reads them back
+    // through getResource() and casts them itself; DebugViewPass's Spike view is
+    // the first code to ask the graph for an imported buffer's UAV index.
+    //
+    // dynamic_cast and not a new parameter: gpuResource is polymorphic, every
+    // existing call site already passes the concrete type, and a parameter is
+    // one more thing four call sites can get wrong.
     rgResourceHandle renderGraph::BuilderImpl::importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) {
+        const bool isBuffer = dynamic_cast<gpuBuffer*>(resource) != nullptr;
+
         for (uint32_t i = 0; i < graph->resources.size(); ++i) {
             if (graph->resources[i].name == name) {
                 graph->resources[i].physicalResource = resource;
+
+                // Re-imported every frame, so the classification is refreshed
+                // with the pointer rather than left at whatever the first
+                // registration guessed. A null re-import keeps the old flag:
+                // it says nothing about the type, only that the backing is gone.
+                if (resource) graph->resources[i].isBuffer = isBuffer;
                 return rgResourceHandle(i);
             }
         }
@@ -59,6 +84,7 @@ namespace renderer {
         VirtualResource res;
         res.name = name;
         res.isImported = true;
+        res.isBuffer = isBuffer;
         res.physicalResource = resource;
         res.currentState = initialState;
         graph->resources.push_back(std::move(res));
@@ -342,14 +368,21 @@ namespace renderer {
         return static_cast<gpuTexture*>(graph->resources[handle.id].physicalResource)->getDsv().cpuHandle; 
     }
     
-    uint32_t renderGraph::ContextImpl::getSrvIndex(rgResourceHandle handle) { 
+    // A refused allocation reaches here as a resource with no backing --
+    // createPersistentTexture() above says so explicitly and hands the null on.
+    // Returning the invalid descriptor index lets the shader read its own "not
+    // available" path, which every consumer of these already has, instead of
+    // dereferencing null one line later.
+    uint32_t renderGraph::ContextImpl::getSrvIndex(rgResourceHandle handle) {
         auto& res = graph->resources[handle.id];
+        if (!res.physicalResource) return rhi::bindlessIndex::InvalidIndex;
         if (res.isBuffer) return static_cast<gpuBuffer*>(res.physicalResource)->getSrv().index;
         return static_cast<gpuTexture*>(res.physicalResource)->getSrv().index;
     }
-    
-    uint32_t renderGraph::ContextImpl::getUavIndex(rgResourceHandle handle) { 
+
+    uint32_t renderGraph::ContextImpl::getUavIndex(rgResourceHandle handle) {
         auto& res = graph->resources[handle.id];
+        if (!res.physicalResource) return rhi::bindlessIndex::InvalidIndex;
         if (res.isBuffer) return static_cast<gpuBuffer*>(res.physicalResource)->getUav().index;
         return static_cast<gpuTexture*>(res.physicalResource)->getUav().index;
     }

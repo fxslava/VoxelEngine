@@ -593,6 +593,22 @@ namespace compute {
             return false;
         }
 
+        // ── THE SPIKE VIEW'S WIRE ────────────────────────────────────────────
+        //
+        // Attached HERE and not at bringUpScout(), because the two ends come up
+        // in different phases: the scout with density paging, the
+        // renderTargetManager with the renderer. A refused attach is not fatal
+        // -- attachTileBuffer() logs it and the view draws as unavailable.
+        if (m_streamer && m_streamer->attachScoutTileBuffer(rtManager)) {
+            svo::VoxelStreamer* streamer = m_streamer.get();
+            m_voxelRenderer->setScoutTileSource(
+                streamer->scoutTileBuffer(),
+                [streamer](uint32_t& x, uint32_t& y) {
+                    x = streamer->scoutTilesX();
+                    y = streamer->scoutTilesY();
+                });
+        }
+
         // ⚠️ LABELLING ONLY, and the debug view is its only reader. The draw
         // lists must not depend on the layer registry -- see
         // VoxelMeshCache::CoarseDrawGrid::layers -- so this decides which chunks
@@ -868,6 +884,24 @@ namespace compute {
         // not a property worth depending on.
         if (m_voxelRenderer) m_voxelRenderer->setVoxelLayers(nullptr);
         m_voxelLayers.reset();
+
+        // ...AND THE SPIKE VIEW'S WIRE GOES WITH IT, FOR A STRONGER REASON THAN
+        // THE LINE ABOVE.
+        //
+        // The renderer borrows the scout's tile buffer as a raw pointer AND a
+        // closure over the streamer. This teardown frees the streamer four
+        // statements below, but ~SimulationEngine() is `= default`, so on any
+        // path that never reaches shutdown() the members go in reverse
+        // declaration order -- m_streamer (declared after m_voxelRenderer) goes
+        // FIRST, and SvoScout::destroy() releases the persistent buffer while
+        // the renderer is still holding its address.
+        //
+        // ⚠️ A NULL CHECK ON THE READ SIDE CANNOT CATCH THAT. The pointer is not
+        // null after the release, it is dangling, and `if (!buffer)` reads a
+        // freed allocation as a live one. Clearing the borrow at the source is
+        // the only guard that works, which is why it is here and not in
+        // DebugViewPass.
+        if (m_voxelRenderer) m_voxelRenderer->setScoutTileSource(nullptr, nullptr);
 
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
 

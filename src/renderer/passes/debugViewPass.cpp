@@ -35,6 +35,9 @@ namespace renderer {
 
             /// Only valid when wantsPageIds below is true.
             rgResourceHandle pageIds;
+
+            /// Only valid when wantsSpike below is true.
+            rgResourceHandle spikeTiles;
         };
 
         // ⚠️ RESOLVED ONCE, HERE, AND NOT IN EITHER LAMBDA. The setup lambda
@@ -50,6 +53,22 @@ namespace renderer {
 
         const uint32_t tilesX = (ctx.renderWidth  + 7) / 8;
         const uint32_t tilesY = (ctx.renderHeight + 7) / 8;
+
+        // The SCOUT's grid, which is its own and not the viewport's. Resolved
+        // here beside wantsPageIds for the same reason: both lambdas branch on
+        // it and neither may be the one that decides.
+        uint32_t spikeX = 0, spikeY = 0;
+        rhi::gpuBuffer* spikeBuf = nullptr;
+
+        if (isScoutFeedbackMode(ctx.viewMode) && voxelManager
+            && voxelManager->isDataReady()) {
+            spikeBuf = voxelManager->scoutTileBuffer();
+            voxelManager->scoutTileGrid(spikeX, spikeY);
+        }
+
+        // A buffer with no grid is a scout that has not dispatched into it yet,
+        // which the shader must read as unavailable rather than as tile zero.
+        const bool wantsSpike = spikeBuf != nullptr && spikeX > 0 && spikeY > 0;
 
         graph.addPass<DebugGraphData>("DebugView_Pass",
             [&](rgBuilder& builder, DebugGraphData& data) {
@@ -91,9 +110,24 @@ namespace renderer {
                     builder.writeCompute(data.pageIds);
                 }
 
+                if (wantsSpike) {
+                    // IMPORTED, not fetched: this buffer belongs to the scout
+                    // and is written by CUDA through a shared handle, so no pass
+                    // in this graph declares it. Same shape as
+                    // IndirectVoxelPass importing the mesh command buffers.
+                    data.spikeTiles = builder.importResource("SvoScoutSpikeTiles",
+                                                             spikeBuf, spikeBuf->getState());
+
+                    // writeCompute for the same reason the PageID buffer uses
+                    // it: the shader reads it through RWUintBuffers[], so what
+                    // is wanted is the UAV barrier and not a transition to a
+                    // shader-resource state nothing will read it in.
+                    builder.writeCompute(data.spikeTiles);
+                }
+
                 builder.writeRenderTarget(data.sceneColor);
             },
-            [this, ctx, wantsPageIds, tilesX, tilesY](const DebugGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, wantsPageIds, tilesX, tilesY, wantsSpike, spikeX, spikeY](const DebugGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -127,6 +161,13 @@ namespace renderer {
                 if (wantsPageIds) {
                     debugData.pageIdBufferIdx = rgCtx.getUavIndex(data.pageIds);
                     debugData.pageIdTiles     = tilesX | (tilesY << 16);
+                }
+
+                // Zero tiles is the shader's "the scout did not run", exactly as
+                // above -- so leaving these at zero IS the signal.
+                if (wantsSpike) {
+                    debugData.spikeBufferIdx = rgCtx.getUavIndex(data.spikeTiles);
+                    debugData.spikeTiles     = spikeX | (spikeY << 16);
                 }
 
                 // b3, the slot LightingData would occupy. Safe precisely because

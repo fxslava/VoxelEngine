@@ -398,7 +398,7 @@ add_test(NAME EditorRockWorld COMMAND CudaAlgoTests
          --gtest_filter=EditorRockWorld*:EmptyVoxelWorld*:PagedEdit*:RegeneratedEdit*:VoxelizedLayerTest*:VoxelStreamerTest*:TerrainCanvas*)
 # Needs a D3D12 device (WARP is enough) but no window: descriptor lifetime across
 # internal viewport resizes, driven through the real render graph.
-add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize*:DescriptorPool*:PersistentBuffer*)
+add_test(NAME ViewportResize COMMAND CudaAlgoTests --gtest_filter=ViewportResize*:DescriptorPool*:PersistentBuffer*:ImportedResource*)
 # Device-free: the undo history against a real EditorScene. No GPU and no ImGui
 # -- see the header of test_editor_undo.cpp for where that boundary falls.
 add_test(NAME EditorUndo COMMAND CudaAlgoTests --gtest_filter=EditorUndo*)

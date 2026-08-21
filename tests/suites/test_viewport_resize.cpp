@@ -559,4 +559,80 @@ namespace {
 
         for (const auto& handle : handles) rtvHeap.free(handle);
     }
+
+    // ==========================================================================
+    // AN IMPORTED BUFFER IS A BUFFER, AND FOR A LONG TIME THE GRAPH SAID
+    // OTHERWISE
+    //
+    // `VirtualResource::isBuffer` defaults to false and only createBuffer() ever
+    // set it, so every resource arriving through importResource() was filed as a
+    // texture. getSrvIndex()/getUavIndex() branch on that flag, so an imported
+    // buffer took the texture branch: static_cast<gpuTexture*> applied to a
+    // gpuBuffer, then getUav() on the result.
+    //
+    // ⚠️ THE FAILURE IS A TYPE CONFUSION AND NOT A BAD POINTER, WHICH IS WHY NO
+    // NULL CHECK CAN STAND IN FOR THIS TEST. The pointer is valid, non-null and
+    // the wrong type; the read comes back as `Access violation reading
+    // 0xFFFFFFFFFFFFFFFF` from inside getUavIndex. Reproduced end to end as
+    // exit code 0xC0000005 from `EditorApp --view-mode spikeholes`, and exit 0
+    // with the classification restored.
+    //
+    // It stayed hidden because IndirectVoxelPass, the only importer of buffers
+    // before the Spike view, reads its imports back through getResource() and
+    // casts them itself -- so nothing had ever asked the graph for an imported
+    // buffer's descriptor index.
+    // ==========================================================================
+
+    using ImportedResourceTest = test_gpu::HeadlessGraphicsTest;
+
+    TEST_F(ImportedResourceTest, AnImportedBufferKeepsItsUavIndex) {
+        const renderer::bufferDesc desc = renderer::bufferDesc::structured(1024, 4, true, false);
+
+        rhi::gpuBuffer* buffer = targets.getPersistentBuffer(desc, "ImportedTestBuffer");
+        ASSERT_NE(buffer, nullptr);
+        ASSERT_TRUE(buffer->getUav().isValid()) << "the fixture buffer has no UAV to look up";
+
+        renderGraph graph;
+        graph.initialize(&targets);
+
+        struct ImportData { renderer::rgResourceHandle imported; };
+
+        // Sentinel rather than 0: 0 is a legitimate descriptor index, so a pass
+        // body that never ran would otherwise pass this test.
+        uint32_t seenIndex = rhi::bindlessIndex::InvalidIndex;
+        bool     foundByName = false;
+
+        graph.addPass<ImportData>("ImportedBuffer_Pass",
+            [&](rgBuilder& builder, ImportData& data) {
+                data.imported = builder.importResource("ImportedTestBuffer", buffer, buffer->getState());
+                builder.writeCompute(data.imported);
+
+                // The other consumer of the same flag. getBuffer() filters on
+                // isBuffer, so a misfiled import is invisible to every pass that
+                // looks its dependency up by name instead of importing it again.
+                try {
+                    builder.getBuffer("ImportedTestBuffer");
+                    foundByName = true;
+                } catch (const std::runtime_error&) {
+                    foundByName = false;
+                }
+            },
+            [&](const ImportData& data, rgExecutionContext& rgCtx, d3d12CommandList&) {
+                seenIndex = rgCtx.getUavIndex(data.imported);
+            });
+
+        ASSERT_TRUE(graph.compile());
+
+        commandList.reset(0);
+        graph.execute(&commandList);
+        commandList.close();
+        queue.executeCommandList(&commandList);
+        queue.flush();
+        graph.clear();
+
+        EXPECT_EQ(seenIndex, buffer->getUav().index)
+            << "getUavIndex() did not take the buffer branch for an imported buffer";
+        EXPECT_TRUE(foundByName)
+            << "getBuffer() could not find an imported buffer by name";
+    }
 }

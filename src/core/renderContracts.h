@@ -65,6 +65,18 @@ namespace renderer {
         /// asking for the wrong ones consistently".
         PageLod,
 
+        /// What the SVO SCOUT found, one flat colour per outcome per ray tile.
+        ///
+        /// The other two views read the RASTER feedback buffer, which can only
+        /// report chunks that are already being drawn -- so neither can show a
+        /// hole, by construction. This reads the scout's own per-ray record:
+        /// where the march met geometry it could not read, and asked for it.
+        ///
+        /// The ray grid is the scout's, not the viewport's, so the picture is a
+        /// fixed 240x135-ish lattice regardless of window size. That is the pass
+        /// being shown honestly rather than a resolution artefact.
+        SpikeHoles,
+
         Count
     };
 
@@ -80,7 +92,8 @@ namespace renderer {
         "Metallic",
         "Depth",
         "Page IDs",
-        "Page LODs"
+        "Page LODs",
+        "Spike Holes"
     };
     static_assert(std::size(kViewportRenderModeNames) == static_cast<size_t>(ViewportRenderMode::Count),
                   "kViewportRenderModeNames is out of step with ViewportRenderMode");
@@ -106,6 +119,39 @@ namespace renderer {
     inline constexpr bool isPageFeedbackMode(ViewportRenderMode mode) {
         return mode == ViewportRenderMode::PageId || mode == ViewportRenderMode::PageLod;
     }
+
+    /// True for the mode that reads the SCOUT's per-ray buffer. A separate
+    /// question from isPageFeedbackMode(): different producer, different buffer,
+    /// different tile grid, and the two can be unavailable independently.
+    inline constexpr bool isScoutFeedbackMode(ViewportRenderMode mode) {
+        return mode == ViewportRenderMode::SpikeHoles;
+    }
+
+    // ══════════════════ THE SPIKE VIEW'S PALETTE ══════════════════
+    //
+    // Mirrored by kSpikeColour in debug_view.hlsl, which cannot include this
+    // header. SpikeVisualiserTest parses the deployed shader and fails if the
+    // two drift -- the same guard PageId's palette carries, for the same reason:
+    // a legend that disagrees with the picture lets somebody read a confident
+    // wrong conclusion off the screen.
+    //
+    // Indexed by the outcome in the top four bits of a scout tile record; see
+    // SCOUT_TILE_* in src/kernels/svo_scout.cu.
+    inline constexpr uint32_t kSpikeOutcomeCount = 6;
+
+    struct SpikeOutcomeInfo {
+        const char* name;
+        float r, g, b;
+    };
+
+    inline constexpr SpikeOutcomeInfo kSpikeOutcome[kSpikeOutcomeCount] = {
+        { "No ray",      0.05f, 0.06f, 0.10f },  // outside the dispatch, or the sky
+        { "Resident",    0.16f, 0.42f, 0.20f },  // stopped on readable geometry
+        { "Solid",       0.30f, 0.30f, 0.34f },  // a uniformly solid page
+        { "SPIKE",       1.00f, 0.15f, 0.10f },  // pending geometry, and it was requested
+        { "Heightmap",   0.20f, 0.35f, 0.62f },  // a FALLBACK column, nothing 3D to ask for
+        { "Out of steps",0.75f, 0.55f, 0.10f },  // the march gave up undecided
+    };
 
     // ══════════════════ THE VOXEL CACHE DEBUG VIEW ══════════════════
     //
@@ -382,6 +428,20 @@ namespace renderer {
         // grid rather than two that could disagree about a rounding.
         uint32_t pageIdBufferIdx;
         uint32_t pageIdTiles;
+
+        // ── The Spike view; zero and unread for every other mode ─────────────
+        //
+        // A UAV index, exactly as pageIdBufferIdx is. Not a preference: the
+        // shader reads it through RWUintBuffers[] because that is the one
+        // bindless space holding stride-4 uint buffers, and every SRV space is
+        // already taken by a structured type of a different stride -- which a
+        // uint view of would be a stride mismatch, i.e. undefined.
+        //
+        // spikeTiles packs x low / y high exactly as pageIdTiles does. Zero
+        // means the scout never dispatched with a buffer attached, which the
+        // shader draws as unavailable rather than indexing nothing.
+        uint32_t spikeBufferIdx;
+        uint32_t spikeTiles;
     };
 
     // The b3 block is memcpy'd whole, so these offsets are HLSL's packing rules
@@ -392,6 +452,11 @@ namespace renderer {
                   "DebugViewData::farZ has drifted from cbuffer DebugViewData in debug_view.hlsl");
     static_assert(offsetof(DebugViewData, pageIdBufferIdx) == 36,
                   "DebugViewData::pageIdBufferIdx has drifted from cbuffer DebugViewData in debug_view.hlsl");
+    static_assert(offsetof(DebugViewData, spikeBufferIdx) == 44,
+                  "DebugViewData::spikeBufferIdx must occupy the slot debug_view.hlsl calls "
+                  "spikeBufferIdx -- it was the old debugPad and closes the fourth 16-byte row");
+    static_assert(offsetof(DebugViewData, spikeTiles) == 48,
+                  "DebugViewData::spikeTiles opens the fifth 16-byte row in debug_view.hlsl");
 
     // ==========================================
     // EDITOR GRID

@@ -275,6 +275,42 @@ strangers instead of leaning on which victim the ranking picks.
 **Still not migrated:** `CoarsePager`'s ten arenas and every `VoxelLayerCache`, both of which
 keep the built-in LRU. The layer caches keep it permanently.
 
+### 1d. The Great Cleanup — ⚠️ BOTH HALVES BLOCKED, and for the same reason
+
+Ordered, investigated, **not executed**. Each would delete a system that is still doing its
+job, before the thing meant to replace it exists. Sizes below are what comes out *when* they
+are unblocked.
+
+**Cleanup 1 — the render cache's encode path** (~91 lines of `densityArena.h`, ~51 of its
+`.cpp`, ~129 of `densityPager.cpp`; plus 52 references to `edited`/`voxelized`).
+
+> ⚠️ **THE ENCODE PATH IS THE ONLY THING THAT SAVES A BRUSH STROKE.**
+> `markWritten(UserEdit)` → dirty → `collectEncodeCandidates()` → `beginEncodeAsync()` →
+> `BitstreamClass::Durable`, which `densityPager.cpp:994` calls "irreproducible AND the
+> save". The read-only law says mutations write directly to the durable store from isolated
+> systems — but **`autonomousBrushManager.h` has no `.cpp` and is compiled by nothing**, so
+> that isolated system does not exist yet. Deleting the encode path today does not make the
+> cache read-only; it makes sculpting non-persistent.
+
+Unblocked by: the ABM's write path landing. Then this deletion is mechanical and large.
+
+**Cleanup 2 — the legacy immediate-mode geometry** (~135 lines of `voxelRenderManager.cpp`,
+~61 of its header, ~19 of `engineConfig.h`).
+
+> ⚠️ **`smoothPool` IS A LIVE DRAW PATH, NOT A LEFTOVER.**
+> `voxelRenderManager.cpp:1931` is `m_smoothMeshes[lod] = m_meshBuilder->generateMesh(...)`,
+> per frame, feeding `hasSmoothMesh()` and the vertex/index addresses the draw calls use for
+> the legacy cascades. And **`PingPongMeshCache` is still dark** — its only reference outside
+> its own translation unit is the ABM header that nothing compiles. `MeshBlockAllocator` and
+> `VoxelMeshCache` remain the geometry path.
+
+Unblocked by: wiring `PingPongMeshCache` into `VoxelRenderManager` and cutting the draw path
+over to it. That is its own step and has not started.
+
+**The shape of the mistake both share** is worth naming, because the sequencing will come up
+again: a law was enacted, and the cleanup it implies was ordered before the *replacement* the
+law assumes. The law is right. The order is: build the replacement, cut over, then delete.
+
 ### 2. Spatial hash page table
 
 The dense global page table is dead — it cannot exist for an infinite world, and even for a

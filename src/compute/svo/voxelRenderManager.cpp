@@ -449,25 +449,16 @@ namespace compute::render {
         configureSmoothBudget();
     }
 
-    void VoxelRenderManager::cachePoolSizesFor(uint32_t megabytes, uint32_t& vertices,
-                                               uint32_t& shellInstances) const {
+    void VoxelRenderManager::cachePoolSizesFor(uint32_t megabytes, uint32_t& vertices) const {
         constexpr uint64_t kMiB = 1024ull * 1024ull;
         const uint64_t bytes = (uint64_t)megabytes * kMiB;
 
-        vertices       = 0;
-        shellInstances = 0;
-
-        if (m_renderMode == core::VoxelRenderMode::Cubes) {
-            shellInstances = static_cast<uint32_t>(std::min<uint64_t>(bytes / VoxelMeshCache::kShellStride, UINT32_MAX));
-        } else {
-            vertices = static_cast<uint32_t>(std::min<uint64_t>(bytes / VoxelMeshCache::kVertexStride, UINT32_MAX));
-        }
+        vertices = static_cast<uint32_t>(std::min<uint64_t>(bytes / VoxelMeshCache::kVertexStride,
+                                                            UINT32_MAX));
     }
 
-    void VoxelRenderManager::cachePoolSizes(uint32_t& vertices, uint32_t& shellInstances) const {
-        cachePoolSizesFor(m_renderMode == core::VoxelRenderMode::Cubes ? m_cacheBudget.cubesPoolMB
-                                                                       : m_cacheBudget.meshPoolMB,
-                          vertices, shellInstances);
+    void VoxelRenderManager::cachePoolSizes(uint32_t& vertices) const {
+        cachePoolSizesFor(m_cacheBudget.meshPoolMB, vertices);
     }
 
     bool VoxelRenderManager::bringUpGeometryCache() {
@@ -485,28 +476,26 @@ namespace compute::render {
         // from four different points and does not unwind what it had already
         // taken; retrying on top of that would leak a CUexternalMemory per rung
         // and import over a pool the previous attempt still holds.
-        const bool cubesLive = (m_renderMode == core::VoxelRenderMode::Cubes);
-        const uint32_t wantedMB = cubesLive ? m_cacheBudget.cubesPoolMB : m_cacheBudget.meshPoolMB;
-        const uint32_t defaultMB = cubesLive ? core::VoxelMemoryBudget{}.cubesPoolMB
-                                             : core::VoxelMemoryBudget{}.meshPoolMB;
+        const uint32_t wantedMB  = m_cacheBudget.meshPoolMB;
+        const uint32_t defaultMB = core::VoxelMemoryBudget{}.meshPoolMB;
 
         uint32_t ladder[3] = {};
         uint32_t rungs = 0;
         poolFallbackLadder(wantedMB, defaultMB, ladder, rungs);
 
-        uint32_t poolVertices = 0, poolShells = 0;
+        uint32_t poolVertices = 0;
         uint32_t grantedMB = 0;
 
         bool cacheUp = false;
         for (uint32_t r = 0; r < rungs && !cacheUp; ++r) {
-            cachePoolSizesFor(ladder[r], poolVertices, poolShells);
+            cachePoolSizesFor(ladder[r], poolVertices);
 
             if (r > 0) {
                 LOG_WARN("[VoxelRenderManager] The {} MiB geometry cache was refused; trying {} MiB.",
                          ladder[r - 1], ladder[r]);
             }
 
-            cacheUp = m_meshCache.initialize(m_cuda, m_rtManager, poolVertices, poolShells);
+            cacheUp = m_meshCache.initialize(m_cuda, m_rtManager, poolVertices);
             if (cacheUp) grantedMB = ladder[r];
             else         m_meshCache.destroy();
         }
@@ -619,10 +608,8 @@ namespace compute::render {
         // grantedMB, NOT the budget field: after a fallback rung the two differ,
         // and a bring-up line reporting the figure that was REFUSED is what made
         // an out-of-memory pool look like a working one.
-        LOG_INFO("[VoxelRenderManager] Geometry cache ON, mode {}: {} vertices / {} instances "
-                 "at {} MiB{}. One pool, never both.",
-                 core::kVoxelRenderModeNames[static_cast<uint32_t>(m_renderMode)],
-                 poolVertices, poolShells, grantedMB,
+        LOG_INFO("[VoxelRenderManager] Geometry cache ON: {} vertices at {} MiB{}.",
+                 poolVertices, grantedMB,
                  (grantedMB == wantedMB) ? "" : " (the requested budget was refused)");
         return true;
     }

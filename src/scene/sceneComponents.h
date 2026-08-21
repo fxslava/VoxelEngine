@@ -1250,12 +1250,17 @@ namespace core {
     // The numbering is written into the .scene file. Do not renumber it; append.
     // ------------------------------------------------------------------------
     enum class VoxelRenderMode : uint32_t {
-        /// Discrete shell voxels, one instanced cube per surface voxel, drawn
-        /// indirectly per LOD cascade. What the raw density field actually
-        /// contains, with no interpolation -- so it is also the mode to read
-        /// when the question is "what is in the pool" rather than "how does it
-        /// look".
-        Cubes = 0,
+        /**
+         * @brief RETIRED. Was: discrete shell voxels, one instanced cube per
+         *        surface voxel.
+         *
+         * ⚠️ THE NUMBER IS BURNED RATHER THAN REUSED, and for the same reason
+         * CSG_OP_PUSH_DENSITY's is: a .scene file on disk may still carry a 0,
+         * and a recycled index is the kind of drift that produces a plausible
+         * picture instead of a refusal. toVoxelRenderMode() maps it to
+         * SmoothMesh, which is the only mode there is.
+         */
+        RetiredCubes = 0,
 
         /// Marching Cubes surface, LOD-banded and VRAM-budgeted.
         SmoothMesh = 1,
@@ -1263,7 +1268,7 @@ namespace core {
         Count
     };
 
-    inline constexpr const char* kVoxelRenderModeNames[] = { "Cubes", "Smooth Mesh" };
+    inline constexpr const char* kVoxelRenderModeNames[] = { "(retired)", "Smooth Mesh" };
     static_assert(std::size(kVoxelRenderModeNames) == static_cast<size_t>(VoxelRenderMode::Count),
                   "kVoxelRenderModeNames is out of step with VoxelRenderMode");
 
@@ -1271,9 +1276,10 @@ namespace core {
     /// toTextureChannel() does and for the same reason: a .scene file is
     /// user-editable text and a 7 has to land somewhere defined.
     inline constexpr VoxelRenderMode toVoxelRenderMode(uint32_t index) {
-        return (index < static_cast<uint32_t>(VoxelRenderMode::Count))
-             ? static_cast<VoxelRenderMode>(index)
-             : VoxelRenderMode::SmoothMesh;
+        // Everything lands on SmoothMesh now, including the burned 0 an older
+        // scene may carry. There is no second mode to clamp into.
+        (void)index;
+        return VoxelRenderMode::SmoothMesh;
     }
 
     // ------------------------------------------------------------------------

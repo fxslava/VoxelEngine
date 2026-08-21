@@ -818,29 +818,10 @@ namespace editor {
         // rather than through the Apply button.
         ImGui::SeparatorText("Representation");
 
-        int renderMode = static_cast<int>(live.renderMode);
-        if (ImGui::Combo("Render mode", &renderMode,
-                         core::kVoxelRenderModeNames,
-                         static_cast<int>(core::VoxelRenderMode::Count))) {
-            if (context->cmdApplyVoxelSettings) {
-                // Applied against `live` rather than against worldDraft: this
-                // control is not part of the draft, so a pending grid edit must
-                // not be committed as a side effect of changing the view.
-                core::GlobalVoxelSettings updated = live;
-                updated.renderMode = core::toVoxelRenderMode(static_cast<uint32_t>(renderMode));
-                context->cmdApplyVoxelSettings(updated);
-
-                // The draft tracks the change so the panel does not immediately
-                // report the mode as an unapplied difference.
-                worldDraft.renderMode = updated.renderMode;
-            }
-        }
-
-        ImGui::TextDisabled(live.renderMode == core::VoxelRenderMode::SmoothMesh
-            ? "Marching Cubes surface, LOD-banded and VRAM-budgeted.\n"
-              "Shell-cube extraction is skipped entirely."
-            : "Discrete shell voxels, drawn indirectly per LOD.\n"
-              "Marching Cubes extraction and meshing are skipped entirely.");
+        // The mode selector is gone: Cubes is retired and Marching Cubes is the
+        // only representation there is. The line stays so the panel still says
+        // what the world is being drawn as.
+        ImGui::TextDisabled("Marching Cubes surface, LOD-banded and VRAM-budgeted.");
 
         ImGui::Spacing();
         ImGui::SeparatorText("Grid");

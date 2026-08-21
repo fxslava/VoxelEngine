@@ -560,14 +560,13 @@ namespace compute::render {
         /// Pool sizes for the CURRENT render mode, in elements. Exactly one of
         /// the two is non-zero -- that is the whole of the exclusivity rule, in
         /// the one place it is decided.
-        void cachePoolSizes(uint32_t& vertices, uint32_t& shellInstances) const;
+        void cachePoolSizes(uint32_t& vertices) const;
 
         /// The same rule priced at an arbitrary budget rather than at the live
         /// one, so the fallback ladder can ask for a rung without having to
         /// restate which representation is cached -- which is the one thing this
         /// pair of functions exists to keep in a single place.
-        void cachePoolSizesFor(uint32_t megabytes, uint32_t& vertices,
-                               uint32_t& shellInstances) const;
+        void cachePoolSizesFor(uint32_t megabytes, uint32_t& vertices) const;
 
         /// Allocates the pools, starts the bake and builds the command buffers.
         /// Leaves m_cacheEnabled false and logs on any failure; the caller is

@@ -524,6 +524,17 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     const uint32_t sectorIndex = space->sectorOf(macroIdx);
     if (sectorIndex == kInvalidSector) return false;
 
+    // Scoped immunity for the whole fault-in. SECOND LINE OF DEFENCE, and stated
+    // honestly: what actually stops a sibling from evicting this operation's own
+    // pages is that a grant STAMPS THE PAGE VISIBLE for the frame, and siblings
+    // search invisible pages only. Removing this scope fails no test today.
+    //
+    // It stays because that invariant is one edit away from not holding, and the
+    // failure it would let back in is silent -- a fault-in scattering over
+    // density it decoded moments earlier, measured at 2,469 mismatched voxels
+    // before ReplaceInvisible and the grant stamp between them closed it.
+    AllocationTransaction faultScope(m_residencyPolicy.budget());
+
     const uint64_t occupancy = m_sectorStore->occupancyOf(0, sectorIndex);
     if (occupancy == 0) return false;
 
@@ -564,21 +575,25 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
         // equally be mid-encode. Either way the arena's copy is the newer one.
         if (m_arena.isResident(sibMacro)) continue;
 
-        // ⚠️ OPPORTUNISTIC, AND THIS IS THE WHOLE OF THE SIBLING RULE. Nobody
-        // asked for this chunk; the I/O simply brought it back alongside one
-        // that was. So it takes a free slot or it is dropped -- it never evicts.
+        // ⚠️ THE SIBLING RULE: a free slot, or a slot nobody is looking through.
         //
-        // Forcing room for it costs twice. It would displace a chunk something
-        // actually wanted, and worse, the victim could be a sibling THIS SAME
-        // FAULT-IN has already decoded into: the operation would then scatter
-        // over its own density. That was measured at 2,469 mismatched voxels
-        // before the mode existed.
+        // Nobody asked for this chunk -- the I/O brought it back alongside one
+        // that was. But a packet is a 4x4x4 SPATIAL CUBE, so these 63 neighbours
+        // are exactly the player's movement horizon, and a cache that is
+        // 2048/2048 in steady state would otherwise drop every one of them and
+        // re-fault them individually. Displacing cold pages for them is the
+        // whole prefetch win.
+        //
+        // What it must never do is displace a page ON SCREEN: that would let a
+        // chunk nobody asked for cost one somebody did. The chunk this fault-in
+        // was FOR is safe by the same rule -- it was granted this frame, and a
+        // grant stamps the page visible.
         uint32_t sibSlot = 0, evicted = UINT32_MAX;
         bool evictedDiscarded = false;
         const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, evicted,
                                                   &evictedDiscarded,
                                                   /*ignoreWorkingSetLock*/ false,
-                                                  AcquireMode::Opportunistic);
+                                                  AcquireMode::ReplaceInvisible);
         if (got == AcquireStatus::Full) { refused = true; continue; }
         if (got == AcquireStatus::AlreadyResident) continue;   // raced; see above
 

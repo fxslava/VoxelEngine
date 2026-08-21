@@ -78,17 +78,17 @@ uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx, bool ignoreWorkingS
     (void)ignoreWorkingSetLock;
 
     const PageKey key = keyOf(macroIdx);
-    const RequestMode request = (mode == AcquireMode::Opportunistic)
-                                    ? RequestMode::Opportunistic
-                                    : RequestMode::Normal;
+    RequestMode request = RequestMode::Normal;
+    if (mode == AcquireMode::Opportunistic)         request = RequestMode::Opportunistic;
+    else if (mode == AcquireMode::ReplaceInvisible) request = RequestMode::ReplaceInvisible;
 
     uint32_t    page = memory::kInvalidPage;
     EvictedPage victim;
     const PageGrant grant = m_budget.requestPage(key, page, &victim, request);
 
     if (grant == PageGrant::Denied) {
-        if (request == RequestMode::Opportunistic) ++m_stats.opportunisticDrops;
-        else                                       ++m_stats.refusals;
+        if (request == RequestMode::Normal) ++m_stats.refusals;
+        else                                ++m_stats.opportunisticDrops;
         return kInvalidSlot;
     }
 

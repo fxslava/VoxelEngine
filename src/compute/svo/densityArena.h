@@ -461,7 +461,24 @@ namespace compute::svo {
      */
     enum class AcquireMode : uint8_t {
         Required = 0,
+
+        /// A free slot or nothing.
         Opportunistic,
+
+        /**
+         * @brief A free slot, or one holding a chunk that is not on screen.
+         *
+         * What a batch fault-in uses for the siblings it got for free. A packet
+         * is a 4x4x4 spatial cube, so those siblings are the movement horizon and
+         * are worth a cold slot -- and never worth a slot the player is looking
+         * through.
+         *
+         * ⚠️ The built-in LRU treats this as Required. Its working-set lock
+         * already refuses slots reported visible inside the last few ticks, which
+         * is the nearest thing it has to the same rule; an injected policy that
+         * tracks visibility per frame can be stricter.
+         */
+        ReplaceInvisible,
     };
 
     /**

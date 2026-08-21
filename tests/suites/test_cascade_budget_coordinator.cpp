@@ -692,6 +692,90 @@ TEST_F(CascadeBudgetTest, AnOpportunisticRequestLandsWhileThereIsRoomToSpare) {
     EXPECT_TRUE(opp.validate());
 }
 
+TEST_F(CascadeBudgetTest, ReplaceInvisibleTakesColdPagesAndNeverOneOnScreen) {
+    // The prefetch win, and the guarantee it must not cost. A packet is a 4x4x4
+    // spatial cube, so its 63 free siblings are the movement horizon -- worth a
+    // cold page, never worth a page the player is looking through.
+    bringUp(/*pages*/ 4, /*maxLod*/ 1);
+
+    for (int32_t i = 0; i < 4; ++i) ASSERT_NE(request(makePageKey(i, 0, 0, 0)), kInvalidPage);
+    ASSERT_EQ(pool.freePages(), 0u);
+
+    // A frame in which only two of the four are on screen.
+    co.beginFrame();
+    ASSERT_TRUE(co.noteVisible(makePageKey(0, 0, 0, 0)));
+    ASSERT_TRUE(co.noteVisible(makePageKey(1, 0, 0, 0)));
+
+    // Two siblings arrive. Both must land, on the two COLD pages.
+    for (int32_t i = 0; i < 2; ++i) {
+        uint32_t page = kInvalidPage;
+        const PageGrant grant = co.requestPage(makePageKey(50 + i, 0, 0, 0), page, nullptr,
+                                               compute::svo::RequestMode::ReplaceInvisible);
+        EXPECT_EQ(grant, PageGrant::GrantedByEviction) << "sibling " << i << " was dropped";
+        EXPECT_NE(page, kInvalidPage);
+    }
+
+    EXPECT_TRUE(co.isResident(makePageKey(0, 0, 0, 0))) << "a visible page was displaced";
+    EXPECT_TRUE(co.isResident(makePageKey(1, 0, 0, 0))) << "a visible page was displaced";
+    EXPECT_FALSE(co.isResident(makePageKey(2, 0, 0, 0)));
+    EXPECT_FALSE(co.isResident(makePageKey(3, 0, 0, 0)));
+    EXPECT_EQ(co.stats().ruthless[0], 0u) << "the ruthless pass ran for an unrequested chunk";
+
+    // Nothing invisible is left, so a third sibling is REFUSED rather than
+    // taking one of the two on screen.
+    uint32_t page = kInvalidPage;
+    EXPECT_EQ(co.requestPage(makePageKey(60, 0, 0, 0), page, nullptr,
+                             compute::svo::RequestMode::ReplaceInvisible),
+              PageGrant::Denied);
+    EXPECT_TRUE(co.isResident(makePageKey(0, 0, 0, 0)));
+    EXPECT_TRUE(co.isResident(makePageKey(1, 0, 0, 0)));
+
+    // ...where a NORMAL request, which cannot be refused, still gets one.
+    EXPECT_EQ(co.requestPage(makePageKey(61, 0, 0, 0), page), PageGrant::GrantedByEviction);
+    EXPECT_EQ(co.stats().ruthless[0], 1u);
+    EXPECT_TRUE(co.validate());
+}
+
+TEST_F(CascadeBudgetTest, ABatchDoesNotDisplaceTheSiblingsItJustTook) {
+    // ⚠️ THE REGRESSION ReplaceInvisible REINTRODUCES WITHOUT A TRANSACTION. A
+    // sibling decoded a moment ago is INVISIBLE -- nothing has drawn it yet -- so
+    // it is a lawful victim for the next sibling in the same batch, and the
+    // operation scatters over its own density. Opportunistic could not do this
+    // because it never evicted at all.
+    bringUp(/*pages*/ 4, /*maxLod*/ 1);
+
+    // A full cache of cold pages: every one is a lawful ReplaceInvisible victim.
+    for (int32_t i = 0; i < 4; ++i) ASSERT_NE(request(makePageKey(i, 0, 0, 0)), kInvalidPage);
+    co.beginFrame();
+    ASSERT_EQ(pool.freePages(), 0u);
+
+    std::vector<PageKey> batch;
+    {
+        compute::svo::AllocationTransaction faultScope(co);
+        for (int32_t i = 0; i < 4; ++i) {
+            const PageKey k = makePageKey(50 + i, 0, 0, 0);
+            uint32_t page = kInvalidPage;
+            ASSERT_EQ(co.requestPage(k, page, nullptr,
+                                     compute::svo::RequestMode::ReplaceInvisible),
+                      PageGrant::GrantedByEviction) << "sibling " << i;
+            batch.push_back(k);
+        }
+
+        for (const PageKey k : batch) {
+            EXPECT_TRUE(co.isResident(k)) << "the batch evicted a sibling it had already taken";
+        }
+
+        // Everything left is either on screen or this batch's own, so a fifth is
+        // refused rather than served by cannibalising the batch.
+        uint32_t page = kInvalidPage;
+        EXPECT_EQ(co.requestPage(makePageKey(60, 0, 0, 0), page, nullptr,
+                                 compute::svo::RequestMode::ReplaceInvisible),
+                  PageGrant::Denied);
+    }
+    for (const PageKey k : batch) EXPECT_TRUE(co.isResident(k));
+    EXPECT_TRUE(co.validate());
+}
+
 // ============================================================================
 // 5. CHURN -- every invariant at once, over an arbitrary interleaving
 // ============================================================================

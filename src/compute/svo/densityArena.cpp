@@ -453,7 +453,7 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
         // A chunk nobody asked for takes a free slot or nothing. Never a victim:
         // an unrequested sibling must not cost a chunk something wanted, and a
         // fault-in must never be handed a slot it is itself still decoding into.
-        if (slot == kInvalidSlot && mode == AcquireMode::Required) {
+        if (slot == kInvalidSlot && mode != AcquireMode::Opportunistic) {
             slot = findEvictionVictim(ignoreWorkingSetLock);
         }
     }

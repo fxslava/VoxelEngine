@@ -204,12 +204,15 @@ uint32_t CascadeBudgetCoordinator::acquireOpportunistic(uint32_t lod) {
 
 uint32_t CascadeBudgetCoordinator::acquireOrEvict(uint32_t lod, EvictedPage& outVictim,
                                                   bool& outEvicted, RequestMode mode) {
+    // ReplaceInvisible may evict, but only the invisible: a page on screen was
+    // requested this frame, and an unrequested sibling must never cost one.
+    const bool allowVisible = (mode == RequestMode::Normal);
     if (mode == RequestMode::Opportunistic) return acquireOpportunistic(lod);
 
     // A cascade at its ceiling funds itself. Evicting a neighbour here would let
     // the quota be exceeded in every cascade at once, which is not a budget.
     if (overQuota(lod)) {
-        if (!evictOne(lod, lod, lod, outVictim)) return memory::kInvalidPage;
+        if (!evictOne(lod, lod, lod, outVictim, allowVisible)) return memory::kInvalidPage;
         ++m_stats.quotaEvictions;
         outEvicted = true;
     }
@@ -219,7 +222,7 @@ uint32_t CascadeBudgetCoordinator::acquireOrEvict(uint32_t lod, EvictedPage& out
 
     // Finest cascade first, invisible before visible, never coarser than the
     // cascade asking, and never a page that still has resident children.
-    if (!evictOne(lod, 0, lod, outVictim)) return memory::kInvalidPage;
+    if (!evictOne(lod, 0, lod, outVictim, allowVisible)) return memory::kInvalidPage;
     outEvicted = true;
 
     page = m_pool->acquire(lod);
@@ -386,7 +389,8 @@ bool CascadeBudgetCoordinator::findVictim(uint32_t firstLod, uint32_t lastLod, b
 }
 
 bool CascadeBudgetCoordinator::evictOne(uint32_t requestingLod, uint32_t firstLod,
-                                        uint32_t lastLod, EvictedPage& outVictim) {
+                                        uint32_t lastLod, EvictedPage& outVictim,
+                                        bool allowVisible) {
     ++m_stats.searches;
 
     uint32_t lod = 0;
@@ -394,6 +398,10 @@ bool CascadeBudgetCoordinator::evictOne(uint32_t requestingLod, uint32_t firstLo
     bool ruthless = false;
 
     if (!findVictim(firstLod, lastLod, false, lod, pos)) {
+        // The ruthless pass is for requests that cannot be refused. A caller
+        // that said ReplaceInvisible has already told us it would rather go
+        // without than take something off the screen.
+        if (!allowVisible) return false;
         if (!m_config.ruthlessEviction) return false;
         if (!findVictim(firstLod, lastLod, true, lod, pos)) return false;
         ruthless = true;

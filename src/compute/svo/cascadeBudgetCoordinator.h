@@ -224,7 +224,25 @@ namespace compute::svo {
      */
     enum class RequestMode : uint8_t {
         Normal = 0,
+
+        /// A free page or nothing. Never evicts, and never touches the reserve.
         Opportunistic,
+
+        /**
+         * @brief A free page, or an INVISIBLE one. Never a page on screen.
+         *
+         * The middle ground the sibling path wants. A packet is a 4x4x4 spatial
+         * cube, so the 63 chunks that arrive alongside the one that was asked for
+         * are exactly the player's movement horizon -- worth displacing cold
+         * pages for, never worth displacing the working set for.
+         *
+         * ⚠️ THE INVARIANT IS "UNREQUESTED NEVER COSTS REQUESTED", AND THIS KEEPS
+         * IT: a chunk visible this frame was requested this frame, by definition
+         * of how visibility is stamped. Restricting the search to invisible pages
+         * is therefore the same guarantee Opportunistic gives, spent on a larger
+         * candidate set rather than surrendered.
+         */
+        ReplaceInvisible,
     };
 
     enum class PageGrant : uint8_t {
@@ -417,7 +435,7 @@ namespace compute::svo {
                         uint32_t& outLod, uint32_t& outPos);
 
         bool evictOne(uint32_t requestingLod, uint32_t firstLod, uint32_t lastLod,
-                      EvictedPage& outVictim);
+                      EvictedPage& outVictim, bool allowVisible);
 
         void revoke(uint32_t lod, uint32_t pos, EvictedPage& outVictim);
 

@@ -153,7 +153,7 @@ The residency dependency is gone in both directions:
 |---|---|---|
 | `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction; `badReleases` must stay zero. | **WIRED** — every cascade's density allocation |
 | `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger. Priority-not-recency eviction, finest-first, strict MIP pyramid via `residentChildren`, transactional ancestor chains. | Built, device-free tested, not yet wired |
-| `PingPongMeshCache` | Two linear geometry buffers plus a frame scratch; compaction instead of a free list; handles stable across compaction. | Built, device-tested (`PingPongMeshCache`, 11 tests), not yet wired |
+| `PingPongMeshCache` | Two linear geometry buffers plus a frame scratch; compaction instead of a free list; handles stable across compaction. O(1) CPU bump reservation, zero CUDA allocations at runtime. | Built, device-tested (11 tests), **storage only** — not yet wired; see 1f |
 
 > ⚠️ **The other two are still dark.** `CascadeBudgetCoordinator` is instantiated by nothing
 > and `requestPage()` has no caller — the pagers reserve their pages at bring-up and never
@@ -207,30 +207,6 @@ bytes a page keep their own allocations.
 > initialisation loudly if it is ever violated. **This coupling dies with the legacy mips,
 > not before.**
 
-### 1b. Make `CascadeBudgetCoordinator` the allocator — NOT DONE, and larger than it looks
-
-> ⚠️ **THE COORDINATOR HAS NOTHING TO INTERCEPT YET, BECAUSE THE PAGERS DO NOT ALLOCATE AT
-> RUNTIME.** Both take every page they will ever hold at bring-up and never give one back —
-> `coarsePager.cpp`: *"SLOTS TAKE THEIR PAGES ONCE, HERE, AND NEVER GIVE THEM BACK"*, and
-> `DensityPager` the same at init. What actually moves at runtime is **`DensityArena` slot
-> residency**, which is a different index space: a slot is recycled between chunks while its
-> page never changes.
->
-> So implementing `ICascadePageOwner` on the pagers today would compile, register, and never
-> be called — `requestPage()` has no caller. Dead code that looks like wiring is worse than
-> no wiring, so it was not added.
-
-The real work, and why it is its own step: **migrate `DensityArena`'s slot residency onto the
-coordinator's ledger.** That means the arena's `acquire()`/eviction ranking is replaced by
-`requestPage()`/`residentChildren`, while its dirty/edited/generation/encode state machine —
-what 48 tests cover — stays exactly where it is. Only then do `mayEvict()` and
-`onPageRevoked()` have a caller, and only then does the strict pyramid actually constrain
-anything in the running engine.
-
-Blocked on: nothing technical. It should follow the spatial hash table rather than precede
-it, because the hash table is rebuilt from the coordinator's ledger and there is no point
-having two sources of residency truth in between.
-
 ### 1b. Coordinator owns LOD0 residency — DONE
 
 `CoordinatorResidency` implements both directions of the handoff — `IArenaResidency` for
@@ -275,41 +251,85 @@ strangers instead of leaning on which victim the ranking picks.
 **Still not migrated:** `CoarsePager`'s ten arenas and every `VoxelLayerCache`, both of which
 keep the built-in LRU. The layer caches keep it permanently.
 
-### 1d. The Great Cleanup — ⚠️ BOTH HALVES BLOCKED, and for the same reason
+### 1d. Cubes mode — RETIRED
 
-Ordered, investigated, **not executed**. Each would delete a system that is still doing its
-job, before the thing meant to replace it exists. Sizes below are what comes out *when* they
-are unblocked.
+`VoxelRenderMode::Cubes` is `RetiredCubes`, its enum value **burned rather than reused** (a
+`.scene` on disk may still carry a `0`, and a recycled index produces a plausible picture
+instead of a refusal). `toVoxelRenderMode()` maps everything including that `0` to
+`SmoothMesh`; the editor mode combo is gone; the cache bring-up ladder is priced in one
+currency.
 
-**Cleanup 1 — the render cache's encode path** (~91 lines of `densityArena.h`, ~51 of its
-`.cpp`, ~129 of `densityPager.cpp`; plus 52 references to `edited`/`voxelized`).
+Its ~290 lines of now-unreachable shell code are **deliberately still present**: 80 of them
+are inside `VoxelMeshCache` and most of the rest are the shell extraction and dispatch that
+die with it. Deleting them by hand before the storage swap is editing code the swap removes
+anyway.
 
-> ⚠️ **THE ENCODE PATH IS THE ONLY THING THAT SAVES A BRUSH STROKE.**
-> `markWritten(UserEdit)` → dirty → `collectEncodeCandidates()` → `beginEncodeAsync()` →
-> `BitstreamClass::Durable`, which `densityPager.cpp:994` calls "irreproducible AND the
-> save". The read-only law says mutations write directly to the durable store from isolated
-> systems — but **`autonomousBrushManager.h` has no `.cpp` and is compiled by nothing**, so
-> that isolated system does not exist yet. Deleting the encode path today does not make the
-> cache read-only; it makes sculpting non-persistent.
+### 1e. The single-tick bake contract — RULED, not yet implemented
 
-Unblocked by: the ABM's write path landing. Then this deletion is mechanical and large.
+The mechanics, as approved:
 
-**Cleanup 2 — the legacy immediate-mode geometry** (~135 lines of `voxelRenderManager.cpp`,
-~61 of its header, ~19 of `engineConfig.h`).
+- **`reserveScratch` is an O(1) CPU bump pointer.** No `cuMemAlloc`, no `cudaMalloc` — an
+  offset into one pre-allocated scratch arena. **Verified against the implementation:** zero
+  allocation calls across `appendMesh` / `promoteScratch` / `compactAndSwap` / `beginFrame` /
+  `invalidateMesh` / `publishTable`, and `appendMesh` is literally `m_scratchHead += count`.
+- **Estimate computes counts only** and allocates nothing.
+- **Mesh reserves and writes in the same tick**, MC dispatched straight into
+  `PendingMesh::writeAddress`.
+- **Phase 3 promotes** on the same stream, and `beginFrame()` rewinds the bump pointer.
 
-> ⚠️ **`smoothPool` IS A LIVE DRAW PATH, NOT A LEFTOVER.**
-> `voxelRenderManager.cpp:1931` is `m_smoothMeshes[lod] = m_meshBuilder->generateMesh(...)`,
-> per frame, feeding `hasSmoothMesh()` and the vertex/index addresses the draw calls use for
-> the legacy cascades. And **`PingPongMeshCache` is still dark** — its only reference outside
-> its own translation unit is the ABM header that nothing compiles. `MeshBlockAllocator` and
-> `VoxelMeshCache` remain the geometry path.
+The bake already acquires and dispatches inside one call (`voxelBakePipeline.cpp:986` and
+`:1040` are both in the Estimating to Meshing transition), so the reservation moves cleanly.
+What does *not* fit today is `publish()`, which lands a tick or more later when the meshing
+event fires — under a per-frame scratch the promotion must happen in the tick that wrote it,
+so the stream ordering between the MC kernel and the promote copy has to be explicit rather
+than incidental.
 
-Unblocked by: wiring `PingPongMeshCache` into `VoxelRenderManager` and cutting the draw path
-over to it. That is its own step and has not started.
+> WARNING: **PHASE 3 IS NOT A FULL A-to-B COPY EVERY FRAME.** The ruling describes surviving
+> chunks from A plus new scratch being copied into B every frame. The implementation appends
+> scratch into the ACTIVE buffer with one copy and compacts to the passive buffer only when
+> dead weight has accumulated (`shouldCompact()`). Same guarantees — dense, unfragmented,
+> zero runtime allocation — at a fraction of the bandwidth: a full A-to-B copy of a 500 MiB
+> live set at 60 Hz is 30 GB/s spent moving data that did not change. The lazy form is what
+> is built and device-tested; flag it if the every-frame form was meant literally.
 
-**The shape of the mistake both share** is worth naming, because the sequencing will come up
-again: a law was enacted, and the cleanup it implies was ordered before the *replacement* the
-law assumes. The law is right. The order is: build the replacement, cut over, then delete.
+### 1f. BLOCKER — `VoxelMeshCache` and `PingPongMeshCache` are not peers
+
+The cut-over cannot be "delete one, substitute the other". They are different layers:
+
+| | `PingPongMeshCache` | `VoxelMeshCache` |
+|---|---|---|
+| storage | ping-pong buffers, scratch, compaction | pool + `MeshBlockAllocator` size classes |
+| `(macroIdx, lod)` to slice | yes | yes |
+| **per-chunk records** (generation, `lodMask`) | **no** | yes |
+| **distance-banded LOD choice** (`buildDrawLists`) | **no** | yes |
+| **coarsening fallback** (draw LOD n+1 when n is missing) | **no** | yes |
+| **parent plugs** (`fallbackMask`) | **no** | yes |
+| **holes** (`noteHole`) | **no** | yes |
+| **LOD cross-fade** (`m_fadeIn` / `m_fadeOut`) | **no** | yes |
+
+`PingPongMeshCache` is **storage**. `VoxelMeshCache` is storage **plus the draw-resolution
+layer**, and that layer is what produces the heartbeat line
+`Draw resolution: 880 exact, 5 coarser than asked, 0 plugged from a parent, 112 HOLES`.
+Substituting one for the other deletes LOD fallback, plugs, holes and fades outright, with
+nothing to take them over.
+
+**The corrected step 3 is a SPLIT, not a delete:**
+
+1. Extract the resolution layer out of `VoxelMeshCache` — records, `buildDrawLists()`, the
+   `DrawLabel` classification, fades, hole accounting — into a storage-agnostic
+   `MeshResolution`. Behaviour-preserving, verifiable on its own.
+2. Re-point it at `PingPongMeshCache` for storage. This is where the 16 bake call sites and
+   the CPU command loop move; the command itself is
+   `DrawIndirectArgs{vertexCount, 1, firstVertex, 0}` built from what is already a
+   `MeshSlice`, so that half is a substitution.
+3. **Then** `VoxelMeshCache` and `MeshBlockAllocator` delete cleanly, taking ~200 lines of
+   shell code with them.
+4. **Then** `smoothPool` (~215 lines).
+
+**Test cost, counted:** 35 `VoxelMeshCache` references across 5 test files. The
+`MeshBlockAllocator` suite (11 cases) and `CubesOnlyCache` (2) die with their subjects; ~5
+fixtures need re-pointing; the ~29 `VoxelBakePipeline` cases are mostly cache-agnostic
+(halo, coalescing, non-blocking) and should survive a fixture change. Three ctest entries go.
 
 ### 2. Spatial hash page table
 

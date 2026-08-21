@@ -193,6 +193,53 @@ Blocked on: nothing technical. It should follow the spatial hash table rather th
 it, because the hash table is rebuilt from the coordinator's ledger and there is no point
 having two sources of residency truth in between.
 
+### 1c. ⚠️ BLOCKER — a sector fault-in cannibalises itself under the coordinator
+
+Found by building step 1b and running it: `CoordinatorResidency` was written, hooked into
+`DensityPager`, and **reverted**. The seam (1b) is in; the hookup is not, and must not be
+until this is answered.
+
+**The arena refuses under pressure. The coordinator, by design, does not.** When nothing is
+lawfully evictable the arena returns `AcquireStatus::Full` and the caller decodes fewer
+chunks. The coordinator's ruthless pass always finds a victim if anything is evictable at
+all — that *is* pillar 2, and it is correct in isolation.
+
+`DensityPager::faultInSector()` acquires a slot per sibling of a whole sector — up to 64 —
+in one operation. When the sector is larger than the free budget, the coordinator evicts
+siblings **this same fault-in just decoded** and hands their slots back. Measured:
+
+```
+[ERROR] a sibling unpacked by the sector fault-in Mismatch at Chunk 0 (x:16,y:7,z:6)
+        Expected: 0, Got: 200        (1,883 mismatched voxels)
+[ERROR] the chunk the fault-in was for  ... (2,469 mismatched voxels)
+```
+
+Poison read back where density should be — the slot was reassigned under the decode.
+
+> ⚠️ **This is not a test artifact.** A shipping sector fault-in scribbles over its own
+> siblings whenever the sector exceeds what the budget can spare. The headless fixtures do
+> not catch it because a 2048-slot arena absorbs a 64-chunk sector; the L2 tests use 2 and 3
+> slots and catch it immediately.
+
+The "granted is visible, so it cannot be taken this frame" protection does **not** cover
+this: with every entry visible, the invisible pass finds nothing and the ruthless pass
+ignores visibility by definition. It is the same hazard `m_inFlight` solves for an ancestor
+chain, one level up — at the granularity of a *caller's* multi-slot operation.
+
+**Three candidate answers, and this needs a decision before 1b's hookup lands:**
+
+1. **Bound the fault-in to the budget.** `faultInSector()` asks how many slots are spare and
+   decodes that many siblings. Honest, no new mechanism, and partial sector fault-in is
+   already a supported outcome — but it means a sector is routinely half-unpacked.
+2. **A transaction scope on the coordinator**, generalising `m_inFlight`: everything granted
+   inside one `beginOperation()/endOperation()` is immune from eviction until it closes.
+   Not a pin — it cannot outlive the call and needs no refcount — but it is adjacent enough
+   to pillar 3 that it needs explicit blessing.
+3. **Make the ruthless pass refusable per-call.** `requestPage(..., allowRuthless=false)` for
+   callers that would rather get `Denied` than eat their own working set.
+
+Option 2 is the one that generalises; option 1 is the one that needs no new concept.
+
 ### 2. Spatial hash page table
 
 The dense global page table is dead — it cannot exist for an infinite world, and even for a

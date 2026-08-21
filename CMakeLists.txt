@@ -365,7 +365,18 @@ add_test(NAME ChunkBoundaryPadding COMMAND CudaAlgoTests --gtest_filter=ChunkBou
 # Needs CUDA. Not a pass/fail on the engine so much as the measurement the mesh
 # cache's size-class table is derived from; it prints the distribution and fails
 # only if the table can no longer serve it.
+# Device-free: the PageKey algebra, the strict MIP pyramid and the transactional
+# rollback, plus the page pool beneath them. The filter names THREE fixtures --
+# PageKeyTest, CascadeBudgetTest and UnifiedPagePoolTest -- and a filter that
+# misses one leaves it dark rather than failing.
+add_test(NAME CascadeBudget COMMAND CudaAlgoTests
+         --gtest_filter=PageKeyTest*:CascadeBudgetTest*:UnifiedPagePoolTest*)
 add_test(NAME MeshCacheSizing COMMAND CudaAlgoTests --gtest_filter=MeshCacheSizing*)
+# Needs CUDA and D3D12: promotion, invalidation and compaction of the ping-pong
+# geometry pool, asserted against the device's own indirection table rather than
+# the host mirror. The filter matches the fixture name PingPongMeshCacheTest --
+# a filter that misses its fixture leaves the whole suite dark under ctest.
+add_test(NAME PingPongMeshCache COMMAND CudaAlgoTests --gtest_filter=PingPongMeshCache*)
 # Device-free: the rock modifier's bounds and chunk coverage are CPU maths.
 add_test(NAME RockModifier COMMAND CudaAlgoTests --gtest_filter=RockBounds*:RockChunk*)
 # Device-free: the CSG bounds algebra, the composed affine and the reach mirror.

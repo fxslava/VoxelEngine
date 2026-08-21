@@ -172,6 +172,10 @@ set(SOURCE_COMPUTE_MEMORY
     # The eviction POLICY, split from the cache that carries it out so the
     # decision can be exercised without a device. See the header.
     src/compute/memory/meshBudget.h src/compute/memory/meshBudget.cpp
+    # One contiguous region of uniform 32 KiB pages behind ALL eleven cascades:
+    # every page fits every request, so the density half cannot externally
+    # fragment. adopt() takes a null base, so the free list tests without a card.
+    src/compute/memory/unifiedPagePool.h src/compute/memory/unifiedPagePool.cpp
 )
 
 set(SOURCE_COMPUTE_SVO
@@ -190,6 +194,17 @@ set(SOURCE_COMPUTE_SVO
     # Device-free and, as of shift 18, called by nothing yet; see its header.
     src/compute/svo/coarsePageSpace.h src/compute/svo/coarsePageSpace.cpp
     src/compute/svo/coarsePager.h src/compute/svo/coarsePager.cpp
+    # Who holds a page of the unified pool and who loses one when it runs out:
+    # priority, never recency, and a victim never coarser than its requester.
+    # Device-free -- the residency decision is the provable half.
+    src/compute/svo/cascadeBudgetCoordinator.h src/compute/svo/cascadeBudgetCoordinator.cpp
+    # The geometry half: two linear buffers plus a scratch, compaction instead of
+    # a free list, and an indirection table so a handle survives the compaction.
+    src/compute/svo/pingPongMeshCache.h src/compute/svo/pingPongMeshCache.cpp
+    # Raw voxel sculpting on private scratch: allocates no page, evicts nothing,
+    # and injects into whatever is already resident. Header only until the ABM's
+    # read path lands -- see ARCHITECTURE_ROADMAP.md.
+    src/compute/svo/autonomousBrushManager.h
     # The scout raymarcher's host side: one ray per screen tile through the
     # cascade chain, reporting what the camera needs and does not have. Replaces
     # the radius bootstrap shell, which could only ever ask for FINE chunks near
@@ -424,8 +439,19 @@ set(TEST_SUITES
     tests/suites/test_marching_cubes.cpp
     tests/suites/test_scene_identity.cpp
     tests/suites/test_vram_budget.cpp
+    # Device-free: the page ledger and the pool under it. adopt(0, n) needs no
+    # card, and these are the invariants whose failure is silent -- a double
+    # release hands one page to two owners, and a holed MIP pyramid leaves a
+    # page whose parent is missing for the ancestor walk to read straight past.
+    tests/suites/test_cascade_budget_coordinator.cpp
     tests/suites/test_mesh_cache_sizing.cpp
     tests/suites/test_mesh_cache.cpp
+    # Needs CUDA *and* D3D12: the geometry pool's device paths. Every assertion
+    # reads the indirection table off the device and then the vertices it points
+    # at -- a compaction that mis-copies geometry while keeping the host mirror
+    # tidy is the failure this class exists to prevent, and it cannot be seen
+    # from the host side alone.
+    tests/suites/test_ping_pong_mesh_cache.cpp
     tests/suites/test_rock_modifier.cpp
     tests/suites/test_csg_bounds.cpp
     tests/suites/test_csg_tree.cpp

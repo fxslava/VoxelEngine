@@ -55,6 +55,19 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
 
     m_arena.initialize(config);
 
+    // ── LOD0 RESIDENCY IS THE COORDINATOR'S FROM HERE ───────────────────────
+    //
+    // Installed after initialize() because the policy is told the slot count and
+    // initialize() is what fixes it. A refused bring-up leaves the policy null,
+    // which selects the arena's built-in LRU -- degraded, not broken.
+    if (m_residencyPolicy.initialize(&m_arena, m_gridX, m_gridY, m_gridZ,
+                                     m_arena.config().slotCount)) {
+        m_arena.setResidencyPolicy(&m_residencyPolicy);
+    } else {
+        LOG_ERROR("[DensityPager] the coordinator could not take LOD0 residency; "
+                  "falling back to the arena's own LRU");
+    }
+
     // ONE encode at a time still (design.md R4), and 64 CHUNKS per encode. The
     // header's "it is correct, and it is temporary" note about per-chunk encoding
     // is what shift 22 closed -- see sectorCodec.h.
@@ -551,11 +564,21 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
         // equally be mid-encode. Either way the arena's copy is the newer one.
         if (m_arena.isResident(sibMacro)) continue;
 
+        // ⚠️ OPPORTUNISTIC, AND THIS IS THE WHOLE OF THE SIBLING RULE. Nobody
+        // asked for this chunk; the I/O simply brought it back alongside one
+        // that was. So it takes a free slot or it is dropped -- it never evicts.
+        //
+        // Forcing room for it costs twice. It would displace a chunk something
+        // actually wanted, and worse, the victim could be a sibling THIS SAME
+        // FAULT-IN has already decoded into: the operation would then scatter
+        // over its own density. That was measured at 2,469 mismatched voxels
+        // before the mode existed.
         uint32_t sibSlot = 0, evicted = UINT32_MAX;
         bool evictedDiscarded = false;
         const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, evicted,
                                                   &evictedDiscarded,
-                                                  /*ignoreWorkingSetLock*/ false);
+                                                  /*ignoreWorkingSetLock*/ false,
+                                                  AcquireMode::Opportunistic);
         if (got == AcquireStatus::Full) { refused = true; continue; }
         if (got == AcquireStatus::AlreadyResident) continue;   // raced; see above
 
@@ -808,6 +831,12 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
 
         m_arena.noteVisible(macroIdx);
 
+        // The same report to the ledger. The coordinator ranks by visibility, so
+        // a ledger that never hears this sees an entirely invisible world and
+        // falls back to evicting by rotation alone -- which is not wrong, but is
+        // the near field and the horizon treated as equals.
+        m_residencyPolicy.noteVisible(macroIdx);
+
         // ...AND THE ASKING HALF. noteVisible() above ranks a chunk the arena is
         // already holding; this is what gets one that it is not. Under shift 23
         // nothing else fills L1 by distance, so a chunk on screen with no slot
@@ -1041,6 +1070,10 @@ void DensityPager::update(CUstream stream, bool underPressure) {
     pollEncode();
 
     m_arena.tick();
+
+    // PHASE 1 opens on the ledger too: every page becomes a garbage candidate
+    // again, which is pillar 2 and is O(1).
+    m_residencyPolicy.beginFrame();
 
     if (encodeInFlight()) return;   // one encode at a time (R4)
 

@@ -198,6 +198,10 @@ set(SOURCE_COMPUTE_SVO
     # priority, never recency, and a victim never coarser than its requester.
     # Device-free -- the residency decision is the provable half.
     src/compute/svo/cascadeBudgetCoordinator.h src/compute/svo/cascadeBudgetCoordinator.cpp
+    # The adapter that makes the coordinator LOD0's residency master. Implements
+    # both directions of the handoff, and is where the "a coordinator page is an
+    # arena SLOT, not a device page" contract is written down.
+    src/compute/svo/coordinatorResidency.h src/compute/svo/coordinatorResidency.cpp
     # The geometry half: two linear buffers plus a scratch, compaction instead of
     # a free list, and an indirection table so a handle survives the compaction.
     src/compute/svo/pingPongMeshCache.h src/compute/svo/pingPongMeshCache.cpp

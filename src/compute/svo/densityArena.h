@@ -444,6 +444,27 @@ namespace compute::svo {
      * everything else in this layer.
      */
     /**
+     * @brief Whether an acquire may take a slot away from somebody else.
+     *
+     * Required is the ordinary path: a free slot, or the policy's victim.
+     *
+     * Opportunistic is for chunks NOBODY ASKED FOR -- the siblings one packet
+     * happens to bring back with the chunk that was wanted. They are free to
+     * keep and worthless to fight for, so they take a free slot or they are
+     * dropped, and they never evict.
+     *
+     * ⚠️ THE FAILURE THIS PREVENTS IS NOT A MISS, IT IS CORRUPTION. A fault-in
+     * that evicts to make room for its own siblings hands out slots it is still
+     * decoding into, and the operation overwrites density it unpacked moments
+     * earlier -- measured at 2,469 mismatched voxels in the chunk the fault-in
+     * was for.
+     */
+    enum class AcquireMode : uint8_t {
+        Required = 0,
+        Opportunistic,
+    };
+
+    /**
      * @brief Who chooses the slot an acquire lands in.
      *
      * The arena's built-in choice -- the free stack, then the coldest lawful
@@ -470,7 +491,8 @@ namespace compute::svo {
          *         evicts, or kInvalidSlot to refuse. Refusing is lawful and is
          *         not a failure: the caller degrades rather than forcing.
          */
-        virtual uint32_t chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock) = 0;
+        virtual uint32_t chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock,
+                                    AcquireMode mode) = 0;
 
         /// The arena has bound @p macroIdx into @p slot.
         virtual void onBound(uint32_t macroIdx, uint32_t slot) = 0;
@@ -553,11 +575,20 @@ namespace compute::svo {
         /// leave the new policy with no idea what is resident.
         void setResidencyPolicy(IArenaResidency* policy) { m_policy = policy; }
 
+        /// THE ONE RULE, asked about one slot. An injected policy ranks victims
+        /// its own way but does not get to re-derive ELIGIBILITY: a slot holding
+        /// the only copy of user work is not a worse candidate, it is not a
+        /// candidate, and that judgement stays here.
+        bool mayEvictSlot(uint32_t slot) const {
+            return slot < m_slots.size() && m_slots[slot].evictable();
+        }
+
         IArenaResidency* residencyPolicy() const { return m_policy; }
 
         AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro,
                               bool* outEvictedWasDiscarded = nullptr,
-                              bool ignoreWorkingSetLock = false);
+                              bool ignoreWorkingSetLock = false,
+                              AcquireMode mode = AcquireMode::Required);
 
         /// True when the next acquire() of a NEW chunk can be served -- a free
         /// slot, or a resident one that may be taken (unpinned, and either clean

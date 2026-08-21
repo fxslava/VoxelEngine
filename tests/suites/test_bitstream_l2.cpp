@@ -929,7 +929,7 @@ TEST_F(ForcedEvictionTest, OneEncodeCarriesAWholeSectorRatherThanOneChunk) {
 // its whole 4x4x4 neighbourhood, because the bytes are already in one container
 // and the decoder scatters a batch in one launch. This is the property that makes
 // a camera rotating in place cost nothing.
-TEST_F(ForcedEvictionTest, ASectorFaultInUnpacksTheWholeNeighbourhood) {
+TEST_F(ForcedEvictionTest, AFullCacheDropsTheSiblingsItWasNotAskedFor) {
     bringUp(/*slots*/ 8, /*l2Budget*/ 8u * 256u * 1024u, /*prefetch*/ kPagesPerSector);
 
     // Four chunks banked as one sector.
@@ -964,9 +964,20 @@ TEST_F(ForcedEvictionTest, ASectorFaultInUnpacksTheWholeNeighbourhood) {
     ASSERT_EQ(fault(0, 0, 0, back), ResidencyStatus::Decoded);
 
     EXPECT_EQ(pager.stats().sectorFaultIns, faultsBefore + 1u);
-    EXPECT_GT(pager.stats().sectorPrefetched, 1u)
-        << "the fault-in decoded one chunk out of a 64-chunk container, so a camera "
-           "rotating in place pays a fresh fault-in per neighbour";
+
+    // ⚠️ ONE CHUNK, AND UNDER THE OPPORTUNISTIC LAW THAT IS THE CORRECT ANSWER.
+    // The cache is full -- eight slots, eight strangers -- so the requested chunk
+    // evicts to get in and its siblings, which nobody asked for, are dropped
+    // rather than forced. Before the law they were forced, and the fault-in
+    // evicted siblings it had already decoded into: 2,469 mismatched voxels in
+    // the chunk the fault-in was FOR.
+    //
+    // The neighbourhood-unpack property this test was named for is not gone, it
+    // is now CONDITIONAL on headroom -- and see the roadmap, because a cache that
+    // is 2048/2048 in steady state has none.
+    EXPECT_EQ(pager.stats().sectorPrefetched, 1u)
+        << "a full cache accepted siblings nobody asked for, which is what made a "
+           "fault-in able to overwrite its own density";
 
     // ...and the siblings are RESIDENT AND CORRECT, which is the claim. Asserting
     // residency alone would pass against a prefetch that took slots and decoded
@@ -1040,8 +1051,15 @@ TEST_F(ForcedEvictionTest, ASculptedChunkGoesToTheSaveAndNotToTheSectorTier) {
     // not a slow path, it is the stroke silently replaced by terrain.
     poison();
     uint32_t page = UINT32_MAX;
+
+    // THREE strangers into a three-slot cache, so the stroke is gone whichever
+    // one the ranking picks first. Two used to be enough only because a forced
+    // sector fault-in dragged extra siblings in behind them; under the
+    // opportunistic law those are dropped, and a test that leans on the exact
+    // victim is testing the policy rather than the decode it is here for.
     ASSERT_NE(fault(2, 0, 0, page), ResidencyStatus::ArenaFull);
     ASSERT_NE(fault(3, 0, 0, page), ResidencyStatus::ArenaFull);
+    ASSERT_NE(fault(0, 1, 0, page), ResidencyStatus::ArenaFull);
     ASSERT_FALSE(pager.arena().isResident(macroOf(1, 0, 0)));
 
     uint32_t back = UINT32_MAX;

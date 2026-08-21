@@ -422,7 +422,8 @@ uint32_t DensityArena::findEvictionVictim(bool ignoreWorkingSetLock) {
 AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
                                     uint32_t& outEvictedMacro,
                                     bool* outEvictedWasDiscarded,
-                                    bool ignoreWorkingSetLock) {
+                                    bool ignoreWorkingSetLock,
+                                    AcquireMode mode) {
     outEvictedMacro = UINT32_MAX;
     if (outEvictedWasDiscarded) *outEvictedWasDiscarded = false;
 
@@ -443,13 +444,18 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
     // ── THE CHOICE, WHICH IS THE ONLY PART A POLICY OWNS ────────────────────
     uint32_t slot;
     if (m_policy) {
-        slot = m_policy->chooseSlot(macroIdx, ignoreWorkingSetLock);
+        slot = m_policy->chooseSlot(macroIdx, ignoreWorkingSetLock, mode);
         // A policy may legitimately name a slot that is still on the free stack;
         // leaving it there would hand the same slot out twice.
         if (slot < m_slots.size()) takeFreeSlot(slot);
     } else {
         slot = findFreeSlot();
-        if (slot == kInvalidSlot) slot = findEvictionVictim(ignoreWorkingSetLock);
+        // A chunk nobody asked for takes a free slot or nothing. Never a victim:
+        // an unrequested sibling must not cost a chunk something wanted, and a
+        // fault-in must never be handed a slot it is itself still decoding into.
+        if (slot == kInvalidSlot && mode == AcquireMode::Required) {
+            slot = findEvictionVictim(ignoreWorkingSetLock);
+        }
     }
 
     if (slot == kInvalidSlot) {

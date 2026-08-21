@@ -542,6 +542,33 @@ TEST_F(CascadeBudgetTest, AGrantIsVisibleAndCannotBeTakenInTheSameFrame) {
     EXPECT_TRUE(co.validate());
 }
 
+TEST_F(CascadeBudgetTest, WithNoVisibilitySignalVictimsStillRotate) {
+    // ⚠️ THE RING IS SWAP-ERASED, so the victim's position is refilled by the
+    // ring's LAST entry -- the newest one. A cursor left AT that position eats
+    // each newcomer in turn and never touches the older residents, which is
+    // strictly worse than a round robin and is the state the cache is in
+    // whenever no visibility readback is arriving: a headless run, the frames
+    // before the first readback, a build with the pass off.
+    bringUp(/*pages*/ 4, /*maxLod*/ 1);
+
+    for (int32_t i = 0; i < 4; ++i) ASSERT_NE(request(makePageKey(i, 0, 0, 0)), kInvalidPage);
+    ASSERT_EQ(pool.freePages(), 0u);
+
+    // Four more into a four-page cache, nothing ever reported visible. Each must
+    // displace a DIFFERENT one of the originals.
+    for (int32_t i = 0; i < 4; ++i) {
+        ASSERT_NE(request(makePageKey(100 + i, 0, 0, 0)), kInvalidPage);
+    }
+
+    for (int32_t i = 0; i < 4; ++i) {
+        EXPECT_FALSE(co.isResident(makePageKey(i, 0, 0, 0)))
+            << "chunk " << i << " survived four evictions from a four-page cache: the search "
+               "is recycling one position instead of rotating";
+    }
+    for (int32_t i = 0; i < 4; ++i) EXPECT_TRUE(co.isResident(makePageKey(100 + i, 0, 0, 0)));
+    EXPECT_TRUE(co.validate());
+}
+
 // ============================================================================
 // 4b. SCOPED IMMUNITY, AND THE UNREQUESTED PAGE
 // ============================================================================

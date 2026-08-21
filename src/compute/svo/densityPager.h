@@ -96,6 +96,7 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/bitstreamStore.h"
 #include "compute/svo/densityArena.h"
+#include "compute/svo/coordinatorResidency.h"
 #include "compute/svo/rockContracts.h"   // RockChunkParams, for the mip pass
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
@@ -785,6 +786,10 @@ namespace compute::svo {
         SectorDecoder m_decoder;
 
         DensityArena m_arena;
+
+        /// LOD0's slot choice, delegated. Declared AFTER m_arena so it outlives
+        /// nothing it points at during teardown.
+        CoordinatorResidency m_residencyPolicy;
         DensityPagerStats m_stats;
 
         IBitstreamStore* m_store = nullptr;

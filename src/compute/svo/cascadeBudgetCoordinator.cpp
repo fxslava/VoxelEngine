@@ -423,10 +423,21 @@ void CascadeBudgetCoordinator::revoke(uint32_t lod, uint32_t pos, EvictedPage& o
     outVictim.pageIndex  = e.pageIndex;
     outVictim.wasVisible = (e.visibleFrame == m_frame);
 
-    // Rotation: the next search starts at whatever lands in this position, so a
-    // cascade is swept rather than re-examined from its head.
+    // ⚠️ THE CURSOR ADVANCES PAST THE VICTIM, AND +1 IS THE WHOLE OF IT.
+    //
+    // eraseAt() is a SWAP-erase: the ring's last entry -- the most recently
+    // inserted one -- lands in the victim's position. Leaving the cursor AT that
+    // position therefore examines the newest entry next, which is the opposite
+    // of a rotation: a burst of acquires into a full cascade evicts each newcomer
+    // in turn and never sweeps the older residents at all.
+    //
+    // Stepping past it gives every position a turn before any is revisited, which
+    // is the guarantee the arena's LRU list had by construction and this ring has
+    // to be told. Caught by RegeneratedEditTest.ADiscardedChunkIsRebuiltByteForByte,
+    // which evicts sixteen strangers through an eight-slot cache and found its
+    // target still resident afterwards.
     eraseAt(lod, pos);
-    c.cursor = c.ring.empty() ? 0 : (pos % static_cast<uint32_t>(c.ring.size()));
+    c.cursor = c.ring.empty() ? 0 : ((pos + 1u) % static_cast<uint32_t>(c.ring.size()));
 
     m_pool->release(outVictim.pageIndex);
 

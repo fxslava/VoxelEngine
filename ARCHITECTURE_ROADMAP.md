@@ -39,14 +39,52 @@ must never acquire a second meaning.
 > result may lag the stroke by a frame or more. If a stroke must appear immediately, that is
 > a job for the mesh path — invalidate and re-bake from scratch — not for a pin.
 
-> **2. The world is infinite and the camera is fast.**
+> **2. The render cache is STRICTLY READ-ONLY.**
+
+`DensityPager`, `UnifiedPagePool` and everything downstream of them are a **mirror of the
+durable store, never a source**. Three consequences, and they are the whole rule:
+
+- **No write-backs.** The cache never flushes modified data anywhere. Eviction is a pure
+  drop.
+- **Isolated mutations.** Editing (the ABM) and voxelization mutate their own scratch and
+  write **directly to the durable store**. The cache finds out by fetching, not by being
+  told to keep something.
+- **Opportunistic batch loading.** When one I/O faults in a sector, the chunks that were
+  *asked for* are taken under an `AllocationTransaction`. The remaining siblings are
+  inserted **only while the cache has room to spare**, and dropped otherwise. Nothing is
+  ever evicted to make room for a chunk nobody asked for.
+
+**This severs eviction policy from data loss entirely.** An eviction bug is now a cache miss
+and a visual pop-in. It cannot destroy user work, because the cache never held the only copy
+of anything. Every "THE ONE RULE" guard downstream is now belt-and-braces rather than
+load-bearing — and `DensityArena`'s encode path, `edited`/`voxelized` stickiness and
+`collectEncodeCandidates()` become dead weight for the render cache. **Removing them is its
+own step and is not started.**
+
+> ⚠️ **AND THE PREFETCH IS NOW EFFECTIVELY OFF IN STEADY STATE.** The cache runs
+> **2048/2048 slots used** — full is the healthy steady state, and the heartbeat says so in
+> as many words. "Insert siblings only if there is room to spare" therefore reads, after the
+> first few seconds of play, as *never*: measured `sectorPrefetched == 1` out of a 64-chunk
+> container on a full cache. One I/O still costs one decode, but the neighbours it brought
+> back for free are discarded and re-faulted one at a time — which is the cost the batch
+> decode was built to avoid.
+>
+> Not a bug and not an argument against the law; the law is what removed the corruption. But
+> it is a real regression in I/O amplification and it needs a decision:
+> **(a)** accept it; **(b)** keep deliberate headroom by evicting *invisible* chunks
+> proactively — which is not "forced eviction to fit siblings" and so does not violate the
+> rule as written, but is a policy nobody has approved; or **(c)** let siblings displace only
+> pages that are *invisible this frame*, a third request mode between Normal and
+> Opportunistic.
+
+> **3. The world is infinite and the camera is fast.**
 
 No structure may be sized by the world. Anything indexed by a global grid — the dense page
 table, `coarseGroupOf(..., gridX, gridY, gridZ)`, the 28-bit macro index in
 `pageIdFeedback.h` — is on the list to die. Residency is keyed by *chunk coordinate*, not
 by an index into a finite grid.
 
-> **3. "Voxelization" and "baking" are different words for different things.**
+> **4. "Voxelization" and "baking" are different words for different things.**
 
 | term | means | produces | owner |
 |---|---|---|---|
@@ -61,7 +99,7 @@ levels are not a later job and are never re-derived at runtime for a voxelized l
 > several comments use "bake" for voxelization. Renaming is mechanical and should ride
 > along with the wiring change rather than as its own commit.
 
-> **4. Coarse density must be filtered, never point-sampled.**
+> **5. Coarse density must be filtered, never point-sampled.**
 
 Point-sampled CSG evaluation at a coarse step aliases, and at extreme camera speed the
 aliasing crawls. Every coarse page must be the result of a low-pass filter over the density
@@ -193,52 +231,49 @@ Blocked on: nothing technical. It should follow the spatial hash table rather th
 it, because the hash table is rebuilt from the coordinator's ledger and there is no point
 having two sources of residency truth in between.
 
-### 1c. ⚠️ BLOCKER — a sector fault-in cannibalises itself under the coordinator
+### 1b. Coordinator owns LOD0 residency — DONE
 
-Found by building step 1b and running it: `CoordinatorResidency` was written, hooked into
-`DensityPager`, and **reverted**. The seam (1b) is in; the hookup is not, and must not be
-until this is answered.
+`CoordinatorResidency` implements both directions of the handoff — `IArenaResidency` for
+arena→coordinator, `ICascadePageOwner` for coordinator→arena — and `DensityPager` installs
+it at bring-up. LOD0 eviction ranking, the ruthless pass and visibility are the coordinator's;
+`DensityArena` keeps its state machine and answers THE ONE RULE.
 
-**The arena refuses under pressure. The coordinator, by design, does not.** When nothing is
-lawfully evictable the arena returns `AcquireStatus::Full` and the caller decodes fewer
-chunks. The coordinator's ruthless pass always finds a victim if anything is evictable at
-all — that *is* pillar 2, and it is correct in isolation.
+**A coordinator page is an arena SLOT, not a device page.** Slot→page stays fixed for life,
+which is what keeps a page index out of kernels launched two frames ago and every LOD0 page
+inside `0..maxPages-1` where the legacy mips can address it. The coordinator's pool is an
+index space adopted at base zero and never dereferenced.
 
-`DensityPager::faultInSector()` acquires a slot per sibling of a whole sector — up to 64 —
-in one operation. When the sector is larger than the free budget, the coordinator evicts
-siblings **this same fault-in just decoded** and hands their slots back. Measured:
+`maxLod` is **1**, so the strict pyramid is inert here and must be: the coarse cascades still
+run their own arenas and are not in this ledger. It switches on when they migrate.
 
-```
-[ERROR] a sibling unpacked by the sector fault-in Mismatch at Chunk 0 (x:16,y:7,z:6)
-        Expected: 0, Got: 200        (1,883 mismatched voxels)
-[ERROR] the chunk the fault-in was for  ... (2,469 mismatched voxels)
-```
+**The 1c blocker is fixed**, by the two mechanisms the Lead Architect approved:
+`AllocationTransaction` makes an operation's own pages immune while it is still decoding into
+them, and `AcquireMode::Opportunistic` stops an unrequested sibling from evicting anything at
+all. The corruption is gone — no voxel mismatches, on the 2- and 3-slot fixtures that caught
+it.
 
-Poison read back where density should be — the slot was reassigned under the decode.
+> ⚠️ **AND A ROTATION BUG THE HANDOFF EXPOSED.** `eraseAt()` is a swap-erase, so the ring's
+> LAST entry — the newest — lands in the victim's position. Leaving the cursor *at* that
+> position examined the newcomer next, so a burst of acquires ate each new arrival in turn
+> and never swept the older residents: the opposite of a rotation, and strictly worse than
+> the round robin it replaced. `cursor = (pos + 1) % size` fixes it.
+>
+> Caught by `RegeneratedEditTest.ADiscardedChunkIsRebuiltByteForByte` — sixteen strangers
+> through an eight-slot cache, target still resident afterwards — which is the same test the
+> arena's own LRU comment credits with catching this exact failure mode the last time.
+> `CascadeBudgetTest.WithNoVisibilitySignalVictimsStillRotate` now pins it on the ledger too.
 
-> ⚠️ **This is not a test artifact.** A shipping sector fault-in scribbles over its own
-> siblings whenever the sector exceeds what the budget can spare. The headless fixtures do
-> not catch it because a 2048-slot arena absorbs a 64-chunk sector; the L2 tests use 2 and 3
-> slots and catch it immediately.
+Verified: 51/51 ctest, both scene fixtures headless to exit 0 with zero errors and zero
+ledger desyncs, and draw commands unchanged from the pre-handoff baseline
+(`L0:539 L1:313 L2:33`).
 
-The "granted is visible, so it cannot be taken this frame" protection does **not** cover
-this: with every entry visible, the invisible pass finds nothing and the ruthless pass
-ignores visibility by definition. It is the same hazard `m_inFlight` solves for an ancestor
-chain, one level up — at the granularity of a *caller's* multi-slot operation.
+**Two tests were rewritten**, both because they asserted pre-law behaviour rather than
+because they broke: `ASectorFaultInUnpacksTheWholeNeighbourhood` became
+`AFullCacheDropsTheSiblingsItWasNotAskedFor`, and the sculpted-chunk test now faults three
+strangers instead of leaning on which victim the ranking picks.
 
-**Three candidate answers, and this needs a decision before 1b's hookup lands:**
-
-1. **Bound the fault-in to the budget.** `faultInSector()` asks how many slots are spare and
-   decodes that many siblings. Honest, no new mechanism, and partial sector fault-in is
-   already a supported outcome — but it means a sector is routinely half-unpacked.
-2. **A transaction scope on the coordinator**, generalising `m_inFlight`: everything granted
-   inside one `beginOperation()/endOperation()` is immune from eviction until it closes.
-   Not a pin — it cannot outlive the call and needs no refcount — but it is adjacent enough
-   to pillar 3 that it needs explicit blessing.
-3. **Make the ruthless pass refusable per-call.** `requestPage(..., allowRuthless=false)` for
-   callers that would rather get `Denied` than eat their own working set.
-
-Option 2 is the one that generalises; option 1 is the one that needs no new concept.
+**Still not migrated:** `CoarsePager`'s ten arenas and every `VoxelLayerCache`, both of which
+keep the built-in LRU. The layer caches keep it permanently.
 
 ### 2. Spatial hash page table
 

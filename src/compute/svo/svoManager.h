@@ -18,6 +18,11 @@
 #include <vector>
 #include <memory>
 
+// The unified page pool is held by POINTER and its header is included only in
+// svoManager.cpp. unifiedPagePool.h -> coarsePageSpace.h -> svoManager.h is a
+// cycle, and this class is the one that has to break it.
+namespace compute::memory { class UnifiedPagePool; }
+
 #include "rhi/resources/gpuTexture.h"
 
 // Forward declaration to avoid full include if possible
@@ -268,6 +273,13 @@ namespace compute::svo {
         uint32_t gridX;             ///< Number of macro-chunks along the X axis
         uint32_t gridY;             ///< Number of macro-chunks along the Y axis
         uint32_t gridZ;             ///< Number of macro-chunks along the Z axis
+
+        /// Pages the UnifiedPagePool reserves for the COARSE cascades, on top of
+        /// maxPages for LOD0. The coarse cascades come up on demand, after this
+        /// config is read, so their capacity has to be budgeted here rather than
+        /// discovered -- a cascade that finds the pool empty is disabled, not
+        /// run short.
+        uint32_t coarseReservePages = 16384;
 
         float getSizeX() const { return worldMax.x - worldMin.x; }
         float getSizeY() const { return worldMax.y - worldMin.y; }
@@ -1110,6 +1122,30 @@ namespace compute::svo {
         CUdeviceptr m_coarsePool[SVO_MAX_LODS]        = { 0 };
         uint32_t    m_coarsePageCount[SVO_MAX_LODS]   = { 0 };
         uint32_t    m_coarseNextPage[SVO_MAX_LODS]    = { 0 };
+
+        // ── THE ONE DENSITY ALLOCATION ──────────────────────────────────────
+        //
+        // One region of uniform 32 KiB pages behind LOD0 and every coarse
+        // cascade. m_lodPools[0] and m_coarsePool[lod] are CACHED COPIES of its
+        // base, kept so that every existing `base + index * 32768` call site
+        // stays correct without an edit.
+        //
+        // ⚠️ m_lodPools[1] AND m_lodPools[2] ARE NOT IN IT. Those are the legacy
+        // per-chunk mips at 16^3 and 8^3 -- 4096 and 512 bytes a page -- and a
+        // uniform 32 KiB pool would waste 8x and 64x on them.
+        std::unique_ptr<memory::UnifiedPagePool> m_unifiedPool;
+
+        /// LOD0's pages, taken in one block at bring-up.
+        ///
+        /// ⚠️ TAKEN FIRST, AND THAT IS LOAD-BEARING. A LOD0 page index also
+        /// indexes m_lodPools[1] and m_lodPools[2], which are sized for maxPages
+        /// -- so a LOD0 page numbered past maxPages would address those two pools
+        /// out of bounds. Claiming the block up front makes 0..maxPages-1 LOD0's
+        /// by construction rather than by the order the pagers happen to start.
+        std::vector<uint32_t> m_lod0Reserve;
+
+        /// Each coarse cascade's pages, taken when the cascade comes up.
+        std::vector<uint32_t> m_coarseReserve[SVO_MAX_LODS];
 
         /// Rule 4's plug chains: for each base cascade, the cascades above it,
         /// on the device. See LodSampling::parents.

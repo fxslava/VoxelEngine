@@ -19,6 +19,26 @@ the CSG stack), mutates a private scratch buffer, and then *injects* the result 
 whatever the streaming systems happen to be holding at that moment.
 `ResidencyMode::Forced` is the inverse of this rule and is being removed.
 
+**ZERO PINNING — the dependency is inverted.** The ABM never pins a cache page and never
+holds a lock. It mutates its own scratch and flags the affected chunks `Edited`; the pagers
+then fetch and merge those chunks on their own schedule, when they next touch them. The
+edit does not reach into the cache — **the cache comes to collect.**
+
+This is what removes the whole class of edit-path deadlock: there is no lock to contend
+for, no pin to expire, and no ordering between the brush and the streaming tick to get
+wrong. It also means `residentChildren` is the *only* refcount in the system, and it exists
+for one narrow purpose approved on its own terms — resolving topological ordering paradoxes
+where a parent's centre is further from the camera than its own children, so a
+distance-sorted eviction would take the parent first. It is **not** a locking primitive and
+must never acquire a second meaning.
+
+> ⚠️ **The inversion has a cost that must be designed for, not discovered.** A flagged chunk
+> is merged *whenever the pager gets to it*, so between the stroke and the merge the pool
+> holds pre-edit density. Two consequences: the edit must be durable in the ABM's own store
+> the moment it is flagged (a crash before the merge must not lose it), and the visible
+> result may lag the stroke by a frame or more. If a stroke must appear immediately, that is
+> a job for the mesh path — invalidate and re-bake from scratch — not for a pin.
+
 > **2. The world is infinite and the camera is fast.**
 
 No structure may be sized by the world. Anything indexed by a global grid — the dense page
@@ -93,12 +113,13 @@ The residency dependency is gone in both directions:
 
 | Component | Guarantee | State |
 |---|---|---|
-| `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction; `badReleases` must stay zero. | Built, device-free tested, not yet wired |
+| `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction; `badReleases` must stay zero. | **WIRED** — every cascade's density allocation |
 | `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger. Priority-not-recency eviction, finest-first, strict MIP pyramid via `residentChildren`, transactional ancestor chains. | Built, device-free tested, not yet wired |
 | `PingPongMeshCache` | Two linear geometry buffers plus a frame scratch; compaction instead of a free list; handles stable across compaction. | Built, device-tested (`PingPongMeshCache`, 11 tests), not yet wired |
 
-> ⚠️ All three are dark: nothing in `src/` outside their own translation units references
-> them. `DensityPager` still addresses pages as `getVoxelPool(0) + index * 32768`, and
+> ⚠️ **The other two are still dark.** `CascadeBudgetCoordinator` is instantiated by nothing
+> and `requestPage()` has no caller — the pagers reserve their pages at bring-up and never
+> allocate again, so there is nothing yet for it to intercept (see step 1b).
 > `MeshBlockAllocator` is still the geometry path.
 
 **Step 0 is done.** `test_cascade_budget_coordinator.cpp` — 24 device-free tests, ctest entry
@@ -126,10 +147,51 @@ The coordinator changed to earn them, and these are the contracts now pinned:
 
 ## Current step
 
-### 1. Wire `UnifiedPagePool` + `CascadeBudgetCoordinator`
+### 1a. Wire `UnifiedPagePool` — DONE
 
-Detail in "Wiring plan" below. Nothing behaves differently when it lands; it is a
-substitution of the allocator, verified by the 51 existing ctest entries staying green.
+LOD0 and all ten coarse cascades draw 32 KiB pages from one `cuMemAlloc` region. Twelve
+disjoint allocations became one; page indices are now globally unique across cascades.
+`m_lodPools[0]` and `m_coarsePool[lod]` are cached copies of the pool's base, which is what
+kept all 29 `base + index * 32768` call sites correct without an edit.
+
+Verified: build clean, 51/51 ctest, and both scene fixtures run headless to exit 0 —
+`Big.scene` brings up all 11 cascades from one 576 MiB region with zero errors and draws
+`L0:539 L1:313 L2:33` commands, the arena full-and-healthy as before.
+
+**The legacy per-chunk mips were left alone**, as scoped: `m_lodPools[1..2]` at 4096 and 512
+bytes a page keep their own allocations.
+
+> ⚠️ **A LOD0 PAGE INDEX ALSO INDEXES THE TWO LEGACY MIP POOLS**, which are sized for
+> `maxPages`. A LOD0 page numbered past `maxPages` addresses them out of bounds — real
+> corruption, not a refusal. LOD0 therefore claims its whole block from the pool at bring-up
+> *before any cascade can draw from it*, which makes `0..maxPages-1` LOD0's by construction
+> rather than by the order the pagers happen to start, and there is a hard check that fails
+> initialisation loudly if it is ever violated. **This coupling dies with the legacy mips,
+> not before.**
+
+### 1b. Make `CascadeBudgetCoordinator` the allocator — NOT DONE, and larger than it looks
+
+> ⚠️ **THE COORDINATOR HAS NOTHING TO INTERCEPT YET, BECAUSE THE PAGERS DO NOT ALLOCATE AT
+> RUNTIME.** Both take every page they will ever hold at bring-up and never give one back —
+> `coarsePager.cpp`: *"SLOTS TAKE THEIR PAGES ONCE, HERE, AND NEVER GIVE THEM BACK"*, and
+> `DensityPager` the same at init. What actually moves at runtime is **`DensityArena` slot
+> residency**, which is a different index space: a slot is recycled between chunks while its
+> page never changes.
+>
+> So implementing `ICascadePageOwner` on the pagers today would compile, register, and never
+> be called — `requestPage()` has no caller. Dead code that looks like wiring is worse than
+> no wiring, so it was not added.
+
+The real work, and why it is its own step: **migrate `DensityArena`'s slot residency onto the
+coordinator's ledger.** That means the arena's `acquire()`/eviction ranking is replaced by
+`requestPage()`/`residentChildren`, while its dirty/edited/generation/encode state machine —
+what 48 tests cover — stays exactly where it is. Only then do `mayEvict()` and
+`onPageRevoked()` have a caller, and only then does the strict pyramid actually constrain
+anything in the running engine.
+
+Blocked on: nothing technical. It should follow the spatial hash table rather than precede
+it, because the hash table is rebuilt from the coordinator's ledger and there is no point
+having two sources of residency truth in between.
 
 ### 2. Spatial hash page table
 

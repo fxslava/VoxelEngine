@@ -1,4 +1,5 @@
 #include "compute/svo/svoManager.h"
+#include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/terrainCanvas.h"
@@ -34,7 +35,51 @@ namespace compute::svo {
         // 1. Allocate the LEGACY per-chunk mip pools. Three, not SVO_MAX_LODS:
         //    a deep cascade's page lives in its own coarse pool and is brought
         //    up by initializeCoarseCascade() on demand.
-        for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
+        // ── THE ONE DENSITY ALLOCATION ──────────────────────────────────────
+        //
+        // LOD0 and every coarse cascade now draw 32 KiB pages from a single
+        // region instead of from twelve independently sized ones. m_lodPools[0]
+        // and m_coarsePool[lod] become cached copies of its base, which is what
+        // keeps every `base + index * 32768` call site correct without an edit.
+        m_unifiedPool = std::make_unique<memory::UnifiedPagePool>();
+
+        const uint32_t unifiedPages = m_maxPages + m_config.coarseReservePages;
+        if (!m_unifiedPool->initialize(unifiedPages)) {
+            LOG_ERROR("[SvoManager] the unified page pool ({} pages) could not be allocated.",
+                      unifiedPages);
+            return false;
+        }
+
+        // LOD0 CLAIMS ITS BLOCK FIRST. See m_lod0Reserve: a LOD0 page index also
+        // indexes the two legacy mip pools, which are sized for maxPages, so an
+        // index past maxPages would address those out of bounds.
+        m_lod0Reserve.reserve(m_maxPages);
+        for (uint32_t i = 0; i < m_maxPages; ++i) {
+            const uint32_t page = m_unifiedPool->acquire(0);
+            if (page == memory::kInvalidPage) {
+                LOG_ERROR("[SvoManager] the unified pool ran out at LOD0 page {} of {}.",
+                          i, m_maxPages);
+                return false;
+            }
+            if (page >= m_maxPages) {
+                LOG_ERROR("[SvoManager] LOD0 page {} is past maxPages {}; it cannot address the "
+                          "legacy mip pools. The pool was drawn from before LOD0 claimed it.",
+                          page, m_maxPages);
+                return false;
+            }
+            m_lod0Reserve.push_back(page);
+        }
+        // Handed out from the back, so reservePageIndex() issues ascending and a
+        // memory dump still matches a bring-up's page census.
+        std::reverse(m_lod0Reserve.begin(), m_lod0Reserve.end());
+
+        m_lodPools[0]      = m_unifiedPool->base();
+        m_lodCapacities[0] = (size_t)m_maxPages * getLodPageBytes(0);
+
+        // The LEGACY PER-CHUNK MIPS keep their own pools, and must: they are
+        // 4096 and 512 bytes a page, so a uniform 32 KiB pool would waste 8x and
+        // 64x on them. They are indexed by the same page index as LOD0.
+        for (uint32_t i = 1; i < SVO_LEGACY_LODS; ++i) {
             m_lodCapacities[i] = (size_t)m_maxPages * getLodPageBytes(i);
             CUDA_CHECK(cuMemAlloc(&m_lodPools[i], m_lodCapacities[i]));
             CUDA_CHECK(cuMemsetD8(m_lodPools[i], 0, m_lodCapacities[i]));
@@ -70,13 +115,15 @@ namespace compute::svo {
         m_globalSrvIdx  = 0;
 
         for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
-            if (m_lodPools[i]) { cuMemFree(m_lodPools[i]); m_lodPools[i] = 0; }
+            // i == 0 is the unified pool's base and is NOT ours to free.
+            if (i > 0 && m_lodPools[i]) { cuMemFree(m_lodPools[i]); m_lodPools[i] = 0; }
         }
 
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             if (m_dParentChain[lod])      { cuMemFree(m_dParentChain[lod]);           m_dParentChain[lod] = 0; }
             m_parentChainCount[lod] = 0;
-            if (m_coarsePool[lod])        { cuMemFree(m_coarsePool[lod]);              m_coarsePool[lod] = 0; }
+            m_coarsePool[lod] = 0;   // a cached copy of the unified pool's base
+            m_coarseReserve[lod].clear();
             if (m_coarseDeviceTable[lod]) { cuMemFree(m_coarseDeviceTable[lod]);       m_coarseDeviceTable[lod] = 0; }
             if (m_coarseHostTable[lod])   { cuMemFreeHost(m_coarseHostTable[lod]);     m_coarseHostTable[lod] = nullptr; }
             m_coarseTableCells[lod] = 0;
@@ -93,6 +140,9 @@ namespace compute::svo {
         m_nextFreePageIndex = 0;
         m_pages.clear();
         m_freePages.clear();
+        m_lod0Reserve.clear();
+        m_lodPools[0] = 0;
+        if (m_unifiedPool) { m_unifiedPool->destroy(); m_unifiedPool.reset(); }
         m_poolArenaOwned = false;
     }
 
@@ -469,14 +519,17 @@ namespace compute::svo {
         // refused rather than merely unused -- see isPoolArenaOwned().
         m_poolArenaOwned = true;
 
+        // Out of the block LOD0 claimed at bring-up, rather than out of a bump
+        // counter: the index has to be one the unified pool agrees LOD0 holds.
         uint32_t pageIndex;
         if (!m_freePages.empty()) {
             pageIndex = m_freePages.back();
             m_freePages.pop_back();
-        } else if (m_nextFreePageIndex < m_maxPages) {
-            pageIndex = m_nextFreePageIndex++;
+        } else if (!m_lod0Reserve.empty()) {
+            pageIndex = m_lod0Reserve.back();
+            m_lod0Reserve.pop_back();
         } else {
-            LOG_ERROR("[SvoManager] reservePageIndex: all {} pages are in use.", m_maxPages);
+            LOG_ERROR("[SvoManager] reservePageIndex: all {} LOD0 pages are in use.", m_maxPages);
             return UINT32_MAX;
         }
 
@@ -539,10 +592,36 @@ namespace compute::svo {
         m_coarseNextPage[lod]   = 0;
 
         const size_t tableBytes = cells * sizeof(uint32_t);
-        const size_t poolBytes  = static_cast<size_t>(pageCount) * kCoarsePageBytes;
 
-        CUDA_CHECK(cuMemAlloc(&m_coarsePool[lod], poolBytes));
-        CUDA_CHECK(cuMemsetD8(m_coarsePool[lod], 0, poolBytes));
+        // ── PAGES FROM THE UNIFIED POOL, NOT A REGION OF THIS CASCADE'S OWN ──
+        //
+        // Taken up front and held for the cascade's life, exactly as the old
+        // dedicated allocation was: CoarsePager hands every page to a slot at
+        // bring-up and never gives one back. Short is not a mode -- a cascade
+        // that cannot get its full count is refused here and disabled by the
+        // caller, because a slot with no page fills nowhere.
+        if (!m_unifiedPool || !m_unifiedPool->isReady()) {
+            LOG_ERROR("[SvoManager] initializeCoarseCascade({}): the unified pool is not up.", lod);
+            return false;
+        }
+
+        m_coarseReserve[lod].clear();
+        m_coarseReserve[lod].reserve(pageCount);
+        for (uint32_t i = 0; i < pageCount; ++i) {
+            const uint32_t page = m_unifiedPool->acquire(lod);
+            if (page == memory::kInvalidPage) {
+                LOG_ERROR("[SvoManager] initializeCoarseCascade({}): the unified pool had {} of "
+                          "{} pages. Raise SvoWorldConfig::coarseReservePages.",
+                          lod, i, pageCount);
+                for (uint32_t held : m_coarseReserve[lod]) m_unifiedPool->release(held);
+                m_coarseReserve[lod].clear();
+                return false;
+            }
+            m_coarseReserve[lod].push_back(page);
+        }
+        std::reverse(m_coarseReserve[lod].begin(), m_coarseReserve[lod].end());
+
+        m_coarsePool[lod] = m_unifiedPool->base();
 
         CUDA_CHECK(cuMemAlloc(&m_coarseDeviceTable[lod], tableBytes));
         CUDA_CHECK(cuMemsetD32(m_coarseDeviceTable[lod], SVO_PAGE_COMPRESSED, cells));
@@ -562,10 +641,12 @@ namespace compute::svo {
         m_coarseDirtyEnd[lod]   = 0;
 
         LOG_INFO("[SvoManager] Coarse cascade {} up: {}x{}x{} groups ({} cells, {:.2f} MB table), "
-                 "{} pages ({:.2f} MB pool), {} chunks per page",
+                 "{} pages ({:.2f} MB of the unified pool), {} chunks per page",
                  lod, m_coarseGrid[lod][0], m_coarseGrid[lod][1], m_coarseGrid[lod][2],
                  cells, tableBytes / (1024.0 * 1024.0),
-                 pageCount, poolBytes / (1024.0 * 1024.0), coarseGroupChunks(lod));
+                 pageCount,
+                 (static_cast<size_t>(pageCount) * kCoarsePageBytes) / (1024.0 * 1024.0),
+                 coarseGroupChunks(lod));
         return true;
     }
 
@@ -688,13 +769,15 @@ namespace compute::svo {
 
     uint32_t SvoManager::reserveCoarsePageIndex(uint32_t lod, CUstream stream) {
         if (!coarseCascadeReady(lod)) return UINT32_MAX;
-        if (m_coarseNextPage[lod] >= m_coarsePageCount[lod]) {
+        if (m_coarseReserve[lod].empty()) {
             LOG_ERROR("[SvoManager] reserveCoarsePageIndex({}): all {} pages are in use.",
                       lod, m_coarsePageCount[lod]);
             return UINT32_MAX;
         }
 
-        const uint32_t pageIndex = m_coarseNextPage[lod]++;
+        const uint32_t pageIndex = m_coarseReserve[lod].back();
+        m_coarseReserve[lod].pop_back();
+        ++m_coarseNextPage[lod];
 
         // One pool, one page size, one memset -- against reservePageIndex()'s
         // loop over three pools of three different strides. That simplification
@@ -708,10 +791,16 @@ namespace compute::svo {
         if (!coarseCascadeReady(lod)) return false;
         if (groupIndex >= m_coarseTableCells[lod]) return false;
 
-        if (!svoPageIsResident(pageIndex) || pageIndex >= m_coarsePageCount[lod]) {
-            LOG_ERROR("[SvoManager] setCoarsePageIndex(lod {}, group {}) refused: {} is not a "
-                      "valid coarse page index (pool holds {}).",
-                      lod, groupIndex, pageIndex, m_coarsePageCount[lod]);
+        // ⚠️ AGAINST THE POOL'S OWNERSHIP, NOT AGAINST A PER-CASCADE COUNT. Page
+        // indices are global now, so `< m_coarsePageCount[lod]` would reject
+        // every legitimate page above the first few and accept another cascade's.
+        // Asking the pool who holds it tests the thing that actually matters.
+        if (!svoPageIsResident(pageIndex) ||
+            !m_unifiedPool || m_unifiedPool->ownerOf(pageIndex) != lod) {
+            LOG_ERROR("[SvoManager] setCoarsePageIndex(lod {}, group {}) refused: page {} is not "
+                      "held by that cascade (owner {}).",
+                      lod, groupIndex, pageIndex,
+                      m_unifiedPool ? m_unifiedPool->ownerOf(pageIndex) : 0xFFu);
             return false;
         }
 
@@ -750,7 +839,8 @@ namespace compute::svo {
 
     void SvoManager::clearCoarsePage(uint32_t lod, uint32_t pageIndex, CUstream stream) const {
         if (lod == 0 || lod >= SVO_MAX_LODS || !m_coarsePool[lod]) return;
-        if (pageIndex >= m_coarsePageCount[lod]) return;
+        // The pool's ownership, not a per-cascade count: indices are global.
+        if (!m_unifiedPool || m_unifiedPool->ownerOf(pageIndex) != lod) return;
 
         cuMemsetD8Async(m_coarsePool[lod] + static_cast<size_t>(pageIndex) * kCoarsePageBytes,
                         0, kCoarsePageBytes, stream);

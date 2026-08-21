@@ -108,6 +108,38 @@ namespace core {
         /// density is still resident, so the world coarsens where it was
         /// detailed a moment ago; an exhausted arena defers the fault-in, so the
         /// world arrives late instead of leaving.
+        ///
+        /// ══ 1024 AS OF SHIFT 31, AND THE 384 ROW IS WHY ════════════════════
+        ///
+        /// The table above is `Untitled.scene`. `Big.scene` is a much larger CSG
+        /// tree and 384 was measured too small for it. Same build, 900 frames,
+        /// this number the only difference:
+        ///
+        ///   | meshPoolMB | cached chunks | exact | allocFail | HOLES |
+        ///   |---|---|---|---|---|
+        ///   | 384        |   771 | 660 | 2,326 | 97 (12.6%) |
+        ///   | 1024       | 2,115 | 880 |   697 | 109 (11.0%) |
+        ///
+        /// Cached geometry nearly TRIPLES and refused blocks fall 70%.
+        ///
+        /// ⚠️ AND THE HOLES DO NOT FOLLOW, WHICH IS THE RESULT WORTH KEEPING.
+        /// At 1024 the bake drains to `dirty 0 chunks` with `allocFail` flat at
+        /// +0, and 109 units still draw nothing. A hole is a cached RECORD with
+        /// no block at any cascade (VoxelMeshCache::noteHole), so those records
+        /// lost their blocks under cold-start pressure and nothing re-requests
+        /// them -- deliberately, because re-requesting every frame is the
+        /// treadmill noteHole() documents. Holes are therefore NOT capacity-
+        /// bound and will not be fixed by making this number larger again.
+        ///
+        /// ⚠️ AND THE SHIPPED DEFAULT STAYS 384 ANYWAY -- 1024 BELONGS IN THE
+        /// CONFIG FILE, NOT HERE. smoothPoolFloorFor(1024) is 256, which is
+        /// exactly smoothPoolMB's default, so shipping 1024 would leave the
+        /// frame pool set by the CLAMP rather than authored -- the one thing
+        /// `EngineConfig.TheShippedPairingIsLeftExactlyAsAuthored` exists to
+        /// forbid, and raising smoothPoolMB to dodge it would move a number
+        /// that was measured. A gibibyte of mesh pool is also a per-card
+        /// decision, which is what engineConfig.json is for; the repo's own
+        /// copy already carries `"meshPoolMB": 1024`.
         uint32_t meshPoolMB = 384;
 
         /// Cached Cubes instances, in MiB. 8 bytes each -- seven and a half

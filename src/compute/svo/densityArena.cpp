@@ -225,6 +225,9 @@ void DensityArena::initialize(const DensityArenaConfig& config) {
     if (m_config.slotCount == 0) m_config.slotCount = 1;
     if (m_config.maxEncodesPerTick == 0) m_config.maxEncodesPerTick = 1;
 
+    if (m_policy) {
+        for (const auto& [macroIdx, slot] : m_residency) m_policy->onUnbound(macroIdx, slot);
+    }
     m_slots.assign(m_config.slotCount, Slot{});
     m_residency.clear();
     m_recentlyEvicted.clear();
@@ -235,6 +238,12 @@ void DensityArena::initialize(const DensityArenaConfig& config) {
 }
 
 void DensityArena::reset() {
+    // The policy hears about every unbind, including a wholesale one. A policy
+    // that kept its ledger across a reset would believe the arena still held
+    // chunks whose slots have just been handed back.
+    if (m_policy) {
+        for (const auto& [macroIdx, slot] : m_residency) m_policy->onUnbound(macroIdx, slot);
+    }
     m_slots.assign(m_config.slotCount, Slot{});
     m_residency.clear();
     m_recentlyEvicted.clear();
@@ -252,6 +261,15 @@ uint32_t DensityArena::findFreeSlot() {
     const uint32_t slot = m_freeSlots.back();
     m_freeSlots.pop_back();
     return slot;
+}
+
+void DensityArena::takeFreeSlot(uint32_t slot) {
+    for (size_t i = 0; i < m_freeSlots.size(); ++i) {
+        if (m_freeSlots[i] != slot) continue;
+        m_freeSlots[i] = m_freeSlots.back();
+        m_freeSlots.pop_back();
+        return;
+    }
 }
 
 // ===========================================================================
@@ -422,17 +440,32 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
         m_recentlyEvicted.erase(seen);
     }
 
-    uint32_t slot = findFreeSlot();
-    if (slot == kInvalidSlot) {
-        slot = findEvictionVictim(ignoreWorkingSetLock);
-        if (slot == kInvalidSlot) {
-            // Everything resident is pinned, encoding, or dirty. Forcing one out
-            // would either race a transfer or destroy user data, so the honest
-            // answer is to refuse and let the caller drain encodes first.
-            ++m_stats.acquireFailures;
-            return AcquireStatus::Full;
-        }
+    // ── THE CHOICE, WHICH IS THE ONLY PART A POLICY OWNS ────────────────────
+    uint32_t slot;
+    if (m_policy) {
+        slot = m_policy->chooseSlot(macroIdx, ignoreWorkingSetLock);
+        // A policy may legitimately name a slot that is still on the free stack;
+        // leaving it there would hand the same slot out twice.
+        if (slot < m_slots.size()) takeFreeSlot(slot);
+    } else {
+        slot = findFreeSlot();
+        if (slot == kInvalidSlot) slot = findEvictionVictim(ignoreWorkingSetLock);
+    }
 
+    if (slot == kInvalidSlot) {
+        // Everything resident is pinned, encoding, or dirty. Forcing one out
+        // would either race a transfer or destroy user data, so the honest
+        // answer is to refuse and let the caller drain encodes first.
+        ++m_stats.acquireFailures;
+        return AcquireStatus::Full;
+    }
+
+    // ── AND EVERYTHING PAST HERE IS STATE, WHICHEVER CHOSE ──────────────────
+    //
+    // Tested on OCCUPANCY rather than on "did we evict": the built-in path knows
+    // which branch it took, an injected policy does not, and the unbind a
+    // recycled slot needs is the same either way.
+    if (m_slots[slot].state != SlotState::Free) {
         outEvictedMacro = m_slots[slot].macroIdx;
 
         // Dirty here means "unencoded", and the victim search has already
@@ -445,6 +478,7 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
         m_residency.erase(outEvictedMacro);
         ++m_stats.evictions;
         m_recentlyEvicted[outEvictedMacro] = m_tick;
+        if (m_policy) m_policy->onUnbound(outEvictedMacro, slot);
     }
 
     {
@@ -474,6 +508,7 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
 
     m_residency[macroIdx] = slot;
     ++m_stats.acquires;
+    if (m_policy) m_policy->onBound(macroIdx, slot);
 
     outSlot = slot;
     return AcquireStatus::Acquired;

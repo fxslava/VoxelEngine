@@ -443,6 +443,48 @@ namespace compute::svo {
      * Not thread-safe. Driven from the tick that owns the bake pipeline, like
      * everything else in this layer.
      */
+    /**
+     * @brief Who chooses the slot an acquire lands in.
+     *
+     * The arena's built-in choice -- the free stack, then the coldest lawful
+     * slot off the LRU list -- is the DEFAULT and stays first class. Leaving the
+     * policy null selects it, and two of the three clients keep it forever:
+     * VoxelLayerCache operates in an isolated per-layer coordinate space that
+     * never joins the camera's streaming budget and has no PageKey at all, and
+     * CoarsePager has not migrated.
+     *
+     * ⚠️ AN INJECTED POLICY REPLACES THE CHOICE AND NOTHING ELSE. Everything the
+     * arena does once it holds a slot -- unbinding the previous occupant,
+     * refault accounting, the generation reset a recycled slot needs, the LRU
+     * and encode indices, THE ONE RULE -- is state, is unchanged, and is not the
+     * policy's to reimplement. A policy that starts deciding what a slot MEANS
+     * rather than which slot to take has taken the arena's job.
+     */
+    class IArenaResidency {
+    public:
+        virtual ~IArenaResidency() = default;
+
+        /**
+         * @brief The slot to bind @p macroIdx into.
+         * @return a FREE slot, or an OCCUPIED one whose tenant the arena then
+         *         evicts, or kInvalidSlot to refuse. Refusing is lawful and is
+         *         not a failure: the caller degrades rather than forcing.
+         */
+        virtual uint32_t chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock) = 0;
+
+        /// The arena has bound @p macroIdx into @p slot.
+        virtual void onBound(uint32_t macroIdx, uint32_t slot) = 0;
+
+        /// The arena no longer holds @p macroIdx.
+        ///
+        /// ⚠️ EVERY unbind, not merely evictions. A policy told only about the
+        /// evictions it caused would drift from the arena the first time
+        /// anything gave a slot back by another route, and a policy that
+        /// disagrees with the arena about who is resident hands out a slot that
+        /// is already occupied.
+        virtual void onUnbound(uint32_t macroIdx, uint32_t slot) = 0;
+    };
+
     class DensityArena {
     public:
         void initialize(const DensityArenaConfig& config = {});
@@ -506,6 +548,13 @@ namespace compute::svo {
         ///        instead of a bake-evict loop. TRUE only for the EDIT path,
         ///        where "come back later" is not an available answer and a
         ///        dropped chunk is lost user work. See workingSetLockTicks.
+        /// Installs an external slot-choice policy, or nullptr for the built-in
+        /// LRU. Set once at bring-up; swapping it while slots are bound would
+        /// leave the new policy with no idea what is resident.
+        void setResidencyPolicy(IArenaResidency* policy) { m_policy = policy; }
+
+        IArenaResidency* residencyPolicy() const { return m_policy; }
+
         AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro,
                               bool* outEvictedWasDiscarded = nullptr,
                               bool ignoreWorkingSetLock = false);
@@ -938,6 +987,14 @@ namespace compute::svo {
         /// dirtyEvictionsRefused can still be charged per search now that the
         /// search does not visit them. See findEvictionVictim().
         uint32_t m_onlyCopyUnpinned = 0;
+
+        /// Null selects the built-in LRU. See IArenaResidency.
+        IArenaResidency* m_policy = nullptr;
+
+        /// Removes @p slot from the free stack wherever it sits, for a policy
+        /// that named a free slot rather than popping one. Swap-erased: the
+        /// stack has no order worth preserving.
+        void takeFreeSlot(uint32_t slot);
 
         void lruUnlink(uint32_t slot);
         void lruPushBack(uint32_t slot);

@@ -543,6 +543,129 @@ TEST_F(CascadeBudgetTest, AGrantIsVisibleAndCannotBeTakenInTheSameFrame) {
 }
 
 // ============================================================================
+// 4b. SCOPED IMMUNITY, AND THE UNREQUESTED PAGE
+// ============================================================================
+
+TEST_F(CascadeBudgetTest, AnOperationDoesNotEvictThePagesItHasAlreadyTaken) {
+    // The regression this exists for, measured before it was fixed: a sector
+    // fault-in decoding eight chunks into a smaller budget evicted the siblings
+    // it had itself just decoded, and the operation scribbled over its own
+    // density -- 2,469 mismatched voxels in the chunk the fault-in was FOR.
+    bringUp(/*pages*/ 4, /*maxLod*/ 1);   // one level, so a page is a page
+
+    std::vector<PageKey> taken;
+    {
+        compute::svo::AllocationTransaction tx(co);
+        for (int32_t i = 0; i < 4; ++i) {
+            const PageKey k = makePageKey(i, 0, 0, 0);
+            ASSERT_NE(request(k), kInvalidPage) << "chunk " << i;
+            taken.push_back(k);
+        }
+        EXPECT_EQ(co.protectedPages(), 4u);
+        EXPECT_TRUE(co.inTransaction());
+
+        // The pool is now empty and everything in it belongs to this operation,
+        // so a fifth chunk must be REFUSED rather than served by cannibalising
+        // one of the four.
+        PageGrant grant{};
+        EXPECT_EQ(request(makePageKey(99, 0, 0, 0), &grant), kInvalidPage);
+        EXPECT_EQ(grant, PageGrant::Denied);
+
+        for (const PageKey k : taken) {
+            EXPECT_TRUE(co.isResident(k)) << "the operation evicted one of its own pages";
+        }
+    }
+
+    // Closing lifts the immunity and keeps the pages: they were granted
+    // lawfully, and the scope protected the ALLOCATION, not the data.
+    EXPECT_EQ(co.protectedPages(), 0u);
+    EXPECT_FALSE(co.inTransaction());
+    for (const PageKey k : taken) EXPECT_TRUE(co.isResident(k));
+
+    // ...and now somebody else may have one.
+    co.beginFrame();
+    PageGrant grant{};
+    EXPECT_NE(request(makePageKey(99, 0, 0, 0), &grant), kInvalidPage);
+    EXPECT_EQ(grant, PageGrant::GrantedByEviction);
+    EXPECT_TRUE(co.validate());
+}
+
+TEST_F(CascadeBudgetTest, TransactionsNestAndOnlyTheOutermostLiftsImmunity) {
+    bringUp(8, 1);
+
+    {
+        compute::svo::AllocationTransaction outer(co);
+        ASSERT_NE(request(makePageKey(0, 0, 0, 0)), kInvalidPage);
+        {
+            compute::svo::AllocationTransaction inner(co);
+            ASSERT_NE(request(makePageKey(1, 0, 0, 0)), kInvalidPage);
+            EXPECT_EQ(co.protectedPages(), 2u);
+        }
+        // The inner scope closing must not expose what the outer one holds.
+        EXPECT_TRUE(co.inTransaction());
+        EXPECT_EQ(co.protectedPages(), 2u);
+    }
+    EXPECT_FALSE(co.inTransaction());
+    EXPECT_EQ(co.protectedPages(), 0u);
+    EXPECT_TRUE(co.validate());
+}
+
+TEST_F(CascadeBudgetTest, AnOpportunisticRequestNeverEvictsAnything) {
+    bringUp(/*pages*/ 3, /*maxLod*/ 1);
+
+    // Fill it with pages somebody asked for.
+    for (int32_t i = 0; i < 3; ++i) ASSERT_NE(request(makePageKey(i, 0, 0, 0)), kInvalidPage);
+    ASSERT_EQ(pool.freePages(), 0u);
+
+    co.beginFrame();
+
+    // A sibling nobody asked for. It is free to keep and worthless to fight
+    // for, so a full cache simply drops it.
+    uint32_t page = kInvalidPage;
+    const PageGrant grant = co.requestPage(makePageKey(50, 0, 0, 0), page, nullptr,
+                                           compute::svo::RequestMode::Opportunistic);
+    EXPECT_EQ(grant, PageGrant::Denied);
+    EXPECT_EQ(page, kInvalidPage);
+
+    EXPECT_EQ(residentTotal(), 3u) << "an unrequested sibling displaced a requested page";
+    for (uint32_t lod = 0; lod < co.maxLod(); ++lod) EXPECT_EQ(co.stats().evictions[lod], 0u);
+    for (int32_t i = 0; i < 3; ++i) EXPECT_TRUE(co.isResident(makePageKey(i, 0, 0, 0)));
+    EXPECT_TRUE(co.validate());
+}
+
+TEST_F(CascadeBudgetTest, AnOpportunisticRequestLandsWhileThereIsRoomToSpare) {
+    UnifiedPagePool bigPool;
+    bigPool.adopt(0, 8);
+
+    CascadeBudgetConfig config;
+    config.maxLod = 1;
+    // Two pages must survive an opportunistic grant: "abundant", as a number.
+    config.opportunisticReserve = 2;
+
+    CascadeBudgetCoordinator opp;
+    opp.initialize(&bigPool, config);
+
+    uint32_t page = kInvalidPage;
+    for (int32_t i = 0; i < 5; ++i) {
+        ASSERT_EQ(opp.requestPage(makePageKey(i, 0, 0, 0), page), PageGrant::Granted);
+    }
+    ASSERT_EQ(bigPool.freePages(), 3u);
+
+    // 3 free, reserve 2 -> one to spare, so the sibling lands.
+    EXPECT_EQ(opp.requestPage(makePageKey(60, 0, 0, 0), page, nullptr,
+                              compute::svo::RequestMode::Opportunistic),
+              PageGrant::Granted);
+    ASSERT_EQ(bigPool.freePages(), 2u);
+
+    // At the reserve exactly, the next one is dropped rather than eating it.
+    EXPECT_EQ(opp.requestPage(makePageKey(61, 0, 0, 0), page, nullptr,
+                              compute::svo::RequestMode::Opportunistic),
+              PageGrant::Denied);
+    EXPECT_EQ(bigPool.freePages(), 2u) << "the reserve was spent";
+    EXPECT_TRUE(opp.validate());
+}
+
+// ============================================================================
 // 5. CHURN -- every invariant at once, over an arbitrary interleaving
 // ============================================================================
 

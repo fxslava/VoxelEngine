@@ -42,6 +42,8 @@ void CascadeBudgetCoordinator::reset() {
         // The owner outlives a reset: it is wiring, not state.
     }
     m_inFlight.clear();
+    m_txProtected.clear();
+    m_txDepth = 0;
     m_stats = CascadeBudgetStats{};
     m_frame = 1;
 }
@@ -176,8 +178,34 @@ void CascadeBudgetCoordinator::eraseAt(uint32_t lod, uint32_t pos) {
     m_stats.residentPages[lod] = static_cast<uint32_t>(c.ring.size());
 }
 
+void CascadeBudgetCoordinator::beginTransaction() {
+    ++m_txDepth;
+}
+
+void CascadeBudgetCoordinator::endTransaction() {
+    if (m_txDepth == 0) return;
+    // Only the outermost scope lifts the protection: an inner helper closing its
+    // own transaction must not expose everything its caller has taken so far.
+    if (--m_txDepth == 0) m_txProtected.clear();
+}
+
+bool CascadeBudgetCoordinator::isImmune(PageKey key) const {
+    for (const PageKey k : m_inFlight)    { if (k == key) return true; }
+    for (const PageKey k : m_txProtected) { if (k == key) return true; }
+    return false;
+}
+
+uint32_t CascadeBudgetCoordinator::acquireOpportunistic(uint32_t lod) {
+    // NEVER EVICTS. A page nobody asked for may not cost a page somebody did,
+    // and it may not eat the reserve the next real request will need.
+    if (m_pool->freePages() <= m_config.opportunisticReserve) return memory::kInvalidPage;
+    return m_pool->acquire(lod);
+}
+
 uint32_t CascadeBudgetCoordinator::acquireOrEvict(uint32_t lod, EvictedPage& outVictim,
-                                                  bool& outEvicted) {
+                                                  bool& outEvicted, RequestMode mode) {
+    if (mode == RequestMode::Opportunistic) return acquireOpportunistic(lod);
+
     // A cascade at its ceiling funds itself. Evicting a neighbour here would let
     // the quota be exceeded in every cascade at once, which is not a budget.
     if (overQuota(lod)) {
@@ -202,7 +230,7 @@ uint32_t CascadeBudgetCoordinator::acquireOrEvict(uint32_t lod, EvictedPage& out
     return page;
 }
 
-bool CascadeBudgetCoordinator::ensureResident(PageKey key) {
+bool CascadeBudgetCoordinator::ensureResident(PageKey key, RequestMode mode) {
     if (find(key)) return true;
 
     const uint32_t lod = pageKeyLod(key);
@@ -211,11 +239,13 @@ bool CascadeBudgetCoordinator::ensureResident(PageKey key) {
     // PARENT FIRST, ALWAYS. insertEntry() increments the parent's counter, so
     // the parent has to exist before the child lands or the link is silently
     // dropped and the pyramid is broken from birth.
-    if (!isRootLod(lod) && !ensureResident(parentKeyOf(key))) return false;
+    // The mode flows up the chain: an ancestor funded for an opportunistic
+    // sibling must not evict anything either.
+    if (!isRootLod(lod) && !ensureResident(parentKeyOf(key), mode)) return false;
 
     EvictedPage victim;
     bool evicted = false;
-    const uint32_t page = acquireOrEvict(lod, victim, evicted);
+    const uint32_t page = acquireOrEvict(lod, victim, evicted, mode);
     if (page == memory::kInvalidPage) return false;
 
     insertEntry(key, page);
@@ -247,7 +277,7 @@ void CascadeBudgetCoordinator::unwind() {
 }
 
 PageGrant CascadeBudgetCoordinator::requestPage(PageKey key, uint32_t& outPage,
-                                                EvictedPage* outEvicted) {
+                                                EvictedPage* outEvicted, RequestMode mode) {
     outPage = memory::kInvalidPage;
     if (outEvicted) *outEvicted = EvictedPage{};
 
@@ -271,7 +301,7 @@ PageGrant CascadeBudgetCoordinator::requestPage(PageKey key, uint32_t& outPage,
 
     // The whole chain, or nothing. A half-built chain would leave a page whose
     // parent is missing, which the ancestor walk cannot read past.
-    if (!ensureResident(key)) {
+    if (!ensureResident(key, mode)) {
         unwind();
         ++m_stats.denials[lod];
         return PageGrant::Denied;
@@ -285,6 +315,11 @@ PageGrant CascadeBudgetCoordinator::requestPage(PageKey key, uint32_t& outPage,
     Entry* e = find(key);
     outPage = e->pageIndex;
     ++m_stats.grants[lod];
+
+    // Immune until the scope that paid for it closes. Ancestors funded for it
+    // are protected too -- an operation whose chain is torn out mid-way is in
+    // the same state as one whose leaf is.
+    if (m_txDepth > 0) m_txProtected.push_back(key);
 
     if (m_lastVictim.valid()) {
         if (outEvicted) *outEvicted = m_lastVictim;
@@ -334,9 +369,10 @@ bool CascadeBudgetCoordinator::findVictim(uint32_t firstLod, uint32_t lastLod, b
             // because it is the cheapest test and rejects the most.
             if (e.residentChildren != 0) { ++m_stats.pyramidSkips; continue; }
 
-            // A page this very transaction inserted is not a candidate: it has no
-            // children YET, and taking it would break the chain being built.
-            if (std::find(m_inFlight.begin(), m_inFlight.end(), e.key) != m_inFlight.end()) continue;
+            // A page this chain or this OPERATION just inserted is not a
+            // candidate: the chain's ancestors have no children yet, and an
+            // operation's earlier pages are the density it is still decoding.
+            if (isImmune(e.key)) continue;
 
             if ((e.visibleFrame == m_frame) != takeVisible) continue;
             if (c.owner && !c.owner->mayEvict(e.key)) continue;

@@ -5,15 +5,13 @@
 #include <cuda.h>
 
 namespace compute {
-
 class CompactionNode : public iSimNode {
 private:
     static constexpr uint32_t SCAN_BLOCK_SIZE = 1024;
 
-    // Store only the nodes that depend on the ping-pong (per-frame) buffers
     CUgraphNode m_maskNode    = nullptr;
     CUgraphNode m_scatterNode = nullptr;
-    
+
     uint32_t m_count = 0;
     CudaManager* m_cuda = nullptr;
 
@@ -38,7 +36,7 @@ public:
         CUgraph graph,
         const std::vector<CUgraphNode>& deps,
         const SimDataBundle& bundle,
-        float /*dt*/) override
+        float ) override
     {
         m_count = bundle.particles.count;
         if (m_count == 0) return nullptr;
@@ -63,51 +61,43 @@ public:
 
         uint32_t gridX = (m_count + 255) / 256;
 
-        // 1. mask
         m_maskNode = m_cuda->addGraphNode(graph, deps,
             "shaders/compact.ptx|build_alive_mask_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
             posFront, aliveMask, m_count);
 
-        // 2. scan L0
         CUgraphNode scanL0Node = m_cuda->addGraphNode(graph, {m_maskNode},
             "shaders/compact.ptx|block_exclusive_scan_kernel",
             numBlocksL0, 1, 1,  SCAN_BLOCK_SIZE, 1, 1,  2 * SCAN_BLOCK_SIZE * sizeof(uint32_t),
             aliveMask, prefixSums, blockSumsL0, m_count);
 
-        // 3. scan L1
         uint32_t scanGridL1 = (numBlocksL0 < 1) ? 1 : numBlocksL1;
         CUgraphNode scanL1Node = m_cuda->addGraphNode(graph, {scanL0Node},
             "shaders/compact.ptx|block_exclusive_scan_kernel",
             scanGridL1, 1, 1,  SCAN_BLOCK_SIZE, 1, 1,  2 * SCAN_BLOCK_SIZE * sizeof(uint32_t),
             blockSumsL0, blockSumsL0, blockSumsL1, numBlocksL0);
 
-        // 4. scan L2
         CUgraphNode scanL2Node = m_cuda->addGraphNode(graph, {scanL1Node},
             "shaders/compact.ptx|block_exclusive_scan_kernel",
             1, 1, 1,  SCAN_BLOCK_SIZE, 1, 1,  2 * SCAN_BLOCK_SIZE * sizeof(uint32_t),
             blockSumsL1, blockSumsL1, nullPtr, numBlocksL1);
 
-        // 5. prop L1
         uint32_t propGridL1 = (numBlocksL0 < 1) ? 1 : numBlocksL1;
         CUgraphNode propL1Node = m_cuda->addGraphNode(graph, {scanL2Node},
             "shaders/compact.ptx|propagate_block_sums_kernel",
             propGridL1, 1, 1,  SCAN_BLOCK_SIZE, 1, 1,  0,
             blockSumsL1, blockSumsL0, numBlocksL0);
 
-        // 6. prop L0
         CUgraphNode propL0Node = m_cuda->addGraphNode(graph, {propL1Node},
             "shaders/compact.ptx|propagate_block_sums_kernel",
             numBlocksL0, 1, 1,  SCAN_BLOCK_SIZE, 1, 1,  0,
             blockSumsL0, prefixSums, m_count);
 
-        // 7. count
         CUgraphNode countNode = m_cuda->addGraphNode(graph, {propL0Node},
             "shaders/compact.ptx|write_compacted_count_kernel",
             1, 1, 1,  1, 1, 1,  0,
             prefixSums, aliveMask, compactedCount, m_count);
 
-        // 8. scatter
         m_scatterNode = m_cuda->addGraphNode(graph, {countNode},
             "shaders/compact.ptx|scatter_alive_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
@@ -116,11 +106,10 @@ public:
         return m_scatterNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float /*dt*/) override
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float ) override
     {
         if (!execGraph || !m_maskNode || m_count == 0) return;
 
-        // Ping-pong: pull the current frame's buffers
         uint32_t front = bundle.particles.frame % 2;
         CUdeviceptr posFront = bundle.particles.positions[front];
         CUdeviceptr velFront = bundle.particles.velocities[front];
@@ -129,7 +118,6 @@ public:
 
         uint32_t gridX = (m_count + 255) / 256;
 
-        // Update only the nodes that depend on the ping-pong buffers
         m_cuda->updateGraphNode(execGraph, m_maskNode,
             "shaders/compact.ptx|build_alive_mask_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
@@ -138,9 +126,9 @@ public:
         m_cuda->updateGraphNode(execGraph, m_scatterNode,
             "shaders/compact.ptx|scatter_alive_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
-            posFront, velFront, posBack, velBack, 
+            posFront, velFront, posBack, velBack,
             bundle.particles.aliveMask, bundle.particles.prefixSums, m_count);
     }
 };
 
-} // namespace compute
+}

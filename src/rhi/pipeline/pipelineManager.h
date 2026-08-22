@@ -13,7 +13,7 @@ namespace rhi {
 
         Microsoft::WRL::ComPtr<ID3D12RootSignature> globalRootSignature;
         ID3D12Device* device = nullptr;
-        
+
         shaderCache sCache;
         psoCache pCache;
 
@@ -24,21 +24,21 @@ namespace rhi {
         void destroy();
 
         ID3D12RootSignature* getGlobalRootSignature() const { return globalRootSignature.Get(); }
-        
+
         const shaderReflector* getShaderReflector(const ShaderDesc& desc) {
             CachedShader* cached = sCache.getOrCompile(desc);
             return cached ? &cached->reflector : nullptr;
         }
 
         ID3D12PipelineState* getComputePSO(
-            const std::string& psoName, 
+            const std::string& psoName,
             const ShaderDesc& csDesc
         );
 
         ID3D12PipelineState* getGraphicsPSO(
-            const std::string& psoName, 
-            const ShaderDesc& vsDesc, 
-            const ShaderDesc& psDesc, 
+            const std::string& psoName,
+            const ShaderDesc& vsDesc,
+            const ShaderDesc& psDesc,
             const std::vector<D3D12_INPUT_ELEMENT_DESC>& inputLayout,
             const std::vector<DXGI_FORMAT>& rtvFormats,
             DXGI_FORMAT dsvFormat = DXGI_FORMAT_D32_FLOAT,

@@ -1,26 +1,3 @@
-/**
- * @file test_rock_kernel.cpp
- * @brief The rock modifier on the GPU: SDF sign, quantisation, and the CSG union.
- *
- * The CPU-side geometry is covered by test_rock_modifier.cpp. This suite is
- * about the half that only exists on the device, and specifically about the
- * three things that are easy to get backwards in a uint8 density field and
- * produce plausible-looking garbage rather than a crash:
- *
- *   * the SENSE of the field -- solid is the HIGH value, so a union is max();
- *     writing min() carves a hole in the terrain and still meshes cleanly;
- *   * the ISOVALUE -- mc.cu interpolates at exactly 127, so the quantisation has
- *     to put the zero crossing there and not half a voxel away;
- *   * the UNION -- the rock may never remove terrain that was already solid,
- *     which is the invariant the CAS loop in atomicBlendU8 has to preserve
- *     under any interleaving.
- *
- * The kernel is launched directly rather than through RockModifierSystem: the
- * system's job is page materialisation and terrain restore, which needs a
- * voxelised world and a heightmap. Here a page is filled by hand so the field
- * under test is exactly known and the assertions can be analytic.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/cudaManager.h"
@@ -39,14 +16,11 @@ using compute::svo::RockGpuParams;
 using compute::svo::SVO_PAGE_DIM;
 
 namespace {
-
-constexpr int   kDim       = static_cast<int>(SVO_PAGE_DIM); // 32
+constexpr int   kDim       = static_cast<int>(SVO_PAGE_DIM);
 constexpr float kIsoValue  = 127.0f;
-constexpr float kVoxelSize = 1.0f;  // one metre per voxel keeps every expectation readable
+constexpr float kVoxelSize = 1.0f;
 constexpr float kBand      = 2.0f * kVoxelSize;
 
-/// World origin of the test page. Non-zero on purpose: a kernel that forgot to
-/// add worldMin would still pass with the origin at zero.
 constexpr float kWorldMinX = -16.0f;
 constexpr float kWorldMinY = -8.0f;
 constexpr float kWorldMinZ = -16.0f;
@@ -55,15 +29,13 @@ inline size_t voxelIndex(int x, int y, int z) {
     return static_cast<size_t>(y) * (kDim * kDim) + static_cast<size_t>(z) * kDim + x;
 }
 
-/// World position of a voxel corner -- must match both the kernel and
-/// VoxelRenderManager::getWorldMatrix().
 inline DirectX::XMFLOAT3 voxelWorld(int x, int y, int z) {
     return { kWorldMinX + x * kVoxelSize,
              kWorldMinY + y * kVoxelSize,
              kWorldMinZ + z * kVoxelSize };
 }
 
-} // namespace
+}
 
 class RockKernelTest : public ::testing::Test {
 protected:
@@ -77,8 +49,6 @@ protected:
     void SetUp() override {
         cuda = new CudaManager();
 
-        // Same policy as the other GPU suites: skip rather than fail on a
-        // GPU-less runner, so CI does not go red for an environmental reason.
         if (!cuda->initialize()) {
             delete cuda;
             cuda = nullptr;
@@ -110,9 +80,6 @@ protected:
         }
     }
 
-    /// Params for a rock centred in the page, with noise disabled unless asked.
-    /// A noiseless rock is an exact analytic sphere, which is what makes the
-    /// surface assertions below checkable rather than approximate.
     RockGpuParams makeParams(float radius,
                              const DirectX::XMFLOAT3& centre,
                              float ridgeAmplitude = 0.0f,
@@ -120,7 +87,6 @@ protected:
                              float blendRadius    = 0.0f) const {
         RockGpuParams p{};
 
-        // Pure translation: world -> local is a translation by -centre.
         p.worldToLocal[0]  = 1.0f; p.worldToLocal[1]  = 0.0f; p.worldToLocal[2]  = 0.0f;
         p.worldToLocal[3]  = -centre.x;
         p.worldToLocal[4]  = 0.0f; p.worldToLocal[5]  = 1.0f; p.worldToLocal[6]  = 0.0f;
@@ -161,12 +127,6 @@ protected:
     }
 };
 
-// ===========================================================================
-// SDF SENSE AND QUANTISATION
-// ===========================================================================
-
-// The headline invariant: inside the sphere is solid under mc.cu's `> 127`
-// test, outside is not. An inverted union (min instead of max) fails here.
 TEST_F(RockKernelTest, SphereInteriorIsSolidAndExteriorIsAir) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 0.0f, 0.0f };
     const float radius = 8.0f;
@@ -186,8 +146,6 @@ TEST_F(RockKernelTest, SphereInteriorIsSolidAndExteriorIsAir) {
 
         const int density = h_pool[voxelIndex(x, y, z)];
 
-        // Stay a full band away from the surface so quantisation rounding
-        // cannot make the expectation ambiguous.
         if (d < -kBand) {
             EXPECT_GT(density, static_cast<int>(kIsoValue))
                 << "interior voxel (" << x << "," << y << "," << z << ") must be solid";
@@ -203,8 +161,6 @@ TEST_F(RockKernelTest, SphereInteriorIsSolidAndExteriorIsAir) {
     EXPECT_GT(exteriorChecked, 100);
 }
 
-// The zero crossing has to sit at 127, because that is where mc.cu interpolates.
-// A half-voxel offset here shifts the whole meshed surface.
 TEST_F(RockKernelTest, DensityCrossesTheIsovalueAtTheAnalyticSurface) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 0.0f, 0.0f };
     const float radius = 8.0f;
@@ -212,7 +168,6 @@ TEST_F(RockKernelTest, DensityCrossesTheIsovalueAtTheAnalyticSurface) {
     uploadPool();
     runKernel(makeParams(radius, centre));
 
-    // Walk +x from the centre and find where the field crosses 127.
     const int cy = static_cast<int>((centre.y - kWorldMinY) / kVoxelSize);
     const int cz = static_cast<int>((centre.z - kWorldMinZ) / kVoxelSize);
     const int cx = static_cast<int>((centre.x - kWorldMinX) / kVoxelSize);
@@ -226,14 +181,10 @@ TEST_F(RockKernelTest, DensityCrossesTheIsovalueAtTheAnalyticSurface) {
 
     ASSERT_GE(crossing, 0) << "no isosurface crossing found along +x";
 
-    // The crossing voxel must bracket the analytic radius.
     const float crossWorldX = voxelWorld(crossing, cy, cz).x;
     EXPECT_NEAR(crossWorldX - centre.x, radius, 1.5f * kVoxelSize);
 }
 
-// Deep interior must saturate rather than plateau just above the isovalue --
-// otherwise a coarser LOD's box filter drags it back under 127 and the rock
-// thins out with distance.
 TEST_F(RockKernelTest, DeepInteriorSaturates) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 0.0f, 0.0f };
 
@@ -247,16 +198,7 @@ TEST_F(RockKernelTest, DeepInteriorSaturates) {
     EXPECT_EQ(static_cast<int>(h_pool[voxelIndex(cx, cy, cz)]), 255);
 }
 
-// ===========================================================================
-// CSG UNION
-// ===========================================================================
-
-// The invariant the CAS loop exists to preserve: a union may only ever add
-// solid. Pre-fill the page with solid terrain and confirm the rock never
-// lowers a single voxel.
 TEST_F(RockKernelTest, UnionNeverRemovesExistingTerrain) {
-    // Solid slab across the bottom half of the page, exactly as the voxeliser
-    // would leave it: hard 255 below, hard 0 above.
     for (int y = 0; y < kDim; ++y)
     for (int z = 0; z < kDim; ++z)
     for (int x = 0; x < kDim; ++x) {
@@ -265,8 +207,6 @@ TEST_F(RockKernelTest, UnionNeverRemovesExistingTerrain) {
 
     const std::vector<uint8_t> before = h_pool;
 
-    // A rock straddling the slab surface, so the interesting case -- rock air
-    // over terrain solid -- actually occurs.
     const DirectX::XMFLOAT3 centre{ 0.0f, kWorldMinY + (kDim / 2) * kVoxelSize, 0.0f };
 
     uploadPool();
@@ -279,8 +219,6 @@ TEST_F(RockKernelTest, UnionNeverRemovesExistingTerrain) {
     }
 }
 
-// The rock must actually add something -- a test that only checks "never
-// removes" would pass on a kernel that did nothing at all.
 TEST_F(RockKernelTest, UnionAddsTheRockAboveTheTerrain) {
     for (int y = 0; y < kDim; ++y)
     for (int z = 0; z < kDim; ++z)
@@ -293,7 +231,6 @@ TEST_F(RockKernelTest, UnionAddsTheRockAboveTheTerrain) {
     uploadPool();
     runKernel(makeParams(7.0f, centre));
 
-    // Just above the slab, at the rock's centre column: was air, must now be solid.
     const int cx = static_cast<int>((centre.x - kWorldMinX) / kVoxelSize);
     const int cz = static_cast<int>((centre.z - kWorldMinZ) / kVoxelSize);
 
@@ -301,9 +238,6 @@ TEST_F(RockKernelTest, UnionAddsTheRockAboveTheTerrain) {
               static_cast<int>(kIsoValue));
 }
 
-// Re-applying the same rock must change nothing. max() is idempotent, and the
-// CAS loop must not turn it into an accumulate -- which is exactly the bug a
-// naive read-add-write would introduce.
 TEST_F(RockKernelTest, RepeatedApplicationIsIdempotent) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 0.0f, 0.0f };
     const RockGpuParams params = makeParams(8.0f, centre, 0.4f, 1.0f);
@@ -312,17 +246,10 @@ TEST_F(RockKernelTest, RepeatedApplicationIsIdempotent) {
     runKernel(params);
     const std::vector<uint8_t> once = h_pool;
 
-    runKernel(params); // pool already holds the first result
+    runKernel(params);
     EXPECT_EQ(h_pool, once);
 }
 
-// ===========================================================================
-// NOISE
-// ===========================================================================
-
-// Ridged noise and domain warp have to actually perturb the surface, or the
-// "rock" is a billiard ball. Compares the meshable surface against a noiseless
-// sphere of the same radius.
 TEST_F(RockKernelTest, NoiseDisplacesTheSurface) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 0.0f, 0.0f };
 
@@ -342,7 +269,6 @@ TEST_F(RockKernelTest, NoiseDisplacesTheSurface) {
     EXPECT_GT(differing, 200u) << "ridged noise and warp left the sphere unchanged";
 }
 
-// Different seeds must give different rocks; the same seed must reproduce.
 TEST_F(RockKernelTest, SeedIsDeterministicAndDecorrelating) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 0.0f, 0.0f };
 
@@ -367,15 +293,6 @@ TEST_F(RockKernelTest, SeedIsDeterministicAndDecorrelating) {
     EXPECT_NE(h_pool, first) << "different seeds must produce different rocks";
 }
 
-// ===========================================================================
-// TRANSFORM RESOLUTION
-//
-// These drive makeRockGpuParams -- the real production conversion -- rather than
-// hand-built matrices, so a transpose or an axis swap in it is caught here
-// instead of being discovered as a rock that points the wrong way.
-// ===========================================================================
-
-/// Extent of the solid region along each world axis, in voxels.
 static void measureSolidExtent(const std::vector<uint8_t>& pool,
                                int& outX, int& outY, int& outZ) {
     int minX = kDim, maxX = -1, minY = kDim, maxY = -1, minZ = kDim, maxZ = -1;
@@ -394,7 +311,6 @@ static void measureSolidExtent(const std::vector<uint8_t>& pool,
     outZ = (maxZ < 0) ? 0 : (maxZ - minZ + 1);
 }
 
-// A rock stretched 2x along local X must come out twice as wide as it is tall.
 TEST_F(RockKernelTest, NonUniformScaleStretchesTheCorrectAxis) {
     core::VoxelRockComponent rock;
     rock.radius         = 4.0f;
@@ -416,9 +332,6 @@ TEST_F(RockKernelTest, NonUniformScaleStretchesTheCorrectAxis) {
     EXPECT_NEAR(static_cast<float>(ey), static_cast<float>(ez), 2.0f);
 }
 
-// Rotating that same stretched rock 90 degrees about Z must swap the long axis
-// from world X to world Y. A transposed matrix rotates the other way and fails
-// here; the previous test alone would not notice.
 TEST_F(RockKernelTest, RotationReorientsTheStretchedAxis) {
     core::VoxelRockComponent rock;
     rock.radius         = 4.0f;
@@ -428,7 +341,7 @@ TEST_F(RockKernelTest, RotationReorientsTheStretchedAxis) {
     core::transform xf;
     xf.position = { 0.0f, 0.0f, 0.0f };
     xf.scale    = { 2.0f, 1.0f, 1.0f };
-    xf.rotation = { 0.0f, 0.0f, 1.5707963f }; // +90 deg about Z
+    xf.rotation = { 0.0f, 0.0f, 1.5707963f };
 
     uploadPool();
     runKernel(compute::svo::makeRockGpuParams(rock, xf, kVoxelSize));
@@ -441,8 +354,6 @@ TEST_F(RockKernelTest, RotationReorientsTheStretchedAxis) {
     EXPECT_NEAR(static_cast<float>(ey), 2.0f * static_cast<float>(ex), 3.0f);
 }
 
-// Translation has to be applied in world space, not local: a rock authored away
-// from the origin must appear there.
 TEST_F(RockKernelTest, TranslationPlacesTheRockInWorldSpace) {
     core::VoxelRockComponent rock;
     rock.radius         = 3.0f;
@@ -455,7 +366,6 @@ TEST_F(RockKernelTest, TranslationPlacesTheRockInWorldSpace) {
     uploadPool();
     runKernel(compute::svo::makeRockGpuParams(rock, xf, kVoxelSize));
 
-    // Centre voxel of the authored position must be solid...
     const int cx = static_cast<int>((xf.position.x - kWorldMinX) / kVoxelSize);
     const int cy = static_cast<int>((xf.position.y - kWorldMinY) / kVoxelSize);
     const int cz = static_cast<int>((xf.position.z - kWorldMinZ) / kVoxelSize);
@@ -463,24 +373,19 @@ TEST_F(RockKernelTest, TranslationPlacesTheRockInWorldSpace) {
     ASSERT_GE(cx, 0); ASSERT_LT(cx, kDim);
     EXPECT_GT(static_cast<int>(h_pool[voxelIndex(cx, cy, cz)]), static_cast<int>(kIsoValue));
 
-    // ...and the page origin, well outside a radius-3 rock, must not be.
     EXPECT_LE(static_cast<int>(h_pool[voxelIndex(0, 0, 0)]), static_cast<int>(kIsoValue));
 }
 
 TEST_F(RockKernelTest, SingularTransformIsReported) {
     core::VoxelRockComponent rock;
     core::transform xf;
-    xf.scale = { 1.0f, 0.0f, 1.0f }; // collapsed
+    xf.scale = { 1.0f, 0.0f, 1.0f };
 
     bool singular = false;
     compute::svo::makeRockGpuParams(rock, xf, kVoxelSize, &singular);
     EXPECT_TRUE(singular);
 }
 
-// The CPU bounds in rockModifier.cpp promise the field reaches no further than
-// radius*(1+ridgeAmplitude) + warpStrength. If the kernel exceeds that, the
-// chunk selection is too small and rocks get sliced at chunk planes -- so the
-// promise is verified against the kernel rather than assumed.
 TEST_F(RockKernelTest, FieldStaysInsideTheAdvertisedReach) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 0.0f, 0.0f };
     const float radius = 6.0f, ridge = 0.5f, warp = 2.0f;

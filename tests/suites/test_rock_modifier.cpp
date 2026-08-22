@@ -1,17 +1,3 @@
-/**
- * @file test_rock_modifier.cpp
- * @brief Reach and chunk coverage of the procedural rock modifier.
- *
- * Pure CPU: no CUDA, no device, no SvoManager. That is the point of keeping the
- * geometry in its own translation unit -- the failures this catches are the ones
- * that are invisible at runtime, where a rock with its ridges sliced off at a
- * chunk plane looks like a meshing bug rather than a bounds bug.
- *
- * The invariant under everything here: the chunk set must *cover* the field. It
- * is allowed to be too large (wasted work) and never allowed to be too small
- * (corrupted geometry), so the assertions are one-sided wherever the two differ.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/svo/rockModifier.h"
@@ -29,10 +15,6 @@ using compute::svo::rockWorldBounds;
 using core::VoxelRockComponent;
 
 namespace {
-
-/// A 16x4x16 grid of macro-chunks over 512x128x512 metres, so one chunk is a
-/// round 32 m and one voxel a round 1 m. Every expected index below is then
-/// checkable by hand, which is worth more here than realism.
 SvoWorldConfig makeWorld() {
     SvoWorldConfig config;
     config.worldMin = { -256.0f, -64.0f, -256.0f };
@@ -43,8 +25,6 @@ SvoWorldConfig makeWorld() {
     return config;
 }
 
-/// The engine's page-table index, spelled out independently of the
-/// implementation so a change to either has to be deliberate.
 uint32_t expectedMacroIdx(const SvoWorldConfig& c, int32_t cx, int32_t cy, int32_t cz) {
     return static_cast<uint32_t>(cy) * c.gridX * c.gridZ
          + static_cast<uint32_t>(cz) * c.gridX
@@ -65,11 +45,7 @@ VoxelRockComponent makePlainRock(float radius) {
     return rock;
 }
 
-} // namespace
-
-// ============================================================================
-// BOUNDS
-// ============================================================================
+}
 
 TEST(RockBoundsTest, PlainSphereBoundsAreTheRadius) {
     core::transform xf;
@@ -85,16 +61,13 @@ TEST(RockBoundsTest, PlainSphereBoundsAreTheRadius) {
     EXPECT_FLOAT_EQ(b.max.z, 34.0f);
 }
 
-// The defect this whole file exists for: bounding by `radius` alone leaves the
-// outermost ridges in chunks that are never written, and the rock is sliced
-// flat at the chunk plane.
 TEST(RockBoundsTest, NoiseAndWarpExtendTheReach) {
     VoxelRockComponent rock;
     rock.radius         = 10.0f;
-    rock.ridgeAmplitude = 0.5f;  // -> +5 m
-    rock.warpStrength   = 2.0f;  // -> +2 m
+    rock.ridgeAmplitude = 0.5f;
+    rock.warpStrength   = 2.0f;
 
-    core::transform xf; // identity
+    core::transform xf;
 
     const WorldBounds b = rockWorldBounds(rock, xf);
 
@@ -102,8 +75,6 @@ TEST(RockBoundsTest, NoiseAndWarpExtendTheReach) {
     EXPECT_FLOAT_EQ(b.min.x, -17.0f);
 }
 
-// A negative amplitude carves inward, but its reach is still symmetric, so the
-// bound must not shrink below the sphere.
 TEST(RockBoundsTest, NegativeAmplitudeStaysConservative) {
     VoxelRockComponent rock;
     rock.radius         = 10.0f;
@@ -127,9 +98,6 @@ TEST(RockBoundsTest, NonUniformScaleProducesAnEllipsoid) {
     EXPECT_FLOAT_EQ(b.max.z,  2.0f);
 }
 
-// Rotating a stretched rock 90 degrees about Y must swap its X and Z reach. A
-// bounding-sphere shortcut passes the coverage tests but fails this one, and
-// pays for it on every long rock in the scene.
 TEST(RockBoundsTest, RotationIsTightNotSpherical) {
     core::transform xf;
     xf.scale    = { 4.0f, 1.0f, 1.0f };
@@ -141,8 +109,6 @@ TEST(RockBoundsTest, RotationIsTightNotSpherical) {
     EXPECT_NEAR(b.max.z, 8.0f, 1e-4f);
 }
 
-// The exhaustive version of the above: whatever the orientation, every point of
-// the transformed ellipsoid has to land inside the reported box.
 TEST(RockBoundsTest, BoundsContainTheRotatedSurface) {
     VoxelRockComponent rock = makePlainRock(3.0f);
 
@@ -155,7 +121,6 @@ TEST(RockBoundsTest, BoundsContainTheRotatedSurface) {
     const DirectX::XMMATRIX m = xf.getMatrix();
 
     for (int i = 0; i < 2000; ++i) {
-        // Fibonacci-ish sweep over the unit sphere, scaled to the base radius.
         const float u = (i + 0.5f) / 2000.0f;
         const float theta = std::acos(1.0f - 2.0f * u);
         const float phi   = 2.39996323f * i;
@@ -182,18 +147,13 @@ TEST(RockBoundsTest, DegenerateRadiusIsEmpty) {
     EXPECT_TRUE(rockWorldBounds(makePlainRock(0.0f), xf).isEmpty());
 }
 
-// ============================================================================
-// CHUNK INTERSECTION
-// ============================================================================
-
 TEST(RockChunkTest, SmallRockAtOriginTouchesTheCornerChunks) {
     const SvoWorldConfig config = makeWorld();
 
-    core::transform xf; // at the world centre, which is a chunk corner
+    core::transform xf;
     std::vector<ChunkRef> chunks;
     const uint32_t count = collectRockChunks(config, makePlainRock(1.0f), xf, chunks);
 
-    // Chunk 32 m, origin on the boundary between chunk 7 and chunk 8 on X/Z.
     EXPECT_EQ(count, 8u);
     EXPECT_TRUE(containsChunk(chunks, 7, 1, 7));
     EXPECT_TRUE(containsChunk(chunks, 8, 2, 8));
@@ -217,7 +177,6 @@ TEST(RockChunkTest, MacroIndexMatchesThePageTableOrder) {
 TEST(RockChunkTest, ChunksStayInsideTheGrid) {
     const SvoWorldConfig config = makeWorld();
 
-    // Deliberately hanging over the world's minimum corner.
     core::transform xf;
     xf.position = { -250.0f, -60.0f, -250.0f };
 
@@ -232,8 +191,6 @@ TEST(RockChunkTest, ChunksStayInsideTheGrid) {
     }
 }
 
-// Clamping instead of rejecting would fold this onto the far face of the world
-// and quietly corrupt chunks nowhere near the rock.
 TEST(RockChunkTest, RockOutsideTheWorldTouchesNothing) {
     const SvoWorldConfig config = makeWorld();
 
@@ -245,13 +202,9 @@ TEST(RockChunkTest, RockOutsideTheWorldTouchesNothing) {
     EXPECT_TRUE(chunks.empty());
 }
 
-// The Marching Cubes stencil reads one voxel into the neighbouring chunk, so a
-// surface landing exactly on a chunk plane has to pull that neighbour in.
 TEST(RockChunkTest, BoundaryRockPullsInTheNeighbour) {
     const SvoWorldConfig config = makeWorld();
 
-    // Centre well inside chunk 8, with its +X surface exactly on the x = 0 plane
-    // that divides chunk 7 from chunk 8.
     core::transform xf;
     xf.position = { 16.0f, 0.0f, 16.0f };
 
@@ -259,7 +212,7 @@ TEST(RockChunkTest, BoundaryRockPullsInTheNeighbour) {
     collectRockChunks(config, makePlainRock(16.0f), xf, chunks);
 
     EXPECT_TRUE(containsChunk(chunks, 8, 1, 8));
-    EXPECT_TRUE(containsChunk(chunks, 7, 1, 8)); // the neighbour across the plane
+    EXPECT_TRUE(containsChunk(chunks, 7, 1, 8));
 }
 
 TEST(RockChunkTest, CoverageIsExhaustiveOverTheSurface) {
@@ -279,7 +232,6 @@ TEST(RockChunkTest, CoverageIsExhaustiveOverTheSurface) {
     collectRockChunks(config, rock, xf, chunks);
     ASSERT_FALSE(chunks.empty());
 
-    // Every point the field can possibly reach must live in a chunk we selected.
     const float reach = rock.radius * (1.0f + rock.ridgeAmplitude) + rock.warpStrength;
     const DirectX::XMMATRIX rotation = DirectX::XMMatrixRotationRollPitchYaw(
         xf.rotation.x, xf.rotation.y, xf.rotation.z);
@@ -327,12 +279,6 @@ TEST(RockChunkTest, CollectAppendsRatherThanClears) {
     EXPECT_EQ(chunks.size(), first + second);
 }
 
-// The world config the engine actually ships is anisotropic: 2000/(128*32) =
-// 0.488 m per voxel on X against 300/(20*32) = 0.469 m on Y. The renderer
-// resolves that by scaling uniformly by the X voxel size on every axis
-// (VoxelRenderManager::getWorldMatrix), so a chunk is 32 * voxelSizeX tall --
-// NOT getSizeY()/gridY. Deriving the Y span the arithmetically obvious way puts
-// the edit in the right column and the wrong chunk vertically.
 TEST(RockChunkTest, ChunkExtentIsUniformInTheXVoxelSize) {
     SvoWorldConfig config;
     config.worldMin = { -1000.0f, -50.0f, -1000.0f };
@@ -341,12 +287,9 @@ TEST(RockChunkTest, ChunkExtentIsUniformInTheXVoxelSize) {
     config.gridY = 20;
     config.gridZ = 128;
 
-    const float voxelSize = config.getVoxelSizeX();      // 0.48828125
-    const float chunkExtent = voxelSize * 32.0f;         // 15.625, not 15.0
+    const float voxelSize = config.getVoxelSizeX();
+    const float chunkExtent = voxelSize * 32.0f;
 
-    // Mid-way up the 12th chunk, measured the renderer's way. The stale reading
-    // (getSizeY()/gridY = 15.0 m) puts this same height in chunk 13, so the two
-    // conventions give different answers here and the test can tell them apart.
     const float targetY = config.worldMin.y + chunkExtent * 12.0f + chunkExtent * 0.5f;
 
     core::transform xf;

@@ -5,7 +5,6 @@
 #include <cstdint>
 
 namespace cuda {
-
 	struct PyramidResult {
 	    std::vector<CUsurfObject> surfaces;
 	    std::vector<CUarray>      arrays;
@@ -47,4 +46,4 @@ namespace cuda {
 	    float       scale = 1.0f
 	);
 
-}  // namespace cuda
+}

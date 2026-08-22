@@ -65,11 +65,8 @@ namespace core
         return true;
     }
 
-    // ==========================================
-    // FULLSCREEN LOGIC (Borderless)
-    // ==========================================
     void window::setFullscreen(bool state) {
-        if (isFullscreen == state) return; // Do nothing if the state is unchanged
+        if (isFullscreen == state) return;
         isFullscreen = state;
 
         if (isFullscreen) {
@@ -93,9 +90,6 @@ namespace core
         }
     }
 
-    // ==========================================
-    // MESSAGE HANDLING
-    // ==========================================
     LRESULT CALLBACK window::WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     {
         if (ImGui_ImplWin32_WndProcHandler(hwnd, uMsg, wParam, lParam))
@@ -109,12 +103,10 @@ namespace core
 
         switch (uMsg)
         {
-        // [NEW] The user started dragging the window edge
         case WM_ENTERSIZEMOVE:
             if (pThis) pThis->isResizing = true;
             return 0;
 
-        // [NEW] The user released the window edge — perform the resize!
         case WM_EXITSIZEMOVE:
             if (pThis) {
                 pThis->isResizing = false;
@@ -134,7 +126,7 @@ namespace core
                     pThis->isMinimized = true;
                 } else {
                     pThis->isMinimized = false;
-                    // Only resize when NOT mid-drag (e.g. on Maximize or Fullscreen)
+
                     if (!pThis->isResizing && pThis->renderer) {
                         pThis->width = LOWORD(lParam);
                         pThis->height = HIWORD(lParam);
@@ -144,16 +136,15 @@ namespace core
             }
             return 0;
 
-        // [NEW] Fullscreen hotkey (Alt + Enter)
         case WM_SYSKEYDOWN:
-            if (wParam == VK_RETURN && (lParam & (1 << 29))) { // (1 << 29) checks whether Alt is held
+            if (wParam == VK_RETURN && (lParam & (1 << 29))) {
                 if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
             }
             break;
 
         case WM_KEYDOWN:
-            if (wParam == VK_F11) { // Alternative — via the F11 key
+            if (wParam == VK_F11) {
                 if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
             }

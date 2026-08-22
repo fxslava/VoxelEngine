@@ -28,7 +28,7 @@ namespace rhi {
 
         descriptorHandle handle;
         handle.index = allocatedCount;
-        
+
         handle.cpuHandle = heap->GetCPUDescriptorHandleForHeapStart();
         handle.cpuHandle.ptr += static_cast<SIZE_T>(allocatedCount) * descriptorSize;
 

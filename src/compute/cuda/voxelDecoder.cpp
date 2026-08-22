@@ -2,14 +2,12 @@
 #include "compute/cuda/cudaAlgorithm.h"
 
 namespace compute {
-
 bool VoxelDecoder::initialize(CudaManager* cuda) {
     if (!cuda || !cuda->isAvailable()) return false;
-    
+
     m_cuda = cuda;
     m_stream = cuda->getMainStream();
 
-    // Warm up the cache for the decoder kernel only
     m_cuda->warmupCache({
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_decoder_kernel_256")
     });
@@ -31,19 +29,16 @@ void VoxelDecoder::decodeBatchAsync(
 {
     if (!m_cuda || expectedChunkCount == 0) return;
 
-    // Decoder kernel launch
-    // Grid: one block per chunk (the SM scheduler distributes them efficiently)
-    // Block: 256 threads (same 2x2 tiling logic as the encoder)
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_decoder_kernel_256"),
-        expectedChunkCount, 1, 1,      // Grid
-        256, 1, 1,                     // Block
-        stream ? stream : m_stream,    // Stream
+        expectedChunkCount, 1, 1,
+        256, 1, 1,
+        stream ? stream : m_stream,
         d_bitstream,
         d_outDensities,
         expectedChunkCount,
-        d_pageIndices                  // 0 -> dense output; see the header
+        d_pageIndices
     );
 }
 
-} // namespace compute
+}

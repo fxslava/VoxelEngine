@@ -22,4 +22,4 @@ REM launched a kernel whose signature had gained two arguments in source only.
 REM The symptom is an access violation with no stack in the test body, which
 REM points nowhere near the build.
 REM ---------------------------------------------------------------------------
-cmake --build out/build/release --target CudaAlgoTests EditorApp deploy_ptx_CudaAlgoTests deploy_ptx_EditorApp deploy_ptx_DX12App || exit /b 1
+cmake --build out/build/release --target CudaAlgoTests EditorApp deploy_ptx_CudaAlgoTests deploy_ptx_EditorApp deploy_ptx_DX12App deploy_hlsl_CudaAlgoTests deploy_hlsl_EditorApp || exit /b 1

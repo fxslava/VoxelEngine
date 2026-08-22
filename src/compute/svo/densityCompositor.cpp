@@ -3,12 +3,7 @@
 #include "core/logger.h"
 
 namespace compute::svo {
-
     namespace {
-        /// The band every quantised density in this engine is expressed in. The
-        /// composite kernel dequantises with it and requantises with it, so it
-        /// must be the same figure csg_eval and the stamp kernels use -- see
-        /// kDensityBandVoxels in rockContracts.h.
         float bandFor(const SvoWorldConfig& config) {
             return kDensityBandVoxels * config.getVoxelSizeX();
         }
@@ -24,9 +19,6 @@ namespace compute::svo {
         m_layers = layers;
         m_stats  = DensityCompositorStats{};
 
-        // One chunk's worth, allocated once. This runs inside every fault-in and
-        // a cuMemAlloc here would be a synchronising operation on the residency
-        // path -- the same argument regenerateChunk() makes for its own scratch.
         if (cuMemAlloc(&m_dMipChunk, sizeof(RockChunkParams)) != CUDA_SUCCESS) {
             LOG_ERROR("[DensityCompositor] Out of VRAM allocating the mip chunk slot.");
             m_dMipChunk = 0;
@@ -63,9 +55,6 @@ namespace compute::svo {
         return m_layers && m_layers->anyCovers(cx, cy, cz);
     }
 
-    // =======================================================================
-    // THE PASS
-    // =======================================================================
     bool DensityCompositor::regenerate(int32_t cx, int32_t cy, int32_t cz,
                                        uint32_t pageIndex, CUstream stream) {
         if (!isReady() || pageIndex == UINT32_MAX) return false;
@@ -80,26 +69,15 @@ namespace compute::svo {
         const uint32_t macroIdx = static_cast<uint32_t>(
             (size_t)cy * config.gridX * config.gridZ + (size_t)cz * config.gridX + cx);
 
-        // ── 1. The substrate and the CSG stack ───────────────────────────────
-        //
-        // WITHOUT MIPS. The layers below still have to land in LOD0, and LOD1/2
-        // must be a downsample of the finished field -- see regenerateChunk()'s
-        // `withMips`. This is the only caller that passes false.
         bool wroteAnything = false;
 
         if (m_rocks && m_rocks->isReady()) {
-            if (m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, /*withMips*/ false)) {
+            if (m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream,  false)) {
                 ++m_stats.csgEvaluations;
                 wroteAnything = true;
             }
         }
 
-        // ── 2. Every layer that reaches this chunk, in composite order ───────
-        //
-        // The registry is sorted by (order, uuid), so this loop IS the layer
-        // stack. Blending in registry order rather than sorting here is what
-        // keeps a composite reproducible between one session and the next --
-        // see VoxelLayerRegistry::sortByOrder().
         uint32_t blended = 0;
 
         if (m_layers) {
@@ -110,12 +88,6 @@ namespace compute::svo {
                 if (blendLayer(*layer, macroIdx, pageIndex, stream)) ++blended;
             }
 
-            // ⚠️ RELEASED AFTER THE LAUNCHES ARE ISSUED, NOT AFTER THEY COMPLETE.
-            // Everything above went on `stream`, and a later fault-in's decode
-            // into one of these slots is ordered behind the blend that reads it
-            // -- a stream serialises. Waiting for completion would put a
-            // cuStreamSynchronize inside DensityPager::makeResident(), which is
-            // on the edit path and on the bake's job-building loop.
             for (const auto& [layer, macro] : m_pinned) layer->cache().unpin(macro);
             m_pinned.clear();
         }
@@ -126,20 +98,10 @@ namespace compute::svo {
             wroteAnything = true;
         }
 
-        // ── 3. The mips, over the finished field ─────────────────────────────
-        //
-        // Unconditional, even when nothing wrote: the page arrived zeroed and its
-        // LOD1/LOD2 hold whatever the slot's previous occupant left there. The
-        // decoder has the same rule and states it -- a chunk correct at LOD0 and
-        // stale at distance reads as an LOD bug rather than as a missing memset.
         regenerateMips(cx, cy, cz, pageIndex, stream);
 
         ++m_stats.chunksComposited;
 
-        // TRUE EVEN FOR AIR. The pager reads false as "nothing could rebuild
-        // this" and would keep the page out of circulation; a chunk that no
-        // source reaches is legitimately empty, and saying so is the correct
-        // answer rather than a failure.
         (void)wroteAnything;
         return true;
     }
@@ -149,10 +111,6 @@ namespace compute::svo {
                                             CUstream stream) {
         if (!isReady() || !m_layers || m_layers->empty()) return;
 
-        // Refused rather than truncated, exactly as stampPlacementsInto() refuses
-        // a mismatch: compositing the shorter of the two would blend real density
-        // into the wrong pages, which reads as geometry from somewhere else
-        // appearing in a chunk nothing was authored in.
         if (chunks.size() != params.size()) {
             LOG_ERROR("[DensityCompositor] composite refused: {} chunk refs against {} params.",
                       static_cast<uint32_t>(chunks.size()), static_cast<uint32_t>(params.size()));
@@ -178,9 +136,6 @@ namespace compute::svo {
 
     bool DensityCompositor::blendLayer(VoxelLayer& layer, uint32_t macroIdx,
                                        uint32_t pageIndex, CUstream stream) {
-        // The footprint is a conservative box and this is the exact question. A
-        // sector straddling the layer's edge stores only the chunks inside it, so
-        // "covered" and "held" genuinely differ at the boundary.
         if (!layer.holds(macroIdx)) {
             ++m_stats.layerMisses;
             return false;
@@ -188,19 +143,10 @@ namespace compute::svo {
 
         const CUdeviceptr srcPage = layer.cache().acquire(macroIdx, stream);
         if (srcPage == 0) {
-            // Either the layer's cache is entirely pinned, or the decode failed.
-            // Both are "this layer contributes nothing to this chunk THIS TIME" --
-            // and because the composite is a pure function of inputs that have
-            // not changed, the next fault-in of this chunk produces the full
-            // result. A refusal is a stale picture, never a lost one.
             ++m_stats.layerRefusals;
             return false;
         }
 
-        // Held across the launch below. The cache may evict on the next acquire
-        // -- which the very next layer in this loop can trigger -- and evicting
-        // a page a queued kernel names would decode another chunk's density into
-        // it before this launch ran.
         if (layer.cache().pin(macroIdx)) m_pinned.emplace_back(&layer, macroIdx);
 
         const SvoWorldConfig config = m_svo->getWorldConfig();
@@ -224,8 +170,6 @@ namespace compute::svo {
                                            uint32_t pageIndex, CUstream stream) {
         if (!m_rocks || !m_dMipChunk) return;
 
-        // THE MEMBER, NOT A LOCAL. The upload below is asynchronous, so a stack
-        // local would be gone while the DMA still named it.
         m_mipParams.cx        = static_cast<uint16_t>(cx);
         m_mipParams.cy        = static_cast<uint16_t>(cy);
         m_mipParams.cz        = static_cast<uint16_t>(cz);
@@ -237,4 +181,4 @@ namespace compute::svo {
         m_rocks->regenerateMipsFor(m_dMipChunk, 1, stream);
     }
 
-} // namespace compute::svo
+}

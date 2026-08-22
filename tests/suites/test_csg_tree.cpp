@@ -1,19 +1,3 @@
-/**
- * @file test_csg_tree.cpp
- * @brief The CPU transform cascade, the bounds passes and the dirty rects.
- *
- * Pure CPU: an entt::registry built by hand, no device, no SvoManager, no
- * editor. The failures here are the quiet ones -- a stale global transform is
- * self-consistently wrong, because the bounds recomputed from it agree with it,
- * so nothing at runtime fires.
- *
- * The headline case is DirtyRectFollowsAMovedSubtractOperand below. Moving
- * operand B of a Subtract changes the world and changes NO ancestor's
- * solidBounds at all -- bounds(Subtract(A,B)) is bounds(A), independent of B --
- * so any invalidation keyed on "whose bounds changed" reports nothing and
- * leaves the old void behind the dragged cave on screen, permanently.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/svo/csgTree.h"
@@ -35,10 +19,6 @@ using core::VoxelBlendMode;
 using namespace DirectX;
 
 namespace {
-
-// A world builder over a bare registry. Deliberately not EditorScene: this
-// suite is about the tree's arithmetic, and going through the editor would pull
-// asset resolution and the material library in to test a matrix product.
 class TreeFixture {
 public:
     uint64_t addOperator(VoxelBlendMode op, float blendRadius = 0.0f) {
@@ -79,8 +59,6 @@ public:
         return registry.get<core::UUIDComponent>(entity).value;
     }
 
-    /// A procedural layer wrapping `content` -- the only node kind with a blend
-    /// mode, and the thing the compiler folds.
     uint64_t addLayer(VoxelBlendMode blend, uint64_t content,
                       int32_t order = 0, float blendRadius = 0.0f) {
         const entt::entity entity = create();
@@ -95,7 +73,6 @@ public:
         return registry.get<core::UUIDComponent>(entity).value;
     }
 
-    /// The base substrate.
     uint64_t addCanvas() {
         const entt::entity entity = create();
 
@@ -110,8 +87,6 @@ public:
         return registry.get<core::ProceduralLayerComponent>(entityOf(uuid));
     }
 
-    /// Puts `child` into `slot` of `parent`. Writes the slot directly, which is
-    /// what the editor's reparent command ultimately does.
     void setSlot(uint64_t parent, int slot, uint64_t child) {
         auto& op = registry.get<core::VoxelOperatorComponent>(entityOf(parent));
         (slot == 0 ? op.operandA : op.operandB) = child;
@@ -158,8 +133,6 @@ private:
 
     std::unordered_map<uint64_t, entt::entity> handles;
 
-    // Sequential and low, so a failure message names a node a human can find.
-    // The tree sorts by id for determinism, so the order is also predictable.
     uint64_t nextUuid = 100;
 };
 
@@ -173,11 +146,8 @@ XMFLOAT3 worldOrigin(const CsgTree& tree, uint64_t uuid) {
                      resolved->objectToWorld.translation(2) };
 }
 
-} // namespace
+}
 
-// ============================================================================
-// THE CASCADE
-// ============================================================================
 TEST(CsgTransformCascade, ChildInheritsItsParentsFrame) {
     TreeFixture world;
 
@@ -191,9 +161,6 @@ TEST(CsgTransformCascade, ChildInheritsItsParentsFrame) {
     CsgTree tree;
     world.rebuild(tree);
 
-    // The child's authored transform is LOCAL, in the parent's frame -- so its
-    // world position is the sum here, and would not be if the two composed the
-    // other way round.
     const XMFLOAT3 origin = worldOrigin(tree, child);
     EXPECT_NEAR(origin.x, 11.0f, 1e-4f);
     EXPECT_NEAR(origin.y, 22.0f, 1e-4f);
@@ -207,9 +174,6 @@ TEST(CsgTransformCascade, ParentScaleAndRotationCarryToTheChildsOffset) {
     const uint64_t child  = world.addSphere(1.0f, { 0.0f, 0.0f, 0.0f });
     world.setSlot(parent, 0, child);
 
-    // 90 degrees about Y, then a uniform scale of 2. A child at local +X ends up
-    // at world -Z * 2 -- and at world +X * 2 if the offset is added rather than
-    // transformed, which is the bug that looks right for small offsets.
     world.transformOf(parent).rotation = { 0.0f, 1.5707963f, 0.0f };
     world.transformOf(parent).scale    = { 2.0f, 2.0f, 2.0f };
     world.transformOf(child).position  = { 3.0f, 0.0f, 0.0f };
@@ -226,7 +190,6 @@ TEST(CsgTransformCascade, ParentScaleAndRotationCarryToTheChildsOffset) {
 TEST(CsgTransformCascade, DeepChainMatchesAFlattenedProduct) {
     TreeFixture world;
 
-    // Five operators nested one inside the other, each with a different frame.
     uint64_t chain[5];
     for (int i = 0; i < 5; ++i) {
         chain[i] = world.addOperator(VoxelBlendMode::Union);
@@ -235,9 +198,6 @@ TEST(CsgTransformCascade, DeepChainMatchesAFlattenedProduct) {
         xf.position = { static_cast<float>(i), 1.0f, -static_cast<float>(i) };
         xf.rotation = { 0.1f * i, 0.2f * i, -0.15f * i };
 
-        // Uniform, because operators are constrained to it -- a non-uniform one
-        // would be clamped and the flattened product below would disagree with
-        // the cascade for a reason that is not the cascade's fault.
         const float s = 1.0f + 0.1f * i;
         xf.scale = { s, s, s };
 
@@ -288,7 +248,6 @@ TEST(CsgTransformCascade, PreOrderPutsEveryParentBeforeItsChildren) {
             << "node " << node.uuid << " precedes its parent -- the cascade would read a stale global";
     }
 
-    // ...and the post-order list has to be the other way round.
     for (const uint32_t index : tree.postOrder()) {
         const CsgNode& node = tree.nodes()[index];
         if (node.parent == 0) continue;
@@ -308,8 +267,6 @@ TEST(CsgTransformCascade, SlotAIsWalkedBeforeSlotB) {
     const uint64_t leafA = world.addSphere(1.0f, {});
     const uint64_t leafB = world.addSphere(1.0f, {});
 
-    // Deliberately filled B first, so a walk that followed insertion order
-    // rather than slot order would come out the other way.
     world.setSlot(root, 1, leafB);
     world.setSlot(root, 0, leafA);
 
@@ -319,8 +276,6 @@ TEST(CsgTransformCascade, SlotAIsWalkedBeforeSlotB) {
     EXPECT_LT(tree.indexOf(leafA), tree.indexOf(leafB));
 }
 
-// R8. The check has to catch a broken pre-order, which is the only way the
-// linear sweep can read a global that is not yet final.
 TEST(CsgTransformCascade, VerifyFromScratchAgreesWithTheSweep) {
     TreeFixture world;
 
@@ -341,9 +296,6 @@ TEST(CsgTransformCascade, VerifyFromScratchAgreesWithTheSweep) {
     EXPECT_TRUE(tree.verifyTransformsFromScratch());
 }
 
-// §9.6 / R12. The constraint is enforced in the inspector, so this only fires on
-// a hand-edited scene -- and it must clamp rather than refuse, matching the
-// stance toVoxelBlendMode() takes on the same class of input.
 TEST(CsgTransformCascade, OperatorNonUniformScaleIsClampedNotRefused) {
     TreeFixture world;
 
@@ -357,8 +309,6 @@ TEST(CsgTransformCascade, OperatorNonUniformScaleIsClampedNotRefused) {
     ASSERT_NE(node, nullptr);
     EXPECT_TRUE(node->scaleWasClamped);
 
-    // The largest axis wins: growing a subtree leaves it visible and its bounds
-    // conservative, where shrinking would hide geometry the author placed.
     const auto* resolved = tree.globalTransform(op);
     ASSERT_NE(resolved, nullptr);
     EXPECT_NEAR(resolved->objectToWorld.linear(0, 0), 4.0f, 1e-4f);
@@ -369,8 +319,6 @@ TEST(CsgTransformCascade, OperatorNonUniformScaleIsClampedNotRefused) {
 TEST(CsgTransformCascade, LeafKeepsItsNonUniformScale) {
     TreeFixture world;
 
-    // Stretching an ellipsoid into a tunnel is how the engine has always
-    // authored one, and a leaf has no rotated child beneath it to shear.
     const uint64_t leaf = world.addSphere(1.0f, {});
     world.transformOf(leaf).scale = { 8.0f, 1.0f, 1.0f };
 
@@ -387,14 +335,6 @@ TEST(CsgTransformCascade, LeafKeepsItsNonUniformScale) {
     EXPECT_NEAR(bounds.max.y, 1.0f, 1e-3f);
 }
 
-// ============================================================================
-// TOPOLOGY AND SAFETY
-// ============================================================================
-// Roots carry no authored order any more -- they are implicitly unioned, and
-// min is commutative -- but the ORDER OF THE EMITTED OPS still has to be
-// stable, because it is what the program hash the evaluator dedupes on is taken
-// over. The UUID is the key, because it survives a save/load and the Play/Stop
-// round trip where an entt handle would not.
 TEST(CsgTreeTopology, RootsSortById) {
     TreeFixture world;
 
@@ -410,8 +350,6 @@ TEST(CsgTreeTopology, RootsSortById) {
     EXPECT_LT(tree.roots()[1], tree.roots()[2]);
 }
 
-// R6. A .scene file is user-editable text, and the failure mode of an
-// uncontained cycle is a stack overflow inside the bake tick.
 TEST(CsgTreeSafety, CycleIsContainedRatherThanFollowed) {
     TreeFixture world;
 
@@ -422,10 +360,8 @@ TEST(CsgTreeSafety, CycleIsContainedRatherThanFollowed) {
     world.setSlot(b, 0, a);
 
     CsgTree tree;
-    world.rebuild(tree);   // must return, not hang
+    world.rebuild(tree);
 
-    // Neither is a root -- each is claimed by the other -- so neither is
-    // reachable, and both are reported rather than silently vanishing.
     EXPECT_EQ(tree.nodeCount(), 0u);
     EXPECT_EQ(tree.rejected().size(), 2u);
 }
@@ -456,9 +392,6 @@ TEST(CsgTreeSafety, ANodeClaimedByTwoOperatorsKeepsOneParent) {
     CsgTree tree;
     world.rebuild(tree);
 
-    // A tree, not a DAG: sharing a subtree would mean the hierarchy has no
-    // unique rendering, selection stops being a path, and "delete this node"
-    // acquires a refcount.
     EXPECT_EQ(tree.nodeCount(), 3u);
 
     const CsgNode* node = tree.find(shared);
@@ -470,7 +403,7 @@ TEST(CsgTreeSafety, DanglingSlotIsInert) {
     TreeFixture world;
 
     const uint64_t op = world.addOperator(VoxelBlendMode::Subtract);
-    world.setSlot(op, 1, 999999u);   // names nothing
+    world.setSlot(op, 1, 999999u);
 
     CsgTree tree;
     world.rebuild(tree);
@@ -531,8 +464,6 @@ TEST(CsgTreeTopology, SubtreeIsTheContiguousPreOrderRun) {
 TEST(CsgTreeSafety, DepthPastTheCapIsDroppedRatherThanEvaluated) {
     TreeFixture world;
 
-    // One past the cap, so the last node is refused and everything above it
-    // survives.
     std::vector<uint64_t> chain;
     for (int i = 0; i <= core::kMaxCsgDepth; ++i) {
         chain.push_back(world.addOperator(VoxelBlendMode::Union));
@@ -546,9 +477,6 @@ TEST(CsgTreeSafety, DepthPastTheCapIsDroppedRatherThanEvaluated) {
     EXPECT_EQ(tree.rejected().size(), 1u);
 }
 
-// ============================================================================
-// BOUNDS THROUGH THE TREE
-// ============================================================================
 TEST(CsgTreeBounds, OperatorBoundsComeFromItsChildren) {
     TreeFixture world;
 
@@ -624,9 +552,6 @@ TEST(CsgTreeBounds, InfluenceIsDilatedByTheParentEdgeNotTheNode) {
     CsgTree tree;
     world.rebuild(tree);
 
-    // The same sphere: one solid box, two influence boxes four metres apart.
-    // Storing the dilation on the node would make its box depend on which slot
-    // it happened to sit in.
     const WorldBounds hardInfluence   = tree.influenceBounds(underHard);
     const WorldBounds smoothInfluence = tree.influenceBounds(underSmooth);
 
@@ -663,17 +588,6 @@ TEST(CsgTreeBounds, CanvasLayerTakesItsBoxFromTheContext) {
     EXPECT_FLOAT_EQ(bounds.max.y, 50.0f);
 }
 
-// ============================================================================
-// DIRTY RECTS
-//
-// The whole reason the transform cascade exists in a form that can be queried.
-// ============================================================================
-
-// THE HEADLINE CASE. Moving operand B of a Subtract changes the world and
-// changes no ancestor's solidBounds at all, because bounds(Subtract(A,B)) is
-// bounds(A) for any B. Keying the dirty rect on "whose bounds changed" reports
-// nothing here and leaves the old void behind the dragged cave, on screen,
-// permanently.
 TEST(CsgDirtyRects, FollowsAMovedSubtractOperand) {
     TreeFixture world;
 
@@ -690,18 +604,13 @@ TEST(CsgDirtyRects, FollowsAMovedSubtractOperand) {
     const WorldBounds parentBefore = tree.solidBounds(op);
     tree.clearDirty();
 
-    // Drag the carving sphere across the shape it carves.
     world.transformOf(b).position = { 5.0f, 0.0f, 0.0f };
     world.rebuild(tree);
 
-    // The premise: the operator's box is unchanged, so bounds-difference alone
-    // sees nothing at all.
     const WorldBounds parentAfter = tree.solidBounds(op);
     EXPECT_FLOAT_EQ(parentBefore.min.x, parentAfter.min.x);
     EXPECT_FLOAT_EQ(parentBefore.max.x, parentAfter.max.x);
 
-    // ...and yet the region has to be repainted, over BOTH the old void and the
-    // new one, or the old hole stays in the density field forever.
     ASSERT_FALSE(tree.dirtyRects().empty());
 
     const WorldBounds dirty = tree.dirtyWorldBox();
@@ -729,10 +638,6 @@ TEST(CsgDirtyRects, AnUnchangedTreeReportsNothing) {
     EXPECT_EQ(tree.version(), version) << "an idle rebuild bumped the version";
 }
 
-// A structural edit whose bounds are identical either way: Union(A,B) becoming
-// Subtract(A,B) with B entirely inside A. Every box in the tree is unchanged --
-// the hull of the two and A alone are the same -- and yet the world now has a
-// hole in it.
 TEST(CsgDirtyRects, StructuralEditWithUnchangedBoundsStillDirties) {
     TreeFixture world;
 
@@ -816,7 +721,6 @@ TEST(CsgDirtyRects, MovingAParentOperatorDirtiesEveryLeafUnderIt) {
     const WorldBounds dirty = tree.dirtyWorldBox();
     ASSERT_FALSE(dirty.isEmpty());
 
-    // Both where the subtree was and where it has arrived.
     EXPECT_LE(dirty.min.y, -2.0f);
     EXPECT_GE(dirty.max.y, 102.0f);
 }
@@ -835,20 +739,9 @@ TEST(CsgDirtyRects, RectsAreSeparateBoxesRatherThanOneHull) {
     world.transformOf(farRight).position = {  901.0f, 0.0f, 0.0f };
     world.rebuild(tree);
 
-    // Two pebbles at opposite corners of the world. Collecting chunks from the
-    // hull would rewrite everything between them; the individual rects are what
-    // keep that from being 1,800 metres of pointless work.
     EXPECT_EQ(tree.dirtyRects().size(), 2u);
 }
 
-// ============================================================================
-// REACTIVE TRIGGERS
-//
-// Every one of these is an edit that changes what the world looks like WITHOUT
-// necessarily moving a bounding box, which is the class of change a dirty-rect
-// scheme keyed on bounds alone reports as "nothing happened". The viewport then
-// stays wrong until something else happens to touch the same chunks.
-// ============================================================================
 TEST(CsgTreeTriggers, ANewLayerDirtiesEverythingItReaches) {
     TreeFixture world;
     CsgTree tree;
@@ -873,8 +766,6 @@ TEST(CsgTreeTriggers, ChangingALayerBlendModeDirties) {
     world.rebuild(tree);
     ASSERT_TRUE(tree.dirtyRects().empty()) << "an idle rebuild must queue nothing";
 
-    // Union -> Subtract. Not one box in the tree moves: the layer's bounds are
-    // its content's either way. The WORLD changes completely.
     world.layerOf(layer).blendMode = VoxelBlendMode::Subtract;
     world.rebuild(tree);
 
@@ -894,8 +785,6 @@ TEST(CsgTreeTriggers, ReorderingALayerDirties) {
     world.rebuild(tree);
     ASSERT_TRUE(tree.dirtyRects().empty());
 
-    // Moving the carve UNDER the thing it was carving. Every bound is unchanged
-    // and the result is a sphere with no hole in it.
     world.layerOf(carve).layerOrder = -100;
     world.rebuild(tree);
 
@@ -915,8 +804,6 @@ TEST(CsgTreeTriggers, SwappingALayerContentDirties) {
     world.rebuild(tree);
     ASSERT_TRUE(tree.dirtyRects().empty());
 
-    // Two identical spheres at the same place, so not one box changes value --
-    // and yet the expression now names a different node.
     world.layerOf(layer).content = other;
     world.rebuild(tree);
 
@@ -938,19 +825,12 @@ TEST(CsgTreeTriggers, MutingALayerDirties) {
         << "hiding a layer must repaint the space it occupied";
 }
 
-// ============================================================================
-// BOUNDS-DRIVEN ALLOCATION
-//
-// The clipping fix, at the level the dispatcher reads it. Coverage is derived
-// from what the author placed, not from what the world currently holds -- which
-// is the only way a shape in open air can be allocated a page at all.
-// ============================================================================
 TEST(CsgTreeCoverage, ALayerInEmptyAirCoversItsOwnChunks) {
     TreeFixture world;
     world.addLayer(VoxelBlendMode::Union, world.addSphere(4.0f, { 40.0f, 40.0f, 40.0f }));
 
     CsgTree tree;
-    world.rebuild(tree, /*band*/ 0.5f);
+    world.rebuild(tree,  0.5f);
 
     compute::svo::SvoWorldConfig config;
     config.worldMin = { -128.0f, -128.0f, -128.0f };
@@ -964,9 +844,6 @@ TEST(CsgTreeCoverage, ALayerInEmptyAirCoversItsOwnChunks) {
     EXPECT_EQ(chunks.size(), count);
 }
 
-// The canvas is world-spanning: 327,680 macro-chunks against a 32,768-page
-// pool. Counting it as coverage would mark the entire grid as occupied, which
-// makes the reclamation pass that reads this never release anything again.
 TEST(CsgTreeCoverage, TheSubstrateIsNotCoverage) {
     TreeFixture world;
     world.addCanvas();
@@ -988,8 +865,6 @@ TEST(CsgTreeCoverage, TheSubstrateIsNotCoverage) {
     EXPECT_EQ(tree.collectCoveredChunks(config, chunks), 0u)
         << "the terrain's residency is the streamer's decision, not the tree's";
 
-    // ...but the tree still reports that it OWNS the terrain, which is what
-    // stops the base field being seeded underneath the expression.
     EXPECT_TRUE(tree.hasCanvasLayer());
 }
 
@@ -1026,26 +901,7 @@ TEST(CsgTreeCoverage, HasCanvasLayerIsFalseWithoutOne) {
     EXPECT_FALSE(tree.hasCanvasLayer());
 }
 
-// ============================================================================
-// THE GIZMO'S ROUND TRIP
-//
-// A CSG node's core::transform is LOCAL, in its parent operator's frame. The
-// viewport manipulator draws and edits in WORLD. So the editor composes on the
-// way in and divides the parent frame back out on the way home:
-//
-//     world := local * parentFrame
-//     local := world * inverse(parentFrame)
-//
-// Everything below is that identity, because the failure it guards against is
-// silent: a gizmo sitting at the node's LOCAL offset while the GPU draws the
-// shape at its COMPOSED one looks like a small, growing misalignment rather
-// than like a convention error, and it is invisible until an operator is moved.
-// ============================================================================
 namespace {
-
-/// The composition the viewport performs, spelled out here rather than shared,
-/// so a change to the panel's arithmetic fails this test instead of silently
-/// agreeing with itself.
 XMMATRIX gizmoWorldOf(const CsgTree& tree, const core::transform& local, uint64_t parent) {
     XMMATRIX parentFrame = XMMatrixIdentity();
 
@@ -1070,12 +926,8 @@ void expectMatricesNear(const XMMATRIX& a, const XMMATRIX& b, const char* what) 
     }
 }
 
-} // namespace
+}
 
-// affineToMatrix() must be the exact inverse of affineFromTransform()'s
-// transposition. Written out in storage order instead it is correct for a pure
-// translation and shears the moment anything is rotated -- so the case here
-// carries rotation on all three axes AND a non-uniform scale.
 TEST(CsgGizmoFrame, AffineToMatrixInvertsAffineFromTransform) {
     core::transform xf;
     xf.position = { 3.0f, -4.0f, 5.0f };
@@ -1087,8 +939,6 @@ TEST(CsgGizmoFrame, AffineToMatrixInvertsAffineFromTransform) {
                        "affineToMatrix(affineFromTransform(x)) != x");
 }
 
-// THE HEADLINE. What the gizmo draws must be what the interpreter evaluates:
-// the node's composed object-to-world, not its authored local.
 TEST(CsgGizmoFrame, GizmoWorldMatchesTheTreesComposedTransform) {
     TreeFixture world;
 
@@ -1096,8 +946,6 @@ TEST(CsgGizmoFrame, GizmoWorldMatchesTheTreesComposedTransform) {
     const uint64_t leaf = world.addSphere(1.0f, { 1.0f, 2.0f, 3.0f });
     world.setSlot(op, 0, leaf);
 
-    // A parent that is genuinely somewhere else, and rotated -- which is the
-    // case where "local, treated as world" stops looking like a small offset.
     world.transformOf(op).position = { 10.0f, -5.0f, 2.0f };
     world.transformOf(op).rotation = { 0.0f, 1.1f, 0.0f };
     world.transformOf(op).scale    = { 2.0f, 2.0f, 2.0f };
@@ -1113,8 +961,6 @@ TEST(CsgGizmoFrame, GizmoWorldMatchesTheTreesComposedTransform) {
                        "the gizmo is not where the interpreter evaluates the node");
 }
 
-// ...and it must NOT be the authored local, or the test above would pass on a
-// tree where the composition happened to be identity.
 TEST(CsgGizmoFrame, TheComposedWorldDiffersFromTheAuthoredLocal) {
     TreeFixture world;
 
@@ -1129,15 +975,11 @@ TEST(CsgGizmoFrame, TheComposedWorldDiffersFromTheAuthoredLocal) {
     const auto* resolved = tree.globalTransform(leaf);
     ASSERT_NE(resolved, nullptr);
 
-    // 1 + 10 = 11, and the old code showed 1.
     EXPECT_NEAR(resolved->objectToWorld.translation(0), 11.0f, 1e-4f);
     EXPECT_NEAR(resolved->objectToWorld.translation(1), -3.0f, 1e-4f);
     EXPECT_NEAR(resolved->objectToWorld.translation(2),  5.0f, 1e-4f);
 }
 
-// The write-back half. Dragging the gizmo produces a world matrix; dividing the
-// parent frame out of it has to recover a local transform that composes back to
-// exactly where the drag left it.
 TEST(CsgGizmoFrame, WorldToLocalRoundTripsThroughAParentFrame) {
     TreeFixture world;
 
@@ -1156,14 +998,12 @@ TEST(CsgGizmoFrame, WorldToLocalRoundTripsThroughAParentFrame) {
     ASSERT_NE(parentResolved, nullptr);
     const XMMATRIX parentFrame = compute::svo::affineToMatrix(parentResolved->objectToWorld);
 
-    // Where a drag left the node, in world space.
     core::transform dragged;
     dragged.position = { 4.0f, 9.0f, -2.0f };
     dragged.rotation = { -0.5f, 0.25f, 0.8f };
     dragged.scale    = { 1.0f, 1.0f, 1.0f };
     const XMMATRIX draggedWorld = dragged.getMatrix();
 
-    // What the panel writes back into the component.
     XMVECTOR determinant{};
     const XMMATRIX localMatrix =
         XMMatrixMultiply(draggedWorld, XMMatrixInverse(&determinant, parentFrame));
@@ -1176,17 +1016,11 @@ TEST(CsgGizmoFrame, WorldToLocalRoundTripsThroughAParentFrame) {
     XMStoreFloat3(&recovered.scale, scale);
     recovered.setRotationFromQuaternion(rotation);
 
-    // Composing the recovered local back through the same parent must land the
-    // node exactly where the drag put it. This is what makes the manipulator
-    // stable across frames: the value written is one the next frame reads back
-    // as the same world position.
     expectMatricesNear(XMMatrixMultiply(recovered.getMatrix(), parentFrame),
                        draggedWorld,
                        "a drag did not survive the world->local->world round trip");
 }
 
-// A root has no parent frame, so the round trip is the identity and the
-// manipulator behaves exactly as it did before any of this existed.
 TEST(CsgGizmoFrame, ARootNodeIsUnaffected) {
     TreeFixture world;
     const uint64_t leaf = world.addSphere(1.0f, { 1.0f, 2.0f, 3.0f });
@@ -1204,20 +1038,9 @@ TEST(CsgGizmoFrame, ARootNodeIsUnaffected) {
                        "a root's composed transform is its authored one");
 }
 
-// ============================================================================
-// THE STACK ORDER THE OUTLINER DRAWS AND REORDERS AGAINST
-//
-// layerStack() is the sequence the Outliner lists and the sequence a drag
-// renumbers. Both of those are only correct if it is the same sequence the
-// COMPILER folds -- otherwise a drop lands somewhere other than where the
-// insertion line was drawn.
-// ============================================================================
 TEST(CsgLayerOrdering, TheStackIsSortedByAuthoredOrderNotById) {
     TreeFixture world;
 
-    // Created in one order, authored in another. The fixture hands out
-    // sequential ids, so sorting by id would produce the creation order and
-    // this test would pass for the wrong reason -- hence the reversal.
     const uint64_t last   = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}),  10);
     const uint64_t middle = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}),   0);
     const uint64_t first  = world.addLayer(VoxelBlendMode::Union, world.addSphere(1.0f, {}), -10);
@@ -1231,8 +1054,6 @@ TEST(CsgLayerOrdering, TheStackIsSortedByAuthoredOrderNotById) {
     EXPECT_EQ(tree.layerStack()[2], last);
 }
 
-// Ties break on the id, so two layers at the same order still fold the same way
-// every run rather than swapping when a pool is compacted.
 TEST(CsgLayerOrdering, EqualOrdersBreakOnTheStableId) {
     TreeFixture world;
 
@@ -1247,8 +1068,6 @@ TEST(CsgLayerOrdering, EqualOrdersBreakOnTheStableId) {
     EXPECT_EQ(tree.layerStack()[0], (std::min)(a, b));
 }
 
-// The substrate is pinned to the bottom whatever the procedural layers claim,
-// so a drag can never put anything underneath the ground.
 TEST(CsgLayerOrdering, NoDropCanPutALayerBeneathTheSubstrate) {
     TreeFixture world;
 
@@ -1267,16 +1086,7 @@ TEST(CsgLayerOrdering, NoDropCanPutALayerBeneathTheSubstrate) {
     EXPECT_EQ(tree.layerStack().front(), canvas);
 }
 
-// ============================================================================
-// THE REORDER ARITHMETIC
-//
-// Mirrors SceneHierarchy::applyLayerReorder(). The compensation when dropping
-// BELOW the dragged item's own position is the off-by-one every list reorder
-// gets wrong once: without it, dragging an item one place down does nothing at
-// all, because removing it first has already shifted the target up by one.
-// ============================================================================
 namespace {
-
 std::vector<uint64_t> reorderedBy(std::vector<uint64_t> order, uint64_t moved, int insertIndex) {
     const auto found = std::find(order.begin(), order.end(), moved);
     if (found == order.end()) return order;
@@ -1294,51 +1104,40 @@ std::vector<uint64_t> reorderedBy(std::vector<uint64_t> order, uint64_t moved, i
     return order;
 }
 
-} // namespace
+}
 
 TEST(CsgLayerReorder, DroppingOneSlotDownActuallyMoves) {
-    // The case the compensation exists for. Gap index 2 is "below B", and B is
-    // at index 1 -- so the naive answer inserts at 2 after an erase that already
-    // shifted everything down, landing B back at 1.
-    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 2, /*insertIndex*/ 2),
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 },  2,  2),
               (std::vector<uint64_t>{ 1, 2, 3 }))
         << "dropping into the gap it already occupies must be a no-op";
 
-    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 2, /*insertIndex*/ 3),
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 },  2,  3),
               (std::vector<uint64_t>{ 1, 3, 2 }))
         << "dropping below the last layer must move it to the end";
 }
 
 TEST(CsgLayerReorder, DroppingUpwardsNeedsNoCompensation) {
-    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 3, /*insertIndex*/ 0),
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 },  3,  0),
               (std::vector<uint64_t>{ 3, 1, 2 }));
 
-    EXPECT_EQ(reorderedBy({ 1, 2, 3 }, /*moved*/ 3, /*insertIndex*/ 1),
+    EXPECT_EQ(reorderedBy({ 1, 2, 3 },  3,  1),
               (std::vector<uint64_t>{ 1, 3, 2 }));
 }
 
 TEST(CsgLayerReorder, DroppingIntoItsOwnGapsChangesNothing) {
-    // Both gaps that touch the dragged layer resolve to its current position,
-    // which is what stops a stray drag from costing a history entry.
     EXPECT_EQ(reorderedBy({ 1, 2, 3 }, 2, 1), (std::vector<uint64_t>{ 1, 2, 3 }));
     EXPECT_EQ(reorderedBy({ 1, 2, 3 }, 2, 2), (std::vector<uint64_t>{ 1, 2, 3 }));
 }
 
-// Renumbering is dense, 0..N-1, rather than picking a value between two
-// neighbours: gapped or fractional orders drift toward collisions, and a
-// collision is resolved by UUID -- which is random, so two layers would swap for
-// no reason the user could see.
 TEST(CsgLayerReorder, DenseRenumberingSurvivesRepeatedDrags) {
     std::vector<uint64_t> order{ 10, 20, 30, 40 };
 
-    order = reorderedBy(order, 40, 0);   // 40 10 20 30
-    order = reorderedBy(order, 10, 4);   // 40 20 30 10
-    order = reorderedBy(order, 30, 1);   // 40 30 20 10
+    order = reorderedBy(order, 40, 0);
+    order = reorderedBy(order, 10, 4);
+    order = reorderedBy(order, 30, 1);
 
     EXPECT_EQ(order, (std::vector<uint64_t>{ 40, 30, 20, 10 }));
 
-    // Dense: every position is occupied exactly once, so the next drag has an
-    // unambiguous index for every gap.
     std::vector<uint64_t> sorted = order;
     std::sort(sorted.begin(), sorted.end());
     EXPECT_EQ(sorted, (std::vector<uint64_t>{ 10, 20, 30, 40 }));

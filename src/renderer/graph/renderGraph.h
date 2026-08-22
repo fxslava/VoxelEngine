@@ -10,7 +10,6 @@
 #include <memory>
 
 namespace renderer {
-
     class rgExecutionContext {
     public:
         virtual ~rgExecutionContext() = default;
@@ -39,11 +38,6 @@ namespace renderer {
 
     class renderGraph {
     private:
-        // The graph never touched the graphicsDevice it used to be handed -- the
-        // pointer was only ever null-checked. Passes reach the device through
-        // RenderContext, which is where per-frame state belongs; dropping it here
-        // is what lets the graph be driven headlessly, with no window and no swap
-        // chain, by the descriptor-lifetime tests.
         renderTargetManager* rtManager = nullptr;
 
         std::vector<std::unique_ptr<rgPassBase>> passes;
@@ -54,7 +48,7 @@ namespace renderer {
 
             textureDesc tDesc;
             bufferDesc bDesc;
-            
+
             bool isImported = false;
             gpuResource* physicalResource = nullptr;
             D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
@@ -70,7 +64,7 @@ namespace renderer {
             std::vector<rgResourceHandle> readsCopySrc;
             std::vector<rgResourceHandle> presents;
             std::vector<rgResourceHandle> shaderResourceOuts;
-            std::vector<rgResourceHandle> readsCompute; 
+            std::vector<rgResourceHandle> readsCompute;
             std::vector<rgResourceHandle> writesCompute;
             std::vector<rgResourceHandle> readsIndirect;
             std::vector<D3D12_RESOURCE_BARRIER> autoBarriers;
@@ -116,7 +110,7 @@ namespace renderer {
 
     public:
         renderGraph();
-        
+
         void initialize(renderTargetManager* manager);
 
         template<typename PassData, typename SetupLambda, typename ExecuteLambda>
@@ -136,21 +130,9 @@ namespace renderer {
             passes.push_back(std::move(pass));
         }
 
-        // ══ RETURNS FALSE WHEN THE FRAME CANNOT BE BUILT ════════════════════
-        //
-        // Which happens for exactly one reason: a transient this frame declared
-        // could not be allocated. That is VRAM exhaustion, and the honest answer
-        // to it is to DROP THE FRAME -- not to throw (nothing above catches, so
-        // it is a terminate with a stack in the graph rather than at the
-        // allocation) and not to carry on (every resource a pass reads would be
-        // a null dereference one call deeper).
-        //
-        // ⚠️ A false return means execute() MUST NOT BE CALLED. clear() still
-        // must be, or the next frame declares its passes on top of this one's.
-        // Both call sites do exactly that; see them for the shape.
         [[nodiscard]] bool compile();
         void execute(d3d12CommandList* cmdList);
-        void clear(); 
+        void clear();
         void dumpGraph();
     };
 

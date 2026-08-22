@@ -2,7 +2,6 @@
 #include <DirectXMath.h>
 
 namespace core {
-
     class camera {
     private:
         DirectX::XMFLOAT3 position = { 0.0f, 0.0f, -5.0f };
@@ -17,7 +16,7 @@ namespace core {
     public:
         void setPosition(float x, float y, float z) { position = { x, y, z }; }
         void lookAt(float x, float y, float z) { target = { x, y, z }; }
-        
+
         void setPerspective(float fovRadians, float aspect, float nZ, float fZ) {
             fov = fovRadians;
             aspectRatio = aspect;
@@ -27,27 +26,20 @@ namespace core {
 
         void setAspectRatio(float aspect) { aspectRatio = aspect; }
 
-        // ==========================================
-        // [NEW] READ ACCESSORS FOR CONTROLLERS
-        // ==========================================
-        
-        DirectX::XMFLOAT3 getPosition() const { 
-            return position; 
+        DirectX::XMFLOAT3 getPosition() const {
+            return position;
         }
 
         DirectX::XMFLOAT3 getForward() const {
             DirectX::XMVECTOR posVec = DirectX::XMLoadFloat3(&position);
             DirectX::XMVECTOR targetVec = DirectX::XMLoadFloat3(&target);
-            
-            // Compute the "forward" vector (Target - Position) and normalize it immediately
+
             DirectX::XMVECTOR forwardVec = DirectX::XMVector3Normalize(DirectX::XMVectorSubtract(targetVec, posVec));
-            
+
             DirectX::XMFLOAT3 forward;
             DirectX::XMStoreFloat3(&forward, forwardVec);
             return forward;
         }
-
-        // ==========================================
 
         DirectX::XMMATRIX getViewMatrix() const {
             DirectX::XMVECTOR posVec = DirectX::XMLoadFloat3(&position);

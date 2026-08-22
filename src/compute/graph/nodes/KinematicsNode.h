@@ -4,7 +4,6 @@
 #include <cuda.h>
 
 namespace compute {
-
 class KinematicsNode : public iSimNode {
 private:
     DirectX::XMFLOAT3 m_gravity   = {0.0f, -9.81f, 0.0f};
@@ -69,4 +68,4 @@ public:
     }
 };
 
-} // namespace compute
+}

@@ -1,18 +1,11 @@
 #include "compute/svo/sectorSpace.h"
 
 namespace compute::svo {
-
     namespace {
-        /// Ceil division without the overflow `(a + b - 1) / b` has near
-        /// UINT32_MAX. Copied in spirit from coarsePageSpace.cpp rather than
-        /// shared, because a header that exists to be device-free should not
-        /// grow a dependency to save four lines.
         constexpr uint32_t ceilDiv(uint32_t a, uint32_t b) {
             return b ? ((a / b) + ((a % b) ? 1u : 0u)) : 0u;
         }
     }
-
-    // --- SectorSpace ---
 
     bool SectorSpace::initialize(uint32_t pageGridX, uint32_t pageGridY, uint32_t pageGridZ) {
         *this = SectorSpace{};
@@ -23,14 +16,6 @@ namespace compute::svo {
         m_pageGrid[1] = pageGridY;
         m_pageGrid[2] = pageGridZ;
 
-        // CEIL, for exactly the reason CoarseGrid's comment gives: a grid axis
-        // that is not a multiple of 4 still has to be covered, and flooring loses
-        // the pages at the maximum corner entirely -- a strip of world that can be
-        // written into L1 and can never be banked, because no sector addresses it.
-        // The editor's live grid is 128x20x128, whose Y axis is not a multiple of
-        // 4 at LOD0 (20/4 = 5 exactly, but 10/4 and 5/4 at the coarse cascades are
-        // not), so this is reached by the shipping configuration and not only by a
-        // hypothetical one.
         m_sectorGrid = SectorGrid{ ceilDiv(pageGridX, kSectorEdge),
                                    ceilDiv(pageGridY, kSectorEdge),
                                    ceilDiv(pageGridZ, kSectorEdge) };
@@ -40,14 +25,6 @@ namespace compute::svo {
                              * static_cast<size_t>(pageGridY)
                              * static_cast<size_t>(pageGridZ);
 
-        // THE KEY SPENDS A TAG BIT AND FOUR CASCADE BITS, leaving 27 for the
-        // sector index -- kMaxSectorsPerCascade, which is what this compares against.
-        //
-        // Refused here rather than wrapped, and that is the whole point of the
-        // check: a wrapped index files one sector's bytes under another sector's
-        // key, at the SAME cascade, and what comes back out is valid geometry in
-        // the wrong cell of the world. Nothing downstream can detect that -- the
-        // container parses, the occupancy agrees, validate() passes.
         if (sectors == 0 || sectors > kMaxSectorsPerCascade) return false;
         if (pages == 0 || pages > 0xFFFFFFFFull) return false;
 
@@ -66,10 +43,6 @@ namespace compute::svo {
         const uint32_t pz = rem / m_pageGrid[0];
         const uint32_t px = rem % m_pageGrid[0];
 
-        // y-major then z then x over the SECTOR grid, matching the page table's
-        // own ordering. Spelled the same way as coarseGroupOf() deliberately: a
-        // second ordering would be correct in isolation and wrong the first time
-        // somebody copied a loop from the other one.
         return (py / kSectorEdge) * m_sectorGrid.x * m_sectorGrid.z
              + (pz / kSectorEdge) * m_sectorGrid.x
              + (px / kSectorEdge);
@@ -101,10 +74,6 @@ namespace compute::svo {
         const uint32_t pz = sz + ((slot / kSectorEdge) % kSectorEdge);
         const uint32_t py = sy + (slot / (kSectorEdge * kSectorEdge));
 
-        // The ceil above means an edge sector legitimately names cells past the
-        // grid. That is not an error and must not be one -- it is what the extra
-        // sector exists for -- so the answer is "no such page" and the caller
-        // simply does not put it in the batch.
         if (px >= m_pageGrid[0] || py >= m_pageGrid[1] || pz >= m_pageGrid[2]) {
             return UINT32_MAX;
         }
@@ -136,15 +105,9 @@ namespace compute::svo {
         return true;
     }
 
-    // --- CascadeSectorSpace ---
-
     bool CascadeSectorSpace::initialize(uint32_t gridX, uint32_t gridY, uint32_t gridZ) {
         *this = CascadeSectorSpace{};
 
-        // LOD0's pages ARE the macro chunks. LOD1/LOD2's are coarse GROUPS, and
-        // coarseGridFor() is the authority on how many of those there are -- asked
-        // rather than re-derived, because two spellings of a ceil division over
-        // three axes is precisely the drift coarsePageSpace.h was written to stop.
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             if (lod == 0) {
                 if (!m_cascade[0].initialize(gridX, gridY, gridZ)) return false;
@@ -183,4 +146,4 @@ namespace compute::svo {
         return total;
     }
 
-} // namespace compute::svo
+}

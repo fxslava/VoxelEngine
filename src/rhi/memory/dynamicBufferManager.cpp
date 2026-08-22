@@ -21,13 +21,12 @@ namespace rhi {
         allocDesc.HeapType = D3D12_HEAP_TYPE_UPLOAD;
 
         for (uint32_t i = 0; i < frameCount; ++i) {
-            // Use sub-allocation to prevent memory aliasing
-            if (FAILED(allocator->CreateResource(&allocDesc, &bufferDesc, D3D12_RESOURCE_STATE_GENERIC_READ, 
+            if (FAILED(allocator->CreateResource(&allocDesc, &bufferDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
                 nullptr, &frames[i].allocation, IID_PPV_ARGS(&frames[i].resource)))) {
                 return false;
             }
 
-            D3D12_RANGE readRange = { 0, 0 }; 
+            D3D12_RANGE readRange = { 0, 0 };
             frames[i].resource->Map(0, &readRange, reinterpret_cast<void**>(&frames[i].mappedCpuAddress));
             frames[i].baseGpuAddress = frames[i].resource->GetGPUVirtualAddress();
             frames[i].currentOffset = 0;
@@ -43,7 +42,7 @@ namespace rhi {
 
     dynamicAllocation dynamicBufferManager::allocate(uint32_t frameIndex, size_t sizeInBytes, size_t alignment) {
         frameBuffer& frame = frames[frameIndex];
-        
+
         size_t startOffset = (frame.currentOffset + (alignment - 1)) & ~(alignment - 1);
         size_t alignedSize = (sizeInBytes + (alignment - 1)) & ~(alignment - 1);
 
@@ -54,10 +53,10 @@ namespace rhi {
         dynamicAllocation allocation;
         allocation.cpuAddress = frame.mappedCpuAddress + startOffset;
         allocation.gpuAddress = frame.baseGpuAddress + startOffset;
-        allocation.resource = frame.resource.Get(); 
-        allocation.offset = startOffset;            
+        allocation.resource = frame.resource.Get();
+        allocation.offset = startOffset;
         frame.currentOffset = startOffset + alignedSize;
-        
+
         return allocation;
     }
 

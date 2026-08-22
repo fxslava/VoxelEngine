@@ -8,18 +8,11 @@
 #include <cmath>
 
 namespace compute::svo {
-
 namespace {
-
-    /// 16x16, the same tile every 2D kernel in this engine uses. Wide enough
-    /// that a row of a dirty rect coalesces, small enough that a rect only a few
-    /// texels across does not round up to a wasted warp in both directions.
     constexpr uint32_t kBlockDim = 16;
 
     constexpr uint32_t divRoundUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
-    /// The intersection of two rects, which is what a per-layer dispatch is
-    /// bounded by: a layer only rewrites the part of itself that is dirty.
     BakeRect intersect(const BakeRect& a, const BakeRect& b) {
         if (a.isEmpty() || b.isEmpty()) return BakeRect{};
 
@@ -29,27 +22,16 @@ namespace {
         out.maxX = std::min(a.maxX, b.maxX);
         out.maxZ = std::min(a.maxZ, b.maxZ);
 
-        // max/min can cross, which is two rects that do not touch. isEmpty()
-        // reports that correctly, so there is nothing to normalise.
         return out;
     }
 
-} // namespace
-
-// ===========================================================================
-// PersistentSculptLayer
-// ===========================================================================
+}
 
 bool PersistentSculptLayer::ensureAllocated(CudaManager* cuda, uint32_t resolution) {
     if (m_delta && m_resolution == resolution) return true;
 
     if (!cuda || resolution == 0) return false;
 
-    // A resolution change invalidates the strokes: the delta is indexed by
-    // canvas texel and there is no meaningful resampling of "the user pushed
-    // this point down by 3 m" onto a different grid that does not also move
-    // every stroke half a texel. Dropping them is the honest outcome, and the
-    // canvas resolution is not something the editor changes mid-session.
     if (m_delta) {
         cuMemFree(m_delta);
         m_delta = 0;
@@ -90,10 +72,6 @@ void PersistentSculptLayer::clear(CUstream stream) {
     m_touched = BakeRect{};
 }
 
-// ===========================================================================
-// TerrainCanvas
-// ===========================================================================
-
 bool TerrainCanvas::initialize(CudaManager* cuda,
                                renderer::renderTargetManager* rtManager,
                                const SvoWorldConfig& config,
@@ -116,10 +94,6 @@ bool TerrainCanvas::initialize(CudaManager* cuda,
         "shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel"
     });
 
-    // PERSISTENT, not transient, and shared. Transient targets are recycled by
-    // description, so handing one whose memory CUDA still holds a mapping of to
-    // the next pass that asks for that size is a use-after-free with a two-frame
-    // fuse on it. The canvas also simply outlives any one frame's graph.
     renderer::textureDesc heightDesc =
         renderer::textureDesc::renderTarget(resolution, resolution, DXGI_FORMAT_R32_FLOAT);
     heightDesc.allowUAV = true;
@@ -185,9 +159,6 @@ void TerrainCanvas::destroy() {
     if (m_coverMipArray)   { cuMipmappedArrayDestroy(m_coverMipArray); m_coverMipArray = nullptr; }
     if (m_coverExtMem)     { cuDestroyExternalMemory(m_coverExtMem);   m_coverExtMem = nullptr; }
 
-    // The textures themselves belong to the render-target manager's persistent
-    // pool and are released by its clearAll(). Freeing them here would leave it
-    // holding a dangling entry under a name it will hand out again.
     m_heightTex = nullptr;
     m_coverTex  = nullptr;
 
@@ -195,24 +166,6 @@ void TerrainCanvas::destroy() {
     m_resolution = 0;
 }
 
-// ===========================================================================
-// THE SORT IS THE DETERMINISM GUARANTEE
-//
-// Layers arrive in whatever order the caller walked its entt registry in, and
-// that order is an implementation detail of entt's pools: it changes when a
-// component is added, when one is removed, and when a pool is compacted. The
-// stack is DESTRUCTIVE -- a Sub layer composited before the Add it was meant to
-// carve into subtracts from the clear height instead -- so an unsorted stack
-// produces terrain that differs between one run and the next, and between a
-// scene and the same scene reloaded.
-//
-// Sorting HERE rather than asking every caller to sort makes that a property of
-// the system rather than of each call site. layerOrder is the authored key;
-// stableId (the entity UUID) breaks ties, and is the right tiebreak precisely
-// because it survives a save/load and the Play/Stop snapshot round trip. An
-// entt handle would not, and two layers at the same layerOrder would then swap
-// places across a reload -- which is the same bug wearing a hat.
-// ===========================================================================
 void TerrainCanvas::setLayers(std::vector<TerrainLayer> layers) {
     std::sort(layers.begin(), layers.end(),
               [](const TerrainLayer& a, const TerrainLayer& b) {
@@ -238,10 +191,6 @@ TerrainCanvas::RectDispatch TerrainCanvas::makeDispatch(const BakeRect& rect) co
     d.gridX = divRoundUp(d.w, kBlockDim);
     d.gridY = divRoundUp(d.h, kBlockDim);
 
-    // Through bakeRectToWorld() rather than computed here, so the texel->world
-    // affine has exactly one definition. Two ends of one map written in two
-    // places is how terrain ends up half a texel off the geometry standing on
-    // it.
     bakeRectToWorld(m_config, m_resolution, clipped,
                     &d.worldMinX, &d.worldMinZ, &d.stepX, &d.stepZ);
 
@@ -249,32 +198,12 @@ TerrainCanvas::RectDispatch TerrainCanvas::makeDispatch(const BakeRect& rect) co
     return d;
 }
 
-// ===========================================================================
-// THE ONE WRITE PATH
-//
-// Clear the rect, replay every layer that reaches into it in stack order, then
-// re-apply the sculpt layer. Everything -- a layer edit, a brush dab, the
-// initial fill -- comes through here, because the ORDER of those three steps is
-// exactly the thing that must not be got subtly differently in two places.
-//
-// THE SCULPT STEP IS LAST, AND THAT IS THE WHOLE ANSWER TO "how do manual
-// strokes survive a procedural recomposite". They survive because they are not
-// on the canvas to be destroyed: they live in PersistentSculptLayer's delta
-// buffer, which is an INPUT to this function and never an output of it. Steps 1
-// and 2 rebuild the procedural result from nothing; step 3 puts the strokes back
-// on top. Move the sculpt apply anywhere earlier in this sequence and the next
-// hill a user drags erases their afternoon.
-// ===========================================================================
 bool TerrainCanvas::recomposite(const BakeRect& rect, CUstream stream) {
     if (!isReady() || !m_cuda) return false;
 
     const RectDispatch d = makeDispatch(rect);
-    if (!d.valid) return true;   // nothing dirty is not a failure
+    if (!d.valid) return true;
 
-    // --- 1. Reset the rect to the world floor ------------------------------
-    // To the floor rather than to zero: zero is a world coordinate like any
-    // other, and a world whose floor sits at -64 m would show a 64 m cliff along
-    // the edge of every dirty rect until the base layer covered it.
     const float clearHeight = m_config.worldMin.y;
 
     m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_clear_rect_kernel",
@@ -284,7 +213,6 @@ bool TerrainCanvas::recomposite(const BakeRect& rect, CUstream stream) {
         clearHeight, worldFloorY(), 0u
     );
 
-    // --- 2. Replay the stack, in order -------------------------------------
     for (const TerrainLayer& layer : m_layers) {
         const BakeRect touched = intersect(layer.rect, rect);
         if (touched.isEmpty()) continue;
@@ -302,7 +230,6 @@ bool TerrainCanvas::recomposite(const BakeRect& rect, CUstream stream) {
         );
     }
 
-    // --- 3. Put the manual strokes back on top ------------------------------
     if (m_sculpt.isAllocated()) {
         const BakeRect sculpted = intersect(m_sculpt.touchedExtent(), rect);
         if (!sculpted.isEmpty()) {
@@ -330,15 +257,6 @@ bool TerrainCanvas::recompositeAll(CUstream stream) {
     return recomposite(whole, stream);
 }
 
-// ===========================================================================
-// SERIALISATION
-//
-// The delta buffer is device memory and is mostly zeroes. Both directions
-// therefore work on the touched EXTENT rather than the buffer, and both copy
-// row by row: the extent is a sub-rect of a wider buffer, so its rows are not
-// contiguous in VRAM and a single memcpy of width*height*4 bytes would pick up
-// whatever sits between them.
-// ===========================================================================
 bool TerrainCanvas::captureSculpt(core::SculptLayerData& out) const {
     if (!m_sculpt.isAllocated()) return false;
 
@@ -354,7 +272,7 @@ bool TerrainCanvas::captureSculpt(core::SculptLayerData& out) const {
     out.maxZ = extent.maxZ;
     out.resolution = m_resolution;
     out.deltas.assign(static_cast<size_t>(w) * h, 0.0f);
-    out.replayed = true;   // it came FROM the live layer; nothing to push back
+    out.replayed = true;
 
     const CUdeviceptr base = m_sculpt.deltaBuffer();
 
@@ -380,8 +298,6 @@ bool TerrainCanvas::captureSculpt(core::SculptLayerData& out) const {
 bool TerrainCanvas::restoreSculpt(const core::SculptLayerData& data, CUstream stream) {
     if (!isReady() || !m_cuda) return false;
 
-    // A scene with no strokes still has to CLEAR, or strokes from whatever was
-    // open before survive into it.
     if (m_sculpt.isAllocated()) m_sculpt.clear(stream);
 
     if (data.isEmpty()) return true;
@@ -413,16 +329,11 @@ bool TerrainCanvas::restoreSculpt(const core::SculptLayerData& data, CUstream st
                                      stream));
     }
 
-    // The extent has to come back too, or recomposite() would intersect the
-    // dirty rect against an EMPTY extent and skip the apply step entirely --
-    // the strokes would be in the buffer and never on the canvas.
     BakeRect extent;
     extent.minX = data.minX; extent.minZ = data.minZ;
     extent.maxX = data.maxX; extent.maxZ = data.maxZ;
     m_sculpt.markTouched(extent);
 
-    // The whole canvas, not just the extent: a scene load has usually replaced
-    // the procedural stack as well, and the two have to be composited together.
     const bool ok = recompositeAll(stream);
 
     LOG_INFO("[TerrainCanvas] replayed {}x{} sculpted texels from the scene.", w, h);
@@ -447,11 +358,6 @@ bool TerrainCanvas::raycast(float originX, float originY, float originZ,
         }
     }
 
-    // Long enough to cross the world corner to corner, so a grazing ray from
-    // outside still finds the ground. The step is a metre and a half: fine
-    // enough not to tunnel through anything a heightfield can express at half a
-    // metre per texel, coarse enough that the march is a few thousand samples
-    // rather than a few hundred thousand.
     const float sizeX = m_config.getSizeX();
     const float sizeZ = m_config.getSizeZ();
     const float sizeY = m_config.worldMax.y - m_config.worldMin.y;
@@ -487,13 +393,8 @@ bool TerrainCanvas::sculpt(float worldX, float worldZ, float radius, float stren
     if (!isReady() || !m_cuda) return false;
     if (!(radius > 0.0f)) return false;
 
-    // Lazily, on the first dab. A world nobody has sculpted pays nothing, and
-    // at an 8192 canvas "nothing" is 256 MB of VRAM that most scenes never want.
     if (!m_sculpt.ensureAllocated(m_cuda, m_resolution)) return false;
 
-    // The brush's own rect, from the disc's bounding box. One texel of skirt,
-    // because the falloff reaches zero AT the rim and a consumer taking a
-    // derivative there needs the neighbour outside it to be current.
     const float texelsPerMetreX = static_cast<float>(m_resolution) / m_config.getSizeX();
     const float texelsPerMetreZ = static_cast<float>(m_resolution) / m_config.getSizeZ();
 
@@ -506,9 +407,8 @@ bool TerrainCanvas::sculpt(float worldX, float worldZ, float radius, float stren
     brush.clipToCanvas(m_resolution);
 
     const RectDispatch d = makeDispatch(brush);
-    if (!d.valid) return true;   // brushed off the edge of the world
+    if (!d.valid) return true;
 
-    // --- 1. Accumulate the dab into the persistent delta --------------------
     m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_sculpt_brush_kernel",
         d.gridX, d.gridY, 1,  kBlockDim, kBlockDim, 1,  stream,
         m_sculpt.deltaBuffer(), m_resolution,
@@ -517,19 +417,9 @@ bool TerrainCanvas::sculpt(float worldX, float worldZ, float radius, float stren
         worldX, worldZ, radius, strength
     );
 
-    // --- 2. Grow the extent BEFORE the recomposite --------------------------
-    // recomposite() applies the sculpt layer over the intersection of the dirty
-    // rect and this extent. Growing it afterwards would mean the very dab just
-    // written is outside the extent when the canvas is rebuilt, so the stroke
-    // would not appear until some later edit happened to widen the rect --
-    // which reads as a brush that works intermittently.
     m_sculpt.markTouched(brush);
 
-    // --- 3. Show it ---------------------------------------------------------
-    // The full recomposite over the brush rect rather than a direct write to the
-    // canvas: the dab has to land on top of whatever the procedural stack says
-    // is there, and replaying the stack over a disc-sized rect is cheap.
     return recomposite(brush, stream);
 }
 
-} // namespace compute::svo
+}

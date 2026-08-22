@@ -3,12 +3,11 @@
 #include "imgui.h"
 #include <fstream>
 
-#include <nlohmann/json.hpp> 
+#include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
 
 namespace core {
-
     void DebugRegistry::registerVar(DebugVariable* var) {
         m_variables[var->getName()] = var;
     }
@@ -25,13 +24,13 @@ namespace core {
         for (auto& [name, var] : m_variables) {
             std::visit([&](auto&& arg) {
                 using T = std::decay_t<decltype(arg)>;
-                
+
                 if constexpr (std::is_same_v<T, bool>) {
                     bool val = arg;
                     if (ImGui::Checkbox(name.c_str(), &val)) {
                         var->set(val);
                     }
-                } 
+                }
                 else if constexpr (std::is_same_v<T, float>) {
                     float val = arg;
                     if (ImGui::DragFloat(name.c_str(), &val, 0.01f)) {
@@ -49,9 +48,9 @@ namespace core {
                 }
                 else if constexpr (std::is_same_v<T, EnumData>) {
                     EnumData data = arg;
-                    
+
                     if (data.value < 0 || data.value >= data.names.size()) data.value = 0;
-                    
+
                     const char* previewValue = data.names.empty() ? "None" : data.names[data.value].c_str();
 
                     if (ImGui::BeginCombo(name.c_str(), previewValue)) {
@@ -75,14 +74,14 @@ namespace core {
     bool DebugRegistry::saveConfig(const std::string& filepath) {
         nlohmann::json j;
 
-        for (const auto& [name, var] : m_variables) { //
+        for (const auto& [name, var] : m_variables) {
             std::visit([&](auto&& arg) {
                 using T = std::decay_t<decltype(arg)>;
-                
-                if constexpr (std::is_same_v<T, EnumData>) { //
-                    j[name] = arg.value; 
+
+                if constexpr (std::is_same_v<T, EnumData>) {
+                    j[name] = arg.value;
                 } else {
-                    j[name] = arg; 
+                    j[name] = arg;
                 }
             }, var->getValue());
         }
@@ -90,7 +89,7 @@ namespace core {
         std::ofstream file(filepath);
         if (!file.is_open()) return false;
 
-        file << std::setw(4) << j << std::endl; 
+        file << std::setw(4) << j << std::endl;
         return true;
     }
 
@@ -106,7 +105,7 @@ namespace core {
         }
 
         for (const auto& [key, value] : j.items()) {
-            DebugVariable* var = find(key); //
+            DebugVariable* var = find(key);
             if (!var) continue;
 
             std::visit([&](auto&& arg) {
@@ -115,7 +114,7 @@ namespace core {
                 try {
                     if constexpr (std::is_same_v<T, bool>) {
                         if (value.is_boolean()) var->set(value.get<bool>());
-                    } 
+                    }
                     else if constexpr (std::is_same_v<T, float>) {
                         if (value.is_number()) var->set(value.get<float>());
                     }
@@ -125,7 +124,7 @@ namespace core {
                     else if constexpr (std::is_same_v<T, std::string>) {
                         if (value.is_string()) var->set(value.get<std::string>());
                     }
-                    else if constexpr (std::is_same_v<T, EnumData>) { //
+                    else if constexpr (std::is_same_v<T, EnumData>) {
                         if (value.is_number_integer()) {
                             EnumData data = arg;
                             data.value = value.get<int>();

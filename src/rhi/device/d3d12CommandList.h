@@ -5,16 +5,14 @@
 #include <vector>
 
 namespace rhi {
-
-    // [NEW] The hard contract of our global Root Signature
 	enum class GlobalRootSignatureSlot : UINT {
-        PushConstants     = 0, // b0
-        SceneDataCBV      = 1, // b1 (camera matrices, time)
-        MaterialDataCBV   = 2, // b2 (PBR parameters)
-        LightingDataCBV   = 3, // b3 (light configuration)
-        VoxelWorldDataCBV = 4, // b4 (voxel world data) [NEW]
-        BindlessSRV       = 5, // ALL textures and buffers for reading (t0, spaces 0-10) [SHIFTED]
-        BindlessUAV       = 6  // ALL textures and buffers for writing (u0, spaces 0-10) [SHIFTED]
+        PushConstants     = 0,
+        SceneDataCBV      = 1,
+        MaterialDataCBV   = 2,
+        LightingDataCBV   = 3,
+        VoxelWorldDataCBV = 4,
+        BindlessSRV       = 5,
+        BindlessUAV       = 6
     };
 
     class d3d12CommandList {
@@ -27,14 +25,11 @@ namespace rhi {
 
         void reset(uint32_t frameIndex);
         void close();
-        
+
         void transitionBarrier(gpuResource* resource, D3D12_RESOURCE_STATES stateAfter);
         void clearRenderTarget(const descriptorHandle& rtvHandle, const float color[4]);
         void clearDepthStencil(const descriptorHandle& dsvHandle, float depth = 1.0f, uint8_t stencil = 0);
 
-        // ==========================================
-        // [NEW] SEMANTIC BINDING API
-        // ==========================================
         void bindGraphicsBindlessHeaps(ID3D12DescriptorHeap* heap);
         void bindComputeBindlessHeaps(ID3D12DescriptorHeap* heap);
         void bindGraphicsSceneData(D3D12_GPU_VIRTUAL_ADDRESS cbvAddress);
@@ -44,7 +39,7 @@ namespace rhi {
         void pushGraphicsConstants(const T& constants) {
             static_assert(sizeof(T) % 4 == 0, "Constants size must be multiple of 4 bytes");
             commandList->SetGraphicsRoot32BitConstants(
-                static_cast<UINT>(GlobalRootSignatureSlot::PushConstants), 
+                static_cast<UINT>(GlobalRootSignatureSlot::PushConstants),
                 sizeof(T) / 4, &constants, 0);
         }
 
@@ -52,12 +47,10 @@ namespace rhi {
         void pushComputeConstants(const T& constants) {
             static_assert(sizeof(T) % 4 == 0, "Constants size must be multiple of 4 bytes");
             commandList->SetComputeRoot32BitConstants(
-                static_cast<UINT>(GlobalRootSignatureSlot::PushConstants), 
+                static_cast<UINT>(GlobalRootSignatureSlot::PushConstants),
                 sizeof(T) / 4, &constants, 0);
         }
-        // ==========================================
 
-        // Pipeline setup (the old methods remain for internal use)
         void setPipelineState(ID3D12PipelineState* pso);
         void setGraphicsRootSignature(ID3D12RootSignature* rootSig);
         void setGraphicsRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset);
@@ -66,7 +59,6 @@ namespace rhi {
         void setScissorRect(const D3D12_RECT& rect);
         void setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology);
 
-        // Rendering
         void setRenderTarget(const descriptorHandle& rtvHandle, const descriptorHandle* dsvHandle = nullptr);
         void setVertexBuffers(uint32_t startSlot, uint32_t numViews, const D3D12_VERTEX_BUFFER_VIEW* views);
         void setIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view);
@@ -77,21 +69,19 @@ namespace rhi {
         void setGraphicsRoot32BitConstant(uint32_t rootParameterIndex, uint32_t srcData, uint32_t destOffsetIn32BitValues);
         void setGraphicsRootDescriptorTable(uint32_t rootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor);
 
-        // Compute
         void setComputeRootSignature(ID3D12RootSignature* rootSig);
         void setComputeRoot32BitConstants(UINT rootParam, UINT count, const void* data, UINT offset);
         void setComputeRootConstantBufferView(UINT rootParam, D3D12_GPU_VIRTUAL_ADDRESS address);
         void setComputeRootDescriptorTable(UINT rootParam, D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor);
         void dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ);
 
-        void executeIndirect(ID3D12CommandSignature* commandSignature, uint32_t maxCommandCount, 
-                     gpuResource* argumentBuffer, uint64_t argumentBufferOffset, 
+        void executeIndirect(ID3D12CommandSignature* commandSignature, uint32_t maxCommandCount,
+                     gpuResource* argumentBuffer, uint64_t argumentBufferOffset,
                      gpuResource* countBuffer = nullptr, uint64_t countBufferOffset = 0);
 
         ID3D12CommandList* getNativeList() const;
-        ID3D12GraphicsCommandList* getGraphicsCommandList() const; 
+        ID3D12GraphicsCommandList* getGraphicsCommandList() const;
 
-        // Debugging / Profiling
         void beginEvent(uint8_t r, uint8_t g, uint8_t b, const char* name);
         void endEvent();
         void setMarker(uint8_t r, uint8_t g, uint8_t b, const char* name);

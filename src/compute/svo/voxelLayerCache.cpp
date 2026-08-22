@@ -4,7 +4,6 @@
 #include "core/logger.h"
 
 namespace compute::svo {
-
     bool VoxelLayerCache::initialize(CudaManager* cuda, SectorBitstreamStore* store,
                                      const SectorSpace* space,
                                      const VoxelLayerCacheConfig& config) {
@@ -25,10 +24,6 @@ namespace compute::svo {
             return false;
         }
 
-        // ONE allocation for the whole cache. See the header on why these pages
-        // are not SvoManager's: a page reachable through the global page table is
-        // a page some extraction kernel can find, and these are an intermediate
-        // that exactly one kernel may read.
         const size_t bytes = (size_t)m_config.slotCount * SVO_PAGE_VOXELS;
         if (cuMemAlloc(&m_pool, bytes) != CUDA_SUCCESS) {
             LOG_ERROR("[VoxelLayerCache] Could not allocate a {}-slot unpack pool ({:.1f} MiB).",
@@ -45,19 +40,9 @@ namespace compute::svo {
         DensityArenaConfig arenaConfig;
         arenaConfig.slotCount = m_config.slotCount;
 
-        // ⚠️ NOTHING HERE EVER ENCODES, AND THE KNOBS SAY SO RATHER THAN BEING
-        // LEFT AT DEFAULTS THAT LOOK ACTIVE. A page in this cache is a decoded
-        // copy of bytes the layer already owns; there is no write path into it,
-        // so no slot can ever be dirty, so the debounce and the encode budget
-        // govern nothing. Same reasoning CoarsePager states for its arenas.
         arenaConfig.encodeDebounceTicks = 0;
         arenaConfig.maxEncodesPerTick   = 0;
 
-        // ...and no working-set lock either. The lock exists to stop an arena
-        // smaller than the VISIBLE set thrashing, and it is fed by noteVisible()
-        // from the PageID readback -- which reports global chunks. Nothing ever
-        // reports a layer page visible, so the lock would read every slot as
-        // never-seen and be inert. Setting it to zero says that.
         arenaConfig.workingSetLockTicks = 0;
 
         m_arena.initialize(arenaConfig);
@@ -87,31 +72,12 @@ namespace compute::svo {
     }
 
     void VoxelLayerCache::invalidate() {
-        // The pages themselves are not freed and not zeroed: a slot's contents
-        // are only ever read after an acquire has put the right chunk in it, and
-        // forgetting the mapping is what makes every later acquire a fault.
         m_arena.reset();
     }
 
     CUdeviceptr VoxelLayerCache::acquire(uint32_t macroIdx, CUstream stream) {
         if (!isReady()) return 0;
 
-        // ═══════════════════════════════════════════════════════════════════
-        // TWO DIFFERENT "NO"s, AND TELLING THEM APART IS THE WHOLE POINT
-        //
-        // "the layer's footprint does not reach here"   -- the ordinary answer
-        //     for most of the world, since a footprint is a box inside a much
-        //     larger grid. Not an error and nothing to retry.
-        //
-        // "the bytes are not in L2 AT THE MOMENT"       -- which did not exist
-        //     as a state until the pool was allowed to drop a layer's sectors.
-        //     It is answered by going below L2, and answering it as the first
-        //     case would composite the chunk to air.
-        //
-        // The handler is what separates them. A layer with no `.voxel` installs
-        // none, and the two collapse back into one -- which is the pre-
-        // persistence behaviour exactly.
-        // ═══════════════════════════════════════════════════════════════════
         if (!m_store->hasPage(0, macroIdx)) {
             const uint32_t sector = m_space->sectorOf(macroIdx);
             if (!m_onSectorMiss || sector == kInvalidSector
@@ -127,9 +93,6 @@ namespace compute::svo {
         const AcquireStatus status = m_arena.acquire(macroIdx, slot, evicted);
 
         if (status == AcquireStatus::Full) {
-            // Every slot is pinned. The compositor holds a pin per layer per
-            // chunk and releases it after the launch, so this means more layers
-            // overlap one chunk than the cache has slots -- a budget to raise.
             ++m_stats.refusals;
             return 0;
         }
@@ -144,20 +107,6 @@ namespace compute::svo {
         return faultInSector(macroIdx, slot, stream);
     }
 
-    // =======================================================================
-    // A MISS UNPACKS THE WHOLE SECTOR, FOR THE REASON THE GLOBAL PAGER DOES
-    //
-    // The bytes are already in one container and the decoder scatters a batch in
-    // one launch, so decoding one chunk out of it costs a host-side extractPage()
-    // and the SAME launch -- the 63 siblings are very nearly free. Here the
-    // argument is stronger than it is globally: the compositor walks chunks in
-    // macro order, so the siblings are exactly what it asks for next.
-    //
-    // ⚠️ AND NOTHING IS ANNOUNCED, because there is nothing to announce TO. This
-    // cache feeds one kernel. The whole §0.10.1 machinery about deferred
-    // announcements exists because the global pager's fault-ins are visible to
-    // the bake queue; these are not visible to anything.
-    // =======================================================================
     CUdeviceptr VoxelLayerCache::faultInSector(uint32_t macroIdx, uint32_t slot, CUstream stream) {
         const uint32_t sectorIndex = m_space->sectorOf(macroIdx);
         if (sectorIndex == kInvalidSector) return 0;
@@ -171,8 +120,6 @@ namespace compute::svo {
         m_faultPages.clear();
         m_faultMacros.clear();
 
-        // ASCENDING SLOT ORDER, which is the container's own chunk order
-        // (packetContainer.h), so the page list indexes the container directly.
         uint64_t taken = 0;
 
         for (uint32_t s = 0; s < kPagesPerSector; ++s) {
@@ -189,15 +136,11 @@ namespace compute::svo {
                 continue;
             }
 
-            // Already unpacked, and its bytes are the same bytes -- a layer's
-            // store is immutable between voxelize passes, and a re-voxelize
-            // calls invalidate(). So this is a pure skip with none of the
-            // staleness argument the global pager has to make.
             if (m_arena.isResident(sibMacro)) continue;
 
             uint32_t sibSlot = kInvalidSlot, sibEvicted = UINT32_MAX;
             const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, sibEvicted);
-            if (got != AcquireStatus::Acquired) continue;   // full or raced; best effort
+            if (got != AcquireStatus::Acquired) continue;
 
             if (sibEvicted != UINT32_MAX) ++m_stats.evictions;
 
@@ -215,11 +158,6 @@ namespace compute::svo {
         const uint8_t* container = held->data();
         size_t containerBytes = held->size();
 
-        // A sub-container, because the decoder decodes EVERY chunk a container
-        // holds into pageIndices[i] -- there is no "skip this one". Built with
-        // removeChunk() in a loop rather than buildContainer(), because the views
-        // readContainer() hands out point INTO `held`, which is the arena's one
-        // scratch vector.
         if (taken != occupancy) {
             m_faultContainer.assign(container, container + containerBytes);
             for (uint32_t s = 0; s < kPagesPerSector; ++s) {
@@ -238,11 +176,6 @@ namespace compute::svo {
             containerBytes = m_faultContainer.size();
         }
 
-        // ⚠️ ZERO FIRST. A decode writes only the voxels it reconstructs -- air is
-        // absence, not a write -- so a slot holding the previous occupant's
-        // density keeps it wherever this chunk is empty. That would composite
-        // another chunk's geometry into this one, which is the exact failure
-        // sectorCodec.h warns about and the caller's to prevent.
         const uint32_t count = static_cast<uint32_t>(m_faultPages.size());
         for (uint32_t i = 0; i < count; ++i) {
             CUDA_CHECK(cuMemsetD8Async(pageAddress(m_faultPages[i]), 0, SVO_PAGE_VOXELS, stream));
@@ -259,4 +192,4 @@ namespace compute::svo {
         return pageAddress(m_slotPages[slot]);
     }
 
-} // namespace compute::svo
+}

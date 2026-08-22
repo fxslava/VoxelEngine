@@ -8,9 +8,6 @@
 #include "rhi/pipeline/renderState.h"
 
 namespace rhi {
-    // =========================================
-    // Builder Pattern: Graphics Pipeline
-    // =========================================
     class graphicsPsoBuilder {
     private:
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
@@ -31,9 +28,6 @@ namespace rhi {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> build(ID3D12Device* device);
     };
 
-    // =========================================
-    // [NEW] Builder Pattern: Compute Pipeline
-    // =========================================
     class computePsoBuilder {
     private:
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -47,9 +41,6 @@ namespace rhi {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> build(ID3D12Device* device);
     };
 
-    // =========================================
-    // Cache
-    // =========================================
     class psoCache {
     private:
         std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3D12PipelineState>> cache;

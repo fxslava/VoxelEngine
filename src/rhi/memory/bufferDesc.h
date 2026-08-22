@@ -2,7 +2,6 @@
 #include <cstdint>
 
 namespace renderer {
-    
     struct bufferDesc {
         uint32_t numElements = 0;
         uint32_t elementStride = 0;
@@ -21,7 +20,7 @@ namespace renderer {
             desc.numElements = numElements;
             desc.elementStride = stride;
             desc.isUAV = uav;
-            desc.isShared = isShared; // [NEW]
+            desc.isShared = isShared;
             return desc;
         }
     };

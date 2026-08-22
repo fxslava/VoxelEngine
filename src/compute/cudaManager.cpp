@@ -53,7 +53,7 @@ void CudaManager::destroy() {
     }
     m_modules.clear();
     m_kernels.clear();
-    // The CUfunction handles keyed here belong to the modules just unloaded.
+
     m_dynamicSmemOptIn.clear();
 
     if (asyncStream) {
@@ -68,12 +68,12 @@ void CudaManager::destroy() {
         cuCtxDestroy(context);
         context = nullptr;
     }
-    
+
     LOG_INFO("CUDA Manager resources destroyed.");
 }
 
-bool CudaManager::isAvailable() const { 
-    return context != nullptr; 
+bool CudaManager::isAvailable() const {
+    return context != nullptr;
 }
 
 CUcontext CudaManager::getContext() const { return context; }
@@ -87,8 +87,8 @@ CUfunction CudaManager::resolveKernel(compute::KernelID id) {
     }
 
     std::string fullPath(id.fullPath);
-    size_t delimiterPos = fullPath.find('|'); 
-    
+    size_t delimiterPos = fullPath.find('|');
+
     if (delimiterPos == std::string::npos) {
         LOG_ERROR("Invalid KernelID format: '{}'. Expected 'module.ptx|kernel_name'", fullPath);
         return nullptr;
@@ -126,8 +126,6 @@ uint32_t CudaManager::getMaxDynamicSmemBytes() const {
 }
 
 bool CudaManager::prepareDynamicSmem(CUfunction kernel, uint32_t bytes) {
-    // Up to 48 KB the driver serves the request with no ceremony. Only past that
-    // does a kernel have to declare itself, and only once per function.
     if (bytes <= compute::kDefaultDynamicSmemLimit) return true;
 
     auto it = m_dynamicSmemOptIn.find(kernel);
@@ -135,8 +133,6 @@ bool CudaManager::prepareDynamicSmem(CUfunction kernel, uint32_t bytes) {
 
     const uint32_t maxOptin = getMaxDynamicSmemBytes();
     if (bytes > maxOptin) {
-        // Launching anyway would either fail with a bare INVALID_VALUE or, worse,
-        // run with less memory than the kernel indexes into. Refuse instead.
         LOG_ERROR("Kernel requested {} bytes of dynamic shared memory, device ceiling is {}. Launch skipped.",
                   bytes, maxOptin);
         return false;
@@ -156,7 +152,6 @@ bool CudaManager::prepareDynamicSmem(CUfunction kernel, uint32_t bytes) {
     return true;
 }
 
-
 CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     if (!context) return nullptr;
 
@@ -166,7 +161,7 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     }
 
     std::string fullPath = core::getAssetFullPath(filepath);
-    
+
     std::ifstream file(fullPath);
     if (!file.is_open()) {
         LOG_ERROR("Failed to open PTX file: {}", fullPath);
@@ -176,32 +171,27 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     buffer << file.rdbuf();
     std::string ptxData = buffer.str();
 
-// === DEBUG CONFIGURATION ===
 #if defined(_DEBUG) || !defined(NDEBUG)
-    // Kill the driver cache only in Debug so we always see up-to-date code
+
     ptxData += "\n// CACHE BUSTER: " + std::to_string(std::rand()) + "\n";
 #endif
 
     CUmodule module = nullptr;
     CUresult res;
 
-    // Build the options dynamically
     std::vector<CUjit_option> options;
     std::vector<void*> values;
 
     char errorLogBuffer[8192] = {0};
 
-    // --- BASE OPTIONS (always needed to catch compilation errors) ---
     options.push_back(CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES);
     values.push_back((void*)sizeof(errorLogBuffer));
 
     options.push_back(CU_JIT_ERROR_LOG_BUFFER);
     values.push_back((void*)errorLogBuffer);
 
-// --- DEBUG-ONLY OPTIONS ---
 #if defined(_DEBUG) || !defined(NDEBUG)
-    // Declared inside the guard: the JIT info log is only requested and printed in
-    // debug builds, so in Release this buffer would be an unused 8 KiB local.
+
     char infoLogBuffer[8192] = {0};
 
     options.push_back(CU_JIT_GENERATE_DEBUG_INFO);
@@ -217,24 +207,23 @@ CUmodule CudaManager::loadFatbin(const std::string& filepath) {
     values.push_back((void*)infoLogBuffer);
 #endif
 
-    // Pass the dynamic arrays to the CUDA API
     res = cuModuleLoadDataEx(&module, ptxData.c_str(), static_cast<unsigned int>(options.size()), options.data(), values.data());
-    
+
     if (res != CUDA_SUCCESS) {
         const char* errName;
         cuGetErrorName(res, &errName);
         LOG_ERROR("Failed to JIT compile module: {} (Error: {})", filepath, (errName ? errName : "Unknown"));
-        LOG_ERROR("JIT Error Log: \n{}", errorLogBuffer); 
+        LOG_ERROR("JIT Error Log: \n{}", errorLogBuffer);
         return nullptr;
     }
-    
+
 #if defined(_DEBUG) || !defined(NDEBUG)
     LOG_INFO("JIT Info Log for {}: \n{}", filepath, infoLogBuffer);
 #endif
-    
+
     m_modules[filepath] = module;
     LOG_INFO("Loaded and JIT-compiled CUDA module: {}", filepath);
-    
+
     return module;
 }
 
@@ -319,7 +308,7 @@ CUtexObject CudaManager::importDx12Texture(HANDLE sharedHandle, size_t allocSize
     mipDesc.arrayDesc.Depth = 0;
     mipDesc.arrayDesc.Format = cuFormat;
     mipDesc.arrayDesc.NumChannels = numChannels;
-    mipDesc.arrayDesc.Flags = CUDA_ARRAY3D_SURFACE_LDST; 
+    mipDesc.arrayDesc.Flags = CUDA_ARRAY3D_SURFACE_LDST;
     mipDesc.numLevels = mipLevels;
 
     if (cuExternalMemoryGetMappedMipmappedArray(outMipArray, *outExtMem, &mipDesc) != CUDA_SUCCESS) {
@@ -381,8 +370,8 @@ CUsurfObject CudaManager::importDx12Surface(HANDLE sharedHandle, size_t allocSiz
     mipDesc.arrayDesc.Depth = 0;
     mipDesc.arrayDesc.Format = cuFormat;
     mipDesc.arrayDesc.NumChannels = numChannels;
-    mipDesc.arrayDesc.Flags = CUDA_ARRAY3D_SURFACE_LDST; 
-    mipDesc.numLevels = 1; 
+    mipDesc.arrayDesc.Flags = CUDA_ARRAY3D_SURFACE_LDST;
+    mipDesc.numLevels = 1;
 
     if (cuExternalMemoryGetMappedMipmappedArray(outMipArray, *outExtMem, &mipDesc) != CUDA_SUCCESS) {
         LOG_ERROR("Failed to map DX12 resource to CUmipmappedArray for surface.");
@@ -409,12 +398,11 @@ CUsurfObject CudaManager::importDx12Surface(HANDLE sharedHandle, size_t allocSiz
     return surfObject;
 }
 
-
 bool CudaManager::importDx12TextureAndSurface(
-    HANDLE sharedHandle, size_t allocSize, 
-    uint32_t width, uint32_t height, uint16_t mipLevels, DXGI_FORMAT format, 
+    HANDLE sharedHandle, size_t allocSize,
+    uint32_t width, uint32_t height, uint16_t mipLevels, DXGI_FORMAT format,
     CUexternalMemory* outExtMem, CUmipmappedArray* outMipArray,
-    CUtexObject* outTexObject, CUsurfObject* outSurfObject) 
+    CUtexObject* outTexObject, CUsurfObject* outSurfObject)
 {
     if (!context || !sharedHandle) return false;
 
@@ -491,7 +479,6 @@ bool CudaManager::importDx12TextureAndSurface(
 
     return true;
 }
-
 
 CUexternalSemaphore CudaManager::importDx12Fence(HANDLE sharedHandle) {
     if (!context || !sharedHandle) return nullptr;

@@ -6,7 +6,6 @@ using namespace test_utils;
 
 class BenchmarkTest : public VoxelCodecTestBase {
 protected:
-    // Settings for the Mega Stress Test (134 million voxels)
     const uint32_t CHUNKS_X = 128;
     const uint32_t CHUNKS_Y = 128;
     const uint32_t CHUNK_COUNT = CHUNKS_X * CHUNKS_Y;
@@ -21,7 +20,7 @@ protected:
         VoxelCodecTestBase::SetUp();
 
         std::cout << "\n[INFO] Generating 134M Voxel Terrain for Benchmarks..." << std::endl;
-        
+
         original_densities.assign(TOTAL_VOXELS, 0);
         all_seeds.resize(CHUNK_COUNT);
 
@@ -30,10 +29,10 @@ protected:
             for (uint32_t cx = 0; cx < CHUNKS_X; ++cx) {
                 std::vector<uint8_t> chunkDensities;
                 generateHeightmapChunk(cx, cy, chunkDensities, all_seeds[currentChunk]);
-                
+
                 for(auto d : chunkDensities) { if (d > 0) totalActiveVoxels++; }
 
-                std::copy(chunkDensities.begin(), chunkDensities.end(), 
+                std::copy(chunkDensities.begin(), chunkDensities.end(),
                           original_densities.begin() + currentChunk * 32768);
                 currentChunk++;
             }
@@ -41,9 +40,6 @@ protected:
     }
 };
 
-// ===========================================================================
-// BENCHMARK: COMPRESSION SPEED (ENCODER)
-// ===========================================================================
 TEST_F(BenchmarkTest, EncoderStress) {
     compute::VoxelEncoder encoder;
     ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
@@ -51,16 +47,14 @@ TEST_F(BenchmarkTest, EncoderStress) {
     CUdeviceptr d_densities = allocAndCopy(original_densities);
     encoder.uploadDataForTest(d_densities, all_seeds, CHUNK_COUNT);
 
-    // --- WARMUP ---
     encoder.executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
-    cuStreamSynchronize(cuda->getMainStream()); 
+    cuStreamSynchronize(cuda->getMainStream());
 
     const int ITERATIONS = 20;
     CUevent start, stop;
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
-    // --- MEASUREMENT ---
     cuEventRecord(start, cuda->getMainStream());
     for (int i = 0; i < ITERATIONS; ++i) {
         encoder.executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
@@ -91,11 +85,7 @@ TEST_F(BenchmarkTest, EncoderStress) {
     cuMemFree(d_densities);
 }
 
-// ===========================================================================
-// BENCHMARK: DECOMPRESSION SPEED (DECODER)
-// ===========================================================================
 TEST_F(BenchmarkTest, DecoderStress) {
-    // 1. Prepare the binary using the encoder
     compute::VoxelEncoder encoder;
     ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
     CUdeviceptr d_densities = allocAndCopy(original_densities);
@@ -103,8 +93,7 @@ TEST_F(BenchmarkTest, DecoderStress) {
     encoder.executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
 
     CUdeviceptr d_bitstream = encoder.getBitstreamBufferPtr();
-    
-    // 2. Initialize the decoder
+
     compute::VoxelDecoder decoder;
     ASSERT_TRUE(decoder.initialize(cuda));
 
@@ -112,21 +101,16 @@ TEST_F(BenchmarkTest, DecoderStress) {
     cuMemAlloc(&d_out, TOTAL_VOXELS);
     cuMemsetD8(d_out, 0, TOTAL_VOXELS);
 
-    // --- WARMUP ---
     decoder.decodeBatchAsync(d_bitstream, d_out, CHUNK_COUNT);
     cuStreamSynchronize(cuda->getMainStream());
 
-    const int ITERATIONS = 50; // The decoder is very fast; more iterations are fine
+    const int ITERATIONS = 50;
     CUevent start, stop;
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
-    // --- MEASUREMENT ---
     cuEventRecord(start, cuda->getMainStream());
     for (int i = 0; i < ITERATIONS; ++i) {
-        // We don't memset inside the measurement loop because in a real engine
-        // memory clearing is often asynchronous or uses a ring buffer.
-        // Here we measure the pure math/write speed of the decoder.
         decoder.decodeBatchAsync(d_bitstream, d_out, CHUNK_COUNT);
     }
     cuEventRecord(stop, cuda->getMainStream());
@@ -139,7 +123,6 @@ TEST_F(BenchmarkTest, DecoderStress) {
     cuEventDestroy(start);
     cuEventDestroy(stop);
 
-    // Compute the output throughput (how many voxels we reconstructed per second)
     float throughputGBs = (TOTAL_VOXELS / (1024.0f * 1024.0f * 1024.0f)) / (avgMs / 1000.0f);
 
     std::cout << "\n=======================================================\n";
@@ -154,11 +137,7 @@ TEST_F(BenchmarkTest, DecoderStress) {
     cuMemFree(d_out);
 }
 
-// ===========================================================================
-// BENCHMARK: TRANSCODE SPEED INTO THE ACCELERATION STRUCTURE (UINT4)
-// ===========================================================================
 TEST_F(BenchmarkTest, TranscoderStress) {
-    // 1. Prepare the source CA bitstream using the reference encoder
     compute::VoxelEncoder encoder;
     ASSERT_TRUE(encoder.initialize(cuda, CHUNK_COUNT));
     CUdeviceptr d_densities = allocAndCopy(original_densities);
@@ -166,24 +145,20 @@ TEST_F(BenchmarkTest, TranscoderStress) {
     encoder.executeKernelsForTest(d_densities, CHUNK_COUNT, 0);
 
     CUdeviceptr d_caBitstream = encoder.getBitstreamBufferPtr();
-    
-    // 2. Initialize our transcoder
+
     compute::VoxelTranscoderToUint4 transcoder;
     ASSERT_TRUE(transcoder.initialize(cuda, CHUNK_COUNT));
 
-    // --- WARMUP ---
     transcoder.transcodeBatchAsync(d_caBitstream, CHUNK_COUNT);
     cuStreamSynchronize(cuda->getMainStream());
 
-    const int ITERATIONS = 20; // 20 iterations for accurate averaging
+    const int ITERATIONS = 20;
     CUevent start, stop;
     cuEventCreate(&start, CU_EVENT_DEFAULT);
     cuEventCreate(&stop, CU_EVENT_DEFAULT);
 
-    // --- MEASUREMENT ---
     cuEventRecord(start, cuda->getMainStream());
     for (int i = 0; i < ITERATIONS; ++i) {
-        // Runs the full asynchronous repacking pipeline with CUB scanning
         transcoder.transcodeBatchAsync(d_caBitstream, CHUNK_COUNT);
     }
     cuEventRecord(stop, cuda->getMainStream());
@@ -197,8 +172,7 @@ TEST_F(BenchmarkTest, TranscoderStress) {
     cuEventDestroy(stop);
 
     uint32_t compactedSize = transcoder.getCompactedSizeBytes();
-    
-    // Compute the equivalent throughput relative to the full voxel volume
+
     float throughputGBs = (TOTAL_VOXELS / (1024.0f * 1024.0f * 1024.0f)) / (avgMs / 1000.0f);
 
     std::cout << "\n=======================================================\n";
@@ -213,21 +187,12 @@ TEST_F(BenchmarkTest, TranscoderStress) {
 
     cuMemFree(d_densities);
 }
-// ===========================================================================
-// BENCHMARK: VOLUME SEEDS vs. THE PURE CA
-//
-// The volumetric path buys its compression with a classification-and-labelling
-// pass the pure CA does not run, and pays for it out of the CA steps it no
-// longer has to take. Measured on the two shapes that bracket the codec: solid
-// chunks, which are all interior and were its worst case, and heightmap terrain,
-// which is all shell and must not regress.
-// ===========================================================================
+
 class VolumetricBenchmarkTest : public VoxelCodecTestBase {
 protected:
     static constexpr uint32_t CHUNK_COUNT = 512;
     static constexpr size_t TOTAL_VOXELS = static_cast<size_t>(CHUNK_COUNT) * 32768;
 
-    /// Mean milliseconds for @p iterations of @p run, after one warm-up.
     float timeGpu(const std::function<void()>& run, int iterations = 20) {
         run();
         cuStreamSynchronize(cuda->getMainStream());
@@ -273,7 +238,6 @@ protected:
             decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_out, CHUNK_COUNT);
         });
 
-        // The measurement is worthless if the volumetric stream is not lossless.
         cuMemsetD8(d_out, 0, TOTAL_VOXELS);
         decoder.decodeBatchAsync(encoder.getBitstreamBufferPtr(), d_out, CHUNK_COUNT);
         cuStreamSynchronize(cuda->getMainStream());
@@ -287,8 +251,7 @@ protected:
                   << static_cast<float>(TOTAL_VOXELS) / caBytes << "x)\n";
         std::cout << " Encode  volumes:  " << volMs << " ms -> " << volBytes / (1024.0f * 1024.0f) << " MB ("
                   << static_cast<float>(TOTAL_VOXELS) / volBytes << "x)\n";
-        // Not the classifier's cost in isolation: the volumetric encode also hands
-        // the CA far fewer voxels to walk, so on solid input this delta is negative.
+
         std::cout << " Net encode delta: " << (volMs - caMs) << " ms\n";
         std::cout << " Decode  pure CA:  " << caDecodeMs << " ms\n";
         std::cout << " Decode  volumes:  " << volDecodeMs << " ms\n";

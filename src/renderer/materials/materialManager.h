@@ -5,7 +5,6 @@
 #include <iostream>
 
 namespace core {
-
     struct MaterialTemplate {
         uint32_t bufferSize = 0;
         std::unordered_map<uint32_t, ShaderVariableInfo> properties;

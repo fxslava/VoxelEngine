@@ -12,10 +12,10 @@
 namespace rhi {
     struct shaderBinding {
         std::string name;
-        D3D_SHADER_INPUT_TYPE type; 
+        D3D_SHADER_INPUT_TYPE type;
         uint32_t bindPoint;
         uint32_t bindCount;
-        uint32_t space;    
+        uint32_t space;
     };
 
     class shaderReflector {
@@ -29,7 +29,7 @@ namespace rhi {
 
     public:
         bool reflect(IDxcBlob* shaderBlob);
-        
+
         const D3D12_SHADER_DESC& getDesc() const;
         const std::vector<shaderBinding>& getBindings() const;
         const shaderBinding* findBinding(const std::string& name) const;

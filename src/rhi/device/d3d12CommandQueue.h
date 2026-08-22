@@ -7,7 +7,7 @@ namespace rhi {
     private:
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        
+
         HANDLE fenceEvent{ nullptr };
         uint64_t currentFenceValue{ 0 };
 
@@ -18,7 +18,7 @@ namespace rhi {
 
         void executeCommandList(d3d12CommandList* commandList);
 
-        uint64_t signal(); 
+        uint64_t signal();
         bool isFenceComplete(uint64_t fenceValue);
         void waitForFence(uint64_t fenceValue);
 

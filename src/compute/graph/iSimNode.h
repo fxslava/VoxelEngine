@@ -5,13 +5,11 @@
 #include <vector>
 
 namespace compute {
-
     class iSimNode {
     protected:
         std::string nodeName;
         CUfunction kernel = nullptr;
 
-        // Store the node handle after creation so its parameters can be updated
         CUgraphNode m_graphNode = nullptr;
 
     public:
@@ -26,8 +24,6 @@ namespace compute {
             const SimDataBundle& bundle,
             float deltaTime) = 0;
 
-        // Hot parameter update without re-baking.
-        // Called every frame after SimGraph::updateRuntimeParams increments the frame.
         virtual void updateRuntimeParams(
             CUgraphExec execGraph,
             const SimDataBundle& bundle,

@@ -6,8 +6,6 @@
 #include "core/engine.h"
 
 namespace {
-    // --exit-after-frame <N> : run exactly N frames, then shut down cleanly (exit 0).
-    // --dump-buffers <node>  : on the final frame, request an intermediate-buffer dump for <node>.
     core::EngineRunOptions parseCommandLine() {
         core::EngineRunOptions options;
 

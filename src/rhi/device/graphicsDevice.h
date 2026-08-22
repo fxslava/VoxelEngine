@@ -19,7 +19,7 @@ namespace rhi {
     class graphicsDevice {
     private:
         graphicsSettings settings;
-        
+
         Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
         Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;
         Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
@@ -27,7 +27,7 @@ namespace rhi {
         Microsoft::WRL::ComPtr<D3D12MA::Allocation> depthAllocation;
         Microsoft::WRL::ComPtr<ID3D12Fence> simFence;
         HANDLE simFenceHandle = nullptr;
-        
+
         d3d12CommandQueue directQueue;
         uint32_t currentFrameIndex{ 0 };
 
@@ -56,7 +56,7 @@ namespace rhi {
         void setRenderResolution(int rWidth, int rHeight);
 
         void setVsync(bool state) { settings.vsync = state; }
-        
+
         ID3D12Device* getNativeDevice() const;
         IDXGISwapChain3* getSwapChain() const;
         d3d12CommandQueue* getMainQueue();
@@ -65,8 +65,8 @@ namespace rhi {
 
         gpuTexture* getDepthTexture() { return &depthBuffer; }
         DXGI_FORMAT getDepthFormat() const;
-        
-        D3D12MA::Allocator* getAllocator() const; 
+
+        D3D12MA::Allocator* getAllocator() const;
         bindlessRegistry* getRegistry() { return &globalRegistry; }
         const DisplayManager& getDisplayManager() const { return displayManager; }
 

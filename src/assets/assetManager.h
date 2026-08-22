@@ -16,24 +16,23 @@
 #include "compute/svo/voxelizer.h"
 
 namespace core {
-
     enum class AssetState {
         Unloaded,
-        LoadingCPU,  
+        LoadingCPU,
         UploadingGPU,
-        Ready,       
-        Failed       
+        Ready,
+        Failed
     };
 
     struct AssetHandle {
-        std::string uri; // ("file://textures/rock.png")
+        std::string uri;
         uint64_t id;
         std::atomic<AssetState> state{AssetState::Unloaded};
 
-        DirectX::XMFLOAT3 aabbMin = { 3.402823466e+38F,  3.402823466e+38F,  3.402823466e+38F}; // FLT_MAX
-        DirectX::XMFLOAT3 aabbMax = {-3.402823466e+38F, -3.402823466e+38F, -3.402823466e+38F}; // -FLT_MAX
-        
-        std::atomic<uint32_t> textureIndex{0}; 
+        DirectX::XMFLOAT3 aabbMin = { 3.402823466e+38F,  3.402823466e+38F,  3.402823466e+38F};
+        DirectX::XMFLOAT3 aabbMax = {-3.402823466e+38F, -3.402823466e+38F, -3.402823466e+38F};
+
+        std::atomic<uint32_t> textureIndex{0};
         std::atomic<uint32_t> vbIndex{0};
         std::atomic<uint32_t> ibIndex{0};
         uint32_t indexCount = 0;
@@ -63,17 +62,15 @@ namespace core {
         std::shared_ptr<AssetHandle> handle;
         bool isTexture = false;
         bool isShared = false;
-        
-        // for textures
+
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t channels = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-        
-        // for meshes
+
         uint32_t vertexStride = 0;
         uint32_t indexCount = 0;
-        
+
         std::vector<uint8_t> rawData;
         std::vector<uint8_t> indexData;
     };
@@ -107,15 +104,11 @@ namespace core {
             fallbackTextureIndex = index;
         }
 
-        // What to sample while a texture is still streaming, and for a material
-        // slot that names no texture at all. MaterialLibrary needs it to bake a
-        // MaterialData without going back through getAsset("sys://...") on every
-        // draw.
         uint32_t getFallbackTextureIndex() const {
             return fallbackTextureIndex;
         }
-        
-        void update(); 
+
+        void update();
         void garbageCollect();
 
         std::shared_ptr<AssetHandle> registerProceduralAsset(
@@ -128,7 +121,7 @@ namespace core {
             uint32_t ibIndex = 0,
             uint32_t indexCount = 0
         );
-        
+
         std::shared_ptr<AssetHandle> getAsset(const std::string& uri);
 
         std::shared_ptr<AssetHandle> loadTextureAsync(const std::string& uri);

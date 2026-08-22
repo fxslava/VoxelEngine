@@ -13,43 +13,26 @@
 using namespace DirectX;
 
 namespace {
-
-    // Must match the editor viewport's targets: the PSO is shared with it, and a
-    // PSO records the formats it renders to. Drawing into anything else is a
-    // validation error, not a mismatch the runtime forgives.
     constexpr DXGI_FORMAT kTargetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
     constexpr DXGI_FORMAT kDepthFormat  = DXGI_FORMAT_D32_FLOAT;
 
-    // A touch lighter than the viewport's clear, so a preview reads as a tile
-    // against the browser's dark panel rather than as a hole in it.
     constexpr float kClearColor[4] = { 0.145f, 0.157f, 0.180f, 1.0f };
 
-    // Three-quarter view, the angle every asset browser shows a model from: it
-    // reveals three faces of a box and puts the light across the form rather
-    // than flat onto it. Left-handed, so this is the direction the camera looks
-    // *along*.
     const XMVECTORF32 kViewDirection = { { { 0.52f, -0.38f, 0.76f, 0.0f } } };
 
-    constexpr float kFieldOfView = 0.6108652f;   // 35 degrees
+    constexpr float kFieldOfView = 0.6108652f;
 
-    // The system cube a material preview is painted onto. Always resident --
-    // SystemAssetFactory builds it during renderer startup -- which is what makes
-    // material thumbnails appear immediately while mesh thumbnails wait on I/O.
     constexpr const char* kPreviewMeshUri = "sys://meshes/cube";
 
     struct PreviewBounds {
         XMFLOAT3 center{ 0.0f, 0.0f, 0.0f };
-        float radius = 0.87f;   // half-diagonal of a unit cube
+        float radius = 0.87f;
     };
 
-    // A procedural asset carries no measured AABB -- registerProceduralAsset has
-    // no geometry to measure -- so the handle's bounds are still at their
-    // inverted sentinel. Detecting that is cheaper and more honest than teaching
-    // every producer to fill them in, and a unit box frames the cube correctly.
     PreviewBounds boundsOf(const core::AssetHandle& handle) {
         PreviewBounds bounds;
         if (!(handle.aabbMax.x >= handle.aabbMin.x)) {
-            return bounds;   // inverted or NaN: unmeasured
+            return bounds;
         }
 
         const XMVECTOR minimum = XMLoadFloat3(&handle.aabbMin);
@@ -66,7 +49,6 @@ namespace {
 }
 
 namespace editor {
-
     void ThumbnailCache::initialize(rhi::graphicsDevice* graphicsDevice,
                                     rhi::poolDescriptorAllocator* rtvAllocator,
                                     rhi::poolDescriptorAllocator* dsvAllocator,
@@ -84,9 +66,6 @@ namespace editor {
         meshPso             = meshPipeline;
         globalRootSignature = rootSignature;
 
-        // Allocated up front rather than on the first preview: it is one 256 KiB
-        // surface, and creating it lazily would put a resource creation -- which
-        // can fail -- in the middle of a recorded command list.
         if (!sharedDepth.createDepthWithViews(device->getNativeDevice(),
                                               device->getAllocator(),
                                               dsvHeap,
@@ -100,7 +79,7 @@ namespace editor {
     }
 
     void ThumbnailCache::destroy() {
-        entries.clear();     // each Entry's gpuTexture returns its RTV and allocation
+        entries.clear();
         pending.clear();
         sharedDepth.destroy();
     }
@@ -111,40 +90,25 @@ namespace editor {
         budgetWarningLogged = false;
     }
 
-    // ==========================================================================
-    // REQUEST
-    // ==========================================================================
     ImTextureID ThumbnailCache::request(const std::string& uri, ThumbnailKind kind, bool hovered) {
         if (!device || !assets) return 0;
 
-        // --- textures: no render, just the descriptor they already have --------
         if (kind == ThumbnailKind::Texture) {
             const auto handle = hovered ? assets->loadTextureAsync(uri) : assets->getAsset(uri);
             if (!handle || handle->state.load() != core::AssetState::Ready) return 0;
 
             const uint32_t index = handle->textureIndex.load();
 
-            // Index 0 is the "nothing bound" sentinel every shader tests for, and
-            // the fallback checker sits at whatever index it was allocated -- so
-            // a texture reporting 0 has no view of its own to show.
             if (index == 0) return 0;
 
             return static_cast<ImTextureID>(
                 device->getRegistry()->getGpuHandle(rhi::bindlessIndex{ index }).ptr);
         }
 
-        // --- meshes and materials: an off-screen render ------------------------
-        //
-        // The geometry has to be resident before a target is worth allocating.
-        // Hovering is what asks for it to become resident; without that, previews
-        // appear only for assets something else already loaded, which is
-        // deliberate -- see the header.
         if (kind == ThumbnailKind::Mesh) {
             const auto geometry = hovered ? assets->loadMeshAsync(uri) : assets->getAsset(uri);
             if (!geometry || geometry->state.load() != core::AssetState::Ready) return 0;
         } else if (materials) {
-            // Reading the .mat is what makes its maps stream in, so the preview
-            // shows the textures rather than bare grey.
             materials->find(uri);
         }
 
@@ -170,12 +134,6 @@ namespace editor {
         }
 
         if (entries.size() >= kMaxTargets) {
-            // Not evicted, refused. An LRU here would thrash: the browser asks
-            // for every visible tile every frame, so the eviction victim is
-            // usually something that is about to be asked for again, and each
-            // miss costs a full re-render rather than a cache lookup. Refusing
-            // leaves the overflow tiles on their flat icons, which is a stable
-            // picture rather than a flickering one.
             if (!budgetWarningLogged) {
                 budgetWarningLogged = true;
                 LOG_INFO("[Editor] Thumbnail budget reached ({} previews); further assets keep "
@@ -199,7 +157,7 @@ namespace editor {
             rtvHeap,
             kResolution, kResolution,
             kTargetFormat,
-            /*createUAV*/ false,
+             false,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             &clearValue);
@@ -214,22 +172,9 @@ namespace editor {
         return entries.emplace(uri, std::move(entry)).first->second.get();
     }
 
-    // ==========================================================================
-    // RENDER
-    //
-    // Runs inside the frame's command list, before ImGui's draw data is executed.
-    // A preview requested this frame is therefore drawn this frame but displayed
-    // on the next one -- the browser already recorded its placeholder by the time
-    // this runs, and there is no way to reach back into a submitted draw list.
-    // One frame of flat icon on first sight is the cost, and it is invisible.
-    // ==========================================================================
     void ThumbnailCache::render(rhi::d3d12CommandList& cmdList, uint32_t frameIndex) {
         if (pending.empty() || !meshPso || !device || !globalRootSignature) return;
 
-        // The root signature and heaps are set here rather than inherited from
-        // whatever ran before: a pass that depends on another pass's leftover
-        // bindings is a bug waiting for someone to reorder them. The viewport
-        // pass sets its own again afterwards for the same reason.
         cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
         cmdList.bindGraphicsBindlessHeaps(device->getRegistry()->getHeap());
 
@@ -242,7 +187,6 @@ namespace editor {
 
             const auto found = entries.find(uri);
             if (found == entries.end()) {
-                // The cache was invalidated between the request and now.
                 pending.erase(pending.begin() + static_cast<ptrdiff_t>(index));
                 continue;
             }
@@ -256,8 +200,6 @@ namespace editor {
                 continue;
             }
 
-            // Still streaming. Left in the queue and stepped over, so one asset
-            // that never arrives cannot block the ones behind it.
             ++index;
         }
     }
@@ -273,7 +215,6 @@ namespace editor {
         if (!geometry || geometry->state.load() != core::AssetState::Ready) return false;
         if (geometry->indexCount == 0 || geometry->vbView.BufferLocation == 0) return false;
 
-        // --- target -----------------------------------------------------------
         cmdList.transitionBarrier(&entry.target, D3D12_RESOURCE_STATE_RENDER_TARGET);
         cmdList.clearRenderTarget(entry.target.getRtv(), kClearColor);
         cmdList.clearDepthStencil(sharedDepth.getDsv());
@@ -296,12 +237,6 @@ namespace editor {
         cmdList.setPipelineState(meshPso);
         cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        // --- camera -------------------------------------------------------------
-        //
-        // Framed from the asset's own bounds, so a 0.2 m bolt and a 40 m building
-        // both fill the tile. Pulling back by radius / sin(halfFov) is the exact
-        // distance at which the bounding sphere touches the frustum walls; the
-        // extra 12% is the margin that keeps the silhouette off the edge.
         const PreviewBounds bounds = boundsOf(*geometry);
 
         const XMVECTOR forward  = XMVector3Normalize(kViewDirection);
@@ -312,9 +247,6 @@ namespace editor {
 
         const XMMATRIX view = XMMatrixLookAtLH(eye, center, g_XMIdentityR1);
 
-        // The near plane is pushed as far out as the geometry allows and the far
-        // plane kept tight around it, which is what stops a large asset -- where
-        // `distance` is big -- from spending its whole depth range on empty space.
         const XMMATRIX projection = XMMatrixPerspectiveFovLH(
             kFieldOfView, 1.0f,
             (std::max)(0.01f, distance - bounds.radius * 2.0f),
@@ -334,7 +266,6 @@ namespace editor {
         std::memcpy(sceneAlloc.cpuAddress, &sceneData, sizeof(sceneData));
         cmdList.bindGraphicsSceneData(sceneAlloc.gpuAddress);
 
-        // --- material -----------------------------------------------------------
         renderer::MaterialData materialData = {};
         if (kind == ThumbnailKind::Material && materials) {
             if (const core::MaterialAsset* material = materials->find(uri)) {
@@ -343,10 +274,6 @@ namespace editor {
         }
 
         if (materialData.albedoTexIdx == 0) {
-            // A mesh preview, or a material that could not be read. Plain white
-            // through the studio rig shows the form, which is what a mesh
-            // thumbnail is for -- the asset's own textures are not known here,
-            // since a glTF's materials are not part of what AssetManager loads.
             materialData.albedoColor  = { 0.78f, 0.79f, 0.82f, 1.0f };
             materialData.roughness    = 0.55f;
             materialData.metallic     = 0.0f;
@@ -360,7 +287,7 @@ namespace editor {
         cmdList.bindGraphicsMaterialData(materialAlloc.gpuAddress);
 
         renderer::PushConstants constants = {};
-        cmdList.pushGraphicsConstants(constants);   // extraData 0: never "selected"
+        cmdList.pushGraphicsConstants(constants);
 
         cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &geometry->vbView);
         cmdList.getGraphicsCommandList()->IASetIndexBuffer(&geometry->ibView);

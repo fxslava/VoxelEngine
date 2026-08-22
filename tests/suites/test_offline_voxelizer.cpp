@@ -1,42 +1,3 @@
-/**
- * @file test_offline_voxelizer.cpp
- * @brief The bake, and the four coordinate spaces it translates between.
- *
- * ============================================================================
- * WHY THIS SUITE EXISTS, AND WHAT COULD NOT BE TESTED BEFORE IT
- * ============================================================================
- *
- * "Voxelize Procedural Layer" shipped with chunks landing a grid row from where
- * their density had been evaluated. Nothing faulted, no counter moved, and the
- * symptom -- geometry flying off, holes appearing where the layer should be --
- * reads as a streaming bug rather than as arithmetic.
- *
- * It could not be tested, either, and that is the part worth fixing. The old
- * cursor's coordinate handling was reachable only by driving a `DensityPager`
- * through a hundred ticks with a camera moving; there was no function to call.
- *
- * The bake is now a pure synchronous call over private scratch, and the
- * arithmetic under it is a set of free functions over integers. So this suite is
- * in two halves:
- *
- *   VoxelizeFootprintTest   NO DEVICE. The mappings, walked exhaustively over
- *                           whole grids. This is where the row drift is pinned.
- *   OfflineVoxelizerTest    Needs CUDA. That the bytes a bake produces are the
- *                           layer's own density, in the chunk it was authored
- *                           in, and that nothing global was touched to get them.
- *
- * ============================================================================
- * THE HEADLINE ASSERTION
- * ============================================================================
- *
- * `TheFootprintAgreesWithTheKernelsOwnChunkMapping`. The authority on which
- * chunk a world position is in is `csg_eval_chunk_kernel`, which computes
- * `w = worldMin + (c * 32 + l) * voxelSize` with ONE voxelSize on every axis.
- * `csgChunkQueryBounds()` is the host-side statement of exactly that. The
- * footprint used `getVoxelSizeY()` instead -- 4% smaller in the shipping world --
- * and drifted a whole chunk row by mid-height.
- */
-
 #include "support/test_utils.h"
 
 #include "compute/streaming/packetContainer.h"
@@ -61,20 +22,6 @@ using namespace compute::svo;
 using namespace DirectX;
 
 namespace {
-
-    // =======================================================================
-    // THE SHIPPING WORLD, EXACTLY
-    //
-    // 128x20x128 chunks over 2000 x 300 x 2000 metres -- assets/scenes/
-    // Untitled.scene, field for field. Reproduced rather than approximated
-    // because the drift this suite pins is a property of the ANISOTROPY:
-    //
-    //     voxelSizeX = 2000 / (128*32) = 0.48828125
-    //     voxelSizeY =  300 / ( 20*32) = 0.46875
-    //
-    // A cubic test world makes them equal and every assertion below passes
-    // against the bug.
-    // =======================================================================
     SvoWorldConfig shippingWorld() {
         SvoWorldConfig cfg{};
         cfg.worldMin = { -1000.0f, -50.0f, -1000.0f };
@@ -83,8 +30,6 @@ namespace {
         return cfg;
     }
 
-    /// A small isotropic world for the exhaustive walks, where "every page in
-    /// the grid" is a few thousand rather than a third of a million.
     SvoWorldConfig smallWorld(uint32_t gx = 6, uint32_t gy = 5, uint32_t gz = 7) {
         SvoWorldConfig cfg{};
         cfg.worldMin = { 0.0f, 0.0f, 0.0f };
@@ -100,29 +45,14 @@ namespace {
         return b;
     }
 
-    /// Which chunk the KERNEL puts world position @p w in, on one axis. Derived
-    /// the kernel's way and from nothing else: `worldMin + c * 32 * voxelSizeX`.
     int32_t kernelChunkOf(float w, float worldMin, float voxelSizeX) {
         return static_cast<int32_t>(std::floor((w - worldMin) / (voxelSizeX * 32.0f)));
     }
 
-} // namespace
-
-// ===========================================================================
-// PART ONE: THE ARITHMETIC, WITHOUT A DEVICE
-// ===========================================================================
+}
 
 class VoxelizeFootprintTest : public ::testing::Test {};
 
-// ---------------------------------------------------------------------------
-// THE REGRESSION THIS SHIFT WAS OPENED FOR.
-//
-// A layer sitting at mid-height in the shipping world. The footprint has to name
-// the chunk rows the kernel actually writes into. The per-axis derivation names
-// rows one higher from about a third of the way up, and every one of those is
-// simultaneously a hole (a row claimed and never stored) and a piece of geometry
-// standing where nobody authored it (a row stored and never claimed).
-// ---------------------------------------------------------------------------
 TEST_F(VoxelizeFootprintTest, TheFootprintAgreesWithTheKernelsOwnChunkMapping) {
     const SvoWorldConfig world = shippingWorld();
     const float voxelX = world.getVoxelSizeX();
@@ -131,8 +61,6 @@ TEST_F(VoxelizeFootprintTest, TheFootprintAgreesWithTheKernelsOwnChunkMapping) {
         << "this fixture is supposed to be ANISOTROPIC. With equal voxel sizes the bug this "
            "test exists for cannot be expressed and the assertion below is vacuous";
 
-    // Walk the whole height of the world in metre steps. Every one of them has
-    // to agree, not just the ones somebody thought to name.
     for (float y = -49.0f; y < 249.0f; y += 1.0f) {
         VoxelizeFootprint footprint;
         ASSERT_TRUE(computeVoxelizeFootprint(world, 1, boxAround({ 0.0f, y, 0.0f }, 0.5f),
@@ -155,8 +83,6 @@ TEST_F(VoxelizeFootprintTest, TheFootprintAgreesWithTheKernelsOwnChunkMapping) {
     }
 }
 
-// The same statement made once, concretely, so the numbers are in the failure
-// text rather than in a loop. 150 m is where the two derivations differ.
 TEST_F(VoxelizeFootprintTest, ThePerAxisVoxelSizeIsNotTheGridPitch) {
     const SvoWorldConfig world = shippingWorld();
 
@@ -174,12 +100,6 @@ TEST_F(VoxelizeFootprintTest, ThePerAxisVoxelSizeIsNotTheGridPitch) {
         << "a LOD2 page covers four chunks per axis, so its span is four times the fine one";
 }
 
-// ---------------------------------------------------------------------------
-// NO HOLES: every chunk whose QUERY BOX the layer's bounds reach is in the
-// footprint. Brute force over a whole small grid, against csgChunkQueryBounds()
-// -- which is the same box the compiler prunes with, so a chunk this misses is
-// a chunk the layer can write density into and never store.
-// ---------------------------------------------------------------------------
 TEST_F(VoxelizeFootprintTest, EveryChunkTheBoundsReachIsInsideTheFootprint) {
     const SvoWorldConfig world = smallWorld();
 
@@ -207,12 +127,6 @@ TEST_F(VoxelizeFootprintTest, EveryChunkTheBoundsReachIsInsideTheFootprint) {
     EXPECT_GT(reached, 0u) << "the fixture's box reaches no chunk at all; nothing was tested";
 }
 
-// ---------------------------------------------------------------------------
-// A box outside the world is REFUSED, not clamped onto the nearest face. Clamping
-// gives a legal-looking one-column footprint at the world's edge, so a layer
-// authored out of bounds bakes a stripe of somebody else's terrain and
-// composites it under that layer's blend mode.
-// ---------------------------------------------------------------------------
 TEST_F(VoxelizeFootprintTest, ABoxOutsideTheWorldIsRefusedRatherThanClamped) {
     const SvoWorldConfig world = smallWorld();
     VoxelizeFootprint footprint;
@@ -229,13 +143,6 @@ TEST_F(VoxelizeFootprintTest, ABoxOutsideTheWorldIsRefusedRatherThanClamped) {
         << "an empty influence box is not a footprint of one page at the origin";
 }
 
-// ---------------------------------------------------------------------------
-// THE PAGE-INDEX ROUND TRIP, over every page of every cascade.
-//
-// This is the mapping the old cursor spelled out by hand at three call sites.
-// All three were right, which is not the point: the fourth copy transposes z and
-// y, and its symptom is a chunk of density landing a grid row away.
-// ---------------------------------------------------------------------------
 TEST_F(VoxelizeFootprintTest, PageIndexAndPageCoordinateAreInverses) {
     const SvoWorldConfig world = smallWorld();
 
@@ -262,14 +169,6 @@ TEST_F(VoxelizeFootprintTest, PageIndexAndPageCoordinateAreInverses) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ...AND THE SECTOR/SLOT ROUND TRIP ON TOP OF IT.
-//
-// The bake writes page p into scratch slot `slotOf(p)` and sets bit `slotOf(p)`
-// of the occupancy; the store hands slot s back as page `pageAt(sector, s)`. If
-// those two disagree for any page, one chunk's bytes decode -- perfectly -- into
-// another chunk's cell.
-// ---------------------------------------------------------------------------
 TEST_F(VoxelizeFootprintTest, SectorAndSlotResolveBackToTheSamePage) {
     const SvoWorldConfig world = smallWorld();
 
@@ -294,14 +193,6 @@ TEST_F(VoxelizeFootprintTest, SectorAndSlotResolveBackToTheSamePage) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// THE COARSE CASCADES COVER THE FINE BOX.
-//
-// Derived from the chunk box by coarseGroupOf() rather than re-derived from the
-// world bounds -- so this asserts the derivation, not a second rounding. A fine
-// chunk whose group is outside the coarse box is a chunk with LOD0 density and
-// no coarse representation: it vanishes the moment the camera backs off.
-// ---------------------------------------------------------------------------
 TEST_F(VoxelizeFootprintTest, EveryFineChunksGroupIsInsideItsCoarseBox) {
     const SvoWorldConfig world = smallWorld(9, 7, 11);
 
@@ -333,12 +224,6 @@ TEST_F(VoxelizeFootprintTest, EveryFineChunksGroupIsInsideItsCoarseBox) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PAGE -> WORLD -> PAGE. The repaint region a departed layer leaves behind is
-// built through pageBoxWorldBounds(), so it has to name back the pages it came
-// from -- a region that is a row short leaves the layer's density on screen
-// until something happens to evict it.
-// ---------------------------------------------------------------------------
 TEST_F(VoxelizeFootprintTest, APageBoxsWorldBoundsNameTheSamePages) {
     const SvoWorldConfig world = shippingWorld();
 
@@ -361,13 +246,6 @@ TEST_F(VoxelizeFootprintTest, APageBoxsWorldBoundsNameTheSamePages) {
            "repaint after a layer is removed misses the row the layer most recently occupied";
 }
 
-// ===========================================================================
-// PART TWO: THE BAKE ITSELF
-// ===========================================================================
-
-/// A registry holding one procedural layer over one sphere, plus whatever else a
-/// test adds. Deliberately not EditorScene: the bake takes a CsgTree and knows
-/// nothing about the editor.
 class BakeScene {
 public:
     uint64_t addSphere(float radius, const XMFLOAT3& position) {
@@ -441,8 +319,6 @@ protected:
     SvoManager       svo;
     OfflineVoxelizer voxelizer;
 
-    // The consumer side, only so a test can prove the baked bytes come back out
-    // as the density they went in as.
     BitstreamArena       l2;
     CascadeSectorSpace   space;
     SectorBitstreamStore sectors;
@@ -483,9 +359,6 @@ protected:
 
         stream = cuda->getMainStream();
 
-        // No RockModifierSystem: the only thing that may write to a global page
-        // in this fixture is a VoxelLayer, so a page that comes back with density
-        // in it came from the bake and from nothing else.
         ASSERT_TRUE(compositor.initialize(cuda, &svo, nullptr, &layers));
 
         DensityCompositor* comp = &compositor;
@@ -520,7 +393,6 @@ protected:
         return request;
     }
 
-    /// Registers a layer over the bake's own footprint and files its containers.
     VoxelLayer* install(const OfflineVoxelizeResult& result, uint64_t uuid) {
         const PageBox& fine = result.footprint.box[0];
         if (fine.empty) return nullptr;
@@ -539,7 +411,6 @@ protected:
         return layers.add(std::move(owned));
     }
 
-    /// The global page for a chunk, composited from whatever is registered.
     std::vector<uint8_t> composite(uint32_t cx, uint32_t cy, uint32_t cz) {
         uint32_t page = UINT32_MAX;
         const ResidencyStatus st = pager.makeResident(int32_t(cx), int32_t(cy), int32_t(cz),
@@ -560,13 +431,6 @@ protected:
                                     [](uint8_t v) { return v != 0; }));
     }
 
-    /// Fills the arena with other chunks until (cx,cy,cz) has been evicted.
-    ///
-    /// WARNING: WITHOUT THIS, A SECOND composite() OF THE SAME CHUNK READS THE
-    /// FIRST ONE'S PAGE. makeResident() on a chunk that is already resident is a
-    /// lookup, not a recomposite -- so a test that changes the layer registry
-    /// and measures again is comparing a cached page against itself, and passes
-    /// against any bug that makes the two composites differ.
     void forceOut(uint32_t cx, uint32_t cy, uint32_t cz) {
         constexpr uint32_t kChunks = kGrid * kGrid * kGrid;
         const uint32_t home = macroOf(cx, cy, cz);
@@ -584,7 +448,6 @@ protected:
         }
     }
 
-    /// The container a bake produced for the sector holding @p macro, or empty.
     static std::vector<uint8_t> containerFor(const OfflineVoxelizeResult& result,
                                              const SectorSpace& cascade, uint32_t macro) {
         const uint32_t sector = cascade.sectorOf(macro);
@@ -595,19 +458,9 @@ protected:
     }
 };
 
-// ---------------------------------------------------------------------------
-// THE DELIVERABLE.
-//
-// A sphere authored in one chunk is baked, installed, and composited back into
-// the global arena as the same density -- in THAT chunk, and in no other. A
-// footprint that drifts a row, a slot that names its neighbour, or an occupancy
-// that disagrees with the gather all show up here as either an empty page or a
-// page with somebody else's geometry in it.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, ABakedSphereCompositesBackIntoTheChunkItWasAuthoredIn) {
     bringUp();
 
-    // Centre of chunk (2,1,3): each chunk is 32 m, so (80, 48, 112).
     BakeScene scene;
     const uint64_t sphere = scene.addSphere(6.0f, { 80.0f, 48.0f, 112.0f });
     const uint64_t layer  = scene.addLayer(sphere);
@@ -629,8 +482,6 @@ TEST_F(OfflineVoxelizerTest, ABakedSphereCompositesBackIntoTheChunkItWasAuthored
            "and encoded -- so either the footprint named a different chunk, or the slot the "
            "container was filed under names one";
 
-    // ...and nowhere else. Every chunk of this 4x4x4 world that the sphere's
-    // 6 m radius cannot reach must be untouched.
     for (uint32_t cy = 0; cy < kGrid; ++cy) {
         for (uint32_t cz = 0; cz < kGrid; ++cz) {
             for (uint32_t cx = 0; cx < kGrid; ++cx) {
@@ -648,24 +499,9 @@ TEST_F(OfflineVoxelizerTest, ABakedSphereCompositesBackIntoTheChunkItWasAuthored
     }
 }
 
-// ---------------------------------------------------------------------------
-// BYTE FOR BYTE, AGAINST THE FIELD THE BAKE WAS SUPPOSED TO CAPTURE.
-//
-// The strongest statement available, and the one the "does it composite at all"
-// test above cannot make: over the whole footprint, the density a baked layer
-// composites into a global page must equal the density the SAME CSG expression
-// writes into a page directly. Anything that survives that -- a band that scales
-// differently at a cascade, a lossy encode, a Union that is not the identity
-// against air, a slot off by one -- changes the picture the instant the button
-// is pressed, which is precisely what "voxelizing must not change the world"
-// forbids.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
     bringUp();
 
-    // A shape with real interior and real exterior in every chunk it touches:
-    // a sphere with a smaller one carved out of it, which is the shipping
-    // fixture's own structure (SmoothSubtract(Rock, Sphere)) at test scale.
     BakeScene scene;
     const uint64_t solid = scene.addSphere(30.0f, { 64.0f, 64.0f, 64.0f });
     const uint64_t hole  = scene.addSphere(12.0f, { 64.0f, 64.0f, 64.0f });
@@ -679,8 +515,6 @@ TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
     ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layer), result));
     ASSERT_GT(result.stats.written[0], 0u);
 
-    // The reference: the same expression, evaluated straight into a global page
-    // by the same evaluator the bake uses. No codec, no store, no compositor.
     CsgEvaluator direct;
     ASSERT_TRUE(direct.initialize(cuda, &svo));
     direct.adoptTree(tree);
@@ -695,14 +529,9 @@ TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
     for (uint32_t cy = fine.minY; cy <= fine.maxY; ++cy) {
         for (uint32_t cz = fine.minZ; cz <= fine.maxZ; ++cz) {
             for (uint32_t cx = fine.minX; cx <= fine.maxX; ++cx) {
-                // What the layer produces, through encode -> store -> decode ->
-                // composite.
                 const std::vector<uint8_t> viaLayer = composite(cx, cy, cz);
                 ASSERT_EQ(viaLayer.size(), size_t(SVO_PAGE_VOXELS));
 
-                // ...and what the expression produces directly, into a scratch
-                // page of the same pool. Written AFTER the read above so the two
-                // never share a page.
                 std::vector<uint8_t> viaCsg(SVO_PAGE_VOXELS, 0);
                 {
                     uint32_t scratchPage = UINT32_MAX;
@@ -738,8 +567,6 @@ TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
                     ++mismatched;
                 }
 
-                // The layer's page has to be recomposited next time round, or
-                // the loop reads whatever the direct evaluation just wrote.
                 forceOut(cx, cy, cz);
             }
         }
@@ -755,13 +582,6 @@ TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
     direct.destroy();
 }
 
-// ---------------------------------------------------------------------------
-// THE MANDATE, ASSERTED DIRECTLY.
-//
-// "Do not touch the DensityPager or global caches during the bake." The bake
-// owns a 2 MiB scratch pool and nothing else, so a whole bake must leave the
-// arena exactly as it found it: nothing resident, nothing evicted, no encode.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, ABakeLeavesTheGlobalArenaUntouched) {
     bringUp();
 
@@ -805,15 +625,6 @@ TEST_F(OfflineVoxelizerTest, ABakeLeavesTheGlobalArenaUntouched) {
            "which does not exist yet -- this is shift 22's ownership bug returning";
 }
 
-// ---------------------------------------------------------------------------
-// ISOLATION: A LAYER'S BAKE IS ITS OWN DENSITY, NOT THE COMPOSITE.
-//
-// Two layers whose spheres overlap in one chunk. Baking A must produce A's
-// density alone. The old pass read the finished composite out of the global
-// arena, so it captured B as well -- harmless-looking under Union and
-// destructive under Subtract, where the frozen copy fills back in exactly what
-// the subtraction removed.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, ABakeCapturesOneLayerAndNotTheStackAroundIt) {
     bringUp();
 
@@ -831,14 +642,9 @@ TEST_F(OfflineVoxelizerTest, ABakeCapturesOneLayerAndNotTheStackAroundIt) {
 
     OfflineVoxelizeResult wholeStack;
     OfflineVoxelizeRequest stackRequest = requestFor(tree, layerA);
-    stackRequest.layerUuid = 0;        // 0 == the whole world stack
+    stackRequest.layerUuid = 0;
     ASSERT_TRUE(voxelizer.voxelizeLayer(stackRequest, wholeStack));
 
-    // -- The bytes themselves, before anything is installed -----------------
-    //
-    // The crispest form of the question: the two bakes cover the same chunk, so
-    // if the isolated one is really evaluating layer A alone its container
-    // cannot be the one that evaluated A and B together.
     const SectorSpace* cascade = space.cascade(0);
     ASSERT_NE(cascade, nullptr);
 
@@ -853,12 +659,9 @@ TEST_F(OfflineVoxelizerTest, ABakeCapturesOneLayerAndNotTheStackAroundIt) {
            "ancestor's blend mode and is composited on top of everything again -- so this is "
            "silent duplication under Union and data loss under Subtract";
 
-    // -- ...and the same thing again through the compositor ------------------
     ASSERT_NE(install(onlyA, 0xA), nullptr);
     const size_t aAlone = solidVoxels(composite(2, 1, 3));
 
-    // WARNING: EVICTED FIRST. makeResident() on a resident chunk is a lookup, so
-    // without this the second measurement is the first one read back.
     forceOut(2, 1, 3);
     ASSERT_FALSE(pager.arena().isResident(macroOf(2, 1, 3)))
         << "the chunk would not leave the arena, so the second composite below would be the "
@@ -875,12 +678,6 @@ TEST_F(OfflineVoxelizerTest, ABakeCapturesOneLayerAndNotTheStackAroundIt) {
            "two cannot be equal unless the isolated bake captured B as well";
 }
 
-// ---------------------------------------------------------------------------
-// A layer's bounding box is mostly air, and air is NOT stored: the compositor's
-// answer for a page a layer does not hold is "contribute nothing", which is
-// exactly what a stored page of air would have contributed. Storing it anyway
-// costs ~113 B a chunk over a box that is almost entirely empty.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, PagesTheLayerCannotReachAreNotStored) {
     bringUp();
 
@@ -888,8 +685,6 @@ TEST_F(OfflineVoxelizerTest, PagesTheLayerCannotReachAreNotStored) {
     const uint64_t layer = scene.addLayer(scene.addSphere(4.0f, { 80.0f, 48.0f, 112.0f }));
     const CsgTree tree = scene.build(band());
 
-    // Bake over a footprint far larger than the sphere, which is what a layer
-    // holding several distant primitives produces.
     OfflineVoxelizeRequest request = requestFor(tree, layer);
     request.bounds = boxAround({ 64.0f, 64.0f, 64.0f }, 60.0f);
 
@@ -904,11 +699,6 @@ TEST_F(OfflineVoxelizerTest, PagesTheLayerCannotReachAreNotStored) {
            "sphere's reach";
 }
 
-// ---------------------------------------------------------------------------
-// THE COARSE CASCADES ARE BAKED FROM THE SAME EXPRESSION AT A LARGER STEP,
-// never downsampled from LOD0 -- which is what lets them be produced with
-// nothing resident at all.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, TheCoarseCascadesAreBakedFromTheSameExpression) {
     bringUp();
 
@@ -935,14 +725,6 @@ TEST_F(OfflineVoxelizerTest, TheCoarseCascadesAreBakedFromTheSameExpression) {
     EXPECT_TRUE(sawCoarseSector);
 }
 
-// ---------------------------------------------------------------------------
-// THE ASYNC WRAPPER.
-//
-// It has to produce exactly what the synchronous core produces -- the worker's
-// only job is to call it on another thread with the context bound. The tree it
-// compiles against is a COPY, so the test edits the scene while the bake runs:
-// under the old registry-reaching compiler that is a data race on an entt pool.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, TheBackgroundTaskProducesWhatTheSynchronousCoreDoes) {
     bringUp();
 
@@ -960,9 +742,6 @@ TEST_F(OfflineVoxelizerTest, TheBackgroundTaskProducesWhatTheSynchronousCoreDoes
     ASSERT_TRUE(task.start(cuda, &voxelizer, tree, layer, bounds, 1, band()));
     EXPECT_TRUE(task.isRunning());
 
-    // Keep editing the scene the tree came from. The worker holds its own copy;
-    // before CsgShapeSnapshot it held a pointer into these very pools and adding
-    // components here reallocated them underneath it.
     for (int i = 0; i < 64; ++i) scene.addSphere(1.0f, { float(i), 4.0f, 4.0f });
 
     OfflineVoxelizeResult fromTask;
@@ -984,9 +763,6 @@ TEST_F(OfflineVoxelizerTest, TheBackgroundTaskProducesWhatTheSynchronousCoreDoes
     }
 }
 
-// A cancelled bake commits nothing -- which is the property that makes cancel
-// free. Under the old cursor a cancel left a half-populated layer and whatever
-// it had already forced through the global arena.
 TEST_F(OfflineVoxelizerTest, ACancelledBakeYieldsAResultThatMustNotBeInstalled) {
     bringUp();
 
@@ -1022,14 +798,6 @@ TEST_F(OfflineVoxelizerTest, ACancelledBakeYieldsAResultThatMustNotBeInstalled) 
     EXPECT_EQ(layerObject.store().stats().sectorPuts, 0u);
 }
 
-// ---------------------------------------------------------------------------
-// DUAL STORAGE MODES
-//
-// Compressed and Raw are the same bake with a different payload encoding. Every
-// structural property -- which cascades, which sectors, which slots, how many
-// pages -- must be identical, or the two modes are not comparable and neither
-// can be used to exonerate the other.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, BothStorageModesProduceTheSameStructure) {
     bringUp();
 
@@ -1047,9 +815,6 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesProduceTheSameStructure) {
     OfflineVoxelizeResult raw;
     ASSERT_TRUE(voxelizer.voxelizeLayer(request, raw));
 
-    // The per-cascade census, cascade by cascade. Compared as a whole array
-    // rather than summed: a total can agree while two cascades trade pages,
-    // which is exactly the failure this pair of modes exists to detect.
     for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
         EXPECT_EQ(packed.stats.written[lod], raw.stats.written[lod])
             << "LOD" << lod << " wrote a different number of pages depending on the codec";
@@ -1058,25 +823,18 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesProduceTheSameStructure) {
     EXPECT_EQ(packed.stats.sectorsEncoded, raw.stats.sectorsEncoded);
     EXPECT_EQ(packed.sectors.size(), raw.sectors.size());
 
-    // The deep cascades exist at all. Without this the loop above passes on a
-    // pair of bakes that both stop at LOD2.
     EXPECT_GT(packed.stats.written[0], 0u);
     uint64_t deepPages = 0;
     for (uint32_t lod = 3; lod < SVO_MAX_LODS; ++lod) deepPages += packed.stats.written[lod];
     EXPECT_GT(deepPages, 0u)
         << "nothing was baked past LOD2 on an " << SVO_MAX_LODS << "-deep chain";
 
-    // Sector for sector: same cascade, same index, same occupancy mask. The mask
-    // is the pairing rule between a container's chunks and the pages they decode
-    // into, so two modes agreeing on it is what makes their payloads comparable.
     for (size_t i = 0; i < packed.sectors.size() && i < raw.sectors.size(); ++i) {
         EXPECT_EQ(packed.sectors[i].lod, raw.sectors[i].lod) << "sector " << i;
         EXPECT_EQ(packed.sectors[i].sectorIndex, raw.sectors[i].sectorIndex) << "sector " << i;
         EXPECT_EQ(packed.sectors[i].occupancy, raw.sectors[i].occupancy) << "sector " << i;
     }
 
-    // ...and the payloads really did differ, or the modes are not being applied
-    // and every assertion above is comparing a bake against itself.
     EXPECT_GT(raw.stats.bytes, packed.stats.bytes)
         << "the raw bake was no larger than the compressed one, so the storage mode on the "
            "request is not reaching the encoder";
@@ -1095,17 +853,9 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesProduceTheSameStructure) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ...AND THE SAME DENSITY COMES BACK OUT.
-//
-// The structural test above proves the two modes agree about WHICH pages exist.
-// This one proves they agree about what is IN them, through the whole read path:
-// install the layer, composite the chunk, compare the bytes.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, BothStorageModesDecodeToTheSameDensity) {
     bringUp();
 
-    // Centre of chunk (2,1,3), the same cell the headline test authors in.
     BakeScene scene;
     const uint64_t layer = scene.addLayer(scene.addSphere(7.0f, { 80.0f, 48.0f, 112.0f }));
     const CsgTree tree = scene.build(band());
@@ -1118,9 +868,6 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesDecodeToTheSameDensity) {
         OfflineVoxelizeResult result;
         EXPECT_TRUE(voxelizer.voxelizeLayer(request, result));
 
-        // The registry is emptied and the chunk forced out of the arena between
-        // the two runs, or the second composite() is a lookup of the first one's
-        // page and the comparison is a page against itself.
         layers.clear();
         forceOut(2, 1, 3);
         EXPECT_NE(install(result, 0xD00D), nullptr);
@@ -1147,15 +894,6 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesDecodeToTheSameDensity) {
            "is a defect and not a rounding";
 }
 
-// ---------------------------------------------------------------------------
-// COARSE CASCADES COVER THE CORRECT SCALED VOLUME.
-//
-// A cascade page is 32 voxels on a side at that cascade's step, and the step
-// doubles per level -- so a LOD-n page spans 2^n times a LOD0 page on every
-// axis. Everything downstream converts chunk boxes to world boxes through that
-// one relation, and a cascade whose span is wrong puts real geometry in the
-// wrong cubic kilometre while every count still agrees.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, EachCascadeSpansTwiceThePreviousOne) {
     const SvoWorldConfig cfg = world();
 
@@ -1175,15 +913,6 @@ TEST_F(OfflineVoxelizerTest, EachCascadeSpansTwiceThePreviousOne) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ...AND THE FOOTPRINT'S COARSE BOXES REALLY COVER THE FINE ONE.
-//
-// The coarse boxes are derived from the CHUNK box by coarseGroupOf(), so the
-// question a test can answer is whether that derivation still encloses what it
-// came from. A coarse box covering less than the fine one is a layer with a hole
-// in its far field: the region is voxelized, the camera backs away, and the
-// cascade serving it has no page there.
-// ---------------------------------------------------------------------------
 TEST_F(OfflineVoxelizerTest, EveryCoarseCascadeEnclosesTheFineFootprint) {
     const SvoWorldConfig cfg = world();
 

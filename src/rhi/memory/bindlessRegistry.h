@@ -7,7 +7,6 @@
 #include <stdexcept>
 
 namespace rhi {
-
     struct bindlessIndex {
         static constexpr uint32_t InvalidIndex = ~0u;
         uint32_t index = InvalidIndex;
@@ -31,12 +30,12 @@ namespace rhi {
         Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> globalHeap;
         uint32_t descriptorSize = 0;
         uint32_t maxDescriptors = 0;
-        
-        uint32_t currentIndex = 0; 
-        
-        std::queue<uint32_t> freeIndices; 
-        
-        std::mutex registryMutex; 
+
+        uint32_t currentIndex = 0;
+
+        std::queue<uint32_t> freeIndices;
+
+        std::mutex registryMutex;
 
     public:
         void initialize(ID3D12Device* device, uint32_t maxItems = 100000);
@@ -45,7 +44,7 @@ namespace rhi {
         ID3D12DescriptorHeap* getHeap() const { return globalHeap.Get(); }
 
         bindlessIndex allocate();
-        
+
         void free(bindlessIndex handle);
 
         void createSrvTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index);

@@ -13,16 +13,11 @@
 #include <vector>
 
 namespace physics {
-
     using namespace internal;
 
     namespace {
-
         struct ChunkKeyHash {
             size_t operator()(const ChunkKey& key) const noexcept {
-                // Mixing constants from the 64-bit splitmix/fmix finaliser family.
-                // Chunk coordinates are small and highly correlated, so a plain
-                // XOR of the components collides constantly along the axes.
                 uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(key.x)) * 0x9E3779B97F4A7C15ull;
                 h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.y)) * 0xC2B2AE3D27D4EB4Full;
                 h = (h << 31) | (h >> 33);
@@ -41,7 +36,7 @@ namespace physics {
             bool        keepMark      = false;
         };
 
-    }   // namespace
+    }
 
     struct VoxelCollisionBridge::Impl {
         PhysicsEngine*           physics = nullptr;
@@ -49,9 +44,6 @@ namespace physics {
 
         std::unordered_map<ChunkKey, ChunkEntry, ChunkKeyHash> chunks;
 
-        /// Bodies removed from the broad phase but not destroyed. Reusing one
-        /// costs a SetShape plus an AddBody; creating one costs an allocation in
-        /// the BodyManager and a new BodyID generation.
         std::vector<JPH::BodyID> pool;
 
         VoxelCollisionBridgeStats stats;
@@ -64,11 +56,6 @@ namespace physics {
     };
 
     namespace {
-
-        /// Copies a strided position array plus an index buffer into the two
-        /// arrays MeshShapeSettings wants. Returns an empty shape on any
-        /// malformed input rather than letting Jolt assert deep inside the BVH
-        /// builder, where the message would say nothing about which chunk.
         JPH::ShapeRefC buildMeshShape(const ChunkMeshView& mesh,
                                       uint32_t maxTriangles,
                                       uint32_t& outTriangleCount) {
@@ -79,7 +66,7 @@ namespace physics {
                 return {};
             }
             if (mesh.vertexCount == 0 || mesh.indexCount == 0) {
-                return {};   // an empty chunk is not an error, just nothing to add
+                return {};
             }
             if (mesh.indexCount % 3 != 0) {
                 LOG_ERROR("voxelCollision: indexCount {} is not a multiple of 3", mesh.indexCount);
@@ -101,9 +88,6 @@ namespace physics {
 
             const auto* base = static_cast<const uint8_t*>(mesh.positions);
             for (size_t i = 0; i < mesh.vertexCount; ++i) {
-                // memcpy rather than a float* cast: the caller's stride gives no
-                // guarantee that each position is 4-byte aligned, and a
-                // misaligned load is undefined behaviour even on x86.
                 float position[3];
                 std::memcpy(position, base + i * mesh.positionStride, sizeof(position));
                 vertices[i] = JPH::Float3(position[0], position[1], position[2]);
@@ -129,10 +113,6 @@ namespace physics {
             JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles));
             settings.SetEmbedded();
 
-            // Marching Cubes routinely emits zero-area triangles where the
-            // surface passes exactly through a cell corner. Sanitize drops those
-            // and the duplicates; leaving them in produces degenerate BVH leaves
-            // that generate bogus contact normals.
             settings.Sanitize();
 
             const JPH::ShapeSettings::ShapeResult result = settings.Create();
@@ -145,7 +125,7 @@ namespace physics {
             return result.Get();
         }
 
-    }   // namespace
+    }
 
     VoxelCollisionBridge::VoxelCollisionBridge() = default;
 
@@ -173,8 +153,6 @@ namespace physics {
             return;
         }
 
-        // The PhysicsEngine may already be gone if the owner tore things down in
-        // declaration order; touching Jolt then would be a use-after-free.
         if (impl->physics != nullptr && impl->physics->isInitialized()) {
             JPH::BodyInterface& bodyInterface = impl->bodyInterface();
 
@@ -183,7 +161,7 @@ namespace physics {
                 bodyInterface.DestroyBody(entry.second.bodyId);
             }
             for (const JPH::BodyID& id : impl->pool) {
-                bodyInterface.DestroyBody(id);   // already removed from the broad phase
+                bodyInterface.DestroyBody(id);
             }
         }
 
@@ -206,12 +184,6 @@ namespace physics {
             return false;
         }
 
-        // The first chunk that actually builds retires the default ground plane.
-        // That plane is a stand-in for terrain that has not loaded; leaving it in
-        // place under a voxel world would put an invisible floor at y = 0 through
-        // the middle of it. Keyed on a successful build rather than on
-        // initialize(), because a bridge that never receives a usable chunk has
-        // contributed no collision and the fallback is still the right answer.
         impl->physics->removeDefaultGroundPlane();
 
         JPH::BodyInterface& bodyInterface = impl->bodyInterface();
@@ -219,8 +191,6 @@ namespace physics {
 
         const auto existing = impl->chunks.find(key);
         if (existing != impl->chunks.end()) {
-            // Re-shape in place. The body keeps its BodyID and its slot in the
-            // broad phase, so anything holding the ID stays valid across an edit.
             ChunkEntry& entry = existing->second;
 
             bodyInterface.SetShape(entry.bodyId, shape, false, JPH::EActivation::DontActivate);
@@ -242,9 +212,6 @@ namespace physics {
             entry.bodyId = impl->pool.back();
             impl->pool.pop_back();
 
-            // A pooled body is out of the broad phase, so SetShape skips its
-            // AABB notification -- the AddBody below is what re-inserts it with
-            // the correct bounds.
             bodyInterface.SetShape(entry.bodyId, shape, false, JPH::EActivation::DontActivate);
             bodyInterface.SetPositionAndRotation(entry.bodyId, origin, JPH::Quat::sIdentity(),
                                                  JPH::EActivation::DontActivate);
@@ -291,8 +258,6 @@ namespace physics {
         bodyInterface.RemoveBody(id);
 
         if (impl->pool.size() < impl->desc.maxPooledBodies) {
-            // Keep the Body allocated but drop its geometry: an idle pooled body
-            // must not pin a multi-megabyte MeshShape BVH alive.
             bodyInterface.SetShape(id, new JPH::SphereShape(0.01f), false, JPH::EActivation::DontActivate);
             impl->pool.push_back(id);
         } else {
@@ -333,8 +298,6 @@ namespace physics {
         }
         impl->sweepActive = false;
 
-        // Collect first: releaseChunk() erases from the same map we would be
-        // iterating.
         std::vector<ChunkKey> evict;
         for (const auto& entry : impl->chunks) {
             if (!entry.second.keepMark) {

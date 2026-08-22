@@ -9,9 +9,6 @@
 #include "editor/editorApp.h"
 
 namespace {
-    // Narrows a command line argument to the ANSI string the rest of the editor
-    // uses for paths. WideCharToMultiByte rather than a std::string(begin, end)
-    // truncation, so a path with non-Latin characters survives.
     std::string narrow(const wchar_t* text) {
         const int needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
         if (needed <= 1) return {};
@@ -21,50 +18,6 @@ namespace {
         return result;
     }
 
-    // --exit-after-frame <N> : draw exactly N frames, then shut down cleanly.
-    //                          Mirrors the game's switch so the editor can be
-    //                          smoke-tested unattended.
-    // --scene <path>         : open this .scene at startup.
-    // --play                 : enter Play mode immediately after opening it.
-    // --voxel-smooth         : draw the voxel world as the Marching Cubes
-    //                          surface rather than as discrete cubes. The same
-    //                          switch the Viewport Settings panel flips, exposed
-    //                          on the command line so an unattended run can
-    //                          exercise both representations.
-    // --voxelize-layer [uuid]: press "Voxelize Procedural Layer" once the scene
-    //                          has settled, on that layer or on the first one in
-    //                          the scene. The only way to exercise the bake's
-    //                          EDITOR wiring without a hand on the mouse -- see
-    //                          EditorRunOptions::voxelizeOnStartup.
-    // --voxelize-after <N>   : how many frames to wait first. Default 120.
-    // --view-mode <name>     : start in a viewport debug view. One of the names
-    //                          in renderer::kViewportRenderModeNames, matched
-    //                          case-insensitively with spaces removed, so
-    //                          `pagelods` and "Page LODs" are the same thing.
-    //                          Chiefly for `pagelods`, which is the only direct
-    //                          evidence about what the paging feedback asks for
-    //                          and was otherwise unreachable without a mouse.
-    // --headless             : follow a fixed camera route and render the scene
-    //                          at a pinned 1920x1080 instead of reading the
-    //                          mouse and the dock layout. Implied by
-    //                          --exit-after-frame, which is the only way a run
-    //                          ends without a hand on the window. See
-    //                          EditorRunOptions::headless.
-    // --dump-diagnostics     : take the "Dump diagnostics" snapshot on the last
-    //                          frame -- every density slot, every cached
-    //                          geometry block, the last PageID readback and the
-    //                          scout's per-ray records, under
-    //                          logs/diagnostics/. Needs --exit-after-frame,
-    //                          which is what defines "the last frame".
-    // --raw-codec            : store voxelized density UNCOMPRESSED, so neither
-    //                          pack_bitstream_kernel nor the decoder runs. A
-    //                          diagnostic that leaves the sector keys, the
-    //                          cascades and the page indices exactly as they
-    //                          are -- see sectorCodec.h. Costs ~3x the L2 bytes.
-    //                          Equivalent to setting DX12_RAW_CODEC.
-
-    /// Lowercased with spaces stripped, so the combo's labels can be typed on a
-    /// command line without quoting.
     std::string normalizeModeName(const std::string& text) {
         std::string out;
         out.reserve(text.size());
@@ -75,9 +28,6 @@ namespace {
         return out;
     }
 
-    /// The mode @p name selects, or Count when nothing matches -- which is the
-    /// "leave it alone" value, so a typo is a warning rather than a black
-    /// viewport somebody spends ten minutes on.
     renderer::ViewportRenderMode parseViewMode(const std::string& name) {
         const std::string wanted = normalizeModeName(name);
         for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
@@ -107,10 +57,6 @@ namespace {
             } else if (wcscmp(argv[i], L"--voxelize-layer") == 0) {
                 options.voxelizeOnStartup = true;
 
-                // The uuid is OPTIONAL, so the next token is only consumed when
-                // it is not another switch. `--voxelize-layer --exit-after-frame
-                // 400` has to mean "the first layer", not "the layer whose uuid
-                // is --exit-after-frame".
                 if (i + 1 < argc && argv[i + 1][0] != L'-') {
                     options.voxelizeLayer = _wcstoui64(argv[++i], nullptr, 16);
                 }
@@ -134,9 +80,6 @@ namespace {
 
         LocalFree(argv);
 
-        // A frame limit is the only thing that ends a run without a window
-        // close, so it is by construction unattended -- and an unattended run
-        // that reads the mouse is the one that flew the camera off the terrain.
         if (options.exitAfterFrame > 0) options.headless = true;
 
         return options;

@@ -6,7 +6,6 @@
 #include <nlohmann/json.hpp>
 
 namespace core {
-
     struct EnumData {
         int value;
         std::vector<std::string> names;

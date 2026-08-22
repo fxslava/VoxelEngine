@@ -2,9 +2,8 @@
 #include <cstdint>
 
 namespace renderer {
+    class renderGraph;
 
-    class renderGraph; // Forward declaration
-    
     struct rgResourceHandle {
         friend class renderGraph;
 
@@ -16,7 +15,7 @@ namespace renderer {
         rgResourceHandle() = default;
 
         bool isValid() const { return id != ~0u; }
-        
+
         bool operator==(const rgResourceHandle& other) const { return id == other.id; }
         bool operator!=(const rgResourceHandle& other) const { return id != other.id; }
     };

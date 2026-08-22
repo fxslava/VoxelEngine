@@ -1,22 +1,5 @@
 #pragma once
 
-// ============================================================================
-// INTERNAL HEADER -- includes Jolt.
-//
-// Shared plumbing for the .cpp files that make up engine_physics: the collision
-// layer configuration, the conversions between our PODs and Jolt's vectors, and
-// the definition of PhysicsEngine::Impl.
-//
-// Jolt is linked PRIVATE into engine_physics so that its /arch:AVX2 flag and its
-// ABI-changing defines stay inside this target. That containment holds only
-// while no public header includes this file: it may be included from
-// src/physics/*.cpp and nowhere else.
-//
-// PhysicsEngine::Impl is private, so the siblings that need it
-// (CharacterController, VoxelCollisionBridge) are friends of PhysicsEngine
-// rather than reaching it through a public accessor.
-// ============================================================================
-
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Core/JobSystemThreadPool.h>
@@ -29,16 +12,6 @@
 #include "physics/planetGravity.h"
 
 namespace physics::internal {
-
-    // ================================================================
-    // COLLISION LAYERS
-    //
-    // Two object layers and two matching broad phase layers: the minimum that
-    // still lets Jolt skip the static-vs-static half of the broad phase, which
-    // is where a planet's worth of voxel terrain lives. Splitting terrain out
-    // further only pays off once something needs to filter against it
-    // specifically (raycasts, character sweeps against terrain only).
-    // ================================================================
     namespace ObjectLayers {
         static constexpr JPH::ObjectLayer kNonMoving = 0;
         static constexpr JPH::ObjectLayer kMoving    = 1;
@@ -103,9 +76,6 @@ namespace physics::internal {
         }
     };
 
-    // ================================================================
-    // CONVERSIONS
-    // ================================================================
     inline JPH::RVec3 toJolt(const Double3& v) {
         return JPH::RVec3(static_cast<JPH::Real>(v.x),
                           static_cast<JPH::Real>(v.y),
@@ -133,25 +103,15 @@ namespace physics::internal {
     inline JPH::Quat toJoltRotation(const Float4& q) {
         const float lengthSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
 
-        // An unnormalised quaternion scales the body's inertia response, and a
-        // zero one turns every subsequent rotation into a NaN. Callers filling a
-        // desc field by field are the common way to get here.
         if (!(lengthSq > 1.0e-12f)) {
             return JPH::Quat::sIdentity();
         }
         return JPH::Quat(q.x, q.y, q.z, q.w).Normalized();
     }
 
-}   // namespace physics::internal
+}
 
 namespace physics {
-
-    // ====================================================================
-    // Member order is deliberate. PhysicsSystem holds references to the three
-    // layer filters and a pointer to the step listener, and members are
-    // destroyed in reverse declaration order -- so everything the system
-    // borrows must be declared before it.
-    // ====================================================================
     struct PhysicsEngine::Impl {
         internal::BroadPhaseLayerMap       broadPhaseLayers;
         internal::ObjectVsBroadPhaseFilter objectVsBroadPhaseFilter;
@@ -168,9 +128,6 @@ namespace physics {
         float    fixedTimeStep;
         uint32_t maxStepsPerUpdate;
 
-        /// The half-space stand-in for terrain, when one was asked for. Held so
-        /// it can be destroyed the moment real collision geometry shows up --
-        /// see PhysicsEngine::removeDefaultGroundPlane().
         BodyHandle defaultGroundPlane;
 
         explicit Impl(const PhysicsEngineDesc& desc);

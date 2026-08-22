@@ -4,7 +4,6 @@
 #include <windows.h>
 
 namespace renderer {
-
     renderGraph::renderGraph() : builder(this), context(this) {}
 
     void renderGraph::initialize(renderTargetManager* manager) {
@@ -14,10 +13,6 @@ namespace renderer {
     rgResourceHandle renderGraph::BuilderImpl::createPersistentTexture(const std::string& name, const textureDesc& desc) {
         gpuTexture* texture = graph->rtManager->getPersistentTarget(desc, name);
 
-        // A refused allocation. importResource() is given the null and the
-        // handle it returns names a resource with no physical backing, which
-        // compile() below turns into a dropped frame -- rather than a null
-        // dereference right here, which is what `texture->getState()` was.
         if (!texture) {
             LOG_ERROR("[RenderGraph] The persistent target '{}' ({}x{}) could not be allocated; "
                       "this frame will be dropped.", name, desc.width, desc.height);
@@ -47,23 +42,6 @@ namespace renderer {
         return rgResourceHandle(id);
     }
 
-    // ⚠️ AN IMPORT MUST CLASSIFY WHAT IT IS HANDED, AND FOR A LONG TIME IT DID
-    // NOT. `VirtualResource::isBuffer` defaults to false and only createBuffer()
-    // ever set it, so EVERY imported buffer was filed as a texture. Three things
-    // read that flag and all three were wrong for imports: getBuffer() could not
-    // find them, and getSrvIndex()/getUavIndex() took the texture branch --
-    // static_cast<gpuTexture*> over a gpuBuffer, then getUav() on the result.
-    //
-    // That is a type confusion rather than a bad pointer, which is why it read
-    // as `Access violation reading 0xFFFFFFFFFFFFFFFF` and why no null check
-    // anywhere on the calling side could have caught it. It went unseen because
-    // IndirectVoxelPass, the only importer of buffers until now, reads them back
-    // through getResource() and casts them itself; DebugViewPass's Spike view is
-    // the first code to ask the graph for an imported buffer's UAV index.
-    //
-    // dynamic_cast and not a new parameter: gpuResource is polymorphic, every
-    // existing call site already passes the concrete type, and a parameter is
-    // one more thing four call sites can get wrong.
     rgResourceHandle renderGraph::BuilderImpl::importResource(const std::string& name, gpuResource* resource, D3D12_RESOURCE_STATES initialState) {
         const bool isBuffer = dynamic_cast<gpuBuffer*>(resource) != nullptr;
 
@@ -71,10 +49,6 @@ namespace renderer {
             if (graph->resources[i].name == name) {
                 graph->resources[i].physicalResource = resource;
 
-                // Re-imported every frame, so the classification is refreshed
-                // with the pointer rather than left at whatever the first
-                // registration guessed. A null re-import keeps the old flag:
-                // it says nothing about the type, only that the backing is gone.
                 if (resource) graph->resources[i].isBuffer = isBuffer;
                 return rgResourceHandle(i);
             }
@@ -93,7 +67,7 @@ namespace renderer {
 
     rgResourceHandle renderGraph::BuilderImpl::getTexture(const std::string& name) {
         for (uint32_t i = 0; i < graph->resources.size(); ++i) {
-            if (graph->resources[i].name == name && !graph->resources[i].isBuffer) 
+            if (graph->resources[i].name == name && !graph->resources[i].isBuffer)
                 return rgResourceHandle(i);
         }
         throw std::runtime_error("RenderGraph Error: Texture not found: " + name);
@@ -133,11 +107,11 @@ namespace renderer {
     void renderGraph::BuilderImpl::setPresentState(rgResourceHandle handle) {
         if (graph->currentBuildingPass) graph->currentBuildingPass->presents.push_back(handle);
     }
-    void renderGraph::BuilderImpl::readCompute(rgResourceHandle handle) { 
-        if (graph->currentBuildingPass) graph->currentBuildingPass->readsCompute.push_back(handle); 
+    void renderGraph::BuilderImpl::readCompute(rgResourceHandle handle) {
+        if (graph->currentBuildingPass) graph->currentBuildingPass->readsCompute.push_back(handle);
     }
-    void renderGraph::BuilderImpl::writeCompute(rgResourceHandle handle) { 
-        if (graph->currentBuildingPass) graph->currentBuildingPass->writesCompute.push_back(handle); 
+    void renderGraph::BuilderImpl::writeCompute(rgResourceHandle handle) {
+        if (graph->currentBuildingPass) graph->currentBuildingPass->writesCompute.push_back(handle);
     }
     void renderGraph::BuilderImpl::readIndirect(rgResourceHandle handle) {
 	    if (graph->currentBuildingPass) graph->currentBuildingPass->readsIndirect.push_back(handle);
@@ -154,16 +128,8 @@ namespace renderer {
                     res.physicalResource = rtManager->acquire(res.tDesc, res.name);
                 }
 
-                // ⚠️ ONE RECLAIM, THEN GIVE UP ON THE FRAME. The pool holds every
-                // transient from the last kRetentionFrames plus whatever is
-                // sitting in the retirement queue waiting on a fence, and under
-                // memory pressure that is exactly the memory worth having back.
-                // acquire() already does this for DESCRIPTOR pressure; this is
-                // the same escalation for VRAM, and it is worth a stall for the
-                // same reason -- the alternative is not a slower frame, it is no
-                // frame.
                 if (!res.physicalResource) {
-                    rtManager->flushRetired(/*waitForGpu*/ true);
+                    rtManager->flushRetired( true);
 
                     res.physicalResource = res.isBuffer
                         ? static_cast<gpuResource*>(rtManager->acquireBuffer(res.bDesc, res.name))
@@ -181,9 +147,6 @@ namespace renderer {
                 res.currentState = res.physicalResource->getState();
             }
 
-            // An IMPORTED resource can be null too -- createPersistentTexture()
-            // above imports a refused allocation deliberately, so that the
-            // refusal is handled here rather than at the point it happened.
             if (res.physicalResource == nullptr) {
                 LOG_ERROR("[RenderGraph] '{}' was imported without a physical resource. "
                           "Dropping this frame.", res.name);
@@ -194,7 +157,7 @@ namespace renderer {
         for (auto& record : passRecords) {
             auto transition = [&](rgResourceHandle handle, D3D12_RESOURCE_STATES requiredState) {
                 VirtualResource& res = resources[handle.id];
-                
+
                 if (res.currentState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && requiredState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                     D3D12_RESOURCE_BARRIER b = {};
                     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -211,7 +174,7 @@ namespace renderer {
                     b.Transition.StateBefore = res.currentState;
                     b.Transition.StateAfter = requiredState;
                     record.autoBarriers.push_back(b);
-                    
+
                     res.currentState = requiredState;
                     res.physicalResource->setState(requiredState);
                 }
@@ -237,7 +200,7 @@ namespace renderer {
         for (auto& record : passRecords) {
             if (!record.autoBarriers.empty()) {
                 cmdList->getGraphicsCommandList()->ResourceBarrier(
-                    static_cast<UINT>(record.autoBarriers.size()), 
+                    static_cast<UINT>(record.autoBarriers.size()),
                     record.autoBarriers.data()
                 );
             }
@@ -249,10 +212,10 @@ namespace renderer {
             for (auto& writeOp : record.writesRtv) {
                 rgResourceHandle handle = writeOp.first;
                 bool shouldClear = writeOp.second;
-                
+
                 auto* tex = static_cast<gpuTexture*>(resources[handle.id].physicalResource);
                 rtvs.push_back(tex->getRtv().cpuHandle);
-                
+
                 if (shouldClear) {
                     cmdList->getGraphicsCommandList()->ClearRenderTargetView(
                         tex->getRtv().cpuHandle, resources[handle.id].tDesc.clearColor, 0, nullptr);
@@ -262,13 +225,13 @@ namespace renderer {
 			for (auto& writeOp : record.writesDepth) {
 			    rgResourceHandle handle = writeOp.first;
 			    bool shouldClear = writeOp.second;
-			    
+
 			    auto* tex = static_cast<gpuTexture*>(resources[handle.id].physicalResource);
 			    dsv = tex->getDsv().cpuHandle;
 			    hasDsv = true;
-			    
+
 			    if (shouldClear) {
-			        cmdList->clearDepthStencil(tex->getDsv(), 1.0f, 0); 
+			        cmdList->clearDepthStencil(tex->getDsv(), 1.0f, 0);
 			    }
 			}
 
@@ -280,9 +243,9 @@ namespace renderer {
 
             if (!rtvs.empty() || hasDsv) {
                 cmdList->getGraphicsCommandList()->OMSetRenderTargets(
-                    static_cast<UINT>(rtvs.size()), 
-                    rtvs.data(), 
-                    FALSE, 
+                    static_cast<UINT>(rtvs.size()),
+                    rtvs.data(),
+                    FALSE,
                     hasDsv ? &dsv : nullptr
                 );
             }
@@ -303,7 +266,7 @@ namespace renderer {
                 }
             }
         }
-        
+
         resources.clear();
         passes.clear();
         passRecords.clear();
@@ -333,9 +296,9 @@ namespace renderer {
             } else {
                 for (const auto& b : record.autoBarriers) {
                     std::string resName = "Unknown";
-                    ID3D12Resource* rawRes = (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) ? 
+                    ID3D12Resource* rawRes = (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) ?
                                               b.Transition.pResource : b.UAV.pResource;
-                
+
                     for (const auto& res : resources) {
                         if (res.physicalResource && res.physicalResource->getNative() == rawRes) {
                             resName = res.name; break;
@@ -343,8 +306,8 @@ namespace renderer {
                     }
 
                     if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-                        log += "  [TRANSITION] " + resName + ": " + 
-                               stateToString(b.Transition.StateBefore) + " -> " + 
+                        log += "  [TRANSITION] " + resName + ": " +
+                               stateToString(b.Transition.StateBefore) + " -> " +
                                stateToString(b.Transition.StateAfter) + "\n";
                     } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
                         log += "  [UAV SYNC] " + resName + " (Waiting for previous UAV writes)\n";
@@ -356,23 +319,18 @@ namespace renderer {
         LOG_TRACE("Render Graph Plan:\n{}", log);
     }
 
-    gpuResource* renderGraph::ContextImpl::getResource(rgResourceHandle handle) { 
-        return graph->resources[handle.id].physicalResource; 
+    gpuResource* renderGraph::ContextImpl::getResource(rgResourceHandle handle) {
+        return graph->resources[handle.id].physicalResource;
     }
-    
-    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getRtv(rgResourceHandle handle) { 
-        return static_cast<gpuTexture*>(graph->resources[handle.id].physicalResource)->getRtv().cpuHandle; 
+
+    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getRtv(rgResourceHandle handle) {
+        return static_cast<gpuTexture*>(graph->resources[handle.id].physicalResource)->getRtv().cpuHandle;
     }
-    
-    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getDsv(rgResourceHandle handle) { 
-        return static_cast<gpuTexture*>(graph->resources[handle.id].physicalResource)->getDsv().cpuHandle; 
+
+    D3D12_CPU_DESCRIPTOR_HANDLE renderGraph::ContextImpl::getDsv(rgResourceHandle handle) {
+        return static_cast<gpuTexture*>(graph->resources[handle.id].physicalResource)->getDsv().cpuHandle;
     }
-    
-    // A refused allocation reaches here as a resource with no backing --
-    // createPersistentTexture() above says so explicitly and hands the null on.
-    // Returning the invalid descriptor index lets the shader read its own "not
-    // available" path, which every consumer of these already has, instead of
-    // dereferencing null one line later.
+
     uint32_t renderGraph::ContextImpl::getSrvIndex(rgResourceHandle handle) {
         auto& res = graph->resources[handle.id];
         if (!res.physicalResource) return rhi::bindlessIndex::InvalidIndex;

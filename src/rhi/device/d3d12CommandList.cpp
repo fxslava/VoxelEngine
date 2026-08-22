@@ -8,28 +8,23 @@
 namespace rhi {
     bool d3d12CommandList::initialize(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, uint32_t frameCount) {
         commandAllocators.resize(frameCount);
-        
-        // Create an allocator for each frame in flight
+
         for (uint32_t i = 0; i < frameCount; i++) {
             if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&commandAllocators[i])))) {
                 return false;
             }
         }
 
-        // Create the actual command list using the first allocator
         if (FAILED(device->CreateCommandList(0, type, commandAllocators[0].Get(), nullptr, IID_PPV_ARGS(&commandList)))) {
             return false;
         }
 
-        // Command lists are created in the recording state, close it immediately 
-        // because we will call reset() before using it.
         commandList->Close();
 
         return true;
     }
 
     void d3d12CommandList::reset(uint32_t frameIndex) {
-        // Safe to reset the allocator for the current frame
         commandAllocators[frameIndex]->Reset();
         commandList->Reset(commandAllocators[frameIndex].Get(), nullptr);
     }
@@ -39,7 +34,6 @@ namespace rhi {
     }
 
     void d3d12CommandList::transitionBarrier(gpuResource* resource, D3D12_RESOURCE_STATES stateAfter) {
-        // If it's already in the correct state, do nothing!
         if (!resource || !resource->isValid() || resource->getState() == stateAfter) {
             return;
         }
@@ -53,9 +47,8 @@ namespace rhi {
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
         commandList->ResourceBarrier(1, &barrier);
-        
-        // Auto-update the resource's internal state tracking
-        resource->setState(stateAfter); 
+
+        resource->setState(stateAfter);
     }
 
     void d3d12CommandList::clearRenderTarget(const descriptorHandle& rtvHandle, const float color[4]) {
@@ -181,16 +174,15 @@ namespace rhi {
     }
 
     void d3d12CommandList::executeIndirect(ID3D12CommandSignature* commandSignature, uint32_t maxCommandCount, gpuResource* argumentBuffer, uint64_t argumentBufferOffset, gpuResource* countBuffer, uint64_t countBufferOffset) {
-	    
 	    ID3D12Resource* argNative = argumentBuffer ? argumentBuffer->getNative() : nullptr;
 	    ID3D12Resource* countNative = countBuffer ? countBuffer->getNative() : nullptr;
 
 	    commandList->ExecuteIndirect(
-	        commandSignature, 
-	        maxCommandCount, 
-	        argNative, 
-	        argumentBufferOffset, 
-	        countNative, 
+	        commandSignature,
+	        maxCommandCount,
+	        argNative,
+	        argumentBufferOffset,
+	        countNative,
 	        countBufferOffset
 	    );
 	}

@@ -1,34 +1,3 @@
-/**
- * @file test_waterfall.cpp
- * @brief The coordinator: a camera crossing a world, and the cascade that
- *        follows it.
- *
- * NO DEVICE. The VRAM tier is behind IVramPacketTier and this suite supplies a
- * mock one, which is the entire reason that interface exists -- the cascade is
- * a sequence of state transitions, and whether a transfer takes one tick or
- * three should be a property of the test rather than of whichever card the
- * runner happens to have. tests/suites/test_packet_vram.cpp covers the real
- * manager against real CUDA; this covers the logic driving it.
- *
- * ── THE HEADLINE ASSERTION ───────────────────────────────────────────────────
- *
- * A packet the camera drives past must pass through exactly:
- *
- *     Unloaded -> LoadingFromDisk -> InRam -> UploadingToVram -> InVram
- *              -> [EvictingToRam ->] InRam -> [WritingToDisk ->] Unloaded
- *
- * ...with the bracketed steps present only when there is something to move.
- * That sequence is captured through the transition observer, in order, per
- * packet -- not sampled, because a cascade that skips a tier and comes back
- * within one frame would pass every sampled assertion and would mean a payload
- * was freed under a transfer.
- *
- * The second assertion is that stats().illegalTransitions stays zero
- * throughout. It is the composed state machine checking the two tiers against
- * each other, and it is the thing that catches a tier evicting something the
- * other one is reading.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/streaming/packetIoThread.h"
@@ -47,7 +16,6 @@
 using namespace compute::streaming;
 
 namespace {
-
     std::vector<uint8_t> makePayload(uint32_t packetIndex, size_t bytes = 512) {
         std::vector<uint8_t> out(bytes);
         uint32_t state = packetIndex * 2654435761u + 99u;
@@ -58,25 +26,12 @@ namespace {
         return out;
     }
 
-    // =======================================================================
-    // THE MOCK VRAM TIER
-    //
-    // Deliberately not a stub: it models the two things about the real manager
-    // that the coordinator has to be correct against -- transfers take TIME
-    // (measured in update() calls, so a test controls it exactly) and the pool
-    // has a CEILING, so admissions can be refused and the governor has to make
-    // room. A mock that completed instantly and never filled up would let a
-    // coordinator that ignored back-pressure pass.
-    // =======================================================================
     class MockVramTier final : public IVramPacketTier {
     public:
-        /// Ticks a transfer takes before its "event" fires.
         uint32_t transferTicks = 2;
 
-        /// Packets the pool may hold. Small on purpose.
         uint32_t capacity = 64;
 
-        /// Turns every subsequent upload into a failure, for the recovery path.
         bool failUploads = false;
 
         bool isReady() const override { return true; }
@@ -198,15 +153,11 @@ namespace {
             return s;
         }
 
-        /// What the device believes it holds. For asserting that what came back
-        /// down is what went up.
         const std::vector<uint8_t>* devicePayload(uint32_t packetIndex) const {
             auto it = m_meta.find(packetIndex);
             return it == m_meta.end() ? nullptr : &it->second.payload;
         }
 
-        /// Overwrites the device copy, as an encode writing straight into the
-        /// ring would. Paired with markVramDirty() on the coordinator.
         void overwriteDeviceCopy(uint32_t packetIndex, std::vector<uint8_t> payload) {
             auto it = m_meta.find(packetIndex);
             if (it != m_meta.end()) it->second.payload = std::move(payload);
@@ -250,11 +201,7 @@ namespace {
         return out.str();
     }
 
-} // namespace
-
-// ===========================================================================
-// FIXTURE
-// ===========================================================================
+}
 
 class WaterfallTest : public ::testing::Test {
 protected:
@@ -265,14 +212,9 @@ protected:
     WaterfallStreamerSystem streamer;
     PacketSpace             space;
 
-    /// Every transition every packet made, in order.
     std::map<uint32_t, std::vector<PacketState>> paths;
 
     void SetUp() override {
-        // A compact world: 32x8x32 macro-chunks over 1024 x 256 x 1024 metres,
-        // so the packet grid is 8x2x8 and a 128 m packet is one metre per LOD0
-        // voxel in X and Z. Small enough that a whole camera sweep fits in a
-        // test and large enough that the radii genuinely exclude things.
         WorldBounds bounds{};
         bounds.min = Float3{ 0.0f, 0.0f, 0.0f };
         bounds.max = Float3{ 1024.0f, 256.0f, 1024.0f };
@@ -288,7 +230,6 @@ protected:
         pool.stop();
     }
 
-    /// Fills the mock disk with a payload for every packet in the world.
     void seedWholeWorld(size_t bytes = 512) {
         for (uint32_t i = 0; i < space.packetCount(); ++i) {
             const std::vector<uint8_t> payload = makePayload(i, bytes);
@@ -310,25 +251,6 @@ protected:
         });
     }
 
-    /**
-     * @brief Ticks the streamer at a fixed camera position until `done` holds
-     *        for three consecutive ticks, or the budget runs out.
-     *
-     * Two details, both of which were wrong the first time and both of which
-     * silently made the test pass without testing anything:
-     *
-     *   - It TICKS BEFORE CHECKING. stats() describes the last completed tick,
-     *     so checking first evaluates the condition against the PREVIOUS camera
-     *     position -- and a sweep that settles at each stop would then return
-     *     immediately at every stop after the first, never streaming at all.
-     *
-     *   - It requires a STREAK. A single satisfied check can catch a moment
-     *     between an eviction and the upload replacing it, which is not a
-     *     settled world.
-     *
-     * Bounded by ticks rather than wall clock because the mock tier's latency
-     * is counted in ticks -- but the I/O pool is real, so it yields.
-     */
     bool settle(const Float3& camera, const std::function<bool()>& done, uint32_t maxTicks = 6000) {
         uint32_t streak = 0;
         for (uint32_t i = 0; i < maxTicks; ++i) {
@@ -347,21 +269,10 @@ protected:
         }
     }
 
-    /// A camera position at the exact centre of a packet.
-    ///
-    /// The centre on ALL THREE axes, including Y, and that is not fussiness:
-    /// this world is two packet layers of 128 m, so y = 128 sits exactly on the
-    /// plane between them and is at distance zero from both. A test that
-    /// expected one packet to be the nearest would silently get two, which is
-    /// the kind of knife-edge that makes a suite flaky rather than wrong.
     Float3 atPacket(int32_t px, int32_t pz) {
         return space.packetCenterWorld(PacketCoord{ px, 0, pz });
     }
 };
-
-// ===========================================================================
-// BRING-UP AND CONFIGURATION
-// ===========================================================================
 
 TEST_F(WaterfallTest, RefusesAnInvalidWorldOrTier) {
     ASSERT_TRUE(ramCache.initialize(&pool, RamCacheConfig{}));
@@ -376,10 +287,6 @@ TEST_F(WaterfallTest, RefusesAnInvalidWorldOrTier) {
 }
 
 TEST_F(WaterfallTest, InconsistentRadiiAreClampedRatherThanObeyed) {
-    // A VRAM radius outside the RAM radius asks for packets to be uploaded that
-    // the RAM pass is simultaneously releasing. The packet would flicker
-    // between Unloaded and LoadingFromDisk and never arrive, with nothing in
-    // any log to say why.
     WaterfallConfig config;
     config.vramRadius      = 800.0f;
     config.ramRadius       = 200.0f;
@@ -395,8 +302,6 @@ TEST_F(WaterfallTest, InconsistentRadiiAreClampedRatherThanObeyed) {
 }
 
 TEST_F(WaterfallTest, WorksWithNoVramTierAtAll) {
-    // A machine with no CUDA is a supported configuration, not a degraded one:
-    // every packet simply tops out at InRam.
     seedWholeWorld();
 
     WaterfallConfig config;
@@ -412,10 +317,6 @@ TEST_F(WaterfallTest, WorksWithNoVramTierAtAll) {
     EXPECT_EQ(streamer.stats().uploadsIssued, 0u);
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
 }
-
-// ===========================================================================
-// THE CASCADE
-// ===========================================================================
 
 TEST_F(WaterfallTest, APacketTheCameraDrivesPastMakesTheWholeRoundTrip) {
     seedWholeWorld();
@@ -433,29 +334,18 @@ TEST_F(WaterfallTest, APacketTheCameraDrivesPastMakesTheWholeRoundTrip) {
 
     bringUp(config);
 
-    // seedWholeWorld() went through the store directly, so its writes are on
-    // the counter already. The claim at the end of this test is that STREAMING
-    // added none of its own.
     const uint64_t writesBeforeStreaming = store.writeCount();
 
-    // The packet under the microscope, in the middle of the world so the
-    // camera can approach it from one side and leave on the other.
     const uint32_t subject = space.packetIndex(PacketCoord{ 4, 0, 4 });
     ASSERT_NE(subject, kInvalidPacketIndex);
 
-    // 1. Far away: never heard of. (Named `distant` rather than `far` -- MSVC
-    // still defines `far` as a keyword from the segmented-memory days.)
     const Float3 distant = atPacket(0, 4);
     tick(distant, 5);
     EXPECT_EQ(streamer.stateOf(subject), PacketState::Unloaded);
 
-    // 2. Drive in. The camera walks the +X row of packets toward the subject
-    //    and out the other side; every tick is a real tick with real disk
-    //    completions landing behind it.
     for (int32_t px = 0; px <= 7; ++px) {
         const Float3 camera = atPacket(px, 4);
-        // Long enough at each stop for the tiers to settle, so the cascade is
-        // observed in full rather than sampled in flight.
+
         ASSERT_TRUE(settle(camera, [&] {
             const WaterfallStats& s = streamer.stats();
             return s.pendingIo() == 0
@@ -468,14 +358,12 @@ TEST_F(WaterfallTest, APacketTheCameraDrivesPastMakesTheWholeRoundTrip) {
                 << "the camera is standing on packet " << subject << " and it is not in VRAM";
     }
 
-    // 3. Drive out, all the way to the far corner, and let it settle.
     const Float3 gone = atPacket(0, 0);
     ASSERT_TRUE(settle(gone, [&] {
         return streamer.stateOf(subject) == PacketState::Unloaded
             && streamer.stats().pendingIo() == 0;
     }));
 
-    // 4. THE PATH. Every state, in order, exactly once each.
     const std::vector<PacketState>& path = paths[subject];
     const std::vector<PacketState> expected = {
         PacketState::Unloaded,
@@ -483,8 +371,8 @@ TEST_F(WaterfallTest, APacketTheCameraDrivesPastMakesTheWholeRoundTrip) {
         PacketState::InRam,
         PacketState::UploadingToVram,
         PacketState::InVram,
-        PacketState::InRam,        // clean demotion: the host copy was never stale
-        PacketState::Unloaded,     // clean release: nothing to write back
+        PacketState::InRam,
+        PacketState::Unloaded,
     };
     EXPECT_EQ(path, expected) << "cascade was: " << describe(path);
 
@@ -497,9 +385,6 @@ TEST_F(WaterfallTest, APacketTheCameraDrivesPastMakesTheWholeRoundTrip) {
 }
 
 TEST_F(WaterfallTest, AnEditedPacketComesBackDownThroughEveryTier) {
-    // The full waterfall, both directions, with something to carry: the packet
-    // is edited on the DEVICE while resident, so its demotion has to read back
-    // through RAM and its release has to write through to disk.
     seedWholeWorld();
 
     WaterfallConfig config;
@@ -519,12 +404,10 @@ TEST_F(WaterfallTest, AnEditedPacketComesBackDownThroughEveryTier) {
 
     ASSERT_TRUE(settle(onTop, [&] { return streamer.stateOf(subject) == PacketState::InVram; }));
 
-    // The edit: an encode writes a new bitstream straight into the ring.
     const std::vector<uint8_t> edited = makePayload(subject + 100000u, 768);
     vram.overwriteDeviceCopy(subject, edited);
     streamer.markVramDirty(subject, 7);
 
-    // Drive away and let everything drain.
     const Float3 gone = atPacket(0, 0);
     ASSERT_TRUE(settle(gone, [&] {
         return streamer.stateOf(subject) == PacketState::Unloaded
@@ -538,9 +421,9 @@ TEST_F(WaterfallTest, AnEditedPacketComesBackDownThroughEveryTier) {
         PacketState::InRam,
         PacketState::UploadingToVram,
         PacketState::InVram,
-        PacketState::EvictingToRam,   // the device copy was the only current one
+        PacketState::EvictingToRam,
         PacketState::InRam,
-        PacketState::WritingToDisk,   // ...and it is not on disk yet
+        PacketState::WritingToDisk,
         PacketState::Unloaded,
     };
     EXPECT_EQ(path, expected) << "cascade was: " << describe(path);
@@ -548,8 +431,6 @@ TEST_F(WaterfallTest, AnEditedPacketComesBackDownThroughEveryTier) {
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
     EXPECT_EQ(streamer.stats().downloadsIssued, 1u);
 
-    // THE EDIT REACHED THE DISK, BYTE FOR BYTE. This is the assertion the whole
-    // outbound path exists for; everything above it is the route.
     const std::vector<uint8_t> blob = store.snapshot(subject);
     ASSERT_FALSE(blob.empty()) << "the edited packet never reached disk";
 
@@ -563,10 +444,6 @@ TEST_F(WaterfallTest, AnEditedPacketComesBackDownThroughEveryTier) {
 }
 
 TEST_F(WaterfallTest, ALinearSweepLeavesNothingBehind) {
-    // The soak. The camera crosses the whole world in a straight line; by the
-    // time it reaches the far side, everything it passed must have been given
-    // back -- no leaked residency, no packet stuck mid-transfer, no state the
-    // machine could not reach.
     seedWholeWorld(384);
 
     WaterfallConfig config;
@@ -597,10 +474,6 @@ TEST_F(WaterfallTest, ALinearSweepLeavesNothingBehind) {
         peakTracked = std::max(peakTracked, s.packetsTracked);
         peakVram    = std::max(peakVram, s.inVram);
 
-        // THE BOUND. The tracked set is a function of the outer radius, not of
-        // how far the camera has travelled. A coordinator that forgot to erase
-        // released records would pass every other assertion here and grow
-        // without limit over a session.
         ASSERT_LE(s.packetsTracked, s.desiredRam + config.maxReleasesPerTick + 64u)
             << "tracked set is growing with distance travelled, at x=" << px;
 
@@ -611,7 +484,6 @@ TEST_F(WaterfallTest, ALinearSweepLeavesNothingBehind) {
     EXPECT_GT(peakVram, 0u);
     EXPECT_GT(peakTracked, 0u);
 
-    // Park far away from everything and let it all unwind.
     const Float3 corner{ 4000.0f, 128.0f, 4000.0f };
     ASSERT_TRUE(settle(corner, [&] {
         const WaterfallStats& s = streamer.stats();
@@ -628,20 +500,12 @@ TEST_F(WaterfallTest, ALinearSweepLeavesNothingBehind) {
     EXPECT_EQ(ramCache.stats().pinnedPackets, 0u) << "a pin taken for an upload was never released";
 }
 
-// ===========================================================================
-// HYSTERESIS AND BUDGETS
-// ===========================================================================
-
 TEST_F(WaterfallTest, ACameraOnABoundaryDoesNotThrash) {
-    // The most expensive thing a streamer can do, and the hardest to see: a
-    // packet on the promotion boundary uploading and evicting on alternate
-    // frames. It is always resident when you look, so only the traffic counters
-    // show it.
     seedWholeWorld();
 
     WaterfallConfig config;
     config.vramRadius      = 150.0f;
-    config.vramEvictMargin = 100.0f;   // generous hysteresis
+    config.vramEvictMargin = 100.0f;
     config.ramRadius       = 400.0f;
     config.ramEvictMargin  = 100.0f;
     config.maxUploadsPerTick   = 8;
@@ -650,9 +514,6 @@ TEST_F(WaterfallTest, ACameraOnABoundaryDoesNotThrash) {
 
     bringUp(config);
 
-    // Park where a packet's near face is almost exactly vramRadius away, then
-    // jitter across it. The packet grid is 128 m, so a 20 m wobble at 150 m
-    // crosses the promotion boundary and stays well inside the demotion one.
     const Float3 base = atPacket(3, 4);
     ASSERT_TRUE(settle(base, [&] { return streamer.stats().pendingIo() == 0 && streamer.stats().inVram > 0; }));
 
@@ -667,24 +528,18 @@ TEST_F(WaterfallTest, ACameraOnABoundaryDoesNotThrash) {
     const uint64_t uploads   = streamer.stats().uploadsIssued - uploadsBefore;
     const uint64_t demotions = streamer.stats().cleanDemotions - demotionsBefore;
 
-    // Some churn is legitimate -- the camera really is moving between packets.
-    // What must not happen is churn PER WOBBLE, which is what zero hysteresis
-    // produces: 40 crossings would give something like 40 of each.
     EXPECT_LT(uploads, 20u)   << "uploaded " << uploads << " packets over 40 boundary crossings";
     EXPECT_LT(demotions, 20u) << "demoted " << demotions << " packets over 40 boundary crossings";
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
 }
 
 TEST_F(WaterfallTest, ATeleportIsSpreadOverTicksRatherThanStallingOne) {
-    // A teleport puts the whole outer radius into the desired set at once. The
-    // per-tick budgets are what turn that into several frames of streaming
-    // instead of one frame that issues a thousand reads.
     seedWholeWorld();
 
     WaterfallConfig config;
     config.vramRadius            = 200.0f;
     config.ramRadius             = 600.0f;
-    config.maxRamRequestsPerTick = 4;    // deliberately tight
+    config.maxRamRequestsPerTick = 4;
     config.maxUploadsPerTick     = 2;
     vram.transferTicks = 1;
 
@@ -693,7 +548,6 @@ TEST_F(WaterfallTest, ATeleportIsSpreadOverTicksRatherThanStallingOne) {
     tick(atPacket(0, 0), 3);
     const uint64_t readsBefore = streamer.stats().diskReadsIssued;
 
-    // Teleport, and take exactly one tick.
     streamer.update(atPacket(6, 6));
 
     const uint64_t issued = streamer.stats().diskReadsIssued - readsBefore;
@@ -702,7 +556,6 @@ TEST_F(WaterfallTest, ATeleportIsSpreadOverTicksRatherThanStallingOne) {
     EXPECT_GT(streamer.stats().desiredRam, config.maxRamRequestsPerTick)
         << "the teleport did not actually create a backlog, so the budget was not tested";
 
-    // ...and the backlog does drain, given ticks.
     ASSERT_TRUE(settle(atPacket(6, 6), [&] {
         return streamer.stats().pendingIo() == 0 && streamer.stats().inVram > 0;
     }));
@@ -710,13 +563,10 @@ TEST_F(WaterfallTest, ATeleportIsSpreadOverTicksRatherThanStallingOne) {
 }
 
 TEST_F(WaterfallTest, TheGovernorMakesRoomWhenTheVramPoolIsFull) {
-    // The wedge this exists to prevent: every resident packet is inside the
-    // radius, so the radius alone frees nothing, and the nearer packets the
-    // camera actually wants can never load.
     seedWholeWorld();
 
     WaterfallConfig config;
-    config.vramRadius      = 500.0f;   // wide enough to want far more than fits
+    config.vramRadius      = 500.0f;
     config.vramEvictMargin = 100.0f;
     config.ramRadius       = 700.0f;
     config.ramEvictMargin  = 100.0f;
@@ -724,7 +574,7 @@ TEST_F(WaterfallTest, TheGovernorMakesRoomWhenTheVramPoolIsFull) {
     config.maxUploadsPerTick     = 8;
     config.maxDemotionsPerTick   = 8;
     vram.transferTicks = 1;
-    vram.capacity      = 8;            // and a tiny pool
+    vram.capacity      = 8;
 
     bringUp(config);
 
@@ -736,15 +586,10 @@ TEST_F(WaterfallTest, TheGovernorMakesRoomWhenTheVramPoolIsFull) {
     EXPECT_GT(streamer.stats().vramPressure, 0u) << "the pool never actually filled";
     EXPECT_EQ(streamer.stats().inVram, vram.capacity);
 
-    // The governor keeps working: after a hundred more ticks the ring is still
-    // full, still within its ceiling, and the machine has not broken.
     tick(camera, 100);
     EXPECT_LE(streamer.stats().inVram, vram.capacity);
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
 
-    // What is resident should be what is NEAR. The governor evicts the
-    // farthest, so the eight survivors must all be closer than the median of
-    // what was wanted -- otherwise it is evicting arbitrarily.
     const std::vector<uint32_t> resident = streamer.indicesInState(PacketState::InVram);
     ASSERT_FALSE(resident.empty());
     for (uint32_t index : resident) {
@@ -755,18 +600,9 @@ TEST_F(WaterfallTest, TheGovernorMakesRoomWhenTheVramPoolIsFull) {
     }
 }
 
-// ===========================================================================
-// FAILURE AND RECOVERY
-// ===========================================================================
-
 TEST_F(WaterfallTest, AFailedUploadReleasesItsPinAndRetries) {
     seedWholeWorld();
 
-    // A single packet is eligible for VRAM -- a one-metre radius reaches only
-    // the packet the camera is standing inside -- and one upload may start per
-    // tick. That makes the pin count exact rather than a range: at most ONE pin
-    // may exist at any moment, so a pin leaked by a failed upload shows up as
-    // two on the third retry instead of being lost in the noise.
     WaterfallConfig config;
     config.vramRadius        = 1.0f;
     config.ramRadius         = 250.0f;
@@ -781,18 +617,13 @@ TEST_F(WaterfallTest, AFailedUploadReleasesItsPinAndRetries) {
 
     ASSERT_TRUE(settle(camera, [&] { return streamer.stats().uploadsIssued >= 5; }));
 
-    // Nothing ever lands, and the host copy is untouched -- so the packet stays
-    // perfectly usable, it just never reaches VRAM.
     EXPECT_EQ(streamer.stats().inVram, 0u);
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
-    // At most one, and it belongs to the retry that is in flight right now.
-    // A leak would show two by the second failure and five by the fifth.
+
     EXPECT_LE(ramCache.stats().pinnedPackets, 1u)
         << "five failed uploads left " << ramCache.stats().pinnedPackets
         << " pins behind; a leaked pin exempts a packet from the RAM budget forever";
 
-    // Once the device recovers, the packet gets there -- and holds exactly one
-    // pin, which is the one guarding its resident device copy.
     vram.failUploads = false;
     ASSERT_TRUE(settle(camera, [&] { return streamer.stateOf(subject) == PacketState::InVram; }));
     EXPECT_EQ(ramCache.stats().pinnedPackets, 1u);
@@ -812,7 +643,6 @@ TEST_F(WaterfallTest, ADamagedPacketOnDiskDoesNotSpinTheReadQueue) {
     const Float3 camera = atPacket(4, 4);
     ASSERT_TRUE(settle(camera, [&] { return pool.stats().corruptReads > 0; }));
 
-    // Ticking for a good while must not turn a damaged file into a busy loop.
     const uint64_t readsAfterFirstFailure = store.readCount();
     tick(camera, 200);
     const uint64_t retries = store.readCount() - readsAfterFirstFailure;
@@ -821,20 +651,11 @@ TEST_F(WaterfallTest, ADamagedPacketOnDiskDoesNotSpinTheReadQueue) {
         << "the damaged packet was re-read " << retries << " times in 200 ticks";
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
 
-    // The rest of the world is unaffected -- one bad file must not stop the
-    // stream.
     EXPECT_GT(streamer.stats().inRam, 0u);
     EXPECT_GT(streamer.stats().inVram, 0u);
 }
 
-// ===========================================================================
-// SAVE AND WIPE
-// ===========================================================================
-
 TEST_F(WaterfallTest, FlushPullsTheDeviceCopyBackBeforeWritingIt) {
-    // A save that skipped the read-back would write the stale host copy over
-    // the newer device one -- the same data loss the dirty flag prevents one
-    // tier down, at the tier above.
     seedWholeWorld();
 
     WaterfallConfig config;
@@ -860,7 +681,6 @@ TEST_F(WaterfallTest, FlushPullsTheDeviceCopyBackBeforeWritingIt) {
     const std::vector<uint8_t> written(blob.begin() + static_cast<ptrdiff_t>(offset), blob.end());
     EXPECT_EQ(written, edited) << "flush() wrote the pre-edit host copy";
 
-    // A save is not an eviction: the packet is still where the camera left it.
     tick(camera, 3);
     EXPECT_NE(streamer.stateOf(subject), PacketState::Unloaded);
 }
@@ -879,48 +699,31 @@ TEST_F(WaterfallTest, ResetDropsEverythingWithoutWriting) {
     const uint64_t writesBefore = store.writeCount();
     streamer.reset();
 
-    // A wipe happens because the grid changed, so the packets describe
-    // coordinates that no longer mean anything. Persisting them would be worse
-    // than losing them.
     EXPECT_EQ(store.writeCount(), writesBefore);
     EXPECT_EQ(streamer.stats().packetsTracked, 0u);
     EXPECT_EQ(vram.stats().residentPackets, 0u);
     EXPECT_EQ(ramCache.stats().residentPackets, 0u);
 
-    // ...and it streams again afterwards.
     ASSERT_TRUE(settle(camera, [&] { return streamer.stats().inVram > 0; }));
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
 }
 
-// ===========================================================================
-// STATE COMPOSITION
-// ===========================================================================
-
 TEST(PacketStateComposition, TheHigherTierWins) {
-    // A packet in VRAM is InVram whatever the RAM tier still holds for it: the
-    // host copy is a cache of a cache, and the coordinator's decisions are
-    // about the finest tier the packet has reached.
     EXPECT_EQ(composeState(RamStage::Resident, VramStage::Resident), PacketState::InVram);
     EXPECT_EQ(composeState(RamStage::Absent,   VramStage::Resident), PacketState::InVram);
     EXPECT_EQ(composeState(RamStage::Resident, VramStage::Uploading), PacketState::UploadingToVram);
     EXPECT_EQ(composeState(RamStage::Resident, VramStage::Downloading), PacketState::EvictingToRam);
 
-    // With no device residency, the RAM tier decides.
     EXPECT_EQ(composeState(RamStage::Absent,   VramStage::Absent), PacketState::Unloaded);
     EXPECT_EQ(composeState(RamStage::Reading,  VramStage::Absent), PacketState::LoadingFromDisk);
     EXPECT_EQ(composeState(RamStage::Resident, VramStage::Absent), PacketState::InRam);
     EXPECT_EQ(composeState(RamStage::Writing,  VramStage::Absent), PacketState::WritingToDisk);
     EXPECT_EQ(composeState(RamStage::Failed,   VramStage::Absent), PacketState::Failed);
 
-    // A failure in either tier is a failure.
     EXPECT_EQ(composeState(RamStage::Resident, VramStage::Failed), PacketState::Failed);
 }
 
 TEST(PacketStateComposition, EveryCompositionIsReachableByALegalPath) {
-    // The composed machine must not be able to produce a state that the
-    // transition table cannot get to from the packet's previous one -- if it
-    // can, the coordinator's illegalTransitions counter would fire on correct
-    // behaviour and nobody would trust it.
     const RamStage rams[] = { RamStage::Absent, RamStage::Reading, RamStage::Resident,
                               RamStage::Writing, RamStage::Failed };
     const VramStage vrams[] = { VramStage::Absent, VramStage::Uploading, VramStage::Resident,

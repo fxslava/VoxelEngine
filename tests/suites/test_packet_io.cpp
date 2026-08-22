@@ -1,26 +1,3 @@
-/**
- * @file test_packet_io.cpp
- * @brief Tiers 2 and 3: the packet store, the I/O worker pool, and the RAM
- *        staging cache above them.
- *
- * NO DEVICE. Every tier below VRAM is CPU bookkeeping and real threads, so all
- * of this runs on a machine with no GPU -- which is the reason the layering
- * puts CUDA no lower than vramPacketManager.
- *
- * THE CONTRACT UNDER TEST is not "the data arrives". It is "the data arrives
- * AND the calling thread never waited for it". Those are different claims and
- * only the second one is hard, so the store carries a latency knob and the
- * assertions are written against it: with 2 ms of injected latency per
- * operation, a tick that drains a thousand reads must still return in
- * microseconds, and the proof is that reads are still outstanding when it does.
- *
- * The other half is the write-back. A dirty packet that is evicted must reach
- * the disk with its payload intact -- getting that wrong is the one bug in this
- * subsystem that destroys user data rather than costing frames, so it is
- * checked byte for byte against what the store actually received rather than
- * against a "wrote it" counter.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/streaming/packetIoThread.h"
@@ -42,9 +19,6 @@ using namespace compute::streaming;
 using Clock = std::chrono::steady_clock;
 
 namespace {
-
-    /// A payload whose bytes are a function of the packet index, so a blob that
-    /// arrives from the wrong packet is caught by content and not just by size.
     std::vector<uint8_t> makePayload(uint32_t packetIndex, size_t bytes = 256) {
         std::vector<uint8_t> out(bytes);
         uint32_t state = packetIndex * 2654435761u + 1u;
@@ -55,8 +29,6 @@ namespace {
         return out;
     }
 
-    /// Writes a packet straight into a store, bypassing the pool. For arranging
-    /// a world that already exists on disk.
     void seedStore(IPacketStore& store, uint32_t packetIndex, const PacketCoord& coord,
                    uint64_t occupancy, const std::vector<uint8_t>& payload) {
         std::vector<uint8_t> blob;
@@ -73,9 +45,6 @@ namespace {
         return space;
     }
 
-    /// A scratch directory that removes itself. FilePacketStore is the only
-    /// thing here that touches a real filesystem and it should not leave
-    /// anything behind on a runner.
     class TempDir {
     public:
         TempDir() {
@@ -94,15 +63,6 @@ namespace {
         std::filesystem::path m_path;
     };
 
-    /// Drives a pool to quiescence, giving up after a wall-clock deadline so a
-    /// hung worker fails the test instead of hanging the suite.
-    ///
-    /// The bound is TIME, not a tick count, and that distinction is not
-    /// cosmetic: the injected latencies below are real sleeps, and Windows
-    /// rounds any sleep_for up to its ~15 ms timer tick, so how many spins fit
-    /// into the work is a property of the machine rather than of the test.
-    /// Yielding rather than sleeping between ticks keeps the pump itself off
-    /// that same 15 ms quantum.
     bool pumpUntil(const std::function<bool()>& done, const std::function<void()>& tick,
                    double timeoutMs = 30000.0) {
         const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeoutMs));
@@ -114,11 +74,7 @@ namespace {
         return done();
     }
 
-} // namespace
-
-// ===========================================================================
-// THE STORES
-// ===========================================================================
+}
 
 TEST(PacketStore, MemoryStoreRoundTripsAndCounts) {
     MemoryPacketStore store;
@@ -141,8 +97,6 @@ TEST(PacketStore, MemoryStoreRoundTripsAndCounts) {
     EXPECT_EQ(store.bytesWritten(), blob.size());
     EXPECT_EQ(store.bytesRead(), blob.size());
 
-    // A miss clears the output rather than leaving the previous read in it,
-    // which is what makes "false means nothing there" safe to act on.
     EXPECT_FALSE(store.read(8, got));
     EXPECT_TRUE(got.empty());
 
@@ -163,8 +117,6 @@ TEST(PacketStore, MemoryStoreInjectsTheFaultsARealDiskHas) {
     EXPECT_FALSE(store.read(3, got));
     EXPECT_TRUE(store.read(4, got)) << "a fault on one packet must not affect another";
 
-    // A corrupt read returns bytes that LOOK fine and fail the hash. Nothing
-    // below the decoder can tell the difference, which is the point.
     store.corruptReadsFor(4);
     ASSERT_TRUE(store.read(4, got));
     PacketBlobHeader header{};
@@ -185,7 +137,7 @@ TEST(PacketStore, FileStoreRoundTripsAndOverwritesAtomically) {
     EXPECT_TRUE(store.isOpen());
 
     const std::vector<uint8_t> first  = makePayload(11, 700);
-    const std::vector<uint8_t> second = makePayload(11, 1300);   // deliberately a different size
+    const std::vector<uint8_t> second = makePayload(11, 1300);
 
     std::vector<uint8_t> blobA, blobB;
     encodePacketBlob(PacketCoord{ 4, 1, 9 }, 0x1234ull, first.data(), first.size(), blobA);
@@ -199,9 +151,6 @@ TEST(PacketStore, FileStoreRoundTripsAndOverwritesAtomically) {
     ASSERT_TRUE(store.read(11, got));
     EXPECT_EQ(got, blobA);
 
-    // Overwriting with a SHORTER-then-LONGER payload is where a naive
-    // truncate-in-place leaves a tail of the old blob behind, which decodes as
-    // a size mismatch. Rename-over cannot do that.
     ASSERT_TRUE(store.write(11, blobB.data(), blobB.size()));
     ASSERT_TRUE(store.read(11, got));
     EXPECT_EQ(got, blobB);
@@ -210,7 +159,6 @@ TEST(PacketStore, FileStoreRoundTripsAndOverwritesAtomically) {
     size_t offset = 0;
     EXPECT_EQ(decodePacketBlob(got.data(), got.size(), header, offset), BlobStatus::Ok);
 
-    // No .tmp survives a successful write.
     for (const auto& entry : std::filesystem::directory_iterator(dir.str()))
         EXPECT_NE(entry.path().extension().string(), ".tmp");
 
@@ -231,10 +179,6 @@ TEST(PacketStore, FileStoreRefusesAPathThatIsNotADirectory) {
     EXPECT_FALSE(store.open(filePath));
     EXPECT_FALSE(store.isOpen());
 }
-
-// ===========================================================================
-// THE WORKER POOL
-// ===========================================================================
 
 class PacketIoTest : public ::testing::Test {
 protected:
@@ -295,10 +239,6 @@ TEST_F(PacketIoTest, WriteBuildsTheBlobAndTheReadBackMatches) {
     EXPECT_TRUE(completions[0].ok);
     EXPECT_EQ(completions[0].bytesWritten, sizeof(PacketBlobHeader) + expected.size());
 
-    // The blob the store received is a valid container, and reading it back
-    // through the pool returns the same bytes. Checking both halves matters:
-    // a header built with the wrong payload length would still round-trip
-    // through this pool's own reader if the reader trusted it.
     completions.clear();
     ASSERT_NE(pool.submitRead(5, 0), kNoTicket);
     pool.waitIdle();
@@ -347,20 +287,17 @@ TEST_F(PacketIoTest, ADamagedBlobIsReportedAsDamagedAndNotAsAMiss) {
 }
 
 TEST_F(PacketIoTest, OnlyOneRequestPerPacketMayBeInFlight) {
-    store.setLatencyMicros(20000);   // 20 ms: long enough that the second submit races the first
+    store.setLatencyMicros(20000);
     seedStore(store, 1, PacketCoord{ 0, 0, 0 }, 1, makePayload(1));
     ASSERT_TRUE(pool.start(&store, 4));
 
     const uint64_t first = pool.submitRead(1, 0);
     ASSERT_NE(first, kNoTicket);
 
-    // The rule the IPacketStore contract depends on: implementations only have
-    // to be thread-safe across DIFFERENT indices.
     EXPECT_EQ(pool.submitRead(1, 0), kNoTicket);
     EXPECT_EQ(pool.submitWrite(1, 0, PacketCoord{}, 0, makePayload(1)), kNoTicket);
     EXPECT_TRUE(pool.isInFlight(1));
 
-    // A different packet is unaffected.
     EXPECT_NE(pool.submitRead(2, 0), kNoTicket);
 
     pool.waitIdle();
@@ -369,7 +306,6 @@ TEST_F(PacketIoTest, OnlyOneRequestPerPacketMayBeInFlight) {
     EXPECT_EQ(completions.size(), 2u);
     EXPECT_FALSE(pool.isInFlight(1)) << "the slot must be released when the request completes";
 
-    // ...and now a second request is accepted.
     EXPECT_NE(pool.submitRead(1, 0), kNoTicket);
     pool.waitIdle();
 }
@@ -378,11 +314,11 @@ TEST_F(PacketIoTest, CancellingAQueuedRequestRemovesItOutright) {
     for (uint32_t i = 0; i < 6; ++i)
         seedStore(store, i, PacketCoord{ static_cast<int32_t>(i), 0, 0 }, 1, makePayload(i));
 
-    store.setLatencyMicros(30000);   // hold the single worker on the first request
+    store.setLatencyMicros(30000);
     ASSERT_TRUE(pool.start(&store, 1));
 
-    ASSERT_NE(pool.submitRead(0, 0), kNoTicket);       // this one occupies the worker
-    const uint64_t queued = pool.submitRead(1, 0);     // these sit in the queue
+    ASSERT_NE(pool.submitRead(0, 0), kNoTicket);
+    const uint64_t queued = pool.submitRead(1, 0);
     ASSERT_NE(queued, kNoTicket);
     ASSERT_NE(pool.submitRead(2, 0), kNoTicket);
 
@@ -402,17 +338,10 @@ TEST_F(PacketIoTest, CancellingAQueuedRequestRemovesItOutright) {
 }
 
 TEST_F(PacketIoTest, SubmissionAndDrainDoNotBlockOnTheStore) {
-    // 2 ms per operation over 200 reads on 4 threads is at least 100 ms of
-    // I/O, and rather more once Windows rounds the sleep to its timer tick. If
-    // any of it happened on this thread the timings below would be impossible.
     constexpr uint32_t kPackets = 200;
     for (uint32_t i = 0; i < kPackets; ++i)
         seedStore(store, i, PacketCoord{ static_cast<int32_t>(i), 0, 0 }, 1, makePayload(i, 128));
 
-    // Latency is injected AFTER the world is seeded. Arranging a test's
-    // fixture through the store is not part of what is being measured, and
-    // paying 2 ms of Windows timer quantum per seed write turned a
-    // one-second test into a fifteen-second one.
     store.setLatencyMicros(2000);
     ASSERT_TRUE(pool.start(&store, 4));
 
@@ -421,9 +350,6 @@ TEST_F(PacketIoTest, SubmissionAndDrainDoNotBlockOnTheStore) {
         ASSERT_NE(pool.submitRead(i, i), kNoTicket);
     const auto submitMs = std::chrono::duration<double, std::milli>(Clock::now() - submitStart).count();
 
-    // The first drain has to return immediately even though almost nothing has
-    // finished -- and the fact that work is still outstanding is the direct
-    // evidence that it did not wait.
     std::vector<IoCompletion> completions;
     const auto drainStart = Clock::now();
     pool.drainCompletions(completions);
@@ -435,7 +361,6 @@ TEST_F(PacketIoTest, SubmissionAndDrainDoNotBlockOnTheStore) {
     EXPECT_LT(submitMs, 100.0) << "submitting " << kPackets << " reads took " << submitMs << " ms";
     EXPECT_LT(drainMs, 50.0)   << "draining took " << drainMs << " ms";
 
-    // ...and everything does eventually arrive.
     ASSERT_TRUE(pumpUntil([&] { return completions.size() >= kPackets; },
                           [&] { pool.drainCompletions(completions); }));
     ASSERT_EQ(completions.size(), kPackets);
@@ -459,23 +384,13 @@ TEST_F(PacketIoTest, StopFinishesInFlightWorkAndDropsTheQueue) {
     ASSERT_TRUE(pool.start(&store, 1));
     for (uint32_t i = 0; i < 20; ++i) pool.submitRead(i, 0);
 
-    // Wait until the single worker has actually picked something up. Without
-    // this the test races the thread's first schedule and would sometimes stop
-    // a pool that had not started any work, which proves nothing either way.
     ASSERT_TRUE(pumpUntil([&] { return pool.stats().activeRequests > 0; }, [] {}));
 
-    // stop() joins, so by the time it returns nothing is running. The queued
-    // requests are gone; the one the worker held is not, or it could have been
-    // a half-completed write.
     pool.stop();
     EXPECT_FALSE(pool.isRunning());
     EXPECT_LT(store.readCount(), 20u) << "stop() waited for the whole queue instead of dropping it";
     EXPECT_GE(store.readCount(), 1u)  << "the in-flight request was abandoned mid-operation";
 }
-
-// ===========================================================================
-// THE RAM STAGING CACHE
-// ===========================================================================
 
 class RamCacheTest : public ::testing::Test {
 protected:
@@ -487,10 +402,6 @@ protected:
     uint64_t tick = 0;
 
     void SetUp() override {
-        // Eight workers, because the injected latency below is a real sleep and
-        // Windows rounds it to the ~15 ms timer tick. Fewer threads would make
-        // the thousand-packet case a wall-clock problem rather than a
-        // concurrency one.
         ASSERT_TRUE(pool.start(&store, 8));
     }
 
@@ -499,7 +410,6 @@ protected:
         pool.stop();
     }
 
-    /// One frame: ask for everything in `wanted`, then let the cache breathe.
     void runTick(const std::vector<uint32_t>& wanted, float distance = 0.0f) {
         ++tick;
         for (uint32_t index : wanted)
@@ -521,9 +431,6 @@ TEST_F(RamCacheTest, RefusesToInitialiseWithoutARunningPool) {
 }
 
 TEST_F(RamCacheTest, LoadsAThousandPacketsAsynchronously) {
-    // THE HEADLINE CASE. A thousand packets, 2 ms of injected latency each --
-    // 2 seconds of serial I/O, spread over four workers. Every tick below must
-    // return in microseconds, and the world must still arrive.
     constexpr uint32_t kPackets = 1000;
 
     std::vector<uint32_t> wanted;
@@ -533,20 +440,15 @@ TEST_F(RamCacheTest, LoadsAThousandPacketsAsynchronously) {
         wanted.push_back(i);
     }
 
-    // Latency is injected AFTER the world is seeded. Arranging a test's
-    // fixture through the store is not part of what is being measured, and
-    // paying 2 ms of Windows timer quantum per seed write turned a
-    // one-second test into a fifteen-second one.
     store.setLatencyMicros(2000);
 
     RamCacheConfig config;
-    config.budgetBytes      = 64ull * 1024 * 1024;   // ample: nothing should evict
+    config.budgetBytes      = 64ull * 1024 * 1024;
     config.maxPackets       = 4096;
     config.maxReadsInFlight = 64;
     config.policy           = EvictionPolicy::LeastRecentlyUsed;
     ASSERT_TRUE(cache.initialize(&pool, config));
 
-    // The first tick must not wait for anything it queued.
     ++tick;
     for (uint32_t i : wanted) cache.request(i, space.packetFromIndex(i), tick, 0.0f);
     const auto firstUpdateStart = Clock::now();
@@ -559,16 +461,8 @@ TEST_F(RamCacheTest, LoadsAThousandPacketsAsynchronously) {
     EXPECT_LE(cache.stats().readsInFlight, config.maxReadsInFlight)
         << "the in-flight cap is what turns a teleport into several ticks instead of one stall";
 
-    // THE NON-BLOCKING CLAIM IS MADE AND CHECKED ABOVE, against a store that
-    // really does take 2 ms per read. The drain below is a different claim --
-    // that the tick loop itself stays cheap over a thousand tracked packets --
-    // and it does not need the latency. Dropping it here cuts twenty seconds of
-    // Windows timer quantum out of the suite without weakening anything: a tick
-    // that did I/O inline would still have been caught by the assertions above.
     store.setLatencyMicros(0);
 
-    // Now pump. Every tick is measured; the worst one is what a frame would
-    // have felt.
     double worstTickMs = firstUpdateMs;
     uint32_t ticksTaken = 0;
     const bool finished = pumpUntil(
@@ -596,15 +490,12 @@ TEST_F(RamCacheTest, LoadsAThousandPacketsAsynchronously) {
     EXPECT_EQ(s.bytesResident, static_cast<size_t>(kPackets) * 256);
     EXPECT_EQ(s.misses, kPackets) << "each packet should have been fetched exactly once";
 
-    // Every payload is the right one. Content, not counts -- a cache that
-    // mixed up two indices passes every counter assertion above.
     for (uint32_t i = 0; i < kPackets; ++i) {
         const std::vector<uint8_t>* payload = cache.peek(i);
         ASSERT_NE(payload, nullptr) << "packet " << i;
         ASSERT_EQ(*payload, makePayload(i, 256)) << "packet " << i << " holds another packet's bytes";
     }
 
-    // A second pass over a warm cache is all hits and queues nothing.
     const uint64_t missesBefore = s.misses;
     runTick(wanted);
     EXPECT_EQ(cache.stats().misses, missesBefore);
@@ -612,8 +503,6 @@ TEST_F(RamCacheTest, LoadsAThousandPacketsAsynchronously) {
 }
 
 TEST_F(RamCacheTest, AMissingPacketBecomesResidentAndEmpty) {
-    // A fresh world has nothing on disk. If a miss left the packet Absent, the
-    // coordinator would re-read empty sky on every tick forever.
     RamCacheConfig config;
     config.policy = EvictionPolicy::LeastRecentlyUsed;
     ASSERT_TRUE(cache.initialize(&pool, config));
@@ -632,10 +521,7 @@ TEST_F(RamCacheTest, AMissingPacketBecomesResidentAndEmpty) {
 TEST_F(RamCacheTest, AReadFailureIsStickyUntilTheCoordinatorResetsIt) {
     seed(3);
     store.failReadsFor(3);
-    // The store reports a hard failure as a miss only when there is nothing
-    // there; here the blob exists and the read is refused, which is the case
-    // the store cannot distinguish -- so it comes back as missing and the
-    // packet is treated as empty. The sticky path is the CORRUPT one.
+
     store.clearFaults();
     store.corruptReadsFor(3);
 
@@ -647,14 +533,11 @@ TEST_F(RamCacheTest, AReadFailureIsStickyUntilTheCoordinatorResetsIt) {
 
     EXPECT_EQ(cache.stats().readFailures, 1u);
 
-    // Asking again does NOT retry -- a spin on a damaged file every frame is
-    // worse than the damage.
     const uint64_t reads = store.readCount();
     for (int i = 0; i < 5; ++i) runTick({ 3 });
     EXPECT_EQ(store.readCount(), reads);
     EXPECT_EQ(cache.stageOf(3), RamStage::Failed);
 
-    // Releasing clears it, and then the retry happens. Repair the file first.
     store.clearFaults();
     EXPECT_TRUE(cache.release(3));
     EXPECT_EQ(cache.stageOf(3), RamStage::Absent);
@@ -664,35 +547,24 @@ TEST_F(RamCacheTest, AReadFailureIsStickyUntilTheCoordinatorResetsIt) {
     EXPECT_EQ(*cache.peek(3), makePayload(3, 256));
 }
 
-// ---------------------------------------------------------------------------
-// EVICTION
-// ---------------------------------------------------------------------------
-
 TEST_F(RamCacheTest, LruEvictionFlushesDirtyPacketsToDisk) {
-    // The data-loss case. Ten dirty packets, a budget that holds four. The six
-    // that leave must arrive on disk with their exact payloads -- checked
-    // against what the store received, not against a counter.
     constexpr uint32_t kPackets = 10;
     constexpr size_t   kBytes   = 1000;
 
     RamCacheConfig config;
     config.budgetBytes       = 4 * kBytes;
     config.maxPackets        = 64;
-    config.maxWritesInFlight = 16;      // let all six go at once
+    config.maxWritesInFlight = 16;
     config.policy            = EvictionPolicy::LeastRecentlyUsed;
     ASSERT_TRUE(cache.initialize(&pool, config));
 
-    // Insert directly, dirty, one per tick so the LRU order is unambiguous:
-    // packet 0 is the oldest.
     for (uint32_t i = 0; i < kPackets; ++i) {
         ++tick;
         ASSERT_TRUE(cache.insert(i, space.packetFromIndex(i), 0xABCDull,
-                                 makePayload(i, kBytes), /*generation*/ 1, tick, 0.0f, /*dirty*/ true));
+                                 makePayload(i, kBytes),  1, tick, 0.0f,  true));
     }
     EXPECT_EQ(cache.stats().dirtyPackets, kPackets);
 
-    // One update is enough to schedule every eviction; the writes then land
-    // over the following ticks.
     ++tick;
     cache.update(tick);
 
@@ -707,11 +579,9 @@ TEST_F(RamCacheTest, LruEvictionFlushesDirtyPacketsToDisk) {
     EXPECT_EQ(s.writebacks, kPackets - 4);
     EXPECT_EQ(s.writeFailures, 0u);
 
-    // THE SURVIVORS ARE THE MOST RECENTLY USED. Packets 6..9 stayed.
     const std::vector<uint32_t> resident = cache.residentIndices();
     EXPECT_EQ(resident, (std::vector<uint32_t>{ 6, 7, 8, 9 }));
 
-    // THE EVICTED ONES REACHED THE DISK, INTACT.
     EXPECT_EQ(store.storedIndices(), (std::vector<uint32_t>{ 0, 1, 2, 3, 4, 5 }));
     for (uint32_t i = 0; i < 6; ++i) {
         const std::vector<uint8_t> blob = store.snapshot(i);
@@ -727,7 +597,6 @@ TEST_F(RamCacheTest, LruEvictionFlushesDirtyPacketsToDisk) {
         EXPECT_EQ(written, makePayload(i, kBytes)) << "packet " << i << " reached disk with the wrong bytes";
     }
 
-    // ...and the survivors did NOT, because nothing asked them to leave.
     for (uint32_t i = 6; i < kPackets; ++i)
         EXPECT_TRUE(store.snapshot(i).empty()) << "packet " << i << " was written without being evicted";
 }
@@ -744,7 +613,7 @@ TEST_F(RamCacheTest, CleanEvictionCostsNoDiskTraffic) {
     for (uint32_t i = 0; i < kPackets; ++i) {
         ++tick;
         ASSERT_TRUE(cache.insert(i, space.packetFromIndex(i), 1,
-                                 makePayload(i, kBytes), 1, tick, 0.0f, /*dirty*/ false));
+                                 makePayload(i, kBytes), 1, tick, 0.0f,  false));
     }
 
     ++tick;
@@ -759,8 +628,6 @@ TEST_F(RamCacheTest, CleanEvictionCostsNoDiskTraffic) {
 }
 
 TEST_F(RamCacheTest, FarthestFirstEvictsByDistanceRatherThanAge) {
-    // Same ten packets, same budget -- but now the OLDEST four are the closest,
-    // so a pure LRU would evict exactly the ones the camera is standing on.
     constexpr uint32_t kPackets = 10;
     constexpr size_t   kBytes   = 1000;
 
@@ -771,10 +638,10 @@ TEST_F(RamCacheTest, FarthestFirstEvictsByDistanceRatherThanAge) {
 
     for (uint32_t i = 0; i < kPackets; ++i) {
         ++tick;
-        // Packet 0 is nearest and oldest; packet 9 is farthest and newest.
+
         ASSERT_TRUE(cache.insert(i, space.packetFromIndex(i), 1,
                                  makePayload(i, kBytes), 1, tick,
-                                 /*distance*/ static_cast<float>(i) * 10.0f, /*dirty*/ false));
+                                  static_cast<float>(i) * 10.0f,  false));
     }
 
     ++tick;
@@ -787,9 +654,6 @@ TEST_F(RamCacheTest, FarthestFirstEvictsByDistanceRatherThanAge) {
 TEST_F(RamCacheTest, PinnedPacketsAreNeverEvicted) {
     constexpr size_t kBytes = 1000;
 
-    // Room for ONE packet, so the two pins below cannot be satisfied even
-    // after everything else has gone. A budget of two would be met exactly and
-    // the refusal path -- which is the one under test -- would never run.
     RamCacheConfig config;
     config.budgetBytes = kBytes;
     config.policy      = EvictionPolicy::LeastRecentlyUsed;
@@ -800,7 +664,6 @@ TEST_F(RamCacheTest, PinnedPacketsAreNeverEvicted) {
         ASSERT_TRUE(cache.insert(i, space.packetFromIndex(i), 1, makePayload(i, kBytes), 1, tick, 0.0f, false));
     }
 
-    // Pin the two oldest -- exactly the ones the policy wants to drop first.
     cache.pin(0);
     cache.pin(1);
     EXPECT_TRUE(cache.isPinned(0));
@@ -813,17 +676,13 @@ TEST_F(RamCacheTest, PinnedPacketsAreNeverEvicted) {
         << "a pinned packet was evicted; something holds a live pointer into its payload";
     EXPECT_NE(std::find(resident.begin(), resident.end(), 1u), resident.end());
 
-    // The budget cannot be met while they are pinned, and that is reported
-    // rather than forced.
     EXPECT_GT(cache.stats().bytesResident, config.budgetBytes);
     EXPECT_GT(cache.stats().admissionsRefused, 0u);
     EXPECT_EQ(cache.stats().pinnedPackets, 2u);
 
-    // release() is a request, not a command.
     EXPECT_FALSE(cache.release(0));
     EXPECT_EQ(cache.stageOf(0), RamStage::Resident);
 
-    // Unpinning lets the next tick collect them.
     cache.unpin(0);
     cache.unpin(1);
     ++tick;
@@ -832,15 +691,11 @@ TEST_F(RamCacheTest, PinnedPacketsAreNeverEvicted) {
 }
 
 TEST_F(RamCacheTest, ADirtyPacketKeepsItsBytesUntilTheWriteLands) {
-    // The subtle half of asynchronous eviction: the payload is the write's
-    // source, so it cannot be freed when the eviction is DECIDED, only when it
-    // COMPLETES. A budget pass that assumed otherwise would free a buffer a
-    // worker thread is reading.
     constexpr size_t kBytes = 4096;
     store.setLatencyMicros(20000);
 
     RamCacheConfig config;
-    config.budgetBytes       = kBytes;      // room for exactly one
+    config.budgetBytes       = kBytes;
     config.maxWritesInFlight = 4;
     config.policy            = EvictionPolicy::LeastRecentlyUsed;
     ASSERT_TRUE(cache.initialize(&pool, config));
@@ -853,9 +708,6 @@ TEST_F(RamCacheTest, ADirtyPacketKeepsItsBytesUntilTheWriteLands) {
     ++tick;
     cache.update(tick);
 
-    // The writes are in flight; the bytes are still counted, and the packets
-    // are still READABLE -- a write-back must not make a packet disappear from
-    // under a consumer that is mid-frame.
     const RamCacheStats mid = cache.stats();
     EXPECT_GT(mid.writesInFlight, 0u);
     EXPECT_GT(mid.bytesPendingWriteback, 0u);
@@ -872,12 +724,6 @@ TEST_F(RamCacheTest, ADirtyPacketKeepsItsBytesUntilTheWriteLands) {
 }
 
 TEST_F(RamCacheTest, AFailedWriteKeepsThePacketResidentAndDirty) {
-    // A full disk must not silently eat an edit.
-    //
-    // The write is triggered by release() rather than by a budget squeeze, so
-    // exactly ONE write-back is attempted and the state afterwards is
-    // unambiguous. Under a squeeze the budget pass would keep asking, which is
-    // correct behaviour and useless as an assertion.
     constexpr size_t kBytes = 2048;
     store.failWritesFor(0);
 
@@ -900,9 +746,6 @@ TEST_F(RamCacheTest, AFailedWriteKeepsThePacketResidentAndDirty) {
 }
 
 TEST_F(RamCacheTest, AFailedWriteBacksOffRatherThanRetryingEveryTick) {
-    // The failure must not cost more than the condition causing it. A full disk
-    // with a hundred dirty packets would otherwise queue a hundred doomed
-    // writes per frame, forever.
     store.failWritesFor(0);
 
     RamCacheConfig config;
@@ -918,7 +761,6 @@ TEST_F(RamCacheTest, AFailedWriteBacksOffRatherThanRetryingEveryTick) {
 
     const uint64_t writesAfterFirstFailure = store.writeCount();
 
-    // Asking again, immediately and repeatedly, must not reach the store.
     for (int i = 0; i < 20; ++i) {
         ++tick;
         cache.release(0);
@@ -926,8 +768,6 @@ TEST_F(RamCacheTest, AFailedWriteBacksOffRatherThanRetryingEveryTick) {
     }
     EXPECT_EQ(store.writeCount(), writesAfterFirstFailure) << "the backoff is not holding";
 
-    // ...and once the backoff expires it does try again, and succeeds now that
-    // the fault is cleared.
     store.clearFaults();
     tick += RamStagingCache::kWriteRetryTicks;
     ASSERT_TRUE(pumpUntil([&] { return cache.stageOf(0) == RamStage::Absent; },
@@ -937,10 +777,6 @@ TEST_F(RamCacheTest, AFailedWriteBacksOffRatherThanRetryingEveryTick) {
 }
 
 TEST_F(RamCacheTest, AnEditDuringAWriteBackLeavesThePacketDirty) {
-    // The generation comparison earning its keep: the write carried generation
-    // 1, an edit bumped the entry to 2 while it was in flight, so the packet is
-    // legitimately dirty again when the completion lands. A boolean flag
-    // cleared on completion would call it clean and lose the edit.
     constexpr size_t kBytes = 2048;
     store.setLatencyMicros(15000);
 
@@ -954,7 +790,7 @@ TEST_F(RamCacheTest, AnEditDuringAWriteBackLeavesThePacketDirty) {
     cache.release(0);
     ASSERT_EQ(cache.stageOf(0), RamStage::Writing);
 
-    cache.markDirty(0, 2);   // the edit, mid-write
+    cache.markDirty(0, 2);
 
     ASSERT_TRUE(pumpUntil([&] { return cache.stats().writebacks > 0; },
                           [&] { ++tick; cache.update(tick); }));
@@ -978,7 +814,7 @@ TEST_F(RamCacheTest, InsertRefusesAPayloadLargerThanTheWholeBudget) {
 TEST_F(RamCacheTest, FlushAllDirtyWritesEverythingAndClearsTheDirtySet) {
     RamCacheConfig config;
     config.budgetBytes       = 64ull * 1024 * 1024;
-    config.maxWritesInFlight = 2;     // deliberately small: flushAllDirty ignores it
+    config.maxWritesInFlight = 2;
     ASSERT_TRUE(cache.initialize(&pool, config));
 
     constexpr uint32_t kPackets = 25;
@@ -986,7 +822,7 @@ TEST_F(RamCacheTest, FlushAllDirtyWritesEverythingAndClearsTheDirtySet) {
         ++tick;
         ASSERT_TRUE(cache.insert(i, space.packetFromIndex(i), 7, makePayload(i, 300), 1, tick, 0.0f, true));
     }
-    // ...plus some clean ones that must NOT be written.
+
     for (uint32_t i = kPackets; i < kPackets + 5; ++i) {
         ++tick;
         ASSERT_TRUE(cache.insert(i, space.packetFromIndex(i), 7, makePayload(i, 300), 1, tick, 0.0f, false));
@@ -1009,7 +845,6 @@ TEST_F(RamCacheTest, FlushAllDirtyWritesEverythingAndClearsTheDirtySet) {
         EXPECT_EQ(written, makePayload(i, 300)) << "packet " << i;
     }
 
-    // Everything is still resident -- a save is not an eviction.
     EXPECT_EQ(cache.stats().residentPackets, kPackets + 5);
 }
 
@@ -1023,8 +858,6 @@ TEST_F(RamCacheTest, ClearDropsEverythingWithoutWriting) {
         ASSERT_TRUE(cache.insert(i, space.packetFromIndex(i), 1, makePayload(i, 500), 1, tick, 0.0f, true));
     }
 
-    // A world wipe: the packets describe a grid that no longer exists, so
-    // writing them back would persist coordinates into a world that has none.
     cache.clear();
 
     EXPECT_EQ(cache.stats().residentPackets, 0u);
@@ -1034,12 +867,6 @@ TEST_F(RamCacheTest, ClearDropsEverythingWithoutWriting) {
 }
 
 TEST_F(RamCacheTest, ReleasingAQueuedReadCancelsItRatherThanWaiting) {
-    // FOUR TIMES AS MANY PACKETS AS WORKERS, deliberately. With one request per
-    // worker the pool has an empty queue the instant it is handed anything, so
-    // there is nothing queued to cancel and the test would be asserting on a
-    // race -- which is exactly how it behaved before: passing alone, failing in
-    // a full run. At 32 requests against 8 workers, at least 24 are provably
-    // still in the queue when release() arrives.
     constexpr uint32_t kPackets = 32;
 
     std::vector<uint32_t> wanted;
@@ -1055,9 +882,6 @@ TEST_F(RamCacheTest, ReleasingAQueuedReadCancelsItRatherThanWaiting) {
     ASSERT_GT(cache.stats().readsInFlight, pool.threadCount())
         << "fewer reads are outstanding than there are workers; nothing is queued";
 
-    // Whatever is still queued is dropped outright; whatever a worker already
-    // holds finishes and is discarded on arrival. Either way the packet is
-    // gone from the cache and the read slot comes back.
     for (uint32_t i = 0; i < kPackets; ++i) cache.release(i);
 
     ASSERT_TRUE(pumpUntil([&] { return cache.stats().readsInFlight == 0; },
@@ -1066,9 +890,6 @@ TEST_F(RamCacheTest, ReleasingAQueuedReadCancelsItRatherThanWaiting) {
     for (uint32_t i = 0; i < kPackets; ++i)
         EXPECT_NE(cache.stageOf(i), RamStage::Reading) << "packet " << i << " is still marked as reading";
 
-    // Only requests a worker had already picked up may have reached the store.
-    // Doubling the worker count is the margin for ones that started between the
-    // check above and the cancels.
     EXPECT_LE(store.readCount(), pool.threadCount() * 2)
         << store.readCount() << " of " << kPackets
         << " queued reads ran; cancellation did nothing";

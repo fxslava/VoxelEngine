@@ -6,7 +6,6 @@
 #include <algorithm>
 
 namespace compute::streaming {
-
     bool WaterfallBitstreamStore::initialize(RamStagingCache* ram, const PacketSpace& space) {
         shutdown();
 
@@ -40,12 +39,6 @@ namespace compute::streaming {
                                          PacketCoord& outCoord, uint32_t& outSlot) const {
         if (!isReady()) return false;
 
-        // The RANGE CHECK COMES FIRST, and it is not redundant with
-        // containsChunk() below. chunkFromMacroIndex() is documented as
-        // undefined for an out-of-range index and in practice it wraps -- so an
-        // index past the end of the world decomposes into a perfectly valid
-        // chunk somewhere else, and the store would file a chunk it does not own
-        // over one it does.
         if (macroIdx >= m_space.chunkCount()) return false;
 
         const Int3 chunk = m_space.chunkFromMacroIndex(macroIdx);
@@ -59,14 +52,6 @@ namespace compute::streaming {
         return outSlot < kChunksPerPacket;
     }
 
-    // =======================================================================
-    // THE SPLICE
-    //
-    // Four steps and none of them decodes. The one that is easy to leave out is
-    // the retag: the encoder was handed one chunk and an occupancy of zero,
-    // which means "dense", so the container it produced says slot 0 whatever
-    // cell of the world the chunk came from. See retagSingleChunk().
-    // =======================================================================
     void WaterfallBitstreamStore::put(uint32_t macroIdx, const uint8_t* data, size_t bytes) {
         uint32_t packetIndex = kInvalidPacketIndex;
         uint32_t slot = 0;
@@ -79,14 +64,10 @@ namespace compute::streaming {
             return;
         }
         if (!data || bytes == 0) {
-            // An empty encode is not a chunk of air -- an all-air chunk still
-            // produces a container with a zero-length block. Nothing to splice
-            // and nothing that could be meant by it.
             ++m_counters.spliceFailures;
             return;
         }
 
-        // --- 1. this chunk's container, wearing its real slot ----------------
         ContainerStatus st = retagSingleChunk(data, bytes, slot, m_retagged);
         if (st != ContainerStatus::Ok) {
             LOG_ERROR("[WaterfallStore] chunk {} could not be retagged to slot {}: {}",
@@ -95,14 +76,6 @@ namespace compute::streaming {
             return;
         }
 
-        // --- 2. the packet as it stands --------------------------------------
-        //
-        // Read under no lock and consumed immediately: the merge below copies
-        // every byte out of it before returning, and the store's own pin is
-        // what stops an update() on another thread from freeing it underneath.
-        // A packet this store has never written to has no pin yet -- and also
-        // no bytes of ours in it, so peek() returning null is the ordinary
-        // first-edit-in-a-region path rather than a loss.
         const std::vector<uint8_t>* base = m_ram->peek(packetIndex);
 
         st = mergeContainers(base ? base->data() : nullptr,
@@ -116,13 +89,6 @@ namespace compute::streaming {
             return;
         }
 
-        // --- 3. back into the tier -------------------------------------------
-        //
-        // The occupancy handed over is the MERGED container's, not the store's
-        // own slot set: a packet read off disk may carry chunks somebody else
-        // produced, and the cache's occupancy has to describe the payload it is
-        // holding rather than the subset this store is responsible for. `slots`
-        // below is the other question -- which of them are ours to release.
         const uint64_t occupancy = containerOccupancy(m_merged.data(), m_merged.size());
 
         Held& held = m_held[packetIndex];
@@ -130,12 +96,7 @@ namespace compute::streaming {
         const uint64_t generation = held.generation + 1;
 
         if (!m_ram->insert(packetIndex, coord, occupancy, std::move(m_merged),
-                           generation, m_tick, /*distance*/ 0.0f, /*dirty*/ true)) {
-            // The only refusal insert() has is a payload larger than the whole
-            // budget, which for a 64-chunk container means the budget is
-            // misconfigured rather than that this chunk is unusual. The index is
-            // left describing what the tier actually holds -- so a packet whose
-            // first chunk was refused is not left claimed with nothing in it.
+                           generation, m_tick,  0.0f,  true)) {
             LOG_ERROR("[WaterfallStore] packet {} was refused by the RAM tier; chunk {}'s density "
                       "is not stored.", packetIndex, macroIdx);
             if (firstChunkHere) m_held.erase(packetIndex);
@@ -143,18 +104,6 @@ namespace compute::streaming {
             return;
         }
 
-        // --- 4. the pin, AFTER the insert ------------------------------------
-        //
-        // ⚠️ ORDER, AND IT IS NOT THE INTUITIVE ONE. RamStagingCache::pin() is a
-        // no-op on a packet it has no entry for, so pinning ahead of the first
-        // insert pins nothing at all -- and the store then believes it is
-        // protected while the budget pass is free to take the packet. The pin
-        // has to follow the call that creates the entry.
-        //
-        // Taken once, on the first chunk this store puts into the packet, and
-        // held until clear(). See the header: get() has no way to say "on disk,
-        // ask again", so an evictable packet makes a sculpted chunk read back as
-        // never authored.
         if (firstChunkHere) {
             held.coord = coord;
             m_ram->pin(packetIndex);
@@ -162,8 +111,6 @@ namespace compute::streaming {
         held.slots |= (1ull << slot);
         held.generation = generation;
 
-        // insert() moved from it; a moved-from vector is valid but unspecified,
-        // and this one is reused on the next splice.
         m_merged.clear();
         ++m_counters.splices;
     }
@@ -177,18 +124,11 @@ namespace compute::streaming {
 
         const auto it = m_held.find(packetIndex);
         if (it == m_held.end() || (it->second.slots & (1ull << slot)) == 0) {
-            // Never encoded. The ordinary answer for the overwhelming majority
-            // of the world, which is procedural and is rebuilt rather than
-            // stored.
             return nullptr;
         }
 
         const std::vector<uint8_t>* payload = m_ram->peek(packetIndex);
         if (!payload) {
-            // The store believes it owns a chunk in a packet that is not there.
-            // With the pin discipline this cannot happen; it is counted rather
-            // than asserted so a shipping build degrades, and it is loud because
-            // the degradation is a user's sculpt turning back into terrain.
             LOG_ERROR("[WaterfallStore] packet {} holds chunk {} but is not resident -- the chunk "
                       "will be reported as never authored.", packetIndex, macroIdx);
             ++m_counters.lostPackets;
@@ -225,20 +165,6 @@ namespace compute::streaming {
         return total;
     }
 
-    // =======================================================================
-    // GIVING THE PACKETS BACK
-    //
-    // The pin goes first, then the release, and the release is a REQUEST: a
-    // dirty packet does not vanish, it moves to Writing and its bytes stay
-    // counted until the write-back lands. That is the tier's contract and it is
-    // the right one here -- these payloads are the save format, and dropping
-    // them because the store was torn down would lose whatever the user had
-    // sculpted since the last flush.
-    //
-    // So this is "stop holding", not "throw away". A caller that genuinely
-    // means throw away -- a world wipe, where the packets describe a grid that
-    // no longer exists -- follows it with RamStagingCache::clear().
-    // =======================================================================
     void WaterfallBitstreamStore::clear() {
         if (m_ram) {
             for (const auto& [packetIndex, held] : m_held) {
@@ -262,8 +188,6 @@ namespace compute::streaming {
         out.bytes       = 0;
 
         for (const auto& [packetIndex, held] : m_held) {
-            // popcount without an intrinsic host and device spell differently,
-            // matching voxelOccupancyCount(). Runs per packet, never per voxel.
             uint64_t slots = held.slots;
             while (slots) {
                 slots &= slots - 1;
@@ -285,4 +209,4 @@ namespace compute::streaming {
         return out;
     }
 
-} // namespace compute::streaming
+}

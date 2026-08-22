@@ -9,22 +9,8 @@
 #include <filesystem>
 
 namespace compute::svo {
-
     namespace {
-
-        // ====================================================================
-        // THE ON-DISK RECORDS
-        //
-        // Written and read field by field through the helpers below rather than
-        // by fwrite'ing a struct. A packed struct would be one line and would
-        // make the format a property of the COMPILER'S layout rules -- and the
-        // day somebody adds a member in the middle, every `.voxel` on every
-        // user's disk becomes a file that reads without an error and decodes
-        // into the wrong cells. Enumerating the fields is what makes an
-        // incompatible change require a version bump to compile at all.
-        // ====================================================================
-
-        constexpr uint32_t kDirEntryBytes = 4 + 4 + 8 + 8 + 4 + 4;   // + 4 pad
+        constexpr uint32_t kDirEntryBytes = 4 + 4 + 8 + 8 + 4 + 4;
 
         void putU32(std::vector<uint8_t>& out, uint32_t v) {
             out.push_back(uint8_t(v & 0xFFu));
@@ -79,26 +65,20 @@ namespace compute::svo {
             }
         };
 
-        /// Header bytes before the name. Fixed, so the name's offset is known
-        /// without reading anything.
         constexpr size_t kFixedHeaderBytes =
-            4 +          // magic
-            4 +          // version
-            4 +          // flags (reserved)
-            8 +          // uuid
-            4 +          // order
-            4 +          // blend
-            4 +          // blendRadius
-            6 * 4 +      // footprint
-            3 * 4 +      // grid
-            4 +          // nameBytes
-            4;           // sectorCount
+            4 +
+            4 +
+            4 +
+            8 +
+            4 +
+            4 +
+            4 +
+            6 * 4 +
+            3 * 4 +
+            4 +
+            4;
 
-    } // namespace
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // WRITING
-    // ═══════════════════════════════════════════════════════════════════════
+    }
 
     bool VoxelLayerFile::write(const VoxelLayer& layer, const std::string& path) {
         if (!layer.isReady()) {
@@ -110,20 +90,9 @@ namespace compute::svo {
         const VoxelLayerDesc& desc = layer.desc();
         const SectorBitstreamStore& store = layer.store();
 
-        // ── What there is to write ──────────────────────────────────────────
-        //
-        // The store's own enumeration rather than a walk of the footprint: the
-        // footprint is a conservative BOX and the store holds exactly the sectors
-        // the voxelize pass actually filed, which at the edges is fewer. Writing
-        // the box would mean writing sectors that do not exist.
         std::vector<uint32_t> keys;
         store.collectSectors(keys);
 
-        // ⚠️ SORTED, AND BY THE KEY, so the directory is in (lod, sectorIndex)
-        // order -- the key packs the cascade above the index (sectorSpace.h), so
-        // one sort gives both. An unordered_map's iteration order differs between
-        // runs of the same binary, and a file whose bytes depend on hash seeding
-        // cannot be diffed, deduplicated or compared against a reference.
         std::sort(keys.begin(), keys.end());
 
         std::vector<uint8_t> head;
@@ -131,7 +100,7 @@ namespace compute::svo {
 
         putU32(head, kVoxelLayerMagic);
         putU32(head, kVoxelLayerVersion);
-        putU32(head, 0u);                                  // flags, reserved
+        putU32(head, 0u);
         putU64(head, desc.uuid);
         putI32(head, desc.order);
         putU32(head, static_cast<uint32_t>(desc.blend));
@@ -148,13 +117,6 @@ namespace compute::svo {
 
         head.insert(head.end(), desc.name.begin(), desc.name.end());
 
-        // ── The directory, and the payload it points at ─────────────────────
-        //
-        // Both are built in memory first. The containers total a few hundred MiB
-        // at worst and the alternative is two passes over the store with a seek
-        // between them -- and `getSector()` hands out a view into the pool's ONE
-        // scratch vector, so the second pass would have to re-read every sector
-        // anyway. One pass, one buffer, one write.
         const uint64_t dirOffset = uint64_t(head.size());
         const uint64_t payloadOffset = dirOffset + uint64_t(keys.size()) * kDirEntryBytes;
 
@@ -170,10 +132,6 @@ namespace compute::svo {
 
             const std::vector<uint8_t>* held = store.getSector(lod, sectorIndex);
             if (!held || held->empty()) {
-                // The mirror named a sector the pool could not produce. Refuse the
-                // whole save rather than writing a file that is silently missing a
-                // region: a layer is the only copy of its density, and a partial
-                // save that opens cleanly is worse than no save at all.
                 LOG_ERROR("[VoxelLayerFile] Sector {} of LOD{} is in the store's directory and "
                           "not in its pool; refusing to write a partial '{}'.",
                           sectorIndex, lod, path);
@@ -185,13 +143,12 @@ namespace compute::svo {
             putU64(directory, compute::streaming::containerOccupancy(held->data(), held->size()));
             putU64(directory, payloadOffset + uint64_t(payload.size()));
             putU32(directory, static_cast<uint32_t>(held->size()));
-            putU32(directory, 0u);   // pad, keeps the entry 8-byte aligned
+            putU32(directory, 0u);
 
             payload.insert(payload.end(), held->begin(), held->end());
             ++written;
         }
 
-        // ── Down, and only then in place ────────────────────────────────────
         const std::filesystem::path target(path);
         std::error_code error;
         if (target.has_parent_path()) {
@@ -226,9 +183,6 @@ namespace compute::svo {
 
         std::filesystem::rename(temp, target, error);
         if (error) {
-            // rename() over an existing file is fine on Windows through
-            // std::filesystem, but a lock (a viewer, a sync client) is not. Say
-            // which file and leave the .tmp for the user to recover from.
             LOG_ERROR("[VoxelLayerFile] Could not move '{}' into place at '{}': {}. The bytes "
                       "are in the .tmp.", temp.string(), path, error.message());
             return false;
@@ -239,10 +193,6 @@ namespace compute::svo {
                  path, written, payload.size() / (1024.0 * 1024.0), desc.name, desc.uuid);
         return true;
     }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // READING
-    // ═══════════════════════════════════════════════════════════════════════
 
     bool VoxelLayerFile::open(const std::string& path) {
         close();
@@ -261,8 +211,6 @@ namespace compute::svo {
             return false;
         }
 
-        // The fixed header first, so the name and directory sizes are known
-        // before anything is allocated from a number that came out of the file.
         std::vector<uint8_t> fixed(kFixedHeaderBytes);
         if (std::fread(fixed.data(), 1, fixed.size(), file) != fixed.size()) {
             LOG_ERROR("[VoxelLayerFile] '{}' is shorter than a header.", path);
@@ -281,16 +229,13 @@ namespace compute::svo {
 
         const uint32_t version = r.u32();
         if (version != kVoxelLayerVersion) {
-            // Refused rather than guessed. See the header: a misread container is
-            // density in the wrong cell of the world, which is not a failure mode
-            // worth a best effort.
             LOG_ERROR("[VoxelLayerFile] '{}' is version {}; this build reads version {}.",
                       path, version, kVoxelLayerVersion);
             std::fclose(file);
             return false;
         }
 
-        (void)r.u32();   // flags, reserved
+        (void)r.u32();
 
         VoxelLayerFileHeader header;
         header.uuid        = r.u64();
@@ -310,10 +255,6 @@ namespace compute::svo {
             return false;
         }
 
-        // ⚠️ CHECKED AGAINST THE REAL FILE LENGTH BEFORE ANYTHING IS ALLOCATED
-        // FROM IT. `sectorCount` is a number out of a file that may be corrupt or
-        // hostile, and reserving from it is how a bad four bytes becomes an
-        // out-of-memory rather than an error message.
         const uint64_t tableBytes =
             uint64_t(nameBytes) + uint64_t(sectorCount) * kDirEntryBytes;
         if (kFixedHeaderBytes + tableBytes > fileBytes) {
@@ -345,7 +286,7 @@ namespace compute::svo {
             e.occupancy   = dir.u64();
             e.offset      = dir.u64();
             e.bytes       = dir.u32();
-            (void)dir.u32();   // pad
+            (void)dir.u32();
 
             if (!dir.ok) break;
 
@@ -441,9 +382,6 @@ namespace compute::svo {
 
         out.resize(e.bytes);
         if (std::fread(out.data(), 1, out.size(), m_file) != out.size()) {
-            // Cleared, not left short. A short container parses as a container
-            // with fewer chunks in it, so handing one back would file real bytes
-            // under the wrong slots -- silently.
             LOG_ERROR("[VoxelLayerFile] Short read of sector {} of LOD{} from '{}' ({} bytes "
                       "wanted).", sectorIndex, lod, m_path, e.bytes);
             out.clear();
@@ -453,4 +391,4 @@ namespace compute::svo {
         return true;
     }
 
-} // namespace compute::svo
+}

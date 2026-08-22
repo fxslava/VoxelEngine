@@ -3,11 +3,7 @@
 #include <algorithm>
 
 namespace compute::memory {
-
     namespace {
-        /// 64, 80, 96, 112, 128, 160, 192, 224, 256, ... -- four additive quarter
-        /// steps per octave. Built once at first use rather than spelled out, so
-        /// the progression cannot acquire a typo in the middle of it.
         std::array<uint32_t, MeshBlockAllocator::kClassCount> buildSizeClasses() {
             std::array<uint32_t, MeshBlockAllocator::kClassCount> classes{};
             size_t i = 0;
@@ -18,7 +14,7 @@ namespace compute::memory {
                     classes[i++] = c;
                 }
             }
-            // The loop above stops at 131,072 partway through its last octave.
+
             if (i < classes.size()) classes[i++] = 131072;
             return classes;
         }
@@ -62,9 +58,6 @@ namespace compute::memory {
 
         const uint32_t wanted = classIndexFor(vertexCount);
         if (wanted == kNoClass) {
-            // Larger than the biggest class. The caller cannot cache this chunk
-            // at this LOD at all, which is a real outcome the sizing test bounds
-            // rather than one to paper over by growing the block silently.
             ++m_stats.failedRequests;
             return block;
         }
@@ -80,7 +73,6 @@ namespace compute::memory {
             ++m_stats.liveBlocks;
         };
 
-        // 1. Exact class, recycled.
         if (!m_freeLists[wanted].empty()) {
             const uint32_t offset = m_freeLists[wanted].back();
             m_freeLists[wanted].pop_back();
@@ -91,7 +83,6 @@ namespace compute::memory {
             return block;
         }
 
-        // 2. Fresh capacity off the tail.
         const uint32_t capacity = classCapacity(wanted);
         if (m_tail + capacity <= m_poolVertices) {
             const uint32_t offset = m_tail;
@@ -101,8 +92,6 @@ namespace compute::memory {
             return block;
         }
 
-        // 3. A larger recycled block, taken whole. See the header for why this
-        //    does not split.
         for (uint32_t c = wanted + 1; c < kClassCount; ++c) {
             if (m_freeLists[c].empty()) continue;
 
@@ -132,4 +121,4 @@ namespace compute::memory {
         --m_stats.liveBlocks;
     }
 
-} // namespace compute::memory
+}

@@ -13,37 +13,11 @@ namespace core {
 }
 
 namespace renderer {
-    // ==========================================================================
-    // RENDER CONTEXT
-    //
-    // Everything a pass may read about the frame it is being asked to record.
-    // Built fresh by whichever renderer is driving -- dx12Renderer for the game,
-    // EditorRenderer for the viewport -- and handed to every pass unchanged.
-    //
-    // EVERY FIELD HAS AN INITIALISER, and that is not tidiness. Both renderers
-    // declare this on the stack and then assign the fields one at a time; a field
-    // one of them forgets is indeterminate, and reading it is undefined behaviour
-    // that a debug build usually survives (the stack slot happens to be zero, or
-    // /RTC catches it) and an optimised build usually does not. A pass added
-    // later that consults a field only one renderer sets is the exact shape of a
-    // bug that reproduces in Release and nowhere else -- so the defaults below
-    // make "forgot to set it" mean identity matrices and zero sizes, which is
-    // visibly wrong rather than randomly wrong.
-    // ==========================================================================
     struct RenderContext {
         graphicsDevice* device = nullptr;
         dynamicBufferManager* dynamicBuffers = nullptr;
         entt::registry* registry = nullptr;
 
-        // Resolves a MaterialAssetComponent's texture URIs into the bindless
-        // indices MaterialData carries. Forward declared rather than included:
-        // only the passes that draw geometry need the definition, and pulling
-        // assetManager.h in through this header would put it in front of every
-        // pass in the graph.
-        //
-        // May be null -- a pipeline can be driven without an asset system at all
-        // (the tests do exactly that), and the geometry pass falls back to the
-        // reflected MaterialComponent when it is.
         core::MaterialLibrary* materials = nullptr;
 
         DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
@@ -64,17 +38,8 @@ namespace renderer {
         gpuResource* currentBackBuffer = nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE currentRtv{ 0 };
 
-        // Authored editor-grid state, republished every frame by the renderer.
-        // Passes read it; nothing in the graph owns it.
         GridSettings grid;
 
-        // What the viewport is being asked to show. Read in three places: the
-        // G-buffer passes pick a wireframe PSO off it, DebugViewPass and
-        // LightingPass use it to decide which of the two resolves SceneColor,
-        // and TAAPass stands down for the debug modes.
-        //
-        // Lit by default, so a renderer that never sets it draws the shipping
-        // pipeline rather than something surprising.
         ViewportRenderMode viewMode = ViewportRenderMode::Lit;
 
         template<typename T>
@@ -90,7 +55,7 @@ namespace renderer {
             auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);
             memcpy(alloc.cpuAddress, &data, sizeof(T));
             cmdList.getGraphicsCommandList()->SetGraphicsRootConstantBufferView(
-                (UINT)rhi::GlobalRootSignatureSlot::MaterialDataCBV, 
+                (UINT)rhi::GlobalRootSignatureSlot::MaterialDataCBV,
                 alloc.resource->GetGPUVirtualAddress() + alloc.offset
             );
         }
@@ -100,7 +65,7 @@ namespace renderer {
 		    auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);
 		    memcpy(alloc.cpuAddress, &data, sizeof(T));
 		    cmdList.getGraphicsCommandList()->SetGraphicsRootConstantBufferView(
-		        (UINT)rhi::GlobalRootSignatureSlot::LightingDataCBV, 
+		        (UINT)rhi::GlobalRootSignatureSlot::LightingDataCBV,
 		        alloc.resource->GetGPUVirtualAddress() + alloc.offset
 		    );
 		}
@@ -110,16 +75,11 @@ namespace renderer {
             auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);
             memcpy(alloc.cpuAddress, &data, sizeof(T));
             cmdList.getGraphicsCommandList()->SetGraphicsRootConstantBufferView(
-                (UINT)rhi::GlobalRootSignatureSlot::VoxelWorldDataCBV, 
+                (UINT)rhi::GlobalRootSignatureSlot::VoxelWorldDataCBV,
                 alloc.resource->GetGPUVirtualAddress() + alloc.offset
             );
         }
 
-        /// The same block, on the compute root signature. A separate function
-        /// rather than a flag because the two D3D12 calls are genuinely
-        /// different entry points and the wrong one binds nothing at all --
-        /// silently, with the shader reading whatever the last graphics pass
-        /// left in that slot.
         template<typename T>
         inline void bindComputeVoxelWorldData(rhi::d3d12CommandList& cmdList, const T& data) const {
             auto alloc = dynamicBuffers->allocate(frameIndex, sizeof(T), 256);

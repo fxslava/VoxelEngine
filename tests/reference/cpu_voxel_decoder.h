@@ -7,7 +7,6 @@
 #include "cpu_voxel_codec_common.h"
 
 namespace compute::cpu {
-
 class CpuVoxelDecoder {
     static constexpr int VOXELS_PER_CHUNK = 32768;
 
@@ -29,17 +28,16 @@ public:
     static void decompressBatch(
         const std::vector<uint8_t>& bitstream,
         uint32_t expectedChunkCount,
-        std::vector<uint8_t>& outDensities) 
+        std::vector<uint8_t>& outDensities)
     {
         if (bitstream.size() < sizeof(VoxelBitstreamHeader)) {
             throw std::runtime_error("Bitstream too small!");
         }
 
         const VoxelBitstreamHeader* header = reinterpret_cast<const VoxelBitstreamHeader*>(bitstream.data());
-        
-        // --- DEBUG LOG ---
+
         std::cout << "[DECODER] Bitstream Size: " << bitstream.size() << " bytes\n";
-        std::cout << "[DECODER] Header Reports: " << header->totalSizeBytes << " bytes, " 
+        std::cout << "[DECODER] Header Reports: " << header->totalSizeBytes << " bytes, "
                   << header->chunkCount << " chunks\n";
 
         if (header->chunkCount != expectedChunkCount) {
@@ -57,29 +55,24 @@ public:
             uint32_t wave_in[32][32] = {0};
             uint32_t wave_out[32][32] = {0};
 
-            // Get the base pointer to the chunk's data, in bytes
             const uint8_t* chunk_data_bytes = bitstream.data() + toc[c].dataOffset;
-            
-            // 1. Seeds come first (2 bytes each)
+
             const uint16_t* seeds = reinterpret_cast<const uint16_t*>(chunk_data_bytes);
-            
-            // 2. Masks follow immediately after the seeds
+
             const uint8_t* masks = chunk_data_bytes + (toc[c].seedCount * sizeof(uint16_t));
-            
-            // 3. Densities follow immediately after the masks
+
             const uint8_t* payload_densities = masks + toc[c].payloadCount;
-            
-            std::cout << "[DECODER] Chunk " << c << " -> Seeds: " << toc[c].seedCount 
+
+            std::cout << "[DECODER] Chunk " << c << " -> Seeds: " << toc[c].seedCount
                       << ", Payloads: " << toc[c].payloadCount << "\n";
 
             if (toc[c].payloadCount == 0) {
                 std::cout << "[WARNING] Chunk " << c << " is empty (0 payloads). Skipping wave propagation.\n";
-                continue; 
+                continue;
             }
 
             uint32_t payload_idx = 0;
 
-            // --- 1. SEED LOADING ---
             for (int i = 0; i < toc[c].seedCount; ++i) {
                 uint16_t s = seeds[i];
                 int sz = s % 32;
@@ -88,7 +81,6 @@ public:
                 wave_in[sy][sx] |= (1u << sz);
             }
 
-            // --- 2. RECONSTRUCTION ---
             int active_wave = 1;
             int chunk_base_idx = c * VOXELS_PER_CHUNK;
 
@@ -96,12 +88,12 @@ public:
                 for (int tid = 0; tid < 256; ++tid) {
                     int tx = tid % 16;
                     int ty = tid / 16;
-                    
+
                     for (int t = 0; t < 4; ++t) {
                         int cx = tx + TILE_X[t];
                         int cy = ty + TILE_Y[t];
                         uint32_t w = wave_in[cy][cx];
-                        
+
                         while (w > 0) {
                             int z = countr_zero(w);
                             w &= ~(1u << z);
@@ -110,7 +102,6 @@ public:
                                 throw std::runtime_error("Payload out of bounds!");
                             }
 
-                            // Read from the split arrays
                             uint8_t child_mask = masks[payload_idx];
                             uint8_t density = payload_densities[payload_idx];
                             payload_idx++;
@@ -140,4 +131,4 @@ public:
     }
 };
 
-} // namespace compute::cpu
+}

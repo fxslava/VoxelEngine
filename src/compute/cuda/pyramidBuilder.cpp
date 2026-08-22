@@ -4,7 +4,6 @@
 #include <DirectXMath.h>
 
 namespace cuda {
-
     PyramidResult buildPyramid(
         CUtexObject sourceMap,
         uint32_t    mapWidth,
@@ -16,7 +15,6 @@ namespace cuda {
     ) {
         PyramidResult result;
 
-        // 1. Configure the parameters based on the pyramid type
         int numChannels = 1;
         const char* fillKernelName = nullptr;
         const char* buildKernelName = nullptr;
@@ -34,7 +32,7 @@ namespace cuda {
             fillKernelName = "fillLevel0_Curvature";
             buildKernelName = "buildMip_Curvature";
         } else if (type == PyramidType::CombinedHeightCurvature) {
-            numChannels = 4; // <--- 4 channels for float4
+            numChannels = 4;
             fillKernelName = "fillLevel0_Combined";
             buildKernelName = "buildMip_Combined";
         }
@@ -54,12 +52,11 @@ namespace cuda {
             return result;
         }
 
-        // 2. Memory allocation (generalized)
         CUDA_ARRAY3D_DESCRIPTOR desc = {};
         desc.Width = mapWidth;
         desc.Height = mapHeight;
         desc.Format = CU_AD_FORMAT_FLOAT;
-        desc.NumChannels = numChannels; // Dynamic channel count
+        desc.NumChannels = numChannels;
         desc.Flags = CUDA_ARRAY3D_SURFACE_LDST;
 
         CUmipmappedArray mipmappedArray = nullptr;
@@ -85,19 +82,16 @@ namespace cuda {
             result.heights.push_back(h);
         }
 
-        // 3. Launch the Level 0 fill
         {
             uint32_t w = result.widths[0];
             uint32_t h = result.heights[0];
             DirectX::XMINT2 blockDim(16, 16);
             DirectX::XMINT2 gridDim((w + 15) / 16, (h + 15) / 16);
 
-            // Append &scale to the end of the argument array
             void* args[] = { &sourceMap, &w, &h, &result.surfaces[0], &scale };
             cuLaunchKernel(fillLevel0Kernel, gridDim.x, gridDim.y, 1, blockDim.x, blockDim.y, 1, 0, stream, args, nullptr);
         }
 
-        // 4. Launch mip level generation
         for (uint32_t level = 0; level < numLevels - 1; level++) {
             uint32_t srcW = result.widths[level];
             uint32_t srcH = result.heights[level];
@@ -115,4 +109,4 @@ namespace cuda {
         return result;
     }
 
-}  // namespace cuda
+}

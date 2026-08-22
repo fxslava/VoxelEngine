@@ -5,7 +5,6 @@
 #include <vector>
 
 namespace compute::memory {
-
 bool UnifiedPagePool::initialize(uint32_t pageCount) {
     destroy();
     if (pageCount == 0) return false;
@@ -40,9 +39,6 @@ void UnifiedPagePool::adopt(CUdeviceptr base, uint32_t pageCount) {
 
     m_owner.assign(pageCount, kNoOwner);
 
-    // Seeded in ascending order so a fresh pool hands out page 0 first: the
-    // cascade census, a memory dump and the page table then agree about which
-    // pages a bring-up touched.
     m_ring.resize(pageCount);
     for (uint32_t i = 0; i < pageCount; ++i) m_ring[i] = i;
     m_head      = 0;
@@ -135,16 +131,16 @@ bool UnifiedPagePool::validate() const {
 
     for (uint32_t i = 0; i < m_freeCount; ++i) {
         const uint32_t page = m_ring[(m_head + i) % m_pageCount];
-        if (page >= m_pageCount)            return false;  // corrupt entry
-        if (seen[page])                     return false;  // the same page twice
-        if (m_owner[page] != kNoOwner)      return false;  // free AND held
+        if (page >= m_pageCount)            return false;
+        if (seen[page])                     return false;
+        if (m_owner[page] != kNoOwner)      return false;
         seen[page] = 1;
     }
 
     uint32_t held = 0;
     for (uint32_t page = 0; page < m_pageCount; ++page) {
         if (m_owner[page] == kNoOwner) {
-            if (!seen[page]) return false;                 // free but unreachable: leaked
+            if (!seen[page]) return false;
         } else {
             if (m_owner[page] >= svo::SVO_MAX_LODS) return false;
             ++held;
@@ -154,4 +150,4 @@ bool UnifiedPagePool::validate() const {
     return held == pagesInUse();
 }
 
-} // namespace compute::memory
+}

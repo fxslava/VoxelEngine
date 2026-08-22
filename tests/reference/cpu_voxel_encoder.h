@@ -2,11 +2,10 @@
 #include <vector>
 #include <cstdint>
 #include <algorithm>
-#include <cstring> // For std::memcpy
+#include <cstring>
 #include "cpu_voxel_codec_common.h"
 
 namespace compute::cpu {
-
 class CpuVoxelEncoder {
     static constexpr int CHUNK_SIZE = 32;
     static constexpr int VOXELS_PER_CHUNK = 32768;
@@ -37,15 +36,14 @@ class CpuVoxelEncoder {
 
 public:
     static void compressBatch(
-        const std::vector<uint8_t>& densities, 
+        const std::vector<uint8_t>& densities,
         const std::vector<std::vector<uint16_t>>& all_seeds,
-        uint32_t chunkCount, 
-        std::vector<uint8_t>& outBitstream) 
+        uint32_t chunkCount,
+        std::vector<uint8_t>& outBitstream)
     {
-        // Keep the masks and densities in separate arrays
         std::vector<std::vector<uint8_t>> all_masks(chunkCount);
         std::vector<std::vector<uint8_t>> all_densities(chunkCount);
-        
+
         for (uint32_t c = 0; c < chunkCount; ++c) {
             const uint8_t* chunk_densities = &densities[c * VOXELS_PER_CHUNK];
             const auto& seeds = all_seeds[c];
@@ -69,9 +67,9 @@ public:
             }
 
             for (uint16_t s : seeds) {
-                int sz = s % 32;          
-                int sx = (s / 32) % 32;   
-                int sy = s / 1024;        
+                int sz = s % 32;
+                int sx = (s / 32) % 32;
+                int sy = s / 1024;
                 wave_in[sy][sx] |= (1u << sz);
                 visited[sy][sx] |= (1u << sz);
             }
@@ -94,12 +92,12 @@ public:
                 for (int tid = 0; tid < 256; ++tid) {
                     int tx = tid % 16;
                     int ty = tid / 16;
-                    
+
                     for (int t = 0; t < 4; ++t) {
                         int cx = tx + TILE_X[t];
                         int cy = ty + TILE_Y[t];
                         uint32_t w = wave_in[cy][cx];
-                        
+
                         if (w > 0) {
                             uint32_t v0   = get_V(cy, cx + 1, geometry, visited);
                             uint32_t v1   = get_V(cy, cx - 1, geometry, visited);
@@ -107,7 +105,7 @@ public:
                             uint32_t v3   = get_V(cy - 1, cx, geometry, visited);
                             uint32_t v4_5 = get_V(cy, cx, geometry, visited);
 
-                            uint32_t z_neighbors = get_W(cy, cx-1, wave_in) | get_W(cy, cx+1, wave_in) | 
+                            uint32_t z_neighbors = get_W(cy, cx-1, wave_in) | get_W(cy, cx+1, wave_in) |
                                                    get_W(cy-1, cx, wave_in) | get_W(cy+1, cx, wave_in);
 
                             uint32_t m0 = w & v0;
@@ -138,8 +136,7 @@ public:
                                 child_mask |= ((m5 >> z) & 1) << 5;
 
                                 uint8_t d = chunk_densities[cy * 1024 + cx * 32 + z];
-                                
-                                // Write into the split arrays
+
                                 masks.push_back(child_mask);
                                 payload_densities.push_back(d);
                             }
@@ -162,11 +159,9 @@ public:
             all_densities[c] = payload_densities;
         }
 
-        // Compute the final size in bytes
         size_t totalDataBytes = 0;
         for (uint32_t c = 0; c < chunkCount; ++c) {
-            // Seeds (uint16_t = 2 bytes) + masks (1 byte) + densities (1 byte)
-            totalDataBytes += (all_seeds[c].size() * 2) + all_masks[c].size() + all_densities[c].size(); 
+            totalDataBytes += (all_seeds[c].size() * 2) + all_masks[c].size() + all_densities[c].size();
         }
 
         size_t headerSize = sizeof(VoxelBitstreamHeader);
@@ -179,33 +174,29 @@ public:
         header->totalSizeBytes = static_cast<uint32_t>(totalBytes);
         header->reserved[0] = makeVoxelStreamTag(VOXEL_FORMAT_CA);
         header->reserved[1] = 0;
-        // Dense, like the GPU packer's default: this reference always encodes a
-        // contiguous run, so chunk i is slot i.
+
         setPacketOccupancy(*header, denseVoxelOccupancy(chunkCount));
 
         VoxelChunkTOCEntry* toc = reinterpret_cast<VoxelChunkTOCEntry*>(outBitstream.data() + headerSize);
         uint8_t* dataPtr = outBitstream.data() + headerSize + tocSize;
-        
+
         size_t currentOffsetBytes = 0;
         for (uint32_t c = 0; c < chunkCount; ++c) {
             toc[c].chunkX = c; toc[c].chunkY = 0; toc[c].chunkZ = 0;
             toc[c].dataOffset = headerSize + tocSize + currentOffsetBytes;
-            toc[c].seedCount = all_seeds[c].size(); 
-            toc[c].payloadCount = all_masks[c].size(); // Payload element count
+            toc[c].seedCount = all_seeds[c].size();
+            toc[c].payloadCount = all_masks[c].size();
 
             uint8_t* chunkBase = dataPtr + currentOffsetBytes;
-            
-            // 1. Copy the seeds (uint16_t)
+
             size_t seedsByteSize = all_seeds[c].size() * sizeof(uint16_t);
             std::memcpy(chunkBase, all_seeds[c].data(), seedsByteSize);
             chunkBase += seedsByteSize;
 
-            // 2. Copy the contiguous mask array (uint8_t)
             size_t masksByteSize = all_masks[c].size();
             std::memcpy(chunkBase, all_masks[c].data(), masksByteSize);
             chunkBase += masksByteSize;
 
-            // 3. Copy the contiguous density array (uint8_t)
             size_t densitiesByteSize = all_densities[c].size();
             std::memcpy(chunkBase, all_densities[c].data(), densitiesByteSize);
 
@@ -214,4 +205,4 @@ public:
     }
 };
 
-} // namespace compute::cpu
+}

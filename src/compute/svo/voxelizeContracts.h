@@ -3,7 +3,6 @@
 #include <cstdint>
 
 namespace compute::svo {
-
 struct VoxelizeChunkParams {
     uint16_t cx, cy, cz, _pad;
     uint32_t pageIndex;
@@ -12,4 +11,4 @@ struct VoxelizeChunkParams {
 
 static_assert(sizeof(VoxelizeChunkParams) == 16, "VoxelizeChunkParams must be exactly 16 bytes (128-bit)");
 
-} // namespace compute::svo
+}

@@ -4,8 +4,7 @@
 namespace rhi {
     RenderStateDesc RenderStateDesc::Opaque() {
         RenderStateDesc desc = {};
-        
-        // Rasterizer
+
         desc.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
         desc.rasterizer.CullMode = D3D12_CULL_MODE_BACK;
         desc.rasterizer.FrontCounterClockwise = FALSE;
@@ -18,7 +17,6 @@ namespace rhi {
         desc.rasterizer.ForcedSampleCount = 0;
         desc.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
-        // Blend (disabled)
         desc.blend.AlphaToCoverageEnable = FALSE;
         desc.blend.IndependentBlendEnable = FALSE;
         const D3D12_RENDER_TARGET_BLEND_DESC defaultRTBlend = {
@@ -31,7 +29,6 @@ namespace rhi {
             desc.blend.RenderTarget[i] = defaultRTBlend;
         }
 
-        // Depth Stencil (read and write)
         desc.depthStencil.DepthEnable = TRUE;
         desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
@@ -41,31 +38,25 @@ namespace rhi {
     }
 
     RenderStateDesc RenderStateDesc::Additive() {
-        RenderStateDesc desc = Opaque(); // Inherit the base from Opaque
+        RenderStateDesc desc = Opaque();
 
-        // Switch the blend to additive
         desc.blend.RenderTarget[0].BlendEnable = TRUE;
-        desc.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA; // Or D3D12_BLEND_ONE
+        desc.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
         desc.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
         desc.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
         desc.blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
         desc.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
         desc.blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
 
-        // Change Depth (read but DON'T write, so particles don't occlude each other)
         desc.depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        // LESS_EQUAL helps avoid z-fighting
-        desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; 
 
-        // Disable culling (particles are usually two-sided billboards)
+        desc.depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+
         desc.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
 
         return desc;
     }
 
-    // Opaque, drawn as edges. See the note in renderState.h for why culling comes
-    // off with the fill: back-face culled wireframe hides the far half of every
-    // shape and stops reading as a wireframe at all.
     RenderStateDesc RenderStateDesc::Wireframe() {
         RenderStateDesc desc = Opaque();
         desc.rasterizer.FillMode = D3D12_FILL_MODE_WIREFRAME;
@@ -73,14 +64,11 @@ namespace rhi {
         return desc;
     }
 
-    // See renderState.h for what this is a tie-break for and what it is not.
     RenderStateDesc RenderStateDesc::OpaqueDepthBiased(int bias, float slopeScaled) {
         RenderStateDesc desc = Opaque();
         desc.rasterizer.DepthBias            = bias;
         desc.rasterizer.SlopeScaledDepthBias = slopeScaled;
 
-        // The clamp stays at the default (0 = unclamped). A clamp here would
-        // cap exactly the glancing-angle case the slope term exists to cover.
         return desc;
     }
 
@@ -91,9 +79,6 @@ namespace rhi {
         return desc;
     }
 
-    // Straight (non-premultiplied) source-over blending with the depth test off.
-    // For full-screen overlays drawn into a target with no depth buffer attached --
-    // the editor viewport's grid takes this path.
     RenderStateDesc RenderStateDesc::AlphaBlendNoDepth() {
         RenderStateDesc desc = NoDepth();
 
@@ -105,20 +90,10 @@ namespace rhi {
         desc.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
         desc.blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
 
-        // A full-screen triangle has no meaningful winding.
         desc.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
         return desc;
     }
 
-    // Same blending, but the depth test stays on while depth writes stay off, so
-    // the overlay is occluded by scene geometry without ever contributing to the
-    // Z-buffer. LESS_EQUAL rather than LESS because a shader writing SV_Depth can
-    // land exactly on an existing sample.
-    //
-    // Note this deliberately leaves the depth buffer in DEPTH_WRITE rather than
-    // DEPTH_READ: the engine's depth textures only carry a writable DSV, and
-    // binding one while the resource sits in DEPTH_READ is a debug-layer error.
-    // See the audit note on readDepthStencil().
     RenderStateDesc RenderStateDesc::AlphaBlendDepthRead() {
         RenderStateDesc desc = AlphaBlendNoDepth();
 
@@ -128,7 +103,6 @@ namespace rhi {
         return desc;
     }
 
-    // === THE UPDATED BUILDER CONSTRUCTOR ===
     graphicsPsoBuilder::graphicsPsoBuilder() {
         desc = {};
         desc.SampleMask = UINT_MAX;
@@ -137,9 +111,8 @@ namespace rhi {
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.SampleDesc.Quality = 0;
-        
-        // Default to the Opaque state
-        setRenderState(RenderStateDesc::Opaque()); 
+
+        setRenderState(RenderStateDesc::Opaque());
     }
 
     graphicsPsoBuilder& graphicsPsoBuilder::setRenderState(const RenderStateDesc& state) {
@@ -169,7 +142,7 @@ namespace rhi {
     }
 
     graphicsPsoBuilder& graphicsPsoBuilder::setInputLayout(const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout) {
-        inputLayout = layout; 
+        inputLayout = layout;
         desc.InputLayout.pInputElementDescs = inputLayout.data();
         desc.InputLayout.NumElements = static_cast<UINT>(inputLayout.size());
         return *this;
@@ -211,9 +184,6 @@ namespace rhi {
         return pso;
     }
 
-    // =========================================
-    // [NEW] computePsoBuilder Implementation
-    // =========================================
     computePsoBuilder::computePsoBuilder() {
         desc = {};
     }
@@ -240,8 +210,6 @@ namespace rhi {
         }
         return pso;
     }
-
-    // --- psoCache Implementation ---
 
     void psoCache::store(const std::string& name, Microsoft::WRL::ComPtr<ID3D12PipelineState> pso) {
         cache[name] = pso;

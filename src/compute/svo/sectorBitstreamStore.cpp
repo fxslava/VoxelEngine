@@ -1,20 +1,14 @@
 #include "compute/svo/sectorBitstreamStore.h"
 
 #include "compute/streaming/packetContainer.h"
-#include "compute/streaming/voxelPacket.h"   // popcount64
+#include "compute/streaming/voxelPacket.h"
 #include "core/logger.h"
 
 #include <algorithm>
 
 namespace compute::svo {
-
     using compute::streaming::ContainerStatus;
 
-    // A sector holds 64 pages and a packet holds 64 chunks, and the two 4x4x4
-    // divisions have to be the same one or a container's occupancy word addresses
-    // a different set of cells from the one the store thinks it does. Asserted
-    // rather than assumed, because the two constants live in different namespaces
-    // for good reasons and nothing else would notice them drifting.
     static_assert(kPagesPerSector == compute::streaming::kChunksPerPacket,
                   "the sector and the codec container must agree on 64");
     static_assert(kSectorEdge == compute::streaming::kChunksPerPacketEdge,
@@ -38,16 +32,11 @@ namespace compute::svo {
     }
 
     void SectorBitstreamStore::shutdown() {
-        // The POOL is not cleared here. It is the caller's, it may be shared, and
-        // its own teardown is where the bytes go back -- the same
-        // pointers-not-ownership discipline TieredBitstreamStore documents.
         m_sectors.clear();
         m_counters = SectorStoreStats{};
         m_pool = nullptr;
         m_space = nullptr;
     }
-
-    // --- Writing ---
 
     bool SectorBitstreamStore::putSector(uint32_t lod, uint32_t sectorIndex,
                                          const uint8_t* container, size_t bytes,
@@ -67,12 +56,6 @@ namespace compute::svo {
 
         const uint64_t incoming = compute::streaming::containerOccupancy(container, bytes);
 
-        // EVERY INCOMING SLOT MUST EXIST IN THIS CASCADE'S GRID. An edge sector
-        // legitimately addresses cells past the maximum corner (sectorSpace.h's
-        // ceil), and a container claiming one of those would be stored, found by
-        // hasPage() for a page that does not exist, and handed to the decoder with
-        // a destination page index of UINT32_MAX. Checked here because this is the
-        // last point at which the grid is still in scope.
         const uint64_t valid = space->validSlotMask(sectorIndex);
         if ((incoming & ~valid) != 0) {
             LOG_ERROR("[SectorBitstreamStore] Sector {} of LOD{} was handed slots outside the "
@@ -88,9 +71,6 @@ namespace compute::svo {
         const uint8_t* base = nullptr;
         size_t baseBytes = 0;
         if (exists) {
-            // The existing bytes, out of the pool's scratch. Read fully into the
-            // merge below BEFORE anything touches the pool again -- get()'s view is
-            // only valid until the next call, and put() is the next call.
             if (const std::vector<uint8_t>* held = m_pool->get(key)) {
                 base = held->data();
                 baseBytes = held->size();
@@ -102,9 +82,6 @@ namespace compute::svo {
             : compute::streaming::mergeContainers(nullptr, 0, container, bytes, m_merged);
 
         if (status != ContainerStatus::Ok) {
-            // FormatMismatch is the codec bypass meeting bytes written the other
-            // way round. Named explicitly because the fix is procedural rather
-            // than in the code: L2 must be re-baked under one format.
             LOG_ERROR("[SectorBitstreamStore] Sector {} of LOD{} failed to splice ({}); "
                       "{} bytes of voxelized density are being dropped.{}",
                       sectorIndex, lod, compute::streaming::toString(status), bytes,
@@ -138,8 +115,6 @@ namespace compute::svo {
         return true;
     }
 
-    // --- Reading ---
-
     const std::vector<uint8_t>* SectorBitstreamStore::getSector(uint32_t lod,
                                                                uint32_t sectorIndex) const {
         if (!isReady()) return nullptr;
@@ -152,11 +127,6 @@ namespace compute::svo {
 
         const std::vector<uint8_t>* held = m_pool->get(key);
         if (!held) {
-            // The mirror says the sector is here and the pool disagrees. For a
-            // Voxelized entry that cannot happen by eviction (the arena never drops
-            // one), so it means the mirror has drifted -- which validate() exists
-            // to catch and which is worth a line rather than a silent miss,
-            // because the consequence is a voxelized chunk coming back as air.
             LOG_ERROR("[SectorBitstreamStore] Sector {} of LOD{} is in the mirror and not in "
                       "the pool. The mirror has drifted; run validate().", sectorIndex, lod);
             ++m_counters.sectorMisses;
@@ -190,9 +160,6 @@ namespace compute::svo {
     }
 
     void SectorBitstreamStore::notePoolEvicted(uint32_t key) {
-        // Not ours. The pool is shared with the chunk-keyed tier and an eviction
-        // there names a macro index, which has no sector-key tag -- see
-        // sectorSpace.h on why the two spaces are disjoint by construction.
         if (!isSectorKey(key)) return;
 
         const auto it = m_sectors.find(key);
@@ -221,8 +188,6 @@ namespace compute::svo {
     bool SectorBitstreamStore::hasPage(uint32_t lod, uint32_t pageIndex) const {
         if (!isReady()) return false;
 
-        // The cheap rejection first: in a world nothing has voxelized this is every
-        // call, and it costs a load and a compare rather than a hash.
         if (!cascadeHasAny(lod)) return false;
 
         const SectorSpace* space = m_space->cascade(lod);
@@ -262,8 +227,6 @@ namespace compute::svo {
         return true;
     }
 
-    // --- Invalidation ---
-
     bool SectorBitstreamStore::erasePage(uint32_t lod, uint32_t pageIndex) {
         if (!hasPage(lod, pageIndex)) return false;
 
@@ -287,9 +250,6 @@ namespace compute::svo {
             compute::streaming::containerOccupancy(without.data(), without.size());
 
         if (remaining == 0) {
-            // The last slot went. Drop the entry rather than storing an empty
-            // container: an empty one is bytes and a hash entry saying "nothing
-            // here", which is what absence already says for free.
             m_pool->erase(key);
             m_sectors.erase(it);
             --m_counters.sectors[lod];
@@ -306,9 +266,6 @@ namespace compute::svo {
     void SectorBitstreamStore::clear() {
         if (!isReady()) return;
 
-        // Only OUR keys. The pool may be shared with the chunk-keyed tier, whose
-        // entries are somebody's save file -- §0.12.11's bug is what happens when a
-        // wipe reaches further than the indices it invalidated.
         for (const auto& [key, entry] : m_sectors) {
             (void)entry;
             m_pool->erase(key);
@@ -340,9 +297,6 @@ namespace compute::svo {
             ++sectors[lod];
             pages[lod] += static_cast<uint32_t>(compute::streaming::popcount64(entry.occupancy));
 
-            // The mirror against the bytes themselves. This is the check that
-            // matters: a mirror agreeing with a counter it derived from proves
-            // nothing.
             const std::vector<uint8_t>* held = m_pool->get(key);
             if (!held) {
                 LOG_ERROR("[SectorBitstreamStore] sector {} of LOD{} is mirrored and absent "
@@ -383,4 +337,4 @@ namespace compute::svo {
         return ok;
     }
 
-} // namespace compute::svo
+}

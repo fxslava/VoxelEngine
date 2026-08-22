@@ -10,31 +10,17 @@ namespace core {
     class DebugUI {
     private:
         EngineContext* engine = nullptr;
-        
-        // Main kill switch for the top panel (toggled by F5)
-        bool showMainMenuBar = true; 
 
-        // Toggles for the individual windows
+        bool showMainMenuBar = true;
+
         bool showStatsWindow = false;
         bool showSettingsWindow = false;
         bool showRegistryWindow = false;
         bool showRockWindow = false;
 
-        // ====================================================================
-        // PROCEDURAL ROCK
-        //
-        // The authored state of the one rock the runtime can place. It lives
-        // here rather than in the ECS because this is the Option B path: there
-        // is no editor viewport to select an entity in and no gizmo to drag, so
-        // the panel *is* the entity. The component type is the real one, so the
-        // day the modifier moves into the editor's registry nothing about the
-        // parameters or the dispatch below changes.
-        // ====================================================================
         VoxelRockComponent rock;
         transform rockTransform;
 
-        /// Set when the rock has been stamped at least once, so Remove knows it
-        /// has something to undo and the status line can say what happened.
         bool rockApplied = false;
         bool rockLastDispatchFailed = false;
 
@@ -60,17 +46,11 @@ namespace core {
                 return;
             }
 
-            // Every widget feeds one flag, and the dispatch happens once at the
-            // bottom. Dispatching per-widget would re-stamp the rock up to a
-            // dozen times in a frame that edited several fields.
             bool edited = false;
 
             if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
                 edited |= ImGui::DragFloat3("Position", &rockTransform.position.x, 0.25f);
 
-                // Radians in the component, degrees in the UI -- the same split
-                // the editor's inspector makes, so the two cannot disagree about
-                // what a number on screen means.
                 float degrees[3] = {
                     rockTransform.rotation.x * 57.2957795f,
                     rockTransform.rotation.y * 57.2957795f,
@@ -87,12 +67,6 @@ namespace core {
             }
 
             if (ImGui::CollapsingHeader("Shape", ImGuiTreeNodeFlags_DefaultOpen)) {
-                // The same widgets, ranges and flags the editor's Details panel
-                // uses -- the limits themselves live next to the component (see
-                // sceneComponents.h) so the two inspectors cannot drift apart.
-                // AlwaysClamp matters here for the reason it matters there: these
-                // numbers become a dispatch footprint, and an out-of-range radius
-                // asks the modifier for a volume the page pool cannot hold.
                 constexpr ImGuiSliderFlags kClamp = ImGuiSliderFlags_AlwaysClamp;
 
                 edited |= ImGui::SliderFloat("Radius", &rock.radius,
@@ -119,7 +93,6 @@ namespace core {
                 }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Randomise")) {
-                    // Cheap LCG step; the kernel hashes it thoroughly anyway.
                     rock.seed = rock.seed * 1664525u + 1013904223u;
                     edited = true;
                 }
@@ -151,22 +124,20 @@ namespace core {
             }
             ImGui::TextDisabled("Editing rebuilds the affected chunks and their LODs.");
 
-            // The single dispatch point. Held to the end of the frame's UI so a
-            // drag across several fields costs one rebuild, not one per field.
             if (edited) applyRock();
 
             ImGui::End();
         }
 
         std::string getAspectRatioStr(uint32_t w, uint32_t h) const {
-            if (w == 1366 && h == 768) return "16:9"; // Hack for the popular laptop resolution
-            
+            if (w == 1366 && h == 768) return "16:9";
+
             uint32_t divisor = std::gcd(w, h);
             uint32_t rx = w / divisor;
             uint32_t ry = h / divisor;
-            
-            if (rx == 8 && ry == 5) return "16:10"; // 16:10 reads more naturally than 8:5
-            
+
+            if (rx == 8 && ry == 5) return "16:10";
+
             return std::to_string(rx) + ":" + std::to_string(ry);
         }
 
@@ -178,32 +149,23 @@ namespace core {
         void draw() {
             if (!showMainMenuBar) return;
 
-            // ==========================================
-            // TOP MENU (MAIN MENU BAR)
-            // ==========================================
             if (ImGui::BeginMainMenuBar()) {
-                
-                // Plain (non-clickable) text, as requested
                 ImGui::TextDisabled("(Game WIP)");
                 ImGui::TextDisabled("(Engine WIP)");
-                
-                ImGui::Separator(); // Vertical separator bar
 
-                // Menu item: Render
+                ImGui::Separator();
+
                 if (ImGui::BeginMenu("Render")) {
-                    // Clicking the MenuItem toggles the bool flag
                     ImGui::MenuItem("Stats", nullptr, &showStatsWindow);
                     ImGui::MenuItem("Settings", nullptr, &showSettingsWindow);
                     ImGui::EndMenu();
                 }
 
-                // Menu item: Debug
                 if (ImGui::BeginMenu("Debug")) {
                     ImGui::MenuItem("Debug Registry", nullptr, &showRegistryWindow);
                     ImGui::EndMenu();
                 }
 
-                // Menu item: Voxel
                 if (ImGui::BeginMenu("Voxel")) {
                     ImGui::MenuItem("Procedural Rock", nullptr, &showRockWindow);
                     ImGui::EndMenu();
@@ -212,10 +174,6 @@ namespace core {
                 ImGui::EndMainMenuBar();
             }
 
-            // ==========================================
-            // SEPARATE FLOATING WINDOWS
-            // ==========================================
-            
             if (showStatsWindow) {
                 if (ImGui::Begin("Stats", &showStatsWindow)) {
                     ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
@@ -232,13 +190,11 @@ namespace core {
                         const auto& nativeMode = displayMgr.getNativeMode();
                         const auto& currentSettings = engine->device->getSettings();
 
-                        // Local state for the TWO lists
                         static int displaySelectedIdx = -1;
                         static int renderSelectedIdx = -1;
                         static bool vsync = currentSettings.vsync;
                         static bool fullscreen = currentSettings.fullscreen;
 
-                        // Initialize the indices on first open
                         if (displaySelectedIdx == -1 && !modes.empty()) {
                             for (int i = 0; i < modes.size(); ++i) {
                                 if (modes[i].width == static_cast<uint32_t>(currentSettings.width) &&
@@ -256,18 +212,14 @@ namespace core {
                                     renderSelectedIdx = i; break;
                                 }
                             }
-                            if (renderSelectedIdx == -1) renderSelectedIdx = displaySelectedIdx; // Fall back to the display resolution
+                            if (renderSelectedIdx == -1) renderSelectedIdx = displaySelectedIdx;
                         }
 
                         if (!modes.empty()) {
-                            
-                            // ==========================================
-                            // Lambda that draws a ComboBox
-                            // ==========================================
                             auto drawResCombo = [&](const char* label, int& outIdx) {
-                                std::string preview = std::to_string(modes[outIdx].width) + "x" + 
-                                                      std::to_string(modes[outIdx].height) + " (" + 
-                                                      std::to_string(modes[outIdx].refreshRateNum / std::max(1u, modes[outIdx].refreshRateDen)) + "Hz) [" + 
+                                std::string preview = std::to_string(modes[outIdx].width) + "x" +
+                                                      std::to_string(modes[outIdx].height) + " (" +
+                                                      std::to_string(modes[outIdx].refreshRateNum / std::max(1u, modes[outIdx].refreshRateDen)) + "Hz) [" +
                                                       getAspectRatioStr(modes[outIdx].width, modes[outIdx].height) + "]";
 
                                 if (ImGui::BeginCombo(label, preview.c_str(), ImGuiComboFlags_HeightLarge)) {
@@ -277,10 +229,10 @@ namespace core {
                                     for (int i = 0; i < modes.size(); ++i) {
                                         float ratio = (float)modes[i].width / (float)modes[i].height;
                                         if (std::abs(ratio - nativeRatio) < 0.01f) {
-                                            ImGui::PushID(i); 
+                                            ImGui::PushID(i);
                                             bool isSelected = (outIdx == i);
-                                            std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) + 
-                                                                  " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" + 
+                                            std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) +
+                                                                  " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" +
                                                                   getAspectRatioStr(modes[i].width, modes[i].height) + "]";
                                             if (ImGui::Selectable(modeStr.c_str(), isSelected)) outIdx = i;
                                             if (isSelected) ImGui::SetItemDefaultFocus();
@@ -292,10 +244,10 @@ namespace core {
                                     for (int i = 0; i < modes.size(); ++i) {
                                         float ratio = (float)modes[i].width / (float)modes[i].height;
                                         if (std::abs(ratio - nativeRatio) >= 0.01f) {
-                                            ImGui::PushID(i); 
+                                            ImGui::PushID(i);
                                             bool isSelected = (outIdx == i);
-                                            std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) + 
-                                                                  " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" + 
+                                            std::string modeStr = std::to_string(modes[i].width) + "x" + std::to_string(modes[i].height) +
+                                                                  " (" + std::to_string(modes[i].refreshRateNum / std::max(1u, modes[i].refreshRateDen)) + "Hz) [" +
                                                                   getAspectRatioStr(modes[i].width, modes[i].height) + "]";
                                             if (ImGui::Selectable(modeStr.c_str(), isSelected)) outIdx = i;
                                             if (isSelected) ImGui::SetItemDefaultFocus();
@@ -306,22 +258,18 @@ namespace core {
                                 }
                             };
 
-                            // ==========================================
-                            // Draw the UI elements
-                            // ==========================================
                             ImGui::Text("Display Settings (Window / SwapChain)");
                             drawResCombo("##DisplayRes", displaySelectedIdx);
                             ImGui::Checkbox("Fullscreen (Borderless)", &fullscreen);
                             ImGui::Checkbox("VSync", &vsync);
-                            
+
                             ImGui::Spacing();
                             ImGui::Separator();
                             ImGui::Spacing();
 
                             ImGui::Text("3D Render Settings (Internal Scale)");
                             drawResCombo("##RenderRes", renderSelectedIdx);
-                            
-                            // Compute the current scaling percentage
+
                             float scalePct = ((float)modes[renderSelectedIdx].width / (float)modes[displaySelectedIdx].width) * 100.0f;
                             if (std::abs(scalePct - 100.0f) < 1.0f) {
                                 ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Render Scale: Native (100%%)");
@@ -331,26 +279,21 @@ namespace core {
                                 ImGui::TextColored(ImVec4(0.0f, 0.8f, 1.0f, 1.0f), "Render Scale: Super-Sampled (%.0f%%) - Quality Mode", scalePct);
                             }
                         }
-                        
+
                         ImGui::Spacing();
                         ImGui::Separator();
                         ImGui::TextDisabled("Native Display: %dx%d (%s)", nativeMode.width, nativeMode.height, getAspectRatioStr(nativeMode.width, nativeMode.height).c_str());
                         ImGui::Separator();
                         ImGui::Spacing();
 
-                        // ==========================================
-                        // Apply button
-                        // ==========================================
                         if (ImGui::Button("Apply Settings", ImVec2(-1, 30))) {
                             rhi::graphicsSettings newSettings = currentSettings;
                             if (!modes.empty()) {
-                                // 1. Window (SwapChain) settings
                                 newSettings.width = modes[displaySelectedIdx].width;
                                 newSettings.height = modes[displaySelectedIdx].height;
                                 newSettings.refreshRateNumerator = modes[displaySelectedIdx].refreshRateNum;
                                 newSettings.refreshRateDenominator = modes[displaySelectedIdx].refreshRateDen;
-                                
-                                // 2. Internal 3D render settings
+
                                 newSettings.renderWidth = modes[renderSelectedIdx].width;
                                 newSettings.renderHeight = modes[renderSelectedIdx].height;
                             }
@@ -369,11 +312,9 @@ namespace core {
             }
 
             if (showRegistryWindow) {
-                // Set the default window size when it opens for the first time
                 ImGui::SetNextWindowSize(ImVec2(300, 400), ImGuiCond_FirstUseEver);
-                
+
                 if (ImGui::Begin("Debug Registry", &showRegistryWindow)) {
-                    // Invoke our variable registry (it draws the sliders and checkboxes)
                     DebugRegistry::get().renderImGui();
                 }
                 ImGui::End();
@@ -381,7 +322,7 @@ namespace core {
 
             if (showRockWindow) drawRockWindow();
         }
-        
+
         void toggle() { showMainMenuBar = !showMainMenuBar; }
     };
 }

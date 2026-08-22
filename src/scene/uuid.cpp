@@ -4,16 +4,6 @@
 #include <random>
 
 namespace {
-
-    // One 64-bit Mersenne Twister behind a mutex, rather than a thread_local
-    // generator per thread. Entities are created from the UI thread and from
-    // scene loading, and two generators seeded from the same low-resolution
-    // random_device on the same tick would hand out the same sequence -- which
-    // is precisely the collision this type exists to rule out.
-    //
-    // The lock is uncontended in practice (a few calls per scene load) and the
-    // alternative, seeding each thread from a shared atomic counter, buys
-    // nothing measurable here.
     std::mutex g_uuidMutex;
 
     std::mt19937_64& generator() {
@@ -30,13 +20,9 @@ namespace {
 }
 
 namespace core {
-
     uint64_t makeUUID() {
         std::lock_guard<std::mutex> lock(g_uuidMutex);
 
-        // Retry rather than or-in a bit: zero is the one value the whole scheme
-        // reserves, and biasing it to some other specific value would make that
-        // value twice as likely as every other.
         uint64_t value = generator()();
         while (value == 0) {
             value = generator()();

@@ -1,11 +1,10 @@
 #include "rhi/memory/bindlessRegistry.h"
 
 namespace rhi {
-
     void bindlessRegistry::initialize(ID3D12Device* device, uint32_t maxItems) {
         maxDescriptors = maxItems;
         currentIndex = 0;
-        
+
         while(!freeIndices.empty()) freeIndices.pop();
 
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
@@ -48,7 +47,7 @@ namespace rhi {
         if (!handle.isValid()) return;
 
         std::lock_guard<std::mutex> lock(registryMutex);
-        freeIndices.push(handle.index); 
+        freeIndices.push(handle.index);
     }
 
     void bindlessRegistry::createSrvTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index) {
@@ -57,12 +56,12 @@ namespace rhi {
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDesc.Texture2D.MostDetailedMip = 0;
-        srvDesc.Texture2D.MipLevels = (UINT)-1; 
-        
+        srvDesc.Texture2D.MipLevels = (UINT)-1;
+
         device->CreateShaderResourceView(resource, &srvDesc, getCpuHandle(index));
     }
 
-    void bindlessRegistry::createUavTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index, uint32_t mipSlice/* = 0*/) {
+    void bindlessRegistry::createUavTexture2D(ID3D12Device* device, ID3D12Resource* resource, DXGI_FORMAT format, bindlessIndex index, uint32_t mipSlice) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
         uavDesc.Format = format;
         uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -72,14 +71,14 @@ namespace rhi {
         device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, getCpuHandle(index));
     }
 
-    void bindlessRegistry::createSrvBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index, uint32_t firstElement /* = 0 */) {
+    void bindlessRegistry::createSrvBuffer(ID3D12Device* device, ID3D12Resource* resource, uint32_t numElements, uint32_t stride, bindlessIndex index, uint32_t firstElement ) {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
         srvDesc.Format = DXGI_FORMAT_UNKNOWN;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        
-        srvDesc.Buffer.FirstElement = firstElement; 
-        
+
+        srvDesc.Buffer.FirstElement = firstElement;
+
         srvDesc.Buffer.NumElements = numElements;
         srvDesc.Buffer.StructureByteStride = stride;
         srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
@@ -102,7 +101,7 @@ namespace rhi {
 
     D3D12_CPU_DESCRIPTOR_HANDLE bindlessRegistry::getCpuHandle(bindlessIndex index) const {
         if (!index.isValid()) throw std::runtime_error("BindlessRegistry: Attempting to get CPU handle for invalid index!");
-        
+
         D3D12_CPU_DESCRIPTOR_HANDLE handle = globalHeap->GetCPUDescriptorHandleForHeapStart();
         handle.ptr += static_cast<SIZE_T>(index.index) * descriptorSize;
         return handle;
@@ -110,7 +109,7 @@ namespace rhi {
 
     D3D12_GPU_DESCRIPTOR_HANDLE bindlessRegistry::getGpuHandle(bindlessIndex index) const {
         if (!index.isValid()) throw std::runtime_error("BindlessRegistry: Attempting to get GPU handle for invalid index!");
-        
+
         D3D12_GPU_DESCRIPTOR_HANDLE handle = globalHeap->GetGPUDescriptorHandleForHeapStart();
         handle.ptr += static_cast<UINT64>(index.index) * descriptorSize;
         return handle;

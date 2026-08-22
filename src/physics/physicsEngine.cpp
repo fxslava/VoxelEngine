@@ -20,21 +20,9 @@
 #include <thread>
 
 namespace physics {
-
     using namespace internal;
 
     namespace {
-
-        // ================================================================
-        // JOLT PROCESS GLOBALS
-        //
-        // The allocator hook, the type Factory and the trace callbacks are
-        // per-process, not per-PhysicsSystem, so they are reference counted
-        // here rather than tied to one PhysicsEngine. A second PhysicsEngine
-        // (a tool, a test fixture, a headless server view) would otherwise
-        // either re-register types or, on teardown, delete the Factory out
-        // from under the instance still running.
-        // ================================================================
         void joltTrace(const char* format, ...) {
             char buffer[1024];
 
@@ -43,8 +31,6 @@ namespace physics {
             const int written = vsnprintf(buffer, sizeof(buffer), format, args);
             va_end(args);
 
-            // Negative means the format itself was bad; anything larger than the
-            // buffer was truncated, which vsnprintf has already terminated for us.
             if (written > 0) {
                 LOG_INFO("[Jolt] {}", buffer);
             }
@@ -54,7 +40,7 @@ namespace physics {
         bool joltAssertFailed(const char* expression, const char* message, const char* file, JPH::uint line) {
             LOG_ERROR("[Jolt] Assert failed at {}:{}: ({}) {}",
                       file, line, expression, message != nullptr ? message : "");
-            return true;   // break into the debugger
+            return true;
         }
 #endif
 
@@ -110,7 +96,7 @@ namespace physics {
             switch (desc.shape) {
             case ShapeKind::Sphere: {
                 JPH::SphereShapeSettings settings(desc.radius);
-                settings.SetEmbedded();   // stack-allocated RefTarget
+                settings.SetEmbedded();
                 result = settings.Create();
                 break;
             }
@@ -129,10 +115,6 @@ namespace physics {
                 break;
             }
             case ShapeKind::Plane: {
-                // A half-space has infinite volume, so Jolt cannot derive mass
-                // or inertia for it. Refusing here rather than letting Jolt
-                // assert turns a crash in a release build into a logged, ignored
-                // body -- and the mistake is always the caller's.
                 if (desc.motion != MotionKind::Static) {
                     LOG_ERROR("physics: a Plane shape must be static; ignoring the body");
                     return {};
@@ -144,11 +126,6 @@ namespace physics {
                     return {};
                 }
 
-                // Constant zero: the plane passes through the body's own origin,
-                // so BodyDesc::position is what places it in the world. Folding
-                // the height into the constant instead would leave the body at
-                // the origin and its shape somewhere else, which every debug
-                // draw and every position query would then disagree about.
                 const JPH::Plane plane(normal.Normalized(), 0.0f);
 
                 JPH::PlaneShapeSettings settings(plane, nullptr, desc.planeHalfExtent);
@@ -161,8 +138,6 @@ namespace physics {
                 return {};
             }
 
-            // Jolt rejects degenerate shapes here -- a radius below the convex
-            // radius, a zero extent -- rather than at simulation time.
             if (result.HasError()) {
                 LOG_ERROR("physics: shape creation failed: {}", result.GetError().c_str());
                 return {};
@@ -176,8 +151,6 @@ namespace physics {
             }
             const int available = static_cast<int>(std::thread::hardware_concurrency());
 
-            // Leave one hardware thread for whichever thread is driving the
-            // frame; Jolt's pool is in addition to the caller, not inclusive.
             return available > 1 ? available - 1 : 1;
         }
 
@@ -195,7 +168,7 @@ namespace physics {
             }
         }
 
-    }   // namespace
+    }
 
     PhysicsEngine::Impl::Impl(const PhysicsEngineDesc& desc)
         : tempAllocator(desc.tempAllocatorBytes)
@@ -238,9 +211,6 @@ namespace physics {
                  1.0f / desc.fixedTimeStep,
                  desc.tempAllocatorBytes / (1024u * 1024u));
 
-        // The floor of last resort. Created here rather than left to each caller
-        // so that *every* world starts with somewhere to land, and dropped again
-        // automatically once voxel terrain provides real collision.
         if (desc.createDefaultGroundPlane) {
             BodyDesc plane;
             plane.shape           = ShapeKind::Plane;
@@ -310,9 +280,6 @@ namespace physics {
             impl->planetActive = true;
         }
 
-        // The step listener supplies all of the gravity. Leaving the uniform
-        // field in place would pull every body toward the planet *and* toward
-        // world -Y at the same time.
         impl->system.SetGravity(JPH::Vec3::sZero());
     }
 
@@ -365,10 +332,6 @@ namespace physics {
         settings.mGravityFactor  = desc.gravityFactor;
 
         if (desc.mass > 0.0f) {
-            // CalculateInertia, not MassAndInertiaProvided: take the mass as
-            // given but let Jolt derive the inertia tensor from the shape and
-            // scale it to that mass. Hand-written tensors are a common source
-            // of bodies that spin in ways nobody intended.
             settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
             settings.mMassPropertiesOverride.mMass = desc.mass;
         }
@@ -415,8 +378,6 @@ namespace physics {
         out.position = toDouble3(joltBody.GetPosition());
         out.rotation = toFloat4(joltBody.GetRotation());
 
-        // Static bodies have no MotionProperties at all, and Jolt's velocity
-        // accessors dereference it unconditionally once asserts are compiled out.
         if (joltBody.IsStatic()) {
             out.linearVelocity  = Float3(0.0f, 0.0f, 0.0f);
             out.angularVelocity = Float3(0.0f, 0.0f, 0.0f);
@@ -465,8 +426,6 @@ namespace physics {
             return;
         }
 
-        // Positive test, so a NaN step length is rejected rather than propagated
-        // into every body position in the world.
         if (!(fixedDeltaTime > 0.0f)) {
             return;
         }

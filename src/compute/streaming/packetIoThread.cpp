@@ -5,7 +5,6 @@
 #include <algorithm>
 
 namespace compute::streaming {
-
     const char* toString(IoOp op) {
         return op == IoOp::Read ? "Read" : "Write";
     }
@@ -30,8 +29,6 @@ namespace compute::streaming {
 
     void PacketIoThreadPool::stop() {
         if (!m_running.load()) {
-            // Still join anything left over from a failed start, so stop() is
-            // safe to call twice and safe to call after a partial bring-up.
             for (auto& t : m_workers) if (t.joinable()) t.join();
             m_workers.clear();
             return;
@@ -40,9 +37,7 @@ namespace compute::streaming {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_running.store(false);
-            // Queued work is dropped. Work already in a worker's hands is not:
-            // the loop below checks m_running only between requests, so a write
-            // in progress finishes rather than leaving a half-written file.
+
             m_queue.clear();
             m_inFlight.clear();
         }
@@ -53,8 +48,6 @@ namespace compute::streaming {
 
         m_store = nullptr;
     }
-
-    // ── Submission ───────────────────────────────────────────────────────────
 
     uint64_t PacketIoThreadPool::submitRead(uint32_t packetIndex, uint64_t generation) {
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -114,9 +107,6 @@ namespace compute::streaming {
             return true;
         }
 
-        // Already running, or already finished. Recording it is still worth
-        // doing: if it is running, the worker stamps the completion; if it has
-        // finished, the entry is harmless and is cleared on the next drain.
         m_cancelled.insert(ticket);
         return false;
     }
@@ -126,16 +116,12 @@ namespace compute::streaming {
         return m_inFlight.count(packetIndex) != 0;
     }
 
-    // ── Completion ───────────────────────────────────────────────────────────
-
     void PacketIoThreadPool::drainCompletions(std::vector<IoCompletion>& out) {
         std::vector<IoCompletion> taken;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             taken.swap(m_ready);
-            // Cancellation records only matter until the completion they refer
-            // to has been handed over. Clearing here bounds the set by one
-            // tick's cancels rather than by the session's.
+
             m_cancelled.clear();
         }
 
@@ -165,8 +151,6 @@ namespace compute::streaming {
         s.readyCount     = static_cast<uint32_t>(m_ready.size());
         return s;
     }
-
-    // ── The worker ───────────────────────────────────────────────────────────
 
     void PacketIoThreadPool::workerMain() {
         for (;;) {
@@ -224,9 +208,6 @@ namespace compute::streaming {
         if (request.op == IoOp::Read) {
             std::vector<uint8_t> blob;
             if (!m_store->read(request.packetIndex, blob)) {
-                // "Not there" and "could not be read" both land here. They are
-                // separated by the store, not by us: a store that has the file
-                // returns its bytes, so an empty result is a miss.
                 out.missing = true;
                 return;
             }
@@ -246,8 +227,6 @@ namespace compute::streaming {
             return;
         }
 
-        // Write. The header build and the hash happen HERE, on the worker --
-        // see the file header for why that placement is the whole point.
         std::vector<uint8_t> blob;
         blob.reserve(sizeof(PacketBlobHeader) + request.payload.size());
         encodePacketBlob(request.coord, request.occupancy,
@@ -258,4 +237,4 @@ namespace compute::streaming {
         out.occupancy = request.occupancy;
     }
 
-} // namespace compute::streaming
+}

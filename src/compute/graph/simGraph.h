@@ -1,7 +1,7 @@
 #pragma once
 #include "compute/graph/iSimNode.h"
-#include "compute/cudaHelper.h" // Our error-handling helper
-#include "core/logger.h"        // spdlog
+#include "compute/cudaHelper.h"
+#include "core/logger.h"
 #include <vector>
 #include <memory>
 #include <unordered_map>
@@ -10,7 +10,6 @@
 #include <cuda.h>
 
 namespace compute {
-
     class SimGraph {
     private:
         std::string graphName;
@@ -22,17 +21,11 @@ namespace compute {
 
         SimDataBundle m_bundle{};
 
-        // Explicit dependency graph: dependent → [dependencies]
-        // Key — a node; value — the list of nodes that must complete before it.
         std::unordered_map<iSimNode*, std::vector<iSimNode*>> dependencyMap;
 
-        // Topological order for updateRuntimeParams (filled during bake)
         std::vector<iSimNode*> sortedNodes;
 
-        // Topological sort (Kahn's algorithm).
-        // Returns false when a cycle is detected.
         bool topologicalSort(std::vector<iSimNode*>& sorted) const {
-            // Build in-degree and adjacency (dependency → dependents)
             std::unordered_map<iSimNode*, int> inDegree;
             std::unordered_map<iSimNode*, std::vector<iSimNode*>> dependents;
 
@@ -47,7 +40,6 @@ namespace compute {
                 }
             }
 
-            // Seed: nodes with no incoming dependencies
             std::vector<iSimNode*> queue;
             for (auto& n : nodes) {
                 if (inDegree[n.get()] == 0)
@@ -93,8 +85,6 @@ namespace compute {
             return ptr;
         }
 
-        // Sets a dependency: dependent runs AFTER dependency.
-        // Called externally (particleSystemManager / SimulationEngine).
         void addDependency(iSimNode* dependency, iSimNode* dependent) {
             dependencyMap[dependent].push_back(dependency);
         }
@@ -105,17 +95,14 @@ namespace compute {
 
             CUDA_CHECK(cuGraphCreate(&currentGraph, 0));
 
-            // Topological sort to determine build order
             if (!topologicalSort(sortedNodes)) {
                 LOG_ERROR("[SimGraph] Dependency cycle detected in graph '{}'!", graphName);
                 return false;
             }
 
-            // Map iSimNode* → CUgraphNode for dependency resolution
             std::unordered_map<iSimNode*, CUgraphNode> builtNodes;
 
             for (auto* node : sortedNodes) {
-                // Collect the CUgraphNode dependencies for this node
                 std::vector<CUgraphNode> cudaDeps;
                 auto it = dependencyMap.find(node);
                 if (it != dependencyMap.end()) {
@@ -131,7 +118,6 @@ namespace compute {
                     builtNodes[node] = graphNode;
             }
 
-            // Instantiate the executable graph
             CUDA_CHECK(cuGraphInstantiate(&executableGraph, currentGraph, 0));
 
             LOG_INFO("[SimGraph] Graph '{}' baked successfully with {} nodes.", graphName, sortedNodes.size());
@@ -146,9 +132,9 @@ namespace compute {
 
         void updateRuntimeParams(float dt) {
             if (!executableGraph) return;
-            
+
             m_bundle.particles.frame++;
-            
+
             for (auto* node : sortedNodes) {
                 node->updateRuntimeParams(executableGraph, m_bundle, dt);
             }
@@ -164,4 +150,4 @@ namespace compute {
         }
     };
 
-} // namespace compute
+}

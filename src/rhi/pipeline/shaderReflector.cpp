@@ -13,7 +13,7 @@ namespace rhi {
         DxcBuffer reflectionBuffer;
         reflectionBuffer.Ptr = shaderBlob->GetBufferPointer();
         reflectionBuffer.Size = shaderBlob->GetBufferSize();
-        reflectionBuffer.Encoding = DXC_CP_ACP; 
+        reflectionBuffer.Encoding = DXC_CP_ACP;
 
         HRESULT hr = utils->CreateReflection(&reflectionBuffer, IID_PPV_ARGS(&reflector));
         if (FAILED(hr)) return false;
@@ -39,21 +39,21 @@ namespace rhi {
 
         ID3D12ShaderReflectionConstantBuffer* cb = reflector->GetConstantBufferByName("MaterialData");
         D3D12_SHADER_BUFFER_DESC cbDesc;
-        
+
         if (cb && SUCCEEDED(cb->GetDesc(&cbDesc))) {
             materialBufferSize = cbDesc.Size;
-            
+
             for (UINT i = 0; i < cbDesc.Variables; i++) {
                 ID3D12ShaderReflectionVariable* var = cb->GetVariableByIndex(i);
                 D3D12_SHADER_VARIABLE_DESC varDesc;
-                
+
                 if (SUCCEEDED(var->GetDesc(&varDesc))) {
                     core::ShaderVariableInfo info;
                     info.name = varDesc.Name;
                     info.nameHash = core::hashString(varDesc.Name);
                     info.offset = varDesc.StartOffset;
                     info.size = varDesc.Size;
-                    
+
                     materialProperties[info.nameHash] = info;
                 }
             }

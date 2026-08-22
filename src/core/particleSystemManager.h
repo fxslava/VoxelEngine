@@ -10,8 +10,8 @@
 #include "compute/graph/nodes/EmitterNode.h"
 #include "compute/graph/nodes/ExtractionNode.h"
 #include "compute/graph/nodes/CollisionNode.h"
-#include "compute/graph/nodes/ErosionNode.h"        // [NEW]
-#include "compute/graph/nodes/ErosionEmitterNode.h" // [NEW]
+#include "compute/graph/nodes/ErosionNode.h"
+#include "compute/graph/nodes/ErosionEmitterNode.h"
 #include "compute/graph/simGraph.h"
 #include "compute/simulationEngine.h"
 
@@ -21,13 +21,11 @@
 #include "rhi/memory/bindlessRegistry.h"
 
 namespace core {
-
     class ParticleSystemManager {
     private:
         EngineContext* ctx = nullptr;
         entt::registry* registry = nullptr;
 
-        // --- [NEW] DRY helper: shared base for any CUDA particle simulation ---
         struct CudaParticleBase {
             entt::entity entity;
             uint32_t graphId;
@@ -43,31 +41,31 @@ namespace core {
         }
 
         entt::entity spawnBoxEmitter(
-            entt::registry& reg, 
+            entt::registry& reg,
             uint32_t count,
             DirectX::XMFLOAT3 min,
             DirectX::XMFLOAT3 max,
             float size = 0.05f);
 
         entt::entity spawnCudaEmitter(
-            entt::registry& reg, 
+            entt::registry& reg,
             uint32_t count,
-            DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max, 
+            DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max,
             float size,
             CUtexObject heightmapCudaTex,
-            DirectX::XMFLOAT3 terrainMin,          
-            DirectX::XMFLOAT3 terrainMax,          
+            DirectX::XMFLOAT3 terrainMin,
+            DirectX::XMFLOAT3 terrainMax,
             float terrainScale);
 
         entt::entity spawnErosionSystem(
-            entt::registry& reg, 
-            uint32_t count, 
-            CUtexObject heightmapTex, 
+            entt::registry& reg,
+            uint32_t count,
+            CUtexObject heightmapTex,
             CUsurfObject heightmapSurf,
             uint32_t mapWidth, uint32_t mapHeight,
-            DirectX::XMFLOAT3 terrainMin, 
+            DirectX::XMFLOAT3 terrainMin,
             DirectX::XMFLOAT3 terrainMax,
-            float size = 0.05f); // Added size so the droplets can be rendered
+            float size = 0.05f);
 
         void update(entt::registry& reg);
     };

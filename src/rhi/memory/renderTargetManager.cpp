@@ -6,53 +6,13 @@
 #include <new>
 
 namespace renderer {
-
-    // ==========================================================================
-    // ALLOCATION FAILURE -- THE CONTRACT FOR THIS WHOLE FILE
-    //
-    // (Section note, not a comment on allocationFits() alone. It governs both
-    // create*Internal() functions and the four public accessors below.)
-    //
-    // ⚠️ EVERY CREATION PATH BELOW USED TO IGNORE ITS OWN RETURN VALUE, and that
-    // is the whole of the "raising a pool size crashes on boot" bug.
-    //
-    // gpuBuffer::create() reports an out-of-memory D3D12MA::CreateResource by
-    // returning false and leaving `resource` null. createBufferInternal()
-    // discarded that bool, so the pool gained an entry holding a gpuBuffer with
-    // no D3D12 resource behind it, and getPersistentBuffer() handed back a
-    // PERFECTLY NON-NULL pointer to it. Every caller in the engine guards with
-    // `if (!buffer) return false;` -- and every one of those guards passed.
-    //
-    // What the null resource then did depended on which caller got it:
-    //
-    //   getSharedHandle()  -> nullptr -> CudaManager::importDx12Buffer() returns
-    //                         0, which IS checked, so the voxel cache degraded
-    //                         politely. This is why the failure looked
-    //                         intermittent rather than universal.
-    //   getGpuAddress()    -> 0, bound as a vertex buffer / root UAV address.
-    //                         That is a device removal a frame or two later,
-    //                         with a call stack pointing at the draw rather than
-    //                         at the allocation, which is why it never got
-    //                         traced back to here.
-    //
-    // So the contract is now spelled out and enforced in one place: a creation
-    // that cannot be met returns an entry with a NULL smart pointer, the public
-    // acquire/getPersistent* functions return nullptr, and NOTHING BROKEN IS
-    // EVER PUT IN THE POOL -- a subsequent request at a smaller size has to find
-    // no entry and mint a fresh one, which is exactly how a caller falls back to
-    // a safe default budget.
-    // ==========================================================================
     bool renderTargetManager::allocationFits(uint64_t bytes, const std::string& name) const {
         if (bytes == 0) {
             LOG_ERROR("[RenderTargets] '{}' was asked for at zero bytes; refusing.", name);
             return false;
         }
 
-        // D3D12 caps a single buffer resource well below this, but the multiply
-        // that produces `bytes` is the caller's and a 32-bit overflow upstream
-        // shows up here as an absurd width. Cheaper to name it than to let
-        // CreateResource report E_INVALIDARG with no size in the message.
-        constexpr uint64_t kAbsurd = 64ull * 1024ull * 1024ull * 1024ull;   // 64 GiB
+        constexpr uint64_t kAbsurd = 64ull * 1024ull * 1024ull * 1024ull;
         if (bytes >= kAbsurd) {
             LOG_ERROR("[RenderTargets] '{}' asked for {:.2f} GiB, which is past anything this "
                       "engine allocates; refusing without troubling the driver.",
@@ -60,14 +20,11 @@ namespace renderer {
             return false;
         }
 
-        if (!allocator) return true;   // tests and headless paths
+        if (!allocator) return true;
 
         D3D12MA::Budget local = {};
         allocator->GetBudget(&local, nullptr);
 
-        // No budget reported means no IDXGIAdapter3 underneath -- a WARP device
-        // or an old runtime. Pass, rather than refusing every allocation on a
-        // machine where the question cannot be asked.
         if (local.BudgetBytes == 0) return true;
 
         const uint64_t used = local.UsageBytes;
@@ -100,14 +57,9 @@ namespace renderer {
         if (desc.width == 0 || desc.height == 0) {
             LOG_ERROR("[RenderTargets] '{}' was asked for at {}x{}; refusing.",
                       name, desc.width, desc.height);
-            return newPt;   // .texture stays null
+            return newPt;
         }
 
-        // The try/catch is not decoration: a texture's views come out of
-        // poolDescriptorAllocator::allocate(), which THROWS on an exhausted heap
-        // -- see acquire()'s reclaim path, which exists precisely because of it.
-        // Under memory pressure that unwind would otherwise pass through the
-        // render graph's pass declaration, which has no handler.
         try {
             bool ok = false;
             newPt.texture = std::make_unique<gpuTexture>();
@@ -173,11 +125,9 @@ namespace renderer {
         if (desc.numElements == 0 || desc.elementStride == 0) {
             LOG_ERROR("[RenderTargets] '{}' was asked for at {} x {} bytes; refusing.",
                       name, desc.numElements, desc.elementStride);
-            return newPb;   // .buffer stays null
+            return newPb;
         }
 
-        // 64-bit throughout. The pool sizes are user-settable now, and 286
-        // million vertices at 60 bytes is past what a 32-bit product holds.
         const uint64_t bufferSize = static_cast<uint64_t>(desc.numElements)
                                   * static_cast<uint64_t>(desc.elementStride);
 
@@ -199,9 +149,6 @@ namespace renderer {
                 desc.isShared
             );
 
-            // isValid() as well as the bool: createWithViews() reports the
-            // allocation, and this also catches the CreateSharedHandle half of
-            // it, which fails after the resource itself exists.
             if (!ok || !newPb.buffer->isValid()) {
                 LOG_ERROR("[RenderTargets] Could not create '{}' ({} x {} B = {:.1f} MiB{}); "
                           "the caller gets nullptr rather than a buffer with no resource behind it.",
@@ -241,9 +188,6 @@ namespace renderer {
         rtvHeap   = rtvAllocator;
         registry  = bindlessReg;
 
-        // Starts at 1 rather than 0 so that a freshly created entry, stamped
-        // with the current frame, is never mistaken for one that has been idle
-        // since before the manager existed.
         frameCounter = 1;
     }
 
@@ -252,8 +196,6 @@ namespace renderer {
     }
 
     void renderTargetManager::clearAll() {
-        // Everything goes, including resources the GPU may still be reading, so
-        // the flush is not optional. This is a shutdown / device-reset path.
         if (queue) queue->flush();
 
         retiredResources.clear();
@@ -276,23 +218,12 @@ namespace renderer {
         bufferPool.erase(std::remove_if(bufferPool.begin(), bufferPool.end(),
             [](const PooledBuffer& pb) { return pb.buffer == nullptr; }), bufferPool.end());
 
-        flushRetired(/*waitForGpu*/ false);
+        flushRetired( false);
     }
 
-    // ==========================================================================
-    // RETIREMENT
-    // ==========================================================================
-
     uint64_t renderTargetManager::retirementFence() {
-        // No queue means no GPU timeline to wait on -- the resource can be
-        // destroyed as soon as the pool lets go of it. Only tests are in that
-        // position; every renderer passes its main queue.
         if (!queue) return 0;
 
-        // signal() enqueues after everything already submitted, which is exactly
-        // the set of command lists that can still reference a free entry. The
-        // list currently being recorded cannot: acquire() and release() never
-        // move an entry that this frame has touched.
         return queue->signal();
     }
 
@@ -323,8 +254,6 @@ namespace renderer {
             if (!pt.isFree || pt.isPersistent || !pt.texture) continue;
             if (frameCounter - pt.lastUsedFrame < minIdleFrames) continue;
 
-            // One signal for the whole sweep rather than one per entry: they are
-            // all being retired at the same point on the queue's timeline.
             if (!haveFence) {
                 fence = retirementFence();
                 haveFence = true;
@@ -382,23 +311,15 @@ namespace renderer {
     }
 
     void renderTargetManager::endFrame() {
-        // Order matters. Idle time is measured against the frame that has just
-        // ended, so the retirement sweep runs before the counter moves; the
-        // drain then runs last, so anything retired a moment ago whose fence has
-        // already completed is freed in the same call.
         retireFreeTextures(kRetentionFrames);
         retireFreeBuffers(kRetentionFrames);
 
         ++frameCounter;
 
-        flushRetired(/*waitForGpu*/ false);
+        flushRetired( false);
     }
 
     void renderTargetManager::retireAllTransients() {
-        // Idle time zero: everything free and non-persistent goes, however
-        // recently it was used. Entries still marked in-use belong to a graph
-        // that has not been cleared, and retiring those would free a resource
-        // its own pass still holds a pointer to.
         const uint32_t textures = retireFreeTextures(0);
         const uint32_t buffers  = retireFreeBuffers(0);
 
@@ -407,10 +328,8 @@ namespace renderer {
                       textures, buffers);
         }
 
-        flushRetired(/*waitForGpu*/ false);
+        flushRetired( false);
     }
-
-    // ==========================================================================
 
     gpuTexture* renderTargetManager::acquire(const textureDesc& desc, const std::string& name) {
         for (auto& pt : texturePool) {
@@ -423,17 +342,9 @@ namespace renderer {
             }
         }
 
-        // A miss means a new target, which means a new RTV. If the heap is close
-        // to full, reclaim before minting rather than after: allocate() throws on
-        // an empty heap, and the point of this whole class is that a viewport
-        // drag can never reach that.
         if (!desc.isDepthStencil && rtvHeap && rtvHeap->getFreeCount() <= kRtvHeadroom) {
-            // Idle time 1, not 0: an entry released earlier in *this* frame may
-            // still be referenced by the command list being recorded right now.
-            // Everything released by a previous frame is fair game, and blocking
-            // on the fence below is what makes destroying it safe.
             const uint32_t reclaimed = retireFreeTextures(1);
-            flushRetired(/*waitForGpu*/ true);
+            flushRetired( true);
 
             LOG_WARN("[RenderTargets] RTV heap down to {} free slot(s) while acquiring '{}' "
                      "({}x{}); reclaimed {} pooled target(s).",
@@ -441,7 +352,7 @@ namespace renderer {
         }
 
         PooledTexture newPt = createTextureInternal(desc, name);
-        if (!newPt.texture) return nullptr;   // refused; nothing broken enters the pool
+        if (!newPt.texture) return nullptr;
 
         gpuTexture* result = newPt.texture.get();
         texturePool.push_back(std::move(newPt));
@@ -453,33 +364,15 @@ namespace renderer {
             PooledTexture& pt = texturePool[i];
             if (!pt.isPersistent || pt.name != name) continue;
 
-            // Matched by name, but a persistent target is still sized. The TAA
-            // histories are looked up this way and are sized to the render
-            // resolution, so returning the existing one after that resolution
-            // changed hands back a target of the wrong size -- which is bound
-            // alongside correctly sized ones and removes the device. Rebuilding
-            // in place keeps the name stable for the next lookup.
             if (pt.desc == desc) {
                 pt.lastUsedFrame = frameCounter;
                 return pt.texture.get();
             }
 
-            // The old one is not destroyed here. It carries an RTV and a
-            // bindless SRV that the previous frame's command list may still be
-            // reading through, and this call happens while the next frame is
-            // being declared -- so it goes through the retirement queue like
-            // everything else.
             retireTexture(pt, retirementFence());
 
             PooledTexture rebuilt = createTextureInternal(desc, name);
 
-            // ⚠️ THE ENTRY IS ERASED, NOT LEFT HOLDING A NULL. The old resource
-            // is already retired, so this slot names nothing either way -- but a
-            // surviving entry would be MATCHED BY NAME by the next call and,
-            // because its desc is the one that just failed, would keep failing
-            // the `pt.desc == desc` test and retire-and-refuse forever. Erasing
-            // it means a caller retrying at a smaller size finds no entry and
-            // mints a fresh one, which is what makes a fallback budget work.
             if (!rebuilt.texture) {
                 texturePool.erase(texturePool.begin() + static_cast<ptrdiff_t>(i));
                 return nullptr;
@@ -522,7 +415,7 @@ namespace renderer {
         }
 
         PooledBuffer newPb = createBufferInternal(desc, name);
-        if (!newPb.buffer) return nullptr;   // refused; nothing broken enters the pool
+        if (!newPb.buffer) return nullptr;
 
         gpuBuffer* result = newPb.buffer.get();
         bufferPool.push_back(std::move(newPb));
@@ -539,29 +432,10 @@ namespace renderer {
                 return pb.buffer.get();
             }
 
-            // SAME NAME, DIFFERENT SIZE -- rebuild, exactly as getPersistentTarget
-            // does above and for the same reason. This used to return the old
-            // buffer and ignore the desc entirely, which was harmless only while
-            // every persistent buffer was created once at a size fixed in the
-            // source. The geometry cache's pools are now sized from a setting the
-            // user can change at runtime, and handing back the previous buffer
-            // there is not a stale-size bug that shows up on screen: the caller
-            // imports it into CUDA for the number of bytes it ASKED for, so a
-            // grown pool writes past the end of the allocation it was given.
-            //
-            // The old buffer goes through the retirement queue rather than being
-            // destroyed here -- a command list recorded this frame may still name
-            // it, and its CUDA import is the caller's to drop before it asks for
-            // the new size.
             retireBuffer(pb, retirementFence());
 
             PooledBuffer rebuilt = createBufferInternal(desc, name);
 
-            // Erased rather than left holding a null -- see the same case in
-            // getPersistentTarget() above for why a surviving entry would make
-            // the failure permanent instead of recoverable. This is the path a
-            // pool resize takes, so it is the one that has to let the caller
-            // come back at a smaller budget.
             if (!rebuilt.buffer) {
                 bufferPool.erase(bufferPool.begin() + static_cast<ptrdiff_t>(i));
                 return nullptr;
@@ -585,9 +459,6 @@ namespace renderer {
         for (auto it = bufferPool.begin(); it != bufferPool.end(); ++it) {
             if (!it->isPersistent || it->name != name) continue;
 
-            // Through the retirement queue, like every other release here: the
-            // caller has dropped its CUDA import, but a command list recorded
-            // this frame may still name the resource.
             retireBuffer(*it, retirementFence());
             bufferPool.erase(it);
             return true;

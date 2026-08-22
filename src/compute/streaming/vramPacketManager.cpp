@@ -6,7 +6,6 @@
 #include <cstring>
 
 namespace compute::streaming {
-
     const char* toString(VramAdmit admit) {
         switch (admit) {
             case VramAdmit::Started:         return "Started";
@@ -30,8 +29,6 @@ namespace compute::streaming {
         destroy();
     }
 
-    // ── Lifecycle ────────────────────────────────────────────────────────────
-
     bool VramPacketManager::initialize(CudaManager* cuda, const VramPacketConfig& config) {
         destroy();
 
@@ -45,10 +42,6 @@ namespace compute::streaming {
             return false;
         }
 
-        // A transfer holds its staging slot until its event fires, so a budget
-        // that promises more concurrent transfers than there are slots would
-        // simply never reach it -- and the shortfall would present as a
-        // streaming rate that is mysteriously below its configured ceiling.
         const uint32_t wanted = m_config.maxUploadsInFlight + m_config.maxDownloadsInFlight;
         if (wanted > m_config.stagingSlots) {
             LOG_WARN("VramPacketManager: {} concurrent transfers configured against {} staging slots; clamping",
@@ -73,9 +66,6 @@ namespace compute::streaming {
             return false;
         }
 
-        // NON_BLOCKING so a transfer never implicitly serialises against the
-        // legacy default stream, which the rest of the engine does not use but
-        // any third-party library linked in might.
         if (CUresult r = cuStreamCreate(&m_stream, CU_STREAM_NON_BLOCKING); r != CUDA_SUCCESS) {
             CUDA_CHECK(r);
             destroy();
@@ -87,8 +77,6 @@ namespace compute::streaming {
         for (uint32_t i = m_config.stagingSlots; i-- > 0; )
             m_freeStagingSlots.push_back(i);
 
-        // The allocator counts 64-byte granules. See the header for why an
-        // element size rather than a second allocator.
         m_allocator.initialize(granulesFor(m_config.poolBytes));
 
         m_counters = VramPacketStats{};
@@ -97,9 +85,6 @@ namespace compute::streaming {
 
     void VramPacketManager::destroy() {
         if (m_stream) {
-            // Everything in flight is writing into a staging slot or the pool,
-            // both of which are about to be freed. This is the one place a
-            // synchronise is correct.
             cuStreamSynchronize(m_stream);
             for (Transfer& transfer : m_inFlight)
                 if (transfer.event) m_eventPool.push_back(transfer.event);
@@ -122,8 +107,6 @@ namespace compute::streaming {
         m_cuda = nullptr;
     }
 
-    // ── Staging ──────────────────────────────────────────────────────────────
-
     uint32_t VramPacketManager::acquireStagingSlot() {
         if (m_freeStagingSlots.empty()) return UINT32_MAX;
         const uint32_t slot = m_freeStagingSlots.back();
@@ -138,8 +121,6 @@ namespace compute::streaming {
     uint8_t* VramPacketManager::stagingPtr(uint32_t slot) const {
         return static_cast<uint8_t*>(m_hStaging) + static_cast<size_t>(slot) * m_config.stagingSlotBytes;
     }
-
-    // ── Inbound ──────────────────────────────────────────────────────────────
 
     VramAdmit VramPacketManager::beginUpload(uint32_t packetIndex, const PacketCoord& coord,
                                              uint64_t occupancy, const uint8_t* payload, size_t bytes,
@@ -166,10 +147,6 @@ namespace compute::streaming {
             return VramAdmit::NoStagingSlot;
         }
 
-        // Allocate the device block BEFORE taking a staging slot. Both can
-        // fail, and failing on the pool after having copied 178 KiB into
-        // pinned memory would waste the one genuinely expensive step in the
-        // path for a request that was never going to succeed.
         const memory::MeshBlockAlloc block = m_allocator.allocate(std::max(1u, granulesFor(bytes)));
         if (!block.valid()) {
             m_counters.allocFailures++;
@@ -202,8 +179,6 @@ namespace compute::streaming {
             event = m_eventPool.back();
             m_eventPool.pop_back();
         } else if (cuEventCreate(&event, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
-            // Roll the whole admission back rather than leaving a packet marked
-            // Uploading with nothing to complete it.
             releaseStagingSlot(stagingSlot);
             m_allocator.free(block);
             m_resident.erase(packetIndex);
@@ -230,8 +205,6 @@ namespace compute::streaming {
         m_uploadsInFlight++;
         return VramAdmit::Started;
     }
-
-    // ── Outbound ─────────────────────────────────────────────────────────────
 
     bool VramPacketManager::beginDownload(uint32_t packetIndex) {
         if (!isReady()) return false;
@@ -269,9 +242,6 @@ namespace compute::streaming {
         }
         CUDA_CHECK(cuEventRecord(event, m_stream));
 
-        // The block is NOT freed here. It is the transfer's source, and handing
-        // its range to the next upload would have that upload overwrite the
-        // bytes this copy has not read yet.
         resident.stage = VramStage::Downloading;
 
         Transfer transfer;
@@ -306,8 +276,6 @@ namespace compute::streaming {
         resident.stage = VramStage::Absent;
     }
 
-    // ── The tick ─────────────────────────────────────────────────────────────
-
     void VramPacketManager::update(std::vector<VramTransferResult>& out) {
         if (!isReady()) return;
 
@@ -316,9 +284,6 @@ namespace compute::streaming {
 
             const CUresult status = cuEventQuery(transfer.event);
             if (status == CUDA_ERROR_NOT_READY) {
-                // Still running. Poll it again next tick; do NOT wait, and do
-                // not stop scanning -- transfers can complete out of order when
-                // a later one is smaller.
                 ++i;
                 continue;
             }
@@ -360,9 +325,6 @@ namespace compute::streaming {
                 if (ok) {
                     it->second.stage = VramStage::Resident;
                 } else {
-                    // The device copy is of unknown content. Give the block
-                    // back and let the coordinator start again from RAM, which
-                    // still holds the authoritative bytes.
                     freeBlock(it->second);
                     m_resident.erase(it);
                 }
@@ -377,10 +339,6 @@ namespace compute::streaming {
                                       stagingPtr(transfer.stagingSlot) + transfer.bytes);
             }
 
-            // A download exists so the packet can leave. Whether it succeeded
-            // or not, the device copy is no longer wanted -- on failure the RAM
-            // tier keeps whatever it already had, which is why a failed
-            // download costs residency rather than data.
             if (it != m_resident.end()) {
                 freeBlock(it->second);
                 m_resident.erase(it);
@@ -394,8 +352,6 @@ namespace compute::streaming {
 
         out.push_back(std::move(result));
     }
-
-    // ── Queries ──────────────────────────────────────────────────────────────
 
     VramStage VramPacketManager::stageOf(uint32_t packetIndex) const {
         auto it = m_resident.find(packetIndex);
@@ -442,4 +398,4 @@ namespace compute::streaming {
         return s;
     }
 
-} // namespace compute::streaming
+}

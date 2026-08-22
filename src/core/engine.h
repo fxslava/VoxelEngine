@@ -14,10 +14,9 @@
 #include "physics/characterController.h"
 
 namespace core {
-    // CLI-controlled execution options (see main.cpp). Defaults = normal interactive run.
     struct EngineRunOptions {
-        uint64_t exitAfterFrame = 0;    // 0 = run until the window closes
-        std::string dumpBuffersNode;    // empty = no dump requested
+        uint64_t exitAfterFrame = 0;
+        std::string dumpBuffersNode;
     };
 
     class Engine {
@@ -36,15 +35,10 @@ namespace core {
         DebugUI debugUI;
         rhi::graphicsSettings currentSettings;
 
-        // Physics. physicsEngine is declared first so that it is destroyed last:
-        // the bridge and the character both hold Jolt objects that belong to its
-        // PhysicsSystem, and members are destroyed in reverse declaration order.
         physics::PhysicsEngine physicsEngine;
         physics::VoxelCollisionBridge voxelCollision;
         physics::CharacterController character;
 
-        // Unconsumed simulation time carried between frames, and the fraction of
-        // a step it represents (0..1) for interpolating rendered transforms.
         float physicsAccumulator = 0.0f;
         float physicsInterpolationAlpha = 0.0f;
 

@@ -1,35 +1,3 @@
-/**
- * @file test_editor_undo.cpp
- * @brief The editor's undo history, against a real document.
- *
- * Objective: an edit reversed by Ctrl+Z must leave the registry in exactly the
- * state it was in before, and a Ctrl+Y must put it back -- including for the two
- * kinds of edit a value copy cannot express, a component appearing or
- * disappearing and an entity being created or destroyed.
- *
- * WHY THIS RUNS WITH NO GPU AND NO IMGUI
- *
- * Because the layer under test needs neither. CommandHistory and the concrete
- * commands know about entt and about EditorScene, and that is all; the only file
- * in the undo stack that includes <imgui.h> is editorUndo.h, which exists to
- * turn a press-and-release into a transaction boundary and is the one part of
- * the design that genuinely cannot be tested without a UI frame. Everything
- * below the transaction boundary is here.
- *
- * EditorScene is constructed with no AssetManager and no MaterialLibrary, which
- * it tolerates by design -- every use of them is null-guarded, because the same
- * tolerance is what lets a scene be loaded before the renderer is up.
- *
- * WHAT THE VOXEL WORLD HAS TO DO WITH THIS
- *
- * Nothing directly, and that is the design being verified. Commands never touch
- * the density field: EditorVoxelWorld::syncRocks() reconciles the registry
- * against what it last stamped, keyed by UUID, every frame. So the property the
- * GPU side depends on is that an undo restores component *values* and that a
- * recreated entity keeps its *identity* -- both asserted below. The dispatch
- * itself is covered by EditorRockWorld.
- */
-
 #include <gtest/gtest.h>
 
 #include "editor/commands/commandHistory.h"
@@ -53,7 +21,6 @@ using editor::ComponentValueCommand;
 using editor::EntityLifetimeCommand;
 
 namespace {
-
     using RigidBodyPresence = ComponentPresenceCommand<core::RigidBodyComponent>;
     using TransformEdit     = ComponentValueCommand<core::transform>;
 
@@ -72,20 +39,10 @@ namespace {
             return scene.registry().get<core::transform>(entity);
         }
 
-        /// The entity currently carrying `uuid`. Everything here resolves by id
-        /// rather than by handle, for the same reason the commands do.
         entt::entity byId(uint64_t uuid) const { return scene.findByUUID(uuid); }
 
-        /// Spelled as a predicate rather than compared against entt::null with
-        /// EXPECT_NE, because gtest's failure formatter cannot print entt::null_t
-        /// -- instantiating the printer for it is a page of template errors that
-        /// says nothing about the test.
         static bool exists(entt::entity entity) { return entity != entt::null; }
     };
-
-    // ==========================================================================
-    // COMPONENT VALUES
-    // ==========================================================================
 
     TEST_F(EditorUndoTest, UndoRestoresATransformAndRedoReappliesIt) {
         const entt::entity rock = scene.instantiateRock("Rock", XMFLOAT3{ 10.0f, 0.0f, 0.0f });
@@ -109,17 +66,10 @@ namespace {
         EXPECT_FLOAT_EQ(transformOf(byId(id)).position.z, -3.0f);
     }
 
-    // core::transform caches two matrices derived from its own TRS. Writing the
-    // component back verbatim would restore a cache that disagrees with the TRS
-    // beside it -- one frame of a smeared motion vector. The command rebuilds
-    // them, and this is what says so.
     TEST_F(EditorUndoTest, UndoRebuildsTheCachedMatrixInsteadOfRestoringAStaleOne) {
         const entt::entity rock = scene.instantiateRock("Rock", XMFLOAT3{ 1.0f, 2.0f, 3.0f });
         const uint64_t id = scene.uuidOf(rock);
 
-        // A "before" whose cached matrix is deliberately wrong: the TRS says the
-        // rock is at (1,2,3) and the cache says the origin. A command that copies
-        // the struct back would reinstate exactly this disagreement.
         core::transform before = transformOf(rock);
         before.currentMatrix  = DirectX::XMMatrixIdentity();
         before.previousMatrix = DirectX::XMMatrixIdentity();
@@ -133,7 +83,6 @@ namespace {
         const core::transform& restored = transformOf(byId(id));
         ASSERT_FLOAT_EQ(restored.position.x, 1.0f);
 
-        // The translation row of the cache has to agree with the TRS it came back with.
         const DirectX::XMFLOAT4X4 cached = [&] {
             DirectX::XMFLOAT4X4 m{};
             DirectX::XMStoreFloat4x4(&m, restored.currentMatrix);
@@ -153,14 +102,12 @@ namespace {
         core::transform b = a; b.position.x = 5.0f;
         core::transform c = a; c.position.x = 9.0f;
 
-        history.push(std::make_unique<TransformEdit>("Move", id, a, b), /*allowMerge*/ false);
-        history.push(std::make_unique<TransformEdit>("Move", id, b, c), /*allowMerge*/ true);
+        history.push(std::make_unique<TransformEdit>("Move", id, a, b),  false);
+        history.push(std::make_unique<TransformEdit>("Move", id, b, c),  true);
 
         EXPECT_EQ(history.undoDepth(), size_t{ 1 })
             << "a nudged slider left one history entry per nudge";
 
-        // The merged entry keeps the earliest "before", so one press walks the
-        // whole run back rather than half of it.
         ASSERT_TRUE(history.undo(ctx));
         EXPECT_FLOAT_EQ(transformOf(byId(id)).position.x, 0.0f);
 
@@ -184,15 +131,6 @@ namespace {
         EXPECT_FALSE(history.canRedo()) << "the abandoned branch survived a new edit";
     }
 
-    // ==========================================================================
-    // A COMPONENT EXISTING, OR NOT
-    //
-    // The case a value command cannot express, and the regression that motivated
-    // ComponentPresenceCommand: recording a removal as a value edit gives it an
-    // undo that correctly puts the body back and a redo that puts it back a
-    // second time instead of taking it away.
-    // ==========================================================================
-
     TEST_F(EditorUndoTest, RedoOfAComponentRemovalRemovesItRatherThanReAddingIt) {
         const entt::entity entity = scene.createEmpty("Body", XMFLOAT3{ 0.0f, 0.0f, 0.0f });
         const uint64_t id = scene.uuidOf(entity);
@@ -201,8 +139,6 @@ namespace {
         body.mass = 12.5f;
         scene.registry().emplace<core::RigidBodyComponent>(entity, body);
 
-        // Recorded before the removal and pushed already-applied, exactly as the
-        // inspector's Remove button does it.
         history.push(std::make_unique<RigidBodyPresence>(
             "Remove Rigid Body", RigidBodyPresence::Sense::Remove, id, body));
         scene.registry().remove<core::RigidBodyComponent>(entity);
@@ -234,10 +170,6 @@ namespace {
         EXPECT_TRUE(scene.registry().all_of<core::RigidBodyComponent>(byId(id)));
     }
 
-    // ==========================================================================
-    // AN ENTITY EXISTING, OR NOT
-    // ==========================================================================
-
     TEST_F(EditorUndoTest, UndoingADeleteBringsTheEntityBackUnderTheSameIdentity) {
         const entt::entity rock = scene.instantiateRock("Boulder", XMFLOAT3{ 5.0f, 1.0f, 2.0f });
         scene.registry().get<core::VoxelRockComponent>(rock).radius = 7.25f;
@@ -255,9 +187,6 @@ namespace {
 
         ASSERT_TRUE(history.undo(ctx));
 
-        // Same UUID, which is the property the voxel world depends on: syncRocks()
-        // keys its placements by this, so a restored rock is re-stamped under the
-        // key its density was cleared from rather than as a second rock.
         const entt::entity restored = byId(id);
         ASSERT_TRUE(exists(restored)) << "the entity did not come back";
 
@@ -286,14 +215,6 @@ namespace {
         EXPECT_TRUE(exists(byId(id)));
     }
 
-    // ==========================================================================
-    // IDENTITY ACROSS A REGISTRY REBUILD
-    //
-    // Leaving Play restores the document from a JSON snapshot, so every
-    // entt::entity taken before it names a different slot afterwards. Commands
-    // store UUIDs for exactly this reason, and this is the test that would fail
-    // if one of them ever stored a handle.
-    // ==========================================================================
     TEST_F(EditorUndoTest, AnUndoStillFindsItsTargetAfterTheRegistryIsRebuilt) {
         const entt::entity rock = scene.instantiateRock("Rock", XMFLOAT3{ 3.0f, 0.0f, 0.0f });
         const uint64_t id = scene.uuidOf(rock);
@@ -304,8 +225,6 @@ namespace {
 
         ASSERT_TRUE(history.execute(std::make_unique<TransformEdit>("Move", id, before, after), ctx));
 
-        // A Play/Stop round trip: the snapshot is taken with the edit applied and
-        // restored over a cleared registry.
         scene.captureSnapshot();
         scene.restoreSnapshot();
 
@@ -318,13 +237,6 @@ namespace {
             << "the undo did not reach the entity the rebuild produced";
     }
 
-    // ==========================================================================
-    // FAILURE AND BOUNDS
-    // ==========================================================================
-
-    // An entry whose target is gone is dropped rather than put back. Retrying it
-    // on the next press would fail again and leave the user on a key that does
-    // nothing.
     TEST_F(EditorUndoTest, AnUndoWhoseTargetIsGoneIsRefusedAndDropped) {
         const entt::entity rock = scene.instantiateRock("Rock", XMFLOAT3{ 0.0f, 0.0f, 0.0f });
         const uint64_t id = scene.uuidOf(rock);
@@ -336,7 +248,6 @@ namespace {
         ASSERT_TRUE(history.execute(std::make_unique<TransformEdit>("Move", id, before, after), ctx));
         ASSERT_EQ(history.undoDepth(), size_t{ 1 });
 
-        // Removed outside the history, which is what a scene load does.
         scene.destroyEntity(rock);
 
         EXPECT_FALSE(history.undo(ctx));
@@ -351,7 +262,7 @@ namespace {
         for (size_t i = 0; i < CommandHistory::kMaxEntries + 64; ++i) {
             core::transform step = base;
             step.position.x = static_cast<float>(i);
-            history.push(std::make_unique<TransformEdit>("Move", id, base, step), /*allowMerge*/ false);
+            history.push(std::make_unique<TransformEdit>("Move", id, base, step),  false);
         }
 
         EXPECT_EQ(history.undoDepth(), CommandHistory::kMaxEntries);

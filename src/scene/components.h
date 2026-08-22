@@ -4,8 +4,8 @@
 #include <cuda.h>
 
 #include "scene/camera.h"
-#include "core/shaderContracts.h" // ShaderVariableInfo used by MaterialComponent
-#include "core/hash.h"           // hashString, used to key material properties
+#include "core/shaderContracts.h"
+#include "core/hash.h"
 
 namespace rhi
 {
@@ -13,7 +13,6 @@ namespace rhi
 }
 
 namespace core {
-
     enum class RenderPipeline {
         ClassicIA,
         BindlessTessellation,
@@ -77,11 +76,6 @@ namespace core {
             }
         }
 
-        // A bindless descriptor index is a uint like any other; the name is what
-        // makes a call site readable. Kept as a distinct entry point rather than
-        // asking every caller to say setUint, because "set this texture" and "set
-        // this channel index" are different intentions on the same machinery --
-        // see PBR_ROUGHNESS_CHANNEL in scene/scene.h for the other one.
         void setTexture(uint32_t propertyHash, uint32_t bindlessIndex) {
             setUint(propertyHash, bindlessIndex);
         }
@@ -116,8 +110,8 @@ namespace core {
 
     struct ParticleRenderComponent {
         rhi::gpuBuffer* renderBuffer = nullptr;
-        uint32_t srvIndex = 0;                 
-        uint32_t maxParticles = 0;             
+        uint32_t srvIndex = 0;
+        uint32_t maxParticles = 0;
         float particleSize = 0.1f;
         RenderPipeline pipeline = RenderPipeline::ParticlesAdditive;
     };

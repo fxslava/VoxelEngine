@@ -1,27 +1,3 @@
-/**
- * @file test_packet_vram.cpp
- * @brief Tier 1: the compressed packet ring in VRAM and its transfer queue.
- *
- * NEEDS A CUDA DEVICE, and it is the only suite in the waterfall that does --
- * everything below it is host bookkeeping. No D3D12 though: the ring is a plain
- * device allocation, because nothing in the rasteriser reads a bitstream and
- * importing a shared buffer would buy an interop dependency and no capability.
- *
- * THE CENTRAL CLAIM is the round trip. A payload pushed into the manager and
- * pulled back out again must be byte-identical, through a pinned staging slot
- * in each direction and a size-class allocation in between. Everything else
- * here is about the ways that can go wrong without changing the bytes:
- *
- *   - a slot reused while a transfer is still reading it,
- *   - a block freed while a download is still sourcing from it,
- *   - a completion polled with cuStreamSynchronize instead of cuEventQuery,
- *     which would pass every correctness assertion and stall the editor.
- *
- * The last one cannot be asserted directly, so it is approached from the side:
- * update() is called immediately after a burst of transfers is queued and must
- * return with work still outstanding.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/cudaManager.h"
@@ -36,7 +12,6 @@ using namespace compute::streaming;
 using Clock = std::chrono::steady_clock;
 
 namespace {
-
     std::vector<uint8_t> makePayload(uint32_t packetIndex, size_t bytes) {
         std::vector<uint8_t> out(bytes);
         uint32_t state = packetIndex * 2654435761u + 12345u;
@@ -53,7 +28,7 @@ namespace {
                             static_cast<int32_t>(packetIndex / 160) };
     }
 
-} // namespace
+}
 
 class VramPacketTest : public ::testing::Test {
 protected:
@@ -78,11 +53,9 @@ protected:
         }
     }
 
-    /// A small ring, so the pool ceiling and the staging ceiling are both
-    /// reachable inside a test rather than only in a real session.
     VramPacketConfig smallConfig() const {
         VramPacketConfig config;
-        config.poolBytes            = 1ull * 1024 * 1024;   // 1 MiB
+        config.poolBytes            = 1ull * 1024 * 1024;
         config.stagingSlots         = 4;
         config.stagingSlotBytes     = 64ull * 1024;
         config.maxUploadsInFlight   = 3;
@@ -90,8 +63,6 @@ protected:
         return config;
     }
 
-    /// Pumps update() until `done`, with a wall-clock deadline so a lost event
-    /// fails the test rather than hanging the suite.
     bool pumpUntil(const std::function<bool()>& done, std::vector<VramTransferResult>& out,
                    double timeoutMs = 10000.0) {
         const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeoutMs));
@@ -102,10 +73,6 @@ protected:
         return done();
     }
 };
-
-// ===========================================================================
-// BRING-UP
-// ===========================================================================
 
 TEST_F(VramPacketTest, RefusesDegenerateConfigurations) {
     VramPacketConfig config = smallConfig();
@@ -121,9 +88,6 @@ TEST_F(VramPacketTest, RefusesDegenerateConfigurations) {
 }
 
 TEST_F(VramPacketTest, ClampsConcurrencyToTheStagingRing) {
-    // A transfer holds its slot until its event fires, so promising more
-    // concurrent transfers than there are slots would starve permanently --
-    // and would present as a streaming rate quietly below its own ceiling.
     VramPacketConfig config = smallConfig();
     config.stagingSlots         = 4;
     config.maxUploadsInFlight   = 8;
@@ -135,10 +99,6 @@ TEST_F(VramPacketTest, ClampsConcurrencyToTheStagingRing) {
     EXPECT_GE(manager.config().maxUploadsInFlight, 1u);
     EXPECT_GE(manager.config().maxDownloadsInFlight, 1u);
 }
-
-// ===========================================================================
-// THE ROUND TRIP
-// ===========================================================================
 
 TEST_F(VramPacketTest, RamToVramToRamIsByteIdentical) {
     ASSERT_TRUE(manager.initialize(cuda, smallConfig()));
@@ -168,7 +128,6 @@ TEST_F(VramPacketTest, RamToVramToRamIsByteIdentical) {
     EXPECT_GE(slot.capacity, slot.bytes) << "the size class must never be smaller than the payload";
     EXPECT_NE(manager.addressOf(17), 0u);
 
-    // ...and back down.
     results.clear();
     ASSERT_TRUE(manager.beginDownload(17));
     EXPECT_EQ(manager.stageOf(17), VramStage::Downloading);
@@ -183,16 +142,12 @@ TEST_F(VramPacketTest, RamToVramToRamIsByteIdentical) {
 
     EXPECT_EQ(results[0].payload, payload) << "the round trip changed the payload";
 
-    // A download exists so the packet can leave; the block goes with it.
     EXPECT_EQ(manager.stageOf(17), VramStage::Absent);
     EXPECT_EQ(manager.addressOf(17), 0u);
     EXPECT_EQ(manager.stats().residentPackets, 0u);
 }
 
 TEST_F(VramPacketTest, ManyPacketsRoundTripWithoutCrossContamination) {
-    // The failure this exists for is a staging slot recycled one transfer too
-    // early: every packet still arrives, and some of them carry another
-    // packet's bytes. Counters cannot see it; content can.
     ASSERT_TRUE(manager.initialize(cuda, smallConfig()));
 
     constexpr uint32_t kPackets = 24;
@@ -202,9 +157,6 @@ TEST_F(VramPacketTest, ManyPacketsRoundTripWithoutCrossContamination) {
 
     std::vector<VramTransferResult> results;
 
-    // Upload everything, retrying the back-pressure refusals. The unexpected
-    // refusal is recorded rather than asserted here: a GTest ASSERT_ expands to
-    // `return;` and cannot live in a predicate that has to return a bool.
     uint32_t admitted = 0;
     VramAdmit unexpected = VramAdmit::Started;
     ASSERT_TRUE(pumpUntil([&] {
@@ -226,9 +178,6 @@ TEST_F(VramPacketTest, ManyPacketsRoundTripWithoutCrossContamination) {
     EXPECT_EQ(manager.residentIndices().size(), kPackets);
     for (const auto& r : results) EXPECT_TRUE(r.ok);
 
-    // Blocks do not overlap. Checked here rather than trusted from the
-    // allocator's own suite, because the byte offset is this file's arithmetic
-    // (granule * 64) and the allocator's unit is granules.
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     for (uint32_t i = 0; i < kPackets; ++i) {
         const VramSlot slot = manager.slotOf(i);
@@ -240,7 +189,6 @@ TEST_F(VramPacketTest, ManyPacketsRoundTripWithoutCrossContamination) {
         ASSERT_GE(ranges[i].first, ranges[i - 1].second)
             << "block " << i << " overlaps its predecessor in the pool";
 
-    // Pull them all back and compare byte for byte.
     results.clear();
     std::vector<bool> requested(kPackets, false);
     uint32_t downloaded = 0;
@@ -271,8 +219,6 @@ TEST_F(VramPacketTest, ManyPacketsRoundTripWithoutCrossContamination) {
 }
 
 TEST_F(VramPacketTest, AnEmptyPacketRoundTripsWithoutACopy) {
-    // "Known to be all air" is a real, storable state and it must survive the
-    // VRAM tier without a zero-byte cuMemcpy, which some drivers reject.
     ASSERT_TRUE(manager.initialize(cuda, smallConfig()));
 
     ASSERT_EQ(manager.beginUpload(3, coordFor(3), 0, nullptr, 0, 1), VramAdmit::Started);
@@ -290,17 +236,11 @@ TEST_F(VramPacketTest, AnEmptyPacketRoundTripsWithoutACopy) {
     EXPECT_EQ(results[0].occupancy, 0u);
 }
 
-// ===========================================================================
-// ADMISSION AND BACK-PRESSURE
-// ===========================================================================
-
 TEST_F(VramPacketTest, RefusalsAreDistinguishedFromEachOther) {
     ASSERT_TRUE(manager.initialize(cuda, smallConfig()));
 
     const std::vector<uint8_t> payload = makePayload(1, 4096);
 
-    // Too large is permanent -- a bigger staging slot is a configuration
-    // change, not something a later tick will fix.
     const std::vector<uint8_t> huge = makePayload(2, manager.config().stagingSlotBytes + 1);
     EXPECT_EQ(manager.beginUpload(2, coordFor(2), 1, huge.data(), huge.size(), 1), VramAdmit::TooLarge);
 
@@ -319,7 +259,7 @@ TEST_F(VramPacketTest, RefusalsAreDistinguishedFromEachOther) {
 
 TEST_F(VramPacketTest, AFullPoolRefusesRatherThanOverwriting) {
     VramPacketConfig config = smallConfig();
-    config.poolBytes        = 256ull * 1024;   // room for four 64 KiB packets and no more
+    config.poolBytes        = 256ull * 1024;
     config.stagingSlotBytes = 64ull * 1024;
     ASSERT_TRUE(manager.initialize(cuda, config));
 
@@ -345,15 +285,12 @@ TEST_F(VramPacketTest, AFullPoolRefusesRatherThanOverwriting) {
 
     ASSERT_TRUE(pumpUntil([&] { return manager.stats().uploadsInFlight == 0; }, results));
 
-    // Every block that WAS accepted is still intact and inside the pool.
     for (uint32_t i = 0; i < accepted; ++i) {
         const VramSlot slot = manager.slotOf(i);
         ASSERT_TRUE(slot.valid()) << "packet " << i;
         EXPECT_LE(slot.offset + slot.capacity, config.poolBytes) << "packet " << i << " runs past the pool";
     }
 
-    // Evicting makes room again -- the refusal is a signal to the governor,
-    // not a dead end.
     EXPECT_TRUE(manager.evict(0));
     EXPECT_EQ(manager.stageOf(0), VramStage::Absent);
     EXPECT_EQ(manager.beginUpload(100, coordFor(100), 1, payload.data(), payload.size(), 1),
@@ -361,12 +298,6 @@ TEST_F(VramPacketTest, AFullPoolRefusesRatherThanOverwriting) {
 }
 
 TEST_F(VramPacketTest, UpdateReturnsWithTransfersStillOutstanding) {
-    // The property that cannot be asserted directly: update() polls with
-    // cuEventQuery rather than waiting on the stream. A cuStreamSynchronize
-    // here would satisfy every correctness assertion in this file and stall
-    // the editor, so it is caught from the side -- work is still in flight
-    // when update() returns, and update() itself is far too fast to have
-    // waited for a megabyte of PCIe traffic.
     VramPacketConfig config = smallConfig();
     config.stagingSlotBytes   = 512ull * 1024;
     config.poolBytes          = 8ull * 1024 * 1024;
@@ -389,22 +320,11 @@ TEST_F(VramPacketTest, UpdateReturnsWithTransfersStillOutstanding) {
 
     EXPECT_LT(updateMs, 5.0) << "update() took " << updateMs << " ms; it is waiting on the stream";
 
-    // Drain properly so teardown does not free a staging slot the device is
-    // still reading.
     ASSERT_TRUE(pumpUntil([&] { return manager.stats().uploadsInFlight == 0; }, results));
     EXPECT_EQ(manager.stats().residentPackets, 3u);
 }
 
-// ===========================================================================
-// LIFETIME
-// ===========================================================================
-
 TEST_F(VramPacketTest, ADownloadHoldsItsBlockUntilTheCopyLands) {
-    // Freeing the block when the download is REQUESTED rather than when it
-    // COMPLETES would let the next upload be handed the same range and
-    // overwrite bytes the copy has not read yet. The observable form of that
-    // rule is that the packet is not evictable while the download is in
-    // flight, and its capacity is still counted against the pool.
     ASSERT_TRUE(manager.initialize(cuda, smallConfig()));
 
     const std::vector<uint8_t> payload = makePayload(9, 32 * 1024);
@@ -441,9 +361,6 @@ TEST_F(VramPacketTest, EvictionFreesTheBlockForReuse) {
     EXPECT_FALSE(manager.evict(4)) << "evicting twice must be refused, not double-free the block";
     EXPECT_EQ(manager.stats().bytesReserved, 0u);
 
-    // The freed block goes back to its own size class, so an identical request
-    // gets the same range. Not a requirement of the design, but it is the
-    // cheapest available evidence that free() returned it to the right list.
     ASSERT_EQ(manager.beginUpload(5, coordFor(5), 1, payload.data(), payload.size(), 1), VramAdmit::Started);
     results.clear();
     ASSERT_TRUE(pumpUntil([&] { return manager.isResident(5); }, results));

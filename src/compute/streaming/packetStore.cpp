@@ -10,11 +10,6 @@
 #include <thread>
 
 namespace compute::streaming {
-
-    // =========================================================================
-    // MEMORY STORE
-    // =========================================================================
-
     namespace {
         void sleepMicros(uint32_t micros) {
             if (micros == 0) return;
@@ -25,10 +20,6 @@ namespace compute::streaming {
     bool MemoryPacketStore::read(uint32_t packetIndex, std::vector<uint8_t>& outBlob) {
         outBlob.clear();
 
-        // Outside the lock: the whole point of the latency knob is that it
-        // holds a WORKER thread, not the store, so several workers still
-        // overlap. Holding the mutex across the sleep would serialise them and
-        // the concurrency the tests are checking would quietly not exist.
         sleepMicros(m_latencyMicros.load());
 
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -43,9 +34,6 @@ namespace compute::streaming {
         m_bytesRead.fetch_add(outBlob.size());
 
         if (m_corruptReads.count(packetIndex) && outBlob.size() > sizeof(PacketBlobHeader)) {
-            // Flip a payload bit, not a header one. A damaged header is caught
-            // by the magic or the size and is the easy case; a damaged payload
-            // is only caught by the hash, which is the check worth testing.
             outBlob[sizeof(PacketBlobHeader)] ^= 0x01;
         }
 
@@ -124,10 +112,6 @@ namespace compute::streaming {
         m_blobs.clear();
     }
 
-    // =========================================================================
-    // FILE STORE
-    // =========================================================================
-
     bool FilePacketStore::open(const std::string& directory) {
         close();
 
@@ -156,8 +140,6 @@ namespace compute::streaming {
     }
 
     std::string FilePacketStore::pathFor(uint32_t packetIndex) const {
-        // Fixed-width so the directory sorts numerically in a file browser,
-        // which is the only interface anybody will ever debug this through.
         char name[32];
         std::snprintf(name, sizeof(name), "/p%08u.vpk", packetIndex);
         return m_directory + name;
@@ -184,10 +166,6 @@ namespace compute::streaming {
         outBlob.resize(static_cast<size_t>(end));
         file.seekg(0, std::ios::beg);
         if (!file.read(reinterpret_cast<char*>(outBlob.data()), end)) {
-            // A short read is a damaged file, not an empty packet. Clearing the
-            // buffer is what makes the difference visible: the caller sees a
-            // failure rather than a zero-length blob that would decode as
-            // "TooShort" and mean the same thing by accident.
             outBlob.clear();
             return false;
         }
@@ -201,10 +179,6 @@ namespace compute::streaming {
 
         m_writeCount.fetch_add(1);
 
-        // Write-then-rename. A crash mid-write leaves a .tmp nobody reads,
-        // rather than a .vpk whose header promises bytes that are not there --
-        // and rename over an existing file is atomic on NTFS, so a concurrent
-        // reader sees one version or the other and never a mixture.
         const std::string tmp = tempPathFor(packetIndex);
         {
             std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
@@ -252,4 +226,4 @@ namespace compute::streaming {
         }
     }
 
-} // namespace compute::streaming
+}

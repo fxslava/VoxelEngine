@@ -5,12 +5,10 @@
 #include <cuda.h>
 
 namespace compute {
-
 class CollisionNode : public iSimNode {
 private:
     CudaManager* m_cuda = nullptr;
 
-    // Collision settings
     DirectX::XMFLOAT3 m_aabbMin = {0,0,0};
     DirectX::XMFLOAT3 m_aabbMax = {0,0,0};
     float m_heightScale = 300.0f;
@@ -18,7 +16,6 @@ private:
     float m_friction = 0.8f;
     uint32_t m_count = 0;
 
-    // CUDA resources for the texture
     CUtexObject m_texObject = 0;
 
 public:
@@ -33,7 +30,6 @@ public:
         return true;
     }
 
-    // Called externally before the graph is built!
     void setHeightmap(CUtexObject texObject) {
         m_texObject = texObject;
     }
@@ -46,7 +42,7 @@ public:
         CUgraph graph,
         const std::vector<CUgraphNode>& deps,
         const SimDataBundle& bundle,
-        float /*dt*/) override
+        float ) override
     {
         m_count = bundle.particles.count;
         if (m_count == 0) return nullptr;
@@ -60,13 +56,13 @@ public:
         m_graphNode = m_cuda->addGraphNode(graph, deps,
             "shaders/collision.ptx|collide_heightmap_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
-            positions, velocities, m_texObject, m_count, 
+            positions, velocities, m_texObject, m_count,
             m_aabbMin, m_aabbMax, m_heightScale, m_bounce, m_friction);
 
         return m_graphNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float /*dt*/) override
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float ) override
     {
         if (!m_graphNode || !execGraph || m_count == 0) return;
 
@@ -79,9 +75,9 @@ public:
         m_cuda->updateGraphNode(execGraph, m_graphNode,
             "shaders/collision.ptx|collide_heightmap_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
-            positions, velocities, m_texObject, m_count, 
+            positions, velocities, m_texObject, m_count,
             m_aabbMin, m_aabbMax, m_heightScale, m_bounce, m_friction);
     }
 };
 
-} // namespace compute
+}

@@ -4,20 +4,18 @@
 #include <cuda.h>
 
 namespace compute {
-
 class ErosionEmitterNode : public iSimNode {
 private:
     CudaManager* m_cuda = nullptr;
 
-    // Emitter parameters
-    float    spawnRate       = 500000.0f; // Droplets per second
+    float    spawnRate       = 500000.0f;
     float    fractionalSpawn = 0.0f;
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;
 
     DirectX::XMFLOAT3 areaMin = {0,0,0};
     DirectX::XMFLOAT3 areaMax = {0,0,0};
-    float initialWaterVolume  = 1.0f; // Initial water volume (pos.w)
+    float initialWaterVolume  = 1.0f;
 
     uint32_t m_maxParticles = 0;
     CUtexObject m_heightmapTex = 0;
@@ -62,8 +60,8 @@ public:
         m_graphNode = m_cuda->addGraphNode(graph, deps,
             "shaders/erosion_emitter.ptx|emit_erosion_drops_kernel",
             maxGridX, 1, 1,  256, 1, 1,  0,
-            positionsBack, velocitiesBack, compactedCount, 
-            currentSpawnCount, m_maxParticles, 
+            positionsBack, velocitiesBack, compactedCount,
+            currentSpawnCount, m_maxParticles,
             areaMin, areaMax, initialWaterVolume, frameCounter, m_heightmapTex);
 
         return m_graphNode;
@@ -89,10 +87,10 @@ public:
         m_cuda->updateGraphNode(execGraph, m_graphNode,
             "shaders/erosion_emitter.ptx|emit_erosion_drops_kernel",
             maxGridX, 1, 1,  256, 1, 1,  0,
-            positionsBack, velocitiesBack, compactedCount, 
-            currentSpawnCount, m_maxParticles, 
+            positionsBack, velocitiesBack, compactedCount,
+            currentSpawnCount, m_maxParticles,
             areaMin, areaMax, initialWaterVolume, frameCounter, m_heightmapTex);
     }
 };
 
-} // namespace compute
+}

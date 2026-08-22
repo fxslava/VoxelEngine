@@ -1,28 +1,3 @@
-/**
- * @file test_mesh_cache_sizing.cpp
- * @brief Measures the per-chunk Marching Cubes vertex distribution, and with it
- *        the size-class table the persistent mesh cache allocates from.
- *
- * WHY THIS IS A TEST AND NOT A ONE-OFF SCRIPT
- *
- * The mesh cache (PingPongMeshCache) sub-allocates from one persistent vertex pool
- * using segregated free lists over a fixed table of size classes. That table is
- * a *measurement*, not a guess: too few classes and internal fragmentation eats
- * the pool, too many and the free lists stop being dense enough to reuse. The
- * numbers below are where the shipped table comes from, so they have to be
- * reproducible on demand and they have to fail loudly if the mesher's output
- * distribution ever moves under them.
- *
- * The scene is a multi-chunk heightfield with subtracted cave blobs -- not the
- * single page mc_test_scene.h builds. A single chunk cannot answer the question
- * this file exists to answer, which is about the SPREAD between chunks: what the
- * quiet ones cost, what the worst one costs, and how much of a power-of-two
- * bucket the median chunk wastes.
- *
- * Run it on its own with:
- *     CudaAlgoTests --gtest_filter=MeshCacheSizing*
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/cudaManager.h"
@@ -40,37 +15,18 @@
 #include <vector>
 
 namespace {
-
 using compute::svo::SVO_LOD_DIM;
 using compute::svo::SVO_LEGACY_LODS;
 using compute::svo::SVO_MAX_LODS;
 
-// ⚠️ THIS SUITE MEASURES THE LEGACY PER-CHUNK MIP PYRAMID, WHICH IS THREE DEEP.
-//
-// mc_estimate_chunk_cost_kernel is handed a page table, a per-chunk mip pool
-// and a stride -- the 32/16/8 chain. It is not the cascade chain: cascade 3 and
-// deeper have no per-chunk page at all, so getVoxelPool() answers 0 and
-// SVO_LOD_DIM has no entry. Launching there is a null pool with a zero stride,
-// i.e. CUDA_ERROR_ILLEGAL_ADDRESS -- and context errors are sticky, so the
-// first one turns every later call in the process into error 700.
-//
-// The mesh cache's size classes are derived from this pyramid, which is why the
-// suite measures it and not the cascades.
 constexpr uint32_t kMeasuredLods = SVO_LEGACY_LODS;
-
-// ===========================================================================
-// The scene
-// ===========================================================================
 
 constexpr uint32_t kGridX = 8;
 constexpr uint32_t kGridY = 6;
 constexpr uint32_t kGridZ = 8;
-constexpr uint32_t kChunkCount = kGridX * kGridY * kGridZ; // 384
-constexpr uint32_t kDim = 32;                              // LOD0 page edge
+constexpr uint32_t kChunkCount = kGridX * kGridY * kGridZ;
+constexpr uint32_t kDim = 32;
 
-/// Terrain surface height in voxel units. Several octaves so the surface is not
-/// separable -- a separable height makes every horizontal cell face unambiguous
-/// and would flatter the vertex counts (see mc_test_scene.h for the same note).
 float surfaceHeight(float x, float z) {
     return 74.0f
          + 22.0f * std::sin(0.0131f * x) * std::cos(0.0117f * z)
@@ -80,17 +36,13 @@ float surfaceHeight(float x, float z) {
          +  1.8f * std::sin(0.1310f * x) * std::cos(0.1130f * z);
 }
 
-/// Periodic blobs, subtracted from the terrain. This is what puts INTERIOR
-/// surface in the scene: a pure heightfield gives one sheet per column and would
-/// under-report both the mean and, far more importantly, the tail.
 float caveField(float x, float y, float z) {
     return std::sin(0.0770f * x) * std::sin(0.0830f * y + 0.4f) * std::sin(0.0710f * z + 0.9f);
 }
 
-/// Signed distance, positive inside rock, in voxel units.
 float signedDistance(float x, float y, float z) {
     const float terrain = surfaceHeight(x, z) - y;
-    const float cave    = (0.62f - caveField(x, y, z)) * 12.0f; // positive outside the void
+    const float cave    = (0.62f - caveField(x, y, z)) * 12.0f;
     return std::min(terrain, cave);
 }
 
@@ -124,10 +76,6 @@ ChunkFill buildChunk(uint32_t cx, uint32_t cy, uint32_t cz) {
     return fill;
 }
 
-// ===========================================================================
-// Statistics
-// ===========================================================================
-
 struct Distribution {
     uint32_t chunksWithGeometry = 0;
     uint64_t totalVertices      = 0;
@@ -156,13 +104,11 @@ Distribution summarise(std::vector<uint32_t> counts) {
     return d;
 }
 
-/// Rounds up to the first class that fits; returns 0 when nothing does.
 uint32_t roundToClass(uint32_t n, const std::vector<uint32_t>& classes) {
     for (uint32_t c : classes) if (n <= c) return c;
     return 0;
 }
 
-/// Bytes actually reserved / bytes asked for, over the whole scene.
 double classOverhead(const std::vector<uint32_t>& counts, const std::vector<uint32_t>& classes) {
     uint64_t asked = 0, reserved = 0;
     for (uint32_t n : counts) {
@@ -175,9 +121,6 @@ double classOverhead(const std::vector<uint32_t>& counts, const std::vector<uint
     return asked ? static_cast<double>(reserved) / static_cast<double>(asked) : 1.0;
 }
 
-// The candidate tables. Each doubles the class count of the one above it and
-// buys back some of the internal waste; the measurement below is what decides
-// how far down that trade is worth going.
 const std::vector<uint32_t> kPow2Classes = {
     64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072
 };
@@ -185,7 +128,7 @@ const std::vector<uint32_t> kHalfStepClasses = {
     64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072,
     4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072
 };
-/// 1.25x steps. Four classes per octave instead of one or two.
+
 std::vector<uint32_t> makeQuarterStepClasses() {
     std::vector<uint32_t> classes;
     for (uint32_t octave = 64; octave <= 131072; octave *= 2) {
@@ -199,10 +142,6 @@ std::vector<uint32_t> makeQuarterStepClasses() {
     classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
     return classes;
 }
-
-// ===========================================================================
-// Fixture
-// ===========================================================================
 
 class MeshCacheSizingTest : public ::testing::Test {
 protected:
@@ -250,7 +189,7 @@ protected:
                         ++solidChunks;
                         continue;
                     }
-                    if (fill.allAir) { ++airChunks; continue; } // EMPTY is the default state
+                    if (fill.allAir) { ++airChunks; continue; }
 
                     compute::svo::PageHandle* page = svo.allocPage(static_cast<int32_t>(cx),
                                                                   static_cast<int32_t>(cy),
@@ -272,8 +211,6 @@ protected:
         ASSERT_GT(residentChunks, 0u);
         svo.flushTableToGPU(stream);
 
-        // LOD1/LOD2 by the same box filter the edit path uses, so the coarse
-        // counts measured here are the ones the engine would actually cache.
         const uint32_t listBytes = static_cast<uint32_t>(chunkList.size() * sizeof(compute::svo::RockChunkParams));
         ASSERT_EQ(cuMemAlloc(&d_chunkList, listBytes), CUDA_SUCCESS);
         ASSERT_EQ(cuMemcpyHtoDAsync(d_chunkList, chunkList.data(), listBytes, stream), CUDA_SUCCESS);
@@ -304,7 +241,6 @@ protected:
         cuda = nullptr;
     }
 
-    /// Exact per-chunk vertex counts at @p lod, for every chunk in the grid.
     std::vector<uint32_t> measureLod(uint32_t lod) {
         std::vector<compute::svo::McChunkRequest> requests;
         requests.reserve(kChunkCount);
@@ -330,8 +266,7 @@ protected:
             svo.getPageTable(), svo.getVoxelPool(lod),
             kGridX, kGridY, kGridZ, static_cast<int>(lodDim),
             d_activeCells, d_vertices,
-            // No plug chain -- see the note on the fixture. launchKernel() is
-            // variadic, so these cannot be omitted.
+
             (CUdeviceptr)0, 0u);
 
         std::vector<uint32_t> counts(n, 0);
@@ -340,10 +275,6 @@ protected:
         return counts;
     }
 };
-
-// ===========================================================================
-// THE MEASUREMENT
-// ===========================================================================
 
 TEST_F(MeshCacheSizingTest, VertexDistributionAcrossLods) {
     std::cout << std::fixed << std::setprecision(2);
@@ -371,7 +302,6 @@ TEST_F(MeshCacheSizingTest, VertexDistributionAcrossLods) {
 
     ASSERT_GT(dist[0].chunksWithGeometry, 0u) << "the scene produced no geometry at all";
 
-    // The mesh cache's own arithmetic, stated in bytes.
     constexpr uint64_t kVertexBytes = 60;
     const double lod1Ratio = static_cast<double>(dist[1].totalVertices) / static_cast<double>(dist[0].totalVertices);
     const double lod2Ratio = static_cast<double>(dist[2].totalVertices) / static_cast<double>(dist[0].totalVertices);
@@ -399,18 +329,12 @@ TEST_F(MeshCacheSizingTest, VertexDistributionAcrossLods) {
               << "[ SIZING   ] cacheBytes = surfaceChunks * " << perChunkBytes / 1024.0
               << " KiB * classOverhead\n";
 
-    // Regression guards. These are the properties the allocator's design leans
-    // on, not the exact numbers -- those are printed above and move with the
-    // scene. A failure here means the size-class table needs revisiting.
     EXPECT_LT(dist[1].totalVertices, dist[0].totalVertices) << "coarsening must reduce geometry";
     EXPECT_LT(dist[2].totalVertices, dist[1].totalVertices) << "coarsening must reduce geometry";
     EXPECT_LT(classOverhead(perLodCounts[0], kHalfStepClasses), 1.25)
         << "half-step classes waste more than a quarter of the pool at LOD0";
 }
 
-// The tail is what sizes the largest class. A single chunk that cannot be served
-// is a chunk that cannot be cached at all, so the table's top must clear the
-// worst case the mesher can produce -- and the worst case is not the mean.
 TEST_F(MeshCacheSizingTest, LargestClassCoversTheWorstChunk) {
     for (uint32_t lod = 0; lod < kMeasuredLods; ++lod) {
         const Distribution d = summarise(measureLod(lod));
@@ -420,13 +344,10 @@ TEST_F(MeshCacheSizingTest, LargestClassCoversTheWorstChunk) {
             << "LOD" << lod << " produced a " << d.max
             << "-vertex chunk; the largest size class is " << kPow2Classes.back();
 
-        // A 32^3 chunk holds 31^3 = 29,791 addressable cells, each worth at most
-        // 15 vertices. Nothing may exceed that, and if it does the estimate
-        // kernel and the mesher have drifted apart.
         const uint32_t dim = SVO_LOD_DIM[lod];
         const uint32_t ceiling = (dim - 1) * (dim - 1) * (dim - 1) * mc_test_scene::MAX_VERTS_PER_CELL;
         EXPECT_LE(d.max, ceiling) << "LOD" << lod << " exceeded the theoretical per-chunk maximum";
     }
 }
 
-} // namespace
+}

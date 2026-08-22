@@ -1,39 +1,3 @@
-/**
- * @file test_compositor.cpp
- * @brief The compositing pipeline: a layer owns its density, and the global
- *        arena is output.
- *
- * ============================================================================
- * WHAT THIS PROVES THAT NOTHING ELSE COULD
- * ============================================================================
- *
- * `test_bitstream_l2.cpp` proves the L1 -> L2 -> L1 loop for density the GLOBAL
- * arena owns. That loop was never wrong. What was wrong is that a voxelized
- * layer was pushed through it at all: its bytes went into the engine's one
- * global sector tier, keyed by macro index, sharing a budget with everything
- * else and outliving nothing. Two consequences followed, and shift 22 spent
- * itself on both:
- *
- *   * the global arena held density nothing could rebuild, so it could not be
- *     discarded, so every path that might repaint a chunk needed a guard;
- *   * deleting the layer's primitives -- which is CORRECT invalidation -- looked
- *     like data loss, because the data had nowhere else to live.
- *
- * Under the compositing pipeline the layer owns its bytes (voxelLayer.h) and a
- * global page is OUTPUT: substrate, CSG stack, then every layer that reaches the
- * chunk. The property that buys is the one asserted below, and it is a property
- * no test could have stated before, because the two halves did not exist apart:
- *
- *     A CHUNK WITH NO AST AND NO GLOBAL BITSTREAM IS STILL REBUILDABLE,
- *     FROM THE LAYER, AS MANY TIMES AS THE ARENA CARES TO THROW IT AWAY.
- *
- * ⚠️ THE FIXTURE PASSES nullptr FOR RockModifierSystem, AND THAT IS THE POINT
- * RATHER THAN A CONVENIENCE. There is no CSG stack here, no evaluator and
- * nothing in the scene -- which is exactly the world "Voxelize Procedural
- * Layer" leaves behind when it destroys the primitives, and exactly the world
- * the engine used to read as empty.
- */
-
 #include "support/test_utils.h"
 
 #include "compute/svo/bitstreamArena.h"
@@ -49,7 +13,6 @@ using namespace test_utils;
 using namespace compute::svo;
 
 namespace {
-
     SvoWorldConfig tinyWorld() {
         SvoWorldConfig cfg{};
         cfg.worldMin = { 0.0f, 0.0f, 0.0f };
@@ -58,8 +21,6 @@ namespace {
         return cfg;
     }
 
-    /// Density with structure in all three axes and a real interior, so an X/Z
-    /// transpose or an off-by-one page offset cannot survive the comparison.
     std::vector<uint8_t> patternedChunk(uint32_t seed) {
         std::vector<uint8_t> d(SVO_PAGE_VOXELS, 0);
         for (uint32_t y = 0; y < 32; ++y) {
@@ -76,7 +37,7 @@ namespace {
         return d;
     }
 
-} // namespace
+}
 
 class CompositorTest : public VoxelCodecTestBase {
 protected:
@@ -115,8 +76,6 @@ protected:
 
         stream = cuda->getMainStream();
 
-        // ⚠️ NO RockModifierSystem. See the file header: this IS the world the
-        // voxelize tool leaves behind, and the compositor has to serve it.
         ASSERT_TRUE(compositor.initialize(cuda, &svo, nullptr, &layers));
 
         DensityCompositor* comp = &compositor;
@@ -137,11 +96,6 @@ protected:
         VoxelCodecTestBase::TearDown();
     }
 
-    /// A layer holding @p density for one chunk, filed in the layer's OWN store.
-    ///
-    /// The encode goes through the pager's encoder -- single-flight for the whole
-    /// engine (design.md R4) -- with the LAYER's store as the destination, which
-    /// is precisely what VoxelizeJob::runFineSector() does.
     VoxelLayer* makeLayer(uint64_t uuid, int32_t cx, int32_t cy, int32_t cz,
                           const std::vector<uint8_t>& density,
                           core::VoxelBlendMode blend = core::VoxelBlendMode::Union,
@@ -161,8 +115,6 @@ protected:
         VoxelLayer* layer = layers.add(std::move(owned));
         if (!layer) return nullptr;
 
-        // Put the density in a global page, then encode THAT page into the
-        // layer's store -- the same route the voxelize pass takes.
         uint32_t page = UINT32_MAX;
         const ResidencyStatus st = pager.makeResident(cx, cy, cz, page, stream,
                                                       DensityPager::ResidencyMode::Forced);
@@ -195,10 +147,6 @@ protected:
         return out;
     }
 
-    /// Fills the arena with other chunks until (cx,cy,cz) is gone. Real memory
-    /// pressure -- there is no test-only eviction hook, deliberately: the victim
-    /// choice is the arena's and a test that bypassed it would prove something
-    /// else.
     void forceOut(int32_t cx, int32_t cy, int32_t cz) {
         uint32_t page = UINT32_MAX;
         for (int32_t i = 1; i <= 3; ++i) {
@@ -209,25 +157,12 @@ protected:
     }
 };
 
-// ===========================================================================
-// THE DELIVERABLE
-//
-// A chunk whose density exists ONLY inside a VoxelLayer -- no CSG stack, no
-// global bitstream, nothing in the scene -- is composited into the global arena
-// on demand, thrown away by capacity, and composited again identically.
-//
-// Shift 22 could not express this. Its voxelized density WAS the global arena's,
-// so it could not be discarded at all: the arena had to refuse the eviction,
-// which is why `holdsOnlyCopy()` existed and why every repaint path needed a
-// guard. Here the eviction is not merely survivable -- it is the assertion.
-// ===========================================================================
 TEST_F(CompositorTest, ALayerOnlyChunkIsCompositedRebuiltAndCompositedAgain) {
     bringUp();
 
     const std::vector<uint8_t> layerDensity = patternedChunk(7);
     ASSERT_NE(makeLayer(0xA1, 1, 0, 0, layerDensity), nullptr);
 
-    // ── 1. It composites at all ─────────────────────────────────────────────
     forceOut(1, 0, 0);
     ASSERT_FALSE(pager.arena().isResident(macroOf(1, 0, 0)))
         << "the chunk never left the arena, so nothing had to be rebuilt";
@@ -243,11 +178,6 @@ TEST_F(CompositorTest, ALayerOnlyChunkIsCompositedRebuiltAndCompositedAgain) {
            "the compositor was asked for the chunk, and the canvas came back without it -- "
            "which is the original disconnect wearing new clothes";
 
-    // ── 2. THE GLOBAL ARENA IS FREE TO THROW IT AWAY ────────────────────────
-    //
-    // The property the whole architecture is for. Under shift 22 this chunk was
-    // irreproducible and the arena was forbidden to evict it; here it is output,
-    // so `holdsOnlyCopy()` is false and eviction is ordinary.
     EXPECT_FALSE(pager.arena().isIrreproducible(macroOf(1, 0, 0)))
         << "the global arena still thinks this chunk is irreproducible. The composited page "
            "is OUTPUT -- if the arena believes otherwise it will encode it before every "
@@ -256,7 +186,6 @@ TEST_F(CompositorTest, ALayerOnlyChunkIsCompositedRebuiltAndCompositedAgain) {
     forceOut(1, 0, 0);
     ASSERT_FALSE(pager.arena().isResident(macroOf(1, 0, 0)));
 
-    // ── 3. ...and it comes back identical ───────────────────────────────────
     st = pager.makeResident(1, 0, 0, page, stream, DensityPager::ResidencyMode::Forced);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     ASSERT_NE(st, ResidencyStatus::ArenaFull);
@@ -273,10 +202,6 @@ TEST_F(CompositorTest, ALayerOnlyChunkIsCompositedRebuiltAndCompositedAgain) {
            "architecture is about was never exercised";
 }
 
-// The other direction, and without it the test above would pass against a build
-// that composited every layer into every chunk. A layer's footprint is a box in
-// a much larger world, and the compositor must leave everything outside it
-// alone -- otherwise voxelizing one rock repaints the entire grid.
 TEST_F(CompositorTest, ALayerContributesNothingOutsideItsFootprint) {
     bringUp();
 
@@ -293,9 +218,6 @@ TEST_F(CompositorTest, ALayerContributesNothingOutsideItsFootprint) {
         << "a chunk outside every layer's footprint came back with density in it";
 }
 
-// A layer's bytes are ITS OWN. The global sector tier -- which is where shift 22
-// put them, and where their sharing a budget with everything else made a layer
-// destructible by unrelated pressure -- must not have a copy.
 TEST_F(CompositorTest, TheLayersBytesAreNotInTheGlobalSectorTier) {
     bringUp();
 
@@ -312,20 +234,13 @@ TEST_F(CompositorTest, TheLayersBytesAreNotInTheGlobalSectorTier) {
            "is exactly the arrangement this architecture replaces";
 }
 
-// THE REGISTRY IS SORTED, AND BY THE AUTHORED ORDER RATHER THAN BY INSERTION.
-// Insertion order is whatever order the editor happened to voxelize things in,
-// which differs between a session and the same scene reloaded. CSG is
-// order-dependent, so an insertion-ordered registry is a world that quietly
-// differs from itself -- the same argument RockModifierSystem makes about
-// sorting its placement stack.
 TEST_F(CompositorTest, LayersAreHeldInAuthoredOrderRatherThanInsertionOrder) {
-    bringUp(/*slots*/ 3);
+    bringUp( 3);
 
-    // Added HIGH order first, deliberately.
     ASSERT_NE(makeLayer(0xB2, 1, 0, 0, patternedChunk(3),
-                        core::VoxelBlendMode::Union, /*order*/ 10), nullptr);
+                        core::VoxelBlendMode::Union,  10), nullptr);
     ASSERT_NE(makeLayer(0xB1, 1, 0, 0, patternedChunk(4),
-                        core::VoxelBlendMode::Union, /*order*/ 1), nullptr);
+                        core::VoxelBlendMode::Union,  1), nullptr);
 
     ASSERT_EQ(layers.size(), size_t{ 2 });
     EXPECT_EQ(layers.layers()[0]->uuid(), 0xB1u)
@@ -334,12 +249,8 @@ TEST_F(CompositorTest, LayersAreHeldInAuthoredOrderRatherThanInsertionOrder) {
     EXPECT_EQ(layers.layers()[1]->uuid(), 0xB2u);
 }
 
-// A re-voxelize of the same scene entity produces the same uuid. Two layers
-// under one uuid would composite the region twice -- invisible for a Union and
-// destructive for a Subtract, which is the failure that would have been found
-// by a user rather than by this.
 TEST_F(CompositorTest, ReVoxelizingALayerReplacesItRatherThanDuplicatingIt) {
-    bringUp(/*slots*/ 3);
+    bringUp( 3);
 
     ASSERT_NE(makeLayer(0xC1, 1, 0, 0, patternedChunk(3)), nullptr);
     ASSERT_EQ(layers.size(), size_t{ 1 });
@@ -349,29 +260,12 @@ TEST_F(CompositorTest, ReVoxelizingALayerReplacesItRatherThanDuplicatingIt) {
         << "the same layer was added twice, so its density composites twice";
 }
 
-// ===========================================================================
-// THE LIFECYCLE HALF: UNREGISTERING A LAYER ACTUALLY STOPS IT
-//
-// An engine VoxelLayer is not something the user can see. What they can see is
-// an entity in the outliner, and every way they have of getting rid of one --
-// Delete, Ctrl+Z over the voxelize itself, a scene load -- ends with that entity
-// gone. `EditorVoxelWorld::syncVoxelLayers()` reconciles the two and calls
-// `remove()`; this is what `remove()` has to mean.
-//
-// ⚠️ THE UNDO CASE IS WHY THIS MATTERS. Ctrl+Z revives the CSG primitives. If
-// the engine layer survived that, the region would be described TWICE -- once by
-// the restored expression and once by the layer -- which for a Union is
-// invisible and for a Subtract removes what it should have kept. Two live
-// authorities over one volume, which is the same class of bug as the phantom CSG
-// orphan.
-// ===========================================================================
 TEST_F(CompositorTest, AnUnregisteredLayerStopsCompositing) {
     bringUp();
 
     const std::vector<uint8_t> layerDensity = patternedChunk(7);
     ASSERT_NE(makeLayer(0xD1, 1, 0, 0, layerDensity), nullptr);
 
-    // It composites while it is registered.
     forceOut(1, 0, 0);
     uint32_t page = UINT32_MAX;
     ASSERT_NE(pager.makeResident(1, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
@@ -379,9 +273,6 @@ TEST_F(CompositorTest, AnUnregisteredLayerStopsCompositing) {
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     ASSERT_EQ(readPage(page), layerDensity) << "precondition: the layer never composited";
 
-    // ...and not once it is gone. The bytes go with it: the layer owns its own
-    // BitstreamArena, so unregistering it frees them rather than leaving them in
-    // a shared tier for something else to trip over.
     ASSERT_TRUE(layers.remove(0xD1));
     EXPECT_TRUE(layers.empty());
 

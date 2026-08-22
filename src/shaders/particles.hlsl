@@ -1,4 +1,4 @@
-﻿#include "common.hlsli" 
+﻿#include "common.hlsli"
 
 struct VSOutput {
     float4 pos : SV_POSITION;
@@ -17,20 +17,16 @@ static const float2 quadUVs[6] = {
 
 VSOutput VSMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
     VSOutput output;
-    
-    // Bingo! Now we use instance ID for buffer offset
-    uint particleID = instanceID + chunkId;
-    
-    // vertexID will always be 0 to 5, so % 6 is no longer needed
-    uint vertexInQuad = vertexID;
-    
-    // Read from raw buffer using global index vbIdx
-    float4 particleData = ParticleBuffers[vbIdx][particleID];
-    
-    float3 worldPos = particleData.xyz;
-    float life = particleData.w; 
 
-    // Collapse dead particles
+    uint particleID = instanceID + chunkId;
+
+    uint vertexInQuad = vertexID;
+
+    float4 particleData = ParticleBuffers[vbIdx][particleID];
+
+    float3 worldPos = particleData.xyz;
+    float life = particleData.w;
+
     if (life <= 0.0) {
         output.pos = float4(0, 0, 0, 0);
         output.uv = float2(0, 0);
@@ -38,16 +34,13 @@ VSOutput VSMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
         return output;
     }
 
-    // Billboarding (global view matrix)
     float3 cameraRight = float3(view[0][0], view[1][0], view[2][0]);
     float3 cameraUp    = float3(view[0][1], view[1][1], view[2][1]);
 
-    // Unpack size from extraData
     float particleSize = asfloat(extraData);
     float2 offset = quadOffsets[vertexInQuad] * particleSize;
     worldPos += cameraRight * offset.x + cameraUp * offset.y;
-    
-    // Direct view and proj matrices
+
     float4 viewPos = mul(float4(worldPos, 1.0), view);
     output.pos = mul(viewPos, proj);
     output.uv = quadUVs[vertexInQuad];
@@ -62,8 +55,7 @@ float4 PSMain(VSOutput input) : SV_Target0 {
     if (radius > 1.0) discard;
 
     float alpha = 1.0 - radius;
-    float3 color = float3(0.2, 0.6, 1.0); 
+    float3 color = float3(0.2, 0.6, 1.0);
 
-    // Premultiplied Alpha Blend
     return float4(color * alpha * input.life * 2.0, 1.0);
 }

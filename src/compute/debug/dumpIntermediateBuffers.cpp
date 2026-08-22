@@ -8,46 +8,38 @@
 #include <fstream>
 
 namespace cuda {
-
 namespace {
-    // =======================================================================
-    // DRY helper: saves a raw RGB (8 bits per channel) array to a BMP file.
-    // Handles all the header work, padding, and the Y-flip.
-    // =======================================================================
     void saveBMP(const std::string& filename, uint32_t width, uint32_t height, const std::vector<uint8_t>& rgbData) {
         uint32_t rowStride = width * 3;
         uint32_t padding = (4 - (rowStride % 4)) % 4;
         uint32_t paddedRowSize = rowStride + padding;
         uint32_t dataSize = paddedRowSize * height;
-        uint32_t fileSize = 54 + dataSize; 
+        uint32_t fileSize = 54 + dataSize;
 
         std::vector<uint8_t> bmpData(fileSize, 0);
 
-        // --- Headers (BITMAPFILEHEADER & BITMAPINFOHEADER) ---
         bmpData[0] = 'B'; bmpData[1] = 'M';
         *reinterpret_cast<uint32_t*>(&bmpData[2]) = fileSize;
-        *reinterpret_cast<uint32_t*>(&bmpData[10]) = 54; 
-        *reinterpret_cast<uint32_t*>(&bmpData[14]) = 40; 
+        *reinterpret_cast<uint32_t*>(&bmpData[10]) = 54;
+        *reinterpret_cast<uint32_t*>(&bmpData[14]) = 40;
         *reinterpret_cast<uint32_t*>(&bmpData[18]) = width;
         *reinterpret_cast<uint32_t*>(&bmpData[22]) = height;
-        *reinterpret_cast<uint16_t*>(&bmpData[26]) = 1;  
-        *reinterpret_cast<uint16_t*>(&bmpData[28]) = 24; 
+        *reinterpret_cast<uint16_t*>(&bmpData[26]) = 1;
+        *reinterpret_cast<uint16_t*>(&bmpData[28]) = 24;
 
-        // --- Pixel writing (Y-flip, RGB -> BGR conversion) ---
         uint8_t* pixelData = &bmpData[54];
         for (uint32_t y = 0; y < height; ++y) {
             uint32_t bmpY = height - 1 - y;
             uint8_t* rowPtr = pixelData + bmpY * paddedRowSize;
             const uint8_t* srcRow = rgbData.data() + y * width * 3;
-            
+
             for (uint32_t x = 0; x < width; ++x) {
-                rowPtr[x * 3 + 0] = srcRow[x * 3 + 2]; // B
-                rowPtr[x * 3 + 1] = srcRow[x * 3 + 1]; // G
-                rowPtr[x * 3 + 2] = srcRow[x * 3 + 0]; // R
+                rowPtr[x * 3 + 0] = srcRow[x * 3 + 2];
+                rowPtr[x * 3 + 1] = srcRow[x * 3 + 1];
+                rowPtr[x * 3 + 2] = srcRow[x * 3 + 0];
             }
         }
 
-        // --- Flush to disk ---
         std::ofstream file(filename, std::ios::binary);
         if (file) {
             file.write(reinterpret_cast<char*>(bmpData.data()), bmpData.size());
@@ -63,7 +55,7 @@ namespace {
             return;
         }
 
-        size_t pixelSize = numChannels * sizeof(float); 
+        size_t pixelSize = numChannels * sizeof(float);
         std::vector<float> cpuData(width * height * numChannels);
 
         CUDA_MEMCPY2D copyDesc = {};
@@ -114,23 +106,20 @@ namespace {
 
         for (uint32_t y = 0; y < gridY; ++y) {
             std::vector<uint8_t> rgbData(gridX * gridZ * 3);
-            
+
             for (uint32_t z = 0; z < gridZ; ++z) {
                 for (uint32_t x = 0; x < gridX; ++x) {
                     uint32_t idx = (y * gridX * gridZ) + (z * gridX) + x;
                     uint8_t isActive = h_buf[idx];
 
                     uint32_t outIdx = (z * gridX + x) * 3;
-                    
+
                     uint8_t r = 0, g = 0, b = 0;
                     if (isActive == 1) {
-                        // Surface — neon green
                         r = 50; g = 255; b = 50;
                     } else if (isActive == 2) {
-                        // Solid — blue
                         r = 50; g = 50; b = 255;
                     } else if (isActive == 3) {
-                        // Heightmap fallback — red
                         r = 255; g = 50; b = 50;
                     }
 
@@ -161,14 +150,13 @@ namespace {
             std::vector<uint8_t> rgbData(DIM * DIM * 3);
             for (uint32_t z = 0; z < DIM; ++z) {
                 for (uint32_t x = 0; x < DIM; ++x) {
-                    // SVO layout: [Y][Z][X]
                     uint32_t idx = y * (DIM * DIM) + z * DIM + x;
                     uint8_t val = h_density[idx];
-                    
+
                     uint32_t outIdx = (z * DIM + x) * 3;
-                    rgbData[outIdx + 0] = val; // R
-                    rgbData[outIdx + 1] = val; // G
-                    rgbData[outIdx + 2] = val; // B
+                    rgbData[outIdx + 0] = val;
+                    rgbData[outIdx + 1] = val;
+                    rgbData[outIdx + 2] = val;
                 }
             }
             std::string filename = prefix + "_" + (y < 10 ? "0" : "") + std::to_string(y) + ".bmp";
@@ -188,7 +176,6 @@ namespace {
             return;
         }
 
-        // Get the chunk dimension for the requested LOD (32, 16, or 8)
         uint32_t lodDim = compute::svo::getLegacyLodDim(lod);
         uint32_t lodPageBytes = compute::svo::getLodPageBytes(lod);
 
@@ -199,9 +186,8 @@ namespace {
         uint32_t width = gridX * lodDim;
         uint32_t depth = gridZ * lodDim;
 
-        // Compute the indices (scale voxelY relative to the selected LOD)
-        uint32_t cy = voxelY / lodDim; 
-        uint32_t ly = voxelY % lodDim; 
+        uint32_t cy = voxelY / lodDim;
+        uint32_t ly = voxelY % lodDim;
 
         if (cy >= gridY) {
             std::cerr << "[Debug] voxelY (" << voxelY << ") is out of bounds for LOD " << lod << ".\n";
@@ -211,7 +197,7 @@ namespace {
         std::vector<uint8_t> rgbData(width * depth * 3, 0);
 
         const uint32_t* hostTable = svo->getHostPageTable();
-        CUdeviceptr voxelPool = svo->getVoxelPool(lod); // Take the specific LOD explicitly
+        CUdeviceptr voxelPool = svo->getVoxelPool(lod);
 
         std::vector<uint8_t> tempChunk(lodPageBytes);
         uint32_t chunksDownloaded = 0;
@@ -224,7 +210,7 @@ namespace {
 
                 if (pageIndex == compute::svo::SVO_PAGE_EMPTY) {
                     continue;
-                } 
+                }
                 else if (pageIndex == compute::svo::SVO_PAGE_SOLID) {
                     solidChunksInferred++;
                     for (uint32_t lz = 0; lz < lodDim; ++lz) {
@@ -255,22 +241,21 @@ namespace {
                 }
                 else {
                     CUdeviceptr chunkPtr = voxelPool + pageIndex * lodPageBytes;
-                    
+
                     if (cuMemcpyDtoH(tempChunk.data(), chunkPtr, lodPageBytes) == CUDA_SUCCESS) {
                         chunksDownloaded++;
 
                         for (uint32_t lz = 0; lz < lodDim; ++lz) {
                             for (uint32_t lx = 0; lx < lodDim; ++lx) {
-                                // SVO chunk layout: [ly][lz][lx]
                                 uint8_t val = tempChunk[(ly * lodDim * lodDim) + (lz * lodDim) + lx];
-                                
+
                                 uint32_t globalX = cx * lodDim + lx;
                                 uint32_t globalZ = cz * lodDim + lz;
                                 uint32_t imgIdx = (globalZ * width + globalX) * 3;
 
-                                rgbData[imgIdx + 0] = val; 
-                                rgbData[imgIdx + 1] = val; 
-                                rgbData[imgIdx + 2] = val; 
+                                rgbData[imgIdx + 0] = val;
+                                rgbData[imgIdx + 1] = val;
+                                rgbData[imgIdx + 2] = val;
                             }
                         }
                     }
@@ -279,49 +264,38 @@ namespace {
         }
 
         saveBMP(filename, width, depth, rgbData);
-        std::cout << "[Debug] Saved SVO LOD " << lod << " layer " << voxelY << " to " << filename 
-                  << " (" << width << "x" << depth << "). Surface chunks: " << chunksDownloaded 
+        std::cout << "[Debug] Saved SVO LOD " << lod << " layer " << voxelY << " to " << filename
+                  << " (" << width << "x" << depth << "). Surface chunks: " << chunksDownloaded
                   << ", Solid chunks: " << solidChunksInferred << "\n";
     }
 
-
-    // maxVoxelsToDump is unused since the shell dump was removed below. The
-    // parameter is kept rather than dropped so the call sites and the header do
-    // not have to change for a capability that is coming back once there is a
-    // record-table walker to write it.
-    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, uint32_t lod, const std::string& prefix, uint32_t /*maxVoxelsToDump*/) {
+    void dumpRenderInstancesToCSV(const compute::render::VoxelRenderManager* renderMgr, uint32_t lod, const std::string& prefix, uint32_t ) {
         if (!renderMgr) {
             std::cerr << "[Debug] VoxelRenderManager is null.\n";
             return;
         }
 
-        // Fetch the tiles (shared across all LODs)
         CUdeviceptr d_tileArgs  = renderMgr->getTileIndirectArgs();
         CUdeviceptr d_tileInst  = renderMgr->getTileInstanceBuf();
-        
-        // No shell dump: Cubes is retired and nothing extracts shell instances.
+
         if (!d_tileArgs) {
             std::cerr << "[Debug] Render buffers are not initialized.\n";
             return;
         }
 
-        // Read the arguments
         uint32_t tileArgs[4] = {0};
 
         CUDA_CHECK(cuMemcpyDtoH(tileArgs, d_tileArgs, sizeof(tileArgs)));
 
         uint32_t tileCount = tileArgs[1];
 
-        // ---------------------------------------------------------
-        // 1. HEIGHTMAP TILE DUMP (X, Z) — LOD 0 only
-        // ---------------------------------------------------------
         if (lod == 0 && tileCount > 0) {
             std::string tileFilename = prefix + "_tiles.csv";
             std::ofstream outTiles(tileFilename);
-            
+
             if (outTiles) {
-                outTiles << "X,Z\n"; 
-                
+                outTiles << "X,Z\n";
+
                 std::vector<uint32_t> tiles(tileCount);
                 CUDA_CHECK(cuMemcpyDtoH(tiles.data(), d_tileInst, tileCount * sizeof(uint32_t)));
 
@@ -338,4 +312,4 @@ namespace {
 
     }
 
-} // namespace cuda
+}

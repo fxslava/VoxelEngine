@@ -2,7 +2,6 @@
 #include <DirectXMath.h>
 
 namespace renderer {
-
     struct vertex {
         DirectX::XMFLOAT3 position;
         DirectX::XMFLOAT4 color;

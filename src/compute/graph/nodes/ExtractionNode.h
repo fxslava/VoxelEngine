@@ -3,16 +3,14 @@
 #include <cuda.h>
 
 namespace compute {
-
 class ExtractionNode : public iSimNode {
 private:
     RenderPayload m_renderPayload;
 
-    // Keep the parameters as class members so their pointers stay stable for SetParams
     uint32_t    m_maxSimParticles   = 0;
     uint32_t    m_maxRenderParticles = 0;
     uint32_t    m_decimation        = 1;
-    CUdeviceptr m_positionsBack     = 0; // back buffer: positions[1-frame%2]
+    CUdeviceptr m_positionsBack     = 0;
 
 public:
     ExtractionNode() : iSimNode("RenderExtraction") {}
@@ -34,14 +32,13 @@ public:
         CUgraph graph,
         const std::vector<CUgraphNode>& deps,
         const SimDataBundle& bundle,
-        float /*dt*/) override
+        float ) override
     {
         m_maxSimParticles = bundle.particles.count;
 
         uint32_t front  = bundle.particles.frame % 2;
         m_positionsBack = bundle.particles.positions[1 - front];
 
-        // 1. Counter reset node (Memset)
         CUDA_MEMSET_NODE_PARAMS memsetParams = {};
         memsetParams.dst         = m_renderPayload.renderCount;
         memsetParams.elementSize = sizeof(uint32_t);
@@ -49,15 +46,13 @@ public:
         memsetParams.height      = 1;
         memsetParams.value       = 0;
 
-        // Get the active CUDA context for the current thread
         CUcontext currentCtx = nullptr;
         cuCtxGetCurrent(&currentCtx);
 
         CUgraphNode memsetNode;
-        // Pass currentCtx as the sixth argument!
+
         cuGraphAddMemsetNode(&memsetNode, graph, deps.data(), deps.size(), &memsetParams, currentCtx);
 
-        // 2. Extraction kernel node (depends on the memset)
         void* args[] = {
             &m_positionsBack,
             (void*)&m_renderPayload.renderBuffer,
@@ -81,11 +76,10 @@ public:
         return extractNode;
     }
 
-    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float /*dt*/) override
+    void updateRuntimeParams(CUgraphExec execGraph, const SimDataBundle& bundle, float ) override
     {
         if (!m_graphNode || !execGraph) return;
 
-        // frame has already been incremented — back = 1-frame%2
         uint32_t front  = bundle.particles.frame % 2;
         m_positionsBack = bundle.particles.positions[1 - front];
 
@@ -109,8 +103,7 @@ public:
         cuGraphExecKernelNodeSetParams(execGraph, m_graphNode, &updateParams);
     }
 
-    // Method for dynamically changing render quality
     void setDecimation(uint32_t value) { m_decimation = (value > 0) ? value : 1; }
 };
 
-} // namespace compute
+}

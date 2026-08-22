@@ -4,7 +4,6 @@
 #include <algorithm>
 
 namespace renderer {
-    
     struct textureDesc {
         uint32_t width = 0;
         uint32_t height = 0;
@@ -14,14 +13,6 @@ namespace renderer {
         bool allowUAV = false;
         uint16_t mipLevels = 1;
 
-        /// Allocate out of a D3D12_HEAP_FLAG_SHARED heap and export a shared
-        /// handle, so CUDA can import the resource and write it directly.
-        ///
-        /// Only meaningful for a PERSISTENT target. A transient one is recycled
-        /// by description, and handing a pooled texture whose memory CUDA still
-        /// holds a mapping of to the next pass that asks for that size is a use
-        /// after free with a two-frame fuse on it. The canvas is persistent for
-        /// this reason and not only because it outlives a frame.
         bool shared = false;
 
         bool operator==(const textureDesc& other) const {

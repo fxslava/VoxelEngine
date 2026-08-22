@@ -2,7 +2,6 @@
 #include <stdexcept>
 
 namespace rhi {
-
     commandSignatureBuilder& commandSignatureBuilder::addDrawInstanced() {
         D3D12_INDIRECT_ARGUMENT_DESC desc = {};
         desc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;

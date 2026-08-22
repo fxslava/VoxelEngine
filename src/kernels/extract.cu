@@ -30,7 +30,7 @@ extern "C" __global__ void extract_for_render_kernel(
             rp.y = pos.y;
             rp.z = pos.z;
             rp.life = pos.w;
-            
+
             out_render[out_idx] = rp;
         }
     }

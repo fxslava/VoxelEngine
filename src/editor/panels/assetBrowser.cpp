@@ -15,7 +15,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-
     std::string toLower(std::string text) {
         std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
             return static_cast<char>(std::tolower(c));
@@ -44,10 +43,6 @@ namespace {
         return "FILE";
     }
 
-    // One hue per kind, and the tile's fallback face: a texture that has streamed
-    // in replaces it with the real image (see ThumbnailCache), and everything
-    // else keeps the flat block, which is honest about there being nothing to
-    // preview and reads better than a generic file glyph repeated forty times.
     ImU32 kindColor(editor::AssetKind kind) {
         switch (kind) {
         case editor::AssetKind::Mesh:      return IM_COL32( 62, 116, 168, 255);
@@ -71,8 +66,6 @@ namespace {
         std::snprintf(out, outSize, "%.*f %s", unit == 0 ? 0 : 1, value, units[unit]);
     }
 
-    // Load state, straight from the handle. Absent means the asset has never been
-    // asked for, which is different from having failed and is shown as such.
     struct StateBadge {
         const char* text;
         ImVec4 color;
@@ -96,7 +89,6 @@ namespace {
 }
 
 namespace editor {
-
     void AssetBrowser::initialize(core::AssetManager* assetManager,
                                   core::MaterialLibrary* materialLibrary,
                                   ThumbnailCache* thumbnailCache,
@@ -108,14 +100,6 @@ namespace editor {
         rescan();
     }
 
-    // ==========================================================================
-    // SCAN
-    //
-    // Recursive, and tolerant by construction: the iterator is constructed with
-    // skip_permission_denied and every step takes an error_code, so one
-    // unreadable subdirectory yields a partial catalogue rather than an
-    // exception out of a UI callback.
-    // ==========================================================================
     void AssetBrowser::rescan() {
         catalogue.clear();
         scanError.clear();
@@ -136,8 +120,6 @@ namespace editor {
 
         for (; it != end; it.increment(error)) {
             if (error) {
-                // Log and keep walking: a single bad entry must not truncate the
-                // whole catalogue.
                 LOG_WARN("[Editor] Asset browser: skipping an unreadable entry ({}).", error.message());
                 error.clear();
                 continue;
@@ -160,10 +142,6 @@ namespace editor {
                 error.clear();
             }
 
-            // Stored with forward slashes and relative to the content root, which
-            // is what makes a URI written into a .scene file portable between
-            // machines -- and what lets AssetManager resolve it against the
-            // working directory the editor sets at startup.
             fs::path relative = fs::relative(path, fs::path(root), error);
             if (error) {
                 relative = path;
@@ -176,9 +154,6 @@ namespace editor {
             catalogue.push_back(std::move(entry));
         }
 
-        // Meshes first, then textures, then everything else; alphabetical inside
-        // each group. Kind is what the user is looking for far more often than a
-        // name, and the grid has no other grouping affordance.
         std::sort(catalogue.begin(), catalogue.end(), [](const AssetEntry& a, const AssetEntry& b) {
             if (a.kind != b.kind) return static_cast<int>(a.kind) < static_cast<int>(b.kind);
             return toLower(a.displayName) < toLower(b.displayName);
@@ -202,19 +177,12 @@ namespace editor {
             assets->loadMeshAsync(entry.uri);
             break;
         case AssetKind::Material:
-            // Not an AssetManager asset: a .mat holds no GPU resource of its own,
-            // only the URIs of the textures that do. MaterialLibrary reads it and
-            // requests those, which is the load that matters.
             if (materials) materials->find(entry.uri);
             break;
         case AssetKind::Texture:
             assets->loadTextureAsync(entry.uri);
             break;
         case AssetKind::Heightmap:
-            // Deliberately not loaded from here. A .r32 is a bare float grid with
-            // no header, so its dimensions cannot be recovered from the file --
-            // loadHeightmapAsync needs them supplied, and guessing would silently
-            // produce a garbage texture.
             LOG_WARN("[Editor] '{}' is a raw heightmap; its dimensions are not stored in the file, "
                      "so it has to be loaded by the scene that knows them.", entry.relativePath);
             break;
@@ -237,9 +205,6 @@ namespace editor {
         return toLower(entry.displayName).find(toLower(searchBuffer)) != std::string::npos;
     }
 
-    // ==========================================================================
-    // UI
-    // ==========================================================================
     void AssetBrowser::draw(bool* open) {
         if (!ImGui::Begin("Content Browser", open)) {
             ImGui::End();
@@ -260,21 +225,11 @@ namespace editor {
         ImGui::End();
     }
 
-    // ==========================================================================
-    // AUTHORING
-    //
-    // The one asset the editor can create from nothing. A material has no source
-    // file to import -- it *is* its own authored data -- so without this there is
-    // no way to get the first .mat into a project, and the Details panel's
-    // material section would only ever have inline materials to show.
-    // ==========================================================================
     void AssetBrowser::createMaterial() {
         if (!materials) return;
 
         const fs::path directory = fs::path(root) / "assets" / "materials";
 
-        // Numbered rather than overwriting: "New Material" is a name people press
-        // the button for twice, and silently replacing the first one is data loss.
         std::error_code error;
         fs::path target;
         for (int index = 0; index < 1000; ++index) {
@@ -284,8 +239,6 @@ namespace editor {
             if (!fs::exists(target, error)) break;
         }
 
-        // The URI is built from the same relative path the scanner would produce,
-        // so the entry this creates is indistinguishable from one found on disk.
         const std::string uri = "file://" +
             fs::relative(target, fs::path(root), error).generic_string();
 
@@ -329,28 +282,9 @@ namespace editor {
         ImGui::TextDisabled("%zu asset%s", catalogue.size(), catalogue.size() == 1 ? "" : "s");
     }
 
-    // ==========================================================================
-    // PREVIEWS
-    //
-    // The browser decides which assets are previewable and the cache decides how
-    // to draw them; this function is the whole of the seam between the two.
-    //
-    // A heightmap gets no preview even though it is an image: a .r32 is a bare
-    // float grid with no header, so AssetManager cannot load it without being
-    // told its dimensions (see requestLoad), and there is nothing to sample.
-    // ==========================================================================
     ImTextureID AssetBrowser::previewFor(const AssetEntry& entry, bool hovered) {
         if (!thumbnails) return 0;
 
-        // Hovering is what licenses a load -- but only for an asset small enough
-        // that loading it is a reasonable thing to do by accident. This project
-        // ships 8193x8193 PNGs: ~280 MB on disk, ~258 MB of upload once
-        // decoded, and several seconds of blocking I/O. Sweeping the cursor
-        // across the grid must not start that.
-        //
-        // The gate is on the *preview*, not on the asset: double-clicking still
-        // loads it, and once anything else has, the preview appears from the
-        // resident copy at no extra cost.
         constexpr uintmax_t kPreviewLoadLimitBytes = 32ull * 1024 * 1024;
         const bool mayLoad = hovered && entry.sizeBytes <= kPreviewLoadLimitBytes;
 
@@ -360,9 +294,6 @@ namespace editor {
         case AssetKind::Mesh:
             return thumbnails->request(entry.uri, ThumbnailKind::Mesh, mayLoad);
         case AssetKind::Material:
-            // Not gated: a .mat is a few hundred bytes. Its maps go through
-            // MaterialLibrary, which requests them because the material is in
-            // use, not because a tile is being drawn.
             return thumbnails->request(entry.uri, ThumbnailKind::Material, hovered);
         case AssetKind::Heightmap:
         case AssetKind::Other:
@@ -384,13 +315,9 @@ namespace editor {
             ImGui::PushID(entry.uri.c_str());
             ImGui::BeginGroup();
 
-            // --- tile ---------------------------------------------------------
             const ImVec2 tileTopLeft = ImGui::GetCursorScreenPos();
             const bool selected = (entry.uri == selectedUri);
 
-            // An invisible button carries the interaction so the visuals can be
-            // drawn freely underneath it; Selectable would impose its own frame
-            // and its own hit rect.
             ImGui::InvisibleButton("##tile", ImVec2(tileSize, tileSize + labelHeight));
 
             const bool hovered = ImGui::IsItemHovered();
@@ -404,12 +331,6 @@ namespace editor {
                 spawnPending = (entry.kind == AssetKind::Mesh);
             }
 
-            // Dragging is how an asset reaches the scene. The payload is the URI
-            // rather than an index into the catalogue, so a rescan between the
-            // drag starting and the drop landing cannot invalidate it -- and it
-            // is one payload type for every kind, so a drop target decides what
-            // it will accept by looking at the extension rather than by having
-            // been told in advance which kinds exist.
             const bool draggable = entry.kind == AssetKind::Mesh
                                 || entry.kind == AssetKind::Material
                                 || entry.kind == AssetKind::Texture;
@@ -429,15 +350,6 @@ namespace editor {
             const ImVec2 iconMin = tileTopLeft;
             const ImVec2 iconMax(tileTopLeft.x + tileSize, tileTopLeft.y + tileSize);
 
-            // The preview, if there is one. Drawn through the window's draw list
-            // rather than ImGui::Image() because the tile's interaction is
-            // already carried by the InvisibleButton above -- an Image here would
-            // advance the cursor and lay a second item over the same rectangle.
-            //
-            // AddImage takes the descriptor as an ImTextureID exactly as
-            // ImGui::Image() does, so a texture's own SRV and a rendered mesh
-            // preview arrive here indistinguishable, which is the whole point of
-            // routing both through ThumbnailCache.
             const ImTextureID preview = previewFor(entry, hovered);
 
             if (preview != 0) {
@@ -453,9 +365,6 @@ namespace editor {
                                   3.0f, 0, 2.0f);
             }
 
-            // The kind tag is the icon when there is no preview, and a corner
-            // label when there is -- over a rendered image it still has to say
-            // what the file is, but it must not sit across the middle of it.
             const char* kindText = kindLabel(entry.kind);
             const ImVec2 kindSize = ImGui::CalcTextSize(kindText);
 
@@ -472,16 +381,10 @@ namespace editor {
                                   IM_COL32(255, 255, 255, 210), kindText);
             }
 
-            // --- state dot ----------------------------------------------------
             const StateBadge badge = stateBadge(assets, entry.uri);
             drawList->AddCircleFilled(ImVec2(iconMax.x - 9.0f, iconMin.y + 9.0f), 4.0f,
                                       ImGui::GetColorU32(badge.color));
 
-            // --- label --------------------------------------------------------
-            // Wrapped to the tile width and hard-clipped to the two lines the
-            // layout reserved, so a long file name can neither widen the cell nor
-            // spill into the row below. (A null font and a zero size mean "the
-            // current ones", which is what ImDrawList::AddText substitutes.)
             const ImVec4 labelClip(iconMin.x, iconMax.y,
                                    iconMin.x + tileSize, iconMax.y + labelHeight);
             drawList->AddText(nullptr, 0.0f,

@@ -14,16 +14,16 @@ namespace rhi {
         device = dev;
         pManager = pm;
         capacity = poolSizeInBytes;
-        
+
         auto native = device->getNativeDevice();
         native->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&commandAllocator));
         native->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, commandAllocator.Get(), nullptr, IID_PPV_ARGS(&commandList));
-        commandList->Close(); // Start closed
+        commandList->Close();
 
         stagingBuffer.create(device->getAllocator(), capacity, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         mappedPtr = static_cast<uint8_t*>(stagingBuffer.map());
 
-        std::wstring computePath = core::getAssetFullPath(L"shaders/generate_mips.hlsl"); 
+        std::wstring computePath = core::getAssetFullPath(L"shaders/generate_mips.hlsl");
 
         ShaderDesc csDesc = { computePath, L"CSMain", L"cs_6_5", {} };
         mipGenPSO = pManager->getComputePSO("MipGenPSO", csDesc);
@@ -34,9 +34,6 @@ namespace rhi {
     bool stagingManager::uploadBuffer(gpuBuffer* dest, const void* data, size_t size) {
         if (!dest || !data || size == 0) return false;
 
-        // Bounds first. Without this the memcpy below writes past the end of the
-        // mapped upload heap whenever the pool is nearly full -- silent heap
-        // corruption whose symptom is a wrong mesh somewhere else entirely.
         if (size > capacity) {
             LOG_ERROR("[Staging] Buffer upload of {} MiB exceeds the {} MiB staging pool; "
                       "the resource will be left empty.",
@@ -54,29 +51,26 @@ namespace rhi {
         if (currentOffset + size > capacity) {
             submitAndWait();
 
-            // submit() closed the list and zeroed the offset; reopen it, since
-            // this upload still has to be recorded.
             commandAllocator->Reset();
             commandList->Reset(commandAllocator.Get(), nullptr);
         }
 
         memcpy(mappedPtr + currentOffset, data, size);
 
-        // Explicit barriers to prevent data corruption
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = dest->getNative();
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         b.Transition.StateBefore = dest->getState();
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        
+
         commandList->ResourceBarrier(1, &b);
         commandList->CopyBufferRegion(dest->getNative(), 0, stagingBuffer.getNative(), currentOffset, size);
-        
+
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
         commandList->ResourceBarrier(1, &b);
-        
+
         dest->setState(D3D12_RESOURCE_STATE_GENERIC_READ);
         currentOffset += size;
         return true;
@@ -94,8 +88,6 @@ namespace rhi {
         texData.RowPitch = static_cast<LONG_PTR>(width) * bytesPerPixel;
         texData.SlicePitch = texData.RowPitch * height;
 
-        // Larger than the pool will ever be able to hold, so no amount of
-        // flushing helps. Handled rather than refused -- see the header.
         if (requiredSize > capacity) {
             return uploadOversizedTexture(destResource, texData, requiredSize);
         }
@@ -107,12 +99,9 @@ namespace rhi {
 
         currentOffset = alignOffset(currentOffset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
 
-        // Fits, but not alongside what is already staged: flush and start over
-        // at offset zero. submit() waits, so the pool is free afterwards.
         if (currentOffset + requiredSize > capacity) {
             submitAndWait();
 
-            // The flush left the list closed; reopen it for this copy.
             commandAllocator->Reset();
             commandList->Reset(commandAllocator.Get(), nullptr);
         }
@@ -130,10 +119,10 @@ namespace rhi {
         }
 
         UpdateSubresources(
-            commandList.Get(), 
-            nativeTex, 
-            stagingBuffer.getNative(), 
-            currentOffset, 
+            commandList.Get(),
+            nativeTex,
+            stagingBuffer.getNative(),
+            currentOffset,
             0, 1, &texData
         );
 
@@ -147,20 +136,9 @@ namespace rhi {
         return true;
     }
 
-    // ==========================================================================
-    // OVERSIZED TEXTURES
-    //
-    // Leaves the manager exactly as submit() would: pool empty, command list
-    // closed, GPU idle. That is what lets generateMips() -- which the caller
-    // runs straight afterwards -- reopen the list through its own
-    // `currentOffset == 0` guard and carry on as if nothing unusual happened.
-    // ==========================================================================
     bool stagingManager::uploadOversizedTexture(gpuTexture* destResource,
                                                 const D3D12_SUBRESOURCE_DATA& source,
                                                 uint64_t requiredSize) {
-        // Anything already staged goes out first, so uploads still complete in
-        // the order they were requested, and so the list is closed and the
-        // allocator is free for us to reset below.
         submit();
 
         gpuBuffer oneShot;
@@ -168,9 +146,6 @@ namespace rhi {
                             static_cast<size_t>(requiredSize),
                             D3D12_HEAP_TYPE_UPLOAD,
                             D3D12_RESOURCE_STATE_GENERIC_READ)) {
-            // Reported rather than thrown. This is reachable from a UI action --
-            // hovering an asset tile is enough -- and a std::terminate is not an
-            // acceptable answer to "that texture is bigger than your free VRAM".
             LOG_ERROR("[Staging] Could not allocate a {} MiB upload buffer for an oversized texture; "
                       "the asset will not be uploaded.", requiredSize / (1024ull * 1024ull));
             return false;
@@ -204,8 +179,6 @@ namespace rhi {
         commandList->ResourceBarrier(1, &barrier);
         destResource->setState(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-        // Submitted here rather than through submit(), which early-returns while
-        // currentOffset is zero -- the pool was deliberately not used.
         commandList->Close();
         ID3D12CommandList* lists[] = { commandList.Get() };
         device->getMainQueue()->getNativeQueue()->ExecuteCommandLists(1, lists);
@@ -213,14 +186,12 @@ namespace rhi {
         lastSubmittedFence = device->getMainQueue()->signal();
         device->getMainQueue()->waitForFence(lastSubmittedFence);
 
-        // Only safe because of the wait above: the copy source cannot be freed
-        // while the GPU may still be reading it.
         oneShot.destroy();
         return true;
     }
 
     void stagingManager::generateMips(gpuTexture* texture) {
-        uint32_t mips = texture->getMipLevels(); 
+        uint32_t mips = texture->getMipLevels();
         if (mips <= 1) return;
 
         if (currentOffset == 0) {
@@ -230,7 +201,7 @@ namespace rhi {
 
         commandList->SetPipelineState(mipGenPSO.Get());
         commandList->SetComputeRootSignature(pManager->getGlobalRootSignature());
-        
+
         ID3D12DescriptorHeap* heaps[] = { device->getRegistry()->getHeap() };
         commandList->SetDescriptorHeaps(1, heaps);
 
@@ -246,11 +217,10 @@ namespace rhi {
             uint32_t dstWidth = std::max(1u, srcWidth >> 1);
             uint32_t dstHeight = std::max(1u, srcHeight >> 1);
 
-            // 1. Transition ONLY the target mip (i) into the UAV (write) state
             D3D12_RESOURCE_BARRIER uavBarrier = {};
             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             uavBarrier.Transition.pResource = texture->getNative();
-            uavBarrier.Transition.Subresource = i; // Target the specific mip!
+            uavBarrier.Transition.Subresource = i;
             uavBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             uavBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             commandList->ResourceBarrier(1, &uavBarrier);
@@ -258,7 +228,7 @@ namespace rhi {
             renderer::PushConstants constants = {};
             constants.vbIdx = texture->getSrv().index;
             constants.chunkId = texture->getMipUav(i).index;
-            constants.materialId = i - 1; // Read from the previous mip
+            constants.materialId = i - 1;
             constants.extraData = 0;
 
             commandList->SetComputeRoot32BitConstants(0, sizeof(renderer::PushConstants) / 4, &constants, 0);
@@ -267,9 +237,6 @@ namespace rhi {
             uint32_t groupsY = (dstHeight + 7) / 8;
             commandList->Dispatch(groupsX, groupsY, 1);
 
-            // 2. Right after writing, transition THIS SAME mip (i) back to the READ state.
-            // Why? Because on the next loop iteration (when i becomes i+1),
-            // we will be reading from it!
             uavBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             uavBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             commandList->ResourceBarrier(1, &uavBarrier);
@@ -278,33 +245,20 @@ namespace rhi {
             srcHeight = dstHeight;
         }
 
-        // =========================================================
-        // REMOVED: the global transition of the texture back to PIXEL_SHADER_RESOURCE.
-        // We no longer need it, because inside the loop we already
-        // returned every touched mip back to the read state!
-        // =========================================================
     }
 
     uint64_t stagingManager::submit() {
         if (currentOffset == 0) return lastSubmittedFence;
-        
+
         commandList->Close();
         ID3D12CommandList* lists[] = { commandList.Get() };
         device->getMainQueue()->getNativeQueue()->ExecuteCommandLists(1, lists);
-        
-        // Signal the queue but DO NOT wait!
-        lastSubmittedFence = device->getMainQueue()->signal(); 
-        
-        // IMPORTANT ARCHITECTURAL RULE:
-        // Since we don't wait, we cannot reset currentOffset here.
-        // If we reset it, the next upload would overwrite data the GPU is still copying!
-        // Safe async upload will require a ring buffer, or waiting before the NEXT allocation.
-        // For now we use the simple approach: block the CPU only when trying to upload something new
-        // while the old data hasn't left yet (works 90% of the time since uploads come in blocks).
-        
-        device->getMainQueue()->waitForFence(lastSubmittedFence); // TEMPORARILY keep the block to avoid memory corruption until we build a ring buffer!
+
+        lastSubmittedFence = device->getMainQueue()->signal();
+
+        device->getMainQueue()->waitForFence(lastSubmittedFence);
         currentOffset = 0;
-        
+
         return lastSubmittedFence;
     }
 

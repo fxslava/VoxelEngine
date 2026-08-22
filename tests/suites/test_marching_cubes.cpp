@@ -1,23 +1,3 @@
-/**
- * @file test_marching_cubes.cpp
- * @brief Topological watertightness proof for the CUDA Marching Cubes mesher.
- *
- * The mesher (src/kernels/mc.cu, driven by compute::svo::MeshBuilder) emits an
- * unindexed triangle soup: every cell writes its own copy of every vertex, so a
- * seam between two cells is only "stitched" if both cells independently compute
- * bit-comparable positions for the grid edge they share. Nothing in the kernel
- * enforces that -- it is a consequence of the lookup tables and of the
- * interpolation being a function of the shared edge alone.
- *
- * This suite verifies it geometrically rather than by inspection:
- *   1. Build a deterministic heightmap density field in one 32^3 SVO page.
- *   2. Feed every intersecting cell to MeshBuilder and read the mesh back.
- *   3. Weld coincident vertices with a spatial hash, then count how many
- *      triangles reference each welded edge. On a closed (watertight) surface
- *      the answer is exactly 2 for every edge that is not on the outer boundary
- *      of the meshed region.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/svo/meshBuilder.h"
@@ -35,28 +15,14 @@ using mc_test_scene::McVertex;
 using mc_test_scene::ShellInstance;
 
 namespace {
-
-// ===========================================================================
-// Configuration specific to the topology analysis (the scene itself lives in
-// support/mc_test_scene.h, shared with the VRAM budget suite).
-// ===========================================================================
 namespace McConfig {
-    // Bounding box of the meshed region, in voxel units.
     constexpr float BBOX_MIN = 0.0f;
-    constexpr float BBOX_MAX = static_cast<float>(mc_test_scene::CHUNK_DIM) - 1.0f; // 31
+    constexpr float BBOX_MAX = static_cast<float>(mc_test_scene::CHUNK_DIM) - 1.0f;
 
-    // Weld radius. Two cells that share a grid edge traverse it in opposite
-    // directions (cell A walks corner 0 -> 1 while its -Z neighbour walks the
-    // same edge as corner 2 -> 3), and interpVertex() adds a 1e-6f guard to the
-    // denominator, so the two positions differ by ~1e-7 voxel units instead of
-    // being bit-identical. Distinct crossings are never closer than ~7e-3 voxel
-    // units (see encodeDensity), leaving three orders of magnitude of slack.
     constexpr float WELD_EPS = 1e-5f;
 
-    // Tolerance for "this vertex lies on a bounding plane of the chunk".
     constexpr float PLANE_EPS = 1e-4f;
 
-    // How many offending edges to dump when the manifold check fails.
     constexpr size_t MAX_REPORTED_EDGES = 12;
 }
 
@@ -64,18 +30,6 @@ struct Vec3 {
     float x, y, z;
 };
 
-// ===========================================================================
-// Vertex welding (spatial hash)
-// ===========================================================================
-
-/**
- * @brief Welds a triangle soup into unique vertices within a radius.
- *
- * Buckets are eps-sized cubes. A lookup probes the 3x3x3 neighbourhood so a pair
- * of positions straddling a bucket boundary still welds -- hashing alone would
- * miss those. Hash collisions between distinct cells are harmless: every
- * candidate is distance-checked before it is accepted.
- */
 class VertexWelder {
 public:
     explicit VertexWelder(float eps) : m_eps(eps), m_invCell(1.0f / eps) {}
@@ -112,7 +66,7 @@ private:
     }
 
     static uint64_t hashCell(int64_t x, int64_t y, int64_t z) {
-        uint64_t h = 1469598103934665603ull; // FNV-1a offset basis
+        uint64_t h = 1469598103934665603ull;
         for (int64_t c : { x, y, z }) {
             h ^= static_cast<uint64_t>(c);
             h *= 1099511628211ull;
@@ -131,7 +85,6 @@ private:
     std::unordered_map<uint64_t, std::vector<uint32_t>> m_buckets;
 };
 
-/// True when both endpoints sit on the same bounding plane of the meshed region.
 bool isBoundaryEdge(const Vec3& a, const Vec3& b) {
     auto onPlane = [](float p, float q, float plane) {
         return std::fabs(p - plane) < McConfig::PLANE_EPS &&
@@ -148,11 +101,7 @@ inline uint64_t edgeKey(uint32_t a, uint32_t b) {
     return (static_cast<uint64_t>(lo) << 32) | hi;
 }
 
-} // namespace
-
-// ===========================================================================
-// Fixture: generates the field, runs the mesher, reads the mesh back
-// ===========================================================================
+}
 
 class MarchingCubesTopologyTest : public ::testing::Test {
 protected:
@@ -164,18 +113,15 @@ protected:
     CUdeviceptr d_vertices  = 0;
     CUdeviceptr d_indices   = 0;
 
-    std::vector<uint8_t>  h_densities;   ///< 32^3 page contents
-    std::vector<McVertex> h_vertices;    ///< Read-back vertex buffer
-    std::vector<uint32_t> h_indices;     ///< Read-back index buffer
-    uint32_t activeCellCount = 0;        ///< Cells handed to the mesher
-    uint32_t ambiguousFaces  = 0;        ///< Diagnostic: ambiguous MC faces in the field
+    std::vector<uint8_t>  h_densities;
+    std::vector<McVertex> h_vertices;
+    std::vector<uint32_t> h_indices;
+    uint32_t activeCellCount = 0;
+    uint32_t ambiguousFaces  = 0;
 
     void SetUp() override {
         cuda = new CudaManager();
 
-        // See VoxelCodecTestBase::SetUp() in support/test_utils.h -- skip instead
-        // of failing when no CUDA device is present, so CI on GPU-less runners
-        // does not go permanently red for an environmental reason.
         if (!cuda->initialize()) {
             delete cuda;
             cuda = nullptr;
@@ -204,13 +150,9 @@ protected:
         }
     }
 
-    // -----------------------------------------------------------------------
-
     void buildDensityField() {
         h_densities = mc_test_scene::buildHeightmapDensities();
 
-        // The encoding contract the whole analysis rests on: no sample may land
-        // on the isovalue, otherwise vertices collapse onto grid corners.
         for (size_t i = 0; i < h_densities.size(); ++i) {
             ASSERT_NE(static_cast<int>(h_densities[i]), mc_test_scene::ISOVALUE)
                 << "Density sample " << i << " sits exactly on the isovalue";
@@ -219,16 +161,6 @@ protected:
         countAmbiguousFaces();
     }
 
-    /**
-     * @brief Counts ambiguous horizontal faces (diagnostic only).
-     *
-     * A face whose solid corners are diagonally opposite has two valid
-     * triangulations. Classic MC resolves it from the four corner signs alone,
-     * which is exactly what makes neighbouring cells agree; a field containing
-     * such faces therefore exercises the interesting half of the stitching
-     * logic. Vertical faces cannot be ambiguous for a heightmap (solidity is
-     * monotone in y), so only y == const faces are counted.
-     */
     void countAmbiguousFaces() {
         const int dim = static_cast<int>(mc_test_scene::CHUNK_DIM);
         ambiguousFaces = 0;
@@ -249,8 +181,6 @@ protected:
         return mc_test_scene::solidAt(h_densities, x, y, z);
     }
 
-    // -----------------------------------------------------------------------
-
     void uploadToSvo() {
         mc_test_scene::uploadSinglePage(cuda, svo, h_densities);
     }
@@ -266,8 +196,6 @@ protected:
         ASSERT_EQ(cuMemAlloc(&d_vertices, static_cast<size_t>(maxOutVertices) * sizeof(McVertex)), CUDA_SUCCESS);
         ASSERT_EQ(cuMemAlloc(&d_indices, static_cast<size_t>(maxOutVertices) * sizeof(uint32_t)), CUDA_SUCCESS);
 
-        // Poison the outputs: anything the kernel fails to write shows up as
-        // -4.3e8 in the bounding-box check instead of as a plausible zero.
         cuMemsetD8(d_vertices, 0xCD, static_cast<size_t>(maxOutVertices) * sizeof(McVertex));
         cuMemsetD8(d_indices,  0xCD, static_cast<size_t>(maxOutVertices) * sizeof(uint32_t));
 
@@ -279,7 +207,7 @@ protected:
         const compute::svo::RawMeshResult result = mesher.generateMesh(
             d_instances, activeCellCount,
             d_vertices, d_indices, maxOutVertices,
-            &svo, /*lod*/ 0, stream);
+            &svo,  0, stream);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
         ASSERT_GT(result.vertexCount, 0u) << "MeshBuilder produced no geometry";
@@ -293,14 +221,9 @@ protected:
     }
 };
 
-// ===========================================================================
-// TEST 1: the stitching proof
-// ===========================================================================
-
 TEST_F(MarchingCubesTopologyTest, EdgesAreSharedByExactlyTwoTriangles) {
     ASSERT_EQ(h_indices.size() % 3u, 0u);
 
-    // --- 1. Weld the triangle soup ---------------------------------------
     VertexWelder welder(McConfig::WELD_EPS);
     std::vector<uint32_t> remap(h_vertices.size());
     for (size_t i = 0; i < h_vertices.size(); ++i) {
@@ -308,7 +231,6 @@ TEST_F(MarchingCubesTopologyTest, EdgesAreSharedByExactlyTwoTriangles) {
     }
     const std::vector<Vec3>& unique = welder.positions();
 
-    // --- 2. Accumulate edge use counts ------------------------------------
     struct EdgeUse {
         uint32_t count = 0;
         uint32_t firstTriangle = 0;
@@ -329,9 +251,6 @@ TEST_F(MarchingCubesTopologyTest, EdgesAreSharedByExactlyTwoTriangles) {
             remap[h_indices[t * 3 + 2]]
         };
 
-        // A triangle with a repeated welded corner has zero area; it would leave
-        // its remaining edge with a single user and mask a real tear, so it is
-        // reported rather than silently skipped.
         if (v[0] == v[1] || v[1] == v[2] || v[0] == v[2]) {
             ++degenerateTriangles;
             continue;
@@ -344,7 +263,6 @@ TEST_F(MarchingCubesTopologyTest, EdgesAreSharedByExactlyTwoTriangles) {
         }
     }
 
-    // --- 3. Classify and verify -------------------------------------------
     size_t internalEdges = 0, boundaryEdges = 0;
     size_t openEdges = 0, nonManifoldEdges = 0;
     std::vector<std::pair<uint64_t, EdgeUse>> offenders;
@@ -354,8 +272,6 @@ TEST_F(MarchingCubesTopologyTest, EdgesAreSharedByExactlyTwoTriangles) {
         const Vec3& b = unique[static_cast<uint32_t>(key & 0xFFFFFFFFull)];
 
         if (isBoundaryEdge(a, b)) {
-            // Legitimately owned by one triangle: the neighbouring cell that
-            // would supply the second one lies outside the meshed region.
             ++boundaryEdges;
             EXPECT_EQ(use.count, 1u)
                 << "Boundary edge (" << a.x << "," << a.y << "," << a.z << ")-("
@@ -397,15 +313,10 @@ TEST_F(MarchingCubesTopologyTest, EdgesAreSharedByExactlyTwoTriangles) {
                                      "on how to split a saddle face (see terrainHeight)";
 }
 
-// ===========================================================================
-// TEST 2: mesh density and bounds
-// ===========================================================================
-
 TEST_F(MarchingCubesTopologyTest, MeshDensityAndBoundsAreSane) {
     const size_t triangleCount = h_indices.size() / 3;
     EXPECT_GT(triangleCount, 0u);
 
-    // Every intersecting cell owes at least one triangle and at most five.
     EXPECT_GE(triangleCount, activeCellCount);
     EXPECT_LE(triangleCount, static_cast<size_t>(activeCellCount) * 5u);
 
@@ -425,9 +336,6 @@ TEST_F(MarchingCubesTopologyTest, MeshDensityAndBoundsAreSane) {
             continue;
         }
 
-        // Every MC vertex lives on a grid edge, so exactly two of its three
-        // coordinates must be integral. A vertex that fails this is not a
-        // legitimate interpolation result.
         auto integral = [](float c) { return std::fabs(c - std::round(c)) < McConfig::PLANE_EPS; };
         const int integralAxes = (integral(v.px) ? 1 : 0) + (integral(v.py) ? 1 : 0) + (integral(v.pz) ? 1 : 0);
         if (integralAxes < 2) ++offGridEdge;

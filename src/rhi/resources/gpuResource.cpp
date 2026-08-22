@@ -4,8 +4,6 @@
 #include <algorithm>
 
 namespace rhi {
-
-    // --- gpuResource ---
     void gpuResource::destroy() {
         if (sharedHandle) {
             CloseHandle(sharedHandle);
@@ -47,13 +45,12 @@ namespace rhi {
         }
     }
 
-    // --- gpuBuffer ---
     bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags, bool createShared) {
         bufferSize = size;
         this->isShared = createShared;
 
         D3D12_RESOURCE_FLAGS finalFlags = flags;
-        
+
         D3D12_RESOURCE_DESC desc = {};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         desc.Width = size;
@@ -87,15 +84,15 @@ namespace rhi {
             if (createShared) {
                 Microsoft::WRL::ComPtr<ID3D12Device> device;
                 resource->GetDevice(IID_PPV_ARGS(&device));
-                
+
                 hr = device->CreateSharedHandle(
-                    resource.Get(), 
-                    nullptr, 
-                    GENERIC_ALL, 
-                    nullptr, 
+                    resource.Get(),
+                    nullptr,
+                    GENERIC_ALL,
+                    nullptr,
                     &sharedHandle
                 );
-                
+
                 if (FAILED(hr)) return false;
             }
             return true;
@@ -105,13 +102,13 @@ namespace rhi {
 
     bool gpuBuffer::createWithViews(
         ID3D12Device* device,
-        D3D12MA::Allocator* allocator, 
+        D3D12MA::Allocator* allocator,
         bindlessRegistry* bindlessReg,
-        size_t size, 
+        size_t size,
         uint32_t elementStride,
         bool createUAV,
-        D3D12_HEAP_TYPE heapType, 
-        D3D12_RESOURCE_STATES initialState, 
+        D3D12_HEAP_TYPE heapType,
+        D3D12_RESOURCE_STATES initialState,
         D3D12_RESOURCE_FLAGS flags,
         bool createShared
     ) {
@@ -142,14 +139,14 @@ namespace rhi {
         }
         srvIndex.invalidate();
         uavIndex.invalidate();
-        
+
         gpuResource::destroy();
     }
 
     void* gpuBuffer::map() {
         if (!resource) return nullptr;
         void* mappedData = nullptr;
-        D3D12_RANGE readRange = { 0, 0 }; // We only write
+        D3D12_RANGE readRange = { 0, 0 };
         resource->Map(0, &readRange, &mappedData);
         return mappedData;
     }
@@ -163,9 +160,6 @@ namespace rhi {
     const void* gpuBuffer::mapForRead(size_t bytes) {
         if (!resource) return nullptr;
 
-        // The range the CPU intends to READ. See the header: this is the whole
-        // difference from map(), and getting it wrong yields stale bytes rather
-        // than an error.
         const D3D12_RANGE readRange = { 0, std::min(bytes, bufferSize) };
         void* mappedData = nullptr;
         if (FAILED(resource->Map(0, &readRange, &mappedData))) return nullptr;
@@ -174,12 +168,10 @@ namespace rhi {
 
     void gpuBuffer::unmapAfterRead() {
         if (!resource) return;
-        // Nothing was written. An empty range says so; nullptr would claim the
-        // opposite and have the runtime flush the whole mapping back.
+
         const D3D12_RANGE written = { 0, 0 };
         resource->Unmap(0, &written);
     }
-
 
     size_t gpuBuffer::getSize() const { return bufferSize; }
 }

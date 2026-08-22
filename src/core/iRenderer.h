@@ -3,10 +3,6 @@
 #include <entt/entt.hpp>
 #include "core/graphicsSettings.h"
 
-// Forward declarations only. This interface hands both types across the layer
-// boundary as opaque pointers, so engine_core must not include their definitions --
-// AssetManager drags in cgltf/stb/the voxelizer, and VoxelRenderManager drags in
-// d3d12 and CUDA.
 namespace compute::render { class VoxelRenderManager; }
 
 namespace core {

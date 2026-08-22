@@ -24,22 +24,22 @@ __device__ float random_range(RngState& rng, float minVal, float maxVal) { retur
 extern "C" __global__ void emit_erosion_drops_kernel(
     float4* positions, float4* velocities, unsigned int* compactedCount,
     unsigned int spawnCount, unsigned int maxParticles,
-    float3 aabbMin, float3 aabbMax, float initialWaterVolume,      
-    unsigned int frameSeed, cudaTextureObject_t heightmap) 
+    float3 aabbMin, float3 aabbMax, float initialWaterVolume,
+    unsigned int frameSeed, cudaTextureObject_t heightmap)
 {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= maxParticles) return;
 
-    unsigned int startOffset = compactedCount ? *compactedCount : 0; 
+    unsigned int startOffset = compactedCount ? *compactedCount : 0;
     unsigned int endOffset = startOffset + spawnCount;
 
-    if (tid < startOffset) return; 
+    if (tid < startOffset) return;
     if (tid >= endOffset) { positions[tid].w = 0.0f; return; }
 
-    RngState rng = init_rng(tid, frameSeed); 
+    RngState rng = init_rng(tid, frameSeed);
     float x = random_range(rng, aabbMin.x, aabbMax.x);
     float z = random_range(rng, aabbMin.z, aabbMax.z);
-    
+
     float u = (x - aabbMin.x) / (aabbMax.x - aabbMin.x);
     float v = (z - aabbMin.z) / (aabbMax.z - aabbMin.z);
 
@@ -48,5 +48,5 @@ extern "C" __global__ void emit_erosion_drops_kernel(
     float y = aabbMin.y + (h * terrainScaleY) + 0.05f;
 
     positions[tid] = make_float4(x, y, z, initialWaterVolume);
-    velocities[tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // No velocity, no sediment
+    velocities[tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 }

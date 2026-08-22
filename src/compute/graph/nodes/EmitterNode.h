@@ -4,13 +4,11 @@
 #include <cuda.h>
 
 namespace compute {
-
 class EmitterNode : public iSimNode {
 private:
     CudaManager* m_cuda = nullptr;
 
-    // Emitter parameters
-    float    spawnRate       = 1000000.0f; // Particles per second
+    float    spawnRate       = 1000000.0f;
     float    fractionalSpawn = 0.0f;
     uint32_t currentSpawnCount = 0;
     uint32_t frameCounter    = 0;
@@ -54,14 +52,13 @@ public:
         CUdeviceptr velocitiesBack = bundle.particles.velocities[1 - front];
         CUdeviceptr compactedCount = bundle.particles.compactedCount;
 
-        // Pin the STRICT maximum grid size so the graph doesn't break on update
         uint32_t maxGridX = (m_maxParticles + 255) / 256;
 
         m_graphNode = m_cuda->addGraphNode(graph, deps,
             "shaders/emitter.ptx|emit_particles_kernel",
             maxGridX, 1, 1,  256, 1, 1,  0,
-            positionsBack, velocitiesBack, compactedCount, 
-            currentSpawnCount, m_maxParticles, 
+            positionsBack, velocitiesBack, compactedCount,
+            currentSpawnCount, m_maxParticles,
             areaMin, areaMax, baseLife, frameCounter);
 
         return m_graphNode;
@@ -82,16 +79,15 @@ public:
         CUdeviceptr velocitiesBack = bundle.particles.velocities[1 - front];
         CUdeviceptr compactedCount = bundle.particles.compactedCount;
 
-        // Use the same maximum grid size
         uint32_t maxGridX = (m_maxParticles + 255) / 256;
 
         m_cuda->updateGraphNode(execGraph, m_graphNode,
             "shaders/emitter.ptx|emit_particles_kernel",
             maxGridX, 1, 1,  256, 1, 1,  0,
-            positionsBack, velocitiesBack, compactedCount, 
-            currentSpawnCount, m_maxParticles, 
+            positionsBack, velocitiesBack, compactedCount,
+            currentSpawnCount, m_maxParticles,
             areaMin, areaMax, baseLife, frameCounter);
     }
 };
 
-} // namespace compute
+}

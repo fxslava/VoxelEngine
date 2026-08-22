@@ -5,7 +5,6 @@
 
 namespace rhi {
     rootSignatureBuilder::rootSignatureBuilder() {
-        // Allow input layout to be used by default (crucial for Vertex Shaders)
         flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     }
 
@@ -42,22 +41,22 @@ namespace rhi {
 
     rootSignatureBuilder& rootSignatureBuilder::beginDescriptorTable(D3D12_SHADER_VISIBILITY visibility) {
         tableParameters.push_back(tableParameter());
-        
+
         D3D12_ROOT_PARAMETER param = {};
         param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         param.ShaderVisibility = visibility;
-        // Pointers will be linked in build() to avoid vector reallocation invalidation
+
         parameters.push_back(param);
-        
+
         return *this;
     }
 
     rootSignatureBuilder& rootSignatureBuilder::addDescriptorRange(
-	    D3D12_DESCRIPTOR_RANGE_TYPE type, 
-	    uint32_t numDescriptors, 
-	    uint32_t baseShaderRegister, 
+	    D3D12_DESCRIPTOR_RANGE_TYPE type,
+	    uint32_t numDescriptors,
+	    uint32_t baseShaderRegister,
 	    uint32_t registerSpace,
-	    uint32_t offsetInDescriptorsFromTableStart) 
+	    uint32_t offsetInDescriptorsFromTableStart)
 	{
 	    if (tableParameters.empty()) {
 	        throw std::runtime_error("Call beginDescriptorTable() before adding ranges.");
@@ -75,7 +74,6 @@ namespace rhi {
 	}
 
     rootSignatureBuilder& rootSignatureBuilder::endDescriptorTable() {
-        // Just syntactic sugar for readability in the fluent API
         return *this;
     }
 
@@ -90,8 +88,6 @@ namespace rhi {
     }
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignatureBuilder::build(ID3D12Device* device) {
-        // 1. Link table ranges to parameters right before building
-        // This prevents dangling pointers if tableParameters vector was reallocated during pushes
         uint32_t tableIndex = 0;
         for (auto& param : parameters) {
             if (param.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
@@ -101,7 +97,6 @@ namespace rhi {
             }
         }
 
-        // 2. Describe the signature
         D3D12_ROOT_SIGNATURE_DESC rootSigDesc = {};
         rootSigDesc.NumParameters = static_cast<UINT>(parameters.size());
         rootSigDesc.pParameters = parameters.empty() ? nullptr : parameters.data();
@@ -109,7 +104,6 @@ namespace rhi {
         rootSigDesc.pStaticSamplers = staticSamplers.empty() ? nullptr : staticSamplers.data();
         rootSigDesc.Flags = flags;
 
-        // 3. Serialize and Create
         Microsoft::WRL::ComPtr<ID3DBlob> signatureBlob;
         Microsoft::WRL::ComPtr<ID3DBlob> errorBlob;
 

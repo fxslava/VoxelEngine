@@ -23,17 +23,15 @@ namespace rhi {
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
         heapDesc.NumDescriptors = capacity;
         heapDesc.Type = type;
-        // Flags must be NONE for RTV/DSV heaps
+
         heapDesc.Flags = isShaderVisible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 
         if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)))) {
             return false;
         }
 
-        // Get hardware-specific increment size for this descriptor type
         descriptorSize = device->GetDescriptorHandleIncrementSize(type);
 
-        // Fill free list linearly for predictable allocations (0, 1, 2...)
         freeIndices.clear();
         freeIndices.reserve(capacity);
         for (int i = static_cast<int>(capacity) - 1; i >= 0; --i) {
@@ -49,9 +47,6 @@ namespace rhi {
 
     descriptorHandle poolDescriptorAllocator::allocate() {
         if (freeIndices.empty()) {
-            // Loud on the way out. The heap is sized at startup from an
-            // assumption about how many targets can be alive at once, and the
-            // only useful thing to say here is what that assumption was.
             LOG_ERROR("[Descriptors] {} heap exhausted: all {} slots are live (peak {}). "
                       "Either a view is being leaked or the heap is undersized.",
                       heapTypeName(heapType), capacity, peakLiveCount);
@@ -68,8 +63,6 @@ namespace rhi {
         descriptorHandle handle;
         handle.index = index;
 
-        // SECURE CALCULATION: Never modify the handle returned by D3D12 directly
-        // We take the base address and add the offset
         SIZE_T cpuPtr = heap->GetCPUDescriptorHandleForHeapStart().ptr;
         handle.cpuHandle.ptr = cpuPtr + (static_cast<SIZE_T>(index) * descriptorSize);
 
@@ -84,15 +77,10 @@ namespace rhi {
     }
 
     void poolDescriptorAllocator::free(const descriptorHandle& handle) {
-        // Prevent double-free or out-of-bounds corruption
         if (handle.index >= capacity || handle.cpuHandle.ptr == 0) {
             return;
         }
 
-        // A slot that is not currently allocated is either being returned twice
-        // or was never ours. Returning it to the free list would hand the same
-        // descriptor to two resources on a later pair of allocate() calls, which
-        // is corruption with no error attached -- so refuse, and say so.
         if (!allocatedFlags[handle.index]) {
             LOG_WARN("[Descriptors] Ignoring a double free of {} slot {}.",
                      heapTypeName(heapType), handle.index);
@@ -102,7 +90,6 @@ namespace rhi {
         allocatedFlags[handle.index] = false;
         if (liveCount > 0) --liveCount;
 
-        // Return index to pool
         freeIndices.push_back(handle.index);
     }
 }

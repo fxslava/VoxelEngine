@@ -1,18 +1,3 @@
-/**
- * @file test_scene_identity.cpp
- * @brief Stable entity identity, and the authored data that rides on it.
- *
- * The editor restores its selection across a Play/Stop round trip by writing the
- * selected entity's UUID down, rebuilding the registry from JSON, and looking
- * the UUID up again. Every part of that is exercised here, because the failure
- * mode is quiet: if identity does not survive the round trip, the editor does
- * not crash -- it silently reselects a different object, or nothing, and the
- * gizmo appears to be attached to the wrong thing.
- *
- * No CUDA and no device: SceneSerializer is pure data, so this runs on a
- * GPU-less CI runner.
- */
-
 #include <gtest/gtest.h>
 
 #include "assets/gltfMaterialImport.h"
@@ -35,10 +20,6 @@ using core::SceneSerializer;
 using core::UUIDComponent;
 
 namespace {
-
-// An entity the serialiser will keep. A record with nothing recognisable in it
-// is dropped by design (see toJson), and an identity alone does not count as
-// recognisable -- so every fixture entity needs at least one real component.
 entt::entity makeEntity(entt::registry& registry, const std::string& name, uint64_t uuid) {
     const entt::entity entity = registry.create();
     registry.emplace<UUIDComponent>(entity, UUIDComponent{ uuid });
@@ -54,11 +35,6 @@ entt::entity findByUUID(const entt::registry& registry, uint64_t uuid) {
     return entt::null;
 }
 
-// Wrapped in a plain bool rather than asserted with ASSERT_NE(handle,
-// entt::null). GTest's comparison macros want to *print* their operands on
-// failure, and its universal printer reduces entt::null_t to a signed 64-bit
-// integer -- for which entt declares entt_traits but never defines it, so the
-// diagnostic path fails to compile before any test can run.
 bool found(entt::entity entity) {
     return entity != entt::null;
 }
@@ -69,20 +45,15 @@ size_t entityCount(const entt::registry& registry) {
     return count;
 }
 
-} // namespace
+}
 
-// ============================================================================
-// THE CODEC
-// ============================================================================
 TEST(SceneIdentity, UuidTextRoundTripsExactly) {
-    // Boundary values first: the format is 16 hex digits with no separators, so
-    // the two ends of the range are where a padding or shift bug shows up.
     const uint64_t values[] = {
         1ull,
         0xFFFFFFFFFFFFFFFFull,
         0x0123456789ABCDEFull,
-        0x00000000DEADBEEFull,   // leading zeros must survive
-        0x8000000000000000ull    // the sign bit, if anyone signs it by mistake
+        0x00000000DEADBEEFull,
+        0x8000000000000000ull
     };
 
     for (const uint64_t value : values) {
@@ -93,14 +64,11 @@ TEST(SceneIdentity, UuidTextRoundTripsExactly) {
 }
 
 TEST(SceneIdentity, MalformedUuidTextDecodesToNoIdentity) {
-    // Zero is the "no identity" sentinel, and every reader treats it as "mint a
-    // new one" -- so a malformed field has to land there rather than on some
-    // arbitrary partial value that two different files could share.
     EXPECT_EQ(core::uuidFromString(""), 0u);
-    EXPECT_EQ(core::uuidFromString("0123"), 0u);                  // too short
-    EXPECT_EQ(core::uuidFromString("0123456789abcdef0"), 0u);     // too long
-    EXPECT_EQ(core::uuidFromString("0123456789abcdeg"), 0u);      // 'g'
-    EXPECT_EQ(core::uuidFromString("0123456789abcde "), 0u);      // trailing space
+    EXPECT_EQ(core::uuidFromString("0123"), 0u);
+    EXPECT_EQ(core::uuidFromString("0123456789abcdef0"), 0u);
+    EXPECT_EQ(core::uuidFromString("0123456789abcdeg"), 0u);
+    EXPECT_EQ(core::uuidFromString("0123456789abcde "), 0u);
 }
 
 TEST(SceneIdentity, GeneratedIdsAreNonZeroAndDistinct) {
@@ -112,9 +80,6 @@ TEST(SceneIdentity, GeneratedIdsAreNonZeroAndDistinct) {
     }
 }
 
-// ============================================================================
-// THE ROUND TRIP
-// ============================================================================
 TEST(SceneIdentity, IdsSurviveSerialisation) {
     entt::registry authored;
     makeEntity(authored, "Alpha", 0x0123456789ABCDEFull);
@@ -126,8 +91,6 @@ TEST(SceneIdentity, IdsSurviveSerialisation) {
 
     ASSERT_EQ(entityCount(restored), 3u);
 
-    // The point of the whole exercise: a handle taken before the round trip is
-    // meaningless afterwards, but the id still finds the right object.
     for (const auto& [uuid, name] : std::vector<std::pair<uint64_t, std::string>>{
              { 0x0123456789ABCDEFull, "Alpha" },
              { 0xFEDCBA9876543210ull, "Beta"  },
@@ -139,9 +102,6 @@ TEST(SceneIdentity, IdsSurviveSerialisation) {
 }
 
 TEST(SceneIdentity, SelectionIsRecoveredAfterTheRegistryIsRebuilt) {
-    // The Play/Stop sequence in miniature, including the detail that makes a
-    // handle unusable: entities created before the selected one are destroyed,
-    // so the surviving entity lands in a different registry slot on reload.
     entt::registry world;
     const entt::entity discarded = makeEntity(world, "Discarded", core::makeUUID());
     const entt::entity selected  = makeEntity(world, "Selected",  core::makeUUID());
@@ -149,9 +109,6 @@ TEST(SceneIdentity, SelectionIsRecoveredAfterTheRegistryIsRebuilt) {
     const uint64_t selectedUuid = world.get<UUIDComponent>(selected).value;
     const std::string snapshot = SceneSerializer::toJson(world, "snapshot");
 
-    // Destroying the entity *ahead* of the selected one is what shifts it into a
-    // different slot when the snapshot is replayed, which is precisely the case
-    // a saved entt::entity handle gets wrong.
     world.destroy(discarded);
     ASSERT_TRUE(SceneSerializer::fromJson(world, snapshot));
 
@@ -161,9 +118,6 @@ TEST(SceneIdentity, SelectionIsRecoveredAfterTheRegistryIsRebuilt) {
 }
 
 TEST(SceneIdentity, RecordsWithoutAnIdAreGivenOne) {
-    // A scene authored before UUIDs existed, or one a human edited. Every entity
-    // has to come out with an id regardless, because the code downstream is
-    // written against the guarantee that the component is there.
     const std::string legacy = R"({
         "format": "dx12engine.scene",
         "version": 1,
@@ -187,21 +141,13 @@ TEST(SceneIdentity, RecordsWithoutAnIdAreGivenOne) {
     EXPECT_EQ(seen.size(), 3u);
 }
 
-// ============================================================================
-// AUTHORED MATERIALS
-//
-// Same round trip, because a material reference is only useful if it outlives
-// the session that made it -- and because both halves of the component have to
-// come back, not just the active one.
-// ============================================================================
 TEST(SceneIdentity, MaterialComponentRoundTripsBothHalves) {
     entt::registry authored;
 
     const entt::entity shared = makeEntity(authored, "Shared", core::makeUUID());
     MaterialAssetComponent referencing;
     referencing.materialUri = "file://assets/materials/brass.mat";
-    // Populated even though the URI wins: detaching in the editor falls back to
-    // these, so losing them would turn a Detach into a reset to grey.
+
     referencing.inlineMaterial.baseColor = { 0.25f, 0.5f, 0.75f, 1.0f };
     authored.emplace<MaterialAssetComponent>(shared, referencing);
 
@@ -215,9 +161,6 @@ TEST(SceneIdentity, MaterialComponentRoundTripsBothHalves) {
     owning.inlineMaterial.roughness    = 0.125f;
     owning.inlineMaterial.metallic     = 0.875f;
 
-    // glTF's packing, which is the case that matters: both scalars come from one
-    // map and the file is the only record of which channel each took. A round
-    // trip that dropped these would reshade the surface off R twice.
     owning.inlineMaterial.roughnessChannel = core::TextureChannel::G;
     owning.inlineMaterial.metallicChannel  = core::TextureChannel::B;
     authored.emplace<MaterialAssetComponent>(inlined, owning);
@@ -248,25 +191,10 @@ TEST(SceneIdentity, MaterialComponentRoundTripsBothHalves) {
     EXPECT_EQ(inlineMaterial.roughnessChannel, core::TextureChannel::G);
     EXPECT_EQ(inlineMaterial.metallicChannel,  core::TextureChannel::B);
 
-    // The default is R at both ends, so the entity that never set a routing must
-    // not pick one up from the file -- which is what a writer that emitted an
-    // index and a reader that defaulted differently would do.
     EXPECT_EQ(sharedMaterial.inlineMaterial.roughnessChannel, core::TextureChannel::R);
     EXPECT_EQ(sharedMaterial.inlineMaterial.metallicChannel,  core::TextureChannel::R);
 }
 
-// ============================================================================
-// THE CSG TREE
-//
-// A tree edge is a UUID in a slot, which is precisely the kind of reference the
-// suite above exists for: it goes in the .scene file and it has to survive both
-// a save/load and the editor's Play/Stop snapshot round trip, where an entt
-// handle would name a different object afterwards.
-//
-// The edge is written as a UUID STRING, matching the "uuid" field, so a reader
-// that treats large integers as doubles cannot mangle it -- which for a 64-bit
-// id is not hypothetical.
-// ============================================================================
 TEST(SceneIdentity, CsgTreeEdgesSurviveARoundTrip) {
     entt::registry authored;
 
@@ -320,17 +248,12 @@ TEST(SceneIdentity, CsgTreeEdgesSurviveARoundTrip) {
     EXPECT_FALSE(restoredNode.enabled);
     EXPECT_FALSE(restoredNode.expandedInOutliner);
 
-    // The edges themselves. Compared against the ORIGINAL ids rather than
-    // against whatever the restored entities happen to carry, because that is
-    // the property under test: the reference survived, not merely the shape.
     const auto& restoredCombiner = restored.get<core::VoxelOperatorComponent>(restoredOperator);
     EXPECT_EQ(restoredCombiner.op, core::VoxelBlendMode::Subtract);
     EXPECT_EQ(restoredCombiner.operandA, minuendUuid);
     EXPECT_EQ(restoredCombiner.operandB, subtrahendUuid);
     EXPECT_FLOAT_EQ(restoredCombiner.blendRadius, 2.5f);
 
-    // ...and A is still A. A round trip that swapped the slots would be
-    // invisible on a Union and would carve the wrong shape here.
     EXPECT_NE(restoredCombiner.operandA, restoredCombiner.operandB);
 
     const entt::entity restoredMinuend = findByUUID(restored, minuendUuid);
@@ -353,10 +276,6 @@ TEST(SceneIdentity, CsgTreeEdgesSurviveARoundTrip) {
     EXPECT_FLOAT_EQ(restoredCapsule.centreOffset.y, 4.0f);
 }
 
-// The one component left with a blend mode, so the one whose round trip decides
-// whether a scene composites the same way after a save. `content` is an EDGE and
-// goes out as a UUID string, for the reason every other edge in the file does: a
-// reader that parses numbers as doubles mangles a 64-bit id.
 TEST(SceneIdentity, ProceduralLayerRoundTrips) {
     entt::registry authored;
 
@@ -391,18 +310,12 @@ TEST(SceneIdentity, ProceduralLayerRoundTrips) {
     EXPECT_FLOAT_EQ(back.blendRadius, 2.75f);
     EXPECT_EQ(back.layerOrder, -12);
 
-    // Against the ORIGINAL id rather than whatever the restored entity carries:
-    // the property under test is that the reference survived, not the shape.
     EXPECT_EQ(back.content, contentUuid);
 
-    // A layer is a node like anything else, and the migration must not have
-    // fired -- the scene already had a tree.
     EXPECT_TRUE(restored.all_of<core::VoxelNodeComponent>(restoredLayer));
     EXPECT_EQ(restored.view<core::ProceduralLayerComponent>().size(), 1u);
 }
 
-// A hand-edited blend mode reaches a switch in a kernel, so it clamps like every
-// other enum in the file rather than selecting an operator that does not exist.
 TEST(SceneIdentity, ProceduralLayerBlendModeIsClamped) {
     entt::registry authored;
 
@@ -437,7 +350,7 @@ TEST(SceneIdentity, CanvasLayerRoundTripsAsANode) {
     layer.source            = core::VoxelLayerSource::Canvas;
     layer.bandMetres        = 0.5f;
     layer.lodMask           = 0x3;
-    layer.contentGeneration = 9000000000ull;   // past 2^32, so a uint32 read truncates
+    layer.contentGeneration = 9000000000ull;
     authored.emplace<core::VoxelLayerComponent>(canvas, layer);
 
     entt::registry restored;
@@ -453,20 +366,9 @@ TEST(SceneIdentity, CanvasLayerRoundTripsAsANode) {
     EXPECT_EQ(restoredLayer.contentGeneration, 9000000000ull);
 }
 
-// ============================================================================
-// MIGRATION
-//
-// The old world is sort(layerOrder, uuid) applied left to right against a base
-// field. That IS a tree -- the left-deep one -- so the conversion is exact
-// rather than approximate, and the property under every case below is that the
-// EVALUATION ORDER and the OPERATORS are preserved exactly.
-// ============================================================================
 TEST(SceneIdentity, LegacyFlatStackMigratesToAnOperatorChainInTheSameOrder) {
     entt::registry authored;
 
-    // Deliberately out of order in the file and with a duplicate layerOrder, so
-    // the tie-break has to do real work: entities are created in an order that
-    // does NOT match the stack they describe.
     const entt::entity third  = makeEntity(authored, "Third",  0x30ull);
     const entt::entity first  = makeEntity(authored, "First",  0x10ull);
     const entt::entity second = makeEntity(authored, "Second", 0x20ull);
@@ -476,7 +378,6 @@ TEST(SceneIdentity, LegacyFlatStackMigratesToAnOperatorChainInTheSameOrder) {
     sphere.blendMode   = core::VoxelBlendMode::Union;
     authored.emplace<core::VoxelSphereComponent>(first, sphere);
 
-    // Same layerOrder as `third`: the tie breaks on the UUID, and 0x20 < 0x30.
     core::VoxelRockComponent rock;
     rock.layerOrder = 5;
     rock.blendMode  = core::VoxelBlendMode::SmoothUnion;
@@ -497,25 +398,17 @@ TEST(SceneIdentity, LegacyFlatStackMigratesToAnOperatorChainInTheSameOrder) {
     const entt::entity c = findByUUID(restored, 0x30ull);
     ASSERT_TRUE(found(a) && found(b) && found(c));
 
-    // Every modifier is now a node...
     ASSERT_TRUE(restored.all_of<core::VoxelNodeComponent>(a));
     ASSERT_TRUE(restored.all_of<core::VoxelNodeComponent>(b));
     ASSERT_TRUE(restored.all_of<core::VoxelNodeComponent>(c));
 
-    // ...and a LEAF node. None of the three carries an operator itself; the
-    // operators are synthesised entities above them, because a root has no join
-    // left to carry one on.
     EXPECT_FALSE(restored.all_of<core::VoxelOperatorComponent>(a));
     EXPECT_FALSE(restored.all_of<core::VoxelOperatorComponent>(b));
     EXPECT_FALSE(restored.all_of<core::VoxelOperatorComponent>(c));
 
-    // Exactly one operator per modifier AFTER the first: the first one is the
-    // seed of the chain rather than something joined onto anything.
     const auto operators = restored.view<core::VoxelOperatorComponent>();
     ASSERT_EQ(operators.size(), 2u);
 
-    // The chain is left-deep and in the old dispatch order, which is the whole
-    // property under test:  SmoothSubtract( SmoothUnion(first, second), third )
     const core::VoxelOperatorComponent* lower = nullptr;
     const core::VoxelOperatorComponent* upper = nullptr;
     uint64_t lowerUuid = 0;
@@ -532,8 +425,6 @@ TEST(SceneIdentity, LegacyFlatStackMigratesToAnOperatorChainInTheSameOrder) {
     ASSERT_NE(lower, nullptr);
     ASSERT_NE(upper, nullptr);
 
-    // THE OPERATOR SURVIVES ON THE SYNTHESISED NODE, so a cave stays a carve
-    // and a smooth union keeps its fillet.
     EXPECT_EQ(lower->op, core::VoxelBlendMode::SmoothUnion);
     EXPECT_FLOAT_EQ(lower->blendRadius, 1.5f);
     EXPECT_EQ(lower->operandA, 0x10ull);
@@ -542,17 +433,11 @@ TEST(SceneIdentity, LegacyFlatStackMigratesToAnOperatorChainInTheSameOrder) {
     EXPECT_FLOAT_EQ(upper->blendRadius, 2.0f);
     EXPECT_EQ(upper->operandA, lowerUuid);
 
-    // A cave migrates as a SPHERE, which is what it always meant: the two
-    // components are byte-identical and separate only because the two reached
-    // kernels applying opposite operators. The subtraction is on `upper` now.
     EXPECT_EQ(restored.get<core::VoxelPrimitiveComponent>(c).kind,
               core::VoxelPrimitiveKind::Sphere);
     EXPECT_EQ(restored.get<core::VoxelPrimitiveComponent>(b).kind,
               core::VoxelPrimitiveKind::Rock);
 
-    // ...and the whole chain sits in ONE procedural layer, which is what the
-    // rest of the editor now expects a root to be. Union, because that is how
-    // the flat stack met the base field it was composited onto.
     const auto layers = restored.view<core::ProceduralLayerComponent>();
     ASSERT_EQ(layers.size(), 1u);
 
@@ -561,16 +446,11 @@ TEST(SceneIdentity, LegacyFlatStackMigratesToAnOperatorChainInTheSameOrder) {
         EXPECT_EQ(layer.blendMode, core::VoxelBlendMode::Union);
         EXPECT_NE(layer.content, 0ull) << "the migrated chain was not put in the layer";
 
-        // Its content is the TOP of the chain -- the last operator applied --
-        // not the first modifier in the stack.
         EXPECT_EQ(restored.get<core::VoxelOperatorComponent>(
                       findByUUID(restored, layer.content)).operandB, 0x30ull);
     }
 }
 
-// A scene that already has a tree must be left exactly as it is. Migrating it
-// again would build a second chain of operators over modifiers that are already
-// placed in the user's expression -- silently doubling the scene.
 TEST(SceneIdentity, MigrationDoesNotTouchASceneThatIsAlreadyATree) {
     entt::registry authored;
 
@@ -583,8 +463,6 @@ TEST(SceneIdentity, MigrationDoesNotTouchASceneThatIsAlreadyATree) {
         node, core::VoxelPrimitiveComponent{ core::VoxelPrimitiveKind::Box });
     authored.emplace<core::VoxelBoxComponent>(node, core::VoxelBoxComponent{});
 
-    // A legacy modifier alongside it, carrying a layerOrder that would win if
-    // the migration ran.
     const entt::entity legacy = makeEntity(authored, "Legacy", 0x22ull);
     core::VoxelSphereComponent sphere;
     sphere.layerOrder = -999;
@@ -597,12 +475,9 @@ TEST(SceneIdentity, MigrationDoesNotTouchASceneThatIsAlreadyATree) {
     ASSERT_TRUE(found(restoredNode));
     EXPECT_FALSE(restored.get<core::VoxelNodeComponent>(restoredNode).expandedInOutliner);
 
-    // Nothing was synthesised over it -- no operator chain, and no layer.
     EXPECT_EQ(restored.view<core::VoxelOperatorComponent>().size(), 0u);
     EXPECT_EQ(restored.view<core::ProceduralLayerComponent>().size(), 0u);
 
-    // The half-authored modifier is left on the flat path rather than being
-    // swept into the tree behind the user's back.
     const entt::entity restoredLegacy = findByUUID(restored, 0x22ull);
     ASSERT_TRUE(found(restoredLegacy));
     EXPECT_FALSE(restored.all_of<core::VoxelNodeComponent>(restoredLegacy));
@@ -627,10 +502,6 @@ TEST(SceneIdentity, MigrationIsIdempotentAcrossASaveAndReload) {
     const entt::entity b = findByUUID(twice, 0x99ull);
     ASSERT_TRUE(found(a) && found(b));
 
-    // The second load must be a no-op: the scene already carries a node, so no
-    // second chain and no second layer are built over it. One modifier means no
-    // operator at all -- it is the seed of the chain and there is nothing to
-    // join it to.
     EXPECT_EQ(once.view<core::VoxelOperatorComponent>().size(), 0u);
     EXPECT_EQ(twice.view<core::VoxelOperatorComponent>().size(), 0u);
     EXPECT_EQ(once.view<core::ProceduralLayerComponent>().size(), 1u);
@@ -639,36 +510,17 @@ TEST(SceneIdentity, MigrationIsIdempotentAcrossASaveAndReload) {
     EXPECT_TRUE(twice.all_of<core::VoxelPrimitiveComponent>(b));
 }
 
-// A .scene file is user-editable text, and every enum in it reaches a switch
-// that decides geometry. The clamping converters are what stop a hand-edited 7
-// from selecting an operator that does not exist.
 TEST(SceneIdentity, HandEditedCsgEnumsAreClamped) {
     EXPECT_EQ(core::toVoxelBlendMode(99u),     core::VoxelBlendMode::Union);
     EXPECT_EQ(core::toVoxelPrimitiveKind(99u), core::VoxelPrimitiveKind::Sphere);
     EXPECT_EQ(core::toVoxelLayerSource(99u),   core::VoxelLayerSource::Canvas);
 
-    // ...and a legal value still passes through untouched.
     EXPECT_EQ(core::toVoxelBlendMode(4u),     core::VoxelBlendMode::SmoothSubtract);
     EXPECT_EQ(core::toVoxelPrimitiveKind(3u), core::VoxelPrimitiveKind::Cylinder);
     EXPECT_EQ(core::toVoxelLayerSource(1u),   core::VoxelLayerSource::Frozen);
 }
 
-// ============================================================================
-// GLTF IMPORT
-//
-// The routing has to come from somewhere, and asking an artist to know that glTF
-// packs roughness in G is asking them to reproduce a spec from memory. The
-// importer reads it off the document instead, and this pins that against the
-// shipped Damaged Helmet -- the asset the whole feature exists to shade
-// correctly.
-//
-// Data only: the document's JSON is parsed, its .bin is not, so this stays in
-// the GPU-less group with everything else here.
-// ============================================================================
 TEST(SceneIdentity, GltfImportRoutesThePackedMapPerTheSpec) {
-    // Deployed beside the test binary by setup_runtime_environment(). Skipped
-    // rather than failed when it is absent, so running the binary from a
-    // different working directory reports "not exercised" instead of "broken".
     const std::string uri = "file://assets/DamagedHelmet.gltf";
     if (!std::filesystem::exists("assets/DamagedHelmet.gltf")) {
         GTEST_SKIP() << "assets/DamagedHelmet.gltf is not next to the test binary";
@@ -677,26 +529,17 @@ TEST(SceneIdentity, GltfImportRoutesThePackedMapPerTheSpec) {
     core::MaterialAsset material;
     ASSERT_TRUE(core::importGltfMaterial(uri, material));
 
-    // The helmet's own five maps, resolved against the document's directory.
-    // Only the three the MaterialData contract carries a slot for are read.
     EXPECT_EQ(material.albedoUri,    "file://assets/Default_albedo.jpg");
     EXPECT_EQ(material.normalUri,    "file://assets/Default_normal.jpg");
     EXPECT_EQ(material.roughnessUri, "file://assets/Default_metalRoughness.jpg");
 
-    // What the bug was: both scalars sampling one packed image, and the format
-    // says which channel each takes.
     EXPECT_EQ(material.roughnessChannel, core::TextureChannel::G);
     EXPECT_EQ(material.metallicChannel,  core::TextureChannel::B);
 
-    // glTF defaults both factors to 1 when the document omits them, which this
-    // one does -- so the texture passes through unscaled rather than being
-    // multiplied by MaterialAsset's untextured defaults of 0.75 and 0.
     EXPECT_FLOAT_EQ(material.roughness, 1.0f);
     EXPECT_FLOAT_EQ(material.metallic,  1.0f);
 }
 
-// A model with no material at all must leave the caller's default in place, which
-// is what lets instantiateMesh() call the importer unconditionally.
 TEST(SceneIdentity, GltfImportLeavesTheMaterialAloneWhenThereIsNothingToRead) {
     core::MaterialAsset material;
     material.roughnessUri     = "file://assets/keep-me.png";

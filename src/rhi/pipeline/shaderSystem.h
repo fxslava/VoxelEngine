@@ -10,7 +10,6 @@
 #include "rhi/pipeline/shaderReflector.h"
 
 namespace rhi {
-
     struct ShaderMacro {
         std::wstring name;
         std::wstring value;

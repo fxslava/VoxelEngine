@@ -1,25 +1,3 @@
-/**
- * @file test_ping_pong_mesh_cache.cpp
- * @brief The geometry pool's device paths: promotion, invalidation, compaction.
- *
- * Needs BOTH a CUDA device and a D3D12 one -- the buffers are shared, so there
- * is no half of this class that can be checked without the interop. What is
- * under test is not the bookkeeping but the bytes: every assertion here reads
- * back the INDIRECTION TABLE THE GPU HOLDS and then the vertices that table
- * points at, because a compaction that updates the host mirror and mis-copies
- * the geometry is exactly the failure the design exists to prevent, and it
- * would look like correct accounting from the host.
- *
- * The vertex pattern carries its own address: word j of vertex i is
- * `(tag << 24) | (i * 15 + j)`. A run copied from the wrong SOURCE fails on the
- * tag, and one landing at the wrong OFFSET fails on the index, so neither can
- * pass by resembling the other.
- *
- * Reading a shared buffer synchronously is forbidden mid-frame; this suite
- * never renders and never submits a command list, so nothing is in flight and
- * the readbacks below are the safe case (the same one destroy() relies on).
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/cudaManager.h"
@@ -27,7 +5,6 @@
 #include "support/headless_gpu.h"
 
 #include <vector>
-
 
 using compute::render::kInvalidMeshHandle;
 using compute::render::MeshSlice;
@@ -74,8 +51,6 @@ protected:
         test_gpu::HeadlessGraphicsTest::TearDown();
     }
 
-    /// Deliberately tiny: 1 MiB is 17,476 vertices, so the buffer can be filled
-    /// and overrun by a test in one frame rather than by a synthetic workload.
     [[nodiscard]] bool bringUp(uint32_t bufferMB = 1, uint32_t scratchMB = 1) {
         PingPongMeshCacheConfig config;
         config.bufferMB              = bufferMB;
@@ -85,7 +60,6 @@ protected:
         return cache.initialize(cuda, &targets, config);
     }
 
-    /// Ages the swap window past minFramesBetweenSwaps.
     void openSwapWindow() {
         for (uint32_t i = 0; i < cache.config().minFramesBetweenSwaps; ++i) cache.beginFrame();
     }
@@ -98,7 +72,6 @@ protected:
                   CUDA_SUCCESS);
     }
 
-    /// Reserves scratch, writes the pattern, and reports the handle.
     uint32_t bake(uint32_t macroIdx, uint32_t lod, uint32_t vertexCount, uint32_t tag) {
         const PendingMesh mesh = cache.appendMesh(macroIdx, lod, vertexCount);
         if (!mesh.valid()) return kInvalidMeshHandle;
@@ -127,8 +100,6 @@ protected:
         return words;
     }
 
-    /// The whole assertion, GPU-side: the table the device holds names a slice,
-    /// and that slice contains this mesh's vertices and no other's.
     void expectMeshOnDevice(uint32_t handle, uint32_t tag, uint32_t vertexCount) {
         const std::vector<MeshSlice> table = readDeviceTable();
         ASSERT_LT(handle, table.size());
@@ -151,15 +122,11 @@ protected:
     }
 };
 
-// ============================================================================
-// PROMOTION
-// ============================================================================
-
 TEST_F(PingPongMeshCacheTest, PromotedGeometryLandsWhereTheDeviceTableSaysItDoes) {
     if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
 
     cache.beginFrame();
-    const uint32_t a = bake(/*macro*/ 10, /*lod*/ 0, /*vertices*/ 100, /*tag*/ 1);
+    const uint32_t a = bake( 10,  0,  100,  1);
     const uint32_t b = bake(11, 0, 250, 2);
     const uint32_t c = bake(12, 0, 175, 3);
     ASSERT_NE(a, kInvalidMeshHandle);
@@ -176,7 +143,6 @@ TEST_F(PingPongMeshCacheTest, PromotedGeometryLandsWhereTheDeviceTableSaysItDoes
     expectMeshOnDevice(b, 2, 250);
     expectMeshOnDevice(c, 3, 175);
 
-    // One copy, so the three land contiguous and in append order.
     const std::vector<MeshSlice> table = readDeviceTable();
     EXPECT_EQ(table[a].firstVertex, 0u);
     EXPECT_EQ(table[b].firstVertex, 100u);
@@ -194,8 +160,6 @@ TEST_F(PingPongMeshCacheTest, AMeshThatDoesNotFitIsRefusedAndTheOnesBeforeItSurv
     const uint32_t capacity = cache.capacityVertices();
     ASSERT_GT(capacity, 2000u);
 
-    // Fill nearly the whole buffer, leaving less room than the next bake wants.
-    // Nothing is dead, so compaction has nothing to gain and cannot rescue it.
     cache.beginFrame();
     const uint32_t big = bake(1, 0, capacity - 500, 7);
     ASSERT_NE(big, kInvalidMeshHandle);
@@ -215,13 +179,10 @@ TEST_F(PingPongMeshCacheTest, AMeshThatDoesNotFitIsRefusedAndTheOnesBeforeItSurv
     EXPECT_FALSE(result.swapped) << "there was nothing dead to compact, so no swap was available";
     EXPECT_EQ(cache.stats().promoteRefusals, 1u);
 
-    // The accepted prefix is intact and correctly placed...
     expectMeshOnDevice(big, 7, capacity - 500);
     expectMeshOnDevice(fits, 8, 400);
     EXPECT_EQ(cache.activeHead(), headBefore + 400u);
 
-    // ...and the refused mesh is gone without a trace: no table entry, and the
-    // handle it was minted for is back, not stranded.
     const std::vector<MeshSlice> table = readDeviceTable();
     EXPECT_EQ(table[refused].vertexCount, 0u);
     EXPECT_EQ(cache.handleOf(3, 0), kInvalidMeshHandle);
@@ -253,7 +214,6 @@ TEST_F(PingPongMeshCacheTest, AReBakeKeepsItsHandleAndItsOldGeometryUntilTheProm
     const uint32_t again = bake(42, 2, 90, 6);
     EXPECT_EQ(again, handle) << "a re-bake of the same (macroIdx, lod) reuses its table slot";
 
-    // Before the promotion the OLD mesh is still what the GPU would draw.
     expectMeshOnDevice(handle, 5, 120);
 
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
@@ -263,10 +223,6 @@ TEST_F(PingPongMeshCacheTest, AReBakeKeepsItsHandleAndItsOldGeometryUntilTheProm
     EXPECT_EQ(cache.stats().deadVertices, 120u) << "the replaced mesh is dead weight, not a hole";
     EXPECT_TRUE(cache.validate());
 }
-
-// ============================================================================
-// INVALIDATION
-// ============================================================================
 
 TEST_F(PingPongMeshCacheTest, InvalidationZeroesTheTableEntryAndLeavesTheVerticesUntouched) {
     if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
@@ -284,17 +240,12 @@ TEST_F(PingPongMeshCacheTest, InvalidationZeroesTheTableEntryAndLeavesTheVertice
     EXPECT_TRUE(cache.invalidateMesh(2, 0));
     EXPECT_FALSE(cache.invalidateMesh(2, 0)) << "a mesh cannot be retired twice";
 
-    // Invalidation does NOT publish: that is the caller's to do outside PHASE 3.
     ASSERT_TRUE(cache.publishTable(stream));
 
-    // vertexCount == 0 IS the invalidation signal -- it retires the mesh without
-    // touching the vertices an in-flight draw still points at.
     const std::vector<MeshSlice> table = readDeviceTable();
     EXPECT_EQ(table[kill].vertexCount, 0u);
     EXPECT_EQ(table[keep].vertexCount, 100u) << "its neighbour's entry must not move";
 
-    // The bytes are still there, unmodified. This is the whole trade: O(1)
-    // retirement that never writes the buffer a frame in flight is reading.
     const std::vector<uint32_t> words = readActive(doomed.firstVertex, doomed.vertexCount);
     size_t mismatches = 0;
     for (uint32_t k = 0; k < words.size(); ++k) {
@@ -316,7 +267,7 @@ TEST_F(PingPongMeshCacheTest, InvalidatingAChunkRetiresEveryCascadeOfIt) {
     ASSERT_NE(bake(77, 0, 100, 1), kInvalidMeshHandle);
     ASSERT_NE(bake(77, 1, 80, 2), kInvalidMeshHandle);
     ASSERT_NE(bake(77, 2, 60, 3), kInvalidMeshHandle);
-    ASSERT_NE(bake(78, 0, 50, 4), kInvalidMeshHandle);   // a different chunk
+    ASSERT_NE(bake(78, 0, 50, 4), kInvalidMeshHandle);
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 4u);
 
     EXPECT_EQ(cache.invalidateChunk(77), 3u);
@@ -331,14 +282,9 @@ TEST_F(PingPongMeshCacheTest, InvalidatingAChunkRetiresEveryCascadeOfIt) {
     EXPECT_TRUE(cache.validate());
 }
 
-// ============================================================================
-// COMPACTION -- the critical path
-// ============================================================================
-
 TEST_F(PingPongMeshCacheTest, CompactionMergesAdjacentSurvivorsSkipsTheDeadAndRewritesTheTable) {
     if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
 
-    // Six meshes, one frame, so they are laid down contiguously in this order.
     cache.beginFrame();
     const uint32_t a = bake(1, 0, 100, 1);
     const uint32_t b = bake(2, 0, 140, 2);
@@ -349,8 +295,6 @@ TEST_F(PingPongMeshCacheTest, CompactionMergesAdjacentSurvivorsSkipsTheDeadAndRe
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 6u);
     ASSERT_EQ(cache.activeHead(), 1200u);
 
-    // Punch two holes. What is left is A | C D | F -- one isolated block, one
-    // ADJACENT PAIR, and one more isolated block.
     ASSERT_TRUE(cache.invalidateMesh(2, 0));
     ASSERT_TRUE(cache.invalidateMesh(5, 0));
     ASSERT_EQ(cache.liveVertices(), 800u);
@@ -362,9 +306,6 @@ TEST_F(PingPongMeshCacheTest, CompactionMergesAdjacentSurvivorsSkipsTheDeadAndRe
     openSwapWindow();
     ASSERT_TRUE(cache.compactAndSwap(stream));
 
-    // THE RUN MERGE: three copies, not four. C and D were already adjacent and
-    // move as one, which is the property that keeps compaction off the critical
-    // path.
     EXPECT_EQ(cache.stats().compactionCopies - copiesBefore, 3u);
     EXPECT_EQ(cache.stats().compactions, 1u);
 
@@ -373,8 +314,6 @@ TEST_F(PingPongMeshCacheTest, CompactionMergesAdjacentSurvivorsSkipsTheDeadAndRe
     EXPECT_EQ(cache.liveVertices(), 800u);
     EXPECT_EQ(cache.stats().deadVertices, 0u);
 
-    // Every survivor's bytes are in the NEW buffer at the offset the NEW table
-    // names, and the survivors tile [0, head) with no gap and no overlap.
     const std::vector<MeshSlice> table = readDeviceTable();
     EXPECT_EQ(table[a].firstVertex, 0u);
     EXPECT_EQ(table[c].firstVertex, 100u);
@@ -386,12 +325,9 @@ TEST_F(PingPongMeshCacheTest, CompactionMergesAdjacentSurvivorsSkipsTheDeadAndRe
     expectMeshOnDevice(d, 4, 220);
     expectMeshOnDevice(f, 6, 300);
 
-    // The dead stay dead, and their slots were not recycled into a survivor.
     EXPECT_EQ(table[b].vertexCount, 0u);
     EXPECT_EQ(table[e].vertexCount, 0u);
 
-    // A handle is stable across compaction -- the reason one table is rewritten
-    // rather than every structure that has ever named a mesh.
     EXPECT_EQ(cache.handleOf(1, 0), a);
     EXPECT_EQ(cache.handleOf(3, 0), c);
     EXPECT_EQ(cache.handleOf(4, 0), d);
@@ -412,7 +348,6 @@ TEST_F(PingPongMeshCacheTest, GeometrySurvivesTwoCompactionsAndTheBufferRoundTri
     ASSERT_TRUE(cache.compactAndSwap(stream));
     expectMeshOnDevice(keep, 1, 200);
 
-    // Second round trip: back into the buffer the first compaction vacated.
     cache.beginFrame();
     const uint32_t dieB = bake(3, 0, 150, 3);
     ASSERT_NE(dieB, kInvalidMeshHandle);
@@ -422,7 +357,6 @@ TEST_F(PingPongMeshCacheTest, GeometrySurvivesTwoCompactionsAndTheBufferRoundTri
     openSwapWindow();
     ASSERT_TRUE(cache.compactAndSwap(stream));
 
-    // Survives being moved twice, and back into the buffer it started in.
     expectMeshOnDevice(keep, 1, 200);
     EXPECT_EQ(cache.activeHead(), 200u);
     EXPECT_EQ(cache.stats().compactions, 2u);
@@ -444,8 +378,6 @@ TEST_F(PingPongMeshCacheTest, ASwapInsideTheWindowIsRefusedRatherThanPerformed) 
     openSwapWindow();
     ASSERT_TRUE(cache.compactAndSwap(stream));
 
-    // Dead weight again, immediately -- but the buffer just vacated is still the
-    // one the renderer was drawing, so this swap must not happen.
     cache.beginFrame();
     ASSERT_NE(bake(3, 0, 120, 3), kInvalidMeshHandle);
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
@@ -489,14 +421,12 @@ TEST_F(PingPongMeshCacheTest, ShouldCompactArmsOnDeadWeightAndOnAnIncomingBakeTh
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
     EXPECT_FALSE(cache.shouldCompact()) << "nothing is dead";
 
-    // 400 of 1400 dead is under the 0.35 default...
     cache.beginFrame();
     ASSERT_NE(bake(2, 0, 400, 2), kInvalidMeshHandle);
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
     ASSERT_TRUE(cache.invalidateMesh(2, 0));
     EXPECT_FALSE(cache.shouldCompact());
 
-    // ...and 1400 of 1400 is over it.
     ASSERT_TRUE(cache.invalidateMesh(1, 0));
     EXPECT_TRUE(cache.shouldCompact());
 }

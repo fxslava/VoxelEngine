@@ -15,7 +15,7 @@ extern "C" __global__ void update_page_table_kernel(
 {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    
+
     pageTable[commands[i].macroIdx] = commands[i].pageIndex;
 }
 
@@ -29,8 +29,8 @@ extern "C" __global__ void generate_brick_mip_kernel(
     const ChunkParams* chunkList,
     uint32_t chunkCount,
     const uint8_t* srcPool,
-    uint8_t* dstPool,      
-    uint32_t dstDim)       
+    uint8_t* dstPool,
+    uint32_t dstDim)
 {
     uint32_t chunkIdx = blockIdx.x;
     if (chunkIdx >= chunkCount) return;
@@ -44,7 +44,6 @@ extern "C" __global__ void generate_brick_mip_kernel(
     for (uint32_t ly = threadIdx.y; ly < dstDim; ly += blockDim.y) {
         for (uint32_t lx = threadIdx.x; lx < dstDim; lx += blockDim.x) {
             for (uint32_t lz = threadIdx.z; lz < dstDim; lz += blockDim.z) {
-                
                 uint32_t sum = 0;
                 for(int oz = 0; oz < 2; ++oz) {
                     for(int oy = 0; oy < 2; ++oy) {
@@ -62,33 +61,6 @@ extern "C" __global__ void generate_brick_mip_kernel(
     }
 }
 
-// ===========================================================================
-// bake_local_to_global_kernel
-//
-// Stamps a loaded heightmap patch into the global 2D canvas. Two defects fixed
-// here, and both were invisible in the only configuration anyone had tested:
-//
-// 1. THE WORLD ORIGIN WAS MISSING. This read
-//
-//        worldX = (float)x / canvasRes * globalWorldSizeX;
-//
-//    which is the world coordinate only if the world starts at (0, 0). The
-//    editor's default world is centred -- worldMin is (-2048, ., -2048) over a
-//    4096 m span -- so every texel was resolved half a world too far in +X and
-//    +Z. A patch authored at the origin baked into the corner, and a patch
-//    covering the whole world baked into a quarter of it. It cannot be seen at
-//    all in a world whose min is (0, 0), which is why it survived.
-//
-// 2. THE DISPATCH WAS THE WHOLE CANVAS. The grid was canvasRes^2 whatever was
-//    being baked -- 67.1 million threads at an 8192 canvas -- of which every
-//    thread outside the patch did two divides and a compare to discover it had
-//    nothing to do. The bounds are now the CALLER's, passed as a rect, so a
-//    200 m patch costs a 200 m launch. See compute::svo::BakeRect.
-//
-// The rect is given in canvas texels plus its own world origin and step, the
-// same shape terrain_canvas.cu's kernels take, so the texel->world affine has
-// one definition on the host (bakeRectToWorld) and both consumers agree.
-// ===========================================================================
 __global__ void bake_local_to_global_kernel(
     CUsurfObject globalCanvas,
     CUtexObject localMap,
@@ -115,9 +87,6 @@ __global__ void bake_local_to_global_kernel(
     float spanZ = localMaxZ - localMinZ;
     if (!(spanX > 0.0f) || !(spanZ > 0.0f)) return;
 
-    // Still tested per texel even though the dispatch is clipped to the patch:
-    // the rect rounds OUTWARD, so its fringe texels have centres outside the
-    // authored patch and must not be claimed.
     if (worldX >= localMinX && worldX <= localMaxX &&
         worldZ >= localMinZ && worldZ <= localMaxZ)
     {

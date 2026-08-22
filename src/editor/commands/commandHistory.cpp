@@ -3,13 +3,10 @@
 #include "core/logger.h"
 
 namespace editor {
-
     void CommandHistory::push(std::unique_ptr<IEditorCommand> command, bool allowMerge) {
         if (!command) return;
 
         if (allowMerge && !undoStack.empty() && undoStack.back()->mergeWith(*command)) {
-            // Folded into the previous entry. The redo branch still has to go:
-            // the document has moved on from wherever that branch started.
             redoStack.clear();
             return;
         }
@@ -31,7 +28,7 @@ namespace editor {
             return false;
         }
 
-        push(std::move(command), /*allowMerge*/ false);
+        push(std::move(command),  false);
         return true;
     }
 
@@ -42,11 +39,6 @@ namespace editor {
         undoStack.pop_back();
 
         if (!command->revert(ctx)) {
-            // The target is gone -- a scene was loaded over the top, or the
-            // entity was removed by something outside the history. The entry is
-            // dropped rather than put back: retrying it on the next Ctrl+Z would
-            // fail again and the user would be stuck on a press that does
-            // nothing.
             LOG_WARN("[Editor] Cannot undo '{}': its target is no longer in the scene.",
                      command->name());
             return false;

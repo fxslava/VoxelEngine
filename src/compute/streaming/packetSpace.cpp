@@ -7,36 +7,17 @@
 #include <cmath>
 
 namespace compute::streaming {
-
-    // ── The drift alarms ──────────────────────────────────────────────────────
-    //
-    // packetSpace.h deliberately holds no engine types, so it restates the page
-    // dimension rather than including the SVO for it. This is the only file that
-    // sees both, and it is where the two are pinned together. If the page ever
-    // stops being 32^3, this stops compiling -- which is the point, because the
-    // alternative is a packet grid that silently addresses the wrong voxels.
     static_assert(kChunkVoxelDim == svo::SVO_PAGE_DIM,
                   "packet space and the SVO disagree about the macro-chunk size");
     static_assert(kPacketRawBytes == static_cast<uint64_t>(svo::SVO_PAGE_BYTES) * kChunksPerPacket,
                   "a packet must be exactly kChunksPerPacket pages of LOD0 density");
 
-    // And the same pinning for the codec, which restates the packet size for the
-    // same reason: voxelCodec.h is compiled by nvcc and cannot include this
-    // header. The occupancy word in a container header is one bit per packet
-    // slot, so if the two ever disagree a container can describe fewer chunks
-    // than a packet holds -- and the surplus would decode into whatever page
-    // happened to be at the end of the list.
     static_assert(kChunksPerPacket == compute::kVoxelMaxChunksPerContainer,
                   "the container's occupancy word and the packet size disagree");
 
     namespace {
-
         constexpr int32_t kEdge = static_cast<int32_t>(kChunksPerPacketEdge);
 
-        /// Floor of a float, as an int32. std::floor then a cast, rather than a
-        /// cast alone: the cast truncates toward zero, so a camera one
-        /// centimetre outside the world's minimum corner would land in voxel 0
-        /// instead of voxel -1 and read as being inside.
         int32_t floorToInt(float v) {
             return static_cast<int32_t>(std::floor(static_cast<double>(v)));
         }
@@ -45,9 +26,7 @@ namespace compute::streaming {
             return v < lo ? lo : (v > hi ? hi : v);
         }
 
-    } // namespace
-
-    // ── Construction ──────────────────────────────────────────────────────────
+    }
 
     bool PacketSpace::initialize(uint32_t chunkGridX, uint32_t chunkGridY, uint32_t chunkGridZ,
                                  const WorldBounds& bounds) {
@@ -60,8 +39,6 @@ namespace compute::streaming {
         const float spanZ = bounds.max.z - bounds.min.z;
         if (!(spanX > 0.0f) || !(spanY > 0.0f) || !(spanZ > 0.0f)) return false;
 
-        // The packet count is a uint32 index space; a grid that overflows it is
-        // refused here rather than wrapping into a valid-looking index later.
         const uint64_t chunks = static_cast<uint64_t>(chunkGridX) * chunkGridY * chunkGridZ;
         if (chunks > 0xFFFFFFFEull) return false;
 
@@ -90,8 +67,6 @@ namespace compute::streaming {
         return true;
     }
 
-    // ── World -> grid ─────────────────────────────────────────────────────────
-
     Int3 PacketSpace::worldToVoxel(const Float3& world) const {
         if (!m_valid) return Int3{};
         return Int3{
@@ -117,8 +92,6 @@ namespace compute::streaming {
     PacketCoord PacketSpace::worldToPacket(const Float3& world) const {
         return chunkToPacket(worldToChunk(world));
     }
-
-    // ── Grid -> world ─────────────────────────────────────────────────────────
 
     Float3 PacketSpace::chunkOriginWorld(const Int3& chunk) const {
         if (!m_valid) return Float3{};
@@ -150,9 +123,6 @@ namespace compute::streaming {
 
         if (!m_valid) return;
 
-        // Clamp to the world. An edge packet describes only the part of itself
-        // that has chunks behind it, so a radius test does not reach for space
-        // the grid does not cover.
         outMin.x = clampf(outMin.x, m_bounds.min.x, m_bounds.max.x);
         outMin.y = clampf(outMin.y, m_bounds.min.y, m_bounds.max.y);
         outMin.z = clampf(outMin.z, m_bounds.min.z, m_bounds.max.z);
@@ -178,8 +148,6 @@ namespace compute::streaming {
         return std::sqrt(dx * dx + dy * dy + dz * dz);
     }
 
-    // ── Membership ────────────────────────────────────────────────────────────
-
     bool PacketSpace::containsChunk(const Int3& chunk) const {
         return m_valid
             && chunk.x >= 0 && chunk.y >= 0 && chunk.z >= 0
@@ -195,8 +163,6 @@ namespace compute::streaming {
             && static_cast<uint32_t>(packet.py) < m_packetGrid[1]
             && static_cast<uint32_t>(packet.pz) < m_packetGrid[2];
     }
-
-    // ── Linear indices ────────────────────────────────────────────────────────
 
     uint32_t PacketSpace::macroIndex(const Int3& chunk) const {
         if (!containsChunk(chunk)) return kInvalidPacketIndex;
@@ -234,8 +200,6 @@ namespace compute::streaming {
                             static_cast<int32_t>(rem / m_packetGrid[0]) };
     }
 
-    // ── Packet contents ───────────────────────────────────────────────────────
-
     Int3 PacketSpace::packetChunkOrigin(const PacketCoord& packet) {
         return Int3{ packet.px * kEdge, packet.py * kEdge, packet.pz * kEdge };
     }
@@ -249,8 +213,6 @@ namespace compute::streaming {
         if (lx < 0 || ly < 0 || lz < 0 || lx >= kEdge || ly >= kEdge || lz >= kEdge)
             return kInvalidPacketIndex;
 
-        // y outer, z middle, x inner -- the same nesting as macroIndex(), so
-        // ascending slot order is ascending macro order within the packet.
         return static_cast<uint32_t>(ly * kEdge * kEdge + lz * kEdge + lx);
     }
 
@@ -293,9 +255,6 @@ namespace compute::streaming {
                                              std::vector<uint32_t>& out) const {
         if (!m_valid || !(radius >= 0.0f)) return;
 
-        // Walk only the packets the radius' AABB can touch. The +1 on each side
-        // covers the case where the camera sits just inside a packet and the
-        // radius reaches the next one's near face by less than a packet.
         const PacketCoord lo = worldToPacket(Float3{ world.x - radius, world.y - radius, world.z - radius });
         const PacketCoord hi = worldToPacket(Float3{ world.x + radius, world.y + radius, world.z + radius });
 
@@ -314,4 +273,4 @@ namespace compute::streaming {
         }
     }
 
-} // namespace compute::streaming
+}

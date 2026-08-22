@@ -6,14 +6,7 @@
 #include "core/logger.h"
 
 namespace compute::svo {
-
     namespace {
-
-        /// A LOD0 page index IS a macro index, and this is the inverse of the
-        /// y-major-then-z-then-x order the page table is built in. Spelled once
-        /// here rather than at the two call sites below, for the reason
-        /// coarsePageSpace.h opens with: two spellings of one mapping is real
-        /// geometry standing where nobody authored it.
         void macroToChunk(uint32_t macroIdx, uint32_t gridX, uint32_t gridZ,
                           int32_t& cx, int32_t& cy, int32_t& cz) {
             const uint32_t layer = gridX * gridZ;
@@ -23,7 +16,7 @@ namespace compute::svo {
             cx = static_cast<int32_t>(rem % gridX);
         }
 
-    } // namespace
+    }
 
     LayerTopologyStamp stampLayerTopology(SvoManager& svo, const VoxelLayer& layer) {
         LayerTopologyStamp out;
@@ -33,12 +26,6 @@ namespace compute::svo {
         const uint32_t gridZ = svo.getGridZ();
         if (gridX == 0 || gridY == 0 || gridZ == 0) return out;
 
-        // ⚠️ CHECKED AGAIN HERE, NOT TRUSTED FROM openFile(). A sector index is
-        // a cell of a grid derived from these three numbers, so stamping a
-        // layer authored against a different world marks real geometry in cells
-        // nobody authored -- and there is no later point at which that is
-        // detectable, because every value involved stays inside its own valid
-        // range. Refusing costs three comparisons.
         uint32_t lx = 0, ly = 0, lz = 0;
         layer.authoredGrid(lx, ly, lz);
         if (lx != gridX || ly != gridY || lz != gridZ) {
@@ -68,10 +55,6 @@ namespace compute::svo {
 
                 const uint32_t pageIndex = space->pageAt(ref.sectorIndex, slot);
                 if (pageIndex == UINT32_MAX) {
-                    // A slot of a sector that straddles the grid's edge. The
-                    // container cannot carry one (the encoder never writes it),
-                    // so this is a corrupt directory rather than a normal edge
-                    // case -- counted, not silently dropped.
                     ++out.unplaceable;
                     continue;
                 }
@@ -85,18 +68,9 @@ namespace compute::svo {
                     wrote = svo.stampPageTopology(cx, cy, cz, SVO_PAGE_L2_AVAILABLE);
                     out.placeableCascades |= 1u;
                 } else if (svo.coarseCascadeReady(ref.lod)) {
-                    // A coarse cascade's page index IS its group index -- the
-                    // layer's CascadeSectorSpace was built over the same derived
-                    // group grids SvoManager computes, which is why no
-                    // conversion appears here and why the two must be built from
-                    // the same macro grid. That is what the check above buys.
                     wrote = svo.stampCoarseTopology(ref.lod, pageIndex, SVO_PAGE_L2_AVAILABLE);
                     out.placeableCascades |= (1u << ref.lod);
                 } else {
-                    // The file has this cascade and this engine does not. Not an
-                    // error -- a build with three cascades up reads an
-                    // eleven-cascade layer perfectly well -- but it IS a gap in
-                    // rule 3's chain, so it is counted rather than ignored.
                     ++out.unplaceable;
                     continue;
                 }
@@ -134,19 +108,12 @@ namespace compute::svo {
         return total;
     }
 
-    // =======================================================================
-    // RULE 3
-    // =======================================================================
-
     void expandAncestors(int32_t cx, int32_t cy, int32_t cz,
                          uint32_t fromLod, uint32_t maxLod,
                          uint32_t gridX, uint32_t gridY, uint32_t gridZ,
                          std::vector<AncestorRequest>& out) {
         if (maxLod > SVO_MAX_LODS) maxLod = SVO_MAX_LODS;
 
-        // `fromLod + 1`: the caller's own request is theirs to make. Making it
-        // here as well would double every request the scout produces, and the
-        // dedup downstream would hide that rather than the counters showing it.
         for (uint32_t lod = fromLod + 1u; lod < maxLod; ++lod) {
             const GroupRef group = coarseGroupOf(cx, cy, cz, lod, gridX, gridY, gridZ);
             if (!group.valid) continue;
@@ -184,4 +151,4 @@ namespace compute::svo {
         return UINT32_MAX;
     }
 
-} // namespace compute::svo
+}

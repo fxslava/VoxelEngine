@@ -1,28 +1,3 @@
-/**
- * @file test_packet_container.cpp
- * @brief Merging and splitting codec containers by slot, on the host.
- *
- * NO DEVICE. The splice is pure byte manipulation over a header, a table of
- * contents and a run of independent per-chunk blocks -- and it is the piece that
- * finally lets the pager keep encoding one chunk at a time while the waterfall
- * keeps storing whole packets.
- *
- * ── WHY THESE ASSERTIONS AND NOT "IT ROUND TRIPS" ────────────────────────────
- *
- * A splice that pairs the right bytes with the wrong slot produces a container
- * that decodes perfectly, into the wrong cells of the world. There is no fault
- * anywhere: the counts are right, the offsets are in range, every chunk
- * reconstructs. So a round-trip test passes on exactly the bug worth catching.
- *
- * What has to be asserted instead is the CORRESPONDENCE -- that the bytes which
- * came in for slot s are the bytes that come out for slot s -- and the
- * arithmetic that carries it: the occupancy word, the rank-among-set-bits
- * ordering, and every block's offset. Hence the fixture below builds chunks
- * whose contents identify them, and hence the sparse, unsorted, non-prefix
- * occupancies throughout. A prefix mask makes container index and slot number
- * coincide, which is the case that hides everything.
- */
-
 #include <gtest/gtest.h>
 
 #include "compute/cuda/voxelCodec.h"
@@ -36,11 +11,6 @@
 using namespace compute::streaming;
 
 namespace {
-
-    /// A chunk whose BYTES SAY WHICH CHUNK IT IS. Every byte of the block is
-    /// derived from the tag, so a block copied to the wrong place, truncated, or
-    /// overlapped with its neighbour is visible in the comparison rather than
-    /// only in a length.
     ContainerChunkView makeChunk(uint32_t slot, uint16_t seeds, uint16_t payloads,
                                  uint32_t volumes, std::vector<uint8_t>& storage,
                                  uint8_t tag) {
@@ -60,8 +30,6 @@ namespace {
         return c;
     }
 
-    /// Everything a container holds, keyed by slot, copied out so it survives
-    /// the container being rebuilt underneath it.
     std::map<uint32_t, std::vector<uint8_t>> blocksBySlot(const std::vector<uint8_t>& container) {
         std::vector<ContainerChunkView> views;
         EXPECT_EQ(readContainer(container.data(), container.size(), views), ContainerStatus::Ok);
@@ -73,24 +41,9 @@ namespace {
         return out;
     }
 
-} // namespace
+}
 
 class PacketContainerTest : public ::testing::Test {};
-
-// ===========================================================================
-// THE RAW FORMAT, WHICH IS THE CODEC BYPASS
-//
-// A raw container is the same header, the same TOC and the same block-length
-// arithmetic; only the meaning of a block's bytes differs. That is what lets
-// the store, the splice and the `.voxel` sidecar carry it unchanged -- and it
-// is also what makes the one thing that CAN go wrong go wrong silently: a
-// container that ends up labelled with the format it is not decodes into
-// plausible garbage in the right cells, which is indistinguishable on screen
-// from the LOD-mixing artefact the bypass exists to rule out.
-//
-// So every operation that rebuilds a container is asserted to preserve the
-// label, and mixing the two in one container is asserted to be refused.
-// ===========================================================================
 
 TEST_F(PacketContainerTest, ARawContainerRoundTripsAndKeepsItsLabel) {
     std::vector<uint8_t> a, b;
@@ -123,11 +76,6 @@ TEST_F(PacketContainerTest, TheDefaultFormatIsStillCa) {
 }
 
 TEST_F(PacketContainerTest, EverySpliceCarriesTheFormatThroughUnchanged) {
-    // ⚠️ THE ONE THAT MATTERS. buildContainer() is the single emitter, so if it
-    // labelled every container it produced with the default, a raw sector would
-    // come out of the very first merge -- or extract, or erase -- claiming to be
-    // CA, and the decoder would run the wrong reconstruction over the right
-    // bytes for the rest of the session.
     std::vector<uint8_t> a, b, c;
     std::vector<uint8_t> base;
     ASSERT_EQ(buildContainer({ makeChunk(1, 0, 8, 0, a, 0x40),
@@ -160,11 +108,6 @@ TEST_F(PacketContainerTest, EverySpliceCarriesTheFormatThroughUnchanged) {
 }
 
 TEST_F(PacketContainerTest, MixingTheTwoFormatsInOneContainerIsRefused) {
-    // A container is decoded ONE way for all its slots. Splicing raw blocks into
-    // a CA container produces bytes that parse, merge, persist and reconstruct
-    // into the wrong densities for exactly the slots that came from the other
-    // side -- a hole or a wall in some cells and not others, which reads as a
-    // codec bug in a cell that has nothing wrong with it.
     std::vector<uint8_t> a, b;
     std::vector<uint8_t> ca;
     ASSERT_EQ(buildContainer({ makeChunk(2, 2, 6, 0, a, 0x70) }, ca), ContainerStatus::Ok);
@@ -179,7 +122,6 @@ TEST_F(PacketContainerTest, MixingTheTwoFormatsInOneContainerIsRefused) {
     EXPECT_EQ(mergeContainers(raw.data(), raw.size(), ca.data(), ca.size(), merged),
               ContainerStatus::FormatMismatch);
 
-    // An empty base is not a format, so a first put still lands either way.
     std::vector<uint8_t> fresh;
     ASSERT_EQ(mergeContainers(nullptr, 0, raw.data(), raw.size(), fresh), ContainerStatus::Ok);
     EXPECT_EQ(containerFormat(fresh.data(), fresh.size()), compute::VOXEL_FORMAT_RAW);
@@ -192,8 +134,6 @@ TEST_F(PacketContainerTest, AFormatThisBuildCannotReadIsNeitherWrittenNorRead) {
                              compute::VOXEL_FORMAT_UINT4_TILE),
               ContainerStatus::BadStreamTag);
 
-    // And a tile-format stream is not a container: its trailing TOC word means
-    // something else, so reading it here would produce a plausible block length.
     std::vector<uint8_t> ca;
     ASSERT_EQ(buildContainer({ makeChunk(0, 2, 6, 0, a, 0x91) }, ca), ContainerStatus::Ok);
     reinterpret_cast<compute::VoxelBitstreamHeader*>(ca.data())->reserved[0] =
@@ -205,14 +145,9 @@ TEST_F(PacketContainerTest, AFormatThisBuildCannotReadIsNeitherWrittenNorRead) {
     EXPECT_EQ(containerOccupancy(ca.data(), ca.size()), 0ull);
 }
 
-// ===========================================================================
-// BUILD AND READ
-// ===========================================================================
-
 TEST_F(PacketContainerTest, ABuiltContainerReadsBackChunkForChunk) {
     std::vector<uint8_t> s0, s1, s2;
-    // Deliberately handed to the builder OUT of slot order: the emitter has to
-    // sort, because container index must be the rank among set bits.
+
     const std::vector<ContainerChunkView> chunks = {
         makeChunk(40, 3, 11, 1, s0, 0x10),
         makeChunk(2,  7,  5, 0, s1, 0x40),
@@ -232,7 +167,6 @@ TEST_F(PacketContainerTest, ABuiltContainerReadsBackChunkForChunk) {
     ASSERT_EQ(readContainer(container.data(), container.size(), views), ContainerStatus::Ok);
     ASSERT_EQ(views.size(), 3u);
 
-    // Ascending slot order, whatever order they went in.
     EXPECT_EQ(views[0].slot,  2u);
     EXPECT_EQ(views[1].slot, 17u);
     EXPECT_EQ(views[2].slot, 40u);
@@ -262,9 +196,6 @@ TEST_F(PacketContainerTest, AnEmptyContainerIsLegalAndDeclaresNothing) {
     EXPECT_TRUE(views.empty());
 }
 
-// A chunk that encoded to nothing -- all air -- is not a malformed chunk. It
-// still occupies its slot, and a container that dropped it would disagree with
-// the packet index that says the slot is there.
 TEST_F(PacketContainerTest, AZeroLengthBlockKeepsItsSlot) {
     std::vector<uint8_t> s0, s1;
     const std::vector<ContainerChunkView> chunks = {
@@ -305,10 +236,6 @@ TEST_F(PacketContainerTest, ASlotPastTheOccupancyWordIsRefused) {
     EXPECT_EQ(buildContainer(chunks, container), ContainerStatus::SlotOutOfRange);
 }
 
-// ===========================================================================
-// THE MERGE -- the operation the pager's store is built from
-// ===========================================================================
-
 TEST_F(PacketContainerTest, MergingAddsASlotAndLeavesTheOthersByteIdentical) {
     std::vector<uint8_t> s0, s1, s2;
     std::vector<uint8_t> base;
@@ -332,9 +259,6 @@ TEST_F(PacketContainerTest, MergingAddsASlotAndLeavesTheOthersByteIdentical) {
     const auto after = blocksBySlot(merged);
     ASSERT_EQ(after.size(), 3u);
 
-    // THE CLAIM THAT MATTERS. A chunk not being replaced comes through
-    // bit-identical, however many times its packet is rewritten around it --
-    // no decode, no re-encode, no drift.
     EXPECT_EQ(after.at(3),  before.at(3));
     EXPECT_EQ(after.at(40), before.at(40));
     EXPECT_EQ(after.at(17), blocksBySlot(incoming).at(17));
@@ -348,9 +272,6 @@ TEST_F(PacketContainerTest, MergingReplacesASharedSlotWithTheIncomingCopy) {
               ContainerStatus::Ok);
     const auto before = blocksBySlot(base);
 
-    // Same slot, DIFFERENT SIZE as well as different bytes: a splice that kept
-    // the old length would produce a container whose later offsets are all
-    // wrong, and one that kept the old bytes would silently lose the edit.
     std::vector<uint8_t> incoming;
     ASSERT_EQ(buildContainer({ makeChunk(17, 8, 20, 3, sNew, 0xC0) }, incoming),
               ContainerStatus::Ok);
@@ -367,8 +288,6 @@ TEST_F(PacketContainerTest, MergingReplacesASharedSlotWithTheIncomingCopy) {
     EXPECT_EQ(after.at(40), before.at(40)) << "an untouched neighbour moved or changed";
 }
 
-// The first edit in a region: there is no packet container yet, and that is an
-// ordinary path rather than an error.
 TEST_F(PacketContainerTest, MergingIntoNothingProducesTheIncomingContainer) {
     std::vector<uint8_t> s0;
     std::vector<uint8_t> incoming;
@@ -383,16 +302,11 @@ TEST_F(PacketContainerTest, MergingIntoNothingProducesTheIncomingContainer) {
     EXPECT_EQ(blocksBySlot(merged).at(31), blocksBySlot(incoming).at(31));
 }
 
-// Sixty-four merges, one chunk at a time -- what a session of sculpting across
-// a whole packet actually does to its container. Every earlier chunk has to
-// survive every later splice.
 TEST_F(PacketContainerTest, SixtyFourSingleChunkMergesFillAPacketWithoutDisturbingEachOther) {
-    std::vector<uint8_t> packet;   // starts empty
+    std::vector<uint8_t> packet;
     std::map<uint32_t, std::vector<uint8_t>> expected;
 
     for (uint32_t i = 0; i < kChunksPerPacket; ++i) {
-        // A scattered order, so the container is repeatedly rebuilt with new
-        // chunks landing in the MIDDLE of it rather than always at the end.
         const uint32_t slot = (i * 37u) % kChunksPerPacket;
 
         std::vector<uint8_t> storage;
@@ -412,9 +326,6 @@ TEST_F(PacketContainerTest, SixtyFourSingleChunkMergesFillAPacketWithoutDisturbi
             << "merge " << i << " (slot " << slot << ")";
         packet.swap(merged);
 
-        // Checked EVERY iteration, not just at the end: a splice that corrupts
-        // one neighbour would otherwise be masked by a later splice that
-        // rewrote it, and the failure would name the wrong merge.
         const auto got = blocksBySlot(packet);
         ASSERT_EQ(got.size(), expected.size()) << "after merge " << i;
         for (const auto& [slotKey, bytes] : expected) {
@@ -427,10 +338,6 @@ TEST_F(PacketContainerTest, SixtyFourSingleChunkMergesFillAPacketWithoutDisturbi
         << "a full packet must declare every slot";
 }
 
-// ===========================================================================
-// EXTRACT AND REMOVE
-// ===========================================================================
-
 TEST_F(PacketContainerTest, ExtractingASlotKeepsItsOriginalSlotNumber) {
     std::vector<uint8_t> s0, s1;
     std::vector<uint8_t> packet;
@@ -441,9 +348,6 @@ TEST_F(PacketContainerTest, ExtractingASlotKeepsItsOriginalSlotNumber) {
     std::vector<uint8_t> one;
     ASSERT_EQ(extractChunk(packet.data(), packet.size(), 51, one), ContainerStatus::Ok);
 
-    // NOT renumbered to slot 0. The occupancy word is the only thing saying
-    // where these bytes belong, and a decode of this container has to land in
-    // slot 51's page.
     EXPECT_EQ(containerOccupancy(one.data(), one.size()), 1ull << 51);
     EXPECT_EQ(blocksBySlot(one).at(51), blocksBySlot(packet).at(51));
 
@@ -471,14 +375,6 @@ TEST_F(PacketContainerTest, RemovingASlotLeavesTheRestIntact) {
     EXPECT_EQ(removeChunk(packet.data(), packet.size(), 20, smaller), ContainerStatus::NotPresent);
 }
 
-// ===========================================================================
-// WHAT IT REFUSES
-//
-// Every one of these would otherwise be read past the end of a buffer, on the
-// host or on the device. This is the only layer that can check them: on the
-// device a dataOffset is a pointer add with nothing to compare against.
-// ===========================================================================
-
 TEST_F(PacketContainerTest, DistinguishesEveryRejectionReason) {
     std::vector<uint8_t> s0, s1;
     std::vector<uint8_t> good;
@@ -494,17 +390,12 @@ TEST_F(PacketContainerTest, DistinguishesEveryRejectionReason) {
         EXPECT_EQ(readContainer(runt.data(), runt.size(), views), ContainerStatus::TooShort);
     }
 
-    // Checked BEFORE the counts, so bytes that are not a container at all
-    // cannot size a TOC walk.
     {
         std::vector<uint8_t> bad = good;
         reinterpret_cast<compute::VoxelBitstreamHeader*>(bad.data())->reserved[0] = 0xDEADBEEFu;
         EXPECT_EQ(readContainer(bad.data(), bad.size(), views), ContainerStatus::BadStreamTag);
     }
 
-    // A version-1 stream is not an old container, it is a DIFFERENT LAYOUT --
-    // its header was 16 bytes, so every offset in it is eight bytes from where
-    // this reader looks.
     {
         std::vector<uint8_t> old = good;
         reinterpret_cast<compute::VoxelBitstreamHeader*>(old.data())->reserved[0] =
@@ -518,26 +409,19 @@ TEST_F(PacketContainerTest, DistinguishesEveryRejectionReason) {
         EXPECT_EQ(readContainer(bad.data(), bad.size(), views), ContainerStatus::CountMismatch);
     }
 
-    // Truncated inside its own TOC: the count is plausible, the entries are not
-    // all there.
     {
         std::vector<uint8_t> cut = good;
         cut.resize(compute::kVoxelBitstreamHeaderSize + compute::kVoxelTOCEntrySize);
         EXPECT_EQ(readContainer(cut.data(), cut.size(), views), ContainerStatus::TooShort);
     }
 
-    // A block pointing past the end. The decoder would follow it into whatever
-    // the allocator handed out next.
     {
         std::vector<uint8_t> bad = good;
         auto* toc = reinterpret_cast<uint32_t*>(bad.data() + compute::kVoxelBitstreamHeaderSize);
-        toc[3] = static_cast<uint32_t>(bad.size());   // dataOffset at the very end
+        toc[3] = static_cast<uint32_t>(bad.size());
         EXPECT_EQ(readContainer(bad.data(), bad.size(), views), ContainerStatus::BlockOutOfRange);
     }
 
-    // ...and one whose offset is in range but whose LENGTH runs off the end.
-    // Computed in size_t on purpose: as a 32-bit add this pair wraps to
-    // something that looks perfectly reasonable.
     {
         std::vector<uint8_t> bad = good;
         auto* toc = reinterpret_cast<uint32_t*>(bad.data() + compute::kVoxelBitstreamHeaderSize);
@@ -545,16 +429,13 @@ TEST_F(PacketContainerTest, DistinguishesEveryRejectionReason) {
         EXPECT_EQ(readContainer(bad.data(), bad.size(), views), ContainerStatus::BlockOutOfRange);
     }
 
-    // A volume section claiming to live outside its own block.
     {
         std::vector<uint8_t> bad = good;
         auto* toc = reinterpret_cast<uint32_t*>(bad.data() + compute::kVoxelBitstreamHeaderSize);
-        toc[2] = 0xFFFF0000u;   // volume offset
+        toc[2] = 0xFFFF0000u;
         EXPECT_EQ(readContainer(bad.data(), bad.size(), views), ContainerStatus::BlockOutOfRange);
     }
 
-    // And damage propagates rather than being spliced around: merging from a
-    // broken container must not produce a plausible-looking result.
     {
         std::vector<uint8_t> bad = good;
         reinterpret_cast<compute::VoxelBitstreamHeader*>(bad.data())->reserved[0] = 0u;

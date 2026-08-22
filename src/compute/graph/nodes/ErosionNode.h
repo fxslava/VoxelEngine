@@ -4,24 +4,21 @@
 #include <cuda.h>
 
 namespace compute {
-
 class ErosionNode : public iSimNode {
 private:
     CudaManager* m_cuda = nullptr;
 
     DirectX::XMFLOAT3 m_aabbMin = {0,0,0};
     DirectX::XMFLOAT3 m_aabbMax = {0,0,0};
-    
+
     CUtexObject  m_tex = 0;
     CUsurfObject m_surf = 0;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
 
-    // [NEW] Buffer for delta accumulation
     CUdeviceptr m_dDeltas = 0;
     uint32_t m_deltasSize = 0;
 
-    // Internal graph nodes
     CUgraphNode m_memsetNode = nullptr;
     CUgraphNode m_erosionNode = nullptr;
     CUgraphNode m_applyNode = nullptr;
@@ -29,12 +26,12 @@ private:
     uint32_t m_count = 0;
     float m_currentDt = 0.016f;
 
-    float m_friction = 0.0f;        
-    float m_inertia = 0.1f;        
-    float m_capacityFactor = 10.0f;  
-    float m_dissolveRate = 0.00001f;    
-    float m_depositionRate = 0.000001f;  
-    float m_evaporationRate = 0.2f; 
+    float m_friction = 0.0f;
+    float m_inertia = 0.1f;
+    float m_capacityFactor = 10.0f;
+    float m_dissolveRate = 0.00001f;
+    float m_depositionRate = 0.000001f;
+    float m_evaporationRate = 0.2f;
 
 public:
     ErosionNode() : iSimNode("Erosion") {}
@@ -46,11 +43,10 @@ public:
     void setTerrainParams(DirectX::XMFLOAT3 min, DirectX::XMFLOAT3 max) {
         m_aabbMin = min; m_aabbMax = max;
     }
-    
-    void setSurface(CUtexObject tex, CUsurfObject surf, uint32_t w, uint32_t h) { 
-        m_tex = tex; m_surf = surf; m_width = w; m_height = h; 
-        
-        // Allocate the delta buffer if the map size changed
+
+    void setSurface(CUtexObject tex, CUsurfObject surf, uint32_t w, uint32_t h) {
+        m_tex = tex; m_surf = surf; m_width = w; m_height = h;
+
         uint32_t newSize = w * h * sizeof(float);
         if (m_deltasSize != newSize) {
             if (m_dDeltas) cuMemFree(m_dDeltas);
@@ -77,7 +73,6 @@ public:
         CUdeviceptr positions  = bundle.particles.positions[front];
         CUdeviceptr velocities = bundle.particles.velocities[front];
 
-        // 1. Buffer clear node (Memset)
         CUDA_MEMSET_NODE_PARAMS memsetParams = {};
         memsetParams.dst = m_dDeltas;
         memsetParams.value = 0;
@@ -92,18 +87,16 @@ public:
             cuGraphAddMemsetNode(&m_memsetNode, graph, currentDeps.data(), currentDeps.size(), &memsetParams, m_cuda->getContext());
         }
 
-        // 2. Particle simulation node (writes to m_dDeltas)
         uint32_t gridX = (m_count + 255) / 256;
         m_erosionNode = m_cuda->addGraphNode(graph, {m_memsetNode},
             "shaders/erosion.ptx|erosion_step_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
-            positions, velocities, 
-            m_tex, m_dDeltas, m_width, m_height, 
-            m_count, m_aabbMin, m_aabbMax, m_currentDt, 
-            m_friction, m_inertia, m_capacityFactor, 
+            positions, velocities,
+            m_tex, m_dDeltas, m_width, m_height,
+            m_count, m_aabbMin, m_aabbMax, m_currentDt,
+            m_friction, m_inertia, m_capacityFactor,
             m_dissolveRate, m_depositionRate, m_evaporationRate);
 
-        // 3. Surface application node (writes to m_surf)
         uint32_t applyGridX = (m_width + 15) / 16;
         uint32_t applyGridY = (m_height + 15) / 16;
         m_applyNode = m_cuda->addGraphNode(graph, {m_erosionNode},
@@ -111,7 +104,6 @@ public:
             applyGridX, applyGridY, 1,  16, 16, 1,  0,
             m_surf, m_dDeltas, m_width, m_height);
 
-        // The tail of our mini-graph becomes the dependency for subsequent nodes (e.g. thermal erosion)
         m_graphNode = m_applyNode;
         return m_graphNode;
     }
@@ -136,10 +128,10 @@ public:
         m_cuda->updateGraphNode(execGraph, m_erosionNode,
             "shaders/erosion.ptx|erosion_step_kernel",
             gridX, 1, 1,  256, 1, 1,  0,
-            positions, velocities, 
-            m_tex, m_dDeltas, m_width, m_height, 
-            m_count, m_aabbMin, m_aabbMax, m_currentDt, 
-            m_friction, m_inertia, m_capacityFactor, 
+            positions, velocities,
+            m_tex, m_dDeltas, m_width, m_height,
+            m_count, m_aabbMin, m_aabbMax, m_currentDt,
+            m_friction, m_inertia, m_capacityFactor,
             m_dissolveRate, m_depositionRate, m_evaporationRate);
 
         uint32_t applyGridX = (m_width + 15) / 16;
@@ -151,4 +143,4 @@ public:
     }
 };
 
-} // namespace compute
+}

@@ -495,6 +495,13 @@ set(TEST_SUITES
     # CUDA and proves the bake's bytes come back as the layer's own density, in
     # the chunk it was authored in, with the global arena untouched.
     tests/suites/test_offline_voxelizer.cpp
+    # Needs CUDA: the codec's losslessness oracle. Bakes one layer TWICE -- once
+    # Compressed, once Raw -- decodes both back to dense pages and compares them
+    # byte for byte at EVERY cascade, with the destination poisoned first so that
+    # "the decoder wrote air" and "the decoder wrote nothing" are different
+    # answers. Both bakes run through VoxelizeTask rather than the synchronous
+    # core, because the path that ships is the background one.
+    tests/suites/test_voxelizer_compression.cpp
     # Needs CUDA: the scout raymarcher. Its output is only ever a residency
     # request, so a march that reports the WRONG page shows up as pages
     # streaming in where the camera is not looking -- which reads as a streaming

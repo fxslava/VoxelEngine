@@ -433,6 +433,12 @@ add_test(NAME VoxelLayerReconcile COMMAND CudaAlgoTests --gtest_filter=VoxelLaye
 # BOTH FIXTURES NAMED, per 0.5.5 -- a filter that misses one makes it dark.
 add_test(NAME VoxelizeFootprint COMMAND CudaAlgoTests --gtest_filter=VoxelizeFootprintTest*)
 add_test(NAME OfflineVoxelizer COMMAND CudaAlgoTests --gtest_filter=OfflineVoxelizerTest*)
+# The codec-vs-raw oracle, registered separately from the bake above because it
+# fails for a different reason: not "the bake is wrong" but "the two storage
+# modes disagree". Expected RED on first landing -- see the compression clause
+# under "Isolated voxelization" in ARCHITECTURE_ROADMAP.md.
+add_test(NAME VoxelizerCompression COMMAND CudaAlgoTests
+         --gtest_filter=VoxelizerCompressionTest*)
 # Needs CUDA: the scout raymarcher that replaced the radius bootstrap shell.
 # Asserts identity and direction -- that the page reported is the one the camera
 # is looking at, at the cascade the ray cone justifies -- because a march that

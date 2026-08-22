@@ -23,6 +23,19 @@ The cost of the inversion is designed for, not discovered: the edit must be dura
 ABM's own store the moment it is flagged, and the visible result may lag the stroke. A
 stroke that must appear immediately is a job for the mesh path, not for a pin.
 
+**`OfflineVoxelizer` is an injector under the same rule, with no exemption.** A voxelization
+pass is an edit with a larger footprint and a longer clock, and every clause above binds it
+unchanged: it may not fault a page in, may not pin, may not evict, and may not change what is
+resident. It reads the CSG stack, evaluates into a **private scratch buffer it allocated
+itself**, and hands the result to the durable store. The scratch is per-pass and per-stream —
+`CsgEvaluator` holds one scratch buffer and is safe for exactly one stream, so a pass that runs
+concurrently with another owns its own evaluator, its own encoder and its own stream or it does
+not run at all.
+
+The two are one mechanism at two time scales. Anything the ABM may not do to the cache,
+the voxelizer may not do either; anything the voxelizer must do to stay off the cache — private
+scratch, its own stream, a durable write, a later fetch — the ABM does too.
+
 **2. The render cache is strictly read-only.**
 
 `DensityPager`, `UnifiedPagePool` and everything downstream are a mirror of the durable
@@ -37,6 +50,29 @@ The one concession to I/O amplification is `ReplaceInvisible`, the canonical pre
 when one I/O faults in a sector, the siblings it brought back for free may displace pages that
 are **cold this frame** and never one that is visible. A chunk visible this frame was
 requested this frame, so the invariant "unrequested never costs requested" holds exactly.
+
+**The voxelizer writes to the durable store and to nothing else.** It never touches, locks,
+invalidates or refills a page in `DensityPager`, `UnifiedPagePool` or any `VoxelLayerCache`.
+There is no "invalidate the region I just baked" step and there must never be one: the cache is
+a mirror, so the only lawful way for a voxelized region to become visible is for the streamer to
+fetch it. The one main-thread act at completion is **publication, not mutation** —
+`stampLayerTopology()` marks the page keys `SVO_PAGE_L2_AVAILABLE` so a later fault knows there
+is something to fetch. Stamping a key is metadata about the durable store; writing density into
+a resident page is not, and is forbidden.
+
+**Storage mode is the caller's, not a global's.** `VoxelStorageMode` carries a compressed path,
+a `Raw` (raw dense, uncompressed) path and `Inherit`. Raw is a first-class request option — for
+authoring iteration, for codec bisection, and for content the codec cannot round-trip — and is
+selectable per pass from the request and the UI. `Inherit` resolves against the voxelizer's own
+`setCompressionEnabled()`, never against the process-wide `sectorCodecBypassed()` debug switch:
+a deliberate authoring choice must not be indistinguishable from a debug flag left on. The
+resolved mode travels with the result, so what a `.voxel` sidecar holds is answerable without
+re-reading a global that may have changed since.
+
+**A durable write must not be a whole-layer transaction held in RAM.** Accumulating every
+encoded sector in an `OfflineVoxelizeResult` and installing them on the main thread at the end
+makes peak host memory proportional to the layer and puts an unbounded install loop inside one
+frame. Sectors are handed over as they are produced.
 
 **3. The world is infinite and the camera is fast.**
 
@@ -85,6 +121,49 @@ and the two are not tradeable.
 
 One law over both currencies — density pages and mesh vertices. Neither the page coordinator
 nor the mesh budget governor may be given a private ranking.
+
+**8. No heavy task may run inside the render loop.**
+
+Voxelization, brush persistence, sector encoding, layer save/load and every future long pass run
+on a worker thread. The main thread's whole involvement is three bounded acts per frame: start the
+task, sample its progress, and consume its finished result. If a frame can be made longer by how
+much work was asked for, the work is in the wrong place. The contract that makes this checkable
+is below.
+
+---
+
+## The async contract
+
+**The main thread and the worker share exactly two things: a progress cell and a result
+hand-off.** `core::AsyncProgress` is that cell — a lock-free `std::atomic<float>` fraction, an
+atomic state (`Idle`/`Running`/`Succeeded`/`Failed`), and a short mutex-guarded status string.
+The render thread samples it every frame and must never wait on a worker to publish it, which is
+what the `is_always_lock_free` assertion in that header exists to hold. A worker publishes with
+release, the UI reads with acquire, and nothing else crosses the boundary.
+
+- **Progress is reported in the unit it is measured in.** A total counted in pages and a
+  denominator advanced in sectors do not describe the same quantity; the bar then hits 100% early,
+  or clamps and sits there, and the operator cannot tell a slow pass from a hung one. `beginPhase`
+  exists so a multi-cascade pass reports "cascade 4 of 11, 60% through it" rather than one
+  undifferentiated fraction.
+- **Progress must move at a human interval.** A counter advanced once per cascade is not progress
+  on a pass that spends minutes inside one. Anything measured in tens of seconds publishes
+  sub-phase fractions.
+- **Cancellation is cooperative and its point is named.** The worker polls one atomic at a
+  boundary where abandoning costs nothing — between sectors — and the UI's Cancel is a request,
+  never a kill. A cancelled pass leaves the durable store exactly as it found it.
+- **Completion is drained on the main thread, in bounded slices.** A result that arrives while the
+  scene has moved on — the layer deleted, the request superseded, the editor shutting down — is
+  discarded, not applied. Publication work proportional to the result's size (installing sectors,
+  stamping topology) is spread across frames, because "the worker was async" buys nothing if the
+  frame that consumes it takes a second.
+- **A modal that spins is not progress.** The viewport keeps rendering, the camera keeps moving,
+  and the rest of the editor stays live while a pass runs. The one thing the UI may refuse is a
+  second pass against the same single-stream resource.
+
+**Progress state is owned by the task, not by the panel.** A panel that caches a fraction into its
+own member has two sources of truth the moment the task restarts. Panels read
+`AsyncProgress` through the owning service every frame and hold nothing.
 
 ---
 
@@ -168,6 +247,122 @@ built-in LRU; the layer caches keep it permanently.
 
 ---
 
+## Active — the two injectors
+
+The ABM and `OfflineVoxelizer` are one mechanism at two time scales, and they are being built
+together so they cannot drift into two designs. Both obey rules 1, 2 and 8 without exemption:
+read from wherever the density lives, mutate **private scratch**, write **durable**, and let the
+cache come and collect. Whatever the ABM settles about scratch ownership, deferred persistence and
+the injection phase is what the voxelizer follows.
+
+### The Autonomous Brush Manager
+
+**Resumed.** It is the smaller of the pair and the reference implementation of the shared shape.
+
+`autonomousBrushManager.h` carries the four-source fetch, the stroke lifecycle and the
+`PingPongMeshCache` hand-off. There is no `.cpp` yet and the header is listed in
+`cmake/ProjectSources.cmake` as a header only.
+
+Order of work: read path → mutate and inject → deferred persistence → purge
+`ResidencyMode::Forced`.
+
+**There are five sources, not four, and `Empty` is not one of them.** Resident page, durable
+store, L2 sector store, layer file, CSG regenerator — and a `get()` miss on all five is *only*
+lawful for a chunk the CSG stack genuinely does not describe. Treating a miss as empty writes air
+where the terrain was; `BrushSource::Empty` records that outcome, it does not authorise it.
+
+**`ResidencyMode::Forced` is what this replaces.** It survives in one caller —
+`RockModifierSystem::materialise()`, which faults, pins and mutates in place. That is the inverse
+of rule 1 and it dies when the ABM's write path can carry the same edits.
+
+**The stroke lands at every cascade that is resident, not at LOD0.** A LOD0-only brush leaves the
+distant view showing pre-stroke terrain until the coarse pages happen to be refetched, which is a
+visible artefact and not an acceptable lag. `injectCoarseCascades` is the shipping configuration.
+
+The two hazards that made this look unsafe are real, and each has a resolution that is now part of
+the design rather than an open question:
+
+- **Inject by exact key, never through a fallback pointer.** The danger was that a LOD0 lookup
+  returns a coarser page shared with 63 other chunks at LOD2, or 262,143 at LOD6, so writing
+  through that pointer smears one chunk's edit across every sharer. The fix is not to refuse the
+  write — it is to stop treating the returned page as a stand-in for the level that was asked for.
+  For each cascade *l* the ABM computes the stroke's own ancestor key at *l* and looks *that* key
+  up. A hit is injected into; a miss is skipped, and the durable write is what makes it correct
+  later. A page reached by its own key is never someone else's page, so sharing stops being a
+  hazard: the ancestor's correctly-filtered value is the right value for every chunk under it.
+- **Bank before you inject.** A coarse page is a lookup, not a downsample, so an injected value
+  that the cascade's own refill will not reproduce reverts silently on the next `fillGroup()`. The
+  ordering is therefore fixed: the coarse result is written to that cascade's sector store
+  *first*, and the injection into the resident page is a latency optimisation over a fetch that
+  would now return the same bytes. Durability precedes visibility at every level, not just LOD0.
+
+**Coarse injection is a filtered downsample of the mutated scratch, per rule 6.** Point-sampling
+the fine result into a coarse page aliases, and at speed the aliasing crawls. `injectDownsampleChain()`
+low-passes the stroke's scratch over each coarse voxel's box; it does not decimate.
+
+**What is genuinely still open** is the ordering guarantee, not the correctness one: the ABM holds
+no pins, so what protects a page between the lookup and the write is a frame ordering rather than a
+lock. That is the "temporal barriers" item under Future steps, and it is the reason the injection
+point has to be a single named phase of the tick.
+
+### Isolated voxelization
+
+**What already holds.** `OfflineVoxelizer` owns a private 2 MiB scratch allocation, its own
+stream, its own `CsgEvaluator` and its own `SectorEncoder`; `VoxelizeTask` runs it on a worker
+thread that binds the CUDA context itself, with an atomic cancel and an atomic page counter. The
+density arena and the SVO page tables are not reachable from the pass. That half of rule 1 is
+already true and is not being rebuilt.
+
+**What does not hold yet:**
+
+- **The result is a whole-layer transaction in host RAM.** Every encoded sector accumulates in
+  `OfflineVoxelizeResult::sectors` and is installed in one unbounded main-thread loop in
+  `finishVoxelize()`. Peak host memory is proportional to the layer and the install is a stall.
+  Sectors must be handed to the durable store as they are produced.
+- **Publication is not separated from mutation.** `finishVoxelize()` stamps topology *and* calls
+  `markDensityDirty()` in the same act. Stamping is lawful publication; anything that reaches
+  toward a resident page is not, and the boundary has to be explicit rather than incidental.
+- **Progress is measured in two different units.** `pagesTotal` counts footprint pages;
+  `pagesDone` advances by `kPagesPerSector` per sector, including slots outside the box. The
+  fraction is wrong in both directions and clamps at 1.0. Per rule 8 it is reported per cascade
+  through `core::AsyncProgress`.
+- **Nothing in the editor reads the progress.** `voxelizeRunning()` and `voxelizeProgress()` are
+  defined and have no caller; a multi-minute pass shows the operator nothing.
+- **One pass at a time is a resource constraint, not a policy.** `CsgEvaluator` is single-stream
+  and the voxelizer owns one encoder, so a second concurrent pass needs its own evaluator, encoder,
+  scratch and stream. Until it has them, refusing the second pass is correct and must stay stated
+  as the reason.
+
+#### The compression path is proved against the raw path, at every cascade
+
+**The codec is lossless or it is broken.** It reconstructs the bytes it was handed; there is no
+tolerance, no epsilon and no "close enough at distance". `VoxelStorageMode::Raw` is the reference
+implementation of the same pass, so the two modes give the engine an oracle it does not otherwise
+have — and the isolation this work is being done for is what makes the comparison meaningful:
+a pass on private scratch is reproducible, so two bakes of one scene must agree exactly.
+
+The obligation, stated so it is checkable:
+
+- **Bake twice, compare decoded bytes.** One pass with `Compressed`, one with `Raw`, over the same
+  tree and bounds. Decode both back to dense pages and compare **byte for byte**. Comparing
+  container sizes, page counts or occupancy masks is a structural check and does not discharge this.
+- **At every cascade, not at LOD0.** A layer stores all LODs down to max depth per rule 4, and the
+  codec is LOD-blind — it takes no cascade — so a defect that only shows at LOD3 is invisible to a
+  LOD0 comparison. The sweep runs over every cascade the footprint reaches, and a cascade the
+  footprint reaches but the pass did not store is itself a failure.
+- **The destination is poisoned before each decode.** A decoder that writes only the voxels it
+  reconstructs and a decoder that overwrites the whole page are indistinguishable on a
+  freshly-zeroed destination, and the engine's pages are recycled rather than fresh. The test must
+  be able to tell "wrote air" from "did not write".
+- **The comparison runs off the main thread**, through the same `VoxelizeTask` the editor uses. A
+  correctness oracle that only holds on the synchronous path does not cover the path that ships.
+
+**This test is written before the code that fixes what it finds, and it is expected to fail when
+first written.** A red test here is the specification of the defect; whatever it reports is
+recorded in the commit that turns it green, not here.
+
+---
+
 ## Next
 
 ### 1. Spatial hash page table
@@ -230,29 +425,6 @@ surface the coarse page's own refill will not reproduce.
 **Blocked on:** seam stitching between a sparse sub-chunk and a native LOD0 neighbour, which is
 unsolved. Zero-pinning breaks a tested vertex-count invariant and re-baking seams doubles LOD0
 volume, so neither obvious fix is free.
-
----
-
-## Paused — the Autonomous Brush Manager
-
-`autonomousBrushManager.h` exists — the four-source fetch, the stroke lifecycle and the
-`PingPongMeshCache` hand-off are designed. There is no `.cpp` and the header is in no source
-list.
-
-Order of work when it resumes: read path → mutate and inject → deferred persistence → purge
-`ResidencyMode::Forced`.
-
-**Two open questions, both still live:**
-
-- **A coarse cascade page is a lookup, not a downsample.** Injecting an edit into a resident
-  coarse page produces a value that cascade's own refill will not reproduce: the next
-  `fillGroup()` re-evaluates a CSG stack that has never heard of the stroke, and the page
-  silently reverts. Injecting into coarse pages without banking the coarse result to that
-  cascade's sector store is a stroke that vanishes when the camera flies away and back.
-- **A LOD0 lookup may return a coarser page** shared with up to 63 other chunks at LOD2, or
-  262,143 at LOD6. Injecting through that pointer writes one chunk's edit into every chunk
-  sharing the page. The ABM must inject only where the returned source LOD equals the level it
-  asked for.
 
 ---
 

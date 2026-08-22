@@ -26,11 +26,12 @@ edit does not reach into the cache — **the cache comes to collect.**
 
 This is what removes the whole class of edit-path deadlock: there is no lock to contend
 for, no pin to expire, and no ordering between the brush and the streaming tick to get
-wrong. It also means `residentChildren` is the *only* refcount in the system, and it exists
-for one narrow purpose approved on its own terms — resolving topological ordering paradoxes
-where a parent's centre is further from the camera than its own children, so a
-distance-sorted eviction would take the parent first. It is **not** a locking primitive and
-must never acquire a second meaning.
+wrong. It also means `residentChildren` is the *only* refcount in the system — and it is
+**no longer an eviction-blocking refcount**. The paradox it was approved for (a parent's
+centre further from the camera than its own children, so a distance-sorted eviction takes the
+parent first) is dissolved by making the cascade the outer sort key rather than by counting:
+see **"Eviction order"** below. What survives is an **in-flight transaction boundary guard**.
+It is **not** a locking primitive and must never acquire a second meaning.
 
 > ⚠️ **The inversion has a cost that must be designed for, not discovered.** A flagged chunk
 > is merged *whenever the pager gets to it*, so between the stroke and the merge the pool
@@ -70,12 +71,37 @@ own step and is not started.**
 > decode was built to avoid.
 >
 > Not a bug and not an argument against the law; the law is what removed the corruption. But
-> it is a real regression in I/O amplification and it needs a decision:
+> it was a real regression in I/O amplification and it needed a decision:
 > **(a)** accept it; **(b)** keep deliberate headroom by evicting *invisible* chunks
 > proactively — which is not "forced eviction to fit siblings" and so does not violate the
 > rule as written, but is a policy nobody has approved; or **(c)** let siblings displace only
 > pages that are *invisible this frame*, a third request mode between Normal and
 > Opportunistic.
+
+> ✅ **(c) IS RESOLVED AND IMPLEMENTED — `ReplaceInvisible` IS THE CANONICAL PRE-FETCH
+> POLICY. Siblings displace ONLY cold/invisible slots.**
+> `AcquireMode::ReplaceInvisible` (`densityArena.h:481`) and `RequestMode::ReplaceInvisible`
+> (`cascadeBudgetCoordinator.h:245`) are the same mode on the two sides of the handoff;
+> `CoordinatorResidency` maps one onto the other (`coordinatorResidency.cpp:83`), and
+> `DensityPager`'s sibling loop is its only caller (`densityPager.cpp:596`).
+>
+> **The law it keeps is "unrequested never costs requested."** A chunk visible this frame was
+> requested this frame, by definition of how visibility is stamped — so restricting the
+> search to invisible pages gives exactly the guarantee `Opportunistic` gives, spent over a
+> larger candidate set rather than surrendered. `Opportunistic` takes free pages only and
+> leaves `opportunisticReserve` untouched; `ReplaceInvisible` may evict, but is **refused
+> rather than served ruthlessly** — `evictOne()` skips the ruthless pass whenever the caller
+> declined to take visible pages (`cascadeBudgetCoordinator.cpp:400`).
+>
+> Pinned by `CascadeBudgetTest.ReplaceInvisibleTakesColdPagesAndNeverOneOnScreen`
+> (`test_cascade_budget_coordinator.cpp:695`) and by the transaction case beneath it: a full
+> cache of *cold* pages makes every page a lawful victim, which is the corruption
+> `ReplaceInvisible` reintroduces without `AllocationTransaction` immunity. The two mechanisms
+> are a pair and neither is optional.
+>
+> **(b) is therefore not needed and is not planned.** Proactive headroom eviction throws pages
+> away on speculation; `ReplaceInvisible` spends the same cold pages only when there is
+> something real to put in them.
 
 > **3. The world is infinite and the camera is fast.**
 
@@ -94,16 +120,103 @@ by an index into a finite grid.
 Neither word may be used for the other. A voxelization pass writes *all* LODs — the coarse
 levels are not a later job and are never re-derived at runtime for a voxelized layer.
 
-> ⚠️ The source does not obey this yet. `voxelBakePipeline` is correctly named,
-> `offlineVoxelizer` is correctly named, but `OfflineBakeStats`, `bakeSpansTicks` and
-> several comments use "bake" for voxelization. Renaming is mechanical and should ride
-> along with the wiring change rather than as its own commit.
+> ⚠️ The source does not obey this yet, and the surface is larger than this rule used to
+> record. `voxelBakePipeline` and `offlineVoxelizer` are both correctly named; the misuse is
+> concentrated in `offlineVoxelizer.h` and in the editor service that drives it. The counted
+> list is **"Terminology cleanup"** under Future steps. Renaming is mechanical, touches no
+> logic, and is **its own commit** — a rename diff that also moves behaviour is a diff nobody
+> can review.
 
 > **5. Coarse density must be filtered, never point-sampled.**
 
 Point-sampled CSG evaluation at a coarse step aliases, and at extreme camera speed the
 aliasing crawls. Every coarse page must be the result of a low-pass filter over the density
 it represents. How each node type is filtered is settled below.
+
+> **6. COARSE-FIRST ALLOCATION, FINE-FIRST EVICTION.**
+
+One law, two directions, and they are deliberately opposite:
+
+| direction | order | what it protects |
+|---|---|---|
+| **allocation** | **coarse first** — LOD_max funds before LOD0 | the horizon is covered at *some* resolution before any of it is covered *well* |
+| **eviction** | **fine first** — LOD0 goes before LOD1+ | detail is surrendered before coverage is |
+
+High-detail LOD0 receives VRAM **last** and is evicted **first**. Low-detail LOD2 receives
+VRAM **first** and is evicted **last**. What is bought is **100% spatial horizon coverage**:
+under budget pressure the world gets blurrier, never holier. A hole is a correctness failure;
+a coarse chunk is a quality one, and the two are not tradeable against each other.
+
+**This is ONE law over BOTH currencies — density pages and mesh vertices.** The page
+coordinator and the mesh budget governor rank by the same key, and neither may be given a
+private ranking. Where each half stands:
+
+| | density (`CascadeBudgetCoordinator`) | geometry (`planMeshBudget`) |
+|---|---|---|
+| **allocation** | **structural** — `requestPage()` ensures LOD_n+1..maxLod parent-first: whole chain or refused | **incidental** — coarse-first holds only by accident of the bake order; see 1g |
+| **eviction** | **cascade-major loop present**, but visibility is still the outer key; no distance term | **correct** — cascade-major, visible/invisible inside it, furthest-first as tie-break |
+
+Eviction order, and the contradiction it resolves, is the next section.
+
+---
+
+## Eviction order — and what `residentChildren` is now for
+
+**The contradiction this resolves.** The pyramid was recorded twice, in two different
+mechanisms. Rule 1 justified `residentChildren` as the answer to a *topological* paradox — a
+parent whose centre is further from the camera than its own children, which a distance-sorted
+eviction takes first. Step 3 recorded the same counter as the pyramid's enforcement. Both
+readings make it a **permanent eviction-blocking refcount**. It is neither.
+
+> **VICTIM SELECTION IS A LOD-FIRST RADIX SORT.** Primary key: **cascade, finest first** —
+> every lawful LOD0 candidate is exhausted before a single LOD1 page is examined, and LOD_max
+> is the last thing in the pool to go. Secondary key: **distance**, furthest first, within the
+> cascade.
+
+**Distance never crosses a cascade boundary.** That is rule 1's paradox dissolved rather than
+refcounted: a parent sorted behind *every* one of its own children by the primary key cannot
+be reached before them, whatever their distances are. Leaf-before-parent is a property of the
+ORDER.
+
+**So `residentChildren` is redundant as an eviction blocker, and is demoted.** Two jobs
+survive, both narrow:
+
+1. **An in-flight transaction boundary guard.** Between "the chain inserted this ancestor"
+   and "the child that asked for it finished decoding", the ancestor has no resident children
+   yet and is a perfectly lawful victim of the very chain that created it. That window is a
+   *transaction* concern — the same one `m_inFlight` and `m_txProtected` answer — not a
+   residency invariant.
+2. **`releasePage()` refusing to orphan.** An explicit release is not a victim search and is
+   ordered by nothing, so the check stays there on its own terms.
+
+`validate()` keeps the counter honest and the counter keeps `validate()` able to detect a
+broken pyramid. That is a debug invariant, not a policy input.
+
+> ⚠️ **THE TWO SUBSYSTEMS DO NOT YET AGREE, AND THE DENSITY SIDE IS THE ONE THAT IS WRONG.**
+>
+> - **Geometry — correct.** `planMeshBudget()` runs the cascade loop OUTERMOST, visible /
+>   invisible inside it, furthest-first as the tie-break. 1g records the measurement that
+>   forced it: a visibility-major sweep on `Big.scene` at an 85% ceiling took **767 LOD0 runs
+>   AND 25 LOD1 group runs** — holes bought while detail was still resident.
+> - **Density — inverted, same bug.** `evictOne()` (`cascadeBudgetCoordinator.cpp:391`) runs a
+>   whole **invisible** pass across LOD0..requestingLod and only then a **visible** one, so an
+>   invisible LOD2 page is taken while a visible LOD0 page still stands. Visibility is the
+>   outer key there — exactly the inversion the mesh governor already replaced.
+> - **There is no distance term in the density ledger at all.** The secondary key is `c.cursor`
+>   sweeping the ring — FIFO-ish rotation, which is what
+>   `WithNoVisibilitySignalVictimsStillRotate` pins. Adding distance is not free: an entry has
+>   no chunk centre cached, so `PageKey` must be decoded per candidate.
+>
+> **Reconciling the density side is not urgent while `maxLod == 1`** makes the cascade key
+> vacuous — but it must land *with* the coarse-cascade migration rather than after it,
+> because that is the change that makes the ordering load-bearing.
+
+> ⚠️ **DO NOT DELETE THE `residentChildren` SKIP IN `findVictim()` YET.** The order closes
+> the leaf-before-parent hole only for candidates the scan actually *examines*. A child that
+> is **skipped** — immune under a transaction, or visible during a pass that is not taking
+> visible pages — leaves the scan free to walk on and reach its parent. That skip window is
+> precisely what the counter still guards. Deleting it today fails 3 tests (see step 0), and
+> those tests are correct about the code as it stands.
 
 ---
 
@@ -152,15 +265,16 @@ The residency dependency is gone in both directions:
 | Component | Guarantee | State |
 |---|---|---|
 | `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction; `badReleases` must stay zero. | **WIRED** — every cascade's density allocation |
-| `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger. Priority-not-recency eviction, finest-first, strict MIP pyramid via `residentChildren`, transactional ancestor chains. | Built, device-free tested, not yet wired |
+| `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger. Priority-not-recency eviction, finest-cascade-first victim order, transactional ancestor chains; `residentChildren` is the in-flight guard and the `validate()` invariant, **not** an eviction refcount. | **WIRED for LOD0** — owned by `CoordinatorResidency`, installed by `DensityPager`; see 1b |
 | `PingPongMeshCache` | Two linear geometry buffers plus a frame scratch; compaction instead of a free list; handles stable across compaction. O(1) CPU bump reservation, zero CUDA allocations at runtime. | **WIRED** — the engine's ONLY geometry path; `VoxelMeshCache` is deleted |
 | `MeshResolution` | Draw resolution over any store: distance-banded LOD choice, coarsening fallback, parent plugs, cross-fade groups, hole accounting. Device-free; holds handles, not offsets. | **WIRED** — owned by `VoxelRenderManager`, published into by the bake |
 
-> ⚠️ **The other two are still dark.** `CascadeBudgetCoordinator` is instantiated by nothing
-> and `requestPage()` has no caller — the pagers reserve their pages at bring-up and never
-> allocate again, so there is nothing yet for it to intercept (see step 1b).
-> `MeshBlockAllocator` is no longer the geometry path (see 1f) and survives only
-> behind the bake's legacy overload.
+> ⚠️ **What is still dark is the COARSE half, not the coordinator.** `CoordinatorResidency`
+> owns a `CascadeBudgetCoordinator` and `requestPage()` has a real caller
+> (`coordinatorResidency.cpp:87`) — but `maxLod` is **1**, so the ledger holds LOD0 only. The
+> strict pyramid, the LOD-first victim order and the ancestor chain are all inert until
+> `CoarsePager`'s ten arenas migrate. **`MeshBlockAllocator` does NOT die with the geometry
+> path** — `VramPacketManager` reuses it for 64-byte packet granules; see 1f.
 
 **Step 0 is done.** `test_cascade_budget_coordinator.cpp` — 24 device-free tests, ctest entry
 `CascadeBudget` — covers the `PageKey` algebra, the pyramid, transactional rollback, the
@@ -171,9 +285,12 @@ The coordinator changed to earn them, and these are the contracts now pinned:
 - **`PageKey`** replaces `uint32_t unitIdx`: 20 signed bits each of CX/CY/CZ plus a 4-bit
   cascade. `parentKeyOf()` is an **arithmetic** shift, so chunks -1 and -2 are siblings and
   -1 and 0 are not; a divide would round toward zero and fold geometry across the world axis.
-- **`residentChildren`** on every entry. `findVictim()` rejects any entry above zero, which
-  is "evict from the leaves" expressed so the search cannot violate it. `releasePage()`
-  refuses a page that still has children rather than orphaning them.
+- **`residentChildren`** on every entry. `findVictim()` rejects any entry above zero and
+  `releasePage()` refuses a page that still has children rather than orphaning them.
+  **Demoted since:** the LOD-first victim order is what guarantees leaf-before-parent (see
+  "Eviction order"). The skip stays while `maxLod == 1` makes that order vacuous, and to cover
+  the skipped-candidate window; the counter's permanent jobs are the in-flight boundary and
+  `validate()`.
 - **`requestPage()` is transactional.** Ancestors are ensured parent-first; if any level
   cannot be funded, every page the call inserted is released and the request is `Denied`.
   `m_inFlight` is also the **immunity list** — without it a chain evicts the root it just
@@ -261,10 +378,9 @@ instead of a refusal). `toVoxelRenderMode()` maps everything including that `0` 
 `SmoothMesh`; the editor mode combo is gone; the cache bring-up ladder is priced in one
 currency.
 
-Its ~290 lines of now-unreachable shell code are **deliberately still present**: 80 of them
-are inside `VoxelMeshCache` and most of the rest are the shell extraction and dispatch that
-die with it. Deleting them by hand before the storage swap is editing code the swap removes
-anyway.
+Its shell code went with the storage swap, **except in `MeshResolution`**, which still holds
+`shell[]`, `m_shellDrawLists` and `m_drawnInstances` as unreachable members. That residual is
+enumerated under 1f and is the last thing Cubes leaves behind.
 
 ### 1e. The single-tick bake contract — RULED, not yet implemented
 
@@ -334,6 +450,30 @@ and the shell half of the estimate readback).
 > from 2,118 resident chunks to 1,288. That coupling is the ghost-neighbour cascade and is a
 > bug in its own right — coverage must not depend on a residency side effect — but it is
 > load-bearing until the priming path announces those chunks deliberately.
+
+> ⚠️ **THE PURGE STOPPED AT `VoxelBakePipeline` — `MeshResolution` STILL CARRIES THE SHELL.**
+> Step 3 deleted the store and the bake's Cubes stage, but the draw-resolution layer kept its
+> shell half, and it is now unreachable code holding a `SVO_MAX_LODS` array in **every**
+> record. Explicit outstanding scope, enumerated so nothing is left half-deleted:
+>
+> | what | where |
+> |---|---|
+> | **`MeshRun shell[SVO_MAX_LODS]` in BOTH record structs** | `meshResolution.h:71`, `:96` |
+> | the `shell` term in `hasAnyRun()` | `meshResolution.h:85` |
+> | **`m_shellDrawLists[SVO_MAX_LODS]`** + accessor `shellDrawList()` | `meshResolution.h:437`, `:334` |
+> | **`m_drawnInstances[SVO_MAX_LODS]`** + accessor `drawnInstances()` | `meshResolution.h:438`, `:335` |
+> | `struct ShellDrawItem`, and `DrawItem::shell` | `meshResolution.h:149`, `:136` |
+> | every `ShellDrawItem` producer and the shell half of the release contract | `meshResolution.cpp` — `buildDrawLists()`, `evict()`, `enforceBudget()` (32 `shell` mentions) |
+>
+> **Verified self-contained:** no `shellDrawList` / `drawnInstances` / `ShellDrawItem` reader
+> exists outside `meshResolution.*`. The `shell` in `voxelEncoder` is the encoder's
+> solid-touching-air mask and is unrelated — do not let a grep conflate them.
+
+> ⚠️ **THE SHELL PURGE DELETES ONE HALF OF THE RELEASE-ORDER CONTRACT, NOT THE CONTRACT.**
+> "Every mesh run before any shell run" goes vacuous once no shell run exists — but the mesh
+> runs must still be released in their existing relative order, because a segregated free list
+> handed its blocks back in a different order hands different offsets out afterwards.
+> **Delete the shell loop, not the ordering.**
 
 **`smoothPool` is NOT purged.** It spans `engineConfig`'s `smoothPoolMB` and
 `smoothPoolFloorFor()`, `VramBudgetManager`, `extractSmoothMesh()` and the draw pass's
@@ -440,19 +580,37 @@ read-only for Phases 2 and 3 by construction. Cost is one clear plus 32K atomics
 > Worst case is maxLod probes, typical is one — and it needs no fill pass and no Phase 1
 > barrier at all, which is strictly simpler than what it replaces.
 
-### 3. Strict MIP pyramid via `residentChildren`
+### 3. Strict MIP pyramid via LOD-first victim order
 
-> A page may be evicted **only** when `residentChildren == 0`.
+> The finest cascade holding a lawful candidate is exhausted before the next coarser one is
+> examined.
 
-That single rule *is* "evict from the leaves", expressed so the victim search cannot violate
-it. It subsumes the existing directional rule (`victim.lod <= requestingLod`) rather than
-replacing it — keep both, because the directional rule is what prevents the bake-evict loop
-and is cheaper to check.
+**Leaf-before-parent is a property of the victim ORDER, not of a refcount** — see "Eviction
+order" for the resolution, and for what `residentChildren` is demoted to. This step is
+therefore *making that order load-bearing in a live multi-cascade ledger*, not adding a
+mechanism: the cascade-major loop is already in `findVictim()` and is inert while
+`maxLod == 1`. It is the density-side mirror of 1g.
 
-> ⚠️ **The directional rule alone does not enforce the pyramid**, which is why this is
-> needed. `victim.lod <= requestingLod` permits a LOD5 request to evict a LOD5 page; if that
-> page has a resident LOD4 child, the pyramid now has a hole in the middle and the child's
-> ancestor chain is broken.
+Two rules stay alongside it and neither is subsumed:
+
+- **The directional rule** (`victim.lod <= requestingLod`) prevents the bake-evict loop, is
+  cheaper than the scan, and is re-checked after the search as an assertion — `mayEvictFor()`
+  logs and refuses rather than trusting the ordering.
+- **`residentChildren == 0`**, as the in-flight boundary guard.
+
+> ⚠️ **NEITHER THE DIRECTIONAL RULE NOR THE ORDER IS SUFFICIENT ALONE.**
+> `victim.lod <= requestingLod` permits a LOD5 request to evict a LOD5 page whose LOD4 child
+> is resident — a hole in the middle of the pyramid, and a broken ancestor chain for that
+> child. The LOD-first order closes it only because the LOD4 child is examined and taken
+> first; if the child is **skipped** — transaction-immune, or visible in a pass not taking
+> visible pages — the scan walks on and reaches the parent anyway. That is the residual the
+> counter still covers, and it is why the demotion is to "in-flight guard" and not to
+> "delete".
+
+> ⚠️ **AND THE VISIBILITY KEY IS STILL OUTSIDE THE CASCADE KEY HERE.** `evictOne()` sweeps
+> invisible-across-all-cascades before visible-at-any-cascade — the inversion 1g measured and
+> replaced on the geometry side. Reconciling the two rankings under rule 6 lands with this
+> step, not after it.
 
 `requestPage()` becomes a chain operation: a LOD_n request first ensures LOD_n+1..maxLod are
 resident, incrementing `residentChildren` on each ancestor, and either the whole chain
@@ -604,14 +762,48 @@ re-encode, closes it. Blocked on: nothing.
 index that cannot address an infinite world. The feedback pass must send chunk coordinates
 or a hash key instead. Blocked on: the hash table's key format, which it should share.
 
+**Terminology cleanup — "bake" → "voxelize".** Mechanical, no behaviour, **its own commit**.
+Rule 4 says the two words name different jobs; these symbols use the mesh word for the
+density job. Counted across `src/` and `tests/`:
+
+| symbol | occurrences | becomes |
+|---|---|---|
+| `OfflineBakeResult` | 36 | `OfflineVoxelizeResult` |
+| `bakeLayer()` | 17 | `voxelizeLayer()` |
+| `bakedUuid` | 16 | `voxelizedUuid` |
+| `OfflineBakeRequest` | 13 | `OfflineVoxelizeRequest` |
+| `installBake()` | 8 | `installVoxelize()` |
+| `BakedSector` | 8 | `VoxelizedSector` |
+| `BakeControl` | 6 | `VoxelizeControl` |
+| `OfflineBakeStats` | 3 | `OfflineVoxelizeStats` |
+| `voxelBakeService.{h,cpp}` | file pair | `voxelizeService.{h,cpp}` (+ its `ProjectSources.cmake` entry) |
+
+plus `offlineVoxelizer.h`'s header prose, which says "bake" ~30 times for voxelization, and
+`VoxelBakeAutoStart` with the `EditorRunOptions` fields it mirrors — which arm
+`--voxelize-layer`, and so are misnamed at the command line too.
+
+> ⚠️ **`VoxelBakePipeline` AND `m_bakePipeline` (18 occurrences) ARE CORRECT AND MUST NOT BE
+> RENAMED.** They generate Marching Cubes vertices, which is exactly what "bake" means under
+> rule 4. A tree-wide search-and-replace gets this wrong; the rename is per-symbol, from the
+> table above and nothing else.
+
+> ⚠️ **`bakeSpansTicks` DOES NOT EXIST IN THE TREE.** Rule 4 cited it as evidence from the
+> day it was written; the only occurrence anywhere was the citation itself. The nearest real
+> thing is the mesh bake's cross-tick contract — Estimate and Mesh landing ≥1 tick apart —
+> which is correctly named under rule 4 and stays. Nothing to rename: the citation is removed
+> rather than acted on.
+
+Blocked on: nothing. Must NOT ride along with the `MeshResolution` shell purge — a rename
+mixed into a deletion is a diff nobody can review.
+
 ### Legacy test purges
 
-> ⚠️ **Nothing here is purgeable yet.** Every mechanism below is still live shipping code:
-> `workingSetLockTicks` is `2` by default (`densityArena.h:173`, read at `:869`),
-> `lastSeenTick` is still the victim ranking, and `VoxelMeshCache` is still wired into
-> `VoxelBakePipeline`, `SimulationEngine` and `dumpIntermediateBuffers`. Deleting these
-> tests before the wiring lands removes the only coverage of code that still runs. **Each
-> list is executed in the same change that retires the mechanism it covers.**
+> ⚠️ **The `VoxelMeshCache` half is DONE; the density half is not.** `workingSetLockTicks`
+> is still `2` by default (`densityArena.h:173`, read at `:869`) and `lastSeenTick` is still
+> the arena's victim ranking, so every `test_density_arena.cpp` list below still covers code
+> that runs. Deleting those tests before the coarse migration lands removes the only coverage
+> of a live mechanism. **Each list is executed in the same change that retires the mechanism
+> it covers.**
 
 `test_density_arena.cpp` — **delete** (5): `TheColdestChunkIsEvictedFirst` (:823) and
 `ASeenChunkOutlivesEveryChunkAcquiredAfterIt` (:840) rank by `lastSeenTick`;
@@ -630,11 +822,13 @@ visible chunk becomes the last resort, not ineligible — and
 `TheEditPathMayTakeAVisibleChunk` (:998) is THE ONE RULE;
 `TheVictimSearchWalksAFewNodesAndNotTheWholeArena` (:1054) maps to `scanSteps`.
 
-`test_mesh_cache.cpp` — 57 tests. The 11 `MeshBlockAllocator` cases die with the allocator;
-the 3 `CacheRebuild` cases become the ping-pong buffer lifecycle; the 3 `MeshOnlyCache` /
-`CubesOnlyCache` / `StarvedMeshPool` cases need rewriting against linear append. **The ~40
-`VoxelBakePipeline` cases survive untouched** — halo, coalescing and non-blocking are
-orthogonal to how the pool allocates.
+`test_mesh_cache.cpp` — **DONE, and the plan recorded here was wrong twice.** The suite is
+now 48 cases: `VoxelBakePipelineTest` 26, `MeshBlockAllocator` 7, `VoxelBakePagedTest` 6,
+`MeshCacheEmptyMemo` 4, `ChunkBoundaryPaddingTest` 2, `VoxelizedGeometryTest` 2,
+`StarvedMeshPoolTest` 1. `CacheRebuild`, `MeshOnlyCache` and `CubesOnlyCache` are gone with
+their subject. **The `MeshBlockAllocator` cases did NOT die** — `VramPacketManager` reuses the
+allocator, so its suite stays permanently (see 1f). The `VoxelBakePipeline` cases did survive
+as predicted, apart from the three that had to move to `resolveRun()`.
 
 `test_editor_rock_world.cpp`, `test_density_pager.cpp` — both assert `ResidencyMode::Forced`
 semantics and must be rewritten against the injection path, not merely re-filtered.

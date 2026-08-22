@@ -153,12 +153,14 @@ The residency dependency is gone in both directions:
 |---|---|---|
 | `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction; `badReleases` must stay zero. | **WIRED** — every cascade's density allocation |
 | `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger. Priority-not-recency eviction, finest-first, strict MIP pyramid via `residentChildren`, transactional ancestor chains. | Built, device-free tested, not yet wired |
-| `PingPongMeshCache` | Two linear geometry buffers plus a frame scratch; compaction instead of a free list; handles stable across compaction. O(1) CPU bump reservation, zero CUDA allocations at runtime. | Built, device-tested (11 tests), **storage only** — not yet wired; see 1f |
+| `PingPongMeshCache` | Two linear geometry buffers plus a frame scratch; compaction instead of a free list; handles stable across compaction. O(1) CPU bump reservation, zero CUDA allocations at runtime. | **WIRED** — the engine's geometry path, under `MeshResolution`; see 1f |
+| `MeshResolution` | Draw resolution over any store: distance-banded LOD choice, coarsening fallback, parent plugs, cross-fade groups, hole accounting. Device-free; holds handles, not offsets. | **WIRED** — owned by `VoxelRenderManager`, published into by the bake |
 
 > ⚠️ **The other two are still dark.** `CascadeBudgetCoordinator` is instantiated by nothing
 > and `requestPage()` has no caller — the pagers reserve their pages at bring-up and never
 > allocate again, so there is nothing yet for it to intercept (see step 1b).
-> `MeshBlockAllocator` is still the geometry path.
+> `MeshBlockAllocator` is no longer the geometry path (see 1f) and survives only
+> behind the bake's legacy overload.
 
 **Step 0 is done.** `test_cascade_budget_coordinator.cpp` — 24 device-free tests, ctest entry
 `CascadeBudget` — covers the `PageKey` algebra, the pyramid, transactional rollback, the
@@ -292,81 +294,107 @@ than incidental.
 > live set at 60 Hz is 30 GB/s spent moving data that did not change. The lazy form is what
 > is built and device-tested; flag it if the every-frame form was meant literally.
 
-### 1f. The split — STEP 1 DONE, step 2 next
+### 1f. The split — STEPS 1 AND 2 DONE, step 3 next
 
 `PingPongMeshCache` and `VoxelMeshCache` were never peers, which is why the cut-over is a
-SPLIT and not a substitution:
+SPLIT and not a substitution: one is storage, the other was storage PLUS the draw-resolution
+layer. Both halves have now landed.
 
-| | `PingPongMeshCache` | `VoxelMeshCache` (before the split) |
-|---|---|---|
-| storage | ping-pong buffers, scratch, compaction | pool + `MeshBlockAllocator` size classes |
-| `(macroIdx, lod)` to slice | yes | yes |
-| **per-chunk records** (generation, `lodMask`) | **no** | yes |
-| **distance-banded LOD choice** (`buildDrawLists`) | **no** | yes |
-| **coarsening fallback** (draw LOD n+1 when n is missing) | **no** | yes |
-| **parent plugs** (`fallbackMask`) | **no** | yes |
-| **holes** (`noteHole`) | **no** | yes |
-| **LOD cross-fade** (`m_fadeIn` / `m_fadeOut`) | **no** | yes |
+**1. Extract `MeshResolution` — DONE.** Records, `buildDrawLists()` and the coarse descent,
+the `DrawLabel` classification, the `m_fadeIn`/`m_fadeOut` cross-fade groups, plug and hole
+accounting, and the budget governor's decision half, in `meshResolution.h` / `.cpp` —
+device-free, no CUDA and no D3D12.
 
-Everything in the second column below `(macroIdx, lod)` is now `MeshResolution`
-(`meshResolution.h` / `.cpp`, 419 + 539 lines, device-free). `VoxelMeshCache` is storage plus
-a forwarder and fell from 1,532 lines to 504.
-
-**1. Extract `MeshResolution` — DONE.**
-
-The layer is storage-agnostic by construction: it holds `MeshRun`s, not blocks.
+Storage-agnostic by construction: it holds `MeshRun`s, not blocks.
 
 ```
 struct MeshRun { uint32_t firstVertex, vertexCount, capacity, storageTag; };
 ```
 
-`storageTag` is **opaque to the resolution layer** and is what removes the shadow table the
-split would otherwise need — `MeshBlockAllocator` puts its `sizeClass` there,
-`PingPongMeshCache` will put its table handle. The field-for-field map onto
-`MeshBlockAlloc` (`sizeClass` → `storageTag`) is what makes the extraction checkable as a
-rename rather than as a rewrite.
-
-Releasing is **returned, not performed**: `publish()`, `evict()` and `enforceBudget()`
-append to a caller-supplied `std::vector<ReleasedRun>`, and the storage decides what release
-means. `VoxelMeshCache` moves them to its deferred-free queue against the frame fence;
-`PingPongMeshCache` will call `invalidateMesh()`. The resolution layer knows about no fence,
-no stream and no device pointer.
+`storageTag` is **opaque to the resolution layer**, which is what removes the shadow table
+the split would otherwise need in order to free anything. Releasing is **returned, not
+performed** — `publish()`, `evict()` and `enforceBudget()` append to a caller-supplied
+`std::vector<ReleasedRun>` and the storage decides what release means.
 
 > ⚠️ **THE RELEASE ORDER IS PART OF THE CONTRACT.** `evict()` releases every mesh run before
-> any shell run, and not interleaved per cascade, because the order reaches a segregated free
-> list and a list handed its blocks back in a different order hands different offsets out
-> afterwards. Mechanically invisible, and it changes which `firstVertex` a later bake gets.
+> any shell run, never interleaved per cascade: the order reaches a segregated free list, and
+> a list handed its blocks back in a different order hands different offsets out afterwards.
 
-**The shell path came along**, against the earlier note in 1d that it would die with
-`VoxelMeshCache`. Splitting it out by hand first would have been a behaviour change inside a
-behaviour-preserving step, so `MeshResolution` carries the retired Cubes arrays and they die
-at step 3 instead — with `MeshResolution`'s `shell[]`, `m_shellDrawLists` and
-`m_drawnInstances`, not with the storage.
+**2. Re-point it at `PingPongMeshCache` — DONE.** The engine's geometry now lives in the
+ping-pong pair. `VoxelRenderManager` owns a `PingPongMeshCache` and a `MeshResolution` as
+separate members, and the last `VoxelMeshCache` in the shipping path is gone.
 
-Verified: 51/51 ctest, both scene fixtures headless to exit 0 with zero errors, and the draw
-side reproduces its recorded baseline exactly — `Big.scene` converges to
-`draw cmds [L0:539 L1:313 L2:33]` with `880 exact, 5 coarser than asked, 0 plugged from a
-parent`, and `Untitled.scene`'s first cached heartbeat is byte-identical to the pre-split
-run (`760 chunks, L0:266 L1:104`, `368 exact, 2 coarser, 0 plugged, 61 HOLES`). Hole counts
-move by a few between frames; they are a per-frame snapshot, not a converged number.
+> **A RECORD MAY NOT STORE AN OFFSET.** `compactAndSwap()` relocates every live block, so a
+> `firstVertex` captured at publish time is wrong the moment a compaction runs. The record
+> stores the HANDLE and nothing else that moves; `MeshResolution::IMeshRunSource` resolves it
+> to the current `MeshSlice` at list-build time, which runs after that frame's compaction.
+> This is the single reason `storageTag` exists, and it is what "a handle is stable across
+> compaction" buys.
 
-Two edits fell outside the two files: the treemap's `emit` lambda in
-`voxelRenderManager.cpp` and `readCachedShell()` in `test_mesh_cache.cpp` both took a
-`MeshBlockAlloc` read out of a record, and now take a `MeshRun`. `blockAddress()` and
-`shellBlockAddress()` gained `MeshRun` overloads so no other call site moved.
+**The single-tick bake contract, as implemented:**
 
-**2. Re-point it at `PingPongMeshCache` — NEXT.** The 16 bake call sites and the CPU command
-loop move here; the command itself is `DrawIndirectArgs{vertexCount, 1, firstVertex, 0}`
-built from what is already a `MeshSlice`, so that half is a substitution. `VoxelBakePipeline`
-writes into `PendingMesh::writeAddress` within one tick and Phase 3 promotes.
+| phase | where | what |
+|---|---|---|
+| **1** | top of `tick()` | `beginFrame()` rewinds the scratch bump pointer |
+| **2** | `dispatchMeshing()` | `appendMesh()` — `m_scratchHead += vertexCount`, no driver call — then MC writes straight to `PendingMesh::writeAddress` |
+| **3** | bottom of `tick()` | `promoteThisTick()`: one `promoteScratch()` for the whole tick, then `compactAndSwap()` only if `shouldCompact()` |
 
-**3. Then** `VoxelMeshCache` and `MeshBlockAllocator` delete cleanly, taking ~200 lines of
-shell code with them. **4. Then** `smoothPool` (~215 lines).
+**Estimate allocates nothing and Mesh reserves and writes in the same tick**, because the
+scratch is rewound by `beginFrame()` — geometry not promoted in the tick that wrote it is
+overwritten by the next tick's bakes. Verified by inspection: `cuMemAlloc`/`cuMemFree` appear
+in `initialize()` and `destroy()` only, and in none of `beginFrame` / `appendMesh` /
+`promoteScratch` / `compactAndSwap`.
 
-**Test cost, counted:** 35 `VoxelMeshCache` references across 5 test files. The
-`MeshBlockAllocator` suite (11 cases) and `CubesOnlyCache` (2) die with their subjects; ~5
-fixtures need re-pointing; the ~29 `VoxelBakePipeline` cases are mostly cache-agnostic
-(halo, coalescing, non-blocking) and should survive a fixture change. Three ctest entries go.
+> ⚠️ **THE COMPLETION EVENT MOVED, AND THE BAKE IS WRONG WITHOUT IT.** `dispatchMeshing()`
+> records the job's event right after the Marching Cubes launches, which under the legacy
+> store was the last thing the job put on the stream. It no longer is: the promotion copy is
+> queued behind it. `promoteThisTick()` therefore **re-records the same event after the
+> promotion**, so `finish()` cannot publish a record while the copy carrying its vertices is
+> still in flight. Same-stream ordering is the whole guarantee between the MC kernel and the
+> copy — no event and no sync sits between those two.
+
+**Measured, `Big.scene`, 900 frames headless:** 350 promotions against **5 compactions** —
+the lazy form working, at a 70:1 ratio — with the dead fraction held under 5% and the scratch
+peaking at 185,544 vertices (10.6 MiB) of the 128 MiB reserved. The 128 MiB is sized for the
+worst case rather than the steady state: `maxMeshingDispatchesPerTick` (4) jobs of
+`maxChunksPerJob` (32) chunks at the measured 19k-vertex ceiling is ~139 MiB.
+
+The drawn picture is **unchanged**: `Big.scene` converges to `draw cmds [L0:539 L1:313
+L2:33]` with `880 exact, 5 coarser than asked, 0 plugged from a parent` — the recorded
+baseline exactly, on both the legacy and the new store.
+
+> ⚠️ **AND THE STORE FILLS TO CAPACITY, WHICH IS NOW VISIBLE AND WAS NOT BEFORE.**
+> `Big.scene` ends at **17,895,684 of 17,895,697 vertices live** — a full 1024 MiB buffer —
+> and **421 promotions refused**. Nothing evicts: `MeshResolution::enforceBudget()` still has
+> no caller, exactly as it had none under `VoxelMeshCache`. The refusals land on far-field
+> cascades and the drawn picture is identical, so this is a residency ceiling rather than a
+> regression — but `promoteRefusals` is the store's ONLY lossy outcome and it reported
+> nothing until the heartbeat line was added. **Wiring the governor is its own step and is
+> not started.**
+
+`meshPoolMB` (1024) now sizes **ONE** of the pair, so the live set the cache can hold is
+unchanged and the hole and `allocFail` figures stay comparable to what `engineConfig.h`
+records. The second buffer is the compaction destination and is the price of moving
+compaction off the critical path; the existing fallback ladder answers a card that refuses
+the pair.
+
+**The shell path is off under the new store.** The ping-pong buffers are 60-byte vertices
+only and Cubes is retired, so `cubesEnabled()` is false whenever the pipeline is on
+`PingPongMeshCache`, no shell run is ever published, and the shell-pool SRV is not allocated.
+
+**3. NEXT — delete `VoxelMeshCache` and `MeshBlockAllocator`.** They survive only because the
+bake still carries both stores: `initialize()` has two overloads and ~6 branch points pick
+between them, which is what let step 2 be verified against a green suite rather than against
+a rewritten one. Deleting the legacy half removes those branches, the deferred-free queue,
+the two `MeshBlockAllocator`s, `PendingChunkMesh`, `MeshResolution`'s `shell[]` /
+`m_shellDrawLists` / `m_drawnInstances`, and ~200 lines of shell code. **4. Then**
+`smoothPool` (~215 lines).
+
+**Test cost, counted:** the `MeshBlockAllocator` suite (11 cases) and `CubesOnlyCache` (2)
+die with their subjects; the `VoxelBakePipelineTest` fixture re-points from `VoxelMeshCache`
+to `PingPongMeshCache` + `MeshResolution`, which is a one-line change to its `initialize()`
+call plus the handful of cases that read `record->lod[l].firstVertex` directly — those must
+go through `resolveRun()` once storage relocates. Three ctest entries go.
 
 ### 2. Spatial hash page table
 

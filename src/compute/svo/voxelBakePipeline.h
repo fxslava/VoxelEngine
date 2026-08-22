@@ -63,6 +63,7 @@
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/meshBuilder.h"
+#include "compute/svo/pingPongMeshCache.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelMeshCache.h"
@@ -270,11 +271,40 @@ namespace compute::svo {
 
     class VoxelBakePipeline {
     public:
+        /// The legacy store: MeshBlockAllocator size classes behind a fence. The
+        /// resolution layer is the cache's own.
         bool initialize(CudaManager* cuda, SvoManager* svo, render::VoxelMeshCache* cache,
                         const VoxelBakeConfig& config = {});
+
+        /**
+         * @brief The single-tick store: reserve scratch, mesh into it, promote.
+         *
+         * ESTIMATE ALLOCATES NOTHING and MESH RESERVES AND WRITES IN THE SAME
+         * TICK, because the scratch is rewound by beginFrame() -- geometry that
+         * is not promoted in the tick that wrote it is overwritten by the next
+         * tick's bakes. tick() is what enforces that: beginFrame() before the
+         * dispatch pass, promoteScratch() after it, on the same stream, so the
+         * copy is ordered behind every Marching Cubes launch it moves.
+         *
+         * @param resolution the record table. NOT owned, and separate from the
+         *        store on purpose: it outlives a compaction and a buffer swap.
+         */
+        bool initialize(CudaManager* cuda, SvoManager* svo, render::PingPongMeshCache* cache,
+                        render::MeshResolution* resolution, const VoxelBakeConfig& config = {});
         void destroy();
 
-        bool isReady() const { return m_cuda != nullptr && m_cache != nullptr; }
+        bool isReady() const { return m_cuda != nullptr && m_resolution != nullptr; }
+
+    private:
+        /// Everything the two initialize() overloads share, after each has said
+        /// which store it is on.
+        bool bringUp(CudaManager* cuda, SvoManager* svo, const VoxelBakeConfig& config);
+
+        /// PHASE 3. Promotes the tick's scratch and moves the completion events
+        /// behind the copy. A no-op on the legacy store.
+        void promoteThisTick();
+
+    public:
 
         /// ⚠️ NOT A WAY TO CHANGE maxJobsInFlight OR maxChunksPerJob once
         /// initialize() has run: both size per-slot device scratch that is
@@ -593,6 +623,11 @@ namespace compute::svo {
             uint32_t vertices[SVO_MAX_LODS] = {0};
             memory::MeshBlockAlloc block[SVO_MAX_LODS];
 
+            /// The single-tick store's reservation: a handle plus the scratch
+            /// address the mesher writes to. Populated instead of `block` when
+            /// the pipeline was brought up on a PingPongMeshCache.
+            render::PendingMesh pending[SVO_MAX_LODS];
+
             /// The Cubes representation, measured and allocated alongside the
             /// mesh. Zero everywhere when the cache has no shell pool.
             uint32_t shellInstances[SVO_MAX_LODS] = {0};
@@ -833,7 +868,21 @@ namespace compute::svo {
 
         CudaManager*            m_cuda  = nullptr;
         SvoManager*             m_svo   = nullptr;
-        render::VoxelMeshCache* m_cache = nullptr;
+
+        /// Exactly one of these two is set. m_cache is the legacy fenced pool;
+        /// m_ping is the single-tick scratch-and-promote store. m_resolution is
+        /// the record table either way -- the cache's own, or the caller's.
+        render::VoxelMeshCache*    m_cache      = nullptr;
+        render::PingPongMeshCache* m_ping       = nullptr;
+        render::MeshResolution*    m_resolution = nullptr;
+
+        /// Slots that entered Meshing THIS tick. Their completion events are
+        /// re-recorded after promoteScratch(), so a record cannot be published
+        /// while the copy that moved its vertices is still in flight.
+        std::vector<uint32_t> m_dispatchedSlots;
+
+        /// Reused by every publication so finish() allocates nothing.
+        std::vector<render::ReleasedRun> m_released;
 
         /// Optional. Null means "the world is resident", which is how this class
         /// has always behaved. See setDensityPager().

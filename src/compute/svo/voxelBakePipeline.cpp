@@ -47,11 +47,14 @@ namespace compute::svo {
         constexpr uint32_t shellMaxColumns() { return kShellColumnsPerLod; }
     }
 
+    // The Cubes representation has no equivalent in the single-tick store: that
+    // buffer pair is 60-byte vertices only, and Cubes is retired.
     bool VoxelBakePipeline::cubesEnabled() const {
-        return m_cache != nullptr && m_cache->shellPoolInstances() > 0;
+        return m_ping == nullptr && m_cache != nullptr && m_cache->shellPoolInstances() > 0;
     }
 
     bool VoxelBakePipeline::meshEnabled() const {
+        if (m_ping) return m_ping->isReady();
         return m_cache != nullptr && m_cache->poolVertices() > 0;
     }
 
@@ -197,9 +200,26 @@ namespace compute::svo {
                                        const VoxelBakeConfig& config) {
         if (!cuda || !svo || !cache) return false;
 
+        m_cache      = cache;
+        m_ping       = nullptr;
+        m_resolution = &cache->resolution();
+        return bringUp(cuda, svo, config);
+    }
+
+    bool VoxelBakePipeline::initialize(CudaManager* cuda, SvoManager* svo, render::PingPongMeshCache* cache,
+                                       render::MeshResolution* resolution, const VoxelBakeConfig& config) {
+        if (!cuda || !svo || !cache || !resolution) return false;
+
+        m_cache      = nullptr;
+        m_ping       = cache;
+        m_resolution = resolution;
+        return bringUp(cuda, svo, config);
+    }
+
+    bool VoxelBakePipeline::bringUp(CudaManager* cuda, SvoManager* svo,
+                                    const VoxelBakeConfig& config) {
         m_cuda   = cuda;
         m_svo    = svo;
-        m_cache  = cache;
         m_config = config;
 
         m_gridX = svo->getGridX();
@@ -256,7 +276,8 @@ namespace compute::svo {
                 "shaders/mc.ptx|mc_shell_count_kernel",
                 "shaders/mc.ptx|mc_shell_generate_kernel"
             });
-            LOG_INFO("[VoxelBake] Meshes are cached: {} vertices of pool", m_cache->poolVertices());
+            LOG_INFO("[VoxelBake] Meshes are cached: {} vertices of pool",
+                     m_ping ? m_ping->capacityVertices() : m_cache->poolVertices());
         }
 
         if (cubesEnabled()) {
@@ -363,7 +384,7 @@ namespace compute::svo {
                     }
 
                     // Rule 3: it goes on drawing what it has until the bake lands.
-                    m_cache->markStale(macroIdx);
+                    m_resolution->markStale(macroIdx);
                 }
             }
         }
@@ -423,7 +444,7 @@ namespace compute::svo {
                         owed |= static_cast<uint16_t>(1u << lod);
                         if (wasNew) ++m_stats.haloChunks;
 
-                        m_cache->markStale(anchorIdx);
+                        m_resolution->markStale(anchorIdx);
                     }
                 }
             }
@@ -975,16 +996,26 @@ namespace compute::svo {
             }
         }
 
-        // --- Allocate every block first --------------------------------------
+        // --- Claim space for every mesh first ---------------------------------
         // Before any launch, so a job that cannot fit fails cleanly rather than
-        // half-writing the pool. A chunk that gets some LODs and not others is
-        // fine and is handled by the cache's coarsening fallback.
+        // half-writing the store. A chunk that gets some LODs and not others is
+        // fine and is handled by the coarsening fallback.
+        //
+        // Under the single-tick store this is a CPU bump pointer and nothing
+        // else: appendMesh() is m_scratchHead += vertexCount, with no CUDA
+        // allocation anywhere in the frame. The estimate stage above computed
+        // counts and allocated nothing, which is what makes that possible.
         for (JobChunk& chunk : job.chunks) {
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 if (chunk.vertices[lod] == 0) continue;
 
-                chunk.block[lod] = m_cache->acquire(chunk.vertices[lod]);
-                if (!chunk.block[lod].valid()) ++m_stats.allocFailures;
+                if (m_ping) {
+                    chunk.pending[lod] = m_ping->appendMesh(chunk.macroIdx, lod, chunk.vertices[lod]);
+                    if (!chunk.pending[lod].valid()) ++m_stats.allocFailures;
+                } else {
+                    chunk.block[lod] = m_cache->acquire(chunk.vertices[lod]);
+                    if (!chunk.block[lod].valid()) ++m_stats.allocFailures;
+                }
             }
         }
 
@@ -1008,7 +1039,16 @@ namespace compute::svo {
             JobChunk& chunk = job.chunks[i];
 
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                if (chunk.cells[lod] == 0 || !chunk.block[lod].valid()) continue;
+                if (chunk.cells[lod] == 0) continue;
+
+                // Where the Marching Cubes writes, and how much room it has.
+                // Under the single-tick store that is scratch, not the drawn
+                // buffer -- the promotion at the end of the tick moves it.
+                const CUdeviceptr writeAddress = m_ping ? chunk.pending[lod].writeAddress
+                                                        : m_cache->blockAddress(chunk.block[lod]);
+                const uint32_t    writeCapacity = m_ping ? chunk.pending[lod].vertexCount
+                                                         : chunk.block[lod].capacity;
+                if (writeAddress == 0 || writeCapacity == 0) continue;
 
                 const SvoManager::LodSampling& s = m_sampling[lod];
                 const uint32_t block = (s.dim < 16) ? s.dim : 16;
@@ -1037,7 +1077,7 @@ namespace compute::svo {
 
                 m_mesher.generateMeshAsync(
                     slot.dCellList, chunk.cells[lod],
-                    m_cache->blockAddress(chunk.block[lod]), chunk.block[lod].capacity,
+                    writeAddress, writeCapacity,
                     s, m_stream);
             }
         }
@@ -1056,9 +1096,15 @@ namespace compute::svo {
             }
         }
 
+        // Recorded here for the legacy store, where the meshing IS the last
+        // thing this job puts on the stream. Under the single-tick store the
+        // promotion still has to run, so tick() re-records this same event after
+        // promoteScratch() -- publishing on the event as recorded here would let
+        // a record become drawable while the copy is still in flight.
         CUDA_CHECK(cuEventRecord(slot.event, m_stream));
         job.evtStage = slot.event;
         job.stage    = Stage::Meshing;
+        if (m_ping) m_dispatchedSlots.push_back(job.slot);
         ++m_stats.meshingDispatches;
     }
 
@@ -1102,6 +1148,33 @@ namespace compute::svo {
     }
 
     // =======================================================================
+    // PHASE 3: PROMOTE
+    //
+    // One copy for the whole tick's scratch, appended to the ACTIVE buffer.
+    // Compaction is LAZY and is not part of a promotion: promoteScratch() only
+    // compacts when the scratch does not otherwise fit, and the dead-weight
+    // threshold below is checked once afterwards. A full A-to-B copy every frame
+    // would move a 500 MiB live set at 60 Hz to no purpose.
+    // =======================================================================
+    void VoxelBakePipeline::promoteThisTick() {
+        if (!m_ping || m_dispatchedSlots.empty()) return;
+
+        const render::PromoteResult promoted = m_ping->promoteScratch(m_stream);
+        (void)promoted;
+
+        if (m_ping->shouldCompact()) m_ping->compactAndSwap(m_stream);
+
+        // The completion event moves to HERE, behind the promotion. finish()
+        // publishes on it, and a record published while the copy that carries
+        // its vertices is still in flight names memory the draw would read
+        // mid-write.
+        for (uint32_t slot : m_dispatchedSlots) {
+            if (slot < m_slots.size()) CUDA_CHECK(cuEventRecord(m_slots[slot].event, m_stream));
+        }
+        m_dispatchedSlots.clear();
+    }
+
+    // =======================================================================
     // STAGE 3: PUBLISH -- OR THROW AWAY
     //
     // Rule 2's payoff. A chunk whose generation moved while the job was in flight
@@ -1116,8 +1189,16 @@ namespace compute::svo {
             const uint64_t current = (it == m_generation.end()) ? 0 : it->second;
 
             if (current != chunk.generation) {
-                for (auto& block : chunk.block)      m_cache->discard(block);
-                for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
+                // Nothing to hand back under the single-tick store: the scratch
+                // was rewound at the top of the tick that wrote it, and the
+                // promotion reused the key's own handle, so the geometry sitting
+                // in it is this chunk's -- merely one edit out of date. Left
+                // drawable rather than invalidated, because the record already
+                // names that handle and a hole is worse than a stale surface.
+                if (!m_ping) {
+                    for (auto& block : chunk.block)      m_cache->discard(block);
+                    for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
+                }
                 ++m_stats.chunksSuperseded;
 
                 // EVERY LOD, not just this job's. The generation moved because
@@ -1130,20 +1211,48 @@ namespace compute::svo {
                 continue;
             }
 
-            render::PendingChunkMesh pending;
-            pending.macroIdx   = chunk.macroIdx;
-            pending.cx         = chunk.cx;
-            pending.cy         = chunk.cy;
-            pending.cz         = chunk.cz;
-            pending.generation = chunk.generation;
-            pending.lodMask    = job.lodMask;   // ...and ONLY these LODs are replaced
-            pending.fallbackMask = chunk.pluggedMask;
-            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                pending.lod[lod]   = chunk.block[lod];
-                pending.shell[lod] = chunk.shellBlock[lod];
-            }
+            if (m_ping) {
+                render::PendingResolution resolved;
+                resolved.macroIdx     = chunk.macroIdx;
+                resolved.cx           = chunk.cx;
+                resolved.cy           = chunk.cy;
+                resolved.cz           = chunk.cz;
+                resolved.generation   = chunk.generation;
+                resolved.lodMask      = job.lodMask;
+                resolved.fallbackMask = chunk.pluggedMask;
+                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                    resolved.lod[lod] = m_ping->publishedRun(chunk.pending[lod], chunk.macroIdx, lod);
+                }
 
-            m_cache->publish(pending, frameFenceValue);
+                m_released.clear();
+                m_resolution->publish(resolved, m_released);
+
+                // A re-bake keeps its key's handle, so the run a publication
+                // displaces is usually the SAME handle it just published --
+                // retiring that would kill the geometry this call exists to
+                // announce. Only a handle the store no longer maps to this key
+                // is genuinely orphaned.
+                for (const render::ReleasedRun& stale : m_released) {
+                    if (stale.shell) continue;
+                    if (m_ping->handleOf(stale.macroIdx, stale.lod) == stale.run.storageTag) continue;
+                    m_ping->invalidateMesh(stale.macroIdx, stale.lod);
+                }
+            } else {
+                render::PendingChunkMesh pending;
+                pending.macroIdx   = chunk.macroIdx;
+                pending.cx         = chunk.cx;
+                pending.cy         = chunk.cy;
+                pending.cz         = chunk.cz;
+                pending.generation = chunk.generation;
+                pending.lodMask    = job.lodMask;   // ...and ONLY these LODs are replaced
+                pending.fallbackMask = chunk.pluggedMask;
+                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                    pending.lod[lod]   = chunk.block[lod];
+                    pending.shell[lod] = chunk.shellBlock[lod];
+                }
+
+                m_cache->publish(pending, frameFenceValue);
+            }
             ++m_stats.chunksBaked;
 
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
@@ -1218,10 +1327,22 @@ namespace compute::svo {
             return static_cast<uint64_t>(spent) >= m_config.updateCpuBudgetMicros;
         };
 
-        // Blocks whose last possible reader has retired go back to the allocator
-        // before anything asks for new ones -- an edit-heavy frame can otherwise
-        // fail an allocation while the memory it needs is sitting in the queue.
-        m_cache->retire(completedFenceValue);
+        // PHASE 1 of the single-tick contract: rewind the frame scratch and age
+        // the swap window. Everything this tick reserves is measured from zero,
+        // and anything an earlier tick left unpromoted is gone -- which is what
+        // makes the promotion at the bottom of this function mandatory rather
+        // than an optimisation.
+        //
+        // The legacy store has no scratch and a fenced free list instead: blocks
+        // whose last possible reader has retired go back to the allocator before
+        // anything asks for new ones, or an edit-heavy frame fails an allocation
+        // while the memory it needs is sitting in the queue.
+        if (m_ping) {
+            m_ping->beginFrame();
+            m_dispatchedSlots.clear();
+        } else {
+            m_cache->retire(completedFenceValue);
+        }
 
         // ══ TWO PASSES, AND SPLITTING THEM IS WHAT UNCAPPED THE THROUGHPUT ═══
         //
@@ -1257,14 +1378,13 @@ namespace compute::svo {
                 LOG_ERROR("[VoxelBake] Job {} event query failed ({} = {}); stage {}, slot {}, event {} (slot event {}); dropping the job",
                           job.id, (int)ready, name ? name : "?", (int)job.stage, job.slot,
                           (void*)job.evtStage, (void*)m_slots[job.slot].event);
-                for (JobChunk& chunk : job.chunks) {
-                    for (auto& block : chunk.block)      m_cache->discard(block);
-                    // The shell blocks too. They were missing here, which meant
-                    // a dropped job leaked its Cubes allocations for the life of
-                    // the session -- invisible while the shell pool was 32 MiB
-                    // of slack, and not invisible now that it can be the only
-                    // pool there is.
-                    for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
+                if (!m_ping) {
+                    for (JobChunk& chunk : job.chunks) {
+                        for (auto& block : chunk.block)      m_cache->discard(block);
+                        // The shell blocks too. Without this a dropped job leaked
+                        // its Cubes allocations for the life of the session.
+                        for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
+                    }
                 }
                 releaseResidency(job);   // a dropped job must not strand slots
                 releaseSlot(job.slot);
@@ -1312,6 +1432,13 @@ namespace compute::svo {
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - dispatchStart).count());
         }
+
+        // PHASE 3: promote everything this tick meshed, in the tick that meshed
+        // it, on the stream that meshed it. Same stream is the whole ordering
+        // guarantee -- the device-to-device copy cannot start before the
+        // Marching Cubes launches ahead of it have retired, so no event and no
+        // synchronisation is needed between them.
+        promoteThisTick();
 
         // --- Schedule ---------------------------------------------------------
         //

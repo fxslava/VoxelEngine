@@ -120,6 +120,18 @@ namespace core {
         uint32_t cachedChunks   = 0;
         uint64_t deferredBlocks = 0;  ///< Awaiting their fence before reuse.
 
+        // --- The linear store's own behaviour ---------------------------
+        //
+        // The only numbers that say whether LAZY COMPACTION is working. A
+        // compaction count far below the promotion count is the design running
+        // as intended; the two converging means the store is compacting nearly
+        // every frame, which is a sizing problem and not a policy one.
+        uint64_t promotions       = 0;  ///< Scratch-to-active copies, one per tick that baked.
+        uint64_t compactions      = 0;  ///< Full active-to-passive copies. Expected to stay LOW.
+        uint64_t swapsDeferred    = 0;  ///< Compactions refused because the passive buffer is still on screen.
+        uint32_t scratchHighWater = 0;  ///< Peak scratch vertices in any one tick; sizes scratchMB.
+        double   deadFraction     = 0.0;///< Dead weight in the active buffer, 0..1.
+
         // The bake.
         uint32_t dirtyChunks      = 0;
         uint32_t jobsInFlight     = 0;

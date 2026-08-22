@@ -278,6 +278,30 @@ uint32_t PingPongMeshCache::invalidateChunk(uint32_t macroIdx) {
     return killed;
 }
 
+void PingPongMeshCache::clear(CUstream stream) {
+    if (!isReady()) return;
+
+    m_blocks.clear();
+    m_freeHandles.clear();
+    m_byKey.clear();
+    m_pending.clear();
+
+    // The whole table, not the dirty span: every slot that ever held a mesh has
+    // to read as "draw nothing" now, and the span only covers what changed since
+    // the last publish.
+    std::fill(m_table.begin(), m_table.end(), MeshSlice{});
+    m_dirtyLo = 0;
+    m_dirtyHi = static_cast<uint32_t>(m_table.size()) - 1u;
+
+    m_head         = 0;
+    m_liveVertices = 0;
+    m_deadVertices = 0;
+    m_scratchHead  = 0;
+
+    refreshStats();
+    publishTable(stream);
+}
+
 bool PingPongMeshCache::shouldCompact() const {
     if (!isReady() || m_deadVertices == 0) return false;
     if (m_head + m_scratchHead > m_capacityVertices) return true;
@@ -464,6 +488,33 @@ uint32_t PingPongMeshCache::handleOf(uint32_t macroIdx, uint32_t lod) const {
 
 MeshSlice PingPongMeshCache::sliceOf(uint32_t handle) const {
     return handle < m_table.size() ? m_table[handle] : MeshSlice{};
+}
+
+MeshRun PingPongMeshCache::resolveRun(const MeshRun& stored) const {
+    const MeshSlice slice = sliceOf(stored.storageTag);
+    if (slice.vertexCount == 0) return MeshRun{};
+
+    // capacity == vertexCount: a linear append reserves exactly what it writes,
+    // so there is no size-class slack here to report.
+    return MeshRun{ slice.firstVertex, slice.vertexCount, slice.vertexCount, stored.storageTag };
+}
+
+MeshRun PingPongMeshCache::publishedRun(const PendingMesh& reserved,
+                                        uint32_t macroIdx, uint32_t lod) const {
+    if (reserved.handle == kInvalidMeshHandle) return MeshRun{};
+
+    // The handle must still BE this key's mesh. A promotion that refused the
+    // reservation frees a freshly-minted handle, and the next allocateHandle()
+    // hands it to a different chunk -- publishing it then would point one chunk's
+    // record at another chunk's geometry.
+    if (handleOf(macroIdx, lod) != reserved.handle) return MeshRun{};
+
+    const MeshSlice slice = sliceOf(reserved.handle);
+    if (slice.vertexCount == 0) return MeshRun{};
+
+    // firstVertex is deliberately NOT stored: it is stale the moment a compaction
+    // runs. resolveRun() reads it from the table at list-build time instead.
+    return MeshRun{ 0u, slice.vertexCount, slice.vertexCount, reserved.handle };
 }
 
 bool PingPongMeshCache::validate() const {

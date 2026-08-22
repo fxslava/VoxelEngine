@@ -453,8 +453,26 @@ namespace compute::render {
         constexpr uint64_t kMiB = 1024ull * 1024ull;
         const uint64_t bytes = (uint64_t)megabytes * kMiB;
 
-        vertices = static_cast<uint32_t>(std::min<uint64_t>(bytes / VoxelMeshCache::kVertexStride,
+        vertices = static_cast<uint32_t>(std::min<uint64_t>(bytes / PingPongMeshCache::kVertexStride,
                                                             UINT32_MAX));
+    }
+
+    // meshPoolMB sizes ONE of the ping-pong pair, so the resident set the cache
+    // can hold is unchanged from the single-pool store it replaces and the hole
+    // and allocFail figures stay comparable to what is recorded in engineConfig.h.
+    // The second buffer is the compaction destination and is the price of moving
+    // compaction off the critical path; the fallback ladder is what answers a
+    // card that refuses the pair.
+    PingPongMeshCacheConfig VoxelRenderManager::meshCacheConfigFor(uint32_t megabytes) const {
+        PingPongMeshCacheConfig config;
+        config.bufferMB = megabytes;
+
+        // One tick's bake budget, not the world: maxMeshingDispatchesPerTick (4)
+        // jobs of maxChunksPerJob (32) chunks at the measured 19k-vertex worst
+        // case is ~139 MiB, and a frame that overruns coarsens rather than fails
+        // -- PingPongMeshCacheStats::scratchRefusals counts it.
+        config.scratchMB = 128;
+        return config;
     }
 
     void VoxelRenderManager::cachePoolSizes(uint32_t& vertices) const {
@@ -495,9 +513,9 @@ namespace compute::render {
                          ladder[r - 1], ladder[r]);
             }
 
-            cacheUp = m_meshCache.initialize(m_cuda, m_rtManager, poolVertices);
+            cacheUp = m_pingPong.initialize(m_cuda, m_rtManager, meshCacheConfigFor(ladder[r]));
             if (cacheUp) grantedMB = ladder[r];
-            else         m_meshCache.destroy();
+            else         m_pingPong.destroy();
         }
 
         if (!cacheUp) {
@@ -512,9 +530,12 @@ namespace compute::render {
         // engine config beside the pool sizes. It sizes per-slot device scratch,
         // so it has to be in hand HERE rather than pushed in afterwards.
         bakeConfig.maxJobsInFlight = m_cacheBudget.maxInFlightBakes;
-        if (!m_bakePipeline.initialize(m_cuda, m_svo, &m_meshCache, bakeConfig)) {
+        // STORAGE and RESOLUTION handed over separately -- the bake reserves in
+        // one and publishes into the other.
+        m_resolution.setRunSource(&m_pingPong);
+        if (!m_bakePipeline.initialize(m_cuda, m_svo, &m_pingPong, &m_resolution, bakeConfig)) {
             LOG_WARN("[VoxelRenderManager] the bake pipeline refused to start; cache disabled.");
-            m_meshCache.destroy();
+            m_pingPong.destroy();
             return false;
         }
 
@@ -580,15 +601,9 @@ namespace compute::render {
             }
         }
 
-        // Only when there IS a shell pool. Reading dxShellPool() unconditionally
-        // was safe only while the pool was always allocated; in mesh mode it is
-        // null and this is a dereference of it.
-        if (m_meshCache.dxShellPool()) {
-            m_shellPoolSrvIdx = m_device->getRegistry()->allocate();
-            m_device->getRegistry()->createSrvBuffer(m_device->getNativeDevice(),
-                m_meshCache.dxShellPool()->getNative(),
-                m_meshCache.shellPoolInstances(), sizeof(renderer::ShellInstance), m_shellPoolSrvIdx);
-        }
+        // NO SHELL POOL. The ping-pong store holds 60-byte vertices only and
+        // Cubes is retired, so nothing ever publishes a shell run and the SRV
+        // that bound one is not allocated.
 
         if (!ok) {
             LOG_WARN("[VoxelRenderManager] the indirect command buffers could not be shared; cache disabled.");
@@ -608,8 +623,8 @@ namespace compute::render {
         // grantedMB, NOT the budget field: after a fallback rung the two differ,
         // and a bring-up line reporting the figure that was REFUSED is what made
         // an out-of-memory pool look like a working one.
-        LOG_INFO("[VoxelRenderManager] Geometry cache ON: {} vertices at {} MiB{}.",
-                 poolVertices, grantedMB,
+        LOG_INFO("[VoxelRenderManager] Geometry cache ON: {} vertices per buffer at {} MiB{}.",
+                 m_pingPong.capacityVertices(), grantedMB,
                  (grantedMB == wantedMB) ? "" : " (the requested budget was refused)");
         return true;
     }
@@ -619,7 +634,8 @@ namespace compute::render {
         // destroy() drains its stream. Freeing the pool underneath a job in
         // flight is the one ordering here that cannot be got wrong twice.
         m_bakePipeline.destroy();
-        m_meshCache.destroy();
+        m_pingPong.destroy();
+        m_resolution.clear();
 
         if (m_shellPoolSrvIdx.isValid() && m_device && m_device->getRegistry()) {
             m_device->getRegistry()->free(m_shellPoolSrvIdx);
@@ -816,8 +832,8 @@ namespace compute::render {
             //
             //    Stale is NOT skipped: a stale record is one an edit really did
             //    invalidate, and it is owed a re-bake.
-            const auto existing = m_meshCache.records().find(macroIdx);
-            if (existing != m_meshCache.records().end() &&
+            const auto existing = m_resolution.records().find(macroIdx);
+            if (existing != m_resolution.records().end() &&
                 (existing->second.state == ChunkMeshState::Resident ||
                  existing->second.state == ChunkMeshState::Baking)) {
                 continue;
@@ -835,7 +851,7 @@ namespace compute::render {
             //    and the dirty set sat at ~25,000 indefinitely. The generation
             //    keeps it honest -- an edit bumps it and the entry stops
             //    matching, so a chunk that has become solid rock is re-baked.
-            if (m_meshCache.isKnownEmptyAt(macroIdx, m_bakePipeline.generationOf(macroIdx))) continue;
+            if (m_resolution.isKnownEmptyAt(macroIdx, m_bakePipeline.generationOf(macroIdx))) continue;
 
             const int32_t cy = (int32_t)(macroIdx / (gridX * gridZ));
             const uint32_t rem = macroIdx % (gridX * gridZ);
@@ -885,15 +901,18 @@ namespace compute::render {
     // cache allocates no vertex pool at all, and its address would be 0.
     bool VoxelRenderManager::hasCachedMesh() const {
         if (!isCachedGeometryPreferred()) return false;
-        if (!m_meshCache.dxPool()) return false;
+        if (!m_pingPong.activeBuffer()) return false;
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             if (m_meshCmdCount[m_frameSlot][lod] > 0) return true;
         }
         return false;
     }
 
+    // READ PER FRAME, NEVER CACHED AT BRING-UP: compactAndSwap() changes which
+    // of the two buffers is active, and a binding held across a swap draws the
+    // buffer that is being written.
     D3D12_GPU_VIRTUAL_ADDRESS VoxelRenderManager::getCachedMeshVB() const {
-        rhi::gpuBuffer* pool = m_meshCache.dxPool();
+        rhi::gpuBuffer* pool = m_pingPong.activeBuffer();
         return pool ? pool->getGpuAddress() : 0;
     }
 
@@ -904,23 +923,36 @@ namespace compute::render {
 
         m.drawingFromCache = isCachedGeometryPreferred();
 
-        const auto& vtx = m_meshCache.allocatorStats();
-        m.poolVertices     = m_meshCache.poolVertices();
+        // The size-class vocabulary the panel was written against maps onto the
+        // linear store like this: RESERVED is the bump pointer, FREE LIST is the
+        // dead weight a compaction will reclaim, and the TAIL is what is left of
+        // the active buffer. There is no external fragmentation to report.
+        const PingPongMeshCacheStats& vtx = m_pingPong.stats();
+        m.poolVertices     = vtx.capacityVertices;
         m.liveVertices     = vtx.liveVertices;
-        m.reservedVertices = vtx.reservedVertices;
-        m.freeListVertices = vtx.freeListVertices;
-        m.tailVertices     = vtx.tailVertices;
-        m.liveBlocks       = vtx.liveBlocks;
-        m.failedRequests   = vtx.failedRequests;
-        m.vertexBytes      = (uint64_t)m_meshCache.poolVertices() * VoxelMeshCache::kVertexStride;
+        m.reservedVertices = vtx.activeHead;
+        m.freeListVertices = vtx.deadVertices;
+        m.tailVertices     = vtx.capacityVertices - vtx.activeHead;
+        m.liveBlocks       = vtx.liveMeshes;
+        m.failedRequests   = vtx.scratchRefusals + vtx.promoteRefusals;
+        m.vertexBytes      = (uint64_t)vtx.capacityVertices * PingPongMeshCache::kVertexStride;
 
-        const auto& shell = m_meshCache.shellAllocatorStats();
-        m.poolShellInstances = m_meshCache.shellPoolInstances();
-        m.liveShellInstances = shell.liveVertices;
-        m.shellBytes         = (uint64_t)m_meshCache.shellPoolInstances() * VoxelMeshCache::kShellStride;
+        // Cubes is retired and this store holds none.
+        m.poolShellInstances = 0;
+        m.liveShellInstances = 0;
+        m.shellBytes         = 0;
 
-        m.cachedChunks   = static_cast<uint32_t>(m_meshCache.residentChunks());
-        m.deferredBlocks = m_meshCache.deferredBlocks();
+        m.cachedChunks   = static_cast<uint32_t>(m_resolution.residentChunks());
+
+        // No deferred queue: invalidation is O(1) and the bytes become dead
+        // weight until a compaction rather than waiting on a fence.
+        m.deferredBlocks = 0;
+
+        m.promotions       = vtx.promotions;
+        m.compactions      = vtx.compactions;
+        m.swapsDeferred    = vtx.swapsDeferred;
+        m.scratchHighWater = vtx.scratchHighWater;
+        m.deadFraction     = vtx.deadFraction();
 
         const svo::VoxelBakeStats& bake = m_bakePipeline.stats();
         m.dirtyChunks      = bake.dirtyChunks;
@@ -943,9 +975,9 @@ namespace compute::render {
             svo::SVO_MAX_LODS, core::GeometryCacheMetrics::kCascades);
         for (uint32_t lod = 0; lod < reported; ++lod) {
             m.shellCommands[lod]  = m_shellCmdCount[m_frameSlot][lod];
-            m.drawnInstances[lod] = m_meshCache.drawnInstances(lod);
+            m.drawnInstances[lod] = m_resolution.drawnInstances(lod);
             m.meshCommands[lod]   = m_meshCmdCount[m_frameSlot][lod];
-            m.drawnVertices[lod]  = m_meshCache.drawnVertices(lod);
+            m.drawnVertices[lod]  = m_resolution.drawnVertices(lod);
         }
         return m;
     }
@@ -971,13 +1003,13 @@ namespace compute::render {
         static_assert(static_cast<uint8_t>(ChunkMeshState::Resident) == static_cast<uint8_t>(core::GeometryCacheState::Resident), "state mirror drifted");
         static_assert(static_cast<uint8_t>(ChunkMeshState::Stale)    == static_cast<uint8_t>(core::GeometryCacheState::Stale),    "state mirror drifted");
 
-        const auto& records = m_meshCache.records();
+        const auto& records = m_resolution.records();
         out.reserve(records.size() * 2);
 
         for (const auto& [macroIdx, rec] : records) {
             const auto emit = [&](const MeshRun& block, uint32_t lod, bool shell) {
                 if (!block.valid()) return;
-                const uint64_t stride = shell ? VoxelMeshCache::kShellStride : VoxelMeshCache::kVertexStride;
+                const uint64_t stride = shell ? VoxelMeshCache::kShellStride : PingPongMeshCache::kVertexStride;
 
                 core::GeometryCacheBlock b;
                 b.macroIdx   = macroIdx;
@@ -1017,7 +1049,7 @@ namespace compute::render {
         if (!m_cacheEnabled) return;
 
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            const std::vector<ShellDrawItem>& items = m_meshCache.shellDrawList(lod);
+            const std::vector<ShellDrawItem>& items = m_resolution.shellDrawList(lod);
             if (items.empty()) continue;
 
             m_shellCmdStaging.clear();
@@ -1069,7 +1101,7 @@ namespace compute::render {
         if (!m_cacheEnabled) return;
 
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            const std::vector<MeshDrawItem>& items = m_meshCache.drawList(lod);
+            const std::vector<MeshDrawItem>& items = m_resolution.drawList(lod);
             if (items.empty()) continue;
 
             m_meshCmdStaging.clear();
@@ -1181,7 +1213,8 @@ namespace compute::render {
         }
 
         if (m_cacheEnabled) {
-            m_meshCache.clear();
+            m_resolution.clear();
+            m_pingPong.clear(stream);
             // The next tick re-primes from the page table. SvoManager::clearAll()
             // asks for the same thing from its own side; this covers a cache
             // clear that is NOT accompanied by a world wipe.
@@ -1294,7 +1327,7 @@ namespace compute::render {
             // than from a flag of our own, so the draw side's idea of what a
             // block covers is by construction the same as the sampler's -- the
             // two disagreeing is one group's geometry drawn over another's.
-            render::VoxelMeshCache::CoarseDrawGrid coarseGrid;
+            render::MeshResolution::CoarseDrawGrid coarseGrid;
             coarseGrid.gridX = m_svo->getGridX();
             coarseGrid.gridY = m_svo->getGridY();
             coarseGrid.gridZ = m_svo->getGridZ();
@@ -1307,7 +1340,7 @@ namespace compute::render {
                 coarseGrid.coarse[lod] = m_svo->samplingFor(lod).coarse;
             }
 
-            m_meshCache.buildDrawLists(camVoxX, camVoxY, camVoxZ,
+            m_resolution.buildDrawLists(camVoxX, camVoxY, camVoxZ,
                                        config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
                                        coarseGrid);
 
@@ -1324,17 +1357,17 @@ namespace compute::render {
             const float toWorld = worldConfig.getVoxelSizeX();
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 MeshLodBlend blend;
-                blend.solidCount   = m_meshCache.drawSolidCount(lod);
-                blend.fadeOutCount = m_meshCache.drawFadeOutCount(lod);
-                blend.fadeInCount  = m_meshCache.drawFadeInCount(lod);
+                blend.solidCount   = m_resolution.drawSolidCount(lod);
+                blend.fadeOutCount = m_resolution.drawFadeOutCount(lod);
+                blend.fadeInCount  = m_resolution.drawFadeInCount(lod);
                 blend.halfWidth    = config.lodBlendVoxels * toWorld;
 
                 // The solid group's three sub-runs, for the debug view. Read
                 // even when it is off: they cost three loads and keep the pass
                 // from having to ask the cache anything of its own.
-                blend.proceduralCount = m_meshCache.drawProceduralCount(lod);
-                blend.layerCount      = m_meshCache.drawLayerCount(lod);
-                blend.fallbackCount   = m_meshCache.drawFallbackCount(lod);
+                blend.proceduralCount = m_resolution.drawProceduralCount(lod);
+                blend.layerCount      = m_resolution.drawLayerCount(lod);
+                blend.fallbackCount   = m_resolution.drawFallbackCount(lod);
 
                 // This LOD's outer edge, and the outer edge of the LOD one
                 // finer -- the SAME boundary its partner group fades across.
@@ -2006,7 +2039,7 @@ namespace compute::render {
             }
         }
 
-        m_meshCache.setVisibleChunks(m_visibleScratch.data(),
+        m_resolution.setVisibleChunks(m_visibleScratch.data(),
                                      static_cast<uint32_t>(m_visibleScratch.size()));
     }
 

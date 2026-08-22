@@ -43,6 +43,7 @@
  */
 
 #include "compute/cudaManager.h"
+#include "compute/svo/meshResolution.h"
 #include "compute/svo/svoManager.h"
 #include "rhi/memory/renderTargetManager.h"
 #include "rhi/resources/gpuResource.h"
@@ -154,7 +155,7 @@ namespace compute::render {
     /**
      * @brief The geometry half of the zero-fragmentation memory architecture.
      */
-    class PingPongMeshCache {
+    class PingPongMeshCache : public IMeshRunSource {
     public:
         /// renderer::vertex / McVertex. The pool is bound as a vertex buffer with
         /// this stride and drawn with StartVertexLocation, which counts vertices --
@@ -194,6 +195,16 @@ namespace compute::render {
         uint32_t invalidateChunk(uint32_t macroIdx);
 
         /**
+         * @brief Drops every mesh and rewinds both buffers. What a world wipe does.
+         *
+         * The bytes are not zeroed and neither buffer is touched: every table
+         * entry becomes "draw nothing", which is the only thing an in-flight
+         * frame reads. The caller must have made the GPU idle, or must accept
+         * that the frame in flight draws the world it was given.
+         */
+        void clear(CUstream stream);
+
+        /**
          * @brief Moves this frame's scratch into the active buffer and publishes
          *        the table. PHASE 3.
          *
@@ -219,6 +230,21 @@ namespace compute::render {
 
         uint32_t handleOf(uint32_t macroIdx, uint32_t lod) const;
         MeshSlice sliceOf(uint32_t handle) const;
+
+        /**
+         * @brief Where a handle's geometry is THIS frame. MeshResolution's hook.
+         *
+         * A record stores the handle in MeshRun::storageTag and nothing else that
+         * survives a compaction, so this is what turns a record back into a draw
+         * command. A retired or never-promoted handle resolves to a zero run,
+         * which the list build treats as a hole rather than as a draw.
+         */
+        MeshRun resolveRun(const MeshRun& stored) const override;
+
+        /// The run to publish for a reservation that has been promoted. Zero
+        /// capacity when the promotion refused it or a later bake took the handle
+        /// -- either way the caller must not publish that cascade.
+        MeshRun publishedRun(const PendingMesh& reserved, uint32_t macroIdx, uint32_t lod) const;
 
         /// The buffer the renderer binds THIS frame. Changes on every swap, so it
         /// is read per frame rather than cached at bring-up.

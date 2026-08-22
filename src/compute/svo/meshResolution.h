@@ -108,6 +108,26 @@ namespace compute::render {
         uint16_t fallbackMask = 0;
     };
 
+    /**
+     * @brief Where a run's CURRENT offset comes from.
+     *
+     * A store that never moves geometry leaves this null and the record's own
+     * `firstVertex` is the answer. A store that COMPACTS -- PingPongMeshCache --
+     * relocates blocks behind a stable handle, so a record's offset is stale the
+     * moment a compaction runs and the offset has to be read from the store at
+     * list-build time instead. This is the whole reason `storageTag` exists.
+     *
+     * Called once per emitted draw item, after any compaction that frame.
+     */
+    class IMeshRunSource {
+    public:
+        virtual ~IMeshRunSource() = default;
+
+        /// The run @p stored names right now. A zero `capacity` means the
+        /// geometry is gone and the item must not be issued.
+        virtual MeshRun resolveRun(const MeshRun& stored) const = 0;
+    };
+
     /// Geometry the resolution layer has stopped drawing. The storage that
     /// produced the run decides what happens to it.
     struct ReleasedRun {
@@ -177,6 +197,10 @@ namespace compute::render {
         /// Drops everything. Releases nothing: the caller is resetting the whole
         /// store, so there is no run left to hand back.
         void clear();
+
+        /// Points the draw side at a store that relocates its geometry. Null --
+        /// the default -- means a record's own `firstVertex` is authoritative.
+        void setRunSource(const IMeshRunSource* source) { m_runSource = source; }
 
         const ResolutionRecord* find(uint32_t macroIdx) const;
         ChunkMeshState stateOf(uint32_t macroIdx) const;
@@ -325,8 +349,14 @@ namespace compute::render {
         enum class DrawLabel : uint8_t { Procedural = 0, Layer = 1, Fallback = 2 };
 
         /// Appends one already-CHOSEN run to lod's solid group. It takes the run,
-        /// it does not pick one.
+        /// it does not pick one. @p run must already be resolved.
         void pushLabelled(uint32_t lod, const MeshRun& run, DrawLabel label);
+
+        /// Where @p stored's geometry is this frame. Identity without a run
+        /// source; a table lookup with one.
+        MeshRun resolveRun(const MeshRun& stored) const {
+            return m_runSource ? m_runSource->resolveRun(stored) : stored;
+        }
 
         /// Concatenates [PROCEDURAL | LAYER | FALLBACK] and records the seams.
         void sealSolidRuns();
@@ -355,6 +385,8 @@ namespace compute::render {
         void buildCoarseDrawLists(float camVoxX, float camVoxY, float camVoxZ,
                                   const float* lodMinDist, const float* lodMaxDist,
                                   const CoarseDrawGrid& grid);
+
+        const IMeshRunSource* m_runSource = nullptr;
 
         std::unordered_map<uint32_t, ResolutionRecord> m_records;
 

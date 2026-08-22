@@ -1489,6 +1489,22 @@ namespace editor {
                          cacheMetrics.jobsInFlight, cacheMetrics.maxJobsInFlight,
                          baked, cacheMetrics.allocFailures, allocFailDelta);
 
+                // THE LAZY-COMPACTION CLAIM, AS A NUMBER. `compactions` far
+                // below `promotions` is the design working: a promotion is one
+                // copy of the tick's scratch, a compaction is a full copy of the
+                // live set. The two converging means the store is compacting
+                // nearly every frame, which is bufferMB too small rather than a
+                // policy to retune. `swapsDeferred` climbing alongside says the
+                // same thing from the other side.
+                LOG_INFO("[Editor] Mesh store: {}/{} vertices live ({:.0f}% dead), "
+                         "{} promotions, {} compactions, {} swaps deferred, "
+                         "scratch peak {} vertices, {} REFUSED",
+                         cacheMetrics.liveVertices, cacheMetrics.poolVertices,
+                         cacheMetrics.deadFraction * 100.0,
+                         cacheMetrics.promotions, cacheMetrics.compactions,
+                         cacheMetrics.swapsDeferred, cacheMetrics.scratchHighWater,
+                         cacheMetrics.failedRequests);
+
                 // ⚠️ THE COST OF THE BAKE TO THE EDITOR THREAD, WHICH IS NOT
                 // THE COST OF THE BAKE. update() issues the work: several
                 // driver calls per chunk-LOD pair, from this thread, while the

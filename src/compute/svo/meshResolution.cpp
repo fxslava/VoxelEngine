@@ -309,23 +309,24 @@ namespace compute::render {
             };
 
             const uint32_t chosen = select(record.lod);
-            if (chosen < svo::SVO_MAX_LODS) {
-                const MeshRun& run = record.lod[chosen];
-
+            const MeshRun   run    = (chosen < svo::SVO_MAX_LODS) ? resolveRun(record.lod[chosen])
+                                                                  : MeshRun{};
+            if (run.valid()) {
                 // Within blendVoxels of the OUTER edge of the band the chunk was
                 // ACTUALLY PLACED IN, it is listed one cascade coarser as well.
-                // `chosen`, not `desired`: a chunk the fallback moved is faded
-                // against the band it is being drawn in or not at all. The outer
-                // edge only -- the chunks on the other side of the inner edge
-                // already emit their own partners across it.
+                // The cascade it was PLACED in, not the one its distance implies:
+                // a chunk the fallback moved is faded against the band it is being
+                // drawn in or not at all. The outer edge only -- the chunks on the
+                // other side of the inner edge already emit their own partners
+                // across it.
                 const uint32_t partner = chosen + 1;
+                const MeshRun  coarse  = (partner < svo::SVO_MAX_LODS)
+                                       ? resolveRun(record.lod[partner]) : MeshRun{};
                 const bool fading = blendVoxels > 0.0f
-                                 && partner < svo::SVO_MAX_LODS
-                                 && record.lod[partner].valid()
+                                 && coarse.valid()
                                  && dist > lodMaxDist[chosen] - blendVoxels;
 
                 if (fading) {
-                    const MeshRun& coarse = record.lod[partner];
                     m_fadeOut[chosen].push_back({ run.vertexCount, run.firstVertex });
                     m_fadeIn[partner].push_back({ coarse.vertexCount, coarse.firstVertex });
                     m_drawnVertices[chosen]  += run.vertexCount;
@@ -336,14 +337,18 @@ namespace compute::render {
 
                 noteResolution(record, chosen, desired);
             } else {
+                // Either nothing is cached at any cascade, or the store no longer
+                // holds what the record names. Both are a hole.
                 noteHole(record.macroIdx);
             }
 
             const uint32_t chosenShell = select(record.shell);
             if (chosenShell < svo::SVO_MAX_LODS) {
-                const MeshRun& run = record.shell[chosenShell];
-                m_shellDrawLists[chosenShell].push_back({ run.vertexCount, run.firstVertex });
-                m_drawnInstances[chosenShell] += run.vertexCount;
+                const MeshRun shellRun = resolveRun(record.shell[chosenShell]);
+                if (shellRun.valid()) {
+                    m_shellDrawLists[chosenShell].push_back({ shellRun.vertexCount, shellRun.firstVertex });
+                    m_drawnInstances[chosenShell] += shellRun.vertexCount;
+                }
             }
 
             // No partner for the Cubes: the dither lives in PSMainMesh, which the
@@ -456,11 +461,14 @@ namespace compute::render {
                 const ResolutionRecord* anchor = findGroupAnchorRecord(entry.group[lod], lod, grid);
                 if (!anchor || !anchor->lod[lod].valid()) continue;    // no run; subdivide
 
+                const MeshRun groupRun = resolveRun(anchor->lod[lod]);
+                if (!groupRun.valid()) continue;                       // gone; subdivide
+
                 // One emission per group. Up to 64 records resolve to the same
                 // run, and issuing it per member is the far field drawn 64 times.
                 auto [it, fresh] = m_groupEmitted[lod].emplace(entry.group[lod], 1u);
                 if (fresh) {
-                    pushLabelled(lod, anchor->lod[lod], labelFor(*anchor, lod, grid));
+                    pushLabelled(lod, groupRun, labelFor(*anchor, lod, grid));
                     noteResolution(*anchor, lod, entry.desired);
                 }
                 covered = true;
@@ -485,9 +493,10 @@ namespace compute::render {
                 }
             }
 
-            if (chosen < svo::SVO_MAX_LODS) {
-                pushLabelled(chosen, entry.record->lod[chosen],
-                             labelFor(*entry.record, chosen, grid));
+            const MeshRun ownRun = (chosen < svo::SVO_MAX_LODS)
+                                 ? resolveRun(entry.record->lod[chosen]) : MeshRun{};
+            if (ownRun.valid()) {
+                pushLabelled(chosen, ownRun, labelFor(*entry.record, chosen, grid));
                 noteResolution(*entry.record, chosen, entry.desired);
             } else {
                 noteHole(entry.record->macroIdx);
@@ -501,9 +510,11 @@ namespace compute::render {
                 if (entry.record->shell[lod].valid()) { shell = lod; break; }
             }
             if (shell < svo::SVO_MAX_LODS) {
-                const MeshRun& run = entry.record->shell[shell];
-                m_shellDrawLists[shell].push_back({ run.vertexCount, run.firstVertex });
-                m_drawnInstances[shell] += run.vertexCount;
+                const MeshRun shellRun = resolveRun(entry.record->shell[shell]);
+                if (shellRun.valid()) {
+                    m_shellDrawLists[shell].push_back({ shellRun.vertexCount, shellRun.firstVertex });
+                    m_drawnInstances[shell] += shellRun.vertexCount;
+                }
             }
         }
 
@@ -518,7 +529,8 @@ namespace compute::render {
                 const ResolutionRecord* anchor = findGroupAnchorRecord(groupIndex, lod, grid);
                 if (!anchor || !anchor->shell[lod].valid()) continue;
 
-                const MeshRun& run = anchor->shell[lod];
+                const MeshRun run = resolveRun(anchor->shell[lod]);
+                if (!run.valid()) continue;
                 m_shellDrawLists[lod].push_back({ run.vertexCount, run.firstVertex });
                 m_drawnInstances[lod] += run.vertexCount;
             }

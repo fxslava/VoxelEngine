@@ -295,7 +295,7 @@ namespace compute::render {
 
         void invalidateAllCached();
 
-        const VoxelMeshCache* geometryCache() const { return m_cacheEnabled ? &m_meshCache : nullptr; }
+        const MeshResolution* geometryCache() const { return m_cacheEnabled ? &m_resolution : nullptr; }
         const svo::VoxelBakeStats& bakeStats() const { return m_bakePipeline.stats(); }
 
         /// How LOD @p lod's mesh command buffer is grouped this frame, and the
@@ -329,8 +329,8 @@ namespace compute::render {
 
         /// What the last draw-list build resolved -- exact, fallback and hole
         /// counts. The instrument rule 4 is read through.
-        const VoxelMeshCache::DrawResolution& drawResolution() const {
-            return m_meshCache.drawResolution();
+        const MeshResolution::DrawResolution& drawResolution() const {
+            return m_resolution.drawResolution();
         }
 
 
@@ -433,7 +433,7 @@ namespace compute::render {
         /// what reaches a block, so re-binding per draw would buy nothing and
         /// cost a command list entry per chunk.
         D3D12_GPU_VIRTUAL_ADDRESS getCachedMeshVB() const;
-        uint32_t getCachedMeshPoolVertices() const { return m_meshCache.poolVertices(); }
+        uint32_t getCachedMeshPoolVertices() const { return m_pingPong.capacityVertices(); }
 
         // --- NEW METHODS FOR TILES AND THE HEIGHTMAP ---
         uint32_t getTileSrvIndex() const { return m_tileSrvIdx[m_frameSlot].index; }
@@ -521,7 +521,11 @@ namespace compute::render {
         core::VoxelRenderMode m_renderMode = core::VoxelRenderMode::SmoothMesh;
 
         // --- The persistent cache, when r_voxelCachedGeometry is on ----------
-        VoxelMeshCache        m_meshCache;
+        /// STORAGE and RESOLUTION, separately owned. The store relocates
+        /// geometry behind stable handles; the record table survives that, which
+        /// is why it is not a member of the store.
+        PingPongMeshCache     m_pingPong;
+        MeshResolution        m_resolution;
 
         /// Reused by submitPageVisibility() so a per-frame relay allocates
         /// nothing. Holds macro indices, never packed PageID entries.
@@ -567,6 +571,10 @@ namespace compute::render {
         /// restate which representation is cached -- which is the one thing this
         /// pair of functions exists to keep in a single place.
         void cachePoolSizesFor(uint32_t megabytes, uint32_t& vertices) const;
+
+        /// The store's configuration at one rung of the fallback ladder.
+        /// megabytes sizes ONE of the ping-pong pair; see the definition.
+        PingPongMeshCacheConfig meshCacheConfigFor(uint32_t megabytes) const;
 
         /// Allocates the pools, starts the bake and builds the command buffers.
         /// Leaves m_cacheEnabled false and logs on any failure; the caller is

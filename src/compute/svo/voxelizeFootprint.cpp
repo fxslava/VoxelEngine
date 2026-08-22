@@ -14,7 +14,7 @@ namespace compute::svo {
         /// computeVoxelizeFootprint(), which rejects a box that misses entirely
         /// rather than clamping it into a one-page sliver at the edge. That
         /// distinction is the difference between "this layer reaches the world's
-        /// edge" and "this layer is somewhere else and we baked the edge anyway".
+        /// edge" and "this layer is somewhere else and we voxelized the edge anyway".
         uint32_t clampToGrid(int32_t v, uint32_t grid) {
             if (v < 0) return 0;
             return std::min<uint32_t>(static_cast<uint32_t>(v), grid ? grid - 1 : 0);
@@ -33,7 +33,7 @@ namespace compute::svo {
         // voxels are in -- the kernel takes a single voxelSize. Using it here is
         // what put a layer's chunks a row from where its density was written.
         // The header has the measured drift.
-        const float span = bakePageSpan(config, 0);
+        const float span = voxelizePageSpan(config, 0);
         if (!(span > 0.0f)) return false;
 
         // ── The footprint, in CHUNKS ─────────────────────────────────────────
@@ -50,7 +50,7 @@ namespace compute::svo {
         // ⚠️ REFUSED, NOT CLAMPED. A box entirely past the +X face clamps to
         // `minX == maxX == gridX-1`, which is a legal-looking one-column
         // footprint at the far edge of the world -- so a layer authored outside
-        // the grid would bake a stripe of somebody else's terrain and composite
+        // the grid would voxelize a stripe of somebody else's terrain and composite
         // it under that layer's blend mode. Both faces are tested because
         // clamping either end alone hides one polarity of the same mistake.
         if (maxCx < 0 || maxCy < 0 || maxCz < 0) return false;
@@ -121,11 +121,11 @@ namespace compute::svo {
         return coarseWorldStep(config.getVoxelSizeX(), lod);
     }
 
-    float bakePageSpan(const SvoWorldConfig& config, uint32_t lod) {
+    float voxelizePageSpan(const SvoWorldConfig& config, uint32_t lod) {
         return voxelizeStep(config, lod) * static_cast<float>(SVO_PAGE_DIM);
     }
 
-    DirectX::XMFLOAT3 bakePageOrigin(const SvoWorldConfig& config, uint32_t lod,
+    DirectX::XMFLOAT3 voxelizePageOrigin(const SvoWorldConfig& config, uint32_t lod,
                                      const PageCoord& coord) {
         // ⚠️ THE PAGE'S OWN COORDINATE TIMES THE PAGE'S OWN SPAN. At a coarse
         // cascade that coordinate is a GROUP index and the span is 32 of that
@@ -133,7 +133,7 @@ namespace compute::svo {
         // world position the group's anchor chunk has -- which is the identity
         // `coarsePageOriginOnAxis()` exists to assert. Substituting the anchor
         // chunk here instead would place the page `2^lod` times too far out.
-        const float span = bakePageSpan(config, lod);
+        const float span = voxelizePageSpan(config, lod);
         return DirectX::XMFLOAT3{
             config.worldMin.x + static_cast<float>(coord.x) * span,
             config.worldMin.y + static_cast<float>(coord.y) * span,
@@ -146,7 +146,7 @@ namespace compute::svo {
         WorldBounds bounds;
         if (box.empty) return bounds;
 
-        const float span = bakePageSpan(config, lod);
+        const float span = voxelizePageSpan(config, lod);
 
         bounds.min = { config.worldMin.x + static_cast<float>(box.minX) * span,
                        config.worldMin.y + static_cast<float>(box.minY) * span,

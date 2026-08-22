@@ -54,7 +54,7 @@
  * density sits one row from where its author put it -- the CHUNKS FLYING OFF).
  * Nothing faults, and every counter reads normal.
  *
- * ⚠️ SO EVERY MAPPING BELOW USES `bakePageSpan()`, WHICH IS X-DERIVED, AND NO
+ * ⚠️ SO EVERY MAPPING BELOW USES `voxelizePageSpan()`, WHICH IS X-DERIVED, AND NO
  * CALLER MAY REACH FOR `getVoxelSizeY()` AGAIN. Not because the per-axis sizes
  * are wrong in themselves -- they describe the box the user typed -- but because
  * they are not the grid the voxels are in.
@@ -145,7 +145,7 @@ namespace compute::svo {
      *
      * @return false when the bounds are empty, the world is degenerate, or the
      *         box lies wholly outside the grid. In every one of those cases
-     *         @p out is left `valid == false` and there is nothing to bake.
+     *         @p out is left `valid == false` and there is nothing to voxelize.
      *
      * ⚠️ THE COARSE BOXES ARE DERIVED FROM THE CHUNK BOX, not re-derived from
      * the world bounds at the cascade's own step. Two derivations of one
@@ -200,10 +200,10 @@ namespace compute::svo {
 
     /// World span of one PAGE at @p lod: 32 of the above. THE GRID PITCH, and
     /// the one quantity a chunk box and a world box convert through.
-    float bakePageSpan(const SvoWorldConfig& config, uint32_t lod);
+    float voxelizePageSpan(const SvoWorldConfig& config, uint32_t lod);
 
     /// World position of voxel (0,0,0) of the page at @p coord in cascade @p lod.
-    DirectX::XMFLOAT3 bakePageOrigin(const SvoWorldConfig& config, uint32_t lod,
+    DirectX::XMFLOAT3 voxelizePageOrigin(const SvoWorldConfig& config, uint32_t lod,
                                      const PageCoord& coord);
 
     /**

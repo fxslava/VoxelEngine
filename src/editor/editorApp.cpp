@@ -8,6 +8,8 @@
 #include <imgui.h>
 #include <windows.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 
 namespace {
@@ -42,6 +44,55 @@ namespace {
         }
 
         return std::filesystem::path(modulePath).parent_path().string();
+    }
+
+    // --- The unattended camera route ---
+    //
+    // Three vantages over Big.scene's 2000 x 300 x 2000 m box, chosen so the run
+    // crosses the LOD bands rather than sitting in one: lod0MaxDistance is 256 m
+    // and lod1MaxDistance 512 m, and the waypoints sit at roughly 125 m, 580 m
+    // and 840 m from the origin.
+    //
+    // A pose per segment, blended across the boundary, NOT a free flight. The
+    // point of the route is that two runs of the same build see the same chunks
+    // at the same frames; anything integrated from a delta accumulates float
+    // error and stops being comparable.
+    struct CameraWaypoint {
+        uint64_t          untilFrame;   // last frame this vantage owns
+        DirectX::XMFLOAT3 eye;
+        float             yaw;          // radians; 0 looks down +Z
+        float             pitch;        // radians; positive tips the view down
+        float             pivotDistance;
+    };
+
+    constexpr CameraWaypoint kHeadlessRoute[] = {
+        { 300, { 0.0f,   30.0f, -120.0f },  0.00f, 0.15f, 130.0f },   // ground detail
+        { 600, { 350.0f, 110.0f, -450.0f }, -0.66f, 0.25f, 580.0f },  // mid-range overview
+        { 900, { 0.0f,  240.0f, -800.0f },  0.00f, 0.35f, 840.0f },   // high-altitude survey
+    };
+
+    /// Frames spent easing from one vantage to the next. Long enough that the
+    /// streamer and the mesh cache see a real traversal -- a teleport would ask
+    /// for a whole new working set in one tick and measure the fault path
+    /// instead of the steady state.
+    constexpr uint64_t kWaypointBlendFrames = 60;
+
+    /// Smoothstep, so the transition has no velocity discontinuity at either
+    /// end and the eviction ranking does not see a step change in distance.
+    float easeInOut(float t) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    float lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+    /// Shortest-arc interpolation, so a route that crosses the +/-pi seam turns
+    /// the short way instead of spinning through the whole circle.
+    float lerpAngle(float a, float b, float t) {
+        float delta = b - a;
+        while (delta >  DirectX::XM_PI) delta -= DirectX::XM_2PI;
+        while (delta < -DirectX::XM_PI) delta += DirectX::XM_2PI;
+        return a + delta * t;
     }
 }
 
@@ -341,11 +392,71 @@ namespace editor {
     // TODO: Refactor into an expanded InputManager. The bindings below read
     // ImGui directly because the engine's input layer tracks one mouse button
     // and no wheel, and so cannot express these gestures at all.
-    void EditorApp::updateCamera() {
+    // Returns false for an interactive run, which is the only caller that has a
+    // mouse worth reading.
+    bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
+        if (!runOptions.headless) return false;
+
+        constexpr size_t kCount = sizeof(kHeadlessRoute) / sizeof(kHeadlessRoute[0]);
+
+        size_t segment = kCount - 1;
+        for (size_t i = 0; i < kCount; ++i) {
+            if (frameIndex <= kHeadlessRoute[i].untilFrame) { segment = i; break; }
+        }
+
+        const CameraWaypoint& here = kHeadlessRoute[segment];
+
+        // Hold the vantage, except across the tail of a segment that has a
+        // successor -- so each waypoint is observed steadily for most of its
+        // frames and the move between them is still travelled rather than cut.
+        float blend = 0.0f;
+        if (segment + 1 < kCount) {
+            const uint64_t blendFrom = (here.untilFrame >= kWaypointBlendFrames)
+                                     ? here.untilFrame - kWaypointBlendFrames : 0;
+            if (frameIndex > blendFrom) {
+                blend = easeInOut(static_cast<float>(frameIndex - blendFrom)
+                                / static_cast<float>(kWaypointBlendFrames));
+            }
+        }
+
+        const CameraWaypoint& next = kHeadlessRoute[std::min(segment + 1, kCount - 1)];
+
+        const DirectX::XMFLOAT3 eye{ lerp(here.eye.x, next.eye.x, blend),
+                                     lerp(here.eye.y, next.eye.y, blend),
+                                     lerp(here.eye.z, next.eye.z, blend) };
+
+        camera.setPose(eye,
+                       lerpAngle(here.yaw,   next.yaw,   blend),
+                       lerp(here.pitch,      next.pitch, blend),
+                       lerp(here.pivotDistance, next.pivotDistance, blend));
+        return true;
+    }
+
+    void EditorApp::updateCamera(uint64_t frameIndex) {
         const ImGuiIO& io = ImGui::GetIO();
         const ViewportState& viewport = editorUI.viewport();
 
-        camera.setViewportSize(viewport.width, viewport.height);
+        // The pinned target, not the panel's content region: headless renders at
+        // a fixed resolution so the projection matches the pixels PageIdFeedback
+        // actually samples, whatever the dock layout did.
+        if (runOptions.headless) {
+            camera.setViewportSize(runOptions.headlessWidth, runOptions.headlessHeight);
+        } else {
+            camera.setViewportSize(viewport.width, viewport.height);
+        }
+
+        // Every gesture below reads live ImGui state. An unattended run has no
+        // hand on the mouse but does have button and key state, and acting on it
+        // is what flew the camera off the terrain -- so the route is applied and
+        // the gestures are not merely ignored but never reached.
+        if (applyHeadlessCamera(frameIndex)) {
+            cameraDrag = CameraDrag::None;
+            editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
+            renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
+            renderer.setGridSettings(editorUI.gridSettings());
+            renderer.setViewMode(editorUI.viewportControls().renderMode());
+            return;
+        }
 
         // --- end an in-flight gesture ----------------------------------------
         if ((cameraDrag == CameraDrag::Look && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) ||
@@ -533,7 +644,7 @@ namespace editor {
 
             // updateCamera() first: it starts and ends the navigation gesture
             // that routeInput() confines the cursor for.
-            updateCamera();
+            updateCamera(frameCount);
             routeInput();
 
             // Reconciled every frame rather than hooked onto load: an undo, a
@@ -585,7 +696,21 @@ namespace editor {
 
             uint32_t viewportWidth  = 0;
             uint32_t viewportHeight = 0;
-            const bool viewportResized = editorUI.consumeViewportResize(viewportWidth, viewportHeight);
+            bool viewportResized = editorUI.consumeViewportResize(viewportWidth, viewportHeight);
+
+            // The panel's request is CONSUMED and then overridden, not skipped:
+            // leaving it latched would apply a collapsed dock layout's size the
+            // moment the run stopped being headless. What the offscreen target
+            // must be is the fixed resolution, because it is what the G-buffer
+            // PageIdFeedback tiles is allocated at -- a Viewport that came up
+            // collapsed reports zero tiles, and the visible set the eviction
+            // governor ranks against arrives empty.
+            if (runOptions.headless) {
+                viewportWidth  = runOptions.headlessWidth;
+                viewportHeight = runOptions.headlessHeight;
+                viewportResized = renderer.getSceneWidth()  != viewportWidth
+                               || renderer.getSceneHeight() != viewportHeight;
+            }
 
             if (!renderer.render(scene.registry())) {
                 LOG_ERROR("[Editor] Present failed{} â€” shutting down.",

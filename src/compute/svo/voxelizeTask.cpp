@@ -9,16 +9,16 @@ namespace compute::svo {
                              uint32_t maxLod, float bandMetres, VoxelStorageMode storage) {
         if (isRunning()) {
             LOG_WARN("[VoxelizeTask] A layer is already baking; refusing to start another. The "
-                     "voxelizer owns one scratch pool and one encoder, and two bakes would "
+                     "voxelizer owns one scratch pool and one encoder, and two passes would "
                      "interleave inside both.");
             return false;
         }
         if (!cuda || !voxelizer || !voxelizer->isReady()) {
-            LOG_ERROR("[VoxelizeTask] Cannot bake: no voxelizer.");
+            LOG_ERROR("[VoxelizeTask] Cannot voxelize: no voxelizer.");
             return false;
         }
         if (bounds.isEmpty()) {
-            LOG_WARN("[VoxelizeTask] Cannot bake layer {:016x}: its influence box is empty.",
+            LOG_WARN("[VoxelizeTask] Cannot voxelize layer {:016x}: its influence box is empty.",
                      layerUuid);
             return false;
         }
@@ -65,13 +65,13 @@ namespace compute::svo {
 
     void VoxelizeTask::run() {
         // ⚠️ FIRST, AND BEFORE ANY OTHER DRIVER CALL. A CUDA context is current
-        // per THREAD. Without this every launch, copy and allocation the bake
+        // per THREAD. Without this every launch, copy and allocation the pass
         // makes returns CUDA_ERROR_INVALID_CONTEXT -- and the symptom is an empty
         // layer with an encoder failure in the log, which reads as a codec bug.
         const CUresult bound = cuCtxSetCurrent(m_cuda->getContext());
         if (bound != CUDA_SUCCESS) {
-            LOG_ERROR("[VoxelizeTask] The bake thread could not bind the CUDA context ({}); "
-                      "layer {:016x} has not been baked.", static_cast<int>(bound), m_layerUuid);
+            LOG_ERROR("[VoxelizeTask] The voxelize thread could not bind the CUDA context ({}); "
+                      "layer {:016x} has not been voxelized.", static_cast<int>(bound), m_layerUuid);
             m_result = OfflineVoxelizeResult{};
             m_state.store(State::Done, std::memory_order_release);
             return;

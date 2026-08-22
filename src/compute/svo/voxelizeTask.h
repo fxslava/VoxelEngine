@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file voxelizeTask.h
- * @brief One bake, on a worker thread, handed back as finished bytes.
+ * @brief One voxelize pass, on a worker thread, handed back as finished bytes.
  *
  * ============================================================================
  * WHAT CROSSES THE THREAD BOUNDARY, AND WHAT DELIBERATELY DOES NOT
@@ -15,7 +15,7 @@
  *
  *   * THE TREE IS COPIED, not borrowed. `CsgTree` was made a self-contained
  *     value for this (`CsgShapeSnapshot`): before that, compiling a chunk's
- *     program did `registry->try_get<VoxelSphereComponent>(entity)`, so a bake
+ *     program did `registry->try_get<VoxelSphereComponent>(entity)`, so a voxelize pass
  *     that outlived one editor edit would read an `entt` pool through a pointer
  *     the pool had reallocated out from under it. The copy is a few hundred
  *     bytes a node and is taken once.
@@ -37,7 +37,7 @@
  *
  * The driver API binds a context to a THREAD, not to a process. A worker that
  * never calls `cuCtxSetCurrent()` has no current context and every call it makes
- * returns `CUDA_ERROR_INVALID_CONTEXT` -- which surfaces as a bake that produces
+ * returns `CUDA_ERROR_INVALID_CONTEXT` -- which surfaces as a voxelize pass that produces
  * nothing, logs an encoder failure, and looks like a codec bug. `run()` binds it
  * first and before anything else.
  *
@@ -46,7 +46,7 @@
  * ============================================================================
  *
  * The worker holds a raw `OfflineVoxelizer*` and a `CudaManager*`. If the editor
- * tore those down while a bake ran, the worker would launch kernels into a
+ * tore those down while a voxelize pass ran, the worker would launch kernels into a
  * destroyed context. So `~VoxelizeTask` cancels and joins, and the owner must
  * declare this member BEFORE the voxelizer it borrows -- destruction runs in
  * reverse declaration order, which makes the ordering a property of the class
@@ -65,10 +65,10 @@
 namespace compute::svo {
 
     /**
-     * @brief A single background bake.
+     * @brief A single background voxelize pass.
      *
      * Not a pool and not a queue: one at a time, because the thing it produces is
-     * a layer the user asked for and because two concurrent bakes would need two
+     * a layer the user asked for and because two concurrent passes would need two
      * `OfflineVoxelizer`s and 4 MiB of scratch to serve a button nobody presses
      * twice.
      */
@@ -81,15 +81,15 @@ namespace compute::svo {
         VoxelizeTask& operator=(const VoxelizeTask&) = delete;
 
         /**
-         * @brief Copies the tree and starts the bake.
+         * @brief Copies the tree and starts the pass.
          *
-         * @param voxelizer borrowed for the length of the bake, and MUST NOT be
+         * @param voxelizer borrowed for the length of the pass, and MUST NOT be
          *        used by anyone else meanwhile. It outlives this only because the
          *        destructor joins -- see the header.
          * @param tree      COPIED. Take it on the tick thread, from the live
          *        registry, immediately before this call.
          *
-         * @return false when a bake is already running, the voxelizer is not
+         * @return false when a pass is already running, the voxelizer is not
          *         ready, or the request names no layer.
          */
         bool start(CudaManager* cuda, OfflineVoxelizer* voxelizer, const CsgTree& tree,
@@ -105,18 +105,18 @@ namespace compute::svo {
         bool isFinished() const { return m_state.load(std::memory_order_acquire) == State::Done; }
 
         /**
-         * @brief Collects a finished bake, joining the worker.
+         * @brief Collects a finished pass, joining the worker.
          *
-         * @return false while the bake is still running or when none was started,
+         * @return false while the pass is still running or when none was started,
          *         in which case @p out is untouched.
          *
-         * ⚠️ CHECK `out.ok`. A false `ok` means the bake was cancelled or lost a
+         * ⚠️ CHECK `out.ok`. A false `ok` means the pass was cancelled or lost a
          * sector, and the result must be discarded rather than installed -- half
          * a layer is indistinguishable from a whole one once it is in a store.
          */
         bool poll(OfflineVoxelizeResult& out);
 
-        /// Asks the bake to stop at the next sector boundary. The task stays
+        /// Asks the pass to stop at the next sector boundary. The task stays
         /// running until poll() collects it; the result will have `ok == false`.
         void cancel() { m_control.cancel.store(true, std::memory_order_relaxed); }
 
@@ -124,7 +124,7 @@ namespace compute::svo {
         /// tick thread while the worker runs -- see VoxelizeControl.
         float progress() const { return m_control.progress(); }
 
-        /// What the bake was started for, or 0. Held so the completion path can
+        /// What the pass was started for, or 0. Held so the completion path can
         /// name the layer without the caller keeping a parallel copy -- which is
         /// exactly the bookkeeping that cost shift 24 a whole pass.
         uint64_t layerUuid() const { return m_layerUuid; }
@@ -141,7 +141,7 @@ namespace compute::svo {
         VoxelizeControl m_control;
 
         /// ⚠️ THE TREE THE WORKER COMPILES AGAINST, OWNED HERE. A `unique_ptr`
-        /// rather than a value so that starting a bake does not copy the tree
+        /// rather than a value so that starting a pass does not copy the tree
         /// twice, and so the address handed to the worker cannot move if this
         /// object is itself moved.
         std::unique_ptr<CsgTree> m_tree;

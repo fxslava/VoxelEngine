@@ -318,12 +318,12 @@ namespace compute::svo {
      * makes it the largest single memory commitment in the engine -- and one the
      * user has to see BEFORE they agree to it.
      *
-     * ⚠️ AND IT WAS SIX TIMES LOW UNTIL IT WAS MEASURED AGAINST A REAL BAKE.
+     * ⚠️ AND IT WAS SIX TIMES LOW UNTIL IT WAS MEASURED AGAINST A REAL VOXELIZE PASS.
      * The constant was §0.12.5's 1,970 B, which is a TERRAIN chunk banked out of
      * the global arena -- a different population from an isolated layer's field.
      * `Big.scene` quoted 33.3 MiB and spent 151.90 MiB. See the definition for
      * the two measurements the current figure comes from.
      */
-    uint64_t estimateBakeBytes(const VoxelizeFootprint& footprint);
+    uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint);
 
 } // namespace compute::svo

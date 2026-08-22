@@ -82,6 +82,13 @@ namespace editor {
         /// so focusing does not also spin the view.
         void focusOn(const DirectX::XMFLOAT3& center, float radius);
 
+        /// Places the eye and aims it outright, bypassing the gestures above.
+        /// For unattended runs, which have a route to follow rather than a mouse
+        /// to read. `focusDistance` is re-derived from `pivotDistance` so a pan
+        /// or a placement issued afterwards still scales sensibly.
+        void setPose(const DirectX::XMFLOAT3& eye, float yawRadians, float pitchRadians,
+                     float pivotDistance);
+
         // --- projection --------------------------------------------------------
 
         // Viewport pixels come from the Viewport panel, so the projection always

@@ -59,6 +59,28 @@ namespace editor {
         /// Viewport panel owns it from the first frame on; `Count` means "leave
         /// it alone", so the switch's absence is not itself a setting.
         renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Count;
+
+        /// Unattended operation: the camera follows a fixed route instead of the
+        /// mouse, and the scene target is pinned to `headlessWidth/Height`
+        /// instead of the Viewport panel's content region.
+        ///
+        /// Both matter for measurement rather than tidiness. Live ImGui state
+        /// leaks stray gestures into a run nobody is watching, and a run that
+        /// drifted the eye from (0,20,-100) to (-436,180,143) spent most of its
+        /// frames off the terrain -- the drop in LOD0 draws that was read as a
+        /// cache fault was the camera being somewhere else. And a Viewport that
+        /// comes up collapsed gives PageIdFeedback no tiles to sample, so the
+        /// visible set the eviction governor ranks against arrives empty.
+        ///
+        /// Implied by --exit-after-frame, which is the only way a run ends
+        /// without a hand on the window.
+        bool headless = false;
+
+        /// Pixels the offscreen scene target is pinned to while `headless`.
+        /// A fixed size rather than the window's, so the tile count
+        /// PageIdFeedback samples is the same on every machine.
+        uint32_t headlessWidth  = 1920;
+        uint32_t headlessHeight = 1080;
     };
 
     // Which navigation gesture currently owns the pointer. Held as a mode rather
@@ -97,7 +119,12 @@ namespace editor {
     private:
         void routeInput();
         void setCursorConfined(bool enabled);
-        void updateCamera();
+        void updateCamera(uint64_t frameIndex);
+
+        /// Places the camera on the unattended route for @p frameIndex. Returns
+        /// false when there is no route to follow, which is every interactive
+        /// run. See kHeadlessRoute in the .cpp.
+        bool applyHeadlessCamera(uint64_t frameIndex);
 
         /// Advances the simulation while playing. Under ENGINE_EDITOR it also
         /// performs the EDIT <-> PLAY transition the toolbar asked for; without

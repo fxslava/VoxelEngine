@@ -1276,9 +1276,9 @@ namespace editor {
             //
             // ⚠️ DRAINED HERE RATHER THAN INSIDE THE STREAMER, and not for want
             // of a pointer. A coarse fill runs `CsgEvaluator`, which reuses one
-            // program buffer and one chunk list -- safe per STREAM, and shift 23
-            // paid a session for a fourth driver on a stream that already had
-            // one (CUDA_ERROR_ILLEGAL_ADDRESS on `Big.scene`). Requesting is not
+            // program buffer and one chunk list -- safe per STREAM. A fourth
+            // driver on a stream that already had one cost
+            // CUDA_ERROR_ILLEGAL_ADDRESS on `Big.scene`. Requesting is not
             // filling: this only sets a bit, and the bake's own tick does the
             // work on the bake's own stream.
             if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
@@ -1348,9 +1348,8 @@ namespace editor {
             // ⚠️ WALL-CLOCK FRAME TIME, AND IT IS THE FIRST LINE FOR A REASON.
             // Every other number in this heartbeat is a counter, and a counter
             // that has gone UP is indistinguishable from progress until you know
-            // what it cost. Shift 18 raised the bake's throughput fivefold and
-            // dropped the editor to ~14 FPS doing it; nothing already printed
-            // here would have said so.
+            // what it cost: raising the bake's throughput fivefold once dropped
+            // the editor to ~14 FPS, and nothing already printed here said so.
             {
                 using clock = std::chrono::steady_clock;
                 static clock::time_point lastBeat{};
@@ -1362,6 +1361,17 @@ namespace editor {
                 }
                 lastBeat = now;
             }
+
+            // WHERE THE EYE IS, printed beside the counters that depend on it.
+            // Every cascade count, every band and the whole eviction ranking are
+            // functions of this position, and without it a camera that has
+            // wandered off the terrain is indistinguishable from a cache that
+            // stopped working: a drop in LOD0 draws was once read as an eviction
+            // fault when the eye had in fact drifted to (-436, 180, 143), which is
+            // empty space. One line, once every 120 frames.
+            LOG_INFO("[Editor] Camera: eye ({:.1f}, {:.1f}, {:.1f}) looking at "
+                     "({:.1f}, {:.1f}, {:.1f})",
+                     eye.x, eye.y, eye.z, focus.x, focus.y, focus.z);
 
             const bool smooth = renderManager->isSmoothMeshEnabled();
             if (smooth) {
@@ -1377,8 +1387,8 @@ namespace editor {
             // ══ WHAT THE CACHE IS ACTUALLY DRAWING, PER CASCADE ═══════════════
             //
             // The line above reports the PER-FRAME pool, which is the fallback
-            // path -- it says nothing about the cache, and since shift 13 the
-            // cache is what a SmoothMesh scene is normally drawn from. Without
+            // path -- it says nothing about the cache, and the cache is what a
+            // SmoothMesh scene is normally drawn from. Without
             // this, an unattended run cannot tell "the near field is being drawn
             // at LOD0" from "the near field is being drawn at all", which is the
             // one question the scheduler work exists to answer and the one
@@ -1540,8 +1550,8 @@ namespace editor {
                 // ⚠️ THE COST OF THE BAKE TO THE EDITOR THREAD, WHICH IS NOT
                 // THE COST OF THE BAKE. update() issues the work: several
                 // driver calls per chunk-LOD pair, from this thread, while the
-                // GPU may be idle. Shift 18 uncapped how many jobs advance per
-                // tick and that multiplied this by the queue depth. `peak` is
+                // GPU may be idle. Uncapping how many jobs advance per tick
+                // multiplied this by the queue depth. `peak` is
                 // the number that matters -- most ticks advance nothing.
                 const compute::svo::VoxelBakeStats& bake = renderManager->bakePipeline()->stats();
                 const double advancePerTick = bake.updateTicks
@@ -1593,8 +1603,8 @@ namespace editor {
                 // ══ THE GHOST NEIGHBOURS, WHICH NOTHING ELSE REPORTS ═════════
                 //
                 // Slots held only so somebody else's mesh could sample across a
-                // boundary. Before shift 19 each of these was announced as new
-                // density, queued for a mesh of its own, and dragged its own
+                // boundary. Each of these used to be announced as new density,
+                // queued for a mesh of its own, dragging its own
                 // eight-neighbour halo into the backlog behind it -- so the
                 // count printed here is, per fault-in, the work that is no
                 // longer being manufactured.
@@ -1697,10 +1707,9 @@ namespace editor {
                 // §0.12.10 measured as the cheaper answer. In a world nothing has
                 // voxelized, 0% is correct and is not a verdict on anything.
                 //
-                // ⚠️ AND `sectorChunks / sectorEncodes` IS WHAT §0.12.10 SAID TO
-                // FIX. It was 1.0 -- one chunk per encode against an eviction rate
-                // of thousands a second -- and the whole of shift 22's throughput
-                // argument is that it now approaches 64. A figure near 1 here means
+                // AND `sectorChunks / sectorEncodes` IS THE BATCHING RATIO. It
+                // was 1.0 -- one chunk per encode against an eviction rate of
+                // thousands a second -- and now approaches 64. A figure near 1 means
                 // the batch is finding no siblings, which is a voxelize pass
                 // visiting chunks out of sector order, not a tuning problem.
                 if (const compute::svo::BitstreamArena* l2 = simEngine.getDensityWarmCache()) {
@@ -1993,7 +2002,7 @@ namespace editor {
         }
 
         outPages = footprint.totalPages();
-        outBytes = compute::svo::estimateBakeBytes(footprint);
+        outBytes = compute::svo::estimateVoxelizeBytes(footprint);
         return true;
     }
 
@@ -2124,8 +2133,8 @@ namespace editor {
         }
 
         // ⚠️ THE RULE ITSELF LIVES IN voxelLayerReconcile.h, WHICH NEEDS NO
-        // ENGINE. It decides what gets DELETED, and shift 24 lost a whole
-        // voxelize pass to it being fed a claim list built from the wrong uuid,
+        // ENGINE. It decides what gets DELETED, and a whole voxelize pass was
+        // once lost to it being fed a claim list built from the wrong uuid,
         // so the decision is asserted directly rather than only through this
         // function -- which cannot run without CUDA and a world. `voxelizingUuid`
         // is the in-flight exemption: between begin() and the completion
@@ -2536,8 +2545,8 @@ namespace editor {
         // WARNING: BOTH UUIDS, AND THE CALLBACK NEEDS BOTH. voxelizingUuid is
         // what the engine keyed the new VoxelLayer by and is what the entity the
         // callback creates has to carry; voxelizingSourceUuid names the CSG
-        // subtree the callback destroys. Handing over only the first -- which is
-        // what shift 23 did -- makes the callback look the baked uuid up in the
+        // subtree the callback destroys. Handing over only the first makes the
+        // callback look the voxelized uuid up in the
         // scene, find nothing (its entity does not exist yet, and creating it is
         // the callback's whole job), give up, and leave a freshly encoded layer
         // that syncVoxelLayers() collects on the next frame. See VoxelizeOutcome.

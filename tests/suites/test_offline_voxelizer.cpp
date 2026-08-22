@@ -169,8 +169,8 @@ TEST_F(VoxelizeFootprintTest, ThePerAxisVoxelSizeIsNotTheGridPitch) {
            "the answer you get from getVoxelSizeY(), which describes the box the user typed "
            "and not the grid the voxels are in";
 
-    EXPECT_FLOAT_EQ(bakePageSpan(world, 0), world.getVoxelSizeX() * 32.0f);
-    EXPECT_FLOAT_EQ(bakePageSpan(world, 2), world.getVoxelSizeX() * 32.0f * 4.0f)
+    EXPECT_FLOAT_EQ(voxelizePageSpan(world, 0), world.getVoxelSizeX() * 32.0f);
+    EXPECT_FLOAT_EQ(voxelizePageSpan(world, 2), world.getVoxelSizeX() * 32.0f * 4.0f)
         << "a LOD2 page covers four chunks per axis, so its span is four times the fine one";
 }
 
@@ -1160,7 +1160,7 @@ TEST_F(OfflineVoxelizerTest, EachCascadeSpansTwiceThePreviousOne) {
     const SvoWorldConfig cfg = world();
 
     const float fineStep = voxelizeStep(cfg, 0);
-    const float fineSpan = bakePageSpan(cfg, 0);
+    const float fineSpan = voxelizePageSpan(cfg, 0);
 
     EXPECT_FLOAT_EQ(fineSpan, fineStep * float(SVO_PAGE_DIM))
         << "a page is not 32 voxels of its own cascade's step";
@@ -1170,7 +1170,7 @@ TEST_F(OfflineVoxelizerTest, EachCascadeSpansTwiceThePreviousOne) {
 
         EXPECT_FLOAT_EQ(voxelizeStep(cfg, lod), fineStep * scale)
             << "LOD" << lod << " voxel step is not 2^" << lod << " times LOD0";
-        EXPECT_FLOAT_EQ(bakePageSpan(cfg, lod), fineSpan * scale)
+        EXPECT_FLOAT_EQ(voxelizePageSpan(cfg, lod), fineSpan * scale)
             << "LOD" << lod << " page span is not 2^" << lod << " times LOD0";
     }
 }

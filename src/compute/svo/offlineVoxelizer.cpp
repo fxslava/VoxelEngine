@@ -10,7 +10,7 @@
 namespace compute::svo {
 
     namespace {
-        // ══ WHAT A BAKED PAGE ACTUALLY COSTS ═══════════════════════════════
+        // ══ WHAT A VOXELIZED PAGE ACTUALLY COSTS ═══════════════════════════════
         //
         // ⚠️ THIS WAS 1,970 B AND THE DIALOG QUOTED SIX TIMES LESS THAN THE PASS
         // SPENT. That figure is §0.12.5's, measured on TERRAIN chunks banked out
@@ -286,7 +286,7 @@ namespace compute::svo {
     }
 
     // =======================================================================
-    // THE BAKE
+    // THE VOXELIZE PASS
     // =======================================================================
 
     bool OfflineVoxelizer::voxelizeLayer(const OfflineVoxelizeRequest& request, OfflineVoxelizeResult& out,
@@ -337,7 +337,7 @@ namespace compute::svo {
                  "~{:.1f} MiB of L2, on private scratch.",
                  request.layerUuid, out.footprint.totalPages(),
                  std::min(request.maxLod, uint32_t(SVO_MAX_LODS)),
-                 estimateBakeBytes(out.footprint) / (1024.0 * 1024.0));
+                 estimateVoxelizeBytes(out.footprint) / (1024.0 * 1024.0));
 
         bool ok = true;
 
@@ -432,7 +432,7 @@ namespace compute::svo {
         return ok;
     }
 
-    uint64_t estimateBakeBytes(const VoxelizeFootprint& footprint) {
+    uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint) {
         return footprint.totalPages() * kMeasuredBytesPerChunk;
     }
 

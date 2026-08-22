@@ -53,12 +53,25 @@ index into a finite grid.
 Neither word may be used for the other. A voxelization pass writes *all* LODs — the coarse
 levels are never re-derived at runtime for a voxelized layer.
 
-**5. Coarse density must be filtered, never point-sampled.**
+**5. The chunk grid is uniform in the X-derived voxel size, on all three axes.**
+
+`getVoxelSizeY()` and `getVoxelSizeZ()` describe the box the scene author typed. They are not
+the grid the voxels sit in: every kernel that places density takes one `voxelSize` and uses X's
+on all three axes, so chunk `cy` covers `32 * voxelSizeX` whatever the per-axis number says.
+
+Any world-to-chunk conversion that divides by a per-axis size drifts from the kernel, and the
+drift reaches a whole chunk row by mid-height. Nothing faults and no counter moves — the symptom
+is geometry a row from where it was authored, plus holes at the row that was claimed and never
+stored. Reach for the per-axis sizes only when the authored box is genuinely what is meant.
+
+A cubic test world makes the three equal and hides the entire class of bug.
+
+**6. Coarse density must be filtered, never point-sampled.**
 
 Point-sampled CSG evaluation at a coarse step aliases, and at speed the aliasing crawls.
 Every coarse page must be the result of a low-pass filter over the density it represents.
 
-**6. Coarse-first allocation, fine-first eviction.**
+**7. Coarse-first allocation, fine-first eviction.**
 
 | direction | order | what it protects |
 |---|---|---|
@@ -135,6 +148,8 @@ to supersampling that node alone.
 | Single-tick bake | Estimate allocates nothing; Mesh reserves and writes in the same tick; the promotion and the completion event are ordered on one stream. |
 | Cubes | Retired, enum value burned, and the shell purged from the store, the resolution layer, the draw pass, the command signature and the metrics. |
 | Hard LOD priority | `planMeshBudget()` and `CascadeBudgetCoordinator::evictOne()` both sweep cascade-major — everything at cascade *l* is surrendered before anything at *l+1* is considered. |
+| Geometry budget governor | Runs every tick, ahead of the bake's reservations. The mesh pool no longer refuses allocations under load. Gated on a non-empty visible set: an empty PageID readback means *no information*, never *nothing is visible*. |
+| Deterministic unattended runs | `--headless` (implied by `--exit-after-frame`) follows a fixed three-waypoint camera route and pins the scene target to 1920x1080, so the dock layout cannot starve `PageIdFeedback` of tiles and stray input cannot move the eye. Two runs of one build see the same chunks at the same frames. |
 
 **A record may not store an offset.** `compactAndSwap()` relocates every live block, so a
 `firstVertex` captured at publish time is wrong the moment a compaction runs. A record stores
@@ -155,17 +170,7 @@ built-in LRU; the layer caches keep it permanently.
 
 ## Next
 
-### 1. Wire the geometry budget governor into the frame
-
-`VoxelRenderManager::enforceGeometryBudget()` exists, is correct and is tested; the call site
-is deliberately commented out. With the PageID readback reporting near-nothing on a static
-camera every chunk ranks invisible, the first sweep walks the whole cache, and the bake
-re-makes what was just taken.
-
-**Blocked on:** the feedback loop answering for a static camera, and the bake not re-queueing
-what the governor just declined to keep.
-
-### 2. Spatial hash page table
+### 1. Spatial hash page table
 
 The dense global page table cannot exist for an infinite world. It is replaced by a GPU
 `StructuredBuffer` holding only resident pages: `uint64` key (20 signed bits each of CX/CY/CZ
@@ -184,7 +189,7 @@ factor 0.5. 32,768 resident pages costs 768 KiB.
   table has no empty descendant cells to broadcast into, and inserting an entry per covered
   descendant is catastrophic — one LOD6 page covers 262,144 LOD0 chunks.
 
-### 3. Migrate the coarse cascades
+### 2. Migrate the coarse cascades
 
 Makes the pyramid and the cascade-major order load-bearing: `requestPage()` becomes a real
 chain operation across eleven levels rather than a single-level grant.
@@ -192,13 +197,13 @@ chain operation across eleven levels rather than a single-level grant.
 **Cost:** ~14.3% ancestor overhead on the page budget for a dense resident subtree (the series
 `1 + 1/8 + 1/64 + ... = 8/7`), plus a permanently resident root set.
 
-### 4. Filtered coarse density
+### 3. Filtered coarse density
 
 Per "Coarse density" above, per node: `csg_eval_chunk_kernel` takes the cascade's world step so
 each node can filter itself. The voxelized branch is already correct — it reads data the
 voxelization pass filtered.
 
-### 5. Procedural bootstrap
+### 4. Procedural bootstrap
 
 **Screen-space `PageIdFeedback` only reports chunks that put a pixel on screen, and un-meshed
 geometry draws no pixels** — so newly spawned procedural geometry requests nothing, is never
@@ -215,7 +220,7 @@ bake, inject. From the next frame ordinary visibility dictatorship takes over.
   and log when the clamp fires; a primer that always clamps means the target is wrong for that
   content scale.
 
-### 6. Sparse sub-chunk meshing
+### 5. Sparse sub-chunk meshing
 
 When the ancestor walk returns a coarser source than requested, generate a sparse vertex grid
 at the source's native resolution, geometrically clamped into the requested region. **No
@@ -307,5 +312,18 @@ Recorded because acting on the original wording produces working code that is wr
 - **A LOD0 page index also indexes the two legacy mip pools**, which are sized for `maxPages`.
   LOD0 therefore claims its whole block from the unified pool at bring-up, with a hard check at
   initialisation. This coupling dies with the legacy mips, not before.
+- **The geometry governor's "self-manufactured backlog" was a measurement artefact.** The
+  drawn set collapsing to `[L0:5 L1:28 L2:88]` was recorded on an unattended run whose camera
+  had drifted off the terrain into empty space, rendering through a Viewport that had come up
+  collapsed — so `PageIdFeedback` had almost no tiles to sample and nearly every chunk ranked
+  invisible. With the route pinned and the target fixed at 1920x1080 the same ceiling holds the
+  drawn set flat and takes mesh-pool allocation failures on `Big.scene` from 410 to 0. The
+  policy was never the problem; the visible set it ranked against was.
+- **A per-axis world-to-chunk conversion is still live in four places** — `svoScout::dispatch`,
+  `collectPromotionBounds`, `VoxelBakePipeline::selectScheduleOrder` and
+  `distanceSqToChunkCentre`. Each computes a chunk's world position from `getVoxelSizeY/Z` and
+  so drifts from the kernels per rule 5. They are scheduling and streaming heuristics rather
+  than placement, so the drift costs ranking accuracy rather than misplaced geometry — but they
+  are the same defect and should be converted through `voxelizePageSpan()`.
 - **`parentKeyOf()` is an arithmetic shift, not a divide.** A divide rounds toward zero, which
   folds geometry across the world axis: chunks -1 and -2 are siblings, -1 and 0 are not.

@@ -106,9 +106,9 @@ namespace compute::render {
 
         m_cuda->warmupCache({
             "shaders/render.ptx|mark_and_compact_2d_tiles_kernel",
-            "shaders/render.ptx|extract_mc_cells_lod_kernel", // [NEW] Warm up the new kernel
-            "shaders/render.ptx|clamp_count_kernel",          // [FIX] Clamp for indirect counters
-            "shaders/mc.ptx|mc_estimate_chunk_cost_kernel"    // [NEW] Budget pre-pass
+            "shaders/render.ptx|extract_mc_cells_lod_kernel",
+            "shaders/render.ptx|clamp_count_kernel",
+            "shaders/mc.ptx|mc_estimate_chunk_cost_kernel"
         });
 
         // --- 1. Tiles, multi-buffered per frame slot -------------------------
@@ -652,7 +652,7 @@ namespace compute::render {
 
         // Only ever a rebuild of a cache that is already up. r_voxelCachedGeometry
         // is deliberately NOT consulted: it selects which representation DRAWS
-        // (SESSION_HANDOFF §4a) and the cache runs either way, so tearing down on
+        // and the cache runs either way, so tearing down on
         // it here would turn a live A/B toggle into a one-way switch -- nothing
         // would ever schedule the rebuild that brought the pools back.
         if (!m_cacheEnabled) return;
@@ -778,25 +778,29 @@ namespace compute::render {
 
         if (m_dataReady) primeCacheFromNewDensity();
 
-        // ⚠️ enforceGeometryBudget() IS DELIBERATELY NOT CALLED HERE, AND THE
-        // REASON IS MEASURED. It ranks by RULE A visibility, which comes from the
-        // PageID readback -- and that readback reports a handful of chunks or
-        // none at all on a static camera. With an empty visible set every chunk
-        // is invisible, so the first sweep walks the WHOLE cache, the ceiling
-        // keeps it walking into the coverage cascades, and the bake immediately
-        // re-makes what was just taken.
+        // Before the bake reserves anything: room freed after a reservation has
+        // already been refused is a hole on screen for a frame.
         //
-        // Measured on Big.scene at an 85% ceiling: the drawn set collapsed from
-        // [L0:540 L1:306 L2:33] to [L0:5 L1:28 L2:88], the resident set fell from
-        // 2,118 chunks to 1,440, and the governor's own take grew every heartbeat
-        // instead of settling. That is a self-manufactured backlog, not a budget
-        // being enforced.
+        // AN EMPTY VISIBLE SET MEANS "NO INFORMATION", NOT "NOTHING IS VISIBLE",
+        // and conflating the two is what made this call unsafe before. Rule A
+        // ranks an unreported chunk as invisible, so a frame whose PageID
+        // readback has not landed marks the WHOLE cache evictable: the sweep
+        // walks into the coverage cascades and the bake re-makes what was just
+        // taken. Measured then at an 85% ceiling on Big.scene -- the drawn set
+        // collapsed from [L0:540 L1:306 L2:33] to [L0:5 L1:28 L2:88].
         //
-        // The policy underneath is correct and is exercised by the MeshBudget
-        // suite; what is missing is a visible set worth ranking against. Enabling
-        // this needs the feedback loop to answer for a static camera, and the
-        // bake to stop re-queueing what the governor has just decided not to
-        // keep -- neither is in this shift.
+        // The readback answers from the first frames of a run and keeps
+        // answering, so this gate costs nothing in steady state; what it
+        // excludes is the startup window before the ring is primed, and any
+        // frame the feedback pass did not run.
+        //
+        // The BAKE's stream, and issued immediately before its update(): the
+        // table this republishes and the pools that update() reserves from are
+        // the same memory, so the two have to be ordered against each other on
+        // one stream rather than merely both be "on the GPU".
+        if (m_bakePipeline.stream() && m_resolution.visibleChunkCount() != 0) {
+            enforceGeometryBudget(m_bakePipeline.stream());
+        }
 
         m_bakePipeline.update(frameFenceValue, completedFenceValue);
     }
@@ -1133,7 +1137,6 @@ namespace compute::render {
 
         for (uint32_t i = 0; i < svo::SVO_LEGACY_LODS; ++i) {
 
-            // [FIX] Clean up the new MC buffers!
             if (m_extMemMcArgs[i])    { cuDestroyExternalMemory(m_extMemMcArgs[i]); m_extMemMcArgs[i] = nullptr; }
             if (m_extMemMcCells[i])   { cuDestroyExternalMemory(m_extMemMcCells[i]); m_extMemMcCells[i] = nullptr; }
 
@@ -1263,9 +1266,17 @@ namespace compute::render {
 
         auto worldConfig = m_svo->getWorldConfig();
         DirectX::XMFLOAT3 camPos = camera.getPosition();
-        float camVoxX = (camPos.x - worldConfig.worldMin.x) / worldConfig.getVoxelSizeX();
-        float camVoxY = (camPos.y - worldConfig.worldMin.y) / worldConfig.getVoxelSizeY();
-        float camVoxZ = (camPos.z - worldConfig.worldMin.z) / worldConfig.getVoxelSizeZ();
+        // LOD0 voxels, X-derived on ALL THREE AXES. The chunk grid is uniform in
+        // getVoxelSizeX() -- the per-axis sizes describe the authored box, not the
+        // grid the voxels sit in -- and every record centre this is compared
+        // against is `c * 32 + 16` in that uniform space. Dividing Y by
+        // getVoxelSizeY() drifts by a whole chunk row by mid-height, which ranks
+        // the wrong chunks as near and puts the governor and the draw lists in a
+        // different place than the sampler. See voxelizeFootprint.h.
+        const float voxelStep = worldConfig.getVoxelSizeX();
+        float camVoxX = (camPos.x - worldConfig.worldMin.x) / voxelStep;
+        float camVoxY = (camPos.y - worldConfig.worldMin.y) / voxelStep;
+        float camVoxZ = (camPos.z - worldConfig.worldMin.z) / voxelStep;
 
         // The bands the PageID feedback pass asks its question in. Published
         // here unconditionally, and NOT inside the m_cacheEnabled block below
@@ -1848,7 +1859,7 @@ namespace compute::render {
                 (CUdeviceptr)0, 0u
             );
 
-            // [FIX] Clamp before the readback: generateMesh must not read cells
+            // Clamp before the readback: generateMesh must not read cells
             // beyond the actually written range of the buffer.
             m_cuda->launchKernel("shaders/render.ptx|clamp_count_kernel", 1, 1, 1,  1, 1, 1,  stream,
                 mcCountPtr, m_maxMcCells);

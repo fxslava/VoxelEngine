@@ -35,7 +35,7 @@ namespace editor {
      *                  subtree as one undoable composite
      *
      * @note Two uuids are in play. The engine's VoxelLayer is keyed by the
-     *       BAKED uuid, and so is the entity the completion callback creates,
+     *       VOXELIZED uuid, and so is the entity the completion callback creates,
      *       which is what makes the layer nameable and Ctrl+Z able to
      *       unregister it through EditorVoxelWorld::syncVoxelLayers(). Keying
      *       it by the source uuid leaves the two unrelated and composites the

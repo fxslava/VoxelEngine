@@ -44,6 +44,12 @@ namespace {
     //                          Chiefly for `pagelods`, which is the only direct
     //                          evidence about what the paging feedback asks for
     //                          and was otherwise unreachable without a mouse.
+    // --headless             : follow a fixed camera route and render the scene
+    //                          at a pinned 1920x1080 instead of reading the
+    //                          mouse and the dock layout. Implied by
+    //                          --exit-after-frame, which is the only way a run
+    //                          ends without a hand on the window. See
+    //                          EditorRunOptions::headless.
     // --raw-codec            : store voxelized density UNCOMPRESSED, so neither
     //                          pack_bitstream_kernel nor the decoder runs. A
     //                          diagnostic that leaves the sector keys, the
@@ -104,6 +110,8 @@ namespace {
                 }
             } else if (wcscmp(argv[i], L"--voxelize-after") == 0 && i + 1 < argc) {
                 options.voxelizeAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--headless") == 0) {
+                options.headless = true;
             } else if (wcscmp(argv[i], L"--raw-codec") == 0) {
                 compute::svo::setSectorCodecBypass(true);
             } else if (wcscmp(argv[i], L"--view-mode") == 0 && i + 1 < argc) {
@@ -117,6 +125,12 @@ namespace {
         }
 
         LocalFree(argv);
+
+        // A frame limit is the only thing that ends a run without a window
+        // close, so it is by construction unattended -- and an unattended run
+        // that reads the mouse is the one that flew the camera off the terrain.
+        if (options.exitAfterFrame > 0) options.headless = true;
+
         return options;
     }
 }
@@ -125,8 +139,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();
-    if (options.exitAfterFrame > 0) {
-        LOG_INFO("[Editor] Headless mode: exiting after {} frame(s)", options.exitAfterFrame);
+    if (options.headless) {
+        LOG_INFO("[Editor] Headless: fixed camera route, scene target pinned to {}x{}, "
+                 "exiting after {} frame(s).",
+                 options.headlessWidth, options.headlessHeight, options.exitAfterFrame);
     }
 
     editor::EditorApp app;

@@ -149,6 +149,18 @@ namespace editor {
         flySpeed = std::clamp(focusDistance * 0.5f, kMinFlySpeed, kMaxFlySpeed);
     }
 
+    void EditorCamera::setPose(const XMFLOAT3& eye, float yawRadians, float pitchRadians,
+                               float pivotDistance) {
+        position = eye;
+        yaw      = yawRadians;
+
+        // The same clamp look() applies. A caller that asks for straight down
+        // gets straight down; one that asks past the pole is brought back to it
+        // rather than allowed to roll the view over.
+        pitch         = std::clamp(pitchRadians, -kPitchLimit, kPitchLimit);
+        focusDistance = std::clamp(pivotDistance, kMinFocusDistance, kMaxFocusDistance);
+    }
+
     void EditorCamera::setViewportSize(uint32_t width, uint32_t height) {
         if (width == 0 || height == 0) return;
 

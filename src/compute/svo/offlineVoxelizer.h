@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file offlineVoxelizer.h
- * @brief Baking one layer into finished bitstreams, on scratch nobody else can
+ * @brief Voxelizing one layer into finished bitstreams, on scratch nobody else can
  *        see.
  *
  * ============================================================================
@@ -18,15 +18,15 @@
  *     the pass either pinned it -- taking a slot out of the renderer's pool for
  *     the length of a sector -- or read a slot somebody else had refilled.
  *   * the density it read was the COMPOSITE: substrate, the whole CSG stack, and
- *     every other layer. A baked layer carries its ancestor's blend mode and is
- *     composited on top of all of that AGAIN, so a `Subtract` layer's bake
+ *     every other layer. A voxelized layer carries its ancestor's blend mode and is
+ *     composited on top of all of that AGAIN, so a `Subtract` layer's voxelize
  *     filled back in exactly what the subtraction removed.
  *   * `Forced` residency drove `flushDirtyForSpace()`, which encodes and evicts
- *     to make room -- so a bake did not merely use the caches, it evicted the
+ *     to make room -- so a voxelize did not merely use the caches, it evicted the
  *     camera's working set to run.
  *
  * None of those is a bug in the pager. They are all consequences of a producer
- * running inside a consumer's cache. So the bake now owns everything it touches:
+ * running inside a consumer's cache. So the voxelize now owns everything it touches:
  *
  *     one 2 MiB device scratch pool  -- 64 pages, one sector's worth
  *     one CsgEvaluator               -- its own, on its own stream
@@ -42,7 +42,7 @@
  * ⚠️ SYNCHRONOUS, AND THAT IS THE FEATURE
  * ============================================================================
  *
- * `bakeLayer()` blocks until the whole footprint is encoded. It is not a
+ * `voxelizeLayer()` blocks until the whole footprint is encoded. It is not a
  * coroutine, has no cursor, cannot be stepped and holds no state between calls.
  * That is what makes it TESTABLE: `test_offline_voxelizer.cpp` calls it, waits,
  * and inspects the bytes. The old pass's coordinate handling was reachable only
@@ -51,18 +51,18 @@
  *
  * Being blocking is also what makes the threading trivial: `voxelizeTask.h` runs
  * exactly this call on a worker and hands the finished bytes back. There is no
- * partially-baked state for anything to observe.
+ * partially-voxelized state for anything to observe.
  *
  * ============================================================================
  * ⚠️ THE RESULT IS HOST BYTES, NOT A STORE
  * ============================================================================
  *
- * `bakeLayer()` fills an `OfflineBakeResult` with one finished container per
+ * `voxelizeLayer()` fills an `OfflineVoxelizeResult` with one finished container per
  * sector. It does NOT write into a `SectorBitstreamStore`, and the reason is
  * threading rather than taste: a store is a `BitstreamArena` plus a schema, both
  * documented "not thread-safe", and a `VoxelLayer` cannot be constructed without
  * a `CudaManager` the main thread owns. So the worker produces bytes, the main
- * thread creates the layer and calls `installBake()`, and nothing shared is ever
+ * thread creates the layer and calls `installVoxelize()`, and nothing shared is ever
  * written from two threads. Filing the containers is a memcpy per sector.
  */
 
@@ -83,7 +83,7 @@
 namespace compute::svo {
 
     /**
-     * @brief What to bake.
+     * @brief What to voxelize.
      *
      * ⚠️ THE TREE IS A SNAPSHOT AND MUST OUTLIVE THE CALL. `CsgTree` was made a
      * self-contained value for this -- `CsgShapeSnapshot` copies every shape
@@ -92,24 +92,24 @@ namespace compute::svo {
      * keep editing the scene it came from. Passing a tree that is still being
      * rebuilt is the one way to use this wrongly.
      */
-    struct OfflineBakeRequest {
+    struct OfflineVoxelizeRequest {
         /// The AST. Borrowed; see above.
         const CsgTree* tree = nullptr;
 
-        /// The procedural layer to bake, by uuid. Its CONTENT alone is
+        /// The procedural layer to voxelize, by uuid. Its CONTENT alone is
         /// evaluated -- no substrate, no other layer, no stack join. See
         /// compileCsgProgram()'s `onlyLayerUuid`.
         ///
-        /// Zero bakes the whole world stack, which is meaningful only for a test.
+        /// Zero voxelizes the whole world stack, which is meaningful only for a test.
         uint64_t layerUuid = 0;
 
         /// The footprint, in world metres. `CsgTree::influenceBounds(layerUuid)`
         /// -- a conservative over-estimate, which is the correct direction.
         WorldBounds bounds;
 
-        /// One past the deepest cascade to bake. `1` is LOD0 alone.
+        /// One past the deepest cascade to voxelize. `1` is LOD0 alone.
         ///
-        /// The coarse cascades are baked from the SAME CSG expression at a larger
+        /// The coarse cascades are voxelized from the SAME CSG expression at a larger
         /// step, never downsampled from LOD0: that is what `CsgFillTarget` is for
         /// and it is why a coarse page needs nothing resident.
         uint32_t maxLod = SVO_MAX_LODS;
@@ -123,14 +123,14 @@ namespace compute::svo {
         /// its only copy; `Warm` only once a `.voxel` exists to re-read them from.
         BitstreamClass cls = BitstreamClass::Voxelized;
 
-        /// Codec or raw blocks. Every other property of the bake -- which pages are
+        /// Codec or raw blocks. Every other property of the voxelize -- which pages are
         /// walked, which cascades, the sector keys, the occupancy -- is identical
         /// either way, which is what lets the two modes be compared page for page.
         VoxelStorageMode storage = VoxelStorageMode::Compressed;
     };
 
     /// One sector's finished container, ready for `SectorBitstreamStore::putSector`.
-    struct BakedSector {
+    struct VoxelizedSector {
         uint32_t lod         = 0;
         uint32_t sectorIndex = 0;
 
@@ -141,7 +141,7 @@ namespace compute::svo {
         std::vector<uint8_t> container;
     };
 
-    struct OfflineBakeStats {
+    struct OfflineVoxelizeStats {
         /// Pages the CSG actually wrote, per cascade.
         uint64_t written[SVO_MAX_LODS] = { 0 };
 
@@ -173,25 +173,25 @@ namespace compute::svo {
     /// no cascade is omitted because a format string ran out of placeholders.
     std::string formatPerCascade(const uint64_t (&perLod)[SVO_MAX_LODS]);
 
-    struct OfflineBakeResult {
+    struct OfflineVoxelizeResult {
         VoxelizeFootprint        footprint;
-        std::vector<BakedSector> sectors;
-        OfflineBakeStats         stats;
+        std::vector<VoxelizedSector> sectors;
+        OfflineVoxelizeStats         stats;
 
-        /// False when the bake was refused, cancelled, or failed an encode.
+        /// False when the voxelize was refused, cancelled, or failed an encode.
         /// ⚠️ A FALSE RESULT MUST NOT BE INSTALLED. Half a layer looks exactly
         /// like a whole one to the compositor.
         bool ok = false;
     };
 
     /**
-     * @brief The two things a caller needs while a bake is running.
+     * @brief The two things a caller needs while a voxelize is running.
      *
-     * Atomics because the only caller that reads them mid-bake is on another
-     * thread -- `voxelizeTask.h`. A bake driven synchronously may pass nullptr
+     * Atomics because the only caller that reads them mid-voxelize is on another
+     * thread -- `voxelizeTask.h`. A voxelize driven synchronously may pass nullptr
      * and lose nothing.
      */
-    struct BakeControl {
+    struct VoxelizeControl {
         /// Set to stop at the next sector boundary. Polled between sectors and
         /// never inside one: a sector is the unit that is either encoded or not,
         /// and abandoning one half way leaves the encoder mid-flight.
@@ -200,7 +200,7 @@ namespace compute::svo {
         /// Pages of the footprint dealt with, and how many there are. For a
         /// progress bar, and honest about every cascade rather than about LOD0
         /// alone. `pagesTotal` is set once the footprint is known, so a reader
-        /// that sees 0 has arrived before the bake started rather than found an
+        /// that sees 0 has arrived before the voxelize started rather than found an
         /// empty layer.
         std::atomic<uint64_t> pagesDone{ 0 };
         std::atomic<uint64_t> pagesTotal{ 0 };
@@ -214,7 +214,7 @@ namespace compute::svo {
     };
 
     /**
-     * @brief The synchronous bake. One instance, one bake at a time.
+     * @brief The synchronous voxelize. One instance, one voxelize at a time.
      *
      * Not thread-safe -- but unlike everything else in this layer, it is safe on
      * ANY ONE thread, because it shares no state with the tick. That is the whole
@@ -226,7 +226,7 @@ namespace compute::svo {
          * @param svo READ ONLY. The world's dimensions and the terrain canvas
          *        texture handle, nothing else. This class never allocates a page,
          *        never touches a page table and never writes to an SVO pool --
-         *        `bakeLayer()` writes to `m_dScratch` and nowhere else.
+         *        `voxelizeLayer()` writes to `m_dScratch` and nowhere else.
          */
         bool initialize(CudaManager* cuda, SvoManager* svo);
         void destroy();
@@ -240,18 +240,18 @@ namespace compute::svo {
          * is started, so peak device use is the 2 MiB scratch plus the encoder's
          * own 2 MiB gather however large the layer is.
          *
-         * @param control optional. Cancellation in, progress out; see BakeControl.
-         *        A cancelled bake returns `ok == false` with whatever it had
+         * @param control optional. Cancellation in, progress out; see VoxelizeControl.
+         *        A cancelled voxelize returns `ok == false` with whatever it had
          *        produced, which the caller must discard -- see
-         *        OfflineBakeResult::ok.
+         *        OfflineVoxelizeResult::ok.
          *
          * @return false when the request is malformed, the footprint is empty, or
          *         any encode failed.
          */
-        bool bakeLayer(const OfflineBakeRequest& request, OfflineBakeResult& out,
-                       BakeControl* control = nullptr);
+        bool voxelizeLayer(const OfflineVoxelizeRequest& request, OfflineVoxelizeResult& out,
+                       VoxelizeControl* control = nullptr);
 
-        /// The stream every bake runs on. Its OWN, non-blocking, so a bake never
+        /// The stream every voxelize runs on. Its OWN, non-blocking, so a voxelize never
         /// serialises against the frame -- and so the evaluator's one scratch
         /// buffer has exactly one driver, which is the invariant a fourth CUDA
         /// stream cost shift 22 an illegal address to learn.
@@ -262,8 +262,8 @@ namespace compute::svo {
         /// then encodes the sector as one container. False on an encode failure;
         /// a sector with no pages in the footprint is skipped and is NOT a
         /// failure.
-        bool bakeSector(const OfflineBakeRequest& request, const SectorSpace& space,
-                        uint32_t lod, uint32_t sectorIndex, OfflineBakeResult& out);
+        bool voxelizeSector(const OfflineVoxelizeRequest& request, const SectorSpace& space,
+                        uint32_t lod, uint32_t sectorIndex, OfflineVoxelizeResult& out);
 
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
@@ -288,7 +288,7 @@ namespace compute::svo {
         /// Its own stream. See stream().
         CUstream m_stream = nullptr;
 
-        /// Reused across pages so a bake of 300,000 chunks does not allocate per
+        /// Reused across pages so a voxelize of 300,000 chunks does not allocate per
         /// page. One entry: the evaluator is handed a single page at a time,
         /// because each page of a sector needs a different scratch slot and the
         /// slot is what `RockChunkParams::pageIndex` carries.
@@ -297,7 +297,7 @@ namespace compute::svo {
     };
 
     /**
-     * @brief Files a finished bake into a layer's store.
+     * @brief Files a finished voxelize into a layer's store.
      *
      * MAIN THREAD. See the file header -- the store and its pool are not
      * thread-safe and the layer that owns them is built where the CudaManager is.
@@ -308,7 +308,7 @@ namespace compute::svo {
      *         space does not have; both are `rejects` on the store's counters and
      *         both mean bytes nothing can rebuild have been dropped.
      */
-    bool installBake(const OfflineBakeResult& result, SectorBitstreamStore& store);
+    bool installVoxelize(const OfflineVoxelizeResult& result, SectorBitstreamStore& store);
 
     /**
      * @brief The L2 RAM a footprint is expected to cost, in bytes.

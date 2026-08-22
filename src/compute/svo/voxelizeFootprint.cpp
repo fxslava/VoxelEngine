@@ -117,12 +117,12 @@ namespace compute::svo {
 
     // ── Page -> world ───────────────────────────────────────────────────────
 
-    float bakeVoxelStep(const SvoWorldConfig& config, uint32_t lod) {
+    float voxelizeStep(const SvoWorldConfig& config, uint32_t lod) {
         return coarseWorldStep(config.getVoxelSizeX(), lod);
     }
 
     float bakePageSpan(const SvoWorldConfig& config, uint32_t lod) {
-        return bakeVoxelStep(config, lod) * static_cast<float>(SVO_PAGE_DIM);
+        return voxelizeStep(config, lod) * static_cast<float>(SVO_PAGE_DIM);
     }
 
     DirectX::XMFLOAT3 bakePageOrigin(const SvoWorldConfig& config, uint32_t lod,

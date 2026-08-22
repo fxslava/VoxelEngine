@@ -234,7 +234,7 @@ namespace renderer {
         /// ⚠️ A CUDA-SHARED BUFFER IS THE CALLER'S TO RE-IMPORT. The pointer
         /// returned after a rebuild is a different resource with a different
         /// shared handle, so anything holding a CUexternalMemory over the old
-        /// one must destroy it BEFORE asking for the new size. VoxelMeshCache
+        /// one must destroy it BEFORE asking for the new size. PingPongMeshCache
         /// does this by destroy()-ing before it re-initialises.
         ///
         /// @return nullptr when the allocation was refused or failed -- which

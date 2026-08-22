@@ -163,7 +163,7 @@ namespace renderer {
     //
     // ⚠️ IT TINTS, IT DOES NOT REPLACE, and that is why it lives in the
     // voxel shader rather than in DebugViewPass. Every voxel draw is already
-    // grouped by class (VoxelMeshCache::MeshLodBlend), so the mode is one push
+    // grouped by class (MeshResolution::MeshLodBlend), so the mode is one push
     // constant per group and costs two extra ExecuteIndirects per cascade.
     enum class VoxelMeshDebugMode : uint32_t {
         /// The shipping path. The solid group is ONE ExecuteIndirect and the
@@ -210,7 +210,7 @@ namespace renderer {
     //     bits 0..3    VoxelMeshDebugMode. Zero means the shader returns
     //                  immediately, which is the shipping path.
     //     bits 4..7    the cascade actually being drawn, 0..10.
-    //     bits 8..9    VoxelMeshCache::DrawClass -- procedural, layer, fallback.
+    //     bits 8..9    MeshResolution::DrawLabel -- procedural, layer, fallback.
     //
     // ⚠️ PACKED HERE AND UNPACKED IN HLSL, WITH NO SHARED DECLARATION. The
     // same situation svo_page_state.cuh is in and handled the same way: matching
@@ -627,23 +627,6 @@ namespace renderer {
     // block inside the shared pool -- StartInstanceLocation cannot do it,
     // because it does not reach SV_InstanceID and the instances are read from a
     // StructuredBuffer rather than fetched by the input assembler.
-    //
-    // No alignas: the stride IS 20 and the command signature says so. Padding
-    // it to 32 would silently make every command after the first read from the
-    // wrong offset.
-    // The draw arguments are spelled out rather than embedding DrawIndirectArgs:
-    // that struct is alignas(16), so a member of it here would sit at offset 16
-    // and take the command to 32 bytes.
-    struct ShellChunkCommand {
-        uint32_t chunkId;                 ///< -> PushConstants::chunkId (first instance in the pool)
-        uint32_t VertexCountPerInstance;  ///< always 36 -- one cube
-        uint32_t InstanceCount;           ///< cubes in this chunk's block
-        uint32_t StartVertexLocation;
-        uint32_t StartInstanceLocation;
-    };
-    static_assert(sizeof(ShellChunkCommand) == 20,
-        "ShellChunkCommand must be tightly packed - the command signature stride depends on it");
-
     static_assert(sizeof(ShellInstance) == 8,
         "ShellInstance layout mismatch - must match src/kernels/render.cu");
     static_assert(alignof(ShellInstance) == 8,

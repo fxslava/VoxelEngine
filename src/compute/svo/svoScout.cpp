@@ -108,7 +108,7 @@ namespace compute::svo {
     // =======================================================================
     // THE SPIKE VIEW'S TILE BUFFER
     //
-    // The same interop VoxelMeshCache uses for its vertex pool: a D3D12
+    // The same interop PingPongMeshCache uses for its vertex pool: a D3D12
     // structured buffer, its shared handle imported into CUDA, written by a
     // kernel and read by a pixel shader with no copy in either direction.
     //

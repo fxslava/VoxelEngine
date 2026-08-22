@@ -220,8 +220,8 @@ uint32_t CascadeBudgetCoordinator::acquireOrEvict(uint32_t lod, EvictedPage& out
     uint32_t page = m_pool->acquire(lod);
     if (page != memory::kInvalidPage) return page;
 
-    // Finest cascade first, invisible before visible, never coarser than the
-    // cascade asking, and never a page that still has resident children.
+    // Finest cascade first, invisible before visible WITHIN each cascade, never
+    // coarser than the cascade asking, and never a page with resident children.
     if (!evictOne(lod, 0, lod, outVictim, allowVisible)) return memory::kInvalidPage;
     outEvicted = true;
 
@@ -353,37 +353,35 @@ bool CascadeBudgetCoordinator::releasePage(PageKey key) {
     return true;
 }
 
-bool CascadeBudgetCoordinator::findVictim(uint32_t firstLod, uint32_t lastLod, bool takeVisible,
-                                          uint32_t& outLod, uint32_t& outPos) {
-    for (uint32_t lod = firstLod; lod <= lastLod && lod < m_config.maxLod; ++lod) {
-        Cascade& c = m_cascade[lod];
-        const uint32_t n = static_cast<uint32_t>(c.ring.size());
-        if (n == 0) continue;
+bool CascadeBudgetCoordinator::findVictim(uint32_t lod, bool takeVisible, uint32_t& outPos) {
+    if (lod >= m_config.maxLod) return false;
 
-        if (c.cursor >= n) c.cursor = 0;
+    Cascade& c = m_cascade[lod];
+    const uint32_t n = static_cast<uint32_t>(c.ring.size());
+    if (n == 0) return false;
 
-        for (uint32_t step = 0; step < n; ++step) {
-            const uint32_t pos = (c.cursor + step) % n;
-            ++m_stats.scanSteps;
+    if (c.cursor >= n) c.cursor = 0;
 
-            const Entry& e = c.ring[pos];
+    for (uint32_t step = 0; step < n; ++step) {
+        const uint32_t pos = (c.cursor + step) % n;
+        ++m_stats.scanSteps;
 
-            // THE PYRAMID, enforced where the choice is made. Checked first
-            // because it is the cheapest test and rejects the most.
-            if (e.residentChildren != 0) { ++m_stats.pyramidSkips; continue; }
+        const Entry& e = c.ring[pos];
 
-            // A page this chain or this OPERATION just inserted is not a
-            // candidate: the chain's ancestors have no children yet, and an
-            // operation's earlier pages are the density it is still decoding.
-            if (isImmune(e.key)) continue;
+        // THE PYRAMID, enforced where the choice is made. Checked first because
+        // it is the cheapest test and rejects the most.
+        if (e.residentChildren != 0) { ++m_stats.pyramidSkips; continue; }
 
-            if ((e.visibleFrame == m_frame) != takeVisible) continue;
-            if (c.owner && !c.owner->mayEvict(e.key)) continue;
+        // A page this chain or this OPERATION just inserted is not a candidate:
+        // the chain's ancestors have no children yet, and an operation's earlier
+        // pages are the density it is still decoding.
+        if (isImmune(e.key)) continue;
 
-            outLod = lod;
-            outPos = pos;
-            return true;
-        }
+        if ((e.visibleFrame == m_frame) != takeVisible) continue;
+        if (c.owner && !c.owner->mayEvict(e.key)) continue;
+
+        outPos = pos;
+        return true;
     }
     return false;
 }
@@ -393,19 +391,32 @@ bool CascadeBudgetCoordinator::evictOne(uint32_t requestingLod, uint32_t firstLo
                                         bool allowVisible) {
     ++m_stats.searches;
 
-    uint32_t lod = 0;
-    uint32_t pos = 0;
-    bool ruthless = false;
+    // ══ THE CASCADE IS THE OUTER KEY ═════════════════════════════════════════
+    //
+    // Cascade l is exhausted -- invisible first, then visible -- before a single
+    // page at l+1 is considered. Coverage is not merely preferred over detail, it
+    // is immune while any detail remains, because the two fail in different
+    // currencies: losing a LOD0 page is one blurry close-up a coarser cascade
+    // still covers, losing a LOD1 page is a hole under all 8 of its children.
+    //
+    // Visibility is the INNER key. A visibility-major sweep surrenders an
+    // invisible coarse page before it touches visible fine detail, which is the
+    // inversion planMeshBudget() measured and replaced on the geometry side.
+    uint32_t lod      = 0;
+    uint32_t pos      = 0;
+    bool     ruthless = false;
+    bool     found    = false;
 
-    if (!findVictim(firstLod, lastLod, false, lod, pos)) {
-        // The ruthless pass is for requests that cannot be refused. A caller
-        // that said ReplaceInvisible has already told us it would rather go
-        // without than take something off the screen.
-        if (!allowVisible) return false;
-        if (!m_config.ruthlessEviction) return false;
-        if (!findVictim(firstLod, lastLod, true, lod, pos)) return false;
-        ruthless = true;
+    for (lod = firstLod; lod <= lastLod && lod < m_config.maxLod; ++lod) {
+        if (findVictim(lod, /*takeVisible*/ false, pos)) { found = true; break; }
+
+        // The ruthless pass is for requests that cannot be refused. A caller that
+        // said ReplaceInvisible has already told us it would rather go without
+        // than take something off the screen.
+        if (!allowVisible || !m_config.ruthlessEviction) continue;
+        if (findVictim(lod, /*takeVisible*/ true, pos)) { found = ruthless = true; break; }
     }
+    if (!found) return false;
 
     if (!mayEvictFor(lod, requestingLod)) {
         ++m_stats.directionViolations;

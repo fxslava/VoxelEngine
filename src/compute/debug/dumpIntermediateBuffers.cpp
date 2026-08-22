@@ -299,14 +299,7 @@ namespace {
         CUdeviceptr d_tileArgs  = renderMgr->getTileIndirectArgs();
         CUdeviceptr d_tileInst  = renderMgr->getTileInstanceBuf();
         
-        // THE SHELL DUMP IS GONE WITH THE BUFFERS IT READ.
-        //
-        // Cubes used to be extracted into a per-frame instance buffer that this
-        // walked directly. They are now baked per chunk into VoxelMeshCache's
-        // shell pool, so "the shell instances for LOD n" is no longer one array
-        // -- it is one block per cached chunk, found through the record table.
-        // Dumping that means walking the table, which is a different function
-        // and belongs next to the cache rather than here.
+        // No shell dump: Cubes is retired and nothing extracts shell instances.
         if (!d_tileArgs) {
             std::cerr << "[Debug] Render buffers are not initialized.\n";
             return;

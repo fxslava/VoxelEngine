@@ -6,7 +6,7 @@
  * split meshBlockAllocator.h makes and for the same reason -- the decision of
  * WHAT to drop is where the behaviour lives, and it is the part worth testing
  * exhaustively on a machine with no GPU (tests/suites/test_mesh_budget.cpp).
- * VoxelMeshCache::enforceBudget() is then a loop that carries the plan out.
+ * MeshResolution::enforceBudget() is then a loop that carries the plan out.
  *
  * ============================================================================
  * TWO MECHANISMS THAT ARE NOT INTERCHANGEABLE
@@ -58,7 +58,7 @@ namespace compute::memory {
     ///
     /// DISTANCES ARE IN WHATEVER UNIT THE CANDIDATES USE. The planner never
     /// converts; the caller supplies both in one unit and is responsible for it
-    /// being the same one. VoxelMeshCache works in LOD0 voxels, matching
+    /// being the same one. MeshResolution works in LOD0 voxels, matching
     /// buildDrawLists(), so the editor converts its authored metres once.
     struct MeshBudgetRings {
         // ══ ONE EDGE PER CASCADE, AND THE LAST ONE IS NOT AN EDGE ═══════════

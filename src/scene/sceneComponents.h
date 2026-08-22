@@ -1339,7 +1339,7 @@ namespace core {
         /// SmoothMesh is the default. Cubes is the diagnostic view -- it shows
         /// what the density field literally contains -- and defaulting to it
         /// meant every new scene paid for the Cubes pool whether or not anyone
-        /// looked at it. See VoxelMeshCache's XOR allocation.
+        /// looked at it. See PingPongMeshCache's handle table.
         VoxelRenderMode renderMode = VoxelRenderMode::SmoothMesh;
 
         // --- Streaming --------------------------------------------------------

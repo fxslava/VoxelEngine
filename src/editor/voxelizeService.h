@@ -8,10 +8,10 @@ namespace editor {
     class EditorUndo;
     class EditorVoxelWorld;
 
-    /// Command-line arming for the bake, mirroring the matching fields of
+    /// Command-line arming for the voxelize, mirroring the matching fields of
     /// EditorRunOptions. `layerUuid` of 0 means "the first procedural layer in
     /// the scene", which is what `--voxelize-layer` with no argument asks for.
-    struct VoxelBakeAutoStart {
+    struct VoxelizeAutoStart {
         bool     enabled    = false;
         uint64_t layerUuid  = 0;
         uint64_t afterFrame = 120;
@@ -30,8 +30,8 @@ namespace editor {
      *                  voxelized layer's bytes are its only copy and are held
      *                  for the session, so it must never be a surprise. An
      *                  unattended run skips the modal, not the estimate.
-     *   3. begin    -- mints the baked uuid and starts the migration
-     *   4. complete -- registers the baked entity, then destroys the source
+     *   3. begin    -- mints the voxelized uuid and starts the migration
+     *   4. complete -- registers the voxelized entity, then destroys the source
      *                  subtree as one undoable composite
      *
      * @note Two uuids are in play. The engine's VoxelLayer is keyed by the
@@ -41,11 +41,11 @@ namespace editor {
      *       it by the source uuid leaves the two unrelated and composites the
      *       region twice.
      */
-    class VoxelBakeService {
+    class VoxelizeService {
     public:
         void initialize(EditorScene* scene, EditorUndo* history,
                         EditorVoxelWorld* world, EditorUI* ui,
-                        const VoxelBakeAutoStart& autoStart);
+                        const VoxelizeAutoStart& autoStart);
 
         /// Advances the state machine by one frame. Call before
         /// EditorVoxelWorld::update(), which is what ticks a running migration.
@@ -61,10 +61,10 @@ namespace editor {
         EditorVoxelWorld* world   = nullptr;
         EditorUI*         ui      = nullptr;
 
-        VoxelBakeAutoStart autoStart;
+        VoxelizeAutoStart autoStart;
 
         /// The command line fires once. A latch rather than an "is it running"
-        /// test: the bake takes seconds, and a not-yet-started worker looks
+        /// test: the voxelize takes seconds, and a not-yet-started worker looks
         /// exactly like a finished one for the frame in between.
         bool autoStartFired = false;
     };

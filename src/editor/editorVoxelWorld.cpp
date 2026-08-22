@@ -1998,14 +1998,14 @@ namespace editor {
     }
 
     bool EditorVoxelWorld::beginVoxelize(entt::registry& registry, uint64_t sourceUuid,
-                                         uint64_t bakedUuid,
+                                         uint64_t voxelizedUuid,
                                          std::function<void(const VoxelizeOutcome&)> onComplete) {
         if (!available || sourceUuid == 0) return false;
 
         // The baked uuid is what the layer is KEYED BY, so a zero would produce a
         // layer nothing can ever name -- unremovable, and composited forever. See
         // the header on why the two uuids are separate.
-        if (bakedUuid == 0) {
+        if (voxelizedUuid == 0) {
             LOG_ERROR("[Editor] Cannot voxelize: no uuid was minted for the baked entity. The "
                       "layer would be unreachable from the scene and could never be undone.");
             return false;
@@ -2058,7 +2058,7 @@ namespace editor {
         // so the layer is described by the box that was actually walked rather
         // than by a second rounding of the same world bounds.
         pendingLayerDesc = compute::svo::VoxelLayerDesc{};
-        pendingLayerDesc.uuid  = bakedUuid;                       // keyed to the SCENE ENTITY
+        pendingLayerDesc.uuid  = voxelizedUuid;                       // keyed to the SCENE ENTITY
         pendingLayerDesc.name  = layerName(registry, sourceUuid); // ...named after its ancestor
         pendingLayerDesc.blend = layerBlendMode(registry, sourceUuid,
                                                 pendingLayerDesc.blendRadius,
@@ -2076,7 +2076,7 @@ namespace editor {
             return false;
         }
 
-        voxelizingUuid       = bakedUuid;
+        voxelizingUuid       = voxelizedUuid;
         voxelizingSourceUuid = sourceUuid;
         voxelizeComplete     = std::move(onComplete);
         return true;
@@ -2420,7 +2420,7 @@ namespace editor {
     // half-built layer is registered and no window in which syncVoxelLayers()
     // could collect one.
     // ==========================================================================
-    bool EditorVoxelWorld::finishVoxelize(const compute::svo::OfflineBakeResult& result) {
+    bool EditorVoxelWorld::finishVoxelize(const compute::svo::OfflineVoxelizeResult& result) {
         compute::svo::SvoManager*         svo    = simEngine.getSvoManager();
         compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
         if (!svo || !layers) return false;
@@ -2448,7 +2448,7 @@ namespace editor {
         // is composited from the very next chunk fault, so registering one whose
         // store is still empty would paint air over the region for however many
         // frames the install took.
-        if (!compute::svo::installBake(result, layer->store())) {
+        if (!compute::svo::installVoxelize(result, layer->store())) {
             LOG_ERROR("[Editor] The layer's store rejected part of the bake; the whole result is "
                       "discarded rather than registering a layer with a hole in it.");
             return false;
@@ -2490,7 +2490,7 @@ namespace editor {
     }
 
     void EditorVoxelWorld::tickVoxelize() {
-        compute::svo::OfflineBakeResult result;
+        compute::svo::OfflineVoxelizeResult result;
         if (!voxelizeTask.poll(result)) return;    // still baking, or nothing started
 
         // A cancelled or failed bake. poll() has joined the worker and released
@@ -2543,7 +2543,7 @@ namespace editor {
         // that syncVoxelLayers() collects on the next frame. See VoxelizeOutcome.
         VoxelizeOutcome outcome;
         outcome.sourceUuid = voxelizingSourceUuid;
-        outcome.bakedUuid  = voxelizingUuid;
+        outcome.voxelizedUuid  = voxelizingUuid;
 
         auto done = std::move(voxelizeComplete);
 
@@ -2553,7 +2553,7 @@ namespace editor {
 
         LOG_INFO("[Editor] Voxelize complete: source layer {:016x} is now the codec-backed layer "
                  "{:016x}. {} sectors, {} pages [{}], {:.2f} MiB.",
-                 outcome.sourceUuid, outcome.bakedUuid, result.stats.sectorsEncoded,
+                 outcome.sourceUuid, outcome.voxelizedUuid, result.stats.sectorsEncoded,
                  result.stats.totalWritten(),
                  compute::svo::formatPerCascade(result.stats.written),
                  result.stats.bytes / (1024.0 * 1024.0));

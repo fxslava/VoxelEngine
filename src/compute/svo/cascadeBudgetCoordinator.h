@@ -43,13 +43,22 @@
  *                  and the request refused. A partial chain is the one state a
  *                  sampler walking parents cannot read.
  *
- *   residentChildren  a page is evictable ONLY at zero. That is "evict from the
- *                  leaves" expressed so the victim search cannot violate it.
+ *   residentChildren  a page is evictable ONLY at zero. The cascade-major victim
+ *                  order already exhausts a page's children before reaching it,
+ *                  so this covers the candidates the scan SKIPS -- one immune
+ *                  under a transaction, or visible in a pass not taking visible
+ *                  pages -- which the order alone cannot.
  *
- * ⚠️ THE DIRECTIONAL RULE ALONE DOES NOT ENFORCE THE PYRAMID, which is why the
- * counter exists. `victim.lod <= requestingLod` permits a LOD5 request to evict
- * a LOD5 page; if that page has a resident LOD4 child, the pyramid now has a
- * hole in the middle and the child's ancestor chain is broken.
+ * ⚠️ THE DIRECTIONAL RULE ALONE DOES NOT ENFORCE THE PYRAMID.
+ * `victim.lod <= requestingLod` permits a LOD5 request to evict a LOD5 page; if
+ * that page has a resident LOD4 child, the pyramid now has a hole in the middle
+ * and the child's ancestor chain is broken.
+ *
+ * ── COARSE-FIRST ALLOCATION, FINE-FIRST EVICTION ─────────────────────────────
+ *
+ * requestPage() funds ancestors before descendants; evictOne() takes cascade 0
+ * before cascade 1, and visible pages only within the cascade it is already in.
+ * Under pressure the world goes blurry, never holey.
  *
  * ── THE DIRECTIONAL RULE ─────────────────────────────────────────────────────
  *
@@ -431,8 +440,9 @@ namespace compute::svo {
         /// Releases what this transaction inserted, leaves first.
         void unwind();
 
-        bool findVictim(uint32_t firstLod, uint32_t lastLod, bool takeVisible,
-                        uint32_t& outLod, uint32_t& outPos);
+        /// One cascade's rotating scan. The cascade loop lives in evictOne(),
+        /// which is what makes the cascade the outer key.
+        bool findVictim(uint32_t lod, bool takeVisible, uint32_t& outPos);
 
         bool evictOne(uint32_t requestingLod, uint32_t firstLod, uint32_t lastLod,
                       EvictedPage& outVictim, bool allowVisible);

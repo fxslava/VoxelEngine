@@ -1204,11 +1204,10 @@ namespace editor {
         // chain most of the time -- see VoxelRenderExtractionConfig's bands.
         bool anyCascadeDrawn = false;
         for (uint32_t lod = 0; lod < core::GeometryCacheMetrics::kCascades; ++lod) {
-            if (m.shellCommands[lod] == 0 && m.meshCommands[lod] == 0) continue;
+            if (m.meshCommands[lod] == 0) continue;
             anyCascadeDrawn = true;
-            ImGui::Text("LOD%u:  %6u cube draws %8u cubes  |  %6u mesh draws %8u verts",
-                        lod, m.shellCommands[lod], m.drawnInstances[lod],
-                        m.meshCommands[lod], m.drawnVertices[lod]);
+            ImGui::Text("LOD%u:  %6u mesh draws %8u verts",
+                        lod, m.meshCommands[lod], m.drawnVertices[lod]);
         }
         if (!anyCascadeDrawn) ImGui::TextDisabled("No cascade drew anything this frame.");
         if (!cached) {
@@ -1244,17 +1243,6 @@ namespace editor {
                                       "much above that means the table is wrong for this scene.");
                 }
             }
-        }
-
-        // --- The shell pool ---------------------------------------------------
-        ImGui::SeparatorText("Cubes pool");
-        if (m.poolShellInstances == 0) {
-            ImGui::TextDisabled("Not allocated -- the render mode is Mesh.");
-        } else {
-            ImGui::Text("Instances: %llu / %u  (%.1f MiB)",
-                        static_cast<unsigned long long>(m.liveShellInstances), m.poolShellInstances, mib(m.shellBytes));
-            const float shellFill = static_cast<float>(m.liveShellInstances) / static_cast<float>(m.poolShellInstances);
-            ImGui::ProgressBar(shellFill, ImVec2(-1.0f, 0.0f));
         }
 
         // --- The bake ---------------------------------------------------------
@@ -1772,7 +1760,7 @@ namespace editor {
         CacheTreemap& tm = cacheTreemap;
 
         // --- Controls ---------------------------------------------------------
-        static const char* kColourNames[] = { "LOD", "Representation", "State", "Chunk" };
+        static const char* kColourNames[] = { "LOD", "State", "Chunk" };
         static_assert(IM_ARRAYSIZE(kColourNames) == static_cast<int>(CacheTreemap::Colour::Count),
                       "colour mode names out of step with the enum");
 
@@ -1800,8 +1788,6 @@ namespace editor {
         }
 
         ImGui::Checkbox("Mesh", &tm.showMesh);
-        ImGui::SameLine();
-        ImGui::Checkbox("Cubes", &tm.showCubes);
 
         // --- This frame's snapshot -------------------------------------------
         if (!tm.frozen) {
@@ -1817,7 +1803,7 @@ namespace editor {
         for (uint32_t i = 0; i < static_cast<uint32_t>(tm.blocks.size()); ++i) {
             const core::GeometryCacheBlock& b = tm.blocks[i];
             if (b.bytes == 0) continue;
-            if (b.shell ? !tm.showCubes : !tm.showMesh) continue;
+            if (!tm.showMesh) continue;
             tm.order.push_back(i);
         }
 
@@ -1828,8 +1814,7 @@ namespace editor {
             if (ba.bytes    != bb.bytes)    return ba.bytes > bb.bytes;
             // A total order, so the layout does not shuffle equal-sized blocks
             // between frames and make the map flicker.
-            if (ba.lod != bb.lod) return ba.lod < bb.lod;
-            return static_cast<int>(ba.shell) < static_cast<int>(bb.shell);
+            return ba.lod < bb.lod;
         });
 
         tm.groups.clear();
@@ -1888,10 +1873,6 @@ namespace editor {
                     swatch(0.56f, 0.62f, 0.78f, "LOD0");
                     swatch(0.33f, 0.62f, 0.78f, "LOD1");
                     swatch(0.09f, 0.62f, 0.78f, "LOD2");
-                    break;
-                case CacheTreemap::Colour::Representation:
-                    swatch(0.50f, 0.62f, 0.78f, "mesh");
-                    swatch(0.09f, 0.62f, 0.48f, "Cubes");
                     break;
                 case CacheTreemap::Colour::State:
                     swatch(0.33f, 0.62f, 0.78f, "Resident");
@@ -2025,9 +2006,6 @@ namespace editor {
                 case CacheTreemap::Colour::Lod:
                     hue = (b.lod == 0) ? 0.56f : (b.lod == 1) ? 0.33f : 0.09f;
                     break;
-                case CacheTreemap::Colour::Representation:
-                    hue = b.shell ? 0.09f : 0.50f;
-                    break;
                 case CacheTreemap::Colour::State:
                     switch (b.state) {
                         case core::GeometryCacheState::Resident: hue = 0.33f; break;
@@ -2043,9 +2021,6 @@ namespace editor {
                 case CacheTreemap::Colour::Count:
                     break;
             }
-            // Cubes read as the quieter representation everywhere, so the two
-            // are always separable no matter what the hue is encoding.
-            if (b.shell) val *= 0.62f;
             return hsvColour(hue, sat, val * jitter, 1.0f);
         };
 
@@ -2131,10 +2106,8 @@ namespace editor {
                 formatBytes(b.bytes,     reserved, sizeof(reserved));
                 formatBytes(b.usedBytes, used,     sizeof(used));
 
-                ImGui::Text("LOD%u  %s", b.lod, b.shell ? "Cubes" : "mesh");
-                ImGui::Text("%u %s in a %u-%s class",
-                            b.elements, b.shell ? "instances" : "vertices",
-                            b.capacity, b.shell ? "instance" : "vertex");
+                ImGui::Text("LOD%u  mesh", b.lod);
+                ImGui::Text("%u vertices in a %u-vertex class", b.elements, b.capacity);
                 ImGui::Text("%s reserved  (%llu B exactly)",
                             reserved, static_cast<unsigned long long>(b.bytes));
                 ImGui::Text("%s used  --  %.2fx overhead", used,

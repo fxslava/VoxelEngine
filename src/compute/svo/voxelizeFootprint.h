@@ -196,7 +196,7 @@ namespace compute::svo {
     /// World size of one voxel at @p lod. X-derived and therefore the same on
     /// every axis -- see the header, and note that this is the number the kernel
     /// is actually handed.
-    float bakeVoxelStep(const SvoWorldConfig& config, uint32_t lod);
+    float voxelizeStep(const SvoWorldConfig& config, uint32_t lod);
 
     /// World span of one PAGE at @p lod: 32 of the above. THE GRID PITCH, and
     /// the one quantity a chunk box and a world box convert through.

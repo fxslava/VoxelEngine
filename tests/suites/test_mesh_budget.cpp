@@ -4,7 +4,7 @@
  *
  * Device-free. planMeshBudget() is deliberately a pure function over plain
  * numbers so that the DECISION -- which is where all the behaviour is -- can be
- * exercised exhaustively without a GPU, leaving VoxelMeshCache::enforceBudget()
+ * exercised exhaustively without a GPU, leaving MeshResolution::enforceBudget()
  * as a loop that carries out a plan.
  *
  * The invariants under everything here:

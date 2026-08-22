@@ -399,7 +399,7 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     // that is already published.
     //
     // The claim holds only while the mesh is still cached, and two things drop
-    // one -- VoxelMeshCache::enforceBudget() evicting a record under VRAM
+    // one -- MeshResolution::enforceBudget() evicting a record under VRAM
     // pressure, and a pool rebuild. After either, the chunk is COMPRESSED, comes
     // back by a decode, and is never announced by anybody: density resident,
     // geometry gone, and nothing in the engine with a reason to ask again. In a

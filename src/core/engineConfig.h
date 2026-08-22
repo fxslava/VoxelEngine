@@ -125,7 +125,7 @@ namespace core {
         /// ⚠️ AND THE HOLES DO NOT FOLLOW, WHICH IS THE RESULT WORTH KEEPING.
         /// At 1024 the bake drains to `dirty 0 chunks` with `allocFail` flat at
         /// +0, and 109 units still draw nothing. A hole is a cached RECORD with
-        /// no block at any cascade (VoxelMeshCache::noteHole), so those records
+        /// no block at any cascade (MeshResolution::noteHole), so those records
         /// lost their blocks under cold-start pressure and nothing re-requests
         /// them -- deliberately, because re-requesting every frame is the
         /// treadmill noteHole() documents. Holes are therefore NOT capacity-

@@ -8,7 +8,7 @@
  * ============================================================================
  *
  *   IN   a COPY of the CsgTree, the layer uuid, the world box, the band.
- *   OUT  an OfflineBakeResult: one finished container per sector, in host memory.
+ *   OUT  an OfflineVoxelizeResult: one finished container per sector, in host memory.
  *
  * That is the whole contract, and everything about it was chosen so that no
  * object is touched by two threads:
@@ -24,7 +24,7 @@
  *     `BitstreamArena` are both documented "not thread-safe", and a `VoxelLayer`
  *     needs the `CudaManager` the main thread owns. So the worker never sees a
  *     layer: it produces containers, `poll()` hands them over, and the main
- *     thread creates the layer and calls `installBake()`.
+ *     thread creates the layer and calls `installVoxelize()`.
  *
  *   * THE VOXELIZER IS BORROWED AND IS THE WORKER'S ALONE for the duration.
  *     `OfflineVoxelizer` owns a scratch pool, an evaluator, an encoder and a
@@ -114,14 +114,14 @@ namespace compute::svo {
          * sector, and the result must be discarded rather than installed -- half
          * a layer is indistinguishable from a whole one once it is in a store.
          */
-        bool poll(OfflineBakeResult& out);
+        bool poll(OfflineVoxelizeResult& out);
 
         /// Asks the bake to stop at the next sector boundary. The task stays
         /// running until poll() collects it; the result will have `ok == false`.
         void cancel() { m_control.cancel.store(true, std::memory_order_relaxed); }
 
         /// 0..1 over the whole footprint, every cascade included. Safe from the
-        /// tick thread while the worker runs -- see BakeControl.
+        /// tick thread while the worker runs -- see VoxelizeControl.
         float progress() const { return m_control.progress(); }
 
         /// What the bake was started for, or 0. Held so the completion path can
@@ -138,7 +138,7 @@ namespace compute::svo {
         std::thread       m_thread;
         std::atomic<State> m_state{ State::Idle };
 
-        BakeControl m_control;
+        VoxelizeControl m_control;
 
         /// ⚠️ THE TREE THE WORKER COMPILES AGAINST, OWNED HERE. A `unique_ptr`
         /// rather than a value so that starting a bake does not copy the tree
@@ -149,8 +149,8 @@ namespace compute::svo {
         CudaManager*      m_cuda      = nullptr;
         OfflineVoxelizer* m_voxelizer = nullptr;
 
-        OfflineBakeRequest m_request;
-        OfflineBakeResult  m_result;
+        OfflineVoxelizeRequest m_request;
+        OfflineVoxelizeResult  m_result;
         uint64_t           m_layerUuid = 0;
     };
 

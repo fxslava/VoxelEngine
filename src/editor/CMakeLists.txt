@@ -41,7 +41,7 @@ set(EDITOR_SOURCES
     # "Voxelize Procedural Layer", start to finish. Out of the frame loop
     # because the migration runs against the pagers and spans seconds of ticks;
     # out of the outliner because a panel's state does not.
-    voxelBakeService.h  voxelBakeService.cpp
+    voxelizeService.h   voxelizeService.cpp
 
     # Undo/redo. The Command pattern, one edit per object: iEditorCommand is the
     # contract, editorCommands the concrete edits, commandHistory the two stacks,

@@ -32,7 +32,7 @@
  * the wrong place. A 4 GiB pool is 71 million vertices, so uint32 is ample.
  *
  * NO CUDA AND NO D3D12 HERE. This is pure bookkeeping so it can be tested
- * without a device; VoxelMeshCache is what owns the memory the offsets refer to.
+ * without a device; PingPongMeshCache is what owns the memory the offsets refer to.
  */
 
 #pragma once
@@ -109,7 +109,7 @@ namespace compute::memory {
 
         /// Forgets every allocation without touching the memory behind them.
         /// The caller is responsible for having made sure nothing is still
-        /// reading from the pool -- see VoxelMeshCache::destroy().
+        /// reading from the pool -- see PingPongMeshCache::destroy().
         void reset();
 
         /**

@@ -484,6 +484,51 @@ TEST_F(CascadeBudgetTest, AVisibleLeafIsSacrificedToFundADistantRoot) {
     EXPECT_TRUE(co.validate());
 }
 
+TEST_F(CascadeBudgetTest, VisibleDetailIsSurrenderedBeforeInvisibleCoverage) {
+    // THE CASCADE IS THE OUTER KEY, and this is the only case that can tell the
+    // two orderings apart. A visibility-major sweep takes the invisible COARSE
+    // page and leaves the visible fine one; a cascade-major sweep takes the
+    // visible fine page, because a LOD1 page is the cover for all 8 of its
+    // children and a LOD0 page is one blurry close-up a coarser page still draws.
+    bringUp(/*pages*/ 4, /*maxLod*/ 2, /*ruthless*/ true);
+
+    const PageKey detail = makePageKey(0, 0, 0, 0);   // + its LOD1 parent
+    const PageKey other  = makePageKey(2, 0, 0, 0);   // + a DIFFERENT LOD1 parent
+    ASSERT_NE(request(detail), kInvalidPage);
+    ASSERT_NE(request(other),  kInvalidPage);
+    ASSERT_EQ(pool.freePages(), 0u);
+
+    // Drop the second leaf so its parent is left childless -- a lawful victim,
+    // which is what makes the ordering observable at all.
+    const PageKey coverage = parentKeyOf(other);
+    ASSERT_TRUE(co.releasePage(other));
+    ASSERT_EQ(co.residentChildren(coverage), 0u);
+
+    const PageKey horizon = makePageKey(5000, 0, 0, 1);
+    ASSERT_NE(request(horizon), kInvalidPage);
+    ASSERT_EQ(pool.freePages(), 0u);
+    ASSERT_EQ(co.stats().evictions[0] + co.stats().evictions[1], 0u)
+        << "the fill itself evicted; the test proves nothing";
+
+    // Only the fine detail is on screen. Both coarse pages are cold.
+    co.beginFrame();
+    ASSERT_TRUE(co.noteVisible(detail));
+
+    EvictedPage victim;
+    uint32_t page = kInvalidPage;
+    const PageGrant grant = co.requestPage(makePageKey(6000, 0, 0, 1), page, &victim);
+    ASSERT_EQ(grant, PageGrant::GrantedByEviction);
+
+    EXPECT_EQ(victim.lod, 0u) << "coverage was surrendered while detail was still resident";
+    EXPECT_EQ(victim.key, detail);
+    EXPECT_TRUE(victim.wasVisible);
+    EXPECT_EQ(co.stats().ruthless[0], 1u);
+
+    EXPECT_TRUE(co.isResident(coverage));
+    EXPECT_TRUE(co.isResident(horizon));
+    EXPECT_TRUE(co.validate());
+}
+
 TEST_F(CascadeBudgetTest, AFineRequestNeverTakesACoarserPage) {
     // The forbidden direction, and the bake-evict loop it prevents: a fine
     // request steals a coarse page, the scout re-requests it on the next march

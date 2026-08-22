@@ -26,7 +26,7 @@
  * pass finishes. Two uuids are therefore in play at once:
  *
  *   sourceUuid   the CSG subtree being migrated; destroyed at the end
- *   bakedUuid    what the engine keyed the layer by, and what the NEW entity
+ *   voxelizedUuid    what the engine keyed the layer by, and what the NEW entity
  *                must carry
  *
  * The completion callback was handed the baked uuid through a parameter named

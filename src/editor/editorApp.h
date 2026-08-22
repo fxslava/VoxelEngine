@@ -9,7 +9,7 @@
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
 #include "editor/editorVoxelWorld.h"
-#include "editor/voxelBakeService.h"
+#include "editor/voxelizeService.h"
 #include "input/inputManager.h"
 
 #include <cstdint>
@@ -41,7 +41,7 @@ namespace editor {
         // around the bake -- the estimate, the worker, the collect, the layer's
         // registration and the entity the callback creates. Not a second code
         // path: the production sequence with the mouse taken out. See
-        // VoxelBakeService.
+        // VoxelizeService.
         //
         // `voxelizeLayer` is the uuid of a procedural layer, or 0 for "the first
         // one in the scene", which is what --voxelize-layer with no argument
@@ -165,7 +165,7 @@ namespace editor {
         // "Voxelize Procedural Layer", from the outliner's request through the
         // estimate, the confirmation and the migration to the baked entity.
         // Declared after everything it is initialized with.
-        VoxelBakeService voxelBake;
+        VoxelizeService voxelizeService;
 
         // Held as real state in both configurations rather than as a compile-time
         // constant, so the "are we simulating?" test below reads the same either

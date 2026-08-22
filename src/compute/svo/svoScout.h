@@ -326,7 +326,7 @@ namespace compute::svo {
 
         // --- THE SPIKE VIEW'S TILE BUFFER ---
         //
-        // A D3D12 buffer imported into CUDA, exactly as VoxelMeshCache imports
+        // A D3D12 buffer imported into CUDA, exactly as PingPongMeshCache imports
         // its vertex pool: the march writes one uint per ray and the debug view
         // reads the same memory as an SRV, with no readback and no upload.
         //

@@ -31,7 +31,7 @@ namespace compute::svo {
         m_cuda      = cuda;
         m_voxelizer = voxelizer;
         m_layerUuid = layerUuid;
-        m_result    = OfflineBakeResult{};
+        m_result    = OfflineVoxelizeResult{};
 
         m_control.cancel.store(false, std::memory_order_relaxed);
         m_control.pagesDone.store(0, std::memory_order_relaxed);
@@ -46,7 +46,7 @@ namespace compute::svo {
         // actually does.
         m_tree = std::make_unique<CsgTree>(tree);
 
-        m_request = OfflineBakeRequest{};
+        m_request = OfflineVoxelizeRequest{};
         m_request.tree       = m_tree.get();
         m_request.layerUuid  = layerUuid;
         m_request.bounds     = bounds;
@@ -72,12 +72,12 @@ namespace compute::svo {
         if (bound != CUDA_SUCCESS) {
             LOG_ERROR("[VoxelizeTask] The bake thread could not bind the CUDA context ({}); "
                       "layer {:016x} has not been baked.", static_cast<int>(bound), m_layerUuid);
-            m_result = OfflineBakeResult{};
+            m_result = OfflineVoxelizeResult{};
             m_state.store(State::Done, std::memory_order_release);
             return;
         }
 
-        m_voxelizer->bakeLayer(m_request, m_result, &m_control);
+        m_voxelizer->voxelizeLayer(m_request, m_result, &m_control);
 
         // RELEASE, paired with the acquire in isFinished()/poll(): it is what
         // publishes every byte the worker wrote into m_result to the thread that
@@ -85,13 +85,13 @@ namespace compute::svo {
         m_state.store(State::Done, std::memory_order_release);
     }
 
-    bool VoxelizeTask::poll(OfflineBakeResult& out) {
+    bool VoxelizeTask::poll(OfflineVoxelizeResult& out) {
         if (m_state.load(std::memory_order_acquire) != State::Done) return false;
 
         if (m_thread.joinable()) m_thread.join();
 
         out = std::move(m_result);
-        m_result = OfflineBakeResult{};
+        m_result = OfflineVoxelizeResult{};
 
         // The tree is released only now. It is what the worker compiled against
         // and it had to outlive the last launch, which the join above is the

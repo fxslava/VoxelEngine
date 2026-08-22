@@ -24,16 +24,7 @@ namespace renderer {
 
         std::wstring shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl"); 
         
-        // 1. PSO for instances (no Input Layout)
-        shellPSO = pManager->getGraphicsPSO("VoxelShellPSO",
-            { shaderPath, L"VSMain", L"vs_6_2", {} },
-            { shaderPath, L"PSMain", L"ps_6_2", {} },
-            {}, 
-            { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT }, 
-            device->getDepthFormat()
-        );
-
-        // 2. [NEW] PSO for the classic mesh (with an Input Layout)
+        // PSO for the mesh (with an Input Layout)
         std::vector<D3D12_INPUT_ELEMENT_DESC> meshInputLayout = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -97,19 +88,9 @@ namespace renderer {
             rhi::RenderStateDesc::Wireframe()
         );
 
-        // Back to the shell shader: shaderPath was reassigned to voxel_tile.hlsl
-        // above, and the two shell pipelines below are compiled from
-        // voxel_shell.hlsl.
+        // Back to the mesh shader: shaderPath was reassigned to voxel_tile.hlsl
+        // above, and the mesh pipeline below is compiled from voxel_shell.hlsl.
         shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl");
-
-        shellWireframePSO = pManager->getGraphicsPSO("VoxelShellWireframePSO",
-            { shaderPath, L"VSMain", L"vs_6_2", {} },
-            { shaderPath, L"PSMain", L"ps_6_2", {} },
-            {},
-            gbufferFormats,
-            device->getDepthFormat(),
-            rhi::RenderStateDesc::Wireframe()
-        );
 
         shellMeshWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshWireframePSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
@@ -182,14 +163,6 @@ namespace renderer {
         // rather than through the input assembler, so nothing else in the draw
         // arguments can select a chunk's block.
         //
-        // A root signature MUST be passed when a signature writes root
-        // constants; D3D12 rejects the creation otherwise.
-        cmdSigShellChunk = rhi::commandSignatureBuilder()
-            .addConstant(static_cast<UINT>(rhi::GlobalRootSignatureSlot::PushConstants),
-                         1 /* offsetof(PushConstants, chunkId) / 4 */, 1)
-            .addDrawInstanced()
-            .build(device->getNativeDevice(), globalRS);
-
         cmdSigDrawIndexedInstanced = rhi::commandSignatureBuilder()
             .addDrawIndexedInstanced() 
             .build(device->getNativeDevice());
@@ -202,11 +175,9 @@ namespace renderer {
         // answer must not change between the setup that declares the resources
         // and the execution that reads them, or the graph is asked for a
         // resource it was never told about.
-        const bool cachedCubes = voxelManager->hasCachedCubes();
-        const bool cachedMesh  = voxelManager->hasCachedMesh();
+        const bool cachedMesh = voxelManager->hasCachedMesh();
 
         struct VoxelData {
-            rgResourceHandle shellChunkCmds[compute::svo::SVO_MAX_LODS];
             rgResourceHandle meshChunkCmds[compute::svo::SVO_MAX_LODS];
             rgResourceHandle tileArgs;
             rgResourceHandle tileInstances;
@@ -229,15 +200,6 @@ namespace renderer {
 
                 builder.readIndirect(data.tileArgs);
                 builder.readCompute(data.tileInstances);
-
-                if (cachedCubes) {
-                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                        rhi::gpuBuffer* cmdBuf = voxelManager->getDxShellChunkCommands(lod);
-                        data.shellChunkCmds[lod] = builder.importResource(
-                            "ShellChunkCommands_LOD" + std::to_string(lod), cmdBuf, cmdBuf->getState());
-                        builder.readIndirect(data.shellChunkCmds[lod]);
-                    }
-                }
 
                 if (cachedMesh) {
                     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
@@ -262,7 +224,7 @@ namespace renderer {
                 builder.writeRenderTarget(data.velocity, false);
                 builder.writeDepthStencil(data.depth, false); 
             },
-            [this, ctx, cachedCubes, cachedMesh](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, cachedMesh](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
@@ -401,7 +363,7 @@ namespace renderer {
                         // ══ THREE GROUPS, ONE COMMAND BUFFER ══════════════════
                         //
                         // The LOD's commands are ordered [SOLID | FADING OUT |
-                        // FADING IN] by VoxelMeshCache::buildDrawLists(), so each
+                        // FADING IN] by MeshResolution::buildDrawLists(), so each
                         // group is a contiguous run reachable by a byte offset.
                         // They differ only in the push constants that tell
                         // PSMainMesh which half of the dither to keep -- so this
@@ -431,7 +393,7 @@ namespace renderer {
                         //
                         // ...and ONLY when the debug view is on. The solid run
                         // is already ordered [PROCEDURAL | LAYER | FALLBACK] by
-                        // VoxelMeshCache::finishLists(), so the split costs two
+                        // MeshResolution::sealSolidRuns(), so the split costs two
                         // extra ExecuteIndirects over the same buffer with the
                         // same PSO and the same state -- and with the view off
                         // it is the single call it has always been, byte for
@@ -548,46 +510,18 @@ namespace renderer {
                         // Draw
                         cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
 
-                    } else if (cachedCubes) {
-                        // CACHED CUBES: one command per chunk, out of one pool.
-                        //
-                        // The push constants set vbIdx (the pool's SRV) for the
-                        // whole batch; the command signature then overwrites
-                        // only chunkId per command, so each chunk reaches its
-                        // own block. Setting them here and not per chunk is the
-                        // point of the signature -- otherwise this would be a
-                        // CPU loop of DrawInstanced calls again.
-                        const uint32_t cmdCount = voxelManager->getShellChunkCommandCount(lod);
-                        if (cmdCount == 0) continue;
-
-                        cmdList.setPipelineState(wireframe ? shellWireframePSO.Get() : shellPSO.Get());
-                        cmdList.getGraphicsCommandList()->IASetIndexBuffer(nullptr);
-
-                        PushConstants constants = {};
-                        constants.vbIdx = voxelManager->getShellPoolSrvIndex();
-                        constants.chunkId = 0;   // overwritten per command
-                        constants.extraData = 0;
-                        cmdList.pushGraphicsConstants(constants);
-
-                        gpuResource* cmdBuf = rgCtx.getResource(data.shellChunkCmds[lod]);
-                        cmdList.executeIndirect(cmdSigShellChunk.Get(), cmdCount, cmdBuf, 0);
                     }
-                    // No further branch. Cubes come from the cache or not at all
-                    // -- the per-frame extraction that used to fill a shared
-                    // instance buffer is gone, so there is nothing else to draw
-                    // them from. The mesh still has two sources, and the order
-                    // above is the priority: cache first, per-frame pool only
-                    // when the cache has nothing.
+                    // The mesh has two sources and the order above is the
+                    // priority: cache first, per-frame pool only when the cache
+                    // has nothing.
                 }
             }
         );
     }
 
     void IndirectVoxelPass::destroy() {
-        shellPSO.Reset();
-        shellMeshPSO.Reset(); // Don't forget to clean up
+        shellMeshPSO.Reset();
         tilePSO.Reset();
-        shellWireframePSO.Reset();
         shellMeshWireframePSO.Reset();
         tileWireframePSO.Reset();
         shellMeshSolidPSO.Reset();
@@ -595,7 +529,6 @@ namespace renderer {
         shellMeshCoarseFadePSO.Reset();
         shellMeshCoarseFadeWireframePSO.Reset();
         cmdSigDrawInstanced.Reset();
-        cmdSigShellChunk.Reset();
         cmdSigDrawIndexedInstanced.Reset();
         LOG_INFO("IndirectVoxelPass destroyed.");
     }

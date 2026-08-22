@@ -1002,7 +1002,6 @@ namespace compute::svo {
             // that would kill the geometry this call exists to announce. Only a
             // handle the store no longer maps to this key is genuinely orphaned.
             for (const render::ReleasedRun& stale : m_released) {
-                if (stale.shell) continue;
                 if (m_ping->handleOf(stale.macroIdx, stale.lod) == stale.run.storageTag) continue;
                 m_ping->invalidateMesh(stale.macroIdx, stale.lod);
             }

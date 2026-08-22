@@ -6,13 +6,13 @@
  * NO DEVICE, and that is the whole reason this module exists separately from
  * the migration that will use it. Every consumer -- the sampler and its second
  * copy in render.cu, the mesher, the bake pipeline's residency and halo sets,
- * VoxelMeshCache's records, buildDrawLists() -- has to agree about which group
+ * MeshResolution's records, buildDrawLists() -- has to agree about which group
  * a chunk belongs to and where that group's anchor is. A disagreement is not a
  * crash and not a refusal: it is real geometry standing in the wrong place,
  * minutes later, with nothing pointing back at the arithmetic.
  *
  * The consumers ARE now pointed at it -- SvoManager's coarse tables, CoarsePager's
- * residency and fill, the bake pipeline's group units and VoxelMeshCache's
+ * residency and fill, the bake pipeline's group units and PingPongMeshCache's
  * descent -- so these tests have stopped being a promise and become the thing
  * those four agree through.
  */

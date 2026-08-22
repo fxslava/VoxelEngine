@@ -5,7 +5,7 @@
  *
  * WHY THIS IS A TEST AND NOT A ONE-OFF SCRIPT
  *
- * The mesh cache (VoxelMeshCache) sub-allocates from one persistent vertex pool
+ * The mesh cache (PingPongMeshCache) sub-allocates from one persistent vertex pool
  * using segregated free lists over a fixed table of size classes. That table is
  * a *measurement*, not a guess: too few classes and internal fragmentation eats
  * the pool, too many and the free lists stop being dense enough to reuse. The

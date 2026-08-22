@@ -8,16 +8,13 @@ namespace renderer {
 
     class IndirectVoxelPass : public iRenderPass {
     private:
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> shellPSO;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> shellMeshPSO;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> tilePSO;
 
-        // FillMode WIREFRAME variants of the three above, for the viewport's
-        // Wireframe view mode. All three are needed: the voxel world reaches the
-        // G-buffer by three different routes (heightmap tiles, instanced shell
-        // cubes, Marching Cubes surface) and leaving any of them solid would
-        // show a wireframe world with an opaque hole in it.
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> shellWireframePSO;
+        // FillMode WIREFRAME variants of the two above, for the viewport's
+        // Wireframe view mode. Both are needed: the voxel world reaches the
+        // G-buffer by two routes (heightmap tiles, Marching Cubes surface) and
+        // leaving either solid would show a wireframe world with an opaque hole.
         Microsoft::WRL::ComPtr<ID3D12PipelineState> shellMeshWireframePSO;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> tileWireframePSO;
 
@@ -46,9 +43,6 @@ namespace renderer {
 
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigDrawInstanced;
 
-        /// { root constant -> PushConstants::chunkId, DrawInstanced }. One
-        /// command per cached chunk; see the cached Cubes branch in addToGraph.
-        Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigShellChunk;
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigDrawIndexedInstanced;
         compute::render::VoxelRenderManager* voxelManager = nullptr;
         ID3D12RootSignature* rootSignature = nullptr;

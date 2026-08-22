@@ -611,7 +611,7 @@ namespace compute {
 
         // ⚠️ LABELLING ONLY, and the debug view is its only reader. The draw
         // lists must not depend on the layer registry -- see
-        // VoxelMeshCache::CoarseDrawGrid::layers -- so this decides which chunks
+        // MeshResolution::CoarseDrawGrid::layers -- so this decides which chunks
         // are COLOURED as a baked layer's and changes nothing about which are
         // drawn. Connected here for the same reason the callback below is: this
         // is the one object that owns both ends.

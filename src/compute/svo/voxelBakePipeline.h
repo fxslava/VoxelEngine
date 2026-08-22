@@ -422,7 +422,7 @@ namespace compute::svo {
          * draws for the same coverage.
          *
          * What does NOT change is the bookkeeping's index space. `m_dirty`,
-         * `m_generation` and VoxelMeshCache's records stay keyed by MACRO INDEX,
+         * `m_generation` and MeshResolution's records stay keyed by MACRO INDEX,
          * and a coarse cascade's bit is only ever set on a group's ANCHOR CHUNK.
          * So a group is named, throughout this class, by the chunk at its
          * minimum corner, and only the arguments handed to kernels and to the
@@ -527,7 +527,7 @@ namespace compute::svo {
         /// For a caller that wants to ask "is what I know about this chunk still
         /// current", which is a different question from "is it queued": a bake's
         /// result is valid exactly while the generation it captured still
-        /// matches. See VoxelMeshCache::isKnownEmptyAt().
+        /// matches. See MeshResolution::isKnownEmptyAt().
         uint64_t generationOf(uint32_t macroIdx) const {
             const auto it = m_generation.find(macroIdx);
             return it == m_generation.end() ? 0 : it->second;
@@ -570,7 +570,7 @@ namespace compute::svo {
         struct JobChunk {
             // ── THE RECORD'S IDENTITY: always CHUNK space ────────────────────
             //
-            // What m_dirty, m_generation and VoxelMeshCache are keyed by. At a
+            // What m_dirty, m_generation and PingPongMeshCache are keyed by. At a
             // coarse cascade this is the group's ANCHOR chunk -- the chunk at
             // its minimum corner -- which is how a group is named everywhere
             // outside a kernel argument list.

@@ -17,14 +17,10 @@ namespace compute::render {
             if ((pending.lodMask & (1u << lod)) == 0) continue;
 
             if (record.lod[lod].valid()) {
-                released.push_back({ pending.macroIdx, lod, false, record.lod[lod] });
-            }
-            if (record.shell[lod].valid()) {
-                released.push_back({ pending.macroIdx, lod, true, record.shell[lod] });
+                released.push_back({ pending.macroIdx, lod, record.lod[lod] });
             }
 
-            record.lod[lod]   = pending.lod[lod];
-            record.shell[lod] = pending.shell[lod];
+            record.lod[lod] = pending.lod[lod];
 
             // Per cascade, and only for the ones this publication speaks for.
             // Assigning the whole mask would clear what the OTHER cascades were
@@ -69,17 +65,11 @@ namespace compute::render {
         const auto it = m_records.find(macroIdx);
         if (it == m_records.end()) return;
 
-        // Mesh runs first, then shell runs. The order reaches the storage, and a
-        // free list handed its blocks back in a different order hands different
-        // offsets out afterwards.
+        // Cascade order is part of the contract: a free list handed its blocks
+        // back in a different order hands different offsets out afterwards.
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             if (it->second.lod[lod].valid()) {
-                released.push_back({ macroIdx, lod, false, it->second.lod[lod] });
-            }
-        }
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            if (it->second.shell[lod].valid()) {
-                released.push_back({ macroIdx, lod, true, it->second.shell[lod] });
+                released.push_back({ macroIdx, lod, it->second.lod[lod] });
             }
         }
         m_records.erase(it);
@@ -93,8 +83,6 @@ namespace compute::render {
         m_visibleChunks.clear();
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
-        for (auto& list : m_shellDrawLists) list.clear();
-        for (auto& v : m_drawnInstances) v = 0;
     }
 
     void MeshResolution::setVisibleChunks(const uint32_t* macroIds, uint32_t count) {
@@ -198,17 +186,8 @@ namespace compute::render {
 
             MeshRun& run = it->second.lod[drop.lod];
             if (run.valid()) {
-                released.push_back({ drop.macroIdx, drop.lod, false, run });
+                released.push_back({ drop.macroIdx, drop.lod, run });
                 run = MeshRun{};
-            }
-
-            // The shell run for the same cascade goes with it. The planner budgets
-            // in VERTICES and does not see shell instances; leaving them in the
-            // store would strand geometry for a cascade nothing can draw any more.
-            MeshRun& shellRun = it->second.shell[drop.lod];
-            if (shellRun.valid()) {
-                released.push_back({ drop.macroIdx, drop.lod, true, shellRun });
-                shellRun = MeshRun{};
             }
 
             // The planner has already worked out which drop was the last one for
@@ -285,8 +264,6 @@ namespace compute::render {
                                         const CoarseDrawGrid& coarseGrid) {
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
-        for (auto& list : m_shellDrawLists) list.clear();
-        for (auto& v : m_drawnInstances) v = 0;
         for (auto& list : m_fadeOut) list.clear();
         for (auto& list : m_fadeIn)  list.clear();
         for (auto& list : m_layerRun)    list.clear();
@@ -369,18 +346,6 @@ namespace compute::render {
                 noteHole(record.macroIdx);
             }
 
-            const uint32_t chosenShell = select(record.shell);
-            if (chosenShell < svo::SVO_MAX_LODS) {
-                const MeshRun shellRun = resolveRun(record.shell[chosenShell]);
-                if (shellRun.valid()) {
-                    m_shellDrawLists[chosenShell].push_back({ shellRun.vertexCount, shellRun.firstVertex });
-                    m_drawnInstances[chosenShell] += shellRun.vertexCount;
-                }
-            }
-
-            // No partner for the Cubes: the dither lives in PSMainMesh, which the
-            // shell PSO does not use, so a second shell draw would be the same
-            // chunk rendered twice at two scales.
         }
 
         sealSolidRuns();
@@ -529,38 +494,6 @@ namespace compute::render {
                 noteHole(entry.record->macroIdx);
             }
 
-            // The Cubes list, on the same decision: no cross-fade and no partner,
-            // so simply the finest per-chunk shell run at or past the band.
-            uint32_t shell = svo::SVO_MAX_LODS;
-            for (uint32_t lod = entry.desired; lod < svo::SVO_MAX_LODS; ++lod) {
-                if (grid.coarse[lod]) break;
-                if (entry.record->shell[lod].valid()) { shell = lod; break; }
-            }
-            if (shell < svo::SVO_MAX_LODS) {
-                const MeshRun shellRun = resolveRun(entry.record->shell[shell]);
-                if (shellRun.valid()) {
-                    m_shellDrawLists[shell].push_back({ shellRun.vertexCount, shellRun.firstVertex });
-                    m_drawnInstances[shell] += shellRun.vertexCount;
-                }
-            }
-        }
-
-        // The coarse cascades' Cubes runs, emitted from the group's own emission
-        // set rather than re-descended, so the two representations cannot disagree
-        // about which regions are covered coarsely.
-        for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
-            if (!grid.coarse[lod]) continue;
-
-            for (const auto& [groupIndex, emitted] : m_groupEmitted[lod]) {
-                (void)emitted;
-                const ResolutionRecord* anchor = findGroupAnchorRecord(groupIndex, lod, grid);
-                if (!anchor || !anchor->shell[lod].valid()) continue;
-
-                const MeshRun run = resolveRun(anchor->shell[lod]);
-                if (!run.valid()) continue;
-                m_shellDrawLists[lod].push_back({ run.vertexCount, run.firstVertex });
-                m_drawnInstances[lod] += run.vertexCount;
-            }
         }
     }
 

@@ -348,14 +348,9 @@ namespace compute::render {
         /// decision made by whoever owns both, not a service this class offers.
         svo::VoxelBakePipeline* bakePipeline() { return &m_bakePipeline; }
 
-        /// True when the cache is on AND has cubes to draw this frame. The draw
-        /// pass switches on this, not on the cvar: a cache that is enabled but
-        /// still baking has nothing to show, and the per-frame path must keep
-        /// drawing until it does. STALE BEATS EMPTY, one level up.
-        bool hasCachedCubes() const;
-
-        /// The same question for the Marching Cubes mesh, deciding two things
-        /// rather than one: whether IndirectVoxelPass draws the cached triangles
+        /// True when the cache is on AND has a mesh to draw this frame, deciding
+        /// two things rather than one: whether IndirectVoxelPass draws the cached
+        /// triangles
         /// AND whether extractRenderData bothers with the per-frame re-mesh.
         /// Both read it after buildCachedMeshCommands() has filled the counts,
         /// so the picture and the work that produced it cannot disagree.
@@ -410,24 +405,11 @@ namespace compute::render {
         /// readout shows against the governor's grant.
         uint32_t smoothPoolCapacity() const { return m_maxSmoothVertices; }
 
-        // --- What the draw pass binds, when hasCachedCubes() ------------------
-        rhi::gpuBuffer* getDxShellChunkCommands(uint32_t lod) const { return m_dxShellCmds[m_frameSlot][lod]; }
-        uint32_t getShellChunkCommandCount(uint32_t lod) const { return m_shellCmdCount[m_frameSlot][lod]; }
-
-        /// Bindless index of the shared Cubes POOL -- one buffer for the whole
-        /// world, not one per LOD. Every chunk's block lives in it and the
-        /// per-command chunkId is what selects between them.
-        uint32_t getShellPoolSrvIndex() const { return m_shellPoolSrvIdx.index; }
-
         // --- What the draw pass binds, when hasCachedMesh() -------------------
         //
-        // Simpler than the Cubes equivalent, and for a structural reason worth
-        // stating: a cached mesh block is drawn NON-INDEXED out of a vertex
-        // buffer, so StartVertexLocation reaches the input assembler and a plain
-        // D3D12_DRAW_ARGUMENTS selects the block. The Cubes path needs a root
-        // constant per command only because its instances come from a
-        // StructuredBuffer, where nothing in the draw arguments can address a
-        // sub-range. Hence cmdSigDrawInstanced here and cmdSigShellChunk there.
+        // A cached mesh block is drawn NON-INDEXED out of a vertex buffer, so
+        // StartVertexLocation reaches the input assembler and a plain
+        // D3D12_DRAW_ARGUMENTS selects the block. Hence cmdSigDrawInstanced.
         rhi::gpuBuffer* getDxMeshChunkCommands(uint32_t lod) const { return m_dxMeshCmds[m_frameSlot][lod]; }
         uint32_t getMeshChunkCommandCount(uint32_t lod) const { return m_meshCmdCount[m_frameSlot][lod]; }
 
@@ -694,44 +676,28 @@ namespace compute::render {
         /// resync path, which is a world wipe.
         std::vector<uint32_t> m_newDensityScratch;
 
-        /// Per-chunk indirect commands, rebuilt every frame from the cache's
-        /// draw lists. Multi-buffered like every other buffer DX12 reads while
-        /// CUDA writes the other slot.
-        rhi::gpuBuffer* m_dxShellCmds[kFrameSlots][svo::SVO_MAX_LODS] = {};
-        CUdeviceptr     m_dShellCmds[kFrameSlots][svo::SVO_MAX_LODS]  = {};
-        CUexternalMemory m_extMemShellCmds[kFrameSlots][svo::SVO_MAX_LODS] = {};
-        uint32_t        m_shellCmdCount[kFrameSlots][svo::SVO_MAX_LODS] = {};
-
         /// Commands each cascade's buffers hold -- that cascade's GROUP count,
         /// clamped to the chunk grid. See bringUpGeometryCache(): sizing every
         /// cascade for the whole grid is what made a deep chain look
         /// unaffordable, and it was never the right ceiling even for three.
         uint32_t        m_lodCommandCapacity[svo::SVO_MAX_LODS] = {};
 
-        /// The same, for the Marching Cubes mesh. A separate set rather than one
-        /// buffer reinterpreted per mode: the two command signatures have
-        /// different strides (20 against 16), so a shared buffer would have to be
-        /// sized for the larger and read with the smaller, and the first mode
-        /// switch after a resize would read commands at the wrong offset.
+        /// Per-chunk indirect commands, rebuilt every frame from the resolution
+        /// layer's draw lists. Multi-buffered like every other buffer DX12 reads
+        /// while CUDA writes the other slot.
         rhi::gpuBuffer* m_dxMeshCmds[kFrameSlots][svo::SVO_MAX_LODS] = {};
         CUdeviceptr     m_dMeshCmds[kFrameSlots][svo::SVO_MAX_LODS]  = {};
         CUexternalMemory m_extMemMeshCmds[kFrameSlots][svo::SVO_MAX_LODS] = {};
         uint32_t        m_meshCmdCount[kFrameSlots][svo::SVO_MAX_LODS] = {};
 
-        /// Commands one LOD's list may hold. Shared by both representations --
-        /// the ceiling is the grid, and a chunk appears in exactly one LOD's
-        /// list, so it bounds all three lists of both representations.
+        /// Commands one LOD's list may hold. The ceiling is the grid, and a chunk
+        /// appears in exactly one LOD's list.
         uint32_t        m_maxChunkCommands = 0;
 
-        /// One SRV for the whole Cubes pool; see getShellPoolSrvIndex().
-        rhi::bindlessIndex m_shellPoolSrvIdx;
-
         /// Staging for the commands, reused so a frame does not allocate.
-        std::vector<renderer::ShellChunkCommand> m_shellCmdStaging;
-        std::vector<renderer::DrawIndirectArgs>  m_meshCmdStaging;
+        std::vector<renderer::DrawIndirectArgs> m_meshCmdStaging;
 
-        /// Packs the cache's draw lists into the frame slot's command buffers.
-        void buildCachedShellCommands(CUstream stream);
+        /// Packs the resolution layer's draw lists into the frame slot's buffers.
         void buildCachedMeshCommands(CUstream stream);
 
         uint32_t m_maxTiles = 0;
@@ -754,12 +720,8 @@ namespace compute::render {
         CUexternalMemory m_extMemPatchIndex = nullptr;
         D3D12_INDEX_BUFFER_VIEW m_patchIbView = {};
 
-        // The per-frame Cubes extraction is gone. The representation is baked
-        // per chunk into VoxelMeshCache's shell pool and drawn with one
-        // ExecuteIndirect per LOD over m_dxShellCmds; mark/scan/pack survive as
-        // kernels the bake calls. What was deleted read the density pool
-        // directly, which is what made freeing that density impossible
-        // (design.md R2).
+        // Cubes is retired: nothing extracts shell instances and nothing draws
+        // them. mark/scan/pack survive only as kernels the bake calls.
 
         bool m_dataReady = false;
 

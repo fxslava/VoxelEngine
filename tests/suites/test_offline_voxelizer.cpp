@@ -509,9 +509,9 @@ protected:
 
     float band() const { return kDensityBandVoxels * world().getVoxelSizeX(); }
 
-    OfflineBakeRequest requestFor(const CsgTree& tree, uint64_t layerUuid,
+    OfflineVoxelizeRequest requestFor(const CsgTree& tree, uint64_t layerUuid,
                                   uint32_t maxLod = 1) const {
-        OfflineBakeRequest request;
+        OfflineVoxelizeRequest request;
         request.tree       = &tree;
         request.layerUuid  = layerUuid;
         request.bounds     = tree.influenceBounds(layerUuid);
@@ -521,7 +521,7 @@ protected:
     }
 
     /// Registers a layer over the bake's own footprint and files its containers.
-    VoxelLayer* install(const OfflineBakeResult& result, uint64_t uuid) {
+    VoxelLayer* install(const OfflineVoxelizeResult& result, uint64_t uuid) {
         const PageBox& fine = result.footprint.box[0];
         if (fine.empty) return nullptr;
 
@@ -534,7 +534,7 @@ protected:
 
         auto owned = std::make_unique<VoxelLayer>();
         if (!owned->initialize(cuda, desc, kGrid, kGrid, kGrid)) return nullptr;
-        if (!installBake(result, owned->store())) return nullptr;
+        if (!installVoxelize(result, owned->store())) return nullptr;
 
         return layers.add(std::move(owned));
     }
@@ -585,10 +585,10 @@ protected:
     }
 
     /// The container a bake produced for the sector holding @p macro, or empty.
-    static std::vector<uint8_t> containerFor(const OfflineBakeResult& result,
+    static std::vector<uint8_t> containerFor(const OfflineVoxelizeResult& result,
                                              const SectorSpace& cascade, uint32_t macro) {
         const uint32_t sector = cascade.sectorOf(macro);
-        for (const BakedSector& baked : result.sectors) {
+        for (const VoxelizedSector& baked : result.sectors) {
             if (baked.lod == 0 && baked.sectorIndex == sector) return baked.container;
         }
         return {};
@@ -614,8 +614,8 @@ TEST_F(OfflineVoxelizerTest, ABakedSphereCompositesBackIntoTheChunkItWasAuthored
 
     const CsgTree tree = scene.build(band());
 
-    OfflineBakeResult result;
-    ASSERT_TRUE(voxelizer.bakeLayer(requestFor(tree, layer), result))
+    OfflineVoxelizeResult result;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layer), result))
         << "the bake refused or lost a sector";
 
     EXPECT_EQ(result.stats.encodeFailures, 0u);
@@ -675,8 +675,8 @@ TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
 
     const CsgTree tree = scene.build(band());
 
-    OfflineBakeResult result;
-    ASSERT_TRUE(voxelizer.bakeLayer(requestFor(tree, layer), result));
+    OfflineVoxelizeResult result;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layer), result));
     ASSERT_GT(result.stats.written[0], 0u);
 
     // The reference: the same expression, evaluated straight into a global page
@@ -771,8 +771,8 @@ TEST_F(OfflineVoxelizerTest, ABakeLeavesTheGlobalArenaUntouched) {
 
     const DensityPagerStats before = pager.stats();
 
-    OfflineBakeResult result;
-    ASSERT_TRUE(voxelizer.bakeLayer(requestFor(tree, layer, SVO_MAX_LODS), result));
+    OfflineVoxelizeResult result;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layer, SVO_MAX_LODS), result));
     EXPECT_GT(result.stats.sectorsEncoded, 0u) << "nothing was baked, so nothing was proved";
 
     const DensityPagerStats after = pager.stats();
@@ -826,13 +826,13 @@ TEST_F(OfflineVoxelizerTest, ABakeCapturesOneLayerAndNotTheStackAroundIt) {
 
     const CsgTree tree = scene.build(band());
 
-    OfflineBakeResult onlyA;
-    ASSERT_TRUE(voxelizer.bakeLayer(requestFor(tree, layerA), onlyA));
+    OfflineVoxelizeResult onlyA;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layerA), onlyA));
 
-    OfflineBakeResult wholeStack;
-    OfflineBakeRequest stackRequest = requestFor(tree, layerA);
+    OfflineVoxelizeResult wholeStack;
+    OfflineVoxelizeRequest stackRequest = requestFor(tree, layerA);
     stackRequest.layerUuid = 0;        // 0 == the whole world stack
-    ASSERT_TRUE(voxelizer.bakeLayer(stackRequest, wholeStack));
+    ASSERT_TRUE(voxelizer.voxelizeLayer(stackRequest, wholeStack));
 
     // -- The bytes themselves, before anything is installed -----------------
     //
@@ -890,11 +890,11 @@ TEST_F(OfflineVoxelizerTest, PagesTheLayerCannotReachAreNotStored) {
 
     // Bake over a footprint far larger than the sphere, which is what a layer
     // holding several distant primitives produces.
-    OfflineBakeRequest request = requestFor(tree, layer);
+    OfflineVoxelizeRequest request = requestFor(tree, layer);
     request.bounds = boxAround({ 64.0f, 64.0f, 64.0f }, 60.0f);
 
-    OfflineBakeResult result;
-    ASSERT_TRUE(voxelizer.bakeLayer(request, result));
+    OfflineVoxelizeResult result;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(request, result));
 
     EXPECT_GT(result.stats.emptyPages, 0u)
         << "no page of a 120 m box around a 4 m sphere was found to be air, so the emptiness "
@@ -916,8 +916,8 @@ TEST_F(OfflineVoxelizerTest, TheCoarseCascadesAreBakedFromTheSameExpression) {
     const uint64_t layer = scene.addLayer(scene.addSphere(20.0f, { 64.0f, 64.0f, 64.0f }));
     const CsgTree tree = scene.build(band());
 
-    OfflineBakeResult result;
-    ASSERT_TRUE(voxelizer.bakeLayer(requestFor(tree, layer, SVO_MAX_LODS), result));
+    OfflineVoxelizeResult result;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layer, SVO_MAX_LODS), result));
 
     EXPECT_GT(result.stats.written[0], 0u) << "no LOD0 pages";
     EXPECT_GT(result.stats.written[1], 0u)
@@ -925,7 +925,7 @@ TEST_F(OfflineVoxelizerTest, TheCoarseCascadesAreBakedFromTheSameExpression) {
            "the moment the camera is far enough away to be served from one";
 
     bool sawCoarseSector = false;
-    for (const BakedSector& sector : result.sectors) {
+    for (const VoxelizedSector& sector : result.sectors) {
         if (sector.lod == 0) continue;
         sawCoarseSector = true;
         EXPECT_NE(sector.occupancy, 0ull)
@@ -953,8 +953,8 @@ TEST_F(OfflineVoxelizerTest, TheBackgroundTaskProducesWhatTheSynchronousCoreDoes
     const CsgTree tree = scene.build(band());
     const WorldBounds bounds = tree.influenceBounds(layer);
 
-    OfflineBakeResult reference;
-    ASSERT_TRUE(voxelizer.bakeLayer(requestFor(tree, layer), reference));
+    OfflineVoxelizeResult reference;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layer), reference));
 
     VoxelizeTask task;
     ASSERT_TRUE(task.start(cuda, &voxelizer, tree, layer, bounds, 1, band()));
@@ -965,7 +965,7 @@ TEST_F(OfflineVoxelizerTest, TheBackgroundTaskProducesWhatTheSynchronousCoreDoes
     // components here reallocated them underneath it.
     for (int i = 0; i < 64; ++i) scene.addSphere(1.0f, { float(i), 4.0f, 4.0f });
 
-    OfflineBakeResult fromTask;
+    OfflineVoxelizeResult fromTask;
     for (int spin = 0; spin < 20000 && !task.poll(fromTask); ++spin) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -999,7 +999,7 @@ TEST_F(OfflineVoxelizerTest, ACancelledBakeYieldsAResultThatMustNotBeInstalled) 
     ASSERT_TRUE(task.start(cuda, &voxelizer, tree, layer, bounds, SVO_MAX_LODS, band()));
     task.cancel();
 
-    OfflineBakeResult result;
+    OfflineVoxelizeResult result;
     for (int spin = 0; spin < 20000 && !task.poll(result); ++spin) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -1017,8 +1017,8 @@ TEST_F(OfflineVoxelizerTest, ACancelledBakeYieldsAResultThatMustNotBeInstalled) 
     desc.minCz = 0; desc.maxCz = kGrid - 1;
     ASSERT_TRUE(layerObject.initialize(cuda, desc, kGrid, kGrid, kGrid));
 
-    EXPECT_FALSE(installBake(result, layerObject.store()))
-        << "installBake() accepted a result whose `ok` is false";
+    EXPECT_FALSE(installVoxelize(result, layerObject.store()))
+        << "installVoxelize() accepted a result whose `ok` is false";
     EXPECT_EQ(layerObject.store().stats().sectorPuts, 0u);
 }
 
@@ -1037,15 +1037,15 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesProduceTheSameStructure) {
     const uint64_t layer = scene.addLayer(scene.addSphere(20.0f, { 64.0f, 64.0f, 64.0f }));
     const CsgTree tree = scene.build(band());
 
-    OfflineBakeRequest request = requestFor(tree, layer, SVO_MAX_LODS);
+    OfflineVoxelizeRequest request = requestFor(tree, layer, SVO_MAX_LODS);
 
     request.storage = VoxelStorageMode::Compressed;
-    OfflineBakeResult packed;
-    ASSERT_TRUE(voxelizer.bakeLayer(request, packed));
+    OfflineVoxelizeResult packed;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(request, packed));
 
     request.storage = VoxelStorageMode::Raw;
-    OfflineBakeResult raw;
-    ASSERT_TRUE(voxelizer.bakeLayer(request, raw));
+    OfflineVoxelizeResult raw;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(request, raw));
 
     // The per-cascade census, cascade by cascade. Compared as a whole array
     // rather than summed: a total can agree while two cascades trade pages,
@@ -1081,13 +1081,13 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesProduceTheSameStructure) {
         << "the raw bake was no larger than the compressed one, so the storage mode on the "
            "request is not reaching the encoder";
 
-    for (const BakedSector& sector : raw.sectors) {
+    for (const VoxelizedSector& sector : raw.sectors) {
         EXPECT_EQ(compute::streaming::containerFormat(sector.container.data(),
                                                       sector.container.size()),
                   uint32_t(compute::VOXEL_FORMAT_RAW))
             << "a Raw bake produced a container still tagged as codec output";
     }
-    for (const BakedSector& sector : packed.sectors) {
+    for (const VoxelizedSector& sector : packed.sectors) {
         EXPECT_EQ(compute::streaming::containerFormat(sector.container.data(),
                                                       sector.container.size()),
                   uint32_t(compute::VOXEL_FORMAT_CA))
@@ -1110,13 +1110,13 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesDecodeToTheSameDensity) {
     const uint64_t layer = scene.addLayer(scene.addSphere(7.0f, { 80.0f, 48.0f, 112.0f }));
     const CsgTree tree = scene.build(band());
 
-    OfflineBakeRequest request = requestFor(tree, layer);
+    OfflineVoxelizeRequest request = requestFor(tree, layer);
 
     auto densityThrough = [&](VoxelStorageMode mode) {
         request.storage = mode;
 
-        OfflineBakeResult result;
-        EXPECT_TRUE(voxelizer.bakeLayer(request, result));
+        OfflineVoxelizeResult result;
+        EXPECT_TRUE(voxelizer.voxelizeLayer(request, result));
 
         // The registry is emptied and the chunk forced out of the arena between
         // the two runs, or the second composite() is a lookup of the first one's
@@ -1159,7 +1159,7 @@ TEST_F(OfflineVoxelizerTest, BothStorageModesDecodeToTheSameDensity) {
 TEST_F(OfflineVoxelizerTest, EachCascadeSpansTwiceThePreviousOne) {
     const SvoWorldConfig cfg = world();
 
-    const float fineStep = bakeVoxelStep(cfg, 0);
+    const float fineStep = voxelizeStep(cfg, 0);
     const float fineSpan = bakePageSpan(cfg, 0);
 
     EXPECT_FLOAT_EQ(fineSpan, fineStep * float(SVO_PAGE_DIM))
@@ -1168,7 +1168,7 @@ TEST_F(OfflineVoxelizerTest, EachCascadeSpansTwiceThePreviousOne) {
     for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
         const float scale = float(1u << lod);
 
-        EXPECT_FLOAT_EQ(bakeVoxelStep(cfg, lod), fineStep * scale)
+        EXPECT_FLOAT_EQ(voxelizeStep(cfg, lod), fineStep * scale)
             << "LOD" << lod << " voxel step is not 2^" << lod << " times LOD0";
         EXPECT_FLOAT_EQ(bakePageSpan(cfg, lod), fineSpan * scale)
             << "LOD" << lod << " page span is not 2^" << lod << " times LOD0";

@@ -112,11 +112,6 @@ namespace core {
         uint32_t failedRequests   = 0;  ///< Non-zero means an eviction is overdue.
         uint64_t vertexBytes      = 0;
 
-        // The shell pool (Cubes instances).
-        uint32_t poolShellInstances = 0;
-        uint64_t liveShellInstances = 0;
-        uint64_t shellBytes         = 0;
-
         uint32_t cachedChunks   = 0;
         uint64_t deferredBlocks = 0;  ///< Awaiting their fence before reuse.
 
@@ -158,10 +153,7 @@ namespace core {
         // smaller of the two lengths and the surplus stays zero.
         static constexpr uint32_t kCascades = 11;
 
-        uint32_t shellCommands[kCascades]  = {0};  ///< ExecuteIndirect commands, i.e. chunks drawn.
-        uint32_t drawnInstances[kCascades] = {0};  ///< Cubes behind them.
-
-        uint32_t meshCommands[kCascades]  = {0};   ///< The same, for the Marching Cubes mesh.
+        uint32_t meshCommands[kCascades]  = {0};   ///< ExecuteIndirect commands, i.e. chunks drawn.
         uint32_t drawnVertices[kCascades] = {0};   ///< Triangle vertices behind them.
 
         /// Geometry the store REFUSED, per cascade. The total cannot answer the
@@ -239,10 +231,9 @@ namespace core {
     struct GeometryCacheBlock {
         uint32_t macroIdx = 0;
         uint32_t cx = 0, cy = 0, cz = 0;  ///< Macro-chunk coordinates.
-        uint8_t  lod   = 0;
-        bool     shell = false;  ///< false: Marching Cubes vertices. true: Cubes instances.
+        uint8_t  lod = 0;
 
-        uint32_t elements  = 0;  ///< Vertices or instances the bake asked for.
+        uint32_t elements  = 0;  ///< Vertices the bake asked for.
         uint32_t capacity  = 0;  ///< What the size class gave it.
         uint64_t bytes     = 0;  ///< capacity * stride -- THE VRAM FOOTPRINT.
         uint64_t usedBytes = 0;  ///< elements  * stride.

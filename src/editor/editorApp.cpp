@@ -167,8 +167,8 @@ namespace editor {
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
                             contentRoot);
 
-        voxelBake.initialize(&scene, &undoHistory, &voxelWorld, &editorUI,
-                             VoxelBakeAutoStart{ runOptions.voxelizeOnStartup,
+        voxelizeService.initialize(&scene, &undoHistory, &voxelWorld, &editorUI,
+                             VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
                                                  runOptions.voxelizeLayer,
                                                  runOptions.voxelizeAfterFrame });
 
@@ -553,7 +553,7 @@ namespace editor {
             // The bake service is drained just ahead of it: it advances the
             // "Voxelize Procedural Layer" state machine by one step, and the
             // tick below is what carries a running migration forward.
-            voxelBake.update(frameCount);
+            voxelizeService.update(frameCount);
 
             voxelWorld.update(scene.registry());
 

@@ -53,25 +53,25 @@ namespace compute::svo {
 
         // ⚠️ ITS OWN STREAM, NON-BLOCKING. Two properties, both required:
         //
-        //   * a bake must not serialise against the frame, which a stream that
+        //   * a voxelize must not serialise against the frame, which a stream that
         //     synchronises with the legacy default stream would do;
         //   * the evaluator below reuses one device chunk list and one program
         //     blob across the groups of a dispatch, which is safe because a
         //     stream serialises -- PER STREAM. One evaluator, one stream, one
         //     driver. Shift 22 paid for that lesson with an illegal address.
         if (cuStreamCreate(&m_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
-            LOG_ERROR("[OfflineVoxelizer] Could not create a bake stream.");
+            LOG_ERROR("[OfflineVoxelizer] Could not create a voxelize stream.");
             m_stream = nullptr;
             destroy();
             return false;
         }
 
         // THE ISOLATION, IN ONE ALLOCATION. Every voxel this class writes lands
-        // in these 2 MiB. Nothing else in the engine holds the pointer, so a bake
+        // in these 2 MiB. Nothing else in the engine holds the pointer, so a voxelize
         // cannot displace a resident chunk, cannot be evicted mid-encode, and
         // cannot be read by the renderer half-written.
         if (cuMemAlloc(&m_dScratch, kScratchBytes) != CUDA_SUCCESS) {
-            LOG_ERROR("[OfflineVoxelizer] Out of VRAM allocating the {} KiB bake scratch.",
+            LOG_ERROR("[OfflineVoxelizer] Out of VRAM allocating the {} KiB voxelize scratch.",
                       kScratchBytes / 1024);
             m_dScratch = 0;
             destroy();
@@ -79,13 +79,13 @@ namespace compute::svo {
         }
 
         if (!m_csg.initialize(cuda, svo)) {
-            LOG_ERROR("[OfflineVoxelizer] The bake's own CSG evaluator would not come up.");
+            LOG_ERROR("[OfflineVoxelizer] The voxelize's own CSG evaluator would not come up.");
             destroy();
             return false;
         }
 
         if (!m_encoder.initialize(cuda)) {
-            LOG_ERROR("[OfflineVoxelizer] The bake's own sector encoder would not come up.");
+            LOG_ERROR("[OfflineVoxelizer] The voxelize's own sector encoder would not come up.");
             destroy();
             return false;
         }
@@ -128,9 +128,9 @@ namespace compute::svo {
     // which the pages could be gathered that would disagree with the mask.
     // =======================================================================
 
-    bool OfflineVoxelizer::bakeSector(const OfflineBakeRequest& request, const SectorSpace& space,
+    bool OfflineVoxelizer::voxelizeSector(const OfflineVoxelizeRequest& request, const SectorSpace& space,
                                       uint32_t lod, uint32_t sectorIndex,
-                                      OfflineBakeResult& out) {
+                                      OfflineVoxelizeResult& out) {
         const SvoWorldConfig config = m_svo->getWorldConfig();
         const PageBox&       box    = out.footprint.box[lod];
 
@@ -140,12 +140,12 @@ namespace compute::svo {
         // would carry the previous sector's density. That is the classic
         // "geometry from somewhere else" and it would decode without complaint.
         if (cuMemsetD8Async(m_dScratch, 0, kScratchBytes, m_stream) != CUDA_SUCCESS) {
-            LOG_ERROR("[OfflineVoxelizer] Could not clear the bake scratch for LOD{} sector {}.",
+            LOG_ERROR("[OfflineVoxelizer] Could not clear the voxelize scratch for LOD{} sector {}.",
                       lod, sectorIndex);
             return false;
         }
 
-        const float voxelStep = bakeVoxelStep(config, lod);
+        const float voxelStep = voxelizeStep(config, lod);
 
         // ⚠️ THE BAND SCALES WITH THE CASCADE, and the request's is the FINE
         // one. A coarse page quantises over a band proportional to the voxel it
@@ -156,7 +156,7 @@ namespace compute::svo {
         // transition rather than as a quantisation choice.
         const float fineBand = request.bandMetres > 0.0f
                              ? request.bandMetres
-                             : kDensityBandVoxels * bakeVoxelStep(config, 0);
+                             : kDensityBandVoxels * voxelizeStep(config, 0);
         const float bandMetres = fineBand * static_cast<float>(1u << lod);
 
         CsgEvaluator::CsgFillTarget target;
@@ -184,7 +184,7 @@ namespace compute::svo {
             if (!coord.valid) continue;
 
             // Only the pages inside the layer's footprint. A sector straddling
-            // the edge of it would otherwise bake world the layer never touched
+            // the edge of it would otherwise voxelize world the layer never touched
             // -- which costs bytes for density the remaining CSG stack describes
             // perfectly well, and makes the layer claim coverage it does not have.
             if (!box.contains(coord.x, coord.y, coord.z)) continue;
@@ -209,7 +209,7 @@ namespace compute::svo {
                                                             request.layerUuid);
             if (probe.isBaseOnly) {
                 // Provably nothing for this layer. NOT STORED -- see
-                // OfflineBakeStats::emptyPages. The compositor's answer for a
+                // OfflineVoxelizeStats::emptyPages. The compositor's answer for a
                 // page a layer does not hold is "contribute nothing", which is
                 // exactly what a stored page of air would have contributed.
                 ++out.stats.emptyPages;
@@ -244,7 +244,7 @@ namespace compute::svo {
         // `begin()` orders the gather and the launch behind the evaluation on the
         // same stream, so no synchronise is needed between them; `drain()` is
         // what turns the two-hop readback into a blocking call. This is the one
-        // place the bake stalls, and it stalls a worker thread.
+        // place the voxelize stalls, and it stalls a worker thread.
         if (!m_encoder.begin(encode, m_stream)) {
             LOG_ERROR("[OfflineVoxelizer] LOD{} sector {} would not start encoding; {} page(s) of "
                       "this layer have no copy.", lod, sectorIndex, encode.pageIndices.size());
@@ -260,18 +260,18 @@ namespace compute::svo {
             return false;
         }
 
-        BakedSector baked;
-        baked.lod         = lod;
-        baked.sectorIndex = sectorIndex;
-        baked.occupancy   = encode.occupancy;
-        baked.container.assign(m_encoder.container(),
+        VoxelizedSector voxelized;
+        voxelized.lod         = lod;
+        voxelized.sectorIndex = sectorIndex;
+        voxelized.occupancy   = encode.occupancy;
+        voxelized.container.assign(m_encoder.container(),
                                m_encoder.container() + m_encoder.containerBytes());
         m_encoder.finish();
 
-        out.stats.bytes += baked.container.size();
+        out.stats.bytes += voxelized.container.size();
         out.stats.written[lod] += encode.pageIndices.size();
         ++out.stats.sectorsEncoded;
-        out.sectors.push_back(std::move(baked));
+        out.sectors.push_back(std::move(voxelized));
         return true;
     }
 
@@ -289,9 +289,9 @@ namespace compute::svo {
     // THE BAKE
     // =======================================================================
 
-    bool OfflineVoxelizer::bakeLayer(const OfflineBakeRequest& request, OfflineBakeResult& out,
-                                     BakeControl* control) {
-        out = OfflineBakeResult{};
+    bool OfflineVoxelizer::voxelizeLayer(const OfflineVoxelizeRequest& request, OfflineVoxelizeResult& out,
+                                     VoxelizeControl* control) {
+        out = OfflineVoxelizeResult{};
 
         if (!isReady() || !request.tree) {
             LOG_ERROR("[OfflineVoxelizer] Refusing: {}.",
@@ -320,12 +320,12 @@ namespace compute::svo {
         // ⚠️ THE EVALUATOR COMPILES AGAINST ITS OWN TREE, AND THIS IS WHERE IT
         // GETS ONE. `evaluateInto()` reads `m_tree`, not the tree in the request
         // -- so without this the whole footprint compiles against an EMPTY tree,
-        // every page folds to air, and the bake reports pages written and
+        // every page folds to air, and the voxelize reports pages written and
         // containers encoded while every one of them is zeroes. It fails as a
         // layer that composites to nothing, which is indistinguishable from a
         // coordinate bug and was mistaken for one.
         //
-        // A copy, once per bake, of a structure that is tens of nodes.
+        // A copy, once per voxelize, of a structure that is tens of nodes.
         m_csg.adoptTree(*request.tree);
 
         if (control) {
@@ -333,7 +333,7 @@ namespace compute::svo {
             control->pagesDone.store(0, std::memory_order_relaxed);
         }
 
-        LOG_INFO("[OfflineVoxelizer] Baking layer {:016x}: {} pages across {} cascade(s), "
+        LOG_INFO("[OfflineVoxelizer] Voxelizing layer {:016x}: {} pages across {} cascade(s), "
                  "~{:.1f} MiB of L2, on private scratch.",
                  request.layerUuid, out.footprint.totalPages(),
                  std::min(request.maxLod, uint32_t(SVO_MAX_LODS)),
@@ -371,12 +371,12 @@ namespace compute::svo {
                 // that is either encoded or not, and abandoning one half way
                 // leaves the encoder mid-flight.
                 if (control && control->cancel.load(std::memory_order_relaxed)) {
-                    LOG_INFO("[OfflineVoxelizer] Bake of layer {:016x} cancelled at LOD{}.",
+                    LOG_INFO("[OfflineVoxelizer] Voxelize of layer {:016x} cancelled at LOD{}.",
                              request.layerUuid, lod);
                     return false;
                 }
 
-                if (!bakeSector(request, *cascade, lod, sector, out)) ok = false;
+                if (!voxelizeSector(request, *cascade, lod, sector, out)) ok = false;
 
                 // Every slot of the sector, whether it was in the footprint or
                 // not -- the bar is a measure of the WALK, and a sector at the
@@ -387,13 +387,13 @@ namespace compute::svo {
             }
         }
 
-        // ⚠️ ALL OR NOTHING. A bake that lost a sector is a layer with a hole in
+        // ⚠️ ALL OR NOTHING. A voxelize that lost a sector is a layer with a hole in
         // it, and a hole in a layer whose primitives are about to be destroyed is
         // permanent. The caller discards the whole result rather than installing
         // a layer that is almost right.
         out.ok = ok && out.stats.encodeFailures == 0;
 
-        LOG_INFO("[OfflineVoxelizer] Layer {:016x} baked: {} sectors, {} pages [{}], {} empty "
+        LOG_INFO("[OfflineVoxelizer] Layer {:016x} voxelized: {} sectors, {} pages [{}], {} empty "
                  "pages skipped, {:.2f} MiB. {}",
                  request.layerUuid, out.stats.sectorsEncoded, out.stats.totalWritten(),
                  formatPerCascade(out.stats.written), out.stats.emptyPages,
@@ -407,17 +407,17 @@ namespace compute::svo {
     // INSTALLING
     // =======================================================================
 
-    bool installBake(const OfflineBakeResult& result, SectorBitstreamStore& store) {
+    bool installVoxelize(const OfflineVoxelizeResult& result, SectorBitstreamStore& store) {
         if (!result.ok || !store.isReady()) return false;
 
         bool ok = true;
-        for (const BakedSector& sector : result.sectors) {
+        for (const VoxelizedSector& sector : result.sectors) {
             if (sector.container.empty()) continue;
 
-            // The class travels on the bake request and is applied per sector by
+            // The class travels on the voxelize request and is applied per sector by
             // the encoder's own record of it -- but putSector() takes it
             // explicitly, so it is read back off the container's own entry rather
-            // than assumed. `Voxelized` is the only class a fresh bake can be:
+            // than assumed. `Voxelized` is the only class a fresh voxelize can be:
             // nothing can rebuild these bytes until a `.voxel` exists.
             if (!store.putSector(sector.lod, sector.sectorIndex,
                                  sector.container.data(), sector.container.size(),

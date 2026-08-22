@@ -377,7 +377,6 @@ namespace editor {
             /// here -- see the note over drawCacheTreemap().
             enum class Colour : int {
                 Lod = 0,        ///< The default: LOD0/1/2 each get a hue.
-                Representation, ///< Marching Cubes mesh against Cubes instances.
                 State,          ///< Resident / Stale / Baking.
                 Chunk,          ///< Hue hashed from the macro index.
                 Count
@@ -386,7 +385,6 @@ namespace editor {
             Colour colour       = Colour::Lod;
             bool   groupByChunk = true;   ///< Two-level: chunks are the folders.
             bool   showMesh     = true;
-            bool   showCubes    = true;
 
             /// Stops re-reading the cache, so a cell can be studied while the
             /// bake keeps running. Without it a hovered cell moves out from

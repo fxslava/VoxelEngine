@@ -256,11 +256,11 @@ namespace editor {
          *        a voxelized layer has to composite exactly as its ancestor did,
          *        or pressing the button changes the picture.
          *
-         * @param bakedUuid the uuid of the entity that will REPRESENT the result,
+         * @param voxelizedUuid the uuid of the entity that will REPRESENT the result,
          *        minted by the caller BEFORE this runs.
          *
          * ⚠️ TWO UUIDS, AND THE SECOND ONE IS WHAT KEEPS UNDO HONEST. The engine's
-         * VoxelLayer is keyed by `bakedUuid`, so the scene entity the callback
+         * VoxelLayer is keyed by `voxelizedUuid`, so the scene entity the callback
          * creates and the layer it stands for are the same object under two
          * views: the outliner can resolve it, and destroying the entity -- which
          * is what Ctrl+Z does -- unregisters the layer through
@@ -297,10 +297,10 @@ namespace editor {
             /// The uuid the engine keyed the resulting VoxelLayer by. The entity
             /// the callback creates MUST carry this, or the reconcile below sees
             /// a layer nothing claims and drops it.
-            uint64_t bakedUuid = 0;
+            uint64_t voxelizedUuid = 0;
         };
 
-        bool beginVoxelize(entt::registry& registry, uint64_t sourceUuid, uint64_t bakedUuid,
+        bool beginVoxelize(entt::registry& registry, uint64_t sourceUuid, uint64_t voxelizedUuid,
                            std::function<void(const VoxelizeOutcome&)> onComplete);
 
         /**
@@ -775,11 +775,11 @@ namespace editor {
         /// callback. Called from update(); a no-op while the worker is running.
         void tickVoxelize();
 
-        /// The main-thread half: turns an OfflineBakeResult into a registered
+        /// The main-thread half: turns an OfflineVoxelizeResult into a registered
         /// VoxelLayer. False when the result was incomplete or the layer would
         /// not come up, in which case NOTHING is registered and the CSG stack is
         /// left describing the region exactly as it did.
-        bool finishVoxelize(const compute::svo::OfflineBakeResult& result);
+        bool finishVoxelize(const compute::svo::OfflineVoxelizeResult& result);
 
         /// True once the DX12 interop half is up. Extraction before that would
         /// write into buffers that do not exist yet.

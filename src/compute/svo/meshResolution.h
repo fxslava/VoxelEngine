@@ -68,7 +68,6 @@ namespace compute::render {
     struct ResolutionRecord {
         uint32_t macroIdx = 0;
         MeshRun  lod[svo::SVO_MAX_LODS];
-        MeshRun  shell[svo::SVO_MAX_LODS];
 
         /// Bit l set means cascade l's run was meshed from a COARSER parent's
         /// density -- a mesher-level plug. A property of the MESH, not of the
@@ -81,8 +80,7 @@ namespace compute::render {
         uint32_t       cx = 0, cy = 0, cz = 0;
 
         bool hasGeometry() const {
-            for (const auto& run : lod)   if (run.valid()) return true;
-            for (const auto& run : shell) if (run.valid()) return true;
+            for (const auto& run : lod) if (run.valid()) return true;
             return false;
         }
     };
@@ -93,7 +91,6 @@ namespace compute::render {
         uint32_t cx = 0, cy = 0, cz = 0;
         uint64_t generation = 0;
         MeshRun  lod[svo::SVO_MAX_LODS];
-        MeshRun  shell[svo::SVO_MAX_LODS];
 
         /// Which cascades this publication speaks for. A job is one chunk at ONE
         /// cascade, so runs outside the mask must be left exactly where they are
@@ -133,7 +130,6 @@ namespace compute::render {
     struct ReleasedRun {
         uint32_t macroIdx = 0;
         uint32_t lod      = 0;
-        bool     shell    = false;
         MeshRun  run;
     };
 
@@ -141,14 +137,6 @@ namespace compute::render {
     struct MeshDrawItem {
         uint32_t vertexCount = 0;
         uint32_t firstVertex = 0;
-    };
-
-    /// The Cubes equivalent. firstInstance is the shader's chunkId push constant:
-    /// it indexes the pool as a StructuredBuffer, so it cannot be folded into
-    /// StartInstanceLocation, which does not reach SV_InstanceID.
-    struct ShellDrawItem {
-        uint32_t instanceCount = 0;
-        uint32_t firstInstance = 0;
     };
 
     /// How one cascade's command buffer is divided, and the band edges the dither
@@ -331,8 +319,6 @@ namespace compute::render {
 
         uint32_t drawnVertices(uint32_t lod) const { return m_drawnVertices[lod]; }
 
-        const std::vector<ShellDrawItem>& shellDrawList(uint32_t lod) const { return m_shellDrawLists[lod]; }
-        uint32_t drawnInstances(uint32_t lod) const { return m_drawnInstances[lod]; }
 
         // --- The VRAM governor ---
 
@@ -434,8 +420,6 @@ namespace compute::render {
         std::vector<MeshDrawItem> m_layerRun[svo::SVO_MAX_LODS];
         std::vector<MeshDrawItem> m_fallbackRun[svo::SVO_MAX_LODS];
 
-        std::vector<ShellDrawItem> m_shellDrawLists[svo::SVO_MAX_LODS];
-        uint32_t m_drawnInstances[svo::SVO_MAX_LODS] = {0};
 
         /// group index -> whether anything inside it both WANTS and CAN be drawn
         /// finer than this cascade, and which groups have already had their run

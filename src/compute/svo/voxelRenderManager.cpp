@@ -175,12 +175,8 @@ namespace compute::render {
         m_patchIbView.SizeInBytes = static_cast<UINT>(patchIndices.size() * sizeof(uint32_t));
         m_patchIbView.Format = DXGI_FORMAT_R32_UINT;
 
-        // --- 2. Shell voxel and MC cell buffers ------------------------------
+        // --- 2. MC cell buffers ----------------------------------------------
         renderer::bufferDesc shellArgDesc = renderer::bufferDesc::structured(1, sizeof(renderer::DrawIndirectArgs), true, true);
-
-        // No shell instance or shell argument buffers: the Cubes representation
-        // lives in VoxelMeshCache's shell pool, and its draw arguments are the
-        // per-chunk commands built in buildCachedShellCommands().
         for (uint32_t i = 0; i < svo::SVO_LEGACY_LODS; ++i) {
             // Marching Cubes cells — sized by the independent MC budget.
             renderer::bufferDesc mcCellDesc = renderer::bufferDesc::structured(maxMcCells, sizeof(renderer::ShellInstance), true, true);
@@ -271,11 +267,9 @@ namespace compute::render {
         return true;
     }
 
-    // Exactly one of the two cache pools is non-zero, and this is where that is
-    // decided. The bake and the draw both read it off the cache
-    // (VoxelMeshCache::poolVertices() and shellPoolInstances()), so this is the
-    // single statement of "which representation is worth VRAM right now" and
-    // everything downstream is a consequence of it.
+    // The bake and the draw both read the store's capacity off the cache
+    // (PingPongMeshCache::capacityVertices()), so this is the single statement of
+    // how much VRAM geometry is worth and everything downstream follows from it.
     //
     // The sizes come from the config file rather than from constants, because
     // the right number is a property of the CARD.
@@ -490,7 +484,7 @@ namespace compute::render {
         // converted per mode, because which pool is live follows
         // VoxelRenderMode -- see cachePoolSizes().
         //
-        // destroy() BETWEEN RUNGS. VoxelMeshCache::initialize() returns false
+        // destroy() BETWEEN RUNGS. PingPongMeshCache::initialize() returns false
         // from four different points and does not unwind what it had already
         // taken; retrying on top of that would leak a CUexternalMemory per rung
         // and import over a pool the previous attempt still holds.
@@ -562,31 +556,16 @@ namespace compute::render {
                 1u, static_cast<uint32_t>(std::min<size_t>(units, m_maxChunkCommands)));
         }
 
-        // BOTH representations' buffers are built in both modes although only
-        // one issues them. They do not depend on either pool's size, and making
-        // their lifetime follow the mode would mean re-importing them on every
+        // The command buffers do not depend on the pool's size, and making their
+        // lifetime follow the draw mode would mean re-importing them on every
         // switch for no saving worth the extra state.
         bool ok = true;
         for (uint32_t s = 0; s < kFrameSlots && ok; ++s) {
             for (uint32_t i = 0; i < svo::SVO_MAX_LODS && ok; ++i) {
                 const uint32_t capacity = m_lodCommandCapacity[i];
 
-                renderer::bufferDesc cmdDesc = renderer::bufferDesc::structured(
-                    capacity, sizeof(renderer::ShellChunkCommand), true, true);
                 renderer::bufferDesc meshCmdDesc = renderer::bufferDesc::structured(
                     capacity, sizeof(renderer::DrawIndirectArgs), true, true);
-
-                const std::string name = "ShellChunkCommands_LOD" + std::to_string(i) + "_S" + std::to_string(s);
-                m_dxShellCmds[s][i] = m_rtManager->getPersistentBuffer(cmdDesc, name.c_str());
-                ok = m_dxShellCmds[s][i] != nullptr;
-                if (!ok) break;
-
-                m_dShellCmds[s][i] = m_cuda->importDx12Buffer(
-                    m_dxShellCmds[s][i]->getSharedHandle(),
-                    (size_t)capacity * sizeof(renderer::ShellChunkCommand),
-                    &m_extMemShellCmds[s][i]);
-                ok = m_dShellCmds[s][i] != 0;
-                if (!ok) break;
 
                 const std::string meshName = "MeshChunkCommands_LOD" + std::to_string(i) + "_S" + std::to_string(s);
                 m_dxMeshCmds[s][i] = m_rtManager->getPersistentBuffer(meshCmdDesc, meshName.c_str());
@@ -600,10 +579,6 @@ namespace compute::render {
                 ok = m_dMeshCmds[s][i] != 0;
             }
         }
-
-        // NO SHELL POOL. The ping-pong store holds 60-byte vertices only and
-        // Cubes is retired, so nothing ever publishes a shell run and the SRV
-        // that bound one is not allocated.
 
         if (!ok) {
             LOG_WARN("[VoxelRenderManager] the indirect command buffers could not be shared; cache disabled.");
@@ -637,25 +612,12 @@ namespace compute::render {
         m_pingPong.destroy();
         m_resolution.clear();
 
-        if (m_shellPoolSrvIdx.isValid() && m_device && m_device->getRegistry()) {
-            m_device->getRegistry()->free(m_shellPoolSrvIdx);
-        }
-        m_shellPoolSrvIdx = rhi::bindlessIndex{};
-
         // The command buffers survive a rebuild (same name, same desc, so
         // getPersistentBuffer hands the same resource back), but their CUDA
         // imports must not: the next bring-up imports them again, and two live
         // CUexternalMemory objects over one resource leak the first.
         for (uint32_t s = 0; s < kFrameSlots; ++s) {
             for (uint32_t i = 0; i < svo::SVO_MAX_LODS; ++i) {
-                if (m_extMemShellCmds[s][i]) {
-                    cuDestroyExternalMemory(m_extMemShellCmds[s][i]);
-                    m_extMemShellCmds[s][i] = nullptr;
-                }
-                m_dShellCmds[s][i]  = 0;
-                m_dxShellCmds[s][i] = nullptr;
-                m_shellCmdCount[s][i] = 0;
-
                 if (m_extMemMeshCmds[s][i]) {
                     cuDestroyExternalMemory(m_extMemMeshCmds[s][i]);
                     m_extMemMeshCmds[s][i] = nullptr;
@@ -952,14 +914,6 @@ namespace compute::render {
         return m_cacheEnabled && g_voxelCachedGeometry.asBool();
     }
 
-    bool VoxelRenderManager::hasCachedCubes() const {
-        if (!isCachedGeometryPreferred()) return false;
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            if (m_shellCmdCount[m_frameSlot][lod] > 0) return true;
-        }
-        return false;
-    }
-
     // Deliberately the SAME question the draw pass asks, and it has to stay that
     // way. If the cache draws while extractSmoothMesh() also runs, the world is
     // meshed twice and both copies are rasterised into the same depth buffer --
@@ -1008,11 +962,6 @@ namespace compute::render {
         m.failedRequests   = vtx.scratchRefusals + vtx.promoteRefusals;
         m.vertexBytes      = (uint64_t)vtx.capacityVertices * PingPongMeshCache::kVertexStride;
 
-        // Cubes is retired and this store holds none.
-        m.poolShellInstances = 0;
-        m.liveShellInstances = 0;
-        m.shellBytes         = 0;
-
         m.cachedChunks   = static_cast<uint32_t>(m_resolution.residentChunks());
 
         // No deferred queue: invalidation is O(1) and the bytes become dead
@@ -1047,17 +996,15 @@ namespace compute::render {
         // report fewer cascades rather than write past an array.
         const uint32_t reported = reportedCascades();
         for (uint32_t lod = 0; lod < reported; ++lod) {
-            m.shellCommands[lod]  = m_shellCmdCount[m_frameSlot][lod];
-            m.drawnInstances[lod] = m_resolution.drawnInstances(lod);
-            m.meshCommands[lod]   = m_meshCmdCount[m_frameSlot][lod];
-            m.drawnVertices[lod]  = m_resolution.drawnVertices(lod);
+            m.meshCommands[lod]  = m_meshCmdCount[m_frameSlot][lod];
+            m.drawnVertices[lod] = m_resolution.drawnVertices(lod);
         }
         return m;
     }
 
     // One entry per ALLOCATED block, which is why this is a flatten and not a
-    // copy: a chunk holds up to SVO_MAX_LODS meshes and as many shells, they are
-    // separately sized and separately evictable, and the panel's whole claim is
+    // copy: a chunk holds up to SVO_MAX_LODS meshes, separately sized and
+    // separately evictable, and the panel's whole claim is
     // that a rectangle's area is a block's VRAM.
     //
     // Invalid blocks are skipped rather than emitted with zero bytes: a chunk
@@ -1090,7 +1037,6 @@ namespace compute::render {
                 b.cy         = rec.cy;
                 b.cz         = rec.cz;
                 b.lod        = static_cast<uint8_t>(lod);
-                b.shell      = false;
                 b.elements   = block.vertexCount;
                 b.capacity   = block.capacity;
                 b.bytes      = static_cast<uint64_t>(block.capacity) * stride;
@@ -1114,58 +1060,14 @@ namespace compute::render {
     // bookkeeping, so a kernel would need it mirrored to the device first, which
     // is more traffic than the commands themselves. That trade flips the day
     // frustum culling moves onto the GPU (design.md §1.5).
-    void VoxelRenderManager::buildCachedShellCommands(CUstream stream) {
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) m_shellCmdCount[m_frameSlot][lod] = 0;
-        if (!m_cacheEnabled) return;
-
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            const std::vector<ShellDrawItem>& items = m_resolution.shellDrawList(lod);
-            if (items.empty()) continue;
-
-            m_shellCmdStaging.clear();
-            m_shellCmdStaging.reserve(items.size());
-
-            for (const ShellDrawItem& item : items) {
-                if (item.instanceCount == 0) continue;
-                if (m_shellCmdStaging.size() >= m_lodCommandCapacity[lod]) {
-                    // The cascade's GROUP count bounds this, not the chunk
-                    // grid. Overflowing therefore means the record table holds
-                    // more units than the world has at that cascade -- a leak,
-                    // not a scene that got big. Say so once rather than
-                    // truncating silently into a partial world.
-                    LOG_WARN("[VoxelRenderManager] LOD{} wants more shell commands than the cascade has "
-                             "groups ({}); truncating.", lod, m_lodCommandCapacity[lod]);
-                    break;
-                }
-
-                renderer::ShellChunkCommand cmd{};
-                cmd.chunkId                = item.firstInstance;  // -> PushConstants::chunkId
-                cmd.VertexCountPerInstance = 36;                  // one cube
-                cmd.InstanceCount          = item.instanceCount;
-                cmd.StartVertexLocation    = 0;
-                cmd.StartInstanceLocation  = 0;
-                m_shellCmdStaging.push_back(cmd);
-            }
-
-            if (m_shellCmdStaging.empty()) continue;
-
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dShellCmds[m_frameSlot][lod], m_shellCmdStaging.data(),
-                                         m_shellCmdStaging.size() * sizeof(renderer::ShellChunkCommand),
-                                         stream));
-            m_shellCmdCount[m_frameSlot][lod] = static_cast<uint32_t>(m_shellCmdStaging.size());
-        }
-    }
-
-    // Structurally simpler than the Cubes equivalent, because a cached mesh
-    // block is drawn NON-INDEXED. mc_shell_generate_kernel stopped writing
-    // identity indices (voxelMeshCache.h says why), so a block is exactly
-    // "vertexCount vertices starting at firstVertex" -- which is what
-    // D3D12_DRAW_ARGUMENTS says natively, through the input assembler, with no
-    // root constant and no per-chunk binding. One ExecuteIndirect per LOD over
-    // one vertex buffer view covering the whole pool.
+    // A cached mesh block is drawn NON-INDEXED: a block is exactly "vertexCount
+    // vertices starting at firstVertex", which is what D3D12_DRAW_ARGUMENTS says
+    // natively, through the input assembler, with no root constant and no
+    // per-chunk binding. One ExecuteIndirect per LOD over one vertex buffer view
+    // covering the whole pool.
     //
-    // Per LOD for the same reason the Cubes path is: getWorldMatrix(lod) folds
-    // 2^lod into the scale and the vertices are in that LOD's grid space.
+    // Per LOD because getWorldMatrix(lod) folds 2^lod into the scale and the
+    // vertices are in that LOD's grid space.
     void VoxelRenderManager::buildCachedMeshCommands(CUstream stream) {
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) m_meshCmdCount[m_frameSlot][lod] = 0;
         if (!m_cacheEnabled) return;
@@ -1271,14 +1173,12 @@ namespace compute::render {
                                            (size_t)m_maxTiles * sizeof(renderer::TileInstance), stream));
             }
 
-            // Shell cubes are no longer extracted into per-frame buffers, so
-            // there are none to zero. The CPU-side command counts below are what
-            // stops the cached representation being drawn, and the cache itself
-            // is emptied by clear() further down -- a wipe that zeroed buffers
-            // but left the record table standing would draw freed blocks.
+            // The CPU-side command counts are what stops the cached geometry
+            // being drawn; the cache itself is emptied by clear() further down.
+            // A wipe that zeroed buffers but left the record table standing
+            // would draw freed blocks.
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-                m_shellCmdCount[s][lod] = 0;
-                m_meshCmdCount[s][lod]  = 0;
+                m_meshCmdCount[s][lod] = 0;
             }
         }
 
@@ -1424,7 +1324,6 @@ namespace compute::render {
             }
             m_bandsKnown = true;
 
-            buildCachedShellCommands(stream);
             buildCachedMeshCommands(stream);
 
             // The grouping and the band edges, resolved HERE rather than in the
@@ -1496,18 +1395,6 @@ namespace compute::render {
         // turning this back on is uncommenting a launch.
         CUdeviceptr tileCountPtr = m_dTileIndirectArgs[m_frameSlot] + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount);
         CUDA_CHECK(cuMemsetD32Async(tileCountPtr, 0, 1, stream));
-
-        // --- 2. The Cubes walk is gone ---------------------------------------
-        //
-        // A loop over the three LODs used to extract shell instances for the
-        // whole visible world every frame into double-buffered instance buffers.
-        // The representation is now baked per chunk by VoxelBakePipeline into
-        // VoxelMeshCache's shell pool, and the draw reads that.
-        //
-        // The mutual exclusion the old loop enforced went with it: the cache
-        // holds the cubes whether or not they are drawn, and IndirectVoxelPass
-        // picks one representation per frame, so building both is no longer a
-        // bug that anything here has to prevent.
 
         // --- 3. Smooth mesh (Marching Cubes), governed by the VRAM budget ----
         //
@@ -1748,7 +1635,7 @@ namespace compute::render {
             // which draws too much detail rather than none.
             //
             // The cached-geometry path has no such clamp and is where the deep
-            // cascades actually pay -- see VoxelMeshCache::buildDrawLists().
+            // cascades actually pay -- see MeshResolution::buildDrawLists().
             desiredLod = std::min(desiredLod, svo::SVO_LEGACY_LODS - 1u);
 
             // Pinned to LOD0 on the 2.5D/3D seam, whatever the distance band

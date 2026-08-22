@@ -24,7 +24,7 @@
  *
  * Every consumer of the migration -- the sampler in svo_sampler.cuh AND its
  * second copy in render.cu, the mesher, the bake pipeline's residency and halo
- * sets, VoxelMeshCache's per-chunk records, buildDrawLists() -- has to agree
+ * sets, MeshResolution's per-chunk records, buildDrawLists() -- has to agree
  * about one thing: WHICH GROUP a chunk belongs to, and where that group's
  * anchor is. They cannot each derive it.
  *

@@ -79,6 +79,11 @@ namespace compute::render {
         /// bandwidth.
         uint32_t bufferMB = 1024;
 
+        /// Overrides bufferMB when non-zero. For a caller that has to say what a
+        /// buffer holds in VERTICES -- a starved-pool fixture is about the exact
+        /// count it starves at, not about a round number of megabytes.
+        uint32_t bufferVertices = 0;
+
         /// Megabytes of transient bake space. Sized by one frame's bake budget,
         /// not by the world: PHASE 2 stops when it is full, which is a frame with
         /// fewer new meshes rather than a failure.
@@ -113,6 +118,7 @@ namespace compute::render {
         uint32_t verticesCopied = 0;
         bool     compacted      = false;
         bool     swapped        = false;
+
     };
 
     struct PingPongMeshCacheStats {
@@ -136,6 +142,16 @@ namespace compute::render {
         /// ONLY LOSSY OUTCOME here: non-zero means bufferMB is below what the
         /// visible set needs, and the affected chunks keep their previous mesh.
         uint64_t promoteRefusals  = 0;
+
+        /// ...and WHICH CASCADE lost them. The total on its own cannot answer
+        /// the only question that matters about a refusal -- coverage or detail.
+        /// A non-zero entry above cascade 0 is coarse geometry being dropped,
+        /// which is a hole on the horizon rather than a blurry close-up.
+        uint64_t promoteRefusalsByLod[svo::SVO_MAX_LODS] = {0};
+
+        /// The same split for the scratch, which refuses earlier and for a
+        /// different reason (one tick's bake budget, not the resident set).
+        uint64_t scratchRefusalsByLod[svo::SVO_MAX_LODS] = {0};
 
         /// Swaps refused by minFramesBetweenSwaps. Expected to be non-zero under a
         /// burst; sustained growth means compaction is being asked for every frame,
@@ -268,6 +284,9 @@ namespace compute::render {
             return (lod << 28) | (macroIdx & 0x0FFFFFFFu);
         }
 
+        /// The cascade a key names. The inverse of meshKey()'s high nibble.
+        static uint32_t lodOfKey(uint32_t key) { return key >> 28; }
+
         static_assert(svo::SVO_MAX_LODS <= 16,
                       "a cascade past this collides with the macro index in meshKey()");
 
@@ -336,6 +355,7 @@ namespace compute::render {
 
         /// Reused across compactions so a compaction allocates nothing.
         mutable std::vector<uint32_t> m_compactOrder;
+
 
         PingPongMeshCacheStats m_stats;
 

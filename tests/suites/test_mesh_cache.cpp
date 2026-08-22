@@ -22,7 +22,8 @@
 #include "compute/memory/meshBlockAllocator.h"
 #include "compute/svo/voxelBakePipeline.h"
 #include "compute/svo/rockContracts.h"
-#include "compute/svo/voxelMeshCache.h"
+#include "compute/svo/meshResolution.h"
+#include "compute/svo/pingPongMeshCache.h"
 #include "core/renderContracts.h"
 #include "support/headless_gpu.h"
 #include "support/mc_test_scene.h"
@@ -37,23 +38,6 @@
 #include <vector>
 
 namespace {
-    /// Total order over shell instances, so two extractions of the same chunk
-    /// can be compared as SETS.
-    ///
-    /// They have to be: extract_shell_voxels_lod_kernel assigns output slots
-    /// with an unbounded atomicAdd, so its ORDER is whatever the scheduler did
-    /// that run and is not stable between runs, let alone equal to the packed
-    /// path's column-major order. Comparing element-wise would fail
-    /// intermittently and look like a real bug.
-    bool shellLess(const renderer::ShellInstance& a, const renderer::ShellInstance& b) {
-        if (a.y != b.y) return a.y < b.y;
-        if (a.z != b.z) return a.z < b.z;
-        if (a.x != b.x) return a.x < b.x;
-        return a.color565 < b.color565;
-    }
-    bool shellEqual(const renderer::ShellInstance& a, const renderer::ShellInstance& b) {
-        return a.x == b.x && a.y == b.y && a.z == b.z && a.color565 == b.color565;
-    }
 }
 
 using compute::memory::MeshBlockAlloc;
@@ -218,83 +202,92 @@ TEST(MeshBlockAllocator, FallsBackToALargerClassWhenTheTailIsGone) {
 // So the erase stays and the FACT is remembered, keyed on the generation.
 // ===========================================================================
 namespace {
-    /// A block that reads as real geometry. Only capacity is inspected --
-    /// MeshBlockAlloc::valid() is `capacity > 0` -- so nothing here needs a pool.
-    compute::memory::MeshBlockAlloc fakeBlock(uint32_t vertices) {
-        compute::memory::MeshBlockAlloc block;
-        block.firstVertex = 0;
-        block.vertexCount = vertices;
-        block.capacity    = vertices;
-        return block;
+    /// A run that reads as real geometry. Only capacity is inspected --
+    /// MeshRun::valid() is `capacity > 0` -- so nothing here needs a store.
+    compute::render::MeshRun fakeRun(uint32_t vertices) {
+        compute::render::MeshRun run;
+        run.firstVertex = 0;
+        run.vertexCount = vertices;
+        run.capacity    = vertices;
+        return run;
     }
 
-    compute::render::PendingChunkMesh emptyPending(uint32_t macroIdx, uint64_t generation) {
-        compute::render::PendingChunkMesh pending;
+    compute::render::PendingResolution emptyPending(uint32_t macroIdx, uint64_t generation) {
+        compute::render::PendingResolution pending;
         pending.macroIdx   = macroIdx;
         pending.generation = generation;
         pending.lodMask    = 0x7;
         return pending;
     }
+
+    /// The record table on its own. Nothing here has a store behind it, so a
+    /// release has nowhere to go and is discarded.
+    void publishInto(compute::render::MeshResolution& resolution,
+                     const compute::render::PendingResolution& pending) {
+        std::vector<compute::render::ReleasedRun> released;
+        resolution.publish(pending, released);
+    }
 }
 
 TEST(MeshCacheEmptyMemo, AChunkThatBakedToNothingIsRememberedAtItsGeneration) {
-    compute::render::VoxelMeshCache cache;
-    cache.publish(emptyPending(42, 7), 1);
+    compute::render::MeshResolution resolution;
+    publishInto(resolution, emptyPending(42, 7));
 
     // The record really is gone -- that half of the behaviour is unchanged and
     // the memo is not a way of keeping it.
-    EXPECT_EQ(cache.find(42), nullptr);
-    EXPECT_EQ(cache.residentChunks(), 0u);
+    EXPECT_EQ(resolution.find(42), nullptr);
+    EXPECT_EQ(resolution.residentChunks(), 0u);
 
-    EXPECT_TRUE(cache.isKnownEmptyAt(42, 7));
-    EXPECT_EQ(cache.knownEmptyChunks(), 1u);
+    EXPECT_TRUE(resolution.isKnownEmptyAt(42, 7));
+    EXPECT_EQ(resolution.knownEmptyChunks(), 1u);
 }
 
 // THE ONE THAT MAKES THE MEMO SAFE. An edit bumps the bake generation, so an
 // answer given for an older one must not be believed: a chunk that was air and
 // has become rock would otherwise never be queued again.
 TEST(MeshCacheEmptyMemo, TheMemoDoesNotAnswerForALaterGeneration) {
-    compute::render::VoxelMeshCache cache;
-    cache.publish(emptyPending(42, 7), 1);
+    compute::render::MeshResolution resolution;
+    publishInto(resolution, emptyPending(42, 7));
 
-    EXPECT_TRUE(cache.isKnownEmptyAt(42, 7));
-    EXPECT_FALSE(cache.isKnownEmptyAt(42, 8))
+    EXPECT_TRUE(resolution.isKnownEmptyAt(42, 7));
+    EXPECT_FALSE(resolution.isKnownEmptyAt(42, 8))
         << "the memo answered for a generation it was not taken at, so an edited chunk "
            "would never be re-baked";
-    EXPECT_FALSE(cache.isKnownEmptyAt(43, 7)) << "a chunk nothing has baked reads as known-empty";
+    EXPECT_FALSE(resolution.isKnownEmptyAt(43, 7)) << "a chunk nothing has baked reads as known-empty";
 }
 
 TEST(MeshCacheEmptyMemo, PublishingGeometryRetractsTheMemo) {
-    compute::render::VoxelMeshCache cache;
-    cache.publish(emptyPending(42, 7), 1);
-    ASSERT_TRUE(cache.isKnownEmptyAt(42, 7));
+    compute::render::MeshResolution resolution;
+    publishInto(resolution, emptyPending(42, 7));
+    ASSERT_TRUE(resolution.isKnownEmptyAt(42, 7));
 
-    compute::render::PendingChunkMesh grown = emptyPending(42, 8);
-    grown.lod[0] = fakeBlock(1200);
-    cache.publish(grown, 2);
+    compute::render::PendingResolution grown = emptyPending(42, 8);
+    grown.lod[0] = fakeRun(1200);
+    publishInto(resolution, grown);
 
-    EXPECT_NE(cache.find(42), nullptr);
-    EXPECT_FALSE(cache.isKnownEmptyAt(42, 8));
-    EXPECT_FALSE(cache.isKnownEmptyAt(42, 7))
+    EXPECT_NE(resolution.find(42), nullptr);
+    EXPECT_FALSE(resolution.isKnownEmptyAt(42, 8));
+    EXPECT_FALSE(resolution.isKnownEmptyAt(42, 7))
         << "a stale memo survived the bake that disproved it";
-    EXPECT_EQ(cache.knownEmptyChunks(), 0u);
+    EXPECT_EQ(resolution.knownEmptyChunks(), 0u);
 }
 
 // evict() and clear() are the two paths that say "the cache no longer speaks
 // for this chunk". A memo left behind either one outlives the thing it
 // describes and suppresses the priming that would bring the chunk back.
 TEST(MeshCacheEmptyMemo, EvictingAndClearingBothDropTheMemo) {
-    compute::render::VoxelMeshCache cache;
-    cache.publish(emptyPending(42, 7), 1);
-    cache.publish(emptyPending(43, 7), 1);
-    ASSERT_EQ(cache.knownEmptyChunks(), 2u);
+    compute::render::MeshResolution resolution;
+    publishInto(resolution, emptyPending(42, 7));
+    publishInto(resolution, emptyPending(43, 7));
+    ASSERT_EQ(resolution.knownEmptyChunks(), 2u);
 
-    cache.evict(42, 1);
-    EXPECT_FALSE(cache.isKnownEmptyAt(42, 7));
-    EXPECT_TRUE(cache.isKnownEmptyAt(43, 7)) << "evicting one chunk dropped another's memo";
+    std::vector<compute::render::ReleasedRun> released;
+    resolution.evict(42, released);
+    EXPECT_FALSE(resolution.isKnownEmptyAt(42, 7));
+    EXPECT_TRUE(resolution.isKnownEmptyAt(43, 7)) << "evicting one chunk dropped another's memo";
 
-    cache.clear();
-    EXPECT_EQ(cache.knownEmptyChunks(), 0u);
+    resolution.clear();
+    EXPECT_EQ(resolution.knownEmptyChunks(), 0u);
 }
 
 // ===========================================================================
@@ -320,19 +313,17 @@ class VoxelBakePipelineTest : public test_gpu::HeadlessGraphicsTest {
 protected:
     CudaManager* cuda = nullptr;
     compute::svo::SvoManager svo;
-    compute::render::VoxelMeshCache cache;
+    compute::render::PingPongMeshCache cache;
+    compute::render::MeshResolution     resolution;
     compute::svo::VoxelBakePipeline pipeline;
     CUdeviceptr dMipChunkList = 0;
 
-    /// Pool sizes for this fixture's cache, in elements. Overridden by the
-    /// exclusivity fixtures at the bottom of the file so they inherit the whole
-    /// 64-chunk world, the mip generation and the pump helpers rather than
-    /// re-deriving them -- a second copy of this SetUp is a second thing to get
-    /// subtly wrong, and the fixture is the part these tests are NOT testing.
-    virtual void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const {
-        poolVertices       = 1 << 20;
-        poolShellInstances = 1 << 20;
-    }
+    /// Vertices in EACH of the ping-pong pair. Overridden by the starved
+    /// fixture at the bottom of the file so it inherits the whole 64-chunk
+    /// world, the mip generation and the pump helpers rather than re-deriving
+    /// them -- a second copy of this SetUp is a second thing to get subtly
+    /// wrong, and the fixture is the part these tests are NOT testing.
+    virtual uint32_t chooseCapacity() const { return 1 << 20; }
 
     void SetUp() override {
         test_gpu::HeadlessGraphicsTest::SetUp();
@@ -404,85 +395,18 @@ protected:
         // running engine allocates exactly the pool for the representation it
         // draws. Comparing the two against each other needs both at once, which
         // is why the option survives -- see the exclusivity fixtures below.
-        uint32_t poolVertices = 0, poolShells = 0;
-        choosePools(poolVertices, poolShells);
-        if (!cache.initialize(cuda, &targets, poolVertices, poolShells)) {
+        compute::render::PingPongMeshCacheConfig storeConfig;
+        storeConfig.bufferVertices = chooseCapacity();
+        storeConfig.scratchMB      = 16;
+        if (!cache.initialize(cuda, &targets, storeConfig)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
 
         compute::svo::VoxelBakeConfig bakeConfig;
         bakeConfig.maxChunksPerJob = 8;
         bakeConfig.maxJobsInFlight = 2;
-        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
-    }
-
-    /// Reads a published shell block back out of the Cubes pool.
-    std::vector<renderer::ShellInstance> readCachedShell(const compute::render::MeshRun& block) {
-        std::vector<renderer::ShellInstance> out(block.vertexCount);
-        if (out.empty()) return out;
-        EXPECT_EQ(cuMemcpyDtoH(out.data(), cache.shellBlockAddress(block),
-                               out.size() * sizeof(renderer::ShellInstance)), CUDA_SUCCESS);
-        return out;
-    }
-
-    /// Runs the PER-FRAME extraction for exactly one chunk at one LOD -- the
-    /// path the cached representation is replacing -- and returns what it
-    /// produced.
-    ///
-    /// The distance band is opened to [0, inf) and the launch window is one
-    /// chunk, so the only thing that decides the contents is the shell
-    /// predicate itself. That is what makes this a fair reference rather than
-    /// a second implementation.
-    std::vector<renderer::ShellInstance> extractShellPerFrame(uint32_t cx, uint32_t cy, uint32_t cz, uint32_t lod) {
-        // ⚠️ THE PER-FRAME PATH IS THREE CASCADES DEEP AND THE CHAIN IS ELEVEN.
-        //
-        // extract_shell_voxels_lod_kernel reads a PER-CHUNK MIP PAGE off the
-        // shared page table, and only cascades 0..2 have one -- getVoxelPool()
-        // answers 0 past that and SVO_LOD_DIM has no entry to read. Launching
-        // anyway is a null pool with a garbage stride, i.e.
-        // CUDA_ERROR_ILLEGAL_ADDRESS; and because CUDA context errors are
-        // sticky, that one launch turns every later call in the PROCESS into
-        // error 700, which is how a three-line loop takes out four ctest
-        // entries with failures that point nowhere near it.
-        //
-        // Refused rather than clamped: "the per-frame reference for cascade 7"
-        // is not a thing that exists, and answering with cascade 2's would make
-        // the comparison below pass by comparing the wrong pair.
-        EXPECT_LT(lod, compute::svo::SVO_LEGACY_LODS)
-            << "the per-frame extraction has no representation at cascade " << lod;
-        if (lod >= compute::svo::SVO_LEGACY_LODS) return {};
-
-        const uint32_t lodDim = compute::svo::getLegacyLodDim(lod);
-        const uint32_t maxOut = 1u << 16;
-
-        CUdeviceptr dArgs = 0, dOut = 0;
-        EXPECT_EQ(cuMemAlloc(&dArgs, 4 * sizeof(uint32_t)), CUDA_SUCCESS);
-        EXPECT_EQ(cuMemAlloc(&dOut, (size_t)maxOut * sizeof(renderer::ShellInstance)), CUDA_SUCCESS);
-        EXPECT_EQ(cuMemsetD32(dArgs, 0, 4), CUDA_SUCCESS);
-
-        CUstream stream = cuda->getAsyncStream();
-        const uint32_t block = (lodDim < 16) ? lodDim : 16;
-
-        cuda->launchKernel("shaders/render.ptx|extract_shell_voxels_lod_kernel",
-            1, 1, 1,  block, block, 1,  stream,
-            svo.getPageTable(), svo.getVoxelPool(lod),
-            kGrid, kGrid, kGrid, (int)lodDim,
-            0.0f, 0.0f, 0.0f, 0.0f, 1.0e9f,
-            cx, cy, cz,
-            dArgs, dOut, maxOut);
-        EXPECT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-
-        uint32_t args[4] = {0};
-        EXPECT_EQ(cuMemcpyDtoH(args, dArgs, sizeof(args)), CUDA_SUCCESS);
-
-        std::vector<renderer::ShellInstance> out(std::min(args[1], maxOut));
-        if (!out.empty()) {
-            EXPECT_EQ(cuMemcpyDtoH(out.data(), dOut, out.size() * sizeof(renderer::ShellInstance)), CUDA_SUCCESS);
-        }
-
-        cuMemFree(dArgs);
-        cuMemFree(dOut);
-        return out;
+        resolution.setRunSource(&cache);
+        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, &resolution, bakeConfig));
     }
 
     void TearDown() override {
@@ -539,114 +463,10 @@ protected:
         return 0;
     }
 };
-
-// ===========================================================================
-// THE CUBES REPRESENTATION
-//
-// The one part of the R2 refactor a machine can check, and the reason it is
-// worth checking FIRST: caching cubes forces the draw path to be rewritten at
-// the same time, and that rewrite's correctness is "does the picture look
-// right", which nothing here can answer. If the picture is wrong afterwards and
-// these tests still pass, the bug is in the draw path and nowhere else.
-//
-// What they do NOT prove: the cached path reuses mark_shell_voxels_kernel, so
-// the shell PREDICATE is the same code in both arms. These compare the
-// plumbing around it -- the per-chunk marks base, the chunk-local scan, the
-// block sizing and the block's base offset -- which is exactly where a
-// representation change goes wrong.
-// ===========================================================================
-
-// The headline claim. A chunk's cached instances are the same SET the per-frame
-// extraction produces for that chunk, at every LOD.
-TEST_F(VoxelBakePipelineTest, CachedShellInstancesMatchThePerFrameExtraction) {
-    const uint32_t cx = 2, cy = 2, cz = 2;
-    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
-
-    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained";
-
-    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
-    ASSERT_NE(record, nullptr) << "nothing was published for the edited chunk";
-
-    // SVO_LEGACY_LODS, because the reference is the per-frame path and that path
-    // exists for three cascades only -- see extractShellPerFrame(). The deep
-    // cascades are checked separately below.
-    bool checkedAnyLod = false;
-    for (uint32_t lod = 0; lod < compute::svo::SVO_LEGACY_LODS; ++lod) {
-        std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, lod);
-
-        // A chunk with no exposed faces at this LOD legitimately caches
-        // nothing. Assert the two agree about that rather than skipping.
-        if (reference.empty()) {
-            EXPECT_FALSE(record->shell[lod].valid())
-                << "LOD" << lod << ": nothing to extract, but a block was cached anyway";
-            continue;
-        }
-
-        ASSERT_TRUE(record->shell[lod].valid()) << "LOD" << lod << ": the per-frame path found "
-            << reference.size() << " shell voxels and the cache holds none";
-
-        std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[lod]);
-
-        ASSERT_EQ(cached.size(), reference.size()) << "LOD" << lod << ": instance count differs";
-
-        std::sort(cached.begin(), cached.end(), shellLess);
-        std::sort(reference.begin(), reference.end(), shellLess);
-
-        for (size_t i = 0; i < cached.size(); ++i) {
-            ASSERT_TRUE(shellEqual(cached[i], reference[i]))
-                << "LOD" << lod << ", instance " << i << ": cached ("
-                << cached[i].x << "," << cached[i].y << "," << cached[i].z << ") vs reference ("
-                << reference[i].x << "," << reference[i].y << "," << reference[i].z << ")";
-        }
-        checkedAnyLod = true;
-    }
-
-    EXPECT_TRUE(checkedAnyLod) << "the scene produced no cubes at any LOD -- the test proved nothing";
-
-    // ⚠️ AND NOTHING IS CACHED PAST THE LEGACY CASCADES, because this fixture
-    // brings up no CoarsePager: cascades 3..10 have no page table and no pool,
-    // so the bake must decline them rather than launch against a null one. That
-    // is VoxelBakePipeline::bakeableAt(), asserted from outside -- a cached
-    // block out here would mean the bake found something to read where there is
-    // nothing, which is the fault this whole guard exists to prevent.
-    for (uint32_t lod = compute::svo::SVO_LEGACY_LODS; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        EXPECT_FALSE(record->shell[lod].valid())
-            << "LOD" << lod << " has no page table in this fixture, but a block was cached";
-        EXPECT_FALSE(record->lod[lod].valid())
-            << "LOD" << lod << " has no page table in this fixture, but a mesh was cached";
-    }
-}
-
-// The instances are in GLOBAL voxel coordinates, and a chunk away from the
-// origin is where that stops being invisible. A block whose contents were
-// chunk-local would still match itself but would draw every chunk on top of
-// chunk (0,0,0).
-TEST_F(VoxelBakePipelineTest, CachedShellInstancesAreInGlobalCoordinates) {
-    const uint32_t cx = 3, cy = 1, cz = 2;
-    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
-
-    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    ASSERT_GT(pumpUntilIdle(), 0u);
-
-    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
-    ASSERT_NE(record, nullptr);
-    ASSERT_TRUE(record->shell[0].valid()) << "no LOD0 cubes cached for this chunk";
-
-    const std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[0]);
-    ASSERT_FALSE(cached.empty());
-
-    for (const renderer::ShellInstance& inst : cached) {
-        EXPECT_GE(inst.x, cx * kDim);  EXPECT_LT(inst.x, (cx + 1) * kDim);
-        EXPECT_GE(inst.y, cy * kDim);  EXPECT_LT(inst.y, (cy + 1) * kDim);
-        EXPECT_GE(inst.z, cz * kDim);  EXPECT_LT(inst.z, (cz + 1) * kDim);
-    }
-}
-
-// Two chunks baked in one job must land in DIFFERENT blocks with the right
-// contents in each. This is the failure the chunk-local scan exists to prevent:
-// a job-relative scan puts both chunks' cubes at the start of the first block,
-// which looks like one chunk drawing double and the other drawing nothing.
+// Two chunks baked in one job must land in DISJOINT runs. This is the failure
+// the chunk-local prefix scan exists to prevent: a job-relative scan puts both
+// chunks' vertices at the start of the first run, which looks like one chunk
+// drawing double and the other drawing nothing.
 TEST_F(VoxelBakePipelineTest, ChunksInOneJobGetTheirOwnBlocks) {
     pipeline.invalidateChunk(2, 2, 2);   // pulls in its seven negative neighbours too
     ASSERT_GT(pumpUntilIdle(), 0u);
@@ -658,21 +478,15 @@ TEST_F(VoxelBakePipelineTest, ChunksInOneJobGetTheirOwnBlocks) {
         for (uint32_t cz = 1; cz <= 2; ++cz) {
             for (uint32_t cx = 1; cx <= 2; ++cx) {
                 const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
-                const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
-                if (!record || !record->shell[0].valid()) continue;
+                const compute::render::ResolutionRecord* record = resolution.find(macroIdx);
+                if (!record || !record->lod[0].valid()) continue;
 
-                blocks.push_back({ macroIdx, record->shell[0].firstVertex, record->shell[0].vertexCount });
+                // Through the store, not off the record: the record holds a
+                // handle and a compaction may have moved what it names.
+                const compute::render::MeshRun run = resolution.resolveRun(record->lod[0]);
+                if (!run.valid()) continue;
 
-                // ...and the contents are this chunk's, not a neighbour's.
-                std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[0]);
-                std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, 0);
-                std::sort(cached.begin(), cached.end(), shellLess);
-                std::sort(reference.begin(), reference.end(), shellLess);
-                ASSERT_EQ(cached.size(), reference.size()) << "chunk " << cx << "," << cy << "," << cz;
-                for (size_t i = 0; i < cached.size(); ++i) {
-                    ASSERT_TRUE(shellEqual(cached[i], reference[i]))
-                        << "chunk " << cx << "," << cy << "," << cz << " instance " << i;
-                }
+                blocks.push_back({ macroIdx, run.firstVertex, run.vertexCount });
             }
         }
     }
@@ -720,12 +534,17 @@ TEST_F(VoxelBakePipelineTest, ChunksWithNoResidentPageBakeToNothing) {
     EXPECT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS)
         << "the CUDA context faulted while baking a non-resident chunk";
 
-    // ...and it cached no cubes for the chunk that has no density.
-    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    // ...and whatever it cached is a PLUG rather than geometry read from a page
+    // that is not there. Not "no geometry": the mesher's fallback sampler may
+    // legitimately mesh this chunk from a coarser ancestor, which is rule 4 and
+    // is what the record's fallbackMask says out loud.
+    const compute::render::ResolutionRecord* record = resolution.find(macroIdx);
     if (record) {
         for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-            EXPECT_FALSE(record->shell[lod].valid())
-                << "LOD" << lod << ": cubes cached for a chunk with no resident page";
+            if (!record->lod[lod].valid()) continue;
+            EXPECT_NE(record->fallbackMask & (1u << lod), 0u)
+                << "LOD" << lod << ": geometry cached for a chunk with no resident page, "
+                   "and not reported as a plug";
         }
     }
 }
@@ -758,7 +577,7 @@ TEST_F(VoxelBakePipelineTest, TheFirstTickDoesNotBlockForTheBake) {
     const uint32_t ticks = pumpUntilIdle();
     EXPECT_GT(ticks, 0u) << "the pipeline never drained";
     EXPECT_GT(pipeline.stats().chunksBaked, 0u);
-    EXPECT_GT(cache.residentChunks(), 0u);
+    EXPECT_GT(resolution.residentChunks(), 0u);
 }
 
 // Rule 2. A drag re-dirties the same chunks every frame. The dirty set must
@@ -871,7 +690,7 @@ TEST_F(VoxelBakePipelineTest, PublishedBlocksMatchTheMeshersOwnCount) {
     pipeline.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
-    ASSERT_GT(cache.residentChunks(), 0u);
+    ASSERT_GT(resolution.residentChunks(), 0u);
 
     // Re-measure one resident chunk independently and compare.
     compute::svo::MeshBuilder reference;
@@ -882,7 +701,7 @@ TEST_F(VoxelBakePipelineTest, PublishedBlocksMatchTheMeshersOwnCount) {
         for (uint32_t cz = 0; cz < kGrid && checked < 4; ++cz) {
             for (uint32_t cx = 0; cx < kGrid && checked < 4; ++cx) {
                 const uint32_t macroIdx = cy * kGrid * kGrid + cz * kGrid + cx;
-                const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+                const compute::render::ResolutionRecord* record = resolution.find(macroIdx);
                 if (!record || !record->lod[0].valid()) continue;
 
                 // Extract this chunk's LOD0 cells the way the render path does,
@@ -943,7 +762,7 @@ TEST_F(VoxelBakePipelineTest, AllThreeLodsAreBaked) {
 
     uint32_t withLod[compute::svo::SVO_MAX_LODS] = {0};
     for (uint32_t macroIdx = 0; macroIdx < kGrid * kGrid * kGrid; ++macroIdx) {
-        const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+        const compute::render::ResolutionRecord* record = resolution.find(macroIdx);
         if (!record) continue;
         for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
             if (record->lod[lod].valid()) ++withLod[lod];
@@ -1241,9 +1060,9 @@ TEST_F(VoxelBakePipelineTest, TheNearFieldIsBakedAheadOfTheDistantCoarsePass) {
         pipeline.update(frame, frame - 1);
         ++frame;
 
-        const compute::render::ChunkMeshRecord* record = cache.find(kNearMacro);
+        const compute::render::ResolutionRecord* record = resolution.find(kNearMacro);
         if (record && record->lod[0].valid() && record->lod[1].valid() && record->lod[2].valid()) {
-            for (const auto& [macroIdx, other] : cache.records()) {
+            for (const auto& [macroIdx, other] : resolution.records()) {
                 if (macroIdx != kNearMacro && other.lod[0].valid()) ++otherChunksWithLod0;
             }
             nearComplete = true;
@@ -1283,7 +1102,7 @@ TEST_F(VoxelBakePipelineTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
         pipeline.update(frame, frame - 1);
         ++frame;
 
-        const compute::render::ChunkMeshRecord* record = cache.find(kNearMacro);
+        const compute::render::ResolutionRecord* record = resolution.find(kNearMacro);
         if (record && record->lod[0].valid()) {
             coarseAtThatMoment = pipeline.stats().bakedAtLod[2];
             midAtThatMoment    = pipeline.stats().bakedAtLod[1];
@@ -1313,19 +1132,29 @@ TEST_F(VoxelBakePipelineTest, AFinerPassKeepsTheCoarseBlocksItDidNotBake) {
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     uint32_t withAllThree = 0;
-    for (const auto& [macroIdx, record] : cache.records()) {
+    for (const auto& [macroIdx, record] : resolution.records()) {
         (void)macroIdx;
         if (record.lod[0].valid() && record.lod[1].valid() && record.lod[2].valid()) ++withAllThree;
 
-        // The blocks are three separate allocations out of one pool. Two LODs of
-        // one chunk sharing an offset means one of the passes published over the
-        // other's block rather than beside it.
+        // Three separate runs in one buffer. Two cascades of one chunk sharing
+        // an offset means one pass published over the other rather than beside
+        // it.
+        //
+        // THROUGH THE STORE, NOT OFF THE RECORD. A record holds a handle and its
+        // own firstVertex is zero for every cascade, so comparing those compares
+        // nothing -- which is exactly the mistake resolveRun() exists to make
+        // impossible to write by accident.
         for (uint32_t a = 0; a < compute::svo::SVO_MAX_LODS; ++a) {
             for (uint32_t b = a + 1; b < compute::svo::SVO_MAX_LODS; ++b) {
                 if (!record.lod[a].valid() || !record.lod[b].valid()) continue;
-                EXPECT_NE(record.lod[a].firstVertex, record.lod[b].firstVertex)
+
+                const compute::render::MeshRun runA = resolution.resolveRun(record.lod[a]);
+                const compute::render::MeshRun runB = resolution.resolveRun(record.lod[b]);
+                if (!runA.valid() || !runB.valid()) continue;
+
+                EXPECT_NE(runA.firstVertex, runB.firstVertex)
                     << "chunk " << record.macroIdx << " has LOD" << a << " and LOD" << b
-                    << " at the same pool offset";
+                    << " at the same buffer offset";
             }
         }
     }
@@ -1362,26 +1191,26 @@ TEST_F(VoxelBakePipelineTest, AFinerPassKeepsTheCoarseBlocksItDidNotBake) {
 
 // Bands wide enough that every chunk in this 64-chunk world lands in LOD0 --
 // the case the draw path spends all its time in.
-static void buildAllDrawLists(compute::render::VoxelMeshCache& cache) {
+static void buildAllDrawLists(compute::render::MeshResolution& resolution) {
     const float lodMin[compute::svo::SVO_MAX_LODS] = { 0.0f, 1.0e9f, 2.0e9f };
     const float lodMax[compute::svo::SVO_MAX_LODS] = { 1.0e9f, 2.0e9f, 3.0e9f };
-    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax);
+    resolution.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax);
 }
 
 TEST_F(VoxelBakePipelineTest, MeshDrawItemsStayInsideThePool) {
     pipeline.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
-    ASSERT_GT(cache.residentChunks(), 0u);
+    ASSERT_GT(resolution.residentChunks(), 0u);
 
-    buildAllDrawLists(cache);
+    buildAllDrawLists(resolution);
 
     uint32_t items = 0;
     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) {
+        for (const compute::render::MeshDrawItem& item : resolution.drawList(lod)) {
             ++items;
             EXPECT_GT(item.vertexCount, 0u)
                 << "an empty draw item costs a command and draws nothing";
-            EXPECT_LE((uint64_t)item.firstVertex + item.vertexCount, (uint64_t)cache.poolVertices())
+            EXPECT_LE((uint64_t)item.firstVertex + item.vertexCount, (uint64_t)cache.capacityVertices())
                 << "LOD" << lod << " draw item runs past the end of the vertex pool";
         }
     }
@@ -1392,21 +1221,24 @@ TEST_F(VoxelBakePipelineTest, EveryMeshDrawItemIsSomeRecordsBlock) {
     pipeline.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
-    buildAllDrawLists(cache);
+    buildAllDrawLists(resolution);
 
-    // Every (firstVertex, vertexCount) pair a record actually holds. An item
-    // that is not in here names memory no record owns -- which the allocator is
-    // free to hand to the next bake while a command list still draws it.
+    // Every (firstVertex, vertexCount) pair a record actually holds, RESOLVED
+    // THROUGH THE STORE. An item that is not in here names memory no record
+    // owns -- which a later promotion is free to write over while a command
+    // list still draws it.
     std::set<std::pair<uint32_t, uint32_t>> published;
-    for (const auto& [macroIdx, record] : cache.records()) {
+    for (const auto& [macroIdx, record] : resolution.records()) {
         for (const auto& block : record.lod) {
-            if (block.valid()) published.insert({ block.firstVertex, block.vertexCount });
+            if (!block.valid()) continue;
+            const compute::render::MeshRun run = resolution.resolveRun(block);
+            if (run.valid()) published.insert({ run.firstVertex, run.vertexCount });
         }
     }
     ASSERT_FALSE(published.empty());
 
     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) {
+        for (const compute::render::MeshDrawItem& item : resolution.drawList(lod)) {
             EXPECT_TRUE(published.count({ item.firstVertex, item.vertexCount }) > 0)
                 << "LOD" << lod << " lists a block (" << item.firstVertex << "+"
                 << item.vertexCount << ") that no record owns";
@@ -1426,11 +1258,11 @@ TEST_F(VoxelBakePipelineTest, AChunkIsListedAtOneLodOnly) {
     // there is only one list with anything in it, which proves nothing.
     const float lodMin[compute::svo::SVO_MAX_LODS] = {   0.0f,  60.0f, 120.0f };
     const float lodMax[compute::svo::SVO_MAX_LODS] = {  60.0f, 120.0f, 400.0f };
-    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax);
+    resolution.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax);
 
     uint32_t populatedLods = 0;
     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        if (!cache.drawList(lod).empty()) ++populatedLods;
+        if (!resolution.drawList(lod).empty()) ++populatedLods;
     }
     ASSERT_GT(populatedLods, 1u)
         << "the bands did not split the world across cascades, so this test would pass vacuously";
@@ -1441,7 +1273,7 @@ TEST_F(VoxelBakePipelineTest, AChunkIsListedAtOneLodOnly) {
     std::map<uint32_t, uint32_t> timesDrawn;
     uint32_t total = 0;
     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) {
+        for (const compute::render::MeshDrawItem& item : resolution.drawList(lod)) {
             ++timesDrawn[item.firstVertex];
             ++total;
         }
@@ -1453,7 +1285,7 @@ TEST_F(VoxelBakePipelineTest, AChunkIsListedAtOneLodOnly) {
     }
 
     // ...and the total is bounded by the resident set: one chunk, one draw.
-    EXPECT_LE(total, cache.residentChunks())
+    EXPECT_LE(total, resolution.residentChunks())
         << "more draw items than cached chunks";
 }
 
@@ -1476,25 +1308,25 @@ TEST_F(VoxelBakePipelineTest, AChunkIsListedAtOneLodOnly) {
 // Bands that split this 128-voxel world across all three cascades, so there are
 // real chunks either side of each edge rather than one cascade holding
 // everything -- the mistake AChunkIsListedAtOneLodOnly was written to avoid.
-static void buildBandedDrawLists(compute::render::VoxelMeshCache& cache, float blendVoxels) {
+static void buildBandedDrawLists(compute::render::MeshResolution& resolution, float blendVoxels) {
     const float lodMin[compute::svo::SVO_MAX_LODS] = { 0.0f, 64.0f, 128.0f };
     const float lodMax[compute::svo::SVO_MAX_LODS] = { 64.0f, 128.0f, 1.0e9f };
-    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, blendVoxels);
+    resolution.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, blendVoxels);
 }
 
 TEST_F(VoxelBakePipelineTest, WithNoBlendEveryDrawIsSolid) {
     pipeline.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
-    buildBandedDrawLists(cache, 0.0f);
+    buildBandedDrawLists(resolution, 0.0f);
 
     uint32_t listed = 0;
     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        listed += (uint32_t)cache.drawList(lod).size();
-        EXPECT_EQ(cache.drawSolidCount(lod), cache.drawList(lod).size())
+        listed += (uint32_t)resolution.drawList(lod).size();
+        EXPECT_EQ(resolution.drawSolidCount(lod), resolution.drawList(lod).size())
             << "LOD" << lod << " has fading items with the blend switched off";
-        EXPECT_EQ(cache.drawFadeOutCount(lod), 0u);
-        EXPECT_EQ(cache.drawFadeInCount(lod), 0u);
+        EXPECT_EQ(resolution.drawFadeOutCount(lod), 0u);
+        EXPECT_EQ(resolution.drawFadeInCount(lod), 0u);
     }
     EXPECT_GT(listed, 0u) << "nothing was listed, so this asserts nothing";
 }
@@ -1504,31 +1336,31 @@ TEST_F(VoxelBakePipelineTest, EveryFadingDrawHasItsComplementaryPartner) {
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     // Wide enough to catch chunks on both edges of this small world.
-    buildBandedDrawLists(cache, 20.0f);
+    buildBandedDrawLists(resolution, 20.0f);
 
     uint32_t fading = 0;
     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        fading += cache.drawFadeOutCount(lod);
+        fading += resolution.drawFadeOutCount(lod);
 
-        EXPECT_EQ(cache.drawSolidCount(lod) + cache.drawFadeOutCount(lod) + cache.drawFadeInCount(lod),
-                  cache.drawList(lod).size())
+        EXPECT_EQ(resolution.drawSolidCount(lod) + resolution.drawFadeOutCount(lod) + resolution.drawFadeInCount(lod),
+                  resolution.drawList(lod).size())
             << "LOD" << lod << ": the three group counts do not partition the list, so the "
                "draw pass would issue overlapping or short ExecuteIndirects";
 
         // THE PAIRING. A chunk fading out of LOD n fades into LOD n+1, one item
         // each, so the two counts are equal for every n.
         const uint32_t partnerFadeIn = (lod + 1 < compute::svo::SVO_MAX_LODS)
-                                     ? cache.drawFadeInCount(lod + 1) : 0u;
-        EXPECT_EQ(cache.drawFadeOutCount(lod), partnerFadeIn)
-            << "LOD" << lod << " has " << cache.drawFadeOutCount(lod)
+                                     ? resolution.drawFadeInCount(lod + 1) : 0u;
+        EXPECT_EQ(resolution.drawFadeOutCount(lod), partnerFadeIn)
+            << "LOD" << lod << " has " << resolution.drawFadeOutCount(lod)
             << " draws clipping away pixels that " << partnerFadeIn
             << " draws at LOD" << (lod + 1) << " are supposed to be filling in";
     }
 
     // The coarsest cascade has nothing to fade out into, and the finest has
     // nothing fading into it.
-    EXPECT_EQ(cache.drawFadeOutCount(compute::svo::SVO_MAX_LODS - 1), 0u);
-    EXPECT_EQ(cache.drawFadeInCount(0), 0u);
+    EXPECT_EQ(resolution.drawFadeOutCount(compute::svo::SVO_MAX_LODS - 1), 0u);
+    EXPECT_EQ(resolution.drawFadeInCount(0), 0u);
 
     EXPECT_GT(fading, 0u)
         << "no chunk was near a band edge, so the pairing was never exercised";
@@ -1538,76 +1370,14 @@ TEST_F(VoxelBakePipelineTest, DrawnVerticesMatchTheListedBlocks) {
     pipeline.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
-    buildAllDrawLists(cache);
+    buildAllDrawLists(resolution);
 
     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
         uint64_t sum = 0;
-        for (const compute::render::MeshDrawItem& item : cache.drawList(lod)) sum += item.vertexCount;
-        EXPECT_EQ(sum, (uint64_t)cache.drawnVertices(lod)) << "LOD" << lod;
+        for (const compute::render::MeshDrawItem& item : resolution.drawList(lod)) sum += item.vertexCount;
+        EXPECT_EQ(sum, (uint64_t)resolution.drawnVertices(lod)) << "LOD" << lod;
     }
 }
-
-// A freed block must not be reusable until D3D12 says it is done with the frame
-// that could still be drawing it. This is the rule the whole publication
-// protocol exists to enforce.
-TEST_F(VoxelBakePipelineTest, RepublishingHoldsTheOldBlockUntilTheFencePasses) {
-    pipeline.invalidateChunk(2, 2, 2);
-    ASSERT_GT(pumpUntilIdle(), 0u);
-
-    const compute::render::ChunkMeshRecord* record = cache.find(2 * kGrid * kGrid + 2 * kGrid + 2);
-    ASSERT_NE(record, nullptr);
-    ASSERT_TRUE(record->lod[0].valid());
-
-    const uint64_t liveBefore = cache.allocatorStats().liveBlocks;
-
-    // Bake it again against a frame fence D3D12 has not reached yet.
-    pipeline.invalidateChunk(2, 2, 2);
-    ASSERT_GT(pumpUntilIdleAt(/*frameFence*/ 1000, /*completed*/ 999), 0u);
-
-    EXPECT_GT(cache.deferredBlocks(), 0u)
-        << "the superseded blocks were freed immediately -- a command list could still be reading them";
-
-    // Once the fence passes, they come back.
-    cache.retire(1000);
-    EXPECT_EQ(cache.deferredBlocks(), 0u);
-    EXPECT_EQ(cache.allocatorStats().liveBlocks, liveBefore)
-        << "re-baking a chunk changed the number of live blocks";
-}
-
-// ===========================================================================
-// ONE REPRESENTATION AT A TIME
-//
-// The engine caches what it DRAWS and nothing else: a mesh pool in SmoothMesh
-// mode, a Cubes pool in Cubes mode, never both. Holding both cost 480 MiB of
-// triangles in a session that renders cubes, and -- worse -- made the mesh pool
-// small enough that a large sphere had nowhere to allocate.
-//
-// What is worth asserting is not that the disabled pool is empty (it has no
-// memory; of course it is) but that the bake STILL WORKS with it gone. Every
-// stage of the pipeline was written when both pools always existed, so the
-// failure mode being guarded against here is an unconditional launch against a
-// buffer that is now a null device pointer -- which is a fault inside the
-// driver, at a call site whose stack says nothing about pool sizing.
-//
-// Each fixture inherits the whole world above and changes exactly one thing.
-// ===========================================================================
-
-class MeshOnlyCacheTest : public VoxelBakePipelineTest {
-protected:
-    void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const override {
-        poolVertices       = 1 << 20;
-        poolShellInstances = 0;
-    }
-};
-
-class CubesOnlyCacheTest : public VoxelBakePipelineTest {
-protected:
-    void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const override {
-        poolVertices       = 0;
-        poolShellInstances = 1 << 20;
-    }
-};
-
 // ===========================================================================
 // THE ANTI-HOLE CLAIM -- A POOL TOO SMALL FOR THE WORLD AT FULL DETAIL
 //
@@ -1629,10 +1399,7 @@ protected:
 // ===========================================================================
 class StarvedMeshPoolTest : public VoxelBakePipelineTest {
 protected:
-    void choosePools(uint32_t& poolVertices, uint32_t& poolShellInstances) const override {
-        poolVertices       = 24u * 1024u;
-        poolShellInstances = 0;
-    }
+    uint32_t chooseCapacity() const override { return 24u * 1024u; }
 };
 
 TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
@@ -1645,7 +1412,7 @@ TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
     // is entirely solid or entirely air has no surface at any LOD and is not a
     // hole when it draws nothing.
     uint32_t withGeometry = 0, withLod2 = 0, withLod0 = 0;
-    for (const auto& [macroIdx, record] : cache.records()) {
+    for (const auto& [macroIdx, record] : resolution.records()) {
         (void)macroIdx;
         if (record.hasGeometry()) ++withGeometry;
         if (record.lod[2].valid()) ++withLod2;
@@ -1656,7 +1423,7 @@ TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
     // large enough for everything, the assertion below would hold against ANY
     // scheduler and prove nothing.
     EXPECT_GT(pipeline.stats().allocFailures, 0u)
-        << "the pool was not actually starved (" << cache.poolVertices()
+        << "the pool was not actually starved (" << cache.capacityVertices()
         << " vertices held the world); this test proves nothing at this size";
 
     EXPECT_GT(withGeometry, 0u);
@@ -1666,85 +1433,6 @@ TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
     EXPECT_LT(withLod0, withLod2)
         << "every chunk got its LOD0 block, so the pool was never under pressure";
 }
-
-TEST_F(MeshOnlyCacheTest, BakesMeshesAndCachesNoCubes) {
-    const uint32_t cx = 2, cy = 2, cz = 2;
-    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
-
-    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained without a Cubes pool";
-
-    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
-    ASSERT_NE(record, nullptr) << "nothing was published";
-
-    bool anyMesh = false;
-    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        anyMesh |= record->lod[lod].valid();
-        EXPECT_FALSE(record->shell[lod].valid())
-            << "LOD" << lod << ": a shell block was published out of a pool that does not exist";
-    }
-    EXPECT_TRUE(anyMesh) << "the mesh half stopped working when the Cubes pool was removed";
-    EXPECT_EQ(cache.shellPoolInstances(), 0u);
-}
-
-TEST_F(CubesOnlyCacheTest, BakesCubesAndCachesNoMesh) {
-    const uint32_t cx = 2, cy = 2, cz = 2;
-    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
-
-    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained without a vertex pool";
-
-    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
-    ASSERT_NE(record, nullptr) << "nothing was published";
-
-    bool anyShell = false;
-    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        anyShell |= record->shell[lod].valid();
-        EXPECT_FALSE(record->lod[lod].valid())
-            << "LOD" << lod << ": a mesh block was published out of a pool that does not exist";
-    }
-    EXPECT_TRUE(anyShell) << "the Cubes half stopped working when the vertex pool was removed";
-    EXPECT_EQ(cache.poolVertices(), 0u);
-}
-
-// The instances are the SAME ones the both-pools fixture caches. Without this,
-// "cubes still work" could be satisfied by a pipeline that quietly produced
-// fewer of them -- and the per-frame oracle this compares against is the same
-// one CachedShellInstancesMatchThePerFrameExtraction uses, so a regression here
-// is attributable to the pool configuration and to nothing else.
-TEST_F(CubesOnlyCacheTest, CubesAreUnchangedByTheMissingMeshPool) {
-    const uint32_t cx = 2, cy = 2, cz = 2;
-    const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
-
-    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    ASSERT_GT(pumpUntilIdle(), 0u);
-
-    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
-    ASSERT_NE(record, nullptr);
-
-    // SVO_LEGACY_LODS, for the reason extractShellPerFrame() gives.
-    bool checkedAnyLod = false;
-    for (uint32_t lod = 0; lod < compute::svo::SVO_LEGACY_LODS; ++lod) {
-        std::vector<renderer::ShellInstance> reference = extractShellPerFrame(cx, cy, cz, lod);
-        if (reference.empty()) {
-            EXPECT_FALSE(record->shell[lod].valid());
-            continue;
-        }
-        ASSERT_TRUE(record->shell[lod].valid()) << "LOD" << lod;
-
-        std::vector<renderer::ShellInstance> cached = readCachedShell(record->shell[lod]);
-        ASSERT_EQ(cached.size(), reference.size()) << "LOD" << lod;
-
-        std::sort(cached.begin(), cached.end(), shellLess);
-        std::sort(reference.begin(), reference.end(), shellLess);
-        for (size_t i = 0; i < cached.size(); ++i) {
-            ASSERT_TRUE(shellEqual(cached[i], reference[i])) << "LOD" << lod << ", instance " << i;
-        }
-        checkedAnyLod = true;
-    }
-    EXPECT_TRUE(checkedAnyLod) << "the scene produced no cubes at any LOD -- the test proved nothing";
-}
-
 // ===========================================================================
 // THE POOLS ARE HANDED BACK, NOT MERELY FORGOTTEN
 //
@@ -1795,7 +1483,8 @@ protected:
 
     CudaManager* cuda = nullptr;
     compute::svo::SvoManager svo;
-    compute::render::VoxelMeshCache cache;
+    compute::render::PingPongMeshCache cache;
+    compute::render::MeshResolution     resolution;
     compute::svo::VoxelBakePipeline pipeline;
 
     void SetUp() override {
@@ -1836,13 +1525,17 @@ protected:
         svo.flushTableToGPU(stream);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
-        if (!cache.initialize(cuda, &targets, 1u << 18, 0)) {
+        compute::render::PingPongMeshCacheConfig storeConfig;
+        storeConfig.bufferVertices = 1u << 18;
+        storeConfig.scratchMB      = 16;
+        if (!cache.initialize(cuda, &targets, storeConfig)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
         compute::svo::VoxelBakeConfig bakeConfig;
         bakeConfig.maxChunksPerJob = 8;
         bakeConfig.maxJobsInFlight = 2;
-        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
+        resolution.setRunSource(&cache);
+        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, &resolution, bakeConfig));
     }
 
     void TearDown() override {
@@ -1871,7 +1564,7 @@ protected:
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
 
-        const compute::render::ChunkMeshRecord* record = cache.find(0);
+        const compute::render::ResolutionRecord* record = resolution.find(0);
         if (!record) return 0;
 
         uint32_t vertices = 0;
@@ -1912,90 +1605,6 @@ TEST_F(ChunkBoundaryPaddingTest, ANeighbourReadingAsAirIsWhatPutsAWallThere) {
         << "removing the neighbour changed nothing, so the test above is not measuring the "
            "cross-chunk read it claims to";
 }
-
-class CacheRebuildTest : public test_gpu::HeadlessGraphicsTest {
-protected:
-    CudaManager* cuda = nullptr;
-
-    void SetUp() override {
-        test_gpu::HeadlessGraphicsTest::SetUp();
-        if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
-
-        cuda = new CudaManager();
-        if (!cuda->initialize()) {
-            delete cuda;
-            cuda = nullptr;
-            GTEST_SKIP() << "SKIPPED: no usable CUDA device.";
-        }
-    }
-
-    void TearDown() override {
-        if (cuda) {
-            cuda->destroy();
-            delete cuda;
-            cuda = nullptr;
-        }
-        test_gpu::HeadlessGraphicsTest::TearDown();
-    }
-};
-
-TEST_F(CacheRebuildTest, SwitchingRepresentationsReleasesTheOtherPool) {
-    const size_t pooledBefore = targets.getPooledBufferCount();
-
-    compute::render::VoxelMeshCache cache;
-    ASSERT_TRUE(cache.initialize(cuda, &targets, 1 << 18, 0));
-    EXPECT_EQ(cache.shellPoolInstances(), 0u);
-    const size_t pooledWithMesh = targets.getPooledBufferCount();
-    EXPECT_EQ(pooledWithMesh, pooledBefore + 1) << "the mesh pool was not created";
-
-    // The mode switch: same cache object, the other representation.
-    cache.destroy();
-    ASSERT_TRUE(cache.initialize(cuda, &targets, 0, 1 << 18));
-    EXPECT_EQ(cache.poolVertices(), 0u);
-
-    // ONE pool held, not two. Before releasePersistentBuffer() existed this was
-    // two: the vertex pool stayed in the manager under its name, allocated and
-    // unreachable, for the life of the process.
-    EXPECT_EQ(targets.getPooledBufferCount(), pooledBefore + 1)
-        << "the pool from the previous representation is still held";
-
-    cache.destroy();
-    EXPECT_EQ(targets.getPooledBufferCount(), pooledBefore)
-        << "destroy() left a pool behind";
-
-    targets.flushRetired(/*waitForGpu*/ true);
-    EXPECT_EQ(targets.getRetiredCount(), size_t{ 0 });
-}
-
-TEST_F(CacheRebuildTest, ResizingTheSamePoolReplacesTheBuffer) {
-    compute::render::VoxelMeshCache cache;
-    ASSERT_TRUE(cache.initialize(cuda, &targets, 1 << 18, 0));
-
-    rhi::gpuBuffer* before = cache.dxPool();
-    ASSERT_NE(before, nullptr);
-    const size_t pooled = targets.getPooledBufferCount();
-
-    // What "apply a bigger budget" does: destroy, then build at the new size.
-    cache.destroy();
-    ASSERT_TRUE(cache.initialize(cuda, &targets, 1 << 19, 0));
-
-    EXPECT_EQ(cache.poolVertices(), 1u << 19);
-    EXPECT_NE(cache.dxPool(), before) << "the pool was resized without a new resource";
-    EXPECT_EQ(cache.dxPool()->getSize(), size_t{ 1 << 19 } * compute::render::VoxelMeshCache::kVertexStride);
-    EXPECT_EQ(targets.getPooledBufferCount(), pooled) << "the resize accumulated an entry";
-
-    cache.destroy();
-    targets.flushRetired(/*waitForGpu*/ true);
-}
-
-TEST_F(CacheRebuildTest, ACacheWithNeitherPoolIsRefused) {
-    compute::render::VoxelMeshCache cache;
-    EXPECT_FALSE(cache.initialize(cuda, &targets, 0, 0))
-        << "a cache with no memory at all came up; every acquire would refuse and "
-           "the bake would look merely slow";
-    EXPECT_FALSE(cache.isReady());
-}
-
 // ===========================================================================
 // THE BAKE PIPELINE WITH DENSITY PAGED THROUGH THE ARENA
 //
@@ -2021,7 +1630,8 @@ class VoxelBakePagedTest : public test_gpu::HeadlessGraphicsTest {
 protected:
     CudaManager* cuda = nullptr;
     compute::svo::SvoManager svo;
-    compute::render::VoxelMeshCache cache;
+    compute::render::PingPongMeshCache cache;
+    compute::render::MeshResolution     resolution;
     compute::svo::VoxelBakePipeline pipeline;
     compute::svo::DensityPager pager;
 
@@ -2068,7 +1678,10 @@ protected:
 
         ASSERT_NO_FATAL_FAILURE(authorWorldAsBitstreams());
 
-        if (!cache.initialize(cuda, &targets, 1 << 20)) {
+        compute::render::PingPongMeshCacheConfig storeConfig;
+        storeConfig.bufferVertices = 1u << 20;
+        storeConfig.scratchMB      = 16;
+        if (!cache.initialize(cuda, &targets, storeConfig)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
 
@@ -2076,7 +1689,8 @@ protected:
         bakeConfig.maxChunksPerJob = chunksPerJob();
         bakeConfig.maxJobsInFlight = jobsInFlight();
         bakeConfig.lodMask = 0x1;              // see the fixture note
-        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, bakeConfig));
+        resolution.setRunSource(&cache);
+        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, &resolution, bakeConfig));
         pipeline.setDensityPager(&pager);
     }
 
@@ -2191,7 +1805,7 @@ TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount)
     pipeline.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u) << "the paged pipeline never drained";
 
-    ASSERT_GT(cache.residentChunks(), 0u) << "no geometry was produced at all";
+    ASSERT_GT(resolution.residentChunks(), 0u) << "no geometry was produced at all";
 
     // Paging really happened, rather than the arena quietly holding everything.
     EXPECT_GT(pager.stats().decodes, 0u)
@@ -2205,7 +1819,7 @@ TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount)
         for (uint32_t cz = 0; cz < kGrid && checked < 3; ++cz) {
             for (uint32_t cx = 0; cx < kGrid && checked < 3; ++cx) {
                 const uint32_t macroIdx = cy * kGrid * kGrid + cz * kGrid + cx;
-                const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+                const compute::render::ResolutionRecord* record = resolution.find(macroIdx);
                 if (!record || !record->lod[0].valid() || record->lod[0].vertexCount == 0) continue;
 
                 // The reference pass reads the pool directly, so the chunk and
@@ -2458,13 +2072,13 @@ protected:
             if (pipeline.isChunkQueued(macroIdx))   continue;
             if (pipeline.isChunkInFlight(macroIdx)) continue;
 
-            const auto existing = cache.records().find(macroIdx);
-            if (existing != cache.records().end() &&
+            const auto existing = resolution.records().find(macroIdx);
+            if (existing != resolution.records().end() &&
                 (existing->second.state == compute::render::ChunkMeshState::Resident ||
                  existing->second.state == compute::render::ChunkMeshState::Baking)) {
                 continue;
             }
-            if (cache.isKnownEmptyAt(macroIdx, pipeline.generationOf(macroIdx))) continue;
+            if (resolution.isKnownEmptyAt(macroIdx, pipeline.generationOf(macroIdx))) continue;
 
             pipeline.invalidateChunk((int32_t)(macroIdx % kGrid),
                                      (int32_t)(macroIdx / (kGrid * kGrid)),
@@ -2502,7 +2116,7 @@ protected:
         return UINT32_MAX;
     }
 
-    static bool hasGeometry(const compute::render::ChunkMeshRecord* record) {
+    static bool hasGeometry(const compute::render::ResolutionRecord* record) {
         if (!record) return false;
         for (const auto& block : record->lod) {
             if (block.valid() && block.vertexCount > 0) return true;
@@ -2542,7 +2156,7 @@ TEST_F(VoxelizedGeometryTest, AChunkFaultedInFromItsBitstreamAsksToBeMeshed) {
     const int32_t cy = (int32_t)(macroIdx / (kGrid * kGrid));
     const int32_t cz = (int32_t)((macroIdx / kGrid) % kGrid);
 
-    ASSERT_EQ(cache.find(macroIdx), nullptr)
+    ASSERT_EQ(resolution.find(macroIdx), nullptr)
         << "the chunk already has cached geometry, so the announcement would be "
            "filtered and this test would pass without meaning anything";
 
@@ -2569,11 +2183,11 @@ TEST_F(VoxelizedGeometryTest, AChunkFaultedInFromItsBitstreamAsksToBeMeshed) {
     // ── ...and ends up with geometry ────────────────────────────────────────
     ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained";
 
-    const compute::render::ChunkMeshRecord* record = cache.find(macroIdx);
+    const compute::render::ResolutionRecord* record = resolution.find(macroIdx);
     ASSERT_NE(record, nullptr) << "no record was published for the announced chunk";
     EXPECT_TRUE(hasGeometry(record))
         << "the chunk was baked and produced no blocks at all";
-    EXPECT_GT(cache.residentVertices(), 0u)
+    EXPECT_GT(resolution.residentVertices(), 0u)
         << "the geometry cache still reports 0 vertices -- the Visual QA symptom exactly";
 }
 

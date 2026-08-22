@@ -530,11 +530,20 @@ TEST(MeshBudgetVisibility, EveryCascadeIsReachableByTheCheapPass) {
 }
 
 // ---------------------------------------------------------------------------
-// RULE B's LAST RESORT. When the invisible population is exhausted and the
-// budget is still not met, the visible set is reached into -- and that is the
-// condition worth reporting, because no eviction order is a good one there.
+// RULE B's LAST RESORT, RESTATED UNDER HARD LOD PRIORITY.
+//
+// ⚠️ THIS TEST INVERTED RATHER THAN BECOMING IRRELEVANT, AND THE INVERSION IS
+// THE POINT. It used to assert that EVERY invisible block goes before ANY
+// visible one -- visibility as the outer key. The cascade is the outer key now:
+// visible LOD0 detail is surrendered before invisible LOD1 coverage, because a
+// group run is the horizon under many chunks and a LOD0 run is one close-up a
+// coarser cascade still covers. See test_mesh_eviction_governor.cpp.
+//
+// What survives unchanged is RULE B INSIDE a cascade: at any one cascade the
+// invisible chunks go first, and reaching into the visible set is still the
+// condition worth reporting.
 // ---------------------------------------------------------------------------
-TEST(MeshBudgetVisibility, TheVisibleSetIsReachedIntoOnlyWhenNothingElseIsLeft) {
+TEST(MeshBudgetVisibility, TheVisibleSetIsReachedIntoOnlyWhenNothingElseIsLeftAtThatCascade) {
     std::vector<MeshBudgetCandidate> chunks;
     chunks.push_back(makeSeenChunk(1, 100.0f, /*visible*/ false));
     chunks.push_back(makeSeenChunk(2, 200.0f, /*visible*/ true));
@@ -547,16 +556,28 @@ TEST(MeshBudgetVisibility, TheVisibleSetIsReachedIntoOnlyWhenNothingElseIsLeft) 
         << "the budget could not be met without touching the visible set, and the plan "
            "reports having touched none of it";
 
-    // Every invisible drop precedes every visible one.
-    size_t lastInvisible = 0;
-    size_t firstVisible  = SIZE_MAX;
-    for (size_t i = 0; i < plan.drops.size(); ++i) {
-        if (plan.drops[i].macroIdx == 1) lastInvisible = i;
-        if (plan.drops[i].macroIdx == 2 && firstVisible == SIZE_MAX) firstVisible = i;
+    // Within each cascade, every invisible drop precedes every visible one.
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        size_t lastInvisible = SIZE_MAX;
+        size_t firstVisible  = SIZE_MAX;
+        for (size_t i = 0; i < plan.drops.size(); ++i) {
+            if (plan.drops[i].lod != lod) continue;
+            if (plan.drops[i].macroIdx == 1) lastInvisible = i;
+            if (plan.drops[i].macroIdx == 2 && firstVisible == SIZE_MAX) firstVisible = i;
+        }
+        if (lastInvisible == SIZE_MAX || firstVisible == SIZE_MAX) continue;
+
+        EXPECT_LT(lastInvisible, firstVisible)
+            << "cascade " << lod << ": a visible block was taken before the invisible "
+               "population at that cascade was exhausted";
     }
-    ASSERT_NE(firstVisible, SIZE_MAX);
-    EXPECT_LT(lastInvisible, firstVisible)
-        << "a visible block was taken before the invisible population was exhausted";
+
+    // ...and the cascade order still holds across the whole plan.
+    uint32_t previous = 0;
+    for (const compute::memory::MeshBudgetDrop& drop : plan.drops) {
+        EXPECT_GE(drop.lod, previous) << "the sweep went back to a finer cascade";
+        previous = drop.lod;
+    }
 }
 
 // ---------------------------------------------------------------------------

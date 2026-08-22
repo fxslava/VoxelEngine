@@ -132,6 +132,7 @@ namespace core {
         uint32_t scratchHighWater = 0;  ///< Peak scratch vertices in any one tick; sizes scratchMB.
         double   deadFraction     = 0.0;///< Dead weight in the active buffer, 0..1.
 
+
         // The bake.
         uint32_t dirtyChunks      = 0;
         uint32_t jobsInFlight     = 0;
@@ -162,6 +163,11 @@ namespace core {
 
         uint32_t meshCommands[kCascades]  = {0};   ///< The same, for the Marching Cubes mesh.
         uint32_t drawnVertices[kCascades] = {0};   ///< Triangle vertices behind them.
+
+        /// Geometry the store REFUSED, per cascade. The total cannot answer the
+        /// only question that matters about a refusal: whether what was lost was
+        /// coverage or detail. Anything above cascade 0 is a hole on the horizon.
+        uint64_t refusedByLod[kCascades] = {0};
 
         /// True when the cached mesh is what IndirectVoxelPass actually drew
         /// this frame -- and therefore also that the per-frame re-mesh was

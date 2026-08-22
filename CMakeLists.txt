@@ -335,11 +335,6 @@ add_test(NAME MeshCacheEmptyMemo COMMAND CudaAlgoTests --gtest_filter=MeshCacheE
 # Needs CUDA and a D3D12 device: the asynchronous bake pipeline end to end --
 # dependency halo, coalescing, and the deferred-free protocol.
 add_test(NAME VoxelBake COMMAND CudaAlgoTests --gtest_filter=VoxelBakePipeline*)
-# Needs CUDA and D3D12: the same pipeline with ONE pool instead of two, which is
-# what the engine now always runs. The claim is not that the missing pool is
-# empty but that every stage still works without it -- a launch left
-# unconditional would fault on a null device pointer inside the driver.
-add_test(NAME ExclusiveCache COMMAND CudaAlgoTests --gtest_filter=MeshOnlyCache*:CubesOnlyCache*:CacheRebuild*)
 # Needs CUDA and D3D12: the same pipeline against a pool that CANNOT hold the
 # world -- 24 arena slots for 64 chunks, the rest compressed. The seam between
 # the bake path and the arena, which is where a compressed positive neighbour
@@ -394,6 +389,10 @@ add_test(NAME CsgCompiler COMMAND CudaAlgoTests --gtest_filter=CsgCompiler*)
 add_test(NAME CsgDeletion COMMAND CudaAlgoTests --gtest_filter=CsgDeletion*)
 # Device-free: the mesh cache's LOD rings and its hard VRAM ceiling.
 add_test(NAME MeshBudget COMMAND CudaAlgoTests --gtest_filter=MeshBudget*)
+# Device-free: the eviction governor's CASCADE ORDER. Coverage (LOD1+) is
+# never surrendered while any detail (LOD0) remains, which is the half a
+# headless run cannot assert because its visible set is empty.
+add_test(NAME MeshEvictionGovernor COMMAND CudaAlgoTests --gtest_filter=MeshEvictionGovernorTest*)
 # Needs a GPU: the SDF, its quantisation and the CSG union in rock.cu.
 add_test(NAME RockKernel COMMAND CudaAlgoTests --gtest_filter=RockKernel*)
 # Needs a GPU: a rock entity from the editor's registry through the modifier into

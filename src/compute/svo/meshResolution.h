@@ -198,6 +198,14 @@ namespace compute::render {
         /// store, so there is no run left to hand back.
         void clear();
 
+        /// Where @p stored's geometry is THIS frame. Identity without a run
+        /// source; a table lookup with one. Anything turning a record into a draw
+        /// -- including a test reading one back -- must go through this rather
+        /// than off the record, or it reads an offset a compaction has moved.
+        MeshRun resolveRun(const MeshRun& stored) const {
+            return m_runSource ? m_runSource->resolveRun(stored) : stored;
+        }
+
         /// Points the draw side at a store that relocates its geometry. Null --
         /// the default -- means a record's own `firstVertex` is authoritative.
         void setRunSource(const IMeshRunSource* source) { m_runSource = source; }
@@ -338,9 +346,17 @@ namespace compute::render {
          *
          * Camera and rings are both in LOD0 voxels, matching buildDrawLists().
          */
+        /// @param coarseGrid which cascades cover a GROUP rather than a chunk.
+        ///        The planner needs it to know which of a chunk's runs are that
+        ///        chunk's to DRAW: a group's run is issued once by its anchor, so
+        ///        demoting a non-anchor member out of its own finest cascade
+        ///        leaves it holding runs it may not issue and drawing nothing.
+        ///        Default-constructed is the per-chunk world, where every run a
+        ///        chunk holds is its own.
         memory::MeshBudgetPlan enforceBudget(float camVoxX, float camVoxY, float camVoxZ,
                                              const memory::MeshBudgetRings& rings,
-                                             std::vector<ReleasedRun>& released);
+                                             std::vector<ReleasedRun>& released,
+                                             const CoarseDrawGrid& coarseGrid = {});
 
     private:
         /// How a draw is LABELLED for the debug view. A plug outranks everything:
@@ -352,12 +368,6 @@ namespace compute::render {
         /// it does not pick one. @p run must already be resolved.
         void pushLabelled(uint32_t lod, const MeshRun& run, DrawLabel label);
 
-        /// Where @p stored's geometry is this frame. Identity without a run
-        /// source; a table lookup with one.
-        MeshRun resolveRun(const MeshRun& stored) const {
-            return m_runSource ? m_runSource->resolveRun(stored) : stored;
-        }
-
         /// Concatenates [PROCEDURAL | LAYER | FALLBACK] and records the seams.
         void sealSolidRuns();
 
@@ -368,6 +378,11 @@ namespace compute::render {
 
         DrawLabel labelFor(const ResolutionRecord& record, uint32_t lod,
                            const CoarseDrawGrid& grid) const;
+
+        /// Which cascades @p record may ISSUE a run at: the per-chunk ones
+        /// always, and a coarse one only when this chunk is its group's anchor.
+        uint16_t drawableMaskFor(const ResolutionRecord& record,
+                                 const CoarseDrawGrid& grid) const;
 
         /// The record holding groupIndex's coarse runs -- its ANCHOR chunk's.
         /// Null when the group has never been baked.

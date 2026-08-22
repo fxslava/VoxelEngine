@@ -15,47 +15,10 @@ namespace compute::svo {
         /// into. Only InstanceCount is used, but the kernel indexes the struct.
         constexpr uint32_t kCellArgsWords = 4;
 
-        /// Shell marking works in COLUMNS: one bitfield per (x, z) of a chunk,
-        /// one bit per y. So a LOD has lodDim^2 columns, and a chunk needs room
-        /// for all of them at every LOD at once (see JobSlot::dShellMarks).
-        constexpr uint32_t shellColumns(uint32_t lodDim) { return lodDim * lodDim; }
-
-        // ══ THE MARK BUFFER IS SIZED FOR A UNIFORM PAGE AT EVERY CASCADE ═════
-        //
-        // It used to be laid out from SVO_LOD_DIM, so cascade 1 got 16^2
-        // columns and cascade 2 got 8^2. Under the migration a coarse page is
-        // 32^3 whatever the cascade, so those regions are four and sixteen times
-        // too narrow -- and the failure is not a refusal. mark_shell_voxels_kernel
-        // is one thread per column with an early return past lodDim, so a launch
-        // sized for the page would write 1,024 columns into a 256-column region
-        // and run into the NEXT cascade's marks; a launch sized for the region
-        // would mark one corner of the page and leave the rest of the group with
-        // no cubes at all.
-        //
-        // So every cascade gets a full 32^2. The cost is the honest one and it
-        // is small: 3 x 1024 columns instead of 1344, i.e. 12 KiB per chunk of a
-        // job against 5.25 KiB -- 384 KiB per job slot at the default 32 chunks,
-        // and the slot is already ~450 KiB of dCellList.
-        constexpr uint32_t kShellColumnsPerLod = shellColumns(SVO_PAGE_DIM);
-
-        /// Offset of a LOD's columns within one chunk's slice of the marks
-        /// buffer, and the total width of that slice.
-        constexpr uint32_t shellColumnBase(uint32_t lod) { return lod * kShellColumnsPerLod; }
-        constexpr uint32_t shellColumnsAllLods() { return SVO_MAX_LODS * kShellColumnsPerLod; }
-
-        /// The widest single-LOD scan, which is what the scan scratch must cover.
-        constexpr uint32_t shellMaxColumns() { return kShellColumnsPerLod; }
-    }
-
-    // The Cubes representation has no equivalent in the single-tick store: that
-    // buffer pair is 60-byte vertices only, and Cubes is retired.
-    bool VoxelBakePipeline::cubesEnabled() const {
-        return m_ping == nullptr && m_cache != nullptr && m_cache->shellPoolInstances() > 0;
     }
 
     bool VoxelBakePipeline::meshEnabled() const {
-        if (m_ping) return m_ping->isReady();
-        return m_cache != nullptr && m_cache->poolVertices() > 0;
+        return m_ping != nullptr && m_ping->isReady();
     }
 
     // =======================================================================
@@ -86,33 +49,10 @@ namespace compute::svo {
             slot.hostVertices.resize(pairs);
         }
 
-        if (cubesEnabled()) {
-            const size_t marks = (size_t)m_config.maxChunksPerJob * shellColumnsAllLods();
-            CUDA_CHECK(cuMemAlloc(&slot.dShellMarks,   marks * sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dShellOffsets, marks * sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dShellScanTmp,
-                                  std::max<size_t>(256, compute::algo::exclusiveScanTempBytes(shellMaxColumns()))));
-            CUDA_CHECK(cuMemAlloc(&slot.dShellCounts,  (size_t)pairs * sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dShellChunks,  (size_t)m_config.maxChunksPerJob * sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dShellOne,     sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dShellJobCount, sizeof(uint32_t)));
-            CUDA_CHECK(cuMemAlloc(&slot.dShellArgs,    kCellArgsWords * sizeof(uint32_t)));
-
-            // The pack kernel takes the active-chunk count as a DEVICE
-            // pointer, because the per-frame graph produced it on the
-            // device. Baking knows it is one chunk at a time, so the "1"
-            // is written once here rather than memset before every pack.
-            const uint32_t one = 1;
-            CUDA_CHECK(cuMemcpyHtoD(slot.dShellOne, &one, sizeof(uint32_t)));
-
-            slot.hostShellCounts.resize(pairs);
-        }
     }
 
     void VoxelBakePipeline::freeJobSlot(JobSlot& slot) {
-        for (CUdeviceptr* p : { &slot.dRequests, &slot.dCells, &slot.dVertices, &slot.dCellArgs, &slot.dCellList,
-                                &slot.dShellMarks, &slot.dShellOffsets, &slot.dShellScanTmp, &slot.dShellCounts,
-                                &slot.dShellChunks, &slot.dShellOne, &slot.dShellJobCount, &slot.dShellArgs }) {
+        for (CUdeviceptr* p : { &slot.dRequests, &slot.dCells, &slot.dVertices, &slot.dCellArgs, &slot.dCellList }) {
             if (*p) { cuMemFree(*p); *p = 0; }
         }
         if (slot.event) { cuEventDestroy(slot.event); slot.event = nullptr; }
@@ -154,9 +94,9 @@ namespace compute::svo {
     void VoxelBakePipeline::warnIfArenaCannotFeedTheQueue() const {
         if (!m_pager) return;
 
-        // 8 for the mesh, plus 3 backward face neighbours once the cubes stage
-        // is on -- see acquireResidency() for why those three.
-        const uint32_t perChunk  = cubesEnabled() ? 11u : 8u;
+        // 8 for the mesh, plus the 3 backward face neighbours -- see
+        // gatherResidencyNeighbourhood() for why those survived Cubes.
+        const uint32_t perChunk  = 11u;
         const uint32_t perJob    = m_config.maxChunksPerJob * perChunk;
         const uint32_t worstCase = perJob * std::max(1u, m_config.maxJobsInFlight);
         const uint32_t slots     = m_pager->arena().config().slotCount;
@@ -196,31 +136,15 @@ namespace compute::svo {
         warnIfArenaCannotFeedTheQueue();
     }
 
-    bool VoxelBakePipeline::initialize(CudaManager* cuda, SvoManager* svo, render::VoxelMeshCache* cache,
-                                       const VoxelBakeConfig& config) {
-        if (!cuda || !svo || !cache) return false;
-
-        m_cache      = cache;
-        m_ping       = nullptr;
-        m_resolution = &cache->resolution();
-        return bringUp(cuda, svo, config);
-    }
-
     bool VoxelBakePipeline::initialize(CudaManager* cuda, SvoManager* svo, render::PingPongMeshCache* cache,
                                        render::MeshResolution* resolution, const VoxelBakeConfig& config) {
         if (!cuda || !svo || !cache || !resolution) return false;
 
-        m_cache      = nullptr;
         m_ping       = cache;
         m_resolution = resolution;
-        return bringUp(cuda, svo, config);
-    }
-
-    bool VoxelBakePipeline::bringUp(CudaManager* cuda, SvoManager* svo,
-                                    const VoxelBakeConfig& config) {
-        m_cuda   = cuda;
-        m_svo    = svo;
-        m_config = config;
+        m_cuda       = cuda;
+        m_svo        = svo;
+        m_config     = config;
 
         m_gridX = svo->getGridX();
         m_gridY = svo->getGridY();
@@ -244,8 +168,8 @@ namespace compute::svo {
 
         refreshSampling();
 
-        if (!meshEnabled() && !cubesEnabled()) {
-            LOG_ERROR("[VoxelBake] The cache has neither pool; there is nothing to bake into.");
+        if (!meshEnabled()) {
+            LOG_ERROR("[VoxelBake] The store has no capacity; there is nothing to bake into.");
             return false;
         }
 
@@ -276,19 +200,10 @@ namespace compute::svo {
                 "shaders/mc.ptx|mc_shell_count_kernel",
                 "shaders/mc.ptx|mc_shell_generate_kernel"
             });
-            LOG_INFO("[VoxelBake] Meshes are cached: {} vertices of pool",
-                     m_ping ? m_ping->capacityVertices() : m_cache->poolVertices());
+            LOG_INFO("[VoxelBake] Meshes are cached: {} vertices per buffer",
+                     m_ping->capacityVertices());
         }
 
-        if (cubesEnabled()) {
-            m_cuda->warmupCache({
-                "shaders/render.ptx|mark_shell_voxels_kernel",
-                "shaders/render.ptx|count_shell_voxels_kernel",
-                "shaders/render.ptx|pack_shell_voxels_kernel"
-            });
-            LOG_INFO("[VoxelBake] Cubes are cached: {} instances of shell pool",
-                     m_cache->shellPoolInstances());
-        }
 
         // BOTH masks, because they routinely differ and the difference is the
         // thing worth seeing: `wanted` is what the caller asked for and `live`
@@ -649,21 +564,23 @@ namespace compute::svo {
             }
         }
 
-        // ...plus the three BACKWARD face neighbours, which only the CUBES
-        // stage reads. mark_shell_voxels_kernel asks whether a solid voxel has
-        // an empty face, and at a chunk's lower boundary that question samples
-        // gx-1 / gy-1 / gz-1 in the neighbour. A compressed neighbour answers
-        // "air", so every boundary voxel looks exposed and the chunk grows a
-        // full wall of cubes along the faces it shares with whatever is not
-        // resident. That reads exactly like a draw-path bug and is not one.
+        // ...plus the three BACKWARD face neighbours. Marching Cubes reads
+        // FORWARD only, so on the face of it these belong to the retired Cubes
+        // stage and should have gone with it.
         //
-        // Only the three FACE neighbours: the marking never samples a backward
-        // diagonal, so pulling in the other four would cost slots for nothing.
-        if (cubesEnabled()) {
-            out.push_back({ (int32_t)chunk.ux - 1, (int32_t)chunk.uy,     (int32_t)chunk.uz     });
-            out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy - 1, (int32_t)chunk.uz     });
-            out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy,     (int32_t)chunk.uz - 1 });
-        }
+        // ⚠️ THEY DO NOT, AND REMOVING THEM COSTS COVERAGE. Pinning them faults
+        // them into the arena, which announces them as chunks with new density,
+        // which is what queues them to be meshed at all. Measured on Big.scene:
+        // dropping the three took the resident set from 2,118 chunks to 1,288
+        // and the drawn set from [L0:539 L1:313 L2:33] to [L1:75 L2:95 L3:9].
+        //
+        // That coupling is the ghost-neighbour cascade and it is a bug in its
+        // own right -- coverage should not depend on a residency side effect --
+        // but it is load-bearing until the priming path announces those chunks
+        // on purpose. Retiring these is its own change, with its own measurement.
+        out.push_back({ (int32_t)chunk.ux - 1, (int32_t)chunk.uy,     (int32_t)chunk.uz     });
+        out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy - 1, (int32_t)chunk.uz     });
+        out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy,     (int32_t)chunk.uz - 1 });
     }
 
     bool VoxelBakePipeline::acquireResidency(BakeJob& job, const JobChunk& chunk) {
@@ -870,18 +787,9 @@ namespace compute::svo {
             }
         }
 
-        // The Cubes measurement rides along in the same stage and the same
-        // readback. It has to be measured while the density is resident, and
-        // this is the only point where that is guaranteed for the whole job.
-        dispatchShellCount(job);
-
         if (meshEnabled()) {
             CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostCells.data(),    slot.dCells,    entries * sizeof(uint32_t), m_stream));
             CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostVertices.data(), slot.dVertices, entries * sizeof(uint32_t), m_stream));
-        }
-        if (cubesEnabled()) {
-            CUDA_CHECK(cuMemcpyDtoHAsync(slot.hostShellCounts.data(), slot.dShellCounts,
-                                         entries * sizeof(uint32_t), m_stream));
         }
         CUDA_CHECK(cuEventRecord(slot.event, m_stream));
 
@@ -890,72 +798,6 @@ namespace compute::svo {
         return true;
     }
 
-    // =======================================================================
-    // THE CUBES MEASURE
-    //
-    // mark_shell_voxels_kernel is reused exactly as the per-frame graph used
-    // it, with one substitution: the active-chunk list is the JOB's chunks
-    // rather than whatever find_active_chunks_kernel found near the camera.
-    // That is the whole of R2's "stop treating Cubes as a second pipeline" --
-    // same predicate, same kernel, different question about which chunks.
-    //
-    // Reusing the kernel is deliberate and is what makes the switch checkable:
-    // if the cached instances differ from the per-frame ones, the difference is
-    // in the plumbing around the kernel, not in the kernel.
-    // =======================================================================
-    void VoxelBakePipeline::dispatchShellCount(BakeJob& job) {
-        if (!cubesEnabled()) return;
-
-        JobSlot& slot = m_slots[job.slot];
-        const uint32_t chunkCount = static_cast<uint32_t>(job.chunks.size());
-
-        // The unit's index: mark_shell_voxels_kernel decodes this against the
-        // grid dimensions it is handed, which for a coarse cascade are the
-        // GROUP grid's.
-        std::vector<uint32_t> macros(chunkCount);
-        for (uint32_t i = 0; i < chunkCount; ++i) macros[i] = job.chunks[i].unitIdx;
-        CUDA_CHECK(cuMemcpyHtoDAsync(slot.dShellChunks, macros.data(), chunkCount * sizeof(uint32_t), m_stream));
-        CUDA_CHECK(cuMemsetD32Async(slot.dShellJobCount, chunkCount, 1, m_stream));
-
-        CUDA_CHECK(cuMemsetD32Async(slot.dShellCounts, 0, (size_t)chunkCount * SVO_MAX_LODS, m_stream));
-
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if ((job.lodMask & (1u << lod)) == 0) continue;
-
-            const SvoManager::LodSampling& s = m_sampling[lod];
-            const uint32_t lodDim  = s.dim;
-            const uint32_t columns = shellColumns(lodDim);
-
-            // ONE THREAD PER COLUMN, so the block must be exactly lodDim x
-            // lodDim. mark_shell_voxels_kernel does not stride over the columns
-            // -- it returns early for lx/lz >= lodDim and walks y in a loop --
-            // so a smaller block silently marks only the corner of the chunk it
-            // covers. The per-frame graph never hit this because it only ever
-            // ran this kernel at LOD2, where lodDim is 8 and the meshing block
-            // size of 16 happened to be large enough.
-            //
-            // 32x32 = 1024 threads at LOD0, which is the hardware maximum and
-            // is why this cannot simply be raised further if a finer LOD is
-            // ever added: that would need the kernel to learn to stride.
-            const uint32_t block = lodDim;
-
-            // Every chunk's marks for this LOD sit at a fixed stride inside the
-            // slot's buffer. The kernel indexes chunkSlot * columns from the
-            // pointer it is given, so the LOD's base is folded into the pointer.
-            const CUdeviceptr marks = slot.dShellMarks
-                                    + (size_t)shellColumnBase(lod) * m_config.maxChunksPerJob * sizeof(uint32_t);
-
-            m_cuda->launchKernel("shaders/render.ptx|mark_shell_voxels_kernel",
-                chunkCount, 1, 1,  block, block, 1,  m_stream,
-                slot.dShellChunks, slot.dShellJobCount,
-                s.pageTable, s.pool,
-                s.gridX, s.gridY, s.gridZ, static_cast<int>(lodDim), marks);
-
-            m_cuda->launchKernel("shaders/render.ptx|count_shell_voxels_kernel",
-                chunkCount, 1, 1,  256, 1, 1,  m_stream,
-                marks, columns, slot.dShellCounts, lod * chunkCount);
-        }
-    }
 
     // =======================================================================
     // STAGE 2: ALLOCATE AND MESH
@@ -992,7 +834,6 @@ namespace compute::svo {
                     job.chunks[i].cells[lod]    = std::min(slot.hostCells[at], m_config.maxCellsPerChunk);
                     job.chunks[i].vertices[lod] = slot.hostVertices[at];
                 }
-                if (cubesEnabled()) job.chunks[i].shellInstances[lod] = slot.hostShellCounts[at];
             }
         }
 
@@ -1009,30 +850,11 @@ namespace compute::svo {
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 if (chunk.vertices[lod] == 0) continue;
 
-                if (m_ping) {
-                    chunk.pending[lod] = m_ping->appendMesh(chunk.macroIdx, lod, chunk.vertices[lod]);
-                    if (!chunk.pending[lod].valid()) ++m_stats.allocFailures;
-                } else {
-                    chunk.block[lod] = m_cache->acquire(chunk.vertices[lod]);
-                    if (!chunk.block[lod].valid()) ++m_stats.allocFailures;
-                }
+                chunk.pending[lod] = m_ping->appendMesh(chunk.macroIdx, lod, chunk.vertices[lod]);
+                if (!chunk.pending[lod].valid()) ++m_stats.allocFailures;
             }
         }
 
-        // The Cubes blocks, out of the other pool. Separately, and tolerating a
-        // separate failure: a chunk that gets its mesh but not its shell is
-        // still worth publishing, and the draw side already copes with a
-        // representation that is missing a LOD.
-        if (cubesEnabled()) {
-            for (JobChunk& chunk : job.chunks) {
-                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                    if (chunk.shellInstances[lod] == 0) continue;
-
-                    chunk.shellBlock[lod] = m_cache->acquireShell(chunk.shellInstances[lod]);
-                    if (!chunk.shellBlock[lod].valid()) ++m_stats.allocFailures;
-                }
-            }
-        }
 
         // --- Extract cells and mesh, one (chunk, LOD) at a time ---------------
         for (uint32_t i = 0; i < chunkCount; ++i) {
@@ -1042,12 +864,10 @@ namespace compute::svo {
                 if (chunk.cells[lod] == 0) continue;
 
                 // Where the Marching Cubes writes, and how much room it has.
-                // Under the single-tick store that is scratch, not the drawn
-                // buffer -- the promotion at the end of the tick moves it.
-                const CUdeviceptr writeAddress = m_ping ? chunk.pending[lod].writeAddress
-                                                        : m_cache->blockAddress(chunk.block[lod]);
-                const uint32_t    writeCapacity = m_ping ? chunk.pending[lod].vertexCount
-                                                         : chunk.block[lod].capacity;
+                // SCRATCH, not the drawn buffer -- the promotion at the end of
+                // the tick is what moves it.
+                const CUdeviceptr writeAddress  = chunk.pending[lod].writeAddress;
+                const uint32_t    writeCapacity = chunk.pending[lod].vertexCount;
                 if (writeAddress == 0 || writeCapacity == 0) continue;
 
                 const SvoManager::LodSampling& s = m_sampling[lod];
@@ -1082,19 +902,6 @@ namespace compute::svo {
             }
         }
 
-        // --- Pack the cubes, same granularity, same stream --------------------
-        // After the meshing rather than interleaved with it, only because the
-        // marks were produced in the measure stage and nothing here invalidates
-        // them. Same stream, so the density stays pinned for both.
-        if (cubesEnabled()) {
-            for (uint32_t i = 0; i < chunkCount; ++i) {
-                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                    if (job.chunks[i].shellInstances[lod] == 0) continue;
-                    if (!job.chunks[i].shellBlock[lod].valid()) continue;
-                    dispatchShellPack(job, i, lod);
-                }
-            }
-        }
 
         // Recorded here for the legacy store, where the meshing IS the last
         // thing this job puts on the stream. Under the single-tick store the
@@ -1108,44 +915,6 @@ namespace compute::svo {
         ++m_stats.meshingDispatches;
     }
 
-    // =======================================================================
-    // THE CUBES PACK
-    //
-    // One (chunk, LOD) at a time, into its own block, so the scan's offsets are
-    // CHUNK-LOCAL: pack writes at columnOffsets[column], and the block's own
-    // base is added by the draw side through the shader's chunkId. Scanning the
-    // whole job in one go would produce job-relative offsets and land every
-    // chunk's cubes in the first chunk's block -- the same trap the meshing loop
-    // documents for the vertex scan.
-    // =======================================================================
-    void VoxelBakePipeline::dispatchShellPack(BakeJob& job, uint32_t chunkIndex, uint32_t lod) {
-        JobSlot& slot = m_slots[job.slot];
-        JobChunk& chunk = job.chunks[chunkIndex];
-
-        const SvoManager::LodSampling& s = m_sampling[lod];
-        const uint32_t lodDim  = s.dim;
-        const uint32_t columns = shellColumns(lodDim);
-
-        const size_t at = (size_t)shellColumnBase(lod) * m_config.maxChunksPerJob
-                        + (size_t)chunkIndex * columns;
-        const CUdeviceptr marks   = slot.dShellMarks   + at * sizeof(uint32_t);
-        const CUdeviceptr offsets = slot.dShellOffsets + at * sizeof(uint32_t);
-
-        compute::algo::exclusiveScanPopc(m_cuda, m_stream, marks, offsets, columns, slot.dShellScanTmp);
-
-        // The pack atomicMaxes a running total into this; the host already knows
-        // the count from the measure stage, so it is written and never read.
-        CUDA_CHECK(cuMemsetD32Async(slot.dShellArgs, 0, kCellArgsWords, m_stream));
-
-        m_cuda->launchKernel("shaders/render.ptx|pack_shell_voxels_kernel",
-            (columns + 255) / 256, 1, 1,  256, 1, 1,  m_stream,
-            slot.dShellChunks + (size_t)chunkIndex * sizeof(uint32_t), slot.dShellOne,
-            s.gridX, s.gridY, s.gridZ, static_cast<int>(lodDim),
-            marks, offsets,
-            slot.dShellArgs,
-            m_cache->shellBlockAddress(chunk.shellBlock[lod]),
-            chunk.shellBlock[lod].capacity);
-    }
 
     // =======================================================================
     // PHASE 3: PROMOTE
@@ -1157,10 +926,16 @@ namespace compute::svo {
     // would move a 500 MiB live set at 60 Hz to no purpose.
     // =======================================================================
     void VoxelBakePipeline::promoteThisTick() {
-        if (!m_ping || m_dispatchedSlots.empty()) return;
+        if (m_dispatchedSlots.empty()) return;
 
         const render::PromoteResult promoted = m_ping->promoteScratch(m_stream);
-        (void)promoted;
+
+        // BOTH refusal modes count as an allocation failure, and only one of
+        // them used to. A reservation can be refused by the scratch running out
+        // (appendMesh) or by the active buffer running out (the promotion), and
+        // the second is the dominant one once the store fills: counting only the
+        // first reports a healthy zero while geometry is being dropped.
+        m_stats.allocFailures += promoted.meshesRefused;
 
         if (m_ping->shouldCompact()) m_ping->compactAndSwap(m_stream);
 
@@ -1189,16 +964,12 @@ namespace compute::svo {
             const uint64_t current = (it == m_generation.end()) ? 0 : it->second;
 
             if (current != chunk.generation) {
-                // Nothing to hand back under the single-tick store: the scratch
-                // was rewound at the top of the tick that wrote it, and the
-                // promotion reused the key's own handle, so the geometry sitting
-                // in it is this chunk's -- merely one edit out of date. Left
-                // drawable rather than invalidated, because the record already
-                // names that handle and a hole is worse than a stale surface.
-                if (!m_ping) {
-                    for (auto& block : chunk.block)      m_cache->discard(block);
-                    for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
-                }
+                // Nothing to hand back: the scratch was rewound at the top of the
+                // tick that wrote it, and the promotion reused the key's own
+                // handle, so the geometry sitting in it is this chunk's -- merely
+                // one edit out of date. Left drawable rather than invalidated,
+                // because the record already names that handle and a hole is
+                // worse than a stale surface.
                 ++m_stats.chunksSuperseded;
 
                 // EVERY LOD, not just this job's. The generation moved because
@@ -1211,47 +982,29 @@ namespace compute::svo {
                 continue;
             }
 
-            if (m_ping) {
-                render::PendingResolution resolved;
-                resolved.macroIdx     = chunk.macroIdx;
-                resolved.cx           = chunk.cx;
-                resolved.cy           = chunk.cy;
-                resolved.cz           = chunk.cz;
-                resolved.generation   = chunk.generation;
-                resolved.lodMask      = job.lodMask;
-                resolved.fallbackMask = chunk.pluggedMask;
-                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                    resolved.lod[lod] = m_ping->publishedRun(chunk.pending[lod], chunk.macroIdx, lod);
-                }
+            render::PendingResolution resolved;
+            resolved.macroIdx     = chunk.macroIdx;
+            resolved.cx           = chunk.cx;
+            resolved.cy           = chunk.cy;
+            resolved.cz           = chunk.cz;
+            resolved.generation   = chunk.generation;
+            resolved.lodMask      = job.lodMask;   // ...and ONLY these cascades are replaced
+            resolved.fallbackMask = chunk.pluggedMask;
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                resolved.lod[lod] = m_ping->publishedRun(chunk.pending[lod], chunk.macroIdx, lod);
+            }
 
-                m_released.clear();
-                m_resolution->publish(resolved, m_released);
+            m_released.clear();
+            m_resolution->publish(resolved, m_released);
 
-                // A re-bake keeps its key's handle, so the run a publication
-                // displaces is usually the SAME handle it just published --
-                // retiring that would kill the geometry this call exists to
-                // announce. Only a handle the store no longer maps to this key
-                // is genuinely orphaned.
-                for (const render::ReleasedRun& stale : m_released) {
-                    if (stale.shell) continue;
-                    if (m_ping->handleOf(stale.macroIdx, stale.lod) == stale.run.storageTag) continue;
-                    m_ping->invalidateMesh(stale.macroIdx, stale.lod);
-                }
-            } else {
-                render::PendingChunkMesh pending;
-                pending.macroIdx   = chunk.macroIdx;
-                pending.cx         = chunk.cx;
-                pending.cy         = chunk.cy;
-                pending.cz         = chunk.cz;
-                pending.generation = chunk.generation;
-                pending.lodMask    = job.lodMask;   // ...and ONLY these LODs are replaced
-                pending.fallbackMask = chunk.pluggedMask;
-                for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                    pending.lod[lod]   = chunk.block[lod];
-                    pending.shell[lod] = chunk.shellBlock[lod];
-                }
-
-                m_cache->publish(pending, frameFenceValue);
+            // A re-bake keeps its key's handle, so the run a publication
+            // displaces is usually the SAME handle it just published -- retiring
+            // that would kill the geometry this call exists to announce. Only a
+            // handle the store no longer maps to this key is genuinely orphaned.
+            for (const render::ReleasedRun& stale : m_released) {
+                if (stale.shell) continue;
+                if (m_ping->handleOf(stale.macroIdx, stale.lod) == stale.run.storageTag) continue;
+                m_ping->invalidateMesh(stale.macroIdx, stale.lod);
             }
             ++m_stats.chunksBaked;
 
@@ -1333,16 +1086,8 @@ namespace compute::svo {
         // makes the promotion at the bottom of this function mandatory rather
         // than an optimisation.
         //
-        // The legacy store has no scratch and a fenced free list instead: blocks
-        // whose last possible reader has retired go back to the allocator before
-        // anything asks for new ones, or an edit-heavy frame fails an allocation
-        // while the memory it needs is sitting in the queue.
-        if (m_ping) {
-            m_ping->beginFrame();
-            m_dispatchedSlots.clear();
-        } else {
-            m_cache->retire(completedFenceValue);
-        }
+        m_ping->beginFrame();
+        m_dispatchedSlots.clear();
 
         // ══ TWO PASSES, AND SPLITTING THEM IS WHAT UNCAPPED THE THROUGHPUT ═══
         //
@@ -1378,14 +1123,6 @@ namespace compute::svo {
                 LOG_ERROR("[VoxelBake] Job {} event query failed ({} = {}); stage {}, slot {}, event {} (slot event {}); dropping the job",
                           job.id, (int)ready, name ? name : "?", (int)job.stage, job.slot,
                           (void*)job.evtStage, (void*)m_slots[job.slot].event);
-                if (!m_ping) {
-                    for (JobChunk& chunk : job.chunks) {
-                        for (auto& block : chunk.block)      m_cache->discard(block);
-                        // The shell blocks too. Without this a dropped job leaked
-                        // its Cubes allocations for the life of the session.
-                        for (auto& block : chunk.shellBlock) m_cache->discardShell(block);
-                    }
-                }
                 releaseResidency(job);   // a dropped job must not strand slots
                 releaseSlot(job.slot);
                 m_jobs.pop_front();

@@ -24,22 +24,24 @@
  * Neither fails an assert, neither is a refusal, and neither is visible in a
  * vertex count. So each is reproduced here against a hand-built record table.
  *
- * DEVICE-FREE. VoxelMeshCache::publish() and buildDrawLists() touch only the
- * host record map, so the pools are never brought up -- which is what lets this
- * be a plain ctest entry rather than a GPU one, and is why the blocks below are
- * constructed by hand rather than acquired.
+ * DEVICE-FREE. MeshResolution is the draw-resolution layer with no storage
+ * behind it at all -- publish() and buildDrawLists() touch only the host record
+ * map -- which is what lets this be a plain ctest entry rather than a GPU one,
+ * and is why the runs below are constructed by hand rather than reserved.
  */
 
 #include <gtest/gtest.h>
 
 #include "compute/svo/coarsePageSpace.h"
-#include "compute/svo/voxelMeshCache.h"
+#include "compute/svo/meshResolution.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
-using compute::render::VoxelMeshCache;
-using compute::render::PendingChunkMesh;
-using compute::memory::MeshBlockAlloc;
+using compute::render::MeshResolution;
+using compute::render::PendingResolution;
+using compute::render::MeshRun;
 using compute::svo::SVO_MAX_LODS;
 
 namespace {
@@ -49,8 +51,8 @@ namespace {
     // multiple of 4, which is what keeps the ceil division honest.
     constexpr uint32_t kGridX = 8, kGridY = 4, kGridZ = 8;
 
-    VoxelMeshCache::CoarseDrawGrid migratedGrid() {
-        VoxelMeshCache::CoarseDrawGrid grid;
+    MeshResolution::CoarseDrawGrid migratedGrid() {
+        MeshResolution::CoarseDrawGrid grid;
         grid.gridX = kGridX; grid.gridY = kGridY; grid.gridZ = kGridZ;
         grid.coarse[0] = false;
         grid.coarse[1] = true;
@@ -62,34 +64,39 @@ namespace {
         return cy * kGridX * kGridZ + cz * kGridX + cx;
     }
 
-    /// A block that is distinguishable from every other one: firstVertex is the
-    /// identity, so a draw list can be checked against WHICH block was issued
+    /// A run that is distinguishable from every other one: firstVertex is the
+    /// identity, so a draw list can be checked against WHICH run was issued
     /// rather than merely against how many were.
-    MeshBlockAlloc blockAt(uint32_t firstVertex, uint32_t vertexCount = 300) {
-        MeshBlockAlloc block;
-        block.firstVertex = firstVertex;
-        block.vertexCount = vertexCount;
-        block.capacity    = vertexCount;
-        block.sizeClass   = 0;
-        return block;
+    MeshRun blockAt(uint32_t firstVertex, uint32_t vertexCount = 300) {
+        MeshRun run;
+        run.firstVertex = firstVertex;
+        run.vertexCount = vertexCount;
+        run.capacity    = vertexCount;
+        return run;
     }
 
-    /// Publishes one cascade's block for a chunk. The lodMask is what keeps a
+    /// Publishes one cascade's run for a chunk. The lodMask is what keeps a
     /// later publication from blanking an earlier cascade -- the same discipline
     /// VoxelBakePipeline uses.
-    void publishAt(VoxelMeshCache& cache, uint32_t cx, uint32_t cy, uint32_t cz,
-                   uint32_t lod, const MeshBlockAlloc& block) {
-        PendingChunkMesh pending;
+    ///
+    /// No run source is installed, so a record's own firstVertex is what the
+    /// draw side reads. That is the identity case of resolveRun() and is what
+    /// makes these expectations readable as literal offsets.
+    void publishAt(MeshResolution& cache, uint32_t cx, uint32_t cy, uint32_t cz,
+                   uint32_t lod, const MeshRun& block) {
+        PendingResolution pending;
         pending.macroIdx = macroOf(cx, cy, cz);
         pending.cx = cx; pending.cy = cy; pending.cz = cz;
         pending.generation = 1;
-        pending.lodMask = static_cast<uint8_t>(1u << lod);
+        pending.lodMask = static_cast<uint16_t>(1u << lod);
         pending.lod[lod] = block;
-        cache.publish(pending, 0);
+
+        std::vector<compute::render::ReleasedRun> released;
+        cache.publish(pending, released);
     }
 
     /// Every mesh item issued this frame, across all cascades, by firstVertex.
-    std::vector<uint32_t> issuedBlocks(const VoxelMeshCache& cache) {
+    std::vector<uint32_t> issuedBlocks(const MeshResolution& cache) {
         std::vector<uint32_t> out;
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             for (const auto& item : cache.drawList(lod)) out.push_back(item.firstVertex);
@@ -121,7 +128,7 @@ namespace {
 // So what this actually pins is the coverage claim: one item, and it is the
 // group's, and the seven members did not each contribute one of their own.
 TEST(CoarseDrawTest, AGroupBlockIsIssuedOnceForTheWholeGroup) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     // All eight chunks of LOD1 group (0,0,0) have geometry at LOD1 -- but the
     // block lives only on the anchor, which is where the bake publishes it.
@@ -164,7 +171,7 @@ TEST(CoarseDrawTest, AGroupBlockIsIssuedOnceForTheWholeGroup) {
 // prize (64x fewer LOD2 draws) given back on the draw side, and it would look
 // perfectly correct on screen.
 TEST(CoarseDrawTest, SixtyFourChunksSharingALod2BlockIssueOneDraw) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     publishAt(cache, 0, 0, 0, 2, blockAt(5000));
 
@@ -207,7 +214,7 @@ TEST(CoarseDrawTest, SixtyFourChunksSharingALod2BlockIssueOneDraw) {
 // So the LOD1 block must NOT be issued, and every member must fall back to its
 // own LOD0 block.
 TEST(CoarseDrawTest, AGroupWithAFinerMemberIsSubdividedRatherThanOverdrawn) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     publishAt(cache, 0, 0, 0, 1, blockAt(1000));       // the group block
     for (uint32_t dz = 0; dz < 2; ++dz) {
@@ -247,24 +254,26 @@ TEST(CoarseDrawTest, AGroupWithAFinerMemberIsSubdividedRatherThanOverdrawn) {
 // rule, restated as a property of the region. A descent that tested only "wants
 // finer" and not "can be drawn finer" passes every other test in this file.
 TEST(CoarseDrawTest, AMemberThatWantsFinerButHasNoFineBlockDoesNotSubdivide) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     publishAt(cache, 0, 0, 0, 1, blockAt(1000));       // the group block, only
 
-    // Seven of the eight members exist as records with NO mesh block at any
-    // cascade they could be drawn at -- they have a shell block, so the record
-    // survives publish()'s empty-record erasure.
+    // Seven of the eight members exist as records that cannot be drawn at any
+    // cascade this case descends. A record holding NOTHING is erased by
+    // publish(), so "no fine block" is expressed as a block at the COARSEST
+    // cascade -- past every cascade migratedGrid() marks coarse, so
+    // `canBeFiner` is false for all of them.
+    //
+    // That is stronger than the empty record it replaces: an empty one is
+    // rejected by pass 2's `finestMesh >= SVO_MAX_LODS` early-out, which a
+    // descent testing only "wants finer" would also pass. This one reaches the
+    // `canBeFiner` term and fails there, which is the half being pinned.
     for (uint32_t dz = 0; dz < 2; ++dz) {
         for (uint32_t dy = 0; dy < 2; ++dy) {
             for (uint32_t dx = 0; dx < 2; ++dx) {
                 if (!dx && !dy && !dz) continue;
-
-                PendingChunkMesh pending;
-                pending.macroIdx = macroOf(dx, dy, dz);
-                pending.cx = dx; pending.cy = dy; pending.cz = dz;
-                pending.lodMask = 0x1;
-                pending.shell[0] = blockAt(9000 + dz * 4 + dy * 2 + dx);
-                cache.publish(pending, 0);
+                publishAt(cache, dx, dy, dz, SVO_MAX_LODS - 1,
+                          blockAt(9000 + dz * 4 + dy * 2 + dx));
             }
         }
     }
@@ -308,19 +317,14 @@ TEST(CoarseDrawTest, AMemberThatWantsFinerButHasNoFineBlockDoesNotSubdivide) {
 // m_groupNeedsFiner instead: see AGroupWithAFinerMemberIsSubdividedRatherThan-
 // Overdrawn for the same world once the fine blocks exist.
 TEST(CoarseDrawTest, ANearRegionDrawsItsCoarseBlockUntilAFinerOneExists) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     publishAt(cache, 0, 0, 0, 2, blockAt(5000));
 
-    // A second member of the same LOD2 group, with no mesh block at all -- it
-    // has not been baked yet either, and it must not force the group to
-    // subdivide into geometry that does not exist.
-    PendingChunkMesh pending;
-    pending.macroIdx = macroOf(1, 0, 0);
-    pending.cx = 1; pending.cy = 0; pending.cz = 0;
-    pending.lodMask = 0x1;
-    pending.shell[0] = blockAt(9001);
-    cache.publish(pending, 0);
+    // A second member of the same LOD2 group with nothing finer than the
+    // coarsest cascade -- it has not been baked yet either, and it must not
+    // force the group to subdivide into geometry that does not exist.
+    publishAt(cache, 1, 0, 0, SVO_MAX_LODS - 1, blockAt(9001));
 
     // Both chunks are deep inside cascade 0's band: their bands ask for the
     // finest detail and the coarsest block is all there is.
@@ -353,7 +357,7 @@ TEST(CoarseDrawTest, ANearRegionDrawsItsCoarseBlockUntilAFinerOneExists) {
 // what the per-chunk rule produced -- otherwise "the coarse pager is off" is not
 // a way to rule the migration out of a bug hunt.
 TEST(CoarseDrawTest, WithNoCoarseCascadesEveryChunkStillPicksItsOwnBlock) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     // Two chunks of one would-be LOD1 group, each with its own LOD1 block --
     // which is what the pre-migration bake produces, one per chunk.
@@ -385,7 +389,7 @@ TEST(CoarseDrawTest, WithNoCoarseCascadesEveryChunkStillPicksItsOwnBlock) {
 // produces geometry that is drawn most of the time, and the chunks it goes
 // missing for depend on which member the scheduler happened to pick.
 TEST(CoarseDrawTest, ACoarseBlockIsOnlyHonouredOnTheGroupAnchor) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     // Chunk (1,0,0) is in LOD1 group (0,0,0) and is NOT its anchor.
     publishAt(cache, 1, 0, 0, 1, blockAt(1000));
@@ -415,26 +419,21 @@ TEST(CoarseDrawTest, TheFinalPartialGroupStillDraws) {
     // 5 chunks on X: LOD2 groups are {0..3} and {4}, so group 1 covers one chunk.
     constexpr uint32_t gx = 5, gy = 1, gz = 1;
 
-    VoxelMeshCache::CoarseDrawGrid grid;
+    MeshResolution::CoarseDrawGrid grid;
     grid.gridX = gx; grid.gridY = gy; grid.gridZ = gz;
     grid.coarse[1] = true;
     grid.coarse[2] = true;
 
     ASSERT_EQ(compute::svo::coarseGridFor(gx, gy, gz, 2).x, 2u);
 
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     // The partial group's anchor is chunk 4, and its group index is 1.
     const compute::svo::GroupRef ref = compute::svo::coarseGroupOf(4, 0, 0, 2, gx, gy, gz);
     ASSERT_TRUE(ref.valid);
     ASSERT_EQ(ref.index, 1u);
 
-    PendingChunkMesh pending;
-    pending.macroIdx = 4;              // gy = gz = 1, so macro index is cx
-    pending.cx = 4; pending.cy = 0; pending.cz = 0;
-    pending.lodMask = 0x4;
-    pending.lod[2] = blockAt(7000);
-    cache.publish(pending, 0);
+    publishAt(cache, 4, 0, 0, 2, blockAt(7000));   // gy = gz = 1, so macro index is cx
 
     const float lodMin[SVO_MAX_LODS] = { 0.0f, 0.0f,   0.0f };
     const float lodMax[SVO_MAX_LODS] = { 0.0f, 0.0f, 1.0e9f };
@@ -464,7 +463,7 @@ TEST(CoarseDrawTest, TheFinalPartialGroupStillDraws) {
 // draw-side fallback did NOT have, and the reason this partition was allowed to
 // stay when that was removed.
 TEST(CoarseDrawTest, TheSolidGroupsLabelRunsPartitionItExactly) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
     publishAt(cache, 0, 0, 0, 1, blockAt(1000));       // the group block
     for (uint32_t dz = 0; dz < 2; ++dz) {
@@ -507,15 +506,17 @@ TEST(CoarseDrawTest, TheSolidGroupsLabelRunsPartitionItExactly) {
 // only reads it. Which is why a plugged chunk is drawn at its OWN cascade like
 // any other -- the substitution already happened, inside its own cells.
 TEST(CoarseDrawTest, APluggedChunkIsLabelledAsOneAndStillDrawsItself) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
-    PendingChunkMesh pending;
+    PendingResolution pending;
     pending.macroIdx = macroOf(0, 0, 0);
     pending.cx = 0; pending.cy = 0; pending.cz = 0;
     pending.lodMask = 0x1;
     pending.lod[0] = blockAt(4000);
     pending.fallbackMask = 0x1;              // cascade 0 was meshed from a parent
-    cache.publish(pending, 0);
+
+    std::vector<compute::render::ReleasedRun> released;
+    cache.publish(pending, released);
 
     const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e8f, 1.0e9f };
     const float lodMax[SVO_MAX_LODS] = { 1.0e7f, 1.0e8f, 1.0e9f };
@@ -540,20 +541,22 @@ TEST(CoarseDrawTest, APluggedChunkIsLabelledAsOneAndStillDrawsItself) {
 // standing would keep reporting it as a plug for the rest of the session -- a
 // debug view that says the world never recovers.
 TEST(CoarseDrawTest, ArrivingDensityClearsThePlugLabel) {
-    VoxelMeshCache cache;
+    MeshResolution cache;
 
-    PendingChunkMesh plugged;
+    std::vector<compute::render::ReleasedRun> released;
+
+    PendingResolution plugged;
     plugged.macroIdx = macroOf(0, 0, 0);
     plugged.cx = 0; plugged.cy = 0; plugged.cz = 0;
     plugged.lodMask = 0x1;
     plugged.lod[0] = blockAt(4000);
     plugged.fallbackMask = 0x1;
-    cache.publish(plugged, 0);
+    cache.publish(plugged, released);
 
-    PendingChunkMesh real = plugged;
+    PendingResolution real = plugged;
     real.lod[0] = blockAt(4100);
     real.fallbackMask = 0;                   // its own density this time
-    cache.publish(real, 0);
+    cache.publish(real, released);
 
     const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e8f, 1.0e9f };
     const float lodMax[SVO_MAX_LODS] = { 1.0e7f, 1.0e8f, 1.0e9f };

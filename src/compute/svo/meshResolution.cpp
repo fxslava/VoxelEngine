@@ -131,9 +131,30 @@ namespace compute::render {
     // out a plan. Which runs to drop is planMeshBudget()'s decision, in
     // compute/memory/meshBudget.cpp, where it can be exercised without a device.
 
+    uint16_t MeshResolution::drawableMaskFor(const ResolutionRecord& record,
+                                             const CoarseDrawGrid& grid) const {
+        uint16_t mask = 0;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (!grid.coarse[lod]) { mask |= static_cast<uint16_t>(1u << lod); continue; }
+
+            const svo::GroupRef ref = svo::coarseGroupOf((int32_t)record.cx, (int32_t)record.cy,
+                                                         (int32_t)record.cz, lod,
+                                                         grid.gridX, grid.gridY, grid.gridZ);
+            if (!ref.valid) continue;
+
+            // Only the anchor issues the group's run; every other member is
+            // covered by it and may not draw one of its own.
+            if (findGroupAnchorRecord(ref.index, lod, grid) == &record) {
+                mask |= static_cast<uint16_t>(1u << lod);
+            }
+        }
+        return mask;
+    }
+
     memory::MeshBudgetPlan MeshResolution::enforceBudget(float camVoxX, float camVoxY, float camVoxZ,
                                                          const memory::MeshBudgetRings& rings,
-                                                         std::vector<ReleasedRun>& released) {
+                                                         std::vector<ReleasedRun>& released,
+                                                         const CoarseDrawGrid& coarseGrid) {
         std::vector<memory::MeshBudgetCandidate> candidates;
         candidates.reserve(m_records.size());
 
@@ -160,9 +181,15 @@ namespace compute::render {
                                            ? record.lod[lod].vertexCount : 0u;
             }
 
+            candidate.drawableMask = drawableMaskFor(record, coarseGrid);
+
             candidates.push_back(candidate);
         }
 
+        // The sweep needs no coverage hint: HARD LOD PRIORITY makes the cascade
+        // the outer key, so LOD0 is exhausted before LOD1 is considered whether
+        // or not LOD1 happens to cover a group. The grid is still needed for
+        // drawableMask, which is the DEMOTION stage's guard.
         const memory::MeshBudgetPlan plan = memory::planMeshBudget(candidates, rings);
 
         for (const memory::MeshBudgetDrop& drop : plan.drops) {

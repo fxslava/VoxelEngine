@@ -83,6 +83,7 @@ namespace compute::memory {
         // does look at it is not misled.
         float lodMaxDistance[svo::SVO_MAX_LODS] = {};
 
+
         /// Hard ceiling on resident geometry, in vertices. Zero means no
         /// ceiling, which leaves the rings running on their own -- a legitimate
         /// configuration for a world small enough to fit whole.
@@ -128,6 +129,25 @@ namespace compute::memory {
         /// rule existed -- furthest-first over one population -- rather than
         /// treating the whole cache as on screen and refusing to free anything.
         bool visible = false;
+
+        /// ══ WHICH CASCADES THIS CHUNK MAY ACTUALLY DRAW AT ═══════════════
+        ///
+        /// Bit l set means a block at cascade l is THIS CHUNK'S to issue. Under
+        /// a coarse grid that is not every cascade it holds: a group's block is
+        /// drawn once, by the group's ANCHOR, so a non-anchor member holding a
+        /// LOD1 block cannot draw it and is covered by the anchor's instead.
+        ///
+        /// ⚠️ DEMOTION READS THIS AND NOTHING ELSE. "Stop one short of the
+        /// coarsest block the chunk holds" was written for a per-chunk world and
+        /// silently became wrong under group coverage: it would demote a chunk
+        /// out of cascade 0, leave it holding only coarse blocks that belong to
+        /// its group's anchor, and the chunk then draws NOTHING -- a hole made
+        /// by the stage documented never to make one. Measured at +14 holes on
+        /// Big.scene before this existed.
+        ///
+        /// All-ones is the default and is the pre-migration world, where every
+        /// cascade is per chunk and every block a chunk holds is its own.
+        uint16_t drawableMask = static_cast<uint16_t>((1u << svo::SVO_MAX_LODS) - 1u);
     };
 
     /// One block to hand back.

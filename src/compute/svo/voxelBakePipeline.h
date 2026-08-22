@@ -66,7 +66,6 @@
 #include "compute/svo/pingPongMeshCache.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
-#include "compute/svo/voxelMeshCache.h"
 
 #include <array>
 #include <cstdint>
@@ -271,13 +270,8 @@ namespace compute::svo {
 
     class VoxelBakePipeline {
     public:
-        /// The legacy store: MeshBlockAllocator size classes behind a fence. The
-        /// resolution layer is the cache's own.
-        bool initialize(CudaManager* cuda, SvoManager* svo, render::VoxelMeshCache* cache,
-                        const VoxelBakeConfig& config = {});
-
         /**
-         * @brief The single-tick store: reserve scratch, mesh into it, promote.
+         * @brief Reserve scratch, mesh into it, promote -- all in one tick.
          *
          * ESTIMATE ALLOCATES NOTHING and MESH RESERVES AND WRITES IN THE SAME
          * TICK, because the scratch is rewound by beginFrame() -- geometry that
@@ -296,12 +290,8 @@ namespace compute::svo {
         bool isReady() const { return m_cuda != nullptr && m_resolution != nullptr; }
 
     private:
-        /// Everything the two initialize() overloads share, after each has said
-        /// which store it is on.
-        bool bringUp(CudaManager* cuda, SvoManager* svo, const VoxelBakeConfig& config);
-
         /// PHASE 3. Promotes the tick's scratch and moves the completion events
-        /// behind the copy. A no-op on the legacy store.
+        /// behind the copy.
         void promoteThisTick();
 
     public:
@@ -621,17 +611,10 @@ namespace compute::svo {
             uint64_t generation = 0;      ///< What the table said when the job was built.
             uint32_t cells[SVO_MAX_LODS]    = {0};
             uint32_t vertices[SVO_MAX_LODS] = {0};
-            memory::MeshBlockAlloc block[SVO_MAX_LODS];
 
-            /// The single-tick store's reservation: a handle plus the scratch
-            /// address the mesher writes to. Populated instead of `block` when
-            /// the pipeline was brought up on a PingPongMeshCache.
+            /// The store's reservation: a handle plus the scratch address the
+            /// mesher writes to.
             render::PendingMesh pending[SVO_MAX_LODS];
-
-            /// The Cubes representation, measured and allocated alongside the
-            /// mesh. Zero everywhere when the cache has no shell pool.
-            uint32_t shellInstances[SVO_MAX_LODS] = {0};
-            memory::MeshBlockAlloc shellBlock[SVO_MAX_LODS];
         };
 
         /// True when the unit's OWN density was a pool index at extraction time
@@ -708,22 +691,6 @@ namespace compute::svo {
             std::vector<uint32_t> hostCells;
             std::vector<uint32_t> hostVertices;
 
-            // ── The Cubes stage ───────────────────────────────────────────────
-            /// Column bitfields, for EVERY LOD at once: kShellColumnsAllLods per
-            /// chunk. All three LODs are kept rather than one buffer reused,
-            /// because the marks are produced in the measure stage and consumed
-            /// in the pack stage, and a shared buffer would have LOD2 overwrite
-            /// the LOD0 marks between them.
-            CUdeviceptr dShellMarks   = 0;
-            CUdeviceptr dShellOffsets = 0;  ///< Scan of the above, chunk-local.
-            CUdeviceptr dShellScanTmp = 0;  ///< exclusiveScanTempBytes(maxColumnsPerChunk)
-            CUdeviceptr dShellCounts  = 0;  ///< uint32 per (chunk, LOD)
-            CUdeviceptr dShellChunks  = 0;  ///< uint32 macroIdx per chunk, for the kernels
-            CUdeviceptr dShellOne     = 0;  ///< A device-resident 1, for the per-chunk pack
-            CUdeviceptr dShellJobCount = 0; ///< This job's chunk count, for the batched mark
-            CUdeviceptr dShellArgs    = 0;  ///< A DrawIndirectArgs the pack atomicMaxes into and we ignore
-
-            std::vector<uint32_t> hostShellCounts;
         };
 
         void expandHalo(int32_t cx, int32_t cy, int32_t cz);
@@ -768,33 +735,18 @@ namespace compute::svo {
         void releasePins(std::vector<uint32_t>& pinned, size_t from, uint32_t lod);
 
         /// Appends the chunks whose density meshing @p chunk reads -- the
-        /// forward eight, plus the three backward faces the Cubes stage marks.
-        /// Split out of acquireResidency() so the neighbourhood is stated in
-        /// one place and the deduplication in another.
+        /// The forward eight. Split out of acquireResidency() so the
+        /// neighbourhood is stated in one place and the deduplication in another.
         void gatherResidencyNeighbourhood(const JobChunk& chunk,
                                           std::vector<std::array<int32_t, 3>>& out) const;
         bool dispatchEstimate(BakeJob& job);
         void dispatchMeshing(BakeJob& job);
 
-        /// True when the cache was given a Cubes pool. The whole shell stage is
-        /// gated on this rather than on a config flag: a pool of zero instances
-        /// is already the complete statement of "do not cache cubes", and a
-        /// second knob could only disagree with it.
-        bool cubesEnabled() const;
-
-        /// The same statement for the other representation, and the reason the
-        /// two are symmetric: the engine allocates exactly one of the pools, so
-        /// in a running session one of these is always false. Everything
-        /// Marching Cubes -- MeshBuilder, the per-slot cell scratch, the
-        /// estimate launches, the extraction and the meshing -- hangs off it.
+        /// True when there is a store with capacity to bake into. Everything
+        /// Marching Cubes -- MeshBuilder, the per-slot cell scratch, the estimate
+        /// launches, the extraction and the meshing -- hangs off it.
         bool meshEnabled() const;
 
-        /// Marks + counts one job's shell columns, for every LOD in the mask.
-        /// Issued on m_stream inside the measure stage.
-        void dispatchShellCount(BakeJob& job);
-
-        /// Scans and packs one (chunk, LOD)'s marks into its allocated block.
-        void dispatchShellPack(BakeJob& job, uint32_t chunkIndex, uint32_t lod);
         void finish(BakeJob& job, uint64_t frameFenceValue);
         void releaseSlot(uint32_t slot);
 
@@ -869,10 +821,7 @@ namespace compute::svo {
         CudaManager*            m_cuda  = nullptr;
         SvoManager*             m_svo   = nullptr;
 
-        /// Exactly one of these two is set. m_cache is the legacy fenced pool;
-        /// m_ping is the single-tick scratch-and-promote store. m_resolution is
-        /// the record table either way -- the cache's own, or the caller's.
-        render::VoxelMeshCache*    m_cache      = nullptr;
+        /// STORAGE and RECORDS, separately owned. Neither is this class's.
         render::PingPongMeshCache* m_ping       = nullptr;
         render::MeshResolution*    m_resolution = nullptr;
 

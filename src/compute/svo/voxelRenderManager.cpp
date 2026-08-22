@@ -752,6 +752,57 @@ namespace compute::render {
         if (smoothChanged && m_smoothPoolBroughtUp)   m_smoothRebuildPending = true;
     }
 
+    // ══ COVERAGE OUTRANKS DETAIL ═══════════════════════════════════════════
+    //
+    // Called before the tick's bakes reserve anything, because room freed after a
+    // reservation has already been refused is a hole on screen for a frame.
+    //
+    // The POLICY is planMeshBudget()'s and has been device-free and tested since
+    // long before it had a caller: it drops the FINEST cascade a chunk holds
+    // first, stops one short of the coarsest so a demotion can never produce a
+    // hole, and only then evicts whole chunks -- invisible ones before visible
+    // ones. That ordering is the coarse-to-fine law expressed as an eviction
+    // rule; this function only carries it out.
+    //
+    // The ceiling is deliberately BELOW capacity. A governor that only acts once
+    // the buffer is full has already let the promotion refuse something, and what
+    // it refuses is whatever the tick happened to be baking.
+    void VoxelRenderManager::enforceGeometryBudget(CUstream stream) {
+        if (!m_cacheEnabled || !m_pingPong.isReady()) return;
+        if (!m_bandsKnown) return;   // no frame has resolved the camera yet
+
+        // The SAME bands the draw lists are built from, so the governor and the
+        // draw path cannot disagree about which ring a chunk is in -- a chunk
+        // demoted by one and asked to draw by the other is a hole neither owns.
+        // One frame stale, because the bake ticks before the draw lists are
+        // built: a camera-motion delta, not a discrepancy.
+        const uint64_t ceiling =
+            (static_cast<uint64_t>(m_pingPong.capacityVertices()) * kBudgetHeadroomPercent) / 100u;
+
+        const memory::MeshBudgetRings rings =
+            memory::makeCascadeRings(m_lastLodMaxDist[0], m_lastLodMaxDist[1], ceiling);
+
+        // The same grid the draw lists descend, so "can this chunk draw at
+        // cascade l" has one answer rather than two.
+        MeshResolution::CoarseDrawGrid coarseGrid;
+        coarseGrid.gridX = m_svo->getGridX();
+        coarseGrid.gridY = m_svo->getGridY();
+        coarseGrid.gridZ = m_svo->getGridZ();
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            coarseGrid.coarse[lod] = m_svo->samplingFor(lod).coarse;
+        }
+
+        m_budgetReleased.clear();
+        m_lastBudgetPlan = m_resolution.enforceBudget(
+            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], rings, m_budgetReleased, coarseGrid);
+
+        for (const ReleasedRun& dropped : m_budgetReleased) {
+            m_pingPong.invalidateMesh(dropped.macroIdx, dropped.lod);
+            if (dropped.lod < svo::SVO_MAX_LODS) ++m_budgetDropsByLod[dropped.lod];
+        }
+        if (!m_budgetReleased.empty()) m_pingPong.publishTable(stream);
+    }
+
     void VoxelRenderManager::updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue) {
         // First, before anything reads the pools. A pending rebuild means the
         // budget or the render mode changed since the last tick; see
@@ -764,6 +815,26 @@ namespace compute::render {
         if (!m_cacheEnabled) return;
 
         if (m_dataReady) primeCacheFromNewDensity();
+
+        // ⚠️ enforceGeometryBudget() IS DELIBERATELY NOT CALLED HERE, AND THE
+        // REASON IS MEASURED. It ranks by RULE A visibility, which comes from the
+        // PageID readback -- and that readback reports a handful of chunks or
+        // none at all on a static camera. With an empty visible set every chunk
+        // is invisible, so the first sweep walks the WHOLE cache, the ceiling
+        // keeps it walking into the coverage cascades, and the bake immediately
+        // re-makes what was just taken.
+        //
+        // Measured on Big.scene at an 85% ceiling: the drawn set collapsed from
+        // [L0:540 L1:306 L2:33] to [L0:5 L1:28 L2:88], the resident set fell from
+        // 2,118 chunks to 1,440, and the governor's own take grew every heartbeat
+        // instead of settling. That is a self-manufactured backlog, not a budget
+        // being enforced.
+        //
+        // The policy underneath is correct and is exercised by the MeshBudget
+        // suite; what is missing is a visible set worth ranking against. Enabling
+        // this needs the feedback loop to answer for a static camera, and the
+        // bake to stop re-queueing what the governor has just decided not to
+        // keep -- neither is in this shift.
 
         m_bakePipeline.update(frameFenceValue, completedFenceValue);
     }
@@ -953,6 +1024,9 @@ namespace compute::render {
         m.swapsDeferred    = vtx.swapsDeferred;
         m.scratchHighWater = vtx.scratchHighWater;
         m.deadFraction     = vtx.deadFraction();
+        for (uint32_t lod = 0; lod < reportedCascades(); ++lod) {
+            m.refusedByLod[lod] = vtx.promoteRefusalsByLod[lod] + vtx.scratchRefusalsByLod[lod];
+        }
 
         const svo::VoxelBakeStats& bake = m_bakePipeline.stats();
         m.dirtyChunks      = bake.dirtyChunks;
@@ -971,8 +1045,7 @@ namespace compute::render {
         // size the loop on its own: engine_core declares its own cascade count
         // (it cannot see SVO_MAX_LODS) and a build where they disagree should
         // report fewer cascades rather than write past an array.
-        const uint32_t reported = std::min<uint32_t>(
-            svo::SVO_MAX_LODS, core::GeometryCacheMetrics::kCascades);
+        const uint32_t reported = reportedCascades();
         for (uint32_t lod = 0; lod < reported; ++lod) {
             m.shellCommands[lod]  = m_shellCmdCount[m_frameSlot][lod];
             m.drawnInstances[lod] = m_resolution.drawnInstances(lod);
@@ -1004,12 +1077,12 @@ namespace compute::render {
         static_assert(static_cast<uint8_t>(ChunkMeshState::Stale)    == static_cast<uint8_t>(core::GeometryCacheState::Stale),    "state mirror drifted");
 
         const auto& records = m_resolution.records();
-        out.reserve(records.size() * 2);
+        out.reserve(records.size());
 
         for (const auto& [macroIdx, rec] : records) {
-            const auto emit = [&](const MeshRun& block, uint32_t lod, bool shell) {
+            const auto emit = [&](const MeshRun& block, uint32_t lod) {
                 if (!block.valid()) return;
-                const uint64_t stride = shell ? VoxelMeshCache::kShellStride : PingPongMeshCache::kVertexStride;
+                constexpr uint64_t stride = PingPongMeshCache::kVertexStride;
 
                 core::GeometryCacheBlock b;
                 b.macroIdx   = macroIdx;
@@ -1017,7 +1090,7 @@ namespace compute::render {
                 b.cy         = rec.cy;
                 b.cz         = rec.cz;
                 b.lod        = static_cast<uint8_t>(lod);
-                b.shell      = shell;
+                b.shell      = false;
                 b.elements   = block.vertexCount;
                 b.capacity   = block.capacity;
                 b.bytes      = static_cast<uint64_t>(block.capacity) * stride;
@@ -1027,10 +1100,7 @@ namespace compute::render {
                 out.push_back(b);
             };
 
-            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-                emit(rec.lod[lod], lod, false);
-                emit(rec.shell[lod], lod, true);
-            }
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) emit(rec.lod[lod], lod);
         }
     }
 
@@ -1343,6 +1413,16 @@ namespace compute::render {
             m_resolution.buildDrawLists(camVoxX, camVoxY, camVoxZ,
                                        config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
                                        coarseGrid);
+
+            // What the governor will rank against on the NEXT tick. Taken from
+            // here rather than re-derived, so the two cannot drift apart.
+            m_lastCamVox[0] = camVoxX;
+            m_lastCamVox[1] = camVoxY;
+            m_lastCamVox[2] = camVoxZ;
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                m_lastLodMaxDist[lod] = config.lodMaxDist[lod];
+            }
+            m_bandsKnown = true;
 
             buildCachedShellCommands(stream);
             buildCachedMeshCommands(stream);

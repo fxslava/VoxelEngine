@@ -26,7 +26,9 @@ bool PingPongMeshCache::initialize(CudaManager* cuda, renderer::renderTargetMana
     m_rtManager = rtManager;   // held so destroy() can hand the buffers back
     m_config    = config;
 
-    const uint32_t capacity = static_cast<uint32_t>((config.bufferMB * kMiB) / kVertexStride);
+    const uint32_t capacity = config.bufferVertices != 0
+                            ? config.bufferVertices
+                            : static_cast<uint32_t>((config.bufferMB * kMiB) / kVertexStride);
     if (capacity == 0) { destroy(); return false; }
 
     if (!createBuffer(0, kBufferAName, capacity) || !createBuffer(1, kBufferBName, capacity)) {
@@ -223,6 +225,7 @@ PendingMesh PingPongMeshCache::appendMesh(uint32_t macroIdx, uint32_t lod, uint3
 
     if (m_scratchHead + vertexCount > m_scratchCapacity) {
         ++m_stats.scratchRefusals;
+        ++m_stats.scratchRefusalsByLod[lod];
         return out;
     }
 
@@ -351,6 +354,10 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
         if (i >= accepted) {
             ++result.meshesRefused;
             ++m_stats.promoteRefusals;
+            if (p.handle < m_blocks.size()) {
+                const uint32_t lod = lodOfKey(m_blocks[p.handle].key);
+                if (lod < svo::SVO_MAX_LODS) ++m_stats.promoteRefusalsByLod[lod];
+            }
             // A handle minted for a mesh that never landed would hold a table
             // slot forever; one that still has geometry keeps it and its handle.
             if (p.handle < m_blocks.size() && !m_blocks[p.handle].live) freeHandle(p.handle);

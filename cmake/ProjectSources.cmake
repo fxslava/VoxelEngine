@@ -184,7 +184,6 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/voxelizeContracts.h
     src/compute/svo/mcContracts.h
     src/compute/svo/voxelRenderManager.h src/compute/svo/voxelRenderManager.cpp
-    src/compute/svo/voxelMeshCache.h src/compute/svo/voxelMeshCache.cpp
     # Draw resolution over cached geometry -- LOD selection, coarsening
     # fallbacks, plugs, cross-fades and hole accounting. Storage-agnostic and
     # device-free: it holds runs, not device pointers.
@@ -468,6 +467,11 @@ set(TEST_SUITES
     # and a root is composited -- which is the whole of the phantom bug.
     tests/suites/test_csg_deletion.cpp
     tests/suites/test_mesh_budget.cpp
+    # HARD LOD PRIORITY: coverage is never surrendered while detail remains.
+    # Device-free, and deliberately not the headless editor -- RULE A
+    # visibility is near-empty on a static camera, which is the one thing
+    # that makes the ranking untestable there.
+    tests/suites/test_mesh_eviction_governor.cpp
     tests/suites/test_rock_kernel.cpp
     tests/suites/test_cave_kernel.cpp
     tests/suites/test_editor_rock_world.cpp

@@ -16,11 +16,22 @@ namespace {
         uint32_t macroIdx = 0;
         float    distance = 0.0f;
         bool     visible  = false;
+        uint16_t drawable = 0;
         uint32_t remaining[svo::SVO_MAX_LODS] = {};
 
         uint32_t liveBlocks() const {
             uint32_t count = 0;
             for (const uint32_t vertices : remaining) if (vertices != 0) ++count;
+            return count;
+        }
+
+        /// The blocks this chunk could actually issue. What demotion must not
+        /// take the last of -- see MeshBudgetCandidate::drawableMask.
+        uint32_t drawableBlocks() const {
+            uint32_t count = 0;
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (remaining[lod] != 0 && (drawable & (1u << lod))) ++count;
+            }
             return count;
         }
     };
@@ -79,6 +90,7 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         entry.macroIdx = candidate.macroIdx;
         entry.distance = candidate.distance;
         entry.visible  = candidate.visible;
+        entry.drawable = candidate.drawableMask;
 
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             entry.remaining[lod] = candidate.lodVertices[lod];
@@ -157,7 +169,10 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
             // Stopping one short leaves the chunk drawn at the coarsest cascade
             // it actually has, which is exactly the pre-deep-chain behaviour and
             // is the direction that keeps a horizon rather than a hole.
-            if (chunk.liveBlocks() <= 1) break;
+            // DRAWABLE, not merely live. A chunk left holding only blocks
+            // that belong to its group's anchor draws nothing at all, which is
+            // the hole this stage is documented never to produce.
+            if (chunk.drawableBlocks() <= 1) break;
             release(chunk, lod, /*demotion*/ true);
         }
     }
@@ -193,8 +208,24 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
     // skipped by the cheap pass and could only be freed by the pass that makes
     // holes. Same family of bug as a log line that sums three cascades.
     // ------------------------------------------------------------------------
-    const auto sweep = [&](bool visible) {
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+    // ══ HARD LOD PRIORITY: THE CASCADE IS THE OUTER KEY ═════════════════════
+    //
+    // Every run at cascade l is surrendered -- invisible first, then visible --
+    // before a single run at l+1 is considered. Coverage is not merely preferred
+    // over detail, it is IMMUNE while any detail remains, because the two fail in
+    // different currencies: losing a LOD0 run is one blurry close-up that a
+    // coarser cascade still covers, losing a LOD1 group run is a hole under every
+    // chunk of that group at once.
+    //
+    // ⚠️ RULE A IS THE INNER KEY, NOT THE OUTER ONE, AND THAT INVERSION IS THE
+    // BUG THIS REPLACES. A visibility-major sweep surrenders an INVISIBLE LOD1
+    // group run before it touches VISIBLE LOD0 detail -- measured on Big.scene at
+    // an 85% ceiling: 767 LOD0 runs taken AND 25 LOD1 group runs with detail
+    // still resident. test_mesh_eviction_governor.cpp pins the ordering; the
+    // visible/invisible split inside a cascade is still RULE A and still first.
+    const auto sweepCascade = [&](uint32_t lod) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool visible = (pass != 0);
             for (Working& chunk : working) {
                 if (live <= rings.budgetVertices) return;
                 if (chunk.visible != visible) continue;
@@ -203,18 +234,10 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         }
     };
 
-    sweep(/*visible*/ false);
-
-    // ------------------------------------------------------------------------
-    // STAGE 3 -- the visible set, in the same order.
-    //
-    // Reached only when surrendering every invisible block in the cache did not
-    // get under the ceiling, which means the budget is smaller than what the
-    // camera can see. There is no good answer at that point; taking the finest
-    // blocks first is the least-bad one, and `visibleEvictions` is what says it
-    // happened.
-    // ------------------------------------------------------------------------
-    sweep(/*visible*/ true);
+    for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        if (live <= rings.budgetVertices) break;
+        sweepCascade(lod);
+    }
 
     plan.verticesAfter = live;
 

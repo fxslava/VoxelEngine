@@ -283,6 +283,9 @@ namespace compute::render {
          */
         void updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue);
 
+        /// The last budget plan carried out, for the statistics readout.
+        const memory::MeshBudgetPlan& geometryBudgetPlan() const { return m_lastBudgetPlan; }
+
         /// Marks a chunk's cached geometry out of date. Safe every frame of a
         /// drag -- coalescing is the bake pipeline's rule 2.
         void invalidateCachedChunk(int32_t cx, int32_t cy, int32_t cz);
@@ -527,6 +530,37 @@ namespace compute::render {
         PingPongMeshCache     m_pingPong;
         MeshResolution        m_resolution;
 
+        /// COVERAGE OUTRANKS DETAIL. Demotes and evicts the finest cascades to
+        /// keep the coarse ones funded; see the definition for why the ceiling
+        /// sits below capacity.
+        void enforceGeometryBudget(CUstream stream);
+
+        /// Percent of the buffer the governor holds the resident set to. The
+        /// remainder is what a tick's promotion draws on, so a bake that lands
+        /// while the set is at the ceiling still has somewhere to go -- a
+        /// governor that only acts at 100% has already let something be refused.
+        static constexpr uint64_t kBudgetHeadroomPercent = 85;
+
+        /// The camera and bands the last draw-list build resolved. The governor
+        /// runs a tick earlier than the build, so it ranks against these rather
+        /// than re-deriving them and disagreeing.
+        float m_lastCamVox[3] = {0.0f, 0.0f, 0.0f};
+        float m_lastLodMaxDist[svo::SVO_MAX_LODS] = {0.0f};
+        bool  m_bandsKnown = false;
+
+        /// Reused so a governed frame allocates nothing.
+        std::vector<ReleasedRun> m_budgetReleased;
+        memory::MeshBudgetPlan   m_lastBudgetPlan;
+
+        /// Cumulative, per cascade. Which cascade the governor is taking from is
+        /// the only thing that says whether it is freeing DETAIL or COVERAGE.
+        uint64_t m_budgetDropsByLod[svo::SVO_MAX_LODS] = {0};
+
+    public:
+        /// For the heartbeat: what the governor has taken, per cascade.
+        const uint64_t* geometryBudgetDropsByLod() const { return m_budgetDropsByLod; }
+    private:
+
         /// Reused by submitPageVisibility() so a per-frame relay allocates
         /// nothing. Holds macro indices, never packed PageID entries.
         std::vector<uint32_t> m_visibleScratch;
@@ -571,6 +605,14 @@ namespace compute::render {
         /// restate which representation is cached -- which is the one thing this
         /// pair of functions exists to keep in a single place.
         void cachePoolSizesFor(uint32_t megabytes, uint32_t& vertices) const;
+
+        /// The SMALLER of the two cascade counts. engine_core declares its own
+        /// (it cannot see SVO_MAX_LODS) and a build where they disagree should
+        /// report fewer cascades rather than write past an array.
+        static constexpr uint32_t reportedCascades() {
+            return svo::SVO_MAX_LODS < core::GeometryCacheMetrics::kCascades
+                 ? svo::SVO_MAX_LODS : core::GeometryCacheMetrics::kCascades;
+        }
 
         /// The store's configuration at one rung of the fallback ladder.
         /// megabytes sizes ONE of the ping-pong pair; see the definition.

@@ -643,7 +643,7 @@ namespace editor {
                     compute::render::VoxelRenderManager* rm = self->simEngine.getVoxelRenderer();
                     if (!rm) return out;
 
-                    const compute::render::VoxelMeshCache::DrawResolution& res = rm->drawResolution();
+                    const compute::render::MeshResolution::DrawResolution& res = rm->drawResolution();
                     out.available    = true;
                     out.exactUnits   = res.exactUnits;
                     out.coarserUnits = res.coarserUnits;
@@ -1450,7 +1450,7 @@ namespace editor {
                 // to its own cells. It should rise during a bake storm and fall
                 // to zero as the world settles. `HOLES` should be zero always.
                 {
-                    const compute::render::VoxelMeshCache::DrawResolution& res =
+                    const compute::render::MeshResolution::DrawResolution& res =
                         renderManager->drawResolution();
 
                     if (res.coarserUnits || res.plugUnits || res.holeUnits) {
@@ -1504,6 +1504,38 @@ namespace editor {
                          cacheMetrics.promotions, cacheMetrics.compactions,
                          cacheMetrics.swapsDeferred, cacheMetrics.scratchHighWater,
                          cacheMetrics.failedRequests);
+
+                // WHICH CASCADE LOST GEOMETRY, which the total cannot say. Any
+                // entry above L0 is coverage being dropped -- a hole on the
+                // horizon -- and is the failure the coarse-first law forbids.
+                std::string refused;
+                for (uint32_t lod = 0; lod < core::GeometryCacheMetrics::kCascades; ++lod) {
+                    if (cacheMetrics.refusedByLod[lod] == 0) continue;
+                    if (!refused.empty()) refused += " ";
+                    refused += "L" + std::to_string(lod) + ":"
+                             + std::to_string(cacheMetrics.refusedByLod[lod]);
+                }
+                if (!refused.empty()) {
+                    LOG_WARN("[Editor] Mesh store REFUSED by cascade: [{}]", refused);
+                }
+
+                // ...and what the GOVERNOR took, per cascade. Detail being freed
+                // to fund coverage is the law working; coverage being freed is
+                // the law being broken, and only this line can tell them apart.
+                if (const uint64_t* drops = renderManager->geometryBudgetDropsByLod()) {
+                    std::string taken;
+                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                        if (drops[lod] == 0) continue;
+                        if (!taken.empty()) taken += " ";
+                        taken += "L" + std::to_string(lod) + ":" + std::to_string(drops[lod]);
+                    }
+                    LOG_INFO("[Editor] Budget governor took: [{}] ({} demotions, {} evictions, "
+                             "{} of them visible)",
+                             taken.empty() ? "none" : taken,
+                             renderManager->geometryBudgetPlan().demotions,
+                             renderManager->geometryBudgetPlan().evictions,
+                             renderManager->geometryBudgetPlan().visibleEvictions);
+                }
 
                 // ⚠️ THE COST OF THE BAKE TO THE EDITOR THREAD, WHICH IS NOT
                 // THE COST OF THE BAKE. update() issues the work: several

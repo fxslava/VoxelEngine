@@ -458,6 +458,12 @@ add_test(NAME MesherPlug COMMAND CudaAlgoTests --gtest_filter=MesherPlugTest*)
 # standing between a hand-edited "meshPoolMB: 0" and a cache that can never
 # allocate -- a failure whose symptom is silence, not an error.
 add_test(NAME EngineConfig COMMAND CudaAlgoTests --gtest_filter=EngineConfig*)
+# Device-free: the atomic progress struct the loading screen reads. Its own entry
+# because the fixture is its own -- EngineConfig* would not match it, and a suite
+# no add_test() names runs nowhere (0.5.5). One of its cases is a real two-thread
+# race, so it is worth having in the correctness preset rather than only in a
+# full unfiltered run.
+add_test(NAME AsyncProgress COMMAND CudaAlgoTests --gtest_filter=AsyncProgressTest*)
 # Device-free: the PageID feedback wire format. Four lines of bit twiddling
 # whose every failure mode is silent -- a chunk index that wraps into the
 # cascade nibble names a different chunk at a different detail and nothing

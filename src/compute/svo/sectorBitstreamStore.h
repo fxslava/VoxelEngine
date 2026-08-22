@@ -25,6 +25,8 @@ namespace compute::svo {
 
         uint64_t rejects = 0;
 
+        uint64_t formatRejects = 0;
+
         uint64_t poolEvictions = 0;
     };
 
@@ -36,6 +38,15 @@ namespace compute::svo {
         bool isReady() const { return m_pool != nullptr && m_space != nullptr; }
 
         SectorStoreStats stats() const { return m_counters; }
+
+        void setStorageMode(VoxelStorageMode mode) {
+            m_storage = mode;
+            m_storageDeclared = (mode != VoxelStorageMode::Inherit);
+        }
+
+        VoxelStorageMode storageMode() const { return m_storage; }
+
+        bool storesRaw() const { return m_storage == VoxelStorageMode::Raw; }
 
         bool putSector(uint32_t lod, uint32_t sectorIndex,
                        const uint8_t* container, size_t bytes,
@@ -72,6 +83,13 @@ namespace compute::svo {
             uint64_t occupancy = 0;
             BitstreamClass cls = BitstreamClass::Voxelized;
         };
+
+        bool adoptOrCheckStorage(uint32_t lod, uint32_t sectorIndex,
+                                 const uint8_t* container, size_t bytes);
+
+        VoxelStorageMode m_storage = VoxelStorageMode::Inherit;
+
+        bool m_storageDeclared = false;
 
         BitstreamArena* m_pool = nullptr;
         const CascadeSectorSpace* m_space = nullptr;

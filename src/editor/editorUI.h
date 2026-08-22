@@ -102,6 +102,8 @@ namespace editor {
 
         void drawCacheBudget(const core::GeometryCacheMetrics& metrics);
 
+        void drawVoxelizeStorage();
+
         void drawCacheTreemapWindow();
 
         void drawCacheTreemap();

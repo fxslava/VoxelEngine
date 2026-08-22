@@ -205,3 +205,38 @@ TEST(EngineConfig, TheFloorSurvivesTheRoundTripToDisk) {
     in >> root;
     EXPECT_EQ(root["voxelMemory"]["smoothPoolMB"].get<uint32_t>(), 256u);
 }
+
+TEST(EngineConfig, CompressionIsOnUntilSomebodyTurnsItOff) {
+    core::EngineConfig config;
+    EXPECT_TRUE(config.voxelStorage.enableCompression)
+        << "a fresh config defaults to raw storage. Every bake would be roughly ten times its "
+           "encoded size and nothing would say why";
+}
+
+TEST(EngineConfig, TheCompressionFlagSurvivesASaveAndALoad) {
+    TempConfigFile file("storage");
+
+    core::EngineConfig written;
+    written.voxelStorage.enableCompression = false;
+    ASSERT_TRUE(written.save(file.path()));
+
+    core::EngineConfig read;
+    ASSERT_TRUE(read.load(file.path()));
+
+    EXPECT_FALSE(read.voxelStorage.enableCompression)
+        << "the storage mode did not round trip, so turning compression off in the editor would "
+           "silently come back on at the next launch";
+}
+
+TEST(EngineConfig, AConfigWithoutAStorageSectionKeepsTheDefault) {
+    TempConfigFile file("storage_absent");
+    file.write("{ \"voxelMemory\": { \"meshPoolMB\": 512 } }");
+
+    core::EngineConfig config;
+    ASSERT_TRUE(config.load(file.path()));
+
+    EXPECT_EQ(config.voxelMemory.meshPoolMB, 512u);
+    EXPECT_TRUE(config.voxelStorage.enableCompression)
+        << "an engineConfig.json written before this key existed flipped the storage mode when "
+           "it was read back";
+}

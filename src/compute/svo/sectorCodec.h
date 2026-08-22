@@ -10,11 +10,6 @@
 #include <vector>
 
 namespace compute::svo {
-    enum class VoxelStorageMode : uint8_t {
-        Compressed = 0,
-        Raw,
-    };
-
     void setSectorCodecBypass(bool enabled);
 
     bool sectorCodecBypassed();

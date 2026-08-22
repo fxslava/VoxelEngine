@@ -2521,6 +2521,32 @@ namespace editor {
 }
 
 namespace editor {
+void EditorUI::drawVoxelizeStorage() {
+    if (!context || !context->queryVoxelStorage || !context->cmdApplyVoxelStorage) return;
+
+    core::VoxelStorageSettings storage = context->queryVoxelStorage();
+
+    bool compress = storage.enableCompression;
+    if (ImGui::Checkbox("Compress the baked density", &compress)) {
+        storage.enableCompression = compress;
+        context->cmdApplyVoxelStorage(storage);
+    }
+
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("On: every page goes through the bitstream/SVO encoder, about\n"
+                          "11 KiB per chunk of real terrain and far less over empty space.\n\n"
+                          "Off: the page is stored as a raw dense array of one byte per\n"
+                          "voxel -- a fixed %u B per chunk whatever is in it, with no\n"
+                          "encode and no decode kernel on the way back. Larger on disk and\n"
+                          "in RAM; useful when the density has to be inspected byte for\n"
+                          "byte, or when the codec itself is what is under suspicion.",
+                          static_cast<unsigned>(compute::svo::SVO_PAGE_VOXELS));
+    }
+
+    ImGui::TextDisabled(compress ? "Next bake: compressed containers"
+                                 : "Next bake: raw dense containers");
+}
+
 void EditorUI::drawVoxelizeConfirm() {
     static constexpr const char* kTitle = "Voxelize Procedural Layer";
 
@@ -2549,6 +2575,12 @@ void EditorUI::drawVoxelizeConfirm() {
                           "(air compresses to about 113 bytes); one over solid rock "
                           "somewhat more. The engine cannot know until it has encoded it.");
     }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    drawVoxelizeStorage();
 
     ImGui::Spacing();
     ImGui::Separator();

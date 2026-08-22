@@ -469,6 +469,26 @@ namespace editor {
                 }
             };
 
+            ctx->queryVoxelStorage = [this]() -> core::VoxelStorageSettings {
+                return engineConfig.voxelStorage;
+            };
+            ctx->cmdApplyVoxelStorage = [this](const core::VoxelStorageSettings& storage) {
+                engineConfig.voxelStorage = storage;
+
+                offlineVoxelizer.setCompressionEnabled(storage.enableCompression);
+
+                LOG_INFO("[Editor] Voxelize storage set to {}. Layers already baked keep the "
+                         "format they were written in; this decides the next bake.",
+                         storage.enableCompression ? "compressed (bitstream/SVO encoded)"
+                                                   : "raw (dense 3D arrays)");
+
+                if (!engineConfig.save(core::EngineConfig::defaultPath())) {
+                    LOG_WARN("[Editor] Could not write '{}'; the storage mode applies to this "
+                             "session but will not survive a restart.",
+                             core::EngineConfig::defaultPath());
+                }
+            };
+
             ctx->cmdSetCachedGeometry = [](bool on) {
                 if (core::DebugVariable* var = core::DebugRegistry::get().find("r_voxelCachedGeometry")) {
                     var->set(on);
@@ -1325,7 +1345,12 @@ namespace editor {
         }
 
         outPages = footprint.totalPages();
-        outBytes = compute::svo::estimateVoxelizeBytes(footprint);
+        const compute::svo::VoxelStorageMode storage =
+            (compute::svo::sectorCodecBypassed() || !engineConfig.voxelStorage.enableCompression)
+                ? compute::svo::VoxelStorageMode::Raw
+                : compute::svo::VoxelStorageMode::Compressed;
+
+        outBytes = compute::svo::estimateVoxelizeBytes(footprint, storage);
         return true;
     }
 
@@ -1379,9 +1404,22 @@ namespace editor {
                                                 pendingLayerDesc.blendRadius,
                                                 pendingLayerDesc.order);
 
+        offlineVoxelizer.setCompressionEnabled(engineConfig.voxelStorage.enableCompression);
+
         const compute::svo::VoxelStorageMode storage =
             compute::svo::sectorCodecBypassed() ? compute::svo::VoxelStorageMode::Raw
-                                                : compute::svo::VoxelStorageMode::Compressed;
+                                                : compute::svo::VoxelStorageMode::Inherit;
+
+        const compute::svo::VoxelStorageMode resolved = offlineVoxelizer.resolveStorage(storage);
+        pendingLayerDesc.storage = resolved;
+
+        LOG_INFO("[Editor] Voxelizing layer {:016x} into {} storage ({}).", sourceUuid,
+                 compute::svo::toString(resolved),
+                 compute::svo::sectorCodecBypassed()
+                     ? "forced by the codec bypass"
+                     : (engineConfig.voxelStorage.enableCompression
+                            ? "engineConfig voxelStorage.enableCompression = true"
+                            : "engineConfig voxelStorage.enableCompression = false"));
 
         if (!voxelizeTask.start(&cuda, &offlineVoxelizer, tree, sourceUuid, bounds,
                                 compute::svo::SVO_MAX_LODS, context.bandMetres, storage)) {
@@ -1391,6 +1429,18 @@ namespace editor {
         voxelizingUuid       = voxelizedUuid;
         voxelizingSourceUuid = sourceUuid;
         voxelizeComplete     = std::move(onComplete);
+        return true;
+    }
+
+    bool EditorVoxelWorld::bindCudaContextToThisThread() {
+        if (!available) return false;
+
+        const CUresult bound = cuCtxSetCurrent(cuda.getContext());
+        if (bound != CUDA_SUCCESS) {
+            LOG_ERROR("[Editor] This thread could not bind the CUDA context ({}); every CUDA call "
+                      "made from it would fail.", static_cast<int>(bound));
+            return false;
+        }
         return true;
     }
 
@@ -1617,6 +1667,7 @@ namespace editor {
         if (fine.empty) return false;
 
         compute::svo::VoxelLayerDesc desc = pendingLayerDesc;
+        desc.storage = result.storage;
         desc.minCx = fine.minX; desc.maxCx = fine.maxX;
         desc.minCy = fine.minY; desc.maxCy = fine.maxY;
         desc.minCz = fine.minZ; desc.maxCz = fine.maxZ;

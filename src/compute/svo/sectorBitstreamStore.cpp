@@ -34,6 +34,8 @@ namespace compute::svo {
     void SectorBitstreamStore::shutdown() {
         m_sectors.clear();
         m_counters = SectorStoreStats{};
+        m_storage = VoxelStorageMode::Inherit;
+        m_storageDeclared = false;
         m_pool = nullptr;
         m_space = nullptr;
     }
@@ -53,6 +55,8 @@ namespace compute::svo {
 
         const uint32_t key = makeSectorKey(lod, sectorIndex);
         if (key == kInvalidSector) { ++m_counters.rejects; return false; }
+
+        if (!adoptOrCheckStorage(lod, sectorIndex, container, bytes)) return false;
 
         const uint64_t incoming = compute::streaming::containerOccupancy(container, bytes);
 
@@ -113,6 +117,34 @@ namespace compute::svo {
         ++m_counters.sectorPuts;
         m_counters.chunksStored += static_cast<uint32_t>(compute::streaming::popcount64(incoming));
         return true;
+    }
+
+    bool SectorBitstreamStore::adoptOrCheckStorage(uint32_t lod, uint32_t sectorIndex,
+                                                  const uint8_t* container, size_t bytes) {
+        const uint32_t format = compute::streaming::containerFormat(container, bytes);
+        if (format == 0) return true;
+
+        const VoxelStorageMode incoming = (format == compute::VOXEL_FORMAT_RAW)
+                                        ? VoxelStorageMode::Raw
+                                        : VoxelStorageMode::Compressed;
+
+        if (m_storage == VoxelStorageMode::Inherit) {
+            m_storage = incoming;
+            LOG_INFO("[SectorBitstreamStore] This store now holds {} containers, decided by the "
+                     "first sector put into it (sector {} of LOD{}).",
+                     toString(incoming), sectorIndex, lod);
+            return true;
+        }
+
+        if (m_storage == incoming) return true;
+
+        LOG_ERROR("[SectorBitstreamStore] Sector {} of LOD{} arrived as {} and this store holds "
+                  "{}. Refusing it here rather than letting the splice fail deeper: a store with "
+                  "both formats in it cannot be written to a .voxel or faulted back out.",
+                  sectorIndex, lod, toString(incoming), toString(m_storage));
+        ++m_counters.formatRejects;
+        ++m_counters.rejects;
+        return false;
     }
 
     const std::vector<uint8_t>* SectorBitstreamStore::getSector(uint32_t lod,
@@ -272,6 +304,7 @@ namespace compute::svo {
         }
 
         m_sectors.clear();
+        if (!m_storageDeclared) m_storage = VoxelStorageMode::Inherit;
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             m_counters.sectors[lod] = 0;
             m_counters.pages[lod] = 0;

@@ -1,4 +1,5 @@
 #pragma once
+#include "core/asyncProgress.h"
 #include "core/engineContext.h"
 #include "core/renderContracts.h"
 #include "core/window.h"
@@ -8,7 +9,9 @@
 #include "editor/editorRenderer.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
+#include "editor/bootTask.h"
 #include "editor/editorVoxelWorld.h"
+#include "editor/panels/loadingOverlay.h"
 #include "editor/voxelizeService.h"
 #include "input/inputManager.h"
 
@@ -46,6 +49,14 @@ namespace editor {
         Pan
     };
 
+    enum class BootStage : uint8_t {
+        Critical = 0,
+        Async,
+        Finalizing,
+        Ready,
+        Failed,
+    };
+
     class EditorApp {
     public:
         EditorApp();
@@ -57,6 +68,24 @@ namespace editor {
         void run();
 
     private:
+        bool initializeCritical();
+
+        void queueBootSteps();
+
+        bool finalizeBoot();
+
+        void tickBoot();
+
+        bool bootBusy() const {
+            return bootStage == BootStage::Async || bootStage == BootStage::Finalizing;
+        }
+
+        void drawLoadingOverlay();
+
+        void drawBakeOverlay();
+
+        LoadingOverlayState buildLoadingState() const;
+
         void routeInput();
         void setCursorConfined(bool enabled);
         void updateCamera(uint64_t frameIndex);
@@ -94,6 +123,16 @@ namespace editor {
         EditorVoxelWorld voxelWorld;
 
         VoxelizeService voxelizeService;
+
+        BootTask bootTask;
+
+        core::AsyncProgress bootProgress;
+
+        LoadingOverlay loadingOverlay;
+
+        LoadingOverlay bakeOverlay;
+
+        BootStage bootStage = BootStage::Critical;
 
         EditorMode mode = EditorMode::Edit;
 

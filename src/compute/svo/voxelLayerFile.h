@@ -1,5 +1,6 @@
 #pragma once
 
+#include "compute/svo/bitstreamStore.h"
 #include "compute/svo/sectorSpace.h"
 #include "scene/sceneComponents.h"
 
@@ -14,6 +15,17 @@ namespace compute::svo {
     inline constexpr uint32_t kVoxelLayerMagic = 0x524C5856u;
 
     inline constexpr uint32_t kVoxelLayerVersion = 1u;
+
+    inline constexpr uint32_t kVoxelLayerFlagRawStorage = 1u << 0;
+
+    inline constexpr uint32_t voxelLayerFlagsFor(VoxelStorageMode mode) {
+        return mode == VoxelStorageMode::Raw ? kVoxelLayerFlagRawStorage : 0u;
+    }
+
+    inline constexpr VoxelStorageMode voxelLayerStorageFrom(uint32_t flags) {
+        return (flags & kVoxelLayerFlagRawStorage) ? VoxelStorageMode::Raw
+                                                   : VoxelStorageMode::Compressed;
+    }
 
     struct VoxelLayerFileEntry {
         uint32_t lod = 0;
@@ -37,6 +49,8 @@ namespace compute::svo {
         uint32_t maxCx = 0, maxCy = 0, maxCz = 0;
 
         uint32_t gridX = 0, gridY = 0, gridZ = 0;
+
+        VoxelStorageMode storage = VoxelStorageMode::Compressed;
     };
 
     class VoxelLayerFile {

@@ -15,6 +15,12 @@
 set(EDITOR_SOURCES
     main.cpp
     editorApp.h         editorApp.cpp
+
+    # Startup, off the main thread. A generic list of labelled steps run on one
+    # worker while the frame loop keeps pumping messages and presenting, so the
+    # window is alive and drawing a progress bar from the first frame rather
+    # than from whenever CUDA, the SVO and the scene happen to be ready.
+    bootTask.h          bootTask.cpp
     editorAssetSource.h
     editorCamera.h      editorCamera.cpp
     editorPhysics.h     editorPhysics.cpp
@@ -68,6 +74,11 @@ set(EDITOR_SOURCES
     # so retiring a debug view takes its overlay with it rather than leaving a
     # dead branch in the editing surface.
     panels/debugOverlays.h   panels/debugOverlays.cpp
+
+    # The loading screen. Reads a core::AsyncProgress a worker publishes into
+    # and nothing else -- it never waits on the thing it is reporting on, which
+    # is what lets the same panel report startup and a running bake.
+    panels/loadingOverlay.h  panels/loadingOverlay.cpp
 )
 
 # WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.

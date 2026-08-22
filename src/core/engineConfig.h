@@ -76,8 +76,19 @@ namespace core {
 
     inline constexpr uint32_t kCoarsePagesMax = 32768;
 
+    struct VoxelStorageSettings {
+        bool enableCompression = true;
+
+        bool operator==(const VoxelStorageSettings& other) const {
+            return enableCompression == other.enableCompression;
+        }
+        bool operator!=(const VoxelStorageSettings& other) const { return !(*this == other); }
+    };
+
     struct EngineConfig {
         VoxelMemoryBudget voxelMemory;
+
+        VoxelStorageSettings voxelStorage;
 
         static const char* defaultPath() { return "engineConfig.json"; }
 

@@ -28,7 +28,7 @@ namespace compute::svo {
 
         BitstreamClass cls = BitstreamClass::Voxelized;
 
-        VoxelStorageMode storage = VoxelStorageMode::Compressed;
+        VoxelStorageMode storage = VoxelStorageMode::Inherit;
     };
 
     struct VoxelizedSector {
@@ -65,6 +65,8 @@ namespace compute::svo {
         std::vector<VoxelizedSector> sectors;
         OfflineVoxelizeStats         stats;
 
+        VoxelStorageMode storage = VoxelStorageMode::Compressed;
+
         bool ok = false;
     };
 
@@ -89,14 +91,24 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr && m_svo != nullptr; }
 
+        void setCompressionEnabled(bool enabled) { m_enableCompression = enabled; }
+
+        bool compressionEnabled() const { return m_enableCompression; }
+
+        VoxelStorageMode resolveStorage(VoxelStorageMode requested) const {
+            if (requested != VoxelStorageMode::Inherit) return requested;
+            return m_enableCompression ? VoxelStorageMode::Compressed : VoxelStorageMode::Raw;
+        }
+
         bool voxelizeLayer(const OfflineVoxelizeRequest& request, OfflineVoxelizeResult& out,
                        VoxelizeControl* control = nullptr);
 
         CUstream stream() const { return m_stream; }
 
     private:
-        bool voxelizeSector(const OfflineVoxelizeRequest& request, const SectorSpace& space,
-                        uint32_t lod, uint32_t sectorIndex, OfflineVoxelizeResult& out);
+        bool voxelizeSector(const OfflineVoxelizeRequest& request, VoxelStorageMode storage,
+                        const SectorSpace& space, uint32_t lod, uint32_t sectorIndex,
+                        OfflineVoxelizeResult& out);
 
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
@@ -104,6 +116,8 @@ namespace compute::svo {
         CsgEvaluator m_csg;
 
         SectorEncoder m_encoder;
+
+        bool m_enableCompression = true;
 
         CUdeviceptr m_dScratch = 0;
 
@@ -116,5 +130,7 @@ namespace compute::svo {
     bool installVoxelize(const OfflineVoxelizeResult& result, SectorBitstreamStore& store);
 
     uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint);
+
+    uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint, VoxelStorageMode storage);
 
 }

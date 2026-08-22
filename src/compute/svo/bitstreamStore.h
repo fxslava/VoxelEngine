@@ -13,6 +13,14 @@ namespace compute::svo {
 
     const char* toString(BitstreamClass cls);
 
+    enum class VoxelStorageMode : uint8_t {
+        Compressed = 0,
+        Raw,
+        Inherit,
+    };
+
+    const char* toString(VoxelStorageMode mode);
+
     class IBitstreamStore {
     public:
         virtual ~IBitstreamStore() = default;

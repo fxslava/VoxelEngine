@@ -123,6 +123,7 @@ namespace core {
 
         assetCache[id] = handle;
 
+        loadsStarted.fetch_add(1, std::memory_order_relaxed);
         std::thread(&AssetManager::workerLoadTexture, this, uri, handle).detach();
 
         return handle;
@@ -144,6 +145,7 @@ namespace core {
 
         assetCache[id] = handle;
 
+        loadsStarted.fetch_add(1, std::memory_order_relaxed);
         std::thread(&AssetManager::workerLoadGLTF, this, uri, handle).detach();
 
         return handle;
@@ -420,6 +422,26 @@ namespace core {
         }
     }
 
+    AssetLoadProgress AssetManager::loadProgress() const {
+        AssetLoadProgress progress;
+        progress.started = loadsStarted.load(std::memory_order_relaxed);
+
+        {
+            std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(cacheMutex));
+            for (const auto& [id, handle] : assetCache) {
+                (void)id;
+                if (!handle) continue;
+
+                const AssetState state = handle->state.load(std::memory_order_acquire);
+                if (state == AssetState::LoadingCPU || state == AssetState::UploadingGPU) {
+                    ++progress.inFlight;
+                }
+            }
+        }
+
+        return progress;
+    }
+
     void AssetManager::garbageCollect() {
         std::lock_guard<std::mutex> lock(cacheMutex);
 
@@ -470,6 +492,7 @@ namespace core {
         handle->state = AssetState::LoadingCPU;
 
         assetCache[id] = handle;
+        loadsStarted.fetch_add(1, std::memory_order_relaxed);
         std::thread(&AssetManager::workerLoadHeightmap, this, uri, handle, width, height).detach();
         return handle;
     }
@@ -541,6 +564,7 @@ namespace core {
         handle->state = AssetState::LoadingCPU;
 
         assetCache[id] = handle;
+        loadsStarted.fetch_add(1, std::memory_order_relaxed);
         std::thread(&AssetManager::workerCreateGrid, this, uri, handle, sizeX, sizeZ, width, depth).detach();
         return handle;
     }

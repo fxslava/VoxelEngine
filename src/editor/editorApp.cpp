@@ -9,8 +9,12 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <string>
+#include <thread>
 
 namespace {
     std::string discoverContentRoot() {
@@ -51,6 +55,10 @@ namespace {
 
     constexpr uint64_t kWaypointBlendFrames = 60;
 
+    constexpr uint32_t kBootAssetWaitTicks = 750;
+
+    constexpr uint64_t kBootFrameCap = 36000;
+
     float easeInOut(float t) {
         t = std::clamp(t, 0.0f, 1.0f);
         return t * t * (3.0f - 2.0f * t);
@@ -78,7 +86,7 @@ namespace editor {
         if (rendererLive) renderer.destroy();
     }
 
-    bool EditorApp::initialize() {
+    bool EditorApp::initializeCritical() {
         contentRoot = discoverContentRoot();
 
         std::error_code error;
@@ -118,14 +126,6 @@ namespace editor {
         context.input  = nullptr;
         context.assets = renderer.getAssets();
 
-        voxelWorld.initializeCompute(&context, renderer.getAssets());
-
-        renderer.initializePipelines(renderer.getAssets(), voxelWorld.voxelRenderer());
-
-        voxelWorld.initializeRenderer(renderer.getDevice(),
-                                      renderer.getRtManager(),
-                                      renderer.getDevice()->getSimFenceHandle());
-
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
 
@@ -140,6 +140,103 @@ namespace editor {
         scene.setPostLoadHook([this](entt::registry& registry, const std::string& path) {
             voxelWorld.loadVoxelLayers(registry, path);
         });
+
+        editorUI.initialize(&context, &scene, &undoHistory,
+                            renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
+                            contentRoot);
+
+        voxelizeService.initialize(&scene, &undoHistory, &voxelWorld, &editorUI,
+                             VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
+                                                 runOptions.voxelizeLayer,
+                                                 runOptions.voxelizeAfterFrame });
+
+        if (runOptions.viewMode != renderer::ViewportRenderMode::Count) {
+            editorUI.viewportControls().setRenderMode(runOptions.viewMode);
+            LOG_INFO("[Editor] Viewport mode: {} (--view-mode).",
+                     renderer::kViewportRenderModeNames[static_cast<size_t>(runOptions.viewMode)]);
+        }
+
+        LOG_INFO("[Editor] Window, device and UI are live ({}x{}); the rest of startup runs on "
+                 "a worker while this thread keeps presenting.", settings.width, settings.height);
+        return true;
+    }
+
+    bool EditorApp::initialize() {
+        if (!initializeCritical()) return false;
+
+        queueBootSteps();
+
+        bootStage = BootStage::Async;
+        if (!bootTask.start(&bootProgress)) {
+            LOG_ERROR("[Editor] The startup worker would not start; finishing startup on this "
+                      "thread instead.");
+            bootStage = BootStage::Finalizing;
+        }
+        return true;
+    }
+
+    void EditorApp::queueBootSteps() {
+        bootTask.addStep("Starting the compute device", [this](core::AsyncProgress& progress) {
+            progress.setPhaseFraction(0.1f);
+
+            if (!voxelWorld.initializeCompute(&context, renderer.getAssets())) {
+                LOG_WARN("[Editor] The voxel world is unavailable; the editor continues without "
+                         "it. Meshes, materials and physics are unaffected.");
+            }
+
+            progress.setPhaseFraction(1.0f);
+            return true;
+        });
+
+        bootTask.addStep("Starting physics", [this](core::AsyncProgress& progress) {
+            if (physicsRuntime.initialize()) {
+                context.physics = &physicsRuntime.physicsEngine();
+            }
+            progress.setPhaseFraction(1.0f);
+            return true;
+        });
+
+        bootTask.addStep("Loading the scene", [this](core::AsyncProgress& progress) {
+            if (runOptions.startupScene.empty()) {
+                progress.setPhaseFraction(1.0f);
+                return true;
+            }
+
+            progress.setStatus("Loading '" + runOptions.startupScene + "'");
+            progress.setPhaseFraction(0.15f);
+
+            if (!scene.loadFromFile(runOptions.startupScene)) {
+                LOG_ERROR("[Editor] Could not open the startup scene '{}'.",
+                          runOptions.startupScene);
+            }
+
+            progress.setPhaseFraction(1.0f);
+            return true;
+        });
+
+        bootTask.addStep("Streaming assets", [this](core::AsyncProgress& progress) {
+            for (uint32_t tick = 0; tick < kBootAssetWaitTicks; ++tick) {
+                const core::AssetLoadProgress assets = renderer.getAssets()->loadProgress();
+                progress.setPhaseFraction(assets.fraction());
+
+                if (assets.idle()) break;
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+
+            progress.setPhaseFraction(1.0f);
+            return true;
+        });
+    }
+
+    bool EditorApp::finalizeBoot() {
+        voxelWorld.bindCudaContextToThisThread();
+
+        renderer.initializePipelines(renderer.getAssets(), voxelWorld.voxelRenderer());
+
+        voxelWorld.initializeRenderer(renderer.getDevice(),
+                                      renderer.getRtManager(),
+                                      renderer.getDevice()->getSimFenceHandle());
 
         if (voxelWorld.isAvailable()) {
             context.cmdClearVoxelWorld = [this]() {
@@ -158,34 +255,12 @@ namespace editor {
             context.queryStreamingStats = [this]() { return voxelWorld.streamingStatus(); };
         }
 
-        editorUI.initialize(&context, &scene, &undoHistory,
-                            renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
-                            contentRoot);
-
-        voxelizeService.initialize(&scene, &undoHistory, &voxelWorld, &editorUI,
-                             VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
-                                                 runOptions.voxelizeLayer,
-                                                 runOptions.voxelizeAfterFrame });
-
-        if (physicsRuntime.initialize()) {
-            context.physics = &physicsRuntime.physicsEngine();
-        }
-
-        if (!runOptions.startupScene.empty() && !scene.loadFromFile(runOptions.startupScene)) {
-            LOG_ERROR("[Editor] Could not open the startup scene '{}'.", runOptions.startupScene);
-        }
-
         if (runOptions.smoothVoxels) {
-            core::GlobalVoxelSettings startup = core::SceneSerializer::voxelSettingsOf(scene.registry());
+            core::GlobalVoxelSettings startup =
+                core::SceneSerializer::voxelSettingsOf(scene.registry());
             startup.renderMode = core::VoxelRenderMode::SmoothMesh;
             core::SceneSerializer::setVoxelSettings(scene.registry(), startup);
             LOG_INFO("[Editor] Voxel representation: smooth mesh (--voxel-smooth).");
-        }
-
-        if (runOptions.viewMode != renderer::ViewportRenderMode::Count) {
-            editorUI.viewportControls().setRenderMode(runOptions.viewMode);
-            LOG_INFO("[Editor] Viewport mode: {} (--view-mode).",
-                     renderer::kViewportRenderModeNames[static_cast<size_t>(runOptions.viewMode)]);
         }
 
 #ifdef ENGINE_EDITOR
@@ -197,6 +272,72 @@ namespace editor {
 
         LOG_INFO("[Editor] EditorApp ready ({}x{}).", settings.width, settings.height);
         return true;
+    }
+
+    void EditorApp::tickBoot() {
+        if (bootStage == BootStage::Async) {
+            if (!bootTask.poll()) return;
+
+            if (!bootTask.succeeded()) {
+                LOG_ERROR("[Editor] Startup stopped at '{}'. The editor comes up anyway, with "
+                          "whatever that step was responsible for missing.",
+                          bootTask.failedStep());
+            }
+
+            bootStage = BootStage::Finalizing;
+            bootProgress.setStatus("Attaching the renderer");
+            bootProgress.setFraction(0.97f);
+            return;
+        }
+
+        if (bootStage == BootStage::Finalizing) {
+            const bool ok = finalizeBoot();
+            bootStage = ok ? BootStage::Ready : BootStage::Failed;
+            bootProgress.finish(ok, ok ? "Ready" : "The renderer could not be attached");
+        }
+    }
+
+    LoadingOverlayState EditorApp::buildLoadingState() const {
+        LoadingOverlayState state;
+        state.visible  = true;
+        state.title    = "Starting the editor";
+        state.fraction = bootProgress.fraction();
+        state.status   = bootProgress.status();
+
+        const core::AssetLoadProgress assets =
+            const_cast<EditorRenderer&>(renderer).getAssets()->loadProgress();
+        if (assets.inFlight > 0) {
+            state.detail = std::to_string(assets.inFlight) + " asset(s) still streaming";
+        }
+        return state;
+    }
+
+    void EditorApp::drawLoadingOverlay() {
+        loadingOverlay.draw(buildLoadingState());
+    }
+
+    void EditorApp::drawBakeOverlay() {
+        bakeOverlay.setWindowId("##VoxelizeProgress");
+
+        LoadingOverlayState state;
+        state.visible       = voxelWorld.voxelizeRunning();
+        state.dimBackground = false;
+        state.anchor        = LoadingOverlayAnchor::BottomRight;
+        state.title         = "Voxelizing layer";
+        state.fraction      = voxelWorld.voxelizeProgress();
+        state.cancellable   = true;
+
+        if (state.visible) {
+            char label[64];
+            std::snprintf(label, sizeof(label), "Layer %016llx",
+                          static_cast<unsigned long long>(voxelWorld.voxelizeLayer()));
+            state.status = label;
+            state.detail = "The editor stays live; the bake runs on its own thread.";
+        }
+
+        bakeOverlay.draw(state);
+
+        if (bakeOverlay.consumeCancelRequest()) voxelWorld.cancelVoxelize();
     }
 
 #ifdef ENGINE_EDITOR
@@ -443,6 +584,8 @@ namespace editor {
     void EditorApp::run() {
         uint64_t frameCount = 0;
 
+        uint64_t bootFrames = 0;
+
         while (mainWindow.processMessages()) {
             context.executeCommands();
 
@@ -452,6 +595,32 @@ namespace editor {
             }
 
             renderer.updateAssets();
+
+            if (bootBusy()) {
+                tickBoot();
+
+                renderer.beginFrame();
+                drawLoadingOverlay();
+
+                if (!renderer.renderLoadingFrame()) {
+                    LOG_ERROR("[Editor] Present failed while loading{} -- shutting down.",
+                              renderer.isDeviceLost() ? " (device lost)" : "");
+                    break;
+                }
+
+                inputManager.update();
+
+                if (editorUI.wantsExit()) PostQuitMessage(0);
+
+                if (++bootFrames >= kBootFrameCap) {
+                    LOG_ERROR("[Editor] Startup has not finished after {} frames. Giving up on "
+                              "the worker and coming up with whatever it managed.", bootFrames);
+                    bootTask.join();
+                    bootStage = BootStage::Finalizing;
+                }
+                continue;
+            }
+
             scene.resolveAssets();
 
             if (playPending && !scene.hasPendingAssets()) {
@@ -484,6 +653,8 @@ namespace editor {
             }
 
             voxelizeService.update(frameCount);
+
+            drawBakeOverlay();
 
             voxelWorld.update(scene.registry());
 

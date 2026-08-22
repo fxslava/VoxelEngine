@@ -29,6 +29,15 @@ const char* toString(BitstreamClass cls) {
     return "?";
 }
 
+const char* toString(VoxelStorageMode mode) {
+    switch (mode) {
+        case VoxelStorageMode::Compressed: return "compressed";
+        case VoxelStorageMode::Raw:        return "raw";
+        case VoxelStorageMode::Inherit:    return "inherit";
+    }
+    return "?";
+}
+
 size_t BitstreamArena::blockBytesFor(uint32_t sizeClass) {
     return sizeClass < kBitstreamSizeClasses
              ? (kBitstreamMinBlockBytes << sizeClass)

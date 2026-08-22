@@ -75,6 +75,19 @@ namespace core {
         std::vector<uint8_t> indexData;
     };
 
+    struct AssetLoadProgress {
+        uint32_t started  = 0;
+        uint32_t inFlight = 0;
+
+        bool idle() const { return inFlight == 0; }
+
+        float fraction() const {
+            if (started == 0) return 1.0f;
+            if (inFlight >= started) return 0.0f;
+            return static_cast<float>(started - inFlight) / static_cast<float>(started);
+        }
+    };
+
     class AssetManager : public IAssetSource {
     private:
         rhi::graphicsDevice* device;
@@ -90,6 +103,8 @@ namespace core {
         std::mutex uploadMutex;
 
         uint32_t fallbackTextureIndex = 0;
+
+        std::atomic<uint32_t> loadsStarted{ 0 };
 
         void workerLoadTexture(std::string uri, std::shared_ptr<AssetHandle> handle);
         void workerLoadGLTF(std::string uri, std::shared_ptr<AssetHandle> handle);
@@ -110,6 +125,8 @@ namespace core {
 
         void update();
         void garbageCollect();
+
+        AssetLoadProgress loadProgress() const;
 
         std::shared_ptr<AssetHandle> registerProceduralAsset(
             const std::string& uri,

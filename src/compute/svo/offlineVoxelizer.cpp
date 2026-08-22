@@ -11,6 +11,8 @@ namespace compute::svo {
     namespace {
         constexpr uint64_t kMeasuredBytesPerChunk = 11264;
 
+        constexpr uint64_t kRawBytesPerChunk = uint64_t(SVO_PAGE_VOXELS) + kVoxelTOCEntrySize;
+
         constexpr size_t kScratchBytes = size_t(kPagesPerSector) * SVO_PAGE_VOXELS;
     }
 
@@ -76,7 +78,8 @@ namespace compute::svo {
         m_cuda = nullptr;
     }
 
-    bool OfflineVoxelizer::voxelizeSector(const OfflineVoxelizeRequest& request, const SectorSpace& space,
+    bool OfflineVoxelizer::voxelizeSector(const OfflineVoxelizeRequest& request,
+                                      VoxelStorageMode storage, const SectorSpace& space,
                                       uint32_t lod, uint32_t sectorIndex,
                                       OfflineVoxelizeResult& out) {
         const SvoWorldConfig config = m_svo->getWorldConfig();
@@ -107,7 +110,7 @@ namespace compute::svo {
         encode.lod         = lod;
         encode.sectorIndex = sectorIndex;
         encode.cls         = request.cls;
-        encode.storage     = request.storage;
+        encode.storage     = storage;
 
         m_params.clear();
         m_refs.clear();
@@ -220,6 +223,9 @@ namespace compute::svo {
             return false;
         }
 
+        const VoxelStorageMode storage = resolveStorage(request.storage);
+        out.storage = storage;
+
         m_csg.adoptTree(*request.tree);
 
         if (control) {
@@ -228,10 +234,11 @@ namespace compute::svo {
         }
 
         LOG_INFO("[OfflineVoxelizer] Voxelizing layer {:016x}: {} pages across {} cascade(s), "
-                 "~{:.1f} MiB of L2, on private scratch.",
+                 "~{:.1f} MiB of L2, {} storage, on private scratch.",
                  request.layerUuid, out.footprint.totalPages(),
                  std::min(request.maxLod, uint32_t(SVO_MAX_LODS)),
-                 estimateVoxelizeBytes(out.footprint) / (1024.0 * 1024.0));
+                 estimateVoxelizeBytes(out.footprint, storage) / (1024.0 * 1024.0),
+                 toString(storage));
 
         bool ok = true;
 
@@ -262,7 +269,7 @@ namespace compute::svo {
                     return false;
                 }
 
-                if (!voxelizeSector(request, *cascade, lod, sector, out)) ok = false;
+                if (!voxelizeSector(request, storage, *cascade, lod, sector, out)) ok = false;
 
                 if (control) {
                     control->pagesDone.fetch_add(kPagesPerSector, std::memory_order_relaxed);
@@ -272,9 +279,10 @@ namespace compute::svo {
 
         out.ok = ok && out.stats.encodeFailures == 0;
 
-        LOG_INFO("[OfflineVoxelizer] Layer {:016x} voxelized: {} sectors, {} pages [{}], {} empty "
-                 "pages skipped, {:.2f} MiB. {}",
-                 request.layerUuid, out.stats.sectorsEncoded, out.stats.totalWritten(),
+        LOG_INFO("[OfflineVoxelizer] Layer {:016x} voxelized {}: {} sectors, {} pages [{}], {} "
+                 "empty pages skipped, {:.2f} MiB. {}",
+                 request.layerUuid, toString(storage), out.stats.sectorsEncoded,
+                 out.stats.totalWritten(),
                  formatPerCascade(out.stats.written), out.stats.emptyPages,
                  out.stats.bytes / (1024.0 * 1024.0),
                  out.ok ? "Complete." : "INCOMPLETE -- the result must be discarded.");
@@ -304,6 +312,11 @@ namespace compute::svo {
 
     uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint) {
         return footprint.totalPages() * kMeasuredBytesPerChunk;
+    }
+
+    uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint, VoxelStorageMode storage) {
+        if (storage != VoxelStorageMode::Raw) return estimateVoxelizeBytes(footprint);
+        return footprint.totalPages() * kRawBytesPerChunk;
     }
 
 }

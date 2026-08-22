@@ -5,6 +5,7 @@
 #include "compute/svo/densityPager.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelLayerFile.h"
+#include "compute/streaming/packetContainer.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -138,13 +139,15 @@ protected:
                           const std::vector<uint8_t>& density,
                           core::VoxelBlendMode blend = core::VoxelBlendMode::Union,
                           int32_t order = 0,
-                          BitstreamArenaConfig poolConfig = VoxelLayer::inMemoryPoolConfig()) {
+                          BitstreamArenaConfig poolConfig = VoxelLayer::inMemoryPoolConfig(),
+                          VoxelStorageMode storage = VoxelStorageMode::Compressed) {
         VoxelLayerDesc desc;
         desc.uuid        = uuid;
         desc.name        = "SavedLayer";
         desc.blend       = blend;
         desc.blendRadius = 2.5f;
         desc.order       = order;
+        desc.storage     = storage;
         desc.minCx = uint32_t(cx); desc.maxCx = uint32_t(cx);
         desc.minCy = uint32_t(cy); desc.maxCy = uint32_t(cy);
         desc.minCz = uint32_t(cz); desc.maxCz = uint32_t(cz);
@@ -172,6 +175,7 @@ protected:
         request.lod         = 0;
         request.sectorIndex = space.cascade(0)->sectorOf(macro);
         request.cls         = BitstreamClass::Voxelized;
+        request.storage     = storage;
         request.pageIndices.push_back(page);
         request.occupancy   = 1ull << space.cascade(0)->slotOf(macro);
 
@@ -441,4 +445,83 @@ TEST_F(VoxelLayerIoTest, SavingAFileBackedLayerElsewhereCopiesTheWholeFile) {
     ASSERT_TRUE(copy.openFile(cuda, second, kGrid, kGrid, kGrid));
     EXPECT_TRUE(copy.holds(macroOf(1, 0, 0)));
     EXPECT_EQ(copy.filePath(), second);
+}
+
+TEST_F(VoxelLayerIoTest, ARawLayerSaysSoInItsFileAndComesBackByteForByte) {
+    bringUp();
+
+    const std::vector<uint8_t> density = patternedChunk(11);
+
+    VoxelLayer* raw = makeLayer(0xBEEF01, 3, 2, 4, density, core::VoxelBlendMode::Union, 0,
+                                VoxelLayer::inMemoryPoolConfig(), VoxelStorageMode::Raw);
+    ASSERT_NE(raw, nullptr);
+
+    EXPECT_EQ(raw->storageMode(), VoxelStorageMode::Raw)
+        << "the store did not adopt the format of the container it was handed, so nothing "
+           "downstream can tell a raw layer from a compressed one";
+
+    const std::string path = pathFor("raw_layer.voxel");
+    ASSERT_TRUE(raw->saveTo(path));
+
+    layers.clear();
+
+    VoxelLayerFile probe;
+    ASSERT_TRUE(probe.open(path));
+    EXPECT_EQ(probe.header().storage, VoxelStorageMode::Raw)
+        << "the .voxel header does not record the storage mode. A reader that assumes the codec "
+           "would launch the decode kernel over bytes that were never encoded";
+
+    auto reopened = std::make_unique<VoxelLayer>();
+    ASSERT_TRUE(reopened->openFile(cuda, path, kGrid, kGrid, kGrid));
+
+    VoxelLayer* opened = layers.add(std::move(reopened));
+    ASSERT_NE(opened, nullptr);
+    EXPECT_EQ(opened->desc().storage, VoxelStorageMode::Raw);
+
+    ASSERT_TRUE(opened->ensureSectorResident(0, space.cascade(0)->sectorOf(macroOf(3, 2, 4))));
+
+    const std::vector<uint8_t>* held =
+        opened->store().getSector(0, space.cascade(0)->sectorOf(macroOf(3, 2, 4)));
+    ASSERT_NE(held, nullptr);
+
+    EXPECT_EQ(compute::streaming::containerFormat(held->data(), held->size()),
+              uint32_t(compute::VOXEL_FORMAT_RAW))
+        << "a raw container came back from disk retagged; the format lives in the container and "
+           "the file must copy it through unchanged";
+}
+
+TEST_F(VoxelLayerIoTest, AStoreWillNotHoldBothFormatsAtOnce) {
+    bringUp();
+
+    VoxelLayer* packed = makeLayer(0xC0DEC, 1, 1, 1, patternedChunk(3));
+    ASSERT_NE(packed, nullptr);
+    ASSERT_EQ(packed->storageMode(), VoxelStorageMode::Compressed);
+
+    std::vector<compute::streaming::ContainerChunkView> views;
+    std::vector<uint8_t> page(SVO_PAGE_VOXELS, 0x42);
+
+    compute::streaming::ContainerChunkView view;
+    view.slot         = 0;
+    view.seedCount    = 0;
+    view.payloadCount = static_cast<uint16_t>(SVO_PAGE_VOXELS / 2);
+    view.volumeCount  = 0;
+    view.volumeOffset = 0;
+    view.bytes        = SVO_PAGE_VOXELS;
+    view.data         = page.data();
+    views.push_back(view);
+
+    std::vector<uint8_t> rawContainer;
+    ASSERT_EQ(compute::streaming::buildContainer(views, rawContainer, compute::VOXEL_FORMAT_RAW),
+              compute::streaming::ContainerStatus::Ok);
+
+    const uint32_t before = static_cast<uint32_t>(packed->store().stats().formatRejects);
+
+    EXPECT_FALSE(packed->store().putSector(0, 0, rawContainer.data(), rawContainer.size(),
+                                           BitstreamClass::Voxelized))
+        << "a store holding codec output accepted a raw container. The two cannot be spliced, "
+           "and the layer could then be written to a .voxel that says one thing and holds both";
+
+    EXPECT_EQ(packed->store().stats().formatRejects, before + 1)
+        << "the put was refused without being counted as a format rejection, so the reason is "
+           "invisible to anything reading the store's stats";
 }

@@ -109,6 +109,8 @@ namespace editor {
         compute::SimulationEngine* simulation() { return available ? &simEngine : nullptr; }
         CudaManager* cudaManager() { return available ? &cuda : nullptr; }
 
+        bool bindCudaContextToThisThread();
+
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
         bool sculptAlongRay(const DirectX::XMFLOAT3& origin,

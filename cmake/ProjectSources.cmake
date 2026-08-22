@@ -36,6 +36,7 @@ set(SOURCE_CORE
     # how much VRAM this card's geometry-cache pool may take. See the header for
     # why that is not the scene's meshCacheBudgetMB and not a DebugVariable.
     src/core/engineConfig.h src/core/engineConfig.cpp
+    src/core/asyncProgress.h
     src/core/hash.h
     # Cross-layer contracts and interfaces (the seams between targets)
     src/core/renderContracts.h
@@ -522,6 +523,12 @@ set(TEST_SUITES
     # Device-free: the settings file the cache's pool sizes are read from, and
     # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
     tests/suites/test_engine_config.cpp
+    # Device-free: the progress struct every async pass publishes into. Its whole
+    # job is to be read by the render thread while a worker writes it, so the
+    # suite runs a reader against a writer and asserts the reader never sees a
+    # half-written status or a fraction outside [0,1] -- the two failures that
+    # would show up as a flickering loading screen and nowhere else.
+    tests/suites/test_async_progress.cpp
     tests/suites/test_page_id_feedback.cpp
     # Device-free: the two PageID DEBUG VIEWS. A debug view that is wrong does not
     # look wrong -- it looks like a finding -- and this is the only direct evidence

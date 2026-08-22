@@ -33,6 +33,8 @@ namespace compute::svo {
             return false;
         }
 
+        m_store.setStorageMode(m_desc.storage);
+
         SectorBitstreamStore* store = &m_store;
         m_pool.setEvictionCallback([store](uint32_t key) { store->notePoolEvicted(key); });
 
@@ -101,6 +103,7 @@ namespace compute::svo {
         desc.blend       = header.blend;
         desc.blendRadius = header.blendRadius;
         desc.order       = header.order;
+        desc.storage     = header.storage;
         desc.minCx = header.minCx; desc.minCy = header.minCy; desc.minCz = header.minCz;
         desc.maxCx = header.maxCx; desc.maxCy = header.maxCy; desc.maxCz = header.maxCz;
 
@@ -114,10 +117,11 @@ namespace compute::svo {
         if (!m_file.open(path)) { destroy(); return false; }
 
         LOG_INFO("[VoxelLayer] '{}' (uuid {:016x}) opened from '{}': {} sector(s) on disk, "
-                 "{:.2f} MiB, footprint {} chunk(s), blend {}, order {}. Nothing is resident "
-                 "yet -- the streamer faults sectors in by radius.",
+                 "{:.2f} MiB of {} containers, footprint {} chunk(s), blend {}, order {}. "
+                 "Nothing is resident yet -- the streamer faults sectors in by radius.",
                  m_desc.name, m_desc.uuid, path, m_file.entries().size(),
-                 m_file.payloadBytes() / (1024.0 * 1024.0), m_desc.chunkCount(),
+                 m_file.payloadBytes() / (1024.0 * 1024.0), toString(m_desc.storage),
+                 m_desc.chunkCount(),
                  core::kVoxelBlendModeNames[static_cast<size_t>(m_desc.blend)], m_desc.order);
         return true;
     }

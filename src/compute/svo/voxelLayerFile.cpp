@@ -98,9 +98,13 @@ namespace compute::svo {
         std::vector<uint8_t> head;
         head.reserve(kFixedHeaderBytes + desc.name.size() + keys.size() * kDirEntryBytes);
 
+        const VoxelStorageMode storage = store.storageMode() == VoxelStorageMode::Inherit
+                                       ? VoxelStorageMode::Compressed
+                                       : store.storageMode();
+
         putU32(head, kVoxelLayerMagic);
         putU32(head, kVoxelLayerVersion);
-        putU32(head, 0u);
+        putU32(head, voxelLayerFlagsFor(storage));
         putU64(head, desc.uuid);
         putI32(head, desc.order);
         putU32(head, static_cast<uint32_t>(desc.blend));
@@ -188,9 +192,10 @@ namespace compute::svo {
             return false;
         }
 
-        LOG_INFO("[VoxelLayerFile] Wrote '{}': {} sector(s), {:.2f} MiB of containers, "
+        LOG_INFO("[VoxelLayerFile] Wrote '{}': {} sector(s), {:.2f} MiB of {} containers, "
                  "layer '{}' (uuid {:016x}).",
-                 path, written, payload.size() / (1024.0 * 1024.0), desc.name, desc.uuid);
+                 path, written, payload.size() / (1024.0 * 1024.0), toString(storage),
+                 desc.name, desc.uuid);
         return true;
     }
 
@@ -235,9 +240,10 @@ namespace compute::svo {
             return false;
         }
 
-        (void)r.u32();
+        const uint32_t flags = r.u32();
 
         VoxelLayerFileHeader header;
+        header.storage = voxelLayerStorageFrom(flags);
         header.uuid        = r.u64();
         header.order       = r.i32();
         header.blend       = core::toVoxelBlendMode(r.u32());

@@ -24,6 +24,8 @@ namespace compute::svo {
 
         int32_t order = 0;
 
+        VoxelStorageMode storage = VoxelStorageMode::Inherit;
+
         uint32_t minCx = 1, minCy = 1, minCz = 1;
         uint32_t maxCx = 0, maxCy = 0, maxCz = 0;
 
@@ -107,6 +109,8 @@ namespace compute::svo {
         VoxelLayerDesc& desc() { return m_desc; }
 
         uint64_t uuid() const { return m_desc.uuid; }
+
+        VoxelStorageMode storageMode() const { return m_store.storageMode(); }
 
         SectorBitstreamStore& store() { return m_store; }
         const SectorBitstreamStore& store() const { return m_store; }

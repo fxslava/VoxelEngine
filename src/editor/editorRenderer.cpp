@@ -328,6 +328,41 @@ namespace editor {
         return true;
     }
 
+    bool EditorRenderer::renderLoadingFrame() {
+        ImGui::Render();
+
+        const uint32_t frameIndex = device.getFrameIndex();
+        if (frameIndex >= backBuffers.size()) return false;
+
+        frameList.reset(frameIndex);
+        dynamicBuffers.reset(frameIndex);
+
+        ID3D12GraphicsCommandList* nativeList = frameList.getGraphicsCommandList();
+        ID3D12DescriptorHeap* heaps[] = { device.getRegistry()->getHeap() };
+        nativeList->SetDescriptorHeaps(1, heaps);
+
+        rhi::gpuTexture& backBuffer = backBuffers[frameIndex];
+        frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        frameList.clearRenderTarget(backBuffer.getRtv(), kUiClearColor);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = backBuffer.getRtv().cpuHandle;
+        nativeList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), nativeList);
+
+        frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_PRESENT);
+        frameList.close();
+
+        device.getMainQueue()->executeCommandList(&frameList);
+
+        rtManager.endFrame();
+
+        if (!device.present()) {
+            deviceLost = true;
+            return false;
+        }
+        return true;
+    }
+
     void EditorRenderer::resize(int width, int height) {
         if (width <= 0 || height <= 0) return;
 

@@ -937,3 +937,68 @@ TEST_F(OfflineVoxelizerTest, EveryCoarseCascadeEnclosesTheFineFootprint) {
         EXPECT_GE(coarse.max.z, fine.max.z - 1e-3f) << "LOD" << lod << " ends inside LOD0 on Z";
     }
 }
+
+TEST_F(OfflineVoxelizerTest, TheCompressionFlagDecidesAnInheritedBake) {
+    bringUp();
+
+    BakeScene scene;
+    const uint64_t layer = scene.addLayer(scene.addSphere(12.0f, { 64.0f, 64.0f, 64.0f }));
+    const CsgTree tree = scene.build(band());
+
+    OfflineVoxelizeRequest request = requestFor(tree, layer, 2);
+    request.storage = VoxelStorageMode::Inherit;
+
+    EXPECT_TRUE(voxelizer.compressionEnabled())
+        << "the voxelizer came up with compression off; every default bake would be raw";
+
+    OfflineVoxelizeResult packed;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(request, packed));
+    EXPECT_EQ(packed.storage, VoxelStorageMode::Compressed)
+        << "an inherited request did not pick up the voxelizer's configured mode";
+
+    voxelizer.setCompressionEnabled(false);
+    EXPECT_EQ(voxelizer.resolveStorage(VoxelStorageMode::Inherit), VoxelStorageMode::Raw);
+
+    OfflineVoxelizeResult raw;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(request, raw));
+    EXPECT_EQ(raw.storage, VoxelStorageMode::Raw)
+        << "enableCompression = false did not reach the encoder. The flag would read as wired "
+           "up in the editor and change nothing about what is stored";
+
+    for (const VoxelizedSector& sector : raw.sectors) {
+        EXPECT_EQ(compute::streaming::containerFormat(sector.container.data(),
+                                                      sector.container.size()),
+                  uint32_t(compute::VOXEL_FORMAT_RAW));
+    }
+
+    EXPECT_GT(raw.stats.bytes, packed.stats.bytes);
+
+    voxelizer.setCompressionEnabled(true);
+    EXPECT_EQ(voxelizer.resolveStorage(VoxelStorageMode::Raw), VoxelStorageMode::Raw)
+        << "an explicit Raw request was overridden by the configured default; the per-request "
+           "mode has to win or a diagnostic bake cannot be asked for";
+    EXPECT_EQ(voxelizer.resolveStorage(VoxelStorageMode::Compressed),
+              VoxelStorageMode::Compressed);
+}
+
+TEST_F(OfflineVoxelizerTest, TheRawEstimateIsTheDenseSizeAndNotTheCodecs) {
+    VoxelizeFootprint footprint;
+    ASSERT_TRUE(computeVoxelizeFootprint(world(), 1,
+                                         WorldBounds{ { 40.0f, 40.0f, 40.0f },
+                                                      { 90.0f, 90.0f, 90.0f } },
+                                         footprint));
+
+    const uint64_t pages = footprint.totalPages();
+    ASSERT_GT(pages, 0u);
+
+    const uint64_t packed = estimateVoxelizeBytes(footprint, VoxelStorageMode::Compressed);
+    const uint64_t raw    = estimateVoxelizeBytes(footprint, VoxelStorageMode::Raw);
+
+    EXPECT_EQ(packed, estimateVoxelizeBytes(footprint))
+        << "the compressed estimate drifted from the one-argument form the confirm dialog used "
+           "to call";
+
+    EXPECT_GE(raw, pages * uint64_t(SVO_PAGE_VOXELS))
+        << "the raw estimate is under one dense byte per voxel, so the dialog would understate "
+           "an uncompressed bake";
+}

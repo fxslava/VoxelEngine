@@ -77,6 +77,12 @@ namespace core {
             }
         }
 
+        const auto storage = root.find("voxelStorage");
+        if (storage != root.end() && storage->is_object()) {
+            voxelStorage.enableCompression =
+                readBool(*storage, "enableCompression", voxelStorage.enableCompression);
+        }
+
         clamp();
         return true;
     }
@@ -99,6 +105,10 @@ namespace core {
             root["voxelMemory"]["coarsePagesLod" + std::to_string(lod)] =
                 clamped.voxelMemory.coarsePages[lod];
         }
+
+        root["voxelStorage"] = {
+            { "enableCompression", clamped.voxelStorage.enableCompression },
+        };
 
         std::ofstream file(path);
         if (!file.is_open()) return false;

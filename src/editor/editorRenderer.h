@@ -35,6 +35,8 @@ namespace editor {
         void beginFrame() override;
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
 
+        bool renderLoadingFrame();
+
         void resize(int width, int height) override;
         void setRenderResolution(int width, int height) override;
         bool isDeviceLost() override { return deviceLost; }

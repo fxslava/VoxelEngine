@@ -390,5 +390,9 @@ namespace core {
         std::function<bool()> queryVoxelMemoryRebuildPending;
 
         std::function<void(const VoxelMemoryBudget&)> cmdApplyVoxelMemoryBudget;
+
+        std::function<VoxelStorageSettings()> queryVoxelStorage;
+
+        std::function<void(const VoxelStorageSettings&)> cmdApplyVoxelStorage;
     };
 }

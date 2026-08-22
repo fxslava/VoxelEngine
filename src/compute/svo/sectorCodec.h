@@ -113,8 +113,12 @@ namespace compute::svo {
 
         uint64_t decodes() const { return m_decodes; }
         uint64_t chunksDecoded() const { return m_chunksDecoded; }
+        uint64_t pagesCleared() const { return m_pagesCleared; }
 
     private:
+        bool clearDestinations(CUdeviceptr poolBase, const uint32_t* pageIndices, uint32_t count,
+                               CUstream stream);
+
         bool decodeRaw(const uint8_t* container, size_t bytes,
                        CUdeviceptr poolBase, const uint32_t* pageIndices, uint32_t count,
                        CUstream stream);
@@ -130,6 +134,7 @@ namespace compute::svo {
         uint64_t m_decodes = 0;
         uint64_t m_chunksDecoded = 0;
         uint64_t m_rawDecodes = 0;
+        uint64_t m_pagesCleared = 0;
     };
 
 }

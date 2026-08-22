@@ -292,12 +292,38 @@ namespace compute::svo {
         m_cuda = nullptr;
     }
 
+    bool SectorDecoder::clearDestinations(CUdeviceptr poolBase, const uint32_t* pageIndices,
+                                          uint32_t count, CUstream stream) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t run = 1;
+            while (i + run < count && pageIndices[i + run] == pageIndices[i] + run) ++run;
+
+            const CUdeviceptr dst =
+                poolBase + static_cast<size_t>(pageIndices[i]) * SVO_PAGE_VOXELS;
+
+            if (cuMemsetD8Async(dst, 0, static_cast<size_t>(run) * SVO_PAGE_VOXELS, stream)
+                != CUDA_SUCCESS) {
+                LOG_ERROR("[SectorDecoder] Could not clear {} destination page(s) from page {}; "
+                          "refusing to decode into a buffer this decoder cannot fully define.",
+                          run, pageIndices[i]);
+                return false;
+            }
+
+            i += run - 1;
+        }
+
+        m_pagesCleared += count;
+        return true;
+    }
+
     bool SectorDecoder::decode(const uint8_t* container, size_t bytes,
                                CUdeviceptr poolBase, const uint32_t* pageIndices,
                                uint32_t count, CUstream stream) {
         if (!m_cuda || !container || bytes == 0 || !pageIndices) return false;
         if (count == 0 || count > kPagesPerSector) return false;
         if (poolBase == 0) return false;
+
+        if (!clearDestinations(poolBase, pageIndices, count, stream)) return false;
 
         if (compute::streaming::containerFormat(container, bytes) == compute::VOXEL_FORMAT_RAW) {
             return decodeRaw(container, bytes, poolBase, pageIndices, count, stream);

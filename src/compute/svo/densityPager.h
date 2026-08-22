@@ -496,6 +496,11 @@ namespace compute::svo {
         /// answer at all.
         const uint32_t* visibleByLod() const { return m_visibleByLod; }
 
+        /// The last readback's packed (chunk, cascade) requests, exactly as the
+        /// feedback pass produced them. For the diagnostic dump: the histogram
+        /// above says how many, and only this says WHICH.
+        const std::vector<uint32_t>& lastVisiblePacked() const { return m_lastVisiblePacked; }
+
         /// Records that a kernel wrote this chunk, making it dirty. MUST be
         /// called after any density write, or the write is invisible to the
         /// encode policy and will be dropped on eviction.
@@ -872,6 +877,10 @@ namespace compute::svo {
         /// and stop responding to the camera. Sized by SVO_MAX_LODS, filled from
         /// core::pageIdLod().
         uint32_t m_visibleByLod[SVO_MAX_LODS] = {};
+
+        /// The last readback verbatim. Only the diagnostic dump reads it; the
+        /// copy is a few thousand uints on the frames a readback lands.
+        std::vector<uint32_t> m_lastVisiblePacked;
     };
 
 } // namespace compute::svo

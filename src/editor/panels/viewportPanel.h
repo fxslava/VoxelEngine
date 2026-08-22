@@ -168,6 +168,12 @@ namespace editor {
 
         void setRenderMode(renderer::ViewportRenderMode mode) { viewMode = mode; }
 
+        /// Cascades the live chain runs, for the thermogradient legend the
+        /// cascade views draw over the image. The panel cannot work it out for
+        /// itself -- it would need the voxel world -- so it is told, exactly as
+        /// setSculptAvailable() is.
+        void setDebugMaxLod(uint32_t cascades) { debugMaxLod = cascades; }
+
     private:
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
@@ -221,6 +227,10 @@ namespace editor {
         // Lit by default: the viewport opens showing the shipping pipeline, and
         // a debug channel is something the user has to ask for.
         renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Lit;
+
+        /// Published by EditorUI each frame. Zero until a voxel world is up, at
+        /// which point the legend falls back to the palette's full length.
+        uint32_t debugMaxLod = 0;
 
         float translateSnap = 0.25f;
         float rotateSnap    = 15.0f;   // degrees

@@ -27,10 +27,14 @@
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
+#include "core/pageIdFeedback.h"
+#include "core/renderContracts.h"
 
-#include <filesystem>
-
+#include <chrono>
 #include <cmath>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 
 using namespace DirectX;
 
@@ -270,19 +274,15 @@ namespace editor {
                 metrics.available = true;
                 const uint32_t* byLod = pager->visibleByLod();
 
-                // ⚠️ THE LOOP BOUND IS THE DESTINATION'S SIZE, NOT SVO_MAX_LODS.
-                // `PageFeedbackMetrics::requestsByLod` has three buckets -- the
-                // three the panel draws, with three colours -- and this loop was
-                // written when SVO_MAX_LODS was also three. The deep cascade
-                // chain made it eleven, and this became eight uint32s written
-                // past the end of the array, over `totalRequests`, `visibleHits`
-                // and `visibleMisses` and off the end of the struct. /W4 caught
-                // it as C4789 and it was a live stack corruption on every frame
-                // the Page Feedback panel was open.
+                // ⚠️ THE LOOP BOUND IS THE DESTINATION'S SIZE, NOT SVO_MAX_LODS,
+                // and the two agreeing is not something to rely on: the array
+                // was three long while the chain was, and the deep chain turned
+                // this into eight uint32s written past its end -- a live stack
+                // corruption on every frame the panel was open.
                 //
                 // The TOTAL still counts every cascade: it is a count, not a
-                // bucket, and truncating it would make the panel's percentages
-                // add up to more than 100 the moment a deep cascade is asked for.
+                // bucket, and truncating it would make the percentages add up to
+                // more than 100 the moment a deep cascade is asked for.
                 constexpr uint32_t kBuckets =
                     static_cast<uint32_t>(std::size(metrics.requestsByLod));
 
@@ -290,6 +290,8 @@ namespace editor {
                     if (lod < kBuckets) metrics.requestsByLod[lod] = byLod[lod];
                     metrics.totalRequests += byLod[lod];
                 }
+                metrics.liveCascades = compute::svo::SVO_MAX_LODS < kBuckets
+                                     ? compute::svo::SVO_MAX_LODS : kBuckets;
                 metrics.visibleHits   = pager->arena().stats().visibleHits;
                 metrics.visibleMisses = pager->arena().stats().visibleMisses;
                 return metrics;
@@ -379,89 +381,84 @@ namespace editor {
                         }
                     }
                 }
+                for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
+                    if (m.cascade[lod].live) m.liveCascades = lod + 1u;
+                }
                 return m;
             };
-            ctx->queryDensityArenaSlots = [this](uint32_t lod,
-                                                 std::vector<core::DensityArenaSlot>& out) {
+            ctx->queryDensityArenaSlots = [this](std::vector<core::DensityArenaSlot>& out) {
                 out.clear();
                 const compute::svo::DensityPager* pager = simEngine.getDensityPager();
                 compute::svo::SvoManager* svo = simEngine.getSvoManager();
                 if (!pager || !svo) return;
 
-                // ══════════════════ ONE WINDOW, ELEVEN ARENAS ══════════════════
-                //
-                // The fine arena is DensityPager's; every coarse cascade has one
-                // of its own inside CoarsePager. They are the same class with
-                // the same slot states, which is what lets one grid draw any of
-                // them -- and the reason they must all be drawable is rule 4:
-                // the walk up the tree is a walk across these, and a hole means
-                // it found nothing in any of them.
-                const compute::svo::DensityArena* arena = nullptr;
-                bool coarse = false;
+                compute::svo::CoarsePager* coarsePager = simEngine.getCoarsePager();
 
-                if (lod == 0) {
-                    arena = &pager->arena();
-                } else if (compute::svo::CoarsePager* cp = simEngine.getCoarsePager()) {
-                    arena = cp->arena(lod);
-                    coarse = true;
-                }
-                if (!arena) return;
+                // ONE WINDOW, ELEVEN ARENAS. The fine arena is DensityPager's;
+                // every coarse cascade has one of its own inside CoarsePager.
+                // They are the same class with the same slot states, and rule 4
+                // walks ACROSS them -- a hole means the walk found nothing in
+                // any of them, which a view of one cascade at a time cannot say.
+                for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
+                    const bool coarse = lod > 0;
+                    const compute::svo::DensityArena* arena =
+                        coarse ? (coarsePager ? coarsePager->arena(lod) : nullptr)
+                               : &pager->arena();
+                    if (!arena) continue;
+                    if (coarse && !coarsePager->handles(lod)) continue;
 
-                arena->collectSlots(arenaSlotScratch);
-                out.reserve(arenaSlotScratch.size());
+                    // ⚠️ THE COARSE GRID FOR A COARSE CASCADE. A coarse slot
+                    // holds a GROUP, and its index is a cell of that cascade's
+                    // own table -- decoding it against the macro-chunk grid
+                    // would put the tooltip in an unrelated part of the world.
+                    const uint32_t gridX = coarse ? svo->getCoarseGridX(lod) : svo->getGridX();
+                    const uint32_t gridZ = coarse ? svo->getCoarseGridZ(lod) : svo->getGridZ();
+                    const uint64_t now   = arena->currentTick();
 
-                // ⚠️ THE COARSE GRID FOR A COARSE CASCADE. A coarse slot holds a
-                // GROUP, and its index is a cell of that cascade's own table --
-                // decoding it against the macro-chunk grid would put the tooltip
-                // in an unrelated part of the world. Same index-space rule the
-                // scout's split is about; here it costs a label rather than
-                // residency, and the label is the whole product.
-                const uint32_t gridX = coarse ? svo->getCoarseGridX(lod) : svo->getGridX();
-                const uint32_t gridZ = coarse ? svo->getCoarseGridZ(lod) : svo->getGridZ();
-                const uint64_t now = arena->currentTick();
+                    arena->collectSlots(arenaSlotScratch);
+                    out.reserve(out.size() + arenaSlotScratch.size());
 
-                for (uint32_t s = 0; s < arenaSlotScratch.size(); ++s) {
-                    const compute::svo::DensityArena::SlotView& v = arenaSlotScratch[s];
-                    core::DensityArenaSlot cell;
+                    for (uint32_t s = 0; s < arenaSlotScratch.size(); ++s) {
+                        const compute::svo::DensityArena::SlotView& v = arenaSlotScratch[s];
+                        core::DensityArenaSlot cell;
+                        cell.lod = static_cast<uint8_t>(lod);
 
-                    if (v.state == compute::svo::SlotState::Free) {
-                        out.push_back(cell);            // Free, macroIdx UINT32_MAX
-                        continue;
+                        if (v.state == compute::svo::SlotState::Free) {
+                            out.push_back(cell);            // Free, macroIdx UINT32_MAX
+                            continue;
+                        }
+
+                        cell.macroIdx = v.macroIdx;
+                        if (gridX && gridZ) {
+                            cell.cy = v.macroIdx / (gridX * gridZ);
+                            const uint32_t rem = v.macroIdx % (gridX * gridZ);
+                            cell.cz = rem / gridX;
+                            cell.cx = rem % gridX;
+                        }
+                        cell.pins   = v.pins;
+                        cell.dirty  = v.dirty;
+                        cell.edited = v.edited;
+                        cell.locked = v.workingSetLocked;
+                        cell.age    = now > v.lastSeenTick ? now - v.lastSeenTick : 0;
+
+                        // ⚠️ ENCODING OUTRANKS GHOST. A slot being read by an
+                        // encode is unavailable for a reason the viewer can do
+                        // nothing about; being a ghost neighbour is a reason
+                        // they can, and showing the actionable state under the
+                        // transient one hides it exactly while the arena is
+                        // busiest.
+                        //
+                        // ⚠️ THE GHOST TEST IS THE FINE PAGER'S AND ONLY THE
+                        // FINE PAGER'S: it asks about slot s of ITS arena, and
+                        // a coarse group is never a ghost because the coarse
+                        // pager has no halo.
+                        cell.kind = v.state == compute::svo::SlotState::Encoding
+                                        ? core::DensitySlotKind::Encoding
+                                  : (!coarse && pager->slotIsGhostNeighbour(s))
+                                        ? core::DensitySlotKind::GhostNeighbour
+                                        : core::DensitySlotKind::Resident;
+                        out.push_back(cell);
                     }
-
-                    cell.macroIdx = v.macroIdx;
-                    if (gridX && gridZ) {
-                        cell.cy = v.macroIdx / (gridX * gridZ);
-                        const uint32_t rem = v.macroIdx % (gridX * gridZ);
-                        cell.cz = rem / gridX;
-                        cell.cx = rem % gridX;
-                    }
-                    cell.pins   = v.pins;
-                    cell.dirty  = v.dirty;
-                    cell.edited = v.edited;
-                    cell.locked = v.workingSetLocked;
-                    cell.age    = now > v.lastSeenTick ? now - v.lastSeenTick : 0;
-
-                    // ⚠️ ENCODING OUTRANKS GHOST, and the order is the point. A
-                    // slot being read by an encode is unavailable for a reason
-                    // the viewer can do nothing about; being a ghost neighbour
-                    // is a reason they can (it says the bake's halo is reaching
-                    // further than the arena wants to pay for). Showing the
-                    // actionable state under the transient one would hide it
-                    // for exactly the frames the arena is busiest.
-                    // ⚠️ THE GHOST TEST IS THE FINE PAGER'S AND ONLY THE FINE
-                    // PAGER'S. It asks whether slot s of ITS arena was taken for
-                    // a neighbour's boundary sampling; asked about a coarse
-                    // cascade's slot index it would answer about an unrelated
-                    // fine chunk. A coarse group is never a ghost -- the coarse
-                    // pager has no halo -- so the honest answer there is
-                    // Resident.
-                    cell.kind = v.state == compute::svo::SlotState::Encoding
-                                    ? core::DensitySlotKind::Encoding
-                              : (!coarse && pager->slotIsGhostNeighbour(s))
-                                    ? core::DensitySlotKind::GhostNeighbour
-                                    : core::DensitySlotKind::Resident;
-                    out.push_back(cell);
                 }
             };
             // ══════════════════════════════════════════════════════════════
@@ -477,6 +474,7 @@ namespace editor {
             // an SvoWorldConfig so it could do the arithmetic would be the second
             // place that arithmetic lives.
             // ══════════════════════════════════════════════════════════════
+            ctx->cmdDumpDebugDiagnostics = [this]() { return dumpDebugDiagnostics(); };
             ctx->queryBitstreamCache = [this](core::BitstreamCacheView& out) {
                 out.layers.clear();
                 out.sectors.clear();
@@ -1375,7 +1373,12 @@ namespace editor {
 
             const bool smooth = renderManager->isSmoothMeshEnabled();
             if (smooth) {
-                LOG_INFO("[Editor] Voxel view: smooth mesh, indices per LOD {}/{}/{}",
+                // ⚠️ THREE IS CORRECT HERE AND IS NOT THE CASCADE CHAIN. The
+                // per-frame smooth path draws out of the LEGACY per-chunk mip
+                // chain (SVO_LEGACY_LODS), which is 32 -> 16 -> 8 and a
+                // different thing from a cascade. Said in the label so this is
+                // not read as the deep chain reporting only three levels.
+                LOG_INFO("[Editor] Voxel view: smooth mesh, indices per legacy mip {}/{}/{}",
                          renderManager->getSmoothMeshIndexCount(0),
                          renderManager->getSmoothMeshIndexCount(1),
                          renderManager->getSmoothMeshIndexCount(2));
@@ -1631,11 +1634,27 @@ namespace editor {
                 // live rather than merely compiling: a run in which every
                 // request is LOD0 is one where the band table never reached the
                 // shader.
+                //
+                // ⚠️ EVERY CASCADE, NOT THREE. This printed L0/L1/L2 and summed
+                // the same three into the total, which was the whole truth while
+                // the chain was three deep and became a heartbeat that could not
+                // mention the deep field at all -- in the line whose only job is
+                // saying which cascades the screen is asking for.
                 const uint32_t* byLod = pager->visibleByLod();
-                LOG_INFO("[Editor] PageID: {} unique requests last frame -- L0/L1/L2 {}/{}/{} | "
+
+                uint32_t requestTotal = 0;
+                std::string requestSplit;
+                for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                    requestTotal += byLod[lod];
+                    if (byLod[lod] == 0) continue;
+                    if (!requestSplit.empty()) requestSplit += ' ';
+                    requestSplit += "L" + std::to_string(lod) + ":" + std::to_string(byLod[lod]);
+                }
+                if (requestSplit.empty()) requestSplit = "none";
+
+                LOG_INFO("[Editor] PageID: {} unique requests last frame [{}] | "
                          "arena hits {} misses {}",
-                         byLod[0] + byLod[1] + byLod[2], byLod[0], byLod[1], byLod[2],
-                         arena.visibleHits, arena.visibleMisses);
+                         requestTotal, requestSplit, arena.visibleHits, arena.visibleMisses);
 
                 // ══ ...AND WHAT THAT FEEDBACK ACTUALLY GOT, WHICH IS THE
                 //    READING SHIFT 24 ADDED AND THE ONE THAT SAYS THE LOOP IS
@@ -1854,6 +1873,7 @@ namespace editor {
             ctx->queryDensityArenaMetrics = nullptr;
             ctx->queryDensityArenaSlots   = nullptr;
             ctx->queryBitstreamCache      = nullptr;
+            ctx->cmdDumpDebugDiagnostics  = nullptr;
             ctx->cuda       = nullptr;
             ctx->sim        = nullptr;
             ctx->svoManager = nullptr;
@@ -3319,5 +3339,191 @@ namespace editor {
         // Immediately rather than next frame, so the viewport the user is
         // looking at when they press the button shows the result of pressing it.
         update(registry);
+    }
+    // ==========================================================================
+    // THE DIAGNOSTIC DUMP
+    //
+    // Answers one question no live panel can: WHY is there a hole here when the
+    // pools are not full. That needs four things looked at together and none of
+    // them survives a screenshot --
+    //
+    //   density_slots.csv    every slot of every live arena, so "the walk up the
+    //                        tree had nowhere to land" is checkable per cascade.
+    //   geometry_blocks.csv  what the geometry cache is actually holding.
+    //   pageid_requests.csv  the last raster readback verbatim, not a histogram.
+    //   spike_tiles.csv      the scout's per-ray outcome for the whole screen.
+    //
+    // The last two are the pair that separates "nobody asked" from "somebody
+    // asked and it never arrived", which is the Silhouette view's question with
+    // the numbers attached.
+    // ==========================================================================
+    std::string EditorVoxelWorld::dumpDebugDiagnostics() {
+        namespace fs = std::filesystem;
+
+        const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        std::tm local{};
+        localtime_s(&local, &now);
+
+        char stamp[32] = {};
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
+
+        const fs::path dir = fs::path("logs") / "diagnostics" / stamp;
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        if (ec) {
+            LOG_ERROR("[Diagnostics] Could not create {}: {}", dir.string(), ec.message());
+            return {};
+        }
+
+        std::ofstream summary(dir / "summary.txt");
+        if (!summary) {
+            LOG_ERROR("[Diagnostics] Could not write into {}", dir.string());
+            return {};
+        }
+        summary << "Paging diagnostics -- " << stamp << "\n\n";
+
+        // --- The density arenas ----------------------------------------------
+        if (ctx && ctx->queryDensityArenaMetrics) {
+            const core::DensityArenaMetrics m = ctx->queryDensityArenaMetrics();
+            summary << "[density]\n"
+                    << "available      " << (m.available ? "yes" : "no") << "\n"
+                    << "liveCascades   " << m.liveCascades << "\n"
+                    << "slots          " << m.slotsInUse << " / " << m.slotCount
+                    << "  (free " << m.freeSlots << ")\n"
+                    << "pinned         " << m.pinnedSlots << "\n"
+                    << "locked         " << m.lockedSlots << "\n"
+                    << "ghosts         " << m.ghostSlots << "\n"
+                    << "acquireFails   " << m.acquireFailures << "\n"
+                    << "wsRefusals     " << m.workingSetRefusals << "\n"
+                    << "evictions      " << m.evictions << "\n\n";
+
+            summary << "[cascades] lod,live,inUse,slots,groups,chunksPerGroup,fills,blends,"
+                       "evictions,arenaFull\n";
+            for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
+                const core::DensityCascadeResidency& c = m.cascade[lod];
+                summary << lod << "," << (c.live ? 1 : 0) << "," << c.inUse << "," << c.slots
+                        << "," << c.groups << "," << c.chunksPerGroup << "," << c.fills
+                        << "," << c.layerBlends << "," << c.evictions << "," << c.arenaFull << "\n";
+            }
+            summary << "\n";
+        }
+
+        if (ctx && ctx->queryDensityArenaSlots) {
+            std::vector<core::DensityArenaSlot> slots;
+            ctx->queryDensityArenaSlots(slots);
+
+            std::ofstream out(dir / "density_slots.csv");
+            out << "index,lod,kind,macroIdx,cx,cy,cz,pins,dirty,edited,locked,age\n";
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const core::DensityArenaSlot& s = slots[i];
+                const char* kind = s.kind == core::DensitySlotKind::Free           ? "free"
+                                 : s.kind == core::DensitySlotKind::Resident       ? "resident"
+                                 : s.kind == core::DensitySlotKind::GhostNeighbour ? "ghost"
+                                                                                   : "encoding";
+                out << i << "," << static_cast<uint32_t>(s.lod) << "," << kind << ","
+                    << s.macroIdx << "," << s.cx << "," << s.cy << "," << s.cz << ","
+                    << s.pins << "," << (s.dirty ? 1 : 0) << "," << (s.edited ? 1 : 0) << ","
+                    << (s.locked ? 1 : 0) << "," << s.age << "\n";
+            }
+            summary << "[files] density_slots.csv  " << slots.size() << " slot(s)\n";
+        }
+
+        // --- The geometry cache ----------------------------------------------
+        if (ctx && ctx->queryGeometryCacheBlocks) {
+            std::vector<core::GeometryCacheBlock> blocks;
+            ctx->queryGeometryCacheBlocks(blocks);
+
+            std::ofstream out(dir / "geometry_blocks.csv");
+            out << "macroIdx,cx,cy,cz,lod,state,elements,capacity,bytes,usedBytes,generation\n";
+            for (const core::GeometryCacheBlock& b : blocks) {
+                const char* state = b.state == core::GeometryCacheState::Empty    ? "empty"
+                                  : b.state == core::GeometryCacheState::Baking   ? "baking"
+                                  : b.state == core::GeometryCacheState::Resident ? "resident"
+                                                                                  : "stale";
+                out << b.macroIdx << "," << b.cx << "," << b.cy << "," << b.cz << ","
+                    << static_cast<uint32_t>(b.lod) << "," << state << "," << b.elements << ","
+                    << b.capacity << "," << b.bytes << "," << b.usedBytes << ","
+                    << b.generation << "\n";
+            }
+            summary << "[files] geometry_blocks.csv  " << blocks.size() << " block(s)\n";
+        }
+
+        // --- The PageID readback ---------------------------------------------
+        //
+        // The DEDUPLICATED list the pass handed the pager, which is the per-tile
+        // buffer with its duplicates removed: 32,400 tiles naming a few hundred
+        // pages is the reason the dedup pass exists, and the raw grid would say
+        // nothing the Silhouette view does not already draw.
+        if (const compute::svo::DensityPager* pager = simEngine.getDensityPager()) {
+            const std::vector<uint32_t>& packed = pager->lastVisiblePacked();
+
+            std::ofstream out(dir / "pageid_requests.csv");
+            out << "packed,valid,lod,chunk\n";
+            for (uint32_t v : packed) {
+                out << v << "," << (core::pageIdIsValid(v) ? 1 : 0) << ","
+                    << core::pageIdLod(v) << "," << core::pageIdChunk(v) << "\n";
+            }
+
+            const uint32_t* byLod = pager->visibleByLod();
+            summary << "\n[pageid] lod,requests\n";
+            for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                summary << lod << "," << byLod[lod] << "\n";
+            }
+            summary << "[files] pageid_requests.csv  " << packed.size() << " request(s)\n";
+        }
+
+        // --- The scout's per-ray records --------------------------------------
+        if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+            const compute::svo::SvoScoutStats& st = streamer->scoutStats();
+            summary << "\n[scout]\n"
+                    << "dispatches     " << st.dispatches << "\n"
+                    << "rays           " << st.rays << "\n"
+                    << "lastFound      " << st.lastFound << "\n"
+                    << "overflowed     " << st.overflowed << "\n"
+                    << "ancestorsAdded " << st.ancestorsAdded << "\n"
+                    << "foundByLod lod,count\n";
+            for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                summary << lod << "," << st.foundByLod[lod] << "\n";
+            }
+
+            std::vector<uint32_t> tiles;
+            uint32_t tilesX = 0, tilesY = 0;
+            if (streamer->readbackScoutTiles(tiles, tilesX, tilesY) && tilesX > 0) {
+                uint64_t byOutcome[renderer::kSpikeOutcomeCount] = {};
+                uint64_t holes = 0;
+
+                std::ofstream out(dir / "spike_tiles.csv");
+                out << "tx,ty,outcome,outcomeName,holes,lod\n";
+                for (uint32_t i = 0; i < tiles.size(); ++i) {
+                    const uint32_t record  = tiles[i];
+                    const uint32_t outcome = record >> 28;
+                    const uint32_t rayHoles = (record >> 8) & 0xFFFFFu;
+
+                    if (outcome < renderer::kSpikeOutcomeCount) ++byOutcome[outcome];
+                    holes += rayHoles;
+
+                    out << (i % tilesX) << "," << (i / tilesX) << "," << outcome << ","
+                        << (outcome < renderer::kSpikeOutcomeCount
+                                ? renderer::kSpikeOutcome[outcome].name : "?")
+                        << "," << rayHoles << "," << (record & 0xFFu) << "\n";
+                }
+
+                summary << "\n[spike] grid " << tilesX << "x" << tilesY
+                        << ", holes reported " << holes << "\noutcome,name,tiles\n";
+                for (uint32_t i = 0; i < renderer::kSpikeOutcomeCount; ++i) {
+                    summary << i << "," << renderer::kSpikeOutcome[i].name << ","
+                            << byOutcome[i] << "\n";
+                }
+                summary << "[files] spike_tiles.csv  " << tiles.size() << " ray(s)\n";
+            } else {
+                summary << "\n[spike] no tile buffer attached, or nothing has dispatched.\n";
+            }
+        }
+
+        summary.flush();
+
+        const std::string written = fs::absolute(dir).string();
+        LOG_INFO("[Diagnostics] Snapshot written to {}", written);
+        return written;
     }
 }

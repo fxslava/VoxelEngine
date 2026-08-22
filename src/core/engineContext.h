@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace compute::render
@@ -191,11 +192,19 @@ namespace core {
     struct PageFeedbackMetrics {
         bool available = false;    ///< False when there is no pager.
 
+        /// One bucket per cascade of the live chain. ⚠️ NOT THREE: this array
+        /// was three long while SVO_MAX_LODS was, and the deep chain turned the
+        /// fill loop into eight uint32s written past its end.
+        static constexpr uint32_t kCascades = 11;
+
         /// Unique (chunk, cascade) requests the last readback carried, by
         /// cascade. Deduplicated on the GPU, so these are DISTINCT CHUNKS and
-        /// not screen tiles -- the two differed by more than an order of
-        /// magnitude before the dedup pass existed.
-        uint32_t requestsByLod[3] = { 0, 0, 0 };
+        /// not screen tiles.
+        uint32_t requestsByLod[kCascades] = {0};
+
+        /// Cascades the live chain actually runs, so the panel draws the rows
+        /// that exist rather than eleven of which eight are always zero.
+        uint32_t liveCascades = 0;
 
         uint32_t totalRequests = 0;
 
@@ -287,6 +296,12 @@ namespace core {
     struct DensityArenaSlot {
         uint32_t macroIdx = 0xFFFFFFFFu;   ///< UINT32_MAX when free.
         uint32_t cx = 0, cy = 0, cz = 0;
+
+        /// Which arena the slot belongs to: 0 is the fine one, 1..10 are the
+        /// CoarsePager's. ⚠️ AND IT REDEFINES cx/cy/cz FOR A COARSE SLOT --
+        /// those are GROUP coordinates in that cascade's own table, not
+        /// macro-chunk coordinates.
+        uint8_t  lod = 0;
 
         DensitySlotKind kind = DensitySlotKind::Free;
 
@@ -395,19 +410,17 @@ namespace core {
         std::vector<BitstreamCacheSector> sectors;
     };
 
-    // ══════════════════ THE DENSITY CACHE IS ELEVEN CACHES, AND IT USED TO SHOW ONE ══════════════════
+    // ══════════════════ THE DENSITY CACHE IS ELEVEN CACHES ══════════════════
     //
-    // The window was written when the fine arena was the only pageable density
-    // there was. Since the cascade chain went eleven deep there are ELEVEN
-    // arenas -- the fine one plus a CoarsePager arena per live cascade -- and
-    // they are the thing rule 4 walks up.
+    // The fine arena plus a CoarsePager arena per live cascade, and they are
+    // what rule 4 walks up.
     //
-    // ⚠️ WHICH MAKES A ONE-CASCADE VIEW ACTIVELY MISLEADING NOW. "The arena is
+    // ⚠️ WHICH IS WHY NO READOUT HERE MAY BE ABOUT ONE OF THEM. "The arena is
     // 2048/2048 and the picture has holes in it" reads as a sizing problem, and
     // the question it cannot answer is the one that matters: is there anything
-    // COARSER resident to fall back to? A hole means the walk up the tree found
-    // nothing, and nothing about the fine arena can say whether that is because
-    // the parents were never baked or because they were and were dropped.
+    // COARSER resident to fall back to? A hole means the walk found nothing, and
+    // nothing about the fine arena says whether the parents were never baked or
+    // were baked and dropped.
     struct DensityCascadeResidency {
         bool     live = false;      ///< false for a cascade nothing brought up
         uint32_t slots = 0;
@@ -472,6 +485,10 @@ namespace core {
         /// eleven; 1..10 are the CoarsePager's.
         static constexpr uint32_t kCascades = 11;
         DensityCascadeResidency cascade[kCascades];
+
+        /// One past the deepest live cascade. What every "for each cascade"
+        /// loop in the UI is bounded by, so nothing has to hardcode a depth.
+        uint32_t liveCascades = 0;
     };
 
     struct WaterfallMetrics {
@@ -647,27 +664,37 @@ namespace core {
         /// Cheap; safe to call every frame the window is open.
         std::function<DensityArenaMetrics()> queryDensityArenaMetrics;
 
-        /// Every slot of the density arena, in slot order, for that window's
-        /// grid. Separate from the metrics above because it is O(slots) -- 8,192
-        /// at the shipping defaults -- and a window showing only the numbers
-        /// should not pay for it. Fills a caller-owned vector for the same
-        /// reason queryGeometryCacheBlocks does.
-        /// One cascade's slots, in slot order. Cascade 0 is the fine arena; 1..10
-        /// are the coarse ones, whose "chunk" coordinates are GROUP coordinates
-        /// in that cascade's own grid.
+        /// EVERY slot of EVERY live arena, cascade-major and in slot order
+        /// within each. The density pool is one cache with eleven arenas in it,
+        /// and a view of one at a time cannot answer the question the window
+        /// exists for -- whether rule 4's walk up the tree had anywhere to land.
         ///
-        /// ⚠️ THE INDEX SPACE CHANGES WITH THE CASCADE AND THE PANEL SAYS SO.
-        /// Reading a coarse slot's cx/cy/cz as macro-chunk coordinates is the
-        /// same confusion that once fed a LOD2 group index to an arena keyed by
-        /// chunks; here it would only mislabel a tooltip, but the label is the
-        /// whole product.
-        std::function<void(uint32_t, std::vector<DensityArenaSlot>&)> queryDensityArenaSlots;
+        /// ⚠️ EACH SLOT CARRIES ITS OWN `lod`, AND THAT REDEFINES ITS
+        /// COORDINATES. A coarse slot's cx/cy/cz are GROUP coordinates in that
+        /// cascade's table; reading them as macro chunks is the confusion that
+        /// once fed a LOD2 group index to an arena keyed by chunks.
+        ///
+        /// O(total slots), so it is filled only while the window is open. Fills
+        /// a caller-owned vector for the same reason queryGeometryCacheBlocks
+        /// does.
+        std::function<void(std::vector<DensityArenaSlot>&)> queryDensityArenaSlots;
 
         /// The L2 bitstream cache, layer by layer and sector by sector. O(resident
         /// sectors), which is hundreds rather than the arena's thousands -- but
         /// still filled only while the window is open, for the same reason the
         /// slot vector is. Fills a caller-owned view.
         std::function<void(BitstreamCacheView&)> queryBitstreamCache;
+
+        /// Writes one diagnostic snapshot -- every density slot, every cached
+        /// geometry block, the PageID request histogram and a readback of the
+        /// scout's per-ray tile buffer -- to a timestamped directory, and
+        /// returns the path it wrote. Empty on failure.
+        ///
+        /// The tile readback is the reason this exists rather than a screenshot:
+        /// a hole with a non-full pool is either "the feedback never asked" or
+        /// "it asked and nothing arrived", and only the per-ray outcomes
+        /// separate them.
+        std::function<std::string()> cmdDumpDebugDiagnostics;
 
         /// Flips r_voxelCachedGeometry, so the panel can A/B the cached
         /// representation against the per-frame one without a restart. A

@@ -730,6 +730,11 @@ namespace editor {
 
             ++frameCount;
             if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame) {
+                // Before the break, so the snapshot is of the world the run
+                // actually ended on rather than of one already being torn down.
+                if (runOptions.dumpDiagnosticsOnExit && context.cmdDumpDebugDiagnostics) {
+                    context.cmdDumpDebugDiagnostics();
+                }
                 LOG_INFO("[Editor] Frame limit reached ({}) â€” shutting down.", frameCount);
                 break;
             }

@@ -207,31 +207,37 @@ namespace editor {
         void drawCacheTreemap();
 
         /**
-         * @brief The DENSITY pool, one cell per arena slot.
+         * @brief The DENSITY pool: one cell per arena slot, every cascade in one
+         *        grid, coloured by the shared cascade thermogradient.
          *
-         * ⚠️ DELIBERATELY NOT A TREEMAP, and the reason is the shape of the
-         * thing being shown rather than a preference. A treemap encodes SIZE as
-         * area, which is exactly right for the geometry cache: its blocks run
-         * from a few hundred bytes to tens of kilobytes, and the size-class
-         * round-up is a real pathology that only area can reveal.
+         * ⚠️ NOT A TREEMAP, because of the shape of the thing shown rather than
+         * a preference. Area encodes SIZE, which is right for the geometry cache
+         * and meaningless here: every density slot is the same 32,768 bytes at
+         * every cascade (coarsePageSpace.h), so a squarified layout over equal
+         * weights degenerates into a grid anyway, with a layout pass and the
+         * false suggestion that the sizes mean something.
          *
-         * Every density slot is the same 32768 bytes -- at every cascade, which
-         * is what the uniform-page design bought (coarsePageSpace.h). Area would
-         * therefore encode a constant, and a squarified layout over equal
-         * weights degenerates into a grid anyway, only with a layout pass and
-         * the false suggestion that the sizes mean something.
-         *
-         * A uniform grid says the things that ARE true of this pool: how full it
-         * is, WHERE the free slots sit, and how much of it is held by something
-         * other than what the camera is looking at -- pins, the working-set
-         * lock, and the ghost neighbours whose count is the shift-19 residency
-         * decoupling made visible.
+         * A uniform grid says what IS true of this pool: how full it is, WHERE
+         * the free slots sit, how much is held for something other than what the
+         * camera is looking at -- and, across the cascade bands, whether rule 4's
+         * walk up the tree had anywhere to land.
          */
         void drawDensityCache();
 
-        /// The cascade strip at the top of the Density Cache window: one row per
-        /// live cascade, showing what rule 4's walk up the tree would find.
+        /// Cascades the live chain runs, or the palette's full length when
+        /// there is no voxel world to ask. Every "for each cascade" loop in the
+        /// UI is bounded by this rather than by a compiled-in depth.
+        uint32_t liveCascades() const;
+
+        /// The cascade table UNDER the Density Cache's slot grid: one row per
+        /// live cascade, showing what rule 4's walk up the tree would find. The
+        /// grid is the picture and this is its reference, so it follows it.
         void drawDensityCascades(const core::DensityArenaMetrics& metrics);
+
+        /// "Dump diagnostics": writes the density slots, the geometry blocks,
+        /// the last PageID readback and the scout's per-ray records to disk.
+        /// Drawn in the Density Cache window; see the definition for why there.
+        void drawDiagnosticsDumpButton();
 
         /// Rule 5's control and rule 4's counters, drawn together at the bottom
         /// of the Voxel Cache panel. See the definition for why they are not two
@@ -376,7 +382,7 @@ namespace editor {
             /// What a cell's hue means. Layer attribution is deliberately NOT
             /// here -- see the note over drawCacheTreemap().
             enum class Colour : int {
-                Lod = 0,        ///< The default: LOD0/1/2 each get a hue.
+                Lod = 0,        ///< The default: the shared cascade thermogradient.
                 State,          ///< Resident / Stale / Baking.
                 Chunk,          ///< Hue hashed from the macro index.
                 Count
@@ -436,32 +442,31 @@ namespace editor {
         struct DensityCacheView {
             /// What a cell's hue means.
             enum class Colour : int {
-                Status = 0,   ///< Free / Resident / Ghost neighbour / Encoding.
+                Cascade = 0,  ///< The default. The shared LOD thermogradient.
+                Status,       ///< Free / Resident / Ghost neighbour / Encoding.
                 Age,          ///< Ticks since last use -- the LRU's own ranking.
                 Hold,         ///< Why a slot cannot be taken: pinned, locked, dirty.
                 Count
             };
 
-            Colour colour = Colour::Status;
+            Colour colour = Colour::Cascade;
 
             /// Same argument as the treemap's: a live grid re-colours under the
             /// cursor while a bake churns the arena, and studying one slot needs
             /// the picture to hold still.
             bool frozen = false;
 
-            /// Which cascade's arena the grid below is showing.
-            ///
-            /// ⚠️ AND THE GRID IS ONE CASCADE AT A TIME BY CHOICE. Eleven
-            /// grids side by side would be eleven pictures of eleven different
-            /// index spaces at eleven different scales, and the cell under the
-            /// cursor would mean a chunk in one and a 32,768-chunk group in
-            /// another. The strip above carries the comparison; this carries the
-            /// detail, of one thing at a time.
-            uint32_t cascade = 0;
-
-            /// Snapshot, refilled each unfrozen frame. Reserved once; the arena's
-            /// slot count does not change without a re-initialise.
+            /// EVERY live arena's slots, cascade-major. The pool is one cache
+            /// with eleven arenas in it and the question worth asking of it --
+            /// did rule 4's walk up the tree have anywhere to land -- is about
+            /// the arenas TOGETHER. Each slot carries its own `lod`, which is
+            /// what lets one grid hold index spaces of eleven different scales
+            /// without a tooltip lying about which.
             std::vector<core::DensityArenaSlot> slots;
+
+            /// Where the last "Dump diagnostics" landed, echoed under the
+            /// button. Empty until one has been taken.
+            std::string lastDumpPath;
         };
 
         DensityCacheView densityCache;

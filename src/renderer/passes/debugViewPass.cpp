@@ -146,6 +146,12 @@ namespace renderer {
                 debugData.depthTexIdx      = rgCtx.getSrvIndex(data.depth);
                 debugData.mode             = static_cast<uint32_t>(ctx.viewMode);
 
+                // The chain depth the shader's cascade ramps normalise to. The
+                // compile-time maximum rather than the live count: the coarse
+                // cascades come up asynchronously, and a ramp that re-scaled as
+                // they did would change what a colour means mid-session.
+                debugData.maxLod = compute::svo::SVO_MAX_LODS;
+
                 // The unjittered projection: the depth being linearised was
                 // written with the jittered one, but the jitter is a sub-pixel
                 // translation in x and y only -- it never touches _33 or _43,

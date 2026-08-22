@@ -62,7 +62,9 @@
 #include "core/pageIdFeedback.h"
 #include "core/renderContracts.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -97,8 +99,18 @@ namespace {
     /// HLSL would be a second thing to get wrong, and the property being checked
     /// -- "these 33 numbers are those 33 numbers, in this order" -- does not need
     /// one.
+    ///
+    /// ⚠️ IT WILL ALSO PULL A NUMBER OUT OF A TRAILING COMMENT, so the palettes
+    /// carry no digits in their per-row comments. Writing "2.5D columns" beside
+    /// an entry once added a nineteenth float to an eighteen-float table, which
+    /// this reports as a missing colour.
     std::vector<float> parseShaderPalette(const std::string& source, const char* name) {
-        const size_t decl = source.find(name);
+        // The DECLARATION, not the first mention: the array is named in the
+        // comment above it, and searching for the bare name found that comment
+        // and then the next unrelated brace. Appending the subscript pins the
+        // search to `<name>[N] =`, which nothing but the declaration matches
+        // ahead of the uses further down.
+        const size_t decl = source.find(std::string(name) + "[");
         if (decl == std::string::npos) return {};
 
         const size_t open = source.find('{', decl);
@@ -292,21 +304,77 @@ TEST_F(PageIdVisualiserTest, NoTwoCascadesShareAColourAndNoneOfThemIsBlack) {
     }
 }
 
-TEST_F(PageIdVisualiserTest, ThePrimariesAreTheNearFieldInCascadeOrder) {
-    // Documented in the palette's own comment, and worth pinning because it is
-    // the part a well-meaning tidy-up would "improve": LOD0/1/2 are red, green
-    // and blue because those are the three the near field lives in and they have
-    // to survive being described over a call ("the near band is red").
-    EXPECT_GT(core::kPageIdCascadeColour[0][0], 0.9f);   // LOD0 red
-    EXPECT_LT(core::kPageIdCascadeColour[0][1], 0.2f);
-    EXPECT_LT(core::kPageIdCascadeColour[0][2], 0.2f);
+namespace {
 
-    EXPECT_GT(core::kPageIdCascadeColour[1][1], 0.9f);   // LOD1 green
-    EXPECT_LT(core::kPageIdCascadeColour[1][0], 0.2f);
-    EXPECT_LT(core::kPageIdCascadeColour[1][2], 0.2f);
+    /// Hue in degrees, 0..360. Only defined for the saturated colours the
+    /// palette is made of, which is all this needs.
+    float rgbHue(const float* rgb) {
+        const float r = rgb[0], g = rgb[1], b = rgb[2];
+        const float hi = std::max({ r, g, b });
+        const float lo = std::min({ r, g, b });
+        const float d  = hi - lo;
+        if (d <= 0.0f) return 0.0f;
 
-    EXPECT_GT(core::kPageIdCascadeColour[2][2], 0.9f);   // LOD2 blue
-    EXPECT_LT(core::kPageIdCascadeColour[2][0], 0.4f);
+        float h = 0.0f;
+        if (hi == r)      h = 60.0f * std::fmod((g - b) / d, 6.0f);
+        else if (hi == g) h = 60.0f * (((b - r) / d) + 2.0f);
+        else              h = 60.0f * (((r - g) / d) + 4.0f);
+        return h < 0.0f ? h + 360.0f : h;
+    }
+
+} // namespace
+
+TEST_F(PageIdVisualiserTest, TheRampRunsHotToColdInCascadeOrder) {
+    // THE PALETTE IS A THERMOGRADIENT AND THE DIRECTION IS THE READING. "Hot is
+    // fine, cold is coarse" is what lets somebody name a band from across the
+    // room without the key, and it is the part a well-meaning tidy-up would
+    // reorder. The same claim is made by the legend the viewport draws over the
+    // image and by the Density Cache grid, both of which index this table.
+    EXPECT_GT(core::kPageIdCascadeColour[0][0], 0.9f);   // LOD0 is red
+    EXPECT_LT(core::kPageIdCascadeColour[0][2], 0.1f);
+
+    const uint32_t last = core::kPageIdPaletteCascades - 1u;
+    EXPECT_GT(core::kPageIdCascadeColour[last][2], 0.9f);   // the deepest is blue
+    EXPECT_LT(core::kPageIdCascadeColour[last][0], 0.1f);
+
+    // ...and it gets there by sweeping the hue in one direction. A table that
+    // merely started red and ended blue could still put LOD6 back in the reds,
+    // which is the failure a glance at a screenshot would not catch.
+    for (uint32_t lod = 1; lod < core::kPageIdPaletteCascades; ++lod) {
+        EXPECT_GT(rgbHue(core::kPageIdCascadeColour[lod]),
+                  rgbHue(core::kPageIdCascadeColour[lod - 1]))
+            << "LOD" << lod << " is not further along the ramp than LOD" << (lod - 1);
+    }
+}
+
+TEST_F(PageIdVisualiserTest, TheRampStretchesOverTheLiveChain) {
+    // The helper every C++ drawer of this ramp goes through. It has to span the
+    // whole gradient whatever depth the chain is running, or a build with four
+    // cascades would paint them all in the reds and the "cold is coarse"
+    // reading would be false.
+    float hot[3] = {}, cold[3] = {};
+    core::pageIdCascadeColour(0u, 4u, hot);
+    core::pageIdCascadeColour(3u, 4u, cold);
+
+    EXPECT_GT(hot[0],  0.9f);
+    EXPECT_GT(cold[2], 0.9f);
+
+    // A cascade past the live depth clamps to the cold end rather than reading
+    // off the table.
+    float past[3] = {};
+    core::pageIdCascadeColour(9u, 4u, past);
+    EXPECT_FLOAT_EQ(past[0], cold[0]);
+    EXPECT_FLOAT_EQ(past[2], cold[2]);
+
+    // At the full chain the helper is the identity on the table, which is what
+    // lets the shader carry literals rather than the formula.
+    for (uint32_t lod = 0; lod < core::kPageIdPaletteCascades; ++lod) {
+        float rgb[3] = {};
+        core::pageIdCascadeColour(lod, core::kPageIdPaletteCascades, rgb);
+        for (uint32_t c = 0; c < 3; ++c) {
+            EXPECT_FLOAT_EQ(rgb[c], core::kPageIdCascadeColour[lod][c]) << "LOD" << lod;
+        }
+    }
 }
 
 // ===========================================================================
@@ -433,7 +501,7 @@ TEST_F(PageIdVisualiserTest, TheSpikeEncodingSurvivesTheShadersDecode) {
     EXPECT_EQ(makeSpikeTile(0u, 0u, 0u), 0u)
         << "a zeroed tile no longer decodes as the first outcome, so an untouched buffer "
            "would paint as something that happened";
-    EXPECT_STREQ(renderer::kSpikeOutcome[0].name, "No ray");
+    EXPECT_STREQ(renderer::kSpikeOutcome[0].name, "Sky");
 }
 
 // ---------------------------------------------------------------------------
@@ -475,4 +543,58 @@ TEST_F(PageIdVisualiserTest, TheSpikeModeIsNamedAndReachable) {
     EXPECT_EQ(parseShaderDefine(shader, "MODE_SPIKE"), static_cast<long long>(index))
         << "MODE_SPIKE in debug_view.hlsl is not ViewportRenderMode::SpikeHoles, so the "
            "view either draws magenta or draws another mode's picture";
+}
+
+// ===========================================================================
+// THE SILHOUETTE VIEW
+//
+// The first mode that reads BOTH feedback buffers, which makes its wiring a
+// different shape from every other one: it has to be a page-feedback mode AND a
+// scout-feedback mode, or DebugViewPass declares one of the two buffers and
+// reads the other unbound.
+//
+// What it draws is (the scout's ray met geometry) AND (the raster feedback
+// asked for nothing there) -- a hole nobody requested, which is the case a full
+// pool cannot explain and no counter distinguishes from a hole that was
+// requested and never arrived.
+// ===========================================================================
+TEST_F(PageIdVisualiserTest, TheSilhouetteModeReadsBothBuffers) {
+    EXPECT_TRUE(renderer::isPageFeedbackMode(renderer::ViewportRenderMode::Silhouette))
+        << "without this DebugViewPass never declares the PageID buffer, and the "
+           "shader's right-hand operand reads an unbound descriptor";
+    EXPECT_TRUE(renderer::isScoutFeedbackMode(renderer::ViewportRenderMode::Silhouette))
+        << "without this the scout's tile buffer is never imported, and the "
+           "shader's left-hand operand reads an unbound descriptor";
+
+    EXPECT_TRUE(renderer::isGBufferDebugMode(renderer::ViewportRenderMode::Silhouette));
+
+    const size_t index = static_cast<size_t>(renderer::ViewportRenderMode::Silhouette);
+    EXPECT_STREQ(renderer::kViewportRenderModeNames[index], "Silhouette");
+
+    EXPECT_EQ(parseShaderDefine(shader, "MODE_SILHOUETTE"), static_cast<long long>(index))
+        << "MODE_SILHOUETTE in debug_view.hlsl is not ViewportRenderMode::Silhouette, so "
+           "the view either draws magenta or draws another mode's picture";
+}
+
+// ---------------------------------------------------------------------------
+// Sky is BLACK, and only sky is.
+//
+// The scout used to report a ray that reached the far plane having met nothing
+// as "out of steps", which paints amber -- a finding, in the place where the
+// correct reading is "there is nothing here". The kernel now separates the two
+// and outcome 0 is the sky; this pins the colour that makes it unmistakable.
+// ---------------------------------------------------------------------------
+TEST_F(PageIdVisualiserTest, TheSkyOutcomeIsStrictBlack) {
+    EXPECT_STREQ(renderer::kSpikeOutcome[0].name, "Sky");
+    EXPECT_FLOAT_EQ(renderer::kSpikeOutcome[0].r, 0.0f);
+    EXPECT_FLOAT_EQ(renderer::kSpikeOutcome[0].g, 0.0f);
+    EXPECT_FLOAT_EQ(renderer::kSpikeOutcome[0].b, 0.0f);
+
+    // ...and nothing else in the palette is, or "nothing is there" and some
+    // other finding would render alike.
+    for (uint32_t i = 1; i < renderer::kSpikeOutcomeCount; ++i) {
+        const renderer::SpikeOutcomeInfo& o = renderer::kSpikeOutcome[i];
+        EXPECT_GT(o.r + o.g + o.b, 0.2f)
+            << "outcome " << i << " (" << o.name << ") is dark enough to read as sky";
+    }
 }

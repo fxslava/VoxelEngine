@@ -458,6 +458,13 @@ namespace compute::svo {
         }
 
         const SvoScoutStats& scoutStats() const { return m_scout.stats(); }
+
+        /// The last march's per-ray records, copied to the host. Blocking; for
+        /// the diagnostic dump only. See SvoScout::readbackTiles().
+        bool readbackScoutTiles(std::vector<uint32_t>& out,
+                                uint32_t& tilesX, uint32_t& tilesY) const {
+            return m_scout.readbackTiles(out, tilesX, tilesY);
+        }
         bool scoutReady() const { return m_scout.isReady(); }
 
         /**

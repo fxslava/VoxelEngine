@@ -299,6 +299,20 @@ namespace compute::svo {
         uint32_t tilesX() const { return m_tilesX; }
         uint32_t tilesY() const { return m_tilesY; }
 
+        /**
+         * @brief Copies the last march's per-ray records to the host.
+         *
+         * ⚠️ A BLOCKING COPY, for the diagnostic dump and nothing else. Every
+         * other reader of this buffer is the pixel shader, which shares the
+         * memory; this synchronises the context so that what lands is a whole
+         * frame's answer rather than a march in progress. Calling it per frame
+         * would put a stall in the tick.
+         *
+         * @return false when no buffer is attached or nothing has dispatched.
+         */
+        bool readbackTiles(std::vector<uint32_t>& out,
+                           uint32_t& outTilesX, uint32_t& outTilesY) const;
+
         /// Slots in the device probe table and entries in its output list.
         /// ⚠️ MIRRORED IN src/kernels/svo_scout.cu, which cannot include this
         /// header. Same discipline as the page-state sentinels: matching

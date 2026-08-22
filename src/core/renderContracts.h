@@ -65,17 +65,33 @@ namespace renderer {
         /// asking for the wrong ones consistently".
         PageLod,
 
-        /// What the SVO SCOUT found, one flat colour per outcome per ray tile.
+        /// What the SVO SCOUT found, one colour per outcome per ray tile.
         ///
         /// The other two views read the RASTER feedback buffer, which can only
         /// report chunks that are already being drawn -- so neither can show a
         /// hole, by construction. This reads the scout's own per-ray record:
         /// where the march met geometry it could not read, and asked for it.
         ///
+        /// A SPIKE is painted from the cascade thermogradient at the LOD it was
+        /// found at, so this view and PageLod are one colour language; the other
+        /// outcomes stay muted, and a ray that reached the far plane having met
+        /// nothing is strict black.
+        ///
         /// The ray grid is the scout's, not the viewport's, so the picture is a
         /// fixed 240x135-ish lattice regardless of window size. That is the pass
         /// being shown honestly rather than a resolution artefact.
         SpikeHoles,
+
+        /// The two feedback buffers ANDed: bright magenta where the scout's ray
+        /// met solid geometry and the raster feedback reported no page for the
+        /// same direction.
+        ///
+        /// A hole in the world is either "nobody asked" or "somebody asked and
+        /// it never arrived", and no counter separates them -- both show as a
+        /// resident pool that is not full. This paints the first case directly:
+        /// geometry is standing there, and the feedback loop produced nothing
+        /// for it.
+        Silhouette,
 
         Count
     };
@@ -93,7 +109,8 @@ namespace renderer {
         "Depth",
         "Page IDs",
         "Page LODs",
-        "Spike Holes"
+        "Spike Holes",
+        "Silhouette"
     };
     static_assert(std::size(kViewportRenderModeNames) == static_cast<size_t>(ViewportRenderMode::Count),
                   "kViewportRenderModeNames is out of step with ViewportRenderMode");
@@ -117,14 +134,17 @@ namespace renderer {
     /// without reading it wastes a barrier and reading it without declaring it
     /// is an unbound descriptor.
     inline constexpr bool isPageFeedbackMode(ViewportRenderMode mode) {
-        return mode == ViewportRenderMode::PageId || mode == ViewportRenderMode::PageLod;
+        return mode == ViewportRenderMode::PageId
+            || mode == ViewportRenderMode::PageLod
+            || mode == ViewportRenderMode::Silhouette;
     }
 
     /// True for the mode that reads the SCOUT's per-ray buffer. A separate
     /// question from isPageFeedbackMode(): different producer, different buffer,
     /// different tile grid, and the two can be unavailable independently.
     inline constexpr bool isScoutFeedbackMode(ViewportRenderMode mode) {
-        return mode == ViewportRenderMode::SpikeHoles;
+        return mode == ViewportRenderMode::SpikeHoles
+            || mode == ViewportRenderMode::Silhouette;
     }
 
     // ══════════════════ THE SPIKE VIEW'S PALETTE ══════════════════
@@ -145,12 +165,12 @@ namespace renderer {
     };
 
     inline constexpr SpikeOutcomeInfo kSpikeOutcome[kSpikeOutcomeCount] = {
-        { "No ray",      0.05f, 0.06f, 0.10f },  // outside the dispatch, or the sky
+        { "Sky",         0.00f, 0.00f, 0.00f },  // no ray, or a ray that met no geometry
         { "Resident",    0.16f, 0.42f, 0.20f },  // stopped on readable geometry
         { "Solid",       0.30f, 0.30f, 0.34f },  // a uniformly solid page
-        { "SPIKE",       1.00f, 0.15f, 0.10f },  // pending geometry, and it was requested
-        { "Heightmap",   0.20f, 0.35f, 0.62f },  // a FALLBACK column, nothing 3D to ask for
-        { "Out of steps",0.75f, 0.55f, 0.10f },  // the march gave up undecided
+        { "SPIKE",       1.00f, 0.00f, 0.00f },  // pending geometry, requested; shaded by cascade
+        { "Heightmap",   0.20f, 0.35f, 0.62f },  // out of steps inside heightmap columns
+        { "Out of steps",0.75f, 0.55f, 0.10f },  // ran out of steps inside geometry
     };
 
     // ══════════════════ THE VOXEL CACHE DEBUG VIEW ══════════════════
@@ -442,6 +462,10 @@ namespace renderer {
         // shader draws as unavailable rather than indexing nothing.
         uint32_t spikeBufferIdx;
         uint32_t spikeTiles;
+
+        /// Cascades the live chain runs, so the shader's ramps normalise to the
+        /// real depth instead of to a compiled-in three.
+        uint32_t maxLod;
     };
 
     // The b3 block is memcpy'd whole, so these offsets are HLSL's packing rules
@@ -457,6 +481,8 @@ namespace renderer {
                   "spikeBufferIdx -- it was the old debugPad and closes the fourth 16-byte row");
     static_assert(offsetof(DebugViewData, spikeTiles) == 48,
                   "DebugViewData::spikeTiles opens the fifth 16-byte row in debug_view.hlsl");
+    static_assert(offsetof(DebugViewData, maxLod) == 52,
+                  "DebugViewData::maxLod took the slot debug_view.hlsl called spikePad0");
 
     // ==========================================
     // EDITOR GRID

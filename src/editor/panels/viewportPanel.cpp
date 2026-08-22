@@ -203,8 +203,16 @@ namespace editor {
 
                 drawOverlay(imageTopLeft);
 
+                // The two cascade views share one colour language, so they
+                // share one key. Spike Holes paints only its SPIKE tiles from
+                // the ramp -- the other outcomes are muted on purpose -- which
+                // is what the caption says.
                 if (viewMode == renderer::ViewportRenderMode::PageLod) {
-                    debug::drawCascadeLegend(imageTopLeft, imageSize);
+                    debug::drawCascadeLegend(imageTopLeft, imageSize, debugMaxLod,
+                                             "cascade requested   |   black = no page");
+                } else if (viewMode == renderer::ViewportRenderMode::SpikeHoles) {
+                    debug::drawCascadeLegend(imageTopLeft, imageSize, debugMaxLod,
+                                             "spike cascade   |   black = sky, muted = resident");
                 }
 
                 // Toolbar before the manipulator, so a mode change applies on the

@@ -235,12 +235,12 @@ struct ScoutParams {
 // SCOUT_TILE_NONE is zero so that a buffer nothing wrote reads as "no ray came
 // here", which is the honest answer for a tile outside the dispatch.
 // ---------------------------------------------------------------------------
-#define SCOUT_TILE_NONE     0u   // left the world, or no live cascade
+#define SCOUT_TILE_NONE     0u   // SKY: no ray, or a ray that met no geometry at all
 #define SCOUT_TILE_RESIDENT 1u   // stopped on geometry that is readable
 #define SCOUT_TILE_SOLID    2u   // stopped on a uniformly solid page
 #define SCOUT_TILE_SPIKE    3u   // found pending geometry and REQUESTED it
-#define SCOUT_TILE_FALLBACK 4u   // the 2.5D heightmap owns this column
-#define SCOUT_TILE_EXHAUSTED 5u  // ran out of steps with nothing decided
+#define SCOUT_TILE_FALLBACK 4u   // the 2.5D heightmap owns a column the ray crossed
+#define SCOUT_TILE_EXHAUSTED 5u  // ran out of steps inside geometry-bearing pages
 
 __device__ __forceinline__ uint32_t scoutTile(uint32_t outcome, uint32_t holes, uint32_t lod) {
     return (outcome << 28) | ((holes & 0xFFFFFu) << 8) | (lod & 0xFFu);
@@ -447,11 +447,27 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
     // Pending pages this ray has reported. See ScoutParams::maxHolesPerRay.
     uint32_t emitted = 0;
 
-    // The deepest cascade the ray touched, so the record names where it was
-    // looking rather than always naming cascade 0.
+    // The cascade the ray was looking at WHEN IT MET GEOMETRY.
+    //
+    // ⚠️ NOT "the deepest cascade the march touched", which is what it used to
+    // be and is a different claim. A ray into empty sky crosses every cascade on
+    // its way to the far plane, so recording the cone's choice per step made
+    // every sky tile report the coarsest cascade in the chain -- a readout of
+    // how far the ray travelled, presented as a statement about detail somebody
+    // asked for. It is set only on the branches below that actually find
+    // something.
     uint32_t lastLod = 0;
 
-    // Whether the ray passed through a column the heightmap owns. See below.
+    // Whether the march crossed a column the heightmap owns.
+    //
+    // ⚠️ IT CANNOT MEAN "THE RAY MET THE GROUND", AND READING IT THAT WAY WAS
+    // THE SKY RENDERING BLUE. SvoManager stamps FALLBACK over a WHOLE COLUMN,
+    // floor to ceiling, because the tile kernel's mark/suppress is a per-column
+    // decision -- so the air a thousand metres above a hill carries the same
+    // state as the hill. Measured on Big.scene: every one of the 240x135 tiles
+    // above the horizon, 15,875 rays, reported "heightmap". The flag carries no
+    // height information whatever, so it can only qualify an outcome the march
+    // reached for another reason. See the end of the march.
     uint32_t sawFallback = 0;
 
     // A ray that emitted anything is a SPIKE whatever it stopped on afterwards:
@@ -459,7 +475,8 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
     // stopping on a solid page one step later does not undo it.
 #define SCOUT_RECORD(outcome)     do { if (outTiles) outTiles[tile] =         scoutTile(emitted ? SCOUT_TILE_SPIKE : (outcome), emitted, lastLod); } while (0)
 
-    for (uint32_t step = 0; step < params.maxSteps && t < tExit; ++step) {
+    uint32_t step = 0;
+    for (; step < params.maxSteps && t < tExit; ++step) {
         const float px = params.ox + dx * t;
         const float py = params.oy + dy * t;
         const float pz = params.oz + dz * t;
@@ -468,7 +485,6 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         const float coneRadius = params.coneSlope * t;
         const uint32_t lod = scoutIdealLod(cascades, params.cascadeCount, coneRadius);
         const ScoutCascade& c = cascades[lod];
-        lastLod = lod;
 
         if (c.pageTable == nullptr) { SCOUT_RECORD(SCOUT_TILE_NONE); return; }
 
@@ -489,11 +505,8 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
 
         const uint32_t state = c.pageTable[page];
 
-        // Recorded, though still skipped. The 2.5D heightmap owns a FALLBACK
-        // column so there is no 3D page to request -- but a far field that is
-        // entirely fallback and a far field that is entirely air are the same
-        // picture to every counter, and they mean opposite things about whether
-        // topology stamping ran.
+        // Recorded, though still skipped: a FALLBACK column is owned by the
+        // 2.5D heightmap and has no 3D page to request.
         if (state == SVO_PAGE_FALLBACK) sawFallback = 1u;
 
         if (state == SVO_PAGE_EMPTY || state == SVO_PAGE_FALLBACK) {
@@ -532,6 +545,7 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
             // The question this pass is entitled to ask is about EXISTENCE, and
             // that is what pending means. A tier added later joins the set by
             // being added to one predicate rather than to this branch.
+            lastLod = lod;
             scoutEmit((lod << SCOUT_PAGEID_CHUNK_BITS) | (page & SCOUT_PAGEID_CHUNK_MASK),
                       hashTable, outList);
 
@@ -555,7 +569,7 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         }
 
         // Opaque; nothing behind it matters.
-        if (state == SVO_PAGE_SOLID) { SCOUT_RECORD(SCOUT_TILE_SOLID); return; }
+        if (state == SVO_PAGE_SOLID) { lastLod = lod; SCOUT_RECORD(SCOUT_TILE_SOLID); return; }
 
         // ⚠️ THE SANCTIONED SPELLING, AS A FLOOR UNDER THE CHAIN ABOVE. Every
         // sentinel is handled by now, so this can only be false if a sixth state
@@ -568,7 +582,12 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         // Resident. Read the density and stop on the surface.
         const size_t offset = (size_t)state * ((size_t)c.pageDim * c.pageDim * c.pageDim)
                             + (size_t)voxel;
+        // ⚠️ THE SOLID-GEOMETRY TEST, AND IT IS THE ONLY THING THAT COUNTS AS A
+        // HIT ON A RESIDENT PAGE. A page being resident says the pager holds it,
+        // not that anything is standing in it; stopping on residency alone would
+        // make every ray through held air report geometry.
         if ((uint32_t)c.pool[offset] >= params.solidThreshold) {
+            lastLod = lod;
             SCOUT_RECORD(SCOUT_TILE_RESIDENT);
             return;
         }
@@ -580,10 +599,26 @@ extern "C" __global__ void svo_scout_kernel(ScoutParams params,
         t += fmaxf(c.voxelMin, 1e-3f);
     }
 
-    // The march ended without deciding: out of steps, or out of world. A ray
-    // that only ever crossed heightmap columns says so, which is what separates
-    // "nothing is there" from "nothing 3D is there".
-    SCOUT_RECORD(sawFallback ? SCOUT_TILE_FALLBACK : SCOUT_TILE_EXHAUSTED);
+    // ── THE MARCH ENDED WITHOUT STOPPING ON ANYTHING ───────────────────────
+    //
+    // ⚠️ REACHING THE END OF THE RAY IS SKY, WHATEVER IT CROSSED ON THE WAY.
+    // Three findings used to collapse into one amber "out of steps", and then
+    // into FALLBACK's blue the moment any heightmap column was crossed -- which,
+    // with columns stamped floor to ceiling, is every ray over terrain. The sky
+    // therefore painted as a finding in the view whose whole job is showing
+    // where geometry is missing.
+    //
+    //   ran out of steps, inside heightmap columns -> FALLBACK. The march was
+    //       grinding through 2.5D ground it can never request a page for, which
+    //       is the one thing the flag can honestly qualify.
+    //   ran out of steps otherwise -> EXHAUSTED. The budget was the limit.
+    //   reached the far plane or left the world -> NONE, painted strict black.
+    //       Nothing was in front of this ray.
+    const bool outOfSteps = step >= params.maxSteps;
+    const uint32_t ending = !outOfSteps  ? SCOUT_TILE_NONE
+                          : sawFallback  ? SCOUT_TILE_FALLBACK
+                                         : SCOUT_TILE_EXHAUSTED;
+    SCOUT_RECORD(ending);
 
 #undef SCOUT_RECORD
 }

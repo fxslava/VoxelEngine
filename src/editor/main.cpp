@@ -50,6 +50,12 @@ namespace {
     //                          --exit-after-frame, which is the only way a run
     //                          ends without a hand on the window. See
     //                          EditorRunOptions::headless.
+    // --dump-diagnostics     : take the "Dump diagnostics" snapshot on the last
+    //                          frame -- every density slot, every cached
+    //                          geometry block, the last PageID readback and the
+    //                          scout's per-ray records, under
+    //                          logs/diagnostics/. Needs --exit-after-frame,
+    //                          which is what defines "the last frame".
     // --raw-codec            : store voxelized density UNCOMPRESSED, so neither
     //                          pack_bitstream_kernel nor the decoder runs. A
     //                          diagnostic that leaves the sector keys, the
@@ -112,6 +118,8 @@ namespace {
                 options.voxelizeAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
             } else if (wcscmp(argv[i], L"--headless") == 0) {
                 options.headless = true;
+            } else if (wcscmp(argv[i], L"--dump-diagnostics") == 0) {
+                options.dumpDiagnosticsOnExit = true;
             } else if (wcscmp(argv[i], L"--raw-codec") == 0) {
                 compute::svo::setSectorCodecBypass(true);
             } else if (wcscmp(argv[i], L"--view-mode") == 0 && i + 1 < argc) {

@@ -158,6 +158,31 @@ namespace compute::svo {
         return true;
     }
 
+    bool SvoScout::readbackTiles(std::vector<uint32_t>& out,
+                                 uint32_t& outTilesX, uint32_t& outTilesY) const {
+        out.clear();
+        outTilesX = outTilesY = 0;
+
+        if (!m_dTiles || m_tilesX == 0 || m_tilesY == 0) return false;
+
+        const size_t count = static_cast<size_t>(m_tilesX) * m_tilesY;
+        if (count > m_tileCapacity) return false;
+
+        // Synchronous on purpose: the caller is a diagnostic dump and wants the
+        // completed march, not whatever is half-written on the streaming stream.
+        if (cuCtxSynchronize() != CUDA_SUCCESS) return false;
+
+        out.resize(count);
+        if (cuMemcpyDtoH(out.data(), m_dTiles, count * sizeof(uint32_t)) != CUDA_SUCCESS) {
+            out.clear();
+            return false;
+        }
+
+        outTilesX = m_tilesX;
+        outTilesY = m_tilesY;
+        return true;
+    }
+
     void SvoScout::destroy() {
         if (m_tilesExtMem) { cuDestroyExternalMemory(m_tilesExtMem); m_tilesExtMem = nullptr; }
         m_dTiles = 0;

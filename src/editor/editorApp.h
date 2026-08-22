@@ -81,6 +81,12 @@ namespace editor {
         /// PageIdFeedback samples is the same on every machine.
         uint32_t headlessWidth  = 1920;
         uint32_t headlessHeight = 1080;
+
+        /// Press "Dump diagnostics" on the last frame, so an unattended run
+        /// leaves the same snapshot the button produces. The button is the only
+        /// other way to reach it, and a diagnostic nothing automated can take is
+        /// one that is never taken on the run that had the fault in it.
+        bool dumpDiagnosticsOnExit = false;
     };
 
     // Which navigation gesture currently owns the pointer. Held as a mode rather

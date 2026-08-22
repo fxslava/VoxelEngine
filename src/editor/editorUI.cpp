@@ -4,6 +4,7 @@
 #include "core/debugVariable.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
+#include "core/pageIdFeedback.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
@@ -275,6 +276,12 @@ namespace editor {
 #else
         viewportPanel.setManipulationEnabled(false);
 #endif
+
+        // The cascade views draw a thermogradient key over the image and it has
+        // to be scaled to the chain that is actually running. Published before
+        // the panel draws, so the key never trails the picture by a frame.
+        viewportPanel.setDebugMaxLod(liveCascades());
+
         viewportPanel.draw(sceneTexture, view, projection);
 
         drawVoxelizeConfirm();
@@ -925,8 +932,8 @@ namespace editor {
         // the words: the radius decides how much of the world has DENSITY behind
         // it, and these decide how much of that has baked GEOMETRY standing by.
         // The second is the larger number -- a surface chunk is ~7,700 vertices
-        // at LOD0 and 1.31x that across all three LODs, at 60 bytes each -- and
-        // it is the one that runs a card out of memory first.
+        // at LOD0 and 1.31x that once its coarser cascades are counted, at 60
+        // bytes each -- and it is the one that runs a card out of memory first.
         ImGui::Spacing();
         ImGui::SeparatorText("Mesh cache");
 
@@ -1465,7 +1472,8 @@ namespace editor {
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             ImGui::SetTooltip("VRAM for cached Marching Cubes geometry.\n\n"
                               "60 bytes per vertex and ~10,000 vertices for a fully detailed\n"
-                              "chunk across all three LODs, so roughly 1.7 chunks per MB.\n"
+                              "chunk once its coarser cascades are counted, so roughly 1.7\n"
+                              "chunks per MB.\n"
                               "This is the number a large sphere runs out of.%s",
                               meshLive ? "" : "\n\nInactive: the render mode is Cubes.");
         }
@@ -1618,20 +1626,25 @@ namespace editor {
                               "is not arriving.");
         }
 
-        // Bars rather than ImGui::PlotHistogram: three buckets with names on
-        // them read better as labelled rows, and PlotHistogram cannot label a
-        // bucket at all. The scale is the largest bucket, not the total, so a
-        // frame that is 95% one cascade still shows the other two.
+        // Bars rather than ImGui::PlotHistogram: labelled rows read better than
+        // unlabelled buckets, and PlotHistogram cannot label one at all. The
+        // scale is the largest bucket rather than the total, so a frame that is
+        // 95% one cascade still shows the others.
+        //
+        // ⚠️ ONE ROW PER LIVE CASCADE, NOT THREE. The three-row version was
+        // written when the chain was three deep and became a readout that simply
+        // did not mention the deep field -- in the panel whose whole job is
+        // saying which cascades the screen is asking for.
+        const uint32_t cascades = std::min(
+            feedback.liveCascades ? feedback.liveCascades : core::PageFeedbackMetrics::kCascades,
+            core::PageFeedbackMetrics::kCascades);
+
         uint32_t peak = 1;
-        for (uint32_t lod = 0; lod < 3; ++lod) peak = std::max(peak, feedback.requestsByLod[lod]);
+        for (uint32_t lod = 0; lod < cascades; ++lod) {
+            peak = std::max(peak, feedback.requestsByLod[lod]);
+        }
 
-        static const ImVec4 kLodColour[3] = {
-            ImVec4(0.35f, 0.80f, 0.45f, 1.0f),   // LOD0 -- full detail
-            ImVec4(0.90f, 0.75f, 0.30f, 1.0f),   // LOD1
-            ImVec4(0.85f, 0.40f, 0.35f, 1.0f),   // LOD2 -- coarsest
-        };
-
-        for (uint32_t lod = 0; lod < 3; ++lod) {
+        for (uint32_t lod = 0; lod < cascades; ++lod) {
             const uint32_t count = feedback.requestsByLod[lod];
             const float fraction = feedback.totalRequests
                                  ? static_cast<float>(count) / static_cast<float>(feedback.totalRequests)
@@ -1640,7 +1653,12 @@ namespace editor {
             char overlay[64];
             snprintf(overlay, sizeof(overlay), "LOD%u  %u  (%.0f%%)", lod, count, fraction * 100.0f);
 
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kLodColour[lod]);
+            // The shared cascade ramp, so a bar here and a band in the viewport
+            // are the same colour for the same cascade.
+            float rgb[3] = {};
+            core::pageIdCascadeColour(lod, cascades, rgb);
+
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f));
             ImGui::ProgressBar(static_cast<float>(count) / static_cast<float>(peak),
                                ImVec2(-FLT_MIN, 0.0f), overlay);
             ImGui::PopStyleColor();
@@ -1723,12 +1741,12 @@ namespace editor {
     //
     // TWO LEVELS: CHUNKS ARE THE FOLDERS
     //
-    // A chunk's blocks -- up to three mesh LODs and three shells -- are laid out
-    // inside that chunk's own cell, so they stay adjacent. Flat, the six blocks
-    // of one chunk scatter across the map by size and the picture stops being
-    // about the world. A cell too small to subdivide is drawn whole rather than
-    // subdivided into invisible slivers, which is also what keeps the layout
-    // cost bounded when a world has thousands of chunks.
+    // A chunk's blocks -- one per cascade it has been baked at -- are laid out
+    // inside that chunk's own cell so they stay adjacent. Flat, they scatter
+    // across the map by size and the picture stops being about the world. A cell
+    // too small to subdivide is drawn whole rather than split into invisible
+    // slivers, which also bounds the layout cost on a world with thousands of
+    // chunks.
     //
     // ⚠️ COLOUR IS NOT LAYER ATTRIBUTION, AND CANNOT BE YET
     //
@@ -1773,8 +1791,9 @@ namespace editor {
             ImGui::SetTooltip("What a cell's hue means.\n\n"
                               "NOT the procedural layer: nothing records which layer a cached\n"
                               "block came from, and most chunks are a composite of the whole\n"
-                              "stack. These four are things the cache knows about itself.\n\n"
-                              "Cubes blocks are drawn dimmer than mesh blocks in every mode.");
+                              "stack. These are things the cache knows about itself.\n\n"
+                              "LOD uses the same cascade ramp as the Density Cache grid\n"
+                              "and the viewport Page LODs view.");
         }
 
         ImGui::SameLine();
@@ -1869,11 +1888,29 @@ namespace editor {
             };
 
             switch (tm.colour) {
-                case CacheTreemap::Colour::Lod:
-                    swatch(0.56f, 0.62f, 0.78f, "LOD0");
-                    swatch(0.33f, 0.62f, 0.78f, "LOD1");
-                    swatch(0.09f, 0.62f, 0.78f, "LOD2");
+                case CacheTreemap::Colour::Lod: {
+                    // ⚠️ ONE SWATCH PER LIVE CASCADE, NOT THREE. The three-entry
+                    // key was written against the old mip chain and left every
+                    // block from LOD3 outward unnamed -- in the mode whose only
+                    // job is naming them. Same ramp as the Density Cache grid
+                    // and the viewport's cascade views.
+                    const uint32_t cascades = liveCascades();
+                    for (uint32_t lod = 0; lod < cascades; ++lod) {
+                        float rgb[3] = {};
+                        core::pageIdCascadeColour(lod, cascades, rgb);
+
+                        char id[16];
+                        snprintf(id, sizeof(id), "%u", lod);
+                        ImGui::ColorButton(id, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f),
+                                           ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop
+                                           | ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoBorder,
+                                           ImVec2(10.0f, 10.0f));
+                        ImGui::SameLine(0.0f, 3.0f);
+                        ImGui::TextUnformatted(id);
+                        ImGui::SameLine(0.0f, 9.0f);
+                    }
                     break;
+                }
                 case CacheTreemap::Colour::State:
                     swatch(0.33f, 0.62f, 0.78f, "Resident");
                     swatch(0.11f, 0.62f, 0.78f, "Stale");
@@ -1990,6 +2027,8 @@ namespace editor {
                                                        : tm.blocks[c.block].macroIdx;
         };
 
+        const uint32_t treemapCascades = liveCascades();
+
         const auto colourOf = [&](const CacheTreemap::Cell& c) -> ImU32 {
             // A per-chunk value jitter in the non-Chunk modes, so two same-hue
             // neighbours are still two cells rather than one blob.
@@ -2003,9 +2042,15 @@ namespace editor {
 
             float hue = 0.0f, sat = 0.62f, val = 0.78f;
             switch (tm.colour) {
-                case CacheTreemap::Colour::Lod:
-                    hue = (b.lod == 0) ? 0.56f : (b.lod == 1) ? 0.33f : 0.09f;
+                case CacheTreemap::Colour::Lod: {
+                    // The shared cascade ramp, converted to HSV so the per-chunk
+                    // value jitter below still applies -- without it two same-LOD
+                    // neighbours merge into one blob.
+                    float rgb[3] = {};
+                    core::pageIdCascadeColour(b.lod, treemapCascades, rgb);
+                    ImGui::ColorConvertRGBtoHSV(rgb[0], rgb[1], rgb[2], hue, sat, val);
                     break;
+                }
                 case CacheTreemap::Colour::State:
                     switch (b.state) {
                         case core::GeometryCacheState::Resident: hue = 0.33f; break;
@@ -2134,35 +2179,6 @@ namespace editor {
         }
     }
 
-    // ==========================================================================
-    // THE DENSITY CACHE -- THE O(1) POOL, SLOT BY SLOT
-    //
-    // The other half of the pair. The Geometry Cache Treemap is about a pool
-    // whose blocks are all different sizes; this is about a pool whose slots are
-    // all the SAME size -- 32768 bytes, at every cascade, which is what makes a
-    // single arena serve LOD0, LOD1 and LOD2 alike (coarsePageSpace.h). So this
-    // one is a grid, and every claim it makes is about colour and arrangement
-    // rather than about area. See the note over drawDensityCache() in the header
-    // for why that is not a lesser version of the treemap.
-    //
-    // ══ WHAT IT IS FOR, WHICH IS NOT "COMPLETENESS" ═════════════════════════
-    //
-    // Three questions no counter in the engine answers:
-    //
-    //   1. HOW MUCH OF THE ARENA IS DOING WORK NOBODY ASKED FOR. Ghost
-    //      neighbours -- slots held only so some other chunk's mesh can sample
-    //      across a boundary -- are drawn in their own colour. A thin rind of
-    //      them around whatever is baking is correct and expected. A field of
-    //      them is the cascade shift 19 removed, coming back.
-    //   2. WHETHER THE ARENA IS BEING HELD OPEN OR HELD SHUT. The Hold mode
-    //      colours by the reason a slot cannot be taken: a pin, the working-set
-    //      lock, or unencoded user data. An arena that is nominally full but
-    //      entirely locked is a SIZING problem; one that is full of pins is a
-    //      caller leaking them, and the two have identical occupancy figures.
-    //   3. WHERE THE FREE SLOTS ARE. The free list is a stack, so a healthy
-    //      arena's holes cluster; holes scattered evenly through the grid mean
-    //      slots are being returned from all over, which is churn.
-    // ==========================================================================
     // ==========================================================================
     // THE L2 BITSTREAM CACHE
     //
@@ -2451,23 +2467,19 @@ namespace editor {
         ImGui::End();
     }
 
-    // ══════════════════ THE CASCADE STRIP ══════════════════
+    // --- The cascade table ----------------------------------------------------
     //
-    // One row per live cascade, coarsest question first: is there anything
-    // resident up there to fall back to?
+    // One row per live cascade: is there anything resident up there for rule 4's
+    // walk up the tree to land on? The grid above says how full the pool is; the
+    // walk crosses ELEVEN arenas, and a hole means it found nothing in any of
+    // them -- which one arena's occupancy cannot distinguish from a bake that
+    // never ran.
     //
-    // ⚠️ THIS IS THE HALF OF THE WINDOW THAT RULE 4 MADE NECESSARY. The
-    // grid below shows one arena in detail and answers "is it full". The walk up
-    // the tree crosses ELEVEN arenas, and a hole in the picture means it found
-    // nothing in any of them -- which a single arena's occupancy cannot
-    // distinguish from a bake that never ran. Read as a column, `in use` at
-    // LOD1..LOD2 is what says a plug had somewhere to come from.
-    //
-    // ⚠️ AND THE `blends` COLUMN IS THE ONE TO READ ON A BAKED SCENE. A
-    // coarse group of a frozen layer is served by decoding that layer's own
-    // bitstream; `fills` climbing while `blends` stays at 0 means every group
-    // was evaluated against a CSG stack the voxelize destroyed, i.e. the far
-    // field is fully resident and made of air.
+    // `blends` is the column to read on a baked scene: a coarse group of a
+    // frozen layer is served by decoding that layer's own bitstream, so `fills`
+    // climbing while `blends` stays at zero means every group was evaluated
+    // against a CSG stack the voxelize destroyed -- a far field that is fully
+    // resident and made of air.
     void EditorUI::drawDensityCascades(const core::DensityArenaMetrics& metrics) {
         ImGui::SeparatorText("Cascades");
 
@@ -2476,7 +2488,7 @@ namespace editor {
             return;
         }
 
-        ImGui::TableSetupColumn("LOD",      ImGuiTableColumnFlags_WidthFixed, 44.0f);
+        ImGui::TableSetupColumn("LOD",      ImGuiTableColumnFlags_WidthFixed, 52.0f);
         ImGui::TableSetupColumn("Slots",    ImGuiTableColumnFlags_WidthStretch, 1.6f);
         ImGui::TableSetupColumn("Covers",   ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableSetupColumn("Fills",    ImGuiTableColumnFlags_WidthStretch, 0.8f);
@@ -2484,18 +2496,32 @@ namespace editor {
         ImGui::TableSetupColumn("Full",     ImGuiTableColumnFlags_WidthStretch, 0.7f);
         ImGui::TableHeadersRow();
 
+        const uint32_t cascades = metrics.liveCascades ? metrics.liveCascades
+                                                       : core::DensityArenaMetrics::kCascades;
+
         for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
             const core::DensityCascadeResidency& c = metrics.cascade[lod];
             if (!c.live) continue;
 
             ImGui::TableNextRow();
 
+            // The swatch is the row's link to the grid above: the same colour a
+            // slot of this cascade is painted with there.
             ImGui::TableNextColumn();
-            char label[16];
-            snprintf(label, sizeof(label), "LOD%u", lod);
-            if (ImGui::Selectable(label, densityCache.cascade == lod,
-                                  ImGuiSelectableFlags_SpanAllColumns)) {
-                densityCache.cascade = lod;
+            {
+                float rgb[3] = {};
+                core::pageIdCascadeColour(lod, cascades, rgb);
+
+                // Unique per row: ImGui tables push an id per COLUMN and not per
+                // row, so one literal here would give every swatch the same id.
+                char swatchId[24];
+                snprintf(swatchId, sizeof(swatchId), "##cascadeSwatch%u", lod);
+                ImGui::ColorButton(swatchId, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f),
+                                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop
+                                   | ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoBorder,
+                                   ImVec2(10.0f, 10.0f));
+                ImGui::SameLine(0.0f, 5.0f);
+                ImGui::Text("%u", lod);
             }
 
             ImGui::TableNextColumn();
@@ -2508,10 +2534,9 @@ namespace editor {
 
             // ⚠️ THE SCALE, WITHOUT WHICH THE BAR LIES. 15 of 16 slots at LOD5
             // is not "nearly full" -- it is the entire world resident, because
-            // that cascade has sixteen groups in it and each one covers 32,768
-            // chunks. initializeCoarseCascade() clamps a pool to its group
-            // count, so a deep cascade being at 100% is the correct steady
-            // state and not a warning.
+            // that cascade has sixteen groups and each covers 32,768 chunks.
+            // initializeCoarseCascade() clamps a pool to its group count, so a
+            // deep cascade at 100% is the correct steady state.
             ImGui::TableNextColumn();
             if (c.chunksPerGroup > 1) {
                 ImGui::Text("%llu grp x%llu",
@@ -2527,8 +2552,8 @@ namespace editor {
             if (lod == 0) {
                 ImGui::TextDisabled("--");
             } else if (c.fills > 0 && c.layerBlends == 0) {
-                // Amber rather than red: it is correct and expected in a purely
-                // procedural world, and it is the whole diagnosis in a baked one.
+                // Amber rather than red: correct and expected in a purely
+                // procedural world, and the whole diagnosis in a baked one.
                 ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "0");
             } else {
                 ImGui::Text("%llu", (unsigned long long)c.layerBlends);
@@ -2545,9 +2570,9 @@ namespace editor {
 
         ImGui::EndTable();
 
+        ImGui::TextDisabled("Every pageable cascade, which is what rule 4's fallback walks up.");
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Every pageable cascade, which is what rule 4's fallback walks up.\n\n"
-                              "Blends: coarse groups a VoxelLayer's own bitstream went into. Zero\n"
+            ImGui::SetTooltip("Blends: coarse groups a VoxelLayer's own bitstream went into. Zero\n"
                               "with fills climbing, on a scene whose terrain is a baked layer,\n"
                               "means the far field is resident and made of air.\n\n"
                               "Covers says the SCALE: 15/16 slots at LOD5 is the whole world\n"
@@ -2555,8 +2580,45 @@ namespace editor {
         }
     }
 
+    uint32_t EditorUI::liveCascades() const {
+        if (context && context->queryDensityArenaMetrics) {
+            const core::DensityArenaMetrics m = context->queryDensityArenaMetrics();
+            if (m.available && m.liveCascades > 0) return m.liveCascades;
+        }
+        return core::kPageIdPaletteCascades;
+    }
+
+    // ==========================================================================
+    // THE DENSITY CACHE -- ONE POOL, EVERY CASCADE, SLOT BY SLOT
+    //
+    // The geometry treemap sizes cells by bytes because its blocks are all
+    // different sizes. Every density slot is the same 32,768 bytes at every
+    // cascade (coarsePageSpace.h), so area would encode a constant: this is a
+    // uniform grid, and the whole signal is in the colour and the arrangement.
+    //
+    // ⚠️ ONE GRID OVER ALL ELEVEN ARENAS, NOT A DROPDOWN OVER THEM. The pool is
+    // one cache and the question worth asking of it -- did rule 4's walk up the
+    // tree have anywhere to land -- is about the arenas TOGETHER. A filter that
+    // showed one at a time could only ever answer "is THIS one full", which is
+    // the reading that sends people looking at pool sizes for a hole that is a
+    // missing parent. Each slot carries its own cascade, so the thermogradient
+    // is what keeps eleven index spaces legible in one picture.
+    //
+    // Three questions no counter answers:
+    //
+    //   1. How much of the arena is doing work nobody asked for. Ghost
+    //      neighbours -- slots held only so some other chunk's mesh can sample
+    //      across a boundary -- have their own colour. A thin rind around
+    //      whatever is baking is correct; a field of them is not.
+    //   2. Whether the arena is held open or held shut. The Hold mode colours by
+    //      the reason a slot cannot be taken. An arena that is nominally full but
+    //      entirely locked is a SIZING problem; one full of pins is a caller
+    //      leaking them, and the two have identical occupancy figures.
+    //   3. Where the free slots are. The free list is a stack, so a healthy
+    //      arena's holes cluster; holes scattered evenly mean churn.
+    // ==========================================================================
     void EditorUI::drawDensityCache() {
-        ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(660.0f, 620.0f), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Density Cache", &showDensityCache)) {
             ImGui::End();
             return;
@@ -2579,11 +2641,16 @@ namespace editor {
         }
 
         DensityCacheView& dv = densityCache;
+        const uint32_t cascades = m.liveCascades ? m.liveCascades
+                                                 : core::DensityArenaMetrics::kCascades;
 
         // --- The numbers ------------------------------------------------------
+        //
+        // The fine arena's, which is the one the counters below belong to. The
+        // coarse arenas' occupancy is per-cascade and lives in the table.
         char poolBytes[32];
         formatBytes(static_cast<uint64_t>(m.slotCount) * m.slotBytes, poolBytes, sizeof(poolBytes));
-        ImGui::Text("%u slots -- %s, %u B each", m.slotCount, poolBytes, m.slotBytes);
+        ImGui::Text("LOD0 arena: %u slots -- %s, %u B each", m.slotCount, poolBytes, m.slotBytes);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Uniform at every cascade. A LOD2 page covers 4x4x4 chunks of\n"
                               "world at a 4x voxel step, and is still 32 KiB -- which is why\n"
@@ -2600,9 +2667,9 @@ namespace editor {
                     m.pinnedSlots, m.lockedSlots, m.dirtySlots, m.editedSlots, m.encodingSlots);
 
         // ⚠️ THE GHOST LINE IS THE ONE THIS WINDOW EXISTS FOR. Coloured only
-        // when it is a large share of the arena, because a small rind is the
-        // correct steady state and a permanently amber row trains the eye past
-        // exactly the number it is supposed to catch.
+        // when it is a large share of the arena: a small rind is the correct
+        // steady state, and a permanently amber row trains the eye past exactly
+        // the number it is supposed to catch.
         const float ghostShare = m.slotsInUse ? (float)m.ghostSlots / (float)m.slotsInUse : 0.0f;
         if (ghostShare > 0.5f) {
             ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
@@ -2620,9 +2687,9 @@ namespace editor {
                               "means the bake's halo is reaching further than the arena can\n"
                               "afford, which is a job-size or arena-size question.\n\n"
                               "Suppressed announcements: %llu -- of which %llu were later\n"
-                              "wanted properly and announced after all. The second number\n"
-                              "staying at zero forever would mean the debt is never paid,\n"
-                              "which is holes in the world rather than a saving.",
+                              "wanted properly and announced after all. The second staying at\n"
+                              "zero forever would mean the debt is never paid, which is holes\n"
+                              "in the world rather than a saving.",
                               (unsigned long long)m.boundarySampleFaults,
                               (unsigned long long)m.deferredAnnouncements);
         }
@@ -2643,49 +2710,29 @@ namespace editor {
             }
         }
 
-        drawDensityCascades(m);
+        drawDiagnosticsDumpButton();
 
         // --- Controls ---------------------------------------------------------
-        static const char* kColourNames[] = { "Status", "Age", "Hold" };
+        static const char* kColourNames[] = { "Cascade", "Status", "Age", "Hold" };
         static_assert(IM_ARRAYSIZE(kColourNames) == static_cast<int>(DensityCacheView::Colour::Count),
                       "colour mode names out of step with the enum");
 
-        ImGui::SeparatorText("Slots");
+        ImGui::SeparatorText("Slots -- every cascade");
         int colourIdx = static_cast<int>(dv.colour);
         ImGui::SetNextItemWidth(140.0f);
         if (ImGui::Combo("##densityColour", &colourIdx, kColourNames, IM_ARRAYSIZE(kColourNames))) {
             dv.colour = static_cast<DensityCacheView::Colour>(colourIdx);
         }
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(90.0f);
-        {
-            // ⚠️ THE GRID BELOW IS ONE CASCADE AT A TIME, AND WHICH ONE HAS TO
-            // BE SAID. A coarse slot holds a GROUP, not a chunk, so its
-            // coordinates are cells of that cascade's own table -- reading them
-            // as macro-chunks would put every tooltip somewhere else in the
-            // world. The label is the whole product here.
-            char label[32];
-            snprintf(label, sizeof(label), "LOD%u", dv.cascade);
-            if (ImGui::BeginCombo("##densityCascade", label)) {
-                for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
-                    if (!m.cascade[lod].live) continue;
-                    char row[32];
-                    snprintf(row, sizeof(row), "LOD%u", lod);
-                    if (ImGui::Selectable(row, dv.cascade == lod)) dv.cascade = lod;
-                }
-                ImGui::EndCombo();
-            }
-        }
-        ImGui::SameLine();
         ImGui::Checkbox("Freeze", &dv.frozen);
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Stops re-reading the arena. A bake churns hundreds of slots a\n"
+            ImGui::SetTooltip("Stops re-reading the arenas. A bake churns hundreds of slots a\n"
                               "second, so a live grid re-colours under the cursor.");
         }
 
         // --- This frame's snapshot -------------------------------------------
         if (!dv.frozen) {
-            if (context->queryDensityArenaSlots) context->queryDensityArenaSlots(dv.cascade, dv.slots);
+            if (context->queryDensityArenaSlots) context->queryDensityArenaSlots(dv.slots);
             else                                 dv.slots.clear();
         }
 
@@ -2701,25 +2748,52 @@ namespace editor {
             ImGui::TextUnformatted(label);
             ImGui::SameLine(0.0f, 10.0f);
         };
+
         switch (dv.colour) {
-            case DensityCacheView::Colour::Status:
-                swatch(0.0f,  0.0f,  0.20f, "Free");
-                swatch(0.33f, 0.60f, 0.80f, "Resident");
-                swatch(0.09f, 0.85f, 0.90f, "Ghost");
-                swatch(0.58f, 0.65f, 0.85f, "Encoding");
+            case DensityCacheView::Colour::Cascade: {
+                // The same ramp the viewport's Page LODs key draws, so a colour
+                // means one cascade everywhere in the editor.
+                for (uint32_t lod = 0; lod < cascades; ++lod) {
+                    float rgb[3] = {};
+                    core::pageIdCascadeColour(lod, cascades, rgb);
+
+                    char id[16];
+                    snprintf(id, sizeof(id), "%u", lod);
+                    ImGui::ColorButton(id, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f),
+                                       ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop
+                                       | ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoBorder,
+                                       ImVec2(10.0f, 10.0f));
+                    ImGui::SameLine(0.0f, 3.0f);
+                    ImGui::TextUnformatted(id);
+                    ImGui::SameLine(0.0f, 9.0f);
+                }
+                swatch(0.0f, 0.0f, 0.20f, "free");
                 ImGui::NewLine();
+                ImGui::TextDisabled("hot = fine, cold = coarse; free slots stay dark");
+                break;
+            }
+            case DensityCacheView::Colour::Status:
+                swatch(0.0f,  0.0f,  0.20f, "free");
+                swatch(0.33f, 0.60f, 0.80f, "resident");
+                swatch(0.09f, 0.85f, 0.90f, "ghost neighbour");
+                swatch(0.58f, 0.65f, 0.85f, "encoding");
+                ImGui::NewLine();
+                ImGui::TextDisabled("what the slot is doing, not why it cannot be taken");
                 break;
             case DensityCacheView::Colour::Age:
                 swatch(0.33f, 0.60f, 0.85f, "just used");
                 swatch(0.10f, 0.60f, 0.75f, "cold");
-                ImGui::TextDisabled("(the LRU's own ranking -- the cold end is evicted first)");
+                swatch(0.0f,  0.0f,  0.20f, "free");
+                ImGui::NewLine();
+                ImGui::TextDisabled("the LRU's own ranking -- the cold end is evicted first");
                 break;
             case DensityCacheView::Colour::Hold:
                 swatch(0.0f,  0.0f,  0.28f, "takeable");
                 swatch(0.55f, 0.70f, 0.90f, "pinned");
-                swatch(0.80f, 0.55f, 0.85f, "locked");
+                swatch(0.80f, 0.55f, 0.85f, "working-set locked");
                 swatch(0.02f, 0.75f, 0.85f, "unencoded edit");
                 ImGui::NewLine();
+                ImGui::TextDisabled("ordered by which refusal wins, which is the arena's own order");
                 break;
             case DensityCacheView::Colour::Count:
                 break;
@@ -2728,12 +2802,19 @@ namespace editor {
         // --- The grid ---------------------------------------------------------
         //
         // Square-ish cells over the available width, sized so the whole pool
-        // fits without scrolling: at 8,192 slots a 90-wide grid is 91 rows, and
-        // a pool you have to scroll is a pool you cannot see the shape of.
+        // fits without scrolling: a pool you have to scroll is a pool you cannot
+        // see the shape of. Cascade-major, so each arena is a contiguous run and
+        // the boundaries between them read as bands.
         const ImVec2 origin = ImGui::GetCursorScreenPos();
         ImVec2 avail = ImGui::GetContentRegionAvail();
         avail.x = std::max(avail.x, 64.0f);
         avail.y = std::max(avail.y, 120.0f);
+
+        // The cascade table below needs room; the grid takes what is left over
+        // it rather than claiming every remaining pixel.
+        const float tableHeight = ImGui::GetTextLineHeightWithSpacing()
+                                * static_cast<float>(cascades + 4);
+        avail.y = std::max(avail.y - tableHeight, 120.0f);
 
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
@@ -2745,7 +2826,8 @@ namespace editor {
         const uint32_t count = static_cast<uint32_t>(dv.slots.size());
         if (count == 0) {
             draw->AddText(ImVec2(origin.x + 8.0f, origin.y + 8.0f),
-                          ImGui::GetColorU32(kTextDim), "The arena is not reporting any slots.");
+                          ImGui::GetColorU32(kTextDim), "The arenas are not reporting any slots.");
+            drawDensityCascades(m);
             ImGui::End();
             return;
         }
@@ -2772,8 +2854,18 @@ namespace editor {
             const ImVec2 p0(origin.x + col * cellW, origin.y + row * cellH);
             const ImVec2 p1(p0.x + cellW - pad, p0.y + cellH - pad);
 
+            ImU32 fill = 0;
             float h = 0.0f, sat = 0.0f, v = 0.20f;
+
             switch (dv.colour) {
+                case DensityCacheView::Colour::Cascade: {
+                    if (s.kind == core::DensitySlotKind::Free) { v = 0.20f; break; }
+                    float rgb[3] = {};
+                    core::pageIdCascadeColour(s.lod, cascades, rgb);
+                    fill = ImGui::ColorConvertFloat4ToU32(ImVec4(rgb[0], rgb[1], rgb[2], 1.0f));
+                    break;
+                }
+
                 case DensityCacheView::Colour::Status:
                     switch (s.kind) {
                         case core::DensitySlotKind::Free:           v = 0.20f; break;
@@ -2785,11 +2877,10 @@ namespace editor {
 
                 case DensityCacheView::Colour::Age: {
                     if (s.kind == core::DensitySlotKind::Free) { v = 0.20f; break; }
-                    // Saturating ramp. Anything colder than this is equally cold
-                    // as far as the eviction order is concerned, and a ramp
-                    // normalised to the OLDEST slot would re-scale itself every
-                    // frame -- so the same colour would mean a different age
-                    // from one frame to the next.
+                    // Saturating ramp. Anything colder is equally cold as far as
+                    // the eviction order is concerned, and a ramp normalised to
+                    // the OLDEST slot would re-scale every frame -- so the same
+                    // colour would mean a different age from frame to frame.
                     const float t = std::min(1.0f, (float)s.age / 240.0f);
                     h   = 0.33f - 0.23f * t;
                     sat = 0.60f;
@@ -2798,12 +2889,11 @@ namespace editor {
                 }
 
                 case DensityCacheView::Colour::Hold:
-                    // ⚠️ ORDERED BY WHICH REASON WINS, and the order matches the
-                    // arena's own rule rather than reading nicely. A slot that is
-                    // pinned is unavailable whatever else is true of it; the
-                    // working-set lock is the next hard refusal; holding an
-                    // unencoded edit is the ONE RULE and comes last only because
-                    // the first two already exclude it from the search.
+                    // ⚠️ ORDERED BY WHICH REASON WINS, matching the arena's own
+                    // rule rather than reading nicely. A pinned slot is
+                    // unavailable whatever else is true of it; the working-set
+                    // lock is the next hard refusal; holding an unencoded edit
+                    // is last only because the first two already exclude it.
                     if (s.kind == core::DensitySlotKind::Free)      { v = 0.20f; }
                     else if (s.pins > 0)                           { h = 0.55f; sat = 0.70f; v = 0.90f; }
                     else if (s.locked)                             { h = 0.80f; sat = 0.55f; v = 0.85f; }
@@ -2815,10 +2905,22 @@ namespace editor {
                     break;
             }
 
-            draw->AddRectFilled(p0, p1, hsvColour(h, sat, v, 1.0f));
+            draw->AddRectFilled(p0, p1, fill ? fill : hsvColour(h, sat, v, 1.0f));
             if (gridHovered && mouse.x >= p0.x && mouse.x < p1.x &&
                                mouse.y >= p0.y && mouse.y < p1.y) {
                 hovered = i;
+            }
+        }
+
+        // Where one arena ends and the next begins. Without it, eleven index
+        // spaces in one picture look like one.
+        {
+            const ImU32 divider = ImGui::GetColorU32(withAlpha(kText, 0.35f));
+            for (uint32_t i = 1; i < count; ++i) {
+                if (dv.slots[i].lod == dv.slots[i - 1].lod) continue;
+                const uint32_t col = i % columns, row = i / columns;
+                const ImVec2 p0(origin.x + col * cellW, origin.y + row * cellH);
+                draw->AddLine(p0, ImVec2(p0.x, p0.y + cellH), divider, 1.5f);
             }
         }
 
@@ -2834,18 +2936,26 @@ namespace editor {
                           ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
 
             ImGui::BeginTooltip();
-            ImGui::Text("Slot %u of %u", hovered, count);
+            ImGui::Text("LOD%u slot", static_cast<uint32_t>(s.lod));
             if (s.kind == core::DensitySlotKind::Free) {
                 ImGui::TextDisabled("Free -- on the free list, next acquire may take it");
             } else {
                 ImGui::Separator();
-                ImGui::Text("Chunk (%u, %u, %u)", s.cx, s.cy, s.cz);
-                ImGui::TextDisabled("macro #%u", s.macroIdx);
+                // ⚠️ THE UNIT DEPENDS ON THE CASCADE. A coarse slot holds a
+                // GROUP indexed in that cascade's own table; calling it a chunk
+                // would put the reader somewhere else in the world.
+                if (s.lod == 0) {
+                    ImGui::Text("Chunk (%u, %u, %u)", s.cx, s.cy, s.cz);
+                } else {
+                    ImGui::Text("Group (%u, %u, %u) of the LOD%u grid",
+                                s.cx, s.cy, s.cz, static_cast<uint32_t>(s.lod));
+                }
+                ImGui::TextDisabled("index #%u", s.macroIdx);
                 ImGui::Separator();
 
                 switch (s.kind) {
                     case core::DensitySlotKind::Resident:
-                        ImGui::TextUnformatted("Resident -- somebody asked for this chunk");
+                        ImGui::TextUnformatted("Resident -- somebody asked for this page");
                         break;
                     case core::DensitySlotKind::GhostNeighbour:
                         ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
@@ -2875,7 +2985,43 @@ namespace editor {
             ImGui::EndTooltip();
         }
 
+        // Below the grid, not above it: the grid is the picture and the table is
+        // the reference for it, so the eye meets them in that order.
+        drawDensityCascades(m);
+
         ImGui::End();
+    }
+
+    // The one control that writes to disk. Beside the density counters because
+    // that is where somebody stands when the question "why is there a hole when
+    // the pool is not full" comes up -- and the answer needs the scout's per-ray
+    // records and the PageID readback, neither of which any panel can show whole.
+    void EditorUI::drawDiagnosticsDumpButton() {
+        if (!context || !context->cmdDumpDebugDiagnostics) return;
+
+        if (ImGui::Button("Dump diagnostics")) {
+            densityCache.lastDumpPath = context->cmdDumpDebugDiagnostics();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Writes logs/diagnostics/<timestamp>/ --\n\n"
+                              "  density_slots.csv    every slot of every live cascade\n"
+                              "  geometry_blocks.csv  what the geometry cache holds\n"
+                              "  pageid_requests.csv  the last raster readback, verbatim\n"
+                              "  spike_tiles.csv      the scout's per-ray outcomes\n\n"
+                              "The last two are the pair that separates a hole nobody asked\n"
+                              "for from one that was asked for and never arrived.\n\n"
+                              "The scout readback SYNCHRONISES the CUDA context, so this\n"
+                              "costs a frame. It is a button and not a per-frame readout for\n"
+                              "exactly that reason.");
+        }
+
+        if (!densityCache.lastDumpPath.empty()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("-> %s", densityCache.lastDumpPath.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", densityCache.lastDumpPath.c_str());
+            }
+        }
     }
 
     void EditorUI::drawStreamingMetrics() {

@@ -795,6 +795,11 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
     // faulting in a view the camera has already left. See the header.
     m_visibleWanted.clear();
 
+    // The frame's requests kept verbatim, for the diagnostic dump. Cleared with
+    // the rest above, so "nothing was reported" and "the last report is stale"
+    // cannot be confused.
+    m_lastVisiblePacked.assign(packedIds, packedIds + (packedIds ? count : 0u));
+
     if (!packedIds) return;
 
     const uint32_t gridCells = m_gridX * m_gridY * m_gridZ;

@@ -407,6 +407,18 @@ namespace editor {
          */
         void captureSculptInto(entt::registry& registry);
 
+        /**
+         * @brief Writes one diagnostic snapshot of the paging state to disk.
+         *
+         * Every density slot across every live cascade, every cached geometry
+         * block, the last PageID readback verbatim, and a blocking readback of
+         * the scout's per-ray tile buffer -- into a timestamped directory under
+         * logs/diagnostics.
+         *
+         * @return the directory written, or an empty string on failure.
+         */
+        std::string dumpDebugDiagnostics();
+
     private:
         /// Pushes a freshly loaded scene's serialised strokes into the live
         /// canvas, once. Driven from update(); see the .cpp for why it needs no

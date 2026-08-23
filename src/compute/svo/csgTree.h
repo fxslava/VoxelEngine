@@ -122,6 +122,8 @@ namespace compute::svo {
 
         std::vector<uint64_t> subtree(uint64_t uuid) const;
 
+        uint64_t subtreeSignature(uint64_t uuid) const;
+
         bool canParent(uint64_t child, uint64_t parent) const;
 
         int subtreeHeight(uint64_t uuid) const;

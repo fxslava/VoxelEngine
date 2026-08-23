@@ -319,18 +319,21 @@ namespace editor {
     void EditorApp::drawBakeOverlay() {
         bakeOverlay.setWindowId("##VoxelizeProgress");
 
+        const core::AsyncProgress& progress = voxelWorld.voxelizeProgress();
+
         LoadingOverlayState state;
         state.visible       = voxelWorld.voxelizeRunning();
         state.dimBackground = false;
         state.anchor        = LoadingOverlayAnchor::BottomRight;
         state.title         = "Voxelizing layer";
-        state.fraction      = voxelWorld.voxelizeProgress();
+        state.fraction      = progress.fraction();
         state.cancellable   = true;
 
         if (state.visible) {
-            char label[64];
-            std::snprintf(label, sizeof(label), "Layer %016llx",
-                          static_cast<unsigned long long>(voxelWorld.voxelizeLayer()));
+            char label[96];
+            std::snprintf(label, sizeof(label), "Layer %016llx -- %s",
+                          static_cast<unsigned long long>(voxelWorld.voxelizeLayer()),
+                          progress.status().c_str());
             state.status = label;
             state.detail = "The editor stays live; the bake runs on its own thread.";
         }

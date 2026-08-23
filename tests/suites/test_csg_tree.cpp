@@ -1142,3 +1142,94 @@ TEST(CsgLayerReorder, DenseRenumberingSurvivesRepeatedDrags) {
     std::sort(sorted.begin(), sorted.end());
     EXPECT_EQ(sorted, (std::vector<uint64_t>{ 10, 20, 30, 40 }));
 }
+
+TEST(CsgTreeSubtreeSignature, TheSameSceneSignsTheSameWay) {
+    TreeFixture world;
+    const uint64_t sphere = world.addSphere(6.0f, { 10.0f, 0.0f, 0.0f });
+    const uint64_t layer  = world.addLayer(VoxelBlendMode::Union, sphere);
+
+    CsgTree first;
+    world.rebuild(first);
+
+    CsgTree second;
+    world.rebuild(second);
+
+    EXPECT_NE(first.subtreeSignature(layer), 0u)
+        << "a layer that is in the tree signed as absent, so the bake's guard would never fire";
+    EXPECT_EQ(first.subtreeSignature(layer), second.subtreeSignature(layer))
+        << "two rebuilds of an untouched scene signed differently. The voxelizer compares this "
+           "across the seconds a bake takes, so an unstable signature throws away every bake";
+}
+
+TEST(CsgTreeSubtreeSignature, MovingTheGeometryUnderALayerChangesIt) {
+    TreeFixture world;
+    const uint64_t sphere = world.addSphere(6.0f, { 10.0f, 0.0f, 0.0f });
+    const uint64_t layer  = world.addLayer(VoxelBlendMode::Union, sphere);
+
+    CsgTree before;
+    world.rebuild(before);
+    const uint64_t was = before.subtreeSignature(layer);
+
+    world.transformOf(sphere).position = { 40.0f, 0.0f, 0.0f };
+
+    CsgTree after;
+    world.rebuild(after);
+
+    EXPECT_NE(after.subtreeSignature(layer), was)
+        << "a sphere moved 30 m and the layer signed the same. A bake in flight would be "
+           "published as though it described where the sphere is now";
+}
+
+TEST(CsgTreeSubtreeSignature, ResizingTheGeometryUnderALayerChangesIt) {
+    TreeFixture world;
+    const uint64_t sphere = world.addSphere(6.0f, { 10.0f, 0.0f, 0.0f });
+    const uint64_t layer  = world.addLayer(VoxelBlendMode::Union, sphere);
+
+    CsgTree before;
+    world.rebuild(before);
+    const uint64_t was = before.subtreeSignature(layer);
+
+    world.registry.get<core::VoxelSphereComponent>(world.entityOf(sphere)).radius = 18.0f;
+
+    CsgTree after;
+    world.rebuild(after);
+
+    EXPECT_NE(after.subtreeSignature(layer), was)
+        << "a sphere tripled in radius and the layer signed the same";
+}
+
+TEST(CsgTreeSubtreeSignature, EditsOutsideTheLayerLeaveItAlone) {
+    TreeFixture world;
+    const uint64_t baked   = world.addSphere(6.0f, { 10.0f, 0.0f, 0.0f });
+    const uint64_t layer   = world.addLayer(VoxelBlendMode::Union, baked, 0);
+    const uint64_t other   = world.addSphere(4.0f, { 90.0f, 0.0f, 0.0f });
+    const uint64_t another = world.addLayer(VoxelBlendMode::Union, other, 1);
+
+    CsgTree before;
+    world.rebuild(before);
+    const uint64_t was = before.subtreeSignature(layer);
+
+    world.transformOf(other).position = { 120.0f, 30.0f, 0.0f };
+
+    CsgTree after;
+    world.rebuild(after);
+
+    EXPECT_EQ(after.subtreeSignature(layer), was)
+        << "editing a sphere in a different layer changed the baking layer's signature. The "
+           "editor stays live during a bake, so a guard this broad throws away a good bake "
+           "every time the user touches anything";
+    EXPECT_NE(after.subtreeSignature(another), 0u);
+}
+
+TEST(CsgTreeSubtreeSignature, ALayerThatIsGoneSignsAsAbsent) {
+    TreeFixture world;
+    const uint64_t sphere = world.addSphere(6.0f, { 10.0f, 0.0f, 0.0f });
+    const uint64_t layer  = world.addLayer(VoxelBlendMode::Union, sphere);
+
+    CsgTree tree;
+    world.rebuild(tree);
+    ASSERT_NE(tree.subtreeSignature(layer), 0u);
+
+    EXPECT_EQ(tree.subtreeSignature(layer + 0x9999), 0u)
+        << "a uuid that is not in the tree signed as though it were present";
+}

@@ -4,8 +4,7 @@
 
 namespace compute::svo {
     bool VoxelizeTask::start(CudaManager* cuda, OfflineVoxelizer* voxelizer, const CsgTree& tree,
-                             uint64_t layerUuid, const WorldBounds& bounds,
-                             uint32_t maxLod, float bandMetres, VoxelStorageMode storage) {
+                             const VoxelizeTaskDesc& desc) {
         if (isRunning()) {
             LOG_WARN("[VoxelizeTask] A layer is already baking; refusing to start another. The "
                      "voxelizer owns one scratch pool and one encoder, and two passes would "
@@ -16,9 +15,16 @@ namespace compute::svo {
             LOG_ERROR("[VoxelizeTask] Cannot voxelize: no voxelizer.");
             return false;
         }
-        if (bounds.isEmpty()) {
+        if (!desc.sink) {
+            LOG_ERROR("[VoxelizeTask] Cannot voxelize layer {:016x}: no sector sink. The bake "
+                      "streams into its layer as it encodes and keeps nothing, so a bake with "
+                      "nowhere to write would burn the GPU and produce no density.",
+                      desc.layerUuid);
+            return false;
+        }
+        if (desc.bounds.isEmpty()) {
             LOG_WARN("[VoxelizeTask] Cannot voxelize layer {:016x}: its influence box is empty.",
-                     layerUuid);
+                     desc.layerUuid);
             return false;
         }
 
@@ -26,29 +32,36 @@ namespace compute::svo {
 
         m_cuda      = cuda;
         m_voxelizer = voxelizer;
-        m_layerUuid = layerUuid;
+        m_layerUuid = desc.layerUuid;
         m_result    = OfflineVoxelizeResult{};
 
+        m_progress       = desc.progress ? desc.progress : &m_ownProgress;
+        m_reservedPhases = desc.reservedPhases;
+
         m_control.cancel.store(false, std::memory_order_relaxed);
-        m_control.pagesDone.store(0, std::memory_order_relaxed);
-        m_control.pagesTotal.store(0, std::memory_order_relaxed);
+        m_control.progress       = m_progress;
+        m_control.reservedPhases = m_reservedPhases;
 
         m_tree = std::make_unique<CsgTree>(tree);
 
         m_request = OfflineVoxelizeRequest{};
         m_request.tree       = m_tree.get();
-        m_request.layerUuid  = layerUuid;
-        m_request.bounds     = bounds;
-        m_request.maxLod     = maxLod;
-        m_request.bandMetres = bandMetres;
+        m_request.sink       = desc.sink;
+        m_request.layerUuid  = desc.layerUuid;
+        m_request.bounds     = desc.bounds;
+        m_request.maxLod     = desc.maxLod;
+        m_request.bandMetres = desc.bandMetres;
         m_request.cls        = BitstreamClass::Voxelized;
-        m_request.storage    = storage;
+        m_request.storage    = desc.storage;
+
+        m_progress->begin("Preparing the bake");
 
         m_state.store(State::Running, std::memory_order_release);
         m_thread = std::thread([this] { run(); });
 
-        LOG_INFO("[VoxelizeTask] Baking layer {:016x} on a worker thread. The editor stays live "
-                 "and the density arena is untouched.", layerUuid);
+        LOG_INFO("[VoxelizeTask] Baking layer {:016x} on a worker thread. The editor stays live, "
+                 "the density arena is untouched, and every sector is streamed into the layer "
+                 "as it is encoded.", desc.layerUuid);
         return true;
     }
 
@@ -58,11 +71,20 @@ namespace compute::svo {
             LOG_ERROR("[VoxelizeTask] The voxelize thread could not bind the CUDA context ({}); "
                       "layer {:016x} has not been voxelized.", static_cast<int>(bound), m_layerUuid);
             m_result = OfflineVoxelizeResult{};
+            m_progress->finish(false, "The bake thread could not reach the GPU");
             m_state.store(State::Done, std::memory_order_release);
             return;
         }
 
         m_voxelizer->voxelizeLayer(m_request, m_result, &m_control);
+
+        if (!m_result.ok) {
+            m_progress->finish(false, m_control.cancel.load(std::memory_order_relaxed)
+                                          ? "Cancelled"
+                                          : "The bake did not complete");
+        } else if (m_reservedPhases == 0) {
+            m_progress->finish(true, "Baked");
+        }
 
         m_state.store(State::Done, std::memory_order_release);
     }
@@ -72,10 +94,12 @@ namespace compute::svo {
 
         if (m_thread.joinable()) m_thread.join();
 
-        out = std::move(m_result);
+        out = m_result;
         m_result = OfflineVoxelizeResult{};
 
         m_tree.reset();
+
+        m_request = OfflineVoxelizeRequest{};
 
         m_voxelizer = nullptr;
         m_cuda      = nullptr;
@@ -88,6 +112,7 @@ namespace compute::svo {
         if (m_thread.joinable()) m_thread.join();
         m_state.store(State::Idle, std::memory_order_release);
         m_tree.reset();
+        m_request = OfflineVoxelizeRequest{};
     }
 
 }

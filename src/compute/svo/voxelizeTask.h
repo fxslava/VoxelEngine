@@ -3,6 +3,7 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/csgTree.h"
 #include "compute/svo/offlineVoxelizer.h"
+#include "core/asyncProgress.h"
 
 #include <atomic>
 #include <cstdint>
@@ -10,6 +11,24 @@
 #include <thread>
 
 namespace compute::svo {
+    struct VoxelizeTaskDesc {
+        uint64_t layerUuid = 0;
+
+        WorldBounds bounds;
+
+        uint32_t maxLod = SVO_MAX_LODS;
+
+        float bandMetres = 0.0f;
+
+        VoxelStorageMode storage = VoxelStorageMode::Inherit;
+
+        SectorSink sink;
+
+        core::AsyncProgress* progress = nullptr;
+
+        uint32_t reservedPhases = 0;
+    };
+
     class VoxelizeTask {
     public:
         VoxelizeTask() = default;
@@ -19,9 +38,7 @@ namespace compute::svo {
         VoxelizeTask& operator=(const VoxelizeTask&) = delete;
 
         bool start(CudaManager* cuda, OfflineVoxelizer* voxelizer, const CsgTree& tree,
-                   uint64_t layerUuid, const WorldBounds& bounds,
-                   uint32_t maxLod = SVO_MAX_LODS, float bandMetres = 0.0f,
-                   VoxelStorageMode storage = VoxelStorageMode::Inherit);
+                   const VoxelizeTaskDesc& desc);
 
         bool isRunning() const { return m_state.load(std::memory_order_acquire) != State::Idle; }
 
@@ -31,20 +48,28 @@ namespace compute::svo {
 
         void cancel() { m_control.cancel.store(true, std::memory_order_relaxed); }
 
-        float progress() const { return m_control.progress(); }
+        void cancelAndJoin();
+
+        const core::AsyncProgress& progress() const { return *m_progress; }
+
+        float fraction() const { return m_progress->fraction(); }
 
         uint64_t layerUuid() const { return m_layerUuid; }
 
     private:
         enum class State : uint8_t { Idle = 0, Running, Done };
 
-        void cancelAndJoin();
         void run();
 
         std::thread       m_thread;
         std::atomic<State> m_state{ State::Idle };
 
         VoxelizeControl m_control;
+
+        core::AsyncProgress  m_ownProgress;
+        core::AsyncProgress* m_progress = &m_ownProgress;
+
+        uint32_t m_reservedPhases = 0;
 
         std::unique_ptr<CsgTree> m_tree;
 

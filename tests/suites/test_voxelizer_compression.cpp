@@ -1,4 +1,5 @@
 #include "support/test_utils.h"
+#include "support/sector_collector.h"
 
 #include "compute/cuda/voxelCodec.h"
 #include "compute/streaming/packetContainer.h"
@@ -125,15 +126,19 @@ protected:
     float band() const { return kDensityBandVoxels * world().getVoxelSizeX(); }
 
     bool bakeOnWorker(const CsgTree& tree, uint64_t layerUuid, VoxelStorageMode storage,
-                      OfflineVoxelizeResult& out, uint32_t& outPolls) {
+                      OfflineVoxelizeResult& out, test_utils::SectorCollector& into,
+                      uint32_t& outPolls) {
         VoxelizeTask task;
 
-        const WorldBounds bounds = tree.influenceBounds(layerUuid);
+        VoxelizeTaskDesc desc;
+        desc.layerUuid  = layerUuid;
+        desc.bounds     = tree.influenceBounds(layerUuid);
+        desc.maxLod     = SVO_MAX_LODS;
+        desc.bandMetres = band();
+        desc.storage    = storage;
+        desc.sink       = into.sink();
 
-        if (!task.start(cuda, &voxelizer, tree, layerUuid, bounds,
-                        SVO_MAX_LODS, band(), storage)) {
-            return false;
-        }
+        if (!task.start(cuda, &voxelizer, tree, desc)) return false;
 
         outPolls = 0;
         while (!task.poll(out)) {
@@ -143,7 +148,7 @@ protected:
         return true;
     }
 
-    DecodedSector decodeToPages(const VoxelizedSector& sector, uint8_t fill) {
+    DecodedSector decodeToPages(const test_utils::CollectedSector& sector, uint8_t fill) {
         DecodedSector out;
 
         std::vector<uint32_t> slots;
@@ -174,14 +179,6 @@ protected:
         return out;
     }
 
-    static const VoxelizedSector* find(const OfflineVoxelizeResult& result,
-                                       uint32_t lod, uint32_t sectorIndex) {
-        for (const VoxelizedSector& sector : result.sectors) {
-            if (sector.lod == lod && sector.sectorIndex == sectorIndex) return &sector;
-        }
-        return nullptr;
-    }
-
     struct Divergence {
         uint64_t comparedPages   = 0;
         uint64_t differingPages  = 0;
@@ -194,18 +191,19 @@ protected:
         std::string firstWrong;
     };
 
-    void compareEveryCascade(const OfflineVoxelizeResult& packed,
-                             const OfflineVoxelizeResult& raw,
+    void compareEveryCascade(const test_utils::SectorCollector& packed,
+                             const test_utils::SectorCollector& raw,
                              uint8_t fill, Divergence& out) {
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             bool sawCascade    = false;
             bool cascadeDiffers = false;
 
-            for (const VoxelizedSector& packedSector : packed.sectors) {
+            for (const test_utils::CollectedSector& packedSector : packed.sectors()) {
                 if (packedSector.lod != lod) continue;
                 sawCascade = true;
 
-                const VoxelizedSector* rawSector = find(raw, lod, packedSector.sectorIndex);
+                const test_utils::CollectedSector* rawSector =
+                    raw.find(lod, packedSector.sectorIndex);
                 if (!rawSector) {
                     ++out.missingSectors;
                     ADD_FAILURE() << "the raw bake has no sector " << packedSector.sectorIndex
@@ -287,18 +285,16 @@ TEST_F(VoxelizerCompressionTest, EveryCascadeTheFootprintReachesIsStored) {
     const uint64_t layer = scene.addLayer(scene.addSphere(24.0f, { 128.0f, 128.0f, 128.0f }));
     const CsgTree tree = scene.build(band());
 
+    test_utils::SectorCollector baked;
     OfflineVoxelizeResult result;
     uint32_t polls = 0;
-    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, result, polls));
+    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, result, baked, polls));
     ASSERT_TRUE(result.ok);
 
     for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
         if (result.footprint.box[lod].empty) continue;
 
-        uint64_t sectorsAtLod = 0;
-        for (const VoxelizedSector& sector : result.sectors) {
-            if (sector.lod == lod) ++sectorsAtLod;
-        }
+        const uint64_t sectorsAtLod = baked.countAtLod(lod);
 
         EXPECT_GT(sectorsAtLod, 0u)
             << "cascade " << lod << " covers " << result.footprint.box[lod].count()
@@ -318,20 +314,24 @@ TEST_F(VoxelizerCompressionTest, TheCodecReturnsExactlyTheBytesTheRawPathStores)
     const uint64_t layer = scene.addLayer(scene.addSphere(24.0f, { 128.0f, 128.0f, 128.0f }));
     const CsgTree tree = scene.build(band());
 
+    test_utils::SectorCollector packedSectors;
+    test_utils::SectorCollector rawSectors;
+
     OfflineVoxelizeResult packed;
     OfflineVoxelizeResult raw;
     uint32_t packedPolls = 0;
     uint32_t rawPolls    = 0;
 
-    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, packed, packedPolls));
-    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Raw, raw, rawPolls));
+    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, packed, packedSectors,
+                             packedPolls));
+    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Raw, raw, rawSectors, rawPolls));
 
     ASSERT_TRUE(packed.ok);
     ASSERT_TRUE(raw.ok);
-    ASSERT_FALSE(packed.sectors.empty()) << "the compressed bake produced no sectors at all";
+    ASSERT_FALSE(packedSectors.empty()) << "the compressed bake produced no sectors at all";
 
     Divergence d;
-    compareEveryCascade(packed, raw, kPoison, d);
+    compareEveryCascade(packedSectors, rawSectors, kPoison, d);
 
     EXPECT_GT(d.comparedPages, 0u) << "no page was compared, so this test asserted nothing";
     EXPECT_GT(d.cascadesCovered, 1u)
@@ -359,19 +359,23 @@ TEST_F(VoxelizerCompressionTest, TheCodecRebuildsEveryCascadeOnAClearedPage) {
     const uint64_t layer = scene.addLayer(scene.addSphere(24.0f, { 128.0f, 128.0f, 128.0f }));
     const CsgTree tree = scene.build(band());
 
+    test_utils::SectorCollector packedSectors;
+    test_utils::SectorCollector rawSectors;
+
     OfflineVoxelizeResult packed;
     OfflineVoxelizeResult raw;
     uint32_t packedPolls = 0;
     uint32_t rawPolls    = 0;
 
-    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, packed, packedPolls));
-    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Raw, raw, rawPolls));
+    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, packed, packedSectors,
+                             packedPolls));
+    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Raw, raw, rawSectors, rawPolls));
 
     ASSERT_TRUE(packed.ok);
     ASSERT_TRUE(raw.ok);
 
     Divergence d;
-    compareEveryCascade(packed, raw, 0x00, d);
+    compareEveryCascade(packedSectors, rawSectors, 0x00, d);
 
     EXPECT_GT(d.comparedPages, 0u) << "no page was compared, so this test asserted nothing";
     EXPECT_GT(d.cascadesCovered, 1u)
@@ -394,9 +398,10 @@ TEST_F(VoxelizerCompressionTest, TheComparedBakesRanOffTheMainThread) {
     const uint64_t layer = scene.addLayer(scene.addSphere(24.0f, { 128.0f, 128.0f, 128.0f }));
     const CsgTree tree = scene.build(band());
 
+    test_utils::SectorCollector baked;
     OfflineVoxelizeResult result;
     uint32_t polls = 0;
-    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, result, polls));
+    ASSERT_TRUE(bakeOnWorker(tree, layer, VoxelStorageMode::Compressed, result, baked, polls));
 
     EXPECT_GT(polls, 0u)
         << "the bake was already finished the first time the caller looked, so this run does "

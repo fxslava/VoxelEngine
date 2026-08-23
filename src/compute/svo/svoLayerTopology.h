@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/svo/svoManager.h"
+#include "compute/svo/voxelLayer.h"
 
 #include <cstdint>
 #include <vector>
@@ -31,6 +32,33 @@ namespace compute::svo {
             return n;
         }
     };
+
+    struct LayerTopologyStampCursor {
+        const VoxelLayer* layer = nullptr;
+
+        std::vector<VoxelLayerSectorRef> topology;
+
+        size_t next = 0;
+
+        LayerTopologyStamp stamp;
+
+        bool valid = false;
+
+        bool done() const { return !valid || next >= topology.size(); }
+
+        size_t remaining() const { return done() ? 0 : topology.size() - next; }
+
+        float fraction() const {
+            if (topology.empty()) return 1.0f;
+            return static_cast<float>(next) / static_cast<float>(topology.size());
+        }
+    };
+
+    bool beginLayerTopologyStamp(SvoManager& svo, const VoxelLayer& layer,
+                                 LayerTopologyStampCursor& cursor);
+
+    void stampLayerTopologySlice(SvoManager& svo, LayerTopologyStampCursor& cursor,
+                                 uint32_t maxSectors);
 
     LayerTopologyStamp stampLayerTopology(SvoManager& svo, const VoxelLayer& layer);
 

@@ -81,7 +81,7 @@ namespace compute::svo {
     bool OfflineVoxelizer::voxelizeSector(const OfflineVoxelizeRequest& request,
                                       VoxelStorageMode storage, const SectorSpace& space,
                                       uint32_t lod, uint32_t sectorIndex,
-                                      OfflineVoxelizeResult& out) {
+                                      OfflineVoxelizeResult& out, bool& outRejected) {
         const SvoWorldConfig config = m_svo->getWorldConfig();
         const PageBox&       box    = out.footprint.box[lod];
 
@@ -174,18 +174,30 @@ namespace compute::svo {
             return false;
         }
 
-        VoxelizedSector voxelized;
-        voxelized.lod         = lod;
-        voxelized.sectorIndex = sectorIndex;
-        voxelized.occupancy   = encode.occupancy;
-        voxelized.container.assign(m_encoder.container(),
-                               m_encoder.container() + m_encoder.containerBytes());
+        VoxelizedSectorView view;
+        view.lod         = lod;
+        view.sectorIndex = sectorIndex;
+        view.occupancy   = encode.occupancy;
+        view.container   = m_encoder.container();
+        view.bytes       = m_encoder.containerBytes();
+
+        const size_t bytes    = view.bytes;
+        const bool   accepted = request.sink(view);
+
         m_encoder.finish();
 
-        out.stats.bytes += voxelized.container.size();
+        if (!accepted) {
+            LOG_ERROR("[OfflineVoxelizer] LOD{} sector {} was refused by the layer it was being "
+                      "streamed into; {} page(s) of this layer have no copy and nothing can "
+                      "rebuild them.", lod, sectorIndex, encode.pageIndices.size());
+            ++out.stats.sinkRejections;
+            outRejected = true;
+            return false;
+        }
+
+        out.stats.bytes += bytes;
         out.stats.written[lod] += encode.pageIndices.size();
         ++out.stats.sectorsEncoded;
-        out.sectors.push_back(std::move(voxelized));
         return true;
     }
 
@@ -203,9 +215,12 @@ namespace compute::svo {
                                      VoxelizeControl* control) {
         out = OfflineVoxelizeResult{};
 
-        if (!isReady() || !request.tree) {
+        if (!isReady() || !request.tree || !request.sink) {
             LOG_ERROR("[OfflineVoxelizer] Refusing: {}.",
-                      !request.tree ? "no CSG tree was handed over" : "not initialised");
+                      !request.tree  ? "no CSG tree was handed over"
+                      : !request.sink ? "no sector sink was handed over, so every encoded sector "
+                                        "would be dropped the moment it was produced"
+                                      : "not initialised");
             return false;
         }
 
@@ -228,10 +243,6 @@ namespace compute::svo {
 
         m_csg.adoptTree(*request.tree);
 
-        if (control) {
-            control->pagesTotal.store(out.footprint.totalPages(), std::memory_order_relaxed);
-            control->pagesDone.store(0, std::memory_order_relaxed);
-        }
 
         LOG_INFO("[OfflineVoxelizer] Voxelizing layer {:016x}: {} pages across {} cascade(s), "
                  "~{:.1f} MiB of L2, {} storage, on private scratch.",
@@ -240,14 +251,35 @@ namespace compute::svo {
                  estimateVoxelizeBytes(out.footprint, storage) / (1024.0 * 1024.0),
                  toString(storage));
 
-        bool ok = true;
-
+        std::vector<uint32_t> cascades;
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            const PageBox& box = out.footprint.box[lod];
-            if (box.empty) continue;
+            if (out.footprint.box[lod].empty) continue;
 
             const SectorSpace* cascade = space.cascade(lod);
             if (!cascade || !cascade->isValid()) continue;
+
+            cascades.push_back(lod);
+        }
+
+        core::AsyncProgress* progress = control ? control->progress : nullptr;
+
+        const uint32_t reserved   = control ? control->reservedPhases : 0;
+        const uint32_t phaseCount = static_cast<uint32_t>(cascades.size()) + reserved;
+
+        bool ok = true;
+
+        for (uint32_t phase = 0; phase < cascades.size(); ++phase) {
+            const uint32_t lod = cascades[phase];
+
+            const PageBox&     box     = out.footprint.box[lod];
+            const SectorSpace* cascade = space.cascade(lod);
+
+            if (progress) {
+                progress->beginPhase(phase, phaseCount,
+                                     "Cascade " + std::to_string(phase + 1) + " of "
+                                         + std::to_string(cascades.size()) + " (LOD"
+                                         + std::to_string(lod) + ")");
+            }
 
             std::set<uint32_t> sectors;
             for (uint32_t y = box.minY; y <= box.maxY; ++y) {
@@ -262,6 +294,9 @@ namespace compute::svo {
                 }
             }
 
+            uint32_t done = 0;
+            bool     rejected = false;
+
             for (const uint32_t sector : sectors) {
                 if (control && control->cancel.load(std::memory_order_relaxed)) {
                     LOG_INFO("[OfflineVoxelizer] Voxelize of layer {:016x} cancelled at LOD{}.",
@@ -269,15 +304,28 @@ namespace compute::svo {
                     return false;
                 }
 
-                if (!voxelizeSector(request, storage, *cascade, lod, sector, out)) ok = false;
+                if (!voxelizeSector(request, storage, *cascade, lod, sector, out, rejected)) {
+                    ok = false;
+                }
 
-                if (control) {
-                    control->pagesDone.fetch_add(kPagesPerSector, std::memory_order_relaxed);
+                ++done;
+
+                if (progress && !sectors.empty()) {
+                    progress->setPhaseFraction(static_cast<float>(done)
+                                               / static_cast<float>(sectors.size()));
+                }
+
+                if (rejected) {
+                    LOG_ERROR("[OfflineVoxelizer] Abandoning the bake of layer {:016x} at LOD{}: "
+                              "the store it streams into stopped accepting sectors, so every "
+                              "cascade after this one would be a hole.", request.layerUuid, lod);
+                    out.ok = false;
+                    return false;
                 }
             }
         }
 
-        out.ok = ok && out.stats.encodeFailures == 0;
+        out.ok = ok && out.stats.encodeFailures == 0 && out.stats.sinkRejections == 0;
 
         LOG_INFO("[OfflineVoxelizer] Layer {:016x} voxelized {}: {} sectors, {} pages [{}], {} "
                  "empty pages skipped, {:.2f} MiB. {}",
@@ -285,29 +333,28 @@ namespace compute::svo {
                  out.stats.totalWritten(),
                  formatPerCascade(out.stats.written), out.stats.emptyPages,
                  out.stats.bytes / (1024.0 * 1024.0),
-                 out.ok ? "Complete." : "INCOMPLETE -- the result must be discarded.");
+                 out.ok ? "Complete." : "INCOMPLETE -- the layer must be discarded.");
 
         return out.ok;
     }
 
-    bool installVoxelize(const OfflineVoxelizeResult& result, SectorBitstreamStore& store) {
-        if (!result.ok || !store.isReady()) return false;
+    SectorSink sectorStoreSink(SectorBitstreamStore& store) {
+        SectorBitstreamStore* target = &store;
 
-        bool ok = true;
-        for (const VoxelizedSector& sector : result.sectors) {
-            if (sector.container.empty()) continue;
+        return [target](const VoxelizedSectorView& sector) {
+            if (!target->isReady() || !sector.container || sector.bytes == 0) return false;
 
-            if (!store.putSector(sector.lod, sector.sectorIndex,
-                                 sector.container.data(), sector.container.size(),
-                                 BitstreamClass::Voxelized)) {
+            if (!target->putSector(sector.lod, sector.sectorIndex,
+                                   sector.container, sector.bytes,
+                                   BitstreamClass::Voxelized)) {
                 LOG_ERROR("[OfflineVoxelizer] LOD{} sector {} was rejected by the layer's store; "
                           "{} bytes of density nothing can rebuild have been dropped.",
                           sector.lod, sector.sectorIndex,
-                          static_cast<uint32_t>(sector.container.size()));
-                ok = false;
+                          static_cast<uint32_t>(sector.bytes));
+                return false;
             }
-        }
-        return ok;
+            return true;
+        };
     }
 
     uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint) {

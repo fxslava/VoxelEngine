@@ -621,6 +621,35 @@ std::vector<uint64_t> CsgTree::subtree(uint64_t uuid) const {
     return out;
 }
 
+uint64_t CsgTree::subtreeSignature(uint64_t uuid) const {
+    const uint32_t start = indexOf(uuid);
+    if (start == kNoIndex) return 0;
+
+    uint64_t hash = 1469598103934665603ull;
+    mix(hash, uuid);
+
+    const int rootDepth = m_nodes[start].depth;
+
+    for (size_t i = start; i < m_nodes.size(); ++i) {
+        if (i > start && m_nodes[i].depth <= rootDepth) break;
+
+        mix(hash, m_nodes[i].uuid);
+        mix(hash, structureSignature(m_nodes[i]));
+
+        if (i < m_influence.size()) {
+            const WorldBounds& influence = m_influence[i];
+            mix(hash, floatBits(influence.min.x));
+            mix(hash, floatBits(influence.min.y));
+            mix(hash, floatBits(influence.min.z));
+            mix(hash, floatBits(influence.max.x));
+            mix(hash, floatBits(influence.max.y));
+            mix(hash, floatBits(influence.max.z));
+        }
+    }
+
+    return hash == 0 ? 1ull : hash;
+}
+
 int CsgTree::subtreeHeight(uint64_t uuid) const {
     const uint32_t start = indexOf(uuid);
     if (start == kNoIndex) return 0;

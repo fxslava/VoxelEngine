@@ -7,16 +7,32 @@
 #include "compute/svo/sectorCodec.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelizeFootprint.h"
+#include "core/asyncProgress.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace compute::svo {
+    struct VoxelizedSectorView {
+        uint32_t lod         = 0;
+        uint32_t sectorIndex = 0;
+
+        uint64_t occupancy = 0;
+
+        const uint8_t* container = nullptr;
+        size_t         bytes     = 0;
+    };
+
+    using SectorSink = std::function<bool(const VoxelizedSectorView&)>;
+
     struct OfflineVoxelizeRequest {
         const CsgTree* tree = nullptr;
+
+        SectorSink sink;
 
         uint64_t layerUuid = 0;
 
@@ -31,15 +47,6 @@ namespace compute::svo {
         VoxelStorageMode storage = VoxelStorageMode::Inherit;
     };
 
-    struct VoxelizedSector {
-        uint32_t lod         = 0;
-        uint32_t sectorIndex = 0;
-
-        uint64_t occupancy = 0;
-
-        std::vector<uint8_t> container;
-    };
-
     struct OfflineVoxelizeStats {
         uint64_t written[SVO_MAX_LODS] = { 0 };
 
@@ -48,6 +55,8 @@ namespace compute::svo {
         uint64_t sectorsEncoded = 0;
 
         uint64_t encodeFailures = 0;
+
+        uint64_t sinkRejections = 0;
 
         uint64_t bytes = 0;
 
@@ -61,9 +70,8 @@ namespace compute::svo {
     std::string formatPerCascade(const uint64_t (&perLod)[SVO_MAX_LODS]);
 
     struct OfflineVoxelizeResult {
-        VoxelizeFootprint        footprint;
-        std::vector<VoxelizedSector> sectors;
-        OfflineVoxelizeStats         stats;
+        VoxelizeFootprint    footprint;
+        OfflineVoxelizeStats stats;
 
         VoxelStorageMode storage = VoxelStorageMode::Compressed;
 
@@ -73,15 +81,9 @@ namespace compute::svo {
     struct VoxelizeControl {
         std::atomic<bool> cancel{ false };
 
-        std::atomic<uint64_t> pagesDone{ 0 };
-        std::atomic<uint64_t> pagesTotal{ 0 };
+        core::AsyncProgress* progress = nullptr;
 
-        float progress() const {
-            const uint64_t total = pagesTotal.load(std::memory_order_relaxed);
-            if (total == 0) return 0.0f;
-            const uint64_t done = pagesDone.load(std::memory_order_relaxed);
-            return std::min(1.0f, static_cast<float>(done) / static_cast<float>(total));
-        }
+        uint32_t reservedPhases = 0;
     };
 
     class OfflineVoxelizer {
@@ -108,7 +110,7 @@ namespace compute::svo {
     private:
         bool voxelizeSector(const OfflineVoxelizeRequest& request, VoxelStorageMode storage,
                         const SectorSpace& space, uint32_t lod, uint32_t sectorIndex,
-                        OfflineVoxelizeResult& out);
+                        OfflineVoxelizeResult& out, bool& outRejected);
 
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
@@ -127,7 +129,7 @@ namespace compute::svo {
         std::vector<ChunkRef>        m_refs;
     };
 
-    bool installVoxelize(const OfflineVoxelizeResult& result, SectorBitstreamStore& store);
+    SectorSink sectorStoreSink(SectorBitstreamStore& store);
 
     uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint);
 

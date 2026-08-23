@@ -11,6 +11,8 @@
 #include "compute/svo/terrainFootprint.h"
 #include "compute/svo/offlineVoxelizer.h"
 #include "compute/svo/voxelizeTask.h"
+#include "compute/svo/svoLayerTopology.h"
+#include "compute/svo/voxelLayer.h"
 
 #include "compute/svo/svoScout.h"
 
@@ -101,8 +103,10 @@ namespace editor {
 
         void loadVoxelLayers(entt::registry& registry, const std::string& scenePath);
 
-        bool voxelizeRunning() const { return voxelizeTask.isRunning(); }
-        float voxelizeProgress() const { return voxelizeTask.progress(); }
+        bool voxelizeRunning() const {
+            return voxelizeTask.isRunning() || drainStage != VoxelizeDrain::Idle;
+        }
+        const core::AsyncProgress& voxelizeProgress() const { return voxelizeProgressState; }
         uint64_t voxelizeLayer() const { return voxelizingUuid; }
         void cancelVoxelize();
 
@@ -236,6 +240,8 @@ namespace editor {
 
         std::vector<compute::svo::DensityArena::SlotView> arenaSlotScratch;
 
+        std::unique_ptr<compute::svo::VoxelLayer> pendingLayer;
+
         compute::svo::VoxelizeTask      voxelizeTask;
         compute::svo::OfflineVoxelizer  offlineVoxelizer;
 
@@ -255,9 +261,37 @@ namespace editor {
 
         compute::svo::VoxelLayerDesc pendingLayerDesc;
 
+        compute::svo::VoxelizeFootprint pendingFootprint;
+
+        core::AsyncProgress voxelizeProgressState;
+
+        uint64_t voxelizeSourceSignature = 0;
+
+        uint32_t voxelizeBakePhases = 0;
+
+        enum class VoxelizeDrain : uint8_t { Idle = 0, Stamping };
+
+        VoxelizeDrain drainStage = VoxelizeDrain::Idle;
+
+        compute::svo::LayerTopologyStampCursor drainCursor;
+
+        compute::svo::OfflineVoxelizeStats drainStats;
+
+        uint32_t drainTicks = 0;
+
+        static constexpr uint32_t kStampSectorsPerFrame = 64;
+
         void tickVoxelize();
 
-        bool finishVoxelize(const compute::svo::OfflineVoxelizeResult& result);
+        void watchVoxelizeSource();
+
+        bool settleVoxelize(const compute::svo::OfflineVoxelizeResult& result);
+
+        void drainVoxelizeStamp();
+
+        void abandonVoxelize(const char* reason);
+
+        uint64_t sourceSignature(uint64_t sourceUuid) const;
 
         bool rendererReady = false;
 

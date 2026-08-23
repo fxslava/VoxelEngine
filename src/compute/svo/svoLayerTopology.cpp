@@ -5,6 +5,8 @@
 #include "compute/svo/voxelLayer.h"
 #include "core/logger.h"
 
+#include <algorithm>
+
 namespace compute::svo {
     namespace {
         void macroToChunk(uint32_t macroIdx, uint32_t gridX, uint32_t gridZ,
@@ -18,13 +20,14 @@ namespace compute::svo {
 
     }
 
-    LayerTopologyStamp stampLayerTopology(SvoManager& svo, const VoxelLayer& layer) {
-        LayerTopologyStamp out;
+    bool beginLayerTopologyStamp(SvoManager& svo, const VoxelLayer& layer,
+                                 LayerTopologyStampCursor& cursor) {
+        cursor = LayerTopologyStampCursor{};
 
         const uint32_t gridX = svo.getGridX();
         const uint32_t gridY = svo.getGridY();
         const uint32_t gridZ = svo.getGridZ();
-        if (gridX == 0 || gridY == 0 || gridZ == 0) return out;
+        if (gridX == 0 || gridY == 0 || gridZ == 0) return false;
 
         uint32_t lx = 0, ly = 0, lz = 0;
         layer.authoredGrid(lx, ly, lz);
@@ -33,18 +36,37 @@ namespace compute::svo {
                       "world is {}x{}x{}. Refusing to stamp it -- every sector index in it names "
                       "a different cell of this world.",
                       layer.uuid(), lx, ly, lz, gridX, gridY, gridZ);
-            return out;
+            return false;
         }
 
-        const CascadeSectorSpace& cascades = layer.cascades();
-        if (!cascades.isValid()) return out;
+        if (!layer.cascades().isValid()) return false;
 
-        out.layerCascades = layer.cascadeMask();
+        cursor.layer = &layer;
+        cursor.stamp.layerCascades = layer.cascadeMask();
 
-        std::vector<VoxelLayerSectorRef> topology;
-        layer.collectTopology(topology);
+        layer.collectTopology(cursor.topology);
+        cursor.valid = true;
+        return true;
+    }
 
-        for (const VoxelLayerSectorRef& ref : topology) {
+    void stampLayerTopologySlice(SvoManager& svo, LayerTopologyStampCursor& cursor,
+                                 uint32_t maxSectors) {
+        if (cursor.done() || !cursor.layer) return;
+
+        const uint32_t gridX = svo.getGridX();
+        const uint32_t gridZ = svo.getGridZ();
+
+        const CascadeSectorSpace& cascades = cursor.layer->cascades();
+
+        LayerTopologyStamp& out = cursor.stamp;
+
+        const size_t limit = maxSectors == 0
+                           ? cursor.topology.size()
+                           : std::min(cursor.topology.size(), cursor.next + maxSectors);
+
+        for (; cursor.next < limit; ++cursor.next) {
+            const VoxelLayerSectorRef& ref = cursor.topology[cursor.next];
+
             const SectorSpace* space = cascades.cascade(ref.lod);
             if (!space || !space->isValid()) { ++out.unplaceable; continue; }
 
@@ -83,8 +105,14 @@ namespace compute::svo {
                 }
             }
         }
+    }
 
-        return out;
+    LayerTopologyStamp stampLayerTopology(SvoManager& svo, const VoxelLayer& layer) {
+        LayerTopologyStampCursor cursor;
+        if (!beginLayerTopologyStamp(svo, layer, cursor)) return cursor.stamp;
+
+        stampLayerTopologySlice(svo, cursor, 0);
+        return cursor.stamp;
     }
 
     LayerTopologyStamp stampAllLayerTopology(SvoManager& svo, const VoxelLayerRegistry& layers) {

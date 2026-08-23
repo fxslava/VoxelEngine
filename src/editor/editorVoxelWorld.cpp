@@ -1241,6 +1241,12 @@ namespace editor {
     void EditorVoxelWorld::destroy() {
         if (!available) return;
 
+        voxelizeTask.cancelAndJoin();
+        pendingLayer.reset();
+        drainStage  = VoxelizeDrain::Idle;
+        drainCursor = compute::svo::LayerTopologyStampCursor{};
+        voxelizeComplete = nullptr;
+
         if (ctx) {
             ctx->cmdApplyRock     = nullptr;
             ctx->cmdRemoveRock    = nullptr;
@@ -1365,9 +1371,11 @@ namespace editor {
             return false;
         }
 
-        if (voxelizeTask.isRunning()) {
-            LOG_WARN("[Editor] A layer is already baking; refusing to start another. The "
-                     "voxelizer owns one scratch pool and one encoder.");
+        if (voxelizeRunning()) {
+            LOG_WARN("[Editor] A layer is already baking or still publishing; refusing to start "
+                     "another. The voxelizer owns one scratch pool and one encoder, and the "
+                     "publish in flight still reads the footprint a second bake would "
+                     "overwrite.");
             return false;
         }
 
@@ -1397,12 +1405,27 @@ namespace editor {
             return false;
         }
 
+        pendingFootprint = compute::svo::VoxelizeFootprint{};
+        if (!compute::svo::computeVoxelizeFootprint(svo->getWorldConfig(),
+                                                    compute::svo::SVO_MAX_LODS,
+                                                    bounds, pendingFootprint)
+            || pendingFootprint.box[0].empty) {
+            LOG_WARN("[Editor] Layer {:016x} has no fine footprint inside this world; nothing to "
+                     "bake.", sourceUuid);
+            return false;
+        }
+
         pendingLayerDesc = compute::svo::VoxelLayerDesc{};
         pendingLayerDesc.uuid  = voxelizedUuid;
         pendingLayerDesc.name  = layerName(registry, sourceUuid);
         pendingLayerDesc.blend = layerBlendMode(registry, sourceUuid,
                                                 pendingLayerDesc.blendRadius,
                                                 pendingLayerDesc.order);
+
+        const compute::svo::PageBox& fine = pendingFootprint.box[0];
+        pendingLayerDesc.minCx = fine.minX; pendingLayerDesc.maxCx = fine.maxX;
+        pendingLayerDesc.minCy = fine.minY; pendingLayerDesc.maxCy = fine.maxY;
+        pendingLayerDesc.minCz = fine.minZ; pendingLayerDesc.maxCz = fine.maxZ;
 
         offlineVoxelizer.setCompressionEnabled(engineConfig.voxelStorage.enableCompression);
 
@@ -1421,15 +1444,53 @@ namespace editor {
                             ? "engineConfig voxelStorage.enableCompression = true"
                             : "engineConfig voxelStorage.enableCompression = false"));
 
-        if (!voxelizeTask.start(&cuda, &offlineVoxelizer, tree, sourceUuid, bounds,
-                                compute::svo::SVO_MAX_LODS, context.bandMetres, storage)) {
+        pendingLayer = std::make_unique<compute::svo::VoxelLayer>();
+        if (!pendingLayer->initialize(&cuda, pendingLayerDesc,
+                                      svo->getGridX(), svo->getGridY(), svo->getGridZ())) {
+            LOG_ERROR("[Editor] Could not create the voxel layer the bake streams into; nothing "
+                      "has started and the CSG stack is untouched.");
+            pendingLayer.reset();
             return false;
         }
 
-        voxelizingUuid       = voxelizedUuid;
-        voxelizingSourceUuid = sourceUuid;
-        voxelizeComplete     = std::move(onComplete);
+        voxelizeProgressState.reset();
+
+        uint32_t cascadesWithWork = 0;
+        for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+            if (!pendingFootprint.box[lod].empty) ++cascadesWithWork;
+        }
+        voxelizeBakePhases = cascadesWithWork;
+
+        compute::svo::VoxelizeTaskDesc task;
+        task.layerUuid      = sourceUuid;
+        task.bounds         = bounds;
+        task.maxLod         = compute::svo::SVO_MAX_LODS;
+        task.bandMetres     = context.bandMetres;
+        task.storage        = storage;
+        task.sink           = compute::svo::sectorStoreSink(pendingLayer->store());
+        task.progress       = &voxelizeProgressState;
+        task.reservedPhases = 1;
+
+        if (!voxelizeTask.start(&cuda, &offlineVoxelizer, tree, task)) {
+            pendingLayer.reset();
+            return false;
+        }
+
+        voxelizingUuid          = voxelizedUuid;
+        voxelizingSourceUuid    = sourceUuid;
+        voxelizeComplete        = std::move(onComplete);
+        voxelizeSourceSignature = sourceSignature(sourceUuid);
         return true;
+    }
+
+    uint64_t EditorVoxelWorld::sourceSignature(uint64_t sourceUuid) const {
+        if (sourceUuid == 0) return 0;
+
+        const compute::svo::RockModifierSystem* rocks =
+            const_cast<compute::SimulationEngine&>(simEngine).getRockSystem();
+        if (!rocks) return 0;
+
+        return rocks->csgTree().subtreeSignature(sourceUuid);
     }
 
     bool EditorVoxelWorld::bindCudaContextToThisThread() {
@@ -1646,10 +1707,17 @@ namespace editor {
     }
 
     void EditorVoxelWorld::cancelVoxelize() {
-        if (!voxelizeTask.isRunning()) return;
+        if (!voxelizeTask.isRunning() && drainStage == VoxelizeDrain::Idle) return;
 
-        LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. Nothing was written to the world.",
-                 100.0f * voxelizeTask.progress());
+        if (drainStage != VoxelizeDrain::Idle) {
+            LOG_WARN("[Editor] The bake of layer {:016x} is already publishing; cancelling now "
+                     "would leave half its pages stamped. Letting it finish.", voxelizingUuid);
+            return;
+        }
+
+        LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. Nothing was written to the world; the "
+                 "layer the bake was streaming into is dropped whole.",
+                 100.0f * voxelizeProgressState.fraction());
 
         voxelizeTask.cancel();
 
@@ -1658,97 +1726,173 @@ namespace editor {
         voxelizingSourceUuid = 0;
     }
 
-    bool EditorVoxelWorld::finishVoxelize(const compute::svo::OfflineVoxelizeResult& result) {
+    void EditorVoxelWorld::abandonVoxelize(const char* reason) {
+        pendingLayer.reset();
+
+        voxelizeComplete     = nullptr;
+        voxelizingUuid       = 0;
+        voxelizingSourceUuid = 0;
+        voxelizeSourceSignature = 0;
+        drainStage = VoxelizeDrain::Idle;
+        drainCursor = compute::svo::LayerTopologyStampCursor{};
+
+        voxelizeProgressState.finish(false, reason);
+    }
+
+    void EditorVoxelWorld::watchVoxelizeSource() {
+        if (voxelizingSourceUuid == 0 || voxelizeSourceSignature == 0) return;
+
+        const uint64_t live = sourceSignature(voxelizingSourceUuid);
+        if (live == 0 || live == voxelizeSourceSignature) return;
+
+        LOG_WARN("[Editor] The CSG under layer {:016x} changed while it was baking, so the bake "
+                 "in flight describes a shape that no longer exists. Cancelling it at {:.0f}% "
+                 "rather than freezing a stale one.",
+                 voxelizingSourceUuid, 100.0f * voxelizeProgressState.fraction());
+
+        voxelizeTask.cancel();
+
+        voxelizeComplete     = nullptr;
+        voxelizingUuid       = 0;
+        voxelizingSourceUuid = 0;
+    }
+
+    bool EditorVoxelWorld::settleVoxelize(const compute::svo::OfflineVoxelizeResult& result) {
         compute::svo::SvoManager*         svo    = simEngine.getSvoManager();
         compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
-        if (!svo || !layers) return false;
+        if (!svo || !layers || !pendingLayer) return false;
 
-        const compute::svo::PageBox& fine = result.footprint.box[0];
-        if (fine.empty) return false;
-
-        compute::svo::VoxelLayerDesc desc = pendingLayerDesc;
-        desc.storage = result.storage;
-        desc.minCx = fine.minX; desc.maxCx = fine.maxX;
-        desc.minCy = fine.minY; desc.maxCy = fine.maxY;
-        desc.minCz = fine.minZ; desc.maxCz = fine.maxZ;
-
-        auto layer = std::make_unique<compute::svo::VoxelLayer>();
-        if (!layer->initialize(&cuda, desc, svo->getGridX(), svo->getGridY(), svo->getGridZ())) {
-            LOG_ERROR("[Editor] Could not create the voxel layer; the bake is discarded and the "
-                      "CSG stack is untouched.");
+        const uint64_t live = sourceSignature(voxelizingSourceUuid);
+        if (live != 0 && voxelizeSourceSignature != 0 && live != voxelizeSourceSignature) {
+            LOG_WARN("[Editor] The CSG under layer {:016x} changed while it baked; the finished "
+                     "layer describes a shape the scene no longer has, so it is discarded "
+                     "rather than published.", voxelizingSourceUuid);
             return false;
         }
 
-        if (!compute::svo::installVoxelize(result, layer->store())) {
-            LOG_ERROR("[Editor] The layer's store rejected part of the bake; the whole result is "
-                      "discarded rather than registering a layer with a hole in it.");
-            return false;
-        }
+        pendingLayer->desc().storage = result.storage;
 
-        compute::svo::VoxelLayer* owned = layers->add(std::move(layer));
+        compute::svo::VoxelLayer* owned = layers->add(std::move(pendingLayer));
+        pendingLayer.reset();
         if (!owned) return false;
 
-        const compute::svo::LayerTopologyStamp stamp =
-            compute::svo::stampLayerTopology(*svo, *owned);
-        LOG_INFO("[Editor] Baked layer topology merged: {} page(s) stamped, {} already claimed.",
-                 stamp.totalStamped(), stamp.alreadyClaimed);
-
-        if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
-            rocks->markDensityDirty(
-                compute::svo::pageBoxWorldBounds(svo->getWorldConfig(), 0, fine));
+        if (!compute::svo::beginLayerTopologyStamp(*svo, *owned, drainCursor)) {
+            LOG_ERROR("[Editor] The baked layer could not be stamped into this world's page "
+                      "tables, so nothing would ever find its density. Unregistering it rather "
+                      "than leaving a layer the compositor walks and the renderer cannot reach.");
+            layers->remove(owned->uuid());
+            return false;
         }
+
+        drainStats = result.stats;
+        drainTicks = 0;
+        drainStage = VoxelizeDrain::Stamping;
+
+        voxelizeProgressState.beginPhase(voxelizeBakePhases, voxelizeBakePhases + 1,
+                                         "Publishing baked pages");
         return true;
     }
 
+    void EditorVoxelWorld::drainVoxelizeStamp() {
+        compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (!svo) {
+            abandonVoxelize("The world went away while the bake was publishing");
+            return;
+        }
+
+        compute::svo::stampLayerTopologySlice(*svo, drainCursor, kStampSectorsPerFrame);
+        ++drainTicks;
+
+        voxelizeProgressState.setPhaseFraction(drainCursor.fraction());
+
+        if (!drainCursor.done()) return;
+
+        const compute::svo::LayerTopologyStamp& stamp = drainCursor.stamp;
+
+        LOG_INFO("[Editor] Baked layer topology merged: {} page(s) stamped, {} already claimed, "
+                 "over {} sector(s) -- sliced across {} frame(s) at {} sector(s) per frame, so no "
+                 "frame carried the whole walk.",
+                 stamp.totalStamped(), stamp.alreadyClaimed, stamp.sectorsWalked,
+                 drainTicks, kStampSectorsPerFrame);
+
+        if (const uint32_t gaps = stamp.layerCascades & ~stamp.placeableCascades) {
+            LOG_WARN("[Editor] Cascades 0x{:03x} of the baked layer could not be placed in this "
+                     "world -- those cascades are dormant in this build, and the renderer's walk "
+                     "up the tree has nothing to find there.", gaps);
+        }
+
+        if (stamp.unplaceable > 0) {
+            LOG_WARN("[Editor] {} baked page(s) could not be placed in this world.",
+                     stamp.unplaceable);
+        }
+
+        if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
+            rocks->markDensityDirty(
+                compute::svo::pageBoxWorldBounds(svo->getWorldConfig(), 0,
+                                                 pendingFootprint.box[0]));
+        }
+
+        VoxelizeOutcome outcome;
+        outcome.sourceUuid    = voxelizingSourceUuid;
+        outcome.voxelizedUuid = voxelizingUuid;
+
+        auto done = std::move(voxelizeComplete);
+
+        LOG_INFO("[Editor] Voxelize complete: source layer {:016x} is now the codec-backed layer "
+                 "{:016x}. {} sectors, {} pages [{}], {:.2f} MiB, streamed into the layer as it "
+                 "was encoded.",
+                 outcome.sourceUuid, outcome.voxelizedUuid, drainStats.sectorsEncoded,
+                 drainStats.totalWritten(),
+                 compute::svo::formatPerCascade(drainStats.written),
+                 drainStats.bytes / (1024.0 * 1024.0));
+
+        voxelizeComplete        = nullptr;
+        voxelizingUuid          = 0;
+        voxelizingSourceUuid    = 0;
+        voxelizeSourceSignature = 0;
+        drainStage  = VoxelizeDrain::Idle;
+        drainCursor = compute::svo::LayerTopologyStampCursor{};
+        drainTicks  = 0;
+
+        voxelizeProgressState.finish(true, "Baked");
+
+        if (done) done(outcome);
+    }
+
     void EditorVoxelWorld::tickVoxelize() {
+        if (drainStage == VoxelizeDrain::Stamping) {
+            drainVoxelizeStamp();
+            return;
+        }
+
         compute::svo::OfflineVoxelizeResult result;
-        if (!voxelizeTask.poll(result)) return;
+        if (!voxelizeTask.poll(result)) {
+            if (voxelizeTask.isRunning()) watchVoxelizeSource();
+            return;
+        }
 
         if (!result.ok) {
             if (voxelizingUuid != 0) {
-                LOG_ERROR("[Editor] The bake of layer {:016x} did not complete; no layer has been "
-                          "created and the CSG stack still describes the region.",
-                          voxelizingSourceUuid);
+                LOG_ERROR("[Editor] The bake of layer {:016x} did not complete; the layer it was "
+                          "streaming into is dropped whole and the CSG stack still describes the "
+                          "region.", voxelizingSourceUuid);
             }
-            voxelizingUuid       = 0;
-            voxelizingSourceUuid = 0;
-            voxelizeComplete     = nullptr;
+            abandonVoxelize("The bake did not complete");
             return;
         }
 
         if (voxelizingUuid == 0 || !voxelizeComplete) {
             LOG_INFO("[Editor] A completed bake arrived after the request was cancelled; "
-                     "discarding {} sector(s).",
-                     static_cast<uint32_t>(result.sectors.size()));
-            voxelizeComplete = nullptr;
+                     "dropping the {:.2f} MiB layer it filled.",
+                     result.stats.bytes / (1024.0 * 1024.0));
+            abandonVoxelize("Cancelled");
             return;
         }
 
-        if (!finishVoxelize(result)) {
-            voxelizingUuid       = 0;
-            voxelizingSourceUuid = 0;
-            voxelizeComplete     = nullptr;
+        if (!settleVoxelize(result)) {
+            abandonVoxelize("The baked layer could not be published");
             return;
         }
-
-        VoxelizeOutcome outcome;
-        outcome.sourceUuid = voxelizingSourceUuid;
-        outcome.voxelizedUuid  = voxelizingUuid;
-
-        auto done = std::move(voxelizeComplete);
-
-        voxelizingUuid       = 0;
-        voxelizingSourceUuid = 0;
-        voxelizeComplete     = nullptr;
-
-        LOG_INFO("[Editor] Voxelize complete: source layer {:016x} is now the codec-backed layer "
-                 "{:016x}. {} sectors, {} pages [{}], {:.2f} MiB.",
-                 outcome.sourceUuid, outcome.voxelizedUuid, result.stats.sectorsEncoded,
-                 result.stats.totalWritten(),
-                 compute::svo::formatPerCascade(result.stats.written),
-                 result.stats.bytes / (1024.0 * 1024.0));
-
-        if (done) done(outcome);
     }
 
     void EditorVoxelWorld::updateTerrain() {

@@ -95,6 +95,15 @@ docs/voxelEncoder/photo_*.jpg
 # would carry a second copy of the codebase per revision of it.
 repomix-output.xml
 
+# The baked VoxelLayer sidecars and the per-scene directory they live in. These
+# are the durable tier BELOW the L2 warm cache, but they are still generated:
+# every byte of one is reproducible by re-running the voxelize pass over the
+# scene's source geometry. A single observed sidecar was 159 MB, and git would
+# keep that forever, per revision of it, for every clone -- while the scene file
+# that regenerates it is 4 KB. Distribute bakes alongside the repo, never in it.
+*.voxel
+*.layers/
+
 
 .claude/
 desktop.ini

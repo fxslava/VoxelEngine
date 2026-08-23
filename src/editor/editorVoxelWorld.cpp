@@ -232,9 +232,6 @@ namespace editor {
                 m.slotsInUse    = a.slotsInUse;
                 m.freeSlots     = a.freeSlots;
                 m.pinnedSlots   = a.pinnedSlots;
-                m.dirtySlots    = a.dirtySlots;
-                m.editedSlots   = a.editedSlots;
-                m.encodingSlots = a.encodingSlots;
                 m.lockedSlots   = pager->arena().lockedSlots();
                 m.slotBytes     = compute::svo::kArenaSlotBytes;
 
@@ -244,7 +241,6 @@ namespace editor {
 
                 m.acquires           = a.acquires;
                 m.evictions          = a.evictions;
-                m.uneditedDiscards   = a.uneditedDiscards;
                 m.acquireFailures    = a.acquireFailures;
                 m.workingSetRefusals = a.workingSetRefusals;
                 m.evictionSearches   = a.evictionSearches;
@@ -339,14 +335,10 @@ namespace editor {
                             cell.cx = rem % gridX;
                         }
                         cell.pins   = v.pins;
-                        cell.dirty  = v.dirty;
-                        cell.edited = v.edited;
                         cell.locked = v.workingSetLocked;
                         cell.age    = now > v.lastSeenTick ? now - v.lastSeenTick : 0;
 
-                        cell.kind = v.state == compute::svo::SlotState::Encoding
-                                        ? core::DensitySlotKind::Encoding
-                                  : (!coarse && pager->slotIsGhostNeighbour(s))
+                        cell.kind = (!coarse && pager->slotIsGhostNeighbour(s))
                                         ? core::DensitySlotKind::GhostNeighbour
                                         : core::DensitySlotKind::Resident;
                         out.push_back(cell);
@@ -762,8 +754,6 @@ namespace editor {
 
     void EditorVoxelWorld::shutdownWaterfall() {
         if (waterfallReady) {
-            simEngine.flushDensityToStore();
-
             const uint32_t written = waterfall.flush();
             if (written) LOG_INFO("[Editor] Flushed {} dirty packet(s) to disk.", written);
         }
@@ -997,13 +987,24 @@ namespace editor {
                          perCascade(cacheMetrics.meshCommands, kCascades),
                          perCascade(cacheMetrics.drawnVertices, kCascades));
 
+                if (compute::svo::VoxelGenerationSource* gen = simEngine.getGenerationSource()) {
+                    const compute::svo::VoxelGenerationStats& gs = gen->stats();
+                    if (gs.generated > 0) {
+                        LOG_INFO("[Editor] Generated: {} chunk(s) | {} CSG evaluation(s), "
+                                 "{} layer blend(s) ({} layer-only) | {} outside the world, "
+                                 "{} nested refusal",
+                                 gs.generated, gs.csgEvaluations, gs.layerBlends,
+                                 gs.layerOnlyChunks, gs.outOfWorld, gs.reentrantRefusals);
+                    }
+                }
+
                 if (compute::svo::DensityCompositor* comp = simEngine.getCompositor()) {
                     const compute::svo::DensityCompositorStats& cs = comp->stats();
                     if (cs.chunksComposited > 0) {
-                        LOG_INFO("[Editor] Composite: {} chunk(s) | {} CSG evaluation(s), "
-                                 "{} layer blend(s) ({} layer-only) | {} miss, {} refusal",
-                                 cs.chunksComposited, cs.csgEvaluations, cs.layerBlends,
-                                 cs.layerOnlyChunks, cs.layerMisses, cs.layerRefusals);
+                        LOG_INFO("[Editor] Composite: {} chunk(s) | {} layer blend(s) | "
+                                 "{} miss, {} refusal",
+                                 cs.chunksComposited, cs.layerBlends,
+                                 cs.layerMisses, cs.layerRefusals);
                     }
                 }
 
@@ -1097,13 +1098,13 @@ namespace editor {
                 const double avgScan = arena.evictionSearches
                     ? (double)arena.evictionScanSteps / (double)arena.evictionSearches : 0.0;
 
-                LOG_INFO("[Editor] Arena: {}/{} slots used [{}], {} pinned, {} dirty | refusals {} "
+                LOG_INFO("[Editor] Arena: {}/{} slots used [{}], {} pinned | refusals {} "
                          "(working set {}) | victim search {:.1f} slots avg over {} searches",
                          arena.slotsInUse, arena.slotsInUse + arena.freeSlots,
                          arena.freeSlots == 0
                              ? "FULL is the healthy steady state for an LRU -- refusals is the fault signal"
                              : "has headroom",
-                         arena.pinnedSlots, arena.dirtySlots,
+                         arena.pinnedSlots,
                          arena.acquireFailures, arena.workingSetRefusals,
                          avgScan, arena.evictionSearches);
 
@@ -2430,17 +2431,15 @@ namespace editor {
             ctx->queryDensityArenaSlots(slots);
 
             std::ofstream out(dir / "density_slots.csv");
-            out << "index,lod,kind,macroIdx,cx,cy,cz,pins,dirty,edited,locked,age\n";
+            out << "index,lod,kind,macroIdx,cx,cy,cz,pins,locked,age\n";
             for (size_t i = 0; i < slots.size(); ++i) {
                 const core::DensityArenaSlot& s = slots[i];
                 const char* kind = s.kind == core::DensitySlotKind::Free           ? "free"
-                                 : s.kind == core::DensitySlotKind::Resident       ? "resident"
                                  : s.kind == core::DensitySlotKind::GhostNeighbour ? "ghost"
-                                                                                   : "encoding";
+                                                                                   : "resident";
                 out << i << "," << static_cast<uint32_t>(s.lod) << "," << kind << ","
                     << s.macroIdx << "," << s.cx << "," << s.cy << "," << s.cz << ","
-                    << s.pins << "," << (s.dirty ? 1 : 0) << "," << (s.edited ? 1 : 0) << ","
-                    << (s.locked ? 1 : 0) << "," << s.age << "\n";
+                    << s.pins << "," << (s.locked ? 1 : 0) << "," << s.age << "\n";
             }
             summary << "[files] density_slots.csv  " << slots.size() << " slot(s)\n";
         }

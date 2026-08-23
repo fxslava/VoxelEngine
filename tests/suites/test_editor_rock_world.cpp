@@ -3,6 +3,7 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityCompositor.h"
+#include "compute/svo/voxelGenerationSource.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/rockModifier.h"
@@ -527,6 +528,7 @@ TEST_F(EmptyVoxelWorldTest, RockWritesDensityWithNoTerrainBeneathIt) {
 class PagedEditTest : public EmptyVoxelWorldTest {
 protected:
     compute::svo::DensityPager pager;
+    compute::svo::VoxelGenerationSource generation;
 
     virtual uint32_t arenaSlots() const { return 8; }
 
@@ -536,14 +538,23 @@ protected:
 
         compute::svo::DensityArenaConfig cfg;
         cfg.slotCount = arenaSlots();
-        cfg.encodeDebounceTicks = 1000;
         ASSERT_TRUE(pager.initialize(cuda, &svo, cfg));
+
+        ASSERT_TRUE(generation.initialize(cuda, &svo, &rocks, nullptr));
+
+        compute::svo::VoxelGenerationSource* source = &generation;
+        pager.setRegenerator([source](int32_t cx, int32_t cy, int32_t cz,
+                                      uint32_t pageIndex, CUstream stream) {
+            return source->generate(cx, cy, cz, pageIndex, stream);
+        });
 
         rocks.setDensityPager(&pager);
     }
 
     void TearDown() override {
         rocks.setDensityPager(nullptr);
+        pager.setRegenerator(nullptr);
+        generation.destroy();
         pager.destroy();
         EmptyVoxelWorldTest::TearDown();
     }
@@ -633,40 +644,6 @@ TEST_F(PagedEditTest, AnEditLargerThanTheArenaIsAppliedInFull) {
         << "density far outside the radius: the chunks were filled, not stamped";
 }
 
-TEST_F(PagedEditTest, AnOversizedEditEncodesWhatItDisplaces) {
-    ASSERT_EQ(pager.store()->totalBytes(), 0u) << "precondition: nothing has been encoded yet";
-    ASSERT_FALSE(pager.allowsDiscard())
-        << "this fixture installs no regenerator, so nothing may be discarded";
-
-    dispatch(spawnRock({ 0.0f, 32.0f, 0.0f },  48.0f,  8124));
-
-    ASSERT_GT(rocks.lastChunkCount(), pager.pageCeiling());
-
-    EXPECT_GT(pager.stats().encodes, 0u)
-        << "the edit overflowed the arena and yet nothing was encoded -- the displaced "
-           "chunks were thrown away, and with no regenerator there is nothing to rebuild them";
-    EXPECT_EQ(pager.stats().discards, 0u)
-        << "density was discarded without a regenerator to put it back";
-    EXPECT_GT(pager.store()->totalBytes(), 0u);
-}
-
-TEST_F(PagedEditTest, AnEditMarksItsChunksDirtyInTheArena) {
-    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
-    dispatch(spawnRock(centre,  8.0f,  99));
-
-    std::vector<uint32_t> resident;
-    pager.arena().collectResident(resident);
-    ASSERT_FALSE(resident.empty()) << "the edit made nothing resident: it did not go through the pager";
-
-    uint32_t dirty = 0;
-    for (const uint32_t macroIdx : resident) {
-        if (pager.arena().isDirty(macroIdx)) ++dirty;
-    }
-    EXPECT_GT(dirty, 0u)
-        << "the edit wrote density but no slot is dirty -- markWritten() never fired, "
-           "so the next eviction discards this stroke instead of encoding it";
-}
-
 TEST_F(PagedEditTest, AnEditLeavesNoPinsBehind) {
     dispatch(spawnRock({ 40.0f, 20.0f, -60.0f }, 8.0f, 1234));
 
@@ -736,10 +713,7 @@ protected:
             const int32_t cy = (i * 5 + 2) % kGridY;
             if (cx == keepX && cy == keepY && cz == keepZ) continue;
 
-            if (pager.makeResident(cx, cy, cz, page, cuda->getMainStream()) !=
-                compute::svo::ResidencyStatus::ArenaFull) {
-                pager.markWritten(cx, cy, cz, compute::svo::WriteSource::Procedural);
-            }
+            pager.makeResident(cx, cy, cz, page, cuda->getMainStream());
             ++issued;
         }
         EXPECT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
@@ -829,6 +803,7 @@ protected:
 
     compute::svo::VoxelLayerRegistry layers;
     compute::svo::DensityCompositor  compositor;
+    compute::svo::VoxelGenerationSource generation;
 
     uint32_t arenaSlots() const override { return 64; }
 
@@ -847,16 +822,19 @@ protected:
         ASSERT_TRUE(compositor.initialize(cuda, &svo, &rocks, &layers));
         rocks.setCompositor(&compositor);
 
-        compute::svo::DensityCompositor* comp = &compositor;
-        pager.setRegenerator([comp](int32_t cx, int32_t cy, int32_t cz,
-                                    uint32_t pageIndex, CUstream stream) {
-            return comp->regenerate(cx, cy, cz, pageIndex, stream);
+        ASSERT_TRUE(generation.initialize(cuda, &svo, &rocks, &compositor));
+
+        compute::svo::VoxelGenerationSource* source = &generation;
+        pager.setRegenerator([source](int32_t cx, int32_t cy, int32_t cz,
+                                      uint32_t pageIndex, CUstream stream) {
+            return source->generate(cx, cy, cz, pageIndex, stream);
         });
     }
 
     void TearDown() override {
         rocks.setCompositor(nullptr);
         pager.setRegenerator(nullptr);
+        generation.destroy();
         compositor.destroy();
         layers.clear();
         pager.setSectorStore(nullptr, nullptr);
@@ -950,9 +928,6 @@ TEST_F(VoxelizedLayerTest, DeletingALayerRepaintsAndTheCompositorPutsItBack) {
            "supposed to take its geometry with it -- if this fails, the compositor is "
            "putting back something that has no layer behind it";
 
-    EXPECT_FALSE(pager.arena().isIrreproducible(macroIdx))
-        << "the global arena thinks the composited chunk is irreproducible, which is the "
-           "state that needed an encode before every eviction and a guard on every repaint";
 }
 
 TEST_F(EmptyVoxelWorldTest, RemovingARockRestoresTheChunkToAir) {

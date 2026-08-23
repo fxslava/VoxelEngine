@@ -222,10 +222,15 @@ namespace compute {
 
                     m_rockSystem->setCompositor(compositor);
 
+                    m_generation = std::make_unique<svo::VoxelGenerationSource>();
+                    m_generation->initialize(m_cuda, m_svoManager.get(), m_rockSystem.get(),
+                                             compositor);
+
+                    svo::VoxelGenerationSource* source = m_generation.get();
                     m_densityPager->setRegenerator(
-                        [compositor](int32_t cx, int32_t cy, int32_t cz,
-                                     uint32_t pageIndex, CUstream stream) {
-                            return compositor->regenerate(cx, cy, cz, pageIndex, stream);
+                        [source](int32_t cx, int32_t cy, int32_t cz,
+                                 uint32_t pageIndex, CUstream stream) {
+                            return source->generate(cx, cy, cz, pageIndex, stream);
                         });
                 } else {
                     LOG_ERROR("SimulationEngine: the density compositor would not initialise. "
@@ -313,33 +318,13 @@ namespace compute {
     void SimulationEngine::tickDensityPaging() {
         if (!m_densityPager || !m_cuda || !m_cuda->isAvailable()) return;
 
-        bool underPressure = false;
-        if (m_voxelRenderer) {
-            if (svo::VoxelBakePipeline* bake = m_voxelRenderer->bakePipeline()) {
-                underPressure = bake->consumeArenaWasFull();
-            }
-        }
-
-        m_densityPager->update(m_cuda->getAsyncStream(), underPressure);
-
+        m_densityPager->update(m_cuda->getAsyncStream());
 
         if (m_compositor) m_compositor->tick();
     }
 
-    void SimulationEngine::flushDensityToStore() {
-        if (!m_densityPager || !m_cuda || !m_cuda->isAvailable()) return;
-
-        m_densityPager->flushAllDirty(m_cuda->getMainStream());
-    }
-
     bool SimulationEngine::setDensityBitstreamStore(svo::IBitstreamStore* store) {
         if (!m_densityPager) return false;
-
-        if (m_densityPager->encodeInFlight()) {
-            LOG_ERROR("SimulationEngine: refusing to swap the bitstream store with an encode in "
-                      "flight; the chunk being written would be filed nowhere.");
-            return false;
-        }
 
         if (m_densityStore) {
             m_densityStore->setDurableTier(store ? store : m_pagerOwnedStore);
@@ -487,6 +472,7 @@ namespace compute {
         if (m_densityPager) m_densityPager->setRegenerator(nullptr);
 
         if (m_rockSystem) m_rockSystem->setCompositor(nullptr);
+        if (m_generation) { m_generation->destroy(); m_generation.reset(); }
         if (m_compositor) { m_compositor->destroy(); m_compositor.reset(); }
 
         if (m_voxelRenderer) m_voxelRenderer->setVoxelLayers(nullptr);

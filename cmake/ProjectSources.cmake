@@ -279,6 +279,15 @@ set(SOURCE_COMPUTE_SVO
     # the two must agree about which group a chunk belongs to.
     src/compute/svo/svoLayerTopology.h src/compute/svo/svoLayerTopology.cpp
     src/compute/svo/densityCompositor.h src/compute/svo/densityCompositor.cpp
+    # The only thing in the engine that writes density into a page: given a chunk
+    # key it walks the source systems in composite order and produces that chunk
+    # from scratch. One evaluation at a time -- CsgEvaluator holds one scratch
+    # buffer and a second driver costs an illegal address.
+    src/compute/svo/voxelGenerationSource.h src/compute/svo/voxelGenerationSource.cpp
+    # Invalidation is global or it is not invalidation: one call kills a chunk in
+    # the density page table, the L2 sector record, the geometry pool and the
+    # resolution record, in the same act.
+    src/compute/svo/chunkInvalidation.h src/compute/svo/chunkInvalidation.cpp
     # The arena's device half: decode a chunk's bitstream into its slot's page,
     # encode it back out on eviction, and flip the page table between the page
     # index and SVO_PAGE_COMPRESSED.

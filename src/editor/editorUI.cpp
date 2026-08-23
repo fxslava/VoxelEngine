@@ -2032,8 +2032,7 @@ namespace editor {
         snprintf(overlay, sizeof(overlay), "%u in use / %u free", m.slotsInUse, m.freeSlots);
         ImGui::ProgressBar(used, ImVec2(-FLT_MIN, 0.0f), overlay);
 
-        ImGui::Text("Pinned %u | Locked %u | Dirty %u | Edited %u | Encoding %u",
-                    m.pinnedSlots, m.lockedSlots, m.dirtySlots, m.editedSlots, m.encodingSlots);
+        ImGui::Text("Pinned %u | Locked %u", m.pinnedSlots, m.lockedSlots);
 
         const float ghostShare = m.slotsInUse ? (float)m.ghostSlots / (float)m.slotsInUse : 0.0f;
         if (ghostShare > 0.5f) {
@@ -2217,7 +2216,6 @@ namespace editor {
                         case core::DensitySlotKind::Free:           v = 0.20f; break;
                         case core::DensitySlotKind::Resident:       h = 0.33f; sat = 0.60f; v = 0.80f; break;
                         case core::DensitySlotKind::GhostNeighbour: h = 0.09f; sat = 0.85f; v = 0.90f; break;
-                        case core::DensitySlotKind::Encoding:       h = 0.58f; sat = 0.65f; v = 0.85f; break;
                     }
                     break;
 
@@ -2235,7 +2233,6 @@ namespace editor {
                     if (s.kind == core::DensitySlotKind::Free)      { v = 0.20f; }
                     else if (s.pins > 0)                           { h = 0.55f; sat = 0.70f; v = 0.90f; }
                     else if (s.locked)                             { h = 0.80f; sat = 0.55f; v = 0.85f; }
-                    else if (s.dirty && s.edited)                  { h = 0.02f; sat = 0.75f; v = 0.85f; }
                     else                                           { v = 0.28f; }
                     break;
 
@@ -2296,24 +2293,17 @@ namespace editor {
                         ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
                                            "mesh can read across it. Not queued for meshing.");
                         break;
-                    case core::DensitySlotKind::Encoding:
-                        ImGui::TextUnformatted("Encoding -- an encode is reading this page");
-                        break;
                     case core::DensitySlotKind::Free:
                         break;
                 }
 
-                ImGui::Text("Pins %u | %s | %s", s.pins,
-                            s.dirty  ? "dirty" : "clean",
-                            s.edited ? "edited" : "procedural");
+                ImGui::Text("Pins %u", s.pins);
                 ImGui::Text("Last used %llu tick(s) ago", (unsigned long long)s.age);
                 if (s.locked) {
                     ImGui::TextDisabled("Working-set locked: on screen too recently to evict.");
                 }
-                if (s.dirty && s.edited) {
-                    ImGui::TextDisabled("Holds the only copy of user density -- never evicted");
-                    ImGui::TextDisabled("until its encode has completed.");
-                }
+                ImGui::TextDisabled("Derived output: losing this slot costs a re-evaluation");
+                ImGui::TextDisabled("and nothing else."); 
             }
             ImGui::EndTooltip();
         }

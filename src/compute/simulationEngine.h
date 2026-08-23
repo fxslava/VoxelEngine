@@ -5,6 +5,7 @@
 #include "scene/sceneComponents.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/densityCompositor.h"
+#include "compute/svo/voxelGenerationSource.h"
 #include "scene/simComponents.h"
 #include <entt/entt.hpp>
 #include <vector>
@@ -72,6 +73,7 @@ namespace compute {
 
         std::unique_ptr<svo::VoxelLayerRegistry>    m_voxelLayers;
         std::unique_ptr<svo::DensityCompositor>     m_compositor;
+        std::unique_ptr<svo::VoxelGenerationSource> m_generation;
 
         std::unique_ptr<svo::BitstreamArena>        m_densityWarmCache;
         std::unique_ptr<svo::TieredBitstreamStore>  m_densityStore;
@@ -144,6 +146,7 @@ namespace compute {
         svo::DensityPager*          getDensityPager()  const { return m_densityPager.get(); }
         svo::GlobalPageManager*     getPageManager()   const { return m_pageManager.get(); }
         svo::DensityCompositor*     getCompositor()    const { return m_compositor.get(); }
+        svo::VoxelGenerationSource* getGenerationSource() const { return m_generation.get(); }
         svo::VoxelLayerRegistry*    getVoxelLayers()   const { return m_voxelLayers.get(); }
         svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }
 
@@ -156,7 +159,6 @@ namespace compute {
 
         void tickDensityPaging();
 
-        void flushDensityToStore();
 
         bool applyRockModifier(uint64_t key, const core::VoxelRockComponent& rock,
                                const core::transform& xf);

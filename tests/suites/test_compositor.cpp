@@ -2,6 +2,7 @@
 
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityCompositor.h"
+#include "compute/svo/voxelGenerationSource.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/voxelLayer.h"
 
@@ -51,6 +52,7 @@ protected:
 
     VoxelLayerRegistry layers;
     DensityCompositor  compositor;
+    VoxelGenerationSource generation;
 
     static uint32_t macroOf(int32_t cx, int32_t cy, int32_t cz) {
         return uint32_t(cy) * 4 * 4 + uint32_t(cz) * 4 + uint32_t(cx);
@@ -68,8 +70,6 @@ protected:
 
         DensityArenaConfig cfg;
         cfg.slotCount = slots;
-        cfg.encodeDebounceTicks = 0;
-        cfg.maxEncodesPerTick = 4;
         cfg.sectorPrefetchPages = 1;
         ASSERT_TRUE(pager.initialize(cuda, &svo, cfg, &l2));
         pager.setSectorStore(&sectors, &space);
@@ -77,16 +77,18 @@ protected:
         stream = cuda->getMainStream();
 
         ASSERT_TRUE(compositor.initialize(cuda, &svo, nullptr, &layers));
+        ASSERT_TRUE(generation.initialize(cuda, &svo, nullptr, &compositor));
 
-        DensityCompositor* comp = &compositor;
-        pager.setRegenerator([comp](int32_t cx, int32_t cy, int32_t cz,
-                                    uint32_t pageIndex, CUstream s) {
-            return comp->regenerate(cx, cy, cz, pageIndex, s);
+        VoxelGenerationSource* source = &generation;
+        pager.setRegenerator([source](int32_t cx, int32_t cy, int32_t cz,
+                                      uint32_t pageIndex, CUstream s) {
+            return source->generate(cx, cy, cz, pageIndex, s);
         });
     }
 
     void TearDown() override {
         pager.setRegenerator(nullptr);
+        generation.destroy();
         compositor.destroy();
         layers.clear();
         pager.destroy();
@@ -178,11 +180,6 @@ TEST_F(CompositorTest, ALayerOnlyChunkIsCompositedRebuiltAndCompositedAgain) {
            "the compositor was asked for the chunk, and the canvas came back without it -- "
            "which is the original disconnect wearing new clothes";
 
-    EXPECT_FALSE(pager.arena().isIrreproducible(macroOf(1, 0, 0)))
-        << "the global arena still thinks this chunk is irreproducible. The composited page "
-           "is OUTPUT -- if the arena believes otherwise it will encode it before every "
-           "eviction, which is the tier and the four guards shift 22 needed";
-
     forceOut(1, 0, 0);
     ASSERT_FALSE(pager.arena().isResident(macroOf(1, 0, 0)));
 
@@ -197,7 +194,7 @@ TEST_F(CompositorTest, ALayerOnlyChunkIsCompositedRebuiltAndCompositedAgain) {
     EXPECT_GT(compositor.stats().layerBlends, 1u)
         << "the layer was blended fewer than twice, so one of the two composites above did "
            "not actually run and this test is comparing a cached page against itself";
-    EXPECT_GT(compositor.stats().layerOnlyChunks, 0u)
+    EXPECT_GT(generation.stats().layerOnlyChunks, 0u)
         << "no chunk was reported as layer-only, so the CSG-free population this whole "
            "architecture is about was never exercised";
 }

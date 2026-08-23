@@ -9,6 +9,7 @@
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/renderTargetManager.h"
 #include "compute/svo/meshBuilder.h"
+#include "compute/svo/chunkInvalidation.h"
 #include "compute/svo/voxelBakePipeline.h"
 #include "scene/sceneComponents.h"
 #include <cuda.h>
@@ -128,6 +129,10 @@ namespace compute::render {
 
         void invalidateAllCached();
 
+        const svo::ChunkInvalidationStats& invalidationStats() const {
+            return m_invalidator.stats();
+        }
+
         const MeshResolution* geometryCache() const { return m_cacheEnabled ? &m_resolution : nullptr; }
         const svo::VoxelBakeStats& bakeStats() const { return m_bakePipeline.stats(); }
 
@@ -232,6 +237,7 @@ namespace compute::render {
 
         PingPongMeshCache     m_pingPong;
         MeshResolution        m_resolution;
+        svo::ChunkInvalidator m_invalidator;
 
         void enforceGeometryBudget(CUstream stream);
 

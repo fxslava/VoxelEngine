@@ -517,10 +517,6 @@ uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t b
 
     m_modifiers->stampPlacementsInto(m_dChunkList, m_tickParams, m_tickChunks, m_stream);
 
-    for (const ChunkRef& ref : m_tickChunks) {
-        m_pager->markWritten(ref.cx, ref.cy, ref.cz, WriteSource::Procedural);
-    }
-
     return residentNow;
 }
 

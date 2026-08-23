@@ -109,14 +109,13 @@ void CoordinatorResidency::onPageRevoked(PageKey key, uint32_t pageIndex) {
     (void)pageIndex;
     if (!m_arena) return;
 
-    bool wasDirty = false;
-    if (!m_arena->releaseSlotFor(macroOf(key), &wasDirty)) {
+    if (!m_arena->releaseSlotFor(macroOf(key))) {
         ++m_stats.strayRevokes;
         return;
     }
 
     ++m_stats.evictions;
-    if (wasDirty) ++m_stats.discards;
+    ++m_stats.discards;
 }
 
 bool CoordinatorResidency::hasSpaceForOneMore() const {

@@ -73,6 +73,14 @@ namespace compute::svo {
         uint64_t deferredAnnouncements = 0;
     };
 
+    struct DensityInvalidation {
+        uint32_t macroIdx = UINT32_MAX;
+
+        bool inWorld      = false;
+        bool droppedPage  = false;
+        bool erasedSector = false;
+    };
+
     class DensityPager {
     public:
         bool initialize(CudaManager* cuda, SvoManager* svo,
@@ -135,16 +143,12 @@ namespace compute::svo {
 
         const std::vector<uint32_t>& lastVisiblePacked() const { return m_lastVisiblePacked; }
 
-        void markWritten(int32_t cx, int32_t cy, int32_t cz,
-                         WriteSource source = WriteSource::UserEdit);
+        DensityInvalidation invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
-        void update(CUstream stream, bool underPressure = false);
+        bool writeDurableChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
+                               CUstream stream);
 
-        bool encodeInFlight() const { return !m_encoding.empty(); }
-
-        void flushAllDirty(CUstream stream);
-
-        void flushDirtyForSpace(CUstream stream);
+        void update(CUstream stream);
 
         void resetResidency();
 
@@ -197,22 +201,6 @@ namespace compute::svo {
             return m_sectorSpace ? m_sectorSpace->slotFor(0, macroIdx) : 0u;
         }
 
-        struct EncodedChunk {
-            uint32_t macroIdx = UINT32_MAX;
-            uint64_t generation = 0;
-        };
-
-        bool beginEncodeAsync(const std::vector<uint32_t>& batch, uint32_t sectorKey,
-                              WriteSource cls, CUstream stream);
-
-        void pollEncode();
-
-        void drainEncode(CUstream stream);
-
-        void finishEncode(bool ok);
-
-        void storeEncoded(const uint8_t* bytes, uint32_t byteCount);
-
         bool decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
 
         bool faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t pageIndex,
@@ -255,17 +243,10 @@ namespace compute::svo {
         CUdeviceptr m_dMipChunk = 0;
         std::vector<RockChunkParams> m_mipParams;
 
-        std::vector<EncodedChunk> m_encoding;
-
-        uint32_t m_encodingSectorKey = kInvalidSector;
-        BitstreamClass m_encodingClass = BitstreamClass::Voxelized;
-
         std::vector<uint32_t> m_faultSlots;
         std::vector<uint32_t> m_faultPages;
         std::vector<uint32_t> m_faultMacros;
         std::vector<uint8_t>  m_faultContainer;
-
-        std::vector<uint32_t> m_encodeCandidates;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
 

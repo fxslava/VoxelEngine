@@ -709,7 +709,14 @@ namespace compute::render {
 
     void VoxelRenderManager::invalidateCachedChunks(const std::vector<svo::ChunkRef>& chunks) {
         if (!m_cacheEnabled || chunks.empty()) return;
-        m_bakePipeline.invalidate(chunks);
+
+        m_invalidator.attachDensity(m_bakePipeline.densityPager());
+        m_invalidator.attachGeometry(&m_pingPong, &m_resolution);
+        m_invalidator.setRequeue([this](int32_t cx, int32_t cy, int32_t cz) {
+            m_bakePipeline.invalidateChunk(cx, cy, cz);
+        });
+
+        m_invalidator.invalidate(chunks);
     }
 
     void VoxelRenderManager::invalidateAllCached() {

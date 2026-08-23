@@ -701,12 +701,6 @@ bool RockModifierSystem::applyEditBatch(const std::vector<ChunkRef>& affected, s
         regenerateMips(m_dChunkList, chunkCount, stream);
     }
 
-    if (m_pager) {
-        for (const ChunkRef& ref : m_pinned) {
-            m_pager->markWritten(ref.cx, ref.cy, ref.cz, WriteSource::Procedural);
-        }
-    }
-
     m_lastChunkCount += chunkCount;
     return true;
 }

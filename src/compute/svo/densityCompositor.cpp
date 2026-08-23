@@ -55,55 +55,26 @@ namespace compute::svo {
         return m_layers && m_layers->anyCovers(cx, cy, cz);
     }
 
-    bool DensityCompositor::regenerate(int32_t cx, int32_t cy, int32_t cz,
-                                       uint32_t pageIndex, CUstream stream) {
-        if (!isReady() || pageIndex == UINT32_MAX) return false;
-
-        const SvoWorldConfig config = m_svo->getWorldConfig();
-        if (cx < 0 || cy < 0 || cz < 0 ||
-            cx >= (int32_t)config.gridX || cy >= (int32_t)config.gridY ||
-            cz >= (int32_t)config.gridZ) {
-            return false;
-        }
-
-        const uint32_t macroIdx = static_cast<uint32_t>(
-            (size_t)cy * config.gridX * config.gridZ + (size_t)cz * config.gridX + cx);
-
-        bool wroteAnything = false;
-
-        if (m_rocks && m_rocks->isReady()) {
-            if (m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream,  false)) {
-                ++m_stats.csgEvaluations;
-                wroteAnything = true;
-            }
-        }
+    uint32_t DensityCompositor::blendChunk(const ChunkRef& ref, uint32_t pageIndex,
+                                           CUstream stream) {
+        if (!isReady() || !m_layers || pageIndex == UINT32_MAX) return 0;
 
         uint32_t blended = 0;
 
-        if (m_layers) {
-            m_pinned.clear();
+        m_pinned.clear();
 
-            for (const std::unique_ptr<VoxelLayer>& layer : m_layers->layers()) {
-                if (!layer || !layer->covers(cx, cy, cz)) continue;
-                if (blendLayer(*layer, macroIdx, pageIndex, stream)) ++blended;
-            }
-
-            for (const auto& [layer, macro] : m_pinned) layer->cache().unpin(macro);
-            m_pinned.clear();
+        for (const std::unique_ptr<VoxelLayer>& layer : m_layers->layers()) {
+            if (!layer || !layer->covers(ref.cx, ref.cy, ref.cz)) continue;
+            if (blendLayer(*layer, ref.macroIdx, pageIndex, stream)) ++blended;
         }
 
-        if (blended > 0) {
-            m_stats.layerBlends += blended;
-            if (!wroteAnything) ++m_stats.layerOnlyChunks;
-            wroteAnything = true;
-        }
+        for (const auto& [layer, macro] : m_pinned) layer->cache().unpin(macro);
+        m_pinned.clear();
 
-        regenerateMips(cx, cy, cz, pageIndex, stream);
+        if (blended > 0) m_stats.layerBlends += blended;
 
         ++m_stats.chunksComposited;
-
-        (void)wroteAnything;
-        return true;
+        return blended;
     }
 
     void DensityCompositor::compositeLayers(const std::vector<ChunkRef>& chunks,
@@ -166,8 +137,8 @@ namespace compute::svo {
         return true;
     }
 
-    void DensityCompositor::regenerateMips(int32_t cx, int32_t cy, int32_t cz,
-                                           uint32_t pageIndex, CUstream stream) {
+    void DensityCompositor::regenerateMipsFor(int32_t cx, int32_t cy, int32_t cz,
+                                              uint32_t pageIndex, CUstream stream) {
         if (!m_rocks || !m_dMipChunk) return;
 
         m_mipParams.cx        = static_cast<uint16_t>(cx);

@@ -42,13 +42,11 @@ protected:
     DensityPager pager;
     CUstream     stream = nullptr;
 
-    void bringUp(uint32_t slots = 2, uint32_t debounce = 0) {
+    void bringUp(uint32_t slots = 2) {
         ASSERT_TRUE(svo.initialize(cuda, 8, tinyWorld()));
 
         DensityArenaConfig cfg;
         cfg.slotCount = slots;
-        cfg.encodeDebounceTicks = debounce;
-        cfg.maxEncodesPerTick = 4;
         ASSERT_TRUE(pager.initialize(cuda, &svo, cfg));
 
         stream = cuda->getMainStream();
@@ -73,15 +71,8 @@ protected:
         ASSERT_EQ(cuMemcpyHtoDAsync(dst, bytes.data(), bytes.size(), stream), CUDA_SUCCESS);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
-        pager.markWritten(cx, cy, cz);
-    }
-
-    void pumpEncodes(uint32_t maxTicks = 64) {
-        for (uint32_t i = 0; i < maxTicks; ++i) {
-            pager.update(stream,  true);
-            cuStreamSynchronize(stream);
-            if (!pager.encodeInFlight() && pager.arena().stats().dirtySlots == 0) return;
-        }
+        ASSERT_TRUE(pager.writeDurableChunk(cx, cy, cz, page, stream));
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     }
 
     std::vector<uint8_t> readPage(uint32_t page) {
@@ -129,10 +120,8 @@ TEST_F(DensityPagerTest, DensitySurvivesBeingPagedOutAndBackIn) {
     const std::vector<uint8_t> original = patternedChunk(1);
     stamp(0, 0, 0, original);
 
-    pumpEncodes();
-    ASSERT_EQ(pager.stats().encodes, 1u) << "The dirty chunk was never encoded.";
+    ASSERT_EQ(pager.stats().encodes, 1u) << "The write-through never reached the encoder.";
     ASSERT_TRUE(pager.store()->has(0)) << "...and nothing reached the store.";
-    EXPECT_FALSE(pager.arena().isDirty(0)) << "A completed encode makes it clean.";
 
     uint32_t p1 = 0, p2 = 0;
     ASSERT_EQ(pager.makeResident(1, 0, 0, p1, stream), ResidencyStatus::Cleared);
@@ -162,7 +151,6 @@ TEST_F(DensityPagerTest, CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn) {
 
     const std::vector<uint8_t> chunk0 = patternedChunk(1);
     stamp(0, 0, 0, chunk0);
-    pumpEncodes();
     ASSERT_TRUE(pager.store()->has(0));
 
     ASSERT_TRUE(pager.arena().isResident(0));
@@ -179,7 +167,6 @@ TEST_F(DensityPagerTest, CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn) {
     const std::vector<uint8_t> other = patternedChunk(7);
     stamp(1, 0, 0, other);
     stamp(2, 0, 0, other);
-    pumpEncodes();
     ASSERT_FALSE(pager.arena().isResident(0)) << "chunk 0 should have been displaced";
 
     uint32_t back = UINT32_MAX;
@@ -191,46 +178,8 @@ TEST_F(DensityPagerTest, CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn) {
     expectVoxelsMatch(lod2Before, readPageLod(back, 2, 8), "LOD2 after page-in");
 }
 
-TEST_F(DensityPagerTest, ForcedResidencyEncodesRatherThanDiscarding) {
-    bringUp( 2,  1000);
-
-    const std::vector<uint8_t> a = patternedChunk(11);
-    const std::vector<uint8_t> b = patternedChunk(22);
-    stamp(0, 0, 0, a);
-    stamp(1, 0, 0, b);
-
-    ASSERT_TRUE(pager.arena().isDirty(0));
-    ASSERT_TRUE(pager.arena().isDirty(1));
-
-    uint32_t page = UINT32_MAX;
-    ASSERT_EQ(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull)
-        << "a dirty arena must refuse a non-blocking acquire";
-
-    ASSERT_NE(pager.makeResident(2, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
-              ResidencyStatus::ArenaFull)
-        << "forced residency must not give up while a dirty slot could be encoded";
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-    EXPECT_GT(pager.stats().forcedEvictions, 0u);
-
-    const bool aResident = pager.arena().isResident(0);
-    const bool bResident = pager.arena().isResident(1);
-    ASSERT_NE(aResident, bResident) << "one of the two should have been displaced";
-
-    const uint32_t evicted = aResident ? 1u : 0u;
-    EXPECT_TRUE(pager.store()->has(evicted))
-        << "the displaced chunk's density was destroyed rather than encoded";
-
-    const std::vector<uint8_t>& expected = aResident ? b : a;
-    uint32_t back = UINT32_MAX;
-    ASSERT_NE(pager.makeResident(evicted == 0 ? 0 : 1, 0, 0, back, stream,
-                                 DensityPager::ResidencyMode::Forced),
-              ResidencyStatus::ArenaFull);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-    expectVoxelsMatch(expected, readPage(back), "the chunk forced out and brought back");
-}
-
 TEST_F(DensityPagerTest, ForcedResidencyStillRefusesPinnedSlots) {
-    bringUp( 2,  1000);
+    bringUp( 2);
 
     stamp(0, 0, 0, patternedChunk(3));
     stamp(1, 0, 0, patternedChunk(4));
@@ -254,7 +203,6 @@ TEST_F(DensityPagerTest, AFreshChunkArrivesClearedNotStale) {
 
     const std::vector<uint8_t> first = patternedChunk(3);
     stamp(0, 0, 0, first);
-    pumpEncodes();
     ASSERT_EQ(pager.stats().encodes, 1u);
 
     uint32_t page = UINT32_MAX;
@@ -267,53 +215,10 @@ TEST_F(DensityPagerTest, AFreshChunkArrivesClearedNotStale) {
                       "A never-encoded chunk must arrive as air, not as whoever held the page");
 }
 
-TEST_F(DensityPagerTest, UnencodedDensityIsNeverEvicted) {
-    bringUp( 2);
-
-    stamp(0, 0, 0, patternedChunk(1));
-    stamp(1, 0, 0, patternedChunk(2));
-
-    uint32_t page = UINT32_MAX;
-    EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull)
-        << "Evicting either of these would destroy work with no bitstream behind it.";
-
-    EXPECT_TRUE(pager.arena().isResident(0));
-    EXPECT_TRUE(pager.arena().isResident(1));
-    EXPECT_TRUE(svoPageIsResident(pageTableEntry(0, 0, 0)));
-    EXPECT_TRUE(svoPageIsResident(pageTableEntry(1, 0, 0)));
-
-    pumpEncodes();
-    EXPECT_EQ(pager.stats().encodes, 2u);
-
-    EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::Cleared);
-}
-
-TEST_F(DensityPagerTest, FlushAllDirtyIsWhatMakesQuittingSafe) {
-    bringUp( 4,  1000);
-
-    stamp(0, 0, 0, patternedChunk(1));
-    stamp(1, 0, 0, patternedChunk(2));
-    stamp(2, 0, 0, patternedChunk(3));
-
-    pager.update(stream,  false);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-    ASSERT_EQ(pager.stats().encodes, 0u) << "The debounce should be holding these back.";
-
-    pager.flushAllDirty(stream);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-
-    EXPECT_EQ(pager.stats().encodes, 3u);
-    for (uint32_t c = 0; c < 3; ++c) {
-        EXPECT_TRUE(pager.store()->has(c)) << "Chunk " << c << " was not saved.";
-        EXPECT_FALSE(pager.arena().isDirty(c));
-    }
-}
-
 TEST_F(DensityPagerTest, APinnedChunkHoldsItsPageThroughPressure) {
     bringUp( 2);
 
     stamp(0, 0, 0, patternedChunk(1));
-    pumpEncodes();
     ASSERT_EQ(pager.stats().encodes, 1u);
 
     ASSERT_TRUE(pager.pin(0, 0, 0));
@@ -340,39 +245,6 @@ TEST_F(DensityPagerTest, APinnedChunkHoldsItsPageThroughPressure) {
     }
     EXPECT_TRUE(evictedEventually) << "Unpinned and clean, it should be evictable like any other.";
     EXPECT_EQ(pageTableEntry(0, 0, 0), SVO_PAGE_COMPRESSED);
-}
-
-TEST_F(DensityPagerTest, UpdateStartsAnEncodeWithoutWaitingForIt) {
-    bringUp( 2);
-    stamp(0, 0, 0, patternedChunk(1));
-
-    pager.update(stream,  true);
-
-    EXPECT_TRUE(pager.encodeInFlight())
-        << "update() returned with the encode already finished, which means it "
-           "waited for the device. That is the stall this path exists not to have.";
-    EXPECT_EQ(pager.stats().encodes, 0u) << "Nothing can be stored before the payload lands.";
-
-    pumpEncodes();
-    EXPECT_FALSE(pager.encodeInFlight());
-    EXPECT_EQ(pager.stats().encodes, 1u);
-    EXPECT_TRUE(pager.store()->has(0));
-}
-
-TEST_F(DensityPagerTest, OnlyOneEncodeIsEverInFlight) {
-    bringUp( 4);
-    for (uint32_t c = 0; c < 4; ++c) stamp(int32_t(c), 0, 0, patternedChunk(c + 1));
-    ASSERT_EQ(pager.arena().stats().dirtySlots, 4u);
-
-    for (uint32_t i = 0; i < 12; ++i) {
-        pager.update(stream, true);
-        EXPECT_LE(pager.arena().stats().encodingSlots, 1u)
-            << "two chunks were encoding at once at tick " << i;
-        cuStreamSynchronize(stream);
-    }
-
-    pumpEncodes();
-    EXPECT_EQ(pager.stats().encodes, 4u) << "all four should encode, one after another";
 }
 
 TEST_F(DensityPagerTest, SlotsOwnDistinctPagesForLife) {
@@ -770,8 +642,6 @@ protected:
         const CUdeviceptr dst = svo.getVoxelPool(0) + size_t(page) * SVO_PAGE_VOXELS;
         ASSERT_EQ(cuMemcpyHtoDAsync(dst, bytes.data(), bytes.size(), stream), CUDA_SUCCESS);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-
-        pager.markWritten(cx, cy, cz, WriteSource::Procedural);
     }
 };
 
@@ -781,15 +651,17 @@ TEST_F(DensityPagerSourceTest, ProceduralDensityIsNeverEncodedOrStored) {
 
     stampProcedural(0, 0, 0, proceduralFor(0));
     stampProcedural(1, 0, 0, proceduralFor(1));
-    ASSERT_EQ(pager.arena().stats().dirtySlots, 2u);
 
-    pumpEncodes();
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_NE(pager.makeResident(3, 0, 0, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
     EXPECT_EQ(pager.stats().encodes, 0u)
         << "the encoder ran on density the scene already describes exactly";
     EXPECT_EQ(pager.stats().storedBytes, 0u)
         << "a purely procedural session produced save-file bytes";
-    EXPECT_EQ(pager.arena().stats().encodesStarted, 0u);
+    EXPECT_FALSE(pager.store()->has(0));
 }
 
 TEST_F(DensityPagerSourceTest, AProceduralWorldNeverExhaustsTheArena) {
@@ -871,7 +743,6 @@ TEST_F(DensityPagerSourceTest, AnEditedChunkIsStillEncodedAndSurvivesEviction) {
     stamp(0, 0, 0, sculpted);
     stampProcedural(1, 0, 0, proceduralFor(1));
 
-    pumpEncodes();
     EXPECT_EQ(pager.stats().encodes, 1u) << "exactly the edited chunk should have been encoded";
     EXPECT_GT(pager.stats().storedBytes, 0u);
 
@@ -889,17 +760,3 @@ TEST_F(DensityPagerSourceTest, AnEditedChunkIsStillEncodedAndSurvivesEviction) {
     EXPECT_EQ(readPage(back), sculpted) << "the sculpted density did not survive the round trip";
 }
 
-TEST_F(DensityPagerSourceTest, WithoutARegeneratorProceduralWritesAreTreatedAsUserData) {
-    bringUp( 2);
-    ASSERT_FALSE(pager.allowsDiscard());
-
-    stampProcedural(0, 0, 0, proceduralFor(0));
-    stampProcedural(1, 0, 0, proceduralFor(1));
-
-    EXPECT_TRUE(pager.arena().isEdited(0))
-        << "an unbacked Procedural tag was believed, so this density is one eviction from gone";
-
-    pumpEncodes();
-    EXPECT_EQ(pager.stats().encodes, 2u) << "both chunks should have been encoded, as before";
-    EXPECT_GT(pager.stats().storedBytes, 0u);
-}

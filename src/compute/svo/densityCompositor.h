@@ -15,8 +15,6 @@ namespace compute::svo {
         uint64_t layerBlends      = 0;
         uint64_t layerMisses      = 0;
         uint64_t layerRefusals    = 0;
-
-        uint64_t layerOnlyChunks  = 0;
     };
 
     class DensityCompositor {
@@ -27,11 +25,14 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr && m_svo != nullptr; }
 
-        bool regenerate(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex, CUstream stream);
+        uint32_t blendChunk(const ChunkRef& ref, uint32_t pageIndex, CUstream stream);
 
         void compositeLayers(const std::vector<ChunkRef>& chunks,
                              const std::vector<RockChunkParams>& params,
                              CUstream stream);
+
+        void regenerateMipsFor(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
+                               CUstream stream);
 
         void tick();
 
@@ -42,8 +43,6 @@ namespace compute::svo {
 
     private:
         bool blendLayer(VoxelLayer& layer, uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
-
-        void regenerateMips(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex, CUstream stream);
 
         RockChunkParams m_mipParams{};
 

@@ -2,6 +2,7 @@
 
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityCompositor.h"
+#include "compute/svo/voxelGenerationSource.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelLayerFile.h"
@@ -58,6 +59,7 @@ protected:
 
     VoxelLayerRegistry layers;
     DensityCompositor  compositor;
+    VoxelGenerationSource generation;
 
     std::filesystem::path tempDir;
 
@@ -92,8 +94,6 @@ protected:
 
         DensityArenaConfig cfg;
         cfg.slotCount = slots;
-        cfg.encodeDebounceTicks = 0;
-        cfg.maxEncodesPerTick = 4;
         cfg.sectorPrefetchPages = 1;
         ASSERT_TRUE(pager.initialize(cuda, &svo, cfg, &l2));
         pager.setSectorStore(&sectors, &space);
@@ -101,16 +101,18 @@ protected:
         stream = cuda->getMainStream();
 
         ASSERT_TRUE(compositor.initialize(cuda, &svo, nullptr, &layers));
+        ASSERT_TRUE(generation.initialize(cuda, &svo, nullptr, &compositor));
 
-        DensityCompositor* comp = &compositor;
-        pager.setRegenerator([comp](int32_t cx, int32_t cy, int32_t cz,
-                                    uint32_t pageIndex, CUstream s) {
-            return comp->regenerate(cx, cy, cz, pageIndex, s);
+        VoxelGenerationSource* source = &generation;
+        pager.setRegenerator([source](int32_t cx, int32_t cy, int32_t cz,
+                                      uint32_t pageIndex, CUstream s) {
+            return source->generate(cx, cy, cz, pageIndex, s);
         });
     }
 
     void TearDown() override {
         pager.setRegenerator(nullptr);
+        generation.destroy();
         compositor.destroy();
         layers.clear();
         pager.destroy();

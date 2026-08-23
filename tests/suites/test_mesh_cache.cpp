@@ -1155,6 +1155,7 @@ protected:
     compute::render::MeshResolution     resolution;
     compute::svo::VoxelBakePipeline pipeline;
     compute::svo::DensityPager pager;
+    compute::svo::SectorEncoder authoringEncoder;
 
     virtual uint32_t arenaSlots()   const { return 24; }
 
@@ -1181,9 +1182,9 @@ protected:
 
         compute::svo::DensityArenaConfig arenaConfig;
         arenaConfig.slotCount = arenaSlots();
-        arenaConfig.encodeDebounceTicks = 0;
-        arenaConfig.maxEncodesPerTick = 8;
         ASSERT_TRUE(pager.initialize(cuda, &svo, arenaConfig));
+
+        ASSERT_TRUE(authoringEncoder.initialize(cuda));
 
         ASSERT_NO_FATAL_FAILURE(authorWorldAsBitstreams());
 
@@ -1216,32 +1217,39 @@ protected:
                                 page[mc_test_scene::voxelIndex(lx, ly, lz)] =
                                     densityAt(cx * kDim + lx, cy * kDim + ly, cz * kDim + lz);
 
-                    uint32_t pageIndex = UINT32_MAX;
-                    compute::svo::ResidencyStatus st =
-                        pager.makeResident((int32_t)cx, (int32_t)cy, (int32_t)cz, pageIndex, stream);
-
-                    if (st == compute::svo::ResidencyStatus::ArenaFull) {
-                        pager.flushAllDirty(stream);
-                        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-                        st = pager.makeResident((int32_t)cx, (int32_t)cy, (int32_t)cz, pageIndex, stream);
-                    }
-                    ASSERT_NE(st, compute::svo::ResidencyStatus::ArenaFull)
-                        << "arena could not be drained at chunk " << cx << "," << cy << "," << cz;
-                    ASSERT_NE(pageIndex, UINT32_MAX);
-
-                    const CUdeviceptr dst = svo.getVoxelPool(0) +
-                        (size_t)pageIndex * compute::svo::getLodPageBytes(0);
-                    ASSERT_EQ(cuMemcpyHtoDAsync(dst, page.data(), page.size(), stream), CUDA_SUCCESS);
-                    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-                    pager.markWritten((int32_t)cx, (int32_t)cy, (int32_t)cz);
+                    const uint32_t macroIdx = (cy * kGrid + cz) * kGrid + cx;
+                    ASSERT_NO_FATAL_FAILURE(bankChunk(macroIdx, page, stream));
+                    svo.markPageCompressed((int32_t)cx, (int32_t)cy, (int32_t)cz);
                 }
             }
         }
 
-        pager.flushAllDirty(stream);
-        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+        pager.resetResidency();
+
         svo.flushTableToGPU(stream);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    }
+
+    void bankChunk(uint32_t macroIdx, const std::vector<uint8_t>& page, CUstream stream) {
+        const CUdeviceptr scratch = svo.getVoxelPool(0);
+        ASSERT_EQ(cuMemcpyHtoDAsync(scratch, page.data(), page.size(), stream), CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+        compute::svo::SectorEncodeRequest request;
+        request.poolBase    = scratch;
+        request.lod         = 0;
+        request.sectorIndex = 0;
+        request.pageIndices = { 0u };
+        request.occupancy   = 1ull;
+        request.cls         = compute::svo::BitstreamClass::Durable;
+
+        ASSERT_TRUE(authoringEncoder.begin(request, stream));
+        ASSERT_EQ(authoringEncoder.drain(), compute::svo::SectorEncoder::Poll::Completed)
+            << "the authoring encode failed for chunk " << macroIdx;
+
+        pager.store()->put(macroIdx, authoringEncoder.container(),
+                           authoringEncoder.containerBytes());
+        authoringEncoder.finish();
     }
 
     void TearDown() override {
@@ -1295,8 +1303,12 @@ TEST_F(VoxelBakePagedTest, AWorldLargerThanThePoolIsFullyAuthored) {
         << "every chunk must be either resident or compressed -- never EMPTY, which "
            "would mean its density was dropped rather than paged out";
 
-    EXPECT_GT(pager.stats().evictions, 0u);
-    EXPECT_GT(pager.stats().encodes, 0u);
+    for (uint32_t macroIdx = 0; macroIdx < kGrid * kGrid * kGrid; ++macroIdx) {
+        EXPECT_TRUE(pager.store()->has(macroIdx))
+            << "chunk " << macroIdx << " has no durable bitstream. The world is larger than "
+               "the arena, so a chunk the cache does not hold is only recoverable from the "
+               "store -- and this is the whole of what authoring means now";
+    }
 }
 
 TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount) {

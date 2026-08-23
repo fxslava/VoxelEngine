@@ -146,7 +146,6 @@ namespace core {
         Free = 0,
         Resident,
         GhostNeighbour,
-        Encoding,
     };
 
     struct DensityArenaSlot {
@@ -158,8 +157,6 @@ namespace core {
         DensitySlotKind kind = DensitySlotKind::Free;
 
         uint32_t pins   = 0;
-        bool     dirty  = false;
-        bool     edited = false;
 
         bool     locked = false;
 
@@ -236,9 +233,6 @@ namespace core {
         uint32_t slotsInUse    = 0;
         uint32_t freeSlots     = 0;
         uint32_t pinnedSlots   = 0;
-        uint32_t dirtySlots    = 0;
-        uint32_t editedSlots   = 0;
-        uint32_t encodingSlots = 0;
         uint32_t lockedSlots   = 0;
 
         uint32_t ghostSlots    = 0;
@@ -247,7 +241,6 @@ namespace core {
 
         uint64_t acquires           = 0;
         uint64_t evictions          = 0;
-        uint64_t uneditedDiscards   = 0;
         uint64_t acquireFailures    = 0;
         uint64_t workingSetRefusals = 0;
 

@@ -131,8 +131,6 @@ protected:
 
         DensityArenaConfig cfg;
         cfg.slotCount = 8;
-        cfg.encodeDebounceTicks = 0;
-        cfg.maxEncodesPerTick = 4;
         cfg.sectorPrefetchPages = 1;
         ASSERT_TRUE(pager.initialize(cuda, &svo, cfg, &l2));
 

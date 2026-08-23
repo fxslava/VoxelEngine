@@ -372,8 +372,16 @@ cache slot holds nothing that is not reproducible from a source system.
    and 4 through a sink — and `test_virtual_geometry_manager.cpp` holds it to the ordering laws
    against fakes. The directional rule is **not** a property of the zip and is not carried into the
    geometry frame at all — see *Eviction order* above.
-1. **`VoxelGenerationSource` and write-through.** Edits write durable and invalidate globally; the
-   arena's encode path and both generation fields are deleted together.
+1. **`VoxelGenerationSource` and write-through.** *Landed.* The composite order moved out of
+   `DensityCompositor::regenerate()` into `voxelGenerationSource.{h,cpp}`, which is now the only
+   thing that produces density for a page and refuses a nested evaluation. `DensityArena` lost the
+   encode path, both generation fields and the `edited`/`voxelized`/`dirty`/`holdsOnlyCopy`
+   stickiness; `DensityPager` lost `markWritten`, the debounced async encoder, `flushAllDirty` and
+   `flushDirtyForSpace`, and gained `writeDurableChunk()` — one synchronous encode into the durable
+   store — and `invalidateChunk()`. `chunkInvalidation.{h,cpp}` fans one invalidation out to the
+   density page table, the L2 sector record, `PingPongMeshCache` and the `MeshResolution` record,
+   and the CSG edit path routes through it. That closes a live bug: an edited chunk with a banked
+   bitstream used to come back pre-edit on its next refault.
 2. **`VirtualGeometryManager`, Phases 1 and 2.** `VoxelBakePipeline` is absorbed and ceases to
    exist as a class; the multi-tick job state machine goes with it.
 3. **Phase 3.** `SvoManager` double-buffers the fine table and the eleven coarse tables;

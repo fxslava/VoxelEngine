@@ -40,9 +40,6 @@ namespace compute::svo {
         DensityArenaConfig arenaConfig;
         arenaConfig.slotCount = m_config.slotCount;
 
-        arenaConfig.encodeDebounceTicks = 0;
-        arenaConfig.maxEncodesPerTick   = 0;
-
         arenaConfig.workingSetLockTicks = 0;
 
         m_arena.initialize(arenaConfig);

@@ -197,9 +197,6 @@ namespace compute::svo {
             v.pins         = m_pages->pinCount(key);
             v.lastSeenTick = budget.lastVisibleFrame(key);
 
-            const uint32_t page = m_pages->pageOf(key);
-            v.voxelized = page < m_pageFillGen.size()
-                       && m_pageFillGen[page] == kVoxelizedFillGen;
             out.push_back(v);
         }
 

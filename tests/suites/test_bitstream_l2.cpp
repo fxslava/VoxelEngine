@@ -5,6 +5,7 @@
 #include "compute/svo/tieredBitstreamStore.h"
 
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <unordered_map>
 #include <vector>
@@ -438,8 +439,6 @@ protected:
 
         DensityArenaConfig cfg;
         cfg.slotCount = slots;
-        cfg.encodeDebounceTicks = 0;
-        cfg.maxEncodesPerTick = 4;
         cfg.sectorPrefetchPages = prefetch;
         ASSERT_TRUE(pager.initialize(cuda, &svo, cfg, &l2));
 
@@ -457,8 +456,42 @@ protected:
         VoxelCodecTestBase::TearDown();
     }
 
-    void markVoxelized(int32_t cx, int32_t cy, int32_t cz) {
-        pager.markWritten(cx, cy, cz, WriteSource::Voxelized);
+    void bankVoxelizedSector(const std::vector<std::array<int32_t, 3>>& chunks) {
+        ASSERT_FALSE(chunks.empty());
+
+        std::vector<std::pair<uint32_t, uint32_t>> bySlot;
+        uint32_t sectorIndex = kInvalidSector;
+
+        for (const std::array<int32_t, 3>& c : chunks) {
+            const uint32_t macro = macroOf(c[0], c[1], c[2]);
+            const uint32_t slot  = pager.arena().slotOf(macro);
+            ASSERT_NE(slot, kInvalidSlot)
+                << "chunk (" << c[0] << "," << c[1] << "," << c[2] << ") is not resident, so "
+                   "there is no page to encode from";
+
+            const uint32_t bit = space.slotFor(0, macro);
+            if (sectorIndex == kInvalidSector) sectorIndex = space.cascade(0)->sectorOf(macro);
+            ASSERT_EQ(space.cascade(0)->sectorOf(macro), sectorIndex)
+                << "one encode covers one sector; these chunks are not in the same one";
+
+            bySlot.emplace_back(bit, pager.pageForSlot(slot));
+        }
+
+        std::sort(bySlot.begin(), bySlot.end());
+
+        SectorEncodeRequest request;
+        request.poolBase    = svo.getVoxelPool(0);
+        request.lod         = 0;
+        request.sectorIndex = sectorIndex;
+        request.cls         = BitstreamClass::Voxelized;
+
+        for (const auto& entry : bySlot) {
+            request.pageIndices.push_back(entry.second);
+            request.occupancy |= (1ull << entry.first);
+        }
+
+        ASSERT_TRUE(pager.encodeSectorNow(request, stream));
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     }
 
     bool sectorHolds(int32_t cx, int32_t cy, int32_t cz) const {
@@ -486,14 +519,6 @@ protected:
         const ResidencyStatus st = pager.makeResident(cx, cy, cz, outPage, stream);
         EXPECT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
         return st;
-    }
-
-    void pumpEncodes(uint32_t maxTicks = 64) {
-        for (uint32_t i = 0; i < maxTicks; ++i) {
-            pager.update(stream,  true);
-            cuStreamSynchronize(stream);
-            if (!pager.encodeInFlight() && pager.arena().stats().dirtySlots == 0) return;
-        }
     }
 
     std::vector<uint8_t> readPage(uint32_t page) {
@@ -525,10 +550,7 @@ TEST_F(ForcedEvictionTest, AVoxelizedChunkRoundTripsThroughL2ByteForByte) {
     const std::vector<uint8_t> original = readPage(first);
     ASSERT_EQ(original, proceduralFor(0)) << "the fixture's own CSG did not land";
 
-    markVoxelized(0, 0, 0);
-    ASSERT_TRUE(pager.arena().isIrreproducible(0));
-
-    pumpEncodes();
+    bankVoxelizedSector({{0, 0, 0}});
 
     ASSERT_GT(pager.stats().sectorEncodes, 0u) << "the chunk was never banked";
     ASSERT_TRUE(sectorHolds(0, 0, 0)) << "...and nothing reached the L2 sector tier";
@@ -593,7 +615,6 @@ TEST_F(ForcedEvictionTest, AProceduralChunkIsDiscardedAndRebuiltInstead) {
     ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Regenerated);
     const std::vector<uint8_t> original = readPage(first);
 
-    pumpEncodes();
     EXPECT_EQ(pager.stats().sectorEncodes, 0u)
         << "the encoder ran on density the scene already describes exactly. §0.12.10 "
            "measured that returning 0.09%";
@@ -617,8 +638,7 @@ TEST_F(ForcedEvictionTest, ALostSectorFallsBackToTheCsgPathRatherThanToAir) {
 
     uint32_t first = UINT32_MAX;
     ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Regenerated);
-    markVoxelized(0, 0, 0);
-    pumpEncodes();
+    bankVoxelizedSector({{0, 0, 0}});
     ASSERT_TRUE(sectorHolds(0, 0, 0));
 
     forceOutChunkZero();
@@ -639,15 +659,16 @@ TEST_F(ForcedEvictionTest, ALostSectorFallsBackToTheCsgPathRatherThanToAir) {
 TEST_F(ForcedEvictionTest, OneEncodeCarriesAWholeSectorRatherThanOneChunk) {
     bringUp( 8,  8u * 256u * 1024u,  1);
 
+    std::vector<std::array<int32_t, 3>> banked;
     for (int32_t x = 0; x < 4; ++x) {
         for (int32_t z = 0; z < 2; ++z) {
             uint32_t page = UINT32_MAX;
             ASSERT_NE(fault(x, 0, z, page), ResidencyStatus::ArenaFull);
-            markVoxelized(x, 0, z);
+            banked.push_back({x, 0, z});
         }
     }
 
-    pumpEncodes();
+    bankVoxelizedSector(banked);
 
     ASSERT_EQ(pager.stats().sectorEncodes, 1u)
         << "eight chunks of ONE sector took " << pager.stats().sectorEncodes
@@ -673,13 +694,14 @@ TEST_F(ForcedEvictionTest, AFullCacheDropsTheSiblingsItWasNotAskedFor) {
     bringUp( 8,  8u * 256u * 1024u,  kPagesPerSector);
 
     std::vector<std::vector<uint8_t>> originals;
+    std::vector<std::array<int32_t, 3>> banked;
     for (int32_t x = 0; x < 4; ++x) {
         uint32_t page = UINT32_MAX;
         ASSERT_NE(fault(x, 0, 0, page), ResidencyStatus::ArenaFull);
-        markVoxelized(x, 0, 0);
+        banked.push_back({x, 0, 0});
         originals.push_back(readPage(page));
     }
-    pumpEncodes();
+    bankVoxelizedSector(banked);
     ASSERT_EQ(pager.stats().sectorEncodes, 1u);
 
     for (int32_t y = 1; y <= 2; ++y) {
@@ -721,7 +743,7 @@ TEST_F(ForcedEvictionTest, ASculptedChunkGoesToTheSaveAndNotToTheSectorTier) {
 
     uint32_t p0 = UINT32_MAX;
     ASSERT_EQ(fault(0, 0, 0, p0), ResidencyStatus::Regenerated);
-    markVoxelized(0, 0, 0);
+    bankVoxelizedSector({{0, 0, 0}});
 
     uint32_t p1 = UINT32_MAX;
     ASSERT_NE(fault(1, 0, 0, p1), ResidencyStatus::ArenaFull);
@@ -729,9 +751,9 @@ TEST_F(ForcedEvictionTest, ASculptedChunkGoesToTheSaveAndNotToTheSectorTier) {
     ASSERT_EQ(cuMemcpyHtoDAsync(svo.getVoxelPool(0) + size_t(p1) * SVO_PAGE_VOXELS,
                                 sculpted.data(), sculpted.size(), stream), CUDA_SUCCESS);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-    pager.markWritten(1, 0, 0);
 
-    pumpEncodes();
+    ASSERT_TRUE(pager.writeDurableChunk(1, 0, 0, p1, stream));
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
     EXPECT_EQ(pager.stats().encodes, 2u) << "both chunks should have been encoded";
 
@@ -776,33 +798,13 @@ TEST_F(ForcedEvictionTest, LiveCsgDensityNeverEntersTheSave) {
     uint32_t p1 = UINT32_MAX;
     ASSERT_EQ(fault(1, 0, 0, p1), ResidencyStatus::Regenerated);
 
-    pager.flushAllDirty(stream);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+    forceOutChunkZero();
 
     EXPECT_EQ(pager.stats().encodes, 0u)
-        << "flushAllDirty encoded procedural density -- those bytes would reach the disk";
+        << "reproducible density reached the save. Nothing writes on the way out any more -- "
+           "an eviction is a pure drop, so a byte in the store had to be put there on purpose";
     EXPECT_EQ(l2.stats().durableEntries, 0u)
         << "the save path filed reproducible density as durable";
     EXPECT_EQ(l2.stats().entries, 0u);
 }
 
-TEST_F(ForcedEvictionTest, FlushAllDirtyBanksVoxelizedDensityInSectors) {
-    bringUp( 8);
-
-    for (int32_t x = 0; x < 4; ++x) {
-        uint32_t page = UINT32_MAX;
-        ASSERT_NE(fault(x, 0, 0, page), ResidencyStatus::ArenaFull);
-        markVoxelized(x, 0, 0);
-    }
-
-    pager.flushAllDirty(stream);
-    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-
-    EXPECT_EQ(pager.stats().encodes, 4u);
-    EXPECT_EQ(pager.stats().sectorEncodes, 1u) << "the save flushed one chunk at a time";
-    for (int32_t x = 0; x < 4; ++x) {
-        EXPECT_TRUE(sectorHolds(x, 0, 0)) << "chunk (" << x << ",0,0) was not banked";
-    }
-    EXPECT_EQ(pager.arena().stats().dirtySlots, 0u);
-    EXPECT_TRUE(sectors.validate());
-}

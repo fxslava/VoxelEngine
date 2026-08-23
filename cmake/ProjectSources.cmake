@@ -202,9 +202,19 @@ set(SOURCE_COMPUTE_SVO
     # priority, never recency, and a victim never coarser than its requester.
     # Device-free -- the residency decision is the provable half.
     src/compute/svo/cascadeBudgetCoordinator.h src/compute/svo/cascadeBudgetCoordinator.cpp
-    # The adapter that makes the coordinator LOD0's residency master. Implements
-    # both directions of the handoff, and is where the "a coordinator page is an
-    # arena SLOT, not a device page" contract is written down.
+    # One per cascade: the only thing that stamps a page table when the global
+    # ledger takes a page away. Without it an evicted entry keeps pointing at a
+    # page that has already been handed to somebody else.
+    src/compute/svo/cascadePageOwner.h src/compute/svo/cascadePageOwner.cpp
+    # The one entry point both pagers allocate through: pool + coordinator + one
+    # page-table owner per cascade, and the pin ledger for the cascades that have
+    # no arena of their own. Owns no memory; wires the pieces above together.
+    src/compute/svo/globalPageManager.h src/compute/svo/globalPageManager.cpp
+    # The adapter that makes the coordinator LOD0's residency master. The arena
+    # slot index IS the pool page index now -- the two spaces this file used to
+    # keep apart were merged when the coordinator was handed the real pool, and
+    # the arena is sized to span it. It vetoes eviction on the arena's behalf,
+    # supplies LOD0's pins, and unbinds the mirror when a revoke lands.
     src/compute/svo/coordinatorResidency.h src/compute/svo/coordinatorResidency.cpp
     # The geometry half: two linear buffers plus a scratch, compaction instead of
     # a free list, and an indirection table so a handle survives the compaction.

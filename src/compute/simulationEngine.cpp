@@ -5,6 +5,7 @@
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/densityPager.h"
+#include "compute/svo/globalPageManager.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/tieredBitstreamStore.h"
 #include "compute/svo/coarsePager.h"
@@ -141,6 +142,29 @@ namespace compute {
         }
 
         if (paging) {
+            svo::CascadeBudgetConfig budget;
+            budget.maxLod                = svo::SVO_MAX_LODS;
+            budget.ruthlessEviction      = true;
+            budget.maxPagesPerCascade[0] = densityArenaSlots;
+            for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
+                budget.maxPagesPerCascade[lod] = pagesPerCascade[lod];
+            }
+            budget.opportunisticReserve = m_svoManager->unifiedPool()
+                                        ? m_svoManager->unifiedPool()->pageCount() / 8u : 0u;
+
+            m_pageManager = std::make_unique<svo::GlobalPageManager>();
+            if (!m_pageManager->initialize(m_svoManager.get(), m_svoManager->unifiedPool(),
+                                           budget)) {
+                LOG_ERROR("SimulationEngine: the global page manager would not come up; density "
+                          "paging cannot run without one ledger over the pool.");
+                m_pageManager.reset();
+                m_streamer.reset();
+                m_rockSystem.reset();
+                m_voxelizer.reset();
+                m_svoManager.reset();
+                return false;
+            }
+
             svo::DensityArenaConfig arena;
             arena.slotCount = densityArenaSlots;
 
@@ -148,10 +172,12 @@ namespace compute {
             m_densityWarmCache->initialize();
 
             auto pager = std::make_unique<svo::DensityPager>();
+            pager->setPageManager(m_pageManager.get());
             if (!pager->initialize(m_cuda, m_svoManager.get(), arena)) {
                 LOG_ERROR("SimulationEngine: DensityPager init failed with a pool sized for its "
                           "arena ({} slots). Refusing to continue with a pool too small to hold "
                           "the world unpaged.", densityArenaSlots);
+                m_pageManager.reset();
                 m_streamer.reset();
                 m_rockSystem.reset();
                 m_voxelizer.reset();
@@ -244,6 +270,7 @@ namespace compute {
             }
 
             auto pager = std::make_unique<svo::CoarsePager>();
+            pager->setPageManager(m_pageManager.get());
             if (pager->initialize(m_cuda, m_svoManager.get(), coarse)) {
                 m_coarsePager = std::move(pager);
 
@@ -261,11 +288,13 @@ namespace compute {
                     const uint32_t pages = m_svoManager->getCoarsePageCount(lod);
                     if (pages == 0) continue;
                     coarseBytes += static_cast<size_t>(pages) * svo::kCoarsePageBytes;
-                    chain += "  LOD" + std::to_string(lod) + ": " + std::to_string(pages)
+                    chain += "  LOD" + std::to_string(lod) + ": up to " + std::to_string(pages)
                            + " pages, " + std::to_string(svo::coarseGroupSpan(lod))
                            + "^3 chunks each\n";
                 }
-                LOG_INFO("SimulationEngine: coarse cascades ON, {:.1f} MiB over {} cascades:\n{}",
+                LOG_INFO("SimulationEngine: coarse cascades ON, ceilings totalling {:.1f} MiB "
+                         "over {} cascades. These are caps on one shared pool, not reservations "
+                         "-- an idle cascade costs nothing:\n{}",
                          coarseBytes / (1024.0 * 1024.0), svo::SVO_MAX_LODS - 1, chain);
             } else {
                 LOG_ERROR("SimulationEngine: coarse cascade bring-up failed; staying on the "
@@ -293,7 +322,6 @@ namespace compute {
 
         m_densityPager->update(m_cuda->getAsyncStream(), underPressure);
 
-        if (m_coarsePager) m_coarsePager->tick();
 
         if (m_compositor) m_compositor->tick();
     }
@@ -369,6 +397,7 @@ namespace compute {
 
         if (m_densityPager) {
             if (svo::VoxelBakePipeline* bake = m_voxelRenderer->bakePipeline()) {
+                bake->setPageManager(m_pageManager.get());
                 bake->setDensityPager(m_densityPager.get());
 
                 bake->setCoarsePager(m_coarsePager.get());

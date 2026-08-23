@@ -17,7 +17,7 @@ namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuil
                                class RockModifierSystem; class VoxelStreamer;
                                class DensityPager; class IBitstreamStore;
                                class BitstreamArena; class TieredBitstreamStore;
-                               class CoarsePager;
+                               class CoarsePager; class GlobalPageManager;
                                class SectorBitstreamStore; class CascadeSectorSpace;
                                class DensityCompositor; class VoxelLayerRegistry;
                                struct VoxelStreamingConfig; }
@@ -67,6 +67,7 @@ namespace compute {
         std::unique_ptr<svo::RockModifierSystem>    m_rockSystem;
         std::unique_ptr<svo::VoxelStreamer>         m_streamer;
 
+        std::unique_ptr<svo::GlobalPageManager>     m_pageManager;
         std::unique_ptr<svo::DensityPager>          m_densityPager;
 
         std::unique_ptr<svo::VoxelLayerRegistry>    m_voxelLayers;
@@ -141,6 +142,7 @@ namespace compute {
         svo::RockModifierSystem*    getRockSystem()    const { return m_rockSystem.get(); }
         svo::VoxelStreamer*         getStreamer()      const { return m_streamer.get(); }
         svo::DensityPager*          getDensityPager()  const { return m_densityPager.get(); }
+        svo::GlobalPageManager*     getPageManager()   const { return m_pageManager.get(); }
         svo::DensityCompositor*     getCompositor()    const { return m_compositor.get(); }
         svo::VoxelLayerRegistry*    getVoxelLayers()   const { return m_voxelLayers.get(); }
         svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }

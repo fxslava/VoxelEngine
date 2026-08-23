@@ -37,33 +37,23 @@ namespace compute::svo {
             return false;
         }
 
-        m_lod0Reserve.reserve(m_maxPages);
-        for (uint32_t i = 0; i < m_maxPages; ++i) {
-            const uint32_t page = m_unifiedPool->acquire(0);
-            if (page == memory::kInvalidPage) {
-                LOG_ERROR("[SvoManager] the unified pool ran out at LOD0 page {} of {}.",
-                          i, m_maxPages);
-                return false;
-            }
-            if (page >= m_maxPages) {
-                LOG_ERROR("[SvoManager] LOD0 page {} is past maxPages {}; it cannot address the "
-                          "legacy mip pools. The pool was drawn from before LOD0 claimed it.",
-                          page, m_maxPages);
-                return false;
-            }
-            m_lod0Reserve.push_back(page);
-        }
-
-        std::reverse(m_lod0Reserve.begin(), m_lod0Reserve.end());
+        m_poolPages = unifiedPages;
 
         m_lodPools[0]      = m_unifiedPool->base();
-        m_lodCapacities[0] = (size_t)m_maxPages * getLodPageBytes(0);
+        m_lodCapacities[0] = (size_t)m_poolPages * getLodPageBytes(0);
 
         for (uint32_t i = 1; i < SVO_LEGACY_LODS; ++i) {
-            m_lodCapacities[i] = (size_t)m_maxPages * getLodPageBytes(i);
+            m_lodCapacities[i] = (size_t)m_poolPages * getLodPageBytes(i);
             CUDA_CHECK(cuMemAlloc(&m_lodPools[i], m_lodCapacities[i]));
             CUDA_CHECK(cuMemsetD8(m_lodPools[i], 0, m_lodCapacities[i]));
         }
+
+        size_t mipBytes = 0;
+        for (uint32_t i = 1; i < SVO_LEGACY_LODS; ++i) mipBytes += m_lodCapacities[i];
+        LOG_INFO("[SvoManager] Legacy mip chain spans the whole unified pool: {} pages, "
+                 "{:.1f} MB. It is indexed by page index, so it must cover every page the "
+                 "pool can hand out -- not just the {} LOD0 claims.",
+                 m_poolPages, mipBytes / (1024.0 * 1024.0), m_maxPages);
 
         CUDA_CHECK(cuMemAlloc(&m_devicePageTable, m_tableSizeBytes));
         CUDA_CHECK(cuMemsetD32(m_devicePageTable, 0xFFFFFFFF, m_tableSizeBytes / sizeof(uint32_t)));
@@ -96,7 +86,6 @@ namespace compute::svo {
             if (m_dParentChain[lod])      { cuMemFree(m_dParentChain[lod]);           m_dParentChain[lod] = 0; }
             m_parentChainCount[lod] = 0;
             m_coarsePool[lod] = 0;
-            m_coarseReserve[lod].clear();
             if (m_coarseDeviceTable[lod]) { cuMemFree(m_coarseDeviceTable[lod]);       m_coarseDeviceTable[lod] = 0; }
             if (m_coarseHostTable[lod])   { cuMemFreeHost(m_coarseHostTable[lod]);     m_coarseHostTable[lod] = nullptr; }
             m_coarseTableCells[lod] = 0;
@@ -113,7 +102,6 @@ namespace compute::svo {
         m_nextFreePageIndex = 0;
         m_pages.clear();
         m_freePages.clear();
-        m_lod0Reserve.clear();
         m_lodPools[0] = 0;
         if (m_unifiedPool) { m_unifiedPool->destroy(); m_unifiedPool.reset(); }
         m_poolArenaOwned = false;
@@ -153,10 +141,7 @@ namespace compute::svo {
             return nullptr;
         }
 
-        for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
-            CUdeviceptr ptr = m_lodPools[i] + (size_t)pageIndex * getLodPageBytes(i);
-            cuMemsetD8Async(ptr, 0, getLodPageBytes(i), m_cuda->getAsyncStream());
-        }
+        clearMipChain(pageIndex, m_cuda->getAsyncStream());
 
         PageHandle page{};
         page.pageIndex = pageIndex;
@@ -323,17 +308,40 @@ namespace compute::svo {
         return static_cast<uint32_t>(m_pages.size());
     }
 
-    void SvoManager::clearPage(uint32_t pageIndex, uint32_t lod, CUstream stream) const {
-        if (lod >= SVO_LEGACY_LODS || !m_lodPools[lod]) return;
+    bool SvoManager::mipSlice(uint32_t lod, uint32_t pageIndex,
+                              CUdeviceptr& outPtr, size_t& outBytes) const {
+        outPtr = 0;
+        outBytes = 0;
 
-        if (pageIndex >= m_maxPages) {
-            LOG_WARN("[SvoManager] clearPage rejected: page index {} is outside the pool of {}",
-                     pageIndex, m_maxPages);
-            return;
+        if (lod >= SVO_LEGACY_LODS || !m_lodPools[lod]) return false;
+
+        if (pageIndex >= m_poolPages) {
+            LOG_ERROR("[SvoManager] page index {} is outside the mip chain's {} pages. The mip "
+                      "pools are indexed by page index, so this would read or write past them.",
+                      pageIndex, m_poolPages);
+            return false;
         }
 
-        const size_t bytes = getLodPageBytes(lod);
-        CUDA_CHECK(cuMemsetD8Async(m_lodPools[lod] + (size_t)pageIndex * bytes, 0, bytes, stream));
+        outBytes = getLodPageBytes(lod);
+        outPtr   = m_lodPools[lod] + (size_t)pageIndex * outBytes;
+        return true;
+    }
+
+    void SvoManager::clearMipChain(uint32_t pageIndex, CUstream stream) const {
+        for (uint32_t lod = 0; lod < SVO_LEGACY_LODS; ++lod) {
+            CUdeviceptr ptr = 0;
+            size_t      bytes = 0;
+            if (!mipSlice(lod, pageIndex, ptr, bytes)) continue;
+            cuMemsetD8Async(ptr, 0, bytes, stream);
+        }
+    }
+
+    void SvoManager::clearPage(uint32_t pageIndex, uint32_t lod, CUstream stream) const {
+        CUdeviceptr ptr = 0;
+        size_t      bytes = 0;
+        if (!mipSlice(lod, pageIndex, ptr, bytes)) return;
+
+        CUDA_CHECK(cuMemsetD8Async(ptr, 0, bytes, stream));
     }
 
     void SvoManager::clearAll(CUstream stream) {
@@ -411,18 +419,16 @@ namespace compute::svo {
         if (!m_freePages.empty()) {
             pageIndex = m_freePages.back();
             m_freePages.pop_back();
-        } else if (!m_lod0Reserve.empty()) {
-            pageIndex = m_lod0Reserve.back();
-            m_lod0Reserve.pop_back();
         } else {
-            LOG_ERROR("[SvoManager] reservePageIndex: all {} LOD0 pages are in use.", m_maxPages);
-            return UINT32_MAX;
+            pageIndex = m_unifiedPool ? m_unifiedPool->acquire(0) : memory::kInvalidPage;
+            if (pageIndex == memory::kInvalidPage) {
+                LOG_ERROR("[SvoManager] reservePageIndex: the unified pool has no free page; "
+                          "every one of its {} is held.", m_poolPages);
+                return UINT32_MAX;
+            }
         }
 
-        for (uint32_t i = 0; i < SVO_LEGACY_LODS; ++i) {
-            CUdeviceptr ptr = m_lodPools[i] + (size_t)pageIndex * getLodPageBytes(i);
-            cuMemsetD8Async(ptr, 0, getLodPageBytes(i), stream);
-        }
+        clearMipChain(pageIndex, stream);
         return pageIndex;
     }
 
@@ -466,22 +472,6 @@ namespace compute::svo {
             LOG_ERROR("[SvoManager] initializeCoarseCascade({}): the unified pool is not up.", lod);
             return false;
         }
-
-        m_coarseReserve[lod].clear();
-        m_coarseReserve[lod].reserve(pageCount);
-        for (uint32_t i = 0; i < pageCount; ++i) {
-            const uint32_t page = m_unifiedPool->acquire(lod);
-            if (page == memory::kInvalidPage) {
-                LOG_ERROR("[SvoManager] initializeCoarseCascade({}): the unified pool had {} of "
-                          "{} pages. Raise SvoWorldConfig::coarseReservePages.",
-                          lod, i, pageCount);
-                for (uint32_t held : m_coarseReserve[lod]) m_unifiedPool->release(held);
-                m_coarseReserve[lod].clear();
-                return false;
-            }
-            m_coarseReserve[lod].push_back(page);
-        }
-        std::reverse(m_coarseReserve[lod].begin(), m_coarseReserve[lod].end());
 
         m_coarsePool[lod] = m_unifiedPool->base();
 
@@ -584,14 +574,14 @@ namespace compute::svo {
 
     uint32_t SvoManager::reserveCoarsePageIndex(uint32_t lod, CUstream stream) {
         if (!coarseCascadeReady(lod)) return UINT32_MAX;
-        if (m_coarseReserve[lod].empty()) {
-            LOG_ERROR("[SvoManager] reserveCoarsePageIndex({}): all {} pages are in use.",
-                      lod, m_coarsePageCount[lod]);
+
+        const uint32_t pageIndex = m_unifiedPool ? m_unifiedPool->acquire(lod)
+                                                 : memory::kInvalidPage;
+        if (pageIndex == memory::kInvalidPage) {
+            LOG_ERROR("[SvoManager] reserveCoarsePageIndex({}): the unified pool has no free "
+                      "page; every one of its {} is held.", lod, m_poolPages);
             return UINT32_MAX;
         }
-
-        const uint32_t pageIndex = m_coarseReserve[lod].back();
-        m_coarseReserve[lod].pop_back();
         ++m_coarseNextPage[lod];
 
         cuMemsetD8Async(m_coarsePool[lod] + static_cast<size_t>(pageIndex) * kCoarsePageBytes,
@@ -666,9 +656,9 @@ namespace compute::svo {
             return false;
         }
 
-        if (!svoPageIsResident(pageIndex) || pageIndex >= m_maxPages) {
+        if (!svoPageIsResident(pageIndex) || pageIndex >= m_poolPages) {
             LOG_ERROR("[SvoManager] setPageIndexForChunk({}, {}, {}) refused: {} is not a "
-                      "valid page index (pool holds {}).", cx, cy, cz, pageIndex, m_maxPages);
+                      "valid page index (pool holds {}).", cx, cy, cz, pageIndex, m_poolPages);
             return false;
         }
 
@@ -741,6 +731,38 @@ namespace compute::svo {
 
         m_coarseHostTable[lod][groupIndex] = state;
         markCoarseEntryDirty(lod, groupIndex);
+        return true;
+    }
+
+    bool SvoManager::revokePageEntry(uint32_t lod, uint32_t unitIndex, uint32_t state) {
+        if (!svoPageIsPending(state)) {
+            LOG_ERROR("[SvoManager] revokePageEntry(lod {}, unit {}) refused state {:#x}: an "
+                      "evicted entry must become COMPRESSED or L2_AVAILABLE. EMPTY is "
+                      "authoritative 'nothing here' and would read as sky.",
+                      lod, unitIndex, state);
+            return false;
+        }
+
+        if (lod == 0) {
+            const size_t cells = (size_t)m_gridX * m_gridY * m_gridZ;
+            if (unitIndex >= cells || !m_hostPageTable) return false;
+
+            if (!svoPageIsResident(m_hostPageTable[unitIndex])) return false;
+
+            m_hostPageTable[unitIndex] = state;
+            markTableEntryDirty(unitIndex);
+            ++m_tableVersion;
+            return true;
+        }
+
+        if (!coarseCascadeReady(lod)) return false;
+        if (unitIndex >= m_coarseTableCells[lod]) return false;
+
+        if (!svoPageIsResident(m_coarseHostTable[lod][unitIndex])) return false;
+
+        m_coarseHostTable[lod][unitIndex] = state;
+        markCoarseEntryDirty(lod, unitIndex);
+        ++m_tableVersion;
         return true;
     }
 

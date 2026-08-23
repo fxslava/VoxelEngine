@@ -3,40 +3,30 @@
 #include "core/logger.h"
 
 namespace compute::svo {
-bool CoordinatorResidency::initialize(DensityArena* arena, uint32_t gridX, uint32_t gridY,
-                                      uint32_t gridZ, uint32_t slotCount) {
+bool CoordinatorResidency::initialize(DensityArena* arena, GlobalPageManager* pages,
+                                      uint32_t gridX, uint32_t gridY, uint32_t gridZ) {
     destroy();
-    if (!arena || slotCount == 0) return false;
+    if (!arena || !pages || !pages->isReady()) return false;
     if (gridX == 0 || gridY == 0 || gridZ == 0) return false;
 
     m_arena = arena;
+    m_pages = pages;
     m_gridX = gridX;
     m_gridY = gridY;
     m_gridZ = gridZ;
 
-    m_slotSpace.adopt(0, slotCount);
-
-    CascadeBudgetConfig config;
-    config.maxLod           = 1;
-    config.ruthlessEviction = true;
-
-    config.opportunisticReserve = slotCount / 8u;
-
-    m_budget.initialize(&m_slotSpace, config);
-    m_budget.setOwner(0, this);
-
     m_stats = CoordinatorResidencyStats{};
 
-    LOG_INFO("[CoordinatorResidency] LOD0 residency is the coordinator's: {} slots, grid {}x{}x{}, "
-             "{} slots reserved against opportunistic siblings",
-             slotCount, gridX, gridY, gridZ, config.opportunisticReserve);
+    LOG_INFO("[CoordinatorResidency] LOD0 draws from the global ledger: grid {}x{}x{}, ceiling {} "
+             "pages over {} arena slots. A slot index IS a pool page index -- the two spaces the "
+             "arena and the coordinator used to keep apart are now one.",
+             gridX, gridY, gridZ, m_pages->quotaOf(0), m_arena->config().slotCount);
     return true;
 }
 
 void CoordinatorResidency::destroy() {
-    m_budget.reset();
-    m_slotSpace.destroy();
     m_arena = nullptr;
+    m_pages = nullptr;
     m_gridX = m_gridY = m_gridZ = 0;
     m_stats = CoordinatorResidencyStats{};
 }
@@ -62,6 +52,7 @@ uint32_t CoordinatorResidency::macroOf(PageKey key) const {
 uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock,
                                           AcquireMode mode) {
     (void)ignoreWorkingSetLock;
+    if (!m_pages) return kInvalidSlot;
 
     const PageKey key = keyOf(macroIdx);
     RequestMode request = RequestMode::Normal;
@@ -70,7 +61,7 @@ uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx, bool ignoreWorkingS
 
     uint32_t    page = memory::kInvalidPage;
     EvictedPage victim;
-    const PageGrant grant = m_budget.requestPage(key, page, &victim, request);
+    const PageGrant grant = m_pages->requestPage(key, page, &victim, request);
 
     if (grant == PageGrant::Denied) {
         if (request == RequestMode::Normal) ++m_stats.refusals;
@@ -92,7 +83,7 @@ void CoordinatorResidency::onBound(uint32_t, uint32_t) {
 }
 
 void CoordinatorResidency::onUnbound(uint32_t macroIdx, uint32_t) {
-    m_budget.releasePage(keyOf(macroIdx));
+    if (m_pages) m_pages->releasePage(keyOf(macroIdx));
 }
 
 bool CoordinatorResidency::mayEvict(PageKey key) const {
@@ -102,7 +93,35 @@ bool CoordinatorResidency::mayEvict(PageKey key) const {
     return slot != kInvalidSlot && m_arena->mayEvictSlot(slot);
 }
 
-void CoordinatorResidency::onPageRevoked(PageKey, uint32_t) {
+bool CoordinatorResidency::pinPage(PageKey key) {
+    return m_arena && m_arena->pin(macroOf(key));
+}
+
+bool CoordinatorResidency::unpinPage(PageKey key) {
+    return m_arena && m_arena->unpin(macroOf(key));
+}
+
+uint32_t CoordinatorResidency::pinCountOf(PageKey key) const {
+    return m_arena ? m_arena->pinCount(macroOf(key)) : 0u;
+}
+
+void CoordinatorResidency::onPageRevoked(PageKey key, uint32_t pageIndex) {
+    (void)pageIndex;
+    if (!m_arena) return;
+
+    bool wasDirty = false;
+    if (!m_arena->releaseSlotFor(macroOf(key), &wasDirty)) {
+        ++m_stats.strayRevokes;
+        return;
+    }
+
+    ++m_stats.evictions;
+    if (wasDirty) ++m_stats.discards;
+}
+
+bool CoordinatorResidency::hasSpaceForOneMore() const {
+    if (!m_arena || !m_pages) return false;
+    return m_pages->hasHeadroom(0) || m_arena->hasEvictableResident();
 }
 
 }

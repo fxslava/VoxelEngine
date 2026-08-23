@@ -378,11 +378,14 @@ namespace compute::svo {
         const uint32_t lod    = coarsestOwed(job.lodMask);
         const bool     coarse = lod < SVO_MAX_LODS && coarseAt(lod);
 
+        if (!m_pages) return true;
         if (!m_pager && !coarse) return true;
 
         gatherResidencyNeighbourhood(chunk, m_residencyScratch);
 
         const size_t mark = job.pinnedMacros.size();
+
+        AllocationTransaction batch(m_pages->coordinator());
 
         for (const auto& n : m_residencyScratch) {
             if (!inUnitGrid(lod, n[0], n[1], n[2])) continue;
@@ -417,8 +420,7 @@ namespace compute::svo {
                 return false;
             }
 
-            if (coarse) m_coarsePager->pin(lod, macroIdx);
-            else        m_pager->pin(n[0], n[1], n[2]);
+            m_pages->pin(makePageKey(n[0], n[1], n[2], lod));
 
             job.pinnedMacros.push_back(macroIdx);
             ++m_stats.residencyAcquires;
@@ -427,20 +429,12 @@ namespace compute::svo {
     }
 
     void VoxelBakePipeline::releasePins(std::vector<uint32_t>& pinned, size_t from, uint32_t lod) {
-        if (lod < SVO_MAX_LODS && coarseAt(lod)) {
-            for (size_t i = from; i < pinned.size(); ++i) {
-                m_coarsePager->unpin(lod, pinned[i]);
-            }
-            pinned.resize(from);
-            return;
-        }
+        CascadePageOwner* owner = m_pages ? m_pages->owner(lod) : nullptr;
+        if (!owner) { pinned.resize(from); return; }
 
-        if (!m_pager) { pinned.resize(from); return; }
         for (size_t i = from; i < pinned.size(); ++i) {
-            const uint32_t macroIdx = pinned[i];
-            const int32_t cy = (int32_t)(macroIdx / (m_gridX * m_gridZ));
-            const uint32_t rem = macroIdx % (m_gridX * m_gridZ);
-            m_pager->unpin((int32_t)(rem % m_gridX), cy, (int32_t)(rem / m_gridX));
+            const PageKey key = owner->keyOfUnit(pinned[i]);
+            if (key != kInvalidPageKey) m_pages->unpin(key);
         }
         pinned.resize(from);
     }

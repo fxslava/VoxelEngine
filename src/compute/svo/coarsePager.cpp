@@ -50,6 +50,10 @@ namespace compute::svo {
 
         CUstream stream = m_cuda->getAsyncStream();
 
+        (void)stream;
+
+        m_pageFillGen.assign(m_svo->mipCapacityPages(), 0ull);
+
         for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
             const uint32_t requested = m_config.pagesPerCascade[lod];
             if (requested == 0) continue;
@@ -60,43 +64,31 @@ namespace compute::svo {
                 continue;
             }
 
-            const uint32_t pages = m_svo->getCoarsePageCount(lod);
+            const uint32_t ceiling = m_svo->getCoarsePageCount(lod);
 
-            DensityArenaConfig arenaConfig;
-            arenaConfig.slotCount = pages;
-
-            arenaConfig.workingSetLockTicks = 0;
-
-            m_arena[lod].initialize(arenaConfig);
-
-            m_slotPages[lod].assign(pages, UINT32_MAX);
-            m_slotFillGen[lod].assign(pages, 0);
-
-            uint32_t taken = 0;
-            for (uint32_t slot = 0; slot < pages; ++slot) {
-                const uint32_t page = m_svo->reserveCoarsePageIndex(lod, stream);
-                if (page == UINT32_MAX) break;
-                m_slotPages[lod][slot] = page;
-                ++taken;
-            }
-
-            if (taken != pages) {
-                LOG_ERROR("[CoarsePager] Cascade {}: reserved {} of {} pages. The cascade is "
-                          "disabled rather than run short -- a slot with no page fills nowhere.",
-                          lod, taken, pages);
+            if (!m_pages->registerCascade(lod, nullptr, nullptr)) {
+                LOG_ERROR("[CoarsePager] Cascade {} could not take ownership of its page table; "
+                          "it stays dormant rather than paging with no way to stamp a revoke.",
+                          lod);
                 m_config.pagesPerCascade[lod] = 0;
-                m_arena[lod].reset();
-                m_slotPages[lod].clear();
-                m_slotFillGen[lod].clear();
                 continue;
             }
 
-            LOG_INFO("[CoarsePager] Cascade {} paging {} groups through {} slots "
-                     "({:.1f} MB), {} chunks per page.",
+            m_pages->setEvictionStateResolver(lod, [this, lod](PageKey key) {
+                CascadePageOwner* owner = m_pages->owner(lod);
+                const uint32_t group = owner ? owner->unitIndexOf(key) : UINT32_MAX;
+                const bool inL2 = m_sectorStore && group != UINT32_MAX
+                               && m_sectorStore->hasPage(lod, group);
+                return inL2 ? SVO_PAGE_L2_AVAILABLE : SVO_PAGE_COMPRESSED;
+            });
+
+            LOG_INFO("[CoarsePager] Cascade {} paging {} groups under a {} page ceiling "
+                     "({:.1f} MB if it ever reaches it), {} chunks per page. Nothing is "
+                     "reserved -- an idle cascade holds no pages at all.",
                      lod,
                      (size_t)m_svo->getCoarseGridX(lod) * m_svo->getCoarseGridY(lod)
                                                         * m_svo->getCoarseGridZ(lod),
-                     pages, (pages * (double)kCoarsePageBytes) / (1024.0 * 1024.0),
+                     ceiling, (ceiling * (double)kCoarsePageBytes) / (1024.0 * 1024.0),
                      coarseGroupChunks(lod));
         }
 
@@ -104,11 +96,9 @@ namespace compute::svo {
     }
 
     void CoarsePager::destroy() {
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            m_arena[lod].reset();
-            m_slotPages[lod].clear();
-            m_slotFillGen[lod].clear();
-        }
+        m_pageFillGen.clear();
+        m_residentScratch.clear();
+        m_pages = nullptr;
         m_csg.destroy();
         m_decoder.destroy();
         m_decodeScratch.clear();
@@ -140,28 +130,82 @@ namespace compute::svo {
     }
 
     void CoarsePager::resetResidency() {
+        if (!m_pages) return;
+
         for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
             if (!handles(lod)) continue;
-            m_arena[lod].reset();
 
-            std::fill(m_slotFillGen[lod].begin(), m_slotFillGen[lod].end(), 0ull);
+            m_pages->coordinatorView().collectResident(lod, m_residentScratch);
+            for (const PageKey key : m_residentScratch) {
+                const uint32_t page = m_pages->pageOf(key);
+                if (page < m_pageFillGen.size()) m_pageFillGen[page] = 0ull;
+                m_pages->releasePage(key);
+            }
         }
     }
 
-    void CoarsePager::tick() {
-        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
-            if (handles(lod)) m_arena[lod].tick();
-        }
+    uint32_t CoarsePager::residentPages(uint32_t lod) const {
+        if (!m_pages || lod == 0 || lod >= SVO_MAX_LODS) return 0;
+        return m_pages->coordinatorView().residentPages(lod);
+    }
+
+    uint32_t CoarsePager::pageCeiling(uint32_t lod) const {
+        if (!m_pages || lod == 0 || lod >= SVO_MAX_LODS) return 0;
+        return m_pages->quotaOf(lod);
+    }
+
+    uint32_t CoarsePager::pinnedPages(uint32_t lod) const {
+        if (!m_pages || lod == 0 || lod >= SVO_MAX_LODS) return 0;
+        return m_pages->pinnedPages(lod);
+    }
+
+    PageKey CoarsePager::keyOfGroup(uint32_t lod, uint32_t groupIndex) const {
+        CascadePageOwner* owner = m_pages ? m_pages->owner(lod) : nullptr;
+        return owner ? owner->keyOfUnit(groupIndex) : kInvalidPageKey;
     }
 
     bool CoarsePager::pin(uint32_t lod, uint32_t groupIndex) {
         if (!handles(lod)) return false;
-        return m_arena[lod].pin(groupIndex);
+        const PageKey key = keyOfGroup(lod, groupIndex);
+        return key != kInvalidPageKey && m_pages->pin(key);
     }
 
     bool CoarsePager::unpin(uint32_t lod, uint32_t groupIndex) {
         if (!handles(lod)) return false;
-        return m_arena[lod].unpin(groupIndex);
+        const PageKey key = keyOfGroup(lod, groupIndex);
+        return key != kInvalidPageKey && m_pages->unpin(key);
+    }
+
+    void CoarsePager::collectSlots(uint32_t lod, std::vector<DensityArena::SlotView>& out) const {
+        out.clear();
+        if (!m_pages || !handles(lod)) return;
+
+        CascadePageOwner* owner = m_pages->owner(lod);
+        if (!owner) return;
+
+        const CascadeBudgetCoordinator& budget = m_pages->coordinatorView();
+
+        budget.collectResident(lod, m_residentScratch);
+
+        const uint32_t ceiling = m_pages->quotaOf(lod);
+        out.reserve(ceiling);
+
+        for (const PageKey key : m_residentScratch) {
+            DensityArena::SlotView v;
+            v.macroIdx     = owner->unitIndexOf(key);
+            v.state        = SlotState::Resident;
+            v.pins         = m_pages->pinCount(key);
+            v.lastSeenTick = budget.lastVisibleFrame(key);
+
+            const uint32_t page = m_pages->pageOf(key);
+            v.voxelized = page < m_pageFillGen.size()
+                       && m_pageFillGen[page] == kVoxelizedFillGen;
+            out.push_back(v);
+        }
+
+        for (uint32_t i = static_cast<uint32_t>(out.size()); i < ceiling; ++i) {
+            out.push_back(DensityArena::SlotView{});
+        }
     }
 
     CoarseResidency CoarsePager::makeResident(uint32_t lod, uint32_t groupIndex,
@@ -174,23 +218,23 @@ namespace compute::svo {
                            * m_svo->getCoarseGridZ(lod);
         if (groupIndex >= cells) return CoarseResidency::Invalid;
 
-        uint32_t slot         = kInvalidSlot;
-        uint32_t evictedGroup = UINT32_MAX;
+        const PageKey key = keyOfGroup(lod, groupIndex);
+        if (key == kInvalidPageKey) return CoarseResidency::Invalid;
 
-        const AcquireStatus status = m_arena[lod].acquire(groupIndex, slot, evictedGroup);
+        uint32_t    page = memory::kInvalidPage;
+        EvictedPage victim;
+        const PageGrant grant = m_pages->requestPage(key, page, &victim);
 
-        if (status == AcquireStatus::Full) {
+        if (grant == PageGrant::Denied) {
             ++m_stats.arenaFull[lod];
             return CoarseResidency::ArenaFull;
         }
 
-        if (slot >= m_slotPages[lod].size()) return CoarseResidency::Invalid;
-        const uint32_t page = m_slotPages[lod][slot];
-        if (page == UINT32_MAX) return CoarseResidency::Invalid;
+        if (page >= m_pageFillGen.size()) return CoarseResidency::Invalid;
         outPageIndex = page;
 
-        if (status == AcquireStatus::AlreadyResident) {
-            if (m_slotFillGen[lod][slot] == m_fillGeneration) {
+        if (grant == PageGrant::AlreadyResident) {
+            if (m_pageFillGen[page] == m_fillGeneration) {
                 ++m_stats.hits[lod];
                 return CoarseResidency::AlreadyResident;
             }
@@ -198,33 +242,35 @@ namespace compute::svo {
             m_svo->clearCoarsePage(lod, page, stream);
 
             if (decodeGroup(lod, groupIndex, page, stream)) {
-                m_slotFillGen[lod][slot] = kVoxelizedFillGen;
+                m_pageFillGen[page] = kVoxelizedFillGen;
                 ++m_stats.decodes[lod];
             } else {
                 fillGroup(lod, groupIndex, page, stream);
                 blendLayersInto(lod, groupIndex, page, stream);
-                m_slotFillGen[lod][slot] = m_fillGeneration;
+                m_pageFillGen[page] = m_fillGeneration;
             }
             ++m_stats.refills[lod];
+
+            m_svo->setCoarsePageIndex(lod, groupIndex, page);
+            m_svo->flushCoarseTableToGPU(lod, stream);
 
             return CoarseResidency::Refilled;
         }
 
-        if (evictedGroup != UINT32_MAX) {
-            m_svo->markCoarsePageCompressed(lod, evictedGroup);
-            ++m_stats.evictions[lod];
+        if (grant == PageGrant::GrantedByEviction && victim.valid()) {
+            ++m_stats.evictions[victim.lod];
         }
 
         m_svo->clearCoarsePage(lod, page, stream);
 
         if (decodeGroup(lod, groupIndex, page, stream)) {
-            m_slotFillGen[lod][slot] = kVoxelizedFillGen;
+            m_pageFillGen[page] = kVoxelizedFillGen;
             ++m_stats.decodes[lod];
         } else {
             fillGroup(lod, groupIndex, page, stream);
             blendLayersInto(lod, groupIndex, page, stream);
 
-            m_slotFillGen[lod][slot] = m_fillGeneration;
+            m_pageFillGen[page] = m_fillGeneration;
         }
 
         m_svo->setCoarsePageIndex(lod, groupIndex, page);

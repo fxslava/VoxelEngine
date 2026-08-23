@@ -195,7 +195,10 @@ uint32_t CascadeBudgetCoordinator::acquireOpportunistic(uint32_t lod) {
 uint32_t CascadeBudgetCoordinator::acquireOrEvict(uint32_t lod, EvictedPage& outVictim,
                                                   bool& outEvicted, RequestMode mode) {
     const bool allowVisible = (mode == RequestMode::Normal);
-    if (mode == RequestMode::Opportunistic) return acquireOpportunistic(lod);
+    if (mode == RequestMode::Opportunistic) {
+        if (overQuota(lod)) return memory::kInvalidPage;
+        return acquireOpportunistic(lod);
+    }
 
     if (overQuota(lod)) {
         if (!evictOne(lod, lod, lod, outVictim, allowVisible)) return memory::kInvalidPage;
@@ -298,6 +301,11 @@ PageGrant CascadeBudgetCoordinator::requestPage(PageKey key, uint32_t& outPage,
         return PageGrant::GrantedByEviction;
     }
     return PageGrant::Granted;
+}
+
+uint64_t CascadeBudgetCoordinator::lastVisibleFrame(PageKey key) const {
+    const Entry* e = find(key);
+    return e ? e->visibleFrame : 0ull;
 }
 
 bool CascadeBudgetCoordinator::releasePage(PageKey key) {

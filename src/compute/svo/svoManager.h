@@ -102,7 +102,7 @@ namespace compute::svo {
         uint32_t gridY;
         uint32_t gridZ;
 
-        uint32_t coarseReservePages = 16384;
+        uint32_t coarseReservePages = 4096;
 
         float getSizeX() const { return worldMax.x - worldMin.x; }
         float getSizeY() const { return worldMax.y - worldMin.y; }
@@ -165,7 +165,11 @@ namespace compute::svo {
 
         uint32_t reservePageIndex(CUstream stream);
 
+        memory::UnifiedPagePool* unifiedPool() const { return m_unifiedPool.get(); }
+
         bool isPoolArenaOwned() const { return m_poolArenaOwned; }
+
+        void setPoolArenaOwned(bool owned) { m_poolArenaOwned = owned; }
 
         bool setPageIndexForChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
                                   bool announceNewDensity = true);
@@ -230,6 +234,12 @@ namespace compute::svo {
 
         bool stampCoarseTopology(uint32_t lod, uint32_t groupIndex, uint32_t state);
 
+        bool revokePageEntry(uint32_t lod, uint32_t unitIndex, uint32_t state);
+
+        uint32_t unitGridX(uint32_t lod) const { return lod == 0 ? m_gridX : dimOf(lod, 0); }
+        uint32_t unitGridY(uint32_t lod) const { return lod == 0 ? m_gridY : dimOf(lod, 1); }
+        uint32_t unitGridZ(uint32_t lod) const { return lod == 0 ? m_gridZ : dimOf(lod, 2); }
+
         void flushCoarseTableToGPU(uint32_t lod, CUstream stream);
 
         void clearCoarsePage(uint32_t lod, uint32_t pageIndex, CUstream stream) const;
@@ -247,6 +257,8 @@ namespace compute::svo {
         }
 
         CUdeviceptr getVoxelPool(uint32_t lod = 0) const { return (lod < SVO_LEGACY_LODS) ? m_lodPools[lod] : 0; }
+
+        uint32_t mipCapacityPages() const { return m_poolPages; }
 
         uint32_t getMaxPages() const { return m_maxPages; }
         bool pageExists(int32_t cx, int32_t cy, int32_t cz) const;
@@ -276,6 +288,13 @@ namespace compute::svo {
         CUdeviceptr  m_lodPools[SVO_LEGACY_LODS] = { 0 };
         size_t       m_lodCapacities[SVO_LEGACY_LODS] = { 0 };
 
+        uint32_t     m_poolPages = 0;
+
+        bool mipSlice(uint32_t lod, uint32_t pageIndex,
+                      CUdeviceptr& outPtr, size_t& outBytes) const;
+
+        void clearMipChain(uint32_t pageIndex, CUstream stream) const;
+
         uint32_t     m_nextFreePageIndex = 0;
         uint32_t     m_maxPages = 128 * 128;
 
@@ -302,10 +321,6 @@ namespace compute::svo {
         uint32_t    m_coarseNextPage[SVO_MAX_LODS]    = { 0 };
 
         std::unique_ptr<memory::UnifiedPagePool> m_unifiedPool;
-
-        std::vector<uint32_t> m_lod0Reserve;
-
-        std::vector<uint32_t> m_coarseReserve[SVO_MAX_LODS];
 
         CUdeviceptr m_dParentChain[SVO_MAX_LODS]      = { 0 };
         uint32_t    m_parentChainCount[SVO_MAX_LODS]  = { 0 };

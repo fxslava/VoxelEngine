@@ -557,9 +557,11 @@ TEST_F(ForcedEvictionTest, AVoxelizedChunkRoundTripsThroughL2ByteForByte) {
 
     forceOutChunkZero();
 
-    EXPECT_EQ(pageTableEntry(0, 0, 0), SVO_PAGE_COMPRESSED)
+    EXPECT_EQ(pageTableEntry(0, 0, 0), SVO_PAGE_L2_AVAILABLE)
         << "evicted density must be marked AWAY, not absent -- EMPTY tells every later "
-           "pass there was never anything there and nothing ever asks for it back";
+           "pass there was never anything there and nothing ever asks for it back. These "
+           "bytes reached L2 on the way out, so the entry says so rather than the weaker "
+           "COMPRESSED: the next fault decodes them instead of hunting for them.";
     EXPECT_GT(pager.stats().evictions, 0u);
     EXPECT_TRUE(sectorHolds(0, 0, 0))
         << "the eviction dropped the bytes it was supposed to be keeping";

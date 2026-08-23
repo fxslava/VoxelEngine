@@ -4,6 +4,7 @@
 #include "compute/cuda/voxelEncoder.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/bitstreamStore.h"
+#include "compute/svo/cascadePageOwner.h"
 #include "compute/svo/densityArena.h"
 #include "compute/svo/coordinatorResidency.h"
 #include "compute/svo/rockContracts.h"
@@ -13,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -165,8 +167,13 @@ namespace compute::svo {
         const SectorEncoder& sectorEncoder() const { return m_encoder; }
 
         uint32_t pageForSlot(uint32_t slot) const {
-            return slot < m_slotPages.size() ? m_slotPages[slot] : UINT32_MAX;
+            return slot < m_arena.config().slotCount ? slot : UINT32_MAX;
         }
+
+        void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
+        GlobalPageManager* pageManager() const { return m_pages; }
+
+        uint32_t pageCeiling() const { return m_pages ? m_pages->quotaOf(0) : 0u; }
 
         void setCoarseKeyed(bool coarseKeyed) { m_coarseKeyed = coarseKeyed; }
         bool coarseKeyed() const { return m_coarseKeyed; }
@@ -217,6 +224,11 @@ namespace compute::svo {
 
         void regenerateMipsBatch(const uint32_t* pageIndices, uint32_t count, CUstream stream);
 
+        void syncEvictionStats() {
+            m_stats.evictions = m_residencyPolicy.stats().evictions;
+            m_stats.discards  = m_residencyPolicy.stats().discards;
+        }
+
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
 
@@ -226,6 +238,10 @@ namespace compute::svo {
         DensityArena m_arena;
 
         CoordinatorResidency m_residencyPolicy;
+
+        GlobalPageManager*                 m_pages = nullptr;
+        std::unique_ptr<GlobalPageManager> m_ownedPages;
+
         DensityPagerStats m_stats;
 
         IBitstreamStore* m_store = nullptr;
@@ -233,8 +249,6 @@ namespace compute::svo {
 
         SectorBitstreamStore* m_sectorStore = nullptr;
         const CascadeSectorSpace* m_sectorSpace = nullptr;
-
-        std::vector<uint32_t> m_slotPages;
 
         std::vector<uint8_t> m_slotOwesAnnounce;
 

@@ -4,6 +4,7 @@
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/csgEvaluator.h"
 #include "compute/svo/densityArena.h"
+#include "compute/svo/globalPageManager.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sectorBitstreamStore.h"
@@ -58,7 +59,9 @@ namespace compute::svo {
 
         const CsgTree& csgTree() const { return m_csg.tree(); }
 
-        bool isReady() const { return m_cuda != nullptr && m_svo != nullptr; }
+        bool isReady() const {
+            return m_cuda != nullptr && m_svo != nullptr && m_pages != nullptr;
+        }
 
         bool handles(uint32_t lod) const {
             return lod > 0 && lod < SVO_MAX_LODS && m_config.pagesPerCascade[lod] > 0
@@ -82,21 +85,22 @@ namespace compute::svo {
 
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
 
+        void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
+        GlobalPageManager* pageManager() const { return m_pages; }
+
         void resetResidency();
 
-        void tick();
-
-        const DensityArena* arena(uint32_t lod) const {
-            return (lod > 0 && lod < SVO_MAX_LODS) ? &m_arena[lod] : nullptr;
-        }
         const CoarsePagerStats& stats() const { return m_stats; }
 
-        uint32_t pageForSlot(uint32_t lod, uint32_t slot) const {
-            if (lod == 0 || lod >= SVO_MAX_LODS) return UINT32_MAX;
-            return slot < m_slotPages[lod].size() ? m_slotPages[lod][slot] : UINT32_MAX;
-        }
+        uint32_t residentPages(uint32_t lod) const;
+        uint32_t pageCeiling(uint32_t lod) const;
+        uint32_t pinnedPages(uint32_t lod) const;
+
+        void collectSlots(uint32_t lod, std::vector<DensityArena::SlotView>& out) const;
 
     private:
+        PageKey keyOfGroup(uint32_t lod, uint32_t groupIndex) const;
+
         bool fillGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
 
         bool decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
@@ -125,11 +129,11 @@ namespace compute::svo {
         CoarsePagerConfig m_config;
         CoarsePagerStats  m_stats;
 
-        DensityArena m_arena[SVO_MAX_LODS];
+        GlobalPageManager* m_pages = nullptr;
 
-        std::vector<uint32_t> m_slotPages[SVO_MAX_LODS];
+        std::vector<uint64_t> m_pageFillGen;
 
-        std::vector<uint64_t> m_slotFillGen[SVO_MAX_LODS];
+        mutable std::vector<PageKey> m_residentScratch;
 
         static constexpr uint64_t kVoxelizedFillGen = UINT64_MAX;
 

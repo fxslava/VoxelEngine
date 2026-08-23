@@ -269,16 +269,14 @@ namespace editor {
                         const compute::svo::CoarsePagerStats& cs = cp->stats();
 
                         for (uint32_t lod = 1; lod < core::DensityArenaMetrics::kCascades; ++lod) {
-                            const compute::svo::DensityArena* arena = cp->arena(lod);
-                            if (!arena || !cp->handles(lod)) continue;
+                            if (!cp->handles(lod)) continue;
 
-                            const compute::svo::DensityArenaStats& as = arena->stats();
                             core::DensityCascadeResidency& c = m.cascade[lod];
 
                             c.live           = true;
-                            c.slots          = as.slotsInUse + as.freeSlots;
-                            c.inUse          = as.slotsInUse;
-                            c.pinned         = as.pinnedSlots;
+                            c.slots          = cp->pageCeiling(lod);
+                            c.inUse          = cp->residentPages(lod);
+                            c.pinned         = cp->pinnedPages(lod);
                             c.groups         = (uint64_t)svo->getCoarseGridX(lod)
                                              * svo->getCoarseGridY(lod)
                                              * svo->getCoarseGridZ(lod);
@@ -306,17 +304,21 @@ namespace editor {
 
                 for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
                     const bool coarse = lod > 0;
-                    const compute::svo::DensityArena* arena =
-                        coarse ? (coarsePager ? coarsePager->arena(lod) : nullptr)
-                               : &pager->arena();
-                    if (!arena) continue;
-                    if (coarse && !coarsePager->handles(lod)) continue;
+                    if (coarse && (!coarsePager || !coarsePager->handles(lod))) continue;
 
                     const uint32_t gridX = coarse ? svo->getCoarseGridX(lod) : svo->getGridX();
                     const uint32_t gridZ = coarse ? svo->getCoarseGridZ(lod) : svo->getGridZ();
-                    const uint64_t now   = arena->currentTick();
 
-                    arena->collectSlots(arenaSlotScratch);
+                    uint64_t now = 0;
+                    if (coarse) {
+                        coarsePager->collectSlots(lod, arenaSlotScratch);
+                        if (compute::svo::GlobalPageManager* pages = coarsePager->pageManager()) {
+                            now = pages->coordinatorView().frame();
+                        }
+                    } else {
+                        now = pager->arena().currentTick();
+                        pager->arena().collectSlots(arenaSlotScratch);
+                    }
                     out.reserve(out.size() + arenaSlotScratch.size());
 
                     for (uint32_t s = 0; s < arenaSlotScratch.size(); ++s) {
@@ -1211,18 +1213,14 @@ namespace editor {
                 for (uint32_t lod = 1; lod < compute::svo::SVO_MAX_LODS && svoManager; ++lod) {
                     if (!coarse->handles(lod)) continue;
 
-                    const compute::svo::DensityArena* arena = coarse->arena(lod);
-                    if (!arena) continue;
-
-                    const compute::svo::DensityArenaStats& as = arena->stats();
                     const size_t groups = (size_t)svoManager->getCoarseGridX(lod)
                                         * svoManager->getCoarseGridY(lod)
                                         * svoManager->getCoarseGridZ(lod);
 
-                    LOG_INFO("[Editor] Coarse L{}: {}/{} slots hold {} groups ({} chunks each) | "
+                    LOG_INFO("[Editor] Coarse L{}: {}/{} pages hold {} groups ({} chunks each) | "
                              "fills {} refills {} hits {} evictions {} full {} | decoded {} "
                              "blends {}",
-                             lod, as.slotsInUse, as.slotsInUse + as.freeSlots, groups,
+                             lod, coarse->residentPages(lod), coarse->pageCeiling(lod), groups,
                              compute::svo::coarseGroupChunks(lod),
                              cs.fills[lod], cs.refills[lod], cs.hits[lod],
                              cs.evictions[lod], cs.arenaFull[lod],

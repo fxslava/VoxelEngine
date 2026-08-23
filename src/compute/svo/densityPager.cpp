@@ -48,11 +48,56 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     m_gridY = svo->getGridY();
     m_gridZ = svo->getGridZ();
 
-    m_arena.initialize(config);
+    const uint32_t lod0Quota = config.slotCount;
 
-    if (m_residencyPolicy.initialize(&m_arena, m_gridX, m_gridY, m_gridZ,
-                                     m_arena.config().slotCount)) {
+    if (!m_pages) {
+        memory::UnifiedPagePool* pool = svo->unifiedPool();
+        if (pool && pool->isReady()) {
+            CascadeBudgetConfig budget;
+            budget.maxLod                 = SVO_MAX_LODS;
+            budget.ruthlessEviction       = true;
+            budget.maxPagesPerCascade[0]  = lod0Quota;
+            budget.opportunisticReserve   = pool->pageCount() / 8u;
+
+            m_ownedPages = std::make_unique<GlobalPageManager>();
+            if (m_ownedPages->initialize(svo, pool, budget)) {
+                m_pages = m_ownedPages.get();
+                LOG_INFO("[DensityPager] No global page manager was injected; this pager owns a "
+                         "private one over the same pool. Only cascade 0 is registered, so "
+                         "nothing else can borrow from it.");
+            } else {
+                m_ownedPages.reset();
+            }
+        }
+    }
+
+    if (!m_pages) {
+        LOG_ERROR("[DensityPager] there is no page ledger to allocate from.");
+        return false;
+    }
+
+    DensityArenaConfig arenaConfig = config;
+    arenaConfig.slotCount = svo->mipCapacityPages();
+    m_arena.initialize(arenaConfig);
+
+    if (m_residencyPolicy.initialize(&m_arena, m_pages, m_gridX, m_gridY, m_gridZ)) {
         m_arena.setResidencyPolicy(&m_residencyPolicy);
+
+        if (m_pages->registerCascade(0, &m_residencyPolicy, &m_residencyPolicy)) {
+            CascadePageOwner* owner = m_pages->owner(0);
+            m_pages->setEvictionStateResolver(0, [this, owner](PageKey key) {
+                const uint32_t macroIdx = owner->unitIndexOf(key);
+                const bool inL2 = m_sectorStore && macroIdx != UINT32_MAX
+                               && m_sectorStore->hasPage(0, macroIdx);
+                return inL2 ? SVO_PAGE_L2_AVAILABLE : SVO_PAGE_COMPRESSED;
+            });
+            owner->setRevokeObserver([this](PageKey key, uint32_t pageIndex) {
+                m_residencyPolicy.onPageRevoked(key, pageIndex);
+            });
+        } else {
+            LOG_ERROR("[DensityPager] LOD0 has no page-table owner; an evicted entry would keep "
+                      "pointing at a page the ledger has already handed to somebody else.");
+        }
     } else {
         LOG_ERROR("[DensityPager] the coordinator could not take LOD0 residency; "
                   "falling back to the arena's own LRU");
@@ -67,18 +112,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
         return false;
     }
 
-    m_slotPages.resize(m_arena.config().slotCount, UINT32_MAX);
-    for (uint32_t s = 0; s < m_slotPages.size(); ++s) {
-        const uint32_t page = svo->reservePageIndex(cuda->getMainStream());
-        if (page == UINT32_MAX) {
-            LOG_ERROR("[DensityPager] Pool exhausted at slot {} of {}; the SVO must be "
-                      "initialised with at least that many pages.", s, m_slotPages.size());
-            return false;
-        }
-        m_slotPages[s] = page;
-    }
-
-    m_slotOwesAnnounce.assign(m_slotPages.size(), 0u);
+    m_slotOwesAnnounce.assign(m_arena.config().slotCount, 0u);
 
     CUDA_CHECK(cuMemAlloc(&m_dMipChunk, sizeof(RockChunkParams) * kPagesPerSector));
     m_mipParams.reserve(kPagesPerSector);
@@ -88,9 +122,9 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     m_faultMacros.reserve(kPagesPerSector);
     m_encoding.reserve(kPagesPerSector);
 
-    LOG_INFO("[DensityPager] Ready: {} arena slots ({:.1f} MiB of density), "
-             "debounce {} ticks, {} sector encode(s)/tick of up to {} chunks.",
-             m_arena.config().slotCount,
+    LOG_INFO("[DensityPager] Ready: ceiling {} pages over {} arena slots ({:.1f} MiB of "
+             "density), debounce {} ticks, {} sector encode(s)/tick of up to {} chunks.",
+             lod0Quota, m_arena.config().slotCount,
              m_arena.arenaBytes() / (1024.0 * 1024.0),
              m_arena.config().encodeDebounceTicks,
              m_arena.config().maxEncodesPerTick,
@@ -121,8 +155,10 @@ void DensityPager::destroy() {
     m_encoder.destroy();
     m_decoder.destroy();
     m_arena.reset();
-    m_slotPages.clear();
     m_slotOwesAnnounce.clear();
+    m_residencyPolicy.destroy();
+    m_pages = nullptr;
+    m_ownedPages.reset();
     m_ownedStore.clear();
 
     m_regenerate = nullptr;
@@ -167,7 +203,7 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         return ResidencyStatus::ArenaFull;
     }
 
-    outPageIndex = m_slotPages[slot];
+    outPageIndex = slot;
 
     if (acquired == AcquireStatus::AlreadyResident) {
         if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
@@ -178,13 +214,9 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         return ResidencyStatus::AlreadyResident;
     }
 
-    if (evictedMacro != UINT32_MAX) {
-        int32_t ex = 0, ey = 0, ez = 0;
-        macroToCoord(evictedMacro, ex, ey, ez);
-        m_svo->markPageCompressed(ex, ey, ez);
-        ++m_stats.evictions;
-        if (evictedWasDiscarded) ++m_stats.discards;
-    }
+    (void)evictedMacro;
+    (void)evictedWasDiscarded;
+    syncEvictionStats();
 
     CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)outPageIndex * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemsetD8Async(page0, 0, SVO_PAGE_VOXELS, stream));
@@ -258,7 +290,7 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     const uint32_t sectorIndex = space->sectorOf(macroIdx);
     if (sectorIndex == kInvalidSector) return false;
 
-    AllocationTransaction faultScope(m_residencyPolicy.budget());
+    AllocationTransaction faultScope(m_pages->coordinator());
 
     const uint64_t occupancy = m_sectorStore->occupancyOf(0, sectorIndex);
     if (occupancy == 0) return false;
@@ -300,15 +332,11 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
         if (got == AcquireStatus::Full) { refused = true; continue; }
         if (got == AcquireStatus::AlreadyResident) continue;
 
-        if (evicted != UINT32_MAX) {
-            int32_t ex = 0, ey = 0, ez = 0;
-            macroToCoord(evicted, ex, ey, ez);
-            m_svo->markPageCompressed(ex, ey, ez);
-            ++m_stats.evictions;
-            if (evictedDiscarded) ++m_stats.discards;
-        }
+        (void)evicted;
+        (void)evictedDiscarded;
+        syncEvictionStats();
 
-        const uint32_t sibPage = m_slotPages[sibSlot];
+        const uint32_t sibPage = sibSlot;
         CUDA_CHECK(cuMemsetD8Async(m_svo->getVoxelPool(0) + (size_t)sibPage * SVO_PAGE_VOXELS,
                                    0, SVO_PAGE_VOXELS, stream));
 
@@ -496,7 +524,7 @@ bool DensityPager::beginEncodeAsync(const std::vector<uint32_t>& batch, uint32_t
         uint64_t generation = 0;
         if (!m_arena.beginEncode(macroIdx, generation)) continue;
 
-        request.pageIndices.push_back(m_slotPages[slot]);
+        request.pageIndices.push_back(slot);
         request.occupancy |= (1ull << bit);
         m_encoding.push_back(EncodedChunk{ macroIdx, generation });
     }
@@ -656,7 +684,7 @@ void DensityPager::flushDirtyForSpace(CUstream stream) {
     if (!m_cuda) return;
 
     drainEncode(stream);
-    if (m_arena.hasEvictableSlot()) return;
+    if (m_residencyPolicy.hasSpaceForOneMore()) return;
 
     for (uint32_t attempt = 0; attempt < kPagesPerSector; ++attempt) {
         uint32_t sectorKey = kInvalidSector;
@@ -671,7 +699,7 @@ void DensityPager::flushDirtyForSpace(CUstream stream) {
 
         drainEncode(stream);
 
-        if (m_arena.hasEvictableSlot()) return;
+        if (m_residencyPolicy.hasSpaceForOneMore()) return;
     }
 }
 

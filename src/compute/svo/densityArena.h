@@ -138,6 +138,10 @@ namespace compute::svo {
 
         bool hasEvictableSlot() const;
 
+        bool hasEvictableResident() const;
+
+        bool releaseSlotFor(uint32_t macroIdx, bool* outWasDirty = nullptr);
+
         uint32_t lockedSlots() const;
 
         bool pin(uint32_t macroIdx);

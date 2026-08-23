@@ -418,9 +418,220 @@ TEST_F(DensityPagerTest, ThePageTableRefusesASentinelAsAPageIndex) {
 
     EXPECT_FALSE(svo.setPageIndexForChunk(0, 0, 0, SVO_PAGE_COMPRESSED));
     EXPECT_FALSE(svo.setPageIndexForChunk(0, 0, 0, SVO_PAGE_EMPTY));
-    EXPECT_FALSE(svo.setPageIndexForChunk(0, 0, 0, 9999))
-        << "An index beyond the pool resolves to memory that is not a page.";
+    EXPECT_FALSE(svo.setPageIndexForChunk(0, 0, 0, svo.mipCapacityPages()))
+        << "An index beyond the pool resolves to memory that is not a page. The bound is the "
+           "whole unified pool, not the LOD0 claim -- a global allocator hands LOD0 pages from "
+           "anywhere in it, so a literal here would either pass a real page or go stale.";
     EXPECT_TRUE(svo.setPageIndexForChunk(0, 0, 0, 0));
+}
+
+TEST_F(DensityPagerTest, TheOwnerRefusesToStampAbsenceOverALivePage) {
+    bringUp();
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(0, 0, 0, page, stream), ResidencyStatus::Cleared);
+    ASSERT_TRUE(svoPageIsResident(pageTableEntry(0, 0, 0)));
+
+    EXPECT_FALSE(svo.revokePageEntry(0, 0, SVO_PAGE_EMPTY))
+        << "EMPTY is authoritative 'there is nothing here'. Stamping it over a live page is how "
+           "a chunk with density reads as sky and is never requested back.";
+    EXPECT_FALSE(svo.revokePageEntry(0, 0, SVO_PAGE_SOLID));
+    EXPECT_FALSE(svo.revokePageEntry(0, 0, SVO_PAGE_FALLBACK));
+
+    EXPECT_TRUE(svoPageIsResident(pageTableEntry(0, 0, 0)))
+        << "A refused revoke must leave the entry alone.";
+
+    EXPECT_TRUE(svo.revokePageEntry(0, 0, SVO_PAGE_COMPRESSED));
+    EXPECT_EQ(pageTableEntry(0, 0, 0), SVO_PAGE_COMPRESSED);
+
+    EXPECT_FALSE(svo.revokePageEntry(0, 0, SVO_PAGE_COMPRESSED))
+        << "There is nothing left to revoke; a second revoke must report that rather than "
+           "silently succeeding, or a double-revoke would look like two evictions.";
+}
+
+TEST_F(DensityPagerTest, ARevokedPageStopsBeingMirroredByTheArena) {
+    bringUp( 2);
+
+    uint32_t a = UINT32_MAX, b = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(0, 0, 0, a, stream), ResidencyStatus::Cleared);
+    ASSERT_EQ(pager.makeResident(1, 0, 0, b, stream), ResidencyStatus::Cleared);
+    ASSERT_TRUE(pager.arena().isResident(0));
+
+    uint32_t c = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(2, 0, 0, c, stream), ResidencyStatus::Cleared);
+
+    EXPECT_FALSE(pager.arena().isResident(0))
+        << "the ledger evicted chunk 0 and the arena went on thinking it held it";
+
+    EXPECT_NE(c, a)
+        << "the pool hands pages out FIFO, so the page freed by an eviction is NOT the page "
+           "the next acquire receives. That is exactly why the arena cannot infer an eviction "
+           "from the slot it was handed, and must be told by the revoke instead.";
+
+    EXPECT_EQ(pager.stats().evictions, 1u);
+    EXPECT_TRUE(pager.arena().validateIndices())
+        << "the unbind left the free list, the LRU or the counters inconsistent";
+}
+
+TEST_F(DensityPagerTest, ACascadeStopsAtItsCeilingRatherThanEatingThePool) {
+    bringUp( 3);
+
+    ASSERT_GT(svo.mipCapacityPages(), 3u)
+        << "precondition: the pool is bigger than LOD0's ceiling, or this proves nothing";
+
+    for (int32_t i = 0; i < 4; ++i) {
+        uint32_t page = UINT32_MAX;
+        ASSERT_EQ(pager.makeResident(i % 4, i / 4, 0, page, stream), ResidencyStatus::Cleared);
+    }
+
+    const GlobalPageManager* pages = pager.pageManager();
+    ASSERT_NE(pages, nullptr);
+
+    EXPECT_EQ(pages->coordinatorView().residentPages(0), 3u)
+        << "LOD0 held more than its ceiling: a ceiling that only binds when the pool runs dry "
+           "is not a ceiling, and one cascade would starve every other";
+}
+
+TEST_F(DensityPagerTest, AnIdleCascadeLendsItsShareToABusyOne) {
+    ASSERT_TRUE(svo.initialize(cuda, 8, tinyWorld()));
+
+    compute::memory::UnifiedPagePool* pool = svo.unifiedPool();
+    ASSERT_NE(pool, nullptr);
+
+    CascadeBudgetConfig budget;
+    budget.maxLod = SVO_MAX_LODS;
+
+    budget.maxPagesPerCascade[0] = pool->pageCount();
+    budget.maxPagesPerCascade[1] = pool->pageCount();
+
+    GlobalPageManager pages;
+    ASSERT_TRUE(pages.initialize(&svo, pool, budget));
+
+    const uint32_t capacity = pool->pageCount();
+
+    uint32_t taken = 0;
+    for (uint32_t i = 0; i < capacity; ++i) {
+        uint32_t page = compute::memory::kInvalidPage;
+        if (pages.requestPage(makePageKey(static_cast<int32_t>(i), 0, 0, 1), page) ==
+            PageGrant::Denied) {
+            break;
+        }
+        ++taken;
+    }
+
+    EXPECT_EQ(taken, capacity)
+        << "cascade 1 could not reach the whole pool while every other cascade sat idle. "
+           "Under the old static partition its share was fixed at bring-up and the rest of "
+           "the pool was unreachable no matter how hard it thrashed -- that is the partition "
+           "this refactor exists to delete.";
+
+    EXPECT_EQ(pool->freePages(), 0u);
+    EXPECT_TRUE(pages.validate());
+
+    pages.destroy();
+}
+
+TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
+    ASSERT_TRUE(svo.initialize(cuda, 8, tinyWorld()));
+
+    compute::memory::UnifiedPagePool* pool = svo.unifiedPool();
+    ASSERT_NE(pool, nullptr);
+
+    CascadeBudgetConfig budget;
+    budget.maxLod = SVO_MAX_LODS;
+    budget.maxPagesPerCascade[1] = 2;
+
+    GlobalPageManager pages;
+    ASSERT_TRUE(pages.initialize(&svo, pool, budget));
+    ASSERT_TRUE(pages.registerCascade(1, nullptr, nullptr));
+
+    const PageKey pinned = makePageKey(0, 0, 0, 1);
+    const PageKey other  = makePageKey(1, 0, 0, 1);
+
+    uint32_t page = compute::memory::kInvalidPage;
+    ASSERT_NE(pages.requestPage(pinned, page), PageGrant::Denied);
+    const uint32_t pinnedPage = page;
+    ASSERT_NE(pages.requestPage(other, page), PageGrant::Denied);
+
+    ASSERT_TRUE(pages.pin(pinned));
+    EXPECT_EQ(pages.pinnedPages(1), 1u);
+
+    for (int32_t z = 0; z < 2; ++z) {
+        for (int32_t y = 0; y < 2; ++y) {
+            for (int32_t x = 0; x < 2; ++x) {
+                if (x == 0 && y == 0 && z == 0) continue;
+                uint32_t fresh = compute::memory::kInvalidPage;
+                pages.requestPage(makePageKey(x, y, z, 1), fresh);
+            }
+        }
+    }
+
+    EXPECT_TRUE(pages.isResident(pinned))
+        << "a pinned coarse page was evicted -- a kernel may still be writing that page, and "
+           "these cascades have no arena of their own to refuse on their behalf";
+    EXPECT_EQ(pages.pageOf(pinned), pinnedPage)
+        << "the pin held the key resident but not the exact page behind it";
+
+    EXPECT_TRUE(pages.unpin(pinned));
+    EXPECT_EQ(pages.pinnedPages(1), 0u);
+    EXPECT_TRUE(pages.validate());
+
+    pages.destroy();
+}
+
+TEST_F(DensityPagerTest, TheOwnerWillNotStampAnotherCascadesTable) {
+    bringUp();
+
+    CascadePageOwner owner;
+    ASSERT_TRUE(owner.initialize(&svo, 0));
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(1, 0, 0, page, stream), ResidencyStatus::Cleared);
+    ASSERT_TRUE(svoPageIsResident(pageTableEntry(1, 0, 0)));
+
+    owner.onPageRevoked(makePageKey(1, 0, 0, 3), page);
+
+    EXPECT_EQ(owner.stats().revokes, 0u);
+    EXPECT_EQ(owner.stats().stampFailures, 1u);
+    EXPECT_TRUE(svoPageIsResident(pageTableEntry(1, 0, 0)))
+        << "A cascade-3 key must not reach cascade 0's table.";
+
+    owner.onPageRevoked(makePageKey(1, 0, 0, 0), page);
+
+    EXPECT_EQ(owner.stats().revokes, 1u);
+    EXPECT_EQ(pageTableEntry(1, 0, 0), SVO_PAGE_COMPRESSED);
+}
+
+TEST_F(DensityPagerTest, AnOutOfGridKeyIsReportedRatherThanStampingSomeoneElse) {
+    bringUp();
+
+    CascadePageOwner owner;
+    ASSERT_TRUE(owner.initialize(&svo, 0));
+
+    EXPECT_EQ(owner.unitIndexOf(makePageKey(-1, 0, 0, 0)), UINT32_MAX);
+    EXPECT_EQ(owner.unitIndexOf(makePageKey(4, 0, 0, 0)), UINT32_MAX);
+
+    owner.onPageRevoked(makePageKey(99, 0, 0, 0), 0);
+    EXPECT_EQ(owner.stats().revokes, 0u);
+    EXPECT_EQ(owner.stats().stampFailures, 1u);
+}
+
+TEST_F(DensityPagerTest, EveryUnitIndexRoundTripsThroughItsKey) {
+    bringUp();
+
+    CascadePageOwner owner;
+    ASSERT_TRUE(owner.initialize(&svo, 0));
+
+    const uint32_t cells = 4u * 4u * 4u;
+    for (uint32_t unit = 0; unit < cells; ++unit) {
+        const PageKey key = owner.keyOfUnit(unit);
+        ASSERT_NE(key, kInvalidPageKey) << "unit " << unit;
+        EXPECT_EQ(owner.unitIndexOf(key), unit)
+            << "unit " << unit << " came back as a different cell; the owner would stamp the "
+               "wrong entry and leave the real one pointing at a recycled page.";
+    }
+
+    EXPECT_EQ(owner.keyOfUnit(cells), kInvalidPageKey);
 }
 
 class DensityPagerAnnounceTest : public DensityPagerTest {

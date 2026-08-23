@@ -3,6 +3,7 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/coarsePager.h"
+#include "compute/svo/globalPageManager.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/pingPongMeshCache.h"
@@ -102,11 +103,18 @@ namespace compute::svo {
             m_hasViewer = true;
         }
 
-        void setDensityPager(DensityPager* pager) { m_pager = pager; }
+        void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
+        GlobalPageManager* pageManager() const { return m_pages; }
+
+        void setDensityPager(DensityPager* pager) {
+            m_pager = pager;
+            if (pager && !m_pages) m_pages = pager->pageManager();
+        }
         DensityPager* densityPager() const { return m_pager; }
 
         void setCoarsePager(CoarsePager* pager) {
             m_coarsePager = pager;
+            if (pager && !m_pages) m_pages = pager->pageManager();
             refreshSampling();
         }
         CoarsePager* coarsePager() const { return m_coarsePager; }
@@ -265,6 +273,8 @@ namespace compute::svo {
         std::vector<uint32_t> m_dispatchedSlots;
 
         std::vector<render::ReleasedRun> m_released;
+
+        GlobalPageManager* m_pages = nullptr;
 
         DensityPager* m_pager = nullptr;
 

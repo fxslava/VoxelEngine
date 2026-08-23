@@ -360,6 +360,30 @@ bool DensityArena::hasEvictableSlot() const {
     return !m_freeSlots.empty() || m_lruHead != kInvalidSlot;
 }
 
+bool DensityArena::hasEvictableResident() const {
+    return m_lruHead != kInvalidSlot;
+}
+
+bool DensityArena::releaseSlotFor(uint32_t macroIdx, bool* outWasDirty) {
+    const uint32_t slot = slotOf(macroIdx);
+    if (slot == kInvalidSlot) return false;
+
+    if (outWasDirty) *outWasDirty = m_slots[slot].dirty();
+
+    m_residency.erase(macroIdx);
+    ++m_stats.evictions;
+    m_recentlyEvicted[macroIdx] = m_tick;
+
+    {
+        SlotEdit edit(*this, slot);
+        lruUnlink(slot);
+        m_slots[slot] = Slot{};
+    }
+
+    m_freeSlots.push_back(slot);
+    return true;
+}
+
 bool DensityArena::pin(uint32_t macroIdx) {
     const uint32_t slot = slotOf(macroIdx);
     if (slot == kInvalidSlot) return false;

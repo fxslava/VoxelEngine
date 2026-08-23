@@ -142,6 +142,8 @@ namespace compute::svo {
 
         uint32_t residentChildren(PageKey key) const;
 
+        uint64_t lastVisibleFrame(PageKey key) const;
+
         uint32_t residentPages(uint32_t lod) const;
         uint32_t visiblePages(uint32_t lod) const;
 

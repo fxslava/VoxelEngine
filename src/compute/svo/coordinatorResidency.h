@@ -1,8 +1,8 @@
 #pragma once
 
-#include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/cascadeBudgetCoordinator.h"
 #include "compute/svo/densityArena.h"
+#include "compute/svo/globalPageManager.h"
 
 #include <cstdint>
 
@@ -14,21 +14,32 @@ namespace compute::svo {
         uint64_t opportunisticDrops = 0;
 
         uint64_t desyncs = 0;
+
+        uint64_t evictions = 0;
+
+        uint64_t discards = 0;
+
+        uint64_t strayRevokes = 0;
     };
 
-    class CoordinatorResidency final : public IArenaResidency, public ICascadePageOwner {
+    class CoordinatorResidency final : public IArenaResidency,
+                                       public IPageEvictionVeto,
+                                       public IPagePinSink {
     public:
-        bool initialize(DensityArena* arena, uint32_t gridX, uint32_t gridY, uint32_t gridZ,
-                        uint32_t slotCount);
+        bool initialize(DensityArena* arena, GlobalPageManager* pages,
+                        uint32_t gridX, uint32_t gridY, uint32_t gridZ);
         void destroy();
 
-        bool isReady() const { return m_arena != nullptr; }
+        bool isReady() const { return m_arena != nullptr && m_pages != nullptr; }
 
-        void beginFrame() { m_budget.beginFrame(); }
+        void beginFrame() { if (m_pages) m_pages->beginFrame(); }
 
-        bool noteVisible(uint32_t macroIdx) { return m_budget.noteVisible(keyOf(macroIdx)); }
+        bool noteVisible(uint32_t macroIdx) {
+            return m_pages && m_pages->noteVisible(keyOf(macroIdx));
+        }
 
-        CascadeBudgetCoordinator& budget() { return m_budget; }
+        GlobalPageManager*        pages()  { return m_pages; }
+        CascadeBudgetCoordinator& budget() { return m_pages->coordinator(); }
 
         uint32_t chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock,
                             AcquireMode mode) override;
@@ -36,19 +47,23 @@ namespace compute::svo {
         void     onUnbound(uint32_t macroIdx, uint32_t slot) override;
 
         bool mayEvict(PageKey key) const override;
-        void onPageRevoked(PageKey key, uint32_t pageIndex) override;
+
+        bool     pinPage(PageKey key) override;
+        bool     unpinPage(PageKey key) override;
+        uint32_t pinCountOf(PageKey key) const override;
 
         PageKey  keyOf(uint32_t macroIdx) const;
         uint32_t macroOf(PageKey key) const;
 
-        const CascadeBudgetCoordinator&  budgetView() const { return m_budget; }
-        const CoordinatorResidencyStats& stats()      const { return m_stats; }
+        bool hasSpaceForOneMore() const;
+
+        void onPageRevoked(PageKey key, uint32_t pageIndex);
+
+        const CoordinatorResidencyStats& stats() const { return m_stats; }
 
     private:
-        DensityArena* m_arena = nullptr;
-
-        memory::UnifiedPagePool  m_slotSpace;
-        CascadeBudgetCoordinator m_budget;
+        DensityArena*      m_arena = nullptr;
+        GlobalPageManager* m_pages = nullptr;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
         CoordinatorResidencyStats m_stats;

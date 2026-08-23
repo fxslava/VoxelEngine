@@ -620,7 +620,7 @@ TEST_F(PagedEditTest, AnEditLargerThanTheArenaIsAppliedInFull) {
 
     dispatch(spawnRock(centre, kRadius,  8123));
 
-    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount)
+    ASSERT_GT(rocks.lastChunkCount(), pager.pageCeiling())
         << "this edit fits in the arena, so it does not test what it says it does";
 
     for (const DirectX::XMFLOAT3& p : probesAcross(centre, kRadius)) {
@@ -640,7 +640,7 @@ TEST_F(PagedEditTest, AnOversizedEditEncodesWhatItDisplaces) {
 
     dispatch(spawnRock({ 0.0f, 32.0f, 0.0f },  48.0f,  8124));
 
-    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount);
+    ASSERT_GT(rocks.lastChunkCount(), pager.pageCeiling());
 
     EXPECT_GT(pager.stats().encodes, 0u)
         << "the edit overflowed the arena and yet nothing was encoded -- the displaced "
@@ -804,7 +804,7 @@ TEST_F(RegeneratedEditTest, AnOversizedEditDiscardsRatherThanEncodes) {
 
     dispatch(spawnRock(centre, kRadius,  8125));
 
-    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount)
+    ASSERT_GT(rocks.lastChunkCount(), pager.pageCeiling())
         << "this edit fits in the arena, so it does not test what it says it does";
 
     for (const DirectX::XMFLOAT3& p : probesAcross(centre, kRadius)) {

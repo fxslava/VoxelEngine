@@ -253,7 +253,6 @@ namespace editor {
 
         std::string layerDirectory;
 
-        std::vector<compute::svo::SvoScout::CoarseRequest> scoutCoarseScratch;
 
         DirectX::XMFLOAT3 lastEye{ 0.0f, 0.0f, 0.0f };
 

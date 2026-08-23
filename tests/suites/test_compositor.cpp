@@ -59,7 +59,11 @@ protected:
     }
 
     void bringUp(uint32_t slots = 2) {
-        ASSERT_TRUE(svo.initialize(cuda, 64, tinyWorld()));
+        SvoWorldConfig world = tinyWorld();
+        world.coarseReservePages = 0;
+        ASSERT_TRUE(svo.initialize(cuda, slots, world));
+        ASSERT_EQ(svo.unifiedPool()->pageCount(), slots)
+            << "no ceilings remain, so the pool size is the only pressure this test has";
 
         BitstreamArenaConfig l2cfg;
         l2cfg.budgetBytes = 8u * 256u * 1024u;

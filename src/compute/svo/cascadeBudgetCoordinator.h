@@ -55,8 +55,6 @@ namespace compute::svo {
 
     struct CascadeBudgetConfig {
         uint32_t maxLod = SVO_MAX_LODS;
-
-        uint32_t maxPagesPerCascade[SVO_MAX_LODS] = { 0 };
     };
 
     struct PageOperation {
@@ -91,8 +89,6 @@ namespace compute::svo {
         uint64_t orphanRefusals = 0;
 
         uint64_t victimRefusals = 0;
-
-        uint64_t quotaRefusals = 0;
 
         uint32_t residentPages[SVO_MAX_LODS] = { 0 };
         uint32_t visiblePages[SVO_MAX_LODS]  = { 0 };
@@ -131,7 +127,7 @@ namespace compute::svo {
 
         void collectResidentPages(std::vector<ResidentPage>& out) const;
 
-        bool hasHeadroom(uint32_t lod) const;
+        bool hasHeadroom() const;
 
         uint32_t freePages() const;
 
@@ -162,7 +158,6 @@ namespace compute::svo {
         Entry*       find(PageKey key);
         const Entry* find(PageKey key) const;
 
-        bool overQuota(uint32_t lod) const;
 
         void insertEntry(PageKey key, uint32_t page);
 

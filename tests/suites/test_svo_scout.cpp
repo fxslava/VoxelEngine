@@ -45,7 +45,7 @@ protected:
     void bringUp(std::initializer_list<uint32_t> coarseCascades, SvoScoutConfig config = {}) {
         ASSERT_TRUE(svo.initialize(cuda, 64, world()));
         for (const uint32_t lod : coarseCascades) {
-            ASSERT_TRUE(svo.initializeCoarseCascade(lod, 64)) << "cascade " << lod;
+            ASSERT_TRUE(svo.initializeCoarseCascade(lod)) << "cascade " << lod;
         }
 
         config.maxFineRequestsPerTick   = 4096;

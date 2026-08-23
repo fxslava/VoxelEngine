@@ -100,6 +100,12 @@ core::transform makeTransform(float x, float y, float z) {
 
 class EditorRockWorldTest : public ::testing::Test {
 protected:
+    // With the per-cascade ceilings gone, a fixture that wants page pressure has to
+    // ask for a small pool -- there is nothing else left to squeeze.
+    virtual uint32_t poolPages() const { return 512; }
+    virtual uint32_t coarseReservePages() const { return 4096; }
+
+protected:
     CudaManager* cuda = nullptr;
 
     compute::svo::SvoManager         svo;
@@ -123,7 +129,8 @@ protected:
             GTEST_SKIP() << "SKIPPED: no usable CUDA device.";
         }
 
-        ASSERT_TRUE(svo.initialize(cuda,  512, config));
+        config.coarseReservePages = coarseReservePages();
+        ASSERT_TRUE(svo.initialize(cuda, poolPages(), config));
         ASSERT_TRUE(voxelizer.initialize(cuda, &svo,  kGridX * kGridY * kGridZ));
         ASSERT_TRUE(rocks.initialize(cuda, &svo, &voxelizer));
 
@@ -535,6 +542,9 @@ protected:
 
     virtual uint32_t arenaSlots() const { return 8; }
 
+    uint32_t poolPages() const override { return arenaSlots(); }
+    uint32_t coarseReservePages() const override { return 0; }
+
     void SetUp() override {
         EmptyVoxelWorldTest::SetUp();
         if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
@@ -634,7 +644,7 @@ TEST_F(PagedEditTest, AnEditLargerThanTheArenaIsAppliedInFull) {
 
     dispatch(spawnRock(centre, kRadius,  8123));
 
-    ASSERT_GT(rocks.lastChunkCount(), pager.pageCeiling())
+    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount)
         << "this edit fits in the arena, so it does not test what it says it does";
 
     for (const DirectX::XMFLOAT3& p : probesAcross(centre, kRadius)) {
@@ -790,7 +800,7 @@ TEST_F(RegeneratedEditTest, AnOversizedEditDiscardsRatherThanEncodes) {
 
     dispatch(spawnRock(centre, kRadius,  8125));
 
-    ASSERT_GT(rocks.lastChunkCount(), pager.pageCeiling())
+    ASSERT_GT(rocks.lastChunkCount(), pager.arena().config().slotCount)
         << "this edit fits in the arena, so it does not test what it says it does";
 
     for (const DirectX::XMFLOAT3& p : probesAcross(centre, kRadius)) {

@@ -203,7 +203,7 @@ namespace compute::svo {
 
         PageTableVram pageTableVram() const;
 
-        bool initializeCoarseCascade(uint32_t lod, uint32_t pageCount);
+        bool initializeCoarseCascade(uint32_t lod);
 
         bool coarseCascadeReady(uint32_t lod) const {
             return lod > 0 && lod < SVO_MAX_LODS && m_coarsePool[lod] != 0;

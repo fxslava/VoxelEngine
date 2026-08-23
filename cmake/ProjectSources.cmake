@@ -295,7 +295,6 @@ set(SOURCE_COMPUTE_SVO
     # Where a victim is chosen, and the only place one is. The ledger holds the
     # pages and refuses to search; this plans against the same sorted queues the
     # geometry frame uses, so density pages and mesh vertices obey one law.
-    src/compute/svo/pageResidencyPlanner.h src/compute/svo/pageResidencyPlanner.cpp
     # The four-phase frame. Device-free by construction: phase 1 builds the two
     # queues from the ledger and mutates nothing, phase 2 zips them into the
     # frame's one batch, and phases 3 and 4 drive a sink. It knows nothing about

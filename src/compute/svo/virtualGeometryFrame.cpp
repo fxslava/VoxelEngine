@@ -97,6 +97,36 @@ namespace compute::svo {
         sortEvictionQueue(out);
     }
 
+    size_t zipDensity(const std::vector<AdditionCandidate>& additions,
+                      const std::vector<EvictionCandidate>& evictions,
+                      uint32_t freePages, uint32_t budget,
+                      std::vector<PageOperation>& out) {
+        out.clear();
+
+        const size_t supply = (size_t)freePages + evictions.size();
+        size_t count = std::min(additions.size(), supply);
+        count = std::min<size_t>(count, budget);
+        if (count == 0) return 0;
+
+        out.reserve(count);
+
+        const size_t fromFree = std::min<size_t>(count, freePages);
+        for (size_t i = 0; i < fromFree; ++i) {
+            PageOperation op;
+            op.addKey = additions[i].key;
+            out.push_back(op);
+        }
+
+        for (size_t i = fromFree; i < count; ++i) {
+            PageOperation op;
+            op.addKey   = additions[i].key;
+            op.evictKey = evictions[i - fromFree].key;
+            out.push_back(op);
+        }
+
+        return out.size();
+    }
+
     size_t matchQueues(const std::vector<AdditionCandidate>& additions,
                        const std::vector<EvictionCandidate>& evictions,
                        const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,

@@ -174,10 +174,13 @@ namespace compute::svo {
             return slot < m_arena.config().slotCount ? slot : UINT32_MAX;
         }
 
+        const CoordinatorResidencyStats& residencyStats() const {
+            return m_residencyPolicy.stats();
+        }
+
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
         GlobalPageManager* pageManager() const { return m_pages; }
 
-        uint32_t pageCeiling() const { return m_pages ? m_pages->quotaOf(0) : 0u; }
 
         void setCoarseKeyed(bool coarseKeyed) { m_coarseKeyed = coarseKeyed; }
         bool coarseKeyed() const { return m_coarseKeyed; }

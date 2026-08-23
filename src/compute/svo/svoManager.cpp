@@ -454,24 +454,18 @@ namespace compute::svo {
         }
     }
 
-    bool SvoManager::initializeCoarseCascade(uint32_t lod, uint32_t pageCount) {
+    bool SvoManager::initializeCoarseCascade(uint32_t lod) {
         if (lod == 0 || lod >= SVO_MAX_LODS) {
             LOG_ERROR("[SvoManager] initializeCoarseCascade({}): only cascades 1..{} are coarse.",
                       lod, SVO_MAX_LODS - 1);
             return false;
         }
         if (m_coarsePool[lod]) return true;
-        if (pageCount == 0) {
-            LOG_ERROR("[SvoManager] initializeCoarseCascade({}): a pool of zero pages is not a mode.", lod);
-            return false;
-        }
 
         const size_t cells = coarseTableCells(m_gridX, m_gridY, m_gridZ, lod);
         if (cells == 0) return false;
 
-        if (static_cast<size_t>(pageCount) > cells) {
-            pageCount = static_cast<uint32_t>(cells);
-        }
+        const uint32_t pageCount = static_cast<uint32_t>(cells);
 
         m_coarseTableCells[lod] = cells;
         m_coarsePageCount[lod]  = pageCount;
@@ -497,7 +491,8 @@ namespace compute::svo {
         std::fill_n(m_coarseHostTable[lod], cells, SVO_PAGE_COMPRESSED);
 
         LOG_INFO("[SvoManager] Coarse cascade {} up: {}x{}x{} groups ({} cells, {:.2f} MB table x2), "
-                 "{} pages ({:.2f} MB of the unified pool), {} chunks per page",
+                 "at most {} pages ({:.2f} MB of the unified pool if every group were resident), "
+                 "{} chunks per page",
                  lod, m_coarseGrid[lod][0], m_coarseGrid[lod][1], m_coarseGrid[lod][2],
                  cells, tableBytes / (1024.0 * 1024.0),
                  pageCount,

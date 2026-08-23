@@ -42,8 +42,16 @@ protected:
     DensityPager pager;
     CUstream     stream = nullptr;
 
+    // `slots` used to be LOD0's per-cascade ceiling. There are no ceilings now, so
+    // the pressure it names has to come from the only place pressure can come from:
+    // the size of the one pool.
     void bringUp(uint32_t slots = 2) {
-        ASSERT_TRUE(svo.initialize(cuda, 8, tinyWorld()));
+        SvoWorldConfig world = tinyWorld();
+        world.coarseReservePages = 0;
+
+        ASSERT_TRUE(svo.initialize(cuda, slots, world));
+        ASSERT_EQ(svo.unifiedPool()->pageCount(), slots)
+            << "the pool is not the size this test asked for, so it exerts no pressure";
 
         DensityArenaConfig cfg;
         cfg.slotCount = slots;
@@ -335,33 +343,47 @@ TEST_F(DensityPagerTest, ARevokedPageStopsBeingMirroredByTheArena) {
     EXPECT_FALSE(pager.arena().isResident(0))
         << "the ledger evicted chunk 0 and the arena went on thinking it held it";
 
-    EXPECT_NE(c, a)
-        << "the pool hands pages out FIFO, so the page freed by an eviction is NOT the page "
-           "the next acquire receives. That is exactly why the arena cannot infer an eviction "
-           "from the slot it was handed, and must be told by the revoke instead.";
+    EXPECT_EQ(c, a)
+        << "precondition: a pool sized to its working set hands the freed page straight back, "
+           "which is the sharpest form of why the arena cannot infer an eviction from the slot "
+           "it was handed -- it got the SAME slot back and must still be told by the revoke.";
 
     EXPECT_EQ(pager.stats().evictions, 1u);
     EXPECT_TRUE(pager.arena().validateIndices())
         << "the unbind left the free list, the LRU or the counters inconsistent";
 }
 
-TEST_F(DensityPagerTest, ACascadeStopsAtItsCeilingRatherThanEatingThePool) {
-    bringUp( 3);
-
-    ASSERT_GT(svo.mipCapacityPages(), 3u)
-        << "precondition: the pool is bigger than LOD0's ceiling, or this proves nothing";
-
-    for (int32_t i = 0; i < 4; ++i) {
-        uint32_t page = UINT32_MAX;
-        ASSERT_EQ(pager.makeResident(i % 4, i / 4, 0, page, stream), ResidencyStatus::Cleared);
-    }
+TEST_F(DensityPagerTest, ACascadeMayTakeTheWholePoolBecauseNothingPartitionsIt) {
+    bringUp( 8);
 
     const GlobalPageManager* pages = pager.pageManager();
     ASSERT_NE(pages, nullptr);
 
-    EXPECT_EQ(pages->coordinatorView().residentPages(0), 3u)
-        << "LOD0 held more than its ceiling: a ceiling that only binds when the pool runs dry "
-           "is not a ceiling, and one cascade would starve every other";
+    const uint32_t poolPages = svo.unifiedPool()->pageCount();
+    ASSERT_GT(poolPages, 3u) << "precondition: the pool has room past the old ceiling of 3";
+
+    for (uint32_t i = 0; i < poolPages; ++i) {
+        uint32_t page = UINT32_MAX;
+        pager.makeResident((int32_t)(i % 4), (int32_t)(i / 4), 0, page, stream);
+    }
+
+    EXPECT_GT(pages->coordinatorView().residentPages(0), 3u)
+        << "LOD0 stopped at the ceiling this refactor deleted. There is no per-cascade quota: a "
+           "cascade competes for the one pool on the addition queue's terms. What keeps it from "
+           "starving the coarse horizon is that the queue is sorted coarse-first, not a cap.";
+}
+
+namespace {
+    // What GlobalPageManager::acquirePageFor() used to be. It is gone from the engine
+    // because a single-key, on-demand acquire is exactly the CPU-side allocation the
+    // pull-only cache bans -- but a test still needs to put one page in the ledger.
+    uint32_t acquireOne(GlobalPageManager& pages, PageKey key) {
+        if (pages.isResident(key)) return pages.pageOf(key);
+
+        std::vector<compute::svo::PageOperation> ops;
+        pages.planResidency(std::vector<PageKey>{ key }, UINT32_MAX, ops);
+        return pages.pageOf(key);
+    }
 }
 
 TEST_F(DensityPagerTest, AnIdleCascadeLendsItsShareToABusyOne) {
@@ -373,9 +395,6 @@ TEST_F(DensityPagerTest, AnIdleCascadeLendsItsShareToABusyOne) {
     CascadeBudgetConfig budget;
     budget.maxLod = SVO_MAX_LODS;
 
-    budget.maxPagesPerCascade[0] = pool->pageCount();
-    budget.maxPagesPerCascade[1] = pool->pageCount();
-
     GlobalPageManager pages;
     ASSERT_TRUE(pages.initialize(&svo, pool, budget));
 
@@ -384,7 +403,7 @@ TEST_F(DensityPagerTest, AnIdleCascadeLendsItsShareToABusyOne) {
     uint32_t taken = 0;
     for (uint32_t i = 0; i < capacity; ++i) {
         const uint32_t page =
-            pages.acquirePageFor(makePageKey(static_cast<int32_t>(i), 0, 0, 1));
+            acquireOne(pages, makePageKey(static_cast<int32_t>(i), 0, 0, 1));
         if (page == compute::memory::kInvalidPage) break;
         ++taken;
     }
@@ -409,7 +428,6 @@ TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
 
     CascadeBudgetConfig budget;
     budget.maxLod = SVO_MAX_LODS;
-    budget.maxPagesPerCascade[1] = 2;
 
     GlobalPageManager pages;
     ASSERT_TRUE(pages.initialize(&svo, pool, budget));
@@ -418,9 +436,9 @@ TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
     const PageKey pinned = makePageKey(0, 0, 0, 1);
     const PageKey other  = makePageKey(1, 0, 0, 1);
 
-    const uint32_t pinnedPage = pages.acquirePageFor(pinned);
+    const uint32_t pinnedPage = acquireOne(pages, pinned);
     ASSERT_NE(pinnedPage, compute::memory::kInvalidPage);
-    ASSERT_NE(pages.acquirePageFor(other), compute::memory::kInvalidPage);
+    ASSERT_NE(acquireOne(pages, other), compute::memory::kInvalidPage);
 
     ASSERT_TRUE(pages.pin(pinned));
     EXPECT_EQ(pages.pinnedPages(1), 1u);
@@ -429,7 +447,7 @@ TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
         for (int32_t y = 0; y < 2; ++y) {
             for (int32_t x = 0; x < 2; ++x) {
                 if (x == 0 && y == 0 && z == 0) continue;
-                pages.acquirePageFor(makePageKey(x, y, z, 1));
+                acquireOne(pages, makePageKey(x, y, z, 1));
             }
         }
     }
@@ -514,6 +532,18 @@ protected:
         return uint32_t(cy) * 4 * 4 + uint32_t(cz) * 4 + uint32_t(cx);
     }
 
+    // What Phase 1 does for the frame. A BoundarySample fault cannot allocate -- it
+    // reads a page the plan already granted -- so a test that means to exercise one
+    // has to grant it first, exactly as the frame would.
+    void predict(int32_t cx, int32_t cy, int32_t cz) {
+        GlobalPageManager* pages = pager.pageManager();
+        ASSERT_NE(pages, nullptr);
+
+        std::vector<compute::svo::PageOperation> ops;
+        pages->planResidency(std::vector<PageKey>{ makePageKey(cx, cy, cz, 0) },
+                             UINT32_MAX, ops);
+    }
+
     bool announced(const std::vector<uint32_t>& list, int32_t cx, int32_t cy, int32_t cz) const {
         return std::find(list.begin(), list.end(), macroOf(cx, cy, cz)) != list.end();
     }
@@ -522,6 +552,7 @@ protected:
 TEST_F(DensityPagerAnnounceTest, ABoundarySampleNeverAnnouncesTheChunkAsMeshable) {
     bringUp( 4);
     drainAnnounced();
+    predict(1, 0, 1);
 
     uint32_t page = UINT32_MAX;
     const ResidencyStatus st = pager.makeResident(
@@ -557,6 +588,7 @@ TEST_F(DensityPagerAnnounceTest, AChunkSomebodyActuallyWantsIsStillAnnounced) {
 TEST_F(DensityPagerAnnounceTest, AChunkFirstMetAsANeighbourIsAnnouncedWhenItIsFinallyWanted) {
     bringUp( 4);
     drainAnnounced();
+    predict(1, 0, 1);
 
     uint32_t page = UINT32_MAX;
     ASSERT_NE(pager.makeResident(1, 0, 1, page, stream,
@@ -591,6 +623,7 @@ TEST_F(DensityPagerAnnounceTest, AChunkComingHomeFromCompressedOwesNothingEither
     ASSERT_NE(pager.makeResident(1, 0, 0, page, stream), ResidencyStatus::ArenaFull);
     ASSERT_EQ(pageTableEntry(0, 0, 0), SVO_PAGE_COMPRESSED) << "no eviction happened";
     drainAnnounced();
+    predict(0, 0, 0);
 
     uint32_t back = UINT32_MAX;
     ASSERT_NE(pager.makeResident(0, 0, 0, back, stream,

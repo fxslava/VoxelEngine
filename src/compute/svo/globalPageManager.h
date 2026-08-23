@@ -3,10 +3,11 @@
 #include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/cascadeBudgetCoordinator.h"
 #include "compute/svo/cascadePageOwner.h"
-#include "compute/svo/pageResidencyPlanner.h"
+#include "compute/svo/virtualGeometryFrame.h"
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace compute::svo {
@@ -19,6 +20,23 @@ namespace compute::svo {
         virtual bool     pinPage(PageKey key)          = 0;
         virtual bool     unpinPage(PageKey key)        = 0;
         virtual uint32_t pinCountOf(PageKey key) const = 0;
+    };
+
+    struct PageResidencyStats {
+        uint64_t plans      = 0;
+        uint64_t requested  = 0;
+        uint64_t granted    = 0;
+        uint64_t refused    = 0;
+        uint64_t fundedFree = 0;
+        uint64_t fundedByEviction = 0;
+
+        uint64_t candidates = 0;
+
+        uint32_t lastAdditions = 0;
+        uint32_t lastEvictions = 0;
+        uint32_t lastMatched   = 0;
+
+        MatchBound lastBound = MatchBound::Additions;
     };
 
     struct GlobalPageManagerStats {
@@ -44,13 +62,11 @@ namespace compute::svo {
 
         void setEvictionStateResolver(uint32_t lod, CascadePageOwner::StateResolver resolver);
 
-        uint32_t acquirePageFor(PageKey key);
-
         uint32_t planResidency(const std::vector<PageKey>& needed, uint32_t budget,
                                std::vector<PageOperation>& out);
 
-        PageResidencyPlanner&       planner()     { return m_planner; }
-        const PageResidencyPlanner& plannerView() const { return m_planner; }
+        const PageResidencyStats& residencyStats() const { return m_residency; }
+        void resetResidencyStats() { m_residency = PageResidencyStats{}; }
 
         bool     releasePage(PageKey key);
         uint32_t pageOf(PageKey key) const { return m_budget.pageOf(key); }
@@ -74,11 +90,7 @@ namespace compute::svo {
         const CascadeBudgetStats&     stats()     const { return m_budget.stats(); }
         const GlobalPageManagerStats& pinStats()  const { return m_stats; }
 
-        uint32_t quotaOf(uint32_t lod) const {
-            return lod < SVO_MAX_LODS ? m_budget.config().maxPagesPerCascade[lod] : 0u;
-        }
-
-        bool hasHeadroom(uint32_t lod) const;
+        bool hasHeadroom() const;
 
         bool mayEvict(PageKey key) const override;
 
@@ -89,8 +101,30 @@ namespace compute::svo {
         memory::UnifiedPagePool* m_pool = nullptr;
 
         CascadeBudgetCoordinator m_budget;
-        PageResidencyPlanner     m_planner;
         CascadePageOwner         m_owner[SVO_MAX_LODS];
+
+        class LedgerView final : public IGeometryLedger {
+        public:
+            explicit LedgerView(const CascadeBudgetCoordinator* ledger) : m_ledger(ledger) {}
+
+            bool isResident(PageKey key) const override {
+                return m_ledger && m_ledger->isResident(key);
+            }
+
+            void collectResidentPages(std::vector<ResidentPageView>&) const override {}
+
+        private:
+            const CascadeBudgetCoordinator* m_ledger;
+        };
+
+        std::vector<NeededChunk>       m_needed;
+        std::unordered_set<PageKey>    m_neededSet;
+        std::vector<AdditionCandidate> m_additions;
+        std::vector<EvictionCandidate> m_evictions;
+        std::vector<ResidentPage>      m_resident;
+        std::vector<ResidentPageView>  m_residentView;
+
+        PageResidencyStats m_residency;
 
         IPageEvictionVeto* m_cascadeVeto[SVO_MAX_LODS] = {};
         IPagePinSink*      m_pinSink[SVO_MAX_LODS]     = {};

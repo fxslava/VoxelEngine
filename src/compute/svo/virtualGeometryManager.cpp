@@ -77,8 +77,6 @@ namespace compute::svo {
         m_gridY = svo->getGridY();
         m_gridZ = svo->getGridZ();
 
-        m_residencyStamp.assign((size_t)m_gridX * m_gridY * m_gridZ, 0ull);
-        m_residencyEpoch = 1;
         m_residencyScratch.reserve(11);
 
         refreshSampling();
@@ -122,14 +120,11 @@ namespace compute::svo {
         if (!m_cuda) return;
 
         if (m_stream) cuStreamSynchronize(m_stream);
-        releaseAllPins();
-
         freeBatchBuffers();
 
         if (m_stream) { cuStreamDestroy(m_stream); m_stream = nullptr; }
         m_mesher.destroy();
 
-        m_requested.clear();
         m_emptyPairs.clear();
         m_needed.clear();
         m_batch.clear();
@@ -214,9 +209,7 @@ namespace compute::svo {
 
                     const uint32_t macroIdx = macroIndex(nx, ny, nz);
 
-                    if (m_requested.insert(macroIdx).second && (dx || dy || dz)) {
-                        ++m_stats.haloChunks;
-                    }
+                    if (dx || dy || dz) ++m_stats.haloChunks;
 
                     forgetEmptyPairs(macroIdx);
                     m_resolution->markStale(macroIdx);
@@ -244,7 +237,7 @@ namespace compute::svo {
                         if (!anchor.valid) continue;
 
                         const uint32_t anchorIdx = macroIndex(anchor.cx, anchor.cy, anchor.cz);
-                        if (m_requested.insert(anchorIdx).second) ++m_stats.haloChunks;
+                        ++m_stats.haloChunks;
 
                         forgetEmptyPairs(anchorIdx);
                         m_resolution->markStale(anchorIdx);
@@ -252,8 +245,6 @@ namespace compute::svo {
                 }
             }
         }
-
-        m_stats.requestedChunks = static_cast<uint32_t>(m_requested.size());
     }
 
     void VirtualGeometryManager::invalidate(const std::vector<ChunkRef>& footprint) {
@@ -264,26 +255,6 @@ namespace compute::svo {
         expandHalo(cx, cy, cz);
     }
 
-    bool VirtualGeometryManager::requestUnit(uint32_t lod, uint32_t unitIndexIn) {
-        if (!bakeableAt(lod)) return false;
-
-        const size_t cells = (size_t)m_gridX * m_gridY * m_gridZ;
-
-        if (!coarseAt(lod)) {
-            if (unitIndexIn >= cells) return false;
-            m_requested.insert(unitIndexIn);
-            m_stats.requestedChunks = static_cast<uint32_t>(m_requested.size());
-            return true;
-        }
-
-        const GroupAnchor anchor = coarseGroupAnchor(unitIndexIn, lod, m_gridX, m_gridY, m_gridZ);
-        if (!anchor.valid) return false;
-
-        m_requested.insert(macroIndex(anchor.cx, anchor.cy, anchor.cz));
-        m_stats.requestedChunks = static_cast<uint32_t>(m_requested.size());
-        return true;
-    }
-
     void VirtualGeometryManager::invalidateAll() {
         if (m_liveLodMask == 0) return;
 
@@ -291,10 +262,8 @@ namespace compute::svo {
 
         const size_t cells = (size_t)m_gridX * m_gridY * m_gridZ;
         for (size_t macroIdx = 0; macroIdx < cells; ++macroIdx) {
-            m_requested.insert(static_cast<uint32_t>(macroIdx));
+            m_resolution->markStale(static_cast<uint32_t>(macroIdx));
         }
-
-        m_stats.requestedChunks = static_cast<uint32_t>(m_requested.size());
     }
 
     bool VirtualGeometryManager::isResident(PageKey key) const {
@@ -357,31 +326,53 @@ namespace compute::svo {
         const bool  tiered       = m_hasViewer && m_config.nearFieldRadius > 0.0f;
         const float nearRadiusSq = m_config.nearFieldRadius * m_config.nearFieldRadius;
 
-        for (auto it = m_requested.begin(); it != m_requested.end(); ) {
-            const uint32_t macroIdx = *it;
-
-            uint32_t cx = 0, cy = 0, cz = 0;
-            chunkOf(macroIdx, cx, cy, cz);
-            const float distSq = distSqTo(cx, cy, cz);
-            if (tiered && distSq <= nearRadiusSq) ++m_stats.nearFieldChunks;
-
-            bool anyOwed = false;
-            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-                if (!bakeableAt(lod)) continue;
-
-                const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod);
-                if (isResident(key)) continue;
-                if (m_emptyPairs.count(key) != 0) continue;
-
-                m_needed.push_back({ key, distSq });
-                anyOwed = true;
+        if (tiered) {
+            for (const NeededChunk& chunk : m_needed) {
+                if (chunk.distSq <= nearRadiusSq) ++m_stats.nearFieldChunks;
             }
-
-            if (!anyOwed) it = m_requested.erase(it);
-            else          ++it;
         }
 
-        m_stats.requestedChunks = static_cast<uint32_t>(m_requested.size());
+        m_stats.requestedChunks = static_cast<uint32_t>(m_needed.size());
+    }
+
+    void VirtualGeometryManager::buildDensityNeeded() {
+        m_densityNeeded.clear();
+        m_densitySeen.clear();
+        m_stats.densityNeeded   = 0;
+        m_stats.densityResident = 0;
+
+        if (!m_pages) return;
+
+        const std::vector<AdditionCandidate>& additions = m_frame.additions();
+
+        const size_t horizon = std::min<size_t>(additions.size(), m_config.maxChunksPerBatch);
+
+        for (size_t i = 0; i < horizon; ++i) {
+            const PageKey key = additions[i].key;
+
+            const uint32_t lod = pageKeyLod(key);
+            const int32_t  cx  = pageKeyX(key), cy = pageKeyY(key), cz = pageKeyZ(key);
+            if (lod >= SVO_MAX_LODS || !inGrid(cx, cy, cz)) continue;
+
+            BatchChunk chunk;
+            chunk.lod = lod;
+            chunk.cx  = (uint32_t)cx; chunk.cy = (uint32_t)cy; chunk.cz = (uint32_t)cz;
+            chunk.macroIdx = macroIndex(cx, cy, cz);
+            resolveUnit(chunk);
+
+            gatherResidencyNeighbourhood(chunk, m_residencyScratch);
+
+            for (const auto& n : m_residencyScratch) {
+                if (!inUnitGrid(lod, n[0], n[1], n[2])) continue;
+
+                const PageKey pageKey = makePageKey(n[0], n[1], n[2], lod);
+                if (!m_densitySeen.insert(pageKey).second) continue;
+
+                m_densityNeeded.push_back(pageKey);
+            }
+        }
+
+        m_stats.densityNeeded = static_cast<uint32_t>(m_densityNeeded.size());
     }
 
     void VirtualGeometryManager::collectFreeSlots() {
@@ -458,21 +449,14 @@ namespace compute::svo {
         out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy,     (int32_t)chunk.uz - 1 });
     }
 
-    bool VirtualGeometryManager::acquireResidency(const BatchChunk& chunk) {
+    bool VirtualGeometryManager::fillResidency(const BatchChunk& chunk) {
         const uint32_t lod    = chunk.lod;
         const bool     coarse = coarseAt(lod);
 
         if (!m_pages) return true;
         if (!m_pager && !coarse) return true;
 
-        if (m_pinnedLod != SVO_MAX_LODS && m_pinnedLod != lod) {
-            releaseAllPins();
-        }
-        m_pinnedLod = lod;
-
         gatherResidencyNeighbourhood(chunk, m_residencyScratch);
-
-        const size_t mark = m_pinnedUnits.size();
 
         for (const auto& n : m_residencyScratch) {
             if (!inUnitGrid(lod, n[0], n[1], n[2])) continue;
@@ -480,8 +464,7 @@ namespace compute::svo {
             const uint32_t unitIdx = unitIndex(lod, n[0], n[1], n[2]);
             ++m_stats.residencyRequests;
 
-            if (m_residencyStamp[unitIdx] == m_residencyEpoch) continue;
-            m_residencyStamp[unitIdx] = m_residencyEpoch;
+            if (!m_densityFilled.insert(makePageKey(n[0], n[1], n[2], lod)).second) continue;
 
             uint32_t page = UINT32_MAX;
             bool refused = false;
@@ -498,45 +481,13 @@ namespace compute::svo {
             }
 
             if (refused) {
-                m_residencyStamp[unitIdx] = 0;
-                for (size_t i = mark; i < m_pinnedUnits.size(); ++i) {
-                    m_residencyStamp[m_pinnedUnits[i]] = 0;
-                }
-
-                CascadePageOwner* owner = m_pages->owner(lod);
-                for (size_t i = mark; i < m_pinnedUnits.size(); ++i) {
-                    if (!owner) break;
-                    const PageKey key = owner->keyOfUnit(m_pinnedUnits[i]);
-                    if (key != kInvalidPageKey) m_pages->unpin(key);
-                }
-                m_pinnedUnits.resize(mark);
-
                 ++m_stats.residencyRefusals;
                 return false;
             }
 
-            m_pages->pin(makePageKey(n[0], n[1], n[2], lod));
-
-            m_pinnedUnits.push_back(unitIdx);
             ++m_stats.residencyAcquires;
         }
         return true;
-    }
-
-    void VirtualGeometryManager::releaseAllPins() {
-        if (m_pinnedUnits.empty()) { m_pinnedLod = SVO_MAX_LODS; return; }
-
-        CascadePageOwner* owner = (m_pages && m_pinnedLod < SVO_MAX_LODS)
-                                      ? m_pages->owner(m_pinnedLod) : nullptr;
-        if (owner) {
-            for (const uint32_t unitIdx : m_pinnedUnits) {
-                const PageKey key = owner->keyOfUnit(unitIdx);
-                if (key != kInvalidPageKey) m_pages->unpin(key);
-            }
-        }
-
-        m_pinnedUnits.clear();
-        m_pinnedLod = SVO_MAX_LODS;
     }
 
     void VirtualGeometryManager::evictOne(const GeometryOperation& op) {
@@ -567,7 +518,21 @@ namespace compute::svo {
         m_batch.clear();
         if (ops.empty()) return;
 
-        ++m_residencyEpoch;
+        m_densityFilled.clear();
+
+        if (m_pages && !m_densityNeeded.empty()) {
+            m_pages->planResidency(m_densityNeeded,
+                                   static_cast<uint32_t>(m_densityNeeded.size()), m_densityOps);
+
+            // What matters is not how many the plan newly granted -- a page already held is
+            // just as good -- but how many of the pages Phase 1 named are actually there for
+            // Phase 4 to read. Anything short of all of them is a chunk that will not mesh.
+            uint32_t resident = 0;
+            for (const PageKey key : m_densityNeeded) {
+                if (m_pages->isResident(key)) ++resident;
+            }
+            m_stats.densityResident = resident;
+        }
 
         for (const GeometryOperation& op : ops) {
             if (op.evicts()) evictOne(op);
@@ -592,10 +557,7 @@ namespace compute::svo {
 
             resolveUnit(chunk);
 
-            if (!acquireResidency(chunk)) {
-                m_requested.insert(chunk.macroIdx);
-                continue;
-            }
+            if (!fillResidency(chunk)) continue;
 
             m_batch.push_back(chunk);
         }
@@ -669,7 +631,7 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::meshOperations(const std::vector<GeometryOperation>&) {
-        if (m_batch.empty()) { releaseAllPins(); return; }
+        if (m_batch.empty()) return;
 
         dispatchEstimate();
         waitForEstimate();
@@ -725,8 +687,6 @@ namespace compute::svo {
         publishBatch();
 
         m_ping->publishTable(m_stream);
-
-        releaseAllPins();
     }
 
     void VirtualGeometryManager::publishBatch() {
@@ -781,6 +741,7 @@ namespace compute::svo {
         const auto phase1Start = std::chrono::steady_clock::now();
         buildNeeded();
         m_frame.phase1(m_needed, *this);
+        buildDensityNeeded();
         m_stats.phase1CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - phase1Start).count());

@@ -18,9 +18,7 @@ namespace compute::svo {
     class VoxelLayerRegistry;
 
     struct CoarsePagerConfig {
-        uint32_t pagesPerCascade[SVO_MAX_LODS] = {
-            0, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 8
-        };
+        uint32_t cascadeCount = SVO_MAX_LODS;
     };
 
     struct CoarsePagerStats {
@@ -64,7 +62,7 @@ namespace compute::svo {
         }
 
         bool handles(uint32_t lod) const {
-            return lod > 0 && lod < SVO_MAX_LODS && m_config.pagesPerCascade[lod] > 0
+            return lod > 0 && lod < m_config.cascadeCount && lod < SVO_MAX_LODS
                 && m_svo != nullptr && m_svo->coarseCascadeReady(lod);
         }
 

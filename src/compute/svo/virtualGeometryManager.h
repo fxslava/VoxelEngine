@@ -63,6 +63,9 @@ namespace compute::svo {
         uint64_t residencyRequests = 0;
         uint64_t residencyAcquires = 0;
         uint64_t residencyRefusals = 0;
+
+        uint32_t densityNeeded   = 0;
+        uint32_t densityResident = 0;
     };
 
     class VirtualGeometryManager final : public IGeometryLedger, public IGeometryPhaseSink {
@@ -110,13 +113,7 @@ namespace compute::svo {
 
         void invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
-        bool requestUnit(uint32_t lod, uint32_t unitIndex);
-
         void invalidateAll();
-
-        bool isChunkQueued(uint32_t macroIdx) const {
-            return m_requested.find(macroIdx) != m_requested.end();
-        }
 
         void update();
 
@@ -164,9 +161,9 @@ namespace compute::svo {
 
         void evictOne(const GeometryOperation& op);
 
-        void releaseAllPins();
+        void buildDensityNeeded();
 
-        bool acquireResidency(const BatchChunk& chunk);
+        bool fillResidency(const BatchChunk& chunk);
 
         void gatherResidencyNeighbourhood(const BatchChunk& chunk,
                                           std::vector<std::array<int32_t, 3>>& out) const;
@@ -268,8 +265,6 @@ namespace compute::svo {
         float m_viewerX = 0.0f, m_viewerY = 0.0f, m_viewerZ = 0.0f;
         bool  m_hasViewer = false;
 
-        std::unordered_set<uint32_t> m_requested;
-
         std::unordered_set<PageKey> m_emptyPairs;
 
         std::vector<NeededChunk>       m_needed;
@@ -287,11 +282,10 @@ namespace compute::svo {
         std::unordered_map<uint32_t, render::PendingResolution> m_publishing;
         std::vector<uint32_t>                                  m_publishOrder;
 
-        std::vector<uint32_t> m_pinnedUnits;
-        uint32_t              m_pinnedLod = SVO_MAX_LODS;
-
-        std::vector<uint64_t> m_residencyStamp;
-        uint64_t              m_residencyEpoch = 1;
+        std::vector<PageKey>       m_densityNeeded;
+        std::vector<PageOperation> m_densityOps;
+        std::unordered_set<PageKey> m_densitySeen;
+        std::unordered_set<PageKey> m_densityFilled;
 
         uint32_t m_nextSlotId = 1;
     };

@@ -35,10 +35,8 @@ namespace core {
         voxelMemory.maxInFlightBakes =
             std::clamp(voxelMemory.maxInFlightBakes, kBakeInFlightMin, kBakeInFlightMax);
 
-        voxelMemory.coarsePages[0] = 0;
-        for (uint32_t lod = 1; lod < VoxelMemoryBudget::kCascades; ++lod) {
-            voxelMemory.coarsePages[lod] = std::min(voxelMemory.coarsePages[lod], kCoarsePagesMax);
-        }
+        voxelMemory.coarseCascades =
+            std::min(voxelMemory.coarseCascades, VoxelMemoryBudget::kCascades);
     }
 
     bool EngineConfig::load(const std::string& path) {
@@ -65,16 +63,8 @@ namespace core {
             voxelMemory.densityPagingEnabled =
                 readBool(*cache, "densityPagingEnabled", voxelMemory.densityPagingEnabled);
 
-            voxelMemory.coarsePages[1] =
-                readUint(*cache, "coarsePagesLod1", voxelMemory.coarsePages[1]);
-            voxelMemory.coarsePages[2] =
-                readUint(*cache, "coarsePagesLod2", voxelMemory.coarsePages[2]);
-
-            for (uint32_t lod = 1; lod < VoxelMemoryBudget::kCascades; ++lod) {
-                const std::string key = "coarsePagesLod" + std::to_string(lod);
-                voxelMemory.coarsePages[lod] =
-                    readUint(*cache, key.c_str(), voxelMemory.coarsePages[lod]);
-            }
+            voxelMemory.coarseCascades =
+                readUint(*cache, "coarseCascades", voxelMemory.coarseCascades);
         }
 
         const auto storage = root.find("voxelStorage");
@@ -101,10 +91,7 @@ namespace core {
             { "densityPagingEnabled", clamped.voxelMemory.densityPagingEnabled },
         };
 
-        for (uint32_t lod = 1; lod < VoxelMemoryBudget::kCascades; ++lod) {
-            root["voxelMemory"]["coarsePagesLod" + std::to_string(lod)] =
-                clamped.voxelMemory.coarsePages[lod];
-        }
+        root["voxelMemory"]["coarseCascades"] = clamped.voxelMemory.coarseCascades;
 
         root["voxelStorage"] = {
             { "enableCompression", clamped.voxelStorage.enableCompression },

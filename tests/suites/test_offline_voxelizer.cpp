@@ -346,7 +346,11 @@ protected:
     }
 
     void bringUp() {
-        ASSERT_TRUE(svo.initialize(cuda, 64, world()));
+        SvoWorldConfig cfgWorld = world();
+        cfgWorld.coarseReservePages = 0;
+        ASSERT_TRUE(svo.initialize(cuda, 8, cfgWorld));
+        ASSERT_EQ(svo.unifiedPool()->pageCount(), 8u)
+            << "no ceilings remain, so the pool size is the only pressure this test has";
         ASSERT_TRUE(voxelizer.initialize(cuda, &svo));
 
         BitstreamArenaConfig l2cfg;

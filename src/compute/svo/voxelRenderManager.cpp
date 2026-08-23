@@ -548,8 +548,6 @@ namespace compute::render {
         uint32_t queued = 0;
 
         for (const uint32_t macroIdx : m_newDensityScratch) {
-            if (m_geometry.isChunkQueued(macroIdx)) continue;
-
             const auto existing = m_resolution.records().find(macroIdx);
             if (existing != m_resolution.records().end() &&
                 existing->second.state == ChunkMeshState::Resident) {
@@ -565,8 +563,9 @@ namespace compute::render {
         }
 
         if (queued > 0) {
-            LOG_INFO("[VoxelRenderManager] Geometry cache primed: {} newly meshable chunks, "
-                     "{} requested after the halo.", queued, m_geometry.stats().requestedChunks);
+            LOG_INFO("[VoxelRenderManager] {} chunks gained density and were invalidated. That "
+                     "marks them stale; it does not ask the cache for them -- only PageID "
+                     "feedback puts a chunk in the addition queue.", queued);
         }
     }
 

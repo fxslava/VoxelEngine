@@ -15,21 +15,11 @@ namespace compute::svo {
         svo->setPoolArenaOwned(true);
 
         m_budget.initialize(pool, config);
-        m_planner.attach(&m_budget);
 
-        uint32_t quotaTotal = 0;
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) quotaTotal += config.maxPagesPerCascade[lod];
-
-        LOG_INFO("[GlobalPageManager] One ledger over {} pool pages, {} cascades, ceilings summing "
-                 "to {} pages. A ceiling is what a cascade may hold, not what it holds from the "
-                 "start -- nothing is reserved.",
-                 pool->pageCount(), config.maxLod, quotaTotal);
-
-        if (quotaTotal > pool->pageCount()) {
-            LOG_INFO("[GlobalPageManager] The ceilings oversubscribe the pool by {} pages. That is "
-                     "the point: a cascade that is idle lends its share to one that is thrashing.",
-                     quotaTotal - pool->pageCount());
-        }
+        LOG_INFO("[GlobalPageManager] One unpartitioned ledger over {} pool pages across {} "
+                 "cascades. There is no per-cascade ceiling: what protects the coarse horizon is "
+                 "the addition queue's coarse-first order, not a quota.",
+                 pool->pageCount(), config.maxLod);
 
         return true;
     }
@@ -76,16 +66,70 @@ namespace compute::svo {
         m_owner[lod].setEvictionStateResolver(std::move(resolver));
     }
 
-    uint32_t GlobalPageManager::acquirePageFor(PageKey key) {
-        if (!m_pool) return memory::kInvalidPage;
-        return m_planner.acquireFor(key);
-    }
-
     uint32_t GlobalPageManager::planResidency(const std::vector<PageKey>& needed, uint32_t budget,
                                               std::vector<PageOperation>& out) {
         out.clear();
-        if (!m_pool) return 0;
-        return m_planner.plan(needed, budget, out);
+        if (!m_pool || needed.empty()) return 0;
+
+        ++m_residency.plans;
+
+        m_needed.clear();
+        m_needed.reserve(needed.size());
+        for (const PageKey key : needed) {
+            if (key != kInvalidPageKey) m_needed.push_back({ key, 0.0f });
+        }
+
+        expandNeededAncestors(m_needed, m_budget.maxLod());
+
+        m_neededSet.clear();
+        m_neededSet.reserve(m_needed.size());
+        for (const NeededChunk& chunk : m_needed) m_neededSet.insert(chunk.key);
+
+        const LedgerView view(&m_budget);
+        buildAdditionQueue(m_needed, view, m_additions);
+
+        m_budget.collectResidentPages(m_resident);
+
+        m_residentView.clear();
+        m_residentView.reserve(m_resident.size());
+        for (const ResidentPage& page : m_resident) {
+            if (!page.ownerAllowsEviction) continue;
+
+            ResidentPageView v;
+            v.key              = page.key;
+            v.slot             = page.pageIndex;
+            v.lastVisibleFrame = page.visibleFrame;
+            v.residentChildren = page.residentChildren;
+            m_residentView.push_back(v);
+        }
+
+        buildEvictionQueue(m_residentView, m_neededSet, m_evictions);
+        m_residency.candidates += m_evictions.size();
+
+        const size_t matched =
+            zipDensity(m_additions, m_evictions, m_budget.freePages(), budget, out);
+
+        m_residency.requested     += m_additions.size();
+        m_residency.lastAdditions  = static_cast<uint32_t>(m_additions.size());
+        m_residency.lastEvictions  = static_cast<uint32_t>(m_evictions.size());
+        m_residency.lastMatched    = static_cast<uint32_t>(matched);
+
+        if (matched == m_additions.size()) m_residency.lastBound = MatchBound::Additions;
+        else if (matched == budget)        m_residency.lastBound = MatchBound::Budget;
+        else                               m_residency.lastBound = MatchBound::Supply;
+
+        if (matched == 0) return 0;
+
+        const uint32_t granted = m_budget.applyOperations(out);
+
+        for (const PageOperation& op : out) {
+            if (!op.granted)     ++m_residency.refused;
+            else if (op.evicted) ++m_residency.fundedByEviction;
+            else                 ++m_residency.fundedFree;
+        }
+        m_residency.granted += granted;
+
+        return granted;
     }
 
     bool GlobalPageManager::releasePage(PageKey key) {
@@ -162,12 +206,8 @@ namespace compute::svo {
         return pinned;
     }
 
-    bool GlobalPageManager::hasHeadroom(uint32_t lod) const {
-        if (!m_pool || lod >= SVO_MAX_LODS) return false;
-        if (m_pool->freePages() == 0) return false;
-
-        const uint32_t quota = m_budget.config().maxPagesPerCascade[lod];
-        return quota == 0 || m_budget.residentPages(lod) < quota;
+    bool GlobalPageManager::hasHeadroom() const {
+        return m_pool && m_pool->freePages() > 0;
     }
 
     bool GlobalPageManager::mayEvict(PageKey key) const {

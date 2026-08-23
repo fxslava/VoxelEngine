@@ -352,7 +352,7 @@ to supersampling that node alone.
 |---|---|
 | `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction. |
 | `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger, and passive: it applies the operations it is handed and searches for nothing. Refuses an orphan. Wired for LOD0. |
-| `PageResidencyPlanner` | The only place a density victim is chosen, over the geometry frame's own sorted queues. Cascade ceilings are funded within the cascade; only an empty pool reaches across. |
+| Density victim selection | `GlobalPageManager::planResidency()` is the only place a density victim is chosen, over the geometry frame's own sorted queues in `virtualGeometryFrame.{h,cpp}`. There are **no per-cascade ceilings**: `zipDensity` takes a victim when the pool has no free page and for no other reason, exactly as the geometry zip does. |
 | Double-buffered page tables | The fine table and the eleven coarse tables have two device buffers each. Writes land on the back; Phase 3 flips. 1.43 MiB more VRAM on the editor world. |
 | `PingPongMeshCache` | The engine's only geometry store. Two linear buffers plus a frame scratch, compaction instead of a free list, handles stable across compaction, zero CUDA allocations at runtime. |
 | `MeshResolution` | Draw resolution over any store: distance-banded LOD choice, coarsening fallback, parent plugs, cross-fade groups, hole accounting. Device-free, holds handles rather than offsets. |
@@ -375,10 +375,10 @@ the handle; `IMeshRunSource::resolveRun()` resolves it at list-build time.
 **Release order is part of the contract.** A segregated free list handed its blocks back in a
 different order hands different offsets out afterwards.
 
-**What is still dark is the coarse half.** `maxLod` is **1**, so the coordinator's ledger holds
-LOD0 only and the strict pyramid, the cascade-major order and the ancestor chain are all inert
-until `CoarsePager`'s ten arenas migrate. `CoarsePager` and every `VoxelLayerCache` keep the
-built-in LRU; the layer caches keep it permanently.
+**A pager that owns its ledger spans only the cascade it registers.** `DensityPager`'s private
+`GlobalPageManager` is built with `maxLod = 1`, so a LOD0 page is a root there and implies no
+ancestor chain to fund. `CoarsePager` and every `VoxelLayerCache` keep the built-in LRU; the
+layer caches keep it permanently.
 
 **`MeshBlockAllocator` does not die with the geometry path.** `VramPacketManager` reuses it for
 64-byte packet granules, and it keeps its suite.
@@ -438,13 +438,12 @@ cache slot holds nothing that is not reproducible from a source system.
      revoke the victim it was handed, then take a page for the addition, in the order it was
      handed them. It refuses an orphan rather than completing an ancestor chain itself, so the
      chain is the plan's shape and not a recursion inside the ledger.
-   - **A victim is chosen in exactly one place.** `pageResidencyPlanner.{h,cpp}` builds the two
-     queues with the geometry frame's own `buildAdditionQueue` / `buildEvictionQueue` /
-     `sortEvictionQueue`, so density pages and mesh vertices obey one law. Its zip differs from
-     the geometry one in the single way the density side genuinely differs: a cascade at its
-     ceiling must be funded from **its own** cascade, and only a pool with no free page reaches
-     across cascades. The owner veto (a pinned page) is filtered out when the queue is built,
-     not discovered when the revoke fails.
+   - **A victim is chosen in exactly one place.** A density plan builds its two queues with the
+     geometry frame's own `buildAdditionQueue` / `buildEvictionQueue` / `sortEvictionQueue`, so
+     density pages and mesh vertices obey one law. The owner veto (a pinned page) is filtered
+     out when the queue is built, not discovered when the revoke fails. *Stage 3b moved this
+     out of `PageResidencyPlanner` into `GlobalPageManager::planResidency()` and deleted the
+     last difference between the two zips — see below.*
    - **Deleted with the search:** `DensityArena::findFreeSlot`, `findEvictionVictim`,
      `takeFreeSlot`, the LRU list and its links, `hasEvictableSlot`, the working-set lock and
      its counters; `CascadeBudgetCoordinator::requestPage`, `acquireOrEvict`, `ensureResident`,
@@ -460,6 +459,47 @@ cache slot holds nothing that is not reproducible from a source system.
    - **Prefetched siblings may only land in headroom.** With the opportunistic request mode
      gone, the sector prefetch asks `hasHeadroom()` first and skips the sibling otherwise, which
      is what keeps an unrequested page from costing a requested one.
+3b. **The purge, and Phase 1 prediction.** *Landed.* On-demand, CPU-side cache allocation is
+   gone from the frame. `PageResidencyPlanner` is deleted as a class; its two queue builders and
+   its zip live beside the geometry ones in `virtualGeometryFrame.{h,cpp}`, and
+   `GlobalPageManager::planResidency()` is the whole of what is left. `acquireFor()` and
+   `acquirePageFor()` — the single-key, allocate-on-the-spot path — are deleted outright.
+   - **Per-cascade quotas are eradicated.** `CascadeBudgetConfig::maxPagesPerCascade`,
+     `overQuota()`, `quotaRefusals`, `GlobalPageManager::quotaOf()` and the ten
+     `coarsePagesLodN` settings are gone; `hasHeadroom()` lost its cascade argument.
+     `engineConfig` names one number, `coarseCascades`, which says how many cascades are
+     live and nothing about how much any of them may hold. **What protects the coarse
+     horizon is the addition queue's coarse-first sort, and nothing else.** A consequence
+     worth stating: page pressure is now a property of the pool alone, so a test that wants
+     to exercise eviction shrinks the pool — there is no other knob.
+   - **Two ways into the addition queue, and the request set is gone.** `m_requested`,
+     `requestUnit()` and `isChunkQueued()` are deleted. `expandHalo()` still touches the
+     eight-chunk negative neighbourhood, but it *invalidates* it — `markStale` plus
+     `forgetEmptyPairs` — and asks for nothing. `invalidateAll()` marks the world stale
+     rather than stamping the world into a queue. The scout's `requestUnit` injection from
+     `editorVoxelWorld.cpp` is removed, as is the density-fault priming in
+     `VoxelRenderManager::primeCacheFromNewDensity()`, which now only invalidates.
+   - **The frame predicts its own density.** `buildDensityNeeded()` runs in Phase 1 over the
+     first `maxChunksPerBatch` addition candidates, deriving the eleven-unit boundary
+     neighbourhood each mesh dispatch will sample; Phase 3 grants that set in one
+     `planResidency()` call before it builds the batch. `acquireResidency()` is now
+     `fillResidency()` and cannot allocate: it fills a page the plan already granted or
+     declines the chunk.
+   - **Pins are gone from the geometry path.** `m_pinnedUnits`, `m_pinnedLod`,
+     `releaseAllPins()` and the per-batch residency stamp are deleted. What keeps the
+     boundary neighbourhood alive is that Phase 1 named it, so `buildEvictionQueue` filters
+     it out — protection is a queue-construction filter, exactly as rule 9 says.
+   - **A `BoundarySample` may not allocate in any mode.** `CoordinatorResidency` refuses one
+     that the plan did not name and counts it as `unpredicted`. Every other caller may still
+     obtain a page, through `planResidency` rather than a bespoke acquire, and each one is
+     counted as `onDemandGrants`.
+   - **What this does not finish.** Two call sites still insert density on demand:
+     `rockModifierSystem.cpp` faults pages in to write an edit into, and `voxelStreamer.cpp`
+     faults the visible radius in. Both are banned by the pull-only rule and both need
+     somewhere else to write first — private scratch and a durable layer, per rules 1 and 8.
+     Measured on `Untitled.scene`: **3,028 on-demand grants against 0 refused boundary
+     samples**, so the frame is clean and the remainder is entirely those two.
+
 4. **Phase 4.** Unconditional prefix-scan compaction; the frame scratch and `promoteScratch()` are
    removed along with the threshold policy.
 5. **Verify.** Hole count, `allocFail`, frame time, the compaction kernel's cost and the

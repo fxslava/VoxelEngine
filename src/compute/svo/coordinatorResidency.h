@@ -5,6 +5,7 @@
 #include "compute/svo/globalPageManager.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace compute::svo {
     struct CoordinatorResidencyStats {
@@ -18,6 +19,10 @@ namespace compute::svo {
         uint64_t discards = 0;
 
         uint64_t strayRevokes = 0;
+
+        uint64_t onDemandGrants = 0;
+
+        uint64_t unpredicted = 0;
     };
 
     class CoordinatorResidency final : public IArenaResidency,
@@ -54,6 +59,11 @@ namespace compute::svo {
 
         bool hasSpaceForOneMore() const;
 
+        // A page the frame reads must have been granted in Phase 1. Only a caller
+        // outside the frame -- an edit, the streamer, an authoring pass -- may still
+        // ask for one on the spot, and every time it does it is counted here.
+        void setDemandGrants(bool allowed) { m_demandGrants = allowed; }
+
         void onPageRevoked(PageKey key, uint32_t pageIndex);
 
         const CoordinatorResidencyStats& stats() const { return m_stats; }
@@ -63,6 +73,11 @@ namespace compute::svo {
         GlobalPageManager* m_pages = nullptr;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
+        bool     m_demandGrants = true;
+
+        std::vector<PageKey> m_oneKey;
+        std::vector<PageOperation> m_ops;
+
         CoordinatorResidencyStats m_stats;
     };
 

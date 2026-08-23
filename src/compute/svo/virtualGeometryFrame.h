@@ -73,6 +73,11 @@ namespace compute::svo {
                             const std::unordered_set<PageKey>& needed,
                             std::vector<EvictionCandidate>& out);
 
+    size_t zipDensity(const std::vector<AdditionCandidate>& additions,
+                      const std::vector<EvictionCandidate>& evictions,
+                      uint32_t freePages, uint32_t budget,
+                      std::vector<PageOperation>& out);
+
     size_t matchQueues(const std::vector<AdditionCandidate>& additions,
                        const std::vector<EvictionCandidate>& evictions,
                        const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,

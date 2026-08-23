@@ -332,14 +332,44 @@ protected:
         test_gpu::HeadlessGraphicsTest::TearDown();
     }
 
+    std::vector<uint32_t> pullSet;
+
+    void pullWholeWorld(uint32_t lodMask = 0xFFFFFFFFu) {
+        pullSet.clear();
+        const size_t cells = (size_t)svo.getGridX() * svo.getGridY() * svo.getGridZ();
+        for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+            if ((lodMask & (1u << lod)) == 0) continue;
+            for (size_t macroIdx = 0; macroIdx < cells; ++macroIdx) {
+                pullSet.push_back(core::packPageId(static_cast<uint32_t>(macroIdx), lod));
+            }
+        }
+    }
+
+    void stopPulling() {
+        pullSet.clear();
+        geometry.submitVisible(nullptr, 0);
+    }
+
+    // A pull is per-frame: the visible set is what the GPU reported THIS frame, so a
+    // loop that means to keep asking has to keep saying so.
+    void tick() {
+        if (!pullSet.empty()) {
+            geometry.submitVisible(pullSet.data(), (uint32_t)pullSet.size());
+        }
+        geometry.update();
+    }
+
     uint32_t pumpUntilIdle(uint32_t timeoutMs = 5000) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
         uint32_t ticks = 0;
 
         while (std::chrono::steady_clock::now() < deadline) {
+            if (!pullSet.empty()) {
+                geometry.submitVisible(pullSet.data(), (uint32_t)pullSet.size());
+            }
             geometry.update();
             ++ticks;
-            if (geometry.stats().requestedChunks == 0 && geometry.stats().matched == 0) {
+            if (geometry.stats().matched == 0) {
                 cuStreamSynchronize(geometry.stream());
                 return ticks;
             }
@@ -364,6 +394,7 @@ protected:
 
 TEST_F(VirtualGeometryBakeTest, ChunksInOneJobGetTheirOwnBlocks) {
     geometry.invalidateChunk(2, 2, 2);
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     struct Seen { uint32_t macroIdx; uint32_t first; uint32_t count; };
@@ -421,35 +452,58 @@ TEST_F(VirtualGeometryBakeTest, ChunksWithNoResidentPageBakeToNothing) {
     }
 }
 
-TEST_F(VirtualGeometryBakeTest, InvalidationPullsInTheSevenNegativeNeighbours) {
+TEST_F(VirtualGeometryBakeTest, InvalidationTouchesTheSevenNegativeNeighbours) {
+    pullWholeWorld();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    stopPulling();
+
     geometry.invalidateChunk(2, 2, 2);
-    EXPECT_EQ(geometry.stats().requestedChunks, 8u);
+
     EXPECT_EQ(geometry.stats().haloChunks, 7u);
+
+    for (int32_t dz = -1; dz <= 0; ++dz) {
+        for (int32_t dy = -1; dy <= 0; ++dy) {
+            for (int32_t dx = -1; dx <= 0; ++dx) {
+                EXPECT_FALSE(geometry.isResident(
+                    compute::svo::makePageKey(2 + dx, 2 + dy, 2 + dz, 0)))
+                    << "neighbour (" << dx << "," << dy << "," << dz << ") kept its residency; "
+                       "its mesh samples the edited chunk across the seam and is now wrong";
+            }
+        }
+    }
+
+    geometry.update();
+    EXPECT_EQ(geometry.stats().matched, 0u)
+        << "the halo asked the cache for those eight chunks. An invalidation drops them; "
+           "putting them back is the puller's job.";
 }
 
 TEST_F(VirtualGeometryBakeTest, HaloIsClippedAtTheGridBoundary) {
     geometry.invalidateChunk(0, 0, 0);
-    EXPECT_EQ(geometry.stats().requestedChunks, 1u) << "a corner chunk has no negative neighbours inside the grid";
+    EXPECT_EQ(geometry.stats().haloChunks, 0u)
+        << "a corner chunk has no negative neighbours inside the grid";
 }
 
-TEST_F(VirtualGeometryBakeTest, RepeatedInvalidationCoalescesRatherThanQueueing) {
+TEST_F(VirtualGeometryBakeTest, ADragConvergesRatherThanAccumulating) {
+    pullWholeWorld();
+
     for (uint32_t frame = 0; frame < 60; ++frame) {
         geometry.invalidateChunk(2, 2, 2);
-        geometry.update();
-        ASSERT_LE(geometry.stats().requestedChunks, 8u)
-            << "the request set grew during a simulated drag -- re-invalidating the same chunk "
-               "is queueing rather than coalescing";
+        tick();
     }
 
     pumpUntilIdle();
     EXPECT_GT(geometry.stats().chunksBaked, 0u) << "the drag never converged to a published bake";
-    EXPECT_EQ(geometry.stats().requestedChunks, 0u);
+    EXPECT_TRUE(geometry.isResident(compute::svo::makePageKey(2, 2, 2, 0)))
+        << "sixty invalidations of one chunk left it unbaked, so the work is accumulating "
+           "rather than being re-derived from residency each frame";
 }
 
 TEST_F(VirtualGeometryBakeTest, TheBatchIsFinishedWhenTheTickReturns) {
     geometry.invalidateChunk(2, 2, 2);
+    pullWholeWorld();
 
-    geometry.update();
+    tick();
 
     EXPECT_GT(geometry.stats().matched, 0u) << "the frame matched nothing to do";
     EXPECT_GT(geometry.stats().chunksBaked + geometry.stats().chunksEmpty, 0u)
@@ -459,6 +513,7 @@ TEST_F(VirtualGeometryBakeTest, TheBatchIsFinishedWhenTheTickReturns) {
 
 TEST_F(VirtualGeometryBakeTest, AResidentAndStillNeededChunkIsInNeitherQueue) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
     ASSERT_GT(resolution.residentChunks(), 0u);
 
@@ -483,13 +538,16 @@ TEST_F(VirtualGeometryBakeTest, AResidentAndStillNeededChunkIsInNeitherQueue) {
 
 TEST_F(VirtualGeometryBakeTest, NothingIsEvictedWithoutAnAdditionToFund) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
     ASSERT_GT(resolution.residentChunks(), 0u);
+
+    stopPulling();
 
     const uint64_t evictedBefore = geometry.stats().chunksEvicted;
     const size_t   residentBefore = resolution.residentChunks();
 
-    for (uint32_t tick = 0; tick < 8; ++tick) geometry.update();
+    for (uint32_t i = 0; i < 8; ++i) geometry.update();
 
     EXPECT_GT(geometry.stats().evictions, 0u)
         << "with nothing visible every resident page is an eviction CANDIDATE; if the queue is "
@@ -501,6 +559,7 @@ TEST_F(VirtualGeometryBakeTest, NothingIsEvictedWithoutAnAdditionToFund) {
 
 TEST_F(VirtualGeometryBakeTest, PublishedBlocksMatchTheMeshersOwnCount) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     ASSERT_GT(resolution.residentChunks(), 0u);
@@ -563,6 +622,7 @@ TEST_F(VirtualGeometryBakeTest, PublishedBlocksMatchTheMeshersOwnCount) {
 
 TEST_F(VirtualGeometryBakeTest, AllThreeLodsAreBaked) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     uint32_t withLod[compute::svo::SVO_MAX_LODS] = {0};
@@ -675,23 +735,37 @@ TEST_F(VirtualGeometryBakeTest, AWorldWipeAsksForAFullRescan) {
     EXPECT_FALSE(svo.drainChunksWithNewDensity(drained));
 }
 
-TEST_F(VirtualGeometryBakeTest, ARequestedChunkIsRecognisedAsSuchUntilItIsResident) {
+TEST_F(VirtualGeometryBakeTest, AnInvalidationMakesAChunkNonResidentAndAsksForNothing) {
     const uint32_t cx = 2, cy = 2, cz = 2;
     const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
 
-    EXPECT_FALSE(geometry.isChunkQueued(macroIdx));
-
-    geometry.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    EXPECT_TRUE(geometry.isChunkQueued(macroIdx)) << "an invalidated chunk is not owed a mesh";
-
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
-    EXPECT_FALSE(geometry.isChunkQueued(macroIdx))
-        << "the chunk is resident at every live cascade and is still being asked for";
+    ASSERT_NE(resolution.find(macroIdx), nullptr) << "nothing was baked; this test proves nothing";
+
+    stopPulling();
+    geometry.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+
+    EXPECT_FALSE(geometry.isResident(compute::svo::makePageKey((int32_t)cx, (int32_t)cy,
+                                                              (int32_t)cz, 0)))
+        << "an invalidation must drop residency; that is the whole of what it does";
+
+    geometry.update();
+    EXPECT_EQ(geometry.stats().matched, 0u)
+        << "an edit put a chunk back into the addition queue. Nothing but PageID feedback and "
+           "the vista may do that -- an editor tool only invalidates.";
+
+    pullWholeWorld();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    EXPECT_TRUE(geometry.isResident(compute::svo::makePageKey((int32_t)cx, (int32_t)cy,
+                                                              (int32_t)cz, 0)))
+        << "a pull did not bring the invalidated chunk back";
 }
 
 TEST_F(VirtualGeometryBakeTest, CoarseLodsAreNeverBehindFineOnes) {
     geometry.setViewerPosition(0.0f, 0.0f, 0.0f);
     geometry.invalidateAll();
+    pullWholeWorld();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
     uint64_t frame = 1;
@@ -701,7 +775,7 @@ TEST_F(VirtualGeometryBakeTest, CoarseLodsAreNeverBehindFineOnes) {
     uint32_t firstTickAt[compute::svo::SVO_MAX_LODS] = { 0, 0, 0 };
 
     while (std::chrono::steady_clock::now() < deadline) {
-        geometry.update();
+        tick();
         ++ticks;
 
         const compute::svo::VirtualGeometryStats& stats = geometry.stats();
@@ -715,7 +789,7 @@ TEST_F(VirtualGeometryBakeTest, CoarseLodsAreNeverBehindFineOnes) {
         ASSERT_GE(stats.bakedAtLod[1], stats.bakedAtLod[0])
             << "at tick " << ticks << ": LOD0 has outrun LOD1";
 
-        if (stats.requestedChunks == 0 && stats.matched == 0) { drained = true; break; }
+        if (stats.matched == 0) { drained = true; break; }
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     ASSERT_TRUE(drained) << "the backlog never drained";
@@ -743,13 +817,14 @@ TEST_F(VirtualGeometryBakeTest, TheNearestChunkIsInTheFirstBatchOfItsCascade) {
     geometry.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
     geometry.setNearFieldRadius(kNearRadius);
     geometry.invalidateAll();
+    pullWholeWorld();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
     bool sawAnyLod0 = false;
     bool nearHadItToo = false;
 
     while (std::chrono::steady_clock::now() < deadline) {
-        geometry.update();
+        tick();
 
         for (const auto& [macroIdx, record] : resolution.records()) {
             if (record.lod[0].valid()) { sawAnyLod0 = true; break; }
@@ -777,13 +852,14 @@ TEST_F(VirtualGeometryBakeTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
     geometry.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
     geometry.setNearFieldRadius(0.0f);
     geometry.invalidateAll();
+    pullWholeWorld();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
     bool sawLod0 = false;
     uint64_t coarseAtThatMoment = 0, midAtThatMoment = 0;
 
     while (std::chrono::steady_clock::now() < deadline) {
-        geometry.update();
+        tick();
 
         const compute::render::ResolutionRecord* record = resolution.find(kNearMacro);
         if (record && record->lod[0].valid()) {
@@ -807,6 +883,7 @@ TEST_F(VirtualGeometryBakeTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
 
 TEST_F(VirtualGeometryBakeTest, AFinerPassKeepsTheCoarseBlocksItDidNotBake) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     uint32_t withAllThree = 0;
@@ -841,6 +918,7 @@ static void buildAllDrawLists(compute::render::MeshResolution& resolution) {
 
 TEST_F(VirtualGeometryBakeTest, MeshDrawItemsStayInsideThePool) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
     ASSERT_GT(resolution.residentChunks(), 0u);
 
@@ -861,6 +939,7 @@ TEST_F(VirtualGeometryBakeTest, MeshDrawItemsStayInsideThePool) {
 
 TEST_F(VirtualGeometryBakeTest, EveryMeshDrawItemIsSomeRecordsBlock) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildAllDrawLists(resolution);
@@ -886,6 +965,7 @@ TEST_F(VirtualGeometryBakeTest, EveryMeshDrawItemIsSomeRecordsBlock) {
 
 TEST_F(VirtualGeometryBakeTest, AChunkIsListedAtOneLodOnly) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     const float lodMin[compute::svo::SVO_MAX_LODS] = {   0.0f,  60.0f, 120.0f };
@@ -925,6 +1005,7 @@ static void buildBandedDrawLists(compute::render::MeshResolution& resolution, fl
 
 TEST_F(VirtualGeometryBakeTest, WithNoBlendEveryDrawIsSolid) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildBandedDrawLists(resolution, 0.0f);
@@ -942,6 +1023,7 @@ TEST_F(VirtualGeometryBakeTest, WithNoBlendEveryDrawIsSolid) {
 
 TEST_F(VirtualGeometryBakeTest, EveryFadingDrawHasItsComplementaryPartner) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildBandedDrawLists(resolution, 20.0f);
@@ -972,6 +1054,7 @@ TEST_F(VirtualGeometryBakeTest, EveryFadingDrawHasItsComplementaryPartner) {
 
 TEST_F(VirtualGeometryBakeTest, DrawnVerticesMatchTheListedBlocks) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildAllDrawLists(resolution);
@@ -991,6 +1074,7 @@ protected:
 TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
     geometry.setViewerPosition(0.0f, 0.0f, 0.0f);
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(15000), 0u);
 
     uint32_t withGeometry = 0, withLod2 = 0, withLod0 = 0;
@@ -1085,10 +1169,13 @@ protected:
     uint32_t bakeOriginAndCountVertices() {
         geometry.invalidateChunk(0, 0, 0);
 
+        const uint32_t pull = core::packPageId(0u, 0u);
+
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
         while (std::chrono::steady_clock::now() < deadline) {
+            geometry.submitVisible(&pull, 1u);
             geometry.update();
-            if (geometry.stats().requestedChunks == 0 && geometry.stats().matched == 0) break;
+            if (geometry.stats().matched == 0) break;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
 
@@ -1149,8 +1236,11 @@ protected:
         config.worldMin = { 0.0f, 0.0f, 0.0f };
         config.worldMax = { (float)(kGrid * kDim), (float)(kGrid * kDim), (float)(kGrid * kDim) };
         config.gridX = config.gridY = config.gridZ = kGrid;
+        config.coarseReservePages = 0;
 
         ASSERT_TRUE(svo.initialize(cuda, arenaSlots(), config));
+        ASSERT_EQ(svo.unifiedPool()->pageCount(), arenaSlots())
+            << "no ceilings remain, so the pool size is the only pressure this fixture has";
 
         compute::svo::DensityArenaConfig arenaConfig;
         arenaConfig.slotCount = arenaSlots();
@@ -1236,14 +1326,44 @@ protected:
         test_gpu::HeadlessGraphicsTest::TearDown();
     }
 
+    std::vector<uint32_t> pullSet;
+
+    void pullWholeWorld(uint32_t lodMask = 0xFFFFFFFFu) {
+        pullSet.clear();
+        const size_t cells = (size_t)svo.getGridX() * svo.getGridY() * svo.getGridZ();
+        for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+            if ((lodMask & (1u << lod)) == 0) continue;
+            for (size_t macroIdx = 0; macroIdx < cells; ++macroIdx) {
+                pullSet.push_back(core::packPageId(static_cast<uint32_t>(macroIdx), lod));
+            }
+        }
+    }
+
+    void stopPulling() {
+        pullSet.clear();
+        geometry.submitVisible(nullptr, 0);
+    }
+
+    // A pull is per-frame: the visible set is what the GPU reported THIS frame, so a
+    // loop that means to keep asking has to keep saying so.
+    void tick() {
+        if (!pullSet.empty()) {
+            geometry.submitVisible(pullSet.data(), (uint32_t)pullSet.size());
+        }
+        geometry.update();
+    }
+
     uint32_t pumpUntilIdle(uint32_t timeoutMs = 15000) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
         uint32_t ticks = 0;
 
         while (std::chrono::steady_clock::now() < deadline) {
+            if (!pullSet.empty()) {
+                geometry.submitVisible(pullSet.data(), (uint32_t)pullSet.size());
+            }
             geometry.update();
             ++ticks;
-            if (geometry.stats().requestedChunks == 0 && geometry.stats().matched == 0) return ticks;
+            if (geometry.stats().matched == 0) return ticks;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
         return 0;
@@ -1282,6 +1402,7 @@ TEST_F(VoxelBakePagedTest, AWorldLargerThanThePoolIsFullyAuthored) {
 
 TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u) << "the paged geometry manager never drained";
 
     ASSERT_GT(resolution.residentChunks(), 0u) << "no geometry was produced at all";
@@ -1367,58 +1488,48 @@ TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount)
 
 TEST_F(VoxelBakePagedTest, EveryInvalidatedChunkIsEventuallyBakedDespitePressure) {
     geometry.invalidateAll();
+    pullWholeWorld();
     const uint32_t ticks = pumpUntilIdle();
     ASSERT_GT(ticks, 0u) << "the manager never drained -- a deferred addition was probably lost";
 
-    EXPECT_EQ(geometry.stats().requestedChunks, 0u) << "chunks were left owed a mesh";
+    EXPECT_EQ(geometry.stats().matched, 0u) << "chunks were left owed a mesh";
 
     EXPECT_GT(geometry.stats().chunksBaked, 0u);
     EXPECT_GT(pager.stats().evictions, 0u) << "no pressure was exercised";
 }
 
-TEST_F(VoxelBakePagedTest, TheIdleManagerHoldsNoPins) {
+TEST_F(VoxelBakePagedTest, TheManagerTakesNoPinsAtAll) {
     geometry.invalidateAll();
+    pullWholeWorld();
     ASSERT_GT(pumpUntilIdle(), 0u);
+    ASSERT_GT(geometry.stats().chunksBaked, 0u) << "nothing baked; this test proves nothing";
 
     EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u)
-        << "the geometry manager leaked pins; those slots are now unreclaimable";
+        << "a pin was taken. What keeps the boundary neighbourhood alive is Phase 1's density "
+           "needed set filtering it out of the eviction queue, not a refcount held across time.";
 }
 
-TEST_F(VoxelBakePagedTest, ABatchAsksTheArenaOnlyForPagesItHasNotAlreadyPinned) {
+TEST_F(VoxelBakePagedTest, TheDensityNeededSetCollapsesSharedNeighbours) {
     geometry.setViewerPosition(0.0f, 0.0f, 0.0f);
 
     geometry.invalidateAll();
-    ASSERT_GT(pumpUntilIdle(), 0u);
+    pullWholeWorld();
+
+    // A whole-world pull against a 24-page pool never quiesces -- demand outruns the
+    // pool for as long as the pull stands -- so this counts ticks rather than waiting
+    // for an idle that is not coming.
+    for (uint32_t i = 0; i < 64; ++i) tick();
+    cuStreamSynchronize(geometry.stream());
 
     const compute::svo::VirtualGeometryStats& s = geometry.stats();
     ASSERT_GT(s.residencyRequests, 100u) << "nothing was baked; this test proves nothing";
 
     EXPECT_LT(s.residencyAcquires, s.residencyRequests)
-        << "every request reached the arena -- the per-batch residency set is not deduplicating";
+        << "every neighbour reached the pager -- the frame's density set is not deduplicating";
 
     EXPECT_LE((double)s.residencyAcquires, 0.85 * (double)s.residencyRequests)
         << "acquires " << s.residencyAcquires << " of " << s.residencyRequests
         << " requests -- the collapse is within noise of doing nothing";
-}
-
-TEST_F(VoxelBakePagedTest, ASharedNeighbourIsPinnedExactlyOncePerBatch) {
-    geometry.invalidateAll();
-    geometry.update();
-
-    ASSERT_GT(geometry.stats().residencyAcquires, 0u)
-        << "the batch pinned nothing, so there is no duplicate to catch";
-
-    EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u)
-        << "the batch is over and its pins outlived it. A neighbour pinned twice and released "
-           "once leaks exactly like this, because the batch releases one pin per entry in its "
-           "residency set and the set holds each unit once";
-
-    std::vector<uint32_t> resident;
-    pager.arena().collectResident(resident);
-    for (const uint32_t macroIdx : resident) {
-        EXPECT_EQ(pager.arena().pinCount(macroIdx), 0u)
-            << "chunk " << macroIdx << " is still pinned after the batch that pinned it";
-    }
 }
 
 class VoxelizedGeometryTest : public VoxelBakePagedTest {
@@ -1429,8 +1540,6 @@ protected:
 
         std::vector<uint32_t> queued;
         for (const uint32_t macroIdx : announced) {
-            if (geometry.isChunkQueued(macroIdx)) continue;
-
             const auto existing = resolution.records().find(macroIdx);
             if (existing != resolution.records().end() &&
                 existing->second.state == compute::render::ChunkMeshState::Resident) {
@@ -1442,6 +1551,11 @@ protected:
                                      (int32_t)(macroIdx / (kGrid * kGrid)),
                                      (int32_t)((macroIdx / kGrid) % kGrid));
             queued.push_back(macroIdx);
+        }
+
+        pullSet.clear();
+        for (const uint32_t macroIdx : queued) {
+            pullSet.push_back(core::packPageId(macroIdx, 0u));
         }
         return queued;
     }
@@ -1530,13 +1644,22 @@ TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
     const int32_t cy = (int32_t)(macroIdx / (kGrid * kGrid));
     const int32_t cz = (int32_t)((macroIdx / kGrid) % kGrid);
 
+    {
+        std::vector<compute::svo::PageOperation> ops;
+        pager.pageManager()->planResidency(
+            std::vector<compute::svo::PageKey>{ compute::svo::makePageKey(cx, cy, cz, 0) },
+            UINT32_MAX, ops);
+    }
+
     uint32_t pageIndex = UINT32_MAX;
     const compute::svo::ResidencyStatus st = pager.makeResident(
         cx, cy, cz, pageIndex, cuda->getMainStream(),
         compute::svo::DensityPager::ResidencyMode::Forced,
         compute::svo::DensityPager::ResidencyPurpose::BoundarySample);
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
-    ASSERT_EQ(st, compute::svo::ResidencyStatus::Decoded);
+    ASSERT_EQ(st, compute::svo::ResidencyStatus::Decoded)
+        << "a boundary sample cannot allocate in any mode -- Phase 1 grants its page, and "
+           "this test has to grant it the same way before it can exercise the fault";
 
     std::vector<uint32_t> announced;
     svo.drainChunksWithNewDensity(announced);

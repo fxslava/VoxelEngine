@@ -98,7 +98,6 @@ namespace compute {
                            uint32_t maxPages  = 32768,
                            uint32_t maxChunks = 256 * 256 * 128,
                            uint32_t densityArenaSlots = 0,
-                           const uint32_t* coarsePages = nullptr,
                            uint32_t cascadeCount = 0);
 
         bool initializeSvoRenderer(rhi::graphicsDevice*           device,

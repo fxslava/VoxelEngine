@@ -161,13 +161,12 @@ namespace editor {
                                   ? engineConfig.voxelMemory.densityArenaSlots
                                   : 0u;
 
-        const uint32_t* coarse = engineConfig.voxelMemory.densityPagingEnabled
-                               ? engineConfig.voxelMemory.coarsePages : nullptr;
+        const uint32_t cascades = engineConfig.voxelMemory.densityPagingEnabled
+                                ? engineConfig.voxelMemory.coarseCascades : 0u;
 
         if (!simEngine.initializeSvo(makeWorldConfig(),  32768,
                                       256 * 256 * 128, arenaSlots,
-                                     coarse,
-                                     core::VoxelMemoryBudget::kCascades)) {
+                                     cascades)) {
             LOG_ERROR("[Editor] SVO storage failed to initialise; voxel editing is disabled.");
             simEngine.destroy();
             cuda.destroy();
@@ -902,15 +901,6 @@ namespace editor {
             streamer->setScoutView(view);
             streamer->update(eye);
 
-            if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
-                if (compute::svo::VirtualGeometryManager* geometry = rm->geometry()) {
-                    if (streamer->takeCoarseScoutRequests(scoutCoarseScratch) > 0) {
-                        for (const compute::svo::SvoScout::CoarseRequest& request : scoutCoarseScratch) {
-                            geometry->requestUnit(request.lod, request.groupIndex);
-                        }
-                    }
-                }
-            }
         }
 
         if (waterfallReady) {
@@ -1088,9 +1078,24 @@ namespace editor {
                 const double residencyCollapse = geo.residencyAcquires
                     ? (double)geo.residencyRequests / (double)geo.residencyAcquires : 0.0;
                 LOG_INFO("[Editor] Geometry residency: {} acquires for {} requests -- {:.2f}x "
-                         "collapsed by the per-batch set, {} refusals",
+                         "collapsed by the per-frame set, {} refusals",
                          geo.residencyAcquires, geo.residencyRequests, residencyCollapse,
                          geo.residencyRefusals);
+
+                LOG_INFO("[Editor] Density prediction: Phase 1 named {} pages and {} of them "
+                         "were resident when Phase 4 read them. A shortfall is a chunk the "
+                         "frame declined to mesh, never a page faulted in behind the plan.",
+                         geo.densityNeeded, geo.densityResident);
+
+                if (compute::svo::DensityPager* pager =
+                        renderManager->geometry()->densityPager()) {
+                    const compute::svo::CoordinatorResidencyStats& res = pager->residencyStats();
+                    LOG_INFO("[Editor] On-demand density: {} pages granted outside the frame's "
+                             "plan, {} boundary samples refused for want of one. The first "
+                             "number is what the pull-only cache still owes: it must reach 0 "
+                             "when the edit path and the streamer write durable instead.",
+                             res.onDemandGrants, res.unpredicted);
+                }
             }
 
             if (compute::svo::SvoManager* svoManager = simEngine.getSvoManager()) {

@@ -48,21 +48,18 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     m_gridY = svo->getGridY();
     m_gridZ = svo->getGridZ();
 
-    const uint32_t lod0Quota = config.slotCount;
-
     if (!m_pages) {
         memory::UnifiedPagePool* pool = svo->unifiedPool();
         if (pool && pool->isReady()) {
             CascadeBudgetConfig budget;
-            budget.maxLod                 = SVO_MAX_LODS;
-            budget.maxPagesPerCascade[0]  = lod0Quota;
+            budget.maxLod = 1;
 
             m_ownedPages = std::make_unique<GlobalPageManager>();
             if (m_ownedPages->initialize(svo, pool, budget)) {
                 m_pages = m_ownedPages.get();
                 LOG_INFO("[DensityPager] No global page manager was injected; this pager owns a "
-                         "private one over the same pool. Only cascade 0 is registered, so "
-                         "nothing else can borrow from it.");
+                         "private one over the same pool, spanning cascade 0 alone. A LOD0 page "
+                         "is a root there, so it implies no ancestor chain to fund.");
             } else {
                 m_ownedPages.reset();
             }
@@ -119,10 +116,10 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     m_faultPages.reserve(kPagesPerSector);
     m_faultMacros.reserve(kPagesPerSector);
 
-    LOG_INFO("[DensityPager] Ready: ceiling {} pages over {} arena slots ({:.1f} MiB of "
-             "density). The cache holds no truth -- every slot is derived output and an "
-             "eviction is a pure drop.",
-             lod0Quota, m_arena.config().slotCount,
+    LOG_INFO("[DensityPager] Ready: {} arena slots ({:.1f} MiB of density) against one "
+             "unpartitioned pool. The cache holds no truth -- every slot is derived output and "
+             "an eviction is a pure drop.",
+             m_arena.config().slotCount,
              m_arena.arenaBytes() / (1024.0 * 1024.0));
     return true;
 }
@@ -168,7 +165,9 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
 
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
 
+    m_residencyPolicy.setDemandGrants(purpose != ResidencyPurpose::BoundarySample);
     AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+    m_residencyPolicy.setDemandGrants(true);
 
     if (acquired == AcquireStatus::Full) {
         ++m_stats.arenaFull;
@@ -293,7 +292,7 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
 
         if (m_arena.isResident(sibMacro)) continue;
 
-        if (!m_pages || !m_pages->hasHeadroom(0)) { refused = true; continue; }
+        if (!m_pages || !m_pages->hasHeadroom()) { refused = true; continue; }
 
         uint32_t sibSlot = 0, evicted = UINT32_MAX;
         const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, evicted);

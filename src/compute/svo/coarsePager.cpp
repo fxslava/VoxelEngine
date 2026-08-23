@@ -54,24 +54,26 @@ namespace compute::svo {
 
         m_pageFillGen.assign(m_svo->mipCapacityPages(), 0ull);
 
-        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
-            const uint32_t requested = m_config.pagesPerCascade[lod];
-            if (requested == 0) continue;
+        const uint32_t liveCascades = std::min<uint32_t>(m_config.cascadeCount, SVO_MAX_LODS);
+        m_config.cascadeCount = liveCascades;
 
-            if (!m_svo->initializeCoarseCascade(lod, requested)) {
-                LOG_ERROR("[CoarsePager] Cascade {} could not be brought up; it stays dormant.", lod);
-                m_config.pagesPerCascade[lod] = 0;
-                continue;
+        for (uint32_t lod = 1; lod < liveCascades; ++lod) {
+            if (!m_svo->initializeCoarseCascade(lod)) {
+                LOG_ERROR("[CoarsePager] Cascade {} could not be brought up; every cascade above "
+                          "it is dormant too, or the pyramid would have a hole in the middle.",
+                          lod);
+                m_config.cascadeCount = lod;
+                break;
             }
 
             const uint32_t ceiling = m_svo->getCoarsePageCount(lod);
 
             if (!m_pages->registerCascade(lod, nullptr, nullptr)) {
                 LOG_ERROR("[CoarsePager] Cascade {} could not take ownership of its page table; "
-                          "it stays dormant rather than paging with no way to stamp a revoke.",
-                          lod);
-                m_config.pagesPerCascade[lod] = 0;
-                continue;
+                          "every cascade above it is dormant too rather than paging with no way "
+                          "to stamp a revoke.", lod);
+                m_config.cascadeCount = lod;
+                break;
             }
 
             m_pages->setEvictionStateResolver(lod, [this, lod](PageKey key) {
@@ -82,13 +84,13 @@ namespace compute::svo {
                 return inL2 ? SVO_PAGE_L2_AVAILABLE : SVO_PAGE_COMPRESSED;
             });
 
-            LOG_INFO("[CoarsePager] Cascade {} paging {} groups under a {} page ceiling "
-                     "({:.1f} MB if it ever reaches it), {} chunks per page. Nothing is "
-                     "reserved -- an idle cascade holds no pages at all.",
+            LOG_INFO("[CoarsePager] Cascade {} paging {} groups under no ceiling of its own "
+                     "({:.1f} MB if every group of it were resident at once), {} chunks per "
+                     "page. It competes for the one pool on the queue's terms, not a quota's.",
                      lod,
                      (size_t)m_svo->getCoarseGridX(lod) * m_svo->getCoarseGridY(lod)
                                                         * m_svo->getCoarseGridZ(lod),
-                     ceiling, (ceiling * (double)kCoarsePageBytes) / (1024.0 * 1024.0),
+                     (ceiling * (double)kCoarsePageBytes) / (1024.0 * 1024.0),
                      coarseGroupChunks(lod));
         }
 
@@ -150,8 +152,8 @@ namespace compute::svo {
     }
 
     uint32_t CoarsePager::pageCeiling(uint32_t lod) const {
-        if (!m_pages || lod == 0 || lod >= SVO_MAX_LODS) return 0;
-        return m_pages->quotaOf(lod);
+        if (!m_svo || lod == 0 || lod >= SVO_MAX_LODS) return 0;
+        return m_svo->getCoarsePageCount(lod);
     }
 
     uint32_t CoarsePager::pinnedPages(uint32_t lod) const {
@@ -187,8 +189,7 @@ namespace compute::svo {
 
         budget.collectResident(lod, m_residentScratch);
 
-        const uint32_t ceiling = m_pages->quotaOf(lod);
-        out.reserve(ceiling);
+        out.reserve(m_residentScratch.size());
 
         for (const PageKey key : m_residentScratch) {
             DensityArena::SlotView v;
@@ -198,10 +199,6 @@ namespace compute::svo {
             v.lastSeenTick = budget.lastVisibleFrame(key);
 
             out.push_back(v);
-        }
-
-        for (uint32_t i = static_cast<uint32_t>(out.size()); i < ceiling; ++i) {
-            out.push_back(DensityArena::SlotView{});
         }
     }
 
@@ -220,7 +217,7 @@ namespace compute::svo {
 
         const bool wasResident = m_pages->isResident(key);
 
-        const uint32_t page = m_pages->acquirePageFor(key);
+        const uint32_t page = m_pages->pageOf(key);
         if (page == memory::kInvalidPage) {
             ++m_stats.arenaFull[lod];
             return CoarseResidency::ArenaFull;

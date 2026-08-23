@@ -107,11 +107,6 @@ void CascadeBudgetCoordinator::collectResident(uint32_t lod, std::vector<PageKey
     }
 }
 
-bool CascadeBudgetCoordinator::overQuota(uint32_t lod) const {
-    const uint32_t quota = m_config.maxPagesPerCascade[lod];
-    return quota != 0 && m_cascade[lod].ring.size() >= quota;
-}
-
 void CascadeBudgetCoordinator::insertEntry(PageKey key, uint32_t page) {
     const uint32_t lod = pageKeyLod(key);
     Cascade& c = m_cascade[lod];
@@ -179,10 +174,8 @@ void CascadeBudgetCoordinator::collectResidentPages(std::vector<ResidentPage>& o
     }
 }
 
-bool CascadeBudgetCoordinator::hasHeadroom(uint32_t lod) const {
-    if (!m_pool || lod >= m_config.maxLod) return false;
-    if (overQuota(lod)) return false;
-    return m_pool->freePages() > 0;
+bool CascadeBudgetCoordinator::hasHeadroom() const {
+    return m_pool && m_pool->freePages() > 0;
 }
 
 uint32_t CascadeBudgetCoordinator::freePages() const {
@@ -249,12 +242,6 @@ uint32_t CascadeBudgetCoordinator::applyOperations(std::vector<PageOperation>& o
                 continue;
             }
             op.evicted = true;
-        }
-
-        if (overQuota(lod)) {
-            ++m_stats.quotaRefusals;
-            ++m_stats.denials[lod];
-            continue;
         }
 
         const uint32_t page = m_pool->acquire(lod);

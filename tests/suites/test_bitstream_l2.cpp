@@ -426,9 +426,16 @@ protected:
         return std::vector<uint8_t>(SVO_PAGE_VOXELS, uint8_t(0x5A));
     }
 
+    // `slots` used to be LOD0's per-cascade ceiling. With the ceilings gone, the only
+    // thing that can exert page pressure is the size of the one pool.
     void bringUp(uint32_t slots = 2, size_t l2Budget = 8u * 256u * 1024u,
                  uint32_t prefetch = 1) {
-        ASSERT_TRUE(svo.initialize(cuda, 64, tinyWorld()));
+        SvoWorldConfig world = tinyWorld();
+        world.coarseReservePages = 0;
+
+        ASSERT_TRUE(svo.initialize(cuda, slots, world));
+        ASSERT_EQ(svo.unifiedPool()->pageCount(), slots)
+            << "the pool is not the size this test asked for, so it exerts no pressure";
 
         BitstreamArenaConfig l2cfg;
         l2cfg.budgetBytes = l2Budget;

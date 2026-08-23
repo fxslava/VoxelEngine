@@ -17,10 +17,10 @@ bool CoordinatorResidency::initialize(DensityArena* arena, GlobalPageManager* pa
 
     m_stats = CoordinatorResidencyStats{};
 
-    LOG_INFO("[CoordinatorResidency] LOD0 draws from the global ledger: grid {}x{}x{}, ceiling {} "
-             "pages over {} arena slots. A slot index IS a pool page index -- the two spaces the "
-             "arena and the coordinator used to keep apart are now one.",
-             gridX, gridY, gridZ, m_pages->quotaOf(0), m_arena->config().slotCount);
+    LOG_INFO("[CoordinatorResidency] LOD0 draws from the global ledger: grid {}x{}x{} over {} "
+             "arena slots, under no ceiling of its own. A slot index IS a pool page index -- the "
+             "two spaces the arena and the coordinator used to keep apart are now one.",
+             gridX, gridY, gridZ, m_arena->config().slotCount);
     return true;
 }
 
@@ -61,10 +61,24 @@ uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx) {
         return m_pages->pageOf(key);
     }
 
-    const uint32_t page = m_pages->acquirePageFor(key);
+    uint32_t page = m_pages->pageOf(key);
+
     if (page == memory::kInvalidPage) {
-        ++m_stats.refusals;
-        return kInvalidSlot;
+        if (!m_demandGrants) {
+            ++m_stats.unpredicted;
+            ++m_stats.refusals;
+            return kInvalidSlot;
+        }
+
+        m_oneKey.assign(1, key);
+        m_pages->planResidency(m_oneKey, UINT32_MAX, m_ops);
+        page = m_pages->pageOf(key);
+
+        if (page == memory::kInvalidPage) {
+            ++m_stats.refusals;
+            return kInvalidSlot;
+        }
+        ++m_stats.onDemandGrants;
     }
 
     ++m_stats.grants;
@@ -112,7 +126,7 @@ void CoordinatorResidency::onPageRevoked(PageKey key, uint32_t pageIndex) {
 
 bool CoordinatorResidency::hasSpaceForOneMore() const {
     if (!m_arena || !m_pages) return false;
-    return m_pages->hasHeadroom(0) || m_arena->hasEvictableResident();
+    return m_pages->hasHeadroom() || m_arena->hasEvictableResident();
 }
 
 }

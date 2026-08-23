@@ -92,22 +92,14 @@ namespace compute {
                                          uint32_t maxPages,
                                          uint32_t maxChunks,
                                          uint32_t densityArenaSlots,
-                                         const uint32_t* coarsePages,
                                          uint32_t cascadeCount) {
         if (!m_cuda || !m_cuda->isAvailable()) return false;
 
         static_assert(core::VoxelMemoryBudget::kCascades == svo::SVO_MAX_LODS,
-                      "core::VoxelMemoryBudget::coarsePages must have one entry per cascade");
+                      "core::VoxelMemoryBudget must name one cascade per SVO LOD");
 
-        uint32_t pagesPerCascade[svo::SVO_MAX_LODS] = {};
-        bool anyCoarse = false;
-        if (coarsePages) {
-            const uint32_t n = std::min<uint32_t>(cascadeCount, svo::SVO_MAX_LODS);
-            for (uint32_t lod = 1; lod < n; ++lod) {
-                pagesPerCascade[lod] = coarsePages[lod];
-                if (pagesPerCascade[lod] > 0) anyCoarse = true;
-            }
-        }
+        const uint32_t liveCascades = std::min<uint32_t>(cascadeCount, svo::SVO_MAX_LODS);
+        const bool     anyCoarse    = liveCascades > 1;
 
         const bool paging = densityArenaSlots > 0;
         const uint32_t poolPages = paging ? densityArenaSlots : maxPages;
@@ -143,11 +135,7 @@ namespace compute {
 
         if (paging) {
             svo::CascadeBudgetConfig budget;
-            budget.maxLod                = svo::SVO_MAX_LODS;
-            budget.maxPagesPerCascade[0] = densityArenaSlots;
-            for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
-                budget.maxPagesPerCascade[lod] = pagesPerCascade[lod];
-            }
+            budget.maxLod = svo::SVO_MAX_LODS;
 
             m_pageManager = std::make_unique<svo::GlobalPageManager>();
             if (!m_pageManager->initialize(m_svoManager.get(), m_svoManager->unifiedPool(),
@@ -267,9 +255,7 @@ namespace compute {
 
         if (paging && anyCoarse) {
             svo::CoarsePagerConfig coarse;
-            for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
-                coarse.pagesPerCascade[lod] = pagesPerCascade[lod];
-            }
+            coarse.cascadeCount = liveCascades;
 
             auto pager = std::make_unique<svo::CoarsePager>();
             pager->setPageManager(m_pageManager.get());

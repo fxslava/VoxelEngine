@@ -351,7 +351,9 @@ to supersampling that node alone.
 | Component | Guarantee |
 |---|---|
 | `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction. |
-| `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger: cascade-major victim order, transactional ancestor chains, the directional rule. Wired for LOD0. |
+| `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger, and passive: it applies the operations it is handed and searches for nothing. Refuses an orphan. Wired for LOD0. |
+| `PageResidencyPlanner` | The only place a density victim is chosen, over the geometry frame's own sorted queues. Cascade ceilings are funded within the cascade; only an empty pool reaches across. |
+| Double-buffered page tables | The fine table and the eleven coarse tables have two device buffers each. Writes land on the back; Phase 3 flips. 1.43 MiB more VRAM on the editor world. |
 | `PingPongMeshCache` | The engine's only geometry store. Two linear buffers plus a frame scratch, compaction instead of a free list, handles stable across compaction, zero CUDA allocations at runtime. |
 | `MeshResolution` | Draw resolution over any store: distance-banded LOD choice, coarsening fallback, parent plugs, cross-fade groups, hole accounting. Device-free, holds handles rather than offsets. |
 | Single-tick bake | Estimate allocates nothing; Mesh reserves and writes in the same tick; the promotion and the completion event are ordered on one stream. |
@@ -423,8 +425,41 @@ cache slot holds nothing that is not reproducible from a source system.
    - Retired with their mechanisms: the tests for job queue depth, the per-tick stage-advance cap,
      the in-flight query, and the near-field scheduling tier. What replaced the last of those is
      the order the queue already guarantees — nearest first inside a cascade.
-3. **Phase 3.** `SvoManager` double-buffers the fine table and the eleven coarse tables;
-   `CascadeBudgetCoordinator` becomes a passive ledger with `applyOperations()`.
+3. **Phase 3.** *Landed.* `SvoManager` double-buffers the fine table and the eleven coarse
+   tables, and `CascadeBudgetCoordinator` is a passive ledger.
+   - **The tables flip, they do not trickle.** Writes go to the back buffer; `flipPageTables()`
+     publishes it and is called from the frame's Phase 3, so a cascade's kernels read a table
+     that cannot change under them. A caller outside the frame that needs its write on the
+     device now publishes it itself. Measured VRAM: the fine table is 1,310,720 B and the ten
+     live coarse tables are 188,000 B, so **1,498,720 B per buffer and 2,997,440 B (2.859 MiB)
+     for the pair** — the double buffer costs **+1.43 MiB** on this world, against a 130 MiB
+     page pool. The pinned host mirror is not doubled.
+   - **The ledger no longer looks for anything.** `applyOperations()` is the only mutation:
+     revoke the victim it was handed, then take a page for the addition, in the order it was
+     handed them. It refuses an orphan rather than completing an ancestor chain itself, so the
+     chain is the plan's shape and not a recursion inside the ledger.
+   - **A victim is chosen in exactly one place.** `pageResidencyPlanner.{h,cpp}` builds the two
+     queues with the geometry frame's own `buildAdditionQueue` / `buildEvictionQueue` /
+     `sortEvictionQueue`, so density pages and mesh vertices obey one law. Its zip differs from
+     the geometry one in the single way the density side genuinely differs: a cascade at its
+     ceiling must be funded from **its own** cascade, and only a pool with no free page reaches
+     across cascades. The owner veto (a pinned page) is filtered out when the queue is built,
+     not discovered when the revoke fails.
+   - **Deleted with the search:** `DensityArena::findFreeSlot`, `findEvictionVictim`,
+     `takeFreeSlot`, the LRU list and its links, `hasEvictableSlot`, the working-set lock and
+     its counters; `CascadeBudgetCoordinator::requestPage`, `acquireOrEvict`, `ensureResident`,
+     `findVictim`, `evictOne`, `unwind`, `acquireOpportunistic`, `isImmune`, the in-flight and
+     transaction-protected lists, `AllocationTransaction`, `RequestMode`, `PageGrant`,
+     `EvictedPage`, `ruthlessEviction` and `opportunisticReserve`. `SvoManager`'s
+     `flushUpdatesToGPU` and its device update queue went too: every push into it was already
+     paired with a host-table write, and nothing outside the class called it.
+   - **The arena is a binding table.** It maps chunk to slot, counts pins, and takes the slot
+     its policy hands it — including one past its configured count, because a slot index is a
+     pool page index and the pool is global. `VoxelLayerCache` keeps a round-robin of its own,
+     in its own file, permanently: a layer slot holds pages no global ledger can name.
+   - **Prefetched siblings may only land in headroom.** With the opportunistic request mode
+     gone, the sector prefetch asks `hasHeadroom()` first and skips the sibling otherwise, which
+     is what keeps an unrequested page from costing a requested one.
 4. **Phase 4.** Unconditional prefix-scan compaction; the frame scratch and `promoteScratch()` are
    removed along with the threshold policy.
 5. **Verify.** Hole count, `allocFail`, frame time, the compaction kernel's cost and the

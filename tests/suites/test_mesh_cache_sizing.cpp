@@ -209,7 +209,7 @@ protected:
         }
 
         ASSERT_GT(residentChunks, 0u);
-        svo.flushTableToGPU(stream);
+        svo.flipPageTables(stream);
 
         const uint32_t listBytes = static_cast<uint32_t>(chunkList.size() * sizeof(compute::svo::RockChunkParams));
         ASSERT_EQ(cuMemAlloc(&d_chunkList, listBytes), CUDA_SUCCESS);

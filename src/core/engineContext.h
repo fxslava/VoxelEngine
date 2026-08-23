@@ -237,7 +237,6 @@ namespace core {
         uint32_t slotsInUse    = 0;
         uint32_t freeSlots     = 0;
         uint32_t pinnedSlots   = 0;
-        uint32_t lockedSlots   = 0;
 
         uint32_t ghostSlots    = 0;
 
@@ -246,10 +245,7 @@ namespace core {
         uint64_t acquires           = 0;
         uint64_t evictions          = 0;
         uint64_t acquireFailures    = 0;
-        uint64_t workingSetRefusals = 0;
 
-        uint64_t evictionSearches  = 0;
-        uint64_t evictionScanSteps = 0;
 
         uint64_t boundarySampleFaults = 0;
         uint64_t deferredAnnouncements = 0;

@@ -290,7 +290,7 @@ protected:
                 }
             }
         }
-        svo.flushTableToGPU(stream);
+        svo.flipPageTables(stream);
 
         const uint32_t count = (uint32_t)chunkList.size();
         const uint32_t listBytes = count * (uint32_t)sizeof(compute::svo::RockChunkParams);
@@ -401,7 +401,7 @@ TEST_F(VirtualGeometryBakeTest, ChunksWithNoResidentPageBakeToNothing) {
     const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
 
     svo.markPageCompressed((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    svo.flushTableToGPU(cuda->getAsyncStream());
+    svo.flipPageTables(cuda->getAsyncStream());
     ASSERT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS);
 
     geometry.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
@@ -1055,7 +1055,7 @@ protected:
                 }
             }
         }
-        svo.flushTableToGPU(stream);
+        svo.flipPageTables(stream);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
         compute::render::PingPongMeshCacheConfig storeConfig;
@@ -1112,7 +1112,7 @@ TEST_F(ChunkBoundaryPaddingTest, AUniformSolidFieldHasNoSurfaceAtAChunkBorder) {
 
 TEST_F(ChunkBoundaryPaddingTest, ANeighbourReadingAsAirIsWhatPutsAWallThere) {
     svo.markPageCompressed(1, 0, 0);
-    svo.flushTableToGPU(cuda->getAsyncStream());
+    svo.flipPageTables(cuda->getAsyncStream());
     ASSERT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS);
 
     EXPECT_GT(bakeOriginAndCountVertices(), 0u)
@@ -1197,7 +1197,7 @@ protected:
 
         pager.resetResidency();
 
-        svo.flushTableToGPU(stream);
+        svo.flipPageTables(stream);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     }
 
@@ -1309,7 +1309,7 @@ TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount)
                             pager.makeResident(nx, ny, nz, p, cuda->getMainStream());
                             pager.pin(nx, ny, nz);
                         }
-                svo.flushTableToGPU(cuda->getMainStream());
+                svo.flipPageTables(cuda->getMainStream());
                 ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
 
                 CUdeviceptr dRequest = 0, dArgs = 0, dCells = 0;

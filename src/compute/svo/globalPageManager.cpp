@@ -15,6 +15,7 @@ namespace compute::svo {
         svo->setPoolArenaOwned(true);
 
         m_budget.initialize(pool, config);
+        m_planner.attach(&m_budget);
 
         uint32_t quotaTotal = 0;
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) quotaTotal += config.maxPagesPerCascade[lod];
@@ -75,11 +76,16 @@ namespace compute::svo {
         m_owner[lod].setEvictionStateResolver(std::move(resolver));
     }
 
-    PageGrant GlobalPageManager::requestPage(PageKey key, uint32_t& outPage,
-                                             EvictedPage* outEvicted, RequestMode mode) {
-        outPage = memory::kInvalidPage;
-        if (!m_pool) return PageGrant::Denied;
-        return m_budget.requestPage(key, outPage, outEvicted, mode);
+    uint32_t GlobalPageManager::acquirePageFor(PageKey key) {
+        if (!m_pool) return memory::kInvalidPage;
+        return m_planner.acquireFor(key);
+    }
+
+    uint32_t GlobalPageManager::planResidency(const std::vector<PageKey>& needed, uint32_t budget,
+                                              std::vector<PageOperation>& out) {
+        out.clear();
+        if (!m_pool) return 0;
+        return m_planner.plan(needed, budget, out);
     }
 
     bool GlobalPageManager::releasePage(PageKey key) {

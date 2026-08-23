@@ -3,6 +3,7 @@
 #include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/cascadeBudgetCoordinator.h"
 #include "compute/svo/cascadePageOwner.h"
+#include "compute/svo/pageResidencyPlanner.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -43,8 +44,13 @@ namespace compute::svo {
 
         void setEvictionStateResolver(uint32_t lod, CascadePageOwner::StateResolver resolver);
 
-        PageGrant requestPage(PageKey key, uint32_t& outPage, EvictedPage* outEvicted = nullptr,
-                              RequestMode mode = RequestMode::Normal);
+        uint32_t acquirePageFor(PageKey key);
+
+        uint32_t planResidency(const std::vector<PageKey>& needed, uint32_t budget,
+                               std::vector<PageOperation>& out);
+
+        PageResidencyPlanner&       planner()     { return m_planner; }
+        const PageResidencyPlanner& plannerView() const { return m_planner; }
 
         bool     releasePage(PageKey key);
         uint32_t pageOf(PageKey key) const { return m_budget.pageOf(key); }
@@ -83,6 +89,7 @@ namespace compute::svo {
         memory::UnifiedPagePool* m_pool = nullptr;
 
         CascadeBudgetCoordinator m_budget;
+        PageResidencyPlanner     m_planner;
         CascadePageOwner         m_owner[SVO_MAX_LODS];
 
         IPageEvictionVeto* m_cascadeVeto[SVO_MAX_LODS] = {};

@@ -474,8 +474,6 @@ namespace compute::svo {
 
         const size_t mark = m_pinnedUnits.size();
 
-        AllocationTransaction batch(m_pages->coordinator());
-
         for (const auto& n : m_residencyScratch) {
             if (!inUnitGrid(lod, n[0], n[1], n[2])) continue;
 
@@ -612,6 +610,7 @@ namespace compute::svo {
 
     void VirtualGeometryManager::flipTables() {
         if (meshEnabled()) m_ping->publishTable(m_stream);
+        if (m_svo) m_svo->flipPageTables(m_stream);
     }
 
     void VirtualGeometryManager::dispatchEstimate() {

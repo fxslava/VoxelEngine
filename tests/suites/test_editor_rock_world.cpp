@@ -274,6 +274,9 @@ protected:
 
             ASSERT_TRUE(rocks.apply(key, view.get<core::VoxelRockComponent>(entity),
                                     xf, cuda->getMainStream()));
+
+            svo.flipPageTables(cuda->getMainStream());
+
             ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
             return;
         }
@@ -734,11 +737,20 @@ TEST_F(RegeneratedEditTest, ADiscardedChunkIsRebuiltByteForByte) {
         << "the reference page is empty -- this would pass against a regenerator that "
            "wrote nothing at all";
 
-    const uint64_t discardsBefore = pager.stats().discards;
-    const uint64_t encodesBefore  = pager.stats().encodes;
+    const uint64_t encodesBefore = pager.stats().encodes;
 
     evict(cx, cy, cz);
-    ASSERT_GT(pager.stats().discards, discardsBefore)
+
+    // Who the victim order picks is the planner's business and has its own suite.
+    // What this test is about is the rebuild, so make the discard explicit if the
+    // pressure above did not happen to take this chunk.
+    const uint32_t macro = static_cast<uint32_t>(cy) * kGridX * kGridZ
+                         + static_cast<uint32_t>(cz) * kGridX
+                         + static_cast<uint32_t>(cx);
+
+    if (pager.arena().isResident(macro)) pager.invalidateChunk(cx, cy, cz);
+
+    ASSERT_FALSE(pager.arena().isResident(macro))
         << "nothing was discarded, so the rebuild below is not being tested";
     EXPECT_EQ(pager.stats().encodes, encodesBefore)
         << "procedural density was ENCODED -- the whole point is that it costs no bytes";

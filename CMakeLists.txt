@@ -367,6 +367,10 @@ add_test(NAME ChunkBoundaryPadding COMMAND CudaAlgoTests --gtest_filter=ChunkBou
 # misses one leaves it dark rather than failing.
 add_test(NAME CascadeBudget COMMAND CudaAlgoTests
          --gtest_filter=PageKeyTest*:CascadeBudgetTest*:UnifiedPagePoolTest*)
+# Device-free: the victim order over the density ledger. The filter names ONE
+# fixture -- PlannerTest -- and a filter that misses it leaves it dark rather
+# than failing.
+add_test(NAME PageResidencyPlanner COMMAND CudaAlgoTests --gtest_filter=PlannerTest*)
 # Device-free: the four-phase frame's ordering laws against fakes. The filter
 # names THREE fixtures -- VirtualGeometryQueueTest, VirtualGeometryMatchTest and
 # VirtualGeometryFrameTest -- and a filter that misses one leaves it dark rather

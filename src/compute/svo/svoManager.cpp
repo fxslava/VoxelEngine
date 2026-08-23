@@ -24,8 +24,6 @@ namespace compute::svo {
         m_gridX = config.gridX; m_gridY = config.gridY; m_gridZ = config.gridZ;
         m_tableSizeBytes = (size_t)m_gridX * m_gridY * m_gridZ * sizeof(uint32_t);
 
-        m_cuda->warmupCache({ "shaders/svo.ptx|update_page_table_kernel" });
-
         computeCoarseGrids();
 
         m_unifiedPool = std::make_unique<memory::UnifiedPagePool>();
@@ -55,17 +53,22 @@ namespace compute::svo {
                  "pool can hand out -- not just the {} LOD0 claims.",
                  m_poolPages, mipBytes / (1024.0 * 1024.0), m_maxPages);
 
-        CUDA_CHECK(cuMemAlloc(&m_devicePageTable, m_tableSizeBytes));
-        CUDA_CHECK(cuMemsetD32(m_devicePageTable, 0xFFFFFFFF, m_tableSizeBytes / sizeof(uint32_t)));
+        for (uint32_t b = 0; b < 2; ++b) {
+            CUDA_CHECK(cuMemAlloc(&m_devicePageTable[b], m_tableSizeBytes));
+            CUDA_CHECK(cuMemsetD32(m_devicePageTable[b], 0xFFFFFFFF,
+                                   m_tableSizeBytes / sizeof(uint32_t)));
+        }
+        m_tableFront = 0;
 
         CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_hostPageTable), m_tableSizeBytes));
         std::fill_n(m_hostPageTable, m_gridX * m_gridY * m_gridZ, 0xFFFFFFFF);
 
-        CUDA_CHECK(cuMemAlloc(&m_deviceUpdateQueue, m_maxUpdates * sizeof(PageUpdateCmd)));
-        m_updateQueue.reserve(m_maxUpdates);
-
-        LOG_INFO("[SvoManager] Initialized with Grid {}x{}x{} (Table Size: {:.2f} MB)",
-                 m_gridX, m_gridY, m_gridZ, m_tableSizeBytes / (1024.0 * 1024.0));
+        LOG_INFO("[SvoManager] Initialized with Grid {}x{}x{} (fine page table {:.3f} MB x2 "
+                 "buffers = {:.3f} MB device, {:.3f} MB pinned host)",
+                 m_gridX, m_gridY, m_gridZ,
+                 m_tableSizeBytes / (1024.0 * 1024.0),
+                 (2.0 * m_tableSizeBytes) / (1024.0 * 1024.0),
+                 m_tableSizeBytes / (1024.0 * 1024.0));
         return true;
     }
 
@@ -86,18 +89,25 @@ namespace compute::svo {
             if (m_dParentChain[lod])      { cuMemFree(m_dParentChain[lod]);           m_dParentChain[lod] = 0; }
             m_parentChainCount[lod] = 0;
             m_coarsePool[lod] = 0;
-            if (m_coarseDeviceTable[lod]) { cuMemFree(m_coarseDeviceTable[lod]);       m_coarseDeviceTable[lod] = 0; }
+            for (uint32_t b = 0; b < 2; ++b) {
+                if (m_coarseDeviceTable[lod][b]) {
+                    cuMemFree(m_coarseDeviceTable[lod][b]);
+                    m_coarseDeviceTable[lod][b] = 0;
+                }
+                m_coarseDirtyBegin[lod][b] = SIZE_MAX;
+                m_coarseDirtyEnd[lod][b]   = 0;
+            }
             if (m_coarseHostTable[lod])   { cuMemFreeHost(m_coarseHostTable[lod]);     m_coarseHostTable[lod] = nullptr; }
             m_coarseTableCells[lod] = 0;
             m_coarsePageCount[lod]  = 0;
             m_coarseNextPage[lod]   = 0;
-            m_coarseDirtyBegin[lod] = SIZE_MAX;
-            m_coarseDirtyEnd[lod]   = 0;
         }
 
-        if (m_devicePageTable)   { cuMemFree(m_devicePageTable);   m_devicePageTable = 0; }
+        for (uint32_t b = 0; b < 2; ++b) {
+            if (m_devicePageTable[b]) { cuMemFree(m_devicePageTable[b]); m_devicePageTable[b] = 0; }
+        }
+        m_tableFront = 0;
         if (m_hostPageTable)     { cuMemFreeHost(m_hostPageTable); m_hostPageTable = nullptr; }
-        if (m_deviceUpdateQueue) { cuMemFree(m_deviceUpdateQueue); m_deviceUpdateQueue = 0; }
 
         m_nextFreePageIndex = 0;
         m_pages.clear();
@@ -157,10 +167,6 @@ namespace compute::svo {
             markTableEntryDirty(macroIdx);
             noteChunkGainedDensity(macroIdx);
             ++m_tableVersion;
-
-            if (m_updateQueue.size() < m_maxUpdates) {
-                m_updateQueue.push_back({ macroIdx, pageIndex });
-            }
         }
 
         return &ins->second;
@@ -170,38 +176,49 @@ namespace compute::svo {
         std::lock_guard<std::mutex> lk(m_mutex);
         if (m_tableSizeBytes == 0) return;
 
-        if (m_dirtyBegin >= m_dirtyEnd) {
-            m_updateQueue.clear();
-            return;
-        }
+        const uint32_t back = m_tableFront ^ 1u;
+        if (m_dirtyBegin[back] >= m_dirtyEnd[back]) return;
 
-        const size_t offsetBytes = m_dirtyBegin * sizeof(uint32_t);
-        const size_t spanBytes   = (m_dirtyEnd - m_dirtyBegin) * sizeof(uint32_t);
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_devicePageTable + offsetBytes,
-                                     m_hostPageTable + m_dirtyBegin, spanBytes, stream));
+        const size_t offsetBytes = m_dirtyBegin[back] * sizeof(uint32_t);
+        const size_t spanBytes   = (m_dirtyEnd[back] - m_dirtyBegin[back]) * sizeof(uint32_t);
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_devicePageTable[back] + offsetBytes,
+                                     m_hostPageTable + m_dirtyBegin[back], spanBytes, stream));
 
-        m_dirtyBegin = SIZE_MAX;
-        m_dirtyEnd   = 0;
-        m_updateQueue.clear();
+        m_dirtyBegin[back] = SIZE_MAX;
+        m_dirtyEnd[back]   = 0;
     }
 
-    void SvoManager::flushUpdatesToGPU(CUstream stream) {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        uint32_t count = static_cast<uint32_t>(m_updateQueue.size());
+    void SvoManager::flipPageTables(CUstream stream) {
+        flushTableToGPU(stream);
+        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) flushCoarseTableToGPU(lod, stream);
 
-        if (count == 0) return;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_tableFront ^= 1u;
+        }
 
-        size_t bytes = count * sizeof(PageUpdateCmd);
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_deviceUpdateQueue, m_updateQueue.data(), bytes, stream));
+        flushTableToGPU(stream);
+        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) flushCoarseTableToGPU(lod, stream);
+    }
 
-        uint32_t gridX = (count + 255) / 256;
-        m_cuda->launchKernel(
-            "shaders/svo.ptx|update_page_table_kernel",
-            gridX, 1, 1,  256, 1, 1,  stream,
-            m_devicePageTable, m_deviceUpdateQueue, count
-        );
+    SvoManager::PageTableVram SvoManager::pageTableVram() const {
+        PageTableVram v;
+        v.fineBytesPerBuffer = m_tableSizeBytes;
+        v.hostPinnedBytes    = m_tableSizeBytes;
 
-        m_updateQueue.clear();
+        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+            if (!m_coarseDeviceTable[lod][0]) continue;
+
+            const size_t bytes = m_coarseTableCells[lod] * sizeof(uint32_t);
+            v.coarseBytesPerBuffer[lod] = bytes;
+            v.coarseBytesPerBufferTotal += bytes;
+            v.hostPinnedBytes           += bytes;
+            ++v.coarseCascades;
+        }
+
+        v.deviceBytesPerBuffer = v.fineBytesPerBuffer + v.coarseBytesPerBufferTotal;
+        v.deviceBytesTotal     = v.deviceBytesPerBuffer * v.buffers;
+        return v;
     }
 
     PageHandle* SvoManager::getPage(int32_t cx, int32_t cy, int32_t cz) {
@@ -232,10 +249,6 @@ namespace compute::svo {
             m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
             markTableEntryDirty(macroIdx);
             ++m_tableVersion;
-
-            if (m_updateQueue.size() < m_maxUpdates) {
-                m_updateQueue.push_back({ macroIdx, SVO_PAGE_EMPTY });
-            }
         }
 
         return true;
@@ -262,10 +275,6 @@ namespace compute::svo {
             m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
             markTableEntryDirty(macroIdx);
             ++m_tableVersion;
-
-            if (m_updateQueue.size() < m_maxUpdates) {
-                m_updateQueue.push_back({ macroIdx, SVO_PAGE_EMPTY });
-            }
         }
 
         return pageIndex;
@@ -353,8 +362,9 @@ namespace compute::svo {
             }
         }
 
-        if (m_devicePageTable && m_tableSizeBytes) {
-            CUDA_CHECK(cuMemsetD32Async(m_devicePageTable, SVO_PAGE_EMPTY,
+        for (uint32_t b = 0; b < 2 && m_tableSizeBytes; ++b) {
+            if (!m_devicePageTable[b]) continue;
+            CUDA_CHECK(cuMemsetD32Async(m_devicePageTable[b], SVO_PAGE_EMPTY,
                                         m_tableSizeBytes / sizeof(uint32_t), stream));
         }
         if (m_hostPageTable) {
@@ -369,15 +379,14 @@ namespace compute::svo {
             CUDA_CHECK(cuMemsetD8Async(m_coarsePool[lod], 0,
                                        static_cast<size_t>(m_coarsePageCount[lod]) * kCoarsePageBytes,
                                        stream));
-            CUDA_CHECK(cuMemsetD32Async(m_coarseDeviceTable[lod], SVO_PAGE_COMPRESSED,
-                                        m_coarseTableCells[lod], stream));
+            for (uint32_t b = 0; b < 2; ++b) {
+                CUDA_CHECK(cuMemsetD32Async(m_coarseDeviceTable[lod][b], SVO_PAGE_COMPRESSED,
+                                            m_coarseTableCells[lod], stream));
+                m_coarseDirtyBegin[lod][b] = SIZE_MAX;
+                m_coarseDirtyEnd[lod][b]   = 0;
+            }
             std::fill_n(m_coarseHostTable[lod], m_coarseTableCells[lod], SVO_PAGE_COMPRESSED);
-
-            m_coarseDirtyBegin[lod] = 0;
-            m_coarseDirtyEnd[lod]   = m_coarseTableCells[lod];
         }
-
-        m_updateQueue.clear();
 
         m_pages.clear();
         m_freePages.clear();
@@ -438,8 +447,10 @@ namespace compute::svo {
             m_coarseGrid[lod][0] = grid.x;
             m_coarseGrid[lod][1] = grid.y;
             m_coarseGrid[lod][2] = grid.z;
-            m_coarseDirtyBegin[lod] = SIZE_MAX;
-            m_coarseDirtyEnd[lod]   = 0;
+            for (uint32_t b = 0; b < 2; ++b) {
+                m_coarseDirtyBegin[lod][b] = SIZE_MAX;
+                m_coarseDirtyEnd[lod][b]   = 0;
+            }
         }
     }
 
@@ -475,16 +486,17 @@ namespace compute::svo {
 
         m_coarsePool[lod] = m_unifiedPool->base();
 
-        CUDA_CHECK(cuMemAlloc(&m_coarseDeviceTable[lod], tableBytes));
-        CUDA_CHECK(cuMemsetD32(m_coarseDeviceTable[lod], SVO_PAGE_COMPRESSED, cells));
+        for (uint32_t b = 0; b < 2; ++b) {
+            CUDA_CHECK(cuMemAlloc(&m_coarseDeviceTable[lod][b], tableBytes));
+            CUDA_CHECK(cuMemsetD32(m_coarseDeviceTable[lod][b], SVO_PAGE_COMPRESSED, cells));
+            m_coarseDirtyBegin[lod][b] = SIZE_MAX;
+            m_coarseDirtyEnd[lod][b]   = 0;
+        }
 
         CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_coarseHostTable[lod]), tableBytes));
         std::fill_n(m_coarseHostTable[lod], cells, SVO_PAGE_COMPRESSED);
 
-        m_coarseDirtyBegin[lod] = SIZE_MAX;
-        m_coarseDirtyEnd[lod]   = 0;
-
-        LOG_INFO("[SvoManager] Coarse cascade {} up: {}x{}x{} groups ({} cells, {:.2f} MB table), "
+        LOG_INFO("[SvoManager] Coarse cascade {} up: {}x{}x{} groups ({} cells, {:.2f} MB table x2), "
                  "{} pages ({:.2f} MB of the unified pool), {} chunks per page",
                  lod, m_coarseGrid[lod][0], m_coarseGrid[lod][1], m_coarseGrid[lod][2],
                  cells, tableBytes / (1024.0 * 1024.0),
@@ -501,7 +513,7 @@ namespace compute::svo {
         if (!coarseCascadeReady(lod)) {
             if (lod >= SVO_LEGACY_LODS) return s;
 
-            s.pageTable = m_devicePageTable;
+            s.pageTable = m_devicePageTable[m_tableFront];
             s.pool      = m_lodPools[lod];
             s.gridX     = m_gridX;
             s.gridY     = m_gridY;
@@ -513,7 +525,7 @@ namespace compute::svo {
             return s;
         }
 
-        s.pageTable = m_coarseDeviceTable[lod];
+        s.pageTable = m_coarseDeviceTable[lod][m_tableFront];
         s.pool      = m_coarsePool[lod];
         s.gridX     = m_coarseGrid[lod][0];
         s.gridY     = m_coarseGrid[lod][1];
@@ -543,7 +555,7 @@ namespace compute::svo {
                 if (!coarseCascadeReady(lod)) continue;
 
                 ParentGpu& p = chain[count++];
-                p.pageTable = m_coarseDeviceTable[lod];
+                p.pageTable = m_coarseDeviceTable[lod][m_tableFront];
                 p.pool      = m_coarsePool[lod];
                 p.gridX     = m_coarseGrid[lod][0];
                 p.gridY     = m_coarseGrid[lod][1];
@@ -623,16 +635,19 @@ namespace compute::svo {
 
     void SvoManager::flushCoarseTableToGPU(uint32_t lod, CUstream stream) {
         if (!coarseCascadeReady(lod)) return;
-        if (m_coarseDirtyBegin[lod] >= m_coarseDirtyEnd[lod]) return;
 
-        const size_t offsetBytes = m_coarseDirtyBegin[lod] * sizeof(uint32_t);
-        const size_t spanBytes   = (m_coarseDirtyEnd[lod] - m_coarseDirtyBegin[lod]) * sizeof(uint32_t);
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_coarseDeviceTable[lod] + offsetBytes,
-                                     m_coarseHostTable[lod] + m_coarseDirtyBegin[lod],
+        const uint32_t back = m_tableFront ^ 1u;
+        if (m_coarseDirtyBegin[lod][back] >= m_coarseDirtyEnd[lod][back]) return;
+
+        const size_t first     = m_coarseDirtyBegin[lod][back];
+        const size_t offsetBytes = first * sizeof(uint32_t);
+        const size_t spanBytes   = (m_coarseDirtyEnd[lod][back] - first) * sizeof(uint32_t);
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_coarseDeviceTable[lod][back] + offsetBytes,
+                                     m_coarseHostTable[lod] + first,
                                      spanBytes, stream));
 
-        m_coarseDirtyBegin[lod] = SIZE_MAX;
-        m_coarseDirtyEnd[lod]   = 0;
+        m_coarseDirtyBegin[lod][back] = SIZE_MAX;
+        m_coarseDirtyEnd[lod][back]   = 0;
     }
 
     void SvoManager::clearCoarsePage(uint32_t lod, uint32_t pageIndex, CUstream stream) const {
@@ -669,10 +684,6 @@ namespace compute::svo {
 
         if (announceNewDensity && previous != SVO_PAGE_COMPRESSED) noteChunkGainedDensity(macroIdx);
         ++m_tableVersion;
-
-        if (m_updateQueue.size() < m_maxUpdates) {
-            m_updateQueue.push_back({ macroIdx, pageIndex });
-        }
         return true;
     }
 

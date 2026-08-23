@@ -113,7 +113,7 @@ protected:
 
     void makeChunkPending() {
         svo.markPageCompressed(kCx, kCy, kCz);
-        svo.flushTableToGPU(stream);
+        svo.flipPageTables(stream);
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     }
 
@@ -282,7 +282,7 @@ TEST_F(MesherPlugTest, AResidentChunkIsUnaffectedByTheChain) {
     ASSERT_EQ(cuMemcpyHtoDAsync(svo.getVoxelPool(0) + (size_t)page * SVO_PAGE_VOXELS,
                                 density.data(), density.size(), stream), CUDA_SUCCESS);
     ASSERT_TRUE(svo.setPageIndexForChunk(kCx, kCy, kCz, page, false));
-    svo.flushTableToGPU(stream);
+    svo.flipPageTables(stream);
 
     makeParentResident(1);
     svo.refreshParentChains(stream);

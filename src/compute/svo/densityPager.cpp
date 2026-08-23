@@ -55,9 +55,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
         if (pool && pool->isReady()) {
             CascadeBudgetConfig budget;
             budget.maxLod                 = SVO_MAX_LODS;
-            budget.ruthlessEviction       = true;
             budget.maxPagesPerCascade[0]  = lod0Quota;
-            budget.opportunisticReserve   = pool->pageCount() / 8u;
 
             m_ownedPages = std::make_unique<GlobalPageManager>();
             if (m_ownedPages->initialize(svo, pool, budget)) {
@@ -170,9 +168,7 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
 
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
 
-    const bool ignoreLock = (mode == ResidencyMode::Forced);
-
-    AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro, ignoreLock);
+    AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
 
     if (acquired == AcquireStatus::Full) {
         ++m_stats.arenaFull;
@@ -265,7 +261,6 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     const uint32_t sectorIndex = space->sectorOf(macroIdx);
     if (sectorIndex == kInvalidSector) return false;
 
-    AllocationTransaction faultScope(m_pages->coordinator());
 
     const uint64_t occupancy = m_sectorStore->occupancyOf(0, sectorIndex);
     if (occupancy == 0) return false;
@@ -298,10 +293,10 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
 
         if (m_arena.isResident(sibMacro)) continue;
 
+        if (!m_pages || !m_pages->hasHeadroom(0)) { refused = true; continue; }
+
         uint32_t sibSlot = 0, evicted = UINT32_MAX;
-        const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, evicted,
-                                                   false,
-                                                  AcquireMode::ReplaceInvisible);
+        const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, evicted);
         if (got == AcquireStatus::Full) { refused = true; continue; }
         if (got == AcquireStatus::AlreadyResident) continue;
 

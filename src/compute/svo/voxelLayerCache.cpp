@@ -40,8 +40,8 @@ namespace compute::svo {
         DensityArenaConfig arenaConfig;
         arenaConfig.slotCount = m_config.slotCount;
 
-        arenaConfig.workingSetLockTicks = 0;
-
+        m_slotPolicy.attach(&m_arena, m_config.slotCount);
+        m_arena.setResidencyPolicy(&m_slotPolicy);
         m_arena.initialize(arenaConfig);
 
         LOG_INFO("[VoxelLayerCache] Ready: {} slots ({:.1f} MiB), unpacking {} sector(s) of "
@@ -49,6 +49,28 @@ namespace compute::svo {
                  m_config.slotCount, bytes / (1024.0 * 1024.0),
                  m_space->sectorCount(), m_space->pageCount());
         return true;
+    }
+
+    uint32_t VoxelLayerCache::RoundRobinSlots::chooseSlot(uint32_t) {
+        if (!m_arena || m_slots == 0) return kInvalidSlot;
+
+        for (uint32_t step = 0; step < m_slots; ++step) {
+            const uint32_t slot = (m_cursor + step) % m_slots;
+            if (m_occupied[slot]) continue;
+
+            m_cursor = (slot + 1u) % m_slots;
+            return slot;
+        }
+
+        for (uint32_t step = 0; step < m_slots; ++step) {
+            const uint32_t slot = (m_cursor + step) % m_slots;
+            if (!m_arena->mayEvictSlot(slot)) continue;
+
+            m_cursor = (slot + 1u) % m_slots;
+            return slot;
+        }
+
+        return kInvalidSlot;
     }
 
     void VoxelLayerCache::destroy() {

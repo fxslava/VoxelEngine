@@ -1,3 +1,14 @@
+// The arena binds chunks to slots and counts pins. It does NOT choose a slot:
+// that belongs to the residency policy, which in the engine is the global ledger
+// and its planner. The free list, the LRU and the working-set lock are gone with
+// the search that used them, and the order they encoded is asserted over the
+// planner instead (test_page_residency_planner.cpp).
+//
+// The policy below is the smallest one that can stand in for the engine's: hand
+// out a free slot while there is one, then the lowest slot the arena says is
+// evictable. It is deliberately dumber than the real planner -- these tests are
+// about what the arena does with the slot it is given.
+
 #include <gtest/gtest.h>
 
 #include "compute/svo/densityArena.h"
@@ -13,21 +24,59 @@ namespace {
         return cfg;
     }
 
-    AcquireStatus acquire(DensityArena& arena, uint32_t macro) {
-        uint32_t slot = 0, evicted = 0;
-        return arena.acquire(macro, slot, evicted);
-    }
+    class TestResidency final : public IArenaResidency {
+    public:
+        DensityArena* arena = nullptr;
+        uint32_t      slots = 0;
 
-    void advance(DensityArena& arena, uint32_t ticks) {
-        for (uint32_t i = 0; i < ticks; ++i) arena.tick();
-    }
+        std::vector<uint32_t> bound;
+        std::vector<uint32_t> unbound;
 
+        uint32_t chooseSlot(uint32_t) override {
+            if (!arena) return kInvalidSlot;
+
+            for (uint32_t s = 0; s < slots; ++s) {
+                if (!occupied[s]) return s;
+            }
+            for (uint32_t s = 0; s < slots; ++s) {
+                if (arena->mayEvictSlot(s)) return s;
+            }
+            return kInvalidSlot;
+        }
+
+        void onBound(uint32_t macroIdx, uint32_t slot) override {
+            occupied[slot] = 1;
+            bound.push_back(macroIdx);
+        }
+
+        void onUnbound(uint32_t macroIdx, uint32_t slot) override {
+            if (slot < occupied.size()) occupied[slot] = 0;
+            unbound.push_back(macroIdx);
+        }
+
+        void resize(uint32_t n) { slots = n; occupied.assign(n, 0); }
+
+    private:
+        std::vector<uint8_t> occupied;
+    };
 }
 
 class DensityArenaTest : public ::testing::Test {
 protected:
-    DensityArena arena;
-    void SetUp() override { arena.initialize(smallArena()); }
+    DensityArena  arena;
+    TestResidency policy;
+
+    void SetUp() override {
+        arena.setResidencyPolicy(&policy);
+        policy.arena = &arena;
+        policy.resize(4);
+        arena.initialize(smallArena());
+    }
+
+    AcquireStatus acquire(uint32_t macro) {
+        uint32_t slot = 0, evicted = 0;
+        return arena.acquire(macro, slot, evicted);
+    }
 };
 
 TEST_F(DensityArenaTest, AcquireMakesAChunkResidentAndIsIdempotent) {
@@ -56,7 +105,7 @@ TEST_F(DensityArenaTest, SlotsAreDistinctAndTheArenaLayoutIsTheEncodersInputForm
 }
 
 TEST_F(DensityArenaTest, EvictionNamesItsVictimSoTheCallerCanMarkItCompressed) {
-    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(i), AcquireStatus::Acquired);
     ASSERT_EQ(arena.stats().freeSlots, 0u);
 
     uint32_t slot = 0, evicted = UINT32_MAX;
@@ -69,11 +118,11 @@ TEST_F(DensityArenaTest, EvictionNamesItsVictimSoTheCallerCanMarkItCompressed) {
 }
 
 TEST_F(DensityArenaTest, APinnedChunkIsNeverEvictedEvenWhenClean) {
-    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(i), AcquireStatus::Acquired);
     for (uint32_t i = 0; i < 4; ++i) ASSERT_TRUE(arena.pin(i));
     ASSERT_EQ(arena.stats().pinnedSlots, 4u);
 
-    EXPECT_EQ(acquire(arena, 99), AcquireStatus::Full)
+    EXPECT_EQ(acquire(99), AcquireStatus::Full)
         << "A pinned slot may be being written by a kernel right now.";
 
     ASSERT_TRUE(arena.unpin(1));
@@ -83,7 +132,7 @@ TEST_F(DensityArenaTest, APinnedChunkIsNeverEvictedEvenWhenClean) {
 }
 
 TEST_F(DensityArenaTest, PinsAreRefcountedBecauseAnEditAndABakeCanBothHoldOne) {
-    ASSERT_EQ(acquire(arena, 5), AcquireStatus::Acquired);
+    ASSERT_EQ(acquire(5), AcquireStatus::Acquired);
     ASSERT_TRUE(arena.pin(5));
     ASSERT_TRUE(arena.pin(5));
     EXPECT_EQ(arena.pinCount(5), 2u);
@@ -98,7 +147,7 @@ TEST_F(DensityArenaTest, PinsAreRefcountedBecauseAnEditAndABakeCanBothHoldOne) {
 
 TEST_F(DensityArenaTest, ResetDropsEverything) {
     for (uint32_t i = 0; i < 3; ++i) {
-        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        ASSERT_EQ(acquire(i), AcquireStatus::Acquired);
         ASSERT_TRUE(arena.pin(i));
     }
     ASSERT_EQ(arena.stats().slotsInUse, 3u);
@@ -129,9 +178,9 @@ TEST_F(DensityArenaTest, OperationsOnANonResidentChunkAreRefusedNotIgnored) {
 }
 
 TEST_F(DensityArenaTest, ResidentListIsEveryOccupiedSlotSorted) {
-    ASSERT_EQ(acquire(arena, 30), AcquireStatus::Acquired);
-    ASSERT_EQ(acquire(arena, 10), AcquireStatus::Acquired);
-    ASSERT_EQ(acquire(arena, 20), AcquireStatus::Acquired);
+    ASSERT_EQ(acquire(30), AcquireStatus::Acquired);
+    ASSERT_EQ(acquire(10), AcquireStatus::Acquired);
+    ASSERT_EQ(acquire(20), AcquireStatus::Acquired);
 
     std::vector<uint32_t> resident;
     arena.collectResident(resident);
@@ -141,69 +190,8 @@ TEST_F(DensityArenaTest, ResidentListIsEveryOccupiedSlotSorted) {
     EXPECT_EQ(resident[2], 30u);
 }
 
-TEST_F(DensityArenaTest, TheColdestChunkIsEvictedFirst) {
-    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-
-    advance(arena, 10);
-    arena.noteVisible(2);
-
-    advance(arena, 1);
-    ASSERT_EQ(acquire(arena, 99), AcquireStatus::Acquired);
-
-    EXPECT_TRUE(arena.isResident(2))
-        << "the chunk that was on screen most recently was evicted -- the heatmap is not "
-           "reaching the victim search";
-    EXPECT_EQ(arena.stats().visibleHits, 1u);
-}
-
-TEST_F(DensityArenaTest, ASeenChunkOutlivesEveryChunkAcquiredAfterIt) {
-    ASSERT_EQ(acquire(arena, 0), AcquireStatus::Acquired);
-
-    for (uint32_t round = 0; round < 3; ++round) {
-        advance(arena, 5);
-        arena.noteVisible(0);
-        ASSERT_EQ(acquire(arena, 100 + round), AcquireStatus::Acquired);
-    }
-
-    advance(arena, 5);
-    arena.noteVisible(0);
-    ASSERT_EQ(acquire(arena, 200), AcquireStatus::Acquired);
-
-    EXPECT_TRUE(arena.isResident(0))
-        << "a chunk seen every round was evicted anyway: the policy is ranking by age, not use";
-}
-
-TEST_F(DensityArenaTest, GoingColdDoesNotEvictAnything) {
-    ASSERT_EQ(acquire(arena, 0), AcquireStatus::Acquired);
-    ASSERT_EQ(acquire(arena, 1), AcquireStatus::Acquired);
-
-    arena.noteVisible(0);
-    arena.noteVisible(1);
-
-    advance(arena, 10000);
-
-    EXPECT_TRUE(arena.isResident(0));
-    EXPECT_TRUE(arena.isResident(1));
-    EXPECT_EQ(arena.stats().evictions, 0u)
-        << "something was evicted with half the arena free -- eviction is being driven by "
-           "coldness rather than by capacity";
-}
-
-TEST_F(DensityArenaTest, WithNoVisibilitySignalVictimsStillRotate) {
-    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-
-    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, 100 + i), AcquireStatus::Acquired);
-
-    for (uint32_t i = 0; i < 4; ++i) {
-        EXPECT_FALSE(arena.isResident(i))
-            << "chunk " << i << " survived four evictions from a four-slot arena: the victim "
-               "search is recycling one slot instead of rotating";
-    }
-    for (uint32_t i = 0; i < 4; ++i) EXPECT_TRUE(arena.isResident(100 + i));
-}
-
 TEST_F(DensityArenaTest, VisibilityForAChunkTheArenaDoesNotHoldIsCounted) {
-    ASSERT_EQ(acquire(arena, 3), AcquireStatus::Acquired);
+    ASSERT_EQ(acquire(3), AcquireStatus::Acquired);
 
     arena.noteVisible(3);
     arena.noteVisible(4242);
@@ -214,131 +202,13 @@ TEST_F(DensityArenaTest, VisibilityForAChunkTheArenaDoesNotHoldIsCounted) {
            "matches' is indistinguishable from 'the readback is not running'";
 }
 
-TEST_F(DensityArenaTest, AVisibleChunkIsNotEvenACandidate) {
-    for (uint32_t i = 0; i < 4; ++i) ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-
-    arena.noteVisible(0);
-    arena.noteVisible(1);
-    arena.noteVisible(2);
-
-    ASSERT_EQ(acquire(arena, 99), AcquireStatus::Acquired);
-
-    EXPECT_FALSE(arena.isResident(3)) << "the one unlocked chunk was not the one taken";
-    EXPECT_TRUE(arena.isResident(0));
-    EXPECT_TRUE(arena.isResident(1));
-    EXPECT_TRUE(arena.isResident(2));
-    EXPECT_EQ(arena.lockedSlots(), 3u);
-}
-
-TEST_F(DensityArenaTest, AnArenaFullOfVisibleChunksRefusesRatherThanThrashes) {
-    for (uint32_t i = 0; i < 4; ++i) {
-        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-        arena.noteVisible(i);
-    }
-    ASSERT_EQ(arena.lockedSlots(), 4u);
-
-    uint32_t slot = 0, evicted = 0;
-    EXPECT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Full)
-        << "a chunk that is on screen this frame was evicted to make room for another; "
-           "that is the bake-evict loop the lock exists to stop";
-
-    EXPECT_EQ(arena.stats().evictions, 0u);
-    EXPECT_EQ(arena.stats().workingSetRefusals, 1u)
-        << "the refusal has to be attributable to the lock, or 'the arena is too small for "
-           "the view' is indistinguishable from 'the encodes are not draining'";
-
-    for (uint32_t i = 0; i < 4; ++i) EXPECT_TRUE(arena.isResident(i));
-}
-
-TEST_F(DensityArenaTest, TheLockExpiresOnceTheChunkStopsBeingSeen) {
-    for (uint32_t i = 0; i < 4; ++i) {
-        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-        arena.noteVisible(i);
-    }
-
-    uint32_t slot = 0, evicted = 0;
-    ASSERT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Full);
-
-    advance(arena, arena.config().workingSetLockTicks);
-    EXPECT_EQ(arena.lockedSlots(), 0u);
-
-    EXPECT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Acquired)
-        << "the lock never expired, so the arena is permanently full of chunks nobody is "
-           "looking at any more";
-}
-
-TEST_F(DensityArenaTest, TheEditPathMayTakeAVisibleChunk) {
-    for (uint32_t i = 0; i < 4; ++i) {
-        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-        arena.noteVisible(i);
-    }
-    ASSERT_EQ(arena.lockedSlots(), 4u);
-
-    uint32_t slot = 0, evicted = 0;
-    EXPECT_EQ(arena.acquire(99, slot, evicted,  true),
-              AcquireStatus::Acquired)
-        << "an edit was refused a slot because the chunk it would take is on screen; "
-           "that drops user work to avoid a frame of re-paging";
-    EXPECT_TRUE(arena.isResident(99));
-}
-
-TEST_F(DensityArenaTest, AcquiringAndPinningDoNotLockASlot) {
-    for (uint32_t i = 0; i < 4; ++i) {
-        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
-        ASSERT_TRUE(arena.pin(i));
-        ASSERT_TRUE(arena.unpin(i));
-    }
-
-    EXPECT_EQ(arena.lockedSlots(), 0u)
-        << "acquiring or pinning a chunk locked it. An edit whose footprint exceeds the "
-           "arena would then lock itself out on its second pass and drop the rest of the "
-           "brush stroke -- the exact failure the pass-wise edit exists to fix";
-
-    uint32_t slot = 0, evicted = 0;
-    EXPECT_EQ(arena.acquire(99, slot, evicted), AcquireStatus::Acquired);
-}
-
-TEST_F(DensityArenaTest, TheVictimSearchWalksAFewNodesAndNotTheWholeArena) {
-    DensityArena big;
-    big.initialize(smallArena( 4096));
-
-    for (uint32_t i = 0; i < 4096; ++i) ASSERT_EQ(acquire(big, i), AcquireStatus::Acquired);
-    ASSERT_EQ(big.stats().freeSlots, 0u);
-
-    const uint64_t searchesBefore = big.stats().evictionSearches;
-    for (uint32_t i = 0; i < 512; ++i) ASSERT_EQ(acquire(big, 100000 + i), AcquireStatus::Acquired);
-
-    const uint64_t searches = big.stats().evictionSearches - searchesBefore;
-    ASSERT_EQ(searches, 512u) << "the searches are not being counted, so the figure below is empty";
-
-    const double avgSteps = double(big.stats().evictionScanSteps) / double(searches);
-    EXPECT_LT(avgSteps, 8.0)
-        << "the victim search visited " << avgSteps << " slots on average out of 4096. "
-           "That is the linear scan back, not an LRU walk -- and it is ~8M slot visits a "
-           "second in the editor";
-}
-
-TEST_F(DensityArenaTest, AnArenaWithNothingEvictableRefusesWithoutTouchingTheLists) {
-    DensityArena big;
-    big.initialize(smallArena( 1024));
-
-    for (uint32_t i = 0; i < 1024; ++i) {
-        ASSERT_EQ(acquire(big, i), AcquireStatus::Acquired);
-        ASSERT_TRUE(big.pin(i));
-    }
-    EXPECT_FALSE(big.hasEvictableSlot());
-
-    uint32_t slot = 0, evicted = 0;
-    const uint64_t stepsBefore = big.stats().evictionScanSteps;
-    EXPECT_EQ(big.acquire(9999, slot, evicted), AcquireStatus::Full);
-    EXPECT_EQ(big.stats().evictionScanSteps - stepsBefore, 0u)
-        << "a fully pinned arena was walked to discover it has no candidates; pinned slots "
-           "are supposed to be OUT of the list rather than skipped inside it";
-}
-
 TEST_F(DensityArenaTest, EveryMutationKeepsTheCountersAndTheListsExact) {
-    DensityArena a;
-    a.initialize(smallArena( 16));
+    DensityArena  a;
+    TestResidency churnPolicy;
+    a.setResidencyPolicy(&churnPolicy);
+    churnPolicy.arena = &a;
+    churnPolicy.resize(16);
+    a.initialize(smallArena(16));
 
     uint32_t rng = 12345u;
     auto next = [&rng](uint32_t n) {
@@ -354,7 +224,7 @@ TEST_F(DensityArenaTest, EveryMutationKeepsTheCountersAndTheListsExact) {
         switch (op) {
             case 0: case 1: case 2: {
                 uint32_t slot = 0, evicted = UINT32_MAX;
-                if (a.acquire(macro, slot, evicted, next(2) == 0) != AcquireStatus::Full) {
+                if (a.acquire(macro, slot, evicted) != AcquireStatus::Full) {
                     resident.push_back(macro);
                 }
                 break;
@@ -378,20 +248,22 @@ TEST_F(DensityArenaTest, EveryMutationKeepsTheCountersAndTheListsExact) {
 
 TEST_F(DensityArenaTest, ResetLeavesNoStaleIndexBehind) {
     for (uint32_t i = 0; i < 4; ++i) {
-        ASSERT_EQ(acquire(arena, i), AcquireStatus::Acquired);
+        ASSERT_EQ(acquire(i), AcquireStatus::Acquired);
         ASSERT_TRUE(arena.pin(i));
     }
-    ASSERT_FALSE(arena.hasEvictableSlot());
+    ASSERT_FALSE(arena.hasEvictableResident());
 
     arena.reset();
+    policy.resize(4);
 
     EXPECT_TRUE(arena.validateIndices());
-    EXPECT_TRUE(arena.hasEvictableSlot());
     EXPECT_EQ(arena.stats().freeSlots, 4u);
+    EXPECT_EQ(arena.stats().pinnedSlots, 0u);
 
     for (uint32_t i = 0; i < 4; ++i) {
         uint32_t slot = 0, evicted = 0;
-        ASSERT_EQ(arena.acquire(50 + i, slot, evicted), AcquireStatus::Acquired);
-        EXPECT_EQ(slot, i) << "the free list was not refilled in slot order after a reset";
+        ASSERT_EQ(arena.acquire(50 + i, slot, evicted), AcquireStatus::Acquired)
+            << "a reset arena refused a chunk, so a stale binding outlived the reset";
+        EXPECT_FALSE(arena.isResident(i)) << "chunk " << i << " survived the reset";
     }
 }

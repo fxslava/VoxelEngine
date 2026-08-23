@@ -218,11 +218,10 @@ namespace compute::svo {
         const PageKey key = keyOfGroup(lod, groupIndex);
         if (key == kInvalidPageKey) return CoarseResidency::Invalid;
 
-        uint32_t    page = memory::kInvalidPage;
-        EvictedPage victim;
-        const PageGrant grant = m_pages->requestPage(key, page, &victim);
+        const bool wasResident = m_pages->isResident(key);
 
-        if (grant == PageGrant::Denied) {
+        const uint32_t page = m_pages->acquirePageFor(key);
+        if (page == memory::kInvalidPage) {
             ++m_stats.arenaFull[lod];
             return CoarseResidency::ArenaFull;
         }
@@ -230,7 +229,7 @@ namespace compute::svo {
         if (page >= m_pageFillGen.size()) return CoarseResidency::Invalid;
         outPageIndex = page;
 
-        if (grant == PageGrant::AlreadyResident) {
+        if (wasResident) {
             if (m_pageFillGen[page] == m_fillGeneration) {
                 ++m_stats.hits[lod];
                 return CoarseResidency::AlreadyResident;
@@ -252,10 +251,6 @@ namespace compute::svo {
             m_svo->flushCoarseTableToGPU(lod, stream);
 
             return CoarseResidency::Refilled;
-        }
-
-        if (grant == PageGrant::GrantedByEviction && victim.valid()) {
-            ++m_stats.evictions[victim.lod];
         }
 
         m_svo->clearCoarsePage(lod, page, stream);

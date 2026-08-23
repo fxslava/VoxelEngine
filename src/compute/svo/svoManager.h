@@ -182,10 +182,26 @@ namespace compute::svo {
 
         void flushTableToGPU(CUstream stream);
 
-        void flushUpdatesToGPU(CUstream stream);
+        void flipPageTables(CUstream stream);
 
-        CUdeviceptr getPageTable() const { return m_devicePageTable; }
+        CUdeviceptr getPageTable() const { return m_devicePageTable[m_tableFront]; }
         const uint32_t* getHostPageTable() const { return m_hostPageTable; }
+
+        struct PageTableVram {
+            size_t fineBytesPerBuffer = 0;
+            size_t coarseBytesPerBuffer[SVO_MAX_LODS] = { 0 };
+            size_t coarseBytesPerBufferTotal = 0;
+
+            size_t deviceBytesPerBuffer = 0;
+            size_t deviceBytesTotal     = 0;
+
+            size_t hostPinnedBytes = 0;
+
+            uint32_t buffers        = 2;
+            uint32_t coarseCascades = 0;
+        };
+
+        PageTableVram pageTableVram() const;
 
         bool initializeCoarseCascade(uint32_t lod, uint32_t pageCount);
 
@@ -194,7 +210,7 @@ namespace compute::svo {
         }
 
         CUdeviceptr getCoarsePageTable(uint32_t lod) const {
-            return (lod < SVO_MAX_LODS) ? m_coarseDeviceTable[lod] : 0;
+            return (lod < SVO_MAX_LODS) ? m_coarseDeviceTable[lod][m_tableFront] : 0;
         }
 
         CUdeviceptr getCoarsePool(uint32_t lod) const {
@@ -270,11 +286,6 @@ namespace compute::svo {
         uint32_t getGridZ() const { return m_gridZ; }
 
     private:
-        struct PageUpdateCmd {
-            uint32_t macroIdx;
-            uint32_t pageIndex;
-        };
-
         static uint64_t encodeKey(int32_t cx, int32_t cy, int32_t cz) {
             return ((uint64_t)(cx & 0x1FFFFF))
                  | ((uint64_t)(cy & 0x1FFFFF) << 21)
@@ -301,20 +312,24 @@ namespace compute::svo {
         std::vector<uint32_t> m_freePages;
 
         uint32_t* m_hostPageTable   = nullptr;
-        CUdeviceptr  m_devicePageTable = 0;
+
+        CUdeviceptr m_devicePageTable[2] = { 0, 0 };
+
+        uint32_t m_tableFront = 0;
+
         uint32_t     m_gridX = 0, m_gridY = 0, m_gridZ = 0;
         size_t       m_tableSizeBytes  = 0;
 
         mutable uint64_t m_tableVersion = 0;
 
-        mutable size_t m_dirtyBegin = SIZE_MAX;
-        mutable size_t m_dirtyEnd   = 0;
+        mutable size_t m_dirtyBegin[2] = { SIZE_MAX, SIZE_MAX };
+        mutable size_t m_dirtyEnd[2]   = { 0, 0 };
 
         bool m_poolArenaOwned = false;
 
         uint32_t    m_coarseGrid[SVO_MAX_LODS][3] = {};
-        uint32_t*   m_coarseHostTable[SVO_MAX_LODS]   = { nullptr };
-        CUdeviceptr m_coarseDeviceTable[SVO_MAX_LODS] = { 0 };
+        uint32_t*   m_coarseHostTable[SVO_MAX_LODS]      = { nullptr };
+        CUdeviceptr m_coarseDeviceTable[SVO_MAX_LODS][2] = { { 0 } };
         size_t      m_coarseTableCells[SVO_MAX_LODS]  = { 0 };
         CUdeviceptr m_coarsePool[SVO_MAX_LODS]        = { 0 };
         uint32_t    m_coarsePageCount[SVO_MAX_LODS]   = { 0 };
@@ -325,8 +340,8 @@ namespace compute::svo {
         CUdeviceptr m_dParentChain[SVO_MAX_LODS]      = { 0 };
         uint32_t    m_parentChainCount[SVO_MAX_LODS]  = { 0 };
 
-        mutable size_t m_coarseDirtyBegin[SVO_MAX_LODS] = {};
-        mutable size_t m_coarseDirtyEnd[SVO_MAX_LODS]   = {};
+        mutable size_t m_coarseDirtyBegin[SVO_MAX_LODS][2] = {};
+        mutable size_t m_coarseDirtyEnd[SVO_MAX_LODS][2]   = {};
 
         uint32_t dimOf(uint32_t lod, uint32_t axis) const {
             return (lod < SVO_MAX_LODS) ? m_coarseGrid[lod][axis] : 0;
@@ -335,18 +350,24 @@ namespace compute::svo {
         void computeCoarseGrids();
 
         void markCoarseEntryDirty(uint32_t lod, size_t cell) const {
-            if (cell < m_coarseDirtyBegin[lod]) m_coarseDirtyBegin[lod] = cell;
-            if (cell + 1 > m_coarseDirtyEnd[lod]) m_coarseDirtyEnd[lod] = cell + 1;
+            for (uint32_t b = 0; b < 2; ++b) {
+                if (cell < m_coarseDirtyBegin[lod][b]) m_coarseDirtyBegin[lod][b] = cell;
+                if (cell + 1 > m_coarseDirtyEnd[lod][b]) m_coarseDirtyEnd[lod][b] = cell + 1;
+            }
         }
 
         void markTableEntryDirty(size_t macroIdx) const {
-            if (macroIdx < m_dirtyBegin) m_dirtyBegin = macroIdx;
-            if (macroIdx + 1 > m_dirtyEnd) m_dirtyEnd = macroIdx + 1;
+            for (uint32_t b = 0; b < 2; ++b) {
+                if (macroIdx < m_dirtyBegin[b]) m_dirtyBegin[b] = macroIdx;
+                if (macroIdx + 1 > m_dirtyEnd[b]) m_dirtyEnd[b] = macroIdx + 1;
+            }
         }
 
         void markWholeTableDirty() const {
-            m_dirtyBegin = 0;
-            m_dirtyEnd   = (size_t)m_gridX * m_gridY * m_gridZ;
+            for (uint32_t b = 0; b < 2; ++b) {
+                m_dirtyBegin[b] = 0;
+                m_dirtyEnd[b]   = (size_t)m_gridX * m_gridY * m_gridZ;
+            }
         }
 
         static constexpr size_t kMaxNewDensityQueued = 65536;
@@ -374,9 +395,6 @@ namespace compute::svo {
         CUtexObject      m_globalTexture = 0;
         uint32_t         m_globalSrvIdx = 0;
 
-        std::vector<PageUpdateCmd> m_updateQueue;
-        CUdeviceptr m_deviceUpdateQueue = 0;
-        uint32_t    m_maxUpdates = 16384;
 
         std::unordered_map<uint64_t, PageHandle> m_pages;
         mutable std::mutex m_mutex;

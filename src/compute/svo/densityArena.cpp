@@ -22,29 +22,6 @@ const char* toString(AcquireStatus status) {
     return "?";
 }
 
-void DensityArena::lruUnlink(uint32_t slot) {
-    if (!m_inLru[slot]) return;
-
-    const uint32_t prev = m_lruPrev[slot];
-    const uint32_t next = m_lruNext[slot];
-
-    if (prev != kInvalidSlot) m_lruNext[prev] = next; else m_lruHead = next;
-    if (next != kInvalidSlot) m_lruPrev[next] = prev; else m_lruTail = prev;
-
-    m_lruPrev[slot] = m_lruNext[slot] = kInvalidSlot;
-    m_inLru[slot] = 0;
-}
-
-void DensityArena::lruPushBack(uint32_t slot) {
-    if (m_inLru[slot]) return;
-
-    m_lruPrev[slot] = m_lruTail;
-    m_lruNext[slot] = kInvalidSlot;
-    if (m_lruTail != kInvalidSlot) m_lruNext[m_lruTail] = slot; else m_lruHead = slot;
-    m_lruTail = slot;
-    m_inLru[slot] = 1;
-}
-
 void DensityArena::applySlotCounters(const Slot& s, int sign) {
     auto bump = [sign](uint32_t& v) { if (sign > 0) ++v; else --v; };
 
@@ -60,43 +37,16 @@ DensityArena::SlotEdit::SlotEdit(DensityArena& arena, uint32_t slot)
 }
 
 DensityArena::SlotEdit::~SlotEdit() {
-    const Slot& s = a.m_slots[i];
-    a.applySlotCounters(s, +1);
-
-    const bool shouldBeIn = s.evictable();
-    if (!shouldBeIn) {
-        a.lruUnlink(i);
-    } else if (!a.m_inLru[i]) {
-        a.lruPushBack(i);
-    } else if (s.lastSeenTick != seenTickBefore) {
-        a.lruUnlink(i);
-        a.lruPushBack(i);
-    }
+    a.applySlotCounters(a.m_slots[i], +1);
 }
 
 void DensityArena::rebuildIndices() {
     const uint32_t n = static_cast<uint32_t>(m_slots.size());
 
-    m_lruPrev.assign(n, kInvalidSlot);
-    m_lruNext.assign(n, kInvalidSlot);
-    m_inLru.assign(n, 0);
-    m_lruHead = m_lruTail = kInvalidSlot;
-
-    m_freeSlots.clear();
-    m_freeSlots.reserve(n);
-
     m_stats.slotsInUse = m_stats.freeSlots = 0;
     m_stats.pinnedSlots = 0;
 
-    for (uint32_t k = n; k-- > 0; ) {
-        if (m_slots[k].state == SlotState::Free) m_freeSlots.push_back(k);
-    }
-
-    for (uint32_t k = 0; k < n; ++k) {
-        const Slot& s = m_slots[k];
-        applySlotCounters(s, +1);
-        if (s.evictable()) lruPushBack(k);
-    }
+    for (uint32_t k = 0; k < n; ++k) applySlotCounters(m_slots[k], +1);
 }
 
 bool DensityArena::validateIndices() const {
@@ -116,34 +66,22 @@ bool DensityArena::validateIndices() const {
     check("slotsInUse",    m_stats.slotsInUse,    oracle.m_stats.slotsInUse);
     check("freeSlots",     m_stats.freeSlots,     oracle.m_stats.freeSlots);
     check("pinnedSlots",   m_stats.pinnedSlots,   oracle.m_stats.pinnedSlots);
-    check("freeList",      m_freeSlots.size(),    oracle.m_freeSlots.size());
 
-    size_t walked = 0;
-    uint32_t prev = kInvalidSlot;
-    for (uint32_t i = m_lruHead; i != kInvalidSlot; i = m_lruNext[i]) {
-        if (m_lruPrev[i] != prev) {
-            LOG_ERROR("[DensityArena] LRU back link at slot {} disagrees with the forward one.", i);
+    size_t bound = 0;
+    for (const auto& [macroIdx, slot] : m_residency) {
+        if (slot >= m_slots.size() || m_slots[slot].macroIdx != macroIdx) {
+            LOG_ERROR("[DensityArena] chunk {} maps to slot {}, which does not hold it.",
+                      macroIdx, slot);
             ok = false;
-            break;
+            continue;
         }
-        if (!m_slots[i].evictable()) {
-            LOG_ERROR("[DensityArena] slot {} is in the LRU list and is not evictable.", i);
+        if (m_slots[slot].state != SlotState::Resident) {
+            LOG_ERROR("[DensityArena] chunk {} maps to slot {}, which is free.", macroIdx, slot);
             ok = false;
         }
-        prev = i;
-        if (++walked > m_slots.size()) {
-            LOG_ERROR("[DensityArena] the LRU list has a cycle.");
-            return false;
-        }
+        ++bound;
     }
-    if (prev != m_lruTail) {
-        LOG_ERROR("[DensityArena] the LRU tail is not the last node the head reaches.");
-        ok = false;
-    }
-
-    size_t evictableSlots = 0;
-    for (const Slot& s : m_slots) if (s.evictable()) ++evictableSlots;
-    check("lruMembers", walked, evictableSlots);
+    check("boundSlots", bound, m_stats.slotsInUse);
 
     return ok;
 }
@@ -180,49 +118,8 @@ uint32_t DensityArena::slotOf(uint32_t macroIdx) const {
     return it == m_residency.end() ? kInvalidSlot : it->second;
 }
 
-uint32_t DensityArena::findFreeSlot() {
-    if (m_freeSlots.empty()) return kInvalidSlot;
-    const uint32_t slot = m_freeSlots.back();
-    m_freeSlots.pop_back();
-    return slot;
-}
-
-void DensityArena::takeFreeSlot(uint32_t slot) {
-    for (size_t i = 0; i < m_freeSlots.size(); ++i) {
-        if (m_freeSlots[i] != slot) continue;
-        m_freeSlots[i] = m_freeSlots.back();
-        m_freeSlots.pop_back();
-        return;
-    }
-}
-
-uint32_t DensityArena::findEvictionVictim(bool ignoreWorkingSetLock) {
-    uint32_t victim = kInvalidSlot;
-    uint32_t locked = 0;
-    uint32_t steps  = 0;
-
-    ++m_stats.evictionSearches;
-
-    for (uint32_t i = m_lruHead; i != kInvalidSlot; i = m_lruNext[i]) {
-        ++steps;
-
-        if (!ignoreWorkingSetLock && isWorkingSetLocked(m_slots[i])) { ++locked; continue; }
-
-        victim = i;
-        break;
-    }
-
-    m_stats.evictionScanSteps += steps;
-
-    if (victim == kInvalidSlot && locked > 0) ++m_stats.workingSetRefusals;
-
-    return victim;
-}
-
 AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
-                                    uint32_t& outEvictedMacro,
-                                    bool ignoreWorkingSetLock,
-                                    AcquireMode mode) {
+                                    uint32_t& outEvictedMacro) {
     outEvictedMacro = UINT32_MAX;
 
     const uint32_t existing = slotOf(macroIdx);
@@ -236,17 +133,12 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
         m_recentlyEvicted.erase(seen);
     }
 
-    uint32_t slot;
-    if (m_policy) {
-        slot = m_policy->chooseSlot(macroIdx, ignoreWorkingSetLock, mode);
+    const uint32_t slot = m_policy ? m_policy->chooseSlot(macroIdx) : kInvalidSlot;
 
-        if (slot < m_slots.size()) takeFreeSlot(slot);
-    } else {
-        slot = findFreeSlot();
-
-        if (slot == kInvalidSlot && mode != AcquireMode::Opportunistic) {
-            slot = findEvictionVictim(ignoreWorkingSetLock);
-        }
+    if (slot != kInvalidSlot && slot >= m_slots.size()) {
+        const size_t had = m_slots.size();
+        m_slots.resize(static_cast<size_t>(slot) + 1u);
+        m_stats.freeSlots += static_cast<uint32_t>(m_slots.size() - had);
     }
 
     if (slot == kInvalidSlot) {
@@ -266,8 +158,6 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
     {
         SlotEdit edit(*this, slot);
 
-        lruUnlink(slot);
-
         Slot& s = m_slots[slot];
         s = Slot{};
         s.macroIdx = macroIdx;
@@ -284,12 +174,11 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
     return AcquireStatus::Acquired;
 }
 
-bool DensityArena::hasEvictableSlot() const {
-    return !m_freeSlots.empty() || m_lruHead != kInvalidSlot;
-}
-
 bool DensityArena::hasEvictableResident() const {
-    return m_lruHead != kInvalidSlot;
+    for (const Slot& s : m_slots) {
+        if (s.evictable()) return true;
+    }
+    return false;
 }
 
 bool DensityArena::releaseSlotFor(uint32_t macroIdx) {
@@ -302,11 +191,9 @@ bool DensityArena::releaseSlotFor(uint32_t macroIdx) {
 
     {
         SlotEdit edit(*this, slot);
-        lruUnlink(slot);
         m_slots[slot] = Slot{};
     }
 
-    m_freeSlots.push_back(slot);
     return true;
 }
 
@@ -350,14 +237,6 @@ void DensityArena::noteVisible(uint32_t macroIdx) {
     ++m_stats.visibleHits;
 }
 
-uint32_t DensityArena::lockedSlots() const {
-    uint32_t locked = 0;
-    for (const Slot& s : m_slots) {
-        if (s.state != SlotState::Free && isWorkingSetLocked(s)) ++locked;
-    }
-    return locked;
-}
-
 uint64_t DensityArena::lastSeenTick(uint32_t macroIdx) const {
     const uint32_t slot = slotOf(macroIdx);
     return slot == kInvalidSlot ? 0 : m_slots[slot].lastSeenTick;
@@ -389,10 +268,9 @@ void DensityArena::collectSlots(std::vector<SlotView>& out) const {
         v.state  = s.state;
         if (s.state == SlotState::Free) continue;
 
-        v.macroIdx         = s.macroIdx;
-        v.pins             = s.pins;
-        v.workingSetLocked = isWorkingSetLocked(s);
-        v.lastSeenTick     = s.lastSeenTick;
+        v.macroIdx     = s.macroIdx;
+        v.pins         = s.pins;
+        v.lastSeenTick = s.lastSeenTick;
     }
 }
 

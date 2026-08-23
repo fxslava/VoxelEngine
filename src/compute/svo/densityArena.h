@@ -16,8 +16,6 @@ namespace compute::svo {
     struct DensityArenaConfig {
         uint32_t slotCount = 256;
 
-        uint32_t workingSetLockTicks = 2;
-
         uint32_t sectorPrefetchPages = kPagesPerSector;
     };
 
@@ -46,11 +44,6 @@ namespace compute::svo {
 
         uint64_t acquireFailures = 0;
 
-        uint64_t workingSetRefusals = 0;
-
-        uint64_t evictionSearches  = 0;
-        uint64_t evictionScanSteps = 0;
-
         uint64_t visibleHits = 0;
 
         uint64_t visibleMisses = 0;
@@ -58,18 +51,11 @@ namespace compute::svo {
         uint64_t refaults = 0;
     };
 
-    enum class AcquireMode : uint8_t {
-        Required = 0,
-        Opportunistic,
-        ReplaceInvisible,
-    };
-
     class IArenaResidency {
     public:
         virtual ~IArenaResidency() = default;
 
-        virtual uint32_t chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock,
-                                    AcquireMode mode) = 0;
+        virtual uint32_t chooseSlot(uint32_t macroIdx) = 0;
 
         virtual void onBound(uint32_t macroIdx, uint32_t slot) = 0;
 
@@ -105,17 +91,11 @@ namespace compute::svo {
 
         IArenaResidency* residencyPolicy() const { return m_policy; }
 
-        AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro,
-                              bool ignoreWorkingSetLock = false,
-                              AcquireMode mode = AcquireMode::Required);
-
-        bool hasEvictableSlot() const;
+        AcquireStatus acquire(uint32_t macroIdx, uint32_t& outSlot, uint32_t& outEvictedMacro);
 
         bool hasEvictableResident() const;
 
         bool releaseSlotFor(uint32_t macroIdx);
-
-        uint32_t lockedSlots() const;
 
         bool pin(uint32_t macroIdx);
 
@@ -140,8 +120,6 @@ namespace compute::svo {
             SlotState state = SlotState::Free;
             uint32_t  pins = 0;
 
-            bool      workingSetLocked = false;
-
             uint64_t  lastSeenTick = 0;
         };
 
@@ -164,28 +142,7 @@ namespace compute::svo {
             }
         };
 
-        uint32_t findFreeSlot();
-        uint32_t findEvictionVictim(bool ignoreWorkingSetLock);
-
-        bool isWorkingSetLocked(const Slot& slot) const {
-            return slot.lastVisibleTick != 0
-                && (m_tick - slot.lastVisibleTick) < m_config.workingSetLockTicks;
-        }
-
-        std::vector<uint32_t> m_freeSlots;
-
-        std::vector<uint32_t> m_lruPrev;
-        std::vector<uint32_t> m_lruNext;
-        std::vector<uint8_t>  m_inLru;
-        uint32_t m_lruHead = kInvalidSlot;
-        uint32_t m_lruTail = kInvalidSlot;
-
         IArenaResidency* m_policy = nullptr;
-
-        void takeFreeSlot(uint32_t slot);
-
-        void lruUnlink(uint32_t slot);
-        void lruPushBack(uint32_t slot);
 
         void rebuildIndices();
 

@@ -292,6 +292,10 @@ set(SOURCE_COMPUTE_SVO
     # encode it back out on eviction, and flip the page table between the page
     # index and SVO_PAGE_COMPRESSED.
     src/compute/svo/densityPager.h src/compute/svo/densityPager.cpp
+    # Where a victim is chosen, and the only place one is. The ledger holds the
+    # pages and refuses to search; this plans against the same sorted queues the
+    # geometry frame uses, so density pages and mesh vertices obey one law.
+    src/compute/svo/pageResidencyPlanner.h src/compute/svo/pageResidencyPlanner.cpp
     # The four-phase frame. Device-free by construction: phase 1 builds the two
     # queues from the ledger and mutates nothing, phase 2 zips them into the
     # frame's one batch, and phases 3 and 4 drive a sink. It knows nothing about
@@ -479,6 +483,10 @@ set(TEST_SUITES
     # release hands one page to two owners, and a holed MIP pyramid leaves a
     # page whose parent is missing for the ancestor walk to read straight past.
     tests/suites/test_cascade_budget_coordinator.cpp
+    # Device-free: the eviction ORDER, now that it belongs to the planner rather
+    # than to a search inside the ledger. Fine before coarse, coldest first, never
+    # a page the plan needs, never a parent with resident children.
+    tests/suites/test_page_residency_planner.cpp
     # Device-free: the four-phase frame against fakes. The ordering laws the
     # whole migration rests on, asserted before any of the GPU halves move.
     tests/suites/test_virtual_geometry_frame.cpp

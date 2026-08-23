@@ -511,7 +511,10 @@ namespace compute::render {
         if (m_smoothRebuildPending) rebuildSmoothPool();
         if (m_cacheRebuildPending)  rebuildGeometryCache();
 
-        if (!m_cacheEnabled) return;
+        if (!m_cacheEnabled) {
+            if (m_svo && m_cuda) m_svo->flipPageTables(m_cuda->getAsyncStream());
+            return;
+        }
 
         if (m_dataReady) primeCacheFromNewDensity();
 

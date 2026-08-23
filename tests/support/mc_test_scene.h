@@ -129,7 +129,7 @@ inline void uploadSinglePage(CudaManager* cuda,
         static_cast<size_t>(page->pageIndex) * compute::svo::getLodPageBytes(0);
     ASSERT_EQ(cuMemcpyHtoDAsync(pagePtr, densities.data(), densities.size(), stream), CUDA_SUCCESS);
 
-    svo.flushTableToGPU(stream);
+    svo.flipPageTables(stream);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 }
 

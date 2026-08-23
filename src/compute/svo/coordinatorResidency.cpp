@@ -49,30 +49,22 @@ uint32_t CoordinatorResidency::macroOf(PageKey key) const {
     return cy * m_gridX * m_gridZ + cz * m_gridX + cx;
 }
 
-uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock,
-                                          AcquireMode mode) {
-    (void)ignoreWorkingSetLock;
+uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx) {
     if (!m_pages) return kInvalidSlot;
 
     const PageKey key = keyOf(macroIdx);
-    RequestMode request = RequestMode::Normal;
-    if (mode == AcquireMode::Opportunistic)         request = RequestMode::Opportunistic;
-    else if (mode == AcquireMode::ReplaceInvisible) request = RequestMode::ReplaceInvisible;
 
-    uint32_t    page = memory::kInvalidPage;
-    EvictedPage victim;
-    const PageGrant grant = m_pages->requestPage(key, page, &victim, request);
-
-    if (grant == PageGrant::Denied) {
-        if (request == RequestMode::Normal) ++m_stats.refusals;
-        else                                ++m_stats.opportunisticDrops;
-        return kInvalidSlot;
-    }
-
-    if (grant == PageGrant::AlreadyResident) {
+    if (m_pages->isResident(key)) {
         ++m_stats.desyncs;
         LOG_ERROR("[CoordinatorResidency] chunk {} is resident in the ledger and not in the "
                   "arena -- the two have drifted", macroIdx);
+        return m_pages->pageOf(key);
+    }
+
+    const uint32_t page = m_pages->acquirePageFor(key);
+    if (page == memory::kInvalidPage) {
+        ++m_stats.refusals;
+        return kInvalidSlot;
     }
 
     ++m_stats.grants;

@@ -232,7 +232,6 @@ namespace editor {
                 m.slotsInUse    = a.slotsInUse;
                 m.freeSlots     = a.freeSlots;
                 m.pinnedSlots   = a.pinnedSlots;
-                m.lockedSlots   = pager->arena().lockedSlots();
                 m.slotBytes     = compute::svo::kArenaSlotBytes;
 
                 for (uint32_t s = 0; s < m.slotCount; ++s) {
@@ -242,9 +241,6 @@ namespace editor {
                 m.acquires           = a.acquires;
                 m.evictions          = a.evictions;
                 m.acquireFailures    = a.acquireFailures;
-                m.workingSetRefusals = a.workingSetRefusals;
-                m.evictionSearches   = a.evictionSearches;
-                m.evictionScanSteps  = a.evictionScanSteps;
 
                 m.boundarySampleFaults  = p.boundarySampleFaults;
                 m.deferredAnnouncements = p.deferredAnnouncements;
@@ -335,7 +331,7 @@ namespace editor {
                             cell.cx = rem % gridX;
                         }
                         cell.pins   = v.pins;
-                        cell.locked = v.workingSetLocked;
+                        cell.locked = false;
                         cell.age    = now > v.lastSeenTick ? now - v.lastSeenTick : 0;
 
                         cell.kind = (!coarse && pager->slotIsGhostNeighbour(s))
@@ -1097,20 +1093,37 @@ namespace editor {
                          geo.residencyRefusals);
             }
 
+            if (compute::svo::SvoManager* svoManager = simEngine.getSvoManager()) {
+                const compute::svo::SvoManager::PageTableVram vram = svoManager->pageTableVram();
+
+                std::string perCascade;
+                for (uint32_t lod = 1; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                    if (vram.coarseBytesPerBuffer[lod] == 0) continue;
+                    if (!perCascade.empty()) perCascade += " ";
+                    perCascade += "L" + std::to_string(lod) + ":"
+                                + std::to_string(vram.coarseBytesPerBuffer[lod] / 1024) + "KiB";
+                }
+
+                LOG_INFO("[Editor] Page tables: fine {} B/buffer, {} coarse cascades {} B/buffer "
+                         "[{}], {} B per buffer, x{} buffers = {} B VRAM ({:.3f} MiB), plus {} B "
+                         "pinned host",
+                         vram.fineBytesPerBuffer, vram.coarseCascades,
+                         vram.coarseBytesPerBufferTotal,
+                         perCascade.empty() ? "none up" : perCascade,
+                         vram.deviceBytesPerBuffer, vram.buffers, vram.deviceBytesTotal,
+                         vram.deviceBytesTotal / (1024.0 * 1024.0), vram.hostPinnedBytes);
+            }
+
             if (const compute::svo::DensityPager* pager = simEngine.getDensityPager()) {
                 const compute::svo::DensityArenaStats& arena = pager->arena().stats();
-                const double avgScan = arena.evictionSearches
-                    ? (double)arena.evictionScanSteps / (double)arena.evictionSearches : 0.0;
 
-                LOG_INFO("[Editor] Arena: {}/{} slots used [{}], {} pinned | refusals {} "
-                         "(working set {}) | victim search {:.1f} slots avg over {} searches",
+                LOG_INFO("[Editor] Arena: {}/{} slots used [{}], {} pinned | refusals {}, "
+                         "{} refaults inside the window",
                          arena.slotsInUse, arena.slotsInUse + arena.freeSlots,
                          arena.freeSlots == 0
-                             ? "FULL is the healthy steady state for an LRU -- refusals is the fault signal"
+                             ? "FULL is the healthy steady state -- refusals is the fault signal"
                              : "has headroom",
-                         arena.pinnedSlots,
-                         arena.acquireFailures, arena.workingSetRefusals,
-                         avgScan, arena.evictionSearches);
+                         arena.pinnedSlots, arena.acquireFailures, arena.refaults);
 
                 const compute::svo::DensityPagerStats& pagerStats = pager->stats();
                 uint32_t ghosts = 0;
@@ -2413,10 +2426,8 @@ namespace editor {
                     << "slots          " << m.slotsInUse << " / " << m.slotCount
                     << "  (free " << m.freeSlots << ")\n"
                     << "pinned         " << m.pinnedSlots << "\n"
-                    << "locked         " << m.lockedSlots << "\n"
                     << "ghosts         " << m.ghostSlots << "\n"
                     << "acquireFails   " << m.acquireFailures << "\n"
-                    << "wsRefusals     " << m.workingSetRefusals << "\n"
                     << "evictions      " << m.evictions << "\n\n";
 
             summary << "[cascades] lod,live,inUse,slots,groups,chunksPerGroup,fills,blends,"

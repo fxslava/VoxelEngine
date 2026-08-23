@@ -144,13 +144,10 @@ namespace compute {
         if (paging) {
             svo::CascadeBudgetConfig budget;
             budget.maxLod                = svo::SVO_MAX_LODS;
-            budget.ruthlessEviction      = true;
             budget.maxPagesPerCascade[0] = densityArenaSlots;
             for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
                 budget.maxPagesPerCascade[lod] = pagesPerCascade[lod];
             }
-            budget.opportunisticReserve = m_svoManager->unifiedPool()
-                                        ? m_svoManager->unifiedPool()->pageCount() / 8u : 0u;
 
             m_pageManager = std::make_unique<svo::GlobalPageManager>();
             if (!m_pageManager->initialize(m_svoManager.get(), m_svoManager->unifiedPool(),

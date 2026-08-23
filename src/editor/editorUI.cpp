@@ -2041,7 +2041,7 @@ namespace editor {
         snprintf(overlay, sizeof(overlay), "%u in use / %u free", m.slotsInUse, m.freeSlots);
         ImGui::ProgressBar(used, ImVec2(-FLT_MIN, 0.0f), overlay);
 
-        ImGui::Text("Pinned %u | Locked %u", m.pinnedSlots, m.lockedSlots);
+        ImGui::Text("Pinned %u", m.pinnedSlots);
 
         const float ghostShare = m.slotsInUse ? (float)m.ghostSlots / (float)m.slotsInUse : 0.0f;
         if (ghostShare > 0.5f) {
@@ -2065,20 +2065,6 @@ namespace editor {
                               "in the world rather than a saving.",
                               (unsigned long long)m.boundarySampleFaults,
                               (unsigned long long)m.deferredAnnouncements);
-        }
-
-        if (m.evictionSearches > 0) {
-            ImGui::TextDisabled("Victim walk: %.1f slots avg over %llu searches | refusals %llu",
-                                (double)m.evictionScanSteps / (double)m.evictionSearches,
-                                (unsigned long long)m.evictionSearches,
-                                (unsigned long long)m.workingSetRefusals);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Allocation is a pop off a free list and eviction is an unlink\n"
-                                  "from an LRU list, so both are O(1) and this walk should be a\n"
-                                  "few nodes. Back near the slot count means the cold end of the\n"
-                                  "list is full of candidates the working-set lock is refusing --\n"
-                                  "a SIZING problem, not an indexing one. Read it with refusals.");
-            }
         }
 
         drawDiagnosticsDumpButton();

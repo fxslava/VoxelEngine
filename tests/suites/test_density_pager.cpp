@@ -383,11 +383,9 @@ TEST_F(DensityPagerTest, AnIdleCascadeLendsItsShareToABusyOne) {
 
     uint32_t taken = 0;
     for (uint32_t i = 0; i < capacity; ++i) {
-        uint32_t page = compute::memory::kInvalidPage;
-        if (pages.requestPage(makePageKey(static_cast<int32_t>(i), 0, 0, 1), page) ==
-            PageGrant::Denied) {
-            break;
-        }
+        const uint32_t page =
+            pages.acquirePageFor(makePageKey(static_cast<int32_t>(i), 0, 0, 1));
+        if (page == compute::memory::kInvalidPage) break;
         ++taken;
     }
 
@@ -420,10 +418,9 @@ TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
     const PageKey pinned = makePageKey(0, 0, 0, 1);
     const PageKey other  = makePageKey(1, 0, 0, 1);
 
-    uint32_t page = compute::memory::kInvalidPage;
-    ASSERT_NE(pages.requestPage(pinned, page), PageGrant::Denied);
-    const uint32_t pinnedPage = page;
-    ASSERT_NE(pages.requestPage(other, page), PageGrant::Denied);
+    const uint32_t pinnedPage = pages.acquirePageFor(pinned);
+    ASSERT_NE(pinnedPage, compute::memory::kInvalidPage);
+    ASSERT_NE(pages.acquirePageFor(other), compute::memory::kInvalidPage);
 
     ASSERT_TRUE(pages.pin(pinned));
     EXPECT_EQ(pages.pinnedPages(1), 1u);
@@ -432,8 +429,7 @@ TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
         for (int32_t y = 0; y < 2; ++y) {
             for (int32_t x = 0; x < 2; ++x) {
                 if (x == 0 && y == 0 && z == 0) continue;
-                uint32_t fresh = compute::memory::kInvalidPage;
-                pages.requestPage(makePageKey(x, y, z, 1), fresh);
+                pages.acquirePageFor(makePageKey(x, y, z, 1));
             }
         }
     }

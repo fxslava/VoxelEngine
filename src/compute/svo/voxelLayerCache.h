@@ -70,6 +70,38 @@ namespace compute::svo {
 
         std::function<bool(uint32_t, uint32_t)> m_onSectorMiss;
 
+        // The layer caches keep a round-robin of their own, permanently. They are
+        // not the render cache: a layer slot holds decoded bitstream pages that
+        // nothing outside this class can name, so there is no global ledger to
+        // plan against and no cascade order to obey. The arena chooses no slot on
+        // its own -- this is the smallest policy that can be handed one.
+        class RoundRobinSlots final : public IArenaResidency {
+        public:
+            void attach(DensityArena* arena, uint32_t slots) {
+                m_arena = arena;
+                m_slots = slots;
+                m_cursor = 0;
+                m_occupied.assign(slots, 0u);
+            }
+
+            uint32_t chooseSlot(uint32_t) override;
+
+            void onBound(uint32_t, uint32_t slot) override {
+                if (slot < m_occupied.size()) m_occupied[slot] = 1u;
+            }
+            void onUnbound(uint32_t, uint32_t slot) override {
+                if (slot < m_occupied.size()) m_occupied[slot] = 0u;
+            }
+
+        private:
+            DensityArena* m_arena = nullptr;
+            uint32_t      m_slots = 0;
+            uint32_t      m_cursor = 0;
+            std::vector<uint8_t> m_occupied;
+        };
+
+        RoundRobinSlots m_slotPolicy;
+
         DensityArena m_arena;
         SectorDecoder m_decoder;
 

@@ -11,8 +11,6 @@ namespace compute::svo {
         uint64_t grants   = 0;
         uint64_t refusals = 0;
 
-        uint64_t opportunisticDrops = 0;
-
         uint64_t desyncs = 0;
 
         uint64_t evictions = 0;
@@ -41,8 +39,7 @@ namespace compute::svo {
         GlobalPageManager*        pages()  { return m_pages; }
         CascadeBudgetCoordinator& budget() { return m_pages->coordinator(); }
 
-        uint32_t chooseSlot(uint32_t macroIdx, bool ignoreWorkingSetLock,
-                            AcquireMode mode) override;
+        uint32_t chooseSlot(uint32_t macroIdx) override;
         void     onBound(uint32_t macroIdx, uint32_t slot) override;
         void     onUnbound(uint32_t macroIdx, uint32_t slot) override;
 

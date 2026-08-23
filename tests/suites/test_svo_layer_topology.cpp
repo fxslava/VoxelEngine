@@ -222,7 +222,7 @@ protected:
     }
 
     void publishTables() {
-        svo.flushTableToGPU(stream);
+        svo.flipPageTables(stream);
         for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
             if (svo.coarseCascadeReady(lod)) svo.flushCoarseTableToGPU(lod, stream);
         }

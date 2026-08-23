@@ -46,10 +46,13 @@ evicted to make room for a chunk nobody asked for.
 This severs eviction policy from data loss: an eviction bug is a cache miss and a pop-in, not
 destroyed work.
 
-The one concession to I/O amplification is `ReplaceInvisible`, the canonical pre-fetch policy:
-when one I/O faults in a sector, the siblings it brought back for free may displace pages that
-are **cold this frame** and never one that is visible. A chunk visible this frame was
-requested this frame, so the invariant "unrequested never costs requested" holds exactly.
+The one concession to I/O amplification is the pre-fetch policy: when one I/O faults in a
+sector, the siblings it brought back for free may displace pages that are **cold this frame** and
+never one that is visible. A chunk visible this frame was requested this frame, so the invariant
+"unrequested never costs requested" holds exactly. Under the four-phase pipeline this stops being
+a `RequestMode` on a demand-driven call and becomes a matching rule: prefetched siblings enter the
+addition queue behind everything visible, and may only be matched against eviction-queue entries
+that are cold this frame.
 
 **The voxelizer writes to the durable store and to nothing else.** It never touches, locks,
 invalidates or refills a page in `DensityPager`, `UnifiedPagePool` or any `VoxelLayerCache`.
@@ -84,7 +87,7 @@ index into a finite grid.
 | term | means | produces | owner |
 |---|---|---|---|
 | **VOXELIZATION** | converting a procedural layer / CSG into discrete stored voxels | density, at every cascade down to max depth, in one pass | `OfflineVoxelizer` |
-| **BAKING** | generating mesh vertices from density | Marching Cubes triangles | `VoxelBakePipeline` |
+| **BAKING** | generating mesh vertices from density | Marching Cubes triangles | `VirtualGeometryManager` |
 
 Neither word may be used for the other. A voxelization pass writes *all* LODs — the coarse
 levels are never re-derived at runtime for a voxelized layer.
@@ -129,6 +132,105 @@ on a worker thread. The main thread's whole involvement is three bounded acts pe
 task, sample its progress, and consume its finished result. If a frame can be made longer by how
 much work was asked for, the work is in the wrong place. The contract that makes this checkable
 is below.
+
+**9. The frame is four phases, and every mutation names one.**
+
+Residency, geometry and the page tables change in exactly one phase of the tick, and nothing
+reads what that phase writes. Reading and writing are separated in time rather than guarded by a
+lock, so there is no pin, no refcount, no epoch and no quarantine fence: a use-after-free on a
+cache page is not defended against, it is unrepresentable. Code that wants to mutate the cache
+outside its phase is wrong about which phase it belongs to, and the fix is never a lock.
+
+What this costs is that the decision must be made in advance and in full. What enters the cache,
+what leaves it and how much of it is meshed are all settled before a byte moves. Work that cannot
+be sized ahead of the frame it runs in cannot be scheduled by this pipeline at all.
+
+---
+
+## The Virtual Geometry Pipeline
+
+`VirtualGeometryManager` owns the tick. `DensityArena`, `CascadeBudgetCoordinator`,
+`UnifiedPagePool` and `PingPongMeshCache` are passive buffers it drives; none of them chooses a
+victim, faults anything in, or decides when to compact.
+
+**Phase 1 — visibility and queue generation.** The visible set arrives from `MeshResolution` and
+`SvoScout`. Two queues are built from it and the ledger, and nothing is mutated:
+
+- the **addition queue** — visible and not resident — radix-sorted coarse-to-fine, so an ancestor
+  is always requested ahead of its children;
+- the **eviction queue** — resident and not needed — radix-sorted fine-to-coarse and filtered by
+  `residentChildren == 0`, so the pyramid survives the frame.
+
+The needed set is not just the visible set. Every page the frame's own work depends on — the
+boundary neighbourhood a mesh dispatch samples, the ancestor chain an addition implies — is a
+member of it, which is how the pin's job gets done without a pin: protection is a
+queue-construction filter, evaluated once, rather than a refcount held across time.
+
+**Phase 2 — queue matching, and the only place a budget is spent.** The two queues are zipped 1:1
+into a list of *overwrite physical slot X with chunk Y* operations. The zip is linear and takes
+`min(additions, evictions + free slots, mesh budget this frame)` — the mesh budget is the binding
+term, so **a chunk enters the density cache only if there is room to mesh it in the same frame**.
+Density residency and geometry residency are one decision about one batch and cannot drift apart.
+
+**Phase 3 — the synchronisation barrier.** The operations are applied to the ledger and the page
+tables. No geometry is drawn and no page table is read while it runs. The barrier is bought with
+**double-buffered page tables**, not with a stall: the fine table and all eleven coarse tables
+flip as one atomic set at the phase boundary, readers hold the active set for a whole frame, and
+reader and writer never address the same allocation. A `LodSampling` is resolved from the active
+set within a phase and never cached across a flip — a stale device pointer carried over a flip
+reads the buffer being written, which is the exact failure the barrier exists to make impossible.
+
+**Phase 4 — meshing and unconditional compaction.** The batch chosen in Phase 2 is generated and
+meshed into the head of the write buffer, the surviving geometry is compacted into its tail, and
+the buffers swap. Compaction runs **every frame, with no dead-fraction threshold and no deferred
+swap**: a GPU prefix scan over an alive-flag buffer costs a fraction of a millisecond, and a
+conditional compaction is a scheduling variable that has to be reasoned about on every frame it
+does not run. `algo::exclusiveScan` produces the survivors' new offsets, so the indirection table
+is rebuilt from the same prefix sums that moved the vertices rather than from host-side
+bookkeeping.
+
+The SVO flip and the buffer swap land at the same phase boundary. The renderer sees a matched
+page-table-and-geometry pair or the previous one, never a mixture.
+
+### What the pipeline retires
+
+| mechanism | why it is gone |
+|---|---|
+| `pin()` / `unpin()` / `pinCount()` | Phase 3 is the mutual exclusion, and Phase 1's needed set is what keeps a page the frame depends on out of the eviction queue. |
+| `takeFreeSlot`, `findEvictionVictim`, the arena LRU | Victims are chosen once per frame by a radix sort over the whole candidate set, never searched for per allocation. |
+| `AllocationTransaction`, `unwind()`, `m_inFlight`, `RequestMode`, `PageGrant` | A transaction exists to roll back a partial demand-driven chain. Phase 2 commits a complete batch or none of it. |
+| Generation counters and epochs | Two of the three tracked a write-back gap that no longer exists; the third was a per-job dedupe stamp. |
+| The multi-tick `BakeJob` state machine | Estimate and mesh are one in-frame dispatch chain on one stream, so nothing can supersede a batch mid-flight. |
+
+Pins survive in exactly one place. `RamStagingCache` guards host packets against
+`PacketIoThreadPool` worker threads, which no GPU frame boundary has authority over.
+
+### The cache holds no truth
+
+Rule 2 already said the render cache is a mirror. Write-through is what makes that true of the
+*edit* path as well, and it is what lets the generation counters die without losing data.
+
+**An edit is durable before it is visible.** A stroke writes into a durable `VoxelLayer`
+bitstream synchronously and then invalidates. It never mutates a resident page and waits for a
+debounced encoder to catch up, so `Slot::generation != encodedGeneration` — which existed only to
+name the window between those two events — has nothing left to measure. The encode path,
+`SlotState::Encoding`, `WriteSource`, and the `edited` / `voxelized` / `irreproducible` /
+`holdsOnlyCopy` stickiness are retired with it.
+
+**A cache slot is pure derived output.** Losing one costs a re-evaluation and nothing else. That
+is what makes eviction policy uninteresting: there is no slot that must not be dropped, so there
+is nothing for a pin to protect.
+
+**Invalidation is global or it is not invalidation.** One call marks a chunk dead in the density
+page table, the L2 sector record, `PingPongMeshCache` and the `MeshResolution` record, in the same
+act. A chunk is valid everywhere or nowhere. Per-tier staleness is not a state the engine can be
+in, so there is no reconciliation step and nothing to keep in sync.
+
+**`VoxelGenerationSource` is the only thing that writes density.** Given a chunk key it walks the
+source systems in composite order — CSG tree, durable layers, procedural terrain — and produces
+that chunk from scratch. Regeneration after an invalidation is the ordinary path, not a recovery
+path. It runs on the manager's stream one evaluation at a time, because `CsgEvaluator` holds one
+scratch buffer and is safe for exactly one stream.
 
 ---
 
@@ -176,21 +278,24 @@ own member has two sources of truth the moment the task restarts. Panels read
 Because the cascade is the outer key, a parent is sorted behind every one of its own children
 and cannot be reached before them. **Leaf-before-parent is a property of the order.**
 
+Under the four-phase pipeline this order is how the eviction **queue** is built in Phase 1, not
+how a scan finds a victim on demand. It runs once per frame over the whole candidate set.
+
 `residentChildren` is therefore **not** an eviction-blocking refcount. It has two narrow jobs:
 
-- **In-flight transaction boundary.** Between "the chain inserted this ancestor" and "the
-  child that asked for it finished decoding", the ancestor has no resident children yet and
-  is a lawful victim of the very chain that created it. The order cannot close that window,
-  because it covers candidates the scan *skips* rather than examines.
+- **The Phase 1 queue filter.** A page with resident children is not a candidate and never enters
+  the eviction queue, which is what carries the pyramid across a frame. The sort *orders*
+  candidates; it does not by itself protect a parent.
 - **`releasePage()` refusing to orphan**, which is not a victim search and is ordered by
   nothing.
 
 It is also what `validate()` checks the pyramid against. It is not a locking primitive and
 must never acquire a second meaning.
 
-Two rules stand alongside the order and neither is subsumed: the **directional rule**
-(`victim.lod <= requestingLod`), which prevents the bake-evict loop and is re-checked after
-the search as an assertion; and `residentChildren == 0`, per the above.
+The **directional rule** (`victim.lod <= requestingLod`) survives as an assertion over the matched
+batch rather than a test inside a search. The bake-evict loop it was written against cannot form
+once Phase 1 excludes everything the frame needs from the eviction queue — but a violation still
+means the queues were built wrong, and must fail loudly rather than quietly cost a refault.
 
 ---
 
@@ -230,6 +335,12 @@ to supersampling that node alone.
 | Geometry budget governor | Runs every tick, ahead of the bake's reservations. The mesh pool no longer refuses allocations under load. Gated on a non-empty visible set: an empty PageID readback means *no information*, never *nothing is visible*. |
 | Deterministic unattended runs | `--headless` (implied by `--exit-after-frame`) follows a fixed three-waypoint camera route and pins the scene target to 1920x1080, so the dock layout cannot starve `PageIdFeedback` of tiles and stray input cannot move the eye. Two runs of one build see the same chunks at the same frames. |
 
+**Three of these guarantees are being superseded rather than extended.**
+`CascadeBudgetCoordinator`'s transactional ancestor chain, `PingPongMeshCache`'s
+threshold-driven compaction and the single-tick bake's estimate/mesh split are all replaced by
+the four-phase pipeline. They are recorded here as what the code guarantees today, not as what it
+guarantees after the migration.
+
 **A record may not store an offset.** `compactAndSwap()` relocates every live block, so a
 `firstVertex` captured at publish time is wrong the moment a compaction runs. A record stores
 the handle; `IMeshRunSource::resolveRun()` resolves it at list-build time.
@@ -244,6 +355,33 @@ built-in LRU; the layer caches keep it permanently.
 
 **`MeshBlockAllocator` does not die with the geometry path.** `VramPacketManager` reuses it for
 64-byte packet granules, and it keeps its suite.
+
+---
+
+## Active — the four-phase migration
+
+Ordered by dependency. The write-through conversion is the long pole: every later stage assumes a
+cache slot holds nothing that is not reproducible from a source system.
+
+0. **Contract tests.** `test_virtual_geometry_manager.cpp` against fakes — additions
+   coarse-to-fine, evictions fine-to-coarse, no eviction where `residentChildren != 0`, matching
+   is a 1:1 linear zip, and the batch popped in Phase 2 is exactly the batch dispatched in Phase 4.
+1. **`VoxelGenerationSource` and write-through.** Edits write durable and invalidate globally; the
+   arena's encode path and both generation fields are deleted together.
+2. **`VirtualGeometryManager`, Phases 1 and 2.** `VoxelBakePipeline` is absorbed and ceases to
+   exist as a class; the multi-tick job state machine goes with it.
+3. **Phase 3.** `SvoManager` double-buffers the fine table and the eleven coarse tables;
+   `CascadeBudgetCoordinator` becomes a passive ledger with `applyOperations()`.
+4. **Phase 4.** Unconditional prefix-scan compaction; the frame scratch and `promoteScratch()` are
+   removed along with the threshold policy.
+5. **Verify.** Hole count, `allocFail`, frame time, the compaction kernel's cost and the
+   double-buffer memory total, against the `57f21fe` baseline.
+
+**A legacy test may go red here, under one condition.** A test that asserts a deprecated
+mechanism — `pinCount`, LRU victim order, multi-frame bake states, the write-back encode gap —
+is rewritten or deleted in the same change that retires what it covers, and the retirement is stated in that
+commit. A test covering math, codecs, bitstreams or foundational engine behaviour going red is a
+defect in the new code, never a stale expectation, and is never resolved by editing the test.
 
 ---
 
@@ -430,9 +568,10 @@ volume, so neither obvious fix is free.
 
 ## Future steps
 
-**Purge the read-only cache's write path.** `DensityArena`'s encode path, `edited`/`voxelized`
-stickiness and `collectEncodeCandidates()` are dead weight for the render cache under rule 2.
-Blocked on: nothing.
+**Purge the read-only cache's write path.** Promoted out of Future: this is stage 1 of the
+four-phase migration above. `DensityArena`'s encode path, `edited`/`voxelized` stickiness and
+`collectEncodeCandidates()` are not merely dead weight under rule 2 — they are what the
+write-through conversion has to remove before a generation counter can be deleted safely.
 
 **Purge `smoothPool`.** It spans `engineConfig`'s `smoothPoolMB` and `smoothPoolFloorFor()`,
 `VramBudgetManager`, `extractSmoothMesh()` and the draw pass's immediate-mode branch. Blocked
@@ -440,27 +579,33 @@ on: nothing.
 
 **Break the ghost-neighbour cascade.** The mesher's backward residency neighbours are what
 announce those chunks as having new density, which is what queues them to be meshed at all.
-Coverage must not depend on a residency side effect, but the coupling is load-bearing until the
-priming path announces those chunks deliberately.
+Coverage must not depend on a residency side effect. Phase 1 is what breaks it: the boundary
+neighbourhood is an explicit member of the needed set, so those chunks are announced deliberately
+rather than as a side effect of somebody else's fault-in. Blocked on: Phase 1 landing.
 
-**Temporal barriers.** Replace the per-chunk pin discipline on the edit path; the ABM holds no
-pins, so what protects a page mid-injection is a frame ordering. Blocked on: the ABM's injection
-point being a single known phase of the tick.
+**Temporal barriers.** Answered by Phase 3, and no longer an open design question. What protects
+a page mid-injection is the frame ordering, the injection point is a single named phase, and the
+double-buffered page tables are what make the ordering free of a stall. The remaining work is
+naming the ABM's phase, not designing the barrier.
 
 **Snapshot mechanism for the voxelizer.** The offline pass runs synchronously on private scratch
-on a worker thread, and an edit landing mid-pass produces a container from before the stroke
-that is written after it. A generation counter on the source density, checked at re-encode,
-closes it. Blocked on: nothing.
+on a worker thread, and an edit landing mid-pass produces a container from before the stroke that
+is written after it. Global invalidation is what closes it: a chunk invalidated while a pass holds
+it is dead to the pass too, so the pass drops that chunk's result rather than writing it, and the
+generation entity re-evaluates it. This must not be re-solved with a generation counter on the
+source density. Blocked on: global invalidation landing.
 
 **Feedback wire format.** `pageIdFeedback.h` packs a 28-bit macro index — a finite-grid index
 that cannot address an infinite world. The feedback pass must send chunk coordinates or a hash
 key. Blocked on: the hash table's key format, which it should share.
 
-**Legacy test purges.** `workingSetLockTicks` and `lastSeenTick` are still live in
-`DensityArena`, so the `test_density_arena.cpp` cases that assert them still cover running code.
-Each list is executed in the same change that retires the mechanism it covers, and every retired
-suite must have its `add_test()` entry removed in the same change — a `--gtest_filter` that no
-longer matches a fixture leaves the suite dark rather than failing.
+**Legacy test purges.** The four-phase migration retires `workingSetLockTicks`, `lastSeenTick`,
+the arena LRU, `pinCount`, the transaction machinery and the threshold-driven swap, so
+`test_density_arena.cpp`, `test_cascade_budget_coordinator.cpp`, `test_ping_pong_mesh_cache.cpp`
+and `test_mesh_eviction_governor.cpp` all lose cases. Each list is executed in the same change
+that retires the mechanism it covers, and every retired suite must have its `add_test()` entry
+removed in the same change — a `--gtest_filter` that no longer matches a fixture leaves the suite
+dark rather than failing.
 
 ---
 
@@ -492,7 +637,7 @@ Recorded because acting on the original wording produces working code that is wr
   drawn set flat and takes mesh-pool allocation failures on `Big.scene` from 410 to 0. The
   policy was never the problem; the visible set it ranked against was.
 - **A per-axis world-to-chunk conversion is still live in four places** — `svoScout::dispatch`,
-  `collectPromotionBounds`, `VoxelBakePipeline::selectScheduleOrder` and
+  `collectPromotionBounds`, `selectScheduleOrder` (moving into `VirtualGeometryManager`) and
   `distanceSqToChunkCentre`. Each computes a chunk's world position from `getVoxelSizeY/Z` and
   so drifts from the kernels per rule 5. They are scheduling and streaming heuristics rather
   than placement, so the drift costs ranking accuracy rather than misplaced geometry — but they

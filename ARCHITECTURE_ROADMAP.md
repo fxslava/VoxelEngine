@@ -281,6 +281,27 @@ and cannot be reached before them. **Leaf-before-parent is a property of the ord
 Under the four-phase pipeline this order is how the eviction **queue** is built in Phase 1, not
 how a scan finds a victim on demand. It runs once per frame over the whole candidate set.
 
+### Strict queue exclusivity
+
+> **The two Phase 1 queues are mutually exclusive. A chunk appears in at most one of them, and
+> there is zero overlap.**
+
+- The **addition queue** holds only real addition candidates: **`Visible && NOT Resident`**.
+- The **eviction queue** holds only real eviction candidates: **`Resident && NOT Needed`** — and,
+  by the filter below, not a parent with resident children.
+- A chunk that is **Resident and still Needed** enters **neither** queue. It is not added, it is
+  not evicted, and no operation names it. It simply stays in the cache.
+
+This is what makes Phase 2's matching safe to be blind. The zip pairs the *i*-th addition with the
+*i*-th victim without inspecting either, so it cannot check that a victim is not also the thing
+somebody is asking for — the exclusivity is what guarantees it never is. A chunk present in both
+queues would be evicted and re-added in the same frame, spending a mesh budget slot to arrive at
+the state it was already in; worse, Phase 4's dispatch would sample a page Phase 3 had just handed
+to another owner.
+
+It also removes the need for any "is this still wanted?" test later in the frame. Need is decided
+once, in Phase 1, against one visible set, and the batch is downstream of that decision.
+
 `residentChildren` is therefore **not** an eviction-blocking refcount. It has two narrow jobs:
 
 - **The Phase 1 queue filter.** A page with resident children is not a candidate and never enters

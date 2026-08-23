@@ -3,10 +3,11 @@
 #include <gtest/gtest.h>
 
 #include "compute/memory/meshBlockAllocator.h"
-#include "compute/svo/voxelBakePipeline.h"
+#include "compute/svo/virtualGeometryManager.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/meshResolution.h"
 #include "compute/svo/pingPongMeshCache.h"
+#include "core/pageIdFeedback.h"
 #include "core/renderContracts.h"
 #include "support/headless_gpu.h"
 #include "support/mc_test_scene.h"
@@ -238,13 +239,13 @@ uint8_t densityAt(uint32_t wx, uint32_t wy, uint32_t wz) {
 
 }
 
-class VoxelBakePipelineTest : public test_gpu::HeadlessGraphicsTest {
+class VirtualGeometryBakeTest : public test_gpu::HeadlessGraphicsTest {
 protected:
     CudaManager* cuda = nullptr;
     compute::svo::SvoManager svo;
     compute::render::PingPongMeshCache cache;
     compute::render::MeshResolution     resolution;
-    compute::svo::VoxelBakePipeline pipeline;
+    compute::svo::VirtualGeometryManager geometry;
     CUdeviceptr dMipChunkList = 0;
 
     virtual uint32_t chooseCapacity() const { return 1 << 20; }
@@ -312,17 +313,16 @@ protected:
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
 
-        compute::svo::VoxelBakeConfig bakeConfig;
-        bakeConfig.maxChunksPerJob = 8;
-        bakeConfig.maxJobsInFlight = 2;
+        compute::svo::VirtualGeometryConfig geometryConfig;
+        geometryConfig.maxChunksPerBatch = 16;
         resolution.setRunSource(&cache);
-        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, &resolution, bakeConfig));
+        ASSERT_TRUE(geometry.initialize(cuda, &svo, &cache, &resolution, geometryConfig));
     }
 
     void TearDown() override {
         if (cuda) {
             if (dMipChunkList) { cuMemFree(dMipChunkList); dMipChunkList = 0; }
-            pipeline.destroy();
+            geometry.destroy();
             cache.destroy();
             svo.destroy();
             cuda->destroy();
@@ -334,35 +334,36 @@ protected:
 
     uint32_t pumpUntilIdle(uint32_t timeoutMs = 5000) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        uint64_t frame = 1;
         uint32_t ticks = 0;
 
         while (std::chrono::steady_clock::now() < deadline) {
-            pipeline.update(frame, frame - 1);
-            ++frame;
+            geometry.update();
             ++ticks;
-            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) return ticks;
+            if (geometry.stats().requestedChunks == 0 && geometry.stats().matched == 0) {
+                cuStreamSynchronize(geometry.stream());
+                return ticks;
+            }
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
         return 0;
     }
 
-    uint32_t pumpUntilIdleAt(uint64_t frameFence, uint64_t completedFence, uint32_t timeoutMs = 5000) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        uint32_t ticks = 0;
+    void submitVisible(const std::vector<uint32_t>& macroIds, uint32_t lod) {
+        std::vector<uint32_t> packed;
+        packed.reserve(macroIds.size());
+        for (const uint32_t macroIdx : macroIds) packed.push_back(core::packPageId(macroIdx, lod));
+        geometry.submitVisible(packed.data(), (uint32_t)packed.size());
+    }
 
-        while (std::chrono::steady_clock::now() < deadline) {
-            pipeline.update(frameFence, completedFence);
-            ++ticks;
-            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) return ticks;
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
-        }
-        return 0;
+    std::vector<uint32_t> residentMacros() const {
+        std::vector<uint32_t> out;
+        for (const auto& [macroIdx, record] : resolution.records()) out.push_back(macroIdx);
+        return out;
     }
 };
 
-TEST_F(VoxelBakePipelineTest, ChunksInOneJobGetTheirOwnBlocks) {
-    pipeline.invalidateChunk(2, 2, 2);
+TEST_F(VirtualGeometryBakeTest, ChunksInOneJobGetTheirOwnBlocks) {
+    geometry.invalidateChunk(2, 2, 2);
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     struct Seen { uint32_t macroIdx; uint32_t first; uint32_t count; };
@@ -395,7 +396,7 @@ TEST_F(VoxelBakePipelineTest, ChunksInOneJobGetTheirOwnBlocks) {
     }
 }
 
-TEST_F(VoxelBakePipelineTest, ChunksWithNoResidentPageBakeToNothing) {
+TEST_F(VirtualGeometryBakeTest, ChunksWithNoResidentPageBakeToNothing) {
     const uint32_t cx = 1, cy = 1, cz = 1;
     const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
 
@@ -403,7 +404,7 @@ TEST_F(VoxelBakePipelineTest, ChunksWithNoResidentPageBakeToNothing) {
     svo.flushTableToGPU(cuda->getAsyncStream());
     ASSERT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS);
 
-    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    geometry.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
     ASSERT_GT(pumpUntilIdle(), 0u) << "the bake never drained -- a launch probably faulted";
 
     EXPECT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS)
@@ -420,100 +421,86 @@ TEST_F(VoxelBakePipelineTest, ChunksWithNoResidentPageBakeToNothing) {
     }
 }
 
-TEST_F(VoxelBakePipelineTest, InvalidationPullsInTheSevenNegativeNeighbours) {
-    pipeline.invalidateChunk(2, 2, 2);
-    EXPECT_EQ(pipeline.stats().dirtyChunks, 8u);
-    EXPECT_EQ(pipeline.stats().haloChunks, 7u);
+TEST_F(VirtualGeometryBakeTest, InvalidationPullsInTheSevenNegativeNeighbours) {
+    geometry.invalidateChunk(2, 2, 2);
+    EXPECT_EQ(geometry.stats().requestedChunks, 8u);
+    EXPECT_EQ(geometry.stats().haloChunks, 7u);
 }
 
-TEST_F(VoxelBakePipelineTest, HaloIsClippedAtTheGridBoundary) {
-    pipeline.invalidateChunk(0, 0, 0);
-    EXPECT_EQ(pipeline.stats().dirtyChunks, 1u) << "a corner chunk has no negative neighbours inside the grid";
+TEST_F(VirtualGeometryBakeTest, HaloIsClippedAtTheGridBoundary) {
+    geometry.invalidateChunk(0, 0, 0);
+    EXPECT_EQ(geometry.stats().requestedChunks, 1u) << "a corner chunk has no negative neighbours inside the grid";
 }
 
-TEST_F(VoxelBakePipelineTest, TheFirstTickDoesNotBlockForTheBake) {
-    pipeline.invalidateChunk(2, 2, 2);
-
-    pipeline.update( 1,  0);
-    EXPECT_EQ(pipeline.stats().jobsInFlight, 1u);
-    EXPECT_EQ(pipeline.stats().chunksBaked, 0u) << "the bake completed inside update() -- it is not asynchronous";
-
-    const uint32_t ticks = pumpUntilIdle();
-    EXPECT_GT(ticks, 0u) << "the pipeline never drained";
-    EXPECT_GT(pipeline.stats().chunksBaked, 0u);
-    EXPECT_GT(resolution.residentChunks(), 0u);
-}
-
-TEST_F(VoxelBakePipelineTest, ManyJobsAdvanceInOneTickRatherThanOne) {
-    pipeline.setMaxJobsInFlight(8);
-
-    compute::svo::VoxelBakeConfig config = pipeline.config();
-    config.updateCpuBudgetMicros       = 10ull * 1000ull * 1000ull;
-    config.maxMeshingDispatchesPerTick = 64;
-    pipeline.setConfig(config);
-
-    pipeline.invalidateAll();
-
-    pipeline.update(1, 0);
-    const uint32_t inFlight = pipeline.stats().jobsInFlight;
-    ASSERT_GT(inFlight, 1u) << "the fixture did not queue enough work to have anything to advance";
-
-    ASSERT_EQ(cuStreamSynchronize(pipeline.stream()), CUDA_SUCCESS);
-
-    const uint64_t before = pipeline.stats().meshingDispatches;
-    pipeline.update(2, 1);
-    const uint64_t advanced = pipeline.stats().meshingDispatches - before;
-
-    EXPECT_GT(advanced, 1u)
-        << "only " << advanced << " of " << inFlight << " ready jobs advanced from measuring to "
-           "meshing in one tick. The pipeline is serialised at one job per tick and the queue "
-           "depth is buying residency pressure and nothing else";
-
-    pumpUntilIdle();
-    EXPECT_GT(pipeline.stats().chunksBaked, 0u) << "the deeper queue never published anything";
-}
-
-TEST_F(VoxelBakePipelineTest, ThePerTickCapHoldsBackTheStageAdvance) {
-    pipeline.setMaxJobsInFlight(8);
-
-    compute::svo::VoxelBakeConfig config = pipeline.config();
-    config.updateCpuBudgetMicros       = 10ull * 1000ull * 1000ull;
-    config.maxMeshingDispatchesPerTick = 1;
-    pipeline.setConfig(config);
-
-    pipeline.invalidateAll();
-    pipeline.update(1, 0);
-    ASSERT_GT(pipeline.stats().jobsInFlight, 1u) << "nothing was queued to hold back";
-    ASSERT_EQ(cuStreamSynchronize(pipeline.stream()), CUDA_SUCCESS);
-
-    const uint64_t before = pipeline.stats().meshingDispatches;
-    pipeline.update(2, 1);
-    EXPECT_EQ(pipeline.stats().meshingDispatches - before, 1u)
-        << "the per-tick cap did not bound the stage advance, so a deep queue can still "
-           "spend an unbounded amount of CPU inside one frame";
-
-    pumpUntilIdle();
-    EXPECT_GT(pipeline.stats().chunksBaked, 0u) << "the capped pipeline never published anything";
-    EXPECT_EQ(pipeline.stats().dirtyChunks, 0u);
-}
-
-TEST_F(VoxelBakePipelineTest, RepeatedInvalidationCoalescesRatherThanQueueing) {
+TEST_F(VirtualGeometryBakeTest, RepeatedInvalidationCoalescesRatherThanQueueing) {
     for (uint32_t frame = 0; frame < 60; ++frame) {
-        pipeline.invalidateChunk(2, 2, 2);
-        pipeline.update(frame + 1, frame);
-        ASSERT_LE(pipeline.stats().jobsInFlight, 2u) << "jobs accumulated during a simulated drag";
+        geometry.invalidateChunk(2, 2, 2);
+        geometry.update();
+        ASSERT_LE(geometry.stats().requestedChunks, 8u)
+            << "the request set grew during a simulated drag -- re-invalidating the same chunk "
+               "is queueing rather than coalescing";
     }
 
-    EXPECT_GT(pipeline.stats().chunksSuperseded, 0u)
-        << "no job was superseded during 60 frames of re-invalidation -- coalescing is not engaging";
-
     pumpUntilIdle();
-    EXPECT_GT(pipeline.stats().chunksBaked, 0u) << "the drag never converged to a published bake";
-    EXPECT_EQ(pipeline.stats().dirtyChunks, 0u);
+    EXPECT_GT(geometry.stats().chunksBaked, 0u) << "the drag never converged to a published bake";
+    EXPECT_EQ(geometry.stats().requestedChunks, 0u);
 }
 
-TEST_F(VoxelBakePipelineTest, PublishedBlocksMatchTheMeshersOwnCount) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, TheBatchIsFinishedWhenTheTickReturns) {
+    geometry.invalidateChunk(2, 2, 2);
+
+    geometry.update();
+
+    EXPECT_GT(geometry.stats().matched, 0u) << "the frame matched nothing to do";
+    EXPECT_GT(geometry.stats().chunksBaked + geometry.stats().chunksEmpty, 0u)
+        << "the tick returned with its own batch still unpublished -- estimate and mesh are "
+           "not one in-frame chain, so something can supersede a batch mid-flight";
+}
+
+TEST_F(VirtualGeometryBakeTest, AResidentAndStillNeededChunkIsInNeitherQueue) {
+    geometry.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    ASSERT_GT(resolution.residentChunks(), 0u);
+
+    const std::vector<uint32_t> resident = residentMacros();
+
+    std::vector<uint32_t> packed;
+    for (uint32_t lod = 0; lod < 3u; ++lod) {
+        for (const uint32_t macroIdx : resident) packed.push_back(core::packPageId(macroIdx, lod));
+    }
+    geometry.submitVisible(packed.data(), (uint32_t)packed.size());
+
+    geometry.update();
+
+    EXPECT_GT(geometry.stats().neededChunks, 0u) << "nothing was declared visible";
+    EXPECT_EQ(geometry.stats().additions, 0u)
+        << "a resident chunk was queued for addition";
+    EXPECT_EQ(geometry.stats().evictions, 0u)
+        << "a chunk that is resident AND still needed was queued for eviction -- the two "
+           "queues overlap, and the blind zip can evict what it is about to mesh";
+    EXPECT_EQ(geometry.stats().matched, 0u);
+}
+
+TEST_F(VirtualGeometryBakeTest, NothingIsEvictedWithoutAnAdditionToFund) {
+    geometry.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    ASSERT_GT(resolution.residentChunks(), 0u);
+
+    const uint64_t evictedBefore = geometry.stats().chunksEvicted;
+    const size_t   residentBefore = resolution.residentChunks();
+
+    for (uint32_t tick = 0; tick < 8; ++tick) geometry.update();
+
+    EXPECT_GT(geometry.stats().evictions, 0u)
+        << "with nothing visible every resident page is an eviction CANDIDATE; if the queue is "
+           "empty this test is not measuring the demand-driven property it claims to";
+    EXPECT_EQ(geometry.stats().chunksEvicted, evictedBefore)
+        << "the cache evicted pages no addition had asked to fund";
+    EXPECT_EQ(resolution.residentChunks(), residentBefore);
+}
+
+TEST_F(VirtualGeometryBakeTest, PublishedBlocksMatchTheMeshersOwnCount) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     ASSERT_GT(resolution.residentChunks(), 0u);
@@ -574,8 +561,8 @@ TEST_F(VoxelBakePipelineTest, PublishedBlocksMatchTheMeshersOwnCount) {
     EXPECT_GT(checked, 0u) << "no resident chunk had LOD0 geometry to verify";
 }
 
-TEST_F(VoxelBakePipelineTest, AllThreeLodsAreBaked) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, AllThreeLodsAreBaked) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     uint32_t withLod[compute::svo::SVO_MAX_LODS] = {0};
@@ -597,7 +584,7 @@ TEST_F(VoxelBakePipelineTest, AllThreeLodsAreBaked) {
     }
 }
 
-TEST_F(VoxelBakePipelineTest, AllocatingAPageAnnouncesTheChunk) {
+TEST_F(VirtualGeometryBakeTest, AllocatingAPageAnnouncesTheChunk) {
     std::vector<uint32_t> drained;
     svo.drainChunksWithNewDensity(drained);
 
@@ -613,7 +600,7 @@ TEST_F(VoxelBakePipelineTest, AllocatingAPageAnnouncesTheChunk) {
         << "a chunk pointed at a page was not announced, so nothing would ever bake it";
 }
 
-TEST_F(VoxelBakePipelineTest, EvictingAChunkAnnouncesNothing) {
+TEST_F(VirtualGeometryBakeTest, EvictingAChunkAnnouncesNothing) {
     std::vector<uint32_t> drained;
     svo.drainChunksWithNewDensity(drained);
 
@@ -630,7 +617,7 @@ TEST_F(VoxelBakePipelineTest, EvictingAChunkAnnouncesNothing) {
            "would run on every frame the arena is under pressure";
 }
 
-TEST_F(VoxelBakePipelineTest, AChunkFaultingBackInAnnouncesNothing) {
+TEST_F(VirtualGeometryBakeTest, AChunkFaultingBackInAnnouncesNothing) {
     std::vector<uint32_t> drained;
     svo.drainChunksWithNewDensity(drained);
 
@@ -657,7 +644,7 @@ TEST_F(VoxelBakePipelineTest, AChunkFaultingBackInAnnouncesNothing) {
            "with the arena's churn rather than with what the world did";
 }
 
-TEST_F(VoxelBakePipelineTest, AChunkGainingDensityForTheFirstTimeIsStillAnnounced) {
+TEST_F(VirtualGeometryBakeTest, AChunkGainingDensityForTheFirstTimeIsStillAnnounced) {
     std::vector<uint32_t> drained;
     svo.drainChunksWithNewDensity(drained);
 
@@ -675,7 +662,7 @@ TEST_F(VoxelBakePipelineTest, AChunkGainingDensityForTheFirstTimeIsStillAnnounce
            "would ever bake it";
 }
 
-TEST_F(VoxelBakePipelineTest, AWorldWipeAsksForAFullRescan) {
+TEST_F(VirtualGeometryBakeTest, AWorldWipeAsksForAFullRescan) {
     std::vector<uint32_t> drained;
     svo.drainChunksWithNewDensity(drained);
 
@@ -688,28 +675,23 @@ TEST_F(VoxelBakePipelineTest, AWorldWipeAsksForAFullRescan) {
     EXPECT_FALSE(svo.drainChunksWithNewDensity(drained));
 }
 
-TEST_F(VoxelBakePipelineTest, AQueuedOrInFlightChunkIsRecognisedAsSuch) {
+TEST_F(VirtualGeometryBakeTest, ARequestedChunkIsRecognisedAsSuchUntilItIsResident) {
     const uint32_t cx = 2, cy = 2, cz = 2;
     const uint32_t macroIdx = (cy * kGrid * kGrid) + (cz * kGrid) + cx;
 
-    EXPECT_FALSE(pipeline.isChunkQueued(macroIdx));
-    EXPECT_FALSE(pipeline.isChunkInFlight(macroIdx));
+    EXPECT_FALSE(geometry.isChunkQueued(macroIdx));
 
-    pipeline.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
-    EXPECT_TRUE(pipeline.isChunkQueued(macroIdx)) << "an invalidated chunk is not owed a bake";
-
-    pipeline.update(1, 0);
-    EXPECT_TRUE(pipeline.isChunkQueued(macroIdx) || pipeline.isChunkInFlight(macroIdx))
-        << "the chunk fell out of both the queue and the in-flight set while still unbaked";
+    geometry.invalidateChunk((int32_t)cx, (int32_t)cy, (int32_t)cz);
+    EXPECT_TRUE(geometry.isChunkQueued(macroIdx)) << "an invalidated chunk is not owed a mesh";
 
     ASSERT_GT(pumpUntilIdle(), 0u);
-    EXPECT_FALSE(pipeline.isChunkQueued(macroIdx));
-    EXPECT_FALSE(pipeline.isChunkInFlight(macroIdx));
+    EXPECT_FALSE(geometry.isChunkQueued(macroIdx))
+        << "the chunk is resident at every live cascade and is still being asked for";
 }
 
-TEST_F(VoxelBakePipelineTest, CoarseLodsAreNeverBehindFineOnes) {
-    pipeline.setViewerPosition(0.0f, 0.0f, 0.0f);
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, CoarseLodsAreNeverBehindFineOnes) {
+    geometry.setViewerPosition(0.0f, 0.0f, 0.0f);
+    geometry.invalidateAll();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
     uint64_t frame = 1;
@@ -719,11 +701,10 @@ TEST_F(VoxelBakePipelineTest, CoarseLodsAreNeverBehindFineOnes) {
     uint32_t firstTickAt[compute::svo::SVO_MAX_LODS] = { 0, 0, 0 };
 
     while (std::chrono::steady_clock::now() < deadline) {
-        pipeline.update(frame, frame - 1);
-        ++frame;
+        geometry.update();
         ++ticks;
 
-        const compute::svo::VoxelBakeStats& stats = pipeline.stats();
+        const compute::svo::VirtualGeometryStats& stats = geometry.stats();
         for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
             if (firstTickAt[lod] == 0 && stats.bakedAtLod[lod] > 0) firstTickAt[lod] = ticks;
         }
@@ -734,7 +715,7 @@ TEST_F(VoxelBakePipelineTest, CoarseLodsAreNeverBehindFineOnes) {
         ASSERT_GE(stats.bakedAtLod[1], stats.bakedAtLod[0])
             << "at tick " << ticks << ": LOD0 has outrun LOD1";
 
-        if (stats.dirtyChunks == 0 && stats.jobsInFlight == 0) { drained = true; break; }
+        if (stats.requestedChunks == 0 && stats.matched == 0) { drained = true; break; }
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     ASSERT_TRUE(drained) << "the backlog never drained";
@@ -744,9 +725,9 @@ TEST_F(VoxelBakePipelineTest, CoarseLodsAreNeverBehindFineOnes) {
     EXPECT_LE(firstTickAt[1], firstTickAt[0]) << "LOD0 was published before LOD1";
 
     const uint32_t chunks = kGrid * kGrid * kGrid;
-    EXPECT_EQ(pipeline.stats().bakedAtLod[0], chunks);
-    EXPECT_EQ(pipeline.stats().bakedAtLod[1], chunks);
-    EXPECT_EQ(pipeline.stats().bakedAtLod[2], chunks);
+    EXPECT_EQ(geometry.stats().bakedAtLod[0], chunks);
+    EXPECT_EQ(geometry.stats().bakedAtLod[1], chunks);
+    EXPECT_EQ(geometry.stats().bakedAtLod[2], chunks);
 }
 
 namespace {
@@ -758,61 +739,56 @@ namespace {
     constexpr float kNearRadius = 16.0f;
 }
 
-TEST_F(VoxelBakePipelineTest, TheNearFieldIsBakedAheadOfTheDistantCoarsePass) {
-    pipeline.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
-    pipeline.setNearFieldRadius(kNearRadius);
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, TheNearestChunkIsInTheFirstBatchOfItsCascade) {
+    geometry.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
+    geometry.setNearFieldRadius(kNearRadius);
+    geometry.invalidateAll();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
-    uint64_t frame = 1;
-    bool nearComplete = false;
-
-    uint32_t otherChunksWithLod0 = 0;
+    bool sawAnyLod0 = false;
+    bool nearHadItToo = false;
 
     while (std::chrono::steady_clock::now() < deadline) {
-        pipeline.update(frame, frame - 1);
-        ++frame;
+        geometry.update();
 
-        const compute::render::ResolutionRecord* record = resolution.find(kNearMacro);
-        if (record && record->lod[0].valid() && record->lod[1].valid() && record->lod[2].valid()) {
-            for (const auto& [macroIdx, other] : resolution.records()) {
-                if (macroIdx != kNearMacro && other.lod[0].valid()) ++otherChunksWithLod0;
-            }
-            nearComplete = true;
+        for (const auto& [macroIdx, record] : resolution.records()) {
+            if (record.lod[0].valid()) { sawAnyLod0 = true; break; }
+        }
+
+        if (sawAnyLod0) {
+            const compute::render::ResolutionRecord* nearest = resolution.find(kNearMacro);
+            nearHadItToo = nearest != nullptr && nearest->lod[0].valid();
             break;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
 
-    ASSERT_TRUE(nearComplete)
-        << "the chunk under the camera never reached all three cascades";
-    EXPECT_EQ(otherChunksWithLod0, 0u)
-        << otherChunksWithLod0 << " distant chunks were baked at LOD0 before the chunk at the "
-           "camera finished, so the near field is not outranking the background";
+    ASSERT_TRUE(sawAnyLod0) << "nothing ever reached LOD0";
+    EXPECT_TRUE(nearHadItToo)
+        << "the first LOD0 batch went to chunks farther from the camera than the one under "
+           "it, so the addition queue is not ordered nearest-first inside a cascade";
 
-    EXPECT_GT(pipeline.stats().dirtyLodPairs, 0u)
-        << "the whole backlog drained before the near chunk completed; this world is too "
-           "small for the ordering to be observable";
+    EXPECT_GT(geometry.stats().requestedChunks, 0u)
+        << "the whole backlog drained in one batch; this world is too small for the "
+           "ordering to be observable";
 }
 
-TEST_F(VoxelBakePipelineTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
-    pipeline.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
-    pipeline.setNearFieldRadius(0.0f);
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
+    geometry.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
+    geometry.setNearFieldRadius(0.0f);
+    geometry.invalidateAll();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
-    uint64_t frame = 1;
     bool sawLod0 = false;
     uint64_t coarseAtThatMoment = 0, midAtThatMoment = 0;
 
     while (std::chrono::steady_clock::now() < deadline) {
-        pipeline.update(frame, frame - 1);
-        ++frame;
+        geometry.update();
 
         const compute::render::ResolutionRecord* record = resolution.find(kNearMacro);
         if (record && record->lod[0].valid()) {
-            coarseAtThatMoment = pipeline.stats().bakedAtLod[2];
-            midAtThatMoment    = pipeline.stats().bakedAtLod[1];
+            coarseAtThatMoment = geometry.stats().bakedAtLod[2];
+            midAtThatMoment    = geometry.stats().bakedAtLod[1];
             sawLod0 = true;
             break;
         }
@@ -829,8 +805,8 @@ TEST_F(VoxelBakePipelineTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
         << "a LOD0 block existed before every chunk had been through LOD1";
 }
 
-TEST_F(VoxelBakePipelineTest, AFinerPassKeepsTheCoarseBlocksItDidNotBake) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, AFinerPassKeepsTheCoarseBlocksItDidNotBake) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     uint32_t withAllThree = 0;
@@ -863,8 +839,8 @@ static void buildAllDrawLists(compute::render::MeshResolution& resolution) {
     resolution.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax);
 }
 
-TEST_F(VoxelBakePipelineTest, MeshDrawItemsStayInsideThePool) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, MeshDrawItemsStayInsideThePool) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
     ASSERT_GT(resolution.residentChunks(), 0u);
 
@@ -883,8 +859,8 @@ TEST_F(VoxelBakePipelineTest, MeshDrawItemsStayInsideThePool) {
     EXPECT_GT(items, 0u) << "nothing was listed to draw, so the pass would render an empty world";
 }
 
-TEST_F(VoxelBakePipelineTest, EveryMeshDrawItemIsSomeRecordsBlock) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, EveryMeshDrawItemIsSomeRecordsBlock) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildAllDrawLists(resolution);
@@ -908,8 +884,8 @@ TEST_F(VoxelBakePipelineTest, EveryMeshDrawItemIsSomeRecordsBlock) {
     }
 }
 
-TEST_F(VoxelBakePipelineTest, AChunkIsListedAtOneLodOnly) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, AChunkIsListedAtOneLodOnly) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     const float lodMin[compute::svo::SVO_MAX_LODS] = {   0.0f,  60.0f, 120.0f };
@@ -947,8 +923,8 @@ static void buildBandedDrawLists(compute::render::MeshResolution& resolution, fl
     resolution.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, blendVoxels);
 }
 
-TEST_F(VoxelBakePipelineTest, WithNoBlendEveryDrawIsSolid) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, WithNoBlendEveryDrawIsSolid) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildBandedDrawLists(resolution, 0.0f);
@@ -964,8 +940,8 @@ TEST_F(VoxelBakePipelineTest, WithNoBlendEveryDrawIsSolid) {
     EXPECT_GT(listed, 0u) << "nothing was listed, so this asserts nothing";
 }
 
-TEST_F(VoxelBakePipelineTest, EveryFadingDrawHasItsComplementaryPartner) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, EveryFadingDrawHasItsComplementaryPartner) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildBandedDrawLists(resolution, 20.0f);
@@ -994,8 +970,8 @@ TEST_F(VoxelBakePipelineTest, EveryFadingDrawHasItsComplementaryPartner) {
         << "no chunk was near a band edge, so the pairing was never exercised";
 }
 
-TEST_F(VoxelBakePipelineTest, DrawnVerticesMatchTheListedBlocks) {
-    pipeline.invalidateAll();
+TEST_F(VirtualGeometryBakeTest, DrawnVerticesMatchTheListedBlocks) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     buildAllDrawLists(resolution);
@@ -1007,14 +983,14 @@ TEST_F(VoxelBakePipelineTest, DrawnVerticesMatchTheListedBlocks) {
     }
 }
 
-class StarvedMeshPoolTest : public VoxelBakePipelineTest {
+class StarvedMeshPoolTest : public VirtualGeometryBakeTest {
 protected:
     uint32_t chooseCapacity() const override { return 24u * 1024u; }
 };
 
 TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
-    pipeline.setViewerPosition(0.0f, 0.0f, 0.0f);
-    pipeline.invalidateAll();
+    geometry.setViewerPosition(0.0f, 0.0f, 0.0f);
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(15000), 0u);
 
     uint32_t withGeometry = 0, withLod2 = 0, withLod0 = 0;
@@ -1025,7 +1001,7 @@ TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
         if (record.lod[0].valid()) ++withLod0;
     }
 
-    EXPECT_GT(pipeline.stats().allocFailures, 0u)
+    EXPECT_GT(geometry.stats().allocFailures, 0u)
         << "the pool was not actually starved (" << cache.capacityVertices()
         << " vertices held the world); this test proves nothing at this size";
 
@@ -1045,7 +1021,7 @@ protected:
     compute::svo::SvoManager svo;
     compute::render::PingPongMeshCache cache;
     compute::render::MeshResolution     resolution;
-    compute::svo::VoxelBakePipeline pipeline;
+    compute::svo::VirtualGeometryManager geometry;
 
     void SetUp() override {
         test_gpu::HeadlessGraphicsTest::SetUp();
@@ -1088,16 +1064,15 @@ protected:
         if (!cache.initialize(cuda, &targets, storeConfig)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
-        compute::svo::VoxelBakeConfig bakeConfig;
-        bakeConfig.maxChunksPerJob = 8;
-        bakeConfig.maxJobsInFlight = 2;
+        compute::svo::VirtualGeometryConfig geometryConfig;
+        geometryConfig.maxChunksPerBatch = 16;
         resolution.setRunSource(&cache);
-        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, &resolution, bakeConfig));
+        ASSERT_TRUE(geometry.initialize(cuda, &svo, &cache, &resolution, geometryConfig));
     }
 
     void TearDown() override {
         if (cuda) {
-            pipeline.destroy();
+            geometry.destroy();
             cache.destroy();
             svo.destroy();
             cuda->destroy();
@@ -1108,14 +1083,12 @@ protected:
     }
 
     uint32_t bakeOriginAndCountVertices() {
-        pipeline.invalidateChunk(0, 0, 0);
+        geometry.invalidateChunk(0, 0, 0);
 
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
-        uint64_t frame = 1;
         while (std::chrono::steady_clock::now() < deadline) {
-            pipeline.update(frame, frame - 1);
-            ++frame;
-            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) break;
+            geometry.update();
+            if (geometry.stats().requestedChunks == 0 && geometry.stats().matched == 0) break;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
 
@@ -1153,14 +1126,13 @@ protected:
     compute::svo::SvoManager svo;
     compute::render::PingPongMeshCache cache;
     compute::render::MeshResolution     resolution;
-    compute::svo::VoxelBakePipeline pipeline;
+    compute::svo::VirtualGeometryManager geometry;
     compute::svo::DensityPager pager;
     compute::svo::SectorEncoder authoringEncoder;
 
     virtual uint32_t arenaSlots()   const { return 24; }
 
-    virtual uint32_t chunksPerJob() const { return 2; }
-    virtual uint32_t jobsInFlight() const { return 2; }
+    virtual uint32_t chunksPerBatch() const { return 4; }
 
     void SetUp() override {
         test_gpu::HeadlessGraphicsTest::SetUp();
@@ -1195,13 +1167,12 @@ protected:
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
 
-        compute::svo::VoxelBakeConfig bakeConfig;
-        bakeConfig.maxChunksPerJob = chunksPerJob();
-        bakeConfig.maxJobsInFlight = jobsInFlight();
-        bakeConfig.lodMask = 0x1;
+        compute::svo::VirtualGeometryConfig geometryConfig;
+        geometryConfig.maxChunksPerBatch = chunksPerBatch();
+        geometryConfig.lodMask = 0x1;
         resolution.setRunSource(&cache);
-        ASSERT_TRUE(pipeline.initialize(cuda, &svo, &cache, &resolution, bakeConfig));
-        pipeline.setDensityPager(&pager);
+        ASSERT_TRUE(geometry.initialize(cuda, &svo, &cache, &resolution, geometryConfig));
+        geometry.setDensityPager(&pager);
     }
 
     void authorWorldAsBitstreams() {
@@ -1254,7 +1225,7 @@ protected:
 
     void TearDown() override {
         if (cuda) {
-            pipeline.destroy();
+            geometry.destroy();
             cache.destroy();
             pager.destroy();
             svo.destroy();
@@ -1267,14 +1238,12 @@ protected:
 
     uint32_t pumpUntilIdle(uint32_t timeoutMs = 15000) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        uint64_t frame = 1;
         uint32_t ticks = 0;
 
         while (std::chrono::steady_clock::now() < deadline) {
-            pipeline.update(frame, frame - 1);
-            ++frame;
+            geometry.update();
             ++ticks;
-            if (pipeline.stats().dirtyChunks == 0 && pipeline.stats().jobsInFlight == 0) return ticks;
+            if (geometry.stats().requestedChunks == 0 && geometry.stats().matched == 0) return ticks;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
         return 0;
@@ -1312,8 +1281,8 @@ TEST_F(VoxelBakePagedTest, AWorldLargerThanThePoolIsFullyAuthored) {
 }
 
 TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount) {
-    pipeline.invalidateAll();
-    ASSERT_GT(pumpUntilIdle(), 0u) << "the paged pipeline never drained";
+    geometry.invalidateAll();
+    ASSERT_GT(pumpUntilIdle(), 0u) << "the paged geometry manager never drained";
 
     ASSERT_GT(resolution.residentChunks(), 0u) << "no geometry was produced at all";
 
@@ -1397,65 +1366,59 @@ TEST_F(VoxelBakePagedTest, BakingFromCompressedDensityMatchesTheMeshersOwnCount)
 }
 
 TEST_F(VoxelBakePagedTest, EveryInvalidatedChunkIsEventuallyBakedDespitePressure) {
-    pipeline.invalidateAll();
+    geometry.invalidateAll();
     const uint32_t ticks = pumpUntilIdle();
-    ASSERT_GT(ticks, 0u) << "the pipeline never drained -- a deferred job was probably lost";
+    ASSERT_GT(ticks, 0u) << "the manager never drained -- a deferred addition was probably lost";
 
-    EXPECT_EQ(pipeline.stats().dirtyChunks, 0u) << "chunks were left owed a bake";
-    EXPECT_EQ(pipeline.stats().jobsInFlight, 0u);
+    EXPECT_EQ(geometry.stats().requestedChunks, 0u) << "chunks were left owed a mesh";
 
-    EXPECT_GT(pipeline.stats().chunksBaked, 0u);
+    EXPECT_GT(geometry.stats().chunksBaked, 0u);
     EXPECT_GT(pager.stats().evictions, 0u) << "no pressure was exercised";
 }
 
-TEST_F(VoxelBakePagedTest, TheIdlePipelineHoldsNoPins) {
-    pipeline.invalidateAll();
+TEST_F(VoxelBakePagedTest, TheIdleManagerHoldsNoPins) {
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
     EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u)
-        << "the bake pipeline leaked pins; those slots are now unreclaimable";
+        << "the geometry manager leaked pins; those slots are now unreclaimable";
 }
 
-TEST_F(VoxelBakePagedTest, AJobAsksTheArenaOnlyForPagesItHasNotAlreadyPinned) {
-    pipeline.setViewerPosition(0.0f, 0.0f, 0.0f);
+TEST_F(VoxelBakePagedTest, ABatchAsksTheArenaOnlyForPagesItHasNotAlreadyPinned) {
+    geometry.setViewerPosition(0.0f, 0.0f, 0.0f);
 
-    pipeline.invalidateAll();
+    geometry.invalidateAll();
     ASSERT_GT(pumpUntilIdle(), 0u);
 
-    const compute::svo::VoxelBakeStats& s = pipeline.stats();
+    const compute::svo::VirtualGeometryStats& s = geometry.stats();
     ASSERT_GT(s.residencyRequests, 100u) << "nothing was baked; this test proves nothing";
 
     EXPECT_LT(s.residencyAcquires, s.residencyRequests)
-        << "every request reached the arena -- the per-job residency set is not deduplicating";
+        << "every request reached the arena -- the per-batch residency set is not deduplicating";
 
     EXPECT_LE((double)s.residencyAcquires, 0.85 * (double)s.residencyRequests)
         << "acquires " << s.residencyAcquires << " of " << s.residencyRequests
         << " requests -- the collapse is within noise of doing nothing";
 }
 
-TEST_F(VoxelBakePagedTest, ASharedNeighbourIsPinnedExactlyOncePerJob) {
-    pipeline.setMaxJobsInFlight(1);
+TEST_F(VoxelBakePagedTest, ASharedNeighbourIsPinnedExactlyOncePerBatch) {
+    geometry.invalidateAll();
+    geometry.update();
 
-    pipeline.invalidateAll();
-    pipeline.update(1, 0);
+    ASSERT_GT(geometry.stats().residencyAcquires, 0u)
+        << "the batch pinned nothing, so there is no duplicate to catch";
 
-    ASSERT_GT(pager.arena().stats().pinnedSlots, 0u)
-        << "no job was built; there is nothing to check";
+    EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u)
+        << "the batch is over and its pins outlived it. A neighbour pinned twice and released "
+           "once leaks exactly like this, because the batch releases one pin per entry in its "
+           "residency set and the set holds each unit once";
 
     std::vector<uint32_t> resident;
     pager.arena().collectResident(resident);
-
-    uint32_t pinned = 0;
     for (const uint32_t macroIdx : resident) {
-        const uint32_t pins = pager.arena().pinCount(macroIdx);
-        EXPECT_LE(pins, 1u) << "chunk " << macroIdx << " was pinned " << pins
-                            << " times by one job -- the residency set let a duplicate through";
-        pinned += pins ? 1u : 0u;
+        EXPECT_EQ(pager.arena().pinCount(macroIdx), 0u)
+            << "chunk " << macroIdx << " is still pinned after the batch that pinned it";
     }
-    EXPECT_EQ(pinned, pager.arena().stats().pinnedSlots);
-
-    ASSERT_GT(pumpUntilIdle(), 0u);
-    EXPECT_EQ(pager.arena().stats().pinnedSlots, 0u);
 }
 
 class VoxelizedGeometryTest : public VoxelBakePagedTest {
@@ -1466,18 +1429,16 @@ protected:
 
         std::vector<uint32_t> queued;
         for (const uint32_t macroIdx : announced) {
-            if (pipeline.isChunkQueued(macroIdx))   continue;
-            if (pipeline.isChunkInFlight(macroIdx)) continue;
+            if (geometry.isChunkQueued(macroIdx)) continue;
 
             const auto existing = resolution.records().find(macroIdx);
             if (existing != resolution.records().end() &&
-                (existing->second.state == compute::render::ChunkMeshState::Resident ||
-                 existing->second.state == compute::render::ChunkMeshState::Baking)) {
+                existing->second.state == compute::render::ChunkMeshState::Resident) {
                 continue;
             }
-            if (resolution.isKnownEmptyAt(macroIdx, pipeline.generationOf(macroIdx))) continue;
+            if (resolution.isKnownEmptyAt(macroIdx, 0)) continue;
 
-            pipeline.invalidateChunk((int32_t)(macroIdx % kGrid),
+            geometry.invalidateChunk((int32_t)(macroIdx % kGrid),
                                      (int32_t)(macroIdx / (kGrid * kGrid)),
                                      (int32_t)((macroIdx / kGrid) % kGrid));
             queued.push_back(macroIdx);

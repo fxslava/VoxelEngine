@@ -1,0 +1,126 @@
+#pragma once
+
+#include "compute/svo/cascadeBudgetCoordinator.h"
+
+#include <cstdint>
+#include <unordered_set>
+#include <vector>
+
+namespace compute::svo {
+    inline constexpr uint32_t kInvalidGeometrySlot = 0xFFFFFFFFu;
+
+    struct NeededChunk {
+        PageKey key    = kInvalidPageKey;
+        float   distSq = 0.0f;
+    };
+
+    struct AdditionCandidate {
+        PageKey key    = kInvalidPageKey;
+        float   distSq = 0.0f;
+    };
+
+    struct EvictionCandidate {
+        PageKey  key              = kInvalidPageKey;
+        uint32_t slot             = kInvalidGeometrySlot;
+        uint64_t lastVisibleFrame = 0;
+    };
+
+    struct ResidentPageView {
+        PageKey  key              = kInvalidPageKey;
+        uint32_t slot             = kInvalidGeometrySlot;
+        uint64_t lastVisibleFrame = 0;
+        uint32_t residentChildren = 0;
+    };
+
+    struct GeometryOperation {
+        uint32_t slot     = kInvalidGeometrySlot;
+        PageKey  evictKey = kInvalidPageKey;
+        PageKey  addKey   = kInvalidPageKey;
+
+        bool evicts() const { return evictKey != kInvalidPageKey; }
+    };
+
+    class IGeometryLedger {
+    public:
+        virtual ~IGeometryLedger() = default;
+
+        virtual bool isResident(PageKey key) const = 0;
+
+        virtual void collectResidentPages(std::vector<ResidentPageView>& out) const = 0;
+    };
+
+    class IGeometryPhaseSink {
+    public:
+        virtual ~IGeometryPhaseSink() = default;
+
+        virtual void applyOperations(const std::vector<GeometryOperation>& ops) = 0;
+
+        virtual void meshOperations(const std::vector<GeometryOperation>& ops) = 0;
+
+        virtual void flipTables() = 0;
+    };
+
+    void expandNeededAncestors(std::vector<NeededChunk>& needed, uint32_t maxLod);
+
+    void sortAdditionQueue(std::vector<AdditionCandidate>& queue);
+
+    void sortEvictionQueue(std::vector<EvictionCandidate>& queue);
+
+    void buildAdditionQueue(const std::vector<NeededChunk>& needed, const IGeometryLedger& ledger,
+                            std::vector<AdditionCandidate>& out);
+
+    void buildEvictionQueue(const std::vector<ResidentPageView>& resident,
+                            const std::unordered_set<PageKey>& needed,
+                            std::vector<EvictionCandidate>& out);
+
+    size_t matchQueues(const std::vector<AdditionCandidate>& additions,
+                       const std::vector<EvictionCandidate>& evictions,
+                       const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
+                       std::vector<GeometryOperation>& out);
+
+    enum class MatchBound : uint8_t {
+        Additions = 0,
+        Supply,
+        Budget,
+    };
+
+    const char* toString(MatchBound bound);
+
+    struct VirtualGeometryFrameStats {
+        uint32_t   neededChunks = 0;
+        uint32_t   additions    = 0;
+        uint32_t   evictions    = 0;
+        uint32_t   matched      = 0;
+        MatchBound bound        = MatchBound::Additions;
+    };
+
+    class VirtualGeometryFrame {
+    public:
+        void phase1(const std::vector<NeededChunk>& needed, const IGeometryLedger& ledger);
+
+        size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget);
+
+        void phase3(IGeometryPhaseSink& sink);
+
+        void phase4(IGeometryPhaseSink& sink);
+
+        void reset();
+
+        const std::vector<AdditionCandidate>& additions() const { return m_additions; }
+        const std::vector<EvictionCandidate>& evictions() const { return m_evictions; }
+        const std::vector<GeometryOperation>& batch() const { return m_batch; }
+
+        const VirtualGeometryFrameStats& stats() const { return m_stats; }
+
+    private:
+        std::vector<AdditionCandidate> m_additions;
+        std::vector<EvictionCandidate> m_evictions;
+        std::vector<GeometryOperation> m_batch;
+
+        std::unordered_set<PageKey>   m_needed;
+        std::vector<ResidentPageView> m_resident;
+
+        VirtualGeometryFrameStats m_stats;
+    };
+
+}

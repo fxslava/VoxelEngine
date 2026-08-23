@@ -388,9 +388,9 @@ built-in LRU; the layer caches keep it permanently.
 Ordered by dependency. The write-through conversion is the long pole: every later stage assumes a
 cache slot holds nothing that is not reproducible from a source system.
 
-0. **Contract tests.** *Landed.* `virtualGeometryManager.{h,cpp}` holds the device-free phase
+0. **Contract tests.** *Landed.* `virtualGeometryFrame.{h,cpp}` holds the device-free phase
    core — the two queue builders, the 1:1 zip and a `VirtualGeometryFrame` that drives phases 3
-   and 4 through a sink — and `test_virtual_geometry_manager.cpp` holds it to the ordering laws
+   and 4 through a sink — and `test_virtual_geometry_frame.cpp` holds it to the ordering laws
    against fakes. The directional rule is **not** a property of the zip and is not carried into the
    geometry frame at all — see *Eviction order* above.
 1. **`VoxelGenerationSource` and write-through.** *Landed.* The composite order moved out of
@@ -403,8 +403,26 @@ cache slot holds nothing that is not reproducible from a source system.
    density page table, the L2 sector record, `PingPongMeshCache` and the `MeshResolution` record,
    and the CSG edit path routes through it. That closes a live bug: an edited chunk with a banked
    bitstream used to come back pre-edit on its next refault.
-2. **`VirtualGeometryManager`, Phases 1 and 2.** `VoxelBakePipeline` is absorbed and ceases to
-   exist as a class; the multi-tick job state machine goes with it.
+2. **`VirtualGeometryManager`, Phases 1 and 2.** *Landed.* `VoxelBakePipeline` is deleted, and the
+   multi-tick `BakeJob` state machine, the job-slot array and the per-tick dispatch cap went with
+   it. The device-free core moved to `virtualGeometryFrame.{h,cpp}` — laws — and
+   `virtualGeometryManager.{h,cpp}` is the machine that drives it: the ledger over `MeshResolution`
+   and the sink over `PingPongMeshCache`, one batch per frame.
+   - **Need is derived, not accumulated.** Phase 1 builds the needed set from the page-ID feedback
+     (visible chunk *and cascade*) plus a request set that edits and density faults add to. There
+     is no owed-LOD mask and no generation counter: an invalidation makes a record non-resident,
+     and Phase 1 re-derives the work from that. A chunk leaves the request set when every live
+     cascade of it is resident or has meshed to nothing.
+   - **Estimate and mesh are one in-frame chain.** The tick dispatches the estimate, waits on its
+     event, reserves, extracts, meshes, promotes and publishes — so nothing can supersede a batch
+     mid-flight and the neighbour pins live and die inside the tick that took them. The wait is the
+     price of reserving against a measured vertex count; stage 4's size-class reservation is what
+     removes it, and it is measured as `estimateWaitMicros`.
+   - **Eviction is demand-driven.** With nothing visible every resident page is an eviction
+     *candidate*, and none of them are evicted: the zip only takes a victim to fund an addition.
+   - Retired with their mechanisms: the tests for job queue depth, the per-tick stage-advance cap,
+     the in-flight query, and the near-field scheduling tier. What replaced the last of those is
+     the order the queue already guarantees — nearest first inside a cascade.
 3. **Phase 3.** `SvoManager` double-buffers the fine table and the eleven coarse tables;
    `CascadeBudgetCoordinator` becomes a passive ledger with `applyOperations()`.
 4. **Phase 4.** Unconditional prefix-scan compaction; the frame scratch and `promoteScratch()` are

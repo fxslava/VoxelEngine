@@ -957,17 +957,26 @@ namespace editor {
             }
         }
 
-        ImGui::SeparatorText("Bake");
+        ImGui::SeparatorText("Virtual geometry");
 
-        ImGui::Text("Dirty: %u chunks (%u LOD pairs)    jobs in flight: %u / %u",
-                    m.dirtyChunks, m.dirtyLodPairs, m.jobsInFlight, m.maxJobsInFlight);
+        ImGui::Text("Needed: %u    add: %u    evict: %u    batch: %u (%s)",
+                    m.neededChunks, m.additionQueue, m.evictionQueue, m.matchedBatch,
+                    m.matchBound);
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("A JOB carries up to 32 chunk-LOD pairs, so throughput is\n"
-                              "jobs x 32 pairs resident in the pipeline, and a job takes at\n"
-                              "least two ticks (estimate, then mesh).\n\n"
-                              "Dirty counts CHUNKS; LOD pairs counts the cascades they owe.\n"
-                              "Wide and shallow is a world streaming in; narrow and deep is\n"
-                              "an edit whose chunks all owe every cascade.");
+            ImGui::SetTooltip("One batch per frame. ADD is visible-and-not-resident, EVICT is\n"
+                              "resident-and-not-needed, and the two never overlap -- a chunk\n"
+                              "that is resident and still needed is in neither.\n\n"
+                              "BATCH is the 1:1 zip of the two, and what bounded it:\n"
+                              "Additions means the frame asked for everything it wanted,\n"
+                              "Supply means it ran out of slots and victims,\n"
+                              "Budget means the per-frame cap held it back.");
+        }
+
+        ImGui::Text("Requested: %u chunks", m.requestedChunks);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Chunks an edit or a density fault asked for by name, on top of\n"
+                              "what the camera can see. They leave this set when every live\n"
+                              "cascade of them is resident, or when they bake to nothing.");
         }
 
         ImGui::Text("Near field: %u chunks    draining LOD: %s",
@@ -985,13 +994,13 @@ namespace editor {
                               "world is built, then 1, then 0. Stuck at 2 means the coarse\n"
                               "pass cannot finish.");
         }
-        ImGui::Text("Baked: %llu    superseded: %llu",
+        ImGui::Text("Baked: %llu    evicted: %llu",
                     static_cast<unsigned long long>(m.chunksBaked),
-                    static_cast<unsigned long long>(m.chunksSuperseded));
+                    static_cast<unsigned long long>(m.chunksEvicted));
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Superseded means a bake finished for density that had already\n"
-                              "changed again. High during a drag is correct -- it is what keeps\n"
-                              "a two-second drag costing one bake per round trip instead of 120.");
+            ImGui::SetTooltip("Evicted counts pages the zip took to fund an addition. It rising\n"
+                              "with Baked is the cache working at its ceiling, not a fault --\n"
+                              "fine detail is what pays for coarse coverage.");
         }
 
         if (m.allocFailures > 0) {
@@ -999,7 +1008,7 @@ namespace editor {
                                "Allocation failures: %llu",
                                static_cast<unsigned long long>(m.allocFailures));
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("A bake asked for a block the pool could not serve.\n"
+                ImGui::SetTooltip("A mesh asked for a block the pool could not serve.\n"
                                   "Chunks are missing geometry until something is evicted.");
             }
         }

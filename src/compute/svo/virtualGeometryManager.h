@@ -1,126 +1,299 @@
 #pragma once
 
-#include "compute/svo/cascadeBudgetCoordinator.h"
+#include "compute/cudaManager.h"
+#include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/coarsePager.h"
+#include "compute/svo/densityPager.h"
+#include "compute/svo/globalPageManager.h"
+#include "compute/svo/meshBuilder.h"
+#include "compute/svo/pingPongMeshCache.h"
+#include "compute/svo/rockModifier.h"
+#include "compute/svo/svoManager.h"
+#include "compute/svo/virtualGeometryFrame.h"
 
+#include <array>
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace compute::svo {
-    inline constexpr uint32_t kInvalidGeometrySlot = 0xFFFFFFFFu;
+    struct VirtualGeometryConfig {
+        uint32_t maxChunksPerBatch = 64;
 
-    struct NeededChunk {
-        PageKey key    = kInvalidPageKey;
-        float   distSq = 0.0f;
+        uint32_t maxCellsPerChunk = 32768;
+
+        float nearFieldRadius = 0.0f;
+
+        uint32_t lodMask = (1u << SVO_MAX_LODS) - 1u;
     };
 
-    struct AdditionCandidate {
-        PageKey key    = kInvalidPageKey;
-        float   distSq = 0.0f;
+    struct VirtualGeometryStats {
+        uint32_t neededChunks = 0;
+        uint32_t additions    = 0;
+        uint32_t evictions    = 0;
+        uint32_t matched      = 0;
+
+        MatchBound bound = MatchBound::Additions;
+
+        uint32_t requestedChunks = 0;
+        uint32_t nearFieldChunks = 0;
+        uint32_t schedulingLod   = SVO_MAX_LODS;
+
+        uint64_t chunksBaked   = 0;
+        uint64_t chunksEvicted = 0;
+        uint64_t chunksEmpty   = 0;
+        uint64_t allocFailures = 0;
+        uint64_t haloChunks    = 0;
+
+        uint64_t bakedAtLod[SVO_MAX_LODS] = {0};
+
+        uint64_t meshingDispatches = 0;
+        uint64_t updateTicks       = 0;
+
+        uint64_t updateCpuMicros     = 0;
+        uint64_t updateCpuMicrosPeak = 0;
+        uint64_t estimateWaitMicros  = 0;
+
+        uint64_t phase1CpuMicros = 0;
+        uint64_t phase2CpuMicros = 0;
+        uint64_t phase3CpuMicros = 0;
+        uint64_t phase4CpuMicros = 0;
+
+        uint64_t residencyRequests = 0;
+        uint64_t residencyAcquires = 0;
+        uint64_t residencyRefusals = 0;
     };
 
-    struct EvictionCandidate {
-        PageKey  key              = kInvalidPageKey;
-        uint32_t slot             = kInvalidGeometrySlot;
-        uint64_t lastVisibleFrame = 0;
-    };
-
-    struct ResidentPageView {
-        PageKey  key              = kInvalidPageKey;
-        uint32_t slot             = kInvalidGeometrySlot;
-        uint64_t lastVisibleFrame = 0;
-        uint32_t residentChildren = 0;
-    };
-
-    struct GeometryOperation {
-        uint32_t slot     = kInvalidGeometrySlot;
-        PageKey  evictKey = kInvalidPageKey;
-        PageKey  addKey   = kInvalidPageKey;
-
-        bool evicts() const { return evictKey != kInvalidPageKey; }
-    };
-
-    class IGeometryLedger {
+    class VirtualGeometryManager final : public IGeometryLedger, public IGeometryPhaseSink {
     public:
-        virtual ~IGeometryLedger() = default;
+        bool initialize(CudaManager* cuda, SvoManager* svo, render::PingPongMeshCache* cache,
+                        render::MeshResolution* resolution, const VirtualGeometryConfig& config = {});
+        void destroy();
 
-        virtual bool isResident(PageKey key) const = 0;
+        bool isReady() const { return m_cuda != nullptr && m_resolution != nullptr; }
 
-        virtual void collectResidentPages(std::vector<ResidentPageView>& out) const = 0;
-    };
+        void setConfig(const VirtualGeometryConfig& config) {
+            m_config = config;
+            refreshSampling();
+        }
+        const VirtualGeometryConfig& config() const { return m_config; }
 
-    class IGeometryPhaseSink {
-    public:
-        virtual ~IGeometryPhaseSink() = default;
+        CUstream stream() const { return m_stream; }
 
-        virtual void applyOperations(const std::vector<GeometryOperation>& ops) = 0;
+        void setNearFieldRadius(float radius) { m_config.nearFieldRadius = radius; }
 
-        virtual void meshOperations(const std::vector<GeometryOperation>& ops) = 0;
+        void setViewerPosition(float x, float y, float z) {
+            m_viewerX = x; m_viewerY = y; m_viewerZ = z;
+            m_hasViewer = true;
+        }
 
-        virtual void flipTables() = 0;
-    };
+        void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
+        GlobalPageManager* pageManager() const { return m_pages; }
 
-    void expandNeededAncestors(std::vector<NeededChunk>& needed, uint32_t maxLod);
+        void setDensityPager(DensityPager* pager) {
+            m_pager = pager;
+            if (pager && !m_pages) m_pages = pager->pageManager();
+        }
+        DensityPager* densityPager() const { return m_pager; }
 
-    void sortAdditionQueue(std::vector<AdditionCandidate>& queue);
+        void setCoarsePager(CoarsePager* pager) {
+            m_coarsePager = pager;
+            if (pager && !m_pages) m_pages = pager->pageManager();
+            refreshSampling();
+        }
+        CoarsePager* coarsePager() const { return m_coarsePager; }
 
-    void sortEvictionQueue(std::vector<EvictionCandidate>& queue);
+        void submitVisible(const uint32_t* packedPageIds, uint32_t count);
 
-    void buildAdditionQueue(const std::vector<NeededChunk>& needed, const IGeometryLedger& ledger,
-                            std::vector<AdditionCandidate>& out);
+        void invalidate(const std::vector<ChunkRef>& footprint);
 
-    void buildEvictionQueue(const std::vector<ResidentPageView>& resident,
-                            const std::unordered_set<PageKey>& needed,
-                            std::vector<EvictionCandidate>& out);
+        void invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
-    size_t matchQueues(const std::vector<AdditionCandidate>& additions,
-                       const std::vector<EvictionCandidate>& evictions,
-                       const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
-                       std::vector<GeometryOperation>& out);
+        bool requestUnit(uint32_t lod, uint32_t unitIndex);
 
-    enum class MatchBound : uint8_t {
-        Additions = 0,
-        Supply,
-        Budget,
-    };
+        void invalidateAll();
 
-    const char* toString(MatchBound bound);
+        bool isChunkQueued(uint32_t macroIdx) const {
+            return m_requested.find(macroIdx) != m_requested.end();
+        }
 
-    struct VirtualGeometryFrameStats {
-        uint32_t   neededChunks = 0;
-        uint32_t   additions    = 0;
-        uint32_t   evictions    = 0;
-        uint32_t   matched      = 0;
-        MatchBound bound        = MatchBound::Additions;
-    };
+        void update();
 
-    class VirtualGeometryFrame {
-    public:
-        void phase1(const std::vector<NeededChunk>& needed, const IGeometryLedger& ledger);
+        void drain();
 
-        size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget);
+        const VirtualGeometryStats& stats() const { return m_stats; }
 
-        void phase3(IGeometryPhaseSink& sink);
+        bool isResident(PageKey key) const override;
 
-        void phase4(IGeometryPhaseSink& sink);
+        void collectResidentPages(std::vector<ResidentPageView>& out) const override;
 
-        void reset();
+        void applyOperations(const std::vector<GeometryOperation>& ops) override;
 
-        const std::vector<AdditionCandidate>& additions() const { return m_additions; }
-        const std::vector<EvictionCandidate>& evictions() const { return m_evictions; }
-        const std::vector<GeometryOperation>& batch() const { return m_batch; }
+        void meshOperations(const std::vector<GeometryOperation>& ops) override;
 
-        const VirtualGeometryFrameStats& stats() const { return m_stats; }
+        void flipTables() override;
 
     private:
-        std::vector<AdditionCandidate> m_additions;
-        std::vector<EvictionCandidate> m_evictions;
-        std::vector<GeometryOperation> m_batch;
+        struct BatchChunk {
+            PageKey  key      = kInvalidPageKey;
+            uint32_t macroIdx = 0;
+            uint32_t lod      = 0;
+            uint32_t cx = 0, cy = 0, cz = 0;
 
-        std::unordered_set<PageKey>   m_needed;
-        std::vector<ResidentPageView> m_resident;
+            uint32_t unitIdx = 0;
+            uint32_t ux = 0, uy = 0, uz = 0;
 
-        VirtualGeometryFrameStats m_stats;
+            bool plugged = false;
+
+            uint32_t cells    = 0;
+            uint32_t vertices = 0;
+
+            render::PendingMesh pending;
+        };
+
+        void buildNeeded();
+
+        void collectFreeSlots();
+
+        void dispatchEstimate();
+
+        void waitForEstimate();
+
+        void publishBatch();
+
+        void evictOne(const GeometryOperation& op);
+
+        void releaseAllPins();
+
+        bool acquireResidency(const BatchChunk& chunk);
+
+        void gatherResidencyNeighbourhood(const BatchChunk& chunk,
+                                          std::vector<std::array<int32_t, 3>>& out) const;
+
+        void resolveUnit(BatchChunk& chunk) const;
+
+        bool unitDensityReadable(const BatchChunk& chunk) const;
+
+        void expandHalo(int32_t cx, int32_t cy, int32_t cz);
+
+        void forgetEmptyPairs(uint32_t macroIdx);
+
+        void allocateBatchBuffers();
+        void freeBatchBuffers();
+
+        void refreshSampling();
+
+        bool meshEnabled() const;
+
+        void warnIfArenaCannotFeedTheBatch() const;
+
+        uint32_t macroIndex(int32_t cx, int32_t cy, int32_t cz) const {
+            return static_cast<uint32_t>((size_t)cy * m_gridX * m_gridZ + (size_t)cz * m_gridX + cx);
+        }
+        bool inGrid(int32_t cx, int32_t cy, int32_t cz) const {
+            return cx >= 0 && cy >= 0 && cz >= 0 &&
+                   cx < (int32_t)m_gridX && cy < (int32_t)m_gridY && cz < (int32_t)m_gridZ;
+        }
+
+        bool inUnitGrid(uint32_t lod, int32_t x, int32_t y, int32_t z) const {
+            const SvoManager::LodSampling& s = m_sampling[lod];
+            return x >= 0 && y >= 0 && z >= 0 &&
+                   x < (int32_t)s.gridX && y < (int32_t)s.gridY && z < (int32_t)s.gridZ;
+        }
+
+        uint32_t unitIndex(uint32_t lod, int32_t x, int32_t y, int32_t z) const {
+            const SvoManager::LodSampling& s = m_sampling[lod];
+            return static_cast<uint32_t>((size_t)y * s.gridX * s.gridZ + (size_t)z * s.gridX + x);
+        }
+
+        bool coarseAt(uint32_t lod) const {
+            return m_sampling[lod].coarse && m_coarsePager && m_coarsePager->handles(lod);
+        }
+
+        bool bakeableAt(uint32_t lod) const {
+            return lod < SVO_MAX_LODS && (m_liveLodMask & (1u << lod)) != 0;
+        }
+
+        uint32_t finestBakeableLod() const {
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                if (bakeableAt(lod)) return lod;
+            }
+            return SVO_MAX_LODS;
+        }
+
+        void chunkOf(uint32_t macroIdx, uint32_t& cx, uint32_t& cy, uint32_t& cz) const {
+            cy = macroIdx / (m_gridX * m_gridZ);
+            const uint32_t rem = macroIdx % (m_gridX * m_gridZ);
+            cz = rem / m_gridX;
+            cx = rem % m_gridX;
+        }
+
+        float distSqTo(uint32_t cx, uint32_t cy, uint32_t cz) const;
+
+        CudaManager* m_cuda = nullptr;
+        SvoManager*  m_svo  = nullptr;
+
+        render::PingPongMeshCache* m_ping       = nullptr;
+        render::MeshResolution*    m_resolution = nullptr;
+
+        GlobalPageManager* m_pages       = nullptr;
+        DensityPager*      m_pager       = nullptr;
+        CoarsePager*       m_coarsePager = nullptr;
+
+        MeshBuilder m_mesher;
+
+        VirtualGeometryConfig m_config;
+        VirtualGeometryStats  m_stats;
+
+        VirtualGeometryFrame m_frame;
+
+        CUstream m_stream = nullptr;
+        CUevent  m_estimateDone = nullptr;
+
+        CUdeviceptr m_dRequests = 0;
+        CUdeviceptr m_dCells    = 0;
+        CUdeviceptr m_dVertices = 0;
+        CUdeviceptr m_dCellArgs = 0;
+        CUdeviceptr m_dCellList = 0;
+
+        std::vector<uint32_t> m_hostCells;
+        std::vector<uint32_t> m_hostVertices;
+
+        SvoManager::LodSampling m_sampling[SVO_MAX_LODS];
+        uint32_t                m_liveLodMask = 0;
+
+        uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
+
+        float m_viewerX = 0.0f, m_viewerY = 0.0f, m_viewerZ = 0.0f;
+        bool  m_hasViewer = false;
+
+        std::unordered_set<uint32_t> m_requested;
+
+        std::unordered_set<PageKey> m_emptyPairs;
+
+        std::vector<NeededChunk>       m_needed;
+        std::vector<uint32_t>          m_freeSlots;
+        std::vector<BatchChunk>        m_batch;
+        std::vector<render::ReleasedRun> m_released;
+
+        struct VisibleUnit {
+            uint32_t macroIdx = 0;
+            uint32_t lod      = 0;
+        };
+        std::vector<VisibleUnit> m_visibleScratch;
+        std::vector<std::array<int32_t, 3>> m_residencyScratch;
+
+        std::unordered_map<uint32_t, render::PendingResolution> m_publishing;
+        std::vector<uint32_t>                                  m_publishOrder;
+
+        std::vector<uint32_t> m_pinnedUnits;
+        uint32_t              m_pinnedLod = SVO_MAX_LODS;
+
+        std::vector<uint64_t> m_residencyStamp;
+        uint64_t              m_residencyEpoch = 1;
+
+        uint32_t m_nextSlotId = 1;
     };
 
 }

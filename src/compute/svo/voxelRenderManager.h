@@ -10,7 +10,7 @@
 #include "rhi/memory/renderTargetManager.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/chunkInvalidation.h"
-#include "compute/svo/voxelBakePipeline.h"
+#include "compute/svo/virtualGeometryManager.h"
 #include "scene/sceneComponents.h"
 #include <cuda.h>
 #include <functional>
@@ -119,7 +119,7 @@ namespace compute::render {
 
         bool isGeometryCacheEnabled() const { return m_cacheEnabled; }
 
-        void updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue);
+        void updateGeometryCache();
 
         const memory::MeshBudgetPlan& geometryBudgetPlan() const { return m_lastBudgetPlan; }
 
@@ -134,7 +134,7 @@ namespace compute::render {
         }
 
         const MeshResolution* geometryCache() const { return m_cacheEnabled ? &m_resolution : nullptr; }
-        const svo::VoxelBakeStats& bakeStats() const { return m_bakePipeline.stats(); }
+        const svo::VirtualGeometryStats& geometryStats() const { return m_geometry.stats(); }
 
         MeshLodBlend meshLodBlend(uint32_t lod) const {
             return lod < svo::SVO_MAX_LODS ? m_meshLodBlend[lod] : MeshLodBlend{};
@@ -151,7 +151,7 @@ namespace compute::render {
 
         const PageFeedbackBands& pageFeedbackBands() const { return m_pageFeedbackBands; }
 
-        svo::VoxelBakePipeline* bakePipeline() { return &m_bakePipeline; }
+        svo::VirtualGeometryManager* geometry() { return &m_geometry; }
 
         bool hasCachedMesh() const;
 
@@ -256,7 +256,7 @@ namespace compute::render {
         const uint64_t* geometryBudgetDropsByLod() const { return m_budgetDropsByLod; }
     private:
         std::vector<uint32_t> m_visibleScratch;
-        svo::VoxelBakePipeline m_bakePipeline;
+        svo::VirtualGeometryManager m_geometry;
         bool                  m_cacheEnabled = false;
 
         core::VoxelMemoryBudget m_cacheBudget;

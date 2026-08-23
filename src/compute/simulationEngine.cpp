@@ -381,11 +381,11 @@ namespace compute {
         }
 
         if (m_densityPager) {
-            if (svo::VoxelBakePipeline* bake = m_voxelRenderer->bakePipeline()) {
-                bake->setPageManager(m_pageManager.get());
-                bake->setDensityPager(m_densityPager.get());
+            if (svo::VirtualGeometryManager* geometry = m_voxelRenderer->geometry()) {
+                geometry->setPageManager(m_pageManager.get());
+                geometry->setDensityPager(m_densityPager.get());
 
-                bake->setCoarsePager(m_coarsePager.get());
+                geometry->setCoarsePager(m_coarsePager.get());
             }
 
             svo::DensityPager* pager = m_densityPager.get();

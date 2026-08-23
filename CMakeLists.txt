@@ -332,9 +332,10 @@ add_test(NAME MeshBlockAllocator COMMAND CudaAlgoTests --gtest_filter=MeshBlockA
 # and every solid chunk on each arena fault-in -- measured at 45,656 LOD0 bakes
 # for 653 chunks of geometry before it existed.
 add_test(NAME MeshCacheEmptyMemo COMMAND CudaAlgoTests --gtest_filter=MeshCacheEmptyMemo*)
-# Needs CUDA and a D3D12 device: the asynchronous bake pipeline end to end --
-# dependency halo, coalescing, and the deferred-free protocol.
-add_test(NAME VoxelBake COMMAND CudaAlgoTests --gtest_filter=VoxelBakePipeline*)
+# Needs CUDA and a D3D12 device: the four-phase geometry frame end to end over a
+# real mesh pool -- dependency halo, queue exclusivity, demand-driven eviction,
+# and one batch finished inside the tick that opened it.
+add_test(NAME VoxelBake COMMAND CudaAlgoTests --gtest_filter=VirtualGeometryBake*)
 # Needs CUDA and D3D12: the same pipeline against a pool that CANNOT hold the
 # world -- 24 arena slots for 64 chunks, the rest compressed. The seam between
 # the bake path and the arena, which is where a compressed positive neighbour

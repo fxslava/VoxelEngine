@@ -10,7 +10,7 @@
 
 #include <gtest/gtest.h>
 
-#include "compute/svo/virtualGeometryManager.h"
+#include "compute/svo/virtualGeometryFrame.h"
 
 #include <algorithm>
 #include <unordered_set>

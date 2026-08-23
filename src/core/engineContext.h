@@ -86,15 +86,19 @@ namespace core {
         uint32_t scratchHighWater = 0;
         double   deadFraction     = 0.0;
 
-        uint32_t dirtyChunks      = 0;
-        uint32_t jobsInFlight     = 0;
-        uint32_t maxJobsInFlight  = 0;
-        uint32_t dirtyLodPairs    = 0;
-        uint32_t nearFieldChunks  = 0;
-        uint32_t schedulingLod    = 0;
-        uint64_t chunksBaked      = 0;
-        uint64_t chunksSuperseded = 0;
-        uint64_t allocFailures    = 0;
+        uint32_t requestedChunks = 0;
+        uint32_t neededChunks    = 0;
+        uint32_t additionQueue   = 0;
+        uint32_t evictionQueue   = 0;
+        uint32_t matchedBatch    = 0;
+
+        const char* matchBound = "";
+
+        uint32_t nearFieldChunks = 0;
+        uint32_t schedulingLod   = 0;
+        uint64_t chunksBaked     = 0;
+        uint64_t chunksEvicted   = 0;
+        uint64_t allocFailures   = 0;
 
         static constexpr uint32_t kCascades = 11;
 

@@ -907,10 +907,10 @@ namespace editor {
             streamer->update(eye);
 
             if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
-                if (compute::svo::VoxelBakePipeline* bake = rm->bakePipeline()) {
+                if (compute::svo::VirtualGeometryManager* geometry = rm->geometry()) {
                     if (streamer->takeCoarseScoutRequests(scoutCoarseScratch) > 0) {
                         for (const compute::svo::SvoScout::CoarseRequest& request : scoutCoarseScratch) {
-                            bake->requestUnit(request.lod, request.groupIndex);
+                            geometry->requestUnit(request.lod, request.groupIndex);
                         }
                     }
                 }
@@ -931,11 +931,11 @@ namespace editor {
             simEngine.waitOnSyncFence(waitValue, extractStream);
         }
 
-        if (compute::svo::VoxelBakePipeline* bake = renderManager->bakePipeline()) {
-            bake->setViewerPosition(eye.x, eye.y, eye.z);
+        if (compute::svo::VirtualGeometryManager* geometry = renderManager->geometry()) {
+            geometry->setViewerPosition(eye.x, eye.y, eye.z);
         }
 
-        renderManager->updateGeometryCache(signalValue, waitValue);
+        renderManager->updateGeometryCache();
 
         renderManager->extractRenderData(camera, extractStream);
 
@@ -1019,13 +1019,14 @@ namespace editor {
                     }
                 }
 
-                const compute::svo::VoxelBakeStats& bakeStats = renderManager->bakePipeline()->stats();
+                const compute::svo::VirtualGeometryStats& geometryStats =
+                    renderManager->geometry()->stats();
                 std::string baked;
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                    if (bakeStats.bakedAtLod[lod] == 0) continue;
+                    if (geometryStats.bakedAtLod[lod] == 0) continue;
                     if (!baked.empty()) baked += ' ';
                     baked += "L" + std::to_string(lod) + ":"
-                           + std::to_string(bakeStats.bakedAtLod[lod]);
+                           + std::to_string(geometryStats.bakedAtLod[lod]);
                 }
                 if (baked.empty()) baked = "none";
 
@@ -1033,12 +1034,13 @@ namespace editor {
                     cacheMetrics.allocFailures - lastAllocFailures;
                 lastAllocFailures = cacheMetrics.allocFailures;
 
-                LOG_INFO("[Editor] Bake: dirty {} chunks ({} pairs), near field {}, "
-                         "draining LOD {}, jobs {}/{}, baked [{}], "
+                LOG_INFO("[Editor] Geometry frame: needed {}, add {}, evict {}, batch {} ({}), "
+                         "requested {}, near field {}, coarsest in batch LOD {}, baked [{}], "
                          "allocFail {} (+{} since last heartbeat, mesh pool)",
-                         cacheMetrics.dirtyChunks, cacheMetrics.dirtyLodPairs,
+                         cacheMetrics.neededChunks, cacheMetrics.additionQueue,
+                         cacheMetrics.evictionQueue, cacheMetrics.matchedBatch,
+                         cacheMetrics.matchBound, cacheMetrics.requestedChunks,
                          cacheMetrics.nearFieldChunks, cacheMetrics.schedulingLod,
-                         cacheMetrics.jobsInFlight, cacheMetrics.maxJobsInFlight,
                          baked, cacheMetrics.allocFailures, allocFailDelta);
 
                 LOG_INFO("[Editor] Mesh store: {}/{} vertices live ({:.0f}% dead), "
@@ -1076,21 +1078,23 @@ namespace editor {
                              renderManager->geometryBudgetPlan().visibleEvictions);
                 }
 
-                const compute::svo::VoxelBakeStats& bake = renderManager->bakePipeline()->stats();
-                const double advancePerTick = bake.updateTicks
-                    ? (double)bake.meshingDispatches / (double)bake.updateTicks : 0.0;
-                LOG_INFO("[Editor] Bake CPU: update {} us (peak {} us) = retire {} + dispatch {} "
-                         "+ select {} + build {} | {:.2f} jobs advanced per tick over {} ticks",
-                         bake.updateCpuMicros, bake.updateCpuMicrosPeak,
-                         bake.retireCpuMicros, bake.dispatchCpuMicros,
-                         bake.selectCpuMicros, bake.buildCpuMicros,
-                         advancePerTick, bake.updateTicks);
+                const compute::svo::VirtualGeometryStats& geo = renderManager->geometry()->stats();
+                const double dispatchPerTick = geo.updateTicks
+                    ? (double)geo.meshingDispatches / (double)geo.updateTicks : 0.0;
+                LOG_INFO("[Editor] Geometry CPU: update {} us (peak {} us) = phase1 {} + phase2 {} "
+                         "+ phase3 {} + phase4 {} (estimate wait {} us) | {:.2f} batches dispatched "
+                         "per tick over {} ticks",
+                         geo.updateCpuMicros, geo.updateCpuMicrosPeak,
+                         geo.phase1CpuMicros, geo.phase2CpuMicros,
+                         geo.phase3CpuMicros, geo.phase4CpuMicros, geo.estimateWaitMicros,
+                         dispatchPerTick, geo.updateTicks);
 
-                const double residencyCollapse = bake.residencyAcquires
-                    ? (double)bake.residencyRequests / (double)bake.residencyAcquires : 0.0;
-                LOG_INFO("[Editor] Bake residency: {} acquires for {} requests -- {:.2f}x collapsed "
-                         "by the per-job set",
-                         bake.residencyAcquires, bake.residencyRequests, residencyCollapse);
+                const double residencyCollapse = geo.residencyAcquires
+                    ? (double)geo.residencyRequests / (double)geo.residencyAcquires : 0.0;
+                LOG_INFO("[Editor] Geometry residency: {} acquires for {} requests -- {:.2f}x "
+                         "collapsed by the per-batch set, {} refusals",
+                         geo.residencyAcquires, geo.residencyRequests, residencyCollapse,
+                         geo.residencyRefusals);
             }
 
             if (const compute::svo::DensityPager* pager = simEngine.getDensityPager()) {

@@ -12,6 +12,13 @@
 #include "compute/debug/dumpIntermediateBuffers.h"
 
 namespace compute::render {
+    namespace {
+        uint32_t chunksPerBatchFor(uint32_t inFlightBudget) {
+            constexpr uint32_t kPairsPerUnitOfBudget = 8;
+            return std::clamp(inFlightBudget * kPairsPerUnitOfBudget, 8u, 512u);
+        }
+    }
+
     static core::DebugVariable g_voxelCachedGeometry(
         "r_voxelCachedGeometry", true,
         "Draw Cubes from the persistent geometry cache instead of the per-frame extraction");
@@ -353,13 +360,13 @@ namespace compute::render {
             return false;
         }
 
-        svo::VoxelBakeConfig bakeConfig;
+        svo::VirtualGeometryConfig geometryConfig;
 
-        bakeConfig.maxJobsInFlight = m_cacheBudget.maxInFlightBakes;
+        geometryConfig.maxChunksPerBatch = chunksPerBatchFor(m_cacheBudget.maxInFlightBakes);
 
         m_resolution.setRunSource(&m_pingPong);
-        if (!m_bakePipeline.initialize(m_cuda, m_svo, &m_pingPong, &m_resolution, bakeConfig)) {
-            LOG_WARN("[VoxelRenderManager] the bake pipeline refused to start; cache disabled.");
+        if (!m_geometry.initialize(m_cuda, m_svo, &m_pingPong, &m_resolution, geometryConfig)) {
+            LOG_WARN("[VoxelRenderManager] the geometry manager refused to start; cache disabled.");
             m_pingPong.destroy();
             return false;
         }
@@ -411,7 +418,7 @@ namespace compute::render {
     }
 
     void VoxelRenderManager::tearDownGeometryCache() {
-        m_bakePipeline.destroy();
+        m_geometry.destroy();
         m_pingPong.destroy();
         m_resolution.clear();
 
@@ -461,7 +468,9 @@ namespace compute::render {
         m_cacheBudget = clamped;
 
         if (bakesChanged && m_cacheEnabled) {
-            m_bakePipeline.setMaxJobsInFlight(m_cacheBudget.maxInFlightBakes);
+            svo::VirtualGeometryConfig geometryConfig = m_geometry.config();
+            geometryConfig.maxChunksPerBatch = chunksPerBatchFor(m_cacheBudget.maxInFlightBakes);
+            m_geometry.setConfig(geometryConfig);
         }
 
         if (cacheChanged  && m_cacheEnabled)          m_cacheRebuildPending  = true;
@@ -498,7 +507,7 @@ namespace compute::render {
         if (!m_budgetReleased.empty()) m_pingPong.publishTable(stream);
     }
 
-    void VoxelRenderManager::updateGeometryCache(uint64_t frameFenceValue, uint64_t completedFenceValue) {
+    void VoxelRenderManager::updateGeometryCache() {
         if (m_smoothRebuildPending) rebuildSmoothPool();
         if (m_cacheRebuildPending)  rebuildGeometryCache();
 
@@ -506,11 +515,11 @@ namespace compute::render {
 
         if (m_dataReady) primeCacheFromNewDensity();
 
-        if (m_bakePipeline.stream() && m_resolution.visibleChunkCount() != 0) {
-            enforceGeometryBudget(m_bakePipeline.stream());
+        if (m_geometry.stream() && m_resolution.visibleChunkCount() != 0) {
+            enforceGeometryBudget(m_geometry.stream());
         }
 
-        m_bakePipeline.update(frameFenceValue, completedFenceValue);
+        m_geometry.update();
     }
 
     void VoxelRenderManager::primeCacheFromNewDensity() {
@@ -536,34 +545,31 @@ namespace compute::render {
         uint32_t queued = 0;
 
         for (const uint32_t macroIdx : m_newDensityScratch) {
-            if (m_bakePipeline.isChunkQueued(macroIdx)) continue;
-
-            if (m_bakePipeline.isChunkInFlight(macroIdx)) continue;
+            if (m_geometry.isChunkQueued(macroIdx)) continue;
 
             const auto existing = m_resolution.records().find(macroIdx);
             if (existing != m_resolution.records().end() &&
-                (existing->second.state == ChunkMeshState::Resident ||
-                 existing->second.state == ChunkMeshState::Baking)) {
+                existing->second.state == ChunkMeshState::Resident) {
                 continue;
             }
 
-            if (m_resolution.isKnownEmptyAt(macroIdx, m_bakePipeline.generationOf(macroIdx))) continue;
+            if (m_resolution.isKnownEmptyAt(macroIdx, 0)) continue;
 
             const int32_t cy = (int32_t)(macroIdx / (gridX * gridZ));
             const uint32_t rem = macroIdx % (gridX * gridZ);
-            m_bakePipeline.invalidateChunk((int32_t)(rem % gridX), cy, (int32_t)(rem / gridX));
+            m_geometry.invalidateChunk((int32_t)(rem % gridX), cy, (int32_t)(rem / gridX));
             ++queued;
         }
 
         if (queued > 0) {
             LOG_INFO("[VoxelRenderManager] Geometry cache primed: {} newly meshable chunks, "
-                     "{} dirty after the halo.", queued, m_bakePipeline.stats().dirtyChunks);
+                     "{} requested after the halo.", queued, m_geometry.stats().requestedChunks);
         }
     }
 
     void VoxelRenderManager::invalidateCachedChunk(int32_t cx, int32_t cy, int32_t cz) {
         if (!m_cacheEnabled) return;
-        m_bakePipeline.invalidateChunk(cx, cy, cz);
+        m_geometry.invalidateChunk(cx, cy, cz);
     }
 
     bool VoxelRenderManager::isCachedGeometryPreferred() const {
@@ -614,16 +620,18 @@ namespace compute::render {
             m.refusedByLod[lod] = vtx.promoteRefusalsByLod[lod] + vtx.scratchRefusalsByLod[lod];
         }
 
-        const svo::VoxelBakeStats& bake = m_bakePipeline.stats();
-        m.dirtyChunks      = bake.dirtyChunks;
-        m.jobsInFlight     = bake.jobsInFlight;
-        m.maxJobsInFlight  = m_bakePipeline.config().maxJobsInFlight;
-        m.dirtyLodPairs    = bake.dirtyLodPairs;
-        m.nearFieldChunks  = bake.nearFieldChunks;
-        m.schedulingLod    = bake.schedulingLod;
-        m.chunksBaked      = bake.chunksBaked;
-        m.chunksSuperseded = bake.chunksSuperseded;
-        m.allocFailures    = bake.allocFailures;
+        const svo::VirtualGeometryStats& geometry = m_geometry.stats();
+        m.requestedChunks = geometry.requestedChunks;
+        m.neededChunks    = geometry.neededChunks;
+        m.additionQueue   = geometry.additions;
+        m.evictionQueue   = geometry.evictions;
+        m.matchedBatch    = geometry.matched;
+        m.matchBound      = svo::toString(geometry.bound);
+        m.nearFieldChunks = geometry.nearFieldChunks;
+        m.schedulingLod   = geometry.schedulingLod;
+        m.chunksBaked     = geometry.chunksBaked;
+        m.chunksEvicted   = geometry.chunksEvicted;
+        m.allocFailures   = geometry.allocFailures;
 
         m.drawingCachedMesh = hasCachedMesh();
 
@@ -710,10 +718,10 @@ namespace compute::render {
     void VoxelRenderManager::invalidateCachedChunks(const std::vector<svo::ChunkRef>& chunks) {
         if (!m_cacheEnabled || chunks.empty()) return;
 
-        m_invalidator.attachDensity(m_bakePipeline.densityPager());
+        m_invalidator.attachDensity(m_geometry.densityPager());
         m_invalidator.attachGeometry(&m_pingPong, &m_resolution);
         m_invalidator.setRequeue([this](int32_t cx, int32_t cy, int32_t cz) {
-            m_bakePipeline.invalidateChunk(cx, cy, cz);
+            m_geometry.invalidateChunk(cx, cy, cz);
         });
 
         m_invalidator.invalidate(chunks);
@@ -721,7 +729,7 @@ namespace compute::render {
 
     void VoxelRenderManager::invalidateAllCached() {
         if (!m_cacheEnabled) return;
-        m_bakePipeline.invalidateAll();
+        m_geometry.invalidateAll();
     }
 
     void VoxelRenderManager::destroy() {
@@ -893,7 +901,7 @@ namespace compute::render {
                 m_meshLodBlend[lod] = blend;
             }
 
-            m_bakePipeline.setNearFieldRadius(config.lodMaxDist[1] * toWorld);
+            m_geometry.setNearFieldRadius(config.lodMaxDist[1] * toWorld);
         }
 
         CUdeviceptr tileCountPtr = m_dTileIndirectArgs[m_frameSlot] + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount);
@@ -1316,6 +1324,8 @@ namespace compute::render {
         if (m_onPageVisibility) m_onPageVisibility(macroIds, count);
 
         if (!m_cacheEnabled) return;
+
+        m_geometry.submitVisible(macroIds, count);
 
         m_visibleScratch.clear();
 

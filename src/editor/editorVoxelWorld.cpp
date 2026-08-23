@@ -2158,19 +2158,10 @@ namespace editor {
     }
 
     bool EditorVoxelWorld::ensureGlobalCanvas() {
-        if (!available || !rendererReady || !targets) return false;
-
-        compute::svo::SvoManager* svo = simEngine.getSvoManager();
-        if (!svo) return false;
-
-        if (svo->getTerrainCanvas()) return true;
-
-        if (!svo->initGlobalCanvas(targets, compute::svo::kDefaultCanvasResolution)) {
-            return false;
-        }
-
-        appliedLayers.clear();
-        return true;
+        // Heightmaps are disabled engine-wide. Everything downstream of this -- sculpting,
+        // the layer stack, the 2.5D fallback -- is reached through here and is therefore
+        // off with it. See ARCHITECTURE_ROADMAP.md, "the heightmap purge".
+        return false;
     }
 
     bool EditorVoxelWorld::canSculpt() const {

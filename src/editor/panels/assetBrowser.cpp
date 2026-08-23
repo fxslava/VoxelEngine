@@ -183,8 +183,9 @@ namespace editor {
             assets->loadTextureAsync(entry.uri);
             break;
         case AssetKind::Heightmap:
-            LOG_WARN("[Editor] '{}' is a raw heightmap; its dimensions are not stored in the file, "
-                     "so it has to be loaded by the scene that knows them.", entry.relativePath);
+            LOG_WARN("[Editor] '{}' is a raw heightmap, and heightmaps are disabled. The engine "
+                     "builds terrain from the CSG tree alone, which is what lets the vista cull "
+                     "empty space exactly.", entry.relativePath);
             break;
         case AssetKind::Other:
             LOG_WARN("[Editor] No loader for '{}'.", entry.extension);

@@ -561,17 +561,46 @@ cache slot holds nothing that is not reproducible from a source system.
    - **Rebuild is per-cascade and boundary-triggered.** A shell is rebuilt only when the
      camera crosses a unit boundary *at that cascade*, or when its hole changes. A LOD5 unit
      is 32 chunks wide, so its shell is rebuilt almost never.
-   - **The sparse rule, and where it does not apply.** Each candidate unit is offered to an
-     occupancy oracle before it is requested. `SimulationEngine` builds one over
-     `CsgTree::worldBounds()` — a new accessor returning the hull of every node's influence
-     plus the canvas bounds. **A heightfield substrate is exempt, deliberately:** the
-     `TerrainCanvas` is a texture whose height the CPU cannot read without a download, so
-     on a canvas world the oracle returns true and culls nothing. Culling against the AST
-     there carved holes out of the terrain itself — measured, 33,163 units wrongly culled
-     before the exemption went in.
+   - **The sparse rule.** Each candidate unit is offered to an occupancy oracle before it
+     is requested. `SimulationEngine` builds one over `CsgTree::worldBounds()` — a new
+     accessor returning the hull of every node's influence. A heightfield exemption was
+     added here and then removed again in *the heightmap purge* below; the reasoning that
+     produced it was wrong, and the correction is recorded there.
    - **Two sources, one deduplicated set.** `buildNeeded()` merges feedback and vista
      through one `want()` filter, so a chunk both of them name enters the addition queue
      once. Without that the zip would hand one key two slots.
+
+3f. **The heightmap purge.** *Landed.* `TerrainCanvas` no longer comes up:
+   `SvoManager::initGlobalCanvas()` refuses and logs why, `EditorVoxelWorld::ensureGlobalCanvas()`
+   returns false, and everything reached through them — sculpting, the terrain layer stack,
+   the 2.5D fallback — is off with them. The canvas-seeding launches in
+   `RockModifierSystem::regenerateChunk()` and `restoreBaseField()` are deleted, so a chunk
+   with nothing in it starts as air rather than as ground. The **Terrain Canvas** menu item
+   is disabled and the asset browser refuses `.r32` heightmaps.
+
+   **The sparse rule is now absolute.** With no heightfield, the AST is the whole of the
+   world, so `CsgTree::worldBounds()` is exact rather than conservative: a unit outside it
+   holds air and is never requested. The exemption stage 3e added is gone.
+
+   **A correction, because the record was wrong.** Stage 3e claimed that culling against
+   the AST "carved holes out of the terrain — 33,163 units wrongly culled". That reasoning
+   was mistaken. The canvas was **inert in both fixtures**: no heightmap layers were ever
+   assigned to it, so it contributed no drawn geometry at all. What the exemption actually
+   did was suppress correct culling of genuinely empty space. Measured across all three
+   configurations — AST-only oracle, canvas-exempt oracle, and purged — the drawn geometry
+   is **identical**: `Untitled.scene` L3:8 commands / 61,140 vertices, `Big.scene` L2:28 +
+   L3:24 commands / 193,236 + 180,342 vertices. The purge costs nothing visible on either.
+
+   What it buys is the vista's request count: **534 chunks → 3** on `Untitled.scene` and
+   **534 → 14** on `Big.scene`, with 33,163 and 20,838 units culled as empty. Baking over
+   the 900-frame route falls with it — `[L0:3620 L1:1820 L2:1005 L3:277 L4:98 L5:9]` becomes
+   `[L0:300 L1:232 L2:331 L3:12 L4:4 L5:1]` — for the same picture. Nearly all of the
+   vista's old volume was air.
+
+   **What this forecloses.** There is no heightfield terrain, so a world is whatever its CSG
+   tree and durable layers say it is. Reinstating one means either accepting a conservative
+   oracle over the whole world, or building the coarse CPU mirror of the heightmap that
+   would make an exact one possible.
 
 4. **Phase 4.** Unconditional prefix-scan compaction; the frame scratch and `promoteScratch()` are
    removed along with the threshold policy.

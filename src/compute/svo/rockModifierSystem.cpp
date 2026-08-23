@@ -1,7 +1,6 @@
 #include "compute/svo/rockModifierSystem.h"
 
 #include "compute/svo/densityCompositor.h"
-#include "compute/svo/terrainCanvas.h"
 #include "core/logger.h"
 
 #include <DirectXMath.h>
@@ -526,23 +525,6 @@ bool RockModifierSystem::regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
     CUDA_CHECK(cuMemcpyHtoDAsync(m_dRegenChunk, m_regenParams.data(),
                                  sizeof(RockChunkParams), stream));
 
-    if (!m_csg.tree().hasCanvasLayer()) {
-        TerrainCanvas* canvas = m_svo->getTerrainCanvas();
-        if (canvas && canvas->isReady()) {
-            m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
-                1, 1, 1,
-                SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
-                stream,
-                canvas->heightTexture(),
-                m_dRegenChunk, 1u,
-                m_svo->getVoxelPool(0), SVO_PAGE_DIM,
-                config.worldMin.y,
-                config.getVoxelSizeX(),
-                config.gridX, config.gridZ
-            );
-        }
-    }
-
     stampPlacementsInto(m_dRegenChunk, m_regenParams, m_regenChunks, stream, withMips);
     return true;
 }
@@ -586,26 +568,9 @@ std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
 bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) {
     if (chunkCount == 0) return false;
 
+    // No heightfield base field any more: the CSG stack is the whole of the world, so a
+    // chunk with nothing in it starts as air rather than as ground.
     const bool treeOwnsTerrain = m_csg.tree().hasCanvasLayer();
-
-    TerrainCanvas* canvas = m_svo->getTerrainCanvas();
-
-    if (!treeOwnsTerrain && canvas && canvas->isReady()) {
-        const SvoWorldConfig config = m_svo->getWorldConfig();
-
-        m_cuda->launchKernel("shaders/terrain_canvas.ptx|canvas_seed_chunks_kernel",
-            chunkCount, 1, 1,
-            SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
-            stream,
-            canvas->heightTexture(),
-            m_dChunkList, chunkCount,
-            m_svo->getVoxelPool(0), SVO_PAGE_DIM,
-            config.worldMin.y,
-            config.getVoxelSizeX(),
-            config.gridX, config.gridZ
-        );
-        return true;
-    }
 
     if (!treeOwnsTerrain && m_voxelizer->getTerrainSource().valid) {
         return m_voxelizer->rebuildChunksFromHeightmap(m_dChunkList, chunkCount, stream);

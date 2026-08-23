@@ -773,45 +773,17 @@ namespace compute::svo {
     }
 
     bool SvoManager::initGlobalCanvas(renderer::renderTargetManager* rtManager, uint32_t resolution) {
-        if (!m_cuda || !rtManager) {
-            LOG_ERROR("[SvoManager] initGlobalCanvas needs CUDA and a render-target manager");
-            return false;
-        }
+        (void)rtManager;
+        (void)resolution;
 
-        if (resolution == 0) resolution = kDefaultCanvasResolution;
-
-        auto canvas = std::make_unique<TerrainCanvas>();
-        if (!canvas->initialize(m_cuda, rtManager, m_config, resolution)) {
-            LOG_ERROR("[SvoManager] Global canvas init failed; the world stays 3D-only "
-                      "and the 2.5D fallback will draw nothing.");
-            return false;
-        }
-
-        canvas->recompositeAll(m_cuda->getMainStream());
-
-        {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            m_globalTexture = canvas->heightTexture();
-            m_globalSurface = canvas->heightSurface();
-            m_globalSrvIdx  = canvas->heightSrv();
-
-            m_globalHeightScale = 1.0f;
-        }
-
-        m_canvas = std::move(canvas);
-
-        for (uint32_t cz = 0; cz < m_gridZ; ++cz) {
-            for (uint32_t cx = 0; cx < m_gridX; ++cx) {
-                for (uint32_t cy = 0; cy < m_gridY; ++cy) {
-                    markPageFallback((int32_t)cx, (int32_t)cy, (int32_t)cz);
-                }
-            }
-        }
-        flushTableToGPU(m_cuda->getMainStream());
-
-        LOG_INFO("[SvoManager] Global canvas up at {}x{}; {} columns marked FALLBACK.",
-                 resolution, resolution, m_gridX * m_gridZ);
-        return true;
+        // Heightmaps are off. A TerrainCanvas is a GPU texture that no CPU-side bound
+        // describes, so a world containing one cannot be culled against its AST -- and the
+        // vista's sparse rule is only worth having if it is exact. The engine is CSG/AST
+        // only, and this is the one place that could have brought a heightfield back.
+        LOG_WARN("[SvoManager] The terrain canvas is disabled. Density comes from the CSG "
+                 "tree and durable layers alone, which is what lets the vista cull empty "
+                 "space exactly rather than conservatively.");
+        return false;
     }
 
     void SvoManager::bakeHeightmap(CUtexObject localHeightmap, const DirectX::XMFLOAT3& localMin, const DirectX::XMFLOAT3& localMax, CUstream stream) {

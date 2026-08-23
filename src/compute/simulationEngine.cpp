@@ -10,7 +10,6 @@
 #include "compute/svo/tieredBitstreamStore.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/csgBounds.h"
-#include "compute/svo/terrainCanvas.h"
 #include "core/debugVariable.h"
 #include "core/engineConfig.h"
 #include "core/logger.h"
@@ -369,16 +368,11 @@ namespace compute {
             // every cascade and the batch budget goes to chunks that mesh to nothing.
             if (svo::VirtualGeometryManager* geometry = m_voxelRenderer->geometry()) {
                 svo::RockModifierSystem* rocks = m_rockSystem.get();
-                svo::SvoManager*         svo   = m_svoManager.get();
 
-                geometry->setVistaOccupancy([rocks, svo](const svo::WorldBounds& box) {
-                    // A heightfield substrate is not in the tree's bounds -- it is a texture,
-                    // and its extent is the whole world in XZ with a height the CPU cannot
-                    // read without a download. So a canvas world is not sparse and culling
-                    // against the AST there would carve holes out of the terrain itself.
-                    const svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
-                    if (canvas && canvas->isReady()) return true;
-
+                // Absolute. With heightmaps gone the AST is the whole of the world, so its
+                // bounds are exact rather than conservative: a unit outside them holds air,
+                // and asking for it spends a batch slot on a chunk that meshes to nothing.
+                geometry->setVistaOccupancy([rocks](const svo::WorldBounds& box) {
                     const svo::WorldBounds reach = rocks->csgTree().worldBounds();
                     if (reach.isEmpty()) return false;
                     return svo::boundsOverlap(reach, box);

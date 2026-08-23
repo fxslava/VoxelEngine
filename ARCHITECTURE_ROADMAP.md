@@ -292,10 +292,14 @@ how a scan finds a victim on demand. It runs once per frame over the whole candi
 It is also what `validate()` checks the pyramid against. It is not a locking primitive and
 must never acquire a second meaning.
 
-The **directional rule** (`victim.lod <= requestingLod`) survives as an assertion over the matched
-batch rather than a test inside a search. The bake-evict loop it was written against cannot form
-once Phase 1 excludes everything the frame needs from the eviction queue — but a violation still
-means the queues were built wrong, and must fail loudly rather than quietly cost a refault.
+The **directional rule** (`victim.lod <= requestingLod`) does **not** cross into the geometry
+frame. It was a test inside an on-demand victim search, and the loop it guarded against cannot form
+once Phase 1 excludes everything the frame needs from the eviction queue. Over a matched batch it is
+not even true: the zip is blind and linear, so a long batch pairs fine additions against coarse
+victims at its tail — fine detail funding coarse horizon coverage, which is the eviction order
+working as intended. Nothing asserts it over a batch, and nothing should. It remains live inside
+`CascadeBudgetCoordinator` for the density page ledger, which still searches for a victim on
+demand.
 
 ---
 
@@ -363,9 +367,11 @@ built-in LRU; the layer caches keep it permanently.
 Ordered by dependency. The write-through conversion is the long pole: every later stage assumes a
 cache slot holds nothing that is not reproducible from a source system.
 
-0. **Contract tests.** `test_virtual_geometry_manager.cpp` against fakes — additions
-   coarse-to-fine, evictions fine-to-coarse, no eviction where `residentChildren != 0`, matching
-   is a 1:1 linear zip, and the batch popped in Phase 2 is exactly the batch dispatched in Phase 4.
+0. **Contract tests.** *Landed.* `virtualGeometryManager.{h,cpp}` holds the device-free phase
+   core — the two queue builders, the 1:1 zip and a `VirtualGeometryFrame` that drives phases 3
+   and 4 through a sink — and `test_virtual_geometry_manager.cpp` holds it to the ordering laws
+   against fakes. The directional rule is **not** a property of the zip and is not carried into the
+   geometry frame at all — see *Eviction order* above.
 1. **`VoxelGenerationSource` and write-through.** Edits write durable and invalidate globally; the
    arena's encode path and both generation fields are deleted together.
 2. **`VirtualGeometryManager`, Phases 1 and 2.** `VoxelBakePipeline` is absorbed and ceases to

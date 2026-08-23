@@ -284,6 +284,11 @@ set(SOURCE_COMPUTE_SVO
     # index and SVO_PAGE_COMPRESSED.
     src/compute/svo/densityPager.h src/compute/svo/densityPager.cpp
     src/compute/svo/voxelBakePipeline.h src/compute/svo/voxelBakePipeline.cpp
+    # The four-phase frame. Device-free by construction: phase 1 builds the two
+    # queues from the ledger and mutates nothing, phase 2 zips them into the
+    # frame's one batch, and phases 3 and 4 drive a sink. The GPU half arrives
+    # when VoxelBakePipeline is absorbed; the ordering laws are provable now.
+    src/compute/svo/virtualGeometryManager.h src/compute/svo/virtualGeometryManager.cpp
     src/compute/svo/meshBuilder.h src/compute/svo/meshBuilder.cpp
     src/compute/svo/rockModifier.h src/compute/svo/rockModifier.cpp
     src/compute/svo/rockContracts.h
@@ -462,6 +467,9 @@ set(TEST_SUITES
     # release hands one page to two owners, and a holed MIP pyramid leaves a
     # page whose parent is missing for the ancestor walk to read straight past.
     tests/suites/test_cascade_budget_coordinator.cpp
+    # Device-free: the four-phase frame against fakes. The ordering laws the
+    # whole migration rests on, asserted before any of the GPU halves move.
+    tests/suites/test_virtual_geometry_manager.cpp
     tests/suites/test_mesh_cache_sizing.cpp
     tests/suites/test_mesh_cache.cpp
     # Needs CUDA *and* D3D12: the geometry pool's device paths. Every assertion

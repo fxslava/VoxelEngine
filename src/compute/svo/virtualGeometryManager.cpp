@@ -1,0 +1,185 @@
+#include "compute/svo/virtualGeometryManager.h"
+
+#include <algorithm>
+#include <unordered_map>
+
+namespace compute::svo {
+
+    const char* toString(MatchBound bound) {
+        switch (bound) {
+            case MatchBound::Additions: return "Additions";
+            case MatchBound::Supply:    return "Supply";
+            case MatchBound::Budget:    return "Budget";
+        }
+        return "?";
+    }
+
+    void expandNeededAncestors(std::vector<NeededChunk>& needed, uint32_t maxLod) {
+        if (maxLod == 0) return;
+
+        std::unordered_map<PageKey, float> nearest;
+        nearest.reserve(needed.size() * 2);
+
+        for (const NeededChunk& chunk : needed) {
+            if (chunk.key == kInvalidPageKey) continue;
+            auto it = nearest.find(chunk.key);
+            if (it == nearest.end()) nearest.emplace(chunk.key, chunk.distSq);
+            else it->second = std::min(it->second, chunk.distSq);
+        }
+
+        for (const NeededChunk& chunk : needed) {
+            if (chunk.key == kInvalidPageKey) continue;
+
+            PageKey key = chunk.key;
+            while (pageKeyLod(key) + 1u < maxLod) {
+                key = parentKeyOf(key);
+                auto it = nearest.find(key);
+                if (it == nearest.end()) nearest.emplace(key, chunk.distSq);
+                else it->second = std::min(it->second, chunk.distSq);
+            }
+        }
+
+        needed.clear();
+        needed.reserve(nearest.size());
+        for (const auto& entry : nearest) needed.push_back({entry.first, entry.second});
+    }
+
+    void sortAdditionQueue(std::vector<AdditionCandidate>& queue) {
+        std::sort(queue.begin(), queue.end(),
+                  [](const AdditionCandidate& a, const AdditionCandidate& b) {
+                      const uint32_t la = pageKeyLod(a.key);
+                      const uint32_t lb = pageKeyLod(b.key);
+                      if (la != lb) return la > lb;
+                      if (a.distSq != b.distSq) return a.distSq < b.distSq;
+                      return a.key < b.key;
+                  });
+    }
+
+    void sortEvictionQueue(std::vector<EvictionCandidate>& queue) {
+        std::sort(queue.begin(), queue.end(),
+                  [](const EvictionCandidate& a, const EvictionCandidate& b) {
+                      const uint32_t la = pageKeyLod(a.key);
+                      const uint32_t lb = pageKeyLod(b.key);
+                      if (la != lb) return la < lb;
+                      if (a.lastVisibleFrame != b.lastVisibleFrame)
+                          return a.lastVisibleFrame < b.lastVisibleFrame;
+                      return a.key < b.key;
+                  });
+    }
+
+    void buildAdditionQueue(const std::vector<NeededChunk>& needed, const IGeometryLedger& ledger,
+                            std::vector<AdditionCandidate>& out) {
+        out.clear();
+        out.reserve(needed.size());
+
+        for (const NeededChunk& chunk : needed) {
+            if (chunk.key == kInvalidPageKey) continue;
+            if (ledger.isResident(chunk.key)) continue;
+            out.push_back({chunk.key, chunk.distSq});
+        }
+
+        sortAdditionQueue(out);
+    }
+
+    void buildEvictionQueue(const std::vector<ResidentPageView>& resident,
+                            const std::unordered_set<PageKey>& needed,
+                            std::vector<EvictionCandidate>& out) {
+        out.clear();
+        out.reserve(resident.size());
+
+        for (const ResidentPageView& page : resident) {
+            if (page.key == kInvalidPageKey) continue;
+            if (page.residentChildren != 0) continue;
+            if (needed.count(page.key) != 0) continue;
+            out.push_back({page.key, page.slot, page.lastVisibleFrame});
+        }
+
+        sortEvictionQueue(out);
+    }
+
+    size_t matchQueues(const std::vector<AdditionCandidate>& additions,
+                       const std::vector<EvictionCandidate>& evictions,
+                       const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
+                       std::vector<GeometryOperation>& out) {
+        out.clear();
+
+        const size_t supply = freeSlots.size() + evictions.size();
+        size_t count = std::min(additions.size(), supply);
+        count = std::min<size_t>(count, meshBudget);
+        if (count == 0) return 0;
+
+        out.reserve(count);
+
+        const size_t fromFree = std::min(count, freeSlots.size());
+        for (size_t i = 0; i < fromFree; ++i) {
+            GeometryOperation op;
+            op.slot     = freeSlots[i];
+            op.evictKey = kInvalidPageKey;
+            op.addKey   = additions[i].key;
+            out.push_back(op);
+        }
+
+        for (size_t i = fromFree; i < count; ++i) {
+            const EvictionCandidate& victim = evictions[i - fromFree];
+            GeometryOperation op;
+            op.slot     = victim.slot;
+            op.evictKey = victim.key;
+            op.addKey   = additions[i].key;
+            out.push_back(op);
+        }
+
+        return out.size();
+    }
+
+    void VirtualGeometryFrame::reset() {
+        m_additions.clear();
+        m_evictions.clear();
+        m_batch.clear();
+        m_needed.clear();
+        m_resident.clear();
+        m_stats = {};
+    }
+
+    void VirtualGeometryFrame::phase1(const std::vector<NeededChunk>& needed,
+                                      const IGeometryLedger& ledger) {
+        m_batch.clear();
+
+        m_needed.clear();
+        m_needed.reserve(needed.size());
+        for (const NeededChunk& chunk : needed) {
+            if (chunk.key != kInvalidPageKey) m_needed.insert(chunk.key);
+        }
+
+        buildAdditionQueue(needed, ledger, m_additions);
+
+        ledger.collectResidentPages(m_resident);
+        buildEvictionQueue(m_resident, m_needed, m_evictions);
+
+        m_stats.neededChunks = static_cast<uint32_t>(m_needed.size());
+        m_stats.additions    = static_cast<uint32_t>(m_additions.size());
+        m_stats.evictions    = static_cast<uint32_t>(m_evictions.size());
+        m_stats.matched      = 0;
+    }
+
+    size_t VirtualGeometryFrame::phase2(const std::vector<uint32_t>& freeSlots,
+                                        uint32_t meshBudget) {
+        const size_t supply = freeSlots.size() + m_evictions.size();
+
+        const size_t matched = matchQueues(m_additions, m_evictions, freeSlots, meshBudget, m_batch);
+
+        m_stats.matched = static_cast<uint32_t>(matched);
+        if (matched == m_additions.size())    m_stats.bound = MatchBound::Additions;
+        else if (matched == supply)           m_stats.bound = MatchBound::Supply;
+        else                                  m_stats.bound = MatchBound::Budget;
+
+        return matched;
+    }
+
+    void VirtualGeometryFrame::phase3(IGeometryPhaseSink& sink) {
+        sink.applyOperations(m_batch);
+        sink.flipTables();
+    }
+
+    void VirtualGeometryFrame::phase4(IGeometryPhaseSink& sink) { sink.meshOperations(m_batch); }
+
+}

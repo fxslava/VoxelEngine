@@ -29,10 +29,6 @@ namespace compute::render {
         uint32_t scratchMB = 128;
 
         uint32_t maxMeshes = 65536;
-
-        float compactAtDeadFraction = 0.35f;
-
-        uint32_t minFramesBetweenSwaps = 3;
     };
 
     struct PendingMesh {
@@ -74,10 +70,14 @@ namespace compute::render {
 
         uint64_t scratchRefusalsByLod[svo::SVO_MAX_LODS] = {0};
 
-        uint64_t swapsDeferred    = 0;
-
         uint64_t compactedVertices = 0;
-        uint64_t compactionCopies  = 0;
+        uint64_t compactionBlocks  = 0;
+
+        uint64_t compactionSkips   = 0;
+
+        uint32_t compactGpuMicros     = 0;
+        uint32_t compactGpuMicrosPeak = 0;
+        uint64_t compactGpuMicrosTotal = 0;
 
         double deadFraction() const {
             return activeHead ? static_cast<double>(deadVertices) / static_cast<double>(activeHead) : 0.0;
@@ -108,7 +108,10 @@ namespace compute::render {
 
         bool compactAndSwap(CUstream stream);
 
-        bool shouldCompact() const;
+        // Reads the pair of events the last compaction recorded, if they have landed.
+        // Never blocks: a frame whose compaction is still in flight keeps the previous
+        // sample rather than stalling Phase 4 to measure itself.
+        void sampleCompactTiming();
 
         bool publishTable(CUstream stream);
 
@@ -198,9 +201,23 @@ namespace compute::render {
         uint32_t m_head             = 0;
         uint32_t m_liveVertices     = 0;
         uint32_t m_deadVertices     = 0;
-        uint32_t m_framesSinceSwap  = 0;
-
         mutable std::vector<uint32_t> m_compactOrder;
+
+        std::vector<uint32_t> m_hostSrcFirst;
+        std::vector<uint32_t> m_hostCounts;
+        std::vector<uint32_t> m_hostHandles;
+
+        CUdeviceptr m_dSrcFirst = 0;
+        CUdeviceptr m_dCounts   = 0;
+        CUdeviceptr m_dDstFirst = 0;
+        CUdeviceptr m_dHandles  = 0;
+        CUdeviceptr m_dScanTemp = 0;
+        uint32_t    m_scanCapacity = 0;
+
+        CUevent m_compactBegin = nullptr;
+        CUevent m_compactEnd   = nullptr;
+
+        bool ensureCompactBuffers(uint32_t blockCount);
 
         PingPongMeshCacheStats m_stats;
 

@@ -602,8 +602,42 @@ cache slot holds nothing that is not reproducible from a source system.
    oracle over the whole world, or building the coarse CPU mirror of the heightmap that
    would make an exact one possible.
 
-4. **Phase 4.** Unconditional prefix-scan compaction; the frame scratch and `promoteScratch()` are
-   removed along with the threshold policy.
+4. **Phase 4.** *Landed.* Compaction runs **every frame**, with no dead-fraction threshold
+   and no deferred swap. `shouldCompact()`, `compactAtDeadFraction`, `minFramesBetweenSwaps`,
+   `m_framesSinceSwap` and `swapsDeferred` are deleted.
+   - **The scan produces the offsets that move the vertices.** Per frame the surviving
+     blocks are uploaded as `(srcFirst, count, handle)` triples, `algo::exclusiveScan` over
+     the counts gives each survivor its new `firstVertex`, `compact_mesh_blocks_kernel`
+     copies one block per CUDA block, and `write_mesh_slices_kernel` rebuilds the
+     indirection table from the same prefix sums. The host mirror advances by the same
+     running sum — the same function of the same counts — because `sliceOf()` and
+     `resolveRun()` are read on the host while the draw list is built, and reading the
+     table back off the device would be a stall in the middle of Phase 4.
+   - **A frame with nothing alive still swaps**, so the caller never has to ask which
+     buffer it is looking at. Those frames are counted separately as `compactionSkips`.
+   - **Killed entries are still flushed from the host mirror.** The kernel rebuilds the
+     live entries; a handle invalidated this frame is not in the scan at all, so
+     `publishTable()` still runs at the end of the compaction. The two never name the same
+     handle.
+
+   **Measured, 900 frames headless.** Dead weight collapses: `Untitled.scene` **18% → 1%**,
+   `Big.scene` 0% → 0%. Compactions go **5 → 296** and **3 → 585**. Both scenes stay at the
+   50 fps cap.
+
+   **The cost is not "a fraction of a millisecond", and the roadmap was wrong to predict
+   that.** Per compaction: `Untitled.scene` mean **401 µs** (peak 828 µs) over 190 blocks;
+   `Big.scene` mean **2,321 µs** (peak 3,713 µs) over 683 blocks. Big's live set is 4.9M
+   vertices at 60 B, so a compaction reads and writes ~586 MB — at 2.3 ms that is ~255 GB/s,
+   i.e. the kernel is bandwidth-bound and close to the hardware, and the expense is the
+   volume rather than the implementation. Aggregate GPU time over the route rises from
+   roughly 2 ms to **118 ms** (`Untitled.scene`) and **1,358 ms** (`Big.scene`).
+
+   **The trade that buys.** A conditional compaction is a scheduling variable that has to be
+   reasoned about on every frame it does not run, and it let the buffer carry 18% dead. The
+   price is that the cost is now proportional to **what survives**, not to what died — 2.3 ms
+   of a 20 ms budget on the larger fixture, and it grows with the live set. If that becomes
+   the binding constraint the answer is to stop relocating blocks that did not move: the
+   run-coalescing the old path did is still available on top of the scan.
 5. **Verify.** Hole count, `allocFail`, frame time, the compaction kernel's cost and the
    double-buffer memory total, against the `57f21fe` baseline.
 

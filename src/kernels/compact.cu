@@ -115,3 +115,53 @@ extern "C" __global__ void scatter_alive_kernel(
     positions_back[dst]  = positions_front[i];
     velocities_back[dst] = velocities_front[i];
 }
+
+// ---------------------------------------------------------------------------
+// Unconditional geometry compaction.
+//
+// One CUDA block per surviving mesh block. The destination offsets are not
+// passed in from the host: they are the exclusive prefix sum of the same
+// vertex counts this kernel copies, so the geometry and the indirection table
+// that points at it cannot disagree about where anything went.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void compact_mesh_blocks_kernel(
+    unsigned int*       __restrict__ dst,
+    const unsigned int* __restrict__ src,
+    const unsigned int* __restrict__ srcFirst,
+    const unsigned int* __restrict__ dstFirst,
+    const unsigned int* __restrict__ counts,
+    unsigned int blockCount,
+    unsigned int wordsPerVertex)
+{
+    const unsigned int b = blockIdx.x;
+    if (b >= blockCount) return;
+
+    const unsigned int n = counts[b];
+    if (n == 0u) return;
+
+    const size_t s     = (size_t)srcFirst[b] * (size_t)wordsPerVertex;
+    const size_t d     = (size_t)dstFirst[b] * (size_t)wordsPerVertex;
+    const size_t words = (size_t)n * (size_t)wordsPerVertex;
+
+    for (size_t i = threadIdx.x; i < words; i += blockDim.x) {
+        dst[d + i] = src[s + i];
+    }
+}
+
+// The indirection table, rebuilt from the same prefix sums. A MeshSlice is two
+// uint32s -- firstVertex then vertexCount -- and the stride is written twice,
+// here and in the shader that reads it.
+extern "C" __global__ void write_mesh_slices_kernel(
+    unsigned int*       __restrict__ table,
+    const unsigned int* __restrict__ handles,
+    const unsigned int* __restrict__ dstFirst,
+    const unsigned int* __restrict__ counts,
+    unsigned int blockCount)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= blockCount) return;
+
+    const unsigned int handle = handles[i];
+    table[handle * 2u + 0u] = dstFirst[i];
+    table[handle * 2u + 1u] = counts[i];
+}

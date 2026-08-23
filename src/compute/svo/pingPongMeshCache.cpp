@@ -1,5 +1,6 @@
 #include "compute/svo/pingPongMeshCache.h"
 
+#include "compute/cuda/cudaAlgorithm.h"
 #include "compute/cudaHelper.h"
 #include "core/logger.h"
 
@@ -72,12 +73,23 @@ bool PingPongMeshCache::initialize(CudaManager* cuda, renderer::renderTargetMana
     m_blocks.reserve(config.maxMeshes);
     m_pending.reserve(1024);
 
-    m_framesSinceSwap = config.minFramesBetweenSwaps;
+
+    CUDA_CHECK(cuEventCreate(&m_compactBegin, CU_EVENT_DEFAULT));
+    CUDA_CHECK(cuEventCreate(&m_compactEnd,   CU_EVENT_DEFAULT));
+
+    m_cuda->warmupCache({
+        "shaders/compact.ptx|compact_mesh_blocks_kernel",
+        "shaders/compact.ptx|write_mesh_slices_kernel",
+        "shaders/compact.ptx|block_exclusive_scan_kernel",
+        "shaders/compact.ptx|propagate_block_sums_kernel"
+    });
 
     m_stats = PingPongMeshCacheStats{};
     m_stats.capacityVertices = m_capacityVertices;
 
-    LOG_INFO("[PingPongMeshCache] 2 x {} MiB ({} vertices each) + {} MiB scratch, {} table entries",
+    LOG_INFO("[PingPongMeshCache] 2 x {} MiB ({} vertices each) + {} MiB scratch, {} table "
+             "entries. Compaction is unconditional: it runs every frame over a GPU prefix "
+             "scan, so there is no dead fraction to reason about and no deferred swap.",
              config.bufferMB, m_capacityVertices, config.scratchMB, config.maxMeshes);
     return true;
 }
@@ -119,6 +131,18 @@ void PingPongMeshCache::destroy() {
 
     if (m_dScratch) { cuMemFree(m_dScratch); m_dScratch = 0; }
 
+    for (CUdeviceptr* p : { &m_dSrcFirst, &m_dCounts, &m_dDstFirst, &m_dHandles, &m_dScanTemp }) {
+        if (*p) { cuMemFree(*p); *p = 0; }
+    }
+    m_scanCapacity = 0;
+
+    if (m_compactBegin) { cuEventDestroy(m_compactBegin); m_compactBegin = nullptr; }
+    if (m_compactEnd)   { cuEventDestroy(m_compactEnd);   m_compactEnd   = nullptr; }
+
+    m_hostSrcFirst.clear();
+    m_hostCounts.clear();
+    m_hostHandles.clear();
+
     m_table.clear();
     m_blocks.clear();
     m_freeHandles.clear();
@@ -135,7 +159,6 @@ void PingPongMeshCache::destroy() {
     m_head             = 0;
     m_liveVertices     = 0;
     m_deadVertices     = 0;
-    m_framesSinceSwap  = 0;
 
     m_stats     = PingPongMeshCacheStats{};
     m_cuda      = nullptr;
@@ -146,7 +169,6 @@ void PingPongMeshCache::beginFrame() {
     m_scratchHead = 0;
     m_pending.clear();
 
-    if (m_framesSinceSwap < UINT32_MAX) ++m_framesSinceSwap;
 }
 
 uint32_t PingPongMeshCache::allocateHandle(uint32_t key) {
@@ -290,12 +312,6 @@ void PingPongMeshCache::clear(CUstream stream) {
     publishTable(stream);
 }
 
-bool PingPongMeshCache::shouldCompact() const {
-    if (!isReady() || m_deadVertices == 0) return false;
-    if (m_head + m_scratchHead > m_capacityVertices) return true;
-    return m_stats.deadFraction() >= static_cast<double>(m_config.compactAtDeadFraction);
-}
-
 PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
     PromoteResult result;
     if (!isReady() || m_pending.empty()) return result;
@@ -370,74 +386,145 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
     return result;
 }
 
-bool PingPongMeshCache::compactAndSwap(CUstream stream) {
-    if (!isReady()) return false;
+bool PingPongMeshCache::ensureCompactBuffers(uint32_t blockCount) {
+    if (blockCount <= m_scanCapacity && m_dSrcFirst != 0) return true;
 
-    if (m_framesSinceSwap < m_config.minFramesBetweenSwaps) {
-        ++m_stats.swapsDeferred;
+    uint32_t capacity = m_scanCapacity ? m_scanCapacity : 1024u;
+    while (capacity < blockCount) capacity *= 2u;
+
+    for (CUdeviceptr* p : { &m_dSrcFirst, &m_dCounts, &m_dDstFirst, &m_dHandles, &m_dScanTemp }) {
+        if (*p) { cuMemFree(*p); *p = 0; }
+    }
+
+    const size_t bytes = static_cast<size_t>(capacity) * sizeof(uint32_t);
+    if (cuMemAlloc(&m_dSrcFirst, bytes) != CUDA_SUCCESS ||
+        cuMemAlloc(&m_dCounts,   bytes) != CUDA_SUCCESS ||
+        cuMemAlloc(&m_dDstFirst, bytes) != CUDA_SUCCESS ||
+        cuMemAlloc(&m_dHandles,  bytes) != CUDA_SUCCESS) {
+        LOG_ERROR("[PingPongMeshCache] out of VRAM sizing the compaction scan for {} blocks",
+                  capacity);
         return false;
     }
 
-    if (m_deadVertices == 0) return false;
+    const size_t tempBytes = algo::exclusiveScanTempBytes(capacity);
+    if (tempBytes > 0 && cuMemAlloc(&m_dScanTemp, tempBytes) != CUDA_SUCCESS) {
+        LOG_ERROR("[PingPongMeshCache] out of VRAM sizing the scan's block sums");
+        return false;
+    }
+
+    m_scanCapacity = capacity;
+    return true;
+}
+
+// Runs EVERY frame, with no dead-fraction threshold and no deferred swap. A
+// conditional compaction is a scheduling variable that has to be reasoned about on
+// every frame it does not run; a scan over a few thousand blocks is not.
+bool PingPongMeshCache::compactAndSwap(CUstream stream) {
+    if (!isReady()) return false;
 
     m_compactOrder.clear();
     for (uint32_t handle = 0; handle < m_blocks.size(); ++handle) {
         if (m_blocks[handle].live) m_compactOrder.push_back(handle);
     }
+
+    if (m_compactOrder.empty()) {
+        // Nothing to move. The buffers still swap so the caller's mental model -- the
+        // write buffer becomes the read buffer at the phase boundary -- holds on every
+        // frame rather than most of them.
+        ++m_stats.compactionSkips;
+        m_active       = m_active ^ 1u;
+        m_head         = 0;
+        m_deadVertices = 0;
+        refreshStats();
+        return true;
+    }
+
     std::sort(m_compactOrder.begin(), m_compactOrder.end(),
               [this](uint32_t a, uint32_t b) {
                   return m_blocks[a].firstVertex < m_blocks[b].firstVertex;
               });
 
-    const uint32_t passive = m_active ^ 1u;
+    const uint32_t n = static_cast<uint32_t>(m_compactOrder.size());
+    if (!ensureCompactBuffers(n)) return false;
 
-    uint32_t dstHead = 0;
-    uint32_t copies  = 0;
-    for (size_t i = 0; i < m_compactOrder.size();) {
-        const uint32_t runSrc   = m_blocks[m_compactOrder[i]].firstVertex;
-        const uint32_t runDst   = dstHead;
-        uint32_t       runEnd   = runSrc;
+    m_hostSrcFirst.clear(); m_hostSrcFirst.reserve(n);
+    m_hostCounts.clear();   m_hostCounts.reserve(n);
+    m_hostHandles.clear();  m_hostHandles.reserve(n);
 
-        size_t j = i;
-        for (; j < m_compactOrder.size(); ++j) {
-            Block& block = m_blocks[m_compactOrder[j]];
-            if (block.firstVertex != runEnd) break;
-            runEnd += block.vertexCount;
-        }
-
-        const uint32_t runLength = runEnd - runSrc;
-        const CUresult res = cuMemcpyDtoDAsync(m_dBuffer[passive] + vertexBytes(runDst),
-                                               m_dBuffer[m_active] + vertexBytes(runSrc),
-                                               vertexBytes(runLength), stream);
-        if (res != CUDA_SUCCESS) {
-            CUDA_CHECK(res);
-
-            return false;
-        }
-        ++copies;
-
-        for (size_t k = i; k < j; ++k) {
-            Block& block = m_blocks[m_compactOrder[k]];
-            block.firstVertex = runDst + (block.firstVertex - runSrc);
-            writeTable(m_compactOrder[k], block.firstVertex, block.vertexCount);
-        }
-
-        dstHead += runLength;
-        i = j;
+    for (const uint32_t handle : m_compactOrder) {
+        const Block& block = m_blocks[handle];
+        m_hostSrcFirst.push_back(block.firstVertex);
+        m_hostCounts.push_back(block.vertexCount);
+        m_hostHandles.push_back(handle);
     }
 
-    m_stats.compactedVertices += dstHead;
-    m_stats.compactionCopies  += copies;
+    const size_t bytes = static_cast<size_t>(n) * sizeof(uint32_t);
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dSrcFirst, m_hostSrcFirst.data(), bytes, stream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dCounts,   m_hostCounts.data(),   bytes, stream));
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dHandles,  m_hostHandles.data(),  bytes, stream));
+
+    if (m_compactBegin) CUDA_CHECK(cuEventRecord(m_compactBegin, stream));
+
+    algo::exclusiveScan(m_cuda, stream, m_dCounts, m_dDstFirst, n, m_dScanTemp);
+
+    const uint32_t passive = m_active ^ 1u;
+
+    static_assert(kVertexStride % sizeof(uint32_t) == 0,
+                  "the compaction kernel copies whole words");
+    constexpr uint32_t kWordsPerVertex = kVertexStride / sizeof(uint32_t);
+
+    m_cuda->launchKernel("shaders/compact.ptx|compact_mesh_blocks_kernel",
+        n, 1, 1,  256, 1, 1,  stream,
+        m_dBuffer[passive], m_dBuffer[m_active],
+        m_dSrcFirst, m_dDstFirst, m_dCounts, n, kWordsPerVertex);
+
+    m_cuda->launchKernel("shaders/compact.ptx|write_mesh_slices_kernel",
+        (n + 255u) / 256u, 1, 1,  256, 1, 1,  stream,
+        m_dTable, m_dHandles, m_dDstFirst, m_dCounts, n);
+
+    if (m_compactEnd) CUDA_CHECK(cuEventRecord(m_compactEnd, stream));
+
+
+    // The host mirror moves by the same exclusive prefix sum the device just computed --
+    // the same function of the same counts, so the two cannot disagree. It is kept
+    // because sliceOf() and resolveRun() are read on the host while building the draw
+    // list, and reading it back off the device would be a stall in the middle of Phase 4.
+    uint32_t running = 0;
+    for (size_t i = 0; i < m_compactOrder.size(); ++i) {
+        Block& block = m_blocks[m_compactOrder[i]];
+        block.firstVertex = running;
+        m_table[m_compactOrder[i]] = MeshSlice{ running, block.vertexCount };
+        running += block.vertexCount;
+    }
+
+    m_stats.compactedVertices += running;
+    m_stats.compactionBlocks  += n;
     ++m_stats.compactions;
 
-    m_active          = passive;
-    m_head            = dstHead;
-    m_deadVertices    = 0;
-    m_framesSinceSwap = 0;
+    m_active       = passive;
+    m_head         = running;
+    m_deadVertices = 0;
 
     refreshStats();
+
+    // The kernel rebuilt the LIVE entries from the scan. Entries killed this frame are not
+    // in the scan at all -- they are host-side invalidations -- so the dirty range still
+    // has to be flushed over the top. The two never name the same handle.
     publishTable(stream);
     return true;
+}
+
+void PingPongMeshCache::sampleCompactTiming() {
+    if (!m_compactBegin || !m_compactEnd) return;
+    if (cuEventQuery(m_compactEnd) != CUDA_SUCCESS) return;
+
+    float ms = 0.0f;
+    if (cuEventElapsedTime(&ms, m_compactBegin, m_compactEnd) != CUDA_SUCCESS) return;
+
+    const uint32_t micros = static_cast<uint32_t>(ms * 1000.0f);
+    m_stats.compactGpuMicros = micros;
+    m_stats.compactGpuMicrosPeak = std::max(m_stats.compactGpuMicrosPeak, micros);
+    m_stats.compactGpuMicrosTotal += micros;
 }
 
 bool PingPongMeshCache::publishTable(CUstream stream) {

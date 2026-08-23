@@ -615,7 +615,11 @@ namespace compute::render {
 
         m.promotions       = vtx.promotions;
         m.compactions      = vtx.compactions;
-        m.swapsDeferred    = vtx.swapsDeferred;
+        m.compactionSkips  = vtx.compactionSkips;
+        m.compactionBlocks = vtx.compactionBlocks;
+        m.compactGpuMicros      = vtx.compactGpuMicros;
+        m.compactGpuMicrosPeak  = vtx.compactGpuMicrosPeak;
+        m.compactGpuMicrosTotal = vtx.compactGpuMicrosTotal;
         m.scratchHighWater = vtx.scratchHighWater;
         m.deadFraction     = vtx.deadFraction();
         for (uint32_t lod = 0; lod < reportedCascades(); ++lod) {

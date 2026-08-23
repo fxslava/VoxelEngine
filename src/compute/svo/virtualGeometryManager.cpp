@@ -707,7 +707,14 @@ namespace compute::svo {
         const render::PromoteResult promoted = m_ping->promoteScratch(m_stream);
         m_stats.allocFailures += promoted.meshesRefused;
 
-        if (m_ping->shouldCompact()) m_ping->compactAndSwap(m_stream);
+        // Read LAST frame's compaction timing before starting this one's -- the events
+        // this call is about to re-record have certainly landed by now, whereas the ones it
+        // records will not have, and querying them here would only ever miss.
+        m_ping->sampleCompactTiming();
+
+        // Every frame, with no threshold. The surviving geometry is compacted into the
+        // buffer this batch just meshed into the head of, and the pair swaps.
+        m_ping->compactAndSwap(m_stream);
 
         publishBatch();
 

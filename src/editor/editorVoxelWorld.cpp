@@ -1030,13 +1030,19 @@ namespace editor {
                          baked, cacheMetrics.allocFailures, allocFailDelta);
 
                 LOG_INFO("[Editor] Mesh store: {}/{} vertices live ({:.0f}% dead), "
-                         "{} promotions, {} compactions, {} swaps deferred, "
-                         "scratch peak {} vertices, {} REFUSED",
+                         "{} promotions, scratch peak {} vertices, {} REFUSED",
                          cacheMetrics.liveVertices, cacheMetrics.poolVertices,
                          cacheMetrics.deadFraction * 100.0,
-                         cacheMetrics.promotions, cacheMetrics.compactions,
-                         cacheMetrics.swapsDeferred, cacheMetrics.scratchHighWater,
+                         cacheMetrics.promotions, cacheMetrics.scratchHighWater,
                          cacheMetrics.failedRequests);
+
+                LOG_INFO("[Editor] Compaction: {} runs ({} of them with nothing to move) over "
+                         "{} blocks | GPU {} us last, {} us peak, {} us total. It is "
+                         "unconditional -- there is no dead fraction to reason about.",
+                         cacheMetrics.compactions, cacheMetrics.compactionSkips,
+                         cacheMetrics.compactionBlocks, cacheMetrics.compactGpuMicros,
+                         cacheMetrics.compactGpuMicrosPeak,
+                         cacheMetrics.compactGpuMicrosTotal);
 
                 std::string refused;
                 for (uint32_t lod = 0; lod < core::GeometryCacheMetrics::kCascades; ++lod) {

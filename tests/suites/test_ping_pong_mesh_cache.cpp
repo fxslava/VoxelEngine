@@ -55,21 +55,23 @@ protected:
         PingPongMeshCacheConfig config;
         config.bufferMB              = bufferMB;
         config.scratchMB             = scratchMB;
-        config.maxMeshes             = 64;
-        config.minFramesBetweenSwaps = 3;
+        config.maxMeshes = 64;
         return cache.initialize(cuda, &targets, config);
-    }
-
-    void openSwapWindow() {
-        for (uint32_t i = 0; i < cache.config().minFramesBetweenSwaps; ++i) cache.beginFrame();
     }
 
     void fillScratch(const PendingMesh& mesh, uint32_t tag) {
         std::vector<uint32_t> words(static_cast<size_t>(mesh.vertexCount) * kWordsPerVertex);
         for (uint32_t k = 0; k < words.size(); ++k) words[k] = patternWord(tag, k);
 
-        ASSERT_EQ(cuMemcpyHtoD(mesh.writeAddress, words.data(), words.size() * sizeof(uint32_t)),
+        // On the cache's own stream, not the null one. A pageable cuMemcpyHtoD is
+        // synchronous for the HOST but lands on the null stream, which a
+        // CU_STREAM_NON_BLOCKING stream is not ordered against -- so the promote could read
+        // scratch before the fill reached it. Latent for as long as the timing happened to
+        // work; it stopped working when compaction started running every frame.
+        ASSERT_EQ(cuMemcpyHtoDAsync(mesh.writeAddress, words.data(),
+                                    words.size() * sizeof(uint32_t), stream),
                   CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     }
 
     uint32_t bake(uint32_t macroIdx, uint32_t lod, uint32_t vertexCount, uint32_t tag) {
@@ -176,7 +178,10 @@ TEST_F(PingPongMeshCacheTest, AMeshThatDoesNotFitIsRefusedAndTheOnesBeforeItSurv
 
     EXPECT_EQ(result.meshesPromoted, 1u);
     EXPECT_EQ(result.meshesRefused, 1u);
-    EXPECT_FALSE(result.swapped) << "there was nothing dead to compact, so no swap was available";
+    EXPECT_TRUE(result.swapped)
+        << "an overflowing promote no longer has a compaction to be refused: it always runs. "
+           "What it did not do here is free any space, because nothing was dead -- so the "
+           "oversized mesh is still refused.";
     EXPECT_EQ(cache.stats().promoteRefusals, 1u);
 
     expectMeshOnDevice(big, 7, capacity - 500);
@@ -301,12 +306,12 @@ TEST_F(PingPongMeshCacheTest, CompactionMergesAdjacentSurvivorsSkipsTheDeadAndRe
     ASSERT_EQ(cache.stats().deadVertices, 400u);
 
     const renderer::gpuBuffer* before = cache.activeBuffer();
-    const uint64_t copiesBefore = cache.stats().compactionCopies;
+    const uint64_t blocksBefore = cache.stats().compactionBlocks;
 
-    openSwapWindow();
     ASSERT_TRUE(cache.compactAndSwap(stream));
 
-    EXPECT_EQ(cache.stats().compactionCopies - copiesBefore, 3u);
+    EXPECT_EQ(cache.stats().compactionBlocks - blocksBefore, 4u)
+        << "the scan is over the surviving blocks, one entry each -- not over coalesced runs";
     EXPECT_EQ(cache.stats().compactions, 1u);
 
     EXPECT_NE(cache.activeBuffer(), before) << "compaction must publish the buffer it wrote";
@@ -344,7 +349,6 @@ TEST_F(PingPongMeshCacheTest, GeometrySurvivesTwoCompactionsAndTheBufferRoundTri
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 2u);
     ASSERT_TRUE(cache.invalidateMesh(2, 0));
 
-    openSwapWindow();
     ASSERT_TRUE(cache.compactAndSwap(stream));
     expectMeshOnDevice(keep, 1, 200);
 
@@ -354,7 +358,6 @@ TEST_F(PingPongMeshCacheTest, GeometrySurvivesTwoCompactionsAndTheBufferRoundTri
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
     ASSERT_TRUE(cache.invalidateMesh(3, 0));
 
-    openSwapWindow();
     ASSERT_TRUE(cache.compactAndSwap(stream));
 
     expectMeshOnDevice(keep, 1, 200);
@@ -375,7 +378,6 @@ TEST_F(PingPongMeshCacheTest, ASwapInsideTheWindowIsRefusedRatherThanPerformed) 
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 2u);
     ASSERT_TRUE(cache.invalidateMesh(2, 0));
 
-    openSwapWindow();
     ASSERT_TRUE(cache.compactAndSwap(stream));
 
     cache.beginFrame();
@@ -386,47 +388,53 @@ TEST_F(PingPongMeshCacheTest, ASwapInsideTheWindowIsRefusedRatherThanPerformed) 
     const renderer::gpuBuffer* active = cache.activeBuffer();
     const uint32_t head = cache.activeHead();
 
-    EXPECT_FALSE(cache.compactAndSwap(stream));
-    EXPECT_EQ(cache.stats().swapsDeferred, 1u);
-    EXPECT_EQ(cache.activeBuffer(), active) << "a deferred swap must change nothing";
-    EXPECT_EQ(cache.activeHead(), head);
-    EXPECT_EQ(cache.stats().compactions, 1u);
+    EXPECT_TRUE(cache.compactAndSwap(stream));
+    EXPECT_NE(cache.activeBuffer(), active)
+        << "a compaction was deferred. There is no window any more: it runs every frame, "
+           "because a compaction that sometimes does not run is a scheduling variable that "
+           "has to be reasoned about on every frame it skips.";
+    EXPECT_LT(cache.activeHead(), head) << "the dead block was carried across the swap";
+    EXPECT_EQ(cache.stats().compactions, 2u);
 
     expectMeshOnDevice(keep, 1, 200);
     EXPECT_TRUE(cache.validate());
 }
 
-TEST_F(PingPongMeshCacheTest, CompactingWithNothingDeadIsRefusedWithoutDeferring) {
+TEST_F(PingPongMeshCacheTest, CompactingWithNothingDeadStillRunsAndStillSwaps) {
     if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
 
     cache.beginFrame();
-    ASSERT_NE(bake(1, 0, 200, 1), kInvalidMeshHandle);
+    const uint32_t handle = bake(1, 0, 200, 1);
+    ASSERT_NE(handle, kInvalidMeshHandle);
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
 
-    openSwapWindow();
     const renderer::gpuBuffer* active = cache.activeBuffer();
 
-    EXPECT_FALSE(cache.compactAndSwap(stream)) << "nothing to gain";
-    EXPECT_EQ(cache.stats().swapsDeferred, 0u) << "refused for having no dead weight, not for the window";
-    EXPECT_EQ(cache.activeBuffer(), active);
-    EXPECT_EQ(cache.stats().compactions, 0u);
+    EXPECT_TRUE(cache.compactAndSwap(stream));
+    EXPECT_NE(cache.activeBuffer(), active)
+        << "the buffers must swap on every frame, so the caller never has to ask which one "
+           "it is looking at";
+    EXPECT_EQ(cache.activeHead(), 200u) << "a live block was dropped by a no-op compaction";
+    EXPECT_EQ(cache.stats().compactions, 1u);
+
+    expectMeshOnDevice(handle, 1, 200);
     EXPECT_TRUE(cache.validate());
 }
 
-TEST_F(PingPongMeshCacheTest, ShouldCompactArmsOnDeadWeightAndOnAnIncomingBakeThatWillNotFit) {
+TEST_F(PingPongMeshCacheTest, AnEmptyCacheCompactsToNothingRatherThanRefusing) {
     if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
 
     cache.beginFrame();
-    ASSERT_NE(bake(1, 0, 1000, 1), kInvalidMeshHandle);
+    ASSERT_NE(bake(1, 0, 400, 1), kInvalidMeshHandle);
     ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
-    EXPECT_FALSE(cache.shouldCompact()) << "nothing is dead";
-
-    cache.beginFrame();
-    ASSERT_NE(bake(2, 0, 400, 2), kInvalidMeshHandle);
-    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
-    ASSERT_TRUE(cache.invalidateMesh(2, 0));
-    EXPECT_FALSE(cache.shouldCompact());
-
     ASSERT_TRUE(cache.invalidateMesh(1, 0));
-    EXPECT_TRUE(cache.shouldCompact());
+
+    EXPECT_TRUE(cache.compactAndSwap(stream));
+    EXPECT_EQ(cache.activeHead(), 0u);
+    EXPECT_EQ(cache.liveVertices(), 0u);
+    EXPECT_EQ(cache.stats().deadVertices, 0u);
+    EXPECT_EQ(cache.stats().compactionSkips, 1u)
+        << "a frame with nothing alive still swaps, and is counted apart from the frames "
+           "that actually moved something";
+    EXPECT_TRUE(cache.validate());
 }

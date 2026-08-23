@@ -82,7 +82,11 @@ namespace core {
 
         uint64_t promotions       = 0;
         uint64_t compactions      = 0;
-        uint64_t swapsDeferred    = 0;
+        uint64_t compactionSkips  = 0;
+        uint64_t compactionBlocks = 0;
+        uint32_t compactGpuMicros     = 0;
+        uint32_t compactGpuMicrosPeak = 0;
+        uint64_t compactGpuMicrosTotal = 0;
         uint32_t scratchHighWater = 0;
         double   deadFraction     = 0.0;
 

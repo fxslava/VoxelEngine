@@ -79,6 +79,11 @@ namespace compute::svo {
 
         m_residencyScratch.reserve(11);
 
+        VistaConfig vistaConfig;
+        vistaConfig.radiusUnits = kVistaRadiusUnits;
+        vistaConfig.lodMask     = m_liveLodMask;
+        m_vista.initialize(svo->getWorldConfig(), vistaConfig);
+
         refreshSampling();
 
         if (!meshEnabled()) {
@@ -147,6 +152,9 @@ namespace compute::svo {
 
             m_liveLodMask |= (1u << lod);
         }
+
+        m_vista.setLiveLodMask(m_liveLodMask);
+        if (m_hasViewer) m_vista.update(m_viewerX, m_viewerY, m_viewerZ);
     }
 
     float VirtualGeometryManager::distSqTo(uint32_t cx, uint32_t cy, uint32_t cz) const {
@@ -306,10 +314,21 @@ namespace compute::svo {
 
     void VirtualGeometryManager::buildNeeded() {
         m_needed.clear();
+        m_neededSeen.clear();
 
         const uint32_t finest = finestBakeableLod();
         if (finest >= SVO_MAX_LODS) return;
 
+        // There are exactly two ways in. Both go through here, both are deduplicated, and
+        // a key that meshed to nothing is not asked for again by either of them.
+        const auto want = [this](PageKey key, float distSq) {
+            if (m_emptyPairs.count(key) != 0) return false;
+            if (!m_neededSeen.insert(key).second) return false;
+            m_needed.push_back({ key, distSq });
+            return true;
+        };
+
+        m_stats.feedbackChunks = 0;
         for (const VisibleUnit& unit : m_visibleScratch) {
             if (!bakeableAt(unit.lod)) continue;
 
@@ -317,9 +336,15 @@ namespace compute::svo {
             chunkOf(unit.macroIdx, cx, cy, cz);
 
             const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, unit.lod);
-            if (m_emptyPairs.count(key) != 0) continue;
+            if (want(key, distSqTo(cx, cy, cz))) ++m_stats.feedbackChunks;
+        }
 
-            m_needed.push_back({ key, distSqTo(cx, cy, cz) });
+        m_stats.vistaChunks = 0;
+        if (m_vistaEnabled) {
+            for (const NeededChunk& chunk : m_vista.needed()) {
+                if (!bakeableAt(pageKeyLod(chunk.key))) continue;
+                if (want(chunk.key, chunk.distSq)) ++m_stats.vistaChunks;
+            }
         }
 
         m_stats.nearFieldChunks = 0;

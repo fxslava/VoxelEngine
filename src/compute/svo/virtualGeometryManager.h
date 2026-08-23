@@ -10,6 +10,7 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/virtualGeometryFrame.h"
+#include "compute/svo/vistaManager.h"
 
 #include <array>
 #include <cstdint>
@@ -66,6 +67,9 @@ namespace compute::svo {
 
         uint32_t densityNeeded   = 0;
         uint32_t densityResident = 0;
+
+        uint32_t vistaChunks   = 0;
+        uint32_t feedbackChunks = 0;
     };
 
     class VirtualGeometryManager final : public IGeometryLedger, public IGeometryPhaseSink {
@@ -89,6 +93,7 @@ namespace compute::svo {
         void setViewerPosition(float x, float y, float z) {
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
+            m_vista.update(x, y, z);
         }
 
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
@@ -108,6 +113,20 @@ namespace compute::svo {
         CoarsePager* coarsePager() const { return m_coarsePager; }
 
         void submitVisible(const uint32_t* packedPageIds, uint32_t count);
+
+        VistaManager&       vista()     { return m_vista; }
+        const VistaManager& vistaView() const { return m_vista; }
+
+        void setVistaOccupancy(VistaManager::OccupancyFn fn) {
+            m_vista.setOccupancy(std::move(fn));
+        }
+
+        void setVistaEnabled(bool enabled) {
+            if (m_vistaEnabled == enabled) return;
+            m_vistaEnabled = enabled;
+            m_vista.invalidate();
+        }
+        bool vistaEnabled() const { return m_vistaEnabled; }
 
         void invalidate(const std::vector<ChunkRef>& footprint);
 
@@ -244,6 +263,11 @@ namespace compute::svo {
         VirtualGeometryStats  m_stats;
 
         VirtualGeometryFrame m_frame;
+
+        VistaManager m_vista;
+        bool         m_vistaEnabled = true;
+
+        std::unordered_set<PageKey> m_neededSeen;
 
         CUstream m_stream = nullptr;
         CUevent  m_estimateDone = nullptr;

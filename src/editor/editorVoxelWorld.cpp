@@ -1082,6 +1082,32 @@ namespace editor {
                          geo.residencyAcquires, geo.residencyRequests, residencyCollapse,
                          geo.residencyRefusals);
 
+                {
+                    const compute::svo::VistaManager& vista =
+                        renderManager->geometry()->vistaView();
+                    const compute::svo::VistaStats& vs = vista.stats();
+
+                    std::string shells;
+                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                        if (vs.perLod[lod] == 0) continue;
+                        shells += " L" + std::to_string(lod) + ":" + std::to_string(vs.perLod[lod])
+                                + "(hole " + std::to_string(vs.innerRadius[lod]) + ")";
+                    }
+
+                    LOG_INFO("[Editor] Vista: {} chunks over radius {} [{} ], reach {} chunks | "
+                             "{} rebuilds against {} ticks held still | culled {} empty, {} "
+                             "inner, {} off-grid",
+                             vs.requested, vista.config().radiusUnits,
+                             shells.empty() ? " none" : shells, vs.reachChunks,
+                             vs.rebuilds, vs.heldStill,
+                             vs.culledEmpty, vs.culledInner, vs.culledGrid);
+                }
+
+                LOG_INFO("[Editor] Pull sources: {} chunks from PageID feedback, {} from the "
+                         "vista. Those are the only two, and a chunk counted once is counted "
+                         "for whichever asked first.",
+                         geo.feedbackChunks, geo.vistaChunks);
+
                 LOG_INFO("[Editor] Density prediction: Phase 1 named {} pages and {} of them "
                          "were resident when Phase 4 read them. A shortfall is a chunk the "
                          "frame declined to mesh, never a page faulted in behind the plan.",

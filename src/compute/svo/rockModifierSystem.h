@@ -140,9 +140,9 @@ namespace compute::svo {
 
         bool applyResolved(RockKey key, Placement&& incoming, CUstream stream);
 
-        bool ensureCapacity(uint32_t count);
+        bool publishEdit(const std::vector<ChunkRef>& affected, CUstream stream);
 
-        void releasePins();
+        bool ensureCapacity(uint32_t count);
 
         size_t materialise(const std::vector<ChunkRef>& chunks, size_t first,
                            std::vector<RockChunkParams>& outParams,
@@ -184,7 +184,6 @@ namespace compute::svo {
         DensityPager* m_pager = nullptr;
         DensityCompositor*  m_compositor = nullptr;
 
-        std::vector<ChunkRef> m_pinned;
         std::vector<RockChunkParams> m_chunkParams;
 
         std::vector<ChunkRef> m_chunkRefs;

@@ -496,9 +496,82 @@ cache slot holds nothing that is not reproducible from a source system.
    - **What this does not finish.** Two call sites still insert density on demand:
      `rockModifierSystem.cpp` faults pages in to write an edit into, and `voxelStreamer.cpp`
      faults the visible radius in. Both are banned by the pull-only rule and both need
-     somewhere else to write first — private scratch and a durable layer, per rules 1 and 8.
-     Measured on `Untitled.scene`: **3,028 on-demand grants against 0 refused boundary
-     samples**, so the frame is clean and the remainder is entirely those two.
+     somewhere else to write first. Measured on `Untitled.scene`: **3,028 on-demand grants
+     against 0 refused boundary samples**, so the frame is clean and the remainder is
+     entirely those two. Stage 3c closes the first; the second is specified below.
+
+3c. **The rock modifier is inverted.** *Landed.* `RockModifierSystem` is procedural geometry
+   and no longer writes any. In a paged world `rebuildAndRestamp()` delegates to
+   `publishEdit()`, which does three things and nothing else: stamp every affected chunk
+   `SVO_PAGE_COMPRESSED` through `stampPageTopology()` — which refuses to overwrite a live
+   page, so it only ever promotes `EMPTY`/`FALLBACK` — publish the table, and invalidate.
+   `materialise()`'s pager branch, the edit pins, `releasePins()` and `m_pinned` are deleted.
+   - **Marking the chunk non-empty is what closes the feedback loop.** An edit into empty space
+     leaves no geometry for the rasteriser to report, so `COMPRESSED` is how the chunk
+     becomes a hole that the proxy-box feedback can see and ask about.
+   - **`VoxelGenerationSource` was already the reader.** `generate()` calls
+     `RockModifierSystem::regenerateChunk()`, which stamps into a page it is *handed* and
+     allocates nothing. The inversion is therefore a deletion on the write side, not new
+     machinery on the read side.
+   - **An edit is invisible until something pulls it.** That is the point, and it is what
+     the tests now assert: `pagedSolidAt()` (a direct page-table read) is the wrong probe
+     and `solidViaPager()` (a pull) is the right one.
+
+3d. **The streamer gets a private pool.** *Deferred — specified, not implemented.*
+   `voxelStreamer.cpp` still faults streamed chunks into the main density cache
+   (`makeResident`, `ResidencyMode::NonBlocking`), which is the last on-demand inserter and
+   the whole of the remaining `onDemandGrants`. The rule it must obey:
+   1. **Its own private pool.** Streamed chunks land in a pool the streamer owns, never in
+      the density cache the frame plans over. The unpacking pipeline is already its own; the
+      storage must be too, or the frame's Phase 1 plan is competing with a producer it
+      cannot see.
+   2. **Mark occupied chunks in the SVO tables.** Same act as the rock modifier's:
+      `stampPageTopology(..., SVO_PAGE_COMPRESSED)` so a streamed-in region reads as
+      non-empty and becomes something the puller can ask for.
+   3. **`VoxelGenerationSource` queries the streamer.** When a pull reaches a chunk the
+      streamer holds, the generation source fetches it from the streamer's pool rather than
+      the streamer pushing it into the cache — the same inversion the rock modifier just
+      took.
+
+   Until this lands, `CoordinatorResidencyStats::onDemandGrants` is non-zero by design and
+   is the number that measures the debt.
+
+3e. **The vista, and the second way in.** *Landed.* `vistaManager.{h,cpp}` is the baseline
+   geometry provider and the only pull that is not PageID feedback. It is device-free and
+   held to its laws by `test_vista_manager.cpp`.
+   - **A spherical clipmap, not a frustum.** `update()` takes a position and nothing else.
+     There is no orientation to pass, so a camera that snaps 180 degrees lands on geometry
+     that was already baked: the shells surround it. Measured: **76 rebuilds against 765
+     ticks held still** over a 900-frame route.
+   - **Radius 4 units at every cascade.** A unit at cascade *i* is 2^i chunks, so the same
+     integer radius buys an exponentially larger physical volume as the cascades coarsen.
+     Measured on the editor world: **534 chunks total** — L0:152, L1:130, L2:129, L3:76,
+     L4:39, L5:8 — against a 4096-page pool. That margin is what cutting the radius from 8
+     to 4 bought; a radius-8 vista was ~5,000 chunks and LOD3 alone overcommitted its old
+     ceiling by 20%.
+   - **The hole is the radius the finer cascades ACHIEVED.** The walk carries `covered` in
+     chunks from fine to coarse; cascade *i* cuts a hole of `ceil(covered / 2^i)` units and
+     then sets `covered = 4 * 2^i`. For consecutive live cascades that is a hole of 2 units
+     — measured, and LOD0 alone has a hole of 0. A cascade that is masked off extends
+     nothing, so the next live one inherits the *smaller* hole rather than leaving an
+     annulus nothing draws. That case has its own test.
+   - **The dolls stop nesting when the world runs out.** Once the cascades below cover the
+     whole world there is nothing outside their reach to draw, so the coarser shells emit
+     nothing at all. This is why the vista does not request the SVO root.
+   - **Rebuild is per-cascade and boundary-triggered.** A shell is rebuilt only when the
+     camera crosses a unit boundary *at that cascade*, or when its hole changes. A LOD5 unit
+     is 32 chunks wide, so its shell is rebuilt almost never.
+   - **The sparse rule, and where it does not apply.** Each candidate unit is offered to an
+     occupancy oracle before it is requested. `SimulationEngine` builds one over
+     `CsgTree::worldBounds()` — a new accessor returning the hull of every node's influence
+     plus the canvas bounds. **A heightfield substrate is exempt, deliberately:** the
+     `TerrainCanvas` is a texture whose height the CPU cannot read without a download, so
+     on a canvas world the oracle returns true and culls nothing. Culling against the AST
+     there carved holes out of the terrain itself — measured, 33,163 units wrongly culled
+     before the exemption went in.
+   - **Two sources, one deduplicated set.** `buildNeeded()` merges feedback and vista
+     through one `want()` filter, so a chunk both of them name enters the addition queue
+     once. Without that the zip would hand one key two slots.
 
 4. **Phase 4.** Unconditional prefix-scan compaction; the frame scratch and `promoteScratch()` are
    removed along with the threshold policy.

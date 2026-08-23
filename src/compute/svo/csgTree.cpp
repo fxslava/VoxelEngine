@@ -697,6 +697,22 @@ WorldBounds CsgTree::influenceBounds(uint64_t uuid) const {
     return (index == kNoIndex) ? WorldBounds{} : m_influence[index];
 }
 
+WorldBounds CsgTree::worldBounds() const {
+    WorldBounds hull;
+
+    for (const WorldBounds& influence : m_influence) {
+        if (!influence.isEmpty()) hull = boundsHull(hull, influence);
+    }
+
+    // A canvas substrate is terrain, not a shape: it reaches wherever the canvas does,
+    // and the tree's own node bounds say nothing about it.
+    if (m_hasCanvasLayer && !m_context.canvasBounds.isEmpty()) {
+        hull = boundsHull(hull, m_context.canvasBounds);
+    }
+
+    return hull;
+}
+
 WorldBounds CsgTree::dirtyWorldBox() const {
     WorldBounds hull;
     for (const WorldBounds& rect : m_dirtyRects) hull = boundsHull(hull, rect);

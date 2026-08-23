@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <functional>
 #include <vector>
 
 using compute::svo::SVO_PAGE_DIM;
@@ -561,6 +562,24 @@ protected:
             return source->generate(cx, cy, cz, pageIndex, stream);
         });
 
+        // What SimulationEngine wires to VoxelRenderManager::invalidateCachedChunks().
+        // A paged edit writes no density; invalidating is the whole of what it does, so a
+        // fixture without this callback exercises an edit that does nothing.
+        rocks.setChunksChangedCallback([this](const std::vector<compute::svo::ChunkRef>& chunks) {
+            for (const compute::svo::ChunkRef& chunk : chunks) {
+                pager.invalidateChunk(chunk.cx, chunk.cy, chunk.cz);
+            }
+        });
+
+        // Force the chunk through the pull the engine would make of it, so a probe reads
+        // what a frame would read rather than whatever happened to be left resident.
+        pullChunk = [this](int32_t cx, int32_t cy, int32_t cz) {
+            uint32_t page = UINT32_MAX;
+            pager.makeResident(cx, cy, cz, page, cuda->getMainStream(),
+                               compute::svo::DensityPager::ResidencyMode::Forced);
+            EXPECT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+        };
+
         rocks.setDensityPager(&pager);
     }
 
@@ -570,6 +589,15 @@ protected:
         generation.destroy();
         pager.destroy();
         EmptyVoxelWorldTest::TearDown();
+    }
+
+    std::function<void(int32_t, int32_t, int32_t)> pullChunk;
+
+    void chunkOf(float wx, float wy, float wz, int32_t& cx, int32_t& cy, int32_t& cz) {
+        const VoxelAddress address = addressOf(config, wx, wy, wz);
+        cx = address.cx;
+        cy = address.cy;
+        cz = address.cz;
     }
 
     uint8_t pagedDensityAt(float wx, float wy, float wz) {
@@ -657,26 +685,48 @@ TEST_F(PagedEditTest, AnEditLargerThanTheArenaIsAppliedInFull) {
         << "density far outside the radius: the chunks were filled, not stamped";
 }
 
-TEST_F(PagedEditTest, AnEditLeavesNoPinsBehind) {
-    dispatch(spawnRock({ 40.0f, 20.0f, -60.0f }, 8.0f, 1234));
+TEST_F(PagedEditTest, AnEditTakesNoPageAtAll) {
+    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
+
+    const uint64_t grantsBefore = pager.residencyStats().onDemandGrants;
+
+    dispatch(spawnRock(centre, 8.0f, 1234));
+    ASSERT_GT(rocks.lastChunkCount(), 0u) << "the edit named no chunks; it proves nothing";
+
+    EXPECT_EQ(pager.residencyStats().onDemandGrants, grantsBefore)
+        << "the rock modifier took " << (pager.residencyStats().onDemandGrants - grantsBefore)
+        << " page(s) to write an edit into. It is procedural geometry: it updates the AST, "
+           "marks the chunks non-empty and invalidates, and VoxelGenerationSource produces "
+           "the density when a puller asks for it.";
 
     std::vector<uint32_t> resident;
     pager.arena().collectResident(resident);
-    ASSERT_FALSE(resident.empty());
-
     for (const uint32_t macroIdx : resident) {
         EXPECT_EQ(pager.arena().pinCount(macroIdx), 0u)
-            << "macro " << macroIdx << " is still pinned after the edit returned";
+            << "macro " << macroIdx << " is pinned; the edit path holds no pins any more";
     }
+
+    int32_t cx = 0, cy = 0, cz = 0;
+    chunkOf(centre.x, centre.y, centre.z, cx, cy, cz);
+    const uint32_t macroIdx = static_cast<uint32_t>(cy) * kGridX * kGridZ
+                            + static_cast<uint32_t>(cz) * kGridX
+                            + static_cast<uint32_t>(cx);
+    EXPECT_EQ(svo.getHostPageTable()[macroIdx], compute::svo::SVO_PAGE_COMPRESSED)
+        << "the edited chunk does not read as non-empty, so nothing downstream has a reason "
+           "to ask for it and the edit is invisible for ever";
+
+    EXPECT_TRUE(solidViaPager(centre.x, centre.y, centre.z))
+        << "and when something finally does ask, the density is not there";
 }
 
 TEST_F(PagedEditTest, EditsWorkWithAPoolSmallerThanTheWorld) {
     const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
     dispatch(spawnRock(centre,  8.0f,  5150));
 
-    EXPECT_TRUE(pagedSolidAt(centre.x, centre.y, centre.z))
-        << "the rock's centre is not solid: the paged edit was refused or written elsewhere";
-    EXPECT_FALSE(pagedSolidAt(centre.x + 20.0f, centre.y, centre.z))
+    EXPECT_TRUE(solidViaPager(centre.x, centre.y, centre.z))
+        << "the rock's centre is not solid once pulled: the edit never reached the AST, or "
+           "VoxelGenerationSource is not reading it back";
+    EXPECT_FALSE(solidViaPager(centre.x + 20.0f, centre.y, centre.z))
         << "density outside the radius: the chunk was filled, not stamped";
 }
 
@@ -694,6 +744,8 @@ protected:
     }
 
     std::vector<uint8_t> pageOf(int32_t cx, int32_t cy, int32_t cz) {
+        if (pullChunk) pullChunk(cx, cy, cz);
+
         const uint32_t macroIdx = static_cast<uint32_t>(cy) * kGridX * kGridZ
                                 + static_cast<uint32_t>(cz) * kGridX
                                 + static_cast<uint32_t>(cx);
@@ -707,13 +759,6 @@ protected:
                                out.size()),
                   CUDA_SUCCESS);
         return out;
-    }
-
-    void chunkOf(float wx, float wy, float wz, int32_t& cx, int32_t& cy, int32_t& cz) {
-        const VoxelAddress address = addressOf(config, wx, wy, wz);
-        cx = address.cx;
-        cy = address.cy;
-        cz = address.cz;
     }
 
     void evict(int32_t keepX, int32_t keepY, int32_t keepZ) {
@@ -741,7 +786,8 @@ TEST_F(RegeneratedEditTest, ADiscardedChunkIsRebuiltByteForByte) {
     chunkOf(centre.x, centre.y, centre.z, cx, cy, cz);
 
     const std::vector<uint8_t> before = pageOf(cx, cy, cz);
-    ASSERT_FALSE(before.empty()) << "the edit did not make the chunk resident";
+    ASSERT_FALSE(before.empty())
+        << "the chunk is not resident even after a pull, so the edit never reached the AST";
     ASSERT_NE(std::count_if(before.begin(), before.end(), [](uint8_t d) { return d > 0; }),
               0)
         << "the reference page is empty -- this would pass against a regenerator that "
@@ -788,9 +834,9 @@ TEST_F(RegeneratedEditTest, AnEditWhoseChunksFaultInDuringItStillLandsCorrectly)
 
     dispatch(spawnRock(second,  8.0f,  32));
 
-    EXPECT_TRUE(pagedSolidAt(second.x, second.y, second.z))
+    EXPECT_TRUE(solidViaPager(second.x, second.y, second.z))
         << "the second edit did not land -- its chunk list was rewritten by a fault-in";
-    EXPECT_FALSE(pagedSolidAt(second.x + 20.0f, second.y, second.z))
+    EXPECT_FALSE(solidViaPager(second.x + 20.0f, second.y, second.z))
         << "density outside the radius: something stamped the wrong chunk";
 }
 
@@ -809,8 +855,16 @@ TEST_F(RegeneratedEditTest, AnOversizedEditDiscardsRatherThanEncodes) {
             << "): a chunk of this edit was lost rather than rebuilt";
     }
 
+    // The edit itself takes no page now, so the pressure has to come from pulling. Sweep
+    // the rock widely enough to walk more chunks than the pool holds.
+    for (float dz = -kRadius; dz <= kRadius; dz += kRadius * 0.25f) {
+        for (float dx = -kRadius; dx <= kRadius; dx += kRadius * 0.25f) {
+            solidViaPager(centre.x + dx, centre.y, centre.z + dz);
+        }
+    }
+
     EXPECT_GT(pager.stats().discards, 0u)
-        << "an edit eight times the arena's size displaced nothing";
+        << "sweeping an edit eight times the arena's size displaced nothing";
     EXPECT_EQ(pager.stats().encodes, 0u)
         << "procedural density reached the codec -- every byte of this edit is derivable "
            "from the registry, so the save file must not grow by any of it";
@@ -851,6 +905,24 @@ protected:
                                       uint32_t pageIndex, CUstream stream) {
             return source->generate(cx, cy, cz, pageIndex, stream);
         });
+
+        // What SimulationEngine wires to VoxelRenderManager::invalidateCachedChunks().
+        // A paged edit writes no density; invalidating is the whole of what it does, so a
+        // fixture without this callback exercises an edit that does nothing.
+        rocks.setChunksChangedCallback([this](const std::vector<compute::svo::ChunkRef>& chunks) {
+            for (const compute::svo::ChunkRef& chunk : chunks) {
+                pager.invalidateChunk(chunk.cx, chunk.cy, chunk.cz);
+            }
+        });
+
+        // Force the chunk through the pull the engine would make of it, so a probe reads
+        // what a frame would read rather than whatever happened to be left resident.
+        pullChunk = [this](int32_t cx, int32_t cy, int32_t cz) {
+            uint32_t page = UINT32_MAX;
+            pager.makeResident(cx, cy, cz, page, cuda->getMainStream(),
+                               compute::svo::DensityPager::ResidencyMode::Forced);
+            EXPECT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+        };
     }
 
     void TearDown() override {
@@ -933,14 +1005,15 @@ TEST_F(VoxelizedLayerTest, DeletingALayerRepaintsAndTheCompositorPutsItBack) {
     rocks.applyCsgEdits(cuda->getMainStream());
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
 
-    ASSERT_TRUE(pager.arena().isResident(macroIdx))
-        << "the chunk was evicted during the repaint, so this test can no longer tell the "
-           "edit path's composite from a fault-in's";
+    EXPECT_FALSE(pager.arena().isResident(macroIdx))
+        << "the repaint left the chunk resident. An edit writes no density now -- it updates "
+           "the AST and invalidates -- so the chunk must be gone from the arena and come back "
+           "only when something pulls it.";
 
     EXPECT_TRUE(solidViaPager(layerAt.x, layerAt.y, layerAt.z))
-        << "the repaint left the chunk as air. The layer owns its density and the edit path "
-           "is supposed to composite it back on the same frame -- without that, a voxelized "
-           "layer disappears until something happens to evict its chunks";
+        << "the pull rebuilt the chunk as air. The layer owns its density and "
+           "VoxelGenerationSource is supposed to composite it back in -- without that, a "
+           "voxelized layer disappears the moment its chunk is invalidated";
     EXPECT_EQ(densityViaPager(layerAt.x, layerAt.y, layerAt.z), before)
         << "the chunk came back DIFFERENT. A composite has to be a pure function of its "
            "inputs, and nothing about this layer's bytes changed";

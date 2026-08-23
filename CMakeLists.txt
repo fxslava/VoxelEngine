@@ -377,6 +377,9 @@ add_test(NAME PageResidencyPlanner COMMAND CudaAlgoTests --gtest_filter=PlannerT
 # than failing.
 add_test(NAME VirtualGeometry COMMAND CudaAlgoTests
          --gtest_filter=VirtualGeometryQueueTest*:VirtualGeometryMatchTest*:VirtualGeometryFrameTest*)
+# Device-free spherical-clipmap laws: the achieved-radius hole, rotation invariance and
+# the sparse rule. The fixture is VistaTest -- check this filter against the file (0.5.5).
+add_test(NAME Vista COMMAND CudaAlgoTests --gtest_filter=VistaTest*)
 add_test(NAME MeshCacheSizing COMMAND CudaAlgoTests --gtest_filter=MeshCacheSizing*)
 # Needs CUDA and D3D12: promotion, invalidation and compaction of the ping-pong
 # geometry pool, asserted against the device's own indirection table rather than

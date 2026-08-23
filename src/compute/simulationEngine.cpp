@@ -9,6 +9,8 @@
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/tieredBitstreamStore.h"
 #include "compute/svo/coarsePager.h"
+#include "compute/svo/csgBounds.h"
+#include "compute/svo/terrainCanvas.h"
 #include "core/debugVariable.h"
 #include "core/engineConfig.h"
 #include "core/logger.h"
@@ -361,6 +363,27 @@ namespace compute {
                 [renderer](const std::vector<svo::ChunkRef>& chunks) {
                     renderer->invalidateCachedChunks(chunks);
                 });
+
+            // Empty-space culling. The vista asks for a sphere; the AST is what says which
+            // of it could hold anything. Without this the shells request sky and bedrock at
+            // every cascade and the batch budget goes to chunks that mesh to nothing.
+            if (svo::VirtualGeometryManager* geometry = m_voxelRenderer->geometry()) {
+                svo::RockModifierSystem* rocks = m_rockSystem.get();
+                svo::SvoManager*         svo   = m_svoManager.get();
+
+                geometry->setVistaOccupancy([rocks, svo](const svo::WorldBounds& box) {
+                    // A heightfield substrate is not in the tree's bounds -- it is a texture,
+                    // and its extent is the whole world in XZ with a height the CPU cannot
+                    // read without a download. So a canvas world is not sparse and culling
+                    // against the AST there would carve holes out of the terrain itself.
+                    const svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
+                    if (canvas && canvas->isReady()) return true;
+
+                    const svo::WorldBounds reach = rocks->csgTree().worldBounds();
+                    if (reach.isEmpty()) return false;
+                    return svo::boundsOverlap(reach, box);
+                });
+            }
         }
 
         if (m_densityPager) {

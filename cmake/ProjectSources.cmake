@@ -300,6 +300,7 @@ set(SOURCE_COMPUTE_SVO
     # frame's one batch, and phases 3 and 4 drive a sink. It knows nothing about
     # CUDA, which is what makes the ordering laws provable against fakes.
     src/compute/svo/virtualGeometryFrame.h src/compute/svo/virtualGeometryFrame.cpp
+    src/compute/svo/vistaManager.h src/compute/svo/vistaManager.cpp
     # The machine the frame drives: the ledger and the sink over the real mesh
     # pool. One batch per frame, estimate and mesh chained on one stream inside
     # the tick, so nothing can supersede a batch mid-flight.
@@ -489,6 +490,7 @@ set(TEST_SUITES
     # Device-free: the four-phase frame against fakes. The ordering laws the
     # whole migration rests on, asserted before any of the GPU halves move.
     tests/suites/test_virtual_geometry_frame.cpp
+    tests/suites/test_vista_manager.cpp
     tests/suites/test_mesh_cache_sizing.cpp
     tests/suites/test_mesh_cache.cpp
     # Needs CUDA *and* D3D12: the geometry pool's device paths. Every assertion

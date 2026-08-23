@@ -138,6 +138,8 @@ namespace compute::svo {
 
         WorldBounds dirtyWorldBox() const;
 
+        WorldBounds worldBounds() const;
+
         uint32_t collectDirtyChunks(const SvoWorldConfig& config,
                                     std::vector<ChunkRef>& outChunks) const;
 

@@ -289,6 +289,8 @@ size_t RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks, size
                                        std::vector<ChunkRef>& outKept,
                                        bool& outAllocatedPages,
                                        CUstream stream) {
+    (void)stream;
+
     const size_t remaining = first < chunks.size() ? chunks.size() - first : 0;
 
     outParams.clear();
@@ -299,53 +301,6 @@ size_t RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks, size
 
     uint32_t allocated = 0;
     uint32_t failed    = 0;
-
-    if (m_pager) {
-        size_t consumed = 0;
-
-        for (size_t i = first; i < chunks.size(); ++i) {
-            const ChunkRef& ref = chunks[i];
-
-            uint32_t pageIndex = UINT32_MAX;
-            const ResidencyStatus st = m_pager->makeResident(
-                ref.cx, ref.cy, ref.cz, pageIndex, stream, DensityPager::ResidencyMode::Forced);
-
-            if (st == ResidencyStatus::ArenaFull) break;
-
-            ++consumed;
-
-            if (st == ResidencyStatus::Invalid) {
-                LOG_ERROR("[RockModifier] chunk ({},{},{}) is outside the world grid; "
-                          "its edit is being dropped.", ref.cx, ref.cy, ref.cz);
-                ++failed;
-                continue;
-            }
-            if (st == ResidencyStatus::Decoded || st == ResidencyStatus::Cleared ||
-                st == ResidencyStatus::Regenerated) {
-                ++allocated;
-            }
-
-            m_pager->pin(ref.cx, ref.cy, ref.cz);
-            m_pinned.push_back(ref);
-
-            RockChunkParams p{};
-            p.cx        = static_cast<uint16_t>(ref.cx);
-            p.cy        = static_cast<uint16_t>(ref.cy);
-            p.cz        = static_cast<uint16_t>(ref.cz);
-            p._pad      = 0;
-            p.pageIndex = pageIndex;
-            p._pad2     = 0;
-            outParams.push_back(p);
-            outKept.push_back(ref);
-        }
-
-        if (failed > 0) {
-            LOG_WARN("[RockModifier] {} of {} chunks were outside the grid and skipped",
-                     failed, static_cast<uint32_t>(remaining));
-        }
-
-        return consumed;
-    }
 
     for (size_t i = first; i < chunks.size(); ++i) {
         const ChunkRef& ref = chunks[i];
@@ -666,11 +621,6 @@ bool RockModifierSystem::applyEditBatch(const std::vector<ChunkRef>& affected, s
                                         size_t& outConsumed, CUstream stream) {
     outConsumed = 0;
 
-    struct PinScope {
-        RockModifierSystem* self;
-        ~PinScope() { self->releasePins(); }
-    } pinScope{ this };
-
     bool allocatedPages = false;
     outConsumed = materialise(affected, first, m_chunkParams, m_chunkRefs, allocatedPages, stream);
     const uint32_t chunkCount = static_cast<uint32_t>(m_chunkParams.size());
@@ -705,9 +655,33 @@ bool RockModifierSystem::applyEditBatch(const std::vector<ChunkRef>& affected, s
     return true;
 }
 
+bool RockModifierSystem::publishEdit(const std::vector<ChunkRef>& affected, CUstream stream) {
+    uint32_t marked = 0;
+    for (const ChunkRef& ref : affected) {
+        if (m_svo->stampPageTopology(ref.cx, ref.cy, ref.cz, SVO_PAGE_COMPRESSED)) ++marked;
+    }
+
+    if (marked > 0) m_svo->flushTableToGPU(stream);
+
+    m_lastChunkCount = static_cast<uint32_t>(affected.size());
+
+    LOG_TRACE("[RockModifier] {} chunk(s) edited, {} of them newly non-empty. No density was "
+              "written and no page was taken: the AST is the edit, and the puller decides "
+              "when it becomes voxels.", m_lastChunkCount, marked);
+
+    if (m_onChunksChanged) m_onChunksChanged(affected);
+    return true;
+}
+
 bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream) {
     m_lastChunkCount = 0;
     if (affected.empty()) return false;
+
+    // A paged world does not get its density written here. The placement is already in the
+    // AST; all this owes the engine is a page table that says "something lives here" and an
+    // invalidation. VoxelGenerationSource pulls the rest, through regenerateChunk(), on the
+    // frame that decides to mesh the chunk.
+    if (m_pager) return publishEdit(affected, stream);
 
     size_t first = 0;
 
@@ -740,14 +714,6 @@ bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected
     if (m_onChunksChanged) m_onChunksChanged(affected);
 
     return true;
-}
-
-void RockModifierSystem::releasePins() {
-    if (!m_pager) { m_pinned.clear(); return; }
-    for (const ChunkRef& ref : m_pinned) {
-        m_pager->unpin(ref.cx, ref.cy, ref.cz);
-    }
-    m_pinned.clear();
 }
 
 void RockModifierSystem::releaseEmptiedChunks(const std::vector<ChunkRef>& affected, CUstream stream) {

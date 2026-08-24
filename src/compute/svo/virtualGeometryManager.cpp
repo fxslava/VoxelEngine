@@ -622,6 +622,7 @@ namespace compute::svo {
 
     void VirtualGeometryManager::applyOperations(const std::vector<GeometryOperation>& ops) {
         m_batch.clear();
+        m_committed.clear();
         if (ops.empty()) return;
 
         m_densityFilled.clear();
@@ -640,18 +641,28 @@ namespace compute::svo {
             m_stats.densityResident = resident;
         }
 
-        for (const GeometryOperation& op : ops) {
-            if (op.evicts()) evictOne(op);
-        }
-
+        // An operation is a PAIR. Deciding the addition first is what makes the eviction
+        // conditional on it: a victim surrendered for an addition that then refuses is a net
+        // loss of residency, and under sustained pressure the same pair comes back every
+        // frame and loses another one -- a live-lock, not a stall. Every reason an addition
+        // can fail is checked here, before anything is unlinked.
+        m_committed.reserve(ops.size());
         m_batch.reserve(ops.size());
 
+        const size_t capacity = m_hostCells.size();
+
+        const auto withhold = [this](const GeometryOperation& op) {
+            if (op.evicts()) ++m_stats.evictionsWithheld;
+        };
+
         for (const GeometryOperation& op : ops) {
+            if (m_batch.size() >= capacity) { withhold(op); continue; }
+
             const uint32_t lod = pageKeyLod(op.addKey);
             const int32_t  cx  = pageKeyX(op.addKey);
             const int32_t  cy  = pageKeyY(op.addKey);
             const int32_t  cz  = pageKeyZ(op.addKey);
-            if (lod >= SVO_MAX_LODS || !inGrid(cx, cy, cz)) continue;
+            if (lod >= SVO_MAX_LODS || !inGrid(cx, cy, cz)) { withhold(op); continue; }
 
             BatchChunk chunk;
             chunk.key      = op.addKey;
@@ -663,16 +674,22 @@ namespace compute::svo {
 
             resolveUnit(chunk);
 
-            if (!fillResidency(chunk)) continue;
+            if (!fillResidency(chunk)) { withhold(op); continue; }
 
             m_batch.push_back(chunk);
+            m_committed.push_back(op);
         }
 
-        if (m_batch.size() > m_hostCells.size()) m_batch.resize(m_hostCells.size());
+        // Unlink every committed victim BEFORE Phase 4 hands any of the additions a mesh
+        // slot. The slot a victim gives up cannot be reissued while a record still names it.
+        for (const GeometryOperation& op : m_committed) {
+            if (op.evicts()) evictOne(op);
+        }
 
         std::stable_sort(m_batch.begin(), m_batch.end(),
                          [](const BatchChunk& a, const BatchChunk& b) { return a.lod > b.lod; });
 
+        m_stats.batchedChunks += m_batch.size();
         if (!m_batch.empty()) m_stats.schedulingLod = m_batch.front().lod;
     }
 
@@ -819,10 +836,8 @@ namespace compute::svo {
 
             const uint16_t bit = static_cast<uint16_t>(1u << chunk.lod);
 
-            it->second.lodMask |= bit;
-            it->second.lod[chunk.lod] =
+            const render::MeshRun published =
                 m_ping->publishedRun(chunk.pending, chunk.macroIdx, chunk.lod);
-            if (chunk.plugged) it->second.fallbackMask |= bit;
 
             // "Nothing here" and "no room for it" are different answers, and only the
             // first one is permanent. The estimate is what measures emptiness; a run that
@@ -830,10 +845,29 @@ namespace compute::svo {
             // or one allocation failure becomes a hole no cascade above it will fill.
             if (chunk.vertices == 0) m_emptyPairs.insert(chunk.key);
 
+            // ...and a refusal must not be PUBLISHED either. Naming this cascade in the
+            // mask releases whatever run the record already held, so a chunk that failed to
+            // re-bake would lose the mesh it was still drawing -- an allocation failure
+            // turned into a hole. Leave the record alone and let the next frame ask again.
+            if (!published.valid() && chunk.vertices != 0) {
+                ++m_stats.publishesWithheld;
+                continue;
+            }
+
+            it->second.lodMask |= bit;
+            it->second.lod[chunk.lod] = published;
+            if (chunk.plugged) it->second.fallbackMask |= bit;
+
             ++m_stats.bakedAtLod[chunk.lod];
         }
 
         for (const uint32_t macroIdx : m_publishOrder) {
+            // Every cascade of this chunk was withheld, so there is nothing to say about it.
+            // Publishing an empty mask would still stamp the record Resident and, with no
+            // geometry on it, memo the chunk as known-empty -- which is the refusal being
+            // mistaken for an answer one level up.
+            if (m_publishing[macroIdx].lodMask == 0) continue;
+
             m_released.clear();
             m_resolution->publish(m_publishing[macroIdx], m_released);
 

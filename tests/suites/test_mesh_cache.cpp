@@ -250,6 +250,10 @@ protected:
 
     virtual uint32_t chooseCapacity() const { return 1 << 20; }
 
+    virtual uint32_t chooseScratchMB() const { return 16; }
+
+    virtual uint32_t chooseChunksPerBatch() const { return 16; }
+
     void SetUp() override {
         test_gpu::HeadlessGraphicsTest::SetUp();
         if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
@@ -308,13 +312,13 @@ protected:
 
         compute::render::PingPongMeshCacheConfig storeConfig;
         storeConfig.bufferVertices = chooseCapacity();
-        storeConfig.scratchMB      = 16;
+        storeConfig.scratchMB      = chooseScratchMB();
         if (!cache.initialize(cuda, &targets, storeConfig)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
         }
 
         compute::svo::VirtualGeometryConfig geometryConfig;
-        geometryConfig.maxChunksPerBatch = 16;
+        geometryConfig.maxChunksPerBatch = chooseChunksPerBatch();
         resolution.setRunSource(&cache);
         ASSERT_TRUE(geometry.initialize(cuda, &svo, &cache, &resolution, geometryConfig));
     }
@@ -389,6 +393,24 @@ protected:
         std::vector<uint32_t> out;
         for (const auto& [macroIdx, record] : resolution.records()) out.push_back(macroIdx);
         return out;
+    }
+
+    size_t chunksWithGeometry() const {
+        size_t count = 0;
+        for (const auto& [macroIdx, record] : resolution.records()) {
+            (void)macroIdx;
+            if (record.hasGeometry()) ++count;
+        }
+        return count;
+    }
+
+    size_t chunksWithGeometryAt(uint32_t lod) const {
+        size_t count = 0;
+        for (const auto& [macroIdx, record] : resolution.records()) {
+            (void)macroIdx;
+            if (record.lod[lod].valid()) ++count;
+        }
+        return count;
     }
 };
 
@@ -534,6 +556,49 @@ TEST_F(VirtualGeometryBakeTest, AResidentAndStillNeededChunkIsInNeitherQueue) {
         << "a chunk that is resident AND still needed was queued for eviction -- the two "
            "queues overlap, and the blind zip can evict what it is about to mesh";
     EXPECT_EQ(geometry.stats().matched, 0u);
+}
+
+TEST_F(VirtualGeometryBakeTest, AVictimIsKeptWhenTheAdditionItWouldFundCannotRun) {
+    geometry.invalidateAll();
+    pullWholeWorld();
+    ASSERT_GT(pumpUntilIdle(), 0u);
+
+    const std::vector<uint32_t> resident = residentMacros();
+    ASSERT_FALSE(resident.empty());
+
+    compute::svo::PageKey victim = compute::svo::kInvalidPageKey;
+    for (const uint32_t macroIdx : resident) {
+        const compute::render::ResolutionRecord* record = resolution.find(macroIdx);
+        if (!record) continue;
+        for (uint32_t lod = 0; lod < 3u; ++lod) {
+            if (!record->lod[lod].valid()) continue;
+            victim = compute::svo::makePageKey((int32_t)record->cx, (int32_t)record->cy,
+                                               (int32_t)record->cz, lod);
+            break;
+        }
+        if (victim != compute::svo::kInvalidPageKey) break;
+    }
+    ASSERT_NE(victim, compute::svo::kInvalidPageKey) << "nothing resident to stand as a victim";
+    ASSERT_TRUE(geometry.isResident(victim));
+
+    // An operation is a pair, and this one's addition can never run: the chunk it names is
+    // outside the world. The victim is only lawful to take as the price of the addition, so
+    // with the addition gone there is nothing to pay for.
+    std::vector<compute::svo::GeometryOperation> ops(1);
+    ops[0].slot     = 0;
+    ops[0].evictKey = victim;
+    ops[0].addKey   = compute::svo::makePageKey((int32_t)kGrid + 4, 0, 0, 0);
+
+    const uint64_t evictedBefore  = geometry.stats().chunksEvicted;
+    const uint64_t withheldBefore = geometry.stats().evictionsWithheld;
+
+    geometry.applyOperations(ops);
+
+    EXPECT_EQ(geometry.stats().chunksEvicted, evictedBefore)
+        << "the victim was surrendered for an addition that could never run -- a net loss of "
+           "residency, and under standing pressure one per frame forever";
+    EXPECT_EQ(geometry.stats().evictionsWithheld, withheldBefore + 1u);
+    EXPECT_TRUE(geometry.isResident(victim));
 }
 
 TEST_F(VirtualGeometryBakeTest, NothingIsEvictedWithoutAnAdditionToFund) {
@@ -1094,6 +1159,56 @@ TEST_F(StarvedMeshPoolTest, EveryChunkWithASurfaceGetsGeometryAtSomeLod) {
         << "every chunk got its LOD0 block, so the pool was never under pressure";
 }
 
+// A pool with room for the world and a staging area with room for two or three chunks of
+// it, which is what makes appendMesh() refuse for a reason that has nothing to do with what
+// is in the chunk. "No room for it this frame" and "nothing is there" arrive at publish()
+// looking identical, and only one of them is an answer.
+class StarvedScratchTest : public VirtualGeometryBakeTest {
+protected:
+    uint32_t chooseScratchMB() const override { return 1u; }
+
+    // The whole world in one batch, against a staging area that holds a fraction of it.
+    uint32_t chooseChunksPerBatch() const override { return 64u; }
+};
+
+TEST_F(StarvedScratchTest, AReBakeTheScratchRefusesLeavesTheOldGeometryStanding) {
+    geometry.setViewerPosition(0.0f, 0.0f, 0.0f);
+    geometry.invalidateAll();
+    pullWholeWorld();
+    ASSERT_GT(pumpUntilIdle(30000), 0u);
+
+    const size_t lod0Before = chunksWithGeometryAt(0);
+    ASSERT_GT(lod0Before, 0u) << "nothing baked at LOD0; this test proves nothing";
+
+    const uint64_t refusedBefore = cache.stats().scratchRefusals;
+    const uint64_t evictedBefore = geometry.stats().chunksEvicted;
+
+    // Every record goes stale and the pull narrows to LOD0, so one batch asks for the whole
+    // world's finest cascade at once -- far more than the staging area can take in a frame.
+    // Nothing is EVICTED here: a stale record is not an eviction candidate, so a chunk that
+    // loses its LOD0 block lost it to the refusal and to nothing else.
+    geometry.invalidateAll();
+    pullWholeWorld(0x1u);
+
+    size_t low = lod0Before;
+    for (uint32_t i = 0; i < 24; ++i) {
+        tick();
+        low = std::min(low, chunksWithGeometryAt(0));
+    }
+    cuStreamSynchronize(geometry.stream());
+
+    ASSERT_GT(cache.stats().scratchRefusals, refusedBefore)
+        << "the staging area refused nothing on the second pass, so this run does not "
+           "exercise the refusal at all";
+    ASSERT_EQ(geometry.stats().chunksEvicted, evictedBefore)
+        << "something was evicted, so a drop below would not be attributable to the refusal";
+
+    EXPECT_EQ(low, lod0Before)
+        << "the count of chunks holding a LOD0 block fell to " << low << " from " << lod0Before
+        << " -- a re-bake the pool refused was published as an answer, and the geometry the "
+           "chunk was still drawing went with it";
+}
+
 class ChunkBoundaryPaddingTest : public test_gpu::HeadlessGraphicsTest {
 protected:
     static constexpr uint32_t kUniformGrid = 2;
@@ -1218,6 +1333,8 @@ protected:
 
     virtual uint32_t chunksPerBatch() const { return 4; }
 
+    virtual uint32_t meshCapacity() const { return 1u << 20; }
+
     void SetUp() override {
         test_gpu::HeadlessGraphicsTest::SetUp();
         if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
@@ -1248,7 +1365,7 @@ protected:
         ASSERT_NO_FATAL_FAILURE(authorWorldAsBitstreams());
 
         compute::render::PingPongMeshCacheConfig storeConfig;
-        storeConfig.bufferVertices = 1u << 20;
+        storeConfig.bufferVertices = meshCapacity();
         storeConfig.scratchMB      = 16;
         if (!cache.initialize(cuda, &targets, storeConfig)) {
             GTEST_SKIP() << "SKIPPED: the mesh pool could not be shared with CUDA on this adapter.";
@@ -1368,6 +1485,20 @@ protected:
 
     uint32_t pageTableEntry(uint32_t cx, uint32_t cy, uint32_t cz) const {
         return svo.getHostPageTable()[cy * kGrid * kGrid + cz * kGrid + cx];
+    }
+
+    // Under a whole-world pull every resident chunk is still wanted, so the eviction queue
+    // is empty by construction and the cache can only ever grow. A pull that MOVES is what
+    // makes an addition and an eviction meet in the same operation.
+    void pullHalf(bool second) {
+        pullSet.clear();
+        const size_t cells = (size_t)svo.getGridX() * svo.getGridY() * svo.getGridZ();
+        const size_t begin = second ? cells / 2 : 0;
+        const size_t end   = second ? cells : cells / 2;
+
+        for (size_t macroIdx = begin; macroIdx < end; ++macroIdx) {
+            pullSet.push_back(core::packPageId(static_cast<uint32_t>(macroIdx), 0u));
+        }
     }
 };
 
@@ -1493,6 +1624,9 @@ TEST_F(VoxelBakePagedTest, EveryInvalidatedChunkIsEventuallyBakedDespitePressure
 
     EXPECT_GT(geometry.stats().chunksBaked, 0u);
     EXPECT_GT(pager.stats().evictions, 0u) << "no pressure was exercised";
+
+    EXPECT_LE(geometry.stats().chunksEvicted, geometry.stats().batchedChunks)
+        << "an eviction was carried out without the addition it was funding";
 }
 
 TEST_F(VoxelBakePagedTest, TheManagerTakesNoPinsAtAll) {

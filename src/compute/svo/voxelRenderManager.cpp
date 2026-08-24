@@ -636,6 +636,10 @@ namespace compute::render {
         m.chunksEvicted   = geometry.chunksEvicted;
         m.allocFailures   = geometry.allocFailures;
 
+        m.batchedChunks     = geometry.batchedChunks;
+        m.evictionsWithheld = geometry.evictionsWithheld;
+        m.publishesWithheld = geometry.publishesWithheld;
+
         m.drawingCachedMesh = hasCachedMesh();
 
         const uint32_t reported = reportedCascades();

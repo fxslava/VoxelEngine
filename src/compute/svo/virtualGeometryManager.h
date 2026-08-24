@@ -63,6 +63,18 @@ namespace compute::svo {
         uint64_t residencyAcquires = 0;
         uint64_t residencyRefusals = 0;
 
+        // Chunks that entered a Phase 4 batch. Every eviction is one half of a committed
+        // operation, so chunksEvicted <= batchedChunks is an invariant and not a tendency.
+        uint64_t batchedChunks = 0;
+
+        // Evictions the frame proposed and Phase 3 did not carry out, because the addition
+        // they were funding could not run. Growth here is deferred work, not lost work.
+        uint64_t evictionsWithheld = 0;
+
+        // Meshes the pool refused, whose records were left holding the geometry they
+        // already had rather than being told the chunk is empty.
+        uint64_t publishesWithheld = 0;
+
         uint32_t densityNeeded   = 0;
         uint32_t densityResident = 0;
 
@@ -318,6 +330,7 @@ namespace compute::svo {
         std::vector<NeededChunk>       m_needed;
         std::vector<uint32_t>          m_freeSlots;
         std::vector<BatchChunk>        m_batch;
+        std::vector<GeometryOperation> m_committed;
         std::vector<render::ReleasedRun> m_released;
 
         struct VisibleUnit {

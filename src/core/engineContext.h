@@ -102,6 +102,14 @@ namespace core {
         uint64_t chunksEvicted   = 0;
         uint64_t allocFailures   = 0;
 
+        // Work the frame deferred rather than lost. A victim is only surrendered as the
+        // price of the addition it funds, and a mesh the pool refused is not an answer about
+        // what is in the chunk -- both counters are deferrals, and both were silent losses
+        // before Stage 5.5.
+        uint64_t batchedChunks    = 0;
+        uint64_t evictionsWithheld = 0;
+        uint64_t publishesWithheld = 0;
+
         static constexpr uint32_t kCascades = 11;
 
         uint32_t meshCommands[kCascades]  = {0};

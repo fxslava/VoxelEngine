@@ -13,6 +13,7 @@
 #include "compute/svo/virtualGeometryFrame.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -83,6 +84,172 @@ namespace {
 
     PageKey key(int32_t x, int32_t y, int32_t z, uint32_t lod) {
         return makePageKey(x, y, z, lod);
+    }
+
+    // A cache with a fixed number of slots that actually applies what the frame commits.
+    // The queue tests above check one frame in isolation; a multi-frame ingestion needs
+    // more than that -- an addition that did not fit the budget has to come back next
+    // frame, and the thing it would have replaced has to still be there when it does.
+    class CacheModel : public IGeometryLedger, public IGeometryPhaseSink {
+    public:
+        explicit CacheModel(uint32_t slotCount) : m_keyAt(slotCount, kInvalidPageKey) {}
+
+        void prefill(PageKey page) {
+            const uint32_t slot = takeFreeSlot();
+            ASSERT_NE(slot, kInvalidGeometrySlot)
+                << "the model was given fewer slots than the prefill needs";
+            admit(page, slot);
+        }
+
+        std::vector<uint32_t> freeSlots() const {
+            std::vector<uint32_t> out;
+            for (uint32_t slot = 0; slot < m_keyAt.size(); ++slot) {
+                if (m_keyAt[slot] == kInvalidPageKey) out.push_back(slot);
+            }
+            return out;
+        }
+
+        bool isResident(PageKey page) const override { return m_slotOf.count(page) != 0; }
+
+        void collectResidentPages(std::vector<ResidentPageView>& out) const override {
+            out.clear();
+            out.reserve(m_slotOf.size());
+            for (const auto& [page, slot] : m_slotOf) {
+                ResidentPageView view;
+                view.key              = page;
+                view.slot             = slot;
+                view.lastVisibleFrame = m_admittedAt.at(page);
+
+                const auto children = m_childCount.find(page);
+                view.residentChildren = (children == m_childCount.end()) ? 0u : children->second;
+
+                out.push_back(view);
+            }
+
+            // The real ledger walks a hash map too, but a test that depends on its order is
+            // a test that passes for the wrong reason.
+            std::sort(out.begin(), out.end(),
+                      [](const ResidentPageView& a, const ResidentPageView& b) {
+                          return a.key < b.key;
+                      });
+        }
+
+        void applyOperations(const std::vector<GeometryOperation>& ops) override {
+            for (const GeometryOperation& op : ops) {
+                if (!op.evicts()) continue;
+                evicted.push_back(op.evictKey);
+                evict(op.evictKey);
+            }
+
+            for (const GeometryOperation& op : ops) {
+                if (op.addKey == kInvalidPageKey) continue;
+                admitted.push_back(op.addKey);
+                admit(op.addKey, op.slot);
+            }
+        }
+
+        void meshOperations(const std::vector<GeometryOperation>&) override {}
+        void flipTables() override { ++flips; }
+
+        size_t residentCount() const { return m_slotOf.size(); }
+
+        // Every slot holds at most one key, and every resident key holds exactly one slot.
+        bool slotsAreOneToOne() const {
+            std::unordered_set<uint32_t> seen;
+            for (const auto& [page, slot] : m_slotOf) {
+                if (slot >= m_keyAt.size())    return false;
+                if (m_keyAt[slot] != page)     return false;
+                if (!seen.insert(slot).second) return false;
+            }
+            return true;
+        }
+
+        std::vector<PageKey> evicted;
+        std::vector<PageKey> admitted;
+        int flips = 0;
+
+    private:
+        uint32_t takeFreeSlot() const {
+            for (uint32_t slot = 0; slot < m_keyAt.size(); ++slot) {
+                if (m_keyAt[slot] == kInvalidPageKey) return slot;
+            }
+            return kInvalidGeometrySlot;
+        }
+
+        void admit(PageKey page, uint32_t slot) {
+            if (slot >= m_keyAt.size()) slot = takeFreeSlot();
+            ASSERT_NE(slot, kInvalidGeometrySlot)
+                << "the frame committed an addition with no slot to put it in";
+            ASSERT_EQ(m_keyAt[slot], kInvalidPageKey)
+                << "the frame handed one slot to two additions in the same batch";
+
+            m_keyAt[slot]      = page;
+            m_slotOf[page]     = slot;
+            m_admittedAt[page] = ++m_clock;
+            ++m_childCount[parentKeyOf(page)];
+        }
+
+        void evict(PageKey page) {
+            const auto it = m_slotOf.find(page);
+            if (it == m_slotOf.end()) return;
+
+            m_keyAt[it->second] = kInvalidPageKey;
+            m_slotOf.erase(it);
+            m_admittedAt.erase(page);
+
+            const auto parent = m_childCount.find(parentKeyOf(page));
+            if (parent != m_childCount.end() && --parent->second == 0) m_childCount.erase(parent);
+        }
+
+        std::vector<PageKey>                  m_keyAt;
+        std::unordered_map<PageKey, uint32_t> m_slotOf;
+        std::unordered_map<PageKey, uint64_t> m_admittedAt;
+        std::unordered_map<PageKey, uint32_t> m_childCount;
+        uint64_t                              m_clock = 0;
+    };
+
+    struct PumpResult {
+        uint32_t frames  = 0;
+        uint32_t matched = 0;
+        bool     drained = false;
+    };
+
+    // The eviction queue is a list of candidates, not of work: it is non-empty for as long
+    // as anything resident is unwanted, so it is the ADDITION queue emptying that says the
+    // ingestion is done. A frame that matches nothing with additions still owed is a stall,
+    // and the guard is what tells that apart from a live-lock.
+    PumpResult pump(VirtualGeometryFrame& frame, const std::vector<NeededChunk>& needed,
+                    CacheModel& cache, uint32_t meshBudget, uint32_t guard = 4096) {
+        PumpResult result;
+
+        while (result.frames < guard) {
+            frame.phase1(needed, cache);
+            const size_t matched = frame.phase2(cache.freeSlots(), meshBudget);
+            frame.phase3(cache);
+            frame.phase4(cache);
+
+            ++result.frames;
+            result.matched += static_cast<uint32_t>(matched);
+
+            if (frame.additions().empty()) { result.drained = true; break; }
+            if (matched == 0) break;
+        }
+        return result;
+    }
+
+    std::vector<NeededChunk> vistaBlock(int32_t spanX, int32_t spanY, int32_t spanZ, uint32_t lod) {
+        std::vector<NeededChunk> out;
+        out.reserve((size_t)spanX * spanY * spanZ);
+
+        for (int32_t y = 0; y < spanY; ++y) {
+            for (int32_t z = 0; z < spanZ; ++z) {
+                for (int32_t x = 0; x < spanX; ++x) {
+                    const float dx = (float)x, dy = (float)y, dz = (float)z;
+                    out.push_back({ makePageKey(x, y, z, lod), dx * dx + dy * dy + dz * dz, true });
+                }
+            }
+        }
+        return out;
     }
 
     std::vector<uint32_t> slots(std::initializer_list<uint32_t> list) {
@@ -603,4 +770,136 @@ TEST(VirtualGeometryFrameTest, APhase1RebuildDiscardsThePreviousBatch) {
     FakeSink sink;
     frame.phase4(sink);
     EXPECT_TRUE(sink.meshed.empty());
+}
+
+// --- Dirty-cache ingestion: a Vista block far larger than one frame's budget ---
+//
+// Feedback off, so the Vista is the only thing asking. The cache is pre-filled with keys
+// the Vista never names, so the block cannot land without evicting, and the mesh budget is
+// a small fraction of the block, so it cannot land in one frame either. What these pin is
+// that a deferred addition is not a lost one: it comes back next frame with its guarantee
+// intact, and nothing the Vista still wants is surrendered to make room for it.
+
+TEST(VirtualGeometryFrameTest, AVistaBlockLargerThanTheBudgetIsFullyIngestedAcrossFrames) {
+    constexpr uint32_t kMeshBudget = 64;
+    constexpr uint32_t kSlots      = 600;
+    constexpr uint32_t kDirty      = 200;
+
+    const std::vector<NeededChunk> needed = vistaBlock(10, 5, 10, 0);
+    ASSERT_EQ(needed.size(), 500u);
+
+    CacheModel cache(kSlots);
+    for (uint32_t i = 0; i < kDirty; ++i) {
+        // Far outside the block, so every one of them is lawful to evict and none of them
+        // is an ancestor of anything the Vista wants.
+        cache.prefill(makePageKey(1000 + (int32_t)i, 0, 0, 0));
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    }
+    ASSERT_EQ(cache.residentCount(), kDirty);
+
+    VirtualGeometryFrame frame;
+    const PumpResult run = pump(frame, needed, cache, kMeshBudget);
+
+    EXPECT_TRUE(run.drained) << "the pump gave up after " << run.frames << " frames with "
+                             << frame.additions().size() << " additions still owed";
+
+    size_t missing = 0;
+    for (const NeededChunk& chunk : needed) {
+        if (!cache.isResident(chunk.key)) ++missing;
+    }
+    EXPECT_EQ(missing, 0u) << missing << " of " << needed.size()
+                           << " Vista chunks never became resident";
+
+    EXPECT_TRUE(cache.slotsAreOneToOne());
+    EXPECT_EQ(cache.residentCount(), kSlots)
+        << "the cache should be full: 500 Vista chunks and the 100 dirty ones there was "
+           "still room for";
+
+    // 500 chunks at 64 a frame is eight batches, plus the frame that finds nothing left.
+    EXPECT_LE(run.frames, 10u) << "the ingestion took " << run.frames
+                               << " frames -- something is being re-requested";
+    EXPECT_EQ(run.matched, needed.size())
+        << "an addition was committed more than once, so a chunk was evicted and re-baked "
+           "inside the ingestion it was supposed to be immune to";
+}
+
+TEST(VirtualGeometryFrameTest, NothingTheVistaStillWantsIsEvictedDuringTheIngestion) {
+    const std::vector<NeededChunk> needed = vistaBlock(8, 4, 8, 0);
+    ASSERT_EQ(needed.size(), 256u);
+
+    std::unordered_set<PageKey> wanted;
+    for (const NeededChunk& chunk : needed) wanted.insert(chunk.key);
+
+    CacheModel cache(300);
+    for (uint32_t i = 0; i < 250; ++i) {
+        cache.prefill(makePageKey(-1000 - (int32_t)i, 0, 0, 0));
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    }
+
+    VirtualGeometryFrame frame;
+    const PumpResult run = pump(frame, needed, cache, 16);
+    ASSERT_TRUE(run.drained);
+
+    size_t guaranteedEvictions = 0;
+    for (const PageKey evicted : cache.evicted) {
+        if (wanted.count(evicted) != 0) ++guaranteedEvictions;
+    }
+    EXPECT_EQ(guaranteedEvictions, 0u)
+        << guaranteedEvictions << " of " << cache.evicted.size()
+        << " evictions took a chunk the Vista was still asking for";
+
+    EXPECT_EQ(cache.admitted.size(), needed.size())
+        << "a chunk was admitted twice, which means it was evicted in between";
+}
+
+TEST(VirtualGeometryFrameTest, ADeferredAdditionKeepsItsGuaranteeIntoTheNextFrame) {
+    std::vector<NeededChunk> needed = vistaBlock(4, 1, 4, 0);
+    ASSERT_EQ(needed.size(), 16u);
+
+    // One opportunistic chunk in the same cascade, nearer than all of them. It must not be
+    // able to jump ahead of a Vista chunk that has already been deferred once.
+    needed.push_back({ makePageKey(500, 0, 0, 0), -1.0f, false });
+
+    CacheModel cache(64);
+    VirtualGeometryFrame frame;
+
+    frame.phase1(needed, cache);
+    ASSERT_EQ(frame.additions().size(), 17u);
+    ASSERT_TRUE(frame.additions().front().guaranteed)
+        << "the opportunistic chunk sorted ahead of the guaranteed ones";
+
+    frame.phase2(cache.freeSlots(), 4);
+    frame.phase3(cache);
+    frame.phase4(cache);
+    ASSERT_EQ(cache.residentCount(), 4u);
+
+    frame.phase1(needed, cache);
+    ASSERT_EQ(frame.additions().size(), 13u);
+    for (size_t i = 0; i + 1 < frame.additions().size(); ++i) {
+        EXPECT_TRUE(frame.additions()[i].guaranteed)
+            << "addition " << i << " lost its guarantee by being deferred a frame";
+    }
+    EXPECT_FALSE(frame.additions().back().guaranteed)
+        << "the opportunistic chunk is still last, behind every deferred Vista chunk";
+}
+
+TEST(VirtualGeometryFrameTest, ABlockLargerThanTheCacheStallsAtSupplyRatherThanThrashing) {
+    const std::vector<NeededChunk> needed = vistaBlock(10, 1, 10, 0);
+    ASSERT_EQ(needed.size(), 100u);
+
+    CacheModel cache(40);
+
+    VirtualGeometryFrame frame;
+    const PumpResult run = pump(frame, needed, cache, 8);
+
+    EXPECT_FALSE(run.drained) << "40 slots cannot hold 100 chunks; a drain here would mean the "
+                                 "model lost track of what it admitted";
+    EXPECT_EQ(cache.residentCount(), 40u);
+    EXPECT_EQ(frame.stats().bound, MatchBound::Supply)
+        << "the frame stalled for some reason other than having nothing lawful to evict";
+
+    // The stall is the point: with nothing left to evict, the frame stops asking rather
+    // than cycling the same forty slots through the same hundred chunks forever.
+    EXPECT_EQ(cache.admitted.size(), 40u);
+    EXPECT_TRUE(cache.evicted.empty());
 }

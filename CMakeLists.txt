@@ -352,7 +352,11 @@ add_test(NAME VoxelizedGeometry COMMAND CudaAlgoTests --gtest_filter=VoxelizedGe
 # the world at LOD0. The coarse-first scheduler's reason for existing -- the old
 # chunk-at-a-time drain spent the whole pool on the near chunks at full detail
 # and left everything behind them with no geometry at all.
-add_test(NAME StarvedMeshPool COMMAND CudaAlgoTests --gtest_filter=StarvedMeshPoolTest*)
+# StarvedScratch is the same pipeline against a STAGING AREA too small for one batch: a
+# refusal that has nothing to do with what is in the chunk, arriving at publish() looking
+# exactly like "there is nothing here".
+add_test(NAME StarvedMeshPool COMMAND CudaAlgoTests
+         --gtest_filter=StarvedMeshPoolTest*:StarvedScratchTest*)
 # Needs CUDA and D3D12: the +1 voxel Marching Cubes overlap at a chunk border.
 # There is no padding buffer and there cannot be one -- 32768 bytes per chunk is
 # the codec's, the arena's and the packet's shared constant -- so the overlap is

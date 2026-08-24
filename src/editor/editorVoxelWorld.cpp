@@ -1105,6 +1105,13 @@ namespace editor {
                          cacheMetrics.schedulingLod,
                          baked, cacheMetrics.allocFailures, allocFailDelta);
 
+                LOG_INFO("[Editor] Geometry deferrals: {} chunks batched, {} evictions "
+                         "withheld, {} publishes withheld. evicted {} -- an eviction is half "
+                         "of a committed operation, so evicted <= batched is an invariant. "
+                         "Both withheld counters are work put off, not work lost.",
+                         cacheMetrics.batchedChunks, cacheMetrics.evictionsWithheld,
+                         cacheMetrics.publishesWithheld, cacheMetrics.chunksEvicted);
+
                 LOG_INFO("[Editor] Mesh store: {}/{} vertices live ({:.0f}% dead), "
                          "{} promotions, scratch peak {} vertices, {} REFUSED",
                          cacheMetrics.liveVertices, cacheMetrics.poolVertices,

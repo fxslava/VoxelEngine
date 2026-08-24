@@ -328,15 +328,19 @@ namespace compute::svo {
             return true;
         };
 
+        // Turning this off is what isolates the vista: with no feedback the cache holds
+        // only the spherical shells, so what they do and do not cover is on screen.
         m_stats.feedbackChunks = 0;
-        for (const VisibleUnit& unit : m_visibleScratch) {
-            if (!bakeableAt(unit.lod)) continue;
+        if (m_feedbackEnabled) {
+            for (const VisibleUnit& unit : m_visibleScratch) {
+                if (!bakeableAt(unit.lod)) continue;
 
-            uint32_t cx = 0, cy = 0, cz = 0;
-            chunkOf(unit.macroIdx, cx, cy, cz);
+                uint32_t cx = 0, cy = 0, cz = 0;
+                chunkOf(unit.macroIdx, cx, cy, cz);
 
-            const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, unit.lod);
-            if (want(key, distSqTo(cx, cy, cz))) ++m_stats.feedbackChunks;
+                const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, unit.lod);
+                if (want(key, distSqTo(cx, cy, cz))) ++m_stats.feedbackChunks;
+            }
         }
 
         m_stats.vistaChunks = 0;
@@ -344,16 +348,6 @@ namespace compute::svo {
             for (const NeededChunk& chunk : m_vista.needed()) {
                 if (!bakeableAt(pageKeyLod(chunk.key))) continue;
                 if (want(chunk.key, chunk.distSq)) ++m_stats.vistaChunks;
-            }
-        }
-
-        m_stats.nearFieldChunks = 0;
-        const bool  tiered       = m_hasViewer && m_config.nearFieldRadius > 0.0f;
-        const float nearRadiusSq = m_config.nearFieldRadius * m_config.nearFieldRadius;
-
-        if (tiered) {
-            for (const NeededChunk& chunk : m_needed) {
-                if (chunk.distSq <= nearRadiusSq) ++m_stats.nearFieldChunks;
             }
         }
 

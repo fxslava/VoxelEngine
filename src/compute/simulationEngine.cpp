@@ -344,16 +344,6 @@ namespace compute {
             return false;
         }
 
-        if (m_streamer && m_streamer->attachScoutTileBuffer(rtManager)) {
-            svo::VoxelStreamer* streamer = m_streamer.get();
-            m_voxelRenderer->setScoutTileSource(
-                streamer->scoutTileBuffer(),
-                [streamer](uint32_t& x, uint32_t& y) {
-                    x = streamer->scoutTilesX();
-                    y = streamer->scoutTilesY();
-                });
-        }
-
         m_voxelRenderer->setVoxelLayers(m_voxelLayers.get());
 
         if (m_rockSystem) {
@@ -477,8 +467,6 @@ namespace compute {
 
         if (m_voxelRenderer) m_voxelRenderer->setVoxelLayers(nullptr);
         m_voxelLayers.reset();
-
-        if (m_voxelRenderer) m_voxelRenderer->setScoutTileSource(nullptr, nullptr);
 
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
 

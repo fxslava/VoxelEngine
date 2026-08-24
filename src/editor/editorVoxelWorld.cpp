@@ -216,6 +216,14 @@ namespace editor {
                                      ? compute::svo::SVO_MAX_LODS : kBuckets;
                 metrics.visibleHits   = pager->arena().stats().visibleHits;
                 metrics.visibleMisses = pager->arena().stats().visibleMisses;
+
+                if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
+                    if (compute::svo::VirtualGeometryManager* geometry = rm->geometry()) {
+                        metrics.feedbackDrivesCache = geometry->feedbackEnabled();
+                        metrics.chunksFromFeedback  = geometry->stats().feedbackChunks;
+                        metrics.chunksFromVista     = geometry->stats().vistaChunks;
+                    }
+                }
                 return metrics;
             };
             ctx->queryDensityArenaMetrics = [this]() -> core::DensityArenaMetrics {
@@ -482,6 +490,18 @@ namespace editor {
                 if (core::DebugVariable* var = core::DebugRegistry::get().find("r_voxelCachedGeometry")) {
                     var->set(on);
                 }
+            };
+
+            ctx->cmdSetPageIdFeedback = [this](bool on) {
+                compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+                compute::svo::VirtualGeometryManager* geometry = rm ? rm->geometry() : nullptr;
+                if (!geometry) return;
+
+                geometry->setFeedbackEnabled(on);
+                LOG_INFO("[Editor] PageID feedback {}. {}", on ? "ON" : "OFF",
+                         on ? "Both pulls drive the cache."
+                            : "The vista is now the only thing driving the cache, so what "
+                              "the shells cover is what you see.");
             };
 
             {
@@ -1021,13 +1041,22 @@ namespace editor {
                 lastAllocFailures = cacheMetrics.allocFailures;
 
                 LOG_INFO("[Editor] Geometry frame: needed {}, add {}, evict {}, batch {} ({}), "
-                         "requested {}, near field {}, coarsest in batch LOD {}, baked [{}], "
+                         "requested {}, coarsest in batch LOD {}, baked [{}], "
                          "allocFail {} (+{} since last heartbeat, mesh pool)",
                          cacheMetrics.neededChunks, cacheMetrics.additionQueue,
                          cacheMetrics.evictionQueue, cacheMetrics.matchedBatch,
                          cacheMetrics.matchBound, cacheMetrics.requestedChunks,
-                         cacheMetrics.nearFieldChunks, cacheMetrics.schedulingLod,
+                         cacheMetrics.schedulingLod,
                          baked, cacheMetrics.allocFailures, allocFailDelta);
+
+                if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
+                    const compute::render::MeshResolution::DrawResolution& res =
+                        rm->drawResolution();
+                    LOG_INFO("[Editor] Draw resolution: {} exact, {} coarsened, {} plugged, "
+                             "{} HOLE(S). A hole is a unit in a band that drew nothing at any "
+                             "cascade -- the number the whole migration is measured by.",
+                             res.exactUnits, res.coarserUnits, res.plugUnits, res.holeUnits);
+                }
 
                 LOG_INFO("[Editor] Mesh store: {}/{} vertices live ({:.0f}% dead), "
                          "{} promotions, scratch peak {} vertices, {} REFUSED",
@@ -2537,38 +2566,6 @@ namespace editor {
                 summary << lod << "," << st.foundByLod[lod] << "\n";
             }
 
-            std::vector<uint32_t> tiles;
-            uint32_t tilesX = 0, tilesY = 0;
-            if (streamer->readbackScoutTiles(tiles, tilesX, tilesY) && tilesX > 0) {
-                uint64_t byOutcome[renderer::kSpikeOutcomeCount] = {};
-                uint64_t holes = 0;
-
-                std::ofstream out(dir / "spike_tiles.csv");
-                out << "tx,ty,outcome,outcomeName,holes,lod\n";
-                for (uint32_t i = 0; i < tiles.size(); ++i) {
-                    const uint32_t record  = tiles[i];
-                    const uint32_t outcome = record >> 28;
-                    const uint32_t rayHoles = (record >> 8) & 0xFFFFFu;
-
-                    if (outcome < renderer::kSpikeOutcomeCount) ++byOutcome[outcome];
-                    holes += rayHoles;
-
-                    out << (i % tilesX) << "," << (i / tilesX) << "," << outcome << ","
-                        << (outcome < renderer::kSpikeOutcomeCount
-                                ? renderer::kSpikeOutcome[outcome].name : "?")
-                        << "," << rayHoles << "," << (record & 0xFFu) << "\n";
-                }
-
-                summary << "\n[spike] grid " << tilesX << "x" << tilesY
-                        << ", holes reported " << holes << "\noutcome,name,tiles\n";
-                for (uint32_t i = 0; i < renderer::kSpikeOutcomeCount; ++i) {
-                    summary << i << "," << renderer::kSpikeOutcome[i].name << ","
-                            << byOutcome[i] << "\n";
-                }
-                summary << "[files] spike_tiles.csv  " << tiles.size() << " ray(s)\n";
-            } else {
-                summary << "\n[spike] no tile buffer attached, or nothing has dispatched.\n";
-            }
         }
 
         summary.flush();

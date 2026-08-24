@@ -93,20 +93,6 @@ namespace compute::render {
 
         void setPageVisibilitySink(PageVisibilityFn fn) { m_onPageVisibility = std::move(fn); }
 
-        using ScoutTileGridFn = std::function<void(uint32_t& outX, uint32_t& outY)>;
-
-        void setScoutTileSource(rhi::gpuBuffer* buffer, ScoutTileGridFn grid) {
-            m_scoutTiles = buffer;
-            m_onScoutTileGrid = std::move(grid);
-        }
-
-        rhi::gpuBuffer* scoutTileBuffer() const { return m_scoutTiles; }
-
-        void scoutTileGrid(uint32_t& outX, uint32_t& outY) const {
-            outX = outY = 0;
-            if (m_onScoutTileGrid) m_onScoutTileGrid(outX, outY);
-        }
-
         bool wantsPageVisibility() const { return static_cast<bool>(m_onPageVisibility); }
 
         void submitPageVisibility(const uint32_t* macroIds, uint32_t count);
@@ -345,9 +331,6 @@ namespace compute::render {
         bool m_dataReady = false;
 
         PageVisibilityFn m_onPageVisibility;
-
-        rhi::gpuBuffer*  m_scoutTiles = nullptr;
-        ScoutTileGridFn  m_onScoutTileGrid;
 
         svo::MeshBuilder* m_meshBuilder = nullptr;
 

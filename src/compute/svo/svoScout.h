@@ -84,16 +84,6 @@ namespace compute::svo {
 
         const SvoScoutStats& stats() const { return m_stats; }
 
-        bool attachTileBuffer(renderer::renderTargetManager* rtManager);
-
-        rhi::gpuBuffer* tileBuffer() const { return m_dxTiles; }
-
-        uint32_t tilesX() const { return m_tilesX; }
-        uint32_t tilesY() const { return m_tilesY; }
-
-        bool readbackTiles(std::vector<uint32_t>& out,
-                           uint32_t& outTilesX, uint32_t& outTilesY) const;
-
         static constexpr uint32_t kHashSlots = 8192u;
         static constexpr uint32_t kMaxUnique = 4096u;
 
@@ -111,15 +101,6 @@ namespace compute::svo {
         SvoScoutStats  m_stats;
 
         static constexpr float kMaxTileAspect = 4.0f;
-
-        rhi::gpuBuffer*  m_dxTiles = 0;
-        CUexternalMemory m_tilesExtMem = nullptr;
-        CUdeviceptr      m_dTiles = 0;
-        uint32_t         m_tileCapacity = 0;
-        uint32_t         m_tilesX = 0;
-        uint32_t         m_tilesY = 0;
-
-        renderer::renderTargetManager* m_rtManager = nullptr;
 
         CUdeviceptr m_dCascades = 0;
         CUdeviceptr m_dHashTable[kSlots] = { 0, 0 };

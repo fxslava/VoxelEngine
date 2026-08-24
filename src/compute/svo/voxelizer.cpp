@@ -67,6 +67,17 @@ namespace compute::svo {
         const VoxelizeOptions& opts,
         std::function<void()>  onComplete)
     {
+        // Heightmaps are forbidden engine-wide. This is the last path by which one could
+        // still become voxels -- the .r32 import -- and it refuses for the same reason the
+        // TerrainCanvas does: a heightfield has no CPU-side bound, so a world holding one
+        // cannot be culled against its AST, and the vista's sparse rule stops being exact.
+        (void)tex;
+        (void)opts;
+        LOG_WARN("[Voxelizer] Refused a heightmap: the engine builds terrain from the CSG "
+                 "tree alone. See ARCHITECTURE_ROADMAP.md, \"the heightmap purge\".");
+        if (onComplete) onComplete();
+        return;
+
         std::thread([this, tex, opts, cb = std::move(onComplete)]() {
             voxelizeHeightmapSync(tex, opts, cb);
         }).detach();

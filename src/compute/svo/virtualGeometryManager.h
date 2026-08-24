@@ -24,8 +24,6 @@ namespace compute::svo {
 
         uint32_t maxCellsPerChunk = 32768;
 
-        float nearFieldRadius = 0.0f;
-
         uint32_t lodMask = (1u << SVO_MAX_LODS) - 1u;
     };
 
@@ -38,7 +36,6 @@ namespace compute::svo {
         MatchBound bound = MatchBound::Additions;
 
         uint32_t requestedChunks = 0;
-        uint32_t nearFieldChunks = 0;
         uint32_t schedulingLod   = SVO_MAX_LODS;
 
         uint64_t chunksBaked   = 0;
@@ -88,8 +85,6 @@ namespace compute::svo {
 
         CUstream stream() const { return m_stream; }
 
-        void setNearFieldRadius(float radius) { m_config.nearFieldRadius = radius; }
-
         void setViewerPosition(float x, float y, float z) {
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
@@ -120,6 +115,12 @@ namespace compute::svo {
         void setVistaOccupancy(VistaManager::OccupancyFn fn) {
             m_vista.setOccupancy(std::move(fn));
         }
+
+        // Debug isolation. With feedback off the vista is the only thing driving the
+        // cache, which is what makes the shells' rotation invariance and their empty-space
+        // culling visible rather than merely asserted.
+        void setFeedbackEnabled(bool enabled) { m_feedbackEnabled = enabled; }
+        bool feedbackEnabled() const { return m_feedbackEnabled; }
 
         void setVistaEnabled(bool enabled) {
             if (m_vistaEnabled == enabled) return;
@@ -265,7 +266,8 @@ namespace compute::svo {
         VirtualGeometryFrame m_frame;
 
         VistaManager m_vista;
-        bool         m_vistaEnabled = true;
+        bool         m_vistaEnabled    = true;
+        bool         m_feedbackEnabled = true;
 
         std::unordered_set<PageKey> m_neededSeen;
 

@@ -944,8 +944,7 @@ namespace editor {
                         static_cast<unsigned long long>(m.reservedVertices), m.poolVertices, mib(m.vertexBytes));
             const float meshFill = static_cast<float>(m.reservedVertices) / static_cast<float>(m.poolVertices);
             ImGui::ProgressBar(meshFill, ImVec2(-1.0f, 0.0f));
-            ImGui::Text("Blocks live: %u    awaiting fence: %llu",
-                        m.liveBlocks, static_cast<unsigned long long>(m.deferredBlocks));
+            ImGui::Text("Blocks live: %u", m.liveBlocks);
 
             if (m.liveVertices > 0) {
                 const double overhead = static_cast<double>(m.reservedVertices) / static_cast<double>(m.liveVertices);
@@ -979,21 +978,6 @@ namespace editor {
                               "cascade of them is resident, or when they bake to nothing.");
         }
 
-        ImGui::Text("Near field: %u chunks    draining LOD: %s",
-                    m.nearFieldChunks,
-                    m.schedulingLod < 3 ? (m.schedulingLod == 0 ? "0" : (m.schedulingLod == 1 ? "1" : "2"))
-                                        : "-");
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("NEAR FIELD is the chunks inside the LOD1 band's outer edge.\n"
-                              "They outrank every distant chunk, so this falling to zero\n"
-                              "while Dirty stays high is the healthy state: everything the\n"
-                              "camera sees up close is baked and the rest is background.\n"
-                              "It staying high with the camera still means the near field\n"
-                              "alone outruns the queue -- raise Bakes in flight.\n\n"
-                              "DRAINING LOD counts DOWN over a session: 2 while the coarse\n"
-                              "world is built, then 1, then 0. Stuck at 2 means the coarse\n"
-                              "pass cannot finish.");
-        }
         ImGui::Text("Baked: %llu    evicted: %llu",
                     static_cast<unsigned long long>(m.chunksBaked),
                     static_cast<unsigned long long>(m.chunksEvicted));
@@ -1218,6 +1202,28 @@ namespace editor {
 
         ImGui::Separator();
         if (!ImGui::CollapsingHeader("PageID feedback", ImGuiTreeNodeFlags_DefaultOpen)) return;
+
+        bool feedbackOn = feedback.feedbackDrivesCache;
+        if (ImGui::Checkbox("Feedback drives the cache", &feedbackOn)
+            && context->cmdSetPageIdFeedback) {
+            context->cmdSetPageIdFeedback(feedbackOn);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("There are exactly two ways a chunk enters the addition queue:\n"
+                              "this buffer, and the VistaManager's spherical shells.\n"
+                              "\n"
+                              "Off: Phase 1 ignores the feedback buffer entirely and the vista\n"
+                              "     is the only driver. The cache then holds nothing but the\n"
+                              "     radius-4 shells, which is how you see -- rather than take on\n"
+                              "     faith -- that they surround the camera whatever it is\n"
+                              "     looking at, and that empty space is never asked for.\n"
+                              "\n"
+                              "The buffer is still filled and still drawn by the Page IDs view;\n"
+                              "what stops is the cache listening to it.");
+        }
+
+        ImGui::TextDisabled("this frame: %u chunk(s) from feedback, %u from the vista",
+                            feedback.chunksFromFeedback, feedback.chunksFromVista);
 
         ImGui::Text("%u unique (chunk, LOD) requests last frame", feedback.totalRequests);
         if (ImGui::IsItemHovered()) {

@@ -106,9 +106,6 @@ namespace editor {
                 if (viewMode == renderer::ViewportRenderMode::PageLod) {
                     debug::drawCascadeLegend(imageTopLeft, imageSize, debugMaxLod,
                                              "cascade requested   |   black = no page");
-                } else if (viewMode == renderer::ViewportRenderMode::SpikeHoles) {
-                    debug::drawCascadeLegend(imageTopLeft, imageSize, debugMaxLod,
-                                             "spike cascade   |   black = sky, muted = resident");
                 }
 
                 drawViewportToolbar();

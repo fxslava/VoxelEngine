@@ -134,7 +134,6 @@ namespace compute::svo {
 
         TerrainCanvas* getTerrainCanvas() const { return m_canvas.get(); }
 
-        void bakeHeightmap(CUtexObject localHeightmap, const DirectX::XMFLOAT3& localMin, const DirectX::XMFLOAT3& localMax, CUstream stream);
 
         CUtexObject getGlobalHeightmapCuda() const { return m_globalTexture; }
         CUsurfObject getGlobalHeightmapSurface() const { return m_globalSurface; }

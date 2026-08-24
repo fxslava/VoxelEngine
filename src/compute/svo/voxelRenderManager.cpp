@@ -611,8 +611,6 @@ namespace compute::render {
 
         m.cachedChunks   = static_cast<uint32_t>(m_resolution.residentChunks());
 
-        m.deferredBlocks = 0;
-
         m.promotions       = vtx.promotions;
         m.compactions      = vtx.compactions;
         m.compactionSkips  = vtx.compactionSkips;
@@ -633,7 +631,6 @@ namespace compute::render {
         m.evictionQueue   = geometry.evictions;
         m.matchedBatch    = geometry.matched;
         m.matchBound      = svo::toString(geometry.bound);
-        m.nearFieldChunks = geometry.nearFieldChunks;
         m.schedulingLod   = geometry.schedulingLod;
         m.chunksBaked     = geometry.chunksBaked;
         m.chunksEvicted   = geometry.chunksEvicted;
@@ -907,7 +904,6 @@ namespace compute::render {
                 m_meshLodBlend[lod] = blend;
             }
 
-            m_geometry.setNearFieldRadius(config.lodMaxDist[1] * toWorld);
         }
 
         CUdeviceptr tileCountPtr = m_dTileIndirectArgs[m_frameSlot] + offsetof(renderer::DrawIndexedIndirectArgs, InstanceCount);

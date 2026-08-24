@@ -29,8 +29,6 @@ namespace renderer {
             rgResourceHandle sceneColor;
 
             rgResourceHandle pageIds;
-
-            rgResourceHandle spikeTiles;
         };
 
         const bool wantsPageIds = isPageFeedbackMode(ctx.viewMode)
@@ -40,17 +38,6 @@ namespace renderer {
 
         const uint32_t tilesX = (ctx.renderWidth  + 7) / 8;
         const uint32_t tilesY = (ctx.renderHeight + 7) / 8;
-
-        uint32_t spikeX = 0, spikeY = 0;
-        rhi::gpuBuffer* spikeBuf = nullptr;
-
-        if (isScoutFeedbackMode(ctx.viewMode) && voxelManager
-            && voxelManager->isDataReady()) {
-            spikeBuf = voxelManager->scoutTileBuffer();
-            voxelManager->scoutTileGrid(spikeX, spikeY);
-        }
-
-        const bool wantsSpike = spikeBuf != nullptr && spikeX > 0 && spikeY > 0;
 
         graph.addPass<DebugGraphData>("DebugView_Pass",
             [&](rgBuilder& builder, DebugGraphData& data) {
@@ -75,16 +62,9 @@ namespace renderer {
                     builder.writeCompute(data.pageIds);
                 }
 
-                if (wantsSpike) {
-                    data.spikeTiles = builder.importResource("SvoScoutSpikeTiles",
-                                                             spikeBuf, spikeBuf->getState());
-
-                    builder.writeCompute(data.spikeTiles);
-                }
-
                 builder.writeRenderTarget(data.sceneColor);
             },
-            [this, ctx, wantsPageIds, tilesX, tilesY, wantsSpike, spikeX, spikeY](const DebugGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, wantsPageIds, tilesX, tilesY](const DebugGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -112,11 +92,6 @@ namespace renderer {
                 if (wantsPageIds) {
                     debugData.pageIdBufferIdx = rgCtx.getUavIndex(data.pageIds);
                     debugData.pageIdTiles     = tilesX | (tilesY << 16);
-                }
-
-                if (wantsSpike) {
-                    debugData.spikeBufferIdx = rgCtx.getUavIndex(data.spikeTiles);
-                    debugData.spikeTiles     = spikeX | (spikeY << 16);
                 }
 
                 ctx.bindLightingData(cmdList, debugData);

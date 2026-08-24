@@ -21,12 +21,7 @@ cbuffer DebugViewData : register(b3)
     float farZ;
     uint  pageIdBufferIdx;
     uint  pageIdTiles;
-    uint  spikeBufferIdx;
-
-    uint  spikeTiles;
     uint  maxLod;
-    uint  spikePad1;
-    uint  spikePad2;
 };
 
 Texture2D<float4> Textures[] : register(t0, space0);
@@ -41,8 +36,6 @@ RWStructuredBuffer<uint> RWUintBuffers[] : register(u0, space3);
 #define MODE_DEPTH      6
 #define MODE_PAGEID     7
 #define MODE_PAGELOD    8
-#define MODE_SPIKE      9
-#define MODE_SILHOUETTE 10
 
 #define PAGEID_CHUNK_BITS 28u
 #define PAGEID_CHUNK_MASK ((1u << PAGEID_CHUNK_BITS) - 1u)
@@ -110,36 +103,6 @@ float3 CascadeColour(uint lod)
     const uint last  = PAGEID_PALETTE_CASCADES - 1u;
     const uint index = (lod >= span) ? last : min((lod * last) / span, last);
     return kCascadeColour[index];
-}
-
-static const float3 kSpikeColour[6] =
-{
-    float3(0.00f, 0.00f, 0.00f),
-    float3(0.16f, 0.42f, 0.20f),
-    float3(0.30f, 0.30f, 0.34f),
-    float3(1.00f, 0.00f, 0.00f),
-    float3(0.20f, 0.35f, 0.62f),
-    float3(0.75f, 0.55f, 0.10f),
-};
-
-bool SpikeHitGeometry(uint packed)
-{
-    const uint outcome = packed >> 28;
-    return outcome == 1u || outcome == 2u || outcome == 3u;
-}
-
-float3 SpikeColour(uint packed)
-{
-    const uint outcome = packed >> 28;
-    const uint holes   = (packed >> 8) & 0xFFFFFu;
-    const uint lod     = packed & 0xFFu;
-
-    const float3 base = (outcome == 3u) ? CascadeColour(lod)
-                                        : kSpikeColour[min(outcome, 5u)];
-    if (holes <= 1u) return base;
-
-    const float boost = saturate((float) (holes - 1u) / 3.0f);
-    return lerp(base, float3(1.0f, 1.0f, 0.85f), boost * 0.6f);
 }
 
 float3 PageIdColour(uint packed)
@@ -240,35 +203,6 @@ float4 PSMain(VSOutput input) : SV_Target
         const float3 rgb = (mode == MODE_PAGELOD) ? PageLodColour(packed)
                                                   : PageIdColour(packed);
         return float4(rgb, 1.0f);
-    }
-
-    case MODE_SPIKE:
-    {
-        uint at = 0u;
-
-        if (!TileAt(input.uv, spikeTiles, at)) return float4(0.0f, 0.0f, 0.15f, 1.0f);
-
-        return float4(SpikeColour(RWUintBuffers[spikeBufferIdx][at]), 1.0f);
-    }
-
-    case MODE_SILHOUETTE:
-    {
-        uint spikeAt = 0u, pageAt = 0u;
-        if (!TileAt(input.uv, spikeTiles,  spikeAt)) return float4(0.0f, 0.0f, 0.15f, 1.0f);
-        if (!TileAt(input.uv, pageIdTiles, pageAt))  return float4(0.0f, 0.0f, 0.15f, 1.0f);
-
-        if (!SpikeHitGeometry(RWUintBuffers[spikeBufferIdx][spikeAt]))
-        {
-            return float4(0.0f, 0.0f, 0.0f, 1.0f);
-        }
-
-        const uint packed = RWUintBuffers[pageIdBufferIdx][pageAt];
-        if ((packed >> PAGEID_CHUNK_BITS) >= PAGEID_MAX_CASCADES)
-        {
-            return float4(1.0f, 0.0f, 1.0f, 1.0f);
-        }
-
-        return float4(0.10f, 0.11f, 0.13f, 1.0f);
     }
 
     default:

@@ -638,8 +638,30 @@ cache slot holds nothing that is not reproducible from a source system.
    of a 20 ms budget on the larger fixture, and it grows with the live set. If that becomes
    the binding constraint the answer is to stop relocating blocks that did not move: the
    run-coalescing the old path did is still available on top of the scan.
-5. **Verify.** Hole count, `allocFail`, frame time, the compaction kernel's cost and the
-   double-buffer memory total, against the `57f21fe` baseline.
+5. **The great deletion, and verify.** *Landed.*
+   - **The spike pass is gone.** `ViewportRenderMode::SpikeHoles` and `Silhouette`, the
+     `SvoScoutSpikeTiles` buffer shared with D3D12, `isScoutFeedbackMode`, `kSpikeOutcome`,
+     `DebugViewData::spikeBufferIdx`/`spikeTiles`, the `MODE_SPIKE`/`MODE_SILHOUETTE`
+     branches and the `kSpikeColour` palette in `debug_view.hlsl`, the viewport legend, the
+     `spike_tiles.csv` dump and five shader-parity tests. The render pipeline is the main
+     geometry pass and the PageID feedback target, and nothing else. `SvoScout`'s march
+     survives because its remaining consumer is the streamer's own prefetch queue — the
+     work deferred in stage 3d — and it now marches with a null tile buffer, which was
+     already the path it took whenever the buffer was refused.
+   - **PageID feedback has a switch.** `VirtualGeometryManager::setFeedbackEnabled()`, a
+     checkbox in the editor's *PageID feedback* panel, and a per-frame `N from feedback,
+     M from the vista` readout beside it. With it off, Phase 1 ignores the visible set
+     entirely and the vista is the sole driver — which is what makes the shells' rotation
+     invariance and their empty-space culling something you can watch rather than assert.
+     The buffer is still filled and still drawn; what stops is the cache listening.
+   - **Orphans deleted:** the near-field scheduling tier's last remains
+     (`nearFieldRadius`, `nearFieldChunks`, `setNearFieldRadius`) — the queue's own
+     nearest-first order replaced it in stage 2; `deferredBlocks`, hard-zero since the job
+     queue died; and `SvoManager::bakeHeightmap()`, which needed the canvas.
+   - **The last heightmap door is shut.** `Voxelizer::voxelizeHeightmap()` — the `.r32`
+     import — refuses and says why. `TerrainSource` and `rebuildChunksFromHeightmap` stay
+     as reachable-but-unfed code rather than being torn out of the asset pipeline; nothing
+     can set a terrain source any more.
 
 **A legacy test may go red here, under one condition.** A test that asserts a deprecated
 mechanism — `pinCount`, LRU victim order, multi-frame bake states, the write-back encode gap —

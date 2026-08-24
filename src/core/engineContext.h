@@ -78,7 +78,6 @@ namespace core {
         uint64_t vertexBytes      = 0;
 
         uint32_t cachedChunks   = 0;
-        uint64_t deferredBlocks = 0;
 
         uint64_t promotions       = 0;
         uint64_t compactions      = 0;
@@ -98,7 +97,6 @@ namespace core {
 
         const char* matchBound = "";
 
-        uint32_t nearFieldChunks = 0;
         uint32_t schedulingLod   = 0;
         uint64_t chunksBaked     = 0;
         uint64_t chunksEvicted   = 0;
@@ -127,6 +125,10 @@ namespace core {
 
         uint64_t visibleHits   = 0;
         uint64_t visibleMisses = 0;
+
+        bool feedbackDrivesCache = true;
+        uint32_t chunksFromFeedback = 0;
+        uint32_t chunksFromVista    = 0;
     };
 
     enum class GeometryCacheState : uint8_t {
@@ -368,6 +370,8 @@ namespace core {
         std::function<std::string()> cmdDumpDebugDiagnostics;
 
         std::function<void(bool)> cmdSetCachedGeometry;
+
+        std::function<void(bool)> cmdSetPageIdFeedback;
 
         std::function<uint32_t()> queryVoxelMeshDebugMode;
         std::function<void(uint32_t)> cmdSetVoxelMeshDebugMode;

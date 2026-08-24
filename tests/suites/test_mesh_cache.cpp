@@ -810,12 +810,10 @@ namespace {
 
     constexpr float kNearCentre = (kNearCx + 0.5f) * kDim;
 
-    constexpr float kNearRadius = 16.0f;
 }
 
 TEST_F(VirtualGeometryBakeTest, TheNearestChunkIsInTheFirstBatchOfItsCascade) {
     geometry.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
-    geometry.setNearFieldRadius(kNearRadius);
     geometry.invalidateAll();
     pullWholeWorld();
 
@@ -850,7 +848,6 @@ TEST_F(VirtualGeometryBakeTest, TheNearestChunkIsInTheFirstBatchOfItsCascade) {
 
 TEST_F(VirtualGeometryBakeTest, WithNoNearFieldTheCoarsePassStillComesFirst) {
     geometry.setViewerPosition(kNearCentre, kNearCentre, kNearCentre);
-    geometry.setNearFieldRadius(0.0f);
     geometry.invalidateAll();
     pullWholeWorld();
 

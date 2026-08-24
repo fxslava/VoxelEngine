@@ -92,13 +92,6 @@ namespace compute::svo {
 
         bool bringUpScout(const SvoScoutConfig& config = {});
 
-        bool attachScoutTileBuffer(renderer::renderTargetManager* rtManager) {
-            return m_scout.attachTileBuffer(rtManager);
-        }
-
-        rhi::gpuBuffer* scoutTileBuffer() const { return m_scout.tileBuffer(); }
-        uint32_t scoutTilesX() const { return m_scout.tilesX(); }
-        uint32_t scoutTilesY() const { return m_scout.tilesY(); }
 
         void setScoutView(const ScoutView& view) { m_scoutView = view; }
 
@@ -108,10 +101,6 @@ namespace compute::svo {
 
         const SvoScoutStats& scoutStats() const { return m_scout.stats(); }
 
-        bool readbackScoutTiles(std::vector<uint32_t>& out,
-                                uint32_t& tilesX, uint32_t& tilesY) const {
-            return m_scout.readbackTiles(out, tilesX, tilesY);
-        }
         bool scoutReady() const { return m_scout.isReady(); }
 
         void update(const DirectX::XMFLOAT3& cameraWorldPos);

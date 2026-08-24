@@ -38,8 +38,6 @@ namespace compute::svo {
             uint32_t maxHolesPerRay;
         };
 
-        constexpr const char* kTileBufferName = "SvoScoutSpikeTiles";
-
         constexpr char kMarchKernel[] = "shaders/svo_scout.ptx|svo_scout_kernel";
         constexpr char kClearKernel[] = "shaders/svo_scout.ptx|svo_scout_clear_kernel";
 
@@ -83,78 +81,8 @@ namespace compute::svo {
         return true;
     }
 
-    bool SvoScout::attachTileBuffer(renderer::renderTargetManager* rtManager) {
-        if (!m_cuda || !rtManager) return false;
-        if (m_dTiles) return true;
-
-        const uint32_t rows = std::max(1u, m_config.rayRows);
-        const uint32_t cols = static_cast<uint32_t>(
-            std::lround(static_cast<double>(rows) * static_cast<double>(kMaxTileAspect)));
-
-        m_tileCapacity = rows * cols;
-
-        renderer::bufferDesc desc =
-            renderer::bufferDesc::structured(m_tileCapacity, sizeof(uint32_t), true, true);
-
-        m_dxTiles = rtManager->getPersistentBuffer(desc, kTileBufferName);
-        if (!m_dxTiles) {
-            LOG_WARN("[SvoScout] The Spike view's tile buffer ({} KiB) was refused; the march "
-                     "runs unchanged and the view draws as unavailable.",
-                     (m_tileCapacity * sizeof(uint32_t)) / 1024);
-            m_tileCapacity = 0;
-            return false;
-        }
-
-        m_dTiles = m_cuda->importDx12Buffer(m_dxTiles->getSharedHandle(),
-                                            static_cast<size_t>(m_tileCapacity) * sizeof(uint32_t),
-                                            &m_tilesExtMem);
-        if (!m_dTiles) {
-            LOG_WARN("[SvoScout] CUDA declined the Spike tile buffer; the march runs unchanged.");
-            rtManager->releasePersistentBuffer(kTileBufferName);
-            m_dxTiles = nullptr;
-            m_tileCapacity = 0;
-            return false;
-        }
-
-        m_rtManager = rtManager;
-
-        LOG_INFO("[SvoScout] Spike tile buffer attached: {} tiles ({:.0f} KiB), shared with D3D12 "
-                 "-- the march now records what every ray found.",
-                 m_tileCapacity, (m_tileCapacity * sizeof(uint32_t)) / 1024.0);
-        return true;
-    }
-
-    bool SvoScout::readbackTiles(std::vector<uint32_t>& out,
-                                 uint32_t& outTilesX, uint32_t& outTilesY) const {
-        out.clear();
-        outTilesX = outTilesY = 0;
-
-        if (!m_dTiles || m_tilesX == 0 || m_tilesY == 0) return false;
-
-        const size_t count = static_cast<size_t>(m_tilesX) * m_tilesY;
-        if (count > m_tileCapacity) return false;
-
-        if (cuCtxSynchronize() != CUDA_SUCCESS) return false;
-
-        out.resize(count);
-        if (cuMemcpyDtoH(out.data(), m_dTiles, count * sizeof(uint32_t)) != CUDA_SUCCESS) {
-            out.clear();
-            return false;
-        }
-
-        outTilesX = m_tilesX;
-        outTilesY = m_tilesY;
-        return true;
-    }
 
     void SvoScout::destroy() {
-        if (m_tilesExtMem) { cuDestroyExternalMemory(m_tilesExtMem); m_tilesExtMem = nullptr; }
-        m_dTiles = 0;
-        if (m_dxTiles && m_rtManager) m_rtManager->releasePersistentBuffer(kTileBufferName);
-        m_dxTiles = nullptr;
-        m_rtManager = nullptr;
-        m_tileCapacity = 0;
-        m_tilesX = m_tilesY = 0;
 
         for (uint32_t slot = 0; slot < kSlots; ++slot) {
             if (m_copyDone[slot])    { cuEventDestroy(m_copyDone[slot]);    m_copyDone[slot] = nullptr; }
@@ -313,15 +241,13 @@ namespace compute::svo {
                              (kHashSlots + 63u) / 64u, 1, 1, 64, 1, 1, stream,
                              m_dHashTable[slot], m_dOutList[slot]);
 
-        const CUdeviceptr tiles =
-            (m_dTiles && tilesX * tilesY <= m_tileCapacity) ? m_dTiles : 0;
-
+        // No tile buffer: the Spike view it fed is gone, and the march's only consumer is
+        // the streamer's own prefetch queue. The kernel keeps the parameter and is handed a
+        // null, which is the path it already took whenever the buffer was refused.
         m_cuda->launchKernel(kMarchKernel,
                              (tilesX + 7u) / 8u, (tilesY + 7u) / 8u, 1, 8, 8, 1, stream,
-                             p, m_dCascades, m_dHashTable[slot], m_dOutList[slot], tiles);
-
-        m_tilesX = tiles ? tilesX : 0;
-        m_tilesY = tiles ? tilesY : 0;
+                             p, m_dCascades, m_dHashTable[slot], m_dOutList[slot],
+                             static_cast<CUdeviceptr>(0));
 
         CUDA_CHECK(cuMemcpyDtoHAsync(m_hostOutList[slot], m_dOutList[slot],
                                      (size_t)kOutListUints * sizeof(uint32_t), stream));

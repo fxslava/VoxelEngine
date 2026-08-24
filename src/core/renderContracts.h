@@ -15,8 +15,6 @@ namespace renderer {
         Depth,
         PageId,
         PageLod,
-        SpikeHoles,
-        Silhouette,
 
         Count
     };
@@ -30,9 +28,7 @@ namespace renderer {
         "Metallic",
         "Depth",
         "Page IDs",
-        "Page LODs",
-        "Spike Holes",
-        "Silhouette"
+        "Page LODs"
     };
     static_assert(std::size(kViewportRenderModeNames) == static_cast<size_t>(ViewportRenderMode::Count),
                   "kViewportRenderModeNames is out of step with ViewportRenderMode");
@@ -47,30 +43,8 @@ namespace renderer {
 
     inline constexpr bool isPageFeedbackMode(ViewportRenderMode mode) {
         return mode == ViewportRenderMode::PageId
-            || mode == ViewportRenderMode::PageLod
-            || mode == ViewportRenderMode::Silhouette;
+            || mode == ViewportRenderMode::PageLod;
     }
-
-    inline constexpr bool isScoutFeedbackMode(ViewportRenderMode mode) {
-        return mode == ViewportRenderMode::SpikeHoles
-            || mode == ViewportRenderMode::Silhouette;
-    }
-
-    inline constexpr uint32_t kSpikeOutcomeCount = 6;
-
-    struct SpikeOutcomeInfo {
-        const char* name;
-        float r, g, b;
-    };
-
-    inline constexpr SpikeOutcomeInfo kSpikeOutcome[kSpikeOutcomeCount] = {
-        { "Sky",         0.00f, 0.00f, 0.00f },
-        { "Resident",    0.16f, 0.42f, 0.20f },
-        { "Solid",       0.30f, 0.30f, 0.34f },
-        { "SPIKE",       1.00f, 0.00f, 0.00f },
-        { "Heightmap",   0.20f, 0.35f, 0.62f },
-        { "Out of steps",0.75f, 0.55f, 0.10f },
-    };
 
     enum class VoxelMeshDebugMode : uint32_t {
         Off = 0,
@@ -196,10 +170,6 @@ namespace renderer {
 
         uint32_t pageIdBufferIdx;
         uint32_t pageIdTiles;
-
-        uint32_t spikeBufferIdx;
-        uint32_t spikeTiles;
-
         uint32_t maxLod;
     };
 
@@ -207,13 +177,9 @@ namespace renderer {
                   "DebugViewData::farZ has drifted from cbuffer DebugViewData in debug_view.hlsl");
     static_assert(offsetof(DebugViewData, pageIdBufferIdx) == 36,
                   "DebugViewData::pageIdBufferIdx has drifted from cbuffer DebugViewData in debug_view.hlsl");
-    static_assert(offsetof(DebugViewData, spikeBufferIdx) == 44,
-                  "DebugViewData::spikeBufferIdx must occupy the slot debug_view.hlsl calls "
-                  "spikeBufferIdx -- it was the old debugPad and closes the fourth 16-byte row");
-    static_assert(offsetof(DebugViewData, spikeTiles) == 48,
-                  "DebugViewData::spikeTiles opens the fifth 16-byte row in debug_view.hlsl");
-    static_assert(offsetof(DebugViewData, maxLod) == 52,
-                  "DebugViewData::maxLod took the slot debug_view.hlsl called spikePad0");
+    static_assert(offsetof(DebugViewData, maxLod) == 44,
+                  "DebugViewData::maxLod closes the fourth 16-byte row in debug_view.hlsl, "
+                  "where the two spike fields used to sit");
 
     struct alignas(256) GridData {
         DirectX::XMMATRIX invViewProj;

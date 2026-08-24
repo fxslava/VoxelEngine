@@ -943,13 +943,13 @@ namespace editor {
         terrainFailed           = false;
     }
 
-    void EditorVoxelWorld::extractForCamera(const XMFLOAT3& eye, const XMFLOAT3& focus,
+    bool EditorVoxelWorld::extractForCamera(const XMFLOAT3& eye, const XMFLOAT3& focus,
                                             float fovY, float aspect, float nearZ, float farZ,
                                             uint64_t waitValue, uint64_t signalValue) {
-        if (!available || !rendererReady) return;
+        if (!available || !rendererReady) return false;
 
         compute::render::VoxelRenderManager* renderManager = simEngine.getVoxelRenderer();
-        if (!renderManager) return;
+        if (!renderManager) return false;
 
         core::camera camera;
         camera.setPosition(eye.x, eye.y, eye.z);
@@ -976,16 +976,28 @@ namespace editor {
         CUstream mainStream    = cuda.getMainStream();
         CUstream extractStream = cuda.getAsyncStream();
 
+        compute::svo::VirtualGeometryManager* geometry = renderManager->geometry();
+
+        // The geometry stream is a THIRD stream and it was never in this handshake. It
+        // writes the vertex buffer the queue draws from and the indirection table the draws
+        // are addressed through, so leaving it out meant the compaction of frame N ran
+        // against the draws of frame N-1 with nothing between them.
         if (waitValue > 0) {
             simEngine.waitOnSyncFence(waitValue, mainStream);
             simEngine.waitOnSyncFence(waitValue, extractStream);
+            if (geometry && geometry->stream()) {
+                simEngine.waitOnSyncFence(waitValue, geometry->stream());
+            }
         }
 
-        if (compute::svo::VirtualGeometryManager* geometry = renderManager->geometry()) {
-            geometry->setViewerPosition(eye.x, eye.y, eye.z);
-        }
+        if (geometry) geometry->setViewerPosition(eye.x, eye.y, eye.z);
 
         renderManager->updateGeometryCache();
+
+        // ...and the other direction. Everything after this point -- the draw list, the
+        // indirect arguments, and the fence the queue waits on -- describes the layout the
+        // compaction just produced, so it has to be ordered behind it.
+        if (geometry) geometry->fenceInto(extractStream);
 
         renderManager->extractRenderData(camera, extractStream);
 
@@ -1358,9 +1370,10 @@ namespace editor {
 
         simEngine.bridgeExtractionToMainStream();
 
-        if (signalValue > 0) {
-            simEngine.signalSyncFence(signalValue, mainStream);
-        }
+        if (signalValue == 0 || !simEngine.hasSyncFence()) return false;
+
+        simEngine.signalSyncFence(signalValue, mainStream);
+        return true;
     }
 
     void EditorVoxelWorld::destroy() {

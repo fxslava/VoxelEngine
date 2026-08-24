@@ -111,6 +111,10 @@ namespace compute {
 
         bool registerSyncFence(HANDLE fenceSharedHandle);
 
+        // Without one, waitOnSyncFence and signalSyncFence are no-ops -- so a caller that
+        // hands the graphics queue a value to wait on has to ask first.
+        bool hasSyncFence() const { return m_sharedFence != nullptr; }
+
         void clearVoxelWorld();
 
         bool reconfigureVoxelWorld(const svo::SvoWorldConfig& config);

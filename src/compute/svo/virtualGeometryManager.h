@@ -90,6 +90,12 @@ namespace compute::svo {
 
         CUstream stream() const { return m_stream; }
 
+        // Meshing and compaction run on a private CU_STREAM_NON_BLOCKING stream, so nothing
+        // is ordered against them by default -- not the extraction that builds the draw
+        // list, and not the fence the graphics queue waits on. This is what puts them back
+        // in the chain: `consumer` will not begin until this frame's Phase 4 has landed.
+        void fenceInto(CUstream consumer);
+
         void setViewerPosition(float x, float y, float z) {
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
@@ -288,6 +294,7 @@ namespace compute::svo {
 
         CUstream m_stream = nullptr;
         CUevent  m_estimateDone = nullptr;
+        CUevent  m_frameDone    = nullptr;
 
         CUdeviceptr m_dRequests = 0;
         CUdeviceptr m_dCells    = 0;

@@ -47,7 +47,10 @@ namespace editor {
 
         compute::render::VoxelRenderManager* voxelRenderer();
 
-        void extractForCamera(const DirectX::XMFLOAT3& eye,
+        // Returns whether the shared fence was actually signalled. A caller that makes the
+        // graphics queue wait on `signalValue` must not do so when this says false: nothing
+        // will ever publish it, and the queue blocks forever with no error and no log.
+        bool extractForCamera(const DirectX::XMFLOAT3& eye,
                               const DirectX::XMFLOAT3& focus,
                               float fovY, float aspect, float nearZ, float farZ,
                               uint64_t waitValue, uint64_t signalValue);

@@ -2,6 +2,7 @@
 
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
+#include "core/frameSync.h"
 #include "core/logger.h"
 #include "scene/sceneSerializer.h"
 
@@ -595,6 +596,11 @@ namespace editor {
     void EditorApp::run() {
         uint64_t frameCount = 0;
 
+        // The shared fence's timeline, which is NOT the frame counter. Coupling them made a
+        // frame that presented without extracting leave the queue waiting on a value CUDA
+        // never produced; this advances only by what was actually signalled.
+        uint64_t simTimeline = 0;
+
         uint64_t bootFrames = 0;
 
         while (mainWindow.processMessages()) {
@@ -669,19 +675,21 @@ namespace editor {
 
             voxelWorld.update(scene.registry());
 
-            const uint64_t waitValue   = frameCount;
-            const uint64_t signalValue = frameCount + 1;
+            core::FrameSyncValues sync = core::frameSyncFor(simTimeline);
 
-            voxelWorld.extractForCamera(camera.getPosition(), camera.getPivot(),
-                                        camera.getFovY(),
-                                        renderer.hasSceneTarget() && renderer.getSceneHeight() > 0
-                                            ? static_cast<float>(renderer.getSceneWidth())
-                                              / static_cast<float>(renderer.getSceneHeight())
-                                            : 16.0f / 9.0f,
-                                        camera.getNearPlane(), camera.getFarPlane(),
-                                        waitValue, signalValue);
+            const bool simSignalled =
+                voxelWorld.extractForCamera(camera.getPosition(), camera.getPivot(),
+                                            camera.getFovY(),
+                                            renderer.hasSceneTarget() && renderer.getSceneHeight() > 0
+                                                ? static_cast<float>(renderer.getSceneWidth())
+                                                  / static_cast<float>(renderer.getSceneHeight())
+                                                : 16.0f / 9.0f,
+                                            camera.getNearPlane(), camera.getFarPlane(),
+                                            sync.simWait, sync.simSignal);
 
-            renderer.setSimFenceValues(waitValue, signalValue);
+            if (!simSignalled) sync = core::withoutSimulation(sync);
+
+            renderer.setSimFenceValues(sync.drawWait, sync.drawSignal);
 
 #ifdef ENGINE_EDITOR
             renderer.setSelectedEntity(scene.selection());
@@ -713,6 +721,8 @@ namespace editor {
             if (editorUI.wantsExit()) {
                 PostQuitMessage(0);
             }
+
+            simTimeline = sync.drawSignal;
 
             ++frameCount;
             if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame) {

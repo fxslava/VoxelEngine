@@ -25,6 +25,7 @@ namespace compute::svo {
         const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
 
         CUDA_CHECK(cuEventCreate(&m_estimateDone, CU_EVENT_DISABLE_TIMING));
+        CUDA_CHECK(cuEventCreate(&m_frameDone,    CU_EVENT_DISABLE_TIMING));
 
         if (!meshEnabled()) return;
 
@@ -43,6 +44,14 @@ namespace compute::svo {
             if (*p) { cuMemFree(*p); *p = 0; }
         }
         if (m_estimateDone) { cuEventDestroy(m_estimateDone); m_estimateDone = nullptr; }
+        if (m_frameDone)    { cuEventDestroy(m_frameDone);    m_frameDone    = nullptr; }
+    }
+
+    void VirtualGeometryManager::fenceInto(CUstream consumer) {
+        if (!m_stream || !m_frameDone || !consumer || consumer == m_stream) return;
+
+        CUDA_CHECK(cuEventRecord(m_frameDone, m_stream));
+        CUDA_CHECK(cuStreamWaitEvent(consumer, m_frameDone, 0));
     }
 
     void VirtualGeometryManager::warnIfArenaCannotFeedTheBatch() const {

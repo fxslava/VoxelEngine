@@ -40,6 +40,9 @@ set(SOURCE_CORE
     src/core/hash.h
     # Cross-layer contracts and interfaces (the seams between targets)
     src/core/renderContracts.h
+    # The CUDA/D3D12 frame handshake's value schedule. Header-only and device-free so the
+    # test binary can assert the parity split without a card.
+    src/core/frameSync.h
     # The screen-space visibility feedback's wire format, mirrored in
     # src/shaders/pageid_feedback.hlsl. Header-only and device-free, so the test
     # binary can assert the packing without a GPU.
@@ -490,6 +493,11 @@ set(TEST_SUITES
     # Device-free: the four-phase frame against fakes. The ordering laws the
     # whole migration rests on, asserted before any of the GPU halves move.
     tests/suites/test_virtual_geometry_frame.cpp
+    # Device-free: the value schedule on the shared CUDA/D3D12 fence. Pure arithmetic,
+    # but it is the arithmetic that decides whether the queue's Wait orders anything --
+    # two parties signalling the same value makes every wait satisfiable by its own
+    # previous signal.
+    tests/suites/test_frame_sync.cpp
     tests/suites/test_vista_manager.cpp
     # Device-free: the two render modes over a fake cache. Mode B may never overlap
     # and may never hole; Mode A may hole, but only where it also commanded a plug.

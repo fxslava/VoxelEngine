@@ -66,7 +66,7 @@ namespace compute::svo {
                 break;
             }
 
-            const uint32_t ceiling = m_svo->getCoarsePageCount(lod);
+            const uint32_t addressable = m_svo->getCoarsePageCount(lod);
 
             if (!m_pages->registerCascade(lod, nullptr, nullptr)) {
                 LOG_ERROR("[CoarsePager] Cascade {} could not take ownership of its page table; "
@@ -90,7 +90,7 @@ namespace compute::svo {
                      lod,
                      (size_t)m_svo->getCoarseGridX(lod) * m_svo->getCoarseGridY(lod)
                                                         * m_svo->getCoarseGridZ(lod),
-                     (ceiling * (double)kCoarsePageBytes) / (1024.0 * 1024.0),
+                     (addressable * (double)kCoarsePageBytes) / (1024.0 * 1024.0),
                      coarseGroupChunks(lod));
         }
 
@@ -151,7 +151,7 @@ namespace compute::svo {
         return m_pages->coordinatorView().residentPages(lod);
     }
 
-    uint32_t CoarsePager::pageCeiling(uint32_t lod) const {
+    uint32_t CoarsePager::addressableGroups(uint32_t lod) const {
         if (!m_svo || lod == 0 || lod >= SVO_MAX_LODS) return 0;
         return m_svo->getCoarsePageCount(lod);
     }

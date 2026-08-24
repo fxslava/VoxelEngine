@@ -209,6 +209,77 @@ TEST_F(CascadeBudgetTest, EvictingTheLastChildMakesTheParentEvictableAgain) {
     EXPECT_TRUE(co.validate());
 }
 
+// --- Broken mip-chains: a resident page whose ancestor is missing --------------------
+//
+// The fallback walk climbs from a chunk to its ancestors, so a gap in that chain is a hole
+// nothing above it can fill. Two rules are supposed to make it impossible: additions go
+// coarse-to-fine, and the eviction queue refuses any page with resident children. This
+// counts the thing those rules are about rather than trusting them.
+
+TEST_F(CascadeBudgetTest, AFullyRequestedPyramidHasNoBrokenMipChains) {
+    bringUp(64);
+
+    for (int32_t x = 0; x < 4; ++x) {
+        for (int32_t z = 0; z < 4; ++z) {
+            ASSERT_NE(request(makePageKey(x, 0, z, 0)), compute::memory::kInvalidPage);
+        }
+    }
+
+    ASSERT_GT(residentTotal(), 16u) << "no ancestors were admitted; this test proves nothing";
+    EXPECT_EQ(co.brokenMipChains(), 0u);
+}
+
+TEST_F(CascadeBudgetTest, ARootIsNeverCountedAsBrokenForHavingNoParent) {
+    bringUp(64);
+    ASSERT_NE(request(makePageKey(0, 0, 0, 0)), compute::memory::kInvalidPage);
+
+    // Every cascade of one column is resident, the coarsest of which has no parent by
+    // construction. Counting that as a break would make the healthy state read as broken.
+    EXPECT_EQ(residentTotal(), co.maxLod());
+    EXPECT_EQ(co.brokenMipChains(), 0u);
+}
+
+// The counter reads zero because the ledger will not build a break, not because nothing
+// checks. The next two name the mechanisms, so a change that loosens either one fails here
+// rather than showing up later as a hole in the distance.
+
+TEST_F(CascadeBudgetTest, AnOrphanAdditionIsRefusedRatherThanAdmittedWithNoAncestor) {
+    bringUp(64);
+
+    std::vector<PageOperation> ops(1);
+    ops[0].addKey = makePageKey(9, 0, 9, 0);
+    co.applyOperations(ops);
+
+    EXPECT_EQ(residentTotal(), 0u)
+        << "a LOD0 page was admitted with nothing above it, which is a chunk the fallback "
+           "walk can reach and no ancestor it can fall back to";
+    EXPECT_FALSE(ops[0].granted);
+    EXPECT_EQ(co.stats().orphanRefusals, 1u);
+    EXPECT_EQ(co.brokenMipChains(), 0u);
+}
+
+TEST_F(CascadeBudgetTest, AnAncestorCannotBeTakenOutFromUnderAResidentChild) {
+    bringUp(64);
+    const PageKey leaf = makePageKey(1, 0, 1, 0);
+    ASSERT_NE(request(leaf), compute::memory::kInvalidPage);
+    ASSERT_EQ(co.brokenMipChains(), 0u);
+
+    const PageKey parent = parentKeyOf(leaf);
+
+    EXPECT_FALSE(co.releasePage(parent))
+        << "the ledger surrendered an ancestor while its child was still resident";
+
+    // The same guard on the eviction path, which is the one a frame under pressure takes.
+    std::vector<PageOperation> ops(1);
+    ops[0].addKey   = makePageKey(20, 0, 20, 2);
+    ops[0].evictKey = parent;
+    co.applyOperations(ops);
+
+    EXPECT_FALSE(ops[0].evicted)
+        << "an addition funded itself by evicting an ancestor that still had a child";
+    EXPECT_EQ(co.brokenMipChains(), 0u);
+}
+
 TEST(UnifiedPagePoolTest, HandsOutPagesFifoAndWrapsItsRing) {
     UnifiedPagePool pool;
     pool.adopt(0, 8);

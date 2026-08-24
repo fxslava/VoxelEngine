@@ -112,7 +112,7 @@ namespace editor {
 
         uint32_t liveCascades() const;
 
-        void drawDensityCascades(const core::DensityArenaMetrics& metrics);
+        void drawSvoLevels(const core::DensityArenaMetrics& metrics);
 
         void drawDiagnosticsDumpButton();
 

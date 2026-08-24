@@ -1962,17 +1962,23 @@ namespace editor {
         ImGui::End();
     }
 
-    void EditorUI::drawDensityCascades(const core::DensityArenaMetrics& metrics) {
-        ImGui::SeparatorText("Cascades");
+    // Every level draws from the same flat pool, so there is no per-level capacity to
+    // show and nothing here has a denominator. The table this replaced drew a progress bar
+    // of resident-over-ADDRESSABLE per level, which pinned at 100% for the coarse levels
+    // exactly when they were completely resident -- four groups exist at L6, so a healthy
+    // L6 read as "4 / 4" and looked like starvation. The one capacity figure in this window
+    // is the pool bar above.
+    void EditorUI::drawSvoLevels(const core::DensityArenaMetrics& metrics) {
+        ImGui::SeparatorText("SVO Levels");
 
-        if (!ImGui::BeginTable("##densityCascades", 6,
+        if (!ImGui::BeginTable("##svoLevels", 6,
                                ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
             return;
         }
 
         ImGui::TableSetupColumn("LOD",      ImGuiTableColumnFlags_WidthFixed, 52.0f);
-        ImGui::TableSetupColumn("Slots",    ImGuiTableColumnFlags_WidthStretch, 1.6f);
-        ImGui::TableSetupColumn("Covers",   ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Resident", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Covers",   ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableSetupColumn("Fills",    ImGuiTableColumnFlags_WidthStretch, 0.8f);
         ImGui::TableSetupColumn("Blends",   ImGuiTableColumnFlags_WidthStretch, 0.8f);
         ImGui::TableSetupColumn("Full",     ImGuiTableColumnFlags_WidthStretch, 0.7f);
@@ -1993,7 +1999,7 @@ namespace editor {
                 core::pageIdCascadeColour(lod, cascades, rgb);
 
                 char swatchId[24];
-                snprintf(swatchId, sizeof(swatchId), "##cascadeSwatch%u", lod);
+                snprintf(swatchId, sizeof(swatchId), "##levelSwatch%u", lod);
                 ImGui::ColorButton(swatchId, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f),
                                    ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop
                                    | ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoBorder,
@@ -2003,12 +2009,8 @@ namespace editor {
             }
 
             ImGui::TableNextColumn();
-            {
-                const float used = c.slots ? (float)c.inUse / (float)c.slots : 0.0f;
-                char overlay[40];
-                snprintf(overlay, sizeof(overlay), "%u / %u", c.inUse, c.slots);
-                ImGui::ProgressBar(used, ImVec2(-FLT_MIN, 0.0f), overlay);
-            }
+            if (c.pinned > 0) ImGui::Text("%u  (%u pinned)", c.inUse, c.pinned);
+            else              ImGui::Text("%u", c.inUse);
 
             ImGui::TableNextColumn();
             if (c.chunksPerGroup > 1) {
@@ -2041,13 +2043,17 @@ namespace editor {
 
         ImGui::EndTable();
 
-        ImGui::TextDisabled("Every pageable cascade, which is what rule 4's fallback walks up.");
+        ImGui::TextDisabled("Residency only -- no level has a capacity of its own.");
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Blends: coarse groups a VoxelLayer's own bitstream went into. Zero\n"
-                              "with fills climbing, on a scene whose terrain is a baked layer,\n"
-                              "means the far field is resident and made of air.\n\n"
-                              "Covers says the SCALE: 15/16 slots at LOD5 is the whole world\n"
-                              "resident, not a cascade about to run out.");
+            ImGui::SetTooltip("Every level acquires from the one flat pool above, in the order\n"
+                              "the addition queue hands out. A level is never denied a page\n"
+                              "because of what level it is; the only pressure is the pool\n"
+                              "running out, which is the Full column.\n\n"
+                              "Covers says the SCALE: 16 groups at LOD5 is the whole world at\n"
+                              "that level, not a budget.\n\n"
+                              "Blends: coarse groups a VoxelLayer's own bitstream went into.\n"
+                              "Zero with fills climbing, on a scene whose terrain is a baked\n"
+                              "layer, means the far field is resident and made of air.");
         }
     }
 
@@ -2088,20 +2094,45 @@ namespace editor {
 
         char poolBytes[32];
         formatBytes(static_cast<uint64_t>(m.slotCount) * m.slotBytes, poolBytes, sizeof(poolBytes));
-        ImGui::Text("LOD0 arena: %u slots -- %s, %u B each", m.slotCount, poolBytes, m.slotBytes);
+        ImGui::Text("Unified page pool: %u slots -- %s, %u B each",
+                    m.slotCount, poolBytes, m.slotBytes);
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Uniform at every cascade. A LOD2 page covers 4x4x4 chunks of\n"
-                              "world at a 4x voxel step, and is still 32 KiB -- which is why\n"
-                              "one arena slot serves any cascade and this pool needs no size\n"
-                              "classes, no splitting and no compaction.");
+            ImGui::SetTooltip("ONE flat pool, shared by every level. A LOD2 page covers 4x4x4\n"
+                              "chunks of world at a 4x voxel step, and is still 32 KiB -- which\n"
+                              "is why one slot serves any level and this pool needs no size\n"
+                              "classes, no splitting and no compaction.\n\n"
+                              "Nothing is reserved per level. LOD10 can hold slot 0 and LOD0\n"
+                              "slot 1; what protects the coarse horizon is the addition\n"
+                              "queue's coarse-first order, not a quota. This bar is the only\n"
+                              "capacity in the engine.");
         }
 
         const float used = m.slotCount ? (float)m.slotsInUse / (float)m.slotCount : 0.0f;
-        char overlay[48];
-        snprintf(overlay, sizeof(overlay), "%u in use / %u free", m.slotsInUse, m.freeSlots);
+        char overlay[64];
+        snprintf(overlay, sizeof(overlay), "Resident chunks: %u / %u  (%u free)",
+                 m.slotsInUse, m.slotCount, m.freeSlots);
         ImGui::ProgressBar(used, ImVec2(-FLT_MIN, 0.0f), overlay);
 
         ImGui::Text("Pinned %u", m.pinnedSlots);
+
+        if (m.mipChainsChecked) {
+            ImGui::SameLine();
+            if (m.brokenMipChains == 0) {
+                ImGui::TextDisabled("| Broken mip-chains: 0");
+            } else {
+                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f),
+                                   "| Broken mip-chains: %u", m.brokenMipChains);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Resident pages whose PARENT is missing. A puller that cannot\n"
+                                  "find a chunk climbs to its ancestors, so a gap in that chain\n"
+                                  "is a hole nothing above it can fill.\n\n"
+                                  "Zero is the only healthy reading. Additions go coarse-to-fine\n"
+                                  "and the eviction queue refuses any page with resident\n"
+                                  "children, so a non-zero here means one of those two rules\n"
+                                  "has been broken rather than that the pool is short.");
+            }
+        }
 
         const float ghostShare = m.slotsInUse ? (float)m.ghostSlots / (float)m.slotsInUse : 0.0f;
         if (ghostShare > 0.5f) {
@@ -2231,7 +2262,7 @@ namespace editor {
         if (count == 0) {
             draw->AddText(ImVec2(origin.x + 8.0f, origin.y + 8.0f),
                           ImGui::GetColorU32(kTextDim), "The arenas are not reporting any slots.");
-            drawDensityCascades(m);
+            drawSvoLevels(m);
             ImGui::End();
             return;
         }
@@ -2363,7 +2394,7 @@ namespace editor {
             ImGui::EndTooltip();
         }
 
-        drawDensityCascades(m);
+        drawSvoLevels(m);
 
         ImGui::End();
     }

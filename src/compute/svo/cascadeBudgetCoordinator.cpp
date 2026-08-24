@@ -87,6 +87,20 @@ uint32_t CascadeBudgetCoordinator::residentChildren(PageKey key) const {
     return e ? e->residentChildren : 0u;
 }
 
+uint32_t CascadeBudgetCoordinator::brokenMipChains() const {
+    uint32_t broken = 0;
+
+    for (uint32_t lod = 0; lod < m_config.maxLod; ++lod) {
+        if (isRootLod(lod)) continue;
+
+        for (const Entry& e : m_cascade[lod].ring) {
+            if (e.key == kInvalidPageKey) continue;
+            if (!find(parentKeyOf(e.key))) ++broken;
+        }
+    }
+    return broken;
+}
+
 uint32_t CascadeBudgetCoordinator::residentPages(uint32_t lod) const {
     return lod < SVO_MAX_LODS ? static_cast<uint32_t>(m_cascade[lod].ring.size()) : 0u;
 }

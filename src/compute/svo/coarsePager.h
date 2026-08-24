@@ -91,7 +91,11 @@ namespace compute::svo {
         const CoarsePagerStats& stats() const { return m_stats; }
 
         uint32_t residentPages(uint32_t lod) const;
-        uint32_t pageCeiling(uint32_t lod) const;
+        // How many groups this cascade HAS, which is an address space and not a limit.
+        // It was called pageCeiling(), and the editor drew it as the denominator of a
+        // progress bar -- so a cascade with four groups in the whole world read as 4/4
+        // full at the moment it was completely and healthily resident.
+        uint32_t addressableGroups(uint32_t lod) const;
         uint32_t pinnedPages(uint32_t lod) const;
 
         void collectSlots(uint32_t lod, std::vector<DensityArena::SlotView>& out) const;

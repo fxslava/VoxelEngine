@@ -240,9 +240,12 @@ namespace core {
         std::vector<BitstreamCacheSector> sectors;
     };
 
+    // What one SVO level holds. There is deliberately NO capacity field: every level draws
+    // from the same flat pool, so a per-level denominator would be a number the engine does
+    // not enforce -- which is exactly how a fully resident coarse level came to be read as
+    // an exhausted one.
     struct DensityCascadeResidency {
         bool     live = false;
-        uint32_t slots = 0;
         uint32_t inUse = 0;
         uint32_t pinned = 0;
 
@@ -275,6 +278,11 @@ namespace core {
 
         uint64_t boundarySampleFaults = 0;
         uint64_t deferredAnnouncements = 0;
+
+        // Resident pages whose parent is missing. The fallback walk climbs ancestors, so a
+        // gap in the chain is a hole nothing above it can fill. Expected to read 0.
+        uint32_t brokenMipChains = 0;
+        bool     mipChainsChecked = false;
 
         static constexpr uint32_t kCascades = 11;
         DensityCascadeResidency cascade[kCascades];

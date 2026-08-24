@@ -263,9 +263,13 @@ namespace editor {
                 m.boundarySampleFaults  = p.boundarySampleFaults;
                 m.deferredAnnouncements = p.deferredAnnouncements;
 
+                if (compute::svo::GlobalPageManager* pages = simEngine.getPageManager()) {
+                    m.brokenMipChains  = pages->coordinatorView().brokenMipChains();
+                    m.mipChainsChecked = true;
+                }
+
                 core::DensityCascadeResidency& fine = m.cascade[0];
                 fine.live           = true;
-                fine.slots          = m.slotCount;
                 fine.inUse          = m.slotsInUse;
                 fine.pinned         = m.pinnedSlots;
                 fine.chunksPerGroup = 1;
@@ -284,7 +288,6 @@ namespace editor {
                             core::DensityCascadeResidency& c = m.cascade[lod];
 
                             c.live           = true;
-                            c.slots          = cp->pageCeiling(lod);
                             c.inUse          = cp->residentPages(lod);
                             c.pinned         = cp->pinnedPages(lod);
                             c.groups         = (uint64_t)svo->getCoarseGridX(lod)
@@ -1246,6 +1249,15 @@ namespace editor {
                              : "has headroom",
                          arena.pinnedSlots, arena.acquireFailures, arena.refaults);
 
+                if (compute::svo::GlobalPageManager* pages = simEngine.getPageManager()) {
+                    const uint32_t broken = pages->coordinatorView().brokenMipChains();
+                    LOG_INFO("[Editor] Broken mip-chains: {} resident pages have no resident "
+                             "parent. The fallback walk climbs ancestors, so anything but 0 "
+                             "is a hole nothing above it can fill -- and the ledger refuses "
+                             "both halves of it, so a non-zero is a bypass rather than "
+                             "pressure.", broken);
+                }
+
                 const compute::svo::DensityPagerStats& pagerStats = pager->stats();
                 uint32_t ghosts = 0;
                 for (uint32_t s = 0; s < pager->arena().config().slotCount; ++s) {
@@ -1363,10 +1375,11 @@ namespace editor {
                                         * svoManager->getCoarseGridY(lod)
                                         * svoManager->getCoarseGridZ(lod);
 
-                    LOG_INFO("[Editor] Coarse L{}: {}/{} pages hold {} groups ({} chunks each) | "
+                    LOG_INFO("[Editor] Coarse L{}: {} pages resident of {} groups it can address "
+                             "({} chunks each), under no ceiling of its own | "
                              "fills {} refills {} hits {} evictions {} full {} | decoded {} "
                              "blends {}",
-                             lod, coarse->residentPages(lod), coarse->pageCeiling(lod), groups,
+                             lod, coarse->residentPages(lod), groups,
                              compute::svo::coarseGroupChunks(lod),
                              cs.fills[lod], cs.refills[lod], cs.hits[lod],
                              cs.evictions[lod], cs.arenaFull[lod],
@@ -2548,13 +2561,18 @@ namespace editor {
                     << "pinned         " << m.pinnedSlots << "\n"
                     << "ghosts         " << m.ghostSlots << "\n"
                     << "acquireFails   " << m.acquireFailures << "\n"
-                    << "evictions      " << m.evictions << "\n\n";
+                    << "evictions      " << m.evictions << "\n"
+                    << "brokenChains   " << (m.mipChainsChecked
+                                             ? std::to_string(m.brokenMipChains)
+                                             : std::string("not checked")) << "\n\n";
 
-            summary << "[cascades] lod,live,inUse,slots,groups,chunksPerGroup,fills,blends,"
-                       "evictions,arenaFull\n";
+            // No slots column. No level has a capacity of its own, and the number this used
+            // to print was the level ADDRESS SPACE being read as a limit.
+            summary << "[levels] lod,live,resident,pinned,groups,chunksPerGroup,fills,blends,"
+                       "evictions,poolFull\n";
             for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
                 const core::DensityCascadeResidency& c = m.cascade[lod];
-                summary << lod << "," << (c.live ? 1 : 0) << "," << c.inUse << "," << c.slots
+                summary << lod << "," << (c.live ? 1 : 0) << "," << c.inUse << "," << c.pinned
                         << "," << c.groups << "," << c.chunksPerGroup << "," << c.fills
                         << "," << c.layerBlends << "," << c.evictions << "," << c.arenaFull << "\n";
             }

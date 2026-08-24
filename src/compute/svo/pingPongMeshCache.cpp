@@ -283,6 +283,21 @@ bool PingPongMeshCache::invalidateMesh(uint32_t macroIdx, uint32_t lod) {
     return true;
 }
 
+bool PingPongMeshCache::releaseRun(uint32_t macroIdx, uint32_t lod, uint32_t storageTag) {
+    if (lod >= svo::SVO_MAX_LODS || storageTag >= m_blocks.size()) return false;
+
+    // The slot has already been handed to somebody else. Retiring it here would take a LIVE
+    // mesh down on behalf of a record that no longer owns anything.
+    if (m_blocks[storageTag].key != meshKey(macroIdx, lod)) return false;
+
+    killBlock(storageTag);
+    freeHandle(storageTag);
+
+    ++m_stats.invalidations;
+    refreshStats();
+    return true;
+}
+
 uint32_t PingPongMeshCache::invalidateChunk(uint32_t macroIdx) {
     uint32_t killed = 0;
     for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
@@ -557,11 +572,22 @@ MeshSlice PingPongMeshCache::sliceOf(uint32_t handle) const {
     return handle < m_table.size() ? m_table[handle] : MeshSlice{};
 }
 
+// A handle is an index into a pool that recycles. The (chunk, cascade) key it was handed
+// out for is not: it is the mesh's identity. Resolving through the index alone is what let
+// an evicted chunk's record read the vertices of whatever moved into its slot, so both have
+// to agree before this returns anything at all.
 MeshRun PingPongMeshCache::resolveRun(const MeshRun& stored) const {
+    if (stored.storageTag >= m_blocks.size()) return MeshRun{};
+
+    const Block& block = m_blocks[stored.storageTag];
+    if (!block.live)                       return MeshRun{};
+    if (block.key != stored.storageKey)    return MeshRun{};
+
     const MeshSlice slice = sliceOf(stored.storageTag);
     if (slice.vertexCount == 0) return MeshRun{};
 
-    return MeshRun{ slice.firstVertex, slice.vertexCount, slice.vertexCount, stored.storageTag };
+    return MeshRun{ slice.firstVertex, slice.vertexCount, slice.vertexCount,
+                    stored.storageTag, stored.storageKey };
 }
 
 MeshRun PingPongMeshCache::publishedRun(const PendingMesh& reserved,
@@ -573,7 +599,8 @@ MeshRun PingPongMeshCache::publishedRun(const PendingMesh& reserved,
     const MeshSlice slice = sliceOf(reserved.handle);
     if (slice.vertexCount == 0) return MeshRun{};
 
-    return MeshRun{ 0u, slice.vertexCount, slice.vertexCount, reserved.handle };
+    return MeshRun{ 0u, slice.vertexCount, slice.vertexCount, reserved.handle,
+                    meshKey(macroIdx, lod) };
 }
 
 bool PingPongMeshCache::validate() const {

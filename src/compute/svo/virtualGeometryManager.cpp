@@ -609,8 +609,12 @@ namespace compute::svo {
         m_released.clear();
         m_resolution->publish(vacated, m_released);
 
+        // Unlink FIRST, and by identity. The record's run for this (chunk, cascade) is
+        // already gone -- publish() above cleared it -- and releaseRun refuses to touch a
+        // slot that has moved on, so an eviction can neither leave a dangling reference
+        // behind it nor take a live mesh down on the way out.
         for (const render::ReleasedRun& stale : m_released) {
-            m_ping->invalidateMesh(stale.macroIdx, stale.lod);
+            m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
         }
 
         ++m_stats.chunksEvicted;
@@ -835,7 +839,7 @@ namespace compute::svo {
 
             for (const render::ReleasedRun& stale : m_released) {
                 if (m_ping->handleOf(stale.macroIdx, stale.lod) == stale.run.storageTag) continue;
-                m_ping->invalidateMesh(stale.macroIdx, stale.lod);
+                m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
             }
 
             if (m_resolution->find(macroIdx)) ++m_stats.chunksBaked;

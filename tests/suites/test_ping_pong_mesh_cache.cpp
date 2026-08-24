@@ -7,11 +7,16 @@
 #include <vector>
 
 using compute::render::kInvalidMeshHandle;
+using compute::render::MeshResolution;
+using compute::render::MeshRun;
 using compute::render::MeshSlice;
 using compute::render::PendingMesh;
+using compute::render::PendingResolution;
 using compute::render::PingPongMeshCache;
 using compute::render::PingPongMeshCacheConfig;
 using compute::render::PromoteResult;
+using compute::render::ReleasedRun;
+using compute::render::ResolutionRecord;
 
 namespace {
     static_assert(PingPongMeshCache::kVertexStride % sizeof(uint32_t) == 0,
@@ -75,11 +80,15 @@ protected:
     }
 
     uint32_t bake(uint32_t macroIdx, uint32_t lod, uint32_t vertexCount, uint32_t tag) {
+        return bakePending(macroIdx, lod, vertexCount, tag).handle;
+    }
+
+    PendingMesh bakePending(uint32_t macroIdx, uint32_t lod, uint32_t vertexCount, uint32_t tag) {
         const PendingMesh mesh = cache.appendMesh(macroIdx, lod, vertexCount);
-        if (!mesh.valid()) return kInvalidMeshHandle;
+        if (!mesh.valid()) return PendingMesh{};
 
         fillScratch(mesh, tag);
-        return mesh.handle;
+        return mesh;
     }
 
     std::vector<MeshSlice> readDeviceTable() {
@@ -436,5 +445,153 @@ TEST_F(PingPongMeshCacheTest, AnEmptyCacheCompactsToNothingRatherThanRefusing) {
     EXPECT_EQ(cache.stats().compactionSkips, 1u)
         << "a frame with nothing alive still swaps, and is counted apart from the frames "
            "that actually moved something";
+    EXPECT_TRUE(cache.validate());
+}
+
+// --- Slot lifecycle: a recycled handle is not the mesh that used to live in it ---
+//
+// The cache addresses geometry by a handle into a pool that recycles, and a resolution
+// record keeps that handle for as long as it holds the chunk. Evicting A and admitting B
+// hands B the same handle, so resolving A through the handle alone reads B's vertices --
+// B's geometry drawn a second time, at A's place in the draw list. Every published run
+// therefore carries the (chunk, cascade) key it was handed out for, and resolution checks it.
+
+TEST_F(PingPongMeshCacheTest, ARecycledSlotNeverResolvesThroughTheRecordThatOwnedItBefore) {
+    if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
+
+    constexpr uint32_t kCoordA = 100;
+    constexpr uint32_t kCoordB = 200;
+
+    cache.beginFrame();
+    const PendingMesh pendingA = bakePending(kCoordA, 0, 128, 1);
+    ASSERT_TRUE(pendingA.valid());
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
+
+    const uint32_t slot    = pendingA.handle;
+    const MeshRun  storedA = cache.publishedRun(pendingA, kCoordA, 0);
+    ASSERT_TRUE(storedA.valid());
+    ASSERT_TRUE(cache.resolveRun(storedA).valid());
+
+    ASSERT_TRUE(cache.invalidateMesh(kCoordA, 0));
+    EXPECT_FALSE(cache.resolveRun(storedA).valid())
+        << "an evicted run must stop resolving the moment its slot is retired";
+
+    cache.beginFrame();
+    const PendingMesh pendingB = bakePending(kCoordB, 0, 96, 2);
+    ASSERT_TRUE(pendingB.valid());
+    ASSERT_EQ(pendingB.handle, slot)
+        << "the pool did not recycle the slot, so this run proves nothing about aliasing";
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
+
+    const MeshRun storedB = cache.publishedRun(pendingB, kCoordB, 0);
+    ASSERT_TRUE(storedB.valid());
+
+    EXPECT_FALSE(cache.resolveRun(storedA).valid())
+        << "coordinate A resolved through a slot that now belongs to coordinate B -- this is "
+           "the phantom: B's vertices, drawn a second time at A's place in the list";
+
+    const MeshRun liveB = cache.resolveRun(storedB);
+    ASSERT_TRUE(liveB.valid());
+    EXPECT_EQ(liveB.vertexCount, 96u);
+    EXPECT_EQ(cache.handleOf(kCoordB, 0), slot);
+    EXPECT_EQ(cache.handleOf(kCoordA, 0), kInvalidMeshHandle);
+
+    expectMeshOnDevice(slot, 2, 96);
+    EXPECT_TRUE(cache.validate());
+}
+
+TEST_F(PingPongMeshCacheTest, TheResolutionRecordOfAnEvictedChunkResolvesToNothing) {
+    if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
+
+    MeshResolution resolution;
+    resolution.setRunSource(&cache);
+
+    constexpr uint32_t kCoordA = 7;
+    constexpr uint32_t kCoordB = 9;
+
+    cache.beginFrame();
+    const PendingMesh pendingA = bakePending(kCoordA, 0, 200, 1);
+    ASSERT_TRUE(pendingA.valid());
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
+
+    PendingResolution publishA;
+    publishA.macroIdx = kCoordA;
+    publishA.cx       = kCoordA;
+    publishA.lodMask  = 1u;
+    publishA.lod[0]   = cache.publishedRun(pendingA, kCoordA, 0);
+
+    std::vector<ReleasedRun> released;
+    resolution.publish(publishA, released);
+
+    const ResolutionRecord* recordA = resolution.find(kCoordA);
+    ASSERT_NE(recordA, nullptr);
+    ASSERT_TRUE(resolution.resolveRun(recordA->lod[0]).valid());
+
+    // A copy of exactly what the draw walk reads. The eviction below clears the record, so
+    // this stands in for any reference that outlives it: a draw entry already chosen, a
+    // cascade walk that already picked its anchor, a record a later publish did not touch.
+    const MeshRun  strandedA = recordA->lod[0];
+    const uint32_t slot      = strandedA.storageTag;
+
+    released.clear();
+    resolution.evict(kCoordA, released);
+    ASSERT_EQ(released.size(), 1u);
+    ASSERT_TRUE(cache.releaseRun(released[0].macroIdx, released[0].lod, released[0].run.storageTag));
+
+    cache.beginFrame();
+    const PendingMesh pendingB = bakePending(kCoordB, 0, 150, 2);
+    ASSERT_TRUE(pendingB.valid());
+    ASSERT_EQ(pendingB.handle, slot) << "the pool did not recycle the slot";
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
+
+    PendingResolution publishB;
+    publishB.macroIdx = kCoordB;
+    publishB.cx       = kCoordB;
+    publishB.lodMask  = 1u;
+    publishB.lod[0]   = cache.publishedRun(pendingB, kCoordB, 0);
+
+    released.clear();
+    resolution.publish(publishB, released);
+    EXPECT_TRUE(released.empty()) << "B never held a run of its own before now";
+
+    EXPECT_EQ(resolution.find(kCoordA), nullptr);
+    EXPECT_FALSE(resolution.resolveRun(strandedA).valid())
+        << "a reference to the evicted chunk resolved to the chunk that took its slot";
+
+    const ResolutionRecord* recordB = resolution.find(kCoordB);
+    ASSERT_NE(recordB, nullptr);
+    const MeshRun liveB = resolution.resolveRun(recordB->lod[0]);
+    ASSERT_TRUE(liveB.valid());
+    EXPECT_EQ(liveB.vertexCount, 150u);
+    EXPECT_TRUE(cache.validate());
+}
+
+TEST_F(PingPongMeshCacheTest, ReleasingAStaleRunCannotRetireTheMeshThatTookItsSlot) {
+    if (!bringUp()) GTEST_SKIP() << "SKIPPED: the geometry pool could not be shared with CUDA.";
+
+    constexpr uint32_t kCoordA = 300;
+    constexpr uint32_t kCoordB = 400;
+
+    cache.beginFrame();
+    const PendingMesh pendingA = bakePending(kCoordA, 0, 64, 1);
+    ASSERT_TRUE(pendingA.valid());
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
+
+    const MeshRun  storedA = cache.publishedRun(pendingA, kCoordA, 0);
+    const uint32_t slot    = storedA.storageTag;
+
+    ASSERT_TRUE(cache.invalidateMesh(kCoordA, 0));
+
+    cache.beginFrame();
+    const PendingMesh pendingB = bakePending(kCoordB, 0, 64, 2);
+    ASSERT_TRUE(pendingB.valid());
+    ASSERT_EQ(pendingB.handle, slot);
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted, 1u);
+
+    EXPECT_FALSE(cache.releaseRun(kCoordA, 0, storedA.storageTag))
+        << "a late release for the evicted chunk must not retire the mesh that took the slot";
+
+    EXPECT_EQ(cache.handleOf(kCoordB, 0), slot);
+    EXPECT_TRUE(cache.resolveRun(cache.publishedRun(pendingB, kCoordB, 0)).valid());
     EXPECT_TRUE(cache.validate());
 }

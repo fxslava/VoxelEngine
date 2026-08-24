@@ -100,6 +100,12 @@ namespace compute::render {
 
         bool invalidateMesh(uint32_t macroIdx, uint32_t lod);
 
+        // Retires one PUBLISHED run by the identity it was published under. Unlike
+        // invalidateMesh(), which retires whatever handle the key maps to right now, this
+        // refuses to touch a handle that has already moved on to somebody else -- so a
+        // stale record can never take a live mesh down with it.
+        bool releaseRun(uint32_t macroIdx, uint32_t lod, uint32_t storageTag);
+
         uint32_t invalidateChunk(uint32_t macroIdx);
 
         void clear(CUstream stream);
@@ -150,7 +156,7 @@ namespace compute::render {
 
     private:
         struct Block {
-            uint32_t key         = 0;
+            uint32_t key         = kInvalidMeshKey;
             uint32_t firstVertex = 0;
             uint32_t vertexCount = 0;
             bool     live        = false;

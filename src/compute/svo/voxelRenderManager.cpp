@@ -501,7 +501,7 @@ namespace compute::render {
             m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], rings, m_budgetReleased, coarseGrid);
 
         for (const ReleasedRun& dropped : m_budgetReleased) {
-            m_pingPong.invalidateMesh(dropped.macroIdx, dropped.lod);
+            m_pingPong.releaseRun(dropped.macroIdx, dropped.lod, dropped.run.storageTag);
             if (dropped.lod < svo::SVO_MAX_LODS) ++m_budgetDropsByLod[dropped.lod];
         }
         if (!m_budgetReleased.empty()) m_pingPong.publishTable(stream);

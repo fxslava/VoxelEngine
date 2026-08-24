@@ -19,11 +19,18 @@ namespace compute::render {
         Stale
     };
 
+    inline constexpr uint32_t kInvalidMeshKey = 0xFFFFFFFFu;
+
     struct MeshRun {
         uint32_t firstVertex = 0;
         uint32_t vertexCount = 0;
         uint32_t capacity    = 0;
+
+        // The storage slot, and the identity that slot was handed out for. The tag alone is
+        // a recyclable index: resolving through it after the slot has been reassigned reads
+        // whatever moved in. The key is what makes a run name one (chunk, cascade) forever.
         uint32_t storageTag  = 0;
+        uint32_t storageKey  = kInvalidMeshKey;
 
         bool valid() const { return capacity > 0; }
     };

@@ -1049,15 +1049,6 @@ namespace editor {
                          cacheMetrics.schedulingLod,
                          baked, cacheMetrics.allocFailures, allocFailDelta);
 
-                if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
-                    const compute::render::MeshResolution::DrawResolution& res =
-                        rm->drawResolution();
-                    LOG_INFO("[Editor] Draw resolution: {} exact, {} coarsened, {} plugged, "
-                             "{} HOLE(S). A hole is a unit in a band that drew nothing at any "
-                             "cascade -- the number the whole migration is measured by.",
-                             res.exactUnits, res.coarserUnits, res.plugUnits, res.holeUnits);
-                }
-
                 LOG_INFO("[Editor] Mesh store: {}/{} vertices live ({:.0f}% dead), "
                          "{} promotions, scratch peak {} vertices, {} REFUSED",
                          cacheMetrics.liveVertices, cacheMetrics.poolVertices,

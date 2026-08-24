@@ -153,8 +153,8 @@ be sized ahead of the frame it runs in cannot be scheduled by this pipeline at a
 `UnifiedPagePool` and `PingPongMeshCache` are passive buffers it drives; none of them chooses a
 victim, faults anything in, or decides when to compact.
 
-**Phase 1 — visibility and queue generation.** The visible set arrives from `MeshResolution` and
-`SvoScout`. Two queues are built from it and the ledger, and nothing is mutated:
+**Phase 1 — visibility and queue generation.** The visible set arrives from PageID feedback and
+from the vista's shells. Two queues are built from it and the ledger, and nothing is mutated:
 
 - the **addition queue** — visible and not resident — radix-sorted coarse-to-fine, so an ancestor
   is always requested ahead of its children;
@@ -476,8 +476,8 @@ cache slot holds nothing that is not reproducible from a source system.
      `requestUnit()` and `isChunkQueued()` are deleted. `expandHalo()` still touches the
      eight-chunk negative neighbourhood, but it *invalidates* it — `markStale` plus
      `forgetEmptyPairs` — and asks for nothing. `invalidateAll()` marks the world stale
-     rather than stamping the world into a queue. The scout's `requestUnit` injection from
-     `editorVoxelWorld.cpp` is removed, as is the density-fault priming in
+     rather than stamping the world into a queue. The raymarcher's `requestUnit` injection
+     from `editorVoxelWorld.cpp` is removed, as is the density-fault priming in
      `VoxelRenderManager::primeCacheFromNewDensity()`, which now only invalidates.
    - **The frame predicts its own density.** `buildDensityNeeded()` runs in Phase 1 over the
      first `maxChunksPerBatch` addition candidates, deriving the eleven-unit boundary
@@ -536,31 +536,20 @@ cache slot holds nothing that is not reproducible from a source system.
    Until this lands, `CoordinatorResidencyStats::onDemandGrants` is non-zero by design and
    is the number that measures the debt.
 
-3e. **The vista, and the second way in.** *Landed.* `vistaManager.{h,cpp}` is the baseline
-   geometry provider and the only pull that is not PageID feedback. It is device-free and
-   held to its laws by `test_vista_manager.cpp`.
-   - **A spherical clipmap, not a frustum.** `update()` takes a position and nothing else.
-     There is no orientation to pass, so a camera that snaps 180 degrees lands on geometry
-     that was already baked: the shells surround it. Measured: **76 rebuilds against 765
-     ticks held still** over a 900-frame route.
-   - **Radius 4 units at every cascade.** A unit at cascade *i* is 2^i chunks, so the same
-     integer radius buys an exponentially larger physical volume as the cascades coarsen.
-     Measured on the editor world: **534 chunks total** — L0:152, L1:130, L2:129, L3:76,
-     L4:39, L5:8 — against a 4096-page pool. That margin is what cutting the radius from 8
-     to 4 bought; a radius-8 vista was ~5,000 chunks and LOD3 alone overcommitted its old
-     ceiling by 20%.
-   - **The hole is the radius the finer cascades ACHIEVED.** The walk carries `covered` in
-     chunks from fine to coarse; cascade *i* cuts a hole of `ceil(covered / 2^i)` units and
-     then sets `covered = 4 * 2^i`. For consecutive live cascades that is a hole of 2 units
-     — measured, and LOD0 alone has a hole of 0. A cascade that is masked off extends
-     nothing, so the next live one inherits the *smaller* hole rather than leaving an
-     annulus nothing draws. That case has its own test.
+3e. **The vista, and the second way in.** *Landed — but the SHAPE it used is superseded;
+   see stage 7.* `vistaManager.{h,cpp}` is the baseline geometry provider and the only pull
+   that is not PageID feedback. It is device-free and held to its laws by
+   `test_vista_manager.cpp`.
+   - **A clipmap, not a frustum.** `update()` takes a position and nothing else. There is
+     no orientation to pass, so a camera that snaps 180 degrees lands on geometry that was
+     already baked: the shells surround it. Measured: **76 rebuilds against 765 ticks held
+     still** over a 900-frame route. This part survived the pivot unchanged.
+   - ~~**Radius 4 units at every cascade**, and **the hole is the radius the finer cascades
+     ACHIEVED**.~~ Both are gone. Spherical shells cannot nest exactly on a cubic lattice
+     and the seam leaked; the arithmetic and the measurement are in stage 7.
    - **The dolls stop nesting when the world runs out.** Once the cascades below cover the
      whole world there is nothing outside their reach to draw, so the coarser shells emit
      nothing at all. This is why the vista does not request the SVO root.
-   - **Rebuild is per-cascade and boundary-triggered.** A shell is rebuilt only when the
-     camera crosses a unit boundary *at that cascade*, or when its hole changes. A LOD5 unit
-     is 32 chunks wide, so its shell is rebuilt almost never.
    - **The sparse rule.** Each candidate unit is offered to an occupancy oracle before it
      is requested. `SimulationEngine` builds one over `CsgTree::worldBounds()` — a new
      accessor returning the hull of every node's influence. A heightfield exemption was
@@ -645,9 +634,8 @@ cache slot holds nothing that is not reproducible from a source system.
      branches and the `kSpikeColour` palette in `debug_view.hlsl`, the viewport legend, the
      `spike_tiles.csv` dump and five shader-parity tests. The render pipeline is the main
      geometry pass and the PageID feedback target, and nothing else. `SvoScout`'s march
-     survives because its remaining consumer is the streamer's own prefetch queue — the
-     work deferred in stage 3d — and it now marches with a null tile buffer, which was
-     already the path it took whenever the buffer was refused.
+     survived this stage because its remaining consumer was the streamer's own prefetch
+     queue. **That reprieve is over — see stage 6.**
    - **PageID feedback has a switch.** `VirtualGeometryManager::setFeedbackEnabled()`, a
      checkbox in the editor's *PageID feedback* panel, and a per-frame `N from feedback,
      M from the vista` readout beside it. With it off, Phase 1 ignores the visible set
@@ -662,6 +650,203 @@ cache slot holds nothing that is not reproducible from a source system.
      import — refuses and says why. `TerrainSource` and `rebuildChunksFromHeightmap` stay
      as reachable-but-unfed code rather than being torn out of the asset pipeline; nothing
      can set a terrain source any more.
+
+6. **The render list, and the death of the raymarcher.** *Landed.*
+
+   - **`SvoScout` is deleted, and with it the last directional query.** `svoScout.{h,cpp}`,
+     `src/kernels/svo_scout.cu`, `test_svo_scout.cpp`, the `SvoScout` ctest entry, the
+     `ScoutView` the editor assembled from the camera basis every frame, and the streamer's
+     `scoutEnabled` / `scoutBudgetDivisor` / `bringUpScout()` / `takeCoarseScoutRequests()`
+     surface. **The streamer now uses the vista's paradigm at chunk granularity**: a radial
+     `m_loadQueue`, filtered to what the AST and the durable layers say is non-empty, taking
+     `1/prefetchBudgetDivisor` of the tick's chunk budget with whatever it leaves falling
+     through to the PageID-driven visible queue. The rule for the streamer is now the vista's
+     rule -- *a sphere around the camera, never a cone in front of it* -- so a camera that
+     spins finds its chunks already queued and turning costs nothing.
+
+     `test_svo_layer_topology.cpp` kept its coverage without the march: the cold-load fixed
+     point and the closure under parenthood are read out of the **tables** now, which is
+     where they had to hold all along. The scout could rebuild its own closure per march;
+     the draw side reads the tables every frame.
+
+   - **Conservative non-empty flags: what was actually wrong.** The coarse tables were
+     already conservative and remain so *by construction* rather than by maintenance -- they
+     are born `SVO_PAGE_COMPRESSED` and **no path writes `EMPTY` into them**
+     (`stampCoarseTopology` and `revokePageEntry` both refuse a non-pending state), so no
+     parent can be less conservative than its children.
+     `SvoManager::auditTopologyConservatism()` walks LOD0 against every ready cascade and
+     holds that down; `ACoarseEntryCanNeverBeToldItIsEmpty` is the construction it rests on.
+     There is deliberately **no ancestor-stamping pass**: it would be a no-op today and dead
+     code tomorrow.
+
+     The two things that genuinely manufactured a false "empty" were elsewhere:
+
+     1. **`VistaManager` built its unit boxes from `getVoxelSizeY/Z`.** Those describe the
+        authored box, not the grid -- the kernels place every chunk with the X-derived voxel
+        size on all three axes. On `Untitled.scene` (128x20x128 over 2000x300x2000) that is
+        15.0 m against the kernel's 15.625 m, so the box handed to the AST occupancy oracle
+        named a volume nothing occupies and **culled units that hold geometry**. Unlike the
+        streaming heuristics this is placement, so the cost was a hole rather than a ranking.
+        Now one `m_chunkSpan` from `voxelizePageSpan(world, 0)`, with
+        `TheUnitBoxIsTheOneTheKernelsFill` pinning it against an *anisotropic* fixture --
+        a cubic test world makes X, Y and Z equal and hides the entire class.
+     2. **A mesh allocation failure was recorded as emptiness.** `publishBatch()` inserted
+        into `m_emptyPairs` whenever the published run was invalid, which is true both for
+        "the estimate measured zero vertices" and for "the mesh pool refused the block". The
+        second is not permanent and must stay askable; it now keys on `chunk.vertices == 0`.
+
+   - **`VistaRenderManager` -- what is drawn, decided top-down.** A new device-free entity
+     (`vistaRenderManager.{h,cpp}`, `test_vista_render_manager.cpp`) that owns the **pre-cache
+     vista list**: `VistaManager::needed()` verbatim, before the geometry cache has been asked
+     anything about it. That list is the traversal's domain. From each vista unit it drills
+     down the cascade chain toward the representation the distance bands ask for, and emits
+     draw items -- so what is drawn is a function of the shells rather than of whatever the
+     cache happens to hold. The walk is depth-bounded (`maxDescentDepth`, default 4); without
+     that, one LOD4 root standing over a LOD0 request is 8^4 visits.
+
+     Three answers, not two, and keeping them apart is the whole design:
+     **occupied** (the AST says nothing can be here -- covered, costs nothing),
+     **meshed empty** (the mesher ran and produced nothing -- covered, drawn by drawing
+     nothing), and **missing** (nobody has an answer -- a hole). Conflating the middle one
+     with the third made Mode A plug empty sky on every frame forever: the plug meshes to
+     nothing, the unit is still absent, and the traversal asks again. `m_emptyPairs` is the
+     oracle for it, which is the same set the two pulls already filter against.
+
+   - **Two modes.**
+     - **Mode A, `MaxDetailWithFallback`.** Split wherever the screen wants finer geometry.
+       A sub-node the cache does not hold is **not** covered by drawing its parent -- that
+       overlaps the siblings that did arrive -- it is commanded as a `VistaPlugRequest`
+       meshed at the missing unit's own extent from the nearest coarse cascade that has a
+       run, and it is honestly a hole until the plug lands. This is the same decision
+       `test_mesher_plug.cpp` already records: the fallback belongs in the mesher, because a
+       draw-side one cannot keep its vertices inside the missing chunk's AABB. The plugs
+       re-enter Phase 1 through the same `want()` filter as the other two ways in, counted
+       as `plugChunks`.
+     - **Mode B, `SeamlessResidency`.** Split only where the whole subtree can be covered
+       from what is resident now; otherwise draw the group. No overlap, no hole, and the
+       detail arrives a frame or two later. `heldCoarse` is what that costs.
+
+   **Measured, 900 frames headless, `--render-list --no-feedback` (the vista is then the only
+   thing filling the cache AND the only thing drawing from it).** At the final waypoint, the
+   record walk and the render list disagree at the same instant:
+
+   | | `Untitled.scene` | `Big.scene` |
+   |---|---|---|
+   | record walk (`Draw resolution`) | 8 exact, **4 HOLES** | 51 exact, **11 HOLES** |
+   | render list, seamless | 5 drawn, **0 holes**, 1 held coarse | 40 drawn, **0 holes**, 4 held coarse |
+   | render list, max detail | 6 drawn, **0 holes**, 0 plugs | -- |
+
+   The two counts are over different domains -- the record walk counts per-record holes over
+   everything resident, the render list counts per-unit holes over the vista's own units -- so
+   this is not "the same number improved". It is the stronger claim that **over the volume the
+   vista covers, the traversal leaves nothing uncovered**, which the record walk cannot even
+   state because it cannot see a unit that is absent from the cache.
+
+   **It is OFF by default, and this is the reason.** The render list's domain is the vista.
+   With PageID feedback ON the cache also holds chunks no shell named, and those would stop
+   being drawn -- a visible regression. Making the entity complete under feedback means merging
+   the feedback units into the root set as a *partition*, which is the roadmap item below.
+
+   **Deferred, deliberately: PageID visibility culling of excess vista nodes.** Vista geometry
+   guarantees a hole-free horizon; PageID feedback says which part of that horizon is actually
+   on screen. Culling the rest out of the cache is **not** implemented and must not be yet:
+   every vista node stays cached whether or not it is in the frustum, because that is exactly
+   what makes a 180-degree turn free. Doing it properly needs (1) the feedback set merged into
+   the render list's roots as a partition rather than a second overlapping domain, (2) a
+   hysteresis that survives the feedback buffer's own noise -- one heartbeat is an
+   8x8-downsampled, Halton-jittered, few-frames-stale sample, and measured 0/1/10/21/29/62/82
+   unique requests on the *same static scene* -- and (3) a rule for what happens to a culled
+   node's ancestors. Until all three exist, culling against feedback trades a guaranteed
+   horizon for a sampling artefact.
+
+7. **The cubic clipmap, and a seam that is provably closed.** *Landed.*
+
+   **The spherical shells were unfixable, and here is the arithmetic.** A cascade covered a
+   ball of radius R=4 in its OWN units and cut a hole of `ceil(R/2) = 2` units for the
+   cascade below, which covered a ball of radius 4 in units half the size. Those two sets
+   are digitisations of the same physical radius on two different lattices, and a
+   digitised ball is not closed under refinement: the cascade-i unit at offset (2,0,0) is
+   inside the hole (r² = 4 ≤ 4), and its child at cascade i-1 offset (5,1,1) is outside the
+   fine ball (r² = 27 > 16). Nobody draws it. Enumerated over one boundary: **58 chunk
+   cells claimed by nobody, and 206 claimed by both.** No amount of tuning R or the hole
+   formula removes this — it is a property of digitising a curve, and the fix has to change
+   the shape.
+
+   - **Nested clipping cubes.** Cascade *i* covers a half-open axis-aligned box in CHUNK
+     space, `[lo, hi)`, of half-extent 4 units per axis. Its cutout is **the box of the next
+     live cascade below it — the same six integers**, not a rounded copy. Telescoping over
+     the live cascades, the union of `box_i \ box_{i-1}` is exactly `box_top`, with nothing
+     counted twice. That is the whole proof, and it is an identity rather than two
+     calculations that have to agree.
+
+   - **The alignment is what makes the identity legal.** A box's boundaries are snapped to
+     the unit size of **the next LIVE cascade above it**, not of its immediate neighbour.
+     So a box is always a whole number of the units of the cascade that has to cut a hole
+     for it, and the cutout can never land half-way across a coarse unit. Reaching for the
+     immediate neighbour instead is a real bug and the tests catch it: sabotaging
+     `alignmentFor()` to `coarseGroupSpan(lod)` produces **10,016 overlapping chunks** in
+     the sweep.
+
+   - **Half-extent has a floor of 2, and it is load-bearing.** Containment needs
+     `half(i) >= align(i)`; at half-extent 1 the coarse box stops fitting round the fine box
+     it cuts a hole for. `initialize()` and `setConfig()` raise anything lower rather than
+     honouring it, and a test pins that.
+
+   - **Rebuild is still boundary-triggered, and now on a COARSER boundary.** A box moves
+     only when the camera crosses one of its alignment boundaries — the next live cascade's
+     unit — so deep cascades are rebuilt even less often than under the spheres. Measured:
+     **74 rebuilds against 767 ticks held still** on the 900-frame route, in line with the
+     spherical figure.
+
+   **The seamlessness proof** (`test_vista_manager.cpp`). Occupancy culling is deliberately
+   *off* for it, because a sparse oracle would make every gap look intentional. Each
+   requested unit is expanded into the chunks it covers, clipped to the world, and every
+   chunk is counted:
+   - **zero overlaps** — no chunk claimed by two cascades;
+   - **zero gaps** — every chunk of the outermost box is claimed by exactly one;
+   - **zero strays** — nothing requested from outside the outermost box.
+
+   Run at the world centre, across a **24-position sweep** (unit boundaries, one chunk
+   either side, and fractional offsets inside a chunk — integer truncation is
+   position-dependent and hides at the centre of a cubic world), with a **dead cascade in
+   the middle** of the live mask, and with **LOD0 masked off** so a coarser cascade is the
+   finest live one.
+
+   **Guaranteed vista residency.**
+   - *Priority.* `NeededChunk`/`AdditionCandidate` carry `guaranteed`, set by the vista and
+     not by feedback or by plugs. `sortAdditionQueue` orders **cascade first, always**, then
+     guaranteed, then distance. The priority may never reorder across cascades: the
+     coarse-to-fine order is what keeps an ancestor ahead of its children, and that
+     invariant outranks any guarantee. A guarantee also propagates **up** through
+     `expandNeededAncestors`, because the ancestor is what the puller reads while the chunk
+     itself is still baking.
+   - *Eviction immunity, with no pin.* This was already true and is now asserted: the
+     eviction queue is **built without** the needed set rather than filtered afterwards, so
+     a vista chunk inside its box is unnameable rather than merely unlikely. No refcount is
+     held across time — see the pull-only frame's rule about protection being a
+     queue-construction filter.
+
+   **Measured, 900 frames headless, `--render-list --no-feedback`.** The render list reports
+   **0 holes at every heartbeat after the cold start**, on both fixtures and in both modes:
+
+   | | first heartbeat (frame ~120) | steady state |
+   |---|---|---|
+   | `Untitled.scene`, seamless | 0 holes | **0 holes**, 8 drawn |
+   | `Big.scene`, seamless | 600 holes / 1064 roots | **0 holes**, 42 drawn |
+   | `Big.scene`, max detail | 2457 plugs, 2457 holes | **0 holes**, 42 drawn |
+
+   **The one non-zero reading is a residency transient, not a seam**, and saying otherwise
+   would be wrong: at frame 120 on `Big.scene` only 227 of 1064 roots had been baked. It is
+   zero from the second heartbeat on and stays there. A topology gap is what the unit test
+   proves cannot exist; a chunk that has not finished baking is a different claim.
+
+   **The cubes cost more than the spheres, and that is the real trade.** On `Big.scene` the
+   density arena goes **3,207 → 5,610 of 8,192 slots** and the geometry cache **543 → 964
+   chunks**; `allocFail` stays 0 on both. A shell of 2R units cubed minus R units cubed is
+   ~7R³ units per cascade against the ball's ~4πR³/3 minus its hole, so roughly 3x the
+   requests before the AST culls them. At 68% of the arena there is headroom but not much:
+   **a larger world or a bigger half-extent is where this starts refusing**, and the knob to
+   reach for is `halfExtentUnits` (floor 2), not the shape.
 
 **A legacy test may go red here, under one condition.** A test that asserts a deprecated
 mechanism — `pinCount`, LRU victim order, multi-frame bake states, the write-back encode gap —
@@ -922,11 +1107,13 @@ Recorded because acting on the original wording produces working code that is wr
   invisible. With the route pinned and the target fixed at 1920x1080 the same ceiling holds the
   drawn set flat and takes mesh-pool allocation failures on `Big.scene` from 410 to 0. The
   policy was never the problem; the visible set it ranked against was.
-- **A per-axis world-to-chunk conversion is still live in four places** — `svoScout::dispatch`,
-  `collectPromotionBounds`, `selectScheduleOrder` (moving into `VirtualGeometryManager`) and
-  `distanceSqToChunkCentre`. Each computes a chunk's world position from `getVoxelSizeY/Z` and
-  so drifts from the kernels per rule 5. They are scheduling and streaming heuristics rather
-  than placement, so the drift costs ranking accuracy rather than misplaced geometry — but they
-  are the same defect and should be converted through `voxelizePageSpan()`.
+- **A per-axis world-to-chunk conversion is still live in two places** — `collectPromotionBounds`
+  and `distanceSqToChunkCentre`. Each computes a chunk's world position from `getVoxelSizeY/Z`
+  and so drifts from the kernels per rule 5. These two are scheduling and streaming heuristics
+  rather than placement, so the drift costs ranking accuracy rather than misplaced geometry —
+  but they are the same defect and should be converted through `voxelizePageSpan()`.
+  `svoScout::dispatch` went with the raymarcher. `VistaManager`'s was **not** a heuristic and is
+  fixed in stage 6: it built the box the AST occupancy oracle is asked about, so the drift there
+  culled units that hold geometry.
 - **`parentKeyOf()` is an arithmetic shift, not a divide.** A divide rounds toward zero, which
   folds geometry across the world axis: chunks -1 and -2 are siblings, -1 and 0 are not.

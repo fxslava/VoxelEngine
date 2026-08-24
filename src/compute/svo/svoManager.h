@@ -162,6 +162,32 @@ namespace compute::svo {
 
         bool stampPageTopology(int32_t cx, int32_t cy, int32_t cz, uint32_t state) const;
 
+        // Rule: a node that holds anything makes every cascade above it read non-empty.
+        // EMPTY is a licence to draw nothing, so a parent that says EMPTY over a child
+        // that has geometry is a hole waiting for the first camera far enough away to ask
+        // for the parent instead of the child.
+        //
+        // The coarse tables satisfy this by CONSTRUCTION rather than by maintenance: they
+        // are born SVO_PAGE_COMPRESSED and no path writes EMPTY into them, so no parent can
+        // ever be less conservative than its children. This audit is what holds that
+        // property down, and it is why there is no ancestor-stamping pass to go wrong.
+        struct TopologyAudit {
+            uint32_t chunksNonEmpty = 0;
+            uint32_t cascadesWalked = 0;
+
+            // A (chunk, cascade) pair where the chunk is non-empty and its group is not.
+            uint32_t violations = 0;
+
+            uint32_t firstViolationLod   = SVO_MAX_LODS;
+            uint32_t firstViolationChunk = UINT32_MAX;
+
+            bool conservative() const { return violations == 0; }
+        };
+
+        // Walks LOD0 and checks the closure above. O(chunks * cascades) and host-only:
+        // this is an assertion for tests and for a diagnostics dump, not a per-frame cost.
+        TopologyAudit auditTopologyConservatism() const;
+
         uint32_t reservePageIndex(CUstream stream);
 
         memory::UnifiedPagePool* unifiedPool() const { return m_unifiedPool.get(); }

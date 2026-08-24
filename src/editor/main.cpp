@@ -68,6 +68,15 @@ namespace {
                 options.dumpDiagnosticsOnExit = true;
             } else if (wcscmp(argv[i], L"--raw-codec") == 0) {
                 compute::svo::setSectorCodecBypass(true);
+            } else if (wcscmp(argv[i], L"--render-list") == 0) {
+                options.renderList = true;
+
+                if (i + 1 < argc && argv[i + 1][0] != L'-') {
+                    const std::string mode = narrow(argv[++i]);
+                    options.renderListSeamless = (normalizeModeName(mode) != "maxdetail");
+                }
+            } else if (wcscmp(argv[i], L"--no-feedback") == 0) {
+                options.disableFeedback = true;
             } else if (wcscmp(argv[i], L"--view-mode") == 0 && i + 1 < argc) {
                 const std::string name = narrow(argv[++i]);
                 options.viewMode = parseViewMode(name);

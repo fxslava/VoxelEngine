@@ -722,6 +722,44 @@ namespace compute::svo {
         return true;
     }
 
+    SvoManager::TopologyAudit SvoManager::auditTopologyConservatism() const {
+        TopologyAudit audit;
+        if (!m_hostPageTable || m_gridX == 0 || m_gridY == 0 || m_gridZ == 0) return audit;
+
+        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+            if (coarseCascadeReady(lod)) ++audit.cascadesWalked;
+        }
+
+        for (uint32_t cy = 0; cy < m_gridY; ++cy) {
+            for (uint32_t cz = 0; cz < m_gridZ; ++cz) {
+                for (uint32_t cx = 0; cx < m_gridX; ++cx) {
+                    const uint32_t macroIdx = cy * m_gridX * m_gridZ + cz * m_gridX + cx;
+                    if (m_hostPageTable[macroIdx] == SVO_PAGE_EMPTY) continue;
+
+                    ++audit.chunksNonEmpty;
+
+                    for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+                        if (!coarseCascadeReady(lod)) continue;
+
+                        const GroupRef group = coarseGroupOf((int32_t)cx, (int32_t)cy, (int32_t)cz,
+                                                             lod, m_gridX, m_gridY, m_gridZ);
+                        if (!group.valid) continue;
+
+                        if (m_coarseHostTable[lod][group.index] != SVO_PAGE_EMPTY) continue;
+
+                        ++audit.violations;
+                        if (audit.firstViolationLod == SVO_MAX_LODS) {
+                            audit.firstViolationLod   = lod;
+                            audit.firstViolationChunk = macroIdx;
+                        }
+                    }
+                }
+            }
+        }
+
+        return audit;
+    }
+
     bool SvoManager::stampCoarseTopology(uint32_t lod, uint32_t groupIndex, uint32_t state) {
         if (!coarseCascadeReady(lod)) return false;
         if (groupIndex >= m_coarseTableCells[lod]) return false;

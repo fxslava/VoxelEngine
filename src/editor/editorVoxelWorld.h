@@ -14,7 +14,6 @@
 #include "compute/svo/svoLayerTopology.h"
 #include "compute/svo/voxelLayer.h"
 
-#include "compute/svo/svoScout.h"
 
 #include "compute/streaming/packetIoThread.h"
 #include "compute/streaming/packetStore.h"
@@ -127,7 +126,24 @@ namespace editor {
 
         std::string dumpDebugDiagnostics();
 
+        // Applied on the first frame the render manager exists, because it does not until
+        // the simulation engine's async bring-up has finished.
+        struct StartupRenderOptions {
+            bool renderList      = false;
+            bool seamless        = true;
+            bool disableFeedback = false;
+            bool pending         = false;
+        };
+        void setStartupRenderOptions(const StartupRenderOptions& options) {
+            startupRender = options;
+            startupRender.pending = true;
+        }
+
     private:
+        void applyStartupRenderOptions();
+
+        StartupRenderOptions startupRender;
+
         void replaySculptFrom(entt::registry& registry);
 
     public:

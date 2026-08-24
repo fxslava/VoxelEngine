@@ -255,6 +255,14 @@ namespace editor {
             context.queryStreamingStats = [this]() { return voxelWorld.streamingStatus(); };
         }
 
+        if (runOptions.renderList || runOptions.disableFeedback) {
+            EditorVoxelWorld::StartupRenderOptions render;
+            render.renderList      = runOptions.renderList;
+            render.seamless        = runOptions.renderListSeamless;
+            render.disableFeedback = runOptions.disableFeedback;
+            voxelWorld.setStartupRenderOptions(render);
+        }
+
         if (runOptions.smoothVoxels) {
             core::GlobalVoxelSettings startup =
                 core::SceneSerializer::voxelSettingsOf(scene.registry());

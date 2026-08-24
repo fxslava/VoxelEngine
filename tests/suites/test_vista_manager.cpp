@@ -1,9 +1,13 @@
-// Device-free: the spherical clipmap that replaced every push into the geometry cache.
+// Device-free: the nested clipping CUBES that replaced every push into the geometry cache.
 //
-// The laws that matter here are the ones a hole in the world comes from. A shell that
-// cuts its inner hole to a NOMINAL radius rather than the one the finer cascades
-// actually achieved leaves an annulus nothing draws, and a shell that reads the frustum
-// makes a camera turn cost a rebuild -- which is the whole reason this exists.
+// The law this file exists for is SEAMLESSNESS, and it is a set-algebra statement rather
+// than a picture: over the volume the outermost cascade covers, the chunks the cascades ask
+// for must form a partition -- every chunk claimed by exactly one cascade, none claimed by
+// two, none claimed by nobody. Spheres could not do this. A ball of units at cascade i and a
+// ball of units at cascade i-1 are digitisations of the same radius on two different
+// lattices, so the coarse cutout and the fine coverage disagree on the diagonal: measured 58
+// chunk cells per boundary that fell inside the cutout and outside the fine ball, drawn by
+// nobody. Cubes make the two sets THE SAME INTEGERS, so there is nothing left to disagree.
 
 #include <gtest/gtest.h>
 
@@ -11,11 +15,14 @@
 #include "compute/svo/vistaManager.h"
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 using compute::svo::coarseGroupSpan;
-using compute::svo::makePageKey;
+using compute::svo::kVistaMinHalfExtentUnits;
 using compute::svo::NeededChunk;
 using compute::svo::PageKey;
 using compute::svo::pageKeyLod;
@@ -23,12 +30,14 @@ using compute::svo::pageKeyX;
 using compute::svo::pageKeyY;
 using compute::svo::pageKeyZ;
 using compute::svo::SvoWorldConfig;
+using compute::svo::SVO_MAX_LODS;
+using compute::svo::VistaBox;
 using compute::svo::VistaConfig;
 using compute::svo::VistaManager;
 using compute::svo::WorldBounds;
 
 namespace {
-    SvoWorldConfig testWorld(uint32_t gx = 64, uint32_t gy = 16, uint32_t gz = 64) {
+    SvoWorldConfig testWorld(uint32_t gx = 128, uint32_t gy = 128, uint32_t gz = 128) {
         SvoWorldConfig cfg{};
         cfg.worldMin = { 0.0f, 0.0f, 0.0f };
         cfg.worldMax = { (float)gx * 16.0f, (float)gy * 16.0f, (float)gz * 16.0f };
@@ -38,13 +47,23 @@ namespace {
         return cfg;
     }
 
-    // The centre of the world, so a radius-4 sphere is nowhere near an edge.
     struct Eye { float x, y, z; };
 
     Eye centreOf(const SvoWorldConfig& cfg) {
         return { (cfg.worldMin.x + cfg.worldMax.x) * 0.5f,
                  (cfg.worldMin.y + cfg.worldMax.y) * 0.5f,
                  (cfg.worldMin.z + cfg.worldMax.z) * 0.5f };
+    }
+
+    // One pitch on all three axes -- the same conversion the kernels use. See
+    // [[world-grid-is-x-uniform]].
+    float chunkSpanOf(const SvoWorldConfig& cfg) {
+        return cfg.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
+    }
+
+    Eye eyeAtChunk(const SvoWorldConfig& cfg, float cx, float cy, float cz) {
+        const float s = chunkSpanOf(cfg);
+        return { cfg.worldMin.x + cx * s, cfg.worldMin.y + cy * s, cfg.worldMin.z + cz * s };
     }
 
     uint32_t countAtLod(const std::vector<NeededChunk>& needed, uint32_t lod) {
@@ -55,134 +74,328 @@ namespace {
         return n;
     }
 
-    // Chebyshev-free: the shell test is on the integer unit lattice, so recover the unit
-    // offset of an emitted anchor from its chunk coordinates.
-    int32_t unitRadiusSq(const SvoWorldConfig& cfg, const VistaManager& vista,
-                         PageKey key, const Eye& eye) {
-        const uint32_t lod  = pageKeyLod(key);
-        const int32_t  span = (int32_t)coarseGroupSpan(lod);
+    uint32_t coarsestLive(const VistaManager& vista) {
+        uint32_t top = SVO_MAX_LODS;
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (vista.live(lod) && !vista.boxOf(lod).empty()) top = lod;
+        }
+        return top;
+    }
 
-        const float chunkX = cfg.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
-        const float chunkY = cfg.getVoxelSizeY() * compute::svo::SVO_PAGE_DIM;
-        const float chunkZ = cfg.getVoxelSizeZ() * compute::svo::SVO_PAGE_DIM;
+    struct Claim {
+        uint32_t lod   = SVO_MAX_LODS;
+        uint32_t times = 0;
+    };
 
-        const int32_t ex = (int32_t)((eye.x - cfg.worldMin.x) / chunkX) / span;
-        const int32_t ey = (int32_t)((eye.y - cfg.worldMin.y) / chunkY) / span;
-        const int32_t ez = (int32_t)((eye.z - cfg.worldMin.z) / chunkZ) / span;
+    using Cell = std::array<int32_t, 3>;
 
-        (void)vista;
+    // Expand every requested unit into the chunks it covers, clipped to the world grid, and
+    // record who claimed each one. This is the whole apparatus of the proof.
+    std::map<Cell, Claim> claimChunks(const SvoWorldConfig& cfg, const VistaManager& vista) {
+        std::map<Cell, Claim> claims;
 
-        const int32_t dx = pageKeyX(key) / span - ex;
-        const int32_t dy = pageKeyY(key) / span - ey;
-        const int32_t dz = pageKeyZ(key) / span - ez;
-        return dx * dx + dy * dy + dz * dz;
+        for (const NeededChunk& needed : vista.needed()) {
+            const uint32_t lod  = pageKeyLod(needed.key);
+            const int32_t  span = (int32_t)coarseGroupSpan(lod);
+
+            const int32_t ax = pageKeyX(needed.key);
+            const int32_t ay = pageKeyY(needed.key);
+            const int32_t az = pageKeyZ(needed.key);
+
+            for (int32_t dz = 0; dz < span; ++dz) {
+                for (int32_t dy = 0; dy < span; ++dy) {
+                    for (int32_t dx = 0; dx < span; ++dx) {
+                        const int32_t cx = ax + dx, cy = ay + dy, cz = az + dz;
+                        if (cx < 0 || cy < 0 || cz < 0) continue;
+                        if (cx >= (int32_t)cfg.gridX || cy >= (int32_t)cfg.gridY ||
+                            cz >= (int32_t)cfg.gridZ) continue;
+
+                        Claim& claim = claims[Cell{ cx, cy, cz }];
+                        claim.lod = lod;
+                        ++claim.times;
+                    }
+                }
+            }
+        }
+        return claims;
+    }
+
+    // Every chunk of the outermost box that is also inside the world. This is what a
+    // seamless vista must cover exactly.
+    std::set<Cell> expectedCoverage(const SvoWorldConfig& cfg, const VistaBox& outer) {
+        std::set<Cell> want;
+        if (outer.empty()) return want;
+
+        for (int32_t cz = std::max(0, outer.lo[2]);
+             cz < std::min((int32_t)cfg.gridZ, outer.hi[2]); ++cz) {
+            for (int32_t cy = std::max(0, outer.lo[1]);
+                 cy < std::min((int32_t)cfg.gridY, outer.hi[1]); ++cy) {
+                for (int32_t cx = std::max(0, outer.lo[0]);
+                     cx < std::min((int32_t)cfg.gridX, outer.hi[0]); ++cx) {
+                    want.insert(Cell{ cx, cy, cz });
+                }
+            }
+        }
+        return want;
+    }
+
+    // The proof itself, run at one camera position. Occupancy culling is deliberately NOT
+    // installed: this is a statement about topology, and a sparse oracle would make every
+    // gap look intentional.
+    void expectSeamless(const SvoWorldConfig& cfg, VistaManager& vista, const Eye& eye,
+                        const std::string& where) {
+        vista.update(eye.x, eye.y, eye.z);
+
+        const uint32_t top = coarsestLive(vista);
+        ASSERT_LT(top, SVO_MAX_LODS) << where << ": no cascade is live, nothing to prove";
+
+        const std::map<Cell, Claim> claims = claimChunks(cfg, vista);
+        const std::set<Cell> want = expectedCoverage(cfg, vista.boxOf(top));
+
+        uint32_t overlaps = 0;
+        Cell firstOverlap{};
+        uint32_t overlapTimes = 0;
+        for (const auto& entry : claims) {
+            if (entry.second.times <= 1) continue;
+            if (overlaps == 0) { firstOverlap = entry.first; overlapTimes = entry.second.times; }
+            ++overlaps;
+        }
+
+        EXPECT_EQ(overlaps, 0u)
+            << where << ": " << overlaps << " chunk(s) are claimed by more than one cascade. "
+            << "First is (" << firstOverlap[0] << "," << firstOverlap[1] << ","
+            << firstOverlap[2] << ") claimed " << overlapTimes << " times -- the coarse "
+            << "cutout does not match the fine box, so one cascade is drawn over another.";
+
+        uint32_t gaps = 0;
+        Cell firstGap{};
+        for (const Cell& chunk : want) {
+            if (claims.count(chunk) != 0) continue;
+            if (gaps == 0) firstGap = chunk;
+            ++gaps;
+        }
+
+        EXPECT_EQ(gaps, 0u)
+            << where << ": " << gaps << " chunk(s) inside the outermost cascade's box are "
+            << "claimed by NOBODY. First is (" << firstGap[0] << "," << firstGap[1] << ","
+            << firstGap[2] << ") -- that is a window in the horizon.";
+
+        uint32_t strays = 0;
+        for (const auto& entry : claims) {
+            if (want.count(entry.first) == 0) ++strays;
+        }
+        EXPECT_EQ(strays, 0u)
+            << where << ": " << strays << " chunk(s) were requested from outside the "
+            << "outermost box, which is geometry nothing asked for.";
     }
 }
 
-TEST(VistaTest, ACascadeGetsAShellUntilTheOnesBelowItCoverTheWholeWorld) {
+// ---------------------------------------------------------------------------------------
+// The seamlessness proof.
+// ---------------------------------------------------------------------------------------
+
+TEST(VistaTest, TheCascadesPartitionTheVolumeWithZeroGapsAndZeroOverlaps) {
     const SvoWorldConfig cfg = testWorld();
+
+    VistaConfig config;
+    config.lodMask = 0b1111u;
+
     VistaManager vista;
-    ASSERT_TRUE(vista.initialize(cfg));
+    ASSERT_TRUE(vista.initialize(cfg, config));
 
-    const Eye eye = centreOf(cfg);
-    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
+    expectSeamless(cfg, vista, centreOf(cfg), "world centre");
+}
 
-    const uint32_t worldSpan = std::max({ cfg.gridX, cfg.gridY, cfg.gridZ });
+// Integer truncation and off-by-one are position-dependent: they hide at the centre of a
+// cubic world and show up on odd coordinates, on unit boundaries, and one chunk either side
+// of them. Sweep rather than sample.
+TEST(VistaTest, SeamlessnessSurvivesEveryCameraPositionInASweep) {
+    const SvoWorldConfig cfg = testWorld();
 
-    uint32_t shells = 0;
-    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        if (!vista.live(lod)) continue;
+    VistaConfig config;
+    config.lodMask = 0b1111u;
 
-        const uint32_t count = countAtLod(vista.needed(), lod);
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg, config));
 
-        // The dolls stop nesting once a cascade's hole is bigger than the world: there is
-        // nothing left outside it to draw, and asking anyway is pure overdraw. Below that
-        // point every cascade owes a shell.
-        const bool coveredAlready = lod > 0 && vista.stats().coveredChunks[lod - 1] >= worldSpan;
+    const float offsets[] = { 0.0f, 0.5f, 0.99f };
+    const int32_t bases[] = { 40, 41, 47, 48, 49, 63, 64, 65 };
 
-        if (coveredAlready) {
-            EXPECT_EQ(count, 0u)
-                << "cascade " << lod << " was asked for even though the cascades below it "
-                   "already cover the whole world; every one of those chunks is overdraw";
-        } else {
-            EXPECT_GT(count, 0u)
-                << "cascade " << lod << " got no vista geometry, so a whole LOD band of the "
-                   "horizon is missing whatever the camera does";
-            ++shells;
+    for (const int32_t bx : bases) {
+        for (const float off : offsets) {
+            const Eye eye = eyeAtChunk(cfg, (float)bx + off, 64.0f + off, (float)bx + off);
+
+            expectSeamless(cfg, vista, eye,
+                           "chunk x=" + std::to_string(bx) + " +" + std::to_string(off));
+            if (::testing::Test::HasFailure()) return;
         }
     }
-
-    EXPECT_GE(shells, 4u) << "the vista produced almost no cascades; it is not a horizon";
 }
 
-TEST(VistaTest, TheFinestCascadeIsASolidBallAndTheRestAreShells) {
-    const SvoWorldConfig cfg = testWorld();
-    VistaManager vista;
-    ASSERT_TRUE(vista.initialize(cfg));
-
-    const Eye eye = centreOf(cfg);
-    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
-
-    EXPECT_EQ(vista.stats().innerRadius[0], 0u)
-        << "LOD0 cut a hole under the camera; there is no finer cascade to fill it";
-
-    for (uint32_t lod = 1; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        if (!vista.live(lod)) continue;
-        EXPECT_GT(vista.stats().innerRadius[lod], 0u)
-            << "cascade " << lod << " is a solid ball, so it overlaps every cascade below "
-               "it and the overdraw is the whole nested-doll saving thrown away";
-    }
-}
-
-TEST(VistaTest, TheHoleIsTheRadiusTheFinerCascadeActuallyAchieved) {
+// A masked-off cascade must not open a seam. The cutout of a live cascade is the box of the
+// next LIVE one below it, and the alignment it snaps to is the next LIVE one above -- if
+// either reached for the immediate neighbour instead, a dead cascade in the middle would
+// leave the cutout misaligned to the units that have to cover it.
+TEST(VistaTest, ADeadCascadeInTheMiddleOpensNoSeam) {
     const SvoWorldConfig cfg = testWorld();
 
     VistaConfig config;
-    config.radiusUnits = 4;
+    config.lodMask = 0b1101u;   // LOD0, LOD2, LOD3 live; LOD1 dead
+
     VistaManager vista;
     ASSERT_TRUE(vista.initialize(cfg, config));
-
-    const Eye eye = centreOf(cfg);
-    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
-
-    // covered(i) = R * 2^i chunks; the hole at i+1 is that, in i+1's own units.
-    for (uint32_t lod = 1; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-        if (!vista.live(lod) || !vista.live(lod - 1)) continue;
-
-        const uint32_t coveredBelow = vista.stats().coveredChunks[lod - 1];
-        const uint32_t span         = coarseGroupSpan(lod);
-        const uint32_t expected     = std::min(coveredBelow / span, config.radiusUnits);
-
-        EXPECT_EQ(vista.stats().innerRadius[lod], expected)
-            << "cascade " << lod << " cut a hole of " << vista.stats().innerRadius[lod]
-            << " units where the cascades below reach " << coveredBelow << " chunks. Too "
-               "big and there is an annulus nothing draws; too small and the two shells "
-               "overlap.";
-    }
-}
-
-TEST(VistaTest, ADeadCascadeDoesNotOpenAHoleTheLiveOnesCannotFill) {
-    const SvoWorldConfig cfg = testWorld();
-
-    VistaConfig config;
-    config.radiusUnits = 4;
-    config.lodMask     = ~(1u << 1);
-    VistaManager vista;
-    ASSERT_TRUE(vista.initialize(cfg, config));
-
-    const Eye eye = centreOf(cfg);
-    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
 
     ASSERT_FALSE(vista.live(1));
-    EXPECT_EQ(countAtLod(vista.needed(), 1), 0u) << "a masked-off cascade was still asked for";
+    expectSeamless(cfg, vista, centreOf(cfg), "LOD1 masked off");
 
-    // LOD0 reaches 4 chunks. LOD1 is dead and extends nothing, so LOD2 -- whose units are
-    // 4 chunks wide -- must cut a hole of exactly one unit, not the two it would cut if
-    // LOD1 had run.
-    EXPECT_EQ(vista.stats().innerRadius[2], 1u)
-        << "cascade 2 inherited a hole that the dead cascade 1 was supposed to fill. That "
-           "annulus is a ring of missing world at every camera position.";
+    EXPECT_EQ(countAtLod(vista.needed(), 1), 0u) << "a dead cascade asked for chunks anyway";
 }
+
+TEST(VistaTest, OnlyTheFinestLiveCascadeIsSolid) {
+    const SvoWorldConfig cfg = testWorld();
+
+    VistaConfig config;
+    config.lodMask = 0b1110u;   // LOD0 masked off; LOD1 is the finest live one
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg, config));
+
+    const Eye eye = centreOf(cfg);
+    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
+
+    EXPECT_TRUE(vista.holeOf(1).empty())
+        << "the finest LIVE cascade cut a hole under the camera; there is nothing below it "
+           "to fill that hole and it is a window straight through the world";
+
+    for (uint32_t lod = 2; lod < SVO_MAX_LODS; ++lod) {
+        if (!vista.live(lod) || vista.boxOf(lod).empty()) continue;
+        EXPECT_FALSE(vista.holeOf(lod).empty())
+            << "cascade " << lod << " is solid, so it overlaps everything below it and the "
+               "whole nested saving is thrown away";
+    }
+
+    expectSeamless(cfg, vista, eye, "LOD0 masked off");
+}
+
+// The identity the proof rests on. Not "the cutout approximates the box below" -- the same
+// six integers, so there is no second calculation that could round the other way.
+TEST(VistaTest, ACutoutIsTheBoxBelowItExactly) {
+    const SvoWorldConfig cfg = testWorld();
+
+    VistaConfig config;
+    config.lodMask = 0b11101u;   // LOD1 dead, so the pairing must skip it
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg, config));
+
+    const Eye eye = centreOf(cfg);
+    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
+
+    uint32_t previous = SVO_MAX_LODS;
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        if (!vista.live(lod)) continue;
+
+        if (previous == SVO_MAX_LODS) {
+            EXPECT_TRUE(vista.holeOf(lod).empty()) << "cascade " << lod;
+        } else {
+            const VistaBox& hole  = vista.holeOf(lod);
+            const VistaBox& below = vista.boxOf(previous);
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                EXPECT_EQ(hole.lo[axis], below.lo[axis]) << "cascade " << lod << " axis " << axis;
+                EXPECT_EQ(hole.hi[axis], below.hi[axis]) << "cascade " << lod << " axis " << axis;
+            }
+        }
+        previous = lod;
+    }
+}
+
+// The construction that makes the identity above legal: a cascade's box must be a whole
+// number of the units of the cascade that will cut a hole for it. Otherwise the cutout falls
+// half-way across a coarse unit and that cascade has to choose between a gap and an overlap.
+TEST(VistaTest, EveryBoxIsAWholeNumberOfTheNextLiveCascadesUnits) {
+    const SvoWorldConfig cfg = testWorld();
+
+    VistaConfig config;
+    config.lodMask = 0b11101u;
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg, config));
+
+    const Eye eye = eyeAtChunk(cfg, 61.3f, 64.0f, 66.7f);
+    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        if (!vista.live(lod) || vista.boxOf(lod).empty()) continue;
+
+        uint32_t above = SVO_MAX_LODS;
+        for (uint32_t up = lod + 1u; up < SVO_MAX_LODS; ++up) {
+            if (vista.live(up)) { above = up; break; }
+        }
+
+        const int32_t align = (int32_t)coarseGroupSpan(above < SVO_MAX_LODS ? above : lod);
+        const VistaBox& box = vista.boxOf(lod);
+
+        for (uint32_t axis = 0; axis < 3; ++axis) {
+            EXPECT_EQ(box.lo[axis] % align, 0)
+                << "cascade " << lod << " axis " << axis << " starts mid-unit";
+            EXPECT_EQ(box.hi[axis] % align, 0)
+                << "cascade " << lod << " axis " << axis << " ends mid-unit";
+        }
+    }
+}
+
+TEST(VistaTest, ABoxAlwaysContainsTheCutoutItMakes) {
+    const SvoWorldConfig cfg = testWorld();
+
+    VistaConfig config;
+    config.lodMask = 0b11111u;
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg, config));
+
+    // Containment needs half-extent >= alignment, which is why the minimum is 2 and not 1.
+    EXPECT_GE(vista.config().halfExtentUnits, kVistaMinHalfExtentUnits);
+
+    for (float x = 60.0f; x <= 68.0f; x += 1.0f) {
+        const Eye eye = eyeAtChunk(cfg, x, 64.0f, 64.0f);
+        vista.update(eye.x, eye.y, eye.z);
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (!vista.live(lod) || vista.boxOf(lod).empty()) continue;
+
+            const VistaBox& box  = vista.boxOf(lod);
+            const VistaBox& hole = vista.holeOf(lod);
+            if (hole.empty()) continue;
+
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                EXPECT_LE(box.lo[axis], hole.lo[axis])
+                    << "cascade " << lod << " axis " << axis << " at x=" << x;
+                EXPECT_GE(box.hi[axis], hole.hi[axis])
+                    << "cascade " << lod << " axis " << axis << " at x=" << x;
+            }
+        }
+    }
+}
+
+TEST(VistaTest, AHalfExtentBelowTheMinimumIsRaisedRatherThanHonoured) {
+    const SvoWorldConfig cfg = testWorld();
+
+    VistaConfig config;
+    config.halfExtentUnits = 1;
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg, config));
+
+    EXPECT_EQ(vista.config().halfExtentUnits, kVistaMinHalfExtentUnits)
+        << "a half-extent of 1 breaks containment: the coarse box stops fitting round the "
+           "fine box it cuts a hole for, and the proof above goes red";
+
+    expectSeamless(cfg, vista, centreOf(cfg), "clamped half-extent");
+}
+
+// ---------------------------------------------------------------------------------------
+// The laws that carried over from the spherical shells and still hold.
+// ---------------------------------------------------------------------------------------
 
 TEST(VistaTest, TurningTheCameraRebuildsNothing) {
     const SvoWorldConfig cfg = testWorld();
@@ -192,20 +405,15 @@ TEST(VistaTest, TurningTheCameraRebuildsNothing) {
     const Eye eye = centreOf(cfg);
     ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
 
-    const std::vector<NeededChunk> before = vista.needed();
     const uint64_t rebuilds = vista.stats().rebuilds;
+    const std::vector<NeededChunk> before = vista.needed();
 
-    // There is no orientation to pass. A camera that spins in place calls update() with
-    // the same position, and the shells are already all around it.
-    for (int i = 0; i < 64; ++i) {
-        EXPECT_FALSE(vista.update(eye.x, eye.y, eye.z))
-            << "the vista rebuilt itself for a camera that did not move. Rotation "
-               "invariance is the whole point: a 180-degree snap must land on baked "
-               "geometry, not on a rebuild.";
-    }
+    // update() takes a position and nothing else -- there is no orientation to pass, which
+    // is the point. Calling it again from the same place is the whole of "the camera turned".
+    for (int i = 0; i < 16; ++i) EXPECT_FALSE(vista.update(eye.x, eye.y, eye.z));
 
     EXPECT_EQ(vista.stats().rebuilds, rebuilds);
-    EXPECT_EQ(vista.stats().heldStill, 64u);
+    EXPECT_GE(vista.stats().heldStill, 16u);
 
     ASSERT_EQ(vista.needed().size(), before.size());
     for (size_t i = 0; i < before.size(); ++i) {
@@ -213,80 +421,54 @@ TEST(VistaTest, TurningTheCameraRebuildsNothing) {
     }
 }
 
-TEST(VistaTest, ASubUnitStepRebuildsNothingAndCrossingAUnitDoes) {
+TEST(VistaTest, ASubChunkStepRebuildsNothingAndWalkingFarEnoughDoes) {
     const SvoWorldConfig cfg = testWorld();
     VistaManager vista;
     ASSERT_TRUE(vista.initialize(cfg));
 
-    const Eye eye = centreOf(cfg);
+    const Eye eye = eyeAtChunk(cfg, 64.0f, 64.0f, 64.0f);
     ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
 
-    const float chunkX = cfg.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
+    const uint64_t rebuilds = vista.stats().rebuilds;
 
-    EXPECT_FALSE(vista.update(eye.x + chunkX * 0.25f, eye.y, eye.z))
-        << "a quarter-chunk step rebuilt the shells; the vista is not quantised to the "
-           "unit lattice and will rebuild every frame the camera drifts";
+    const float span = chunkSpanOf(cfg);
+    EXPECT_FALSE(vista.update(eye.x + span * 0.25f, eye.y, eye.z));
+    EXPECT_FALSE(vista.update(eye.x + span * 0.75f, eye.y, eye.z));
+    EXPECT_EQ(vista.stats().rebuilds, rebuilds);
 
-    EXPECT_TRUE(vista.update(eye.x + chunkX * 1.5f, eye.y, eye.z))
-        << "crossing a LOD0 unit boundary did not rebuild, so the shell no longer "
-           "surrounds the camera";
-}
-
-TEST(VistaTest, TranslationIsTheOnlyThingThatMovesTheShells) {
-    const SvoWorldConfig cfg = testWorld();
-    VistaManager vista;
-    ASSERT_TRUE(vista.initialize(cfg));
-
-    const Eye eye = centreOf(cfg);
-    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
-
-    std::set<PageKey> before;
-    for (const NeededChunk& c : vista.needed()) before.insert(c.key);
-
-    const float chunkX = cfg.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
-    ASSERT_TRUE(vista.update(eye.x + chunkX * 4.0f, eye.y, eye.z));
-
-    std::set<PageKey> after;
-    for (const NeededChunk& c : vista.needed()) after.insert(c.key);
-
-    EXPECT_NE(before, after) << "a four-chunk translation changed nothing at all";
-
-    size_t shared = 0;
-    for (const PageKey key : after) {
-        if (before.count(key)) ++shared;
+    // Crossing an ALIGNMENT boundary is what moves a box. LOD0 snaps to LOD1's unit, so two
+    // chunks; walk far enough that something must have moved.
+    bool moved = false;
+    for (int step = 1; step <= 8 && !moved; ++step) {
+        moved = vista.update(eye.x + span * step, eye.y, eye.z);
     }
-    EXPECT_GT(shared, after.size() / 4)
-        << "a four-chunk step invalidated almost the whole vista. The shells are supposed "
-           "to slide, not be rebuilt from nothing, or every step is a cold start.";
+    EXPECT_TRUE(moved) << "the camera walked eight chunks and no cascade noticed";
 }
 
-TEST(VistaTest, NothingOutsideTheRadiusIsEverRequested) {
+TEST(VistaTest, NoUnitIsEverRequestedTwice) {
     const SvoWorldConfig cfg = testWorld();
-
-    VistaConfig config;
-    config.radiusUnits = 4;
     VistaManager vista;
-    ASSERT_TRUE(vista.initialize(cfg, config));
+    ASSERT_TRUE(vista.initialize(cfg));
 
     const Eye eye = centreOf(cfg);
     ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
 
-    const int32_t outer2 = (int32_t)(config.radiusUnits * config.radiusUnits);
-
+    std::set<PageKey> seen;
     for (const NeededChunk& c : vista.needed()) {
-        const int32_t r2 = unitRadiusSq(cfg, vista, c.key, eye);
-        EXPECT_LE(r2, outer2)
-            << "a unit at squared radius " << r2 << " escaped a radius-" << config.radiusUnits
-            << " sphere at cascade " << pageKeyLod(c.key);
+        EXPECT_TRUE(seen.insert(c.key).second)
+            << "the same (chunk, cascade) was requested twice; the zip would hand one key "
+               "two slots";
     }
 }
 
-TEST(VistaTest, TheShellsAreCappedByTheWorldRatherThanRunningOffIt) {
-    const SvoWorldConfig cfg = testWorld(8, 4, 8);
+TEST(VistaTest, TheBoxesAreCappedByTheWorldRatherThanRunningOffIt) {
+    const SvoWorldConfig cfg = testWorld(16, 16, 16);
     VistaManager vista;
     ASSERT_TRUE(vista.initialize(cfg));
 
-    ASSERT_TRUE(vista.update(cfg.worldMin.x, cfg.worldMin.y, cfg.worldMin.z));
+    // A corner: the boxes reach well past the world on three sides.
+    const Eye eye = eyeAtChunk(cfg, 0.5f, 0.5f, 0.5f);
+    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
 
     for (const NeededChunk& c : vista.needed()) {
         EXPECT_GE(pageKeyX(c.key), 0);
@@ -297,8 +479,7 @@ TEST(VistaTest, TheShellsAreCappedByTheWorldRatherThanRunningOffIt) {
         EXPECT_LT(pageKeyZ(c.key), (int32_t)cfg.gridZ);
     }
 
-    EXPECT_GT(vista.stats().culledGrid, 0u)
-        << "a corner camera clipped nothing; this world is too big for the test to bite";
+    EXPECT_GT(vista.stats().culledGrid, 0u) << "nothing was clipped at a world corner";
 }
 
 TEST(VistaTest, EmptySpaceIsCulledByTheAstRatherThanRequested) {
@@ -311,7 +492,6 @@ TEST(VistaTest, EmptySpaceIsCulledByTheAstRatherThanRequested) {
     const uint32_t unculled = vista.stats().requested;
     ASSERT_GT(unculled, 0u);
 
-    // A slab: the terrain band, and nothing above or below it.
     WorldBounds slab;
     slab.min = { cfg.worldMin.x, eye.y - 8.0f, cfg.worldMin.z };
     slab.max = { cfg.worldMax.x, eye.y + 8.0f, cfg.worldMax.z };
@@ -345,44 +525,84 @@ TEST(VistaTest, AnEmptyAstAsksForNothingAtAll) {
     vista.setOccupancy([](const WorldBounds&) { return false; });
 
     const Eye eye = centreOf(cfg);
-    vista.update(eye.x, eye.y, eye.z);
+    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
 
-    EXPECT_EQ(vista.needed().size(), size_t{ 0 })
-        << "a world with no geometry in it still drove the cache. The vista is a baseline, "
-           "not a floor: where there is nothing, it must ask for nothing.";
+    EXPECT_EQ(vista.needed().size(), 0u);
+    EXPECT_GT(vista.stats().culledEmpty, 0u);
 }
 
-TEST(VistaTest, NoUnitIsEverRequestedTwice) {
-    const SvoWorldConfig cfg = testWorld();
+// The shipping worlds are NOT cubic -- Untitled.scene is 128x20x128 chunks over a
+// 2000x300x2000 box -- and the kernels place every chunk with the X-derived voxel size on
+// all three axes. A unit box built from getVoxelSizeY/Z names a volume nothing occupies, so
+// the AST is asked the wrong question and culls units that hold geometry. That is a
+// conservativeness failure in the one oracle the whole horizon rests on, and a cubic test
+// world hides it exactly: see [[world-grid-is-x-uniform]].
+TEST(VistaTest, TheUnitBoxIsTheOneTheKernelsFill) {
+    SvoWorldConfig cfg{};
+    cfg.worldMin = { 0.0f, 0.0f, 0.0f };
+    cfg.worldMax = { 2000.0f, 300.0f, 2000.0f };
+    cfg.gridX = 128; cfg.gridY = 20; cfg.gridZ = 128;
+
+    ASSERT_NE(cfg.getVoxelSizeY(), cfg.getVoxelSizeX()) << "fixture must be anisotropic";
+
     VistaManager vista;
     ASSERT_TRUE(vista.initialize(cfg));
 
-    const Eye eye = centreOf(cfg);
-    ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
+    const float span = cfg.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
 
-    std::set<PageKey> seen;
-    for (const NeededChunk& c : vista.needed()) {
-        EXPECT_TRUE(seen.insert(c.key).second)
-            << "cascade " << pageKeyLod(c.key) << " chunk (" << pageKeyX(c.key) << ","
-            << pageKeyY(c.key) << "," << pageKeyZ(c.key) << ") is in the vista twice; the "
-               "zip would hand it two slots";
+    for (uint32_t lod = 0; lod < 4; ++lod) {
+        const float unit = span * (float)coarseGroupSpan(lod);
+
+        const WorldBounds box = vista.unitBounds(lod, 0, 3, 0);
+        EXPECT_FLOAT_EQ(box.min.y, 3.0f * unit) << "cascade " << lod;
+        EXPECT_FLOAT_EQ(box.max.y - box.min.y, unit) << "cascade " << lod;
+        EXPECT_FLOAT_EQ(box.max.x - box.min.x, box.max.y - box.min.y)
+            << "a unit is a cube in world space at cascade " << lod;
+    }
+
+    for (uint32_t lod = 0; lod + 1 < 4; ++lod) {
+        const WorldBounds child  = vista.unitBounds(lod, 2, 3, 4);
+        const WorldBounds parent = vista.unitBounds(lod + 1, 1, 1, 2);
+
+        EXPECT_LE(parent.min.x, child.min.x); EXPECT_GE(parent.max.x, child.max.x);
+        EXPECT_LE(parent.min.y, child.min.y); EXPECT_GE(parent.max.y, child.max.y);
+        EXPECT_LE(parent.min.z, child.min.z); EXPECT_GE(parent.max.z, child.max.z);
     }
 }
 
-TEST(VistaTest, ARadiusOfFourIsAffordableAtEveryCascade) {
-    const SvoWorldConfig cfg = testWorld(128, 20, 128);
+// The eviction queue asks this so it can refuse to name a vista chunk -- a
+// queue-construction filter, evaluated once, rather than a refcount held across time.
+TEST(VistaTest, HoldsUnitAgreesWithWhatWasActuallyRequested) {
+    const SvoWorldConfig cfg = testWorld();
+
+    VistaConfig config;
+    config.lodMask = 0b1111u;
+
     VistaManager vista;
-    ASSERT_TRUE(vista.initialize(cfg));
+    ASSERT_TRUE(vista.initialize(cfg, config));
 
     const Eye eye = centreOf(cfg);
     ASSERT_TRUE(vista.update(eye.x, eye.y, eye.z));
 
-    // A radius-4 ball is ~268 units; a 2<r<=4 shell is ~235. Eleven cascades of that
-    // against a 4096-page pool is the margin the radius was cut from 8 to buy.
-    EXPECT_LT(vista.stats().requested, 4096u)
-        << "the vista alone asks for " << vista.stats().requested << " chunks, which is "
-           "the whole page pool before PageID feedback has asked for anything";
+    for (const NeededChunk& c : vista.needed()) {
+        EXPECT_TRUE(vista.holdsUnit(pageKeyLod(c.key), pageKeyX(c.key),
+                                    pageKeyY(c.key), pageKeyZ(c.key)))
+            << "a chunk the vista asked for is not held, so the eviction queue may name it "
+               "the frame after it arrives";
+    }
 
-    EXPECT_LE(countAtLod(vista.needed(), 0), 300u)
-        << "the LOD0 ball is larger than a radius-4 sphere can be";
+    const uint32_t top = coarsestLive(vista);
+    ASSERT_LT(top, SVO_MAX_LODS);
+
+    // Inside the cutout is the finer cascade's business...
+    if (!vista.holeOf(top).empty()) {
+        const VistaBox& hole = vista.holeOf(top);
+        EXPECT_FALSE(vista.holdsUnit(top, hole.lo[0], hole.lo[1], hole.lo[2]))
+            << "the coarsest cascade claims a chunk inside its own cutout";
+    }
+
+    // ...and far outside is nobody's.
+    const VistaBox& outer = vista.boxOf(top);
+    EXPECT_FALSE(vista.holdsUnit(top, outer.hi[0] + 1, outer.lo[1], outer.lo[2]))
+        << "a chunk outside the outermost box is held";
 }

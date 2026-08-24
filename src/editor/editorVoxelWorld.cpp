@@ -222,6 +222,17 @@ namespace editor {
                         metrics.feedbackDrivesCache = geometry->feedbackEnabled();
                         metrics.chunksFromFeedback  = geometry->stats().feedbackChunks;
                         metrics.chunksFromVista     = geometry->stats().vistaChunks;
+                        metrics.chunksFromPlugs     = geometry->stats().plugChunks;
+
+                        const compute::render::VistaRenderStats& vr =
+                            geometry->vistaRenderView().stats();
+                        metrics.renderListDrawsTheFrame = rm->isVistaRenderEnabled();
+                        metrics.renderListMode  = static_cast<uint32_t>(rm->vistaRenderMode());
+                        metrics.renderRoots      = vr.roots;
+                        metrics.renderEmitted    = vr.emitted;
+                        metrics.renderHeldCoarse = vr.heldCoarse;
+                        metrics.renderPlugs      = vr.plugs;
+                        metrics.renderHoles      = vr.holes;
                     }
                 }
                 return metrics;
@@ -502,6 +513,33 @@ namespace editor {
                          on ? "Both pulls drive the cache."
                             : "The vista is now the only thing driving the cache, so what "
                               "the shells cover is what you see.");
+            };
+
+            ctx->cmdSetVistaRenderList = [this](bool on) {
+                compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+                if (!rm) return;
+
+                rm->setVistaRenderEnabled(on);
+                LOG_INFO("[Editor] Render list {}. {}", on ? "ON" : "OFF",
+                         on ? "Draw commands come from a top-down walk of the vista's own "
+                              "units, so what is drawn is a partition of the shells."
+                            : "Draw commands come from the walk over the cache's records.");
+            };
+
+            ctx->cmdSetVistaRenderMode = [this](uint32_t mode) {
+                compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+                if (!rm) return;
+
+                const compute::render::VistaRenderMode chosen =
+                    (mode == 0) ? compute::render::VistaRenderMode::MaxDetailWithFallback
+                                : compute::render::VistaRenderMode::SeamlessResidency;
+                rm->setVistaRenderMode(chosen);
+
+                LOG_INFO("[Editor] Render mode: {}.",
+                         mode == 0 ? "max detail -- a missing sibling is plugged by the mesher "
+                                     "and is a hole until the plug lands"
+                                   : "seamless -- a group with a missing sibling draws as a "
+                                     "group, so there is never a hole and never an overlap");
             };
 
             {
@@ -850,6 +888,34 @@ namespace editor {
         }
     }
 
+    void EditorVoxelWorld::applyStartupRenderOptions() {
+        if (!startupRender.pending) return;
+
+        compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+        if (!rm) return;
+
+        compute::svo::VirtualGeometryManager* geometry = rm->geometry();
+        if (!geometry) return;
+
+        startupRender.pending = false;
+
+        if (startupRender.renderList) {
+            rm->setVistaRenderEnabled(true);
+            rm->setVistaRenderMode(startupRender.seamless
+                                       ? compute::render::VistaRenderMode::SeamlessResidency
+                                       : compute::render::VistaRenderMode::MaxDetailWithFallback);
+            LOG_INFO("[Editor] Render list ON ({}) -- draw commands come from a top-down walk "
+                     "of the vista's own units (--render-list).",
+                     startupRender.seamless ? "seamless residency" : "max detail with plugs");
+        }
+
+        if (startupRender.disableFeedback) {
+            geometry->setFeedbackEnabled(false);
+            LOG_INFO("[Editor] PageID feedback OFF (--no-feedback) -- the vista is the only "
+                     "thing filling the cache.");
+        }
+    }
+
     void EditorVoxelWorld::requestTerrainLoad() {
         if (!assets || !terrainRequested()) return;
 
@@ -892,35 +958,13 @@ namespace editor {
 
         lastEye = eye;
 
+        applyStartupRenderOptions();
+
+        // The streamer takes a position and nothing else, the same as the vista. There
+        // is no orientation to hand it: its prefetch is a sphere, so a camera that spins
+        // lands on chunks that were already queued.
         if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
-            compute::svo::ScoutView view;
-            view.eye     = eye;
-            view.forward = camera.getForward();
-            view.fovY    = fovY;
-            view.aspect  = aspect;
-            view.nearZ   = nearZ;
-
-            {
-                using namespace DirectX;
-                const XMVECTOR fwd = XMVector3Normalize(XMLoadFloat3(&view.forward));
-                const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
-
-                XMVECTOR right = XMVector3Cross(worldUp, fwd);
-
-                if (XMVectorGetX(XMVector3LengthSq(right)) < 1e-12f) {
-                    right = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
-                }
-                right = XMVector3Normalize(right);
-
-                XMStoreFloat3(&view.right, right);
-                XMStoreFloat3(&view.up, XMVector3Normalize(XMVector3Cross(fwd, right)));
-            }
-
-            view.scoutDistance = 0.0f;
-
-            streamer->setScoutView(view);
             streamer->update(eye);
-
         }
 
         if (waterfallReady) {
@@ -1117,16 +1161,17 @@ namespace editor {
                     for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
                         if (vs.perLod[lod] == 0) continue;
                         shells += " L" + std::to_string(lod) + ":" + std::to_string(vs.perLod[lod])
-                                + "(hole " + std::to_string(vs.innerRadius[lod]) + ")";
+                                + "(box " + std::to_string(vs.boxChunks[lod])
+                                + " hole " + std::to_string(vs.holeChunks[lod]) + ")";
                     }
 
-                    LOG_INFO("[Editor] Vista: {} chunks over radius {} [{} ], reach {} chunks | "
-                             "{} rebuilds against {} ticks held still | culled {} empty, {} "
-                             "inner, {} off-grid",
-                             vs.requested, vista.config().radiusUnits,
+                    LOG_INFO("[Editor] Vista: {} chunks, cubic clipmap half-extent {} units "
+                             "[{} ], reach {} chunks across | {} rebuilds against {} ticks held "
+                             "still | culled {} empty, {} in the cutout, {} off-grid",
+                             vs.requested, vista.config().halfExtentUnits,
                              shells.empty() ? " none" : shells, vs.reachChunks,
                              vs.rebuilds, vs.heldStill,
-                             vs.culledEmpty, vs.culledInner, vs.culledGrid);
+                             vs.culledEmpty, vs.culledHole, vs.culledGrid);
                 }
 
                 LOG_INFO("[Editor] Pull sources: {} chunks from PageID feedback, {} from the "
@@ -1211,28 +1256,35 @@ namespace editor {
                 if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
                     const compute::svo::VoxelStreamingStats& ss = streamer->stats();
                     LOG_INFO("[Editor] Screen-space L1: {} requested / {} loaded this tick | "
-                             "scout {} requested / {} loaded | "
+                             "radial prefetch {} queued / {} loaded | "
                              "L2 sectors {} asked, {} read, {} already held",
                              ss.visibleRequested, ss.visibleLoaded,
-                             ss.scoutRequested, ss.scoutLoaded,
+                             ss.prefetchRequested, ss.prefetchLoaded,
                              ss.sectorsRequested, ss.sectorsFaulted, ss.sectorsAlreadyResident);
+                }
 
-                    if (streamer->scoutReady()) {
-                        const compute::svo::SvoScoutStats& sc = streamer->scoutStats();
+                if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
+                    if (rm->isVistaRenderEnabled()) {
+                        const compute::render::VistaRenderStats& vr = rm->vistaRenderStats();
 
                         std::string perCascade;
                         for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                            if (sc.foundByLod[lod] == 0) continue;
+                            if (vr.emittedAtLod[lod] == 0) continue;
                             if (!perCascade.empty()) perCascade += ' ';
                             perCascade += "L" + std::to_string(lod) + ":"
-                                        + std::to_string(sc.foundByLod[lod]);
+                                        + std::to_string(vr.emittedAtLod[lod]);
                         }
                         if (perCascade.empty()) perCascade = "none";
 
-                        LOG_INFO("[Editor] Scout: {} rays, {} unique pages last march [{}] | "
-                                 "{} fine + {} coarse served, {} list overflows",
-                                 sc.rays, sc.lastFound, perCascade,
-                                 sc.fineServed, sc.coarseServed, sc.overflowed);
+                        LOG_INFO("[Editor] Render list ({}): {} root(s), {} visited -> {} drawn "
+                                 "[{}] | {} descent(s), {} held coarse, {} depth-capped | "
+                                 "{} plug(s), {} HOLE(s) | {} culled empty, {} meshed empty",
+                                 rm->vistaRenderMode()
+                                     == compute::render::VistaRenderMode::SeamlessResidency
+                                     ? "seamless" : "max detail",
+                                 vr.roots, vr.visited, vr.emitted, perCascade,
+                                 vr.descents, vr.heldCoarse, vr.depthCapped,
+                                 vr.plugs, vr.holes, vr.culledEmpty, vr.meshedEmpty);
                     }
                 }
 
@@ -2544,19 +2596,16 @@ namespace editor {
             summary << "[files] pageid_requests.csv  " << packed.size() << " request(s)\n";
         }
 
-        if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
-            const compute::svo::SvoScoutStats& st = streamer->scoutStats();
-            summary << "\n[scout]\n"
-                    << "dispatches     " << st.dispatches << "\n"
-                    << "rays           " << st.rays << "\n"
-                    << "lastFound      " << st.lastFound << "\n"
-                    << "overflowed     " << st.overflowed << "\n"
-                    << "ancestorsAdded " << st.ancestorsAdded << "\n"
-                    << "foundByLod lod,count\n";
-            for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                summary << lod << "," << st.foundByLod[lod] << "\n";
-            }
-
+        if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+            const compute::svo::VoxelStreamingStats& st = streamer->stats();
+            summary << "\n[streamer]\n"
+                    << "residentChunks    " << st.residentChunks << "\n"
+                    << "desiredChunks     " << st.desiredChunks << "\n"
+                    << "activeLoadRadius  " << st.activeLoadRadius << "\n"
+                    << "prefetchRequested " << st.prefetchRequested << "\n"
+                    << "prefetchLoaded    " << st.prefetchLoaded << "\n"
+                    << "visibleRequested  " << st.visibleRequested << "\n"
+                    << "visibleLoaded     " << st.visibleLoaded << "\n";
         }
 
         summary.flush();

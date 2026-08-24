@@ -12,11 +12,18 @@ namespace compute::svo {
     struct NeededChunk {
         PageKey key    = kInvalidPageKey;
         float   distSq = 0.0f;
+
+        // The vista's baseline. It outranks everything else INSIDE its cascade -- never
+        // across cascades, because the coarse-to-fine order is what keeps an ancestor
+        // ahead of its children and that invariant outranks any priority.
+        bool guaranteed = false;
     };
 
     struct AdditionCandidate {
         PageKey key    = kInvalidPageKey;
         float   distSq = 0.0f;
+
+        bool guaranteed = false;
     };
 
     struct EvictionCandidate {

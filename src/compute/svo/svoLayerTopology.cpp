@@ -87,6 +87,7 @@ namespace compute::svo {
                 if (ref.lod == 0) {
                     int32_t cx = 0, cy = 0, cz = 0;
                     macroToChunk(pageIndex, gridX, gridZ, cx, cy, cz);
+
                     wrote = svo.stampPageTopology(cx, cy, cz, SVO_PAGE_L2_AVAILABLE);
                     out.placeableCascades |= 1u;
                 } else if (svo.coarseCascadeReady(ref.lod)) {

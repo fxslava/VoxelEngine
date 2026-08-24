@@ -238,8 +238,6 @@ namespace compute {
                 m_streamer->setDensityPager(m_densityPager.get());
 
                 m_streamer->setLayerRegistry(m_voxelLayers.get());
-
-                m_streamer->bringUpScout();
             }
 
             LOG_INFO("SimulationEngine: density paging ON -- {} arena slots ({:.1f} MiB of LOD0), "

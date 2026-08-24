@@ -139,6 +139,20 @@ namespace compute::render {
 
         svo::VirtualGeometryManager* geometry() { return &m_geometry; }
 
+        // Draw from the vista's own top-down render list rather than from a walk over
+        // whatever the cache holds. This is what makes the clipmap's coverage a property
+        // of the shells -- and with PageID feedback off, the shells are the only input, so
+        // the picture is the vista and nothing else.
+        void setVistaRenderEnabled(bool enabled) { m_vistaRenderEnabled = enabled; }
+        bool isVistaRenderEnabled() const { return m_vistaRenderEnabled; }
+
+        void setVistaRenderMode(VistaRenderMode mode) { m_geometry.vistaRender().setMode(mode); }
+        VistaRenderMode vistaRenderMode() const { return m_geometry.vistaRenderView().mode(); }
+
+        const VistaRenderStats& vistaRenderStats() const {
+            return m_geometry.vistaRenderView().stats();
+        }
+
         bool hasCachedMesh() const;
 
         bool isCachedGeometryPreferred() const;
@@ -243,6 +257,14 @@ namespace compute::render {
     private:
         std::vector<uint32_t> m_visibleScratch;
         svo::VirtualGeometryManager m_geometry;
+
+        bool m_vistaRenderEnabled = false;
+
+        // Set for the frame the render list actually produced something to draw, so the
+        // command builder and the blend constants read the same source.
+        bool m_vistaRenderActive = false;
+
+        const std::vector<MeshDrawItem>& activeDrawList(uint32_t lod) const;
         bool                  m_cacheEnabled = false;
 
         core::VoxelMemoryBudget m_cacheBudget;

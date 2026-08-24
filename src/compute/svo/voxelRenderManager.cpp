@@ -682,12 +682,17 @@ namespace compute::render {
         }
     }
 
+    const std::vector<MeshDrawItem>& VoxelRenderManager::activeDrawList(uint32_t lod) const {
+        if (m_vistaRenderActive) return m_geometry.vistaRenderView().drawList(lod);
+        return m_resolution.drawList(lod);
+    }
+
     void VoxelRenderManager::buildCachedMeshCommands(CUstream stream) {
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) m_meshCmdCount[m_frameSlot][lod] = 0;
         if (!m_cacheEnabled) return;
 
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            const std::vector<MeshDrawItem>& items = m_resolution.drawList(lod);
+            const std::vector<MeshDrawItem>& items = activeDrawList(lod);
             if (items.empty()) continue;
 
             m_meshCmdStaging.clear();
@@ -876,6 +881,16 @@ namespace compute::render {
                                        config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
                                        coarseGrid);
 
+            // The vista's list is built AFTER the record walk, not instead of it: the
+            // budget governor and the resolution counters read the record walk, and only
+            // the draw commands switch source. Turning the entity off is one bool.
+            m_vistaRenderActive = false;
+            if (m_vistaRenderEnabled) {
+                m_geometry.buildVistaRenderList(camVoxX, camVoxY, camVoxZ,
+                                                config.lodMinDist, config.lodMaxDist);
+                m_vistaRenderActive = true;
+            }
+
             m_lastCamVox[0] = camVoxX;
             m_lastCamVox[1] = camVoxY;
             m_lastCamVox[2] = camVoxZ;
@@ -889,15 +904,27 @@ namespace compute::render {
             const float toWorld = worldConfig.getVoxelSizeX();
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 MeshLodBlend blend;
-                blend.solidCount   = m_resolution.drawSolidCount(lod);
-                blend.fadeOutCount = m_resolution.drawFadeOutCount(lod);
-                blend.fadeInCount  = m_resolution.drawFadeInCount(lod);
-                blend.halfWidth    = config.lodBlendVoxels * toWorld;
 
-                blend.proceduralCount = m_resolution.drawProceduralCount(lod);
-                blend.layerCount      = m_resolution.drawLayerCount(lod);
-                blend.fallbackCount   = m_resolution.drawFallbackCount(lod);
+                if (m_vistaRenderActive) {
+                    // The top-down list is a partition, not a blend: a unit is drawn at one
+                    // cascade or at none. Cross-fading two cascades over one volume is the
+                    // overlap the traversal exists to make impossible, so every item is
+                    // solid and none of them fades.
+                    const uint32_t count =
+                        static_cast<uint32_t>(m_geometry.vistaRenderView().drawList(lod).size());
+                    blend.solidCount      = count;
+                    blend.proceduralCount = count;
+                } else {
+                    blend.solidCount   = m_resolution.drawSolidCount(lod);
+                    blend.fadeOutCount = m_resolution.drawFadeOutCount(lod);
+                    blend.fadeInCount  = m_resolution.drawFadeInCount(lod);
 
+                    blend.proceduralCount = m_resolution.drawProceduralCount(lod);
+                    blend.layerCount      = m_resolution.drawLayerCount(lod);
+                    blend.fallbackCount   = m_resolution.drawFallbackCount(lod);
+                }
+
+                blend.halfWidth       = config.lodBlendVoxels * toWorld;
                 blend.fadeOutBoundary = config.lodMaxDist[lod] * toWorld;
                 blend.fadeInBoundary  = (lod > 0 ? config.lodMaxDist[lod - 1] : 0.0f) * toWorld;
 

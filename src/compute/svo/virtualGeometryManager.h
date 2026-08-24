@@ -11,6 +11,7 @@
 #include "compute/svo/svoManager.h"
 #include "compute/svo/virtualGeometryFrame.h"
 #include "compute/svo/vistaManager.h"
+#include "compute/svo/vistaRenderManager.h"
 
 #include <array>
 #include <cstdint>
@@ -67,6 +68,10 @@ namespace compute::svo {
 
         uint32_t vistaChunks   = 0;
         uint32_t feedbackChunks = 0;
+
+        // Mode A's plugs, folded into the needed set by the same want() filter as the
+        // other two ways in.
+        uint32_t plugChunks = 0;
     };
 
     class VirtualGeometryManager final : public IGeometryLedger, public IGeometryPhaseSink {
@@ -112,9 +117,17 @@ namespace compute::svo {
         VistaManager&       vista()     { return m_vista; }
         const VistaManager& vistaView() const { return m_vista; }
 
-        void setVistaOccupancy(VistaManager::OccupancyFn fn) {
-            m_vista.setOccupancy(std::move(fn));
-        }
+        render::VistaRenderManager&       vistaRender()     { return m_vistaRender; }
+        const render::VistaRenderManager& vistaRenderView() const { return m_vistaRender; }
+
+        // Builds the draw list top-down from the vista's own units. Called from the render
+        // side, which is where the camera bands live; the plugs it produces are folded into
+        // the NEXT buildNeeded(), so a hole reported here is asked for rather than merely
+        // counted.
+        void buildVistaRenderList(float camVoxX, float camVoxY, float camVoxZ,
+                                  const float* lodMinDist, const float* lodMaxDist);
+
+        void setVistaOccupancy(VistaManager::OccupancyFn fn);
 
         // Debug isolation. With feedback off the vista is the only thing driving the
         // cache, which is what makes the shells' rotation invariance and their empty-space
@@ -268,6 +281,8 @@ namespace compute::svo {
         VistaManager m_vista;
         bool         m_vistaEnabled    = true;
         bool         m_feedbackEnabled = true;
+
+        render::VistaRenderManager m_vistaRender;
 
         std::unordered_set<PageKey> m_neededSeen;
 

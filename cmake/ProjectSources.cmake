@@ -223,11 +223,6 @@ set(SOURCE_COMPUTE_SVO
     # and injects into whatever is already resident. Header only until the ABM's
     # read path lands -- see ARCHITECTURE_ROADMAP.md.
     src/compute/svo/autonomousBrushManager.h
-    # The scout raymarcher's host side: one ray per screen tile through the
-    # cascade chain, reporting what the camera needs and does not have. Replaces
-    # the radius bootstrap shell, which could only ever ask for FINE chunks near
-    # the viewer -- see svoScout.h.
-    src/compute/svo/svoScout.h src/compute/svo/svoScout.cpp
     # The 4x4x4 unit the codec batches in, at every cascade, plus the key that
     # tells one cascade's sectors from another's. Device-free: this is the
     # arithmetic whose failure mode is geometry in a cell nobody authored.
@@ -274,7 +269,7 @@ set(SOURCE_COMPUTE_SVO
     # ...and the merge of a layer's LOCAL SVO into the GLOBAL page tables, which
     # is what stops a cold-loaded `.voxel` being invisible: an unstamped layer
     # leaves the table EMPTY, EMPTY means "there was never anything here", and
-    # every scout ray takes the empty-space skip over the whole world. Also
+    # every reader of the tables treats the whole world as air. Also
     # holds rule 3's ancestor expansion and rule 4's walk up the tree, because
     # the two must agree about which group a chunk belongs to.
     src/compute/svo/svoLayerTopology.h src/compute/svo/svoLayerTopology.cpp
@@ -301,6 +296,11 @@ set(SOURCE_COMPUTE_SVO
     # CUDA, which is what makes the ordering laws provable against fakes.
     src/compute/svo/virtualGeometryFrame.h src/compute/svo/virtualGeometryFrame.cpp
     src/compute/svo/vistaManager.h src/compute/svo/vistaManager.cpp
+    # What is DRAWN, decided top-down from the vista's own list rather than by
+    # walking whatever the cache happens to hold. Device-free: it takes the shells
+    # and a residency query and produces draw items and plug commands, so the
+    # overlap and hole laws are provable against fakes.
+    src/compute/svo/vistaRenderManager.h src/compute/svo/vistaRenderManager.cpp
     # The machine the frame drives: the ledger and the sink over the real mesh
     # pool. One batch per frame, estimate and mesh chained on one stream inside
     # the tick, so nothing can supersede a batch mid-flight.
@@ -491,6 +491,9 @@ set(TEST_SUITES
     # whole migration rests on, asserted before any of the GPU halves move.
     tests/suites/test_virtual_geometry_frame.cpp
     tests/suites/test_vista_manager.cpp
+    # Device-free: the two render modes over a fake cache. Mode B may never overlap
+    # and may never hole; Mode A may hole, but only where it also commanded a plug.
+    tests/suites/test_vista_render_manager.cpp
     tests/suites/test_mesh_cache_sizing.cpp
     tests/suites/test_mesh_cache.cpp
     # Needs CUDA *and* D3D12: the geometry pool's device paths. Every assertion
@@ -542,16 +545,11 @@ set(TEST_SUITES
     # answers. Both bakes run through VoxelizeTask rather than the synchronous
     # core, because the path that ships is the background one.
     tests/suites/test_voxelizer_compression.cpp
-    # Needs CUDA: the scout raymarcher. Its output is only ever a residency
-    # request, so a march that reports the WRONG page shows up as pages
-    # streaming in where the camera is not looking -- which reads as a streaming
-    # bug rather than as a ray that went the wrong way.
-    tests/suites/test_svo_scout.cpp
     # The cold-load fixed point, and the two walks of the cascade chain that
     # rules 3 and 4 make in opposite directions. The ancestor algebra half needs
     # no device; the stamp half does, because the thing under test is a REAL
     # bake's directory transcribed into a REAL page table. Its headline case
-    # marches the scout before and after the stamp -- the before half is the bug.
+    # reads the tables before and after the stamp -- the before half is the bug.
     tests/suites/test_svo_layer_topology.cpp
     # Needs CUDA: rule 4's mesher plug. A chunk whose density is missing, meshed
     # from its resident coarse parent, and every vertex of the result inside the
@@ -654,10 +652,6 @@ set(CUDA_KERNELS
     "src/kernels/voxelize.cu"
     "src/kernels/mc.cu"
     "src/kernels/svo.cu"
-    # The scout raymarcher. CUDA rather than HLSL because it READS THE PAGE
-    # TABLES, which are cuMemAlloc allocations a D3D12 shader cannot see -- see
-    # the header of svo_scout.cu for why mirroring them would be worse.
-    "src/kernels/svo_scout.cu"
     "src/kernels/render.cu"
     "src/kernels/pyramid.cu"
     "src/kernels/erosion.cu"

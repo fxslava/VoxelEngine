@@ -129,6 +129,18 @@ namespace core {
         bool feedbackDrivesCache = true;
         uint32_t chunksFromFeedback = 0;
         uint32_t chunksFromVista    = 0;
+
+        // The render list manager: what the top-down walk over the vista's own units did
+        // this frame. `renderHoles` is the number that matters -- a volume the traversal
+        // wanted covered and could not cover.
+        bool     renderListDrawsTheFrame = false;
+        uint32_t renderListMode  = 0;
+        uint32_t renderRoots     = 0;
+        uint32_t renderEmitted   = 0;
+        uint32_t renderHeldCoarse = 0;
+        uint32_t renderPlugs     = 0;
+        uint32_t renderHoles     = 0;
+        uint32_t chunksFromPlugs = 0;
     };
 
     enum class GeometryCacheState : uint8_t {
@@ -372,6 +384,11 @@ namespace core {
         std::function<void(bool)> cmdSetCachedGeometry;
 
         std::function<void(bool)> cmdSetPageIdFeedback;
+
+        std::function<void(bool)> cmdSetVistaRenderList;
+
+        // 0 = max detail with fallback plugs, 1 = seamless residency.
+        std::function<void(uint32_t)> cmdSetVistaRenderMode;
 
         std::function<uint32_t()> queryVoxelMeshDebugMode;
         std::function<void(uint32_t)> cmdSetVoxelMeshDebugMode;

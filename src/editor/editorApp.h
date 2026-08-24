@@ -41,6 +41,17 @@ namespace editor {
         uint32_t headlessHeight = 1080;
 
         bool dumpDiagnosticsOnExit = false;
+
+        // The render list manager. Off is the record walk that shipped; on is the
+        // top-down walk over the vista's own units. `renderListSeamless` picks Mode B
+        // (hold the group) over Mode A (plug the gaps).
+        bool renderList         = false;
+        bool renderListSeamless = true;
+
+        // Turn PageID feedback off at startup, so the vista is the only thing filling the
+        // cache AND the only thing drawing from it. This is the configuration the render
+        // list's coverage claim is about.
+        bool disableFeedback = false;
     };
 
     enum class CameraDrag {

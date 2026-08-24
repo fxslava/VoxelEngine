@@ -1,5 +1,6 @@
 #include "compute/svo/vistaManager.h"
 
+#include "compute/svo/voxelizeFootprint.h"
 #include "core/logger.h"
 
 #include <algorithm>
@@ -7,8 +8,18 @@
 
 namespace compute::svo {
     namespace {
-        uint32_t ceilDivU(uint32_t a, uint32_t b) {
-            return b == 0 ? 0u : (a / b) + ((a % b) ? 1u : 0u);
+        // Round toward -inf / +inf to a multiple of m. Integer, signed, and correct for
+        // negatives: a divide truncates toward zero, which folds chunk -1 and chunk 0 into
+        // the same cell and puts a seam through the world axis.
+        int32_t floorTo(int32_t v, int32_t m) {
+            if (m <= 1) return v;
+            const int32_t q = (v >= 0) ? (v / m) : -(((-v) + m - 1) / m);
+            return q * m;
+        }
+
+        int32_t ceilTo(int32_t v, int32_t m) {
+            if (m <= 1) return v;
+            return floorTo(v + m - 1, m);
         }
     }
 
@@ -19,38 +30,42 @@ namespace compute::svo {
 
         m_world  = world;
         m_config = config;
+        m_config.halfExtentUnits = std::max(kVistaMinHalfExtentUnits, m_config.halfExtentUnits);
 
         m_gridX = world.gridX;
         m_gridY = world.gridY;
         m_gridZ = world.gridZ;
 
-        m_chunkX = world.getVoxelSizeX() * SVO_PAGE_DIM;
-        m_chunkY = world.getVoxelSizeY() * SVO_PAGE_DIM;
-        m_chunkZ = world.getVoxelSizeZ() * SVO_PAGE_DIM;
+        m_chunkSpan = voxelizePageSpan(world, 0);
+        if (!(m_chunkSpan > 0.0f)) return false;
 
         m_dirty = true;
 
-        LOG_INFO("[Vista] Ready: a {}-unit sphere at every live cascade. Nothing here reads "
-                 "the frustum -- the shells surround the camera, so turning it costs nothing "
-                 "and only moving rebuilds anything.",
-                 m_config.radiusUnits);
+        LOG_INFO("[Vista] Ready: nested clipping CUBES, half-extent {} units at every live "
+                 "cascade. Every box and every hole is an exact whole number of the next live "
+                 "cascade's units, so a cascade's cutout IS the box below it -- there is no "
+                 "curved boundary for a chunk to fall through. Nothing here reads the frustum.",
+                 m_config.halfExtentUnits);
         return true;
     }
 
     void VistaManager::destroy() {
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             m_shell[lod] = Shell{};
-            m_unitKnown[lod] = false;
+            m_box[lod]   = VistaBox{};
+            m_hole[lod]  = VistaBox{};
         }
         m_needed.clear();
         m_gridX = m_gridY = m_gridZ = 0;
-        m_hasEye = false;
-        m_dirty  = true;
-        m_stats  = VistaStats{};
+        m_hasEye  = false;
+        m_camKnown = false;
+        m_dirty   = true;
+        m_stats   = VistaStats{};
     }
 
     void VistaManager::setConfig(const VistaConfig& config) {
         m_config = config;
+        m_config.halfExtentUnits = std::max(kVistaMinHalfExtentUnits, m_config.halfExtentUnits);
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) m_shell[lod].built = false;
         invalidate();
     }
@@ -62,6 +77,30 @@ namespace compute::svo {
         invalidate();
     }
 
+    uint32_t VistaManager::nextLiveAbove(uint32_t lod) const {
+        for (uint32_t up = lod + 1u; up < SVO_MAX_LODS; ++up) {
+            if (live(up)) return up;
+        }
+        return SVO_MAX_LODS;
+    }
+
+    uint32_t VistaManager::nextLiveBelow(uint32_t lod) const {
+        for (uint32_t down = lod; down-- > 0; ) {
+            if (live(down)) return down;
+        }
+        return SVO_MAX_LODS;
+    }
+
+    uint32_t VistaManager::alignmentFor(uint32_t lod) const {
+        const uint32_t above = nextLiveAbove(lod);
+
+        // The coarsest live cascade has nobody to cut a hole for it, so it need only be a
+        // whole number of its own units.
+        if (above >= SVO_MAX_LODS) return coarseGroupSpan(lod);
+
+        return coarseGroupSpan(above);
+    }
+
     WorldBounds VistaManager::unitBounds(uint32_t lod, int32_t gx, int32_t gy, int32_t gz) const {
         WorldBounds box;
         if (lod >= SVO_MAX_LODS) return box;
@@ -71,92 +110,127 @@ namespace compute::svo {
         const int32_t cx0 = gx * span, cy0 = gy * span, cz0 = gz * span;
         const int32_t cx1 = cx0 + span, cy1 = cy0 + span, cz1 = cz0 + span;
 
-        box.min = { m_world.worldMin.x + cx0 * m_chunkX,
-                    m_world.worldMin.y + cy0 * m_chunkY,
-                    m_world.worldMin.z + cz0 * m_chunkZ };
-        box.max = { m_world.worldMin.x + cx1 * m_chunkX,
-                    m_world.worldMin.y + cy1 * m_chunkY,
-                    m_world.worldMin.z + cz1 * m_chunkZ };
+        box.min = { m_world.worldMin.x + cx0 * m_chunkSpan,
+                    m_world.worldMin.y + cy0 * m_chunkSpan,
+                    m_world.worldMin.z + cz0 * m_chunkSpan };
+        box.max = { m_world.worldMin.x + cx1 * m_chunkSpan,
+                    m_world.worldMin.y + cy1 * m_chunkSpan,
+                    m_world.worldMin.z + cz1 * m_chunkSpan };
         return box;
     }
 
     float VistaManager::distSqToChunk(uint32_t cx, uint32_t cy, uint32_t cz) const {
         if (!m_hasEye) return 0.0f;
 
-        const float dx = m_world.worldMin.x + (cx + 0.5f) * m_chunkX - m_eyeX;
-        const float dy = m_world.worldMin.y + (cy + 0.5f) * m_chunkY - m_eyeY;
-        const float dz = m_world.worldMin.z + (cz + 0.5f) * m_chunkZ - m_eyeZ;
+        const float dx = m_world.worldMin.x + (cx + 0.5f) * m_chunkSpan - m_eyeX;
+        const float dy = m_world.worldMin.y + (cy + 0.5f) * m_chunkSpan - m_eyeY;
+        const float dz = m_world.worldMin.z + (cz + 0.5f) * m_chunkSpan - m_eyeZ;
         return dx * dx + dy * dy + dz * dz;
     }
 
-    bool VistaManager::unitOf(uint32_t lod, float wx, float wy, float wz,
-                              int32_t& gx, int32_t& gy, int32_t& gz) const {
-        if (lod >= SVO_MAX_LODS) return false;
-
-        const float fx = (wx - m_world.worldMin.x) / m_chunkX;
-        const float fy = (wy - m_world.worldMin.y) / m_chunkY;
-        const float fz = (wz - m_world.worldMin.z) / m_chunkZ;
-
-        const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
-
-        const auto floorDiv = [span](float f) {
-            const int32_t c = static_cast<int32_t>(std::floor(f));
-            return (c >= 0) ? (c / span) : -(((-c) + span - 1) / span);
-        };
-
-        gx = floorDiv(fx);
-        gy = floorDiv(fy);
-        gz = floorDiv(fz);
+    bool VistaManager::cameraChunk(int32_t& cx, int32_t& cy, int32_t& cz) const {
+        if (!m_camKnown) return false;
+        cx = m_camChunk[0]; cy = m_camChunk[1]; cz = m_camChunk[2];
         return true;
     }
 
-    void VistaManager::rebuildShell(uint32_t lod, uint32_t inner) {
+    bool VistaManager::holdsUnit(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const {
+        if (lod >= SVO_MAX_LODS || !live(lod)) return false;
+
+        const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
+
+        // The key names the unit's ANCHOR chunk, so snap back to the unit before asking.
+        const int32_t ax = floorTo(cx, span);
+        const int32_t ay = floorTo(cy, span);
+        const int32_t az = floorTo(cz, span);
+
+        if (!m_box[lod].containsRange(ax, ay, az, ax + span, ay + span, az + span)) return false;
+
+        // Inside the cutout is the finer cascade's job, not this one's.
+        return !m_hole[lod].containsRange(ax, ay, az, ax + span, ay + span, az + span);
+    }
+
+    void VistaManager::computeBoxes(int32_t camCx, int32_t camCy, int32_t camCz) {
+        const int32_t cam[3] = { camCx, camCy, camCz };
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            m_box[lod]  = VistaBox{};
+            m_hole[lod] = VistaBox{};
+
+            if (!live(lod)) continue;
+
+            const int32_t span  = static_cast<int32_t>(coarseGroupSpan(lod));
+            const int32_t half  = static_cast<int32_t>(m_config.halfExtentUnits) * span;
+            const int32_t align = static_cast<int32_t>(alignmentFor(lod));
+
+            VistaBox box;
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                box.lo[axis] = floorTo(cam[axis] - half, align);
+                box.hi[axis] = ceilTo (cam[axis] + half, align);
+            }
+            box.valid = true;
+            m_box[lod] = box;
+        }
+
+        // The cutout of a cascade is EXACTLY the box of the next live cascade below it --
+        // not a rounded copy of it, the same integers. That is the whole of the
+        // seamlessness argument: the two sets are complementary by construction rather
+        // than by two calculations agreeing.
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (!live(lod)) continue;
+
+            const uint32_t below = nextLiveBelow(lod);
+            if (below >= SVO_MAX_LODS) continue;
+
+            m_hole[lod] = m_box[below];
+        }
+    }
+
+    void VistaManager::rebuildShell(uint32_t lod) {
         Shell& shell = m_shell[lod];
         shell.anchors.clear();
-        shell.inner = inner;
+        shell.box   = m_box[lod];
+        shell.hole  = m_hole[lod];
         shell.built = true;
 
         ++m_stats.shellsRebuilt;
 
+        if (m_box[lod].empty()) return;
+
         const CoarseGrid grid = coarseGridFor(m_gridX, m_gridY, m_gridZ, lod);
         if (grid.cells() == 0) return;
 
-        const int32_t  span  = static_cast<int32_t>(coarseGroupSpan(lod));
-        const int32_t  R     = static_cast<int32_t>(m_config.radiusUnits);
-        const int32_t  outer2 = R * R;
-        const int32_t  inner2 = static_cast<int32_t>(inner) * static_cast<int32_t>(inner);
+        const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
 
-        const int32_t ox = m_cameraUnit[lod][0];
-        const int32_t oy = m_cameraUnit[lod][1];
-        const int32_t oz = m_cameraUnit[lod][2];
+        const VistaBox& box  = m_box[lod];
+        const VistaBox& hole = m_hole[lod];
 
-        for (int32_t dz = -R; dz <= R; ++dz) {
-            for (int32_t dy = -R; dy <= R; ++dy) {
-                for (int32_t dx = -R; dx <= R; ++dx) {
-                    const int32_t r2 = dx * dx + dy * dy + dz * dz;
-                    if (r2 > outer2) continue;
+        // The box is a whole number of this cascade's units by construction, so this walk
+        // is over units and never over a partial one.
+        for (int32_t cz = box.lo[2]; cz < box.hi[2]; cz += span) {
+            for (int32_t cy = box.lo[1]; cy < box.hi[1]; cy += span) {
+                for (int32_t cx = box.lo[0]; cx < box.hi[0]; cx += span) {
+                    if (hole.containsRange(cx, cy, cz, cx + span, cy + span, cz + span)) {
+                        ++m_stats.culledHole;
+                        continue;
+                    }
 
-                    // The hole is cut to what the finer cascades ACHIEVED, not to a nominal
-                    // radius. A cascade that is masked off contributes nothing to `covered`,
-                    // so its share of the hole never opens and no annulus goes uncovered.
-                    if (r2 <= inner2) { ++m_stats.culledInner; continue; }
+                    if (cx < 0 || cy < 0 || cz < 0 ||
+                        cx >= (int32_t)m_gridX || cy >= (int32_t)m_gridY ||
+                        cz >= (int32_t)m_gridZ) {
+                        ++m_stats.culledGrid;
+                        continue;
+                    }
 
-                    const int32_t gx = ox + dx, gy = oy + dy, gz = oz + dz;
-                    if (gx < 0 || gy < 0 || gz < 0 ||
-                        gx >= (int32_t)grid.x || gy >= (int32_t)grid.y || gz >= (int32_t)grid.z) {
+                    const int32_t gx = cx / span, gy = cy / span, gz = cz / span;
+                    if (gx >= (int32_t)grid.x || gy >= (int32_t)grid.y ||
+                        gz >= (int32_t)grid.z) {
                         ++m_stats.culledGrid;
                         continue;
                     }
 
                     if (m_occupied && !m_occupied(unitBounds(lod, gx, gy, gz))) {
                         ++m_stats.culledEmpty;
-                        continue;
-                    }
-
-                    const int32_t cx = gx * span, cy = gy * span, cz = gz * span;
-                    if (cx >= (int32_t)m_gridX || cy >= (int32_t)m_gridY ||
-                        cz >= (int32_t)m_gridZ) {
-                        ++m_stats.culledGrid;
                         continue;
                     }
 
@@ -171,13 +245,17 @@ namespace compute::svo {
 
         uint32_t total = 0;
         m_stats.reachChunks = 0;
+
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            m_stats.perLod[lod] = static_cast<uint32_t>(m_shell[lod].anchors.size());
+            m_stats.perLod[lod]     = static_cast<uint32_t>(m_shell[lod].anchors.size());
+            m_stats.boxChunks[lod]  = m_box[lod].chunks();
+            m_stats.holeChunks[lod] = m_hole[lod].chunks();
             total += m_stats.perLod[lod];
 
-            // Reach is what a cascade that actually emitted something covers. A shell whose
-            // every unit fell inside the hole or off the grid extends nothing.
-            if (m_stats.perLod[lod] > 0) m_stats.reachChunks = m_stats.coveredChunks[lod];
+            // Reach is the outermost live box's extent along X, in chunks.
+            if (live(lod) && !m_box[lod].empty()) {
+                m_stats.reachChunks = static_cast<uint32_t>(m_box[lod].hi[0] - m_box[lod].lo[0]);
+            }
         }
         m_needed.reserve(total);
 
@@ -188,8 +266,11 @@ namespace compute::svo {
                 const uint32_t cz  = rem / m_gridX;
                 const uint32_t cx  = rem % m_gridX;
 
+                // Guaranteed: the vista is the hole-free baseline, so its chunks outrank
+                // feedback inside their cascade and the eviction queue may not name them
+                // while they are still inside their box.
                 m_needed.push_back({ makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),
-                                     distSqToChunk(cx, cy, cz) });
+                                     distSqToChunk(cx, cy, cz), true });
             }
         }
 
@@ -202,59 +283,75 @@ namespace compute::svo {
         m_eyeX = ex; m_eyeY = ey; m_eyeZ = ez;
         m_hasEye = true;
 
-        bool moved[SVO_MAX_LODS] = {};
-        bool anyMoved = false;
+        const auto chunkOfAxis = [this](float w, float originMin) {
+            return static_cast<int32_t>(std::floor((w - originMin) / m_chunkSpan));
+        };
 
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if (!live(lod)) continue;
+        const int32_t camCx = chunkOfAxis(ex, m_world.worldMin.x);
+        const int32_t camCy = chunkOfAxis(ey, m_world.worldMin.y);
+        const int32_t camCz = chunkOfAxis(ez, m_world.worldMin.z);
 
-            int32_t gx = 0, gy = 0, gz = 0;
-            unitOf(lod, ex, ey, ez, gx, gy, gz);
+        const bool moved = !m_camKnown || camCx != m_camChunk[0]
+                                       || camCy != m_camChunk[1]
+                                       || camCz != m_camChunk[2];
 
-            if (!m_unitKnown[lod] ||
-                gx != m_cameraUnit[lod][0] || gy != m_cameraUnit[lod][1] ||
-                gz != m_cameraUnit[lod][2]) {
-                m_cameraUnit[lod][0] = gx;
-                m_cameraUnit[lod][1] = gy;
-                m_cameraUnit[lod][2] = gz;
-                m_unitKnown[lod] = true;
-                moved[lod] = true;
-                anyMoved = true;
-            }
-        }
-
-        if (!anyMoved && !m_dirty) {
+        if (!moved && !m_dirty) {
             ++m_stats.heldStill;
             return false;
         }
 
-        // Nested dolls: walk fine to coarse carrying how far the cascades below already
-        // reach, in chunks. Each shell cuts a hole exactly that big and then extends the
-        // reach itself. A dead cascade extends nothing, so the next live one inherits the
-        // smaller hole rather than leaving a ring nothing draws.
-        uint32_t covered = 0;
+        m_camChunk[0] = camCx;
+        m_camChunk[1] = camCy;
+        m_camChunk[2] = camCz;
+        m_camKnown    = true;
+
+        // Both boxes and cutouts are recomputed together, because a cascade's cutout is a
+        // cascade below's box and the two must never be one frame apart.
+        VistaBox previousBox[SVO_MAX_LODS];
+        VistaBox previousHole[SVO_MAX_LODS];
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            previousBox[lod]  = m_box[lod];
+            previousHole[lod] = m_hole[lod];
+        }
+
+        computeBoxes(camCx, camCy, camCz);
+
+        bool anyRebuilt = false;
 
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            m_stats.coveredChunks[lod] = 0;
-            m_stats.innerRadius[lod]   = 0;
-
             if (!live(lod)) {
                 m_shell[lod].anchors.clear();
                 m_shell[lod].built = false;
                 continue;
             }
 
-            const uint32_t span  = coarseGroupSpan(lod);
-            const uint32_t inner = std::min(ceilDivU(covered, span), m_config.radiusUnits);
+            // A cascade's box only moves when the camera crosses one of its ALIGNMENT
+            // boundaries, which is the next live cascade's unit -- so a deep cascade is
+            // rebuilt almost never, and a sub-unit step rebuilds nothing at all.
+            const bool boxMoved = m_box[lod].lo[0] != previousBox[lod].lo[0]
+                               || m_box[lod].lo[1] != previousBox[lod].lo[1]
+                               || m_box[lod].lo[2] != previousBox[lod].lo[2]
+                               || m_box[lod].hi[0] != previousBox[lod].hi[0]
+                               || m_box[lod].hi[1] != previousBox[lod].hi[1]
+                               || m_box[lod].hi[2] != previousBox[lod].hi[2];
 
-            if (m_dirty || moved[lod] || !m_shell[lod].built || m_shell[lod].inner != inner) {
-                rebuildShell(lod, inner);
+            const bool holeMoved = m_hole[lod].valid != previousHole[lod].valid
+                                || m_hole[lod].lo[0] != previousHole[lod].lo[0]
+                                || m_hole[lod].lo[1] != previousHole[lod].lo[1]
+                                || m_hole[lod].lo[2] != previousHole[lod].lo[2]
+                                || m_hole[lod].hi[0] != previousHole[lod].hi[0]
+                                || m_hole[lod].hi[1] != previousHole[lod].hi[1]
+                                || m_hole[lod].hi[2] != previousHole[lod].hi[2];
+
+            if (m_dirty || boxMoved || holeMoved || !m_shell[lod].built) {
+                rebuildShell(lod);
+                anyRebuilt = true;
             }
+        }
 
-            covered = m_config.radiusUnits * span;
-
-            m_stats.innerRadius[lod]   = inner;
-            m_stats.coveredChunks[lod] = covered;
+        if (!anyRebuilt && !m_dirty) {
+            ++m_stats.heldStill;
+            return false;
         }
 
         publish();

@@ -8,7 +8,6 @@
 #include "compute/svo/sectorSpace.h"
 #include "compute/svo/svoLayerTopology.h"
 #include "compute/svo/svoManager.h"
-#include "compute/svo/svoScout.h"
 #include "compute/svo/voxelLayer.h"
 #include "core/pageIdFeedback.h"
 
@@ -229,36 +228,6 @@ protected:
         ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     }
 
-    static ScoutView lookingAlongX() {
-        ScoutView view;
-        view.eye     = { 1.0f, kSpan * 0.5f, kSpan * 0.5f };
-        view.forward = { 1.0f, 0.0f, 0.0f };
-        view.right   = { 0.0f, 0.0f, -1.0f };
-        view.up      = { 0.0f, 1.0f, 0.0f };
-        view.fovY    = 1.0f;
-        view.aspect  = 1.0f;
-        view.nearZ   = 0.0f;
-        return view;
-    }
-
-    void march(SvoScout& scout, bool hierarchy,
-               std::vector<uint32_t>& fine,
-               std::vector<SvoScout::CoarseRequest>& coarse) {
-        SvoScoutConfig config;
-        config.maxFineRequestsPerTick   = 4096;
-        config.maxCoarseRequestsPerTick = 4096;
-        config.hierarchyGuarantee       = hierarchy;
-        ASSERT_TRUE(scout.initialize(cuda, &svo, config));
-
-        const ScoutView view = lookingAlongX();
-        scout.update(view, stream);
-        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-        scout.update(view, stream);
-        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
-
-        scout.takeFineRequests(fine);
-        scout.takeCoarseRequests(coarse);
-    }
 };
 
 TEST_F(SvoLayerTopologyTest, AnUnstampedLayerIsInvisibleToTheTable) {
@@ -355,7 +324,7 @@ TEST_F(SvoLayerTopologyTest, AMismatchedGridIsRefusedRatherThanResampled) {
     other.destroy();
 }
 
-TEST_F(SvoLayerTopologyTest, TheScoutFindsAStampedLayerAndNotAnUnstampedOne) {
+TEST_F(SvoLayerTopologyTest, AStampedLayerIsTheOnlyThingTheTableNames) {
     bringUp();
 
     std::vector<Chunk> wall;
@@ -365,76 +334,36 @@ TEST_F(SvoLayerTopologyTest, TheScoutFindsAStampedLayerAndNotAnUnstampedOne) {
     ASSERT_NE(makeLayer(1, wall), nullptr);
     publishTables();
 
-    std::vector<uint32_t> before;
-    std::vector<SvoScout::CoarseRequest> beforeCoarse;
-    SvoScout cold;
-    march(cold,  true, before, beforeCoarse);
-
-    EXPECT_TRUE(before.empty())
-        << "an unstamped layer reads as EMPTY, and EMPTY is skipped rather than "
-           "asked about -- which is the whole of the cold-load bug";
+    for (const Chunk& c : wall) {
+        EXPECT_EQ(stateAt(c.x, c.y, c.z), SVO_PAGE_EMPTY)
+            << "an unstamped layer reads as EMPTY, and EMPTY is skipped rather than "
+               "asked about -- which is the whole of the cold-load bug";
+    }
 
     const LayerTopologyStamp stamp = stampLayerTopology(svo, *layers.find(1));
     ASSERT_EQ(stamp.totalStamped(), wall.size());
     publishTables();
 
-    std::vector<uint32_t> after;
-    std::vector<SvoScout::CoarseRequest> afterCoarse;
-    SvoScout warm;
-    march(warm,  true, after, afterCoarse);
+    uint32_t named = 0;
+    for (uint32_t macroIdx = 0; macroIdx < kGrid * kGrid * kGrid; ++macroIdx) {
+        if (svo.getHostPageTable()[macroIdx] == SVO_PAGE_EMPTY) continue;
+        ++named;
 
-    ASSERT_FALSE(after.empty()) << "the stamped wall must be discoverable";
-
-    for (const uint32_t macroIdx : after) {
         const bool owned = std::any_of(wall.begin(), wall.end(), [&](const Chunk& c) {
             return macroOf(c.x, c.y, c.z) == macroIdx;
         });
         EXPECT_TRUE(owned) << "unexpected macro index " << macroIdx;
     }
+    EXPECT_EQ(named, wall.size());
 }
 
-namespace {
-    uint32_t missingParents(const std::vector<uint32_t>& fine,
-                            const std::vector<SvoScout::CoarseRequest>& coarse,
-                            uint32_t deepestLive) {
-        const auto queued = [&](uint32_t lod, uint32_t index) {
-            return std::any_of(coarse.begin(), coarse.end(),
-                               [&](const SvoScout::CoarseRequest& r) {
-                                   return r.lod == lod && r.groupIndex == index;
-                               });
-        };
-
-        const auto parentsOf = [&](int32_t cx, int32_t cy, int32_t cz, uint32_t fromLod) {
-            uint32_t missing = 0;
-            for (uint32_t lod = fromLod + 1u; lod <= deepestLive; ++lod) {
-                const GroupRef group = coarseGroupOf(cx, cy, cz, lod, kGrid, kGrid, kGrid);
-                if (!group.valid) continue;
-                if (!queued(lod, group.index)) ++missing;
-            }
-            return missing;
-        };
-
-        uint32_t missing = 0;
-
-        for (const uint32_t macroIdx : fine) {
-            const int32_t cy = int32_t(macroIdx / (kGrid * kGrid));
-            const int32_t cz = int32_t((macroIdx / kGrid) % kGrid);
-            const int32_t cx = int32_t(macroIdx % kGrid);
-            missing += parentsOf(cx, cy, cz, 0);
-        }
-
-        for (const SvoScout::CoarseRequest& r : coarse) {
-            const GroupAnchor anchor = coarseGroupAnchor(r.groupIndex, r.lod, kGrid, kGrid, kGrid);
-            if (!anchor.valid) continue;
-            missing += parentsOf(anchor.cx, anchor.cy, anchor.cz, r.lod);
-        }
-
-        return missing;
-    }
-
-}
-
-TEST_F(SvoLayerTopologyTest, TheQueuesAreClosedUnderParenthood) {
+// Rule 3's guarantee, moved off the raymarcher that used to carry it. A request set closed
+// under parenthood was only ever a restatement of this: a node that holds something is not
+// allowed to have an ancestor that says nothing is there. The raymarcher that used to carry
+// this could rebuild the closure per march; the tables have to hold it all the time, because
+// the draw side reads them every frame and a coarse EMPTY is a licence to draw nothing over
+// a child that has geometry.
+TEST_F(SvoLayerTopologyTest, TheTablesAreClosedUnderParenthood) {
     bringUp({ 1, 2, 3 });
 
     std::vector<Chunk> wall;
@@ -443,63 +372,53 @@ TEST_F(SvoLayerTopologyTest, TheQueuesAreClosedUnderParenthood) {
     }
     ASSERT_NE(makeLayer(1, wall), nullptr);
     ASSERT_GT(stampLayerTopology(svo, *layers.find(1)).totalStamped(), 0u);
-    publishTables();
 
-    std::vector<uint32_t> fine;
-    std::vector<SvoScout::CoarseRequest> coarse;
-    SvoScout scout;
-    march(scout,  true, fine, coarse);
+    const SvoManager::TopologyAudit audit = svo.auditTopologyConservatism();
 
-    ASSERT_FALSE(fine.empty() && coarse.empty())
-        << "nothing was discovered, so there is no guarantee to check";
-
-    EXPECT_EQ(missingParents(fine, coarse, 3u), 0u);
-    EXPECT_GT(scout.stats().ancestorsAdded, 0u);
+    EXPECT_EQ(audit.chunksNonEmpty, wall.size());
+    EXPECT_EQ(audit.cascadesWalked, 3u);
+    EXPECT_EQ(audit.violations, 0u)
+        << "chunk " << audit.firstViolationChunk << " is non-empty and its LOD"
+        << audit.firstViolationLod << " group reads EMPTY";
 }
 
-TEST_F(SvoLayerTopologyTest, WithoutTheGuaranteeTheParentsAreMissing) {
+// The construction the audit above rests on. A coarse entry that could be told it is
+// EMPTY would be a parent allowed to be less conservative than its children, and every
+// hole-free guarantee downstream of the tables is built on that being impossible.
+TEST_F(SvoLayerTopologyTest, ACoarseEntryCanNeverBeToldItIsEmpty) {
     bringUp({ 1, 2, 3 });
 
-    std::vector<Chunk> wall;
-    for (int32_t cy = 7; cy <= 8; ++cy) {
-        for (int32_t cz = 7; cz <= 8; ++cz) wall.push_back(Chunk{ 8, cy, cz });
-    }
-    ASSERT_NE(makeLayer(1, wall), nullptr);
-    ASSERT_GT(stampLayerTopology(svo, *layers.find(1)).totalStamped(), 0u);
-    publishTables();
+    const GroupRef group = coarseGroupOf(8, 7, 7, 2, kGrid, kGrid, kGrid);
+    ASSERT_TRUE(group.valid);
 
-    std::vector<uint32_t> fine;
-    std::vector<SvoScout::CoarseRequest> coarse;
-    SvoScout scout;
-    march(scout,  false, fine, coarse);
+    EXPECT_NE(svo.coarsePageState(2, group.index), SVO_PAGE_EMPTY)
+        << "a coarse table is born non-empty, not born unknown";
 
-    ASSERT_FALSE(fine.empty() && coarse.empty());
+    EXPECT_FALSE(svo.stampCoarseTopology(2, group.index, SVO_PAGE_EMPTY));
+    EXPECT_FALSE(svo.revokePageEntry(2, group.index, SVO_PAGE_EMPTY));
 
-    EXPECT_EQ(scout.stats().ancestorsAdded, 0u);
-    EXPECT_GT(missingParents(fine, coarse, 3u), 0u)
-        << "with the guarantee off, something must be asked for whose parent is not";
+    const uint32_t page = svo.reserveCoarsePageIndex(2, stream);
+    ASSERT_NE(page, UINT32_MAX);
+    ASSERT_TRUE(svo.setCoarsePageIndex(2, group.index, page));
+    EXPECT_FALSE(svo.revokePageEntry(2, group.index, SVO_PAGE_EMPTY))
+        << "not even eviction may write EMPTY -- it hands the entry back as COMPRESSED";
+
+    EXPECT_NE(svo.coarsePageState(2, group.index), SVO_PAGE_EMPTY);
 }
 
-TEST_F(SvoLayerTopologyTest, ADormantCascadeIsNeverNamedAsAParent) {
+TEST_F(SvoLayerTopologyTest, ADormantCascadeIsNeverAuditedAsAParent) {
     bringUp({ 1 });
 
-    std::vector<Chunk> wall;
-    for (int32_t cy = 7; cy <= 8; ++cy) {
-        for (int32_t cz = 7; cz <= 8; ++cz) wall.push_back(Chunk{ 8, cy, cz });
-    }
-    ASSERT_NE(makeLayer(1, wall), nullptr);
-    ASSERT_GT(stampLayerTopology(svo, *layers.find(1)).totalStamped(), 0u);
-    publishTables();
+    ASSERT_TRUE(svo.stampPageTopology(8, 7, 7, SVO_PAGE_COMPRESSED));
 
-    std::vector<uint32_t> fine;
-    std::vector<SvoScout::CoarseRequest> coarse;
-    SvoScout scout;
-    march(scout,  true, fine, coarse);
-
-    for (const SvoScout::CoarseRequest& r : coarse) {
-        EXPECT_TRUE(svo.coarseCascadeReady(r.lod))
-            << "cascade " << r.lod << " has no table and was asked for anyway";
+    for (uint32_t lod = 2; lod < SVO_MAX_LODS; ++lod) {
+        EXPECT_FALSE(svo.coarseCascadeReady(lod)) << "fixture assumption";
     }
+
+    const SvoManager::TopologyAudit audit = svo.auditTopologyConservatism();
+    EXPECT_EQ(audit.cascadesWalked, 1u)
+        << "a cascade with no table is not a parent and must not be audited as one";
+    EXPECT_EQ(audit.violations, 0u);
 }
 
 TEST_F(SvoLayerTopologyTest, TheWalkUpFindsTheFinestResidentParent) {

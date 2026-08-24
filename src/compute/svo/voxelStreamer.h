@@ -5,8 +5,6 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
 
-#include "compute/svo/svoScout.h"
-
 #include <DirectXMath.h>
 #include <cstdint>
 #include <deque>
@@ -28,9 +26,12 @@ namespace compute::svo {
 
         StreamTarget target = StreamTarget::BitstreamL2;
 
-        bool scoutEnabled = true;
-
-        uint32_t scoutBudgetDivisor = 4;
+        // The radial prefetch's share of a tick's chunk budget, as a divisor. The rest
+        // goes to what PageID feedback actually asked for. The radial set is the vista's
+        // paradigm at chunk granularity -- a sphere around the camera filtered to what
+        // the AST and the durable layers say is non-empty -- so a camera that spins finds
+        // its geometry already queued.
+        uint32_t prefetchBudgetDivisor = 4;
 
         uint32_t maxSectorReadsPerTick = 8;
 
@@ -69,8 +70,8 @@ namespace compute::svo {
 
         uint32_t sectorsAlreadyResident = 0;
 
-        uint32_t scoutRequested = 0;
-        uint32_t scoutLoaded    = 0;
+        uint32_t prefetchRequested = 0;
+        uint32_t prefetchLoaded    = 0;
 
         uint32_t visibleRequested = 0;
         uint32_t visibleLoaded    = 0;
@@ -90,19 +91,6 @@ namespace compute::svo {
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
         VoxelLayerRegistry* layerRegistry() const { return m_layers; }
 
-        bool bringUpScout(const SvoScoutConfig& config = {});
-
-
-        void setScoutView(const ScoutView& view) { m_scoutView = view; }
-
-        uint32_t takeCoarseScoutRequests(std::vector<SvoScout::CoarseRequest>& out) {
-            return m_scout.takeCoarseRequests(out);
-        }
-
-        const SvoScoutStats& scoutStats() const { return m_scout.stats(); }
-
-        bool scoutReady() const { return m_scout.isReady(); }
-
         void update(const DirectX::XMFLOAT3& cameraWorldPos);
 
         void reset();
@@ -121,8 +109,6 @@ namespace compute::svo {
         uint32_t loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t budget);
 
         uint32_t streamSectorsL2(uint32_t budget);
-
-        void rebuildScoutQueue();
 
         void rebuildVisibleQueue();
 
@@ -157,14 +143,8 @@ namespace compute::svo {
         std::vector<ChunkRef> m_loadQueue;
         std::vector<ChunkRef> m_evictQueue;
 
-        std::vector<ChunkRef> m_scoutQueue;
-        std::vector<uint32_t> m_scoutScratch;
-
         std::vector<ChunkRef> m_visibleQueue;
         std::vector<uint32_t> m_visibleScratch;
-
-        SvoScout  m_scout;
-        ScoutView m_scoutView;
 
         std::vector<ChunkRef>        m_tickChunks;
         std::vector<RockChunkParams> m_tickParams;

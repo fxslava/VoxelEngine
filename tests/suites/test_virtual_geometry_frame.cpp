@@ -288,6 +288,75 @@ TEST(VirtualGeometryQueueTest, NeededPagesAreFilteredOutOfTheEvictionQueue) {
     EXPECT_EQ(queue[0].key, key(8, 0, 0, 0));
 }
 
+// The vista is the hole-free baseline, so its chunks go first -- but only INSIDE their
+// cascade. A priority that could reorder across cascades would put a child ahead of its
+// parent, and the pyramid invariant outranks any guarantee.
+TEST(VirtualGeometryQueueTest, AGuaranteedChunkOutranksItsPeersButNeverACoarserCascade) {
+    std::vector<NeededChunk> needed = {
+        { key(0, 0, 0, 0), 1.0f,   false },   // LOD0, nearest, from feedback
+        { key(1, 0, 0, 0), 900.0f, true  },   // LOD0, far, from the vista
+        { key(0, 0, 0, 2), 500.0f, false },   // LOD2, from feedback
+    };
+
+    FakeLedger ledger;
+    std::vector<AdditionCandidate> queue;
+    buildAdditionQueue(needed, ledger, queue);
+
+    ASSERT_EQ(queue.size(), 3u);
+
+    EXPECT_EQ(pageKeyLod(queue[0].key), 2u)
+        << "a guaranteed LOD0 chunk jumped ahead of a coarser cascade and broke the "
+           "ancestor-before-children order";
+
+    EXPECT_TRUE(queue[1].guaranteed)
+        << "the vista's chunk lost its cascade to a nearer feedback chunk; a clipmap with a "
+           "chunk missing is a hole, and a feedback chunk that waits a frame is a blur";
+    EXPECT_EQ(queue[1].key, key(1, 0, 0, 0));
+    EXPECT_EQ(queue[2].key, key(0, 0, 0, 0));
+}
+
+TEST(VirtualGeometryQueueTest, AGuaranteePropagatesToTheAncestorsItDependsOn) {
+    std::vector<NeededChunk> needed = {
+        { key(4, 4, 4, 0), 10.0f, true },
+    };
+
+    expandNeededAncestors(needed, 3);
+
+    ASSERT_GT(needed.size(), 1u);
+    for (const NeededChunk& chunk : needed) {
+        EXPECT_TRUE(chunk.guaranteed)
+            << "an ancestor of a guaranteed chunk lost the guarantee, so the page the puller "
+               "reads while the chunk bakes can be evicted out from under it";
+    }
+}
+
+// DECISION 3's residency guarantee, stated where it is actually enforced: the eviction
+// queue is BUILT without the needed set rather than filtered afterwards, so a vista chunk
+// inside its box is unnameable rather than merely unlikely. No pin, no refcount.
+TEST(VirtualGeometryQueueTest, AVistaChunkInsideItsBoxCannotBeNamedForEviction) {
+    const PageKey vistaChunk = key(3, 1, 4, 0);
+
+    std::vector<ResidentPageView> resident = {
+        { vistaChunk,       0, 0, 0 },
+        { key(9, 9, 9, 0),  1, 0, 0 },
+    };
+
+    std::vector<NeededChunk> needed = { { vistaChunk, 4.0f, true } };
+
+    std::unordered_set<PageKey> keys;
+    for (const NeededChunk& chunk : needed) keys.insert(chunk.key);
+
+    std::vector<EvictionCandidate> queue;
+    buildEvictionQueue(resident, keys, queue);
+
+    for (const EvictionCandidate& candidate : queue) {
+        EXPECT_NE(candidate.key, vistaChunk)
+            << "the vista's baseline was offered up for eviction while it was still asked "
+               "for, which is the frame the horizon gets a window in it";
+    }
+    EXPECT_EQ(queue.size(), 1u);
+}
+
 TEST(VirtualGeometryMatchTest, MatchingIsAOneToOneLinearZip) {
     const std::vector<AdditionCandidate> additions = {
         {key(0, 0, 0, 2), 1.0f},

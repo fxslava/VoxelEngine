@@ -80,9 +80,21 @@ namespace compute::svo {
         m_residencyScratch.reserve(11);
 
         VistaConfig vistaConfig;
-        vistaConfig.radiusUnits = kVistaRadiusUnits;
+        vistaConfig.halfExtentUnits = kVistaHalfExtentUnits;
         vistaConfig.lodMask     = m_liveLodMask;
         m_vista.initialize(svo->getWorldConfig(), vistaConfig);
+
+        m_vistaRender.configure(m_gridX, m_gridY, m_gridZ);
+
+        // The same set the two pulls filter against. A unit in it has been meshed and
+        // measured empty, which is a covered unit rather than a missing one -- without
+        // this the traversal asks for air on every frame and never stops.
+        m_vistaRender.setKnownEmpty([this](uint32_t lod, uint32_t unitIdx) {
+            const GroupAnchor anchor = coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+            if (!anchor.valid) return false;
+
+            return m_emptyPairs.count(makePageKey(anchor.cx, anchor.cy, anchor.cz, lod)) != 0;
+        });
 
         refreshSampling();
 
@@ -312,6 +324,44 @@ namespace compute::svo {
         }
     }
 
+    void VirtualGeometryManager::setVistaOccupancy(VistaManager::OccupancyFn fn) {
+        m_vista.setOccupancy(fn);
+
+        if (!fn) { m_vistaRender.setOccupancy(nullptr); return; }
+
+        // The same oracle, asked about the same boxes. The render manager works in unit
+        // indices and the vista works in unit coordinates, so this is a change of address
+        // and not a second answer -- two oracles that could disagree is exactly how a
+        // cascade ends up culling what the one below it drew.
+        const VistaManager* vista = &m_vista;
+        const uint32_t gridX = m_gridX, gridY = m_gridY, gridZ = m_gridZ;
+
+        m_vistaRender.setOccupancy([fn, vista, gridX, gridY, gridZ](uint32_t lod,
+                                                                    uint32_t unitIdx) {
+            const GroupAnchor anchor = coarseGroupAnchor(unitIdx, lod, gridX, gridY, gridZ);
+            if (!anchor.valid) return true;
+
+            const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
+            return fn(vista->unitBounds(lod, anchor.cx / span, anchor.cy / span,
+                                        anchor.cz / span));
+        });
+    }
+
+    void VirtualGeometryManager::buildVistaRenderList(float camVoxX, float camVoxY, float camVoxZ,
+                                                      const float* lodMinDist,
+                                                      const float* lodMaxDist) {
+        if (!m_resolution || !m_vistaRender.isReady()) return;
+
+        render::VistaRenderManager::View view;
+        view.camVoxX    = camVoxX;
+        view.camVoxY    = camVoxY;
+        view.camVoxZ    = camVoxZ;
+        view.lodMinDist = lodMinDist;
+        view.lodMaxDist = lodMaxDist;
+
+        m_vistaRender.build(m_vista.needed(), *m_resolution, view);
+    }
+
     void VirtualGeometryManager::buildNeeded() {
         m_needed.clear();
         m_neededSeen.clear();
@@ -321,10 +371,21 @@ namespace compute::svo {
 
         // There are exactly two ways in. Both go through here, both are deduplicated, and
         // a key that meshed to nothing is not asked for again by either of them.
-        const auto want = [this](PageKey key, float distSq) {
+        const auto want = [this](PageKey key, float distSq, bool guaranteed) {
             if (m_emptyPairs.count(key) != 0) return false;
-            if (!m_neededSeen.insert(key).second) return false;
-            m_needed.push_back({ key, distSq });
+
+            // Deduplicated, but a key the vista also names is promoted rather than
+            // dropped: whichever asked first, the guarantee is a property of the chunk.
+            if (!m_neededSeen.insert(key).second) {
+                if (guaranteed) {
+                    for (NeededChunk& already : m_needed) {
+                        if (already.key == key) { already.guaranteed = true; break; }
+                    }
+                }
+                return false;
+            }
+
+            m_needed.push_back({ key, distSq, guaranteed });
             return true;
         };
 
@@ -339,7 +400,7 @@ namespace compute::svo {
                 chunkOf(unit.macroIdx, cx, cy, cz);
 
                 const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, unit.lod);
-                if (want(key, distSqTo(cx, cy, cz))) ++m_stats.feedbackChunks;
+                if (want(key, distSqTo(cx, cy, cz), false)) ++m_stats.feedbackChunks;
             }
         }
 
@@ -347,8 +408,21 @@ namespace compute::svo {
         if (m_vistaEnabled) {
             for (const NeededChunk& chunk : m_vista.needed()) {
                 if (!bakeableAt(pageKeyLod(chunk.key))) continue;
-                if (want(chunk.key, chunk.distSq)) ++m_stats.vistaChunks;
+                if (want(chunk.key, chunk.distSq, chunk.guaranteed)) ++m_stats.vistaChunks;
             }
+        }
+
+        // The third way in, and it exists only in Mode A. The render list found a unit the
+        // screen wanted and the cache did not hold; asking for it here is what turns a
+        // counted hole into one that closes. Mode B produces none by construction.
+        m_stats.plugChunks = 0;
+        for (const render::VistaPlugRequest& plug : m_vistaRender.plugs()) {
+            if (plug.key == kInvalidPageKey) continue;
+            if (!bakeableAt(plug.lod)) continue;
+
+            uint32_t cx = 0, cy = 0, cz = 0;
+            chunkOf(plug.macroIdx, cx, cy, cz);
+            if (want(plug.key, distSqTo(cx, cy, cz), false)) ++m_stats.plugChunks;
         }
 
         m_stats.requestedChunks = static_cast<uint32_t>(m_needed.size());
@@ -737,7 +811,11 @@ namespace compute::svo {
                 m_ping->publishedRun(chunk.pending, chunk.macroIdx, chunk.lod);
             if (chunk.plugged) it->second.fallbackMask |= bit;
 
-            if (!it->second.lod[chunk.lod].valid()) m_emptyPairs.insert(chunk.key);
+            // "Nothing here" and "no room for it" are different answers, and only the
+            // first one is permanent. The estimate is what measures emptiness; a run that
+            // is invalid because the mesh pool refused the allocation must stay askable,
+            // or one allocation failure becomes a hole no cascade above it will fill.
+            if (chunk.vertices == 0) m_emptyPairs.insert(chunk.key);
 
             ++m_stats.bakedAtLod[chunk.lod];
         }

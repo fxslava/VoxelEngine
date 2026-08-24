@@ -1,0 +1,266 @@
+#include "compute/svo/vistaRenderManager.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace compute::render {
+    namespace {
+        constexpr uint64_t unitKey(uint32_t lod, uint32_t unitIdx) {
+            return (static_cast<uint64_t>(lod) << 32) | unitIdx;
+        }
+
+        // Voxels, not metres. Every distance band in the draw path is in the LOD0 voxel
+        // grid -- `record.cx * 32 + 16` -- and mixing the two is how a cascade ends up
+        // selected for a unit that is nowhere near it.
+        constexpr float kVoxelsPerChunk = 32.0f;
+    }
+
+    void VistaRenderManager::configure(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
+                                       const VistaRenderConfig& config) {
+        m_gridX  = gridX;
+        m_gridY  = gridY;
+        m_gridZ  = gridZ;
+        m_config = config;
+        clear();
+    }
+
+    void VistaRenderManager::clear() {
+        m_list.clear();
+        m_plugs.clear();
+        for (auto& list : m_draw) list.clear();
+        m_resolvable.clear();
+        m_stats = VistaRenderStats{};
+    }
+
+    uint32_t VistaRenderManager::anchorMacroOf(uint32_t lod, uint32_t unitIdx) const {
+        if (lod == 0) return unitIdx;
+
+        const svo::GroupAnchor anchor = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+        if (!anchor.valid) return UINT32_MAX;
+
+        return static_cast<uint32_t>((size_t)anchor.cy * m_gridX * m_gridZ
+                                   + (size_t)anchor.cz * m_gridX + anchor.cx);
+    }
+
+    bool VistaRenderManager::occupied(uint32_t lod, uint32_t unitIdx) const {
+        // No oracle is the conservative answer, not the cheap one: without one, every unit
+        // is assumed to hold something and the traversal never stops early.
+        if (!m_occupied) return true;
+        return m_occupied(lod, unitIdx);
+    }
+
+    bool VistaRenderManager::meshedEmpty(uint32_t lod, uint32_t unitIdx) const {
+        return m_knownEmpty && m_knownEmpty(lod, unitIdx);
+    }
+
+    uint32_t VistaRenderManager::desiredLodFor(uint32_t lod, uint32_t unitIdx,
+                                               const View& view) const {
+        if (!view.lodMinDist || !view.lodMaxDist) return lod;
+
+        const svo::GroupAnchor anchor = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+        if (!anchor.valid) return lod;
+
+        const float span = static_cast<float>(svo::coarseGroupSpan(lod));
+        const float half = span * kVoxelsPerChunk * 0.5f;
+
+        const float dx = anchor.cx * kVoxelsPerChunk + half - view.camVoxX;
+        const float dy = anchor.cy * kVoxelsPerChunk + half - view.camVoxY;
+        const float dz = anchor.cz * kVoxelsPerChunk + half - view.camVoxZ;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        for (uint32_t band = 0; band < svo::SVO_MAX_LODS; ++band) {
+            if (dist >= view.lodMinDist[band] && dist <= view.lodMaxDist[band]) return band;
+        }
+        return svo::SVO_MAX_LODS;
+    }
+
+    MeshRun VistaRenderManager::runFor(uint32_t lod, uint32_t unitIdx,
+                                       const MeshResolution& cache) const {
+        const uint32_t anchorIdx = anchorMacroOf(lod, unitIdx);
+        if (anchorIdx == UINT32_MAX) return MeshRun{};
+
+        const ResolutionRecord* record = cache.find(anchorIdx);
+        if (!record) return MeshRun{};
+
+        return cache.resolveRun(record->lod[lod]);
+    }
+
+    uint32_t VistaRenderManager::childrenOf(uint32_t lod, uint32_t unitIdx, Unit* out) const {
+        if (lod == 0) return 0;
+
+        const svo::CoarseGrid here  = svo::coarseGridFor(m_gridX, m_gridY, m_gridZ, lod);
+        const svo::CoarseGrid below = svo::coarseGridFor(m_gridX, m_gridY, m_gridZ, lod - 1u);
+        if (here.cells() == 0 || below.cells() == 0 || unitIdx >= here.cells()) return 0;
+
+        const uint32_t gx = unitIdx % here.x;
+        const uint32_t gz = (unitIdx / here.x) % here.z;
+        const uint32_t gy = unitIdx / (here.x * here.z);
+
+        uint32_t count = 0;
+        for (uint32_t dy = 0; dy < 2; ++dy) {
+            for (uint32_t dz = 0; dz < 2; ++dz) {
+                for (uint32_t dx = 0; dx < 2; ++dx) {
+                    const uint32_t cx = gx * 2u + dx;
+                    const uint32_t cy = gy * 2u + dy;
+                    const uint32_t cz = gz * 2u + dz;
+
+                    // The world does not divide evenly, so the last group along an axis has
+                    // fewer than eight children. A child off the grid is not a hole -- there
+                    // is no volume there to leave uncovered.
+                    if (cx >= below.x || cy >= below.y || cz >= below.z) continue;
+
+                    out[count].lod     = lod - 1u;
+                    out[count].unitIdx = cy * below.x * below.z + cz * below.x + cx;
+                    ++count;
+                }
+            }
+        }
+        return count;
+    }
+
+    bool VistaRenderManager::subtreeResident(uint32_t lod, uint32_t unitIdx,
+                                             const MeshResolution& cache, uint32_t depthLeft) {
+        const uint64_t key = unitKey(lod, unitIdx);
+        const auto cached = m_resolvable.find(key);
+        if (cached != m_resolvable.end()) return cached->second != 0;
+
+        bool ok = runFor(lod, unitIdx, cache).valid();
+
+        // A unit that holds nothing covers its own volume by drawing nothing, which is a
+        // seamless cover. Asking the cache for it would be asking for air.
+        if (!ok && !occupied(lod, unitIdx)) ok = true;
+        if (!ok && meshedEmpty(lod, unitIdx)) ok = true;
+
+        if (!ok && lod > 0 && depthLeft > 0) {
+            Unit children[8];
+            const uint32_t count = childrenOf(lod, unitIdx, children);
+
+            ok = count > 0;
+            for (uint32_t i = 0; i < count && ok; ++i) {
+                ok = subtreeResident(children[i].lod, children[i].unitIdx, cache, depthLeft - 1u);
+            }
+        }
+
+        m_resolvable.emplace(key, ok ? 1u : 0u);
+        return ok;
+    }
+
+    void VistaRenderManager::emit(uint32_t lod, const MeshRun& run) {
+        if (!run.valid()) return;
+
+        m_draw[lod].push_back({ run.vertexCount, run.firstVertex });
+        m_stats.drawnVertices += run.vertexCount;
+        ++m_stats.emitted;
+        ++m_stats.emittedAtLod[lod];
+    }
+
+    void VistaRenderManager::miss(uint32_t lod, uint32_t unitIdx, const MeshResolution& cache) {
+        ++m_stats.holes;
+
+        if (m_mode != VistaRenderMode::MaxDetailWithFallback) return;
+
+        // The plug is meshed at the MISSING unit's own extent from whatever coarse data is
+        // resident above it -- it is not the ancestor's block drawn in its place. Drawing
+        // the ancestor would overlap the siblings that did arrive, which is the draw-side
+        // fallback this engine already tried and reverted; see test_mesher_plug.cpp.
+        VistaPlugRequest request;
+        request.lod      = lod;
+        request.unitIdx  = unitIdx;
+        request.macroIdx = anchorMacroOf(lod, unitIdx);
+
+        if (request.macroIdx == UINT32_MAX) return;
+
+        const svo::GroupAnchor anchor = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+        request.key = anchor.valid ? svo::makePageKey(anchor.cx, anchor.cy, anchor.cz, lod)
+                                   : svo::kInvalidPageKey;
+
+        for (uint32_t source = lod + 1u; source < svo::SVO_MAX_LODS; ++source) {
+            const svo::GroupRef up = anchor.valid
+                ? svo::coarseGroupOf(anchor.cx, anchor.cy, anchor.cz, source,
+                                     m_gridX, m_gridY, m_gridZ)
+                : svo::GroupRef{};
+            if (!up.valid) continue;
+
+            if (runFor(source, up.index, cache).valid()) { request.sourceLod = source; break; }
+        }
+
+        m_plugs.push_back(request);
+        ++m_stats.plugs;
+    }
+
+    void VistaRenderManager::visit(uint32_t lod, uint32_t unitIdx, uint32_t depthLeft,
+                                   const MeshResolution& cache, const View& view) {
+        ++m_stats.visited;
+
+        if (!occupied(lod, unitIdx)) { ++m_stats.culledEmpty; return; }
+
+        const uint32_t desired = desiredLodFor(lod, unitIdx, view);
+
+        const bool wantsFiner = lod > 0 && desired < lod;
+
+        if (wantsFiner && depthLeft == 0) ++m_stats.depthCapped;
+
+        if (wantsFiner && depthLeft > 0) {
+            Unit children[8];
+            const uint32_t count = childrenOf(lod, unitIdx, children);
+
+            bool split = count > 0;
+
+            if (split && m_mode == VistaRenderMode::SeamlessResidency) {
+                for (uint32_t i = 0; i < count && split; ++i) {
+                    split = subtreeResident(children[i].lod, children[i].unitIdx, cache,
+                                            depthLeft - 1u);
+                }
+                if (!split) ++m_stats.heldCoarse;
+            }
+
+            if (split) {
+                ++m_stats.descents;
+                for (uint32_t i = 0; i < count; ++i) {
+                    visit(children[i].lod, children[i].unitIdx, depthLeft - 1u, cache, view);
+                }
+                return;
+            }
+        }
+
+        const MeshRun run = runFor(lod, unitIdx, cache);
+        if (run.valid())                    emit(lod, run);
+        else if (meshedEmpty(lod, unitIdx)) ++m_stats.meshedEmpty;
+        else                                miss(lod, unitIdx, cache);
+    }
+
+    void VistaRenderManager::build(const std::vector<svo::NeededChunk>& vistaNeeded,
+                                   const MeshResolution& cache, const View& view) {
+        clear();
+        if (!isReady()) return;
+
+        m_list.reserve(vistaNeeded.size());
+
+        for (const svo::NeededChunk& needed : vistaNeeded) {
+            const uint32_t lod = svo::pageKeyLod(needed.key);
+            if (lod >= svo::SVO_MAX_LODS) continue;
+
+            const int32_t cx = svo::pageKeyX(needed.key);
+            const int32_t cy = svo::pageKeyY(needed.key);
+            const int32_t cz = svo::pageKeyZ(needed.key);
+
+            const svo::GroupRef unit = svo::coarseGroupOf(cx, cy, cz, lod, m_gridX, m_gridY, m_gridZ);
+            if (!unit.valid) continue;
+
+            VistaNode node;
+            node.key      = needed.key;
+            node.lod      = lod;
+            node.unitIdx  = unit.index;
+            node.macroIdx = anchorMacroOf(lod, unit.index);
+            node.distSq   = needed.distSq;
+            m_list.push_back(node);
+        }
+
+        m_stats.roots = static_cast<uint32_t>(m_list.size());
+
+        for (const VistaNode& root : m_list) {
+            visit(root.lod, root.unitIdx, m_config.maxDescentDepth, cache, view);
+        }
+    }
+
+}

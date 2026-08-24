@@ -17,14 +17,23 @@ namespace compute::svo {
     void expandNeededAncestors(std::vector<NeededChunk>& needed, uint32_t maxLod) {
         if (maxLod == 0) return;
 
-        std::unordered_map<PageKey, float> nearest;
+        struct Entry { float distSq; bool guaranteed; };
+        std::unordered_map<PageKey, Entry> nearest;
         nearest.reserve(needed.size() * 2);
+
+        // A guarantee propagates UP. An ancestor of a guaranteed chunk is what the puller
+        // reads while the chunk itself is still baking, so demoting it would make the
+        // guarantee depend on the very arrival it is supposed to cover for.
+        const auto note = [&nearest](PageKey key, float distSq, bool guaranteed) {
+            auto it = nearest.find(key);
+            if (it == nearest.end()) { nearest.emplace(key, Entry{ distSq, guaranteed }); return; }
+            it->second.distSq     = std::min(it->second.distSq, distSq);
+            it->second.guaranteed = it->second.guaranteed || guaranteed;
+        };
 
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey) continue;
-            auto it = nearest.find(chunk.key);
-            if (it == nearest.end()) nearest.emplace(chunk.key, chunk.distSq);
-            else it->second = std::min(it->second, chunk.distSq);
+            note(chunk.key, chunk.distSq, chunk.guaranteed);
         }
 
         for (const NeededChunk& chunk : needed) {
@@ -33,23 +42,32 @@ namespace compute::svo {
             PageKey key = chunk.key;
             while (pageKeyLod(key) + 1u < maxLod) {
                 key = parentKeyOf(key);
-                auto it = nearest.find(key);
-                if (it == nearest.end()) nearest.emplace(key, chunk.distSq);
-                else it->second = std::min(it->second, chunk.distSq);
+                note(key, chunk.distSq, chunk.guaranteed);
             }
         }
 
         needed.clear();
         needed.reserve(nearest.size());
-        for (const auto& entry : nearest) needed.push_back({entry.first, entry.second});
+        for (const auto& entry : nearest) {
+            needed.push_back({ entry.first, entry.second.distSq, entry.second.guaranteed });
+        }
     }
 
     void sortAdditionQueue(std::vector<AdditionCandidate>& queue) {
         std::sort(queue.begin(), queue.end(),
                   [](const AdditionCandidate& a, const AdditionCandidate& b) {
+                      // Cascade first, ALWAYS. The coarse-to-fine order is what keeps an
+                      // ancestor ahead of its children, and a priority that could reorder
+                      // across cascades would trade a guaranteed baseline for a broken
+                      // pyramid.
                       const uint32_t la = pageKeyLod(a.key);
                       const uint32_t lb = pageKeyLod(b.key);
                       if (la != lb) return la > lb;
+
+                      // Then the vista, because a clipmap with a chunk missing is a hole
+                      // and a feedback chunk that waits a frame is a blurry pixel.
+                      if (a.guaranteed != b.guaranteed) return a.guaranteed;
+
                       if (a.distSq != b.distSq) return a.distSq < b.distSq;
                       return a.key < b.key;
                   });
@@ -75,7 +93,7 @@ namespace compute::svo {
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey) continue;
             if (ledger.isResident(chunk.key)) continue;
-            out.push_back({chunk.key, chunk.distSq});
+            out.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
         }
 
         sortAdditionQueue(out);

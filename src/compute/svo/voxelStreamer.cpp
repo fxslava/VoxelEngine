@@ -71,8 +71,6 @@ void VoxelStreamer::fenceAgainst(CUstream target) {
 void VoxelStreamer::destroy() {
     if (m_stream) cuStreamSynchronize(m_stream);
 
-    m_scout.destroy();
-
     if (m_tickDoneEvent)  { cuEventDestroy(m_tickDoneEvent);  m_tickDoneEvent = nullptr; }
     if (m_pageClearEvent) { cuEventDestroy(m_pageClearEvent); m_pageClearEvent = nullptr; }
     if (m_stream)         { cuStreamDestroy(m_stream);        m_stream = nullptr; }
@@ -82,25 +80,10 @@ void VoxelStreamer::destroy() {
     reset();
 }
 
-bool VoxelStreamer::bringUpScout(const SvoScoutConfig& config) {
-    if (!m_cuda || !m_svo) return false;
-    if (m_scout.isReady()) { m_scout.setConfig(config); return true; }
-
-    if (!m_scout.initialize(m_cuda, m_svo, config)) {
-        LOG_WARN("[VoxelStreamer] The scout would not initialise. The world will still stream "
-                 "-- the screen-space feedback and the radius are untouched -- but nothing can "
-                 "now ask for a page that is not already being drawn, so a cold start has no "
-                 "way to begin. See svoScout.h.");
-        return false;
-    }
-    return true;
-}
-
 void VoxelStreamer::reset() {
     m_resident.clear();
     m_desired.clear();
     m_loadQueue.clear();
-    m_scoutQueue.clear();
     m_visibleQueue.clear();
     m_evictQueue.clear();
     m_retired.clear();
@@ -179,10 +162,6 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         rebuildDesiredSet(camCx, camCy, camCz);
     }
 
-    if (m_config.scoutEnabled && m_scout.isReady()) {
-        m_scout.update(m_scoutView, m_stream);
-    }
-
     uint32_t budget = m_config.maxChunkOpsPerTick;
 
     const uint32_t evicted = evictChunks(budget);
@@ -199,19 +178,23 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     } else if (m_config.target == StreamTarget::DensityL1) {
         loaded = loadChunksPaged(m_loadQueue, budget);
     } else {
-        const uint32_t divisor = std::max(1u, m_config.scoutBudgetDivisor);
-        const uint32_t scoutBudget = m_config.scoutEnabled ? std::max(1u, budget / divisor) : 0u;
+        // Two queues, same shape as the vista's two ways in: the radial prefetch says
+        // what the camera could turn towards, PageID feedback says what it is looking at
+        // now. The prefetch takes a divisor's share so a stationary camera cannot starve
+        // it, and whatever it leaves unspent falls through to the visible set.
+        const uint32_t divisor = std::max(1u, m_config.prefetchBudgetDivisor);
+        const uint32_t prefetchBudget = std::max(1u, budget / divisor);
 
-        rebuildScoutQueue();
-        const uint32_t scoutLoaded = loadChunksPaged(m_scoutQueue, scoutBudget);
+        m_stats.prefetchRequested = static_cast<uint32_t>(m_loadQueue.size());
+        const uint32_t prefetchLoaded = loadChunksPaged(m_loadQueue, prefetchBudget);
 
-        const uint32_t scoutSpent = std::min(scoutBudget, scoutLoaded);
+        const uint32_t prefetchSpent = std::min(prefetchBudget, prefetchLoaded);
         rebuildVisibleQueue();
-        const uint32_t visibleLoaded = loadChunksPaged(m_visibleQueue, budget - scoutSpent);
+        const uint32_t visibleLoaded = loadChunksPaged(m_visibleQueue, budget - prefetchSpent);
 
-        m_stats.visibleLoaded = visibleLoaded;
-        m_stats.scoutLoaded   = scoutLoaded;
-        loaded = scoutLoaded + visibleLoaded;
+        m_stats.visibleLoaded  = visibleLoaded;
+        m_stats.prefetchLoaded = prefetchLoaded;
+        loaded = prefetchLoaded + visibleLoaded;
 
         streamSectorsL2(m_config.maxSectorReadsPerTick);
     }
@@ -594,38 +577,6 @@ void VoxelStreamer::rebuildVisibleQueue() {
     }
 
     m_stats.visibleRequested = static_cast<uint32_t>(m_visibleQueue.size());
-}
-
-void VoxelStreamer::rebuildScoutQueue() {
-    m_scoutQueue.clear();
-    m_stats.scoutRequested = 0;
-
-    if (!m_pager || !m_config.scoutEnabled || !m_scout.isReady()) return;
-
-    const int32_t gridX = static_cast<int32_t>(m_svo->getGridX());
-    const int32_t gridY = static_cast<int32_t>(m_svo->getGridY());
-    const int32_t gridZ = static_cast<int32_t>(m_svo->getGridZ());
-    if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return;
-
-    if (m_scout.takeFineRequests(m_scoutScratch) == 0) return;
-
-    m_scoutQueue.reserve(m_scoutScratch.size());
-    for (const uint32_t macroIdx : m_scoutScratch) {
-        const int32_t cy = static_cast<int32_t>(macroIdx / (uint32_t)(gridX * gridZ));
-        const int32_t cz = static_cast<int32_t>((macroIdx / (uint32_t)gridX) % (uint32_t)gridZ);
-        const int32_t cx = static_cast<int32_t>(macroIdx % (uint32_t)gridX);
-
-        if (cx >= gridX || cy >= gridY || cz >= gridZ) continue;
-
-        if (m_pager->arena().isResident(macroIdx)) continue;
-
-        ChunkRef ref{};
-        ref.cx = cx; ref.cy = cy; ref.cz = cz;
-        ref.macroIdx = macroIdx;
-        m_scoutQueue.push_back(ref);
-    }
-
-    m_stats.scoutRequested = static_cast<uint32_t>(m_scoutQueue.size());
 }
 
 uint32_t VoxelStreamer::evictChunks(uint32_t budget) {

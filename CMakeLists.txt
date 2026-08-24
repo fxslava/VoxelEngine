@@ -380,6 +380,10 @@ add_test(NAME VirtualGeometry COMMAND CudaAlgoTests
 # Device-free spherical-clipmap laws: the achieved-radius hole, rotation invariance and
 # the sparse rule. The fixture is VistaTest -- check this filter against the file (0.5.5).
 add_test(NAME Vista COMMAND CudaAlgoTests --gtest_filter=VistaTest*)
+# Device-free: the top-down render list over the vista's own units. Both failures a
+# clipmap has -- a volume drawn twice and a volume drawn by nobody -- are counted here
+# rather than argued about over a screenshot. The fixture is VistaRenderTest.
+add_test(NAME VistaRender COMMAND CudaAlgoTests --gtest_filter=VistaRenderTest*)
 add_test(NAME MeshCacheSizing COMMAND CudaAlgoTests --gtest_filter=MeshCacheSizing*)
 # Needs CUDA and D3D12: promotion, invalidation and compaction of the ping-pong
 # geometry pool, asserted against the device's own indirection table rather than
@@ -453,17 +457,10 @@ add_test(NAME OfflineVoxelizer COMMAND CudaAlgoTests --gtest_filter=OfflineVoxel
 # under "Isolated voxelization" in ARCHITECTURE_ROADMAP.md.
 add_test(NAME VoxelizerCompression COMMAND CudaAlgoTests
          --gtest_filter=VoxelizerCompressionTest*)
-# Needs CUDA: the scout raymarcher that replaced the radius bootstrap shell.
-# Asserts identity and direction -- that the page reported is the one the camera
-# is looking at, at the cascade the ray cone justifies -- because a march that
-# reports the wrong page produces no error anywhere, only residency arriving
-# where nobody is looking. See the header of test_svo_scout.cpp.
-add_test(NAME SvoScout COMMAND CudaAlgoTests --gtest_filter=SvoScoutTest*)
-
 # BOTH fixtures, and the pair is not optional. SvoAncestorTest is the device-free
-# algebra; SvoLayerTopologyTest is the stamp and the scout over it. A filter
-# naming only the second would leave rule 3's arithmetic dark -- see
-# [[test-filters-can-hide-suites]] in the handoff.
+# algebra; SvoLayerTopologyTest is the stamp and the conservative ancestor closure
+# over it. A filter naming only the second would leave rule 3's arithmetic dark --
+# see [[test-filters-can-hide-suites]] in the handoff.
 add_test(NAME SvoLayerTopology COMMAND CudaAlgoTests
          --gtest_filter=SvoLayerTopologyTest*:SvoAncestorTest*)
 

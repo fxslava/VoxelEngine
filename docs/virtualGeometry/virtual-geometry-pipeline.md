@@ -158,9 +158,11 @@ chunk index or a coarse group index depending on `coarseCascadeMask`, and packs
 unique ids ([core/pageIdFeedback.h](../../src/core/pageIdFeedback.h)). Those ids reach
 `DensityPager::notePageVisibility()`, which touches the arena's LRU and queues non-resident pages.
 
-A second, independent discovery path exists for the far field: `SvoScout`, a CUDA raymarcher that
-walks the cascade stack along a sparse ray fan and reports the groups it needed but could not
-read (`takeCoarseRequests` → `VoxelBakePipeline::requestUnit`).
+A second, independent discovery path exists for the far field, and it is **radial rather than
+directional**: `VistaManager`'s nested clipping cubes (and, at chunk granularity, `VoxelStreamer`'s
+radial prefetch). Both take a position and no orientation, so a camera that spins finds geometry
+that was already requested. A raymarcher — `SvoScout` — used to hold this job; it is deleted, and
+what replaced it is described under *the vista* in ARCHITECTURE_ROADMAP.md.
 
 ---
 

@@ -1222,8 +1222,62 @@ namespace editor {
                               "what stops is the cache listening to it.");
         }
 
-        ImGui::TextDisabled("this frame: %u chunk(s) from feedback, %u from the vista",
-                            feedback.chunksFromFeedback, feedback.chunksFromVista);
+        ImGui::TextDisabled("this frame: %u chunk(s) from feedback, %u from the vista, "
+                            "%u from plugs",
+                            feedback.chunksFromFeedback, feedback.chunksFromVista,
+                            feedback.chunksFromPlugs);
+
+        ImGui::Separator();
+
+        bool renderList = feedback.renderListDrawsTheFrame;
+        if (ImGui::Checkbox("Render list builds the draw commands", &renderList)
+            && context->cmdSetVistaRenderList) {
+            context->cmdSetVistaRenderList(renderList);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("On: the draw commands come from a TOP-DOWN walk that starts at\n"
+                              "    the vista's own units and drills into the SVO until it\n"
+                              "    reaches the representation the screen asked for. What is\n"
+                              "    drawn is then a partition of the shells -- no volume drawn\n"
+                              "    twice, and none drawn by nobody.\n"
+                              "\n"
+                              "Off: the commands come from a walk over whatever the cache\n"
+                              "     happens to hold, which cannot see a unit that is missing\n"
+                              "     from it and so cannot report the hole.\n"
+                              "\n"
+                              "With PageID feedback OFF as well, the vista is both the only\n"
+                              "thing filling the cache and the only thing drawing from it.");
+        }
+
+        if (renderList) {
+            int mode = static_cast<int>(feedback.renderListMode);
+            const bool changed =
+                ImGui::RadioButton("Max detail (plug the gaps)", &mode, 0) ||
+                (ImGui::SameLine(), ImGui::RadioButton("Seamless (hold the group)", &mode, 1));
+
+            if (changed && context->cmdSetVistaRenderMode) {
+                context->cmdSetVistaRenderMode(static_cast<uint32_t>(mode));
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Max detail: split wherever the screen wants finer geometry.\n"
+                                  "  A sub-node the cache does not hold is COMMANDED as a plug\n"
+                                  "  meshed at its own extent from the nearest coarse data --\n"
+                                  "  not covered by drawing the parent, which would overlap the\n"
+                                  "  siblings that did arrive. It is a hole until it lands.\n"
+                                  "\n"
+                                  "Seamless: split only where the whole subtree is resident.\n"
+                                  "  A group with one missing sibling draws as a group, so\n"
+                                  "  there is never a hole and never an overlap -- the detail\n"
+                                  "  simply arrives a frame or two later.");
+            }
+
+            ImGui::TextDisabled("%u root(s) -> %u drawn | %u held coarse | %u plug(s) | %u hole(s)",
+                                feedback.renderRoots, feedback.renderEmitted,
+                                feedback.renderHeldCoarse, feedback.renderPlugs,
+                                feedback.renderHoles);
+        }
+
+        ImGui::Separator();
 
         ImGui::Text("%u unique (chunk, LOD) requests last frame", feedback.totalRequests);
         if (ImGui::IsItemHovered()) {
@@ -2324,12 +2378,12 @@ namespace editor {
             ImGui::SetTooltip("Writes logs/diagnostics/<timestamp>/ --\n\n"
                               "  density_slots.csv    every slot of every live cascade\n"
                               "  geometry_blocks.csv  what the geometry cache holds\n"
-                              "  pageid_requests.csv  the last raster readback, verbatim\n"
-                              "  spike_tiles.csv      the scout's per-ray outcomes\n\n"
-                              "The last two are the pair that separates a hole nobody asked\n"
-                              "for from one that was asked for and never arrived.\n\n"
-                              "The scout readback SYNCHRONISES the CUDA context, so this\n"
-                              "costs a frame. It is a button and not a per-frame readout for\n"
+                              "  pageid_requests.csv  the last raster readback, verbatim\n\n"
+                              "The request list and the block list are the pair that\n"
+                              "separates a hole nobody asked for from one that was asked\n"
+                              "for and never arrived.\n\n"
+                              "The readback SYNCHRONISES the CUDA context, so this costs a\n"
+                              "frame. It is a button and not a per-frame readout for\n"
                               "exactly that reason.");
         }
 

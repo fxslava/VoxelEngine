@@ -111,3 +111,7 @@ $RECYCLE.BIN/
 # Recorded geometry traces: multi-megabyte binaries produced by
 # `EditorApp --trace-geometry`. test_cache_replay skips when absent.
 tests/data/*.trace
+
+# The editor's own run output. logs/traces/ is where record-on-startup auto-names
+# its traces, so this directory grows by tens of megabytes per session.
+logs/

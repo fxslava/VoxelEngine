@@ -246,6 +246,12 @@ namespace compute::svo {
             uint32_t cells    = 0;
             uint32_t vertices = 0;
 
+            // The chunk's generation WHEN THE BAKE WAS BATCHED, not when it is published.
+            // Estimate and mesh are at least a tick apart, so an edit can land in between;
+            // stamping the publish-time generation would file "measured empty" against
+            // content the estimate never saw.
+            uint64_t generation = 0;
+
             render::PendingMesh pending;
         };
 
@@ -275,6 +281,28 @@ namespace compute::svo {
         void expandHalo(int32_t cx, int32_t cy, int32_t cz);
 
         void forgetEmptyPairs(uint32_t macroIdx);
+
+    public:
+        // A chunk's content version. It advances every time the chunk is invalidated, and
+        // it is what stops a "baked to nothing" memo answering for content it never saw --
+        // MeshResolution::isKnownEmptyAt compares against it.
+        //
+        // Sparse on purpose: only chunks that have actually been invalidated carry an
+        // entry, and the epoch covers invalidateAll() without touching 300k of them.
+        uint64_t generationOf(uint32_t macroIdx) const {
+            const auto it = m_chunkGeneration.find(macroIdx);
+            const uint64_t own = (it == m_chunkGeneration.end()) ? 0ull : it->second;
+            return own > m_generationEpoch ? own : m_generationEpoch;
+        }
+
+    private:
+        void bumpGeneration(uint32_t macroIdx) {
+            m_chunkGeneration[macroIdx] = ++m_generationCounter;
+        }
+
+        std::unordered_map<uint32_t, uint64_t> m_chunkGeneration;
+        uint64_t m_generationCounter = 0;
+        uint64_t m_generationEpoch   = 0;
 
         void allocateBatchBuffers();
         void resizeBatchBuffers();

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 
 using namespace DirectX;
 
@@ -14,6 +15,25 @@ namespace compute::svo {
         // face floors into the cell it is leaving, which shows up as a duplicated first
         // hit and a t-range of zero length.
         constexpr float kSurfaceNudge = 1e-4f;
+    }
+
+    std::string formatCascades(const RayPickChunkReport& report) {
+        std::string out;
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            const RayPickChunkReport::Cascade& c = report.cascade[lod];
+            if (!c.groupStoredRun && !c.densityResident && !c.meshedEmpty) continue;
+
+            if (!out.empty()) out += ' ';
+            out += "L" + std::to_string(lod) + "/u" + std::to_string(c.unitIdx) + "[";
+            out += c.densityResident  ? 'd' : '-';
+            out += c.groupStoredRun   ? 'S' : '-';
+            out += c.groupResolvedRun ? 'R' : '-';
+            out += c.meshedEmpty      ? 'e' : '-';
+            out += c.vistaOccupied    ? 'o' : '-';
+            if (c.groupVertices > 0) out += ":" + std::to_string(c.groupVertices);
+            out += "]";
+        }
+        return out;
     }
 
     ChunkGridSpace chunkGridSpaceOf(const SvoWorldConfig& config) {
@@ -152,6 +172,18 @@ namespace compute::svo {
         float t = tNear;
         uint32_t visited = 0;
 
+        // Which face the walk came in through. The first cell is entered by whichever slab
+        // the clip landed on -- or by nothing at all when the camera is already inside it,
+        // which is the normal case for the chunk under the eye.
+        uint8_t enterAxis = 3;
+        int8_t  enterSign = 0;
+
+        const auto pointAt = [&](float at) {
+            return XMFLOAT3(origin[0] + direction[0] * at,
+                            origin[1] + direction[1] * at,
+                            origin[2] + direction[2] * at);
+        };
+
         // Bounded by the grid's own diagonal in cells; a ray cannot cross more than that,
         // and a bound means a denormal direction cannot spin here forever.
         const uint32_t cellCap = space.gridX + space.gridY + space.gridZ + 3u;
@@ -174,6 +206,16 @@ namespace compute::svo {
             hit.tEnter = std::max(t, tNear);
             hit.tExit  = exit;
 
+            hit.aabbMin = space.chunkMin(voxel[0], voxel[1], voxel[2]);
+            hit.aabbMax = XMFLOAT3(hit.aabbMin.x + cell,
+                                   hit.aabbMin.y + cell,
+                                   hit.aabbMin.z + cell);
+
+            hit.enterPoint = pointAt(hit.tEnter);
+            hit.exitPoint  = pointAt(hit.tExit);
+            hit.enterAxis  = enterAxis;
+            hit.enterSign  = enterSign;
+
             if (out.size() < maxHits) out.push_back(hit);
             ++visited;
 
@@ -184,6 +226,11 @@ namespace compute::svo {
             voxel[nextAxis]    += step[nextAxis];
 
             if (step[nextAxis] == 0) break;
+
+            // The face just crossed is the face the NEXT cell is entered through, seen
+            // from that cell -- so a ray stepping +X enters its neighbour by the -X face.
+            enterAxis = static_cast<uint8_t>(nextAxis);
+            enterSign = static_cast<int8_t>(step[nextAxis]);
         }
 
         return visited;

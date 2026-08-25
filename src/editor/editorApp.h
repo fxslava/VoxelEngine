@@ -149,8 +149,11 @@ namespace editor {
         // True when the replay owns the pose this frame.
         bool applyTraceReplay();
 
-        // Fires Tool A and Tool B at the requested pixel and logs both. Once per run.
-        void firePick();
+        // Fires Tool A and Tool B at one pixel, logs both and fills the Picker panel.
+        // Shared by the viewport click and the --pick-pixel command line.
+        void firePick(float ndcX, float ndcY);
+
+        void firePickAtPixel(uint32_t px, uint32_t py);
 
         bool pickFired = false;
 

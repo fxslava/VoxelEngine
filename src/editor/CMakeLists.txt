@@ -80,6 +80,7 @@ set(EDITOR_SOURCES
     # them and decides the layout, so a panel never has to know about another.
     panels/assetBrowser.h    panels/assetBrowser.cpp
     panels/cameraPanel.h     panels/cameraPanel.cpp
+    panels/pickerPanel.h     panels/pickerPanel.cpp
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
 

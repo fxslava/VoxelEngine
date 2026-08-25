@@ -120,6 +120,8 @@ namespace editor {
 #endif
 
                 updateSculptGesture();
+                updatePickGesture();
+                drawPickMarker();
             }
         } else if (viewportState.width != 0 || viewportState.height != 0) {
             viewportState.width  = 0;
@@ -153,6 +155,53 @@ namespace editor {
         outRequest   = traceRequest;
         traceRequest = TraceUiRequest{};
         return true;
+    }
+
+    bool ViewportPanel::consumePickRequest(float& outNdcX, float& outNdcY) {
+        if (!pickPending) return false;
+
+        pickPending = false;
+        outNdcX = pickNdcX;
+        outNdcY = pickNdcY;
+        return true;
+    }
+
+    void ViewportPanel::updatePickGesture() {
+        if (!pickMode || !viewportState.hovered || viewportState.gizmoActive) return;
+        if (imageSize.x <= 0.0f || imageSize.y <= 0.0f) return;
+
+        const ImGuiIO& io = ImGui::GetIO();
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const ImU32 colour = IM_COL32(255, 210, 90, 220);
+        drawList->AddLine(ImVec2(io.MousePos.x - 12.0f, io.MousePos.y),
+                          ImVec2(io.MousePos.x + 12.0f, io.MousePos.y), colour, 1.2f);
+        drawList->AddLine(ImVec2(io.MousePos.x, io.MousePos.y - 12.0f),
+                          ImVec2(io.MousePos.x, io.MousePos.y + 12.0f), colour, 1.2f);
+
+        if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left)) return;
+
+        // Pixel centre of the pixel under the cursor, matching the CLI path exactly -- a
+        // pick that named the pixel corner would fire a different ray to --pick-pixel.
+        const float px = std::floor(io.MousePos.x - imageTopLeft.x) + 0.5f;
+        const float py = std::floor(io.MousePos.y - imageTopLeft.y) + 0.5f;
+
+        pickNdcX = (px / imageSize.x) * 2.0f - 1.0f;
+        pickNdcY = 1.0f - (py / imageSize.y) * 2.0f;
+        pickPending = true;
+
+        setPickMarker(pickNdcX, pickNdcY);
+    }
+
+    void ViewportPanel::drawPickMarker() {
+        if (!pickMarkerSet || imageSize.x <= 0.0f || imageSize.y <= 0.0f) return;
+
+        const float x = imageTopLeft.x + (pickMarkerX * 0.5f + 0.5f) * imageSize.x;
+        const float y = imageTopLeft.y + (0.5f - pickMarkerY * 0.5f) * imageSize.y;
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        drawList->AddCircle(ImVec2(x, y), 9.0f, IM_COL32(255, 80, 80, 235), 24, 2.0f);
+        drawList->AddCircleFilled(ImVec2(x, y), 2.5f, IM_COL32(255, 80, 80, 255));
     }
 
     bool ViewportPanel::consumeSculptDab(SculptDabRequest& outRequest) {
@@ -446,6 +495,7 @@ namespace editor {
             }
             if (ImGui::Button("Sculpt")) {
                 sculptMode = !sculptMode;
+                if (sculptMode) pickMode = false;
             }
             if (sculptMode) ImGui::PopStyleColor();
 
@@ -567,6 +617,28 @@ namespace editor {
         ImGui::SameLine();
         if (ImGui::Button("Trace")) ImGui::OpenPopup("##tracePopup");
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Trace file, replay scrubber, and record-on-startup");
+
+        ImGui::SameLine();
+        ImGui::TextDisabled("|");
+        ImGui::SameLine();
+
+        if (pickMode) {
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.62f, 0.50f, 0.16f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.58f, 0.20f, 1.0f));
+        }
+        if (ImGui::Button("Pick")) {
+            pickMode = !pickMode;
+            // Two click-to-act modes over the same image would fight for the same button.
+            if (pickMode) sculptMode = false;
+        }
+        if (pickMode) ImGui::PopStyleColor(2);
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Click a pixel to fire both pickers at it.\n\n"
+                              "Tool A reads the rasterized PageID there; Tool B marches the\n"
+                              "SVO along the ray through it and reports every chunk box it\n"
+                              "crosses. Results land in the Picker panel (Window > Picker).");
+        }
 
         drawTracePopup();
     }

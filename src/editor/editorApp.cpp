@@ -556,7 +556,24 @@ namespace editor {
         context.cmdSetTraceReplaySpeed = [this](float speed) { traceReplay.setSpeed(speed); };
     }
 
-    void EditorApp::firePick() {
+    void EditorApp::firePickAtPixel(uint32_t px, uint32_t py) {
+        const uint32_t width  = renderer.getSceneWidth();
+        const uint32_t height = renderer.getSceneHeight();
+        if (width == 0 || height == 0) {
+            LOG_WARN("[Pick] The scene target has no size yet; skipping the pick.");
+            return;
+        }
+
+        // Pixel CENTRE, matching the viewport click path -- naming the corner would fire a
+        // different ray for the same nominal pixel.
+        const float ndcX = ((static_cast<float>(px) + 0.5f) / static_cast<float>(width))
+                         * 2.0f - 1.0f;
+        const float ndcY = 1.0f - ((static_cast<float>(py) + 0.5f)
+                                   / static_cast<float>(height)) * 2.0f;
+        firePick(ndcX, ndcY);
+    }
+
+    void EditorApp::firePick(float ndcX, float ndcY) {
         pickFired = true;
 
         compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
@@ -572,20 +589,41 @@ namespace editor {
             return;
         }
 
-        // Pixel centre, so a pick names the middle of the pixel rather than its corner.
-        const float ndcX = ((static_cast<float>(runOptions.pickPixelX) + 0.5f)
-                            / static_cast<float>(width)) * 2.0f - 1.0f;
-        const float ndcY = 1.0f - ((static_cast<float>(runOptions.pickPixelY) + 0.5f)
-                                   / static_cast<float>(height)) * 2.0f;
+        PickReadout out;
+        out.valid  = true;
+        out.width  = width;
+        out.height = height;
+        out.ndcX   = ndcX;
+        out.ndcY   = ndcY;
+        out.pixelX = static_cast<uint32_t>((ndcX * 0.5f + 0.5f) * static_cast<float>(width));
+        out.pixelY = static_cast<uint32_t>((0.5f - ndcY * 0.5f) * static_cast<float>(height));
 
         const DirectX::XMFLOAT3 eye = camera.getPosition();
-        LOG_INFO("[Pick] ==== pixel ({},{}) of {}x{} -> NDC ({:.6f}, {:.6f}) ====",
-                 runOptions.pickPixelX, runOptions.pickPixelY, width, height, ndcX, ndcY);
-        LOG_INFO("[Pick] camera eye ({:.3f}, {:.3f}, {:.3f}) yaw {:.4f} pitch {:.4f} "
-                 "fovY {:.4f} near {:.3f} far {:.1f} aspect {:.5f}",
-                 eye.x, eye.y, eye.z, camera.getYaw(), camera.getPitch(), camera.getFovY(),
-                 camera.getNearPlane(), camera.getFarPlane(),
-                 static_cast<float>(width) / static_cast<float>(height));
+        out.eye[0] = eye.x; out.eye[1] = eye.y; out.eye[2] = eye.z;
+        out.yaw       = camera.getYaw();
+        out.pitch     = camera.getPitch();
+        out.fovY      = camera.getFovY();
+        out.nearPlane = camera.getNearPlane();
+        out.farPlane  = camera.getFarPlane();
+        out.aspect    = static_cast<float>(width) / static_cast<float>(height);
+
+        std::string text;
+        const auto line = [&text](const std::string& value) { text += value; text += '\n'; };
+
+        char buffer[1024] = {};
+        std::snprintf(buffer, sizeof(buffer),
+                      "pixel (%u,%u) of %ux%u -> NDC (%.6f, %.6f)",
+                      out.pixelX, out.pixelY, width, height, ndcX, ndcY);
+        LOG_INFO("[Pick] ==== {} ====", buffer);
+        line(buffer);
+
+        std::snprintf(buffer, sizeof(buffer),
+                      "camera eye (%.3f, %.3f, %.3f) yaw %.4f pitch %.4f fovY %.4f "
+                      "near %.3f far %.1f aspect %.5f",
+                      eye.x, eye.y, eye.z, out.yaw, out.pitch, out.fovY,
+                      out.nearPlane, out.farPlane, out.aspect);
+        LOG_INFO("[Pick] {}", buffer);
+        line(buffer);
 
         // --- Tool A: the rasterized PageID at that pixel ---
         compute::render::VoxelRenderManager::PageIdPick pagePick;
@@ -593,17 +631,175 @@ namespace editor {
         renderManager->logPageIdPick(pagePick);
         renderManager->logPageIdNeighbourhood(pagePick, 12);
 
+        out.pageAvailable  = pagePick.available;
+        out.pageIsGeometry = pagePick.isGeometry;
+        out.pageLine       = renderManager->describePageIdPick(pagePick);
+        renderManager->buildPageIdNeighbourhood(pagePick, 12, out.tileMap,
+                                                out.tilesCovered, out.tilesTotal);
+
+        line("");
+        line("TOOL A (rasterized PageID)");
+        line("  " + out.pageLine);
+
         // --- Tool B: the mathematical ray through the SVO ---
         compute::svo::PickRay ray;
         if (!compute::svo::rayFromNdc(camera.getViewMatrix(), camera.getProjectionMatrix(),
                                       ndcX, ndcY, ray)) {
             LOG_WARN("[Pick] The view-projection is singular; no ray.");
+            out.plainText = text;
+            editorUI.setPickReadout(out);
             return;
         }
 
         compute::svo::RayPickResult result;
         renderManager->describeRay(ray, runOptions.pickMaxChunks, result);
         renderManager->logRayPick(result, runOptions.pickMaxChunks);
+
+        out.rayOrigin[0] = ray.origin.x; out.rayOrigin[1] = ray.origin.y;
+        out.rayOrigin[2] = ray.origin.z;
+        out.rayDir[0] = ray.direction.x; out.rayDir[1] = ray.direction.y;
+        out.rayDir[2] = ray.direction.z;
+
+        out.rayHitWorld       = result.hitWorld;
+        out.tNear             = result.tNear;
+        out.tFar              = result.tFar;
+        out.chunksCrossed     = result.chunksCrossed;
+        out.firstWithMatter   = result.firstWithMatter;
+        out.firstWithGeometry = result.firstWithGeometry;
+
+        line("");
+        std::snprintf(buffer, sizeof(buffer),
+                      "TOOL B (SVO ray)  origin (%.3f, %.3f, %.3f) dir (%.4f, %.4f, %.4f)",
+                      ray.origin.x, ray.origin.y, ray.origin.z,
+                      ray.direction.x, ray.direction.y, ray.direction.z);
+        line(buffer);
+        std::snprintf(buffer, sizeof(buffer),
+                      "  world box t=%.2f..%.2f m, %u chunk(s) crossed",
+                      result.tNear, result.tFar, result.chunksCrossed);
+        line(buffer);
+        line("  t(m)      chunk       macro   csg want got  AABB min                    "
+             "AABB max                    face            cascades");
+
+        out.chunks.reserve(result.chunks.size());
+        for (const compute::svo::RayPickChunkReport& report : result.chunks) {
+            PickChunkRow row;
+            row.tEnter = report.hit.tEnter;
+            row.tExit  = report.hit.tExit;
+            row.cx = report.hit.cx; row.cy = report.hit.cy; row.cz = report.hit.cz;
+            row.macroIdx = report.hit.macroIdx;
+
+            row.aabbMin[0] = report.hit.aabbMin.x;
+            row.aabbMin[1] = report.hit.aabbMin.y;
+            row.aabbMin[2] = report.hit.aabbMin.z;
+            row.aabbMax[0] = report.hit.aabbMax.x;
+            row.aabbMax[1] = report.hit.aabbMax.y;
+            row.aabbMax[2] = report.hit.aabbMax.z;
+            row.enterPoint[0] = report.hit.enterPoint.x;
+            row.enterPoint[1] = report.hit.enterPoint.y;
+            row.enterPoint[2] = report.hit.enterPoint.z;
+            row.enterFace = report.hit.enterFaceName();
+
+            row.csgPrims     = report.csgPrimitives;
+            row.desiredLod   = report.desiredLod;
+            row.finestLod    = report.finestLod;
+            row.recordFound  = report.recordFound;
+            row.storedMask   = report.storedMask;
+            row.resolvedMask = report.resolvedMask;
+            row.cascades     = compute::svo::formatCascades(report);
+
+            if (report.finestLod < compute::svo::SVO_MAX_LODS) {
+                const auto& unit = report.cascade[report.finestLod];
+                row.hasDrawnUnit = true;
+                row.unitMin[0] = unit.unitAabbMin.x;
+                row.unitMin[1] = unit.unitAabbMin.y;
+                row.unitMin[2] = unit.unitAabbMin.z;
+                row.unitMax[0] = unit.unitAabbMax.x;
+                row.unitMax[1] = unit.unitAabbMax.y;
+                row.unitMax[2] = unit.unitAabbMax.z;
+                row.unitSpanChunks = unit.unitSpanChunks;
+            }
+
+            const bool interesting = row.csgPrims > 0 || row.recordFound
+                                  || !row.cascades.empty();
+            if (interesting) {
+                const std::string finest =
+                    row.finestLod < compute::svo::SVO_MAX_LODS
+                        ? ("L" + std::to_string(row.finestLod)) : std::string("--");
+
+                std::snprintf(buffer, sizeof(buffer),
+                    "  %8.2f  %3d,%2d,%3d  %7u  %3u  L%-2u %-3s  "
+                    "%8.2f %8.2f %8.2f  %8.2f %8.2f %8.2f  %-14s  %s",
+                    row.tEnter, row.cx, row.cy, row.cz, row.macroIdx, row.csgPrims,
+                    row.desiredLod, finest.c_str(),
+                    row.aabbMin[0], row.aabbMin[1], row.aabbMin[2],
+                    row.aabbMax[0], row.aabbMax[1], row.aabbMax[2],
+                    row.enterFace.c_str(), row.cascades.c_str());
+                line(buffer);
+            }
+
+            out.chunks.push_back(std::move(row));
+        }
+
+        // Seam candidates: the cascade actually drawn changing from one chunk to the next.
+        // At AABB level that is the only place a crack can be, so they are named rather
+        // than left to be spotted in a 97-row table.
+        for (size_t i = 1; i < out.chunks.size(); ++i) {
+            const PickChunkRow& before = out.chunks[i - 1];
+            const PickChunkRow& after  = out.chunks[i];
+            if (before.finestLod == after.finestLod) continue;
+
+            PickSeamRow seam;
+            seam.t       = after.tEnter;
+            seam.fromLod = before.finestLod;
+            seam.toLod   = after.finestLod;
+
+            char plane[192] = {};
+            std::snprintf(plane, sizeof(plane), "%s at %.3f, %.3f, %.3f",
+                          after.enterFace.c_str(),
+                          after.enterPoint[0], after.enterPoint[1], after.enterPoint[2]);
+            seam.plane = plane;
+
+            char detail[320] = {};
+            std::snprintf(detail, sizeof(detail),
+                          "leaving chunk (%d,%d,%d) for (%d,%d,%d)\n"
+                          "drawn block spans %u -> %u chunk(s) per axis",
+                          before.cx, before.cy, before.cz, after.cx, after.cy, after.cz,
+                          before.unitSpanChunks, after.unitSpanChunks);
+            seam.detail = detail;
+
+            out.seams.push_back(std::move(seam));
+        }
+
+        if (!out.seams.empty()) {
+            line("");
+            std::snprintf(buffer, sizeof(buffer),
+                          "SEAM CANDIDATES (%zu cascade change(s) along the ray)",
+                          out.seams.size());
+            line(buffer);
+
+            for (const PickSeamRow& seam : out.seams) {
+                const std::string from =
+                    seam.fromLod < compute::svo::SVO_MAX_LODS
+                        ? ("L" + std::to_string(seam.fromLod)) : std::string("--");
+                const std::string to =
+                    seam.toLod < compute::svo::SVO_MAX_LODS
+                        ? ("L" + std::to_string(seam.toLod)) : std::string("--");
+
+                std::snprintf(buffer, sizeof(buffer), "  t=%8.2f  %-3s -> %-3s  %s",
+                              seam.t, from.c_str(), to.c_str(), seam.plane.c_str());
+                line(buffer);
+                LOG_INFO("[Seam]   t={:8.2f} m  {} -> {}  {}",
+                         seam.t, from, to, seam.plane);
+            }
+
+            LOG_INFO("[Pick] {} cascade change(s) along the ray -- every one is a plane where "
+                     "two volumes are drawn at different resolutions, which at AABB level is "
+                     "the only place a crack can be.", out.seams.size());
+        }
+
+        out.plainText = text;
+        editorUI.setPickReadout(out);
+        editorUI.viewportControls().setPickMarker(ndcX, ndcY);
 
         LOG_INFO("[Pick] ==== end ====");
     }
@@ -891,12 +1087,21 @@ namespace editor {
                 replayPausedAtFrame = frameCount;
             }
 
+            // The viewport's own click, polled after updateCamera so the ray is built from
+            // the pose the frame is actually drawing with.
+            {
+                float clickNdcX = 0.0f, clickNdcY = 0.0f;
+                if (editorUI.consumePickRequest(clickNdcX, clickNdcY)) {
+                    firePick(clickNdcX, clickNdcY);
+                }
+            }
+
             if (runOptions.pickRequested && !pickFired) {
                 const bool due = runOptions.replayUntilSet
                     ? (replayPausedAtFrame != UINT64_MAX
                        && frameCount >= replayPausedAtFrame + runOptions.pickSettleFrames)
                     : (frameCount >= runOptions.pickAfterFrame);
-                if (due) firePick();
+                if (due) firePickAtPixel(runOptions.pickPixelX, runOptions.pickPixelY);
             }
 
             if (!renderer.render(scene.registry())) {

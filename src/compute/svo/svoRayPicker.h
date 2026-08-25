@@ -28,8 +28,35 @@ namespace compute::svo {
 
         // Metres along the ray. tEnter is where the ray crosses into this chunk, so a hit
         // list is ordered by it and the first hit is the nearest matter the ray could meet.
+        //
+        // This IS the AABB intersection: for an axis-aligned grid cell the DDA's span and
+        // the slab test give the same two roots, so [tEnter, tExit] is exact rather than
+        // an approximation of the box.
         float tEnter = 0.0f;
         float tExit  = 0.0f;
+
+        // The chunk's world box, and where the ray crosses it. Reported rather than left
+        // to the caller because a seam is a disagreement between two boxes, and comparing
+        // them by eye needs both stated in the same units.
+        DirectX::XMFLOAT3 aabbMin{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 aabbMax{ 0.0f, 0.0f, 0.0f };
+
+        DirectX::XMFLOAT3 enterPoint{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 exitPoint{ 0.0f, 0.0f, 0.0f };
+
+        // Which face the ray came in through: 0/1/2 = the X/Y/Z slab, 3 = it began inside
+        // this chunk (the camera's own cell). enterSign is -1 for the low face, +1 high.
+        uint8_t enterAxis = 3;
+        int8_t  enterSign = 0;
+
+        const char* enterFaceName() const {
+            switch (enterAxis) {
+            case 0: return enterSign < 0 ? "+X face" : "-X face";
+            case 1: return enterSign < 0 ? "+Y face" : "-Y face";
+            case 2: return enterSign < 0 ? "+Z face" : "-Z face";
+            default: return "started inside";
+            }
+        }
     };
 
     // The world box the CHUNK GRID actually covers, which is not worldMax.
@@ -124,6 +151,14 @@ namespace compute::svo {
             uint32_t unitIdx     = 0xFFFFFFFFu;
             uint32_t anchorMacro = 0xFFFFFFFFu;
 
+            // The GROUP's world box at this cascade -- the box the block drawn here
+            // actually covers. A LOD seam is this box disagreeing with the neighbouring
+            // cascade's box about where the surface between them belongs, so both have to
+            // be readable side by side.
+            DirectX::XMFLOAT3 unitAabbMin{ 0.0f, 0.0f, 0.0f };
+            DirectX::XMFLOAT3 unitAabbMax{ 0.0f, 0.0f, 0.0f };
+            uint32_t          unitSpanChunks = 0;
+
             bool vistaOccupied   = false;
             bool meshedEmpty     = false;
             bool densityResident = false;
@@ -149,6 +184,12 @@ namespace compute::svo {
         uint32_t desiredLod = SVO_MAX_LODS;
         uint32_t finestLod  = SVO_MAX_LODS;
     };
+
+    // The per-cascade flag string the log lines and the Picker panel both show:
+    //   d density resident | S the group holds a run | R the pool still resolves it
+    //   e the mesher measured this group empty | o the AST oracle calls it solid
+    // Shared so the panel and the log can never drift into two vocabularies.
+    std::string formatCascades(const RayPickChunkReport& report);
 
     struct RayPickResult {
         PickRay ray;

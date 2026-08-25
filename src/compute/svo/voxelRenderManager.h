@@ -218,6 +218,14 @@ namespace compute::render {
         // is sky-through-the-world and reads '.', a dark surface still reads a digit.
         void logPageIdNeighbourhood(const PageIdPick& pick, uint32_t radiusTiles) const;
 
+        // The same two things the log prints, returned instead. The Picker panel and the
+        // [PagePick] lines share these so the two can never describe a pick differently.
+        std::string describePageIdPick(const PageIdPick& pick) const;
+
+        void buildPageIdNeighbourhood(const PageIdPick& pick, uint32_t radiusTiles,
+                                      std::vector<std::string>& outRows,
+                                      uint32_t& outCovered, uint32_t& outTotal) const;
+
         bool hasPageIdSnapshot() const { return !m_pageIdTiles.empty(); }
 
         bool hasCachedMesh() const;

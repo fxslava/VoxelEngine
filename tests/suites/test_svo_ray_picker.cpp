@@ -257,3 +257,142 @@ TEST(SvoRayPickerTest, AnOffCentrePickLeansTheRightWay) {
     EXPECT_LT(left.direction.x, -1e-3f) << "negative NDC x must look left";
     EXPECT_GT(up.direction.y, 1e-3f)    << "positive NDC y must look up";
 }
+
+// --- AABB accuracy ---
+//
+// The DDA's [tEnter, tExit] is claimed to BE the slab intersection with the chunk box,
+// not an approximation of it. Everything the seam hunt reads off the picker -- where the
+// ray crosses a boundary, which face it came in through, how far apart two boxes are --
+// rests on that claim, so it is checked directly rather than assumed from the algorithm.
+
+namespace {
+    DirectX::XMFLOAT3 pointOn(const PickRay& ray, float t) {
+        DirectX::XMVECTOR d = DirectX::XMVector3Normalize(DirectX::XMLoadFloat3(&ray.direction));
+        DirectX::XMFLOAT3 out{};
+        DirectX::XMStoreFloat3(&out,
+            DirectX::XMVectorAdd(DirectX::XMLoadFloat3(&ray.origin),
+                                 DirectX::XMVectorScale(d, t)));
+        return out;
+    }
+
+    bool inside(const DirectX::XMFLOAT3& p, const DirectX::XMFLOAT3& lo,
+                const DirectX::XMFLOAT3& hi, float slack) {
+        return p.x >= lo.x - slack && p.x <= hi.x + slack
+            && p.y >= lo.y - slack && p.y <= hi.y + slack
+            && p.z >= lo.z - slack && p.z <= hi.z + slack;
+    }
+
+    // Distance to the nearest face of the box, 0 when the point sits on the surface.
+    float faceDistance(const DirectX::XMFLOAT3& p, const DirectX::XMFLOAT3& lo,
+                       const DirectX::XMFLOAT3& hi) {
+        const float d[6] = { std::fabs(p.x - lo.x), std::fabs(p.x - hi.x),
+                             std::fabs(p.y - lo.y), std::fabs(p.y - hi.y),
+                             std::fabs(p.z - lo.z), std::fabs(p.z - hi.z) };
+        float best = d[0];
+        for (int i = 1; i < 6; ++i) best = std::min(best, d[i]);
+        return best;
+    }
+}
+
+TEST(SvoRayPickerTest, TheReportedBoxIsTheChunkTheHitNames) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+    const PickRay ray = rayOf(-900.0f, 200.0f, -950.0f, 0.53f, -0.29f, 0.79f);
+
+    std::vector<RayChunkHit> hits;
+    ASSERT_GT(marchChunks(space, ray, 1e9f, 4096, hits), 4u);
+
+    for (const RayChunkHit& hit : hits) {
+        const DirectX::XMFLOAT3 expected = space.chunkMin(hit.cx, hit.cy, hit.cz);
+        EXPECT_FLOAT_EQ(expected.x, hit.aabbMin.x);
+        EXPECT_FLOAT_EQ(expected.y, hit.aabbMin.y);
+        EXPECT_FLOAT_EQ(expected.z, hit.aabbMin.z);
+
+        EXPECT_FLOAT_EQ(space.chunkWorldSize, hit.aabbMax.x - hit.aabbMin.x);
+        EXPECT_FLOAT_EQ(space.chunkWorldSize, hit.aabbMax.y - hit.aabbMin.y);
+        EXPECT_FLOAT_EQ(space.chunkWorldSize, hit.aabbMax.z - hit.aabbMin.z);
+    }
+}
+
+TEST(SvoRayPickerTest, TheHitSpanIsExactlyTheSlabIntersection) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+    const PickRay ray = rayOf(-900.0f, 200.0f, -950.0f, 0.53f, -0.29f, 0.79f);
+
+    std::vector<RayChunkHit> hits;
+    ASSERT_GT(marchChunks(space, ray, 1e9f, 4096, hits), 4u);
+
+    const float slack = space.chunkWorldSize * 1e-3f;
+
+    for (const RayChunkHit& hit : hits) {
+        // The midpoint of the span must be strictly inside the box.
+        const DirectX::XMFLOAT3 mid = pointOn(ray, (hit.tEnter + hit.tExit) * 0.5f);
+        EXPECT_TRUE(inside(mid, hit.aabbMin, hit.aabbMax, slack))
+            << "chunk " << hit.macroIdx << " midpoint is outside the box it names";
+
+        // Both ends must sit ON a face -- that is what makes them the slab roots rather
+        // than a span that merely overlaps the box.
+        EXPECT_LT(faceDistance(hit.enterPoint, hit.aabbMin, hit.aabbMax), slack)
+            << "chunk " << hit.macroIdx << " enters away from any face";
+        EXPECT_LT(faceDistance(hit.exitPoint, hit.aabbMin, hit.aabbMax), slack)
+            << "chunk " << hit.macroIdx << " exits away from any face";
+
+        // And a step just before entry must be outside, or the span started late.
+        const DirectX::XMFLOAT3 before = pointOn(ray, hit.tEnter - slack * 4.0f);
+        if (hit.tEnter > slack * 4.0f && hit.enterAxis != 3) {
+            EXPECT_FALSE(inside(before, hit.aabbMin, hit.aabbMax, -slack))
+                << "chunk " << hit.macroIdx << " was already entered before tEnter";
+        }
+    }
+}
+
+TEST(SvoRayPickerTest, TheReportedEnterPointMatchesTheReportedDistance) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+    const PickRay ray = rayOf(-140.0f, 60.0f, -300.0f, 0.4927f, -0.0854f, 0.8660f);
+
+    std::vector<RayChunkHit> hits;
+    ASSERT_GT(marchChunks(space, ray, 1e9f, 4096, hits), 4u);
+
+    for (const RayChunkHit& hit : hits) {
+        const DirectX::XMFLOAT3 expected = pointOn(ray, hit.tEnter);
+        EXPECT_NEAR(expected.x, hit.enterPoint.x, 1e-2f);
+        EXPECT_NEAR(expected.y, hit.enterPoint.y, 1e-2f);
+        EXPECT_NEAR(expected.z, hit.enterPoint.z, 1e-2f);
+    }
+}
+
+// The face is what a seam is measured across, so a walk stepping +X must report its
+// neighbour as entered through that neighbour's LOW x face, not its high one.
+TEST(SvoRayPickerTest, TheEntryFaceIsTheOneTheNeighbourSharesWithIt) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+
+    // Straight down +X: every step crosses one face and the axis is never in doubt.
+    const PickRay ray = rayOf(-5000.0f, 100.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+    std::vector<RayChunkHit> hits;
+    ASSERT_GT(marchChunks(space, ray, 1e9f, 4096, hits), 4u);
+
+    EXPECT_EQ(3, hits.front().enterAxis) << "the clipped entry cell has no crossed face";
+
+    for (size_t i = 1; i < hits.size(); ++i) {
+        EXPECT_EQ(0, hits[i].enterAxis) << "hit " << i;
+        EXPECT_EQ(1, hits[i].enterSign) << "hit " << i;
+
+        // The entry point is the shared plane: the previous chunk's high x face.
+        EXPECT_NEAR(hits[i - 1].aabbMax.x, hits[i].enterPoint.x, 1e-2f) << "hit " << i;
+        EXPECT_NEAR(hits[i].aabbMin.x,     hits[i].enterPoint.x, 1e-2f) << "hit " << i;
+    }
+}
+
+TEST(SvoRayPickerTest, TheCameraOwnCellReportsThatItStartedInside) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+
+    // Origin well inside the world, which is where a viewport pick always begins.
+    const PickRay ray = rayOf(-167.8f, 39.9f, -115.3f, 0.4927f, -0.0854f, 0.8660f);
+
+    std::vector<RayChunkHit> hits;
+    ASSERT_GT(marchChunks(space, ray, 1e9f, 4096, hits), 2u);
+
+    EXPECT_EQ(3, hits.front().enterAxis);
+    EXPECT_FLOAT_EQ(0.0f, hits.front().tEnter)
+        << "a ray beginning inside the grid enters its first chunk at t=0";
+    EXPECT_TRUE(inside(ray.origin, hits.front().aabbMin, hits.front().aabbMax, 1e-3f));
+}

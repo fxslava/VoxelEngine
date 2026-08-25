@@ -121,6 +121,17 @@ namespace editor {
 
         bool consumeTraceRequest(TraceUiRequest& outRequest);
 
+        bool isPickMode() const { return pickMode; }
+        void setPickMode(bool enabled) { pickMode = enabled; }
+
+        // NDC of the pixel the user clicked, [-1,1] with +Y up.
+        bool consumePickRequest(float& outNdcX, float& outNdcY);
+
+        // Where the last pick landed, so the crosshair stays put while the result is read.
+        void setPickMarker(float ndcX, float ndcY) {
+            pickMarkerX = ndcX; pickMarkerY = ndcY; pickMarkerSet = true;
+        }
+
     private:
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
@@ -128,6 +139,8 @@ namespace editor {
         void drawViewModeCombo();
         void drawTraceControls();
         void drawTracePopup();
+        void updatePickGesture();
+        void drawPickMarker();
 
         void updateSculptGesture();
 
@@ -177,6 +190,13 @@ namespace editor {
 
         core::GeometryTraceStatus traceStatus;
         TraceUiRequest            traceRequest;
+
+        bool  pickMode = false;
+        bool  pickPending = false;
+        float pickNdcX = 0.0f, pickNdcY = 0.0f;
+
+        bool  pickMarkerSet = false;
+        float pickMarkerX = 0.0f, pickMarkerY = 0.0f;
 
         char replayPathBuffer[512] = {};
         char recordPathBuffer[512] = {};

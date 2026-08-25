@@ -548,7 +548,7 @@ namespace compute::render {
                 continue;
             }
 
-            if (m_resolution.isKnownEmptyAt(macroIdx, 0)) continue;
+            if (m_resolution.isKnownEmptyAt(macroIdx, m_geometry.generationOf(macroIdx))) continue;
 
             const int32_t cy = (int32_t)(macroIdx / (gridX * gridZ));
             const uint32_t rem = macroIdx % (gridX * gridZ);
@@ -979,58 +979,59 @@ namespace compute::render {
         return true;
     }
 
-    void VoxelRenderManager::logPageIdPick(const PageIdPick& pick) const {
+    std::string VoxelRenderManager::describePageIdPick(const PageIdPick& pick) const {
+        char line[640] = {};
+
         if (!pick.available) {
-            LOG_INFO("[PagePick] No PageID snapshot. The feedback PASS still runs in "
-                     "vista-only mode -- only its consumer is gated -- so this means the "
-                     "readback has not landed yet, or the pick is outside the render target.");
-            return;
+            std::snprintf(line, sizeof(line),
+                "No PageID snapshot. The feedback PASS still runs in vista-only mode -- only "
+                "its consumer is gated -- so this means the readback has not landed yet, or "
+                "the pick is outside the render target.");
+            return line;
         }
 
         if (!pick.isGeometry) {
-            LOG_INFO("[PagePick] pixel ({},{}) tile ({},{}) reads the NO-PAGE sentinel "
-                     "(0x{:08x}). The rasterizer saw no surface at the sampled pixel of this "
-                     "tile -- WorldPos.w was the sky clear. Note the read is {}x{} "
-                     "downsampled and Halton-jittered, so this answers for ONE pixel of the "
-                     "{} in the tile.",
-                     pick.pixelX, pick.pixelY, pick.tileX, pick.tileY, pick.packed,
-                     pick.tileSize, pick.tileSize, pick.tileSize * pick.tileSize);
-            return;
+            std::snprintf(line, sizeof(line),
+                "pixel (%u,%u) tile (%u,%u) reads the NO-PAGE sentinel (0x%08x). The "
+                "rasterizer saw no surface at the sampled pixel of this tile -- WorldPos.w "
+                "was the sky clear. The read is %ux%u downsampled and Halton-jittered, so "
+                "this answers for ONE pixel of the %u in the tile.",
+                pick.pixelX, pick.pixelY, pick.tileX, pick.tileY, pick.packed,
+                pick.tileSize, pick.tileSize, pick.tileSize * pick.tileSize);
+            return line;
         }
 
-        LOG_INFO("[PagePick] pixel ({},{}) tile ({},{}) -> packed 0x{:08x} = L{} {} {} "
-                 "-> anchor chunk ({},{},{}) macro {} | density {} | record {} state {} "
-                 "stored 0x{:03x} resolved 0x{:03x} | {} vertices at the requested cascade",
-                 pick.pixelX, pick.pixelY, pick.tileX, pick.tileY, pick.packed, pick.lod,
-                 pick.groupedCascade ? "group" : "chunk", pick.unitIdx,
-                 pick.cx, pick.cy, pick.cz, pick.macroIdx,
-                 pick.densityResident ? "resident" : "MISSING",
-                 pick.recordFound ? "yes" : "NO", pick.state,
-                 pick.storedMask, pick.resolvedMask, pick.vertices);
+        std::snprintf(line, sizeof(line),
+            "pixel (%u,%u) tile (%u,%u) -> packed 0x%08x = L%u %s %u -> anchor chunk "
+            "(%d,%d,%d) macro %u | density %s | record %s state %u stored 0x%03x "
+            "resolved 0x%03x | %u vertices at the requested cascade",
+            pick.pixelX, pick.pixelY, pick.tileX, pick.tileY, pick.packed, pick.lod,
+            pick.groupedCascade ? "group" : "chunk", pick.unitIdx,
+            pick.cx, pick.cy, pick.cz, pick.macroIdx,
+            pick.densityResident ? "resident" : "MISSING",
+            pick.recordFound ? "yes" : "NO", pick.state,
+            pick.storedMask, pick.resolvedMask, pick.vertices);
+        return line;
     }
 
-    void VoxelRenderManager::logPageIdNeighbourhood(const PageIdPick& pick,
-                                                    uint32_t radiusTiles) const {
+    void VoxelRenderManager::buildPageIdNeighbourhood(const PageIdPick& pick,
+                                                      uint32_t radiusTiles,
+                                                      std::vector<std::string>& outRows,
+                                                      uint32_t& outCovered,
+                                                      uint32_t& outTotal) const {
+        outRows.clear();
+        outCovered = 0;
+        outTotal   = static_cast<uint32_t>(m_pageIdTiles.size());
+
         if (!pick.available || m_pageIdTiles.empty()) return;
+
+        for (uint32_t value : m_pageIdTiles) {
+            if (core::pageIdIsValid(value)) ++outCovered;
+        }
 
         const int32_t cx = static_cast<int32_t>(pick.tileX);
         const int32_t cy = static_cast<int32_t>(pick.tileY);
         const int32_t r  = static_cast<int32_t>(radiusTiles);
-
-        uint32_t sky = 0, geometry = 0;
-        for (uint32_t value : m_pageIdTiles) {
-            if (core::pageIdIsValid(value)) ++geometry; else ++sky;
-        }
-
-        LOG_INFO("[PagePick] Whole frame: {} of {} tiles carry a surface, {} read sky "
-                 "({:.1f}% covered). Tile grid {}x{} over {}x{} px.",
-                 geometry, m_pageIdTiles.size(), sky,
-                 100.0 * static_cast<double>(geometry)
-                       / static_cast<double>(m_pageIdTiles.size()),
-                 m_pageIdTilesX, m_pageIdTilesY, m_pageIdWidth, m_pageIdHeight);
-
-        LOG_INFO("[PagePick] Tiles around the pick ('.' = sky, digit = cascade, X = the "
-                 "picked tile), each cell is {}x{} px:", m_pageIdTileSize, m_pageIdTileSize);
 
         for (int32_t y = cy - r; y <= cy + r; ++y) {
             if (y < 0 || static_cast<uint32_t>(y) >= m_pageIdTilesY) continue;
@@ -1039,18 +1040,43 @@ namespace compute::render {
             for (int32_t x = cx - r * 2; x <= cx + r * 2; ++x) {
                 if (x < 0 || static_cast<uint32_t>(x) >= m_pageIdTilesX) { row += ' '; continue; }
 
-                const uint32_t value =
-                    m_pageIdTiles[static_cast<size_t>(y) * m_pageIdTilesX + x];
-
                 if (x == cx && y == cy) { row += 'X'; continue; }
 
+                const uint32_t value =
+                    m_pageIdTiles[static_cast<size_t>(y) * m_pageIdTilesX + x];
                 if (!core::pageIdIsValid(value)) { row += '.'; continue; }
 
                 const uint32_t lod = core::pageIdLod(value);
                 row += static_cast<char>('0' + (lod < 10 ? lod : 9));
             }
-            LOG_INFO("[PagePick]   y={:4} |{}|", y, row);
+            outRows.push_back(row);
         }
+    }
+
+    void VoxelRenderManager::logPageIdPick(const PageIdPick& pick) const {
+        LOG_INFO("[PagePick] {}", describePageIdPick(pick));
+    }
+
+    void VoxelRenderManager::logPageIdNeighbourhood(const PageIdPick& pick,
+                                                    uint32_t radiusTiles) const {
+        std::vector<std::string> rows;
+        uint32_t covered = 0, total = 0;
+        buildPageIdNeighbourhood(pick, radiusTiles, rows, covered, total);
+
+        if (total == 0) return;
+
+        LOG_INFO("[PagePick] Whole frame: {} of {} tiles carry a surface, {} read sky "
+                 "({:.1f}% covered). Tile grid {}x{} over {}x{} px.",
+                 covered, total, total - covered,
+                 100.0 * static_cast<double>(covered) / static_cast<double>(total),
+                 m_pageIdTilesX, m_pageIdTilesY, m_pageIdWidth, m_pageIdHeight);
+
+        if (rows.empty()) return;
+
+        LOG_INFO("[PagePick] Tiles around the pick ('.' = sky, digit = cascade, X = the "
+                 "picked tile), each cell is {}x{} px:", m_pageIdTileSize, m_pageIdTileSize);
+
+        for (const std::string& row : rows) LOG_INFO("[PagePick]   |{}|", row);
     }
 
     void VoxelRenderManager::describeRay(const svo::PickRay& ray, uint32_t maxChunks,
@@ -1128,6 +1154,23 @@ namespace compute::render {
                                                                space.gridZ);
                 if (!group.valid) continue;
                 cascade.unitIdx = group.index;
+
+                {
+                    const uint32_t span = svo::coarseGroupSpan(lod);
+                    cascade.unitSpanChunks = span;
+
+                    const svo::GroupAnchor box =
+                        svo::coarseGroupAnchor(group.index, lod,
+                                               space.gridX, space.gridY, space.gridZ);
+                    if (box.valid) {
+                        cascade.unitAabbMin = space.chunkMin(box.cx, box.cy, box.cz);
+                        const float extent = chunkSpan * static_cast<float>(span);
+                        cascade.unitAabbMax =
+                            DirectX::XMFLOAT3(cascade.unitAabbMin.x + extent,
+                                              cascade.unitAabbMin.y + extent,
+                                              cascade.unitAabbMin.z + extent);
+                    }
+                }
 
                 cascade.vistaOccupied = vista.isOccupied(lod, group.index);
                 cascade.meshedEmpty   = vista.isMeshedEmpty(lod, group.index);
@@ -1211,23 +1254,9 @@ namespace compute::render {
             if (lines >= maxLines) break;
             ++lines;
 
-            // d density resident | S the group has a run | R the pool still holds it
-            // | e the mesher measured this group empty | o the AST oracle calls it solid
-            std::string cascades;
-            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-                const svo::RayPickChunkReport::Cascade& c = report.cascade[lod];
-                if (!c.groupStoredRun && !c.densityResident && !c.meshedEmpty) continue;
-
-                cascades += " L" + std::to_string(lod) + "/u" + std::to_string(c.unitIdx) + "[";
-                cascades += c.densityResident ? "d" : "-";
-                cascades += c.groupStoredRun ? "S" : "-";
-                cascades += c.groupResolvedRun ? "R" : "-";
-                cascades += c.meshedEmpty ? "e" : "-";
-                cascades += c.vistaOccupied ? "o" : "-";
-                if (c.groupVertices > 0) cascades += ":" + std::to_string(c.groupVertices);
-                cascades += "]";
-            }
-            if (cascades.empty()) cascades = " (no cascade holds anything)";
+            std::string cascades = svo::formatCascades(report);
+            cascades = cascades.empty() ? std::string(" (no cascade holds anything)")
+                                        : (" " + cascades);
 
             LOG_INFO("[RayPick]   t={:7.2f}m chunk ({},{},{}) macro {} | csgPrims {} | "
                      "desired L{} finest {} | ownRecord {} state {} stored 0x{:03x} "

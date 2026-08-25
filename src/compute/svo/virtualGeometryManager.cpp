@@ -262,6 +262,12 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::forgetEmptyPairs(uint32_t macroIdx) {
+        // The generation advances even when no memo was held: this is the one place that
+        // says "what we measured about this chunk is no longer about this chunk", and a
+        // bake already in flight must not be allowed to publish an empty verdict against
+        // the content that replaced what it measured.
+        bumpGeneration(macroIdx);
+
         if (m_emptyPairs.empty()) return;
 
         uint32_t x = 0, y = 0, z = 0;
@@ -330,6 +336,9 @@ namespace compute::svo {
         if (m_liveLodMask == 0) return;
 
         m_emptyPairs.clear();
+
+        m_chunkGeneration.clear();
+        m_generationEpoch = ++m_generationCounter;
 
         const size_t cells = (size_t)m_gridX * m_gridY * m_gridZ;
         for (size_t macroIdx = 0; macroIdx < cells; ++macroIdx) {
@@ -502,6 +511,7 @@ namespace compute::svo {
             chunk.lod = lod;
             chunk.cx  = (uint32_t)cx; chunk.cy = (uint32_t)cy; chunk.cz = (uint32_t)cz;
             chunk.macroIdx = macroIndex(cx, cy, cz);
+            chunk.generation = generationOf(chunk.macroIdx);
             resolveUnit(chunk);
 
             gatherResidencyNeighbourhood(chunk, m_residencyScratch);
@@ -879,6 +889,12 @@ namespace compute::svo {
                 it->second.cy       = chunk.cy;
                 it->second.cz       = chunk.cz;
                 it->second.lodMask  = 0;
+
+                // Was never assigned, so every record and every empty memo was stamped
+                // generation 0 and isKnownEmptyAt only worked because its one caller
+                // passed a hard-coded 0 to match. The moment anything invalidated a chunk
+                // the memo would have answered for content it never measured.
+                it->second.generation = chunk.generation;
                 m_publishOrder.push_back(chunk.macroIdx);
             }
 

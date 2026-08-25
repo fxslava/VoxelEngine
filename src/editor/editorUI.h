@@ -5,6 +5,7 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/assetBrowser.h"
 #include "editor/panels/cameraPanel.h"
+#include "editor/panels/pickerPanel.h"
 #include "editor/panels/sceneHierarchy.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/treemapLayout.h"
@@ -46,6 +47,17 @@ namespace editor {
         // it for the pose.
         void setCameraDrivenElsewhere(bool driven, const char* why) {
             cameraPanel.setLocked(driven, why);
+        }
+
+        // The viewport asks; EditorApp owns the camera and the render manager, so it is
+        // what actually fires the two pickers and hands the readout back.
+        bool consumePickRequest(float& outNdcX, float& outNdcY) {
+            return viewportPanel.consumePickRequest(outNdcX, outNdcY);
+        }
+
+        void setPickReadout(const PickReadout& readout) {
+            pickerPanel.setReadout(readout);
+            showPickerPanel = true;
         }
 
         void setSceneTexture(ImTextureID texture) { sceneTexture = texture; }
@@ -156,6 +168,7 @@ namespace editor {
 
         AssetBrowser   assetBrowser;
         CameraPanel    cameraPanel;
+        PickerPanel    pickerPanel;
         SceneHierarchy sceneHierarchy;
         ViewportPanel  viewportPanel;
 
@@ -176,6 +189,7 @@ namespace editor {
         bool showViewportSettings = true;
         bool showWorldSettings   = true;
         bool showCameraPanel     = true;
+        bool showPickerPanel     = false;
 
         bool showStreamingMetrics = false;
 

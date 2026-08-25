@@ -250,6 +250,7 @@ namespace editor {
         if (showDensityCache)     drawDensityCache();
         if (showBitstreamCache)   drawBitstreamCache();
         if (showCameraPanel)      cameraPanel.draw(&showCameraPanel);
+        if (showPickerPanel)      pickerPanel.draw(&showPickerPanel);
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         routeShortcuts();
@@ -379,6 +380,7 @@ namespace editor {
         ImGui::DockBuilderDockWindow("Viewport Settings", rightTop);
         ImGui::DockBuilderDockWindow("World Settings", rightTop);
         ImGui::DockBuilderDockWindow("Camera Properties", rightTop);
+        ImGui::DockBuilderDockWindow("Picker", bottom);
         ImGui::DockBuilderDockWindow("Details", rightBottom);
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
         ImGui::DockBuilderDockWindow("Content Browser", bottom);
@@ -431,6 +433,7 @@ namespace editor {
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
             ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
             ImGui::MenuItem("Camera Properties", nullptr, &showCameraPanel);
+            ImGui::MenuItem("Picker", nullptr, &showPickerPanel);
             ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
             ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
 

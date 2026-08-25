@@ -80,6 +80,7 @@ namespace editor {
                               core::AssetManager* assetManager,
                               core::MaterialLibrary* materialLibrary,
                               ThumbnailCache* thumbnailCache,
+                              EditorCamera* viewportCamera,
                               const std::string& contentRoot) {
         context = ctx;
         scene   = editorScene;
@@ -92,6 +93,7 @@ namespace editor {
         sceneHierarchy.initialize(editorScene, undoHistory, assetManager, materialLibrary, ctx,
                                   thumbnailCache);
         viewportPanel.initialize(editorScene, undoHistory);
+        cameraPanel.initialize(viewportCamera);
     }
 
     void EditorUI::applyTheme() {
@@ -225,7 +227,13 @@ namespace editor {
 
         viewportPanel.setDebugMaxLod(liveCascades());
 
+        viewportPanel.setTraceStatus(context && context->queryGeometryTrace
+                                         ? context->queryGeometryTrace()
+                                         : core::GeometryTraceStatus{});
+
         viewportPanel.draw(sceneTexture, view, projection);
+
+        routeTraceRequests();
 
         drawVoxelizeConfirm();
 
@@ -241,9 +249,50 @@ namespace editor {
         if (showCacheTreemap)     drawCacheTreemapWindow();
         if (showDensityCache)     drawDensityCache();
         if (showBitstreamCache)   drawBitstreamCache();
+        if (showCameraPanel)      cameraPanel.draw(&showCameraPanel);
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         routeShortcuts();
+    }
+
+    void EditorUI::routeTraceRequests() {
+        TraceUiRequest request;
+        if (!viewportPanel.consumeTraceRequest(request)) return;
+        if (!context) return;
+
+        using Kind = TraceUiRequest::Kind;
+        switch (request.kind) {
+        case Kind::StartRecording:
+            if (context->cmdBeginGeometryTrace) context->cmdBeginGeometryTrace(request.path);
+            break;
+        case Kind::StopRecording:
+            if (context->cmdEndGeometryTrace) context->cmdEndGeometryTrace();
+            break;
+        case Kind::SetRecordOnStartup:
+            if (context->cmdSetRecordTraceOnStartup) {
+                context->cmdSetRecordTraceOnStartup(request.flag);
+            }
+            break;
+        case Kind::LoadReplay:
+            if (context->cmdLoadTraceReplay) context->cmdLoadTraceReplay(request.path);
+            break;
+        case Kind::CloseReplay:
+            if (context->cmdCloseTraceReplay) context->cmdCloseTraceReplay();
+            break;
+        case Kind::SetReplayPlaying:
+            if (context->cmdSetTraceReplayPlaying) {
+                context->cmdSetTraceReplayPlaying(request.flag);
+            }
+            break;
+        case Kind::SeekReplay:
+            if (context->cmdSeekTraceReplay) context->cmdSeekTraceReplay(request.frame);
+            break;
+        case Kind::SetReplaySpeed:
+            if (context->cmdSetTraceReplaySpeed) context->cmdSetTraceReplaySpeed(request.speed);
+            break;
+        case Kind::None:
+            break;
+        }
     }
 
     void EditorUI::routeShortcuts() {
@@ -329,6 +378,7 @@ namespace editor {
         ImGui::DockBuilderDockWindow("World Outliner", rightTop);
         ImGui::DockBuilderDockWindow("Viewport Settings", rightTop);
         ImGui::DockBuilderDockWindow("World Settings", rightTop);
+        ImGui::DockBuilderDockWindow("Camera Properties", rightTop);
         ImGui::DockBuilderDockWindow("Details", rightBottom);
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
         ImGui::DockBuilderDockWindow("Content Browser", bottom);
@@ -380,6 +430,7 @@ namespace editor {
             ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
             ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
+            ImGui::MenuItem("Camera Properties", nullptr, &showCameraPanel);
             ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
             ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
 

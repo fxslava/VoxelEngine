@@ -4,6 +4,7 @@
 #include "scene/sceneComponents.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/assetBrowser.h"
+#include "editor/panels/cameraPanel.h"
 #include "editor/panels/sceneHierarchy.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/treemapLayout.h"
@@ -17,6 +18,7 @@
 namespace core { struct EngineContext; class AssetManager; class MaterialLibrary; }
 
 namespace editor {
+    class EditorCamera;
     class EditorScene;
     class EditorUndo;
     class ThumbnailCache;
@@ -34,9 +36,17 @@ namespace editor {
                         core::AssetManager* assetManager,
                         core::MaterialLibrary* materialLibrary,
                         ThumbnailCache* thumbnailCache,
+                        EditorCamera* viewportCamera,
                         const std::string& contentRoot);
 
         void render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
+
+        // Whatever else is steering the camera this frame -- the trace replay or the
+        // headless route -- so the Camera Properties panel greys out instead of fighting
+        // it for the pose.
+        void setCameraDrivenElsewhere(bool driven, const char* why) {
+            cameraPanel.setLocked(driven, why);
+        }
 
         void setSceneTexture(ImTextureID texture) { sceneTexture = texture; }
 
@@ -116,6 +126,8 @@ namespace editor {
 
         void drawDiagnosticsDumpButton();
 
+        void routeTraceRequests();
+
         void drawFallbackDebugControls();
 
         void drawBitstreamCache();
@@ -143,6 +155,7 @@ namespace editor {
         void drawVoxelizeConfirm();
 
         AssetBrowser   assetBrowser;
+        CameraPanel    cameraPanel;
         SceneHierarchy sceneHierarchy;
         ViewportPanel  viewportPanel;
 
@@ -162,6 +175,7 @@ namespace editor {
         bool showStatistics      = true;
         bool showViewportSettings = true;
         bool showWorldSettings   = true;
+        bool showCameraPanel     = true;
 
         bool showStreamingMetrics = false;
 

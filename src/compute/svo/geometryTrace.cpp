@@ -7,7 +7,12 @@
 namespace compute::svo {
     namespace {
         constexpr char     kMagic[8] = { 'D','X','G','T','R','A','C','E' };
-        constexpr uint32_t kVersion  = 1u;
+
+        // 2 adds the per-frame camera pose. The reader still accepts 1 -- traces are
+        // expensive to record and the replay suite reads one that is already on disk.
+        constexpr uint32_t kVersion         = 2u;
+        constexpr uint32_t kOldestReadable  = 1u;
+        constexpr uint32_t kFirstWithCamera = 2u;
 
         template <typename T>
         bool put(std::FILE* file, const T& value) {
@@ -77,6 +82,7 @@ namespace compute::svo {
         put(m_file, frame.camVoxX);
         put(m_file, frame.camVoxY);
         put(m_file, frame.camVoxZ);
+        put(m_file, frame.camera);
         std::fwrite(frame.lodMinDist, sizeof(float), SVO_MAX_LODS, m_file);
         std::fwrite(frame.lodMaxDist, sizeof(float), SVO_MAX_LODS, m_file);
         put(m_file, frame.coarseMask);
@@ -119,10 +125,12 @@ namespace compute::svo {
         }
 
         uint32_t version = 0;
-        if (!get(file, version) || version != kVersion) {
+        if (!get(file, version) || version < kOldestReadable || version > kVersion) {
             std::fclose(file);
             return false;
         }
+
+        const bool hasCamera = (version >= kFirstWithCamera);
 
         if (!get(file, out.gridX) || !get(file, out.gridY) || !get(file, out.gridZ)) {
             std::fclose(file);
@@ -135,6 +143,10 @@ namespace compute::svo {
             if (!get(file, frame.frame)) break;
             if (!get(file, frame.camVoxX) || !get(file, frame.camVoxY) || !get(file, frame.camVoxZ))
                 break;
+            if (hasCamera) {
+                if (!get(file, frame.camera)) break;
+                frame.hasCamera = true;
+            }
             if (std::fread(frame.lodMinDist, sizeof(float), SVO_MAX_LODS, file) != SVO_MAX_LODS)
                 break;
             if (std::fread(frame.lodMaxDist, sizeof(float), SVO_MAX_LODS, file) != SVO_MAX_LODS)

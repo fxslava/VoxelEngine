@@ -30,6 +30,13 @@ namespace core {
             return position;
         }
 
+        DirectX::XMFLOAT3 getTarget() const { return target; }
+
+        float getFov() const { return fov; }
+        float getAspectRatio() const { return aspectRatio; }
+        float getNearZ() const { return nearZ; }
+        float getFarZ() const { return farZ; }
+
         DirectX::XMFLOAT3 getForward() const {
             DirectX::XMVECTOR posVec = DirectX::XMLoadFloat3(&position);
             DirectX::XMVECTOR targetVec = DirectX::XMLoadFloat3(&target);

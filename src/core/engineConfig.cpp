@@ -73,6 +73,18 @@ namespace core {
                 readBool(*storage, "enableCompression", voxelStorage.enableCompression);
         }
 
+        const auto trace = root.find("editorTrace");
+        if (trace != root.end() && trace->is_object()) {
+            editorTrace.recordOnStartup =
+                readBool(*trace, "recordOnStartup", editorTrace.recordOnStartup);
+
+            const auto directory = trace->find("directory");
+            if (directory != trace->end() && directory->is_string()) {
+                std::string value = directory->get<std::string>();
+                if (!value.empty()) editorTrace.directory = std::move(value);
+            }
+        }
+
         clamp();
         return true;
     }
@@ -95,6 +107,11 @@ namespace core {
 
         root["voxelStorage"] = {
             { "enableCompression", clamped.voxelStorage.enableCompression },
+        };
+
+        root["editorTrace"] = {
+            { "recordOnStartup", clamped.editorTrace.recordOnStartup },
+            { "directory",       clamped.editorTrace.directory       },
         };
 
         std::ofstream file(path);

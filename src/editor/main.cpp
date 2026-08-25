@@ -82,6 +82,8 @@ namespace {
             } else if (wcscmp(argv[i], L"--trace-geometry") == 0 && i + 1 < argc) {
                 options.traceGeometryPath = narrow(argv[++i]);
                 options.traceHoles        = true;
+            } else if (wcscmp(argv[i], L"--replay-geometry") == 0 && i + 1 < argc) {
+                options.replayGeometryPath = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--view-mode") == 0 && i + 1 < argc) {
                 const std::string name = narrow(argv[++i]);
                 options.viewMode = parseViewMode(name);

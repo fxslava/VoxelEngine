@@ -240,3 +240,56 @@ TEST(EngineConfig, AConfigWithoutAStorageSectionKeepsTheDefault) {
         << "an engineConfig.json written before this key existed flipped the storage mode when "
            "it was read back";
 }
+
+TEST(EngineConfig, RecordFromStartupIsDisarmedUntilSomebodyArmsIt) {
+    core::EngineConfig config;
+    EXPECT_FALSE(config.editorTrace.recordOnStartup)
+        << "a fresh config records a geometry trace on every launch -- tens of megabytes per "
+           "run, written by nobody asking for it";
+    EXPECT_FALSE(config.editorTrace.directory.empty())
+        << "auto-named traces have nowhere to go";
+}
+
+// The only reason this flag is persisted at all: it arms the frames BEFORE a button could
+// be pressed, so a value that does not survive the restart does nothing whatsoever.
+TEST(EngineConfig, RecordFromStartupSurvivesASaveAndALoad) {
+    TempConfigFile file("editor_trace");
+
+    core::EngineConfig written;
+    written.editorTrace.recordOnStartup = true;
+    written.editorTrace.directory       = "logs/some_other_place";
+    ASSERT_TRUE(written.save(file.path()));
+
+    core::EngineConfig read;
+    ASSERT_TRUE(read.load(file.path()));
+
+    EXPECT_TRUE(read.editorTrace.recordOnStartup);
+    EXPECT_EQ(read.editorTrace.directory, "logs/some_other_place");
+}
+
+TEST(EngineConfig, AConfigWithoutATraceSectionKeepsTheDefaults) {
+    TempConfigFile file("editor_trace_absent");
+    file.write("{ \"voxelMemory\": { \"meshPoolMB\": 512 } }");
+
+    core::EngineConfig config;
+    ASSERT_TRUE(config.load(file.path()));
+
+    EXPECT_EQ(config.voxelMemory.meshPoolMB, 512u);
+    EXPECT_FALSE(config.editorTrace.recordOnStartup);
+    EXPECT_FALSE(config.editorTrace.directory.empty())
+        << "an engineConfig.json written before this key existed left auto-named traces with "
+           "no directory to be written to";
+}
+
+TEST(EngineConfig, AnEmptyTraceDirectoryIsIgnoredRatherThanAdopted) {
+    TempConfigFile file("editor_trace_empty_dir");
+    file.write("{ \"editorTrace\": { \"recordOnStartup\": true, \"directory\": \"\" } }");
+
+    core::EngineConfig config;
+    ASSERT_TRUE(config.load(file.path()));
+
+    EXPECT_TRUE(config.editorTrace.recordOnStartup);
+    EXPECT_FALSE(config.editorTrace.directory.empty())
+        << "a hand-emptied directory would make every auto-named trace a bare filename in "
+           "whatever the working directory happened to be";
+}

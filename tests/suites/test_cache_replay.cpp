@@ -16,7 +16,10 @@
 #include "compute/svo/geometryTrace.h"
 #include "compute/svo/meshResolution.h"
 #include "compute/svo/virtualGeometryFrame.h"
+#include "editor/editorCamera.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -344,5 +347,122 @@ TEST(CacheReplayTest, EveryRecordedHoleWasAGroupedCascadeRefusal) {
                 << "macro " << hole.macroIdx << " L" << lod << " holds a run and its group "
                 << "was NOT disqualified -- the grouped-cover path should have drawn it";
         }
+    }
+}
+
+// --- The recorded camera pose (trace version 2) ---
+//
+// `camVox*` alone cannot drive a replay: it is a position with no orientation, so a camera
+// restored from it looks wherever it happened to be looking. Version 2 records the pose,
+// and the claim this section exists to hold is that the pose was derived in the EDITOR
+// CAMERA's convention -- if the writer and the camera ever disagree about which way yaw
+// turns, a replay flies the right route facing the wrong way and nothing says so.
+//
+// Recorded by `EditorApp --headless --exit-after-frame N --trace-geometry tests/data/pose.trace`.
+// Absent, this skips, exactly as the big-scene fixture above does.
+
+namespace {
+    const GeometryTrace* poseTrace() {
+        static GeometryTrace loaded;
+        static bool          attempted = false;
+
+        if (!attempted) {
+            attempted = true;
+            readGeometryTrace(traceDirectory() + "/pose.trace", loaded);
+        }
+        return loaded.frames.empty() ? nullptr : &loaded;
+    }
+}
+
+#define REQUIRE_POSE_TRACE(name)                                                             \
+    const GeometryTrace* name = poseTrace();                                                 \
+    if (!name) {                                                                             \
+        GTEST_SKIP() << "No trace at " << traceDirectory() << "/pose.trace. Record one with " \
+                     << "EditorApp --headless --exit-after-frame 300 "                        \
+                     << "--trace-geometry tests/data/pose.trace";                             \
+    }
+
+TEST(CacheReplayTest, ARecordedTraceCarriesACameraPose) {
+    REQUIRE_POSE_TRACE(data);
+
+    ASSERT_TRUE(data->frames.front().hasCamera)
+        << "the recorder wrote a version-1 trace, so nothing can be flown from it";
+
+    for (const GeometryTraceFrame& frame : data->frames) {
+        const compute::svo::TraceCameraPose& pose = frame.camera;
+
+        ASSERT_TRUE(std::isfinite(pose.eyeX) && std::isfinite(pose.eyeY)
+                    && std::isfinite(pose.eyeZ)) << "frame " << frame.frame;
+        ASSERT_TRUE(std::isfinite(pose.yaw) && std::isfinite(pose.pitch))
+            << "frame " << frame.frame;
+
+        EXPECT_GT(pose.fovY, 0.0f)      << "frame " << frame.frame;
+        EXPECT_GT(pose.farPlane, pose.nearPlane) << "frame " << frame.frame;
+        EXPECT_GT(pose.pivotDistance, 0.0f)      << "frame " << frame.frame;
+    }
+}
+
+// A default-constructed pose is all zeroes and constant, which is exactly what a writer
+// that forgot to fill it in produces -- and it would still pass every finiteness check.
+TEST(CacheReplayTest, TheRecordedPoseActuallyFollowsTheCamera) {
+    REQUIRE_POSE_TRACE(data);
+    ASSERT_TRUE(data->frames.front().hasCamera);
+
+    const compute::svo::TraceCameraPose& first = data->frames.front().camera;
+
+    bool moved = false;
+    for (const GeometryTraceFrame& frame : data->frames) {
+        const compute::svo::TraceCameraPose& pose = frame.camera;
+        if (std::fabs(pose.eyeX - first.eyeX) > 1.0f
+            || std::fabs(pose.eyeY - first.eyeY) > 1.0f
+            || std::fabs(pose.eyeZ - first.eyeZ) > 1.0f) {
+            moved = true;
+            break;
+        }
+    }
+
+    EXPECT_TRUE(moved) << "every frame recorded the same eye over " << data->frames.size()
+                       << " frames; the pose is not being filled in";
+}
+
+// The load-bearing one. Restore each recorded pose into the editor camera and re-derive
+// yaw and pitch from the forward vector it produces: the two must agree, or the writer and
+// the camera hold different conventions and a replay faces the wrong way.
+TEST(CacheReplayTest, TheRecordedPoseRestoresIntoTheEditorCameraExactly) {
+    REQUIRE_POSE_TRACE(data);
+    ASSERT_TRUE(data->frames.front().hasCamera);
+
+    editor::EditorCamera camera;
+    camera.setViewportSize(1920, 1080);
+
+    for (const GeometryTraceFrame& frame : data->frames) {
+        const compute::svo::TraceCameraPose& pose = frame.camera;
+
+        camera.setPose(DirectX::XMFLOAT3(pose.eyeX, pose.eyeY, pose.eyeZ),
+                       pose.yaw, pose.pitch, pose.pivotDistance);
+        camera.setLens(pose.fovY, pose.nearPlane, pose.farPlane);
+
+        const DirectX::XMFLOAT3 eye = camera.getPosition();
+        ASSERT_FLOAT_EQ(pose.eyeX, eye.x) << "frame " << frame.frame;
+        ASSERT_FLOAT_EQ(pose.eyeY, eye.y) << "frame " << frame.frame;
+        ASSERT_FLOAT_EQ(pose.eyeZ, eye.z) << "frame " << frame.frame;
+
+        // getPivot() is what extractForCamera is handed as the look-at point, so this is
+        // the vector the recorder derived yaw and pitch back out of.
+        const DirectX::XMFLOAT3 pivot = camera.getPivot();
+
+        const float dx = pivot.x - eye.x;
+        const float dy = pivot.y - eye.y;
+        const float dz = pivot.z - eye.z;
+        const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
+        ASSERT_GT(length, 1e-4f) << "frame " << frame.frame;
+
+        const float derivedPitch = -std::asin(std::clamp(dy / length, -1.0f, 1.0f));
+        const float derivedYaw   = std::atan2(dx / length, dz / length);
+
+        EXPECT_NEAR(pose.pitch, derivedPitch, 1e-3f) << "frame " << frame.frame;
+        EXPECT_NEAR(pose.yaw,   derivedYaw,   1e-3f) << "frame " << frame.frame;
+
+        EXPECT_NEAR(pose.pivotDistance, length, 1e-2f) << "frame " << frame.frame;
     }
 }

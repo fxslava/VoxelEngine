@@ -507,6 +507,10 @@ set(TEST_SUITES
     # from the trace and the draw walk is re-run against the recorded record table, so a
     # hole that needs a GPU and a camera route to appear is reproduced from a file.
     tests/suites/test_cache_replay.cpp
+    # Device-free: the camera state's JSON round trip. A text format a person hand-edits,
+    # so what is asserted is that a partial paste moves only what it names and that no
+    # document can put a NaN or a singular frustum into the view matrix.
+    tests/suites/test_camera_state.cpp
     tests/suites/test_mesh_cache_sizing.cpp
     tests/suites/test_mesh_cache.cpp
     # Needs CUDA *and* D3D12: the geometry pool's device paths. Every assertion
@@ -647,6 +651,10 @@ set(TEST_EDITOR_SOURCES
     # header -- which is what lets the unprojection the sculpt brush depends on
     # be asserted directly rather than only through a running editor.
     src/editor/editorCamera.cpp
+    # The camera pose as JSON. Same reason as editorCamera.cpp above: it is a text
+    # format a person hand-edits and pastes between machines, so the round trip and
+    # the tolerance of a partial document are asserted rather than eyeballed.
+    src/editor/cameraState.cpp
 )
 
 set(TEST_SOURCES

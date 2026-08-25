@@ -144,6 +144,29 @@ namespace editor {
             startupRender.pending = true;
         }
 
+        // --- Geometry trace recording ---
+        //
+        // The record half only. Replay drives the camera, which this class does not own,
+        // so the editor shell is what joins the two into one status for the UI.
+
+        bool geometryTraceAvailable() const;
+        bool isGeometryTracing() const;
+        uint64_t geometryTraceFrames() const;
+        std::string geometryTracePath() const;
+
+        // An empty path is named after the clock under the configured directory.
+        bool beginGeometryTrace(const std::string& path);
+        void endGeometryTrace();
+
+        bool recordTraceOnStartup() const { return engineConfig.editorTrace.recordOnStartup; }
+        void setRecordTraceOnStartup(bool enabled);
+
+        const std::string& traceDirectory() const { return engineConfig.editorTrace.directory; }
+
+        // Names a trace after the wall clock, creating the directory if it is missing.
+        // Empty when the directory could not be created.
+        std::string nextTracePath() const;
+
     private:
         void applyStartupRenderOptions();
 

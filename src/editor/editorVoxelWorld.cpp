@@ -907,9 +907,107 @@ namespace editor {
                      "and the heartbeat cross-examines each hole against it.");
         }
 
+        // --trace-geometry wins: a run launched to record somewhere specific must not be
+        // redirected by a checkbox someone left ticked in a previous session.
         if (!startupRender.traceGeometryPath.empty()) {
             rm->beginGeometryTrace(startupRender.traceGeometryPath);
+        } else if (engineConfig.editorTrace.recordOnStartup) {
+            const std::string path = nextTracePath();
+            if (path.empty()) {
+                LOG_WARN("[Editor] Record-from-startup is armed, but '{}' could not be created; "
+                         "no trace this run.", engineConfig.editorTrace.directory);
+            } else if (rm->beginGeometryTrace(path)) {
+                LOG_INFO("[Editor] Record-from-startup is armed -- recording to '{}'. Untick it "
+                         "in the viewport's Trace menu.", path);
+            }
         }
+    }
+
+    bool EditorVoxelWorld::geometryTraceAvailable() const {
+        return available && rendererReady && simEngine.getVoxelRenderer() != nullptr;
+    }
+
+    bool EditorVoxelWorld::isGeometryTracing() const {
+        const compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+        return rm && rm->isGeometryTracing();
+    }
+
+    uint64_t EditorVoxelWorld::geometryTraceFrames() const {
+        const compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+        return rm ? rm->geometryTraceFrames() : 0;
+    }
+
+    std::string EditorVoxelWorld::geometryTracePath() const {
+        const compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+        return rm ? rm->geometryTracePath() : std::string{};
+    }
+
+    std::string EditorVoxelWorld::nextTracePath() const {
+        namespace fs = std::filesystem;
+
+        const std::string& directory = engineConfig.editorTrace.directory;
+
+        std::error_code error;
+        fs::create_directories(directory, error);
+        if (error) {
+            LOG_WARN("[Editor] Could not create the trace directory '{}': {}",
+                     directory, error.message());
+            return {};
+        }
+
+        const std::time_t now = std::chrono::system_clock::to_time_t(
+            std::chrono::system_clock::now());
+
+        std::tm parts{};
+        localtime_s(&parts, &now);
+
+        char stamp[64] = {};
+        std::strftime(stamp, sizeof(stamp), "geometry_%Y%m%d_%H%M%S.trace", &parts);
+
+        return (fs::path(directory) / stamp).string();
+    }
+
+    bool EditorVoxelWorld::beginGeometryTrace(const std::string& path) {
+        compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+        if (!rm) {
+            LOG_WARN("[Editor] No render manager yet -- nothing to trace.");
+            return false;
+        }
+
+        std::string target = path;
+        if (target.empty()) {
+            target = nextTracePath();
+            if (target.empty()) return false;
+        } else {
+            // A path typed into the box may name a directory that does not exist yet.
+            std::error_code error;
+            const std::filesystem::path parent = std::filesystem::path(target).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent, error);
+        }
+
+        return rm->beginGeometryTrace(target);
+    }
+
+    void EditorVoxelWorld::endGeometryTrace() {
+        if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
+            rm->endGeometryTrace();
+        }
+    }
+
+    void EditorVoxelWorld::setRecordTraceOnStartup(bool enabled) {
+        if (engineConfig.editorTrace.recordOnStartup == enabled) return;
+
+        engineConfig.editorTrace.recordOnStartup = enabled;
+
+        if (!engineConfig.save(core::EngineConfig::defaultPath())) {
+            LOG_WARN("[Editor] Could not write '{}'; record-from-startup applies to this session "
+                     "but will not survive a restart -- which is the only thing it is for.",
+                     core::EngineConfig::defaultPath());
+            return;
+        }
+
+        LOG_INFO("[Editor] Record-from-startup {}. It arms the NEXT editor start.",
+                 enabled ? "armed" : "disarmed");
     }
 
     void EditorVoxelWorld::requestTerrainLoad() {

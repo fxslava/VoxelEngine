@@ -23,6 +23,18 @@ set(EDITOR_SOURCES
     bootTask.h          bootTask.cpp
     editorAssetSource.h
     editorCamera.h      editorCamera.cpp
+
+    # The camera pose as text. Free of ImGui, of EditorCamera and of every engine
+    # header -- the JSON below is what a person pastes between sessions and
+    # between machines, so the schema is compiled into the test binary and
+    # asserted directly (cmake/ProjectSources.cmake, TEST_EDITOR_SOURCES).
+    cameraState.h       cameraState.cpp
+
+    # Playback half of the record/replay harness, for a person rather than for a
+    # test. It walks a recorded trace and steers exactly one thing, the camera,
+    # so the live cache can be watched answering the recorded vantages.
+    traceReplay.h       traceReplay.cpp
+
     editorPhysics.h     editorPhysics.cpp
     editorRenderer.h    editorRenderer.cpp
     editorScene.h       editorScene.cpp
@@ -67,6 +79,7 @@ set(EDITOR_SOURCES
     # Panels. Each owns one dock window and the state behind it; EditorUI hosts
     # them and decides the layout, so a panel never has to know about another.
     panels/assetBrowser.h    panels/assetBrowser.cpp
+    panels/cameraPanel.h     panels/cameraPanel.cpp
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
 

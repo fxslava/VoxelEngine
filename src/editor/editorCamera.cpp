@@ -20,6 +20,11 @@ namespace {
     constexpr float kMaxFocusDistance = 4000.0f;
 
     constexpr float kMinPanScaleDistance = 0.25f;
+
+    constexpr float kMinFovY = 0.0873f;
+    constexpr float kMaxFovY = 2.9670f;
+
+    constexpr float kMinNearPlane = 1e-4f;
 }
 
 namespace editor {
@@ -108,6 +113,19 @@ namespace editor {
         focusDistance = std::clamp(pivotDistance, kMinFocusDistance, kMaxFocusDistance);
     }
 
+    void EditorCamera::setLens(float fovYRadians, float near, float far) {
+        fovY      = std::clamp(fovYRadians, kMinFovY, kMaxFovY);
+        nearPlane = std::max(near, kMinNearPlane);
+
+        // A far plane at or behind the near plane makes the projection singular, which
+        // shows up as a black viewport rather than as a bad number.
+        farPlane  = std::max(far, nearPlane * 1.001f);
+    }
+
+    void EditorCamera::setFlySpeed(float metresPerSecond) {
+        flySpeed = std::clamp(metresPerSecond, kMinFlySpeed, kMaxFlySpeed);
+    }
+
     void EditorCamera::setViewportSize(uint32_t width, uint32_t height) {
         if (width == 0 || height == 0) return;
 
@@ -144,6 +162,28 @@ namespace editor {
 
     XMMATRIX EditorCamera::getProjectionMatrix() const {
         return XMMatrixPerspectiveFovLH(fovY, aspectRatio, nearPlane, farPlane);
+    }
+
+    CameraState captureCameraState(const EditorCamera& camera) {
+        CameraState state;
+        state.position      = camera.getPosition();
+        state.yaw           = camera.getYaw();
+        state.pitch         = camera.getPitch();
+        state.pivotDistance = camera.getFocusDistance();
+        state.fovY          = camera.getFovY();
+        state.nearPlane     = camera.getNearPlane();
+        state.farPlane      = camera.getFarPlane();
+        state.flySpeed      = camera.getFlySpeed();
+        return state;
+    }
+
+    void applyCameraState(EditorCamera& camera, const CameraState& input) {
+        CameraState state = input;
+        state.sanitize();
+
+        camera.setPose(state.position, state.yaw, state.pitch, state.pivotDistance);
+        camera.setLens(state.fovY, state.nearPlane, state.farPlane);
+        camera.setFlySpeed(state.flySpeed);
     }
 
     bool EditorCamera::screenPointToRay(float ndcX, float ndcY,

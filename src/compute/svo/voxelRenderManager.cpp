@@ -854,7 +854,8 @@ namespace compute::render {
                                     m_svo->getGridZ());
     }
 
-    void VoxelRenderManager::recordGeometryTrace(float camVoxX, float camVoxY, float camVoxZ,
+    void VoxelRenderManager::recordGeometryTrace(const core::camera& camera,
+                                                 float camVoxX, float camVoxY, float camVoxZ,
                                                  const VoxelRenderExtractionConfig& config,
                                                  const MeshResolution::CoarseDrawGrid& coarseGrid) {
         if (!m_geometryTrace.isOpen()) return;
@@ -865,6 +866,32 @@ namespace compute::render {
         out.camVoxX = camVoxX;
         out.camVoxY = camVoxY;
         out.camVoxZ = camVoxZ;
+
+        // Yaw and pitch are derived, not carried: the camera arrives here as an eye and a
+        // target. The convention is the editor camera's own -- forward is +Z rotated by
+        // RollPitchYaw(pitch, yaw, 0) -- so a pose recorded here restores exactly.
+        {
+            const DirectX::XMFLOAT3 eye     = camera.getPosition();
+            const DirectX::XMFLOAT3 target  = camera.getTarget();
+            const DirectX::XMFLOAT3 forward = camera.getForward();
+
+            svo::TraceCameraPose& pose = out.camera;
+            pose.eyeX = eye.x;
+            pose.eyeY = eye.y;
+            pose.eyeZ = eye.z;
+
+            pose.pitch = -std::asin(std::clamp(forward.y, -1.0f, 1.0f));
+            pose.yaw   = std::atan2(forward.x, forward.z);
+
+            const float dx = target.x - eye.x;
+            const float dy = target.y - eye.y;
+            const float dz = target.z - eye.z;
+            pose.pivotDistance = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+            pose.fovY      = camera.getFov();
+            pose.nearPlane = camera.getNearZ();
+            pose.farPlane  = camera.getFarZ();
+        }
 
         out.coarseMask = 0;
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
@@ -967,7 +994,7 @@ namespace compute::render {
             m_geometry.buildVistaRenderList(camVoxX, camVoxY, camVoxZ,
                                             config.lodMinDist, config.lodMaxDist);
 
-            recordGeometryTrace(camVoxX, camVoxY, camVoxZ, config, coarseGrid);
+            recordGeometryTrace(camera, camVoxX, camVoxY, camVoxZ, config, coarseGrid);
 
             m_lastCamVox[0] = camVoxX;
             m_lastCamVox[1] = camVoxY;

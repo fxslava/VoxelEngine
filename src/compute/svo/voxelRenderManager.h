@@ -154,6 +154,9 @@ namespace compute::render {
         void endGeometryTrace() { m_geometryTrace.close(); }
         bool isGeometryTracing() const { return m_geometryTrace.isOpen(); }
 
+        uint64_t geometryTraceFrames() const { return m_geometryTrace.framesWritten(); }
+        const std::string& geometryTracePath() const { return m_geometryTrace.path(); }
+
         bool hasCachedMesh() const;
 
         bool isCachedGeometryPreferred() const;
@@ -259,7 +262,8 @@ namespace compute::render {
         std::vector<uint32_t> m_visibleScratch;
         svo::VirtualGeometryManager m_geometry;
 
-        void recordGeometryTrace(float camVoxX, float camVoxY, float camVoxZ,
+        void recordGeometryTrace(const core::camera& camera,
+                                 float camVoxX, float camVoxY, float camVoxZ,
                                  const VoxelRenderExtractionConfig& config,
                                  const MeshResolution::CoarseDrawGrid& coarseGrid);
 

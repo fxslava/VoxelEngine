@@ -3,6 +3,7 @@
 #include "editor/commands/editorUndo.h"
 #include "compute/svo/csgTree.h"
 #include "editor/editorScene.h"
+#include "editor/fileDialog.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
 #include "editor/panels/debugOverlays.h"
@@ -146,6 +147,14 @@ namespace editor {
         return true;
     }
 
+    bool ViewportPanel::consumeTraceRequest(TraceUiRequest& outRequest) {
+        if (traceRequest.kind == TraceUiRequest::Kind::None) return false;
+
+        outRequest   = traceRequest;
+        traceRequest = TraceUiRequest{};
+        return true;
+    }
+
     bool ViewportPanel::consumeSculptDab(SculptDabRequest& outRequest) {
         if (!pendingDab.wanted) return false;
 
@@ -231,6 +240,35 @@ namespace editor {
         drawList->AddRectFilled(boxMin, boxMax, IM_COL32(10, 11, 13, 170), 3.0f);
         drawList->AddText(ImVec2(boxMin.x + padding.x, boxMin.y + padding.y),
                           IM_COL32(190, 196, 204, 255), line);
+
+        // A badge, not a line in the box above: forgetting a trace is recording costs a
+        // multi-gigabyte file, and forgetting a replay owns the camera reads as the
+        // viewport ignoring the mouse.
+        char badge[128] = {};
+        ImU32 badgeColour = 0;
+
+        if (traceStatus.recording) {
+            std::snprintf(badge, sizeof(badge), "REC  %llu frames",
+                          static_cast<unsigned long long>(traceStatus.framesWritten));
+            badgeColour = IM_COL32(196, 54, 54, 210);
+        } else if (traceStatus.replayLoaded && traceStatus.replayHasCamera) {
+            std::snprintf(badge, sizeof(badge), "REPLAY  %llu / %llu%s",
+                          static_cast<unsigned long long>(traceStatus.replayFrame + 1),
+                          static_cast<unsigned long long>(traceStatus.replayFrames),
+                          traceStatus.replayPlaying ? "" : "  (paused)");
+            badgeColour = IM_COL32(52, 106, 168, 210);
+        }
+
+        if (badgeColour == 0) return;
+
+        const ImVec2 badgeSize = ImGui::CalcTextSize(badge);
+        const ImVec2 badgeMin(boxMax.x + 8.0f, boxMin.y);
+        const ImVec2 badgeMax(badgeMin.x + badgeSize.x + padding.x * 2.0f,
+                              badgeMin.y + badgeSize.y + padding.y * 2.0f);
+
+        drawList->AddRectFilled(badgeMin, badgeMax, badgeColour, 3.0f);
+        drawList->AddText(ImVec2(badgeMin.x + padding.x, badgeMin.y + padding.y),
+                          IM_COL32(245, 245, 245, 255), badge);
     }
 
 #ifdef ENGINE_EDITOR
@@ -443,10 +481,225 @@ namespace editor {
             }
 
 #endif
+            drawTraceControls();
         }
 
         ImGui::EndChild();
         ImGui::PopStyleColor();
+    }
+
+    void ViewportPanel::drawTraceControls() {
+        ImGui::SameLine();
+        ImGui::TextDisabled("|");
+        ImGui::SameLine();
+
+        ImGui::BeginDisabled(!traceStatus.available);
+
+        if (traceStatus.recording) {
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.62f, 0.19f, 0.19f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.24f, 0.24f, 1.0f));
+        }
+
+        if (ImGui::Button(traceStatus.recording ? "Stop Rec" : "Record")) {
+            traceRequest = TraceUiRequest{};
+            traceRequest.kind = traceStatus.recording ? TraceUiRequest::Kind::StopRecording
+                                                      : TraceUiRequest::Kind::StartRecording;
+            traceRequest.path = recordPathBuffer;
+        }
+
+        if (traceStatus.recording) ImGui::PopStyleColor(2);
+
+        ImGui::EndDisabled();
+
+        // AllowWhenDisabled throughout: the tooltip on a greyed-out control is the only
+        // thing that says WHY it is greyed out, which is the reason it is there.
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (!traceStatus.available) {
+                ImGui::SetTooltip("No voxel world -- there is no geometry to trace.");
+            } else if (traceStatus.recording) {
+                ImGui::SetTooltip("Recording to\n%s\n%llu frame(s) written.\n\n"
+                                  "Every frame writes the camera, the needed set and both\n"
+                                  "queues; a frame that reported a hole also writes the whole\n"
+                                  "record table, which is most of the file.",
+                                  traceStatus.recordPath.c_str(),
+                                  static_cast<unsigned long long>(traceStatus.framesWritten));
+            } else {
+                ImGui::SetTooltip("Record a geometry trace. Turns hole tracing on for the\n"
+                                  "session -- the forensics a replay reads are accumulated\n"
+                                  "under it, so a trace taken without it records no reason\n"
+                                  "for any hole.\n\nRoughly 27 MB per 900 frames on a large scene.");
+            }
+        }
+
+        ImGui::SameLine();
+
+        const bool canReplay = traceStatus.replayLoaded && traceStatus.replayHasCamera;
+
+        ImGui::BeginDisabled(!canReplay);
+        if (traceStatus.replayPlaying) {
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.20f, 0.41f, 0.66f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.48f, 0.74f, 1.0f));
+        }
+
+        if (ImGui::Button(traceStatus.replayPlaying ? "Pause" : "Replay")) {
+            traceRequest = TraceUiRequest{};
+            traceRequest.kind = TraceUiRequest::Kind::SetReplayPlaying;
+            traceRequest.flag = !traceStatus.replayPlaying;
+        }
+
+        if (traceStatus.replayPlaying) ImGui::PopStyleColor(2);
+
+        ImGui::EndDisabled();
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (!traceStatus.replayLoaded) {
+                ImGui::SetTooltip("No trace loaded. Open one from the Trace menu to the right.");
+            } else if (!traceStatus.replayHasCamera) {
+                ImGui::SetTooltip("This trace predates the recorded camera pose, so it can be\n"
+                                  "inspected but not flown. Record a new one.");
+            } else {
+                ImGui::SetTooltip("Fly the recorded route. The replay drives the camera and\n"
+                                  "nothing else -- the cache you watch filling is this\n"
+                                  "session's, answering the vantages the recorded one answered.");
+            }
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("Trace")) ImGui::OpenPopup("##tracePopup");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Trace file, replay scrubber, and record-on-startup");
+
+        drawTracePopup();
+    }
+
+    void ViewportPanel::drawTracePopup() {
+        if (!ImGui::BeginPopup("##tracePopup")) return;
+
+        ImGui::SeparatorText("Record");
+
+        if (!traceStatus.available) {
+            ImGui::TextDisabled("No voxel world -- there is no geometry to trace.");
+        }
+
+        ImGui::SetNextItemWidth(340.0f);
+        ImGui::InputTextWithHint("##recordPath", "(auto-named under the trace directory)",
+                                 recordPathBuffer, sizeof(recordPathBuffer));
+
+        ImGui::SameLine();
+        if (ImGui::Button("Save as...##record")) {
+            const std::string picked = saveFileDialog(
+                ImGui::GetMainViewport()->PlatformHandleRaw,
+                "Record Geometry Trace",
+                "Geometry trace\0*.trace\0All files\0*.*\0",
+                "trace",
+                std::string("geometry.trace"));
+
+            if (!picked.empty()) {
+                std::snprintf(recordPathBuffer, sizeof(recordPathBuffer), "%s", picked.c_str());
+            }
+        }
+
+        if (!traceStatus.directory.empty()) {
+            ImGui::TextDisabled("Auto-named traces go to  %s", traceStatus.directory.c_str());
+        }
+
+        bool recordOnStartup = traceStatus.recordOnStartup;
+        if (ImGui::Checkbox("Record from startup", &recordOnStartup)) {
+            traceRequest = TraceUiRequest{};
+            traceRequest.kind = TraceUiRequest::Kind::SetRecordOnStartup;
+            traceRequest.flag = recordOnStartup;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Persisted in engineConfig.json, because the frames worth\n"
+                              "recording are the ones before a button could be pressed --\n"
+                              "the cold cache filling for the first time.\n\n"
+                              "Takes effect on the next editor start. --trace-geometry on\n"
+                              "the command line overrides it.");
+        }
+
+        ImGui::SeparatorText("Replay");
+
+        ImGui::SetNextItemWidth(340.0f);
+        ImGui::InputTextWithHint("##replayPath", "path to a .trace file",
+                                 replayPathBuffer, sizeof(replayPathBuffer));
+
+        ImGui::SameLine();
+        if (ImGui::Button("Open...##replay")) {
+            const std::string picked = openFileDialog(
+                ImGui::GetMainViewport()->PlatformHandleRaw,
+                "Open Geometry Trace",
+                "Geometry trace\0*.trace\0All files\0*.*\0");
+
+            if (!picked.empty()) {
+                std::snprintf(replayPathBuffer, sizeof(replayPathBuffer), "%s", picked.c_str());
+            }
+        }
+
+        ImGui::BeginDisabled(replayPathBuffer[0] == '\0');
+        if (ImGui::Button("Load")) {
+            traceRequest = TraceUiRequest{};
+            traceRequest.kind = TraceUiRequest::Kind::LoadReplay;
+            traceRequest.path = replayPathBuffer;
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!traceStatus.replayLoaded);
+        if (ImGui::Button("Close")) {
+            traceRequest = TraceUiRequest{};
+            traceRequest.kind = TraceUiRequest::Kind::CloseReplay;
+        }
+        ImGui::EndDisabled();
+
+        if (!traceStatus.replayError.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.45f, 0.35f, 1.0f));
+            ImGui::TextWrapped("%s", traceStatus.replayError.c_str());
+            ImGui::PopStyleColor();
+        }
+
+        if (traceStatus.replayLoaded) {
+            ImGui::TextDisabled("%s", traceStatus.replayPath.c_str());
+
+            int frame = static_cast<int>(traceStatus.replayFrame);
+            const int last = traceStatus.replayFrames > 0
+                           ? static_cast<int>(traceStatus.replayFrames - 1) : 0;
+
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderInt("##replayScrub", &frame, 0, last, "frame %d")) {
+                traceRequest = TraceUiRequest{};
+                traceRequest.kind  = TraceUiRequest::Kind::SeekReplay;
+                traceRequest.frame = static_cast<uint64_t>(frame < 0 ? 0 : frame);
+            }
+
+            float speed = traceStatus.replaySpeed;
+            ImGui::SetNextItemWidth(200.0f);
+            if (ImGui::SliderFloat("Speed", &speed, 0.05f, 16.0f, "%.2fx",
+                                   ImGuiSliderFlags_Logarithmic)) {
+                traceRequest = TraceUiRequest{};
+                traceRequest.kind  = TraceUiRequest::Kind::SetReplaySpeed;
+                traceRequest.speed = speed;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Traced frames per editor frame. Below 1x a frame is held\n"
+                                  "for several, which is how you watch one vantage settle.");
+            }
+
+            // The recorded frame's own numbers, so the live cache can be read against what
+            // the recording measured at the same vantage.
+            ImGui::SeparatorText("At this traced frame");
+            ImGui::Text("needed %u    add %u    evict %u",
+                        traceStatus.replayNeeded, traceStatus.replayAdditions,
+                        traceStatus.replayEvictions);
+
+            if (traceStatus.replayDrawHoles > 0 || traceStatus.replayVistaHoles > 0) {
+                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f),
+                                   "recorded holes: draw %u, vista %u",
+                                   traceStatus.replayDrawHoles, traceStatus.replayVistaHoles);
+            } else {
+                ImGui::TextDisabled("recorded holes: none");
+            }
+        }
+
+        ImGui::EndPopup();
     }
 
     void ViewportPanel::drawViewModeCombo() {

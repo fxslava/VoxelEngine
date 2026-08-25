@@ -328,6 +328,37 @@ namespace core {
         }
     };
 
+    // What the viewport's trace controls show. Recording lives in the render manager and
+    // replay lives in the editor shell, so this is the one place the two are legible
+    // together -- a panel must never be able to arm both at once.
+    struct GeometryTraceStatus {
+        bool available = false;
+
+        bool     recording     = false;
+        uint64_t framesWritten = 0;
+        std::string recordPath;
+
+        bool recordOnStartup = false;
+        std::string directory;
+
+        bool     replayLoaded = false;
+        bool     replayPlaying = false;
+        uint64_t replayFrame  = 0;
+        uint64_t replayFrames = 0;
+        float    replaySpeed  = 1.0f;
+        std::string replayPath;
+        std::string replayError;
+
+        // A version-1 trace carries no pose, so replaying one moves the camera nowhere.
+        bool replayHasCamera = false;
+
+        uint32_t replayDrawHoles  = 0;
+        uint32_t replayVistaHoles = 0;
+        uint32_t replayNeeded     = 0;
+        uint32_t replayAdditions  = 0;
+        uint32_t replayEvictions  = 0;
+    };
+
     struct EngineContext {
         rhi::graphicsDevice* device = nullptr;
         renderer::dx12Renderer* renderer = nullptr;
@@ -422,5 +453,21 @@ namespace core {
         std::function<VoxelStorageSettings()> queryVoxelStorage;
 
         std::function<void(const VoxelStorageSettings&)> cmdApplyVoxelStorage;
+
+        // --- Geometry trace: record and replay ---
+
+        std::function<GeometryTraceStatus()> queryGeometryTrace;
+
+        // An empty path means "name it after the clock, under the configured directory".
+        std::function<void(const std::string&)> cmdBeginGeometryTrace;
+        std::function<void()> cmdEndGeometryTrace;
+
+        std::function<void(bool)> cmdSetRecordTraceOnStartup;
+
+        std::function<void(const std::string&)> cmdLoadTraceReplay;
+        std::function<void()> cmdCloseTraceReplay;
+        std::function<void(bool)> cmdSetTraceReplayPlaying;
+        std::function<void(uint64_t)> cmdSeekTraceReplay;
+        std::function<void(float)> cmdSetTraceReplaySpeed;
     };
 }

@@ -398,6 +398,10 @@ add_test(NAME Vista COMMAND CudaAlgoTests --gtest_filter=VistaTest*)
 # rather than argued about over a screenshot. The fixture is VistaRenderTest.
 add_test(NAME VistaRender COMMAND CudaAlgoTests --gtest_filter=VistaRenderTest*)
 add_test(NAME CacheReplay COMMAND CudaAlgoTests --gtest_filter=CacheReplayTest*)
+# Device-free: the Camera Properties panel's JSON. The fixture is CameraStateTest -- the
+# schema is what makes a traced vantage reproducible by hand, so a silent change to it is
+# a change to every camera state anyone has written down.
+add_test(NAME CameraState COMMAND CudaAlgoTests --gtest_filter=CameraStateTest*)
 add_test(NAME MeshCacheSizing COMMAND CudaAlgoTests --gtest_filter=MeshCacheSizing*)
 # Needs CUDA and D3D12: promotion, invalidation and compaction of the ping-pong
 # geometry pool, asserted against the device's own indirection table rather than

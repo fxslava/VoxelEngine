@@ -55,10 +55,29 @@ namespace compute::svo {
         uint16_t anchorRunMask  = 0;
     };
 
+    // The pose that produced a traced frame, in the units the editor camera keeps it in.
+    // Voxel-space `camVox*` alone cannot drive a replay: it carries no orientation, so a
+    // camera restored from it looks wherever it happened to be looking.
+    struct TraceCameraPose {
+        float eyeX = 0.0f, eyeY = 0.0f, eyeZ = 0.0f;
+
+        float yaw = 0.0f, pitch = 0.0f;
+
+        float pivotDistance = 0.0f;
+
+        float fovY = 0.0f, nearPlane = 0.0f, farPlane = 0.0f;
+    };
+
     struct GeometryTraceFrame {
         uint64_t frame = 0;
 
         float camVoxX = 0.0f, camVoxY = 0.0f, camVoxZ = 0.0f;
+
+        // False for a version-1 trace, which recorded no pose. A reader must check it
+        // before steering anything by `camera`.
+        bool            hasCamera = false;
+        TraceCameraPose camera;
+
         float lodMinDist[SVO_MAX_LODS] = {};
         float lodMaxDist[SVO_MAX_LODS] = {};
 
@@ -86,6 +105,7 @@ namespace compute::svo {
 
     // The vectors above are written to disk with their in-memory layout, so a change to
     // any of these sizes silently invalidates every trace already recorded. Pin them.
+    static_assert(sizeof(TraceCameraPose) == 36, "trace layout changed; bump kVersion");
     static_assert(sizeof(TraceNeeded)   == 16, "trace layout changed; bump kVersion");
     static_assert(sizeof(TraceEviction) == 16, "trace layout changed; bump kVersion");
     static_assert(sizeof(TraceBatched)  == 24, "trace layout changed; bump kVersion");

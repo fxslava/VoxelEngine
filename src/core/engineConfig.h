@@ -65,10 +65,26 @@ namespace core {
         bool operator!=(const VoxelStorageSettings& other) const { return !(*this == other); }
     };
 
+    // The Record-on-startup arming the viewport's trace controls own. It has to survive
+    // the restart it arms, which is the only reason a UI toggle lives in the engine config
+    // at all: a trace that begins on frame 1 cannot be begun by a button.
+    struct EditorTraceSettings {
+        bool recordOnStartup = false;
+
+        std::string directory = "logs/traces";
+
+        bool operator==(const EditorTraceSettings& other) const {
+            return recordOnStartup == other.recordOnStartup && directory == other.directory;
+        }
+        bool operator!=(const EditorTraceSettings& other) const { return !(*this == other); }
+    };
+
     struct EngineConfig {
         VoxelMemoryBudget voxelMemory;
 
         VoxelStorageSettings voxelStorage;
+
+        EditorTraceSettings editorTrace;
 
         static const char* defaultPath() { return "engineConfig.json"; }
 

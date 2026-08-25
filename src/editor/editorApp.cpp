@@ -144,7 +144,18 @@ namespace editor {
 
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
-                            contentRoot);
+                            &camera, contentRoot);
+
+        wireTraceControls();
+
+        if (!runOptions.replayGeometryPath.empty()) {
+            if (traceReplay.load(runOptions.replayGeometryPath)) {
+                traceReplay.setPlaying(true);
+                LOG_INFO("[Editor] Replaying '{}' from startup ({} frames) -- the replay owns "
+                         "the camera, so the headless route does not run.",
+                         runOptions.replayGeometryPath, traceReplay.frameCount());
+            }
+        }
 
         voxelizeService.initialize(&scene, &undoHistory, &voxelWorld, &editorUI,
                              VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
@@ -256,16 +267,16 @@ namespace editor {
             context.queryStreamingStats = [this]() { return voxelWorld.streamingStatus(); };
         }
 
-        if (runOptions.renderListModeSet || runOptions.disableFeedback
-            || runOptions.traceHoles || !runOptions.traceGeometryPath.empty()) {
-            EditorVoxelWorld::StartupRenderOptions render;
-            render.renderListModeSet = runOptions.renderListModeSet;
-            render.seamless          = runOptions.renderListSeamless;
-            render.disableFeedback = runOptions.disableFeedback;
-            render.traceHoles      = runOptions.traceHoles;
-            render.traceGeometryPath = runOptions.traceGeometryPath;
-            voxelWorld.setStartupRenderOptions(render);
-        }
+        // Unconditional. Every option inside is gated on its own, and not all of them come
+        // from the command line any more -- record-on-startup is read from the engine
+        // config, so a gate built out of runOptions alone never let it run.
+        EditorVoxelWorld::StartupRenderOptions render;
+        render.renderListModeSet = runOptions.renderListModeSet;
+        render.seamless          = runOptions.renderListSeamless;
+        render.disableFeedback = runOptions.disableFeedback;
+        render.traceHoles      = runOptions.traceHoles;
+        render.traceGeometryPath = runOptions.traceGeometryPath;
+        voxelWorld.setStartupRenderOptions(render);
 
         if (runOptions.smoothVoxels) {
             core::GlobalVoxelSettings startup =
@@ -472,6 +483,85 @@ namespace editor {
         return true;
     }
 
+    void EditorApp::wireTraceControls() {
+        context.queryGeometryTrace = [this]() {
+            core::GeometryTraceStatus status;
+
+            status.available       = voxelWorld.geometryTraceAvailable();
+            status.recording       = voxelWorld.isGeometryTracing();
+            status.framesWritten   = voxelWorld.geometryTraceFrames();
+            status.recordPath      = voxelWorld.geometryTracePath();
+            status.recordOnStartup = voxelWorld.recordTraceOnStartup();
+            status.directory       = voxelWorld.traceDirectory();
+
+            status.replayLoaded    = traceReplay.isLoaded();
+            status.replayPlaying   = traceReplay.isPlaying();
+            status.replayFrame     = traceReplay.currentFrame();
+            status.replayFrames    = traceReplay.frameCount();
+            status.replaySpeed     = traceReplay.speed();
+            status.replayPath      = traceReplay.path();
+            status.replayError     = traceReplay.error();
+            status.replayHasCamera = traceReplay.hasCameraPose();
+
+            if (const compute::svo::GeometryTraceFrame* frame = traceReplay.current()) {
+                status.replayDrawHoles  = frame->drawHoleUnits;
+                status.replayVistaHoles = frame->vistaHoleUnits;
+                status.replayNeeded     = static_cast<uint32_t>(frame->needed.size());
+                status.replayAdditions  = static_cast<uint32_t>(frame->additions.size());
+                status.replayEvictions  = static_cast<uint32_t>(frame->evictions.size());
+            }
+
+            return status;
+        };
+
+        context.cmdBeginGeometryTrace = [this](const std::string& path) {
+            // Never both at once: a trace recorded while a replay flies the camera would
+            // record the replayed route, not this session driving itself.
+            traceReplay.setPlaying(false);
+            voxelWorld.beginGeometryTrace(path);
+        };
+
+        context.cmdEndGeometryTrace = [this]() { voxelWorld.endGeometryTrace(); };
+
+        context.cmdSetRecordTraceOnStartup = [this](bool enabled) {
+            voxelWorld.setRecordTraceOnStartup(enabled);
+        };
+
+        context.cmdLoadTraceReplay = [this](const std::string& path) {
+            traceReplay.load(path);
+        };
+        context.cmdCloseTraceReplay = [this]() { traceReplay.close(); };
+
+        context.cmdSetTraceReplayPlaying = [this](bool playing) {
+            if (playing && voxelWorld.isGeometryTracing()) {
+                LOG_WARN("[Editor] Stop recording before replaying -- a replay flying the "
+                         "camera would be written into the trace as this session's own route.");
+                return;
+            }
+            traceReplay.setPlaying(playing);
+        };
+
+        context.cmdSeekTraceReplay = [this](uint64_t frame) { traceReplay.seek(frame); };
+
+        context.cmdSetTraceReplaySpeed = [this](float speed) { traceReplay.setSpeed(speed); };
+    }
+
+    bool EditorApp::applyTraceReplay() {
+        compute::svo::TraceCameraPose pose;
+        if (!traceReplay.tick(pose)) return false;
+
+        // A loaded-but-paused replay still owns the pose: scrubbing the slider has to move
+        // the camera, and letting the mouse drift it between scrubs would make the frame
+        // you land on not the frame you asked for.
+        camera.setPose(DirectX::XMFLOAT3(pose.eyeX, pose.eyeY, pose.eyeZ),
+                       pose.yaw, pose.pitch, pose.pivotDistance);
+
+        if (pose.fovY > 0.0f && pose.farPlane > pose.nearPlane) {
+            camera.setLens(pose.fovY, pose.nearPlane, pose.farPlane);
+        }
+        return true;
+    }
+
     void EditorApp::updateCamera(uint64_t frameIndex) {
         const ImGuiIO& io = ImGui::GetIO();
         const ViewportState& viewport = editorUI.viewport();
@@ -482,7 +572,19 @@ namespace editor {
             camera.setViewportSize(viewport.width, viewport.height);
         }
 
-        if (applyHeadlessCamera(frameIndex)) {
+        // Replay first: a trace someone explicitly loaded is a more specific instruction
+        // than the headless route, and letting the route win would leave the replay with
+        // no way to be exercised unattended at all.
+        const bool replayDriven   = applyTraceReplay();
+        const bool headlessDriven = !replayDriven && applyHeadlessCamera(frameIndex);
+
+        editorUI.setCameraDrivenElsewhere(
+            headlessDriven || replayDriven,
+            headlessDriven ? "The headless route owns the camera on this run."
+                           : "A geometry trace replay owns the camera. Close the trace in the "
+                             "viewport's Trace menu to fly manually again.");
+
+        if (headlessDriven || replayDriven) {
             cameraDrag = CameraDrag::None;
             editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
             renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());

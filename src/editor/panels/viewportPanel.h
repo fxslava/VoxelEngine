@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "core/engineContext.h"
 #include "core/renderContracts.h"
 
 #include <DirectXMath.h>
@@ -29,6 +30,30 @@ namespace editor {
         float radius = 0.0f;
 
         float strength = 0.0f;
+    };
+
+    // One trace control press. The panel decides what was asked for; EditorUI decides
+    // which of the two owners -- the render manager for recording, the editor shell for
+    // replay -- is told, so the toolbar never has to know either exists.
+    struct TraceUiRequest {
+        enum class Kind : uint8_t {
+            None = 0,
+            StartRecording,
+            StopRecording,
+            SetRecordOnStartup,
+            LoadReplay,
+            CloseReplay,
+            SetReplayPlaying,
+            SeekReplay,
+            SetReplaySpeed,
+        };
+
+        Kind kind = Kind::None;
+
+        std::string path;
+        uint64_t    frame = 0;
+        bool        flag  = false;
+        float       speed = 1.0f;
     };
 
     struct ViewportState {
@@ -92,11 +117,17 @@ namespace editor {
 
         void setDebugMaxLod(uint32_t cascades) { debugMaxLod = cascades; }
 
+        void setTraceStatus(const core::GeometryTraceStatus& status) { traceStatus = status; }
+
+        bool consumeTraceRequest(TraceUiRequest& outRequest);
+
     private:
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
         void drawViewportToolbar();
         void drawViewModeCombo();
+        void drawTraceControls();
+        void drawTracePopup();
 
         void updateSculptGesture();
 
@@ -143,5 +174,11 @@ namespace editor {
         SculptDabRequest pendingDab;
 
         float sinceLastDab = 0.0f;
+
+        core::GeometryTraceStatus traceStatus;
+        TraceUiRequest            traceRequest;
+
+        char replayPathBuffer[512] = {};
+        char recordPathBuffer[512] = {};
     };
 }

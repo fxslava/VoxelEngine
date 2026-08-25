@@ -12,6 +12,7 @@
 #include "editor/bootTask.h"
 #include "editor/editorVoxelWorld.h"
 #include "editor/panels/loadingOverlay.h"
+#include "editor/traceReplay.h"
 #include "editor/voxelizeService.h"
 #include "input/inputManager.h"
 
@@ -56,6 +57,10 @@ namespace editor {
 
         // Record/replay: dump a per-frame geometry trace to this path.
         std::string traceGeometryPath;
+
+        // Play a recorded trace back at startup. It owns the camera, so it wins over the
+        // headless route -- which is the only way an unattended run can exercise it.
+        std::string replayGeometryPath;
     };
 
     enum class CameraDrag {
@@ -107,6 +112,14 @@ namespace editor {
 
         bool applyHeadlessCamera(uint64_t frameIndex);
 
+        // Record and replay are owned by two different things -- the render manager and
+        // this class -- so the hooks that join them into one status live here.
+        void wireTraceControls();
+
+        // Advances the loaded trace and takes the camera to the frame it lands on.
+        // True when the replay owns the pose this frame.
+        bool applyTraceReplay();
+
         void updatePlayMode(float deltaTime);
 
         void enterPlayMode();
@@ -138,6 +151,8 @@ namespace editor {
         EditorVoxelWorld voxelWorld;
 
         VoxelizeService voxelizeService;
+
+        TraceReplay traceReplay;
 
         BootTask bootTask;
 

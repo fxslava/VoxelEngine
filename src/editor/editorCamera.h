@@ -1,4 +1,6 @@
 #pragma once
+#include "editor/cameraState.h"
+
 #include <DirectXMath.h>
 #include <cstdint>
 
@@ -19,6 +21,12 @@ namespace editor {
 
         void setPose(const DirectX::XMFLOAT3& eye, float yawRadians, float pitchRadians,
                      float pivotDistance);
+
+        // The lens half of a restored pose. Separate from setPose because the headless
+        // route and the trace replay both set a pose without ever owning a lens.
+        void setLens(float fovYRadians, float near, float far);
+
+        void setFlySpeed(float metresPerSecond);
 
         void setViewportSize(uint32_t width, uint32_t height);
 
@@ -62,4 +70,10 @@ namespace editor {
         float nearPlane = 0.1f;
         float farPlane  = 5000.0f;
     };
+
+    // The two halves of the Camera Properties round trip. Free functions rather than
+    // panel methods so the thing the panel actually runs is what the test binary compiles
+    // -- cameraPanel.cpp needs ImGui and cannot be linked into it.
+    CameraState captureCameraState(const EditorCamera& camera);
+    void        applyCameraState(EditorCamera& camera, const CameraState& state);
 }

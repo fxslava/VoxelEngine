@@ -1079,6 +1079,123 @@ namespace compute::render {
         for (const std::string& row : rows) LOG_INFO("[PagePick]   |{}|", row);
     }
 
+    void VoxelRenderManager::describeUnit(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
+                                          svo::SvoUnitReport& out) const {
+        out = svo::SvoUnitReport{};
+        if (!m_svo || lod >= svo::SVO_MAX_LODS) return;
+
+        const svo::SvoWorldConfig config = m_svo->getWorldConfig();
+        const svo::UnitGridSpace  space  = svo::unitGridSpaceOf(config, lod);
+        if (!space.contains(gx, gy, gz)) return;
+
+        out.valid = true;
+        out.lod = lod;
+        out.gx = gx; out.gy = gy; out.gz = gz;
+        out.spanChunks = space.spanChunks;
+        out.unitIdx    = space.unitIndex(gx, gy, gz);
+
+        out.aabbMin = space.unitMin(gx, gy, gz);
+        out.aabbMax = DirectX::XMFLOAT3(out.aabbMin.x + space.worldSize,
+                                        out.aabbMin.y + space.worldSize,
+                                        out.aabbMin.z + space.worldSize);
+
+        svo::WorldBounds box;
+        box.min = out.aabbMin;
+        box.max = out.aabbMax;
+        out.csgPrimitives = m_geometry.astPrimitivesIn(box);
+
+        const render::VistaRenderManager& vista = m_geometry.vistaRenderView();
+        out.vistaOccupied   = vista.isOccupied(lod, out.unitIdx);
+        out.meshedEmpty     = vista.isMeshedEmpty(lod, out.unitIdx);
+        out.densityResident = svo::svoPageIsResident(m_svo->coarsePageState(lod, out.unitIdx));
+
+        const svo::GroupAnchor anchor =
+            svo::coarseGroupAnchor(out.unitIdx, lod, space.chunks.gridX,
+                                   space.chunks.gridY, space.chunks.gridZ);
+        if (anchor.valid) {
+            out.anchorCx = anchor.cx;
+            out.anchorCy = anchor.cy;
+            out.anchorCz = anchor.cz;
+        }
+        out.anchorMacro = vista.anchorMacroOf(lod, out.unitIdx);
+
+        if (const ResolutionRecord* record = m_resolution.find(out.anchorMacro)) {
+            out.anchorRecordFound = true;
+            out.anchorState = static_cast<uint8_t>(record->state);
+
+            for (uint32_t level = 0; level < svo::SVO_MAX_LODS; ++level) {
+                if (!record->lod[level].valid()) continue;
+                out.storedMask |= static_cast<uint16_t>(1u << level);
+                if (m_resolution.resolveRun(record->lod[level]).valid()) {
+                    out.resolvedMask |= static_cast<uint16_t>(1u << level);
+                }
+            }
+
+            const MeshRun stored = record->lod[lod];
+            if (stored.valid()) {
+                out.groupStoredRun = true;
+                const MeshRun resolved = m_resolution.resolveRun(stored);
+                if (resolved.valid()) {
+                    out.groupResolvedRun = true;
+                    out.groupVertices    = resolved.vertexCount;
+                }
+            }
+        }
+
+        // Distance and the band's answer at the unit's CENTRE, in the voxel units the
+        // cascade bands are expressed in.
+        if (m_bandsKnown) {
+            const float centreVox[3] = {
+                (static_cast<float>(gx) + 0.5f) * static_cast<float>(space.spanChunks)
+                    * static_cast<float>(svo::SVO_PAGE_DIM),
+                (static_cast<float>(gy) + 0.5f) * static_cast<float>(space.spanChunks)
+                    * static_cast<float>(svo::SVO_PAGE_DIM),
+                (static_cast<float>(gz) + 0.5f) * static_cast<float>(space.spanChunks)
+                    * static_cast<float>(svo::SVO_PAGE_DIM),
+            };
+
+            const float dx = centreVox[0] - m_lastCamVox[0];
+            const float dy = centreVox[1] - m_lastCamVox[1];
+            const float dz = centreVox[2] - m_lastCamVox[2];
+            const float voxels = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+            out.distanceMetres = voxels * space.chunks.voxelSize;
+
+            for (uint32_t level = 0; level < svo::SVO_MAX_LODS; ++level) {
+                if (voxels <= m_lastLodMaxDist[level]) { out.desiredLod = level; break; }
+            }
+        }
+    }
+
+    void VoxelRenderManager::logUnitPick(const svo::SvoUnitReport& report) const {
+        if (!report.valid) {
+            LOG_INFO("[UnitPick] Out of the unit grid at that cascade.");
+            return;
+        }
+
+        LOG_INFO("[UnitPick] L{} unit ({},{},{}) idx {} spans {} chunk(s) | anchor ({},{},{}) "
+                 "macro {} | box {:.2f},{:.2f},{:.2f} -> {:.2f},{:.2f},{:.2f} | csgPrims {} | "
+                 "density {} | AST {} | meshedEmpty {} | run {}{} verts {} | record {} "
+                 "stored 0x{:03x} resolved 0x{:03x} | {:.1f} m, bands want L{}",
+                 report.lod, report.gx, report.gy, report.gz, report.unitIdx,
+                 report.spanChunks, report.anchorCx, report.anchorCy, report.anchorCz,
+                 report.anchorMacro,
+                 report.aabbMin.x, report.aabbMin.y, report.aabbMin.z,
+                 report.aabbMax.x, report.aabbMax.y, report.aabbMax.z,
+                 report.csgPrimitives,
+                 report.densityResident ? "resident" : "MISSING",
+                 report.vistaOccupied ? "SOLID" : "empty",
+                 report.meshedEmpty ? "yes" : "no",
+                 report.groupStoredRun ? "stored" : "none",
+                 report.groupResolvedRun ? "+resolved" : "",
+                 report.groupVertices,
+                 report.anchorRecordFound ? "yes" : "NO",
+                 report.storedMask, report.resolvedMask,
+                 report.distanceMetres,
+                 report.desiredLod < svo::SVO_MAX_LODS ? std::to_string(report.desiredLod)
+                                                       : std::string("?"));
+    }
+
     void VoxelRenderManager::describeRay(const svo::PickRay& ray, uint32_t maxChunks,
                                          svo::RayPickResult& out) const {
         out = svo::RayPickResult{};

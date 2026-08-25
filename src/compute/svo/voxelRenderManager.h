@@ -167,6 +167,14 @@ namespace compute::render {
         // Prints a describeRay result as [RayPick] lines, the same shape as [HoleAudit].
         void logRayPick(const svo::RayPickResult& result, uint32_t maxLines) const;
 
+        // The 3D cursor's query: one UNIT at one cascade, addressed directly rather than
+        // arrived at by crossing it. Same oracles describeRay asks, so a cursor parked on
+        // a chunk the ray crossed reports the same thing the table row does.
+        void describeUnit(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
+                          svo::SvoUnitReport& out) const;
+
+        void logUnitPick(const svo::SvoUnitReport& report) const;
+
         // Tool A. The PageID feedback pass hands its per-tile grid over here each frame
         // once the readback lands; without it the dedup keeps only the unique list, which
         // has thrown away which pixel asked for what.

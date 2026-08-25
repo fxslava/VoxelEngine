@@ -122,6 +122,7 @@ namespace editor {
                 updateSculptGesture();
                 updatePickGesture();
                 drawPickMarker();
+                drawSvoCursor(view, projection);
             }
         } else if (viewportState.width != 0 || viewportState.height != 0) {
             viewportState.width  = 0;
@@ -191,6 +192,25 @@ namespace editor {
         pickPending = true;
 
         setPickMarker(pickNdcX, pickNdcY);
+    }
+
+    void ViewportPanel::drawSvoCursor(const XMMATRIX& view, const XMMATRIX& projection) {
+        if (!cursorBox.active) return;
+
+        // 1 has geometry, 2 has density but nothing drawable, 3 measured empty, 0 nothing.
+        static constexpr ImU32 kTints[4] = {
+            IM_COL32(235, 90,  90,  255),
+            IM_COL32(110, 235, 130, 255),
+            IM_COL32(255, 195, 80,  255),
+            IM_COL32(150, 155, 165, 255),
+        };
+        const ImU32 colour = kTints[cursorBox.tint < 4 ? cursorBox.tint : 0];
+
+        debug::drawWireBox(imageTopLeft, imageSize,
+                           XMMatrixMultiply(view, projection),
+                           XMFLOAT3(cursorBox.min[0], cursorBox.min[1], cursorBox.min[2]),
+                           XMFLOAT3(cursorBox.max[0], cursorBox.max[1], cursorBox.max[2]),
+                           colour, 2.0f, cursorBox.label.c_str());
     }
 
     void ViewportPanel::drawPickMarker() {

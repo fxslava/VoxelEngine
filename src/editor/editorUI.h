@@ -60,6 +60,12 @@ namespace editor {
             showPickerPanel = true;
         }
 
+        void setPickCursor(const PickCursorReadout& readout) { pickerPanel.setCursor(readout); }
+
+        bool consumePickerRequest(PickerRequest& outRequest) {
+            return pickerPanel.consumeRequest(outRequest);
+        }
+
         void setSceneTexture(ImTextureID texture) { sceneTexture = texture; }
 
         const ViewportState& viewport() const { return viewportPanel.state(); }
@@ -291,6 +297,12 @@ namespace editor {
         };
 
         BitstreamCacheView bitstreamCache;
+
+        // The flat ground grid is hidden while Pick is armed: it is a plane through the
+        // volume being inspected and it reads as geometry in a wireframe view. The user's
+        // own choice is remembered and put back when they leave.
+        bool gridHiddenForPicker = false;
+        bool gridEnabledBeforePicker = true;
 
         bool layoutResetRequested = false;
         bool exitRequested        = false;

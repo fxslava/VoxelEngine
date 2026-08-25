@@ -83,12 +83,68 @@ namespace editor {
         std::string plainText;
     };
 
+    // The 3D cursor's readout: one UNIT at one cascade, refreshed every time the cursor
+    // moves. A unit at cascade L spans 2^L chunks per axis, so the cursor steps the GROUP
+    // grid -- stepping the chunk grid at a coarse cascade would move it a fraction of its
+    // own size and it would appear stuck.
+    struct PickCursorReadout {
+        bool valid = false;
+
+        uint32_t lod = 0;
+        int32_t  gx = 0, gy = 0, gz = 0;
+        uint32_t gridX = 0, gridY = 0, gridZ = 0;
+        uint32_t liveCascades = 0;
+
+        uint32_t unitIdx     = 0;
+        uint32_t anchorMacro = 0;
+        int32_t  anchorCx = 0, anchorCy = 0, anchorCz = 0;
+        uint32_t spanChunks = 1;
+
+        float aabbMin[3] = { 0.0f, 0.0f, 0.0f };
+        float aabbMax[3] = { 0.0f, 0.0f, 0.0f };
+        float sizeMetres = 0.0f;
+
+        uint32_t csgPrims = 0;
+
+        bool vistaOccupied   = false;
+        bool meshedEmpty     = false;
+        bool densityResident = false;
+
+        bool     groupStored   = false;
+        bool     groupResolved = false;
+        uint32_t groupVertices = 0;
+
+        bool     anchorRecordFound = false;
+        uint16_t storedMask   = 0;
+        uint16_t resolvedMask = 0;
+
+        float    distanceMetres = 0.0f;
+        uint32_t desiredLod     = 0;
+
+        std::string plainText;
+    };
+
+    // What the panel asks the shell to do with the cursor. Same push-status/pull-request
+    // shape the viewport uses -- the panel never touches a cache or a camera.
+    struct PickerRequest {
+        enum class Kind : uint8_t { None = 0, SetLod, Move, SetCoord, Clear };
+
+        Kind     kind = Kind::None;
+        uint32_t lod  = 0;
+        int32_t  dx = 0, dy = 0, dz = 0;
+        int32_t  gx = 0, gy = 0, gz = 0;
+    };
+
     // "Picker" -- Tool A and Tool B side by side for one pixel.
     class PickerPanel {
     public:
         void draw(bool* open);
 
         void setReadout(const PickReadout& readout) { result = readout; }
+
+        void setCursor(const PickCursorReadout& readout) { cursor = readout; }
+
+        bool consumeRequest(PickerRequest& outRequest);
 
         bool hasResult() const { return result.valid; }
 
@@ -97,8 +153,11 @@ namespace editor {
         void drawToolA();
         void drawToolB();
         void drawSeams();
+        void drawCursor();
 
-        PickReadout result;
+        PickReadout       result;
+        PickCursorReadout cursor;
+        PickerRequest     request;
 
         bool showTileMap = true;
         bool onlyInteresting = true;

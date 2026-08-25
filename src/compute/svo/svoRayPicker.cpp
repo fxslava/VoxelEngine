@@ -1,5 +1,7 @@
 #include "compute/svo/svoRayPicker.h"
 
+#include "compute/svo/coarsePageSpace.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -34,6 +36,25 @@ namespace compute::svo {
             out += "]";
         }
         return out;
+    }
+
+    UnitGridSpace unitGridSpaceOf(const SvoWorldConfig& config, uint32_t lod) {
+        UnitGridSpace space;
+        space.chunks = chunkGridSpaceOf(config);
+        space.lod    = (lod < SVO_MAX_LODS) ? lod : SVO_MAX_LODS - 1u;
+
+        space.spanChunks = coarseGroupSpan(space.lod);
+        space.worldSize  = space.chunks.chunkWorldSize * static_cast<float>(space.spanChunks);
+
+        // ceilDiv, matching coarseGridFor -- a grid that does not divide evenly still has
+        // a partial group on the far edge, and the cursor has to be able to reach it.
+        const auto ceilDiv = [](uint32_t value, uint32_t by) {
+            return (by == 0) ? 0u : (value + by - 1u) / by;
+        };
+        space.gx = ceilDiv(space.chunks.gridX, space.spanChunks);
+        space.gy = ceilDiv(space.chunks.gridY, space.spanChunks);
+        space.gz = ceilDiv(space.chunks.gridZ, space.spanChunks);
+        return space;
     }
 
     ChunkGridSpace chunkGridSpaceOf(const SvoWorldConfig& config) {

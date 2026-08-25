@@ -801,7 +801,255 @@ namespace editor {
         editorUI.setPickReadout(out);
         editorUI.viewportControls().setPickMarker(ndcX, ndcY);
 
+        svoCursor.lod = runOptions.cursorLod < compute::svo::SVO_MAX_LODS
+                      ? runOptions.cursorLod : 0u;
+
+        // Drop the 3D cursor on what was clicked. The rasterizer's own answer wins when it
+        // saw a surface -- that IS the chunk drawn at this pixel -- and the ray's first
+        // interesting hit stands in when it saw sky, because the camera's own cell is
+        // never what anyone meant to select.
+        if (pagePick.isGeometry) {
+            setSvoCursorFromChunk(pagePick.cx, pagePick.cy, pagePick.cz);
+        } else if (result.firstWithGeometry >= 0) {
+            const PickChunkRow& row = out.chunks[static_cast<size_t>(result.firstWithGeometry)];
+            setSvoCursorFromChunk(row.cx, row.cy, row.cz);
+        } else if (result.firstWithMatter >= 0) {
+            const PickChunkRow& row = out.chunks[static_cast<size_t>(result.firstWithMatter)];
+            setSvoCursorFromChunk(row.cx, row.cy, row.cz);
+        } else if (!out.chunks.empty()) {
+            setSvoCursorFromChunk(out.chunks.front().cx, out.chunks.front().cy,
+                                  out.chunks.front().cz);
+        }
+
+        for (uint32_t step = 0; step < runOptions.cursorWalk; ++step) {
+            moveSvoCursor(1, 0, 0);
+        }
+
         LOG_INFO("[Pick] ==== end ====");
+    }
+
+    void EditorApp::setSvoCursorFromChunk(int32_t cx, int32_t cy, int32_t cz) {
+        const uint32_t span = 1u << svoCursor.lod;
+        svoCursor.gx = cx / static_cast<int32_t>(span);
+        svoCursor.gy = cy / static_cast<int32_t>(span);
+        svoCursor.gz = cz / static_cast<int32_t>(span);
+        svoCursor.active = true;
+        refreshSvoCursor();
+    }
+
+    void EditorApp::moveSvoCursor(int32_t dx, int32_t dy, int32_t dz) {
+        if (!svoCursor.active) return;
+
+        svoCursor.gx += dx;
+        svoCursor.gy += dy;
+        svoCursor.gz += dz;
+        refreshSvoCursor();
+    }
+
+    void EditorApp::setSvoCursorLod(uint32_t lod) {
+        if (lod >= compute::svo::SVO_MAX_LODS) return;
+        if (lod == svoCursor.lod) return;
+
+        // Keep the cursor over the same WORLD position across a cascade change rather than
+        // the same index, or changing LOD teleports it to a different part of the map.
+        const int32_t oldSpan = 1 << svoCursor.lod;
+        const int32_t chunkX  = svoCursor.gx * oldSpan;
+        const int32_t chunkY  = svoCursor.gy * oldSpan;
+        const int32_t chunkZ  = svoCursor.gz * oldSpan;
+
+        svoCursor.lod = lod;
+
+        const int32_t newSpan = 1 << lod;
+        svoCursor.gx = chunkX / newSpan;
+        svoCursor.gy = chunkY / newSpan;
+        svoCursor.gz = chunkZ / newSpan;
+
+        refreshSvoCursor();
+    }
+
+    void EditorApp::refreshSvoCursor() {
+        PickCursorReadout readout;
+        SvoCursorBox      box;
+
+        compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
+        if (!svoCursor.active || !renderManager) {
+            editorUI.setPickCursor(readout);
+            editorUI.viewportControls().setSvoCursor(box);
+            return;
+        }
+
+        compute::svo::SvoUnitReport report;
+        renderManager->describeUnit(svoCursor.lod, svoCursor.gx, svoCursor.gy, svoCursor.gz,
+                                    report);
+
+        const compute::svo::UnitGridSpace space =
+            compute::svo::unitGridSpaceOf(renderManager->getWorldConfig(), svoCursor.lod);
+
+        readout.lod   = svoCursor.lod;
+        readout.gridX = space.gx;
+        readout.gridY = space.gy;
+        readout.gridZ = space.gz;
+        readout.liveCascades = compute::svo::SVO_MAX_LODS;
+        if (context.queryDensityArenaMetrics) {
+            const core::DensityArenaMetrics metrics = context.queryDensityArenaMetrics();
+            if (metrics.available && metrics.liveCascades > 0) {
+                readout.liveCascades = metrics.liveCascades;
+            }
+        }
+
+        if (!report.valid) {
+            // Off the edge of the unit grid. Clamp back so the cursor cannot be walked
+            // into nothing and then be unrecoverable.
+            svoCursor.gx = std::clamp(svoCursor.gx, 0, static_cast<int32_t>(space.gx) - 1);
+            svoCursor.gy = std::clamp(svoCursor.gy, 0, static_cast<int32_t>(space.gy) - 1);
+            svoCursor.gz = std::clamp(svoCursor.gz, 0, static_cast<int32_t>(space.gz) - 1);
+
+            renderManager->describeUnit(svoCursor.lod, svoCursor.gx, svoCursor.gy,
+                                        svoCursor.gz, report);
+        }
+
+        if (!report.valid) {
+            editorUI.setPickCursor(readout);
+            editorUI.viewportControls().setSvoCursor(box);
+            return;
+        }
+
+        readout.valid = true;
+        readout.gx = report.gx; readout.gy = report.gy; readout.gz = report.gz;
+        readout.unitIdx     = report.unitIdx;
+        readout.anchorMacro = report.anchorMacro;
+        readout.anchorCx = report.anchorCx;
+        readout.anchorCy = report.anchorCy;
+        readout.anchorCz = report.anchorCz;
+        readout.spanChunks = report.spanChunks;
+
+        readout.aabbMin[0] = report.aabbMin.x;
+        readout.aabbMin[1] = report.aabbMin.y;
+        readout.aabbMin[2] = report.aabbMin.z;
+        readout.aabbMax[0] = report.aabbMax.x;
+        readout.aabbMax[1] = report.aabbMax.y;
+        readout.aabbMax[2] = report.aabbMax.z;
+        readout.sizeMetres = report.aabbMax.x - report.aabbMin.x;
+
+        readout.csgPrims        = report.csgPrimitives;
+        readout.vistaOccupied   = report.vistaOccupied;
+        readout.meshedEmpty     = report.meshedEmpty;
+        readout.densityResident = report.densityResident;
+        readout.groupStored     = report.groupStoredRun;
+        readout.groupResolved   = report.groupResolvedRun;
+        readout.groupVertices   = report.groupVertices;
+        readout.anchorRecordFound = report.anchorRecordFound;
+        readout.storedMask   = report.storedMask;
+        readout.resolvedMask = report.resolvedMask;
+        readout.distanceMetres = report.distanceMetres;
+        readout.desiredLod     = report.desiredLod;
+
+        char text[1400] = {};
+        std::snprintf(text, sizeof(text),
+            "SVO CURSOR\n"
+            "  L%u unit (%d,%d,%d) index %u, spans %u chunk(s) = %.2f m\n"
+            "  anchor chunk (%d,%d,%d) macro %u\n"
+            "  box  %.3f, %.3f, %.3f  ->  %.3f, %.3f, %.3f\n"
+            "  csgPrims %u | density %s | AST %s | meshedEmpty %s\n"
+            "  run %s%s, %u vertices at L%u\n"
+            "  record at the anchor %s, stored 0x%03x resolved 0x%03x\n"
+            "  %.1f m from the eye; the bands want L%u there\n",
+            report.lod, report.gx, report.gy, report.gz, report.unitIdx,
+            report.spanChunks, readout.sizeMetres,
+            report.anchorCx, report.anchorCy, report.anchorCz, report.anchorMacro,
+            report.aabbMin.x, report.aabbMin.y, report.aabbMin.z,
+            report.aabbMax.x, report.aabbMax.y, report.aabbMax.z,
+            report.csgPrimitives,
+            report.densityResident ? "resident" : "MISSING",
+            report.vistaOccupied ? "SOLID" : "empty",
+            report.meshedEmpty ? "yes" : "no",
+            report.groupStoredRun ? "stored" : "none",
+            report.groupResolvedRun ? " + resolved" : "",
+            report.groupVertices, report.lod,
+            report.anchorRecordFound ? "yes" : "NO",
+            report.storedMask, report.resolvedMask,
+            report.distanceMetres, report.desiredLod);
+        readout.plainText = text;
+
+        box.active = true;
+        box.min[0] = report.aabbMin.x; box.min[1] = report.aabbMin.y; box.min[2] = report.aabbMin.z;
+        box.max[0] = report.aabbMax.x; box.max[1] = report.aabbMax.y; box.max[2] = report.aabbMax.z;
+
+        // Colour is the answer at a glance: green drawable, grey measured empty, amber
+        // density but nothing to draw, red nothing at all.
+        box.tint = report.groupResolvedRun ? 1u
+                 : report.meshedEmpty      ? 3u
+                 : report.densityResident  ? 2u
+                                           : 0u;
+
+        char label[128] = {};
+        if (report.groupResolvedRun) {
+            std::snprintf(label, sizeof(label), "L%u (%d,%d,%d)  %.1f m  %u verts",
+                          report.lod, report.gx, report.gy, report.gz,
+                          readout.sizeMetres, report.groupVertices);
+        } else {
+            std::snprintf(label, sizeof(label), "L%u (%d,%d,%d)  %.1f m  %s",
+                          report.lod, report.gx, report.gy, report.gz, readout.sizeMetres,
+                          report.meshedEmpty ? "measured empty"
+                                             : (report.densityResident ? "density, no run"
+                                                                       : "nothing"));
+        }
+        box.label = label;
+
+        renderManager->logUnitPick(report);
+
+        editorUI.setPickCursor(readout);
+        editorUI.viewportControls().setSvoCursor(box);
+    }
+
+    void EditorApp::pollSvoCursorKeys() {
+        if (!svoCursor.active) return;
+        if (!editorUI.viewportControls().isPickMode()) return;
+
+        // The camera owns WASD while the right button is held, and a text field owns
+        // everything while it has the caret.
+        if (cameraDrag != CameraDrag::None) return;
+        if (ImGui::GetIO().WantTextInput) return;
+
+        const ViewportState& viewport = editorUI.viewport();
+        if (!viewport.focused && !viewport.hovered) return;
+
+        int32_t dx = 0, dy = 0, dz = 0;
+        if (ImGui::IsKeyPressed(ImGuiKey_D, true)) ++dx;
+        if (ImGui::IsKeyPressed(ImGuiKey_A, true)) --dx;
+        if (ImGui::IsKeyPressed(ImGuiKey_E, true)) ++dy;
+        if (ImGui::IsKeyPressed(ImGuiKey_Q, true)) --dy;
+        if (ImGui::IsKeyPressed(ImGuiKey_W, true)) ++dz;
+        if (ImGui::IsKeyPressed(ImGuiKey_S, true)) --dz;
+
+        if (dx == 0 && dy == 0 && dz == 0) return;
+        moveSvoCursor(dx, dy, dz);
+    }
+
+    void EditorApp::routePickerRequests() {
+        PickerRequest request;
+        if (!editorUI.consumePickerRequest(request)) return;
+
+        switch (request.kind) {
+        case PickerRequest::Kind::SetLod:
+            setSvoCursorLod(request.lod);
+            break;
+        case PickerRequest::Kind::Move:
+            moveSvoCursor(request.dx, request.dy, request.dz);
+            break;
+        case PickerRequest::Kind::SetCoord:
+            svoCursor.gx = request.gx;
+            svoCursor.gy = request.gy;
+            svoCursor.gz = request.gz;
+            refreshSvoCursor();
+            break;
+        case PickerRequest::Kind::Clear:
+            svoCursor = SvoCursor{};
+            refreshSvoCursor();
+            break;
+        case PickerRequest::Kind::None:
+            break;
+        }
     }
 
     bool EditorApp::applyTraceReplay() {
@@ -1086,6 +1334,9 @@ namespace editor {
                 && traceReplay.isLoaded() && !traceReplay.isPlaying()) {
                 replayPausedAtFrame = frameCount;
             }
+
+            pollSvoCursorKeys();
+            routePickerRequests();
 
             // The viewport's own click, polled after updateCamera so the ray is built from
             // the pose the frame is actually drawing with.

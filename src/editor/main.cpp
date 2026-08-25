@@ -90,6 +90,10 @@ namespace {
             } else if (wcscmp(argv[i], L"--replay-until") == 0 && i + 1 < argc) {
                 options.replayUntilSet   = true;
                 options.replayUntilFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--cursor-walk") == 0 && i + 1 < argc) {
+                options.cursorWalk = static_cast<uint32_t>(_wtoi(argv[++i]));
+            } else if (wcscmp(argv[i], L"--cursor-lod") == 0 && i + 1 < argc) {
+                options.cursorLod = static_cast<uint32_t>(_wtoi(argv[++i]));
             } else if (wcscmp(argv[i], L"--pick-settle") == 0 && i + 1 < argc) {
                 options.pickSettleFrames = static_cast<uint64_t>(_wtoi64(argv[++i]));
             } else if (wcscmp(argv[i], L"--headless-size") == 0 && i + 2 < argc) {

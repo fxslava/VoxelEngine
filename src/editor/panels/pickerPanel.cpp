@@ -13,6 +13,14 @@ namespace editor {
         }
     }
 
+    bool PickerPanel::consumeRequest(PickerRequest& outRequest) {
+        if (request.kind == PickerRequest::Kind::None) return false;
+
+        outRequest = request;
+        request    = PickerRequest{};
+        return true;
+    }
+
     void PickerPanel::draw(bool* open) {
         ImGui::SetNextWindowSize(ImVec2(880, 620), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Picker", open)) {
@@ -27,7 +35,9 @@ namespace editor {
             ImGui::TextDisabled("Tool A reads the rasterized PageID at that pixel.\n"
                                 "Tool B marches the SVO along the ray through it and reports\n"
                                 "every chunk box it crosses. They are independent answers --\n"
-                                "a disagreement between them is the finding.");
+                                "a disagreement between them is the finding.\n\n"
+                                "A pick also drops a 3D cursor on the first chunk the ray\n"
+                                "meets. WASD/QE then flies it through the volume.");
             ImGui::End();
             return;
         }
@@ -48,6 +58,10 @@ namespace editor {
         drawHeader();
 
         if (ImGui::BeginTabBar("##pickerTabs")) {
+            if (ImGui::BeginTabItem("3D cursor")) {
+                drawCursor();
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("Tool B  (SVO ray)")) {
                 drawToolB();
                 ImGui::EndTabItem();
@@ -227,6 +241,140 @@ namespace editor {
         }
 
         ImGui::EndTable();
+    }
+
+    void PickerPanel::drawCursor() {
+        ImGui::SeparatorText("Cascade");
+
+        int lod = static_cast<int>(cursor.lod);
+        const int maxLod = cursor.liveCascades > 0
+                         ? static_cast<int>(cursor.liveCascades) - 1 : 10;
+
+        ImGui::SetNextItemWidth(220.0f);
+        if (ImGui::SliderInt("LOD", &lod, 0, maxLod, "L%d")) {
+            request = PickerRequest{};
+            request.kind = PickerRequest::Kind::SetLod;
+            request.lod  = static_cast<uint32_t>(lod < 0 ? 0 : lod);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("The cursor is one UNIT of this cascade. A unit at L spans\\n"
+                              "2^L chunks per axis, so the box and the WASD step both grow\\n"
+                              "with the cascade -- the cursor is always exactly one unit.");
+        }
+
+        if (!cursor.valid) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("No cursor. Pick a pixel in the viewport to drop one.");
+            return;
+        }
+
+        ImGui::SameLine();
+        ImGui::Text("unit spans %u chunk(s) = %.2f m", cursor.spanChunks, cursor.sizeMetres);
+
+        ImGui::SeparatorText("Position");
+
+        int coord[3] = { cursor.gx, cursor.gy, cursor.gz };
+        ImGui::SetNextItemWidth(280.0f);
+        if (ImGui::DragInt3("unit x,y,z", coord, 0.15f, 0, 0)) {
+            request = PickerRequest{};
+            request.kind = PickerRequest::Kind::SetCoord;
+            request.gx = coord[0]; request.gy = coord[1]; request.gz = coord[2];
+        }
+
+        ImGui::TextDisabled("grid is %ux%ux%u units at this cascade",
+                            cursor.gridX, cursor.gridY, cursor.gridZ);
+
+        const auto nudge = [this](const char* label, int dx, int dy, int dz,
+                                  const char* tip) {
+            if (ImGui::Button(label, ImVec2(34.0f, 0.0f))) {
+                request = PickerRequest{};
+                request.kind = PickerRequest::Kind::Move;
+                request.dx = dx; request.dy = dy; request.dz = dz;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+            ImGui::SameLine();
+        };
+
+        nudge("A", -1, 0, 0, "-X");
+        nudge("D", +1, 0, 0, "+X");
+        nudge("Q", 0, -1, 0, "-Y");
+        nudge("E", 0, +1, 0, "+Y");
+        nudge("S", 0, 0, -1, "-Z");
+        nudge("W", 0, 0, +1, "+Z");
+
+        if (ImGui::Button("Clear")) {
+            request = PickerRequest{};
+            request.kind = PickerRequest::Kind::Clear;
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("WASD/QE move the cursor while Pick is armed and you are not "
+                            "right-dragging the camera.");
+
+        ImGui::SeparatorText("What is in it");
+
+        const auto flag = [](const char* label, bool value, const ImVec4& yes,
+                             const ImVec4& no, const char* tip) {
+            ImGui::TextColored(value ? yes : no, "%s", label);
+            if (tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+            ImGui::SameLine();
+            ImGui::TextDisabled("|");
+            ImGui::SameLine();
+        };
+
+        flag(cursor.groupResolved ? "GEOMETRY" : "no geometry",
+             cursor.groupResolved, kGood, kBad,
+             "A mesh run at this cascade that the pool still resolves.");
+        flag(cursor.densityResident ? "density" : "no density",
+             cursor.densityResident, kGood, kWarn,
+             "The coarse page for this unit is in the arena.");
+        flag(cursor.vistaOccupied ? "AST solid" : "AST empty",
+             cursor.vistaOccupied, kWarn, kGood,
+             "The hull test the vista culls with. It is one box around the WHOLE CSG\\n"
+             "tree, so it means 'inside the authored region', not 'matter is here'.");
+        flag(cursor.meshedEmpty ? "MESHED EMPTY" : "not measured empty",
+             cursor.meshedEmpty, kWarn, kGood,
+             "The mesher ran here and produced nothing. The traversal treats such a\\n"
+             "unit as COVERED and draws nothing -- it is never counted as a hole.");
+
+        ImGui::NewLine();
+
+        if (cursor.csgPrims > 0) {
+            ImGui::TextColored(kWarn, "%u CSG primitive(s) reach this box", cursor.csgPrims);
+        } else {
+            ImGui::TextDisabled("no CSG primitive reaches this box");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Solid-bounds overlap per primitive -- sharper than the AST\\n"
+                              "hull, but still an AABB test, so it does not prove the\\n"
+                              "surface enters the box.");
+        }
+
+        ImGui::Text("vertices at L%u: %u", cursor.lod, cursor.groupVertices);
+        ImGui::Text("distance %.1f m    the bands want L%u here",
+                    cursor.distanceMetres, cursor.desiredLod);
+        if (cursor.desiredLod != cursor.lod) {
+            ImGui::SameLine();
+            ImGui::TextColored(kWarn, "(you are inspecting L%u)", cursor.lod);
+        }
+
+        ImGui::SeparatorText("Addresses");
+        ImGui::Text("unit index %u   anchor chunk (%d,%d,%d)   macro %u",
+                    cursor.unitIdx, cursor.anchorCx, cursor.anchorCy, cursor.anchorCz,
+                    cursor.anchorMacro);
+        ImGui::Text("record at the anchor: %s   stored 0x%03x   resolved 0x%03x",
+                    cursor.anchorRecordFound ? "yes" : "NO",
+                    cursor.storedMask, cursor.resolvedMask);
+
+        ImGui::SeparatorText("Box");
+        ImGui::Text("min  %.3f, %.3f, %.3f", cursor.aabbMin[0], cursor.aabbMin[1],
+                    cursor.aabbMin[2]);
+        ImGui::Text("max  %.3f, %.3f, %.3f", cursor.aabbMax[0], cursor.aabbMax[1],
+                    cursor.aabbMax[2]);
+
+        ImGui::Spacing();
+        if (ImGui::Button("Copy cursor readout")) {
+            ImGui::SetClipboardText(cursor.plainText.c_str());
+        }
     }
 
     void PickerPanel::drawSeams() {

@@ -90,6 +90,12 @@ namespace editor {
         uint32_t pickPixelX = 0, pickPixelY = 0;
         uint64_t pickAfterFrame = 0;
         uint32_t pickMaxChunks = 512;
+
+        // After the pick drops the cursor, step it this many units along +X, logging each.
+        // The keyboard walk cannot be driven without a person, so this is what exercises
+        // describeUnit, the clamping and the readout unattended.
+        uint32_t cursorWalk = 0;
+        uint32_t cursorLod  = 0;
     };
 
     enum class CameraDrag {
@@ -156,6 +162,30 @@ namespace editor {
         void firePickAtPixel(uint32_t px, uint32_t py);
 
         bool pickFired = false;
+
+        // The 3D cursor. It addresses a UNIT of one cascade, not a chunk: a unit at L
+        // spans 2^L chunks per axis, so stepping the chunk grid at a coarse cascade would
+        // move the box a fraction of its own size.
+        struct SvoCursor {
+            bool     active = false;
+            uint32_t lod    = 0;
+            int32_t  gx = 0, gy = 0, gz = 0;
+        };
+        SvoCursor svoCursor;
+
+        // Re-asks every oracle about wherever the cursor now is and pushes the answer to
+        // the panel and the viewport box. Cheap: it is one unit, not a walk.
+        void refreshSvoCursor();
+
+        void moveSvoCursor(int32_t dx, int32_t dy, int32_t dz);
+        void setSvoCursorLod(uint32_t lod);
+        void setSvoCursorFromChunk(int32_t cx, int32_t cy, int32_t cz);
+
+        // WASD/QE, but only when nothing else wants them: the camera takes WASD while the
+        // right button is held, and a focused text field takes everything.
+        void pollSvoCursorKeys();
+
+        void routePickerRequests();
 
         // Set when a --replay-until walk reaches its target and pauses. UINT64_MAX means
         // it has not happened yet, so the pick cannot fire early.

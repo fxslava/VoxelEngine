@@ -56,6 +56,20 @@ namespace editor {
         float       speed = 1.0f;
     };
 
+    // The 3D cursor as the viewport needs it: a world box, a colour hint and a label.
+    // The viewport draws it and nothing else -- where it is and what is in it is decided
+    // by whoever owns the caches.
+    struct SvoCursorBox {
+        bool  active = false;
+        float min[3] = { 0.0f, 0.0f, 0.0f };
+        float max[3] = { 0.0f, 0.0f, 0.0f };
+
+        // 0 nothing at all | 1 drawable geometry | 2 density but no run | 3 measured empty
+        uint32_t tint = 0;
+
+        std::string label;
+    };
+
     struct ViewportState {
         uint32_t width  = 0;
         uint32_t height = 0;
@@ -132,6 +146,9 @@ namespace editor {
             pickMarkerX = ndcX; pickMarkerY = ndcY; pickMarkerSet = true;
         }
 
+        void setSvoCursor(const SvoCursorBox& box) { cursorBox = box; }
+        bool hasSvoCursor() const { return cursorBox.active; }
+
     private:
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
@@ -141,6 +158,8 @@ namespace editor {
         void drawTracePopup();
         void updatePickGesture();
         void drawPickMarker();
+        void drawSvoCursor(const DirectX::XMMATRIX& view,
+                           const DirectX::XMMATRIX& projection);
 
         void updateSculptGesture();
 
@@ -197,6 +216,8 @@ namespace editor {
 
         bool  pickMarkerSet = false;
         float pickMarkerX = 0.0f, pickMarkerY = 0.0f;
+
+        SvoCursorBox cursorBox;
 
         char replayPathBuffer[512] = {};
         char recordPathBuffer[512] = {};

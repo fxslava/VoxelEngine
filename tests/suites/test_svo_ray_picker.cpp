@@ -10,6 +10,7 @@
 
 #include "compute/svo/svoRayPicker.h"
 #include "compute/svo/rockModifier.h"
+#include "compute/svo/coarsePageSpace.h"
 
 #include <cmath>
 #include <set>
@@ -395,4 +396,142 @@ TEST(SvoRayPickerTest, TheCameraOwnCellReportsThatItStartedInside) {
     EXPECT_FLOAT_EQ(0.0f, hits.front().tEnter)
         << "a ray beginning inside the grid enters its first chunk at t=0";
     EXPECT_TRUE(inside(ray.origin, hits.front().aabbMin, hits.front().aabbMax, 1e-3f));
+}
+
+// --- The unit grid the 3D cursor steps through ---
+//
+// The cursor addresses a UNIT of a cascade, not a chunk. A unit at L spans 2^L chunks per
+// axis, so if the cursor stepped the chunk grid at a coarse cascade it would move a
+// fraction of its own size and look stuck. These pin the address space against the
+// engine's own producer, for the same reason the macro index is pinned against
+// collectOverlappedChunks -- a picker that invents its own addressing reports a real but
+// unrelated volume, and does it without ever looking wrong.
+
+TEST(SvoRayPickerTest, TheUnitGridIsTheChunkGridAtLodZero) {
+    const SvoWorldConfig config = editorWorld();
+    const compute::svo::UnitGridSpace unit = compute::svo::unitGridSpaceOf(config, 0);
+    const ChunkGridSpace chunks = chunkGridSpaceOf(config);
+
+    EXPECT_EQ(1u, unit.spanChunks);
+    EXPECT_EQ(chunks.gridX, unit.gx);
+    EXPECT_EQ(chunks.gridY, unit.gy);
+    EXPECT_EQ(chunks.gridZ, unit.gz);
+    EXPECT_FLOAT_EQ(chunks.chunkWorldSize, unit.worldSize);
+}
+
+TEST(SvoRayPickerTest, AUnitGrowsWithItsCascade) {
+    const SvoWorldConfig config = editorWorld();
+    const ChunkGridSpace chunks = chunkGridSpaceOf(config);
+
+    for (uint32_t lod = 0; lod < 6; ++lod) {
+        const compute::svo::UnitGridSpace unit = compute::svo::unitGridSpaceOf(config, lod);
+
+        EXPECT_EQ(1u << lod, unit.spanChunks) << "lod " << lod;
+        EXPECT_FLOAT_EQ(chunks.chunkWorldSize * static_cast<float>(1u << lod), unit.worldSize)
+            << "lod " << lod;
+
+        // ceilDiv: a grid that does not divide evenly still has a partial group on the far
+        // edge, and the cursor has to be able to reach it.
+        const uint32_t span = 1u << lod;
+        EXPECT_EQ((chunks.gridX + span - 1) / span, unit.gx) << "lod " << lod;
+        EXPECT_EQ((chunks.gridY + span - 1) / span, unit.gy) << "lod " << lod;
+        EXPECT_EQ((chunks.gridZ + span - 1) / span, unit.gz) << "lod " << lod;
+    }
+}
+
+TEST(SvoRayPickerTest, TheUnitIndexAgreesWithCoarseGroupOf) {
+    const SvoWorldConfig config = editorWorld();
+
+    for (uint32_t lod = 0; lod < 5; ++lod) {
+        const compute::svo::UnitGridSpace unit = compute::svo::unitGridSpaceOf(config, lod);
+        const int32_t span = static_cast<int32_t>(unit.spanChunks);
+
+        for (int32_t gz : { 0, 3, 7 }) {
+            for (int32_t gy : { 0, 1, 2 }) {
+                for (int32_t gx : { 0, 5, 11 }) {
+                    if (!unit.contains(gx, gy, gz)) continue;
+
+                    // The engine's own answer, asked about a chunk inside this unit.
+                    const compute::svo::GroupRef group =
+                        compute::svo::coarseGroupOf(gx * span, gy * span, gz * span, lod,
+                                                    config.gridX, config.gridY, config.gridZ);
+                    ASSERT_TRUE(group.valid) << "lod " << lod;
+
+                    EXPECT_EQ(group.index, unit.unitIndex(gx, gy, gz))
+                        << "lod " << lod << " unit (" << gx << "," << gy << "," << gz << ")";
+                }
+            }
+        }
+    }
+}
+
+// The box the cursor draws has to actually contain the chunks it claims, or it points at
+// one volume while the readout describes another.
+TEST(SvoRayPickerTest, AUnitBoxContainsEveryChunkItSpans) {
+    const SvoWorldConfig config = editorWorld();
+    const ChunkGridSpace chunks = chunkGridSpaceOf(config);
+
+    for (uint32_t lod = 0; lod < 4; ++lod) {
+        const compute::svo::UnitGridSpace unit = compute::svo::unitGridSpaceOf(config, lod);
+        const int32_t span = static_cast<int32_t>(unit.spanChunks);
+
+        const int32_t gx = 3, gy = 1, gz = 5;
+        if (!unit.contains(gx, gy, gz)) continue;
+
+        const DirectX::XMFLOAT3 lo = unit.unitMin(gx, gy, gz);
+        const DirectX::XMFLOAT3 hi(lo.x + unit.worldSize, lo.y + unit.worldSize,
+                                   lo.z + unit.worldSize);
+
+        for (int32_t dz = 0; dz < span; ++dz) {
+            for (int32_t dy = 0; dy < span; ++dy) {
+                for (int32_t dx = 0; dx < span; ++dx) {
+                    const DirectX::XMFLOAT3 chunkLo =
+                        chunks.chunkMin(gx * span + dx, gy * span + dy, gz * span + dz);
+
+                    EXPECT_GE(chunkLo.x, lo.x - 1e-3f) << "lod " << lod;
+                    EXPECT_GE(chunkLo.y, lo.y - 1e-3f) << "lod " << lod;
+                    EXPECT_GE(chunkLo.z, lo.z - 1e-3f) << "lod " << lod;
+
+                    EXPECT_LE(chunkLo.x + chunks.chunkWorldSize, hi.x + 1e-3f) << "lod " << lod;
+                    EXPECT_LE(chunkLo.y + chunks.chunkWorldSize, hi.y + 1e-3f) << "lod " << lod;
+                    EXPECT_LE(chunkLo.z + chunks.chunkWorldSize, hi.z + 1e-3f) << "lod " << lod;
+                }
+            }
+        }
+    }
+}
+
+// Changing cascade must keep the cursor over the same place, not the same index. This is
+// the arithmetic EditorApp::setSvoCursorLod does; getting it wrong teleports the box to a
+// different part of the map every time the LOD slider moves.
+TEST(SvoRayPickerTest, ChangingCascadeKeepsTheSameWorldPosition) {
+    const SvoWorldConfig config = editorWorld();
+
+    const uint32_t fromLod = 1, toLod = 3;
+    const compute::svo::UnitGridSpace from = compute::svo::unitGridSpaceOf(config, fromLod);
+    const compute::svo::UnitGridSpace to   = compute::svo::unitGridSpaceOf(config, toLod);
+
+    const int32_t gx = 20, gy = 4, gz = 30;
+    ASSERT_TRUE(from.contains(gx, gy, gz));
+
+    const int32_t chunkX = gx * static_cast<int32_t>(from.spanChunks);
+    const int32_t chunkY = gy * static_cast<int32_t>(from.spanChunks);
+    const int32_t chunkZ = gz * static_cast<int32_t>(from.spanChunks);
+
+    const int32_t toGx = chunkX / static_cast<int32_t>(to.spanChunks);
+    const int32_t toGy = chunkY / static_cast<int32_t>(to.spanChunks);
+    const int32_t toGz = chunkZ / static_cast<int32_t>(to.spanChunks);
+    ASSERT_TRUE(to.contains(toGx, toGy, toGz));
+
+    const DirectX::XMFLOAT3 fine   = from.unitMin(gx, gy, gz);
+    const DirectX::XMFLOAT3 coarse = to.unitMin(toGx, toGy, toGz);
+
+    // The coarse unit must CONTAIN the fine one, which is what "same place" means when the
+    // box grows by a factor of four.
+    EXPECT_LE(coarse.x, fine.x + 1e-3f);
+    EXPECT_LE(coarse.y, fine.y + 1e-3f);
+    EXPECT_LE(coarse.z, fine.z + 1e-3f);
+    EXPECT_GE(coarse.x + to.worldSize, fine.x + from.worldSize - 1e-3f);
+    EXPECT_GE(coarse.y + to.worldSize, fine.y + from.worldSize - 1e-3f);
+    EXPECT_GE(coarse.z + to.worldSize, fine.z + from.worldSize - 1e-3f);
 }

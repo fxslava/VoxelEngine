@@ -68,3 +68,104 @@ namespace editor::debug {
         }
     }
 }
+
+namespace editor::debug {
+    namespace {
+        // Everything in front of this plane in clip space is drawable; a vertex behind it
+        // has a negative w and its perspective divide flips the point through the origin.
+        constexpr float kMinW = 1e-3f;
+
+        bool projectToScreen(const DirectX::XMVECTOR& clip, const ImVec2& topLeft,
+                             const ImVec2& size, ImVec2& out) {
+            const float w = DirectX::XMVectorGetW(clip);
+            if (w < kMinW) return false;
+
+            const float ndcX = DirectX::XMVectorGetX(clip) / w;
+            const float ndcY = DirectX::XMVectorGetY(clip) / w;
+
+            out = ImVec2(topLeft.x + (ndcX * 0.5f + 0.5f) * size.x,
+                         topLeft.y + (0.5f - ndcY * 0.5f) * size.y);
+            return true;
+        }
+
+        // Clip a segment against w >= kMinW. Both the transform and w are linear along a
+        // segment in homogeneous space, so the crossing is an exact lerp rather than a
+        // search.
+        bool clipToNear(DirectX::XMVECTOR& a, DirectX::XMVECTOR& b) {
+            const float wa = DirectX::XMVectorGetW(a);
+            const float wb = DirectX::XMVectorGetW(b);
+
+            if (wa < kMinW && wb < kMinW) return false;
+            if (wa >= kMinW && wb >= kMinW) return true;
+
+            if (wa < kMinW) {
+                const float t = (kMinW - wa) / (wb - wa);
+                a = DirectX::XMVectorLerp(a, b, t);
+            } else {
+                const float t = (kMinW - wb) / (wa - wb);
+                b = DirectX::XMVectorLerp(b, a, t);
+            }
+            return true;
+        }
+    }
+
+    void drawWireBox(const ImVec2& imageTopLeft, const ImVec2& imageSize,
+                     const DirectX::XMMATRIX& viewProjection,
+                     const DirectX::XMFLOAT3& boxMin, const DirectX::XMFLOAT3& boxMax,
+                     ImU32 colour, float thickness, const char* label) {
+        if (imageSize.x <= 0.0f || imageSize.y <= 0.0f) return;
+
+        DirectX::XMVECTOR corners[8];
+        for (int i = 0; i < 8; ++i) {
+            const float x = (i & 1) ? boxMax.x : boxMin.x;
+            const float y = (i & 2) ? boxMax.y : boxMin.y;
+            const float z = (i & 4) ? boxMax.z : boxMin.z;
+            corners[i] = DirectX::XMVector4Transform(
+                DirectX::XMVectorSet(x, y, z, 1.0f), viewProjection);
+        }
+
+        static constexpr int kEdges[12][2] = {
+            {0,1},{2,3},{4,5},{6,7},
+            {0,2},{1,3},{4,6},{5,7},
+            {0,4},{1,5},{2,6},{3,7},
+        };
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+        ImVec2 nearestOnScreen(0.0f, 0.0f);
+        float  nearestW = 0.0f;
+        bool   anyVisible = false;
+
+        for (const auto& edge : kEdges) {
+            DirectX::XMVECTOR a = corners[edge[0]];
+            DirectX::XMVECTOR b = corners[edge[1]];
+            if (!clipToNear(a, b)) continue;
+
+            ImVec2 pa, pb;
+            if (!projectToScreen(a, imageTopLeft, imageSize, pa)) continue;
+            if (!projectToScreen(b, imageTopLeft, imageSize, pb)) continue;
+
+            drawList->AddLine(pa, pb, IM_COL32(0, 0, 0, 190), thickness + 2.0f);
+            drawList->AddLine(pa, pb, colour, thickness);
+
+            const float w = DirectX::XMVectorGetW(a);
+            if (!anyVisible || w < nearestW) {
+                anyVisible = true;
+                nearestW   = w;
+                nearestOnScreen = pa;
+            }
+        }
+
+        if (!anyVisible || !label || label[0] == '\0') return;
+
+        const ImVec2 textSize = ImGui::CalcTextSize(label);
+        const ImVec2 boxTopLeft(nearestOnScreen.x + 10.0f, nearestOnScreen.y - textSize.y - 6.0f);
+        const ImVec2 boxBottomRight(boxTopLeft.x + textSize.x + 10.0f,
+                                    boxTopLeft.y + textSize.y + 6.0f);
+
+        drawList->AddRectFilled(boxTopLeft, boxBottomRight, IM_COL32(10, 11, 13, 205), 3.0f);
+        drawList->AddRect(boxTopLeft, boxBottomRight, colour, 3.0f);
+        drawList->AddText(ImVec2(boxTopLeft.x + 5.0f, boxTopLeft.y + 3.0f),
+                          IM_COL32(235, 238, 242, 255), label);
+    }
+}

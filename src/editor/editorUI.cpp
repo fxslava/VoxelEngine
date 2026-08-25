@@ -227,6 +227,15 @@ namespace editor {
 
         viewportPanel.setDebugMaxLod(liveCascades());
 
+        if (viewportPanel.isPickMode() && !gridHiddenForPicker) {
+            gridHiddenForPicker     = true;
+            gridEnabledBeforePicker = grid.enabled;
+            grid.enabled            = false;
+        } else if (!viewportPanel.isPickMode() && gridHiddenForPicker) {
+            gridHiddenForPicker = false;
+            grid.enabled        = gridEnabledBeforePicker;
+        }
+
         viewportPanel.setTraceStatus(context && context->queryGeometryTrace
                                          ? context->queryGeometryTrace()
                                          : core::GeometryTraceStatus{});

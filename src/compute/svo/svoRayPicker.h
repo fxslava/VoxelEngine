@@ -185,6 +185,79 @@ namespace compute::svo {
         uint32_t finestLod  = SVO_MAX_LODS;
     };
 
+    // The GROUP grid at one cascade, and where a group sits in the world.
+    //
+    // A unit at cascade L spans coarseGroupSpan(L) chunks per axis, so this -- not the
+    // chunk grid -- is the address space the 3D cursor steps through. Stepping the chunk
+    // grid at a coarse cascade would move the cursor a fraction of its own size.
+    struct UnitGridSpace {
+        ChunkGridSpace chunks;
+
+        uint32_t lod        = 0;
+        uint32_t spanChunks = 1;
+        float    worldSize  = 0.0f;
+
+        uint32_t gx = 0, gy = 0, gz = 0;
+
+        bool contains(int32_t x, int32_t y, int32_t z) const {
+            return x >= 0 && y >= 0 && z >= 0
+                && static_cast<uint32_t>(x) < gx
+                && static_cast<uint32_t>(y) < gy
+                && static_cast<uint32_t>(z) < gz;
+        }
+
+        uint32_t unitIndex(int32_t x, int32_t y, int32_t z) const {
+            return static_cast<uint32_t>(y) * gx * gz
+                 + static_cast<uint32_t>(z) * gx
+                 + static_cast<uint32_t>(x);
+        }
+
+        DirectX::XMFLOAT3 unitMin(int32_t x, int32_t y, int32_t z) const {
+            return chunks.chunkMin(x * static_cast<int32_t>(spanChunks),
+                                   y * static_cast<int32_t>(spanChunks),
+                                   z * static_cast<int32_t>(spanChunks));
+        }
+    };
+
+    UnitGridSpace unitGridSpaceOf(const SvoWorldConfig& config, uint32_t lod);
+
+    // What one UNIT at one cascade holds, for the 3D cursor. Same oracles the ray asks,
+    // addressed by group rather than arrived at by crossing one.
+    struct SvoUnitReport {
+        bool valid = false;
+
+        uint32_t lod = 0;
+        int32_t  gx = 0, gy = 0, gz = 0;
+
+        uint32_t unitIdx     = 0xFFFFFFFFu;
+        uint32_t anchorMacro = 0xFFFFFFFFu;
+        int32_t  anchorCx = 0, anchorCy = 0, anchorCz = 0;
+
+        uint32_t spanChunks = 1;
+        DirectX::XMFLOAT3 aabbMin{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 aabbMax{ 0.0f, 0.0f, 0.0f };
+
+        uint32_t csgPrimitives = 0;
+
+        bool vistaOccupied   = false;
+        bool meshedEmpty     = false;
+        bool densityResident = false;
+
+        bool     groupStoredRun   = false;
+        bool     groupResolvedRun = false;
+        uint32_t groupVertices    = 0;
+
+        bool     anchorRecordFound = false;
+        uint8_t  anchorState  = 0;
+        uint16_t storedMask   = 0;
+        uint16_t resolvedMask = 0;
+
+        // Metres from the eye to the unit's centre, and the cascade the bands would ask
+        // for there -- so "you are looking at L2 where the camera wants L0" is legible.
+        float    distanceMetres = 0.0f;
+        uint32_t desiredLod     = SVO_MAX_LODS;
+    };
+
     // The per-cascade flag string the log lines and the Picker panel both show:
     //   d density resident | S the group holds a run | R the pool still resolves it
     //   e the mesher measured this group empty | o the AST oracle calls it solid

@@ -66,7 +66,6 @@ namespace core {
 
     struct GeometryCacheMetrics {
         bool available        = false;
-        bool drawingFromCache = false;
 
         uint32_t poolVertices     = 0;
         uint64_t liveVertices     = 0;
@@ -141,7 +140,6 @@ namespace core {
         // The render list manager: what the top-down walk over the vista's own units did
         // this frame. `renderHoles` is the number that matters -- a volume the traversal
         // wanted covered and could not cover.
-        bool     renderListDrawsTheFrame = false;
         uint32_t renderListMode  = 0;
         uint32_t renderRoots     = 0;
         uint32_t renderEmitted   = 0;
@@ -397,11 +395,7 @@ namespace core {
 
         std::function<std::string()> cmdDumpDebugDiagnostics;
 
-        std::function<void(bool)> cmdSetCachedGeometry;
-
         std::function<void(bool)> cmdSetPageIdFeedback;
-
-        std::function<void(bool)> cmdSetVistaRenderList;
 
         // 0 = max detail with fallback plugs, 1 = seamless residency.
         std::function<void(uint32_t)> cmdSetVistaRenderMode;

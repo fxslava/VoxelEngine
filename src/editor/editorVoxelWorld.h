@@ -132,8 +132,8 @@ namespace editor {
         // Applied on the first frame the render manager exists, because it does not until
         // the simulation engine's async bring-up has finished.
         struct StartupRenderOptions {
-            bool renderList      = false;
-            bool seamless        = true;
+            bool renderListModeSet = false;
+            bool seamless          = true;
             bool disableFeedback = false;
             bool traceHoles      = false;
             std::string traceGeometryPath;

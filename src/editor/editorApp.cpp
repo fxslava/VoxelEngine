@@ -256,11 +256,11 @@ namespace editor {
             context.queryStreamingStats = [this]() { return voxelWorld.streamingStatus(); };
         }
 
-        if (runOptions.renderList || runOptions.disableFeedback
+        if (runOptions.renderListModeSet || runOptions.disableFeedback
             || runOptions.traceHoles || !runOptions.traceGeometryPath.empty()) {
             EditorVoxelWorld::StartupRenderOptions render;
-            render.renderList      = runOptions.renderList;
-            render.seamless        = runOptions.renderListSeamless;
+            render.renderListModeSet = runOptions.renderListModeSet;
+            render.seamless          = runOptions.renderListSeamless;
             render.disableFeedback = runOptions.disableFeedback;
             render.traceHoles      = runOptions.traceHoles;
             render.traceGeometryPath = runOptions.traceGeometryPath;

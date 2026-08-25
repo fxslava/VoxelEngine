@@ -226,7 +226,6 @@ namespace editor {
 
                         const compute::render::VistaRenderStats& vr =
                             geometry->vistaRenderView().stats();
-                        metrics.renderListDrawsTheFrame = rm->isVistaRenderEnabled();
                         metrics.renderListMode  = static_cast<uint32_t>(rm->vistaRenderMode());
                         metrics.renderRoots      = vr.roots;
                         metrics.renderEmitted    = vr.emitted;
@@ -500,33 +499,16 @@ namespace editor {
                 }
             };
 
-            ctx->cmdSetCachedGeometry = [](bool on) {
-                if (core::DebugVariable* var = core::DebugRegistry::get().find("r_voxelCachedGeometry")) {
-                    var->set(on);
-                }
-            };
-
             ctx->cmdSetPageIdFeedback = [this](bool on) {
                 compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
                 compute::svo::VirtualGeometryManager* geometry = rm ? rm->geometry() : nullptr;
                 if (!geometry) return;
 
                 geometry->setFeedbackEnabled(on);
-                LOG_INFO("[Editor] PageID feedback {}. {}", on ? "ON" : "OFF",
+                LOG_INFO("[Editor] Vista-only mode {}. {}", on ? "OFF" : "ON",
                          on ? "Both pulls drive the cache."
                             : "The vista is now the only thing driving the cache, so what "
-                              "the shells cover is what you see.");
-            };
-
-            ctx->cmdSetVistaRenderList = [this](bool on) {
-                compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
-                if (!rm) return;
-
-                rm->setVistaRenderEnabled(on);
-                LOG_INFO("[Editor] Render list {}. {}", on ? "ON" : "OFF",
-                         on ? "Draw commands come from a top-down walk of the vista's own "
-                              "units, so what is drawn is a partition of the shells."
-                            : "Draw commands come from the walk over the cache's records.");
+                              "the clipmaps cover is what you see.");
             };
 
             ctx->cmdSetVistaRenderMode = [this](uint32_t mode) {
@@ -902,19 +884,17 @@ namespace editor {
 
         startupRender.pending = false;
 
-        if (startupRender.renderList) {
-            rm->setVistaRenderEnabled(true);
+        if (startupRender.renderListModeSet) {
             rm->setVistaRenderMode(startupRender.seamless
                                        ? compute::render::VistaRenderMode::SeamlessResidency
                                        : compute::render::VistaRenderMode::MaxDetailWithFallback);
-            LOG_INFO("[Editor] Render list ON ({}) -- draw commands come from a top-down walk "
-                     "of the vista's own units (--render-list).",
+            LOG_INFO("[Editor] Render list mode: {} (--render-list).",
                      startupRender.seamless ? "seamless residency" : "max detail with plugs");
         }
 
         if (startupRender.disableFeedback) {
             geometry->setFeedbackEnabled(false);
-            LOG_INFO("[Editor] PageID feedback OFF (--no-feedback) -- the vista is the only "
+            LOG_INFO("[Editor] Vista-only mode ON (--no-feedback) -- the clipmaps are the only "
                      "thing filling the cache.");
         }
 
@@ -1309,7 +1289,7 @@ namespace editor {
                 }
 
                 if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
-                    if (rm->isVistaRenderEnabled()) {
+                    {
                         const compute::render::VistaRenderStats& vr = rm->vistaRenderStats();
 
                         std::string perCascade;

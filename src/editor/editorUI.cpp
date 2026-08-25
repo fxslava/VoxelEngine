@@ -894,29 +894,10 @@ namespace editor {
 
         ImGui::SeparatorText("Representation");
 
-        bool cached = m.drawingFromCache;
-        if (ImGui::Checkbox("Draw from the cache", &cached) && context->cmdSetCachedGeometry) {
-            context->cmdSetCachedGeometry(cached);
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("r_voxelCachedGeometry\n\n"
-                              "On:  one ExecuteIndirect per LOD over the cached per-chunk blocks.\n"
-                              "Off: Cubes draw NOTHING; the mesh falls back to the per-frame\n"
-                              "     SmoothPool, which is re-meshed from density every frame.\n\n"
-                              "The two representations answer this differently because their\n"
-                              "per-frame paths had different fates. The Cubes extraction was\n"
-                              "deleted outright once the cache drew, so off means nothing. The\n"
-                              "mesh's per-frame path is still there, so for a SmoothMesh scene\n"
-                              "this really is the A/B -- and it is the only runtime comparison\n"
-                              "the cached draw path has.");
-        }
-
         if (m.drawingCachedMesh) {
             ImGui::TextDisabled("Drawing: cached mesh blocks (per-frame re-mesh skipped)");
-        } else if (cached) {
-            ImGui::TextDisabled("Drawing: cached blocks");
         } else {
-            ImGui::TextDisabled("Drawing: per-frame SmoothPool (cubes suppressed)");
+            ImGui::TextDisabled("Drawing: cached blocks");
         }
 
         drawCacheBudget(m);
@@ -932,9 +913,6 @@ namespace editor {
                         lod, m.meshCommands[lod], m.drawnVertices[lod]);
         }
         if (!anyCascadeDrawn) ImGui::TextDisabled("No cascade drew anything this frame.");
-        if (!cached) {
-            ImGui::TextDisabled("(cache suppressed; these are what it WOULD draw)");
-        }
 
         ImGui::SeparatorText("Mesh pool");
         if (m.poolVertices == 0) {
@@ -1203,20 +1181,21 @@ namespace editor {
         ImGui::Separator();
         if (!ImGui::CollapsingHeader("PageID feedback", ImGuiTreeNodeFlags_DefaultOpen)) return;
 
-        bool feedbackOn = feedback.feedbackDrivesCache;
-        if (ImGui::Checkbox("Feedback drives the cache", &feedbackOn)
+        bool vistaOnly = !feedback.feedbackDrivesCache;
+        if (ImGui::Checkbox("Vista-only mode (Disable PageID Feedback)", &vistaOnly)
             && context->cmdSetPageIdFeedback) {
-            context->cmdSetPageIdFeedback(feedbackOn);
+            context->cmdSetPageIdFeedback(!vistaOnly);
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("There are exactly two ways a chunk enters the addition queue:\n"
-                              "this buffer, and the VistaManager's spherical shells.\n"
+            ImGui::SetTooltip("Isolates the vista. Phase 1 ignores the feedback buffer entirely\n"
+                              "and the cubic clipmaps become the ONLY thing filling the addition\n"
+                              "queue, so a spatial hole can no longer be masked by a screen-space\n"
+                              "request for the same chunk.\n"
                               "\n"
-                              "Off: Phase 1 ignores the feedback buffer entirely and the vista\n"
-                              "     is the only driver. The cache then holds nothing but the\n"
-                              "     radius-4 shells, which is how you see -- rather than take on\n"
-                              "     faith -- that they surround the camera whatever it is\n"
-                              "     looking at, and that empty space is never asked for.\n"
+                              "This is how you see -- rather than take on faith -- that the\n"
+                              "clipmaps surround the camera whatever it is looking at, that\n"
+                              "their boundaries telescope without a gap, and that empty space\n"
+                              "is never asked for.\n"
                               "\n"
                               "The buffer is still filled and still drawn by the Page IDs view;\n"
                               "what stops is the cache listening to it.");
@@ -1229,27 +1208,10 @@ namespace editor {
 
         ImGui::Separator();
 
-        bool renderList = feedback.renderListDrawsTheFrame;
-        if (ImGui::Checkbox("Render list builds the draw commands", &renderList)
-            && context->cmdSetVistaRenderList) {
-            context->cmdSetVistaRenderList(renderList);
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("On: the draw commands come from a TOP-DOWN walk that starts at\n"
-                              "    the vista's own units and drills into the SVO until it\n"
-                              "    reaches the representation the screen asked for. What is\n"
-                              "    drawn is then a partition of the shells -- no volume drawn\n"
-                              "    twice, and none drawn by nobody.\n"
-                              "\n"
-                              "Off: the commands come from a walk over whatever the cache\n"
-                              "     happens to hold, which cannot see a unit that is missing\n"
-                              "     from it and so cannot report the hole.\n"
-                              "\n"
-                              "With PageID feedback OFF as well, the vista is both the only\n"
-                              "thing filling the cache and the only thing drawing from it.");
-        }
+        ImGui::TextDisabled("Draw commands come from the render list: a top-down walk over "
+                            "the vista's own units.");
 
-        if (renderList) {
+        {
             int mode = static_cast<int>(feedback.renderListMode);
             const bool changed =
                 ImGui::RadioButton("Max detail (plug the gaps)", &mode, 0) ||

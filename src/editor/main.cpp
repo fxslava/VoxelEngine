@@ -69,7 +69,7 @@ namespace {
             } else if (wcscmp(argv[i], L"--raw-codec") == 0) {
                 compute::svo::setSectorCodecBypass(true);
             } else if (wcscmp(argv[i], L"--render-list") == 0) {
-                options.renderList = true;
+                options.renderListModeSet = true;
 
                 if (i + 1 < argc && argv[i + 1][0] != L'-') {
                     const std::string mode = narrow(argv[++i]);

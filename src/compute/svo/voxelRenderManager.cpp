@@ -19,10 +19,6 @@ namespace compute::render {
         }
     }
 
-    static core::DebugVariable g_voxelCachedGeometry(
-        "r_voxelCachedGeometry", true,
-        "Draw Cubes from the persistent geometry cache instead of the per-frame extraction");
-
     void VoxelRenderManager::setRenderMode(core::VoxelRenderMode mode, CUstream stream) {
         if (mode == m_renderMode) return;
 
@@ -171,9 +167,7 @@ namespace compute::render {
 
         CUDA_CHECK(cuMemAlloc(&m_dExactCounts, svo::SVO_LEGACY_LODS * 2 * sizeof(uint32_t)));
 
-        if (g_voxelCachedGeometry.asBool()) {
-            bringUpGeometryCache();
-        }
+        bringUpGeometryCache();
 
         return true;
     }
@@ -574,8 +568,11 @@ namespace compute::render {
         m_geometry.invalidateChunk(cx, cy, cz);
     }
 
+    // The cache is the only draw path there is. This is a CAPABILITY, not a preference:
+    // it is false only when bringUpGeometryCache() could not share its pools with CUDA at
+    // any budget, which cannot be changed without a restart.
     bool VoxelRenderManager::isCachedGeometryPreferred() const {
-        return m_cacheEnabled && g_voxelCachedGeometry.asBool();
+        return m_cacheEnabled;
     }
 
     bool VoxelRenderManager::hasCachedMesh() const {
@@ -597,7 +594,6 @@ namespace compute::render {
         m.available = m_cacheEnabled;
         if (!m_cacheEnabled) return m;
 
-        m.drawingFromCache = isCachedGeometryPreferred();
 
         const PingPongMeshCacheStats& vtx = m_pingPong.stats();
         m.poolVertices     = vtx.capacityVertices;
@@ -687,8 +683,7 @@ namespace compute::render {
     }
 
     const std::vector<MeshDrawItem>& VoxelRenderManager::activeDrawList(uint32_t lod) const {
-        if (m_vistaRenderActive) return m_geometry.vistaRenderView().drawList(lod);
-        return m_resolution.drawList(lod);
+        return m_geometry.vistaRenderView().drawList(lod);
     }
 
     void VoxelRenderManager::buildCachedMeshCommands(CUstream stream) {
@@ -881,8 +876,7 @@ namespace compute::render {
         m_geometry.fillTrace(out);
 
         out.drawHoleUnits  = m_resolution.drawResolution().holeUnits;
-        out.vistaHoleUnits = m_vistaRenderActive
-                           ? m_geometry.vistaRenderView().stats().holes : 0u;
+        out.vistaHoleUnits = m_geometry.vistaRenderView().stats().holes;
 
         out.records.clear();
         out.holes.clear();
@@ -967,15 +961,11 @@ namespace compute::render {
                                        config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
                                        coarseGrid);
 
-            // The vista's list is built AFTER the record walk, not instead of it: the
-            // budget governor and the resolution counters read the record walk, and only
-            // the draw commands switch source. Turning the entity off is one bool.
-            m_vistaRenderActive = false;
-            if (m_vistaRenderEnabled) {
-                m_geometry.buildVistaRenderList(camVoxX, camVoxY, camVoxZ,
-                                                config.lodMinDist, config.lodMaxDist);
-                m_vistaRenderActive = true;
-            }
+            // The vista's list is built AFTER the record walk, not instead of it. The
+            // record walk still feeds the budget governor and the draw-resolution
+            // counters; only the draw COMMANDS come from the vista.
+            m_geometry.buildVistaRenderList(camVoxX, camVoxY, camVoxZ,
+                                            config.lodMinDist, config.lodMaxDist);
 
             recordGeometryTrace(camVoxX, camVoxY, camVoxZ, config, coarseGrid);
 
@@ -993,24 +983,14 @@ namespace compute::render {
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 MeshLodBlend blend;
 
-                if (m_vistaRenderActive) {
-                    // The top-down list is a partition, not a blend: a unit is drawn at one
-                    // cascade or at none. Cross-fading two cascades over one volume is the
-                    // overlap the traversal exists to make impossible, so every item is
-                    // solid and none of them fades.
-                    const uint32_t count =
-                        static_cast<uint32_t>(m_geometry.vistaRenderView().drawList(lod).size());
-                    blend.solidCount      = count;
-                    blend.proceduralCount = count;
-                } else {
-                    blend.solidCount   = m_resolution.drawSolidCount(lod);
-                    blend.fadeOutCount = m_resolution.drawFadeOutCount(lod);
-                    blend.fadeInCount  = m_resolution.drawFadeInCount(lod);
-
-                    blend.proceduralCount = m_resolution.drawProceduralCount(lod);
-                    blend.layerCount      = m_resolution.drawLayerCount(lod);
-                    blend.fallbackCount   = m_resolution.drawFallbackCount(lod);
-                }
+                // The top-down list is a partition, not a blend: a unit is drawn at one
+                // cascade or at none. Cross-fading two cascades over one volume is the
+                // overlap the traversal exists to make impossible, so every item is solid
+                // and none of them fades.
+                const uint32_t count =
+                    static_cast<uint32_t>(m_geometry.vistaRenderView().drawList(lod).size());
+                blend.solidCount      = count;
+                blend.proceduralCount = count;
 
                 blend.halfWidth       = config.lodBlendVoxels * toWorld;
                 blend.fadeOutBoundary = config.lodMaxDist[lod] * toWorld;

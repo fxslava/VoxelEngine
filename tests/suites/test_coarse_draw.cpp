@@ -169,11 +169,13 @@ TEST(CoarseDrawTest, AMemberThatWantsFinerButHasNoFineBlockDoesNotSubdivide) {
     EXPECT_EQ(cache.drawList(0).size(), 0u);
 }
 
-TEST(CoarseDrawTest, ANearRegionDrawsItsCoarseBlockUntilAFinerOneExists) {
+// A group block covers the WHOLE group volume, so the split is all or nothing. It may
+// only be given up once every member of the group has something finer to draw; one member
+// arriving finer is not enough, and acting on it strands the members that have not.
+TEST(CoarseDrawTest, ANearRegionDrawsItsCoarseBlockUntilEveryMemberHasAFinerOne) {
     MeshResolution cache;
 
     publishAt(cache, 0, 0, 0, 2, blockAt(5000));
-
     publishAt(cache, 1, 0, 0, SVO_MAX_LODS - 1, blockAt(9001));
 
     const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e6f, 1.0e8f };
@@ -184,14 +186,80 @@ TEST(CoarseDrawTest, ANearRegionDrawsItsCoarseBlockUntilAFinerOneExists) {
     EXPECT_EQ(cache.drawList(2).size(), 1u);
     ASSERT_FALSE(cache.drawList(2).empty());
     EXPECT_EQ(cache.drawList(2)[0].firstVertex, 5000u);
+    EXPECT_EQ(cache.drawResolution().holeUnits, 0u);
 
+    // One member goes finer. (0,0,0) still has nothing below L2, so the group holds.
     publishAt(cache, 1, 0, 0, 0, blockAt(3001));
     cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, 0.0f, migratedGrid());
 
+    EXPECT_EQ(cache.drawList(2).size(), 1u);
+    ASSERT_FALSE(cache.drawList(2).empty());
+    EXPECT_EQ(cache.drawList(2)[0].firstVertex, 5000u);
+    EXPECT_EQ(cache.drawList(0).size(), 0u);
+    EXPECT_EQ(cache.drawResolution().holeUnits, 0u);
+
+    // Now the other one does too, and the group can be given up without leaving a gap.
+    publishAt(cache, 0, 0, 0, 0, blockAt(3000));
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, 0.0f, migratedGrid());
+
     EXPECT_EQ(cache.drawList(2).size(), 0u);
-    EXPECT_EQ(cache.drawList(0).size(), 1u);
-    ASSERT_FALSE(cache.drawList(0).empty());
-    EXPECT_EQ(cache.drawList(0)[0].firstVertex, 3001u);
+    EXPECT_EQ(cache.drawList(0).size(), 2u);
+    EXPECT_EQ(issuedBlocks(cache), (std::vector<uint32_t>{3000u, 3001u}));
+    EXPECT_EQ(cache.drawResolution().holeUnits, 0u);
+}
+
+// The regression this cost nine holes on `Big.scene` and three on `Untitled.scene`: the
+// sibling that only ever had the group block was refused the group draw AND could not
+// reach it on its own, because the own-run fallback skips every grouped cascade.
+TEST(CoarseDrawTest, ASiblingGoingFinerNeverStrandsOneThatOnlyHasTheGroupBlock) {
+    MeshResolution cache;
+
+    publishAt(cache, 0, 0, 0, 2, blockAt(5000));
+    publishAt(cache, 1, 0, 0, 0, blockAt(3001));
+
+    const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e6f, 1.0e8f };
+    const float lodMax[SVO_MAX_LODS] = { 1.0e5f, 1.0e7f, 1.0e9f };
+
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, 0.0f, migratedGrid());
+
+    EXPECT_EQ(cache.drawResolution().holeUnits, 0u)
+        << "the group anchor holds a resolvable L2 run and must not be left undrawn";
+    EXPECT_FALSE(issuedBlocks(cache).empty());
+}
+
+// A record whose run the pool has already recycled must not be trusted as a finer mesh:
+// it can neither draw itself nor be covered by splitting, so believing it would veto its
+// group's coarse block and leave the whole group with nothing.
+TEST(CoarseDrawTest, AStaleRunNeverCountsAsTheFinerMeshThatSplitsAGroup) {
+    class DeadPool final : public compute::render::IMeshRunSource {
+    public:
+        uint32_t deadFirstVertex = 0;
+
+        MeshRun resolveRun(const MeshRun& stored) const override {
+            if (!stored.valid())                          return MeshRun{};
+            if (stored.firstVertex == deadFirstVertex)     return MeshRun{};
+            return stored;
+        }
+    };
+
+    MeshResolution cache;
+    DeadPool pool;
+    pool.deadFirstVertex = 3001u;
+    cache.setRunSource(&pool);
+
+    publishAt(cache, 0, 0, 0, 2, blockAt(5000));
+    publishAt(cache, 1, 0, 0, 0, blockAt(3001));
+
+    const float lodMin[SVO_MAX_LODS] = { 0.0f, 1.0e6f, 1.0e8f };
+    const float lodMax[SVO_MAX_LODS] = { 1.0e5f, 1.0e7f, 1.0e9f };
+
+    cache.buildDrawLists(0.0f, 0.0f, 0.0f, lodMin, lodMax, 0.0f, migratedGrid());
+
+    EXPECT_EQ(cache.drawList(0).size(), 0u) << "a dead block must never be issued";
+    EXPECT_EQ(cache.drawList(2).size(), 1u);
+    ASSERT_FALSE(cache.drawList(2).empty());
+    EXPECT_EQ(cache.drawList(2)[0].firstVertex, 5000u);
+    EXPECT_EQ(cache.drawResolution().holeUnits, 0u);
 }
 
 TEST(CoarseDrawTest, WithNoCoarseCascadesEveryChunkStillPicksItsOwnBlock) {

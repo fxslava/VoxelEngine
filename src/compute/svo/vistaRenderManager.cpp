@@ -27,6 +27,7 @@ namespace compute::render {
     void VistaRenderManager::clear() {
         m_list.clear();
         m_plugs.clear();
+        m_holes.clear();
         for (auto& list : m_draw) list.clear();
         m_resolvable.clear();
         m_stats = VistaRenderStats{};
@@ -157,23 +158,32 @@ namespace compute::render {
     void VistaRenderManager::miss(uint32_t lod, uint32_t unitIdx, const MeshResolution& cache) {
         ++m_stats.holes;
 
-        if (m_mode != VistaRenderMode::MaxDetailWithFallback) return;
-
-        // The plug is meshed at the MISSING unit's own extent from whatever coarse data is
-        // resident above it -- it is not the ancestor's block drawn in its place. Drawing
-        // the ancestor would overlap the siblings that did arrive, which is the draw-side
-        // fallback this engine already tried and reverted; see test_mesher_plug.cpp.
-        VistaPlugRequest request;
-        request.lod      = lod;
-        request.unitIdx  = unitIdx;
-        request.macroIdx = anchorMacroOf(lod, unitIdx);
-
-        if (request.macroIdx == UINT32_MAX) return;
+        const uint32_t macroIdx = anchorMacroOf(lod, unitIdx);
 
         const svo::GroupAnchor anchor = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
-        request.key = anchor.valid ? svo::makePageKey(anchor.cx, anchor.cy, anchor.cz, lod)
-                                   : svo::kInvalidPageKey;
+        const svo::PageKey key = anchor.valid
+            ? svo::makePageKey(anchor.cx, anchor.cy, anchor.cz, lod)
+            : svo::kInvalidPageKey;
 
+        // Split the one failed runFor() into the three separate answers it collapses.
+        // "No record", "a record with no run here" and "a run the pool no longer holds"
+        // are three different defects and only the third is a resolveRun() failure.
+        VistaHole hole;
+        hole.key      = key;
+        hole.macroIdx = macroIdx;
+        hole.lod      = lod;
+        hole.unitIdx  = unitIdx;
+
+        if (macroIdx != UINT32_MAX) {
+            if (const ResolutionRecord* record = cache.find(macroIdx)) {
+                hole.recordFound    = true;
+                hole.recordResident = record->state == ChunkMeshState::Resident;
+                hole.storedRun      = record->lod[lod].valid();
+                hole.resolved       = cache.resolveRun(record->lod[lod]).valid();
+            }
+        }
+
+        uint32_t sourceLod = svo::SVO_MAX_LODS;
         for (uint32_t source = lod + 1u; source < svo::SVO_MAX_LODS; ++source) {
             const svo::GroupRef up = anchor.valid
                 ? svo::coarseGroupOf(anchor.cx, anchor.cy, anchor.cz, source,
@@ -181,8 +191,25 @@ namespace compute::render {
                 : svo::GroupRef{};
             if (!up.valid) continue;
 
-            if (runFor(source, up.index, cache).valid()) { request.sourceLod = source; break; }
+            if (runFor(source, up.index, cache).valid()) { sourceLod = source; break; }
         }
+        hole.sourceLod = sourceLod;
+
+        if (m_holes.size() < kMaxRecordedHoles) m_holes.push_back(hole);
+
+        if (m_mode != VistaRenderMode::MaxDetailWithFallback) return;
+        if (macroIdx == UINT32_MAX) return;
+
+        // The plug is meshed at the MISSING unit's own extent from whatever coarse data is
+        // resident above it -- it is not the ancestor's block drawn in its place. Drawing
+        // the ancestor would overlap the siblings that did arrive, which is the draw-side
+        // fallback this engine already tried and reverted; see test_mesher_plug.cpp.
+        VistaPlugRequest request;
+        request.lod       = lod;
+        request.unitIdx   = unitIdx;
+        request.macroIdx  = macroIdx;
+        request.key       = key;
+        request.sourceLod = sourceLod;
 
         m_plugs.push_back(request);
         ++m_stats.plugs;

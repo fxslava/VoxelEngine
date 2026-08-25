@@ -192,6 +192,7 @@ set(SOURCE_COMPUTE_SVO
     # fallbacks, plugs, cross-fades and hole accounting. Storage-agnostic and
     # device-free: it holds runs, not device pointers.
     src/compute/svo/meshResolution.h src/compute/svo/meshResolution.cpp
+    src/compute/svo/geometryTrace.h src/compute/svo/geometryTrace.cpp
     # The transient density arena's bookkeeping: who holds a slot, who has
     # written to it, and which ones may be taken away. No CUDA, deliberately --
     # the residency policy is the provable half and its test must not need a GPU.
@@ -502,6 +503,10 @@ set(TEST_SUITES
     # Device-free: the two render modes over a fake cache. Mode B may never overlap
     # and may never hole; Mode A may hole, but only where it also commanded a plug.
     tests/suites/test_vista_render_manager.cpp
+    # Device-free replay of a recorded headless run: the frame's queues are re-derived
+    # from the trace and the draw walk is re-run against the recorded record table, so a
+    # hole that needs a GPU and a camera route to appear is reproduced from a file.
+    tests/suites/test_cache_replay.cpp
     tests/suites/test_mesh_cache_sizing.cpp
     tests/suites/test_mesh_cache.cpp
     # Needs CUDA *and* D3D12: the geometry pool's device paths. Every assertion

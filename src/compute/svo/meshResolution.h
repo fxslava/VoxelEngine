@@ -168,6 +168,33 @@ namespace compute::render {
         };
         const DrawResolution& drawResolution() const { return m_drawResolution; }
 
+        // A record the draw walk could draw nothing for. `storedMask` is the cascades the
+        // record still names a run at and `resolvedMask` the ones the pool still holds:
+        // stored-but-unresolved is a run that outlived its block, stored == 0 is a record
+        // that was stamped Resident and then gave every cascade back.
+        struct DrawHole {
+            uint32_t macroIdx = 0;
+            uint32_t cx = 0, cy = 0, cz = 0;
+            uint32_t desired  = svo::SVO_MAX_LODS;
+
+            uint16_t storedMask   = 0;
+            uint16_t resolvedMask = 0;
+            uint16_t fallbackMask = 0;
+
+            // Why the grouped-cover path refused every cascade. A cascade is only drawable
+            // through its group once it is coarse, has a group, is not marked needsFiner,
+            // and its anchor record holds a run -- these are those four gates, per cascade.
+            uint16_t coarseMask     = 0;
+            uint16_t groupValidMask = 0;
+            uint16_t needsFinerMask = 0;
+            uint16_t anchorRunMask  = 0;
+
+            uint32_t finestMesh = svo::SVO_MAX_LODS;
+
+            ChunkMeshState state = ChunkMeshState::Empty;
+        };
+        const std::vector<DrawHole>& drawHoles() const { return m_drawHoles; }
+
         uint32_t drawnVertices(uint32_t lod) const { return m_drawnVertices[lod]; }
 
         memory::MeshBudgetPlan enforceBudget(float camVoxX, float camVoxY, float camVoxZ,
@@ -183,7 +210,11 @@ namespace compute::render {
         void sealSolidRuns();
 
         void noteResolution(const ResolutionRecord& record, uint32_t chosen, uint32_t desired);
-        void noteHole(uint32_t macroIdx);
+        DrawHole* noteHole(const ResolutionRecord& record, uint32_t desired);
+
+        static constexpr size_t kMaxRecordedDrawHoles = 256;
+
+        std::vector<DrawHole> m_drawHoles;
 
         DrawLabel labelFor(const ResolutionRecord& record, uint32_t lod,
                            const CoarseDrawGrid& grid) const;
@@ -222,8 +253,20 @@ namespace compute::render {
         std::vector<MeshDrawItem> m_layerRun[svo::SVO_MAX_LODS];
         std::vector<MeshDrawItem> m_fallbackRun[svo::SVO_MAX_LODS];
 
-        std::unordered_map<uint32_t, uint8_t> m_groupNeedsFiner[svo::SVO_MAX_LODS];
-        std::unordered_map<uint32_t, uint8_t> m_groupEmitted[svo::SVO_MAX_LODS];
+        // A group is drawn by ONE run covering its whole volume, so the choice is all or
+        // nothing: either the group draws coarse, or every member of it draws finer. The
+        // old code split on "any member can be finer", which left the members that could
+        // not go finer with nothing to draw -- their own run at this cascade IS the group
+        // run they were just refused. Splitting needs every member coverable, not one.
+        struct GroupSplit {
+            uint32_t members    = 0;
+            uint32_t canBeFiner = 0;
+            uint8_t  wantsFiner = 0;
+
+            bool splits() const { return wantsFiner != 0 && members != 0 && canBeFiner == members; }
+        };
+        std::unordered_map<uint32_t, GroupSplit> m_groupSplit[svo::SVO_MAX_LODS];
+        std::unordered_map<uint32_t, uint8_t>    m_groupEmitted[svo::SVO_MAX_LODS];
 
         struct DrawEntry {
             uint32_t macroIdx = 0;

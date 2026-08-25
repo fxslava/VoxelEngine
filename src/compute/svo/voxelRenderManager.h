@@ -153,6 +153,14 @@ namespace compute::render {
             return m_geometry.vistaRenderView().stats();
         }
 
+        // Record half of the record/replay harness. Every frame writes the camera, the
+        // needed set, both queues and the batch outcomes; the record table and the draw
+        // holes ride along only on frames that reported a hole, because that table is the
+        // bulk of the file and only holed frames have to be reconstructed.
+        bool beginGeometryTrace(const std::string& path);
+        void endGeometryTrace() { m_geometryTrace.close(); }
+        bool isGeometryTracing() const { return m_geometryTrace.isOpen(); }
+
         bool hasCachedMesh() const;
 
         bool isCachedGeometryPreferred() const;
@@ -257,6 +265,13 @@ namespace compute::render {
     private:
         std::vector<uint32_t> m_visibleScratch;
         svo::VirtualGeometryManager m_geometry;
+
+        void recordGeometryTrace(float camVoxX, float camVoxY, float camVoxZ,
+                                 const VoxelRenderExtractionConfig& config,
+                                 const MeshResolution::CoarseDrawGrid& coarseGrid);
+
+        svo::GeometryTraceWriter m_geometryTrace;
+        svo::GeometryTraceFrame  m_geometryTraceScratch;
 
         bool m_vistaRenderEnabled = false;
 

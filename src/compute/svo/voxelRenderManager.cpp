@@ -844,6 +844,88 @@ namespace compute::render {
                  kFrameSlots, m_maxSmoothVertices);
     }
 
+    bool VoxelRenderManager::beginGeometryTrace(const std::string& path) {
+        if (!m_svo) return false;
+
+        // The forensics the replay reads are accumulated under traceHoles; a trace taken
+        // without it would carry empty batch outcomes and record no reason for any hole.
+        svo::VirtualGeometryConfig geometryConfig = m_geometry.config();
+        if (!geometryConfig.traceHoles) {
+            geometryConfig.traceHoles = true;
+            m_geometry.setConfig(geometryConfig);
+        }
+
+        return m_geometryTrace.open(path, m_svo->getGridX(), m_svo->getGridY(),
+                                    m_svo->getGridZ());
+    }
+
+    void VoxelRenderManager::recordGeometryTrace(float camVoxX, float camVoxY, float camVoxZ,
+                                                 const VoxelRenderExtractionConfig& config,
+                                                 const MeshResolution::CoarseDrawGrid& coarseGrid) {
+        if (!m_geometryTrace.isOpen()) return;
+
+        svo::GeometryTraceFrame& out = m_geometryTraceScratch;
+
+        out.frame   = m_geometryTrace.framesWritten();
+        out.camVoxX = camVoxX;
+        out.camVoxY = camVoxY;
+        out.camVoxZ = camVoxZ;
+
+        out.coarseMask = 0;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            out.lodMinDist[lod] = config.lodMinDist[lod];
+            out.lodMaxDist[lod] = config.lodMaxDist[lod];
+            if (coarseGrid.coarse[lod]) out.coarseMask |= (1u << lod);
+        }
+
+        m_geometry.fillTrace(out);
+
+        out.drawHoleUnits  = m_resolution.drawResolution().holeUnits;
+        out.vistaHoleUnits = m_vistaRenderActive
+                           ? m_geometry.vistaRenderView().stats().holes : 0u;
+
+        out.records.clear();
+        out.holes.clear();
+
+        if (out.drawHoleUnits != 0) {
+            out.records.reserve(m_resolution.records().size());
+            for (const auto& [macroIdx, record] : m_resolution.records()) {
+                svo::TraceRecord entry;
+                entry.macroIdx = macroIdx;
+                entry.cx = record.cx; entry.cy = record.cy; entry.cz = record.cz;
+                entry.fallbackMask = record.fallbackMask;
+                entry.state = static_cast<uint8_t>(record.state);
+
+                for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                    if (!record.lod[lod].valid()) continue;
+                    entry.storedMask |= static_cast<uint16_t>(1u << lod);
+                    if (m_resolution.resolveRun(record.lod[lod]).valid()) {
+                        entry.resolvedMask |= static_cast<uint16_t>(1u << lod);
+                    }
+                }
+
+                out.records.push_back(entry);
+            }
+
+            for (const MeshResolution::DrawHole& hole : m_resolution.drawHoles()) {
+                svo::TraceDrawHole entry;
+                entry.macroIdx = hole.macroIdx;
+                entry.cx = hole.cx; entry.cy = hole.cy; entry.cz = hole.cz;
+                entry.desired        = hole.desired;
+                entry.finestMesh     = hole.finestMesh;
+                entry.storedMask     = hole.storedMask;
+                entry.resolvedMask   = hole.resolvedMask;
+                entry.coarseMask     = hole.coarseMask;
+                entry.groupValidMask = hole.groupValidMask;
+                entry.needsFinerMask = hole.needsFinerMask;
+                entry.anchorRunMask  = hole.anchorRunMask;
+                out.holes.push_back(entry);
+            }
+        }
+
+        m_geometryTrace.writeFrame(out);
+    }
+
     void VoxelRenderManager::extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config) {
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
         if (gridX == 0 || gridY == 0 || gridZ == 0) return;
@@ -894,6 +976,8 @@ namespace compute::render {
                                                 config.lodMinDist, config.lodMaxDist);
                 m_vistaRenderActive = true;
             }
+
+            recordGeometryTrace(camVoxX, camVoxY, camVoxZ, config, coarseGrid);
 
             m_lastCamVox[0] = camVoxX;
             m_lastCamVox[1] = camVoxY;

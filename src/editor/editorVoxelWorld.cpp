@@ -917,6 +917,19 @@ namespace editor {
             LOG_INFO("[Editor] PageID feedback OFF (--no-feedback) -- the vista is the only "
                      "thing filling the cache.");
         }
+
+        if (startupRender.traceHoles) {
+            compute::svo::VirtualGeometryConfig config = geometry->config();
+            config.traceHoles = true;
+            geometry->setConfig(config);
+
+            LOG_INFO("[Editor] Hole tracing ON -- every batched chunk keeps a bake journal "
+                     "and the heartbeat cross-examines each hole against it.");
+        }
+
+        if (!startupRender.traceGeometryPath.empty()) {
+            rm->beginGeometryTrace(startupRender.traceGeometryPath);
+        }
     }
 
     void EditorVoxelWorld::requestTerrainLoad() {
@@ -1114,6 +1127,7 @@ namespace editor {
                          "Both withheld counters are work put off, not work lost.",
                          cacheMetrics.batchedChunks, cacheMetrics.evictionsWithheld,
                          cacheMetrics.publishesWithheld, cacheMetrics.chunksEvicted);
+
 
                 LOG_INFO("[Editor] Mesh store: {}/{} vertices live ({:.0f}% dead), "
                          "{} promotions, scratch peak {} vertices, {} REFUSED",
@@ -1316,6 +1330,10 @@ namespace editor {
                                  vr.roots, vr.visited, vr.emitted, perCascade,
                                  vr.descents, vr.heldCoarse, vr.depthCapped,
                                  vr.plugs, vr.holes, vr.culledEmpty, vr.meshedEmpty);
+
+                        if (compute::svo::VirtualGeometryManager* geo = rm->geometry()) {
+                            if (geo->config().traceHoles) geo->auditHoles();
+                        }
                     }
                 }
 

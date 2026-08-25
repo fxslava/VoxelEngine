@@ -77,6 +77,11 @@ namespace {
                 }
             } else if (wcscmp(argv[i], L"--no-feedback") == 0) {
                 options.disableFeedback = true;
+            } else if (wcscmp(argv[i], L"--trace-holes") == 0) {
+                options.traceHoles = true;
+            } else if (wcscmp(argv[i], L"--trace-geometry") == 0 && i + 1 < argc) {
+                options.traceGeometryPath = narrow(argv[++i]);
+                options.traceHoles        = true;
             } else if (wcscmp(argv[i], L"--view-mode") == 0 && i + 1 < argc) {
                 const std::string name = narrow(argv[++i]);
                 options.viewMode = parseViewMode(name);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <string>
 
 namespace compute::svo {
     namespace {
@@ -19,6 +20,22 @@ namespace compute::svo {
 
     bool VirtualGeometryManager::meshEnabled() const {
         return m_ping != nullptr && m_ping->isReady();
+    }
+
+    void VirtualGeometryManager::noteJournal(PageKey key,
+                                             const std::function<void(BakeJournalEntry&)>& fn) {
+        if (!m_config.traceHoles || key == kInvalidPageKey) return;
+        fn(m_journal[key]);
+    }
+
+    void VirtualGeometryManager::setConfig(const VirtualGeometryConfig& config) {
+        m_config = config;
+        refreshSampling();
+
+        // The batch arrays are sized from maxChunksPerBatch, so a config that raises it
+        // and does not resize them silently keeps the old cap -- applyOperations withholds
+        // every operation past m_hostCells.size() and the new budget buys nothing.
+        resizeBatchBuffers();
     }
 
     void VirtualGeometryManager::allocateBatchBuffers() {
@@ -37,6 +54,31 @@ namespace compute::svo {
 
         m_hostCells.assign(entries, 0u);
         m_hostVertices.assign(entries, 0u);
+    }
+
+    void VirtualGeometryManager::resizeBatchBuffers() {
+        if (!meshEnabled() || !m_dRequests) return;
+
+        const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
+        if (m_hostCells.size() == entries) return;
+
+        // The stream may still be reading the arrays this is about to free.
+        if (m_stream) cuStreamSynchronize(m_stream);
+
+        for (CUdeviceptr* p : { &m_dRequests, &m_dCells, &m_dVertices, &m_dCellArgs }) {
+            if (*p) { cuMemFree(*p); *p = 0; }
+        }
+
+        CUDA_CHECK(cuMemAlloc(&m_dRequests, (size_t)entries * sizeof(McChunkRequest)));
+        CUDA_CHECK(cuMemAlloc(&m_dCells,    (size_t)entries * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dVertices, (size_t)entries * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dCellArgs, (size_t)entries * kCellArgsWords * sizeof(uint32_t)));
+
+        m_hostCells.assign(entries, 0u);
+        m_hostVertices.assign(entries, 0u);
+
+        LOG_INFO("[VirtualGeometry] Batch arrays resized to {} chunk-LOD pairs per batch.",
+                 entries);
     }
 
     void VirtualGeometryManager::freeBatchBuffers() {
@@ -617,6 +659,8 @@ namespace compute::svo {
             m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
         }
 
+        noteJournal(op.evictKey, [](BakeJournalEntry& e) { ++e.evicted; });
+
         ++m_stats.chunksEvicted;
     }
 
@@ -674,7 +718,11 @@ namespace compute::svo {
 
             resolveUnit(chunk);
 
-            if (!fillResidency(chunk)) { withhold(op); continue; }
+            if (!fillResidency(chunk)) {
+                noteJournal(op.addKey, [](BakeJournalEntry& e) { ++e.residencyRefused; });
+                withhold(op);
+                continue;
+            }
 
             m_batch.push_back(chunk);
             m_committed.push_back(op);
@@ -839,6 +887,28 @@ namespace compute::svo {
             const render::MeshRun published =
                 m_ping->publishedRun(chunk.pending, chunk.macroIdx, chunk.lod);
 
+            if (m_config.traceHoles) {
+                TraceBatched outcome;
+                outcome.addKey    = chunk.key;
+                outcome.vertices  = chunk.vertices;
+                outcome.published = published.valid() ? 1u : 0u;
+
+                for (const GeometryOperation& op : m_committed) {
+                    if (op.addKey == chunk.key) { outcome.evictKey = op.evictKey; break; }
+                }
+                m_batchOutcome.push_back(outcome);
+            }
+
+            noteJournal(chunk.key, [&chunk, &published](BakeJournalEntry& e) {
+                ++e.batched;
+                e.lastCells    = chunk.cells;
+                e.lastVertices = chunk.vertices;
+                e.plugged      = e.plugged || chunk.plugged;
+                if (chunk.vertices == 0)         ++e.measuredEmpty;
+                else if (!chunk.pending.valid()) ++e.allocFailed;
+                if (published.valid())           ++e.published;
+            });
+
             // "Nothing here" and "no room for it" are different answers, and only the
             // first one is permanent. The estimate is what measures emptiness; a run that
             // is invalid because the mesh pool refused the allocation must stay askable,
@@ -850,6 +920,7 @@ namespace compute::svo {
             // re-bake would lose the mesh it was still drawing -- an allocation failure
             // turned into a hole. Leave the record alone and let the next frame ask again.
             if (!published.valid() && chunk.vertices != 0) {
+                noteJournal(chunk.key, [](BakeJournalEntry& e) { ++e.withheld; });
                 ++m_stats.publishesWithheld;
                 continue;
             }
@@ -883,6 +954,10 @@ namespace compute::svo {
 
     void VirtualGeometryManager::update() {
         if (!isReady()) return;
+
+        // Cleared by the frame: the trace is a frame-level record of what Phase 4 did.
+        m_batchOutcome.clear();
+
         ++m_stats.updateTicks;
 
         const auto tickStart = std::chrono::steady_clock::now();
@@ -928,6 +1003,176 @@ namespace compute::svo {
                 std::chrono::steady_clock::now() - tickStart).count());
         m_stats.updateCpuMicrosPeak = std::max(m_stats.updateCpuMicrosPeak, m_stats.updateCpuMicros);
     }
+
+    void VirtualGeometryManager::fillTrace(GeometryTraceFrame& out) const {
+        out.needed.clear();
+        out.needed.reserve(m_needed.size());
+        for (const NeededChunk& chunk : m_needed) {
+            out.needed.push_back({ chunk.key, chunk.distSq, chunk.guaranteed ? 1u : 0u });
+        }
+
+        const std::vector<AdditionCandidate>& additions = m_frame.additions();
+        out.additions.clear();
+        out.additions.reserve(additions.size());
+        for (const AdditionCandidate& candidate : additions) {
+            out.additions.push_back({ candidate.key, candidate.distSq,
+                                      candidate.guaranteed ? 1u : 0u });
+        }
+
+        const std::vector<EvictionCandidate>& evictions = m_frame.evictions();
+        out.evictions.clear();
+        out.evictions.reserve(evictions.size());
+        for (const EvictionCandidate& candidate : evictions) {
+            out.evictions.push_back({ candidate.key, candidate.slot });
+        }
+
+        out.batched = m_batchOutcome;
+    }
+
+    uint32_t VirtualGeometryManager::auditHoles(uint32_t maxReported) const {
+        const std::vector<render::VistaHole>& holes = m_vistaRender.holes();
+        if (holes.empty()) { auditDrawHoles(maxReported); return 0; }
+
+        const std::vector<AdditionCandidate>& additions = m_frame.additions();
+
+        uint32_t noRecord = 0, noRunHere = 0, unresolved = 0;
+        for (const render::VistaHole& hole : holes) {
+            if (!hole.recordFound)     ++noRecord;
+            else if (!hole.storedRun)  ++noRunHere;
+            else if (!hole.resolved)   ++unresolved;
+        }
+
+        LOG_INFO("[HoleAudit] {} hole(s) recorded of {} reported | {} with no record at all, "
+                 "{} with a record but no run at that cascade, {} whose run the pool no "
+                 "longer holds (resolveRun failed)",
+                 holes.size(), m_vistaRender.stats().holes, noRecord, noRunHere, unresolved);
+
+        uint32_t lines = 0;
+        for (const render::VistaHole& hole : holes) {
+            if (lines >= maxReported) break;
+            ++lines;
+
+            const uint32_t lod = hole.lod;
+            const int32_t  cx  = pageKeyX(hole.key);
+            const int32_t  cy  = pageKeyY(hole.key);
+            const int32_t  cz  = pageKeyZ(hole.key);
+
+            bool queued = false;
+            for (const AdditionCandidate& candidate : additions) {
+                if (candidate.key == hole.key) { queued = true; break; }
+            }
+
+            BakeJournalEntry entry;
+            const auto journalled = m_journal.find(hole.key);
+            if (journalled != m_journal.end()) entry = journalled->second;
+
+            LOG_INFO("[HoleAudit]   L{} chunk ({},{},{}) unit {} | AST {} | measuredEmpty {} | "
+                     "record {}{} storedRun {} resolved {} | queued {} | plugSource {} | "
+                     "journal batched {} vtx {} cells {} allocFail {} withheld {} published {} "
+                     "empty {} evicted {} residencyRefused {}{}",
+                     lod, cx, cy, cz, hole.unitIdx,
+                     m_vistaRender.isOccupied(lod, hole.unitIdx) ? "SOLID" : "empty",
+                     (m_emptyPairs.count(hole.key) != 0) ? "yes" : "no",
+                     hole.recordFound ? "yes" : "NO",
+                     hole.recordFound ? (hole.recordResident ? " (resident)" : " (not resident)") : "",
+                     hole.storedRun ? "yes" : "no",
+                     hole.resolved ? "yes" : "no",
+                     queued ? "yes" : "no",
+                     hole.sourceLod < SVO_MAX_LODS ? std::to_string(hole.sourceLod)
+                                                   : std::string("none"),
+                     entry.batched, entry.lastVertices, entry.lastCells, entry.allocFailed,
+                     entry.withheld, entry.published, entry.measuredEmpty, entry.evicted,
+                     entry.residencyRefused,
+                     bakeableAt(lod) ? "" : " | CASCADE NOT BAKEABLE");
+        }
+
+        auditDrawHoles(maxReported);
+
+        return lines;
+    }
+
+    void VirtualGeometryManager::auditDrawHoles(uint32_t maxReported) const {
+        if (!m_resolution) return;
+
+        const std::vector<render::MeshResolution::DrawHole>& holes = m_resolution->drawHoles();
+        if (holes.empty()) return;
+
+        const std::vector<AdditionCandidate>& additions = m_frame.additions();
+
+        uint32_t noRunAnywhere = 0, storedButUnresolved = 0;
+        for (const render::MeshResolution::DrawHole& hole : holes) {
+            if (hole.storedMask == 0)                    ++noRunAnywhere;
+            else if (hole.resolvedMask != hole.storedMask) ++storedButUnresolved;
+        }
+
+        LOG_INFO("[HoleAudit] Draw resolution: {} hole(s) recorded of {} | {} whose record "
+                 "names no run at any cascade, {} naming a run the pool no longer holds",
+                 holes.size(), m_resolution->drawResolution().holeUnits,
+                 noRunAnywhere, storedButUnresolved);
+
+        uint32_t lines = 0;
+        for (const render::MeshResolution::DrawHole& hole : holes) {
+            if (lines >= maxReported) break;
+            ++lines;
+
+            std::string history;
+            bool vistaWants = false, queued = false;
+
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+                const PageKey key = makePageKey((int32_t)hole.cx, (int32_t)hole.cy,
+                                                (int32_t)hole.cz, lod);
+
+                if (m_neededSeen.count(key) != 0) vistaWants = true;
+                for (const AdditionCandidate& candidate : additions) {
+                    if (candidate.key == key) { queued = true; break; }
+                }
+
+                const auto journalled = m_journal.find(key);
+                if (journalled == m_journal.end()) continue;
+
+                const BakeJournalEntry& e = journalled->second;
+                history += " L" + std::to_string(lod) + "[bake " + std::to_string(e.batched)
+                         + " vtx " + std::to_string(e.lastVertices)
+                         + " pub " + std::to_string(e.published)
+                         + " evict " + std::to_string(e.evicted)
+                         + " empty " + std::to_string(e.measuredEmpty)
+                         + " allocFail " + std::to_string(e.allocFailed)
+                         + " withheld " + std::to_string(e.withheld) + "]";
+            }
+            if (history.empty()) history = " never batched at any cascade";
+
+            uint32_t unitIdx = UINT32_MAX;
+            bool     astSolid = false;
+            if (hole.desired < SVO_MAX_LODS) {
+                const GroupRef group = coarseGroupOf((int32_t)hole.cx, (int32_t)hole.cy,
+                                                     (int32_t)hole.cz, hole.desired,
+                                                     m_gridX, m_gridY, m_gridZ);
+                if (group.valid) {
+                    unitIdx  = group.index;
+                    astSolid = m_vistaRender.isOccupied(hole.desired, unitIdx);
+                }
+            }
+
+            LOG_INFO("[HoleAudit]   chunk ({},{},{}) macro {} desired L{} finest L{} | "
+                     "state {} | stored 0x{:X} resolved 0x{:X} fallback 0x{:X} | "
+                     "coarse 0x{:X} group 0x{:X} needsFiner 0x{:X} anchorRun 0x{:X} | "
+                     "AST {} | vistaWants {} | queued {} | journal{}",
+                     hole.cx, hole.cy, hole.cz, hole.macroIdx,
+                     hole.desired < SVO_MAX_LODS ? std::to_string(hole.desired)
+                                                 : std::string("none"),
+                     hole.finestMesh < SVO_MAX_LODS ? std::to_string(hole.finestMesh)
+                                                    : std::string("none"),
+                     static_cast<uint32_t>(hole.state),
+                     hole.storedMask, hole.resolvedMask, hole.fallbackMask,
+                     hole.coarseMask, hole.groupValidMask, hole.needsFinerMask,
+                     hole.anchorRunMask,
+                     unitIdx == UINT32_MAX ? "?" : (astSolid ? "SOLID" : "empty"),
+                     vistaWants ? "yes" : "NO",
+                     queued ? "yes" : "no",
+                     history);
+        }
+    }
+
 
     void VirtualGeometryManager::drain() {
         if (!m_cuda || !m_stream) return;

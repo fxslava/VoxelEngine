@@ -48,6 +48,28 @@ namespace compute::render {
         uint32_t     sourceLod = svo::SVO_MAX_LODS;
     };
 
+    // One unit the traversal wanted and could not draw, with the reason decomposed.
+    // The three questions a hole has to answer are separable and this separates them:
+    // whether the cache has a record at all, whether that record names a run at this
+    // cascade, and whether the pool still holds the run the record names. A hole with
+    // `storedRun` set and `resolved` clear is a resolveRun() failure -- the record
+    // survived its geometry.
+    struct VistaHole {
+        svo::PageKey key      = svo::kInvalidPageKey;
+        uint32_t     macroIdx = UINT32_MAX;
+        uint32_t     lod      = 0;
+        uint32_t     unitIdx  = 0;
+
+        bool recordFound    = false;
+        bool recordResident = false;
+        bool storedRun      = false;
+        bool resolved       = false;
+
+        // The cascade a plug could be meshed from, or SVO_MAX_LODS when nothing coarser
+        // is resident either. Filled in both modes; only Mode A acts on it.
+        uint32_t sourceLod = svo::SVO_MAX_LODS;
+    };
+
     struct VistaRenderStats {
         uint32_t roots     = 0;
         uint32_t visited   = 0;
@@ -134,6 +156,19 @@ namespace compute::render {
 
         const std::vector<VistaPlugRequest>& plugs() const { return m_plugs; }
 
+        // Every hole this build found, in both modes, capped at kMaxRecordedHoles so a
+        // cold frame cannot turn the diagnostic into the cost. `stats().holes` is the
+        // true count and is never capped.
+        const std::vector<VistaHole>& holes() const { return m_holes; }
+
+        // The two oracles, asked from outside. An audit has to be able to say whether the
+        // AST claimed this unit was solid and whether the mesher had already measured it
+        // empty, and both answers live behind these callbacks.
+        bool isOccupied(uint32_t lod, uint32_t unitIdx) const { return occupied(lod, unitIdx); }
+        bool isMeshedEmpty(uint32_t lod, uint32_t unitIdx) const {
+            return meshedEmpty(lod, unitIdx);
+        }
+
         const std::vector<MeshDrawItem>& drawList(uint32_t lod) const { return m_draw[lod]; }
 
         const VistaRenderStats& stats() const { return m_stats; }
@@ -176,8 +211,11 @@ namespace compute::render {
         UnitOccupancyFn m_occupied;
         KnownEmptyFn    m_knownEmpty;
 
+        static constexpr size_t kMaxRecordedHoles = 512;
+
         std::vector<VistaNode>        m_list;
         std::vector<VistaPlugRequest> m_plugs;
+        std::vector<VistaHole>        m_holes;
 
         std::vector<MeshDrawItem> m_draw[svo::SVO_MAX_LODS];
 

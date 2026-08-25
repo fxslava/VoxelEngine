@@ -4,6 +4,7 @@
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/densityPager.h"
+#include "compute/svo/geometryTrace.h"
 #include "compute/svo/globalPageManager.h"
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/pingPongMeshCache.h"
@@ -15,6 +16,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -26,6 +28,26 @@ namespace compute::svo {
         uint32_t maxCellsPerChunk = 32768;
 
         uint32_t lodMask = (1u << SVO_MAX_LODS) - 1u;
+
+        // Records what happened to every chunk that entered a batch, so a hole can be asked
+        // what the estimate said and whether its publish was withheld. Feeds the trace.
+        bool traceHoles = false;
+    };
+
+    // One batched chunk's history, kept only while `traceHoles` is on.
+    struct BakeJournalEntry {
+        uint32_t batched          = 0;
+        uint32_t residencyRefused = 0;
+        uint32_t evicted          = 0;
+        uint32_t allocFailed      = 0;
+        uint32_t withheld         = 0;
+        uint32_t published        = 0;
+        uint32_t measuredEmpty    = 0;
+
+        uint32_t lastCells    = 0;
+        uint32_t lastVertices = 0;
+
+        bool plugged = false;
     };
 
     struct VirtualGeometryStats {
@@ -94,10 +116,7 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr && m_resolution != nullptr; }
 
-        void setConfig(const VirtualGeometryConfig& config) {
-            m_config = config;
-            refreshSampling();
-        }
+        void setConfig(const VirtualGeometryConfig& config);
         const VirtualGeometryConfig& config() const { return m_config; }
 
         CUstream stream() const { return m_stream; }
@@ -170,6 +189,22 @@ namespace compute::svo {
 
         void drain();
 
+        // Every hole the last render-list build found, cross-examined against the AST
+        // oracle, the measured-empty set, the addition queue and the bake journal. Returns
+        // the number of lines it logged.
+        uint32_t auditHoles(uint32_t maxReported = 24) const;
+
+        // The other hole domain: the per-record draw walk, which visits everything resident
+        // rather than only what the vista named. The two counts are not the same number.
+        void auditDrawHoles(uint32_t maxReported = 24) const;
+
+        const std::unordered_map<PageKey, BakeJournalEntry>& journal() const { return m_journal; }
+
+        // The record half of the record/replay harness: this frame's needed set, both
+        // queues, and what Phase 4 actually did with each chunk it batched. Only populated
+        // while `traceHoles` is on, because the batch outcomes are accumulated there.
+        void fillTrace(GeometryTraceFrame& out) const;
+
         const VirtualGeometryStats& stats() const { return m_stats; }
 
         bool isResident(PageKey key) const override;
@@ -228,7 +263,10 @@ namespace compute::svo {
         void forgetEmptyPairs(uint32_t macroIdx);
 
         void allocateBatchBuffers();
+        void resizeBatchBuffers();
         void freeBatchBuffers();
+
+        void noteJournal(PageKey key, const std::function<void(BakeJournalEntry&)>& fn);
 
         void refreshSampling();
 
@@ -326,6 +364,10 @@ namespace compute::svo {
         bool  m_hasViewer = false;
 
         std::unordered_set<PageKey> m_emptyPairs;
+
+        std::unordered_map<PageKey, BakeJournalEntry> m_journal;
+
+        std::vector<TraceBatched> m_batchOutcome;
 
         std::vector<NeededChunk>       m_needed;
         std::vector<uint32_t>          m_freeSlots;

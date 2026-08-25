@@ -108,3 +108,6 @@ repomix-output.xml
 .claude/
 desktop.ini
 $RECYCLE.BIN/
+# Recorded geometry traces: multi-megabyte binaries produced by
+# `EditorApp --trace-geometry`. test_cache_replay skips when absent.
+tests/data/*.trace

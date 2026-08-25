@@ -135,6 +135,8 @@ namespace editor {
             bool renderList      = false;
             bool seamless        = true;
             bool disableFeedback = false;
+            bool traceHoles      = false;
+            std::string traceGeometryPath;
             bool pending         = false;
         };
         void setStartupRenderOptions(const StartupRenderOptions& options) {

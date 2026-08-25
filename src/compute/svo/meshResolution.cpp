@@ -174,14 +174,36 @@ namespace compute::render {
         m_drawnVertices[lod] += run.vertexCount;
     }
 
-    void MeshResolution::noteHole(uint32_t macroIdx) {
-        (void)macroIdx;
+    MeshResolution::DrawHole* MeshResolution::noteHole(const ResolutionRecord& record,
+                                                       uint32_t desired) {
         ++m_drawResolution.holeUnits;
+
+        if (m_drawHoles.size() >= kMaxRecordedDrawHoles) return nullptr;
+
+        DrawHole hole;
+        hole.macroIdx     = record.macroIdx;
+        hole.cx           = record.cx;
+        hole.cy           = record.cy;
+        hole.cz           = record.cz;
+        hole.desired      = desired;
+        hole.fallbackMask = record.fallbackMask;
+        hole.state        = record.state;
+
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (!record.lod[lod].valid()) continue;
+            hole.storedMask |= static_cast<uint16_t>(1u << lod);
+            if (resolveRun(record.lod[lod]).valid()) {
+                hole.resolvedMask |= static_cast<uint16_t>(1u << lod);
+            }
+        }
+
+        m_drawHoles.push_back(hole);
+        return &m_drawHoles.back();
     }
 
     void MeshResolution::noteResolution(const ResolutionRecord& record, uint32_t chosen,
                                         uint32_t desired) {
-        if (chosen >= svo::SVO_MAX_LODS) { noteHole(record.macroIdx); return; }
+        if (chosen >= svo::SVO_MAX_LODS) { (void)noteHole(record, desired); return; }
 
         if (chosen > desired) ++m_drawResolution.coarserUnits;
         else                  ++m_drawResolution.exactUnits;
@@ -226,6 +248,12 @@ namespace compute::render {
         for (auto& n : m_drawFallback)   n = 0;
         m_drawResolution = DrawResolution{};
 
+        // Reserved to capacity, not merely cleared: noteHole hands the caller a pointer
+        // into this vector to fill in the group masks, and a growth reallocation would
+        // dangle it.
+        m_drawHoles.clear();
+        m_drawHoles.reserve(kMaxRecordedDrawHoles);
+
         if (coarseGrid.any()) {
             buildCoarseDrawLists(camVoxX, camVoxY, camVoxZ, lodMinDist, lodMaxDist, coarseGrid);
 
@@ -249,12 +277,15 @@ namespace compute::render {
             }
             if (desired >= svo::SVO_MAX_LODS) continue;
 
-            const auto select = [desired](const MeshRun* runs) -> uint32_t {
+            // Resolved, not merely stored: picking a cascade whose block the pool has
+            // recycled would skip past a coarser one that is still live and call the
+            // chunk a hole.
+            const auto select = [this, desired](const MeshRun* runs) -> uint32_t {
                 for (uint32_t lod = desired; lod < svo::SVO_MAX_LODS; ++lod) {
-                    if (runs[lod].valid()) return lod;
+                    if (resolveRun(runs[lod]).valid()) return lod;
                 }
                 for (uint32_t lod = 0; lod < desired; ++lod) {
-                    if (runs[lod].valid()) return lod;
+                    if (resolveRun(runs[lod]).valid()) return lod;
                 }
                 return svo::SVO_MAX_LODS;
             };
@@ -281,7 +312,7 @@ namespace compute::render {
 
                 noteResolution(record, chosen, desired);
             } else {
-                noteHole(record.macroIdx);
+                (void)noteHole(record, desired);
             }
 
         }
@@ -302,7 +333,7 @@ namespace compute::render {
                                               const CoarseDrawGrid& grid) {
         m_drawEntries.clear();
         m_drawEntries.reserve(m_records.size());
-        for (auto& map : m_groupNeedsFiner) map.clear();
+        for (auto& map : m_groupSplit)     map.clear();
         for (auto& map : m_groupEmitted)    map.clear();
 
         for (const auto& [macroIdx, record] : m_records) {
@@ -322,8 +353,11 @@ namespace compute::render {
                 }
             }
 
+            // resolveRun, not valid(): a record can name a run whose block the pool has
+            // already recycled. Trusting the stored handle lets a dead record veto its
+            // group's coarse draw and then fail to draw anything itself.
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-                if (record.lod[lod].valid()) { entry.finestMesh = lod; break; }
+                if (resolveRun(record.lod[lod]).valid()) { entry.finestMesh = lod; break; }
             }
 
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
@@ -338,17 +372,19 @@ namespace compute::render {
             m_drawEntries.push_back(entry);
         }
 
+        // A record with nothing drawable is still a MEMBER: it cannot be covered by
+        // splitting, so it is exactly the case that must hold its group coarse.
         for (const DrawEntry& entry : m_drawEntries) {
             if (entry.desired >= svo::SVO_MAX_LODS) continue;
-            if (entry.finestMesh >= svo::SVO_MAX_LODS) continue;
 
             for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
                 if (!grid.coarse[lod]) continue;
                 if (entry.group[lod] == UINT32_MAX) continue;
 
-                const bool wantsFiner = entry.desired < lod;
-                const bool canBeFiner = entry.finestMesh < lod;
-                if (wantsFiner && canBeFiner) m_groupNeedsFiner[lod][entry.group[lod]] = 1u;
+                GroupSplit& split = m_groupSplit[lod][entry.group[lod]];
+                ++split.members;
+                if (entry.finestMesh < lod)  ++split.canBeFiner;
+                if (entry.desired    < lod)  split.wantsFiner = 1u;
             }
         }
 
@@ -361,8 +397,8 @@ namespace compute::render {
                 if (!grid.coarse[lod]) continue;
                 if (entry.group[lod] == UINT32_MAX) continue;
 
-                const auto needs = m_groupNeedsFiner[lod].find(entry.group[lod]);
-                if (needs != m_groupNeedsFiner[lod].end()) continue;
+                const auto split = m_groupSplit[lod].find(entry.group[lod]);
+                if (split != m_groupSplit[lod].end() && split->second.splits()) continue;
 
                 const ResolutionRecord* anchor = findGroupAnchorRecord(entry.group[lod], lod, grid);
                 if (!anchor || !anchor->lod[lod].valid()) continue;
@@ -384,12 +420,12 @@ namespace compute::render {
             uint32_t chosen = svo::SVO_MAX_LODS;
             for (uint32_t lod = entry.desired; lod < svo::SVO_MAX_LODS; ++lod) {
                 if (grid.coarse[lod]) break;
-                if (entry.record->lod[lod].valid()) { chosen = lod; break; }
+                if (resolveRun(entry.record->lod[lod]).valid()) { chosen = lod; break; }
             }
             if (chosen >= svo::SVO_MAX_LODS) {
                 for (uint32_t lod = 0; lod < entry.desired && lod < svo::SVO_MAX_LODS; ++lod) {
                     if (grid.coarse[lod]) continue;
-                    if (entry.record->lod[lod].valid()) { chosen = lod; break; }
+                    if (resolveRun(entry.record->lod[lod]).valid()) { chosen = lod; break; }
                 }
             }
 
@@ -398,8 +434,25 @@ namespace compute::render {
             if (ownRun.valid()) {
                 pushLabelled(chosen, ownRun, labelFor(*entry.record, chosen, grid));
                 noteResolution(*entry.record, chosen, entry.desired);
-            } else {
-                noteHole(entry.record->macroIdx);
+            } else if (DrawHole* hole = noteHole(*entry.record, entry.desired)) {
+                hole->finestMesh = entry.finestMesh;
+
+                for (uint32_t lod = 1; lod < svo::SVO_MAX_LODS; ++lod) {
+                    const uint16_t bit = static_cast<uint16_t>(1u << lod);
+
+                    if (grid.coarse[lod]) hole->coarseMask |= bit;
+                    if (entry.group[lod] == UINT32_MAX) continue;
+                    hole->groupValidMask |= bit;
+
+                    const auto split = m_groupSplit[lod].find(entry.group[lod]);
+                    if (split != m_groupSplit[lod].end() && split->second.splits()) {
+                        hole->needsFinerMask |= bit;
+                    }
+
+                    const ResolutionRecord* anchor =
+                        findGroupAnchorRecord(entry.group[lod], lod, grid);
+                    if (anchor && anchor->lod[lod].valid()) hole->anchorRunMask |= bit;
+                }
             }
 
         }

@@ -52,6 +52,11 @@ namespace editor {
         // cache AND the only thing drawing from it. This is the configuration the render
         // list's coverage claim is about.
         bool disableFeedback = false;
+
+        bool traceHoles = false;
+
+        // Record/replay: dump a per-frame geometry trace to this path.
+        std::string traceGeometryPath;
     };
 
     enum class CameraDrag {

@@ -308,6 +308,11 @@ add_executable(CudaAlgoTests ${TEST_SUITES} ${TEST_SUPPORT} ${TEST_REFERENCE} ${
 # across directories with relative paths.
 target_include_directories(CudaAlgoTests PRIVATE tests)
 
+# Where test_cache_replay.cpp looks for a recorded geometry trace. An absent trace
+# skips that suite rather than failing it; DX12_GEOMETRY_TRACE_DIR overrides at runtime.
+target_compile_definitions(CudaAlgoTests PRIVATE
+    DX12_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data")
+
 # engine_renderer rather than engine_compute alone: the descriptor-lifetime
 # suite drives the real renderGraph across viewport resizes rather than a
 # re-creation of it, so that a pass added to the pipeline later is covered
@@ -392,6 +397,7 @@ add_test(NAME Vista COMMAND CudaAlgoTests --gtest_filter=VistaTest*)
 # clipmap has -- a volume drawn twice and a volume drawn by nobody -- are counted here
 # rather than argued about over a screenshot. The fixture is VistaRenderTest.
 add_test(NAME VistaRender COMMAND CudaAlgoTests --gtest_filter=VistaRenderTest*)
+add_test(NAME CacheReplay COMMAND CudaAlgoTests --gtest_filter=CacheReplayTest*)
 add_test(NAME MeshCacheSizing COMMAND CudaAlgoTests --gtest_filter=MeshCacheSizing*)
 # Needs CUDA and D3D12: promotion, invalidation and compaction of the ping-pong
 # geometry pool, asserted against the device's own indirection table rather than

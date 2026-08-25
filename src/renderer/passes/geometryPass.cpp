@@ -1,6 +1,7 @@
 ﻿#include "renderer/passes/geometryPass.h"
 #include "renderer/vertex.h"
 #include "assets/materialLibrary.h"
+#include "core/pageIdFeedback.h"
 #include "core/renderContracts.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
@@ -90,7 +91,10 @@ namespace renderer {
                 textureDesc albedoDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.1f, 0.1f, 0.1f, 1.0f);
                 textureDesc normalDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
                 textureDesc emissiveDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f, 0.0f, 0.0f, 1.0f);
-                textureDesc worldPosDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R32G32B32A32_FLOAT, 0.0f, 0.0f, 0.0f, 1.0f);
+                // Alpha 0, NOT 1: it is the sky/geometry bit the PageId feedback pass reads.
+                // See core::kWorldPosNoGeometry.
+                textureDesc worldPosDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                                                     0.0f, 0.0f, 0.0f, core::kWorldPosNoGeometry);
                 textureDesc velDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16_FLOAT, 0.0f, 0.0f, 0.0f, 0.0f);
 
                 data.albedo = builder.createTexture("GBuffer_Albedo", albedoDesc);

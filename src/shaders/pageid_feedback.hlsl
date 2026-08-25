@@ -43,6 +43,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 
     const float4 worldPos = Textures[vbIdx][pixel];
 
+    // Sky. Alpha is written as 1.0 by every geometry shader and the render target clears
+    // to 0.0 (core::kWorldPosNoGeometry) -- if that clear ever goes back to 1.0 this test
+    // is dead and every sky tile requests the chunk holding the world origin.
     if (worldPos.w <= 0.0f)
     {
         RWUintBuffers[chunkId][outIndex] = kNoPage;

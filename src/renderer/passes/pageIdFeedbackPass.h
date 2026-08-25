@@ -31,6 +31,23 @@ namespace renderer {
 
         void drainReadback(uint32_t index);
 
+        // Tool A's source. The dedup pass compacts the tile grid into a unique list and
+        // throws the addresses away, so the per-tile buffer -- the only thing that still
+        // knows WHICH PIXEL asked for a page -- has to be copied off before that.
+        bool ensureTileReadback(graphicsDevice* device, uint32_t frameCount, uint32_t tiles);
+
+        void drainTileReadback(uint32_t index);
+
+        std::vector<std::unique_ptr<rhi::gpuBuffer>> tileRing;
+        std::vector<bool>     tilePrimed;
+        std::vector<uint32_t> tileRingX;
+        std::vector<uint32_t> tileRingY;
+        std::vector<uint32_t> tileRingW;
+        std::vector<uint32_t> tileRingH;
+        uint32_t tileCapacity = 0;
+
+        std::vector<uint32_t> scratchTiles;
+
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
 
         Microsoft::WRL::ComPtr<ID3D12PipelineState> dedupClearPso;

@@ -1,0 +1,170 @@
+#pragma once
+
+#include "compute/svo/svoManager.h"
+
+#include <DirectXMath.h>
+#include <cstdint>
+#include <vector>
+
+namespace compute::svo {
+
+    // Tool B's geometry half: a ray, and the macro chunks it crosses in order.
+    //
+    // Deliberately free of the caches, of CUDA and of D3D12. What a chunk CONTAINS is a
+    // separate question asked by the annotating layer above this -- keeping the two apart
+    // is what lets the traversal itself be asserted without a device, and what stops a
+    // picker that agrees with the renderer because it asked the renderer.
+    struct PickRay {
+        DirectX::XMFLOAT3 origin{ 0.0f, 0.0f, 0.0f };
+
+        // Normalised by rayFromNdc; marchChunks normalises defensively anyway, because a
+        // t in metres is only meaningful against a unit direction.
+        DirectX::XMFLOAT3 direction{ 0.0f, 0.0f, 1.0f };
+    };
+
+    struct RayChunkHit {
+        int32_t  cx = 0, cy = 0, cz = 0;
+        uint32_t macroIdx = 0;
+
+        // Metres along the ray. tEnter is where the ray crosses into this chunk, so a hit
+        // list is ordered by it and the first hit is the nearest matter the ray could meet.
+        float tEnter = 0.0f;
+        float tExit  = 0.0f;
+    };
+
+    // The world box the CHUNK GRID actually covers, which is not worldMax.
+    //
+    // The grid is X-uniform: every axis steps by getVoxelSizeX(), so the Y extent is
+    // gridY * SVO_PAGE_DIM * voxelSizeX and over-covers worldMax.y whenever the authored
+    // box does not divide evenly. Using getVoxelSizeY() here misplaces every chunk on the
+    // Y axis by up to a whole row.
+    struct ChunkGridSpace {
+        DirectX::XMFLOAT3 worldMin{ 0.0f, 0.0f, 0.0f };
+
+        float chunkWorldSize = 0.0f;
+        float voxelSize      = 0.0f;
+
+        uint32_t gridX = 0, gridY = 0, gridZ = 0;
+
+        DirectX::XMFLOAT3 worldMaxCovered() const {
+            return DirectX::XMFLOAT3(worldMin.x + chunkWorldSize * static_cast<float>(gridX),
+                                     worldMin.y + chunkWorldSize * static_cast<float>(gridY),
+                                     worldMin.z + chunkWorldSize * static_cast<float>(gridZ));
+        }
+
+        bool contains(int32_t cx, int32_t cy, int32_t cz) const {
+            return cx >= 0 && cy >= 0 && cz >= 0
+                && static_cast<uint32_t>(cx) < gridX
+                && static_cast<uint32_t>(cy) < gridY
+                && static_cast<uint32_t>(cz) < gridZ;
+        }
+
+        // Y-MAJOR: cy * gridX * gridZ + cz * gridX + cx. Matches collectOverlappedChunks,
+        // svoLayerTopology and the decode in voxelRenderManager, none of which share a
+        // helper -- so this is asserted against the engine's own producer in the tests
+        // rather than restated from memory. Getting it wrong does not fail loudly: every
+        // cache lookup simply misses, and the picker reports an empty world.
+        uint32_t macroIndex(int32_t cx, int32_t cy, int32_t cz) const {
+            return static_cast<uint32_t>(cy) * gridX * gridZ
+                 + static_cast<uint32_t>(cz) * gridX
+                 + static_cast<uint32_t>(cx);
+        }
+
+        DirectX::XMFLOAT3 chunkMin(int32_t cx, int32_t cy, int32_t cz) const {
+            return DirectX::XMFLOAT3(worldMin.x + chunkWorldSize * static_cast<float>(cx),
+                                     worldMin.y + chunkWorldSize * static_cast<float>(cy),
+                                     worldMin.z + chunkWorldSize * static_cast<float>(cz));
+        }
+    };
+
+    ChunkGridSpace chunkGridSpaceOf(const SvoWorldConfig& config);
+
+    // Unprojects a viewport pick. `ndc` is [-1,1] with +Y UP, which is the convention
+    // EditorCamera::screenPointToRay already uses.
+    bool rayFromNdc(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection,
+                    float ndcX, float ndcY, PickRay& out);
+
+    // Clips the ray to the grid box and returns the t-range that survives. False when the
+    // ray misses the world entirely -- which is a real answer for a camera looking at sky,
+    // not an error.
+    bool clipRayToGrid(const ChunkGridSpace& space, const PickRay& ray,
+                       float& tNear, float& tFar);
+
+    // Amanatides & Woo over the macro chunk grid. Ordered by tEnter, no chunk repeated,
+    // and it clips first -- the camera is normally OUTSIDE the grid, so a DDA seeded from
+    // an unclipped origin starts in a cell that does not exist.
+    uint32_t marchChunks(const ChunkGridSpace& space, const PickRay& ray,
+                         float tMax, uint32_t maxHits, std::vector<RayChunkHit>& out);
+
+    // What one chunk on the ray holds, according to every oracle in the engine, asked
+    // separately and reported side by side. The point is DISAGREEMENT: "empty has three
+    // answers" -- AST-empty, meshed-empty and missing -- and collapsing any two of them
+    // into one column is how a hole becomes invisible.
+    struct RayPickChunkReport {
+        RayChunkHit hit;
+
+        // The oracle the vista actually culls with: does the CSG tree's overall world box
+        // overlap this chunk. It is a HULL test over the whole tree, so a true here means
+        // "inside the authored region", not "there is matter at this address".
+        bool astHull = false;
+
+        // Sharper, and independent of the vista: how many individual CSG primitives have
+        // solid bounds overlapping this chunk. Zero with astHull set is the interesting
+        // case -- inside the hull, but no shape actually reaches here.
+        uint32_t csgPrimitives = 0;
+
+        // Per cascade. unitIdx is the GROUP this chunk belongs to at that cascade, which
+        // is the address every one of these oracles is keyed by.
+        //
+        // Cascades 1..10 are grouped, so a group's geometry is filed ONCE, under the
+        // group's anchor chunk -- every other chunk in the group has no record of its own
+        // and is still covered. Asking each chunk about itself reports nine tenths of a
+        // drawn world as missing, which is exactly the wrong answer for a hole hunt.
+        struct Cascade {
+            uint32_t unitIdx     = 0xFFFFFFFFu;
+            uint32_t anchorMacro = 0xFFFFFFFFu;
+
+            bool vistaOccupied   = false;
+            bool meshedEmpty     = false;
+            bool densityResident = false;
+
+            // The GROUP's run at this cascade, looked up at the anchor. This is what
+            // decides whether the volume containing this chunk can be drawn.
+            bool     groupStoredRun   = false;
+            bool     groupResolvedRun = false;
+            uint32_t groupVertices    = 0;
+        };
+        Cascade cascade[SVO_MAX_LODS];
+
+        // The mesh cache's record for this chunk, if it has one at all.
+        bool     recordFound   = false;
+        uint8_t  state         = 0;
+        uint16_t storedMask    = 0;
+        uint16_t resolvedMask  = 0;
+        uint16_t fallbackMask  = 0;
+
+        // The cascade the bands ask for at this chunk's distance, and the finest cascade
+        // that actually resolved. desired < finest is detail owed; finest == SVO_MAX_LODS
+        // with matter present is a hole.
+        uint32_t desiredLod = SVO_MAX_LODS;
+        uint32_t finestLod  = SVO_MAX_LODS;
+    };
+
+    struct RayPickResult {
+        PickRay ray;
+
+        bool  hitWorld = false;
+        float tNear    = 0.0f;
+        float tFar     = 0.0f;
+
+        uint32_t chunksCrossed = 0;
+
+        std::vector<RayPickChunkReport> chunks;
+
+        // The first chunk on the ray with any matter by ANY oracle, and the first that
+        // actually had drawable geometry. The two differing is the whole question.
+        int32_t firstWithMatter   = -1;
+        int32_t firstWithGeometry = -1;
+    };
+
+}

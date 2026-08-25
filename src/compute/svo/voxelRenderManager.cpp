@@ -854,6 +854,423 @@ namespace compute::render {
                                     m_svo->getGridZ());
     }
 
+    void VoxelRenderManager::submitPageIdTiles(const uint32_t* ids, uint32_t tilesX,
+                                               uint32_t tilesY, uint32_t tileSize,
+                                               uint32_t renderWidth, uint32_t renderHeight) {
+        if (!ids || tilesX == 0 || tilesY == 0) return;
+
+        m_pageIdTiles.assign(ids, ids + static_cast<size_t>(tilesX) * tilesY);
+        m_pageIdTilesX    = tilesX;
+        m_pageIdTilesY    = tilesY;
+        m_pageIdTileSize  = tileSize;
+
+        // The TRUE render size, not tilesX * tileSize: the tile grid rounds up, so
+        // reconstructing the height from it lands a pick a few rows off the pixel asked for.
+        m_pageIdWidth  = renderWidth;
+        m_pageIdHeight = renderHeight;
+        ++m_pageIdTileFrame;
+    }
+
+    bool VoxelRenderManager::pickPageId(float ndcX, float ndcY, PageIdPick& out) const {
+        out = PageIdPick{};
+
+        if (m_pageIdTiles.empty() || m_pageIdTilesX == 0 || m_pageIdTilesY == 0) return false;
+
+        // The tile grid is the authority on the render size: tilesX = ceil(width/tile), so
+        // this reconstructs the pixel the pick refers to without the caller having to know
+        // the scene target's dimensions.
+        const uint32_t width  = m_pageIdWidth  ? m_pageIdWidth  : m_pageIdTilesX * m_pageIdTileSize;
+        const uint32_t height = m_pageIdHeight ? m_pageIdHeight : m_pageIdTilesY * m_pageIdTileSize;
+
+        const float px = (ndcX * 0.5f + 0.5f) * static_cast<float>(width);
+        const float py = (0.5f - ndcY * 0.5f) * static_cast<float>(height);
+
+        if (px < 0.0f || py < 0.0f) return false;
+
+        out.pixelX = static_cast<uint32_t>(px);
+        out.pixelY = static_cast<uint32_t>(py);
+        if (out.pixelX >= width || out.pixelY >= height) return false;
+
+        out.tileX = out.pixelX / m_pageIdTileSize;
+        out.tileY = out.pixelY / m_pageIdTileSize;
+        if (out.tileX >= m_pageIdTilesX || out.tileY >= m_pageIdTilesY) return false;
+
+        out.available    = true;
+        out.tileSize     = m_pageIdTileSize;
+        out.sampledFrame = m_pageIdTileFrame;
+        out.packed       = m_pageIdTiles[out.tileY * m_pageIdTilesX + out.tileX];
+
+        if (!core::pageIdIsValid(out.packed)) return true;
+
+        out.isGeometry = true;
+        out.lod        = core::pageIdLod(out.packed);
+
+        // THE PACKED FIELD IS NOT ALWAYS A CHUNK. pageid_feedback.hlsl packs a GROUP index
+        // whenever the cascade is grouped, and a macro chunk index only when it is not --
+        // reading it as a chunk at a grouped cascade names a real but unrelated chunk, so
+        // it is wrong without ever looking wrong.
+        const uint32_t packedIndex = core::pageIdChunk(out.packed);
+
+        if (!m_svo) return true;
+
+        const svo::SvoWorldConfig config = m_svo->getWorldConfig();
+        if (config.gridX == 0 || config.gridZ == 0) return true;
+
+        const bool grouped = m_svo->samplingFor(out.lod).coarse;
+        out.groupedCascade = grouped;
+
+        if (grouped) {
+            out.unitIdx = packedIndex;
+
+            const svo::GroupAnchor anchor =
+                svo::coarseGroupAnchor(packedIndex, out.lod,
+                                       config.gridX, config.gridY, config.gridZ);
+            if (!anchor.valid) return true;
+
+            out.cx = anchor.cx;
+            out.cy = anchor.cy;
+            out.cz = anchor.cz;
+        } else {
+            const uint32_t layer = config.gridX * config.gridZ;
+            out.cy = static_cast<int32_t>(packedIndex / layer);
+            const uint32_t rem = packedIndex % layer;
+            out.cz = static_cast<int32_t>(rem / config.gridX);
+            out.cx = static_cast<int32_t>(rem % config.gridX);
+
+            const svo::GroupRef group =
+                svo::coarseGroupOf(out.cx, out.cy, out.cz, out.lod,
+                                   config.gridX, config.gridY, config.gridZ);
+            out.unitIdx = group.valid ? group.index : 0xFFFFFFFFu;
+        }
+
+        out.macroIdx = static_cast<uint32_t>(out.cy) * config.gridX * config.gridZ
+                     + static_cast<uint32_t>(out.cz) * config.gridX
+                     + static_cast<uint32_t>(out.cx);
+
+        if (out.unitIdx != 0xFFFFFFFFu) {
+            out.densityResident =
+                svo::svoPageIsResident(m_svo->coarsePageState(out.lod, out.unitIdx));
+
+            out.anchorMacro =
+                m_geometry.vistaRenderView().anchorMacroOf(out.lod, out.unitIdx);
+        }
+
+        // The record at the ANCHOR, because that is where a group's geometry is filed.
+        const ResolutionRecord* record =
+            m_resolution.find(out.anchorMacro != 0xFFFFFFFFu ? out.anchorMacro : out.macroIdx);
+        if (record) {
+            out.recordFound = true;
+            out.state       = static_cast<uint8_t>(record->state);
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (!record->lod[lod].valid()) continue;
+                out.storedMask |= static_cast<uint16_t>(1u << lod);
+                if (m_resolution.resolveRun(record->lod[lod]).valid()) {
+                    out.resolvedMask |= static_cast<uint16_t>(1u << lod);
+                }
+            }
+
+            if (out.lod < svo::SVO_MAX_LODS) {
+                const MeshRun resolved = m_resolution.resolveRun(record->lod[out.lod]);
+                if (resolved.valid()) out.vertices = resolved.vertexCount;
+            }
+        }
+
+        return true;
+    }
+
+    void VoxelRenderManager::logPageIdPick(const PageIdPick& pick) const {
+        if (!pick.available) {
+            LOG_INFO("[PagePick] No PageID snapshot. The feedback PASS still runs in "
+                     "vista-only mode -- only its consumer is gated -- so this means the "
+                     "readback has not landed yet, or the pick is outside the render target.");
+            return;
+        }
+
+        if (!pick.isGeometry) {
+            LOG_INFO("[PagePick] pixel ({},{}) tile ({},{}) reads the NO-PAGE sentinel "
+                     "(0x{:08x}). The rasterizer saw no surface at the sampled pixel of this "
+                     "tile -- WorldPos.w was the sky clear. Note the read is {}x{} "
+                     "downsampled and Halton-jittered, so this answers for ONE pixel of the "
+                     "{} in the tile.",
+                     pick.pixelX, pick.pixelY, pick.tileX, pick.tileY, pick.packed,
+                     pick.tileSize, pick.tileSize, pick.tileSize * pick.tileSize);
+            return;
+        }
+
+        LOG_INFO("[PagePick] pixel ({},{}) tile ({},{}) -> packed 0x{:08x} = L{} {} {} "
+                 "-> anchor chunk ({},{},{}) macro {} | density {} | record {} state {} "
+                 "stored 0x{:03x} resolved 0x{:03x} | {} vertices at the requested cascade",
+                 pick.pixelX, pick.pixelY, pick.tileX, pick.tileY, pick.packed, pick.lod,
+                 pick.groupedCascade ? "group" : "chunk", pick.unitIdx,
+                 pick.cx, pick.cy, pick.cz, pick.macroIdx,
+                 pick.densityResident ? "resident" : "MISSING",
+                 pick.recordFound ? "yes" : "NO", pick.state,
+                 pick.storedMask, pick.resolvedMask, pick.vertices);
+    }
+
+    void VoxelRenderManager::logPageIdNeighbourhood(const PageIdPick& pick,
+                                                    uint32_t radiusTiles) const {
+        if (!pick.available || m_pageIdTiles.empty()) return;
+
+        const int32_t cx = static_cast<int32_t>(pick.tileX);
+        const int32_t cy = static_cast<int32_t>(pick.tileY);
+        const int32_t r  = static_cast<int32_t>(radiusTiles);
+
+        uint32_t sky = 0, geometry = 0;
+        for (uint32_t value : m_pageIdTiles) {
+            if (core::pageIdIsValid(value)) ++geometry; else ++sky;
+        }
+
+        LOG_INFO("[PagePick] Whole frame: {} of {} tiles carry a surface, {} read sky "
+                 "({:.1f}% covered). Tile grid {}x{} over {}x{} px.",
+                 geometry, m_pageIdTiles.size(), sky,
+                 100.0 * static_cast<double>(geometry)
+                       / static_cast<double>(m_pageIdTiles.size()),
+                 m_pageIdTilesX, m_pageIdTilesY, m_pageIdWidth, m_pageIdHeight);
+
+        LOG_INFO("[PagePick] Tiles around the pick ('.' = sky, digit = cascade, X = the "
+                 "picked tile), each cell is {}x{} px:", m_pageIdTileSize, m_pageIdTileSize);
+
+        for (int32_t y = cy - r; y <= cy + r; ++y) {
+            if (y < 0 || static_cast<uint32_t>(y) >= m_pageIdTilesY) continue;
+
+            std::string row;
+            for (int32_t x = cx - r * 2; x <= cx + r * 2; ++x) {
+                if (x < 0 || static_cast<uint32_t>(x) >= m_pageIdTilesX) { row += ' '; continue; }
+
+                const uint32_t value =
+                    m_pageIdTiles[static_cast<size_t>(y) * m_pageIdTilesX + x];
+
+                if (x == cx && y == cy) { row += 'X'; continue; }
+
+                if (!core::pageIdIsValid(value)) { row += '.'; continue; }
+
+                const uint32_t lod = core::pageIdLod(value);
+                row += static_cast<char>('0' + (lod < 10 ? lod : 9));
+            }
+            LOG_INFO("[PagePick]   y={:4} |{}|", y, row);
+        }
+    }
+
+    void VoxelRenderManager::describeRay(const svo::PickRay& ray, uint32_t maxChunks,
+                                         svo::RayPickResult& out) const {
+        out = svo::RayPickResult{};
+        out.ray = ray;
+
+        if (!m_svo) return;
+
+        const svo::SvoWorldConfig config = m_svo->getWorldConfig();
+        const svo::ChunkGridSpace space  = svo::chunkGridSpaceOf(config);
+
+        float tNear = 0.0f, tFar = 0.0f;
+        if (!svo::clipRayToGrid(space, ray, tNear, tFar)) return;
+
+        out.hitWorld = true;
+        out.tNear = tNear;
+        out.tFar  = tFar;
+
+        std::vector<svo::RayChunkHit> hits;
+        out.chunksCrossed = svo::marchChunks(space, ray, 1.0e9f, maxChunks, hits);
+
+        const render::VistaRenderManager& vista = m_geometry.vistaRenderView();
+
+        const float chunkSpan = space.chunkWorldSize;
+
+        out.chunks.reserve(hits.size());
+        for (const svo::RayChunkHit& hit : hits) {
+            svo::RayPickChunkReport report;
+            report.hit = hit;
+
+            const DirectX::XMFLOAT3 lo = space.chunkMin(hit.cx, hit.cy, hit.cz);
+            svo::WorldBounds box;
+            box.min = lo;
+            box.max = DirectX::XMFLOAT3(lo.x + chunkSpan, lo.y + chunkSpan, lo.z + chunkSpan);
+
+            report.csgPrimitives = m_geometry.astPrimitivesIn(box);
+
+            // The chunk's distance in VOXELS, which is the unit the cascade bands are in.
+            float desiredLod = static_cast<float>(svo::SVO_MAX_LODS);
+            if (m_bandsKnown) {
+                const float centreVoxX = (static_cast<float>(hit.cx) + 0.5f)
+                                       * static_cast<float>(svo::SVO_PAGE_DIM);
+                const float centreVoxY = (static_cast<float>(hit.cy) + 0.5f)
+                                       * static_cast<float>(svo::SVO_PAGE_DIM);
+                const float centreVoxZ = (static_cast<float>(hit.cz) + 0.5f)
+                                       * static_cast<float>(svo::SVO_PAGE_DIM);
+
+                const float dx = centreVoxX - m_lastCamVox[0];
+                const float dy = centreVoxY - m_lastCamVox[1];
+                const float dz = centreVoxZ - m_lastCamVox[2];
+                const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+                for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                    if (distance <= m_lastLodMaxDist[lod]) {
+                        desiredLod = static_cast<float>(lod);
+                        break;
+                    }
+                }
+            }
+            report.desiredLod = static_cast<uint32_t>(desiredLod);
+
+            const ResolutionRecord* record = m_resolution.find(hit.macroIdx);
+            if (record) {
+                report.recordFound  = true;
+                report.state        = static_cast<uint8_t>(record->state);
+                report.fallbackMask = record->fallbackMask;
+            }
+
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                svo::RayPickChunkReport::Cascade& cascade = report.cascade[lod];
+
+                const svo::GroupRef group = svo::coarseGroupOf(hit.cx, hit.cy, hit.cz, lod,
+                                                               space.gridX, space.gridY,
+                                                               space.gridZ);
+                if (!group.valid) continue;
+                cascade.unitIdx = group.index;
+
+                cascade.vistaOccupied = vista.isOccupied(lod, group.index);
+                cascade.meshedEmpty   = vista.isMeshedEmpty(lod, group.index);
+                cascade.densityResident =
+                    svo::svoPageIsResident(m_svo->coarsePageState(lod, group.index));
+
+                if (record && record->lod[lod].valid()) {
+                    report.storedMask |= static_cast<uint16_t>(1u << lod);
+                    if (m_resolution.resolveRun(record->lod[lod]).valid()) {
+                        report.resolvedMask |= static_cast<uint16_t>(1u << lod);
+                    }
+                }
+
+                // The group's geometry, at the anchor the vista files it under. This is
+                // the answer to "can the volume containing this chunk be drawn at this
+                // cascade"; the chunk's own record above is only the answer for the anchor.
+                cascade.anchorMacro = vista.anchorMacroOf(lod, group.index);
+
+                const ResolutionRecord* anchor = m_resolution.find(cascade.anchorMacro);
+                if (!anchor) continue;
+
+                const MeshRun stored = anchor->lod[lod];
+                if (!stored.valid()) continue;
+                cascade.groupStoredRun = true;
+
+                const MeshRun resolved = m_resolution.resolveRun(stored);
+                if (!resolved.valid()) continue;
+
+                cascade.groupResolvedRun = true;
+                cascade.groupVertices    = resolved.vertexCount;
+
+                if (report.finestLod == svo::SVO_MAX_LODS) report.finestLod = lod;
+            }
+
+            report.astHull = false;
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                if (report.cascade[lod].vistaOccupied) { report.astHull = true; break; }
+            }
+
+            out.chunks.push_back(report);
+        }
+
+        for (size_t i = 0; i < out.chunks.size(); ++i) {
+            const svo::RayPickChunkReport& report = out.chunks[i];
+
+            const bool matter = report.csgPrimitives > 0;
+            if (matter && out.firstWithMatter < 0) {
+                out.firstWithMatter = static_cast<int32_t>(i);
+            }
+            if (report.finestLod < svo::SVO_MAX_LODS && out.firstWithGeometry < 0) {
+                out.firstWithGeometry = static_cast<int32_t>(i);
+            }
+        }
+    }
+
+    void VoxelRenderManager::logRayPick(const svo::RayPickResult& result,
+                                        uint32_t maxLines) const {
+        if (!result.hitWorld) {
+            LOG_INFO("[RayPick] The ray misses the world box entirely -- origin ({:.2f}, "
+                     "{:.2f}, {:.2f}) dir ({:.4f}, {:.4f}, {:.4f}).",
+                     result.ray.origin.x, result.ray.origin.y, result.ray.origin.z,
+                     result.ray.direction.x, result.ray.direction.y, result.ray.direction.z);
+            return;
+        }
+
+        LOG_INFO("[RayPick] origin ({:.2f}, {:.2f}, {:.2f}) dir ({:.4f}, {:.4f}, {:.4f}) | "
+                 "world box entered at t={:.2f} m, left at t={:.2f} m | {} chunk(s) crossed, "
+                 "{} listed | AST probe {}",
+                 result.ray.origin.x, result.ray.origin.y, result.ray.origin.z,
+                 result.ray.direction.x, result.ray.direction.y, result.ray.direction.z,
+                 result.tNear, result.tFar, result.chunksCrossed, result.chunks.size(),
+                 m_geometry.hasAstProbe() ? "bound" : "ABSENT (csgPrims will read 0)");
+
+        uint32_t lines = 0;
+        for (const svo::RayPickChunkReport& report : result.chunks) {
+            // Silent chunks are the bulk of any ray. Printing only the ones some oracle
+            // has an opinion about is what keeps a 276-cell walk readable.
+            const bool interesting = report.csgPrimitives > 0 || report.recordFound
+                                  || report.finestLod < svo::SVO_MAX_LODS;
+            if (!interesting) continue;
+            if (lines >= maxLines) break;
+            ++lines;
+
+            // d density resident | S the group has a run | R the pool still holds it
+            // | e the mesher measured this group empty | o the AST oracle calls it solid
+            std::string cascades;
+            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                const svo::RayPickChunkReport::Cascade& c = report.cascade[lod];
+                if (!c.groupStoredRun && !c.densityResident && !c.meshedEmpty) continue;
+
+                cascades += " L" + std::to_string(lod) + "/u" + std::to_string(c.unitIdx) + "[";
+                cascades += c.densityResident ? "d" : "-";
+                cascades += c.groupStoredRun ? "S" : "-";
+                cascades += c.groupResolvedRun ? "R" : "-";
+                cascades += c.meshedEmpty ? "e" : "-";
+                cascades += c.vistaOccupied ? "o" : "-";
+                if (c.groupVertices > 0) cascades += ":" + std::to_string(c.groupVertices);
+                cascades += "]";
+            }
+            if (cascades.empty()) cascades = " (no cascade holds anything)";
+
+            LOG_INFO("[RayPick]   t={:7.2f}m chunk ({},{},{}) macro {} | csgPrims {} | "
+                     "desired L{} finest {} | ownRecord {} state {} stored 0x{:03x} "
+                     "resolved 0x{:03x} |{}",
+                     report.hit.tEnter, report.hit.cx, report.hit.cy, report.hit.cz,
+                     report.hit.macroIdx, report.csgPrimitives,
+                     report.desiredLod,
+                     report.finestLod < svo::SVO_MAX_LODS ? std::to_string(report.finestLod)
+                                                          : std::string("NONE"),
+                     report.recordFound ? "yes" : "no",
+                     report.state, report.storedMask, report.resolvedMask, cascades);
+        }
+
+        if (lines == 0) {
+            LOG_INFO("[RayPick]   No chunk on this ray holds matter by any oracle -- the "
+                     "ray crosses only empty space.");
+        }
+
+        const auto describe = [&](int32_t index, const char* what) {
+            if (index < 0) {
+                LOG_INFO("[RayPick] {}: none along the ray.", what);
+                return;
+            }
+            const svo::RayPickChunkReport& report = result.chunks[static_cast<size_t>(index)];
+            LOG_INFO("[RayPick] {}: chunk ({},{},{}) macro {} at t={:.2f} m.",
+                     what, report.hit.cx, report.hit.cy, report.hit.cz,
+                     report.hit.macroIdx, report.hit.tEnter);
+        };
+
+        describe(result.firstWithMatter,   "First chunk with CSG matter");
+        describe(result.firstWithGeometry, "First chunk with drawable geometry");
+
+        if (result.firstWithMatter >= 0 && result.firstWithGeometry >= 0
+            && result.firstWithGeometry > result.firstWithMatter) {
+            LOG_WARN("[RayPick] The nearest matter is NOT the nearest geometry: {} chunk(s) "
+                     "of authored matter in front of the first thing that can be drawn.",
+                     result.firstWithGeometry - result.firstWithMatter);
+        } else if (result.firstWithMatter >= 0 && result.firstWithGeometry < 0) {
+            LOG_WARN("[RayPick] There is authored matter on this ray and NOTHING drawable "
+                     "anywhere along it.");
+        }
+    }
+
     void VoxelRenderManager::recordGeometryTrace(const core::camera& camera,
                                                  float camVoxX, float camVoxY, float camVoxZ,
                                                  const VoxelRenderExtractionConfig& config,

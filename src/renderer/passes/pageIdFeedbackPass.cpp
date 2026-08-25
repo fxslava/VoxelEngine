@@ -70,6 +70,55 @@ namespace renderer {
         return true;
     }
 
+    bool PageIdFeedbackPass::ensureTileReadback(graphicsDevice* device, uint32_t frameCount,
+                                                uint32_t tiles) {
+        if (tileRing.size() == frameCount && tileCapacity >= tiles) return true;
+
+        tileRing.clear();
+        tilePrimed.assign(frameCount, false);
+        tileRingX.assign(frameCount, 0);
+        tileRingY.assign(frameCount, 0);
+        tileRingW.assign(frameCount, 0);
+        tileRingH.assign(frameCount, 0);
+        tileRing.resize(frameCount);
+        tileCapacity = tiles;
+
+        const size_t bytes = static_cast<size_t>(tiles) * sizeof(uint32_t);
+        for (uint32_t i = 0; i < frameCount; ++i) {
+            tileRing[i] = std::make_unique<rhi::gpuBuffer>();
+            if (!tileRing[i]->create(device->getAllocator(), bytes,
+                                     D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)) {
+                LOG_WARN("[PageIdFeedback] could not allocate the tile readback slot {} ({} "
+                         "bytes); the screen-space picker will have no data. The feedback "
+                         "loop itself is unaffected.", i, bytes);
+                tileRing.clear();
+                tileCapacity = 0;
+                return false;
+            }
+            tileRing[i]->setName("PageIdTileReadback_" + std::to_string(i));
+        }
+        return true;
+    }
+
+    void PageIdFeedbackPass::drainTileReadback(uint32_t index) {
+        if (index >= tileRing.size() || !tilePrimed[index]) return;
+
+        const uint32_t tilesX = tileRingX[index];
+        const uint32_t tilesY = tileRingY[index];
+        const uint32_t tiles  = tilesX * tilesY;
+        if (tiles == 0) return;
+
+        const size_t bytes = static_cast<size_t>(tiles) * sizeof(uint32_t);
+        const uint32_t* mapped = static_cast<const uint32_t*>(tileRing[index]->mapForRead(bytes));
+        if (!mapped) return;
+
+        scratchTiles.assign(mapped, mapped + tiles);
+        tileRing[index]->unmapAfterRead();
+
+        voxelManager->submitPageIdTiles(scratchTiles.data(), tilesX, tilesY, kTileSize,
+                                       tileRingW[index], tileRingH[index]);
+    }
+
     void PageIdFeedbackPass::drainReadback(uint32_t index) {
         if (index >= readbackRing.size() || !ringPrimed[index]) return;
 
@@ -125,7 +174,10 @@ namespace renderer {
 
         const uint32_t slot = ctx.frameIndex % frameCount;
 
+        const bool tileReadbackLive = ensureTileReadback(ctx.device, frameCount, tiles);
+
         drainReadback(slot);
+        if (tileReadbackLive) drainTileReadback(slot);
 
         struct FeedbackData {
             rgResourceHandle worldPos;
@@ -249,6 +301,30 @@ namespace renderer {
                 cmdList.getGraphicsCommandList()->ResourceBarrier(1, &toCopy);
 
                 ringPrimed[slot] = true;
+
+                // Tool A. Taken after the dedup has run, so the tile grid copied here is
+                // the same one the frame's unique list was compacted from.
+                if (slot < tileRing.size() && tileCapacity >= tiles) {
+                    D3D12_RESOURCE_BARRIER tileToCopy = toCopy;
+                    tileToCopy.Transition.pResource   = tileRes->getNative();
+                    tileToCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    tileToCopy.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    cmdList.getGraphicsCommandList()->ResourceBarrier(1, &tileToCopy);
+
+                    cmdList.getGraphicsCommandList()->CopyBufferRegion(
+                        tileRing[slot]->getNative(), 0,
+                        tileRes->getNative(), 0,
+                        static_cast<UINT64>(tiles) * sizeof(uint32_t));
+
+                    std::swap(tileToCopy.Transition.StateBefore, tileToCopy.Transition.StateAfter);
+                    cmdList.getGraphicsCommandList()->ResourceBarrier(1, &tileToCopy);
+
+                    tilePrimed[slot] = true;
+                    tileRingX[slot]  = tilesX;
+                    tileRingY[slot]  = tilesY;
+                    tileRingW[slot]  = ctx.renderWidth;
+                    tileRingH[slot]  = ctx.renderHeight;
+                }
             }
         );
     }
@@ -260,6 +336,13 @@ namespace renderer {
         readbackRing.clear();
         ringPrimed.clear();
         readbackCapacity = 0;
+        tileRing.clear();
+        tilePrimed.clear();
+        tileRingX.clear();
+        tileRingY.clear();
+        tileRingW.clear();
+        tileRingH.clear();
+        tileCapacity = 0;
         LOG_INFO("PageIdFeedbackPass destroyed.");
     }
 

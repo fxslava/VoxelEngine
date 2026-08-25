@@ -305,6 +305,11 @@ set(SOURCE_COMPUTE_SVO
     # and a residency query and produces draw items and plug commands, so the
     # overlap and hole laws are provable against fakes.
     src/compute/svo/vistaRenderManager.h src/compute/svo/vistaRenderManager.cpp
+    # Tool B's geometry half: a viewport pick unprojected into a world ray, and the
+    # macro chunks it crosses in order. Device-free and cache-free ON PURPOSE -- a
+    # picker that asked the renderer what is there would agree with the renderer by
+    # construction, which is the one thing it must not do.
+    src/compute/svo/svoRayPicker.h src/compute/svo/svoRayPicker.cpp
     # The machine the frame drives: the ledger and the sink over the real mesh
     # pool. One batch per frame, estimate and mesh chained on one stream inside
     # the tick, so nothing can supersede a batch mid-flight.
@@ -507,6 +512,10 @@ set(TEST_SUITES
     # from the trace and the draw walk is re-run against the recorded record table, so a
     # hole that needs a GPU and a camera route to appear is reproduced from a file.
     tests/suites/test_cache_replay.cpp
+    # Device-free: Tool B's traversal. The picker is only worth anything if it is an
+    # INDEPENDENT answer, so the DDA is asserted on its own terms -- contiguity, order,
+    # no repeats, and the X-uniform grid pitch on the Y axis.
+    tests/suites/test_svo_ray_picker.cpp
     # Device-free: the camera state's JSON round trip. A text format a person hand-edits,
     # so what is asserted is that a partial paste moves only what it names and that no
     # document can put a NaN or a singular frustum into the view matrix.

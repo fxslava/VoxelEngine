@@ -398,6 +398,10 @@ add_test(NAME Vista COMMAND CudaAlgoTests --gtest_filter=VistaTest*)
 # rather than argued about over a screenshot. The fixture is VistaRenderTest.
 add_test(NAME VistaRender COMMAND CudaAlgoTests --gtest_filter=VistaRenderTest*)
 add_test(NAME CacheReplay COMMAND CudaAlgoTests --gtest_filter=CacheReplayTest*)
+# Device-free: the SVO ray picker's traversal. The fixture is SvoRayPickerTest. It is the
+# ground-truth half of the two-tool cross-check, so it is asserted without a renderer --
+# a picker that agreed with the renderer because it asked the renderer proves nothing.
+add_test(NAME SvoRayPicker COMMAND CudaAlgoTests --gtest_filter=SvoRayPickerTest*)
 # Device-free: the Camera Properties panel's JSON. The fixture is CameraStateTest -- the
 # schema is what makes a traced vantage reproducible by hand, so a silent change to it is
 # a change to every camera state anyone has written down.

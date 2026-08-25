@@ -365,6 +365,22 @@ namespace compute {
                     if (reach.isEmpty()) return false;
                     return svo::boundsOverlap(reach, box);
                 });
+
+                // Diagnostics only, and deliberately a different question: the oracle above
+                // is one box around the WHOLE tree, so it answers "inside the authored
+                // region". This answers "how many shapes actually reach here", which is what
+                // the ray picker needs to tell an empty chunk from a chunk inside the hull.
+                geometry->setAstProbe([rocks](const svo::WorldBounds& box) {
+                    uint32_t count = 0;
+                    const svo::CsgTree& tree = rocks->csgTree();
+                    for (const svo::CsgNode& node : tree.nodes()) {
+                        if (!node.isPrimitive) continue;
+                        const svo::WorldBounds solid = tree.solidBounds(node.uuid);
+                        if (solid.isEmpty()) continue;
+                        if (svo::boundsOverlap(solid, box)) ++count;
+                    }
+                    return count;
+                });
             }
         }
 

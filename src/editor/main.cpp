@@ -84,6 +84,24 @@ namespace {
                 options.traceHoles        = true;
             } else if (wcscmp(argv[i], L"--replay-geometry") == 0 && i + 1 < argc) {
                 options.replayGeometryPath = narrow(argv[++i]);
+            } else if (wcscmp(argv[i], L"--replay-seek") == 0 && i + 1 < argc) {
+                options.replaySeekSet   = true;
+                options.replaySeekFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--replay-until") == 0 && i + 1 < argc) {
+                options.replayUntilSet   = true;
+                options.replayUntilFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--pick-settle") == 0 && i + 1 < argc) {
+                options.pickSettleFrames = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--headless-size") == 0 && i + 2 < argc) {
+                options.headlessWidth  = static_cast<uint32_t>(_wtoi(argv[++i]));
+                options.headlessHeight = static_cast<uint32_t>(_wtoi(argv[++i]));
+                options.headless       = true;
+            } else if (wcscmp(argv[i], L"--pick-pixel") == 0 && i + 2 < argc) {
+                options.pickRequested = true;
+                options.pickPixelX = static_cast<uint32_t>(_wtoi(argv[++i]));
+                options.pickPixelY = static_cast<uint32_t>(_wtoi(argv[++i]));
+            } else if (wcscmp(argv[i], L"--pick-after") == 0 && i + 1 < argc) {
+                options.pickAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
             } else if (wcscmp(argv[i], L"--view-mode") == 0 && i + 1 < argc) {
                 const std::string name = narrow(argv[++i]);
                 options.viewMode = parseViewMode(name);

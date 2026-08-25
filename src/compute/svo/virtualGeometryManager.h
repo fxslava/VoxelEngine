@@ -157,6 +157,20 @@ namespace compute::svo {
         render::VistaRenderManager&       vistaRender()     { return m_vistaRender; }
         const render::VistaRenderManager& vistaRenderView() const { return m_vistaRender; }
 
+        // A SHARPER occupancy answer than the one the vista culls with, for diagnostics
+        // only. setVistaOccupancy binds a hull test over the whole CSG tree; this counts
+        // the individual primitives whose solid bounds reach a box. Nothing in the frame
+        // reads it -- a second oracle the traversal trusted is how two cascades come to
+        // disagree about the same volume.
+        using AstProbeFn = std::function<uint32_t(const WorldBounds&)>;
+
+        void setAstProbe(AstProbeFn fn) { m_astProbe = std::move(fn); }
+
+        uint32_t astPrimitivesIn(const WorldBounds& box) const {
+            return m_astProbe ? m_astProbe(box) : 0u;
+        }
+        bool hasAstProbe() const { return static_cast<bool>(m_astProbe); }
+
         // Builds the draw list top-down from the vista's own units. Called from the render
         // side, which is where the camera bands live; the plugs it produces are folded into
         // the NEXT buildNeeded(), so a hole reported here is asked for rather than merely
@@ -337,6 +351,8 @@ namespace compute::svo {
         VistaManager m_vista;
         bool         m_vistaEnabled    = true;
         bool         m_feedbackEnabled = true;
+
+        AstProbeFn   m_astProbe;
 
         render::VistaRenderManager m_vistaRender;
 

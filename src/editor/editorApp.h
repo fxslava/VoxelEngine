@@ -61,6 +61,35 @@ namespace editor {
         // Play a recorded trace back at startup. It owns the camera, so it wins over the
         // headless route -- which is the only way an unattended run can exercise it.
         std::string replayGeometryPath;
+
+        // Park the replay on one frame instead of playing it. This is the forensic mode:
+        // the camera holds a recorded vantage while the live world streams in around it.
+        bool     replaySeekSet = false;
+        uint64_t replaySeekFrame = 0;
+
+        // Play the replay from frame 0 and pause when it REACHES this frame.
+        //
+        // Not the same experiment as seeking to it. The cache is path-dependent -- every
+        // eviction, addition and LRU touch of the whole flight happened before the frame
+        // in question -- so a cold camera parked on the vantage builds a cache that flight
+        // never had. Only the sequential walk reproduces the state under investigation.
+        bool     replayUntilSet = false;
+        uint64_t replayUntilFrame = 0;
+
+        // Frames to wait after the replay pauses before picking. Zero picks immediately,
+        // which is what preserves the state as the flight left it; a few frames let the
+        // in-flight bakes land.
+        uint64_t pickSettleFrames = 0;
+
+        // Fire both pickers at this viewport pixel, once, on the given frame.
+        //
+        // The pixel is in the SCENE TARGET's pixels, so --headless-size has to match the
+        // viewport the coordinate was read off. The horizontal FOV follows the aspect
+        // ratio, so the same pixel in a differently shaped viewport is a different ray.
+        bool     pickRequested = false;
+        uint32_t pickPixelX = 0, pickPixelY = 0;
+        uint64_t pickAfterFrame = 0;
+        uint32_t pickMaxChunks = 512;
     };
 
     enum class CameraDrag {
@@ -119,6 +148,15 @@ namespace editor {
         // Advances the loaded trace and takes the camera to the frame it lands on.
         // True when the replay owns the pose this frame.
         bool applyTraceReplay();
+
+        // Fires Tool A and Tool B at the requested pixel and logs both. Once per run.
+        void firePick();
+
+        bool pickFired = false;
+
+        // Set when a --replay-until walk reaches its target and pauses. UINT64_MAX means
+        // it has not happened yet, so the pick cannot fire early.
+        uint64_t replayPausedAtFrame = UINT64_MAX;
 
         void updatePlayMode(float deltaTime);
 

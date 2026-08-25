@@ -11,6 +11,7 @@
 #include "compute/svo/meshBuilder.h"
 #include "compute/svo/chunkInvalidation.h"
 #include "compute/svo/virtualGeometryManager.h"
+#include "compute/svo/svoRayPicker.h"
 #include "scene/sceneComponents.h"
 #include <cuda.h>
 #include <functional>
@@ -157,6 +158,68 @@ namespace compute::render {
         uint64_t geometryTraceFrames() const { return m_geometryTrace.framesWritten(); }
         const std::string& geometryTracePath() const { return m_geometryTrace.path(); }
 
+        // Tool B. Marches a world ray through the macro chunk grid and asks every oracle
+        // in the engine about each chunk it crosses, separately. It reads state and
+        // changes none, so it is safe to call from a paused replay.
+        void describeRay(const svo::PickRay& ray, uint32_t maxChunks,
+                         svo::RayPickResult& out) const;
+
+        // Prints a describeRay result as [RayPick] lines, the same shape as [HoleAudit].
+        void logRayPick(const svo::RayPickResult& result, uint32_t maxLines) const;
+
+        // Tool A. The PageID feedback pass hands its per-tile grid over here each frame
+        // once the readback lands; without it the dedup keeps only the unique list, which
+        // has thrown away which pixel asked for what.
+        void submitPageIdTiles(const uint32_t* ids, uint32_t tilesX, uint32_t tilesY,
+                               uint32_t tileSize, uint32_t renderWidth,
+                               uint32_t renderHeight);
+
+        struct PageIdPick {
+            bool available = false;
+
+            // How stale the snapshot is. The read is 8x8-downsampled and Halton-jittered,
+            // so the tile answers for ONE pixel of its 64, and that pixel moves each frame.
+            uint64_t sampledFrame = 0;
+            uint32_t tileSize = 0;
+            uint32_t tileX = 0, tileY = 0;
+            uint32_t pixelX = 0, pixelY = 0;
+
+            uint32_t packed = 0;
+
+            // False when the tile decoded to the no-page sentinel, which the shader writes
+            // for sky -- so this is "the rasterizer saw no surface here", not "no data".
+            bool isGeometry = false;
+
+            uint32_t macroIdx = 0;
+            uint32_t lod      = 0;
+            int32_t  cx = 0, cy = 0, cz = 0;
+
+            // The shader packs a GROUP index at a grouped cascade and a macro chunk index
+            // otherwise, so cx/cy/cz above is the group's ANCHOR chunk when grouped.
+            bool     groupedCascade = false;
+            uint32_t unitIdx     = 0xFFFFFFFFu;
+            uint32_t anchorMacro = 0xFFFFFFFFu;
+
+            bool     recordFound  = false;
+            uint8_t  state        = 0;
+            uint16_t storedMask   = 0;
+            uint16_t resolvedMask = 0;
+            uint32_t vertices     = 0;
+            bool     densityResident = false;
+        };
+
+        bool pickPageId(float ndcX, float ndcY, PageIdPick& out) const;
+
+        void logPageIdPick(const PageIdPick& pick) const;
+
+        // An ASCII map of the tiles around a pick: '.' is the no-page sentinel (the
+        // rasterizer saw sky), a digit is the cascade the covering surface asked for.
+        // This is what tells a HOLE from an unlit surface without a screenshot -- a hole
+        // is sky-through-the-world and reads '.', a dark surface still reads a digit.
+        void logPageIdNeighbourhood(const PageIdPick& pick, uint32_t radiusTiles) const;
+
+        bool hasPageIdSnapshot() const { return !m_pageIdTiles.empty(); }
+
         bool hasCachedMesh() const;
 
         bool isCachedGeometryPreferred() const;
@@ -266,6 +329,11 @@ namespace compute::render {
                                  float camVoxX, float camVoxY, float camVoxZ,
                                  const VoxelRenderExtractionConfig& config,
                                  const MeshResolution::CoarseDrawGrid& coarseGrid);
+
+        std::vector<uint32_t> m_pageIdTiles;
+        uint32_t m_pageIdTilesX = 0, m_pageIdTilesY = 0, m_pageIdTileSize = 0;
+        uint32_t m_pageIdWidth = 0, m_pageIdHeight = 0;
+        uint64_t m_pageIdTileFrame = 0;
 
         svo::GeometryTraceWriter m_geometryTrace;
         svo::GeometryTraceFrame  m_geometryTraceScratch;

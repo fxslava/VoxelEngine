@@ -3,6 +3,7 @@
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
 #include "core/frameSync.h"
+#include "compute/svo/voxelRenderManager.h"
 #include "core/logger.h"
 #include "scene/sceneSerializer.h"
 
@@ -150,10 +151,19 @@ namespace editor {
 
         if (!runOptions.replayGeometryPath.empty()) {
             if (traceReplay.load(runOptions.replayGeometryPath)) {
-                traceReplay.setPlaying(true);
-                LOG_INFO("[Editor] Replaying '{}' from startup ({} frames) -- the replay owns "
-                         "the camera, so the headless route does not run.",
-                         runOptions.replayGeometryPath, traceReplay.frameCount());
+                if (runOptions.replaySeekSet) {
+                    traceReplay.seek(runOptions.replaySeekFrame);
+                    traceReplay.setPlaying(false);
+                    LOG_INFO("[Editor] Replaying '{}' PARKED on frame {} of {} -- the camera "
+                             "holds that vantage while the live world streams in around it.",
+                             runOptions.replayGeometryPath, traceReplay.currentFrame(),
+                             traceReplay.frameCount());
+                } else {
+                    traceReplay.setPlaying(true);
+                    LOG_INFO("[Editor] Replaying '{}' from startup ({} frames) -- the replay "
+                             "owns the camera, so the headless route does not run.",
+                             runOptions.replayGeometryPath, traceReplay.frameCount());
+                }
             }
         }
 
@@ -546,9 +556,72 @@ namespace editor {
         context.cmdSetTraceReplaySpeed = [this](float speed) { traceReplay.setSpeed(speed); };
     }
 
+    void EditorApp::firePick() {
+        pickFired = true;
+
+        compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
+        if (!renderManager) {
+            LOG_WARN("[Pick] No voxel render manager -- nothing to pick against.");
+            return;
+        }
+
+        const uint32_t width  = renderer.getSceneWidth();
+        const uint32_t height = renderer.getSceneHeight();
+        if (width == 0 || height == 0) {
+            LOG_WARN("[Pick] The scene target has no size yet; skipping the pick.");
+            return;
+        }
+
+        // Pixel centre, so a pick names the middle of the pixel rather than its corner.
+        const float ndcX = ((static_cast<float>(runOptions.pickPixelX) + 0.5f)
+                            / static_cast<float>(width)) * 2.0f - 1.0f;
+        const float ndcY = 1.0f - ((static_cast<float>(runOptions.pickPixelY) + 0.5f)
+                                   / static_cast<float>(height)) * 2.0f;
+
+        const DirectX::XMFLOAT3 eye = camera.getPosition();
+        LOG_INFO("[Pick] ==== pixel ({},{}) of {}x{} -> NDC ({:.6f}, {:.6f}) ====",
+                 runOptions.pickPixelX, runOptions.pickPixelY, width, height, ndcX, ndcY);
+        LOG_INFO("[Pick] camera eye ({:.3f}, {:.3f}, {:.3f}) yaw {:.4f} pitch {:.4f} "
+                 "fovY {:.4f} near {:.3f} far {:.1f} aspect {:.5f}",
+                 eye.x, eye.y, eye.z, camera.getYaw(), camera.getPitch(), camera.getFovY(),
+                 camera.getNearPlane(), camera.getFarPlane(),
+                 static_cast<float>(width) / static_cast<float>(height));
+
+        // --- Tool A: the rasterized PageID at that pixel ---
+        compute::render::VoxelRenderManager::PageIdPick pagePick;
+        renderManager->pickPageId(ndcX, ndcY, pagePick);
+        renderManager->logPageIdPick(pagePick);
+        renderManager->logPageIdNeighbourhood(pagePick, 12);
+
+        // --- Tool B: the mathematical ray through the SVO ---
+        compute::svo::PickRay ray;
+        if (!compute::svo::rayFromNdc(camera.getViewMatrix(), camera.getProjectionMatrix(),
+                                      ndcX, ndcY, ray)) {
+            LOG_WARN("[Pick] The view-projection is singular; no ray.");
+            return;
+        }
+
+        compute::svo::RayPickResult result;
+        renderManager->describeRay(ray, runOptions.pickMaxChunks, result);
+        renderManager->logRayPick(result, runOptions.pickMaxChunks);
+
+        LOG_INFO("[Pick] ==== end ====");
+    }
+
     bool EditorApp::applyTraceReplay() {
         compute::svo::TraceCameraPose pose;
         if (!traceReplay.tick(pose)) return false;
+
+        // Checked AFTER the tick, so the cursor has actually landed on the target frame
+        // and the pose applied below is that frame's -- pausing a tick early would pick
+        // the frame before the one asked for.
+        if (runOptions.replayUntilSet && traceReplay.isPlaying()
+            && traceReplay.currentFrame() >= runOptions.replayUntilFrame) {
+            traceReplay.setPlaying(false);
+            LOG_INFO("[Editor] Sequential replay reached frame {} -- pausing. The cache here "
+                     "is the one the flight built, evictions and all.",
+                     traceReplay.currentFrame());
+        }
 
         // A loaded-but-paused replay still owns the pose: scrubbing the slider has to move
         // the camera, and letting the mouse drift it between scrubs would make the frame
@@ -809,6 +882,21 @@ namespace editor {
                 viewportHeight = runOptions.headlessHeight;
                 viewportResized = renderer.getSceneWidth()  != viewportWidth
                                || renderer.getSceneHeight() != viewportHeight;
+            }
+
+            // After the extraction, so the caches answer for the frame the camera is on;
+            // before the present, so a --exit-after-frame run cannot leave without it.
+            if (runOptions.replayUntilSet && replayPausedAtFrame == UINT64_MAX
+                && traceReplay.isLoaded() && !traceReplay.isPlaying()) {
+                replayPausedAtFrame = frameCount;
+            }
+
+            if (runOptions.pickRequested && !pickFired) {
+                const bool due = runOptions.replayUntilSet
+                    ? (replayPausedAtFrame != UINT64_MAX
+                       && frameCount >= replayPausedAtFrame + runOptions.pickSettleFrames)
+                    : (frameCount >= runOptions.pickAfterFrame);
+                if (due) firePick();
             }
 
             if (!renderer.render(scene.registry())) {

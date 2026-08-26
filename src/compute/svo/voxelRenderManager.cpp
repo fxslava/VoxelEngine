@@ -479,8 +479,11 @@ namespace compute::render {
         const uint64_t ceiling =
             (static_cast<uint64_t>(m_pingPong.capacityVertices()) * kBudgetHeadroomPercent) / 100u;
 
+        // The whole band table, not two of it. m_lastLodMaxDist is what the traversal's
+        // desiredLodFor compares against, so handing the governor the same array is what
+        // makes "which cascade belongs here" a single answer.
         const memory::MeshBudgetRings rings =
-            memory::makeCascadeRings(m_lastLodMaxDist[0], m_lastLodMaxDist[1], ceiling);
+            memory::makeCascadeRings(m_lastLodMaxDist, ceiling);
 
         MeshResolution::CoarseDrawGrid coarseGrid;
         coarseGrid.gridX = m_svo->getGridX();

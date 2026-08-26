@@ -282,8 +282,71 @@ TEST(VistaRenderTest, ModeBLeavesNoHoleWhereModeAWouldOpenOne) {
 
     // The trade, stated: A is more detailed where it has the data and blank where it does
     // not; B is uniformly coarser and complete.
+    //
+    // THE TRADE IS ABOUT DRAWING, NOT ABOUT WANTING. Mode B used to request nothing here,
+    // which meant a unit it held coarse over could never become resident and the volume
+    // stayed coarse for good. Both modes ask for the same missing detail now; they differ
+    // only in what they put on screen while it is missing.
     EXPECT_GT(modeA.stats().plugs, 0u);
-    EXPECT_EQ(modeB.stats().plugs, 0u);
+    EXPECT_GT(modeB.stats().plugs, 0u)
+        << "seamless must still ask for the detail it is covering up";
+}
+
+// The decoupling, on its own. Display mode decides what is drawn over a gap; it must never
+// decide whether the gap is asked for. Measured before this: geometry_20260825_235813.trace
+// parked with 2 HOLE(s) and 0 plug(s), frame after frame, over a unit holding 8079
+// vertices' worth of geometry that nothing had requested since the governor demoted it.
+TEST(VistaRenderTest, BothModesRequestAMissingUnitEvenWhenOnlyOneDrawsAHole) {
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 1, blockAt(900));
+
+    // Bands want L0; the L1 root has a run, its L0 children do not.
+    VistaRenderManager modeA = makeRender(VistaRenderMode::MaxDetailWithFallback);
+    modeA.build({ root(1, 0, 0, 0) }, cache, viewWith(Bands::pinnedTo(0)));
+
+    VistaRenderManager modeB = makeRender(VistaRenderMode::SeamlessResidency);
+    modeB.build({ root(1, 0, 0, 0) }, cache, viewWith(Bands::pinnedTo(0)));
+
+    ASSERT_GT(modeA.plugs().size(), 0u);
+    ASSERT_GT(modeB.plugs().size(), 0u);
+
+    // Same addresses, whatever each mode then draws.
+    std::set<uint64_t> wantedByA, wantedByB;
+    for (const VistaPlugRequest& plug : modeA.plugs()) wantedByA.insert(plug.key);
+    for (const VistaPlugRequest& plug : modeB.plugs()) wantedByB.insert(plug.key);
+    EXPECT_EQ(wantedByA, wantedByB);
+
+    // And every request names a real cascade and a real unit, or buildNeeded cannot use it.
+    for (const VistaPlugRequest& plug : modeB.plugs()) {
+        EXPECT_NE(plug.key, compute::svo::kInvalidPageKey);
+        EXPECT_EQ(plug.lod, 0u);
+        EXPECT_EQ(compute::svo::pageKeyLod(plug.key), plug.lod);
+    }
+}
+
+// The other half of the same rule: a unit the traversal never descended into is still
+// wanted. Seamless holds coarse when a sibling is missing, which is a decision about the
+// screen -- if it also stopped the request, the cache could never reach the state that
+// lets the split happen.
+TEST(VistaRenderTest, HoldingCoarseStillAsksForTheChildrenItCoveredUp) {
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 1, blockAt(900));
+    publishAt(cache, 0, 0, 0, 0, blockAt(10));
+
+    VistaRenderManager render = makeRender(VistaRenderMode::SeamlessResidency);
+    render.build({ root(1, 0, 0, 0) }, cache, viewWith(Bands::pinnedTo(0)));
+
+    EXPECT_GT(render.stats().heldCoarse, 0u) << "one child is resident, the rest are not";
+    EXPECT_EQ(render.stats().holes, 0u)      << "nothing is drawn as a gap";
+
+    ASSERT_GT(render.plugs().size(), 0u);
+
+    // The child that IS resident is not asked for again; the ones that are missing are.
+    for (const VistaPlugRequest& plug : render.plugs()) {
+        EXPECT_EQ(plug.lod, 0u);
+        EXPECT_NE(plug.macroIdx, 0u)
+            << "unit (0,0,0) at L0 already holds a run and must not be re-requested";
+    }
 }
 
 // The conservativeness rule, from the draw side. An oracle that says "empty" over a unit

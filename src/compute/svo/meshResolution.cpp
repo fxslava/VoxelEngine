@@ -1,5 +1,6 @@
 #include "compute/svo/meshResolution.h"
 
+#include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/voxelLayer.h"
 
 #include <algorithm>
@@ -128,15 +129,32 @@ namespace compute::render {
             candidate.macroIdx = macroIdx;
             candidate.visible  = m_visibleChunks.count(macroIdx) != 0;
 
-            const float dx = record.cx * 32.0f + 16.0f - camVoxX;
-            const float dy = record.cy * 32.0f + 16.0f - camVoxY;
-            const float dz = record.cz * 32.0f + 16.0f - camVoxZ;
-            candidate.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+            // ONE DISTANCE PER CASCADE, each to the centre of the unit that cascade's run
+            // actually covers. A record is filed at its anchor CHUNK, but a run at cascade
+            // L covers the unit anchored there -- 2^L chunks across -- so its middle is
+            // 2^L * 16 voxels past the anchor on every axis. Measuring them all from the
+            // anchor chunk centre is the L0 answer given to eleven questions, and it is
+            // what let the governor and VistaRenderManager::desiredLodFor disagree about
+            // the same volume.
+            const float anchorVoxX = record.cx * 32.0f;
+            const float anchorVoxY = record.cy * 32.0f;
+            const float anchorVoxZ = record.cz * 32.0f;
 
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 candidate.lodVertices[lod] = record.lod[lod].valid()
                                            ? record.lod[lod].vertexCount : 0u;
+
+                const float half = static_cast<float>(svo::coarseGroupSpan(lod)) * 16.0f;
+
+                const float dx = anchorVoxX + half - camVoxX;
+                const float dy = anchorVoxY + half - camVoxY;
+                const float dz = anchorVoxZ + half - camVoxZ;
+                candidate.lodDistance[lod] = std::sqrt(dx * dx + dy * dy + dz * dz);
             }
+
+            // The sweep's ordering key. L0's unit centre is the anchor chunk's own centre,
+            // so this is the number the governor always sorted by.
+            candidate.distance = candidate.lodDistance[0];
 
             candidate.drawableMask = drawableMaskFor(record, coarseGrid);
 

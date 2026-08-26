@@ -197,8 +197,23 @@ namespace compute::render {
 
         if (m_holes.size() < kMaxRecordedHoles) m_holes.push_back(hole);
 
-        if (m_mode != VistaRenderMode::MaxDetailWithFallback) return;
+        // ASK FOR IT IN EVERY MODE. This used to return here unless the mode was
+        // MaxDetailWithFallback, which tied the request to the way the gap is DRAWN: in
+        // seamless mode a missing unit was counted as a hole and never asked for, so a run
+        // the governor demoted could never come back on its own. Measured on
+        // geometry_20260825_235813.trace: 2 HOLE(s) and 0 plug(s), frame after frame, with
+        // L1 (32,2,28) holding 8079 vertices' worth of geometry that nothing requested.
+        requestPlug(lod, unitIdx, sourceLod);
+    }
+
+    void VistaRenderManager::requestPlug(uint32_t lod, uint32_t unitIdx, uint32_t sourceLod) {
+        const uint32_t macroIdx = anchorMacroOf(lod, unitIdx);
         if (macroIdx == UINT32_MAX) return;
+
+        const svo::GroupAnchor anchor = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+        if (!anchor.valid) return;
+
+        if (m_plugs.size() >= kMaxPlugRequests) return;
 
         // The plug is meshed at the MISSING unit's own extent from whatever coarse data is
         // resident above it -- it is not the ancestor's block drawn in its place. Drawing
@@ -208,11 +223,34 @@ namespace compute::render {
         request.lod       = lod;
         request.unitIdx   = unitIdx;
         request.macroIdx  = macroIdx;
-        request.key       = key;
+        request.key       = svo::makePageKey(anchor.cx, anchor.cy, anchor.cz, lod);
         request.sourceLod = sourceLod;
 
         m_plugs.push_back(request);
         ++m_stats.plugs;
+    }
+
+    void VistaRenderManager::requestMissingChildren(uint32_t lod, uint32_t unitIdx,
+                                                    const MeshResolution& cache) {
+        if (lod == 0) return;
+
+        Unit children[8];
+        const uint32_t count = childrenOf(lod, unitIdx, children);
+
+        for (uint32_t i = 0; i < count; ++i) {
+            const Unit& child = children[i];
+
+            // Air and measured-empty units cover themselves by drawing nothing; asking for
+            // either is asking for a bake that has already been done or is not needed.
+            if (!occupied(child.lod, child.unitIdx)) continue;
+            if (meshedEmpty(child.lod, child.unitIdx)) continue;
+            if (runFor(child.lod, child.unitIdx, cache).valid()) continue;
+
+            // ONE LEVEL PER FRAME, deliberately. When these land the split succeeds and the
+            // traversal descends, which asks for the next level -- convergence a step at a
+            // time rather than a whole subtree demanded from a cold cache at once.
+            requestPlug(child.lod, child.unitIdx, lod);
+        }
     }
 
     void VistaRenderManager::visit(uint32_t lod, uint32_t unitIdx, uint32_t depthLeft,
@@ -238,7 +276,15 @@ namespace compute::render {
                     split = subtreeResident(children[i].lod, children[i].unitIdx, cache,
                                             depthLeft - 1u);
                 }
-                if (!split) ++m_stats.heldCoarse;
+                if (!split) {
+                    ++m_stats.heldCoarse;
+
+                    // Holding coarse is a DISPLAY decision -- the screen shows the parent
+                    // rather than a gap. It must not also be a decision to stop wanting the
+                    // detail, or the cache can never reach the state that lets the split
+                    // happen and the volume stays coarse for good.
+                    requestMissingChildren(lod, unitIdx, cache);
+                }
             }
 
             if (split) {

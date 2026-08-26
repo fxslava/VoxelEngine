@@ -203,6 +203,17 @@ namespace compute::render {
 
         void miss(uint32_t lod, uint32_t unitIdx, const MeshResolution& cache);
 
+        // GENERATION, not display. Pushed whenever a unit the screen wants is not in the
+        // cache -- whether the traversal then draws a coarser ancestor over it or leaves a
+        // hole is a separate question, answered by the mode.
+        void requestPlug(uint32_t lod, uint32_t unitIdx, uint32_t sourceLod);
+
+        // The children a held-coarse node did not descend into. Seamless mode covers them
+        // by drawing their parent, which is a display decision; without this they were
+        // never asked for either, and the detail could not arrive to make the split
+        // possible on a later frame.
+        void requestMissingChildren(uint32_t lod, uint32_t unitIdx, const MeshResolution& cache);
+
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
 
         VistaRenderConfig m_config;
@@ -212,6 +223,12 @@ namespace compute::render {
         KnownEmptyFn    m_knownEmpty;
 
         static constexpr size_t kMaxRecordedHoles = 512;
+
+        // Requests are the frame's actual output, not a diagnostic, but a traversal that
+        // held coarse over a cold region could name thousands of units in one build. The
+        // needed set is rebuilt every frame, so a capped list costs at most a frame of
+        // latency on whatever falls off the end; an uncapped one costs the frame.
+        static constexpr size_t kMaxPlugRequests = 4096;
 
         std::vector<VistaNode>        m_list;
         std::vector<VistaPlugRequest> m_plugs;

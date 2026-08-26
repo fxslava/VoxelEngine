@@ -13,6 +13,9 @@ namespace {
         uint16_t drawable = 0;
         uint32_t remaining[svo::SVO_MAX_LODS] = {};
 
+        // Per cascade, to the centre of the unit that cascade's run covers.
+        float lodDistance[svo::SVO_MAX_LODS] = {};
+
         uint32_t liveBlocks() const {
             uint32_t count = 0;
             for (const uint32_t vertices : remaining) if (vertices != 0) ++count;
@@ -30,17 +33,26 @@ namespace {
 
 }
 
-MeshBudgetRings makeCascadeRings(float lod0Max, float lod1Max, uint64_t budgetVertices) {
+MeshBudgetRings makeCascadeRings(const float* lodMaxDist, uint64_t budgetVertices) {
     MeshBudgetRings rings;
     rings.budgetVertices = budgetVertices;
 
-    rings.lodMaxDistance[0] = lod0Max;
-    if (svo::SVO_MAX_LODS > 1) rings.lodMaxDistance[1] = std::max(lod1Max, lod0Max);
+    if (lodMaxDist == nullptr) return rings;
 
-    for (uint32_t lod = 2; lod < svo::SVO_MAX_LODS; ++lod) {
-        rings.lodMaxDistance[lod] = rings.lodMaxDistance[lod - 1] * 2.0f;
+    // Copied, not derived. These are the same numbers desiredLodFor() compares against, so
+    // the governor and the traversal now answer "which cascade belongs at this distance"
+    // from one table instead of two.
+    float previous = 0.0f;
+    for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+        // Monotonic by construction: a band that went backwards would make a coarser
+        // cascade the finest permitted somewhere, and finestPermittedLod would answer with
+        // whichever ring it met first.
+        previous = std::max(lodMaxDist[lod], previous);
+        rings.lodMaxDistance[lod] = previous;
     }
 
+    // The last cascade is the far field and has no outer edge; a finite one there means a
+    // volume beyond it is permitted NO cascade at all.
     if (svo::SVO_MAX_LODS > 0) {
         rings.lodMaxDistance[svo::SVO_MAX_LODS - 1] = std::numeric_limits<float>::max();
     }
@@ -72,8 +84,9 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         entry.drawable = candidate.drawableMask;
 
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            entry.remaining[lod] = candidate.lodVertices[lod];
-            plan.verticesBefore += candidate.lodVertices[lod];
+            entry.remaining[lod]    = candidate.lodVertices[lod];
+            entry.lodDistance[lod]  = candidate.lodDistance[lod];
+            plan.verticesBefore    += candidate.lodVertices[lod];
         }
 
         if (entry.liveBlocks() != 0) working.push_back(entry);
@@ -110,11 +123,21 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         }
     };
 
+    // DEMOTION, cascade by cascade, each judged at its own unit's centre.
+    //
+    // The old form asked finestPermittedLod() once per RECORD and dropped everything finer
+    // than the answer. That is the same rule -- the rings increase, so a cascade is
+    // permitted exactly when its own distance is inside its own ring -- but it fed one
+    // distance to eleven questions, and that distance was the L0 one.
     for (Working& chunk : working) {
-        const uint32_t finest = finestPermittedLod(chunk.distance, rings);
-
-        for (uint32_t lod = 0; lod < finest && lod < svo::SVO_MAX_LODS; ++lod) {
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if (chunk.remaining[lod] == 0) continue;
             if (chunk.drawableBlocks() <= 1) break;
+
+            const float distance = chunk.lodDistance[lod];
+            if (!std::isfinite(distance)) continue;
+            if (distance <= rings.lodMaxDistance[lod]) continue;
+
             release(chunk, lod,  true);
         }
     }

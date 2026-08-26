@@ -473,9 +473,11 @@ namespace compute::svo {
             }
         }
 
-        // The third way in, and it exists only in Mode A. The render list found a unit the
-        // screen wanted and the cache did not hold; asking for it here is what turns a
-        // counted hole into one that closes. Mode B produces none by construction.
+        // The third way in, and it works in EVERY render mode now. The render list found a
+        // unit the screen wanted and the cache did not hold; asking for it here is what
+        // turns a counted hole into one that closes. It used to be Mode A only, which tied
+        // wanting a unit to how its absence is drawn -- so in seamless mode a run the
+        // budget governor demoted was reported as a hole every frame and never re-baked.
         m_stats.plugChunks = 0;
         for (const render::VistaPlugRequest& plug : m_vistaRender.plugs()) {
             if (plug.key == kInvalidPageKey) continue;

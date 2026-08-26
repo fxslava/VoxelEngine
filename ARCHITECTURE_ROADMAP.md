@@ -922,25 +922,99 @@ thread that binds the CUDA context itself, with an atomic cancel and an atomic p
 density arena and the SVO page tables are not reachable from the pass. That half of rule 1 is
 already true and is not being rebuilt.
 
+**What now also holds.** The four items below were open and are closed; `finishVoxelize()` no
+longer exists.
+
+- **The bake streams; it is not a whole-layer transaction.** `OfflineVoxelizeRequest::sink` takes
+  each sector as it is encoded, and `sectorStoreSink()` binds that to the layer's own
+  `SectorBitstreamStore`. Peak host memory is one sector, not one layer.
+- **Publication is separated from mutation, and is sliced.** `settleVoxelize()` registers the
+  layer and opens a stamp cursor; `drainVoxelizeStamp()` walks it at `kStampSectorsPerFrame`
+  sectors per tick, so no frame carries the whole walk. `markDensityDirty()` is called once, at
+  the end, as its own act.
+- **Progress is per cascade, in one unit.** The bake reports through `core::AsyncProgress` as
+  `beginPhase(cascade, cascades + reserved)` with the fraction inside a phase being that
+  cascade's own sectors done over sectors to do. The publish is the reserved final phase.
+- **The editor reads it.** `EditorApp::drawBakeOverlay()` draws the bake's `AsyncProgress` as a
+  bottom-right overlay with the layer uuid, the phase label and a cancel button, while the editor
+  stays live.
+
 **What does not hold yet:**
 
-- **The result is a whole-layer transaction in host RAM.** Every encoded sector accumulates in
-  `OfflineVoxelizeResult::sectors` and is installed in one unbounded main-thread loop in
-  `finishVoxelize()`. Peak host memory is proportional to the layer and the install is a stall.
-  Sectors must be handed to the durable store as they are produced.
-- **Publication is not separated from mutation.** `finishVoxelize()` stamps topology *and* calls
-  `markDensityDirty()` in the same act. Stamping is lawful publication; anything that reaches
-  toward a resident page is not, and the boundary has to be explicit rather than incidental.
-- **Progress is measured in two different units.** `pagesTotal` counts footprint pages;
-  `pagesDone` advances by `kPagesPerSector` per sector, including slots outside the box. The
-  fraction is wrong in both directions and clamps at 1.0. Per rule 8 it is reported per cascade
-  through `core::AsyncProgress`.
-- **Nothing in the editor reads the progress.** `voxelizeRunning()` and `voxelizeProgress()` are
-  defined and have no caller; a multi-minute pass shows the operator nothing.
 - **One pass at a time is a resource constraint, not a policy.** `CsgEvaluator` is single-stream
   and the voxelizer owns one encoder, so a second concurrent pass needs its own evaluator, encoder,
   scratch and stream. Until it has them, refusing the second pass is correct and must stay stated
   as the reason.
+
+#### A coarse group is not its corner chunk
+
+**Strict octree inclusion: a cell at cascade N holds matter if ANY of the cells under it
+does.** The bake already obeys this on the write side, and not by downsampling -- there is no
+mip filter and no arithmetic average anywhere in `OfflineVoxelizer`. Each cascade is evaluated
+independently from the CSG at that cascade's own `voxelStep`, and the two conservative steps
+are `computeVoxelizeFootprint()`, which maps *both* corners of the fine box through
+`coarseGroupOf()`, and `csgCoarseQueryBounds()`, which probes the full coarse page span plus a
+voxel of margin. A coarse page's probe box therefore contains the union of its eight children's
+boxes by construction.
+
+**The violation was on the read side.** `CoarsePager::blendLayersInto()` decided whether a
+baked layer contributed to a coarse group with
+`layer->covers(anchor.cx, anchor.cy, anchor.cz)` -- and `anchor` is `gx * span`, the group's
+*corner* chunk in fine coordinates, while `covers()` tests the layer's fine footprint. That
+judges a parent by one of its eight children.
+
+The failure scales with the cascade, which is why it read as "holes when you zoom out". A group
+at cascade N spans `2^N` fine chunks, so once `span` exceeds the footprint's offset from the
+grid origin, *every* group's anchor falls outside the footprint and the layer contributes
+nothing at all. On `Untitled.scene` (footprint `[57,0,57]..[71,11,71]`) that is every group at
+L7 and above.
+
+Measured A/B at `(0, 3000, -6000)`, the same bake, the predicate the only difference:
+
+| cascade | `covers(anchor)` | `coversGroup(anchor, span)` |
+| --- | --- | --- |
+| L6 blends | 1 | **3** |
+| L7 blends | 0 | **1** |
+
+`refills` was identical (7 and 2) across the A/B: the same groups were asked for, and the
+difference is purely how many of them the layer was permitted to answer. The fix is
+`VoxelLayerDesc::overlapsChunkRange()` behind `VoxelLayer::coversGroup()`, which is the range
+overlap the rule actually calls for.
+
+⚠️ **This does not surface as a `HOLE` in the render list.** Both sides of the A/B report
+`0 HOLE(s)`. A dropped layer contribution is a coarse page that draws and is *missing matter*,
+not a unit nobody has an answer for -- so the far field thins out silently. The counter that
+shows it is `Coarse Ln: ... blends`.
+
+**Still open, and a different question:** the bake point-samples the SDF at each cascade's own
+step, so a feature thinner than a coarse voxel can vanish from a coarse cascade. That is
+inherent to evaluating rather than downsampling, and the conservative answer for it would be to
+dilate the band with the cascade, not to change the aggregation rule. Nothing measured so far
+needs it.
+
+#### A baked layer is world, and the AST is only half the answer
+
+**Voxelizing a layer destroys the primitives it baked.** That is the point of the pass -- the
+frozen layer replaces them -- but it means the CSG tree is not a description of the world once a
+bake has published. A scene whose every shape has been baked has an *empty* AST and a full world.
+
+This was measured on `Untitled.scene`: the empty-space culling oracle bound in
+`SimulationEngine` asked `csgTree().worldBounds()` and nothing else, so at the instant the bake
+published, the render list went from `508 root(s) ... -> 341 drawn` to `508 root(s) ... -> 0
+drawn | 508 culled empty`. The geometry did not fail to stream; it was culled as sky. Everything
+downstream was working -- the bake wrote 2931 pages across 11 cascades, topology stamped, and the
+compositor blended the layer -- and none of it could be seen.
+
+The rule is now one named function, `worldMayHoldGeometry(astReach, bakedReach, box)`, over the
+world's **two** density sources: the live CSG tree, and the layers already baked out of it. A
+layer's reach is `layerFootprintBounds()`, which is `pageBoxWorldBounds()` at cascade 0 over its
+chunk footprint -- the same arithmetic the bake and the estimate use, so the three cannot drift.
+`LayerOccupancyTest` pins it device-free.
+
+**A still camera does not rediscover this on its own.** The vista caches its shells until
+something invalidates them, so publishing a layer calls `noteVoxelLayersChanged()`, which is
+also what the cold `.voxel` sidecar load calls. Without it the answer changes and the shells do
+not.
 
 #### The compression path is proved against the raw path, at every cascade
 

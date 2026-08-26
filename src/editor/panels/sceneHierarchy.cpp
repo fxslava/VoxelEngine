@@ -7,6 +7,7 @@
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
 #include "compute/svo/csgTree.h"
+#include "compute/svo/svoManager.h"
 #include "core/engineContext.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
@@ -22,6 +23,7 @@
 
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
@@ -1603,6 +1605,65 @@ namespace editor {
         if (edited) scene->markDirty();
     }
 
+    void SceneHierarchy::drawVoxelLayerStorage(entt::entity entity) {
+        if (!context || !context->queryVoxelLayerStorage || !scene) return;
+
+        const auto* id = scene->registry().try_get<core::UUIDComponent>(entity);
+        if (!id || id->value == 0) return;
+
+        const core::EngineContext::VoxelLayerStorageReport report =
+            context->queryVoxelLayerStorage(id->value);
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Storage");
+
+        if (!report.known) {
+            ImGui::TextDisabled("(no density registered -- nothing has been baked into "
+                                "this layer in this session)");
+            return;
+        }
+
+        const double storedMiB = report.storedBytes / (1024.0 * 1024.0);
+        const double rawMiB    = report.rawBytes / (1024.0 * 1024.0);
+
+        if (!report.compressed) {
+            // Raw is the baseline the ratio is measured against, so it has no ratio of its
+            // own. Saying "100%" would read as a codec that achieved nothing.
+            ImGui::ProgressBar(1.0f, ImVec2(-FLT_MIN, 0.0f), "Uncompressed");
+            ImGui::TextDisabled("%.2f MiB over %llu chunk(s), stored raw.",
+                                storedMiB, (unsigned long long)report.chunks);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("This layer was baked with 'Compress the baked density'\n"
+                                  "off, so every page is a dense array of one byte per voxel\n"
+                                  "-- a fixed %u B per chunk whatever is in it.",
+                                  static_cast<unsigned>(compute::svo::SVO_PAGE_VOXELS));
+            }
+            return;
+        }
+
+        const float ratio = report.ratio();
+
+        char overlay[64];
+        std::snprintf(overlay, sizeof(overlay), "Comp: %.0f%%", ratio * 100.0f);
+
+        ImGui::ProgressBar(std::min(ratio, 1.0f), ImVec2(-FLT_MIN, 0.0f), overlay);
+
+        ImGui::TextDisabled("%.2f MiB of %.2f MiB raw, over %llu chunk(s).",
+                            storedMiB, rawMiB, (unsigned long long)report.chunks);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Encoded size as a percentage of what the same chunks would\n"
+                              "cost stored raw (%u B per chunk plus its TOC entry). Lower\n"
+                              "is better; the bar filling up means the codec is finding\n"
+                              "little to remove, which is what solid noisy rock looks like.\n\n"
+                              "This is the encoder's answer, not the dialog's estimate.",
+                              static_cast<unsigned>(compute::svo::SVO_PAGE_VOXELS));
+        }
+
+        if (report.fileBacked) {
+            ImGui::TextDisabled("Backed by a .voxel sidecar; sectors fault in by radius.");
+        }
+    }
+
     void SceneHierarchy::drawVoxelLayerSection(entt::entity entity) {
         auto* layer = scene->registry().try_get<core::VoxelLayerComponent>(entity);
         if (!layer) return;
@@ -1644,6 +1705,8 @@ namespace editor {
         ImGui::TextDisabled("LOD mask: 0x%X", layer->lodMask);
         ImGui::TextDisabled("Content generation: %llu",
                             static_cast<unsigned long long>(layer->contentGeneration));
+
+        drawVoxelLayerStorage(entity);
 
         ImGui::Spacing();
         ImGui::TextWrapped("A frozen layer is world-locked: freezing collapses the transform "

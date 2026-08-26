@@ -482,6 +482,25 @@ namespace editor {
             ctx->queryVoxelStorage = [this]() -> core::VoxelStorageSettings {
                 return engineConfig.voxelStorage;
             };
+
+            ctx->queryVoxelLayerStorage =
+                [this](uint64_t uuid) -> core::EngineContext::VoxelLayerStorageReport {
+                core::EngineContext::VoxelLayerStorageReport report;
+
+                compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
+                const compute::svo::VoxelLayer* layer = layers ? layers->find(uuid) : nullptr;
+                if (!layer) return report;
+
+                const compute::svo::VoxelLayerStats stats = layer->stats();
+
+                report.known       = true;
+                report.compressed  = layer->storageMode() == compute::svo::VoxelStorageMode::Compressed;
+                report.chunks      = stats.totalChunks;
+                report.storedBytes = stats.storedBytes;
+                report.rawBytes    = stats.totalChunks * compute::svo::rawBytesPerChunk();
+                report.fileBacked  = layer->isFileBacked();
+                return report;
+            };
             ctx->cmdApplyVoxelStorage = [this](const core::VoxelStorageSettings& storage) {
                 engineConfig.voxelStorage = storage;
 
@@ -1914,20 +1933,14 @@ namespace editor {
             ++opened;
 
             if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
-                const compute::svo::SvoWorldConfig config = svo->getWorldConfig();
-                const float sx = config.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
-                const float sy = config.getVoxelSizeY() * compute::svo::SVO_PAGE_DIM;
-                const float sz = config.getVoxelSizeZ() * compute::svo::SVO_PAGE_DIM;
-
-                compute::svo::WorldBounds region;
-                region.min = { config.worldMin.x + desc.minCx * sx,
-                               config.worldMin.y + desc.minCy * sy,
-                               config.worldMin.z + desc.minCz * sz };
-                region.max = { config.worldMin.x + (desc.maxCx + 1) * sx,
-                               config.worldMin.y + (desc.maxCy + 1) * sy,
-                               config.worldMin.z + (desc.maxCz + 1) * sz };
-                rocks->markDensityDirty(region);
+                // The same footprint math the bake and the occupancy oracle use. The grid
+                // pitch is uniform in X on every axis, so deriving Y and Z from
+                // getVoxelSizeY/Z here put the region a whole chunk row out.
+                rocks->markDensityDirty(
+                    compute::svo::layerFootprintBounds(desc, svo->getWorldConfig()));
             }
+
+            noteVoxelLayersChanged();
         }
 
         if (opened > 0) {
@@ -1958,6 +1971,12 @@ namespace editor {
                      "No density has been read -- the streamer faults sectors in by radius.",
                      scenePath, opened, missing, dir);
         }
+    }
+
+    void EditorVoxelWorld::noteVoxelLayersChanged() {
+        compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer();
+        compute::svo::VirtualGeometryManager* geometry = rm ? rm->geometry() : nullptr;
+        if (geometry) geometry->vista().invalidate();
     }
 
     void EditorVoxelWorld::cancelVoxelize() {
@@ -2084,6 +2103,26 @@ namespace editor {
             rocks->markDensityDirty(
                 compute::svo::pageBoxWorldBounds(svo->getWorldConfig(), 0,
                                                  pendingFootprint.box[0]));
+        }
+
+        noteVoxelLayersChanged();
+
+        // The encoder's own answer, read back through the same VoxelLayer::stats() the
+        // outliner's compression bar reads. The "complete" line below reports what the bake
+        // streamed; this reports what the layer is holding, and they are different queries.
+        if (compute::svo::VoxelLayerRegistry* registry = simEngine.getVoxelLayers()) {
+            if (const compute::svo::VoxelLayer* baked = registry->find(voxelizingUuid)) {
+                const compute::svo::VoxelLayerStats st = baked->stats();
+                const uint64_t raw = st.totalChunks * compute::svo::rawBytesPerChunk();
+
+                LOG_INFO("[Editor] Layer {:016x} storage: {} -- {:.2f} MiB over {} chunk(s), "
+                         "against {:.2f} MiB raw ({:.0f}% of raw).",
+                         voxelizingUuid,
+                         compute::svo::toString(baked->storageMode()),
+                         st.storedBytes / (1024.0 * 1024.0), st.totalChunks,
+                         raw / (1024.0 * 1024.0),
+                         raw > 0 ? 100.0 * (double)st.storedBytes / (double)raw : 0.0);
+            }
         }
 
         VoxelizeOutcome outcome;

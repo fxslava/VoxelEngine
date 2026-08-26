@@ -454,6 +454,30 @@ namespace core {
 
         std::function<void(const VoxelStorageSettings&)> cmdApplyVoxelStorage;
 
+        // What one baked layer actually cost, once it exists. The dialog's estimate is a
+        // guess from a measured bytes-per-chunk; this is the encoder's answer.
+        struct VoxelLayerStorageReport {
+            bool known      = false;
+            bool compressed = false;
+
+            uint64_t chunks     = 0;
+            uint64_t storedBytes = 0;
+
+            // What the same chunks would occupy as raw dense pages. The denominator of the
+            // ratio, and exactly what a raw bake writes.
+            uint64_t rawBytes = 0;
+
+            bool fileBacked = false;
+
+            // stored / raw. Smaller is better; 1.0 is raw storage.
+            float ratio() const {
+                if (rawBytes == 0) return 0.0f;
+                return static_cast<float>(static_cast<double>(storedBytes)
+                                        / static_cast<double>(rawBytes));
+            }
+        };
+        std::function<VoxelLayerStorageReport(uint64_t)> queryVoxelLayerStorage;
+
         // --- Geometry trace: record and replay ---
 
         std::function<GeometryTraceStatus()> queryGeometryTrace;

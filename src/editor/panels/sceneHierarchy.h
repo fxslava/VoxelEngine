@@ -105,6 +105,7 @@ namespace editor {
         void drawVoxelOperatorSection(entt::entity entity);
         void drawVoxelPrimitiveSection(entt::entity entity);
         void drawVoxelLayerSection(entt::entity entity);
+        void drawVoxelLayerStorage(entt::entity entity);
         void drawVoxelBoxSection(entt::entity entity);
         void drawVoxelCylinderSection(entt::entity entity);
         void drawVoxelCapsuleSection(entt::entity entity);

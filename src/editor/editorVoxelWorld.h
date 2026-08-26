@@ -112,6 +112,11 @@ namespace editor {
         uint64_t voxelizeLayer() const { return voxelizingUuid; }
         void cancelVoxelize();
 
+        // The set of baked layers changed, so the answer to "could this box hold
+        // anything" changed with it. The vista caches its shells until something says
+        // otherwise, and a still camera never rebuilds them on its own.
+        void noteVoxelLayersChanged();
+
         compute::SimulationEngine* simulation() { return available ? &simEngine : nullptr; }
         CudaManager* cudaManager() { return available ? &cuda : nullptr; }
 

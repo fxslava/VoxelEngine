@@ -6,6 +6,8 @@
 #include "compute/svo/sectorSpace.h"
 #include "compute/svo/voxelLayerCache.h"
 #include "compute/svo/voxelLayerFile.h"
+#include "compute/cuda/voxelCodec.h"
+#include "compute/svo/voxelizeFootprint.h"
 #include "scene/sceneComponents.h"
 
 #include <cstdint>
@@ -14,6 +16,13 @@
 #include <vector>
 
 namespace compute::svo {
+    // What one chunk costs stored raw: the dense page plus its table-of-contents entry.
+    // This is the denominator of every compression ratio AND exactly what a raw bake
+    // writes, so the two are the same number by construction rather than by agreement.
+    constexpr uint64_t rawBytesPerChunk() {
+        return uint64_t(SVO_PAGE_VOXELS) + kVoxelTOCEntrySize;
+    }
+
     struct VoxelLayerDesc {
         uint64_t uuid = 0;
 
@@ -41,11 +50,44 @@ namespace compute::svo {
                 && uz >= minCz && uz <= maxCz;
         }
 
+        // Does ANY chunk in [min..max] fall inside the footprint? Strict octree inclusion:
+        // a coarse cell exists if at least one of the cells under it does, so anything
+        // asking on behalf of a whole group must ask about the group's SPAN. Asking
+        // covers() about the group's corner chunk instead judges a parent by one of its
+        // eight children and drops the other seven.
+        bool overlapsChunkRange(int32_t minX, int32_t minY, int32_t minZ,
+                                int32_t maxX, int32_t maxY, int32_t maxZ) const {
+            if (footprintEmpty()) return false;
+            if (maxX < 0 || maxY < 0 || maxZ < 0) return false;
+
+            const uint32_t loX = (uint32_t)(minX > 0 ? minX : 0);
+            const uint32_t loY = (uint32_t)(minY > 0 ? minY : 0);
+            const uint32_t loZ = (uint32_t)(minZ > 0 ? minZ : 0);
+
+            return loX <= maxCx && (uint32_t)maxX >= minCx
+                && loY <= maxCy && (uint32_t)maxY >= minCy
+                && loZ <= maxCz && (uint32_t)maxZ >= minCz;
+        }
+
         uint64_t chunkCount() const {
             if (footprintEmpty()) return 0;
             return (uint64_t)(maxCx - minCx + 1) * (maxCy - minCy + 1) * (maxCz - minCz + 1);
         }
     };
+
+    // The world box a layer's chunk footprint covers. A baked layer is world even
+    // though no AST describes it any more, so anything that culls empty space has to
+    // be able to ask this as well as the CSG tree.
+    WorldBounds layerFootprintBounds(const VoxelLayerDesc& desc, const SvoWorldConfig& config);
+
+    // "Could this box hold anything?" -- the whole of the empty-space culling policy, kept
+    // in one named place so a second caller cannot re-derive it differently. Two reaches,
+    // because the world has two sources: the live CSG tree, and the layers already baked
+    // out of it. Voxelizing destroys the primitives it baked, so a fully baked world has an
+    // EMPTY astReach and is not empty at all -- answering from the AST alone culls every
+    // root and the geometry vanishes the instant the bake publishes.
+    bool worldMayHoldGeometry(const WorldBounds& astReach, const WorldBounds& bakedReach,
+                              const WorldBounds& box);
 
     struct VoxelLayerSectorRef {
         uint32_t lod = 0;
@@ -55,6 +97,11 @@ namespace compute::svo {
 
     struct VoxelLayerStats {
         uint32_t storedChunks = 0;
+
+        // Every cascade, not just LOD0. storedBytes is the whole pool, so a ratio taken
+        // against storedChunks alone would divide all-cascade bytes by fine-cascade pages.
+        uint64_t totalChunks  = 0;
+
         uint64_t storedBytes  = 0;
         uint32_t sectors      = 0;
 
@@ -146,6 +193,20 @@ namespace compute::svo {
 
         bool covers(int32_t cx, int32_t cy, int32_t cz) const { return m_desc.covers(cx, cy, cz); }
 
+        // The conservative test for a whole coarse group, anchored at its corner chunk
+        // and spanning `span` fine chunks on each axis.
+        bool coversGroup(int32_t anchorCx, int32_t anchorCy, int32_t anchorCz,
+                         uint32_t span) const {
+            const int32_t reach = span > 0 ? (int32_t)span - 1 : 0;
+            return m_desc.overlapsChunkRange(anchorCx, anchorCy, anchorCz,
+                                            anchorCx + reach, anchorCy + reach,
+                                            anchorCz + reach);
+        }
+
+        WorldBounds worldBounds(const SvoWorldConfig& config) const {
+            return layerFootprintBounds(m_desc, config);
+        }
+
         VoxelLayerStats stats() const;
 
         size_t hostBytes() const { return m_pool.totalBytes(); }
@@ -198,6 +259,8 @@ namespace compute::svo {
         size_t size() const { return m_layers.size(); }
 
         bool anyCovers(int32_t cx, int32_t cy, int32_t cz) const;
+
+        WorldBounds worldBounds(const SvoWorldConfig& config) const;
 
         size_t hostBytes() const;
 

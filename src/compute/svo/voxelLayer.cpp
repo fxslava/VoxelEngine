@@ -1,5 +1,6 @@
 #include "compute/svo/voxelLayer.h"
 
+#include "compute/svo/csgBounds.h"
 #include "core/logger.h"
 
 #include <algorithm>
@@ -275,10 +276,28 @@ namespace compute::svo {
         const SectorStoreStats& s = m_store.stats();
         out.storedChunks = s.pages[0];
         out.sectors      = s.sectors[0];
+
+        out.totalChunks = 0;
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) out.totalChunks += s.pages[lod];
         out.storedBytes  = m_pool.totalBytes();
         out.fileSectors  = static_cast<uint32_t>(m_file.entries().size());
         out.fileBytes    = m_file.payloadBytes();
         return out;
+    }
+
+    WorldBounds layerFootprintBounds(const VoxelLayerDesc& desc, const SvoWorldConfig& config) {
+        PageBox box;
+        box.empty = desc.footprintEmpty();
+        box.minX = desc.minCx; box.minY = desc.minCy; box.minZ = desc.minCz;
+        box.maxX = desc.maxCx; box.maxY = desc.maxCy; box.maxZ = desc.maxCz;
+        return pageBoxWorldBounds(config, 0, box);
+    }
+
+    bool worldMayHoldGeometry(const WorldBounds& astReach, const WorldBounds& bakedReach,
+                              const WorldBounds& box) {
+        if (!astReach.isEmpty() && boundsOverlap(astReach, box)) return true;
+        if (!bakedReach.isEmpty() && boundsOverlap(bakedReach, box)) return true;
+        return false;
     }
 
     VoxelLayer* VoxelLayerRegistry::add(std::unique_ptr<VoxelLayer> layer) {
@@ -318,6 +337,17 @@ namespace compute::svo {
             if (layer && layer->covers(cx, cy, cz)) return true;
         }
         return false;
+    }
+
+    WorldBounds VoxelLayerRegistry::worldBounds(const SvoWorldConfig& config) const {
+        WorldBounds hull;
+        for (const std::unique_ptr<VoxelLayer>& layer : m_layers) {
+            if (!layer) continue;
+            const WorldBounds box = layer->worldBounds(config);
+            if (box.isEmpty()) continue;
+            hull = hull.isEmpty() ? box : boundsHull(hull, box);
+        }
+        return hull;
     }
 
     size_t VoxelLayerRegistry::hostBytes() const {

@@ -300,7 +300,18 @@ namespace compute::svo {
         for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
             VoxelLayer* layer = owned.get();
 
-            if (!layer || !layer->covers(anchor.cx, anchor.cy, anchor.cz)) continue;
+            // The GROUP, not its corner. A group at this cascade spans coarseGroupSpan(lod)
+            // fine chunks per axis, and strict octree inclusion says it holds matter if ANY
+            // chunk under it does. covers(anchor) asked only about the corner child, so a
+            // layer whose footprint starts mid-group contributed nothing to that group --
+            // and since a group's anchor is gx * span, every cascade coarse enough for
+            // span to exceed the footprint's offset lost the layer entirely. On
+            // Untitled.scene ([57,0,57]..[71,11,71]) that was every group at L7 and above,
+            // which is exactly the far field that showed holes when the camera pulled out.
+            if (!layer || !layer->coversGroup(anchor.cx, anchor.cy, anchor.cz,
+                                              coarseGroupSpan(lod))) {
+                continue;
+            }
 
             const SectorSpace* space = layer->cascades().cascade(lod);
             if (!space || !space->isValid()) continue;

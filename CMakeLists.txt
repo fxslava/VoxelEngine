@@ -482,6 +482,14 @@ add_test(NAME VoxelLayerReconcile COMMAND CudaAlgoTests --gtest_filter=VoxelLaye
 #
 # BOTH FIXTURES NAMED, per 0.5.5 -- a filter that misses one makes it dark.
 add_test(NAME VoxelizeFootprint COMMAND CudaAlgoTests --gtest_filter=VoxelizeFootprintTest*)
+# Device-free: what the vista is allowed to cull as air. Registered on its own because
+# it fails for a reason neither half above can report -- not "the bake is wrong" but
+# "the world forgot the bake happened".
+add_test(NAME LayerOccupancy COMMAND CudaAlgoTests --gtest_filter=LayerOccupancyTest*)
+# BOTH fixtures in test_layer_occupancy.cpp are named. The storage half fails for a
+# different reason -- the ratio the outliner draws divided by the wrong denominator --
+# and a filter that named only the first would leave it dark.
+add_test(NAME LayerStorage COMMAND CudaAlgoTests --gtest_filter=LayerStorageTest*)
 add_test(NAME OfflineVoxelizer COMMAND CudaAlgoTests --gtest_filter=OfflineVoxelizerTest*)
 # The codec-vs-raw oracle, registered separately from the bake above because it
 # fails for a different reason: not "the bake is wrong" but "the two storage

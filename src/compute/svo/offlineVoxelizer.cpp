@@ -2,6 +2,7 @@
 
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/csgCompiler.h"
+#include "compute/svo/voxelLayer.h"
 #include "core/logger.h"
 
 #include <algorithm>
@@ -11,7 +12,6 @@ namespace compute::svo {
     namespace {
         constexpr uint64_t kMeasuredBytesPerChunk = 11264;
 
-        constexpr uint64_t kRawBytesPerChunk = uint64_t(SVO_PAGE_VOXELS) + kVoxelTOCEntrySize;
 
         constexpr size_t kScratchBytes = size_t(kPagesPerSector) * SVO_PAGE_VOXELS;
     }
@@ -363,7 +363,7 @@ namespace compute::svo {
 
     uint64_t estimateVoxelizeBytes(const VoxelizeFootprint& footprint, VoxelStorageMode storage) {
         if (storage != VoxelStorageMode::Raw) return estimateVoxelizeBytes(footprint);
-        return footprint.totalPages() * kRawBytesPerChunk;
+        return footprint.totalPages() * rawBytesPerChunk();
     }
 
 }

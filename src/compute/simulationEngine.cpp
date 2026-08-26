@@ -10,6 +10,7 @@
 #include "compute/svo/tieredBitstreamStore.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/csgBounds.h"
+#include "compute/svo/voxelLayer.h"
 #include "core/debugVariable.h"
 #include "core/engineConfig.h"
 #include "core/logger.h"
@@ -351,19 +352,31 @@ namespace compute {
                     renderer->invalidateCachedChunks(chunks);
                 });
 
-            // Empty-space culling. The vista asks for a sphere; the AST is what says which
-            // of it could hold anything. Without this the shells request sky and bedrock at
-            // every cascade and the batch budget goes to chunks that mesh to nothing.
+            // Empty-space culling. The vista asks for a sphere; the world's two density
+            // sources are what say which of it could hold anything. Without this the shells
+            // request sky and bedrock at every cascade and the batch budget goes to chunks
+            // that mesh to nothing.
             if (svo::VirtualGeometryManager* geometry = m_voxelRenderer->geometry()) {
-                svo::RockModifierSystem* rocks = m_rockSystem.get();
+                svo::RockModifierSystem*  rocks  = m_rockSystem.get();
+                svo::VoxelLayerRegistry*  layers = m_voxelLayers.get();
+                svo::SvoManager*          svo    = m_svoManager.get();
 
-                // Absolute. With heightmaps gone the AST is the whole of the world, so its
-                // bounds are exact rather than conservative: a unit outside them holds air,
-                // and asking for it spends a batch slot on a chunk that meshes to nothing.
-                geometry->setVistaOccupancy([rocks](const svo::WorldBounds& box) {
-                    const svo::WorldBounds reach = rocks->csgTree().worldBounds();
-                    if (reach.isEmpty()) return false;
-                    return svo::boundsOverlap(reach, box);
+                // Absolute. With heightmaps gone the AST plus the baked layers are the whole
+                // of the world, so their hull is exact rather than conservative: a unit
+                // outside it holds air, and asking for it spends a batch slot on a chunk that
+                // meshes to nothing.
+                //
+                // THE AST IS ONLY HALF THE ANSWER. Voxelizing a layer destroys the primitives
+                // it baked, so a world whose every shape has been baked has an EMPTY CSG tree
+                // and this oracle used to answer "air" for all of it -- every root culled
+                // empty, nothing drawn, the geometry gone the instant the bake published. A
+                // baked layer is world; its footprint has to be asked about too.
+                geometry->setVistaOccupancy([rocks, layers, svo](const svo::WorldBounds& box) {
+                    svo::WorldBounds baked;
+                    if (layers && !layers->empty() && svo) {
+                        baked = layers->worldBounds(svo->getWorldConfig());
+                    }
+                    return svo::worldMayHoldGeometry(rocks->csgTree().worldBounds(), baked, box);
                 });
 
                 // Diagnostics only, and deliberately a different question: the oracle above

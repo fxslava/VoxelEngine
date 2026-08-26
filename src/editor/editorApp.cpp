@@ -467,6 +467,14 @@ namespace editor {
     bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
         if (!runOptions.headless) return false;
 
+        if (runOptions.headlessCameraSet) {
+            camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0],
+                                              runOptions.headlessEye[1],
+                                              runOptions.headlessEye[2] },
+                           0.0f, runOptions.headlessPitch, runOptions.headlessPivot);
+            return true;
+        }
+
         constexpr size_t kCount = sizeof(kHeadlessRoute) / sizeof(kHeadlessRoute[0]);
 
         size_t segment = kCount - 1;

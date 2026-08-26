@@ -38,6 +38,15 @@ namespace editor {
 
         bool headless = false;
 
+        // Pin the headless camera to one pose instead of flying the route. The route's
+        // furthest waypoint is (0,240,-800), which never asks for a cascade above L4, so
+        // this is the only way an unattended run reaches the far field where the coarse
+        // cascades draw. Wins over the route; loses to a geometry replay.
+        bool  headlessCameraSet = false;
+        float headlessEye[3]    = { 0.0f, 0.0f, 0.0f };
+        float headlessPitch     = 0.6f;
+        float headlessPivot     = 1000.0f;
+
         uint32_t headlessWidth  = 1920;
         uint32_t headlessHeight = 1080;
 

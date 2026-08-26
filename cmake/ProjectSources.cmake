@@ -622,6 +622,10 @@ set(TEST_SUITES
     tests/suites/test_bitstream_l2.cpp
     tests/suites/test_compositor.cpp
     tests/suites/test_voxel_layer_io.cpp
+    # Device-free: the empty-space culling oracle. A bake destroys the primitives it
+    # baked, so the AST alone cannot answer "could this box hold anything" once a layer
+    # is frozen -- and answering it wrong culls the whole world.
+    tests/suites/test_layer_occupancy.cpp
     tests/suites/test_sector_space.cpp
     tests/suites/test_packet_space.cpp
     # Device-free: merging the pager's one-chunk containers into a packet's, by

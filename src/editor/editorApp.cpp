@@ -172,6 +172,12 @@ namespace editor {
                                                  runOptions.voxelizeLayer,
                                                  runOptions.voxelizeAfterFrame });
 
+        rayLod = runOptions.rayLod < compute::svo::SVO_MAX_LODS ? runOptions.rayLod : 0u;
+        if (rayLod != 0) {
+            LOG_INFO("[Editor] Tool B marches L{} (--pick-lod): one cell is {} chunk(s).",
+                     rayLod, 1u << rayLod);
+        }
+
         if (runOptions.viewMode != renderer::ViewportRenderMode::Count) {
             editorUI.viewportControls().setRenderMode(runOptions.viewMode);
             LOG_INFO("[Editor] Viewport mode: {} (--view-mode).",
@@ -573,8 +579,12 @@ namespace editor {
         firePick(ndcX, ndcY);
     }
 
-    void EditorApp::firePick(float ndcX, float ndcY) {
+    void EditorApp::firePick(float ndcX, float ndcY, bool dropCursor) {
         pickFired = true;
+
+        havePickNdc  = true;
+        lastPickNdcX = ndcX;
+        lastPickNdcY = ndcY;
 
         compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
         if (!renderManager) {
@@ -652,8 +662,12 @@ namespace editor {
         }
 
         compute::svo::RayPickResult result;
-        renderManager->describeRay(ray, runOptions.pickMaxChunks, result);
+        renderManager->describeRay(ray, runOptions.pickMaxChunks, result, rayLod);
         renderManager->logRayPick(result, runOptions.pickMaxChunks);
+
+        out.rayLod        = result.lod;
+        out.raySpanChunks = result.spanChunks;
+        out.rayCellMetres = result.cellMetres;
 
         out.rayOrigin[0] = ray.origin.x; out.rayOrigin[1] = ray.origin.y;
         out.rayOrigin[2] = ray.origin.z;
@@ -687,6 +701,11 @@ namespace editor {
             row.tExit  = report.hit.tExit;
             row.cx = report.hit.cx; row.cy = report.hit.cy; row.cz = report.hit.cz;
             row.macroIdx = report.hit.macroIdx;
+
+            row.anchorCx = report.anchorCx;
+            row.anchorCy = report.anchorCy;
+            row.anchorCz = report.anchorCz;
+            row.anchorMacroIdx = report.anchorMacroIdx;
 
             row.aabbMin[0] = report.hit.aabbMin.x;
             row.aabbMin[1] = report.hit.aabbMin.y;
@@ -801,6 +820,12 @@ namespace editor {
         editorUI.setPickReadout(out);
         editorUI.viewportControls().setPickMarker(ndcX, ndcY);
 
+        if (!dropCursor) {
+            LOG_INFO("[Pick] ==== end (Tool B re-marched at L{}; the cursor was left where "
+                     "it was) ====", result.lod);
+            return;
+        }
+
         svoCursor.lod = runOptions.cursorLod < compute::svo::SVO_MAX_LODS
                       ? runOptions.cursorLod : 0u;
 
@@ -873,6 +898,8 @@ namespace editor {
 
         compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
         if (!svoCursor.active || !renderManager) {
+            cursorBox = renderer::CursorBoxSettings{};
+            editorUI.setCursorCacheLink(EditorUI::CursorCacheLink{});
             editorUI.setPickCursor(readout);
             editorUI.viewportControls().setSvoCursor(box);
             return;
@@ -909,6 +936,8 @@ namespace editor {
         }
 
         if (!report.valid) {
+            cursorBox = renderer::CursorBoxSettings{};
+            editorUI.setCursorCacheLink(EditorUI::CursorCacheLink{});
             editorUI.setPickCursor(readout);
             editorUI.viewportControls().setSvoCursor(box);
             return;
@@ -943,6 +972,32 @@ namespace editor {
         readout.resolvedMask = report.resolvedMask;
         readout.distanceMetres = report.distanceMetres;
         readout.desiredLod     = report.desiredLod;
+
+        for (uint32_t level = 0; level < compute::svo::SVO_MAX_LODS; ++level) {
+            readout.cascadeStored[level]   = report.cascadeStored[level];
+            readout.cascadeResolved[level] = report.cascadeResolved[level];
+            readout.cascadeVertices[level] = report.cascadeVertices[level];
+            readout.cascadeDensity[level]  = report.cascadeDensity[level];
+            readout.cascadeEmpty[level]    = report.cascadeEmpty[level];
+            readout.cascadeUnitIdx[level]  = report.cascadeUnitIdx[level];
+        }
+
+        readout.queueNeeded     = report.queueNeeded;
+        readout.queueAdding     = report.queueAdding;
+        readout.queueEvicting   = report.queueEvicting;
+        readout.queueBatching   = report.queueBatching;
+        readout.queueGuaranteed = report.queueGuaranteed;
+
+        readout.journalKnown     = report.journalKnown;
+        readout.journalBatched   = report.journalBatched;
+        readout.journalPublished = report.journalPublished;
+        readout.journalEmpty     = report.journalEmpty;
+        readout.journalEvicted   = report.journalEvicted;
+        readout.journalDemoted   = report.journalDemoted;
+        readout.journalWithheld  = report.journalWithheld;
+        readout.journalAllocFail = report.journalAllocFail;
+        readout.journalRefused   = report.journalRefused;
+        readout.journalVertices  = report.journalVertices;
 
         char text[1400] = {};
         std::snprintf(text, sizeof(text),
@@ -996,10 +1051,83 @@ namespace editor {
         }
         box.label = label;
 
+        // Same four answers as the label's colour, for the pass that draws the wireframe.
+        static constexpr float kTints[4][3] = {
+            { 0.92f, 0.35f, 0.35f },
+            { 0.43f, 0.92f, 0.51f },
+            { 1.00f, 0.76f, 0.31f },
+            { 0.59f, 0.61f, 0.65f },
+        };
+        const uint32_t tint = box.tint < 4 ? box.tint : 0u;
+
+        cursorBox.enabled = true;
+        cursorBox.boxMin  = report.aabbMin;
+        cursorBox.boxMax  = report.aabbMax;
+        cursorBox.color   = DirectX::XMFLOAT4(kTints[tint][0], kTints[tint][1],
+                                              kTints[tint][2], 1.0f);
+
         renderManager->logUnitPick(report);
+
+        // VIEWPORT -> MEMORY. The panels highlight this address; they are told it rather
+        // than reaching for a cursor, which is what keeps them free of engine pointers.
+        EditorUI::CursorCacheLink link;
+        link.active      = true;
+        link.lod         = report.lod;
+        link.anchorCx    = report.anchorCx;
+        link.anchorCy    = report.anchorCy;
+        link.anchorCz    = report.anchorCz;
+        link.anchorMacro = report.anchorMacro;
+        editorUI.setCursorCacheLink(link);
 
         editorUI.setPickCursor(readout);
         editorUI.viewportControls().setSvoCursor(box);
+    }
+
+    renderer::CursorBoxSettings EditorApp::cursorBoxForRenderer() const {
+        renderer::CursorBoxSettings live = cursorBox;
+        live.depthTest = editorUI.pickCursorDepthTest();
+        return live;
+    }
+
+    void EditorApp::fireUnitProbe(uint64_t frameCount) {
+        compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
+        if (!renderManager) return;
+
+        probeFired = true;
+
+        const uint32_t lod = runOptions.probeLod < compute::svo::SVO_MAX_LODS
+                           ? runOptions.probeLod : 0u;
+
+        int32_t gx = runOptions.probeX;
+        int32_t gy = runOptions.probeY;
+        int32_t gz = runOptions.probeZ;
+
+        if (runOptions.probeIsChunk) {
+            // A unit at L spans 2^L chunks per axis, so the chunk the readout printed is
+            // somewhere inside the unit rather than the unit itself.
+            const int32_t span = 1 << lod;
+            gx /= span; gy /= span; gz /= span;
+
+            LOG_INFO("[UnitProbe] chunk ({},{},{}) at L{} is unit ({},{},{}).",
+                     runOptions.probeX, runOptions.probeY, runOptions.probeZ, lod,
+                     gx, gy, gz);
+        }
+
+        LOG_INFO("[UnitProbe] ==== isolating L{} unit ({},{},{}) at frame {} ====",
+                 lod, gx, gy, gz, frameCount);
+
+        // Park the cursor on it too: the same box, the same readout, and a wireframe
+        // around it in the viewport when someone watches the run.
+        svoCursor.lod = lod;
+        svoCursor.gx = gx; svoCursor.gy = gy; svoCursor.gz = gz;
+        svoCursor.active = true;
+        refreshSvoCursor();
+
+        renderManager->probeUnitCascades(lod, gx, gy, gz,
+                                         runOptions.probeFinestLod < lod
+                                             ? runOptions.probeFinestLod : lod);
+
+        LOG_INFO("[UnitProbe] ==== end ====");
     }
 
     void EditorApp::pollSvoCursorKeys() {
@@ -1026,7 +1154,26 @@ namespace editor {
         moveSvoCursor(dx, dy, dz);
     }
 
+    void EditorApp::routeCacheSelection() {
+        EditorUI::CacheSelectionRequest selection;
+        if (!editorUI.consumeCacheSelection(selection)) return;
+        if (!selection.wanted) return;
+
+        // A cache block names a CHUNK and a cascade; the cursor addresses a UNIT. Setting
+        // the cascade first matters: setSvoCursorFromChunk divides by the span of whatever
+        // cascade is current, so doing it the other way lands on the wrong unit.
+        svoCursor.lod = selection.lod < compute::svo::SVO_MAX_LODS ? selection.lod : 0u;
+        setSvoCursorFromChunk(selection.cx, selection.cy, selection.cz);
+
+        LOG_INFO("[Pick] {} selected L{} chunk ({},{},{}); the 3D cursor moved to unit "
+                 "({},{},{}).",
+                 selection.source, svoCursor.lod, selection.cx, selection.cy, selection.cz,
+                 svoCursor.gx, svoCursor.gy, svoCursor.gz);
+    }
+
     void EditorApp::routePickerRequests() {
+        routeCacheSelection();
+
         PickerRequest request;
         if (!editorUI.consumePickerRequest(request)) return;
 
@@ -1046,6 +1193,17 @@ namespace editor {
         case PickerRequest::Kind::Clear:
             svoCursor = SvoCursor{};
             refreshSvoCursor();
+            break;
+        case PickerRequest::Kind::SetRayLod:
+            // Same ray, coarser grid. Re-marched rather than filtered, and the cursor is
+            // left alone -- changing which cascade you are TRACING is not a new pick.
+            rayLod = request.lod < compute::svo::SVO_MAX_LODS ? request.lod : 0u;
+            if (havePickNdc) {
+                firePick(lastPickNdcX, lastPickNdcY, false);
+            } else {
+                LOG_INFO("[Pick] Tool B is now marching L{}; pick a pixel to trace it.",
+                         rayLod);
+            }
             break;
         case PickerRequest::Kind::None:
             break;
@@ -1106,6 +1264,7 @@ namespace editor {
             editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
             renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
             renderer.setGridSettings(editorUI.gridSettings());
+            renderer.setCursorBox(cursorBoxForRenderer());
             renderer.setViewMode(editorUI.viewportControls().renderMode());
             return;
         }
@@ -1151,6 +1310,7 @@ namespace editor {
 
         renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
         renderer.setGridSettings(editorUI.gridSettings());
+        renderer.setCursorBox(cursorBoxForRenderer());
 
         renderer.setViewMode(editorUI.viewportControls().renderMode());
     }
@@ -1345,6 +1505,18 @@ namespace editor {
                 if (editorUI.consumePickRequest(clickNdcX, clickNdcY)) {
                     firePick(clickNdcX, clickNdcY);
                 }
+            }
+
+            // Same clock as the pick, and for the same reason: under --replay-until the
+            // interesting moment is not an absolute frame number, it is the frame the
+            // replay PARKED on -- the cache the recorded flight built, evictions and all.
+            // Probing at a fixed frame instead would read a cache that had moved on.
+            if (runOptions.probeRequested && !probeFired) {
+                const bool due = runOptions.replayUntilSet
+                    ? (replayPausedAtFrame != UINT64_MAX
+                       && frameCount >= replayPausedAtFrame + runOptions.pickSettleFrames)
+                    : (frameCount >= runOptions.probeAfterFrame);
+                if (due) fireUnitProbe(frameCount);
             }
 
             if (runOptions.pickRequested && !pickFired) {

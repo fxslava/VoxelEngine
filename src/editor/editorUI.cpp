@@ -1666,6 +1666,36 @@ namespace editor {
         uint32_t hovered = UINT32_MAX;
         uint32_t tooSmall = 0;
 
+        // VIEWPORT -> MEMORY. The cursor names a unit; a cached block names a chunk and a
+        // cascade. They meet at the unit's ANCHOR chunk, which is the address the block is
+        // filed under -- so this is an equality, not a search.
+        const auto isCursorBlock = [&](const CacheTreemap::Cell& c) {
+            if (!cursorLink.active) return false;
+            if (c.block == CacheTreemap::kAggregate) {
+                const CacheTreemap::Group& g = tm.groups[c.group];
+                return static_cast<int32_t>(g.cx) == cursorLink.anchorCx
+                    && static_cast<int32_t>(g.cy) == cursorLink.anchorCy
+                    && static_cast<int32_t>(g.cz) == cursorLink.anchorCz;
+            }
+            const core::GeometryCacheBlock& b = tm.blocks[c.block];
+            return b.lod == cursorLink.lod
+                && static_cast<int32_t>(b.cx) == cursorLink.anchorCx
+                && static_cast<int32_t>(b.cy) == cursorLink.anchorCy
+                && static_cast<int32_t>(b.cz) == cursorLink.anchorCz;
+        };
+
+        // The same volume at another cascade: dimmer, because "the cursor's unit is not
+        // cached but its parent is" is the single most useful thing this map can say.
+        const auto isCursorChunk = [&](const CacheTreemap::Cell& c) {
+            if (!cursorLink.active) return false;
+            const uint32_t macro = c.block == CacheTreemap::kAggregate
+                                 ? tm.groups[c.group].macroIdx
+                                 : tm.blocks[c.block].macroIdx;
+            return macro == cursorLink.anchorMacro;
+        };
+
+        uint32_t cursorCell = UINT32_MAX;
+
         for (uint32_t ci = 0; ci < static_cast<uint32_t>(tm.cells.size()); ++ci) {
             const CacheTreemap::Cell& c = tm.cells[ci];
             if (c.rect.width() < 1.0f || c.rect.height() < 1.0f) { ++tooSmall; continue; }
@@ -1691,6 +1721,16 @@ namespace editor {
                 draw->AddRect(p0, p1, edge);
             }
             if (canvasHovered && c.rect.contains(mouse.x, mouse.y)) hovered = ci;
+
+            if (isCursorChunk(c)) {
+                const bool exact = isCursorBlock(c);
+                if (exact) cursorCell = ci;
+
+                draw->AddRect(p0, p1,
+                              ImGui::GetColorU32(exact ? ImVec4(1.0f, 0.85f, 0.25f, 1.0f)
+                                                       : ImVec4(1.0f, 0.85f, 0.25f, 0.35f)),
+                              0.0f, 0, exact ? 3.0f : 1.5f);
+            }
         }
 
         if (tm.groupByChunk) {
@@ -1708,6 +1748,25 @@ namespace editor {
             const CacheTreemap::Cell& c = tm.cells[hovered];
             draw->AddRect(ImVec2(c.rect.x0, c.rect.y0), ImVec2(c.rect.x1, c.rect.y1),
                           ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
+
+            // MEMORY -> VIEWPORT. A block knows its chunk and its cascade, which is exactly
+            // the address the 3D cursor takes. An aggregate cell has no single cascade, so
+            // it hands over its first block's -- the largest, which is the one drawn.
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const core::GeometryCacheBlock& picked =
+                    tm.blocks[c.block == CacheTreemap::kAggregate
+                                  ? tm.order[tm.groups[c.group].first]
+                                  : c.block];
+
+                cacheSelection.wanted = true;
+                cacheSelection.lod    = picked.lod;
+                cacheSelection.cx     = static_cast<int32_t>(picked.cx);
+                cacheSelection.cy     = static_cast<int32_t>(picked.cy);
+                cacheSelection.cz     = static_cast<int32_t>(picked.cz);
+                cacheSelection.source = "Cache Treemap";
+
+                showPickerPanel = true;
+            }
 
             char reserved[32], used[32];
             ImGui::BeginTooltip();
@@ -1746,7 +1805,19 @@ namespace editor {
                                         100.0 * static_cast<double>(b.bytes) / static_cast<double>(totalBytes));
                 }
             }
+            ImGui::Separator();
+            ImGui::TextDisabled("Click to put the 3D cursor on this block.");
             ImGui::EndTooltip();
+        }
+
+        if (cursorLink.active && cursorCell == UINT32_MAX) {
+            char note[160];
+            snprintf(note, sizeof(note),
+                     "3D cursor: L%u chunk (%d,%d,%d) -- NOT in this cache",
+                     cursorLink.lod, cursorLink.anchorCx, cursorLink.anchorCy,
+                     cursorLink.anchorCz);
+            draw->AddText(ImVec2(bounds.x0 + 5.0f, bounds.y0 + 4.0f),
+                          ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.25f, 0.95f)), note);
         }
 
         if (tooSmall > 0) {
@@ -2302,6 +2373,7 @@ namespace editor {
         const float pad   = (cellW > 4.0f && cellH > 4.0f) ? 1.0f : 0.0f;
 
         uint32_t hovered = UINT32_MAX;
+        uint32_t cursorSlot = UINT32_MAX;
 
         for (uint32_t i = 0; i < count; ++i) {
             const core::DensityArenaSlot& s = dv.slots[i];
@@ -2356,6 +2428,19 @@ namespace editor {
                                mouse.y >= p0.y && mouse.y < p1.y) {
                 hovered = i;
             }
+
+            // VIEWPORT -> MEMORY, the density half. A slot holds a page for one unit at one
+            // cascade, keyed by the unit's anchor chunk -- the same address the cursor
+            // carries, so the match is exact.
+            if (cursorLink.active && s.kind != core::DensitySlotKind::Free
+                && s.lod == cursorLink.lod
+                && static_cast<int32_t>(s.cx) == cursorLink.anchorCx
+                && static_cast<int32_t>(s.cy) == cursorLink.anchorCy
+                && static_cast<int32_t>(s.cz) == cursorLink.anchorCz) {
+                cursorSlot = i;
+                draw->AddRect(p0, p1, ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.25f, 1.0f)),
+                              0.0f, 0, 3.0f);
+            }
         }
 
         {
@@ -2371,12 +2456,35 @@ namespace editor {
         draw->AddRect(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
                       ImGui::GetColorU32(kBorder));
 
+        if (cursorLink.active && cursorSlot == UINT32_MAX) {
+            char note[176];
+            snprintf(note, sizeof(note),
+                     "3D cursor: L%u chunk (%d,%d,%d) -- no density page resident",
+                     cursorLink.lod, cursorLink.anchorCx, cursorLink.anchorCy,
+                     cursorLink.anchorCz);
+            draw->AddText(ImVec2(origin.x + 6.0f, origin.y + 4.0f),
+                          ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.25f, 0.95f)), note);
+        }
+
         if (hovered != UINT32_MAX) {
             const core::DensityArenaSlot& s = dv.slots[hovered];
             const uint32_t col = hovered % columns, row = hovered / columns;
             const ImVec2 p0(origin.x + col * cellW, origin.y + row * cellH);
             draw->AddRect(p0, ImVec2(p0.x + cellW - pad, p0.y + cellH - pad),
                           ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
+
+            // MEMORY -> VIEWPORT. A free slot addresses nothing, so it moves nothing.
+            if (s.kind != core::DensitySlotKind::Free
+                && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                cacheSelection.wanted = true;
+                cacheSelection.lod    = s.lod;
+                cacheSelection.cx     = static_cast<int32_t>(s.cx);
+                cacheSelection.cy     = static_cast<int32_t>(s.cy);
+                cacheSelection.cz     = static_cast<int32_t>(s.cz);
+                cacheSelection.source = "Density Cache";
+
+                showPickerPanel = true;
+            }
 
             ImGui::BeginTooltip();
             ImGui::Text("LOD%u slot", static_cast<uint32_t>(s.lod));

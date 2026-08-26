@@ -96,6 +96,25 @@ namespace editor {
         // describeUnit, the clamping and the readout unattended.
         uint32_t cursorWalk = 0;
         uint32_t cursorLod  = 0;
+
+        // Which cascade's grid Tool B marches. Not a filter: at L the DDA steps one unit
+        // (2^L chunks) per cell, so a coarse trace crosses the volumes the coarse cascades
+        // are actually cached and drawn in.
+        uint32_t rayLod = 0;
+
+        // Hand ONE unit to the mesher in isolation and dump the density it reads, then do
+        // the same over the identical world box at every finer cascade. This is what
+        // separates a mesher that failed from a cascade whose samples the surface passes
+        // between; the cursor can say a unit is empty, but only the density says why.
+        //
+        // --probe-chunk names an ANCHOR CHUNK, which is what the cursor readout prints;
+        // --probe-unit names the unit index at that cascade directly.
+        bool     probeRequested = false;
+        bool     probeIsChunk   = false;
+        uint32_t probeLod       = 0;
+        int32_t  probeX = 0, probeY = 0, probeZ = 0;
+        uint64_t probeAfterFrame = 300;
+        uint32_t probeFinestLod  = 0;
     };
 
     enum class CameraDrag {
@@ -157,7 +176,16 @@ namespace editor {
 
         // Fires Tool A and Tool B at one pixel, logs both and fills the Picker panel.
         // Shared by the viewport click and the --pick-pixel command line.
-        void firePick(float ndcX, float ndcY);
+        // `dropCursor` is false when the pick is being RE-run at a different Tool B
+        // cascade: the ray is the same ray, so re-placing the 3D cursor would drag it away
+        // from whatever the user was inspecting.
+        void firePick(float ndcX, float ndcY, bool dropCursor = true);
+
+        // The last pick's pixel, so Tool B can be re-marched at another cascade without
+        // asking for another click, and the cascade it is marched on.
+        bool  havePickNdc = false;
+        float lastPickNdcX = 0.0f, lastPickNdcY = 0.0f;
+        uint32_t rayLod = 0;
 
         void firePickAtPixel(uint32_t px, uint32_t py);
 
@@ -173,6 +201,15 @@ namespace editor {
         };
         SvoCursor svoCursor;
 
+        // The same box the viewport labels, as the renderer wants it: a world AABB, a
+        // colour and the Z-test preference. The wireframe is drawn by CursorBoxPass now,
+        // so it can be occluded by the scene; the panel keeps only the label.
+        renderer::CursorBoxSettings cursorBox;
+
+        // Reads the panel's live Depth Test checkbox on top of whatever the last refresh
+        // decided about position and colour.
+        renderer::CursorBoxSettings cursorBoxForRenderer() const;
+
         // Re-asks every oracle about wherever the cursor now is and pushes the answer to
         // the panel and the viewport box. Cheap: it is one unit, not a walk.
         void refreshSvoCursor();
@@ -185,7 +222,17 @@ namespace editor {
         // right button is held, and a focused text field takes everything.
         void pollSvoCursorKeys();
 
+        // Fires --probe-unit / --probe-chunk once, and parks the cursor on what it probed.
+        void fireUnitProbe(uint64_t frameCount);
+
+        bool probeFired = false;
+
         void routePickerRequests();
+
+        // The memory panels' half of the link: a block clicked in the Treemap or the
+        // Density Cache becomes a cursor move, so a slot of VRAM can be read back as a
+        // place in the world.
+        void routeCacheSelection();
 
         // Set when a --replay-until walk reaches its target and pauses. UINT64_MAX means
         // it has not happened yet, so the pick cannot fire early.

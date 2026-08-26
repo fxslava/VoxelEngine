@@ -132,6 +132,17 @@ namespace compute::svo {
 
         WorldBounds solidBounds(uint64_t uuid) const;
 
+        // Can this node put matter anywhere, as the tree COMPOSES it?
+        //
+        // False for a cutter: a node consumed as the B operand of a Subtract or a
+        // SmoothSubtract only ever removes, however solid its own bounds are.
+        // operatorSolidBounds() already knows this -- a Subtract's solid bounds are
+        // operand A's alone -- but a reader that walks the LEAF primitives instead of the
+        // composed bounds loses it, and then a subtract sphere reads as "a shape reaches
+        // here" in empty air. Walks consumers upward, so a cutter nested under further
+        // operators is still a cutter.
+        bool addsMatter(uint64_t uuid) const;
+
         WorldBounds influenceBounds(uint64_t uuid) const;
 
         const std::vector<WorldBounds>& dirtyRects() const { return m_dirtyRects; }

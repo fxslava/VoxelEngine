@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <vector>
 
 namespace compute::svo {
     namespace {
@@ -749,6 +750,265 @@ namespace compute::svo {
 
         m_stats.batchedChunks += m_batch.size();
         if (!m_batch.empty()) m_stats.schedulingLod = m_batch.front().lod;
+    }
+
+    void VirtualGeometryManager::noteDemotion(uint32_t macroIdx, uint32_t lod) {
+        if (lod >= SVO_MAX_LODS) return;
+
+        ++m_stats.chunksDemoted;
+
+        uint32_t cx = 0, cy = 0, cz = 0;
+        chunkOf(macroIdx, cx, cy, cz);
+        if (!inGrid((int32_t)cx, (int32_t)cy, (int32_t)cz)) return;
+
+        noteJournal(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),
+                    [](BakeJournalEntry& e) { ++e.demoted; });
+    }
+
+    UnitQueueStatus VirtualGeometryManager::queueStatusOf(uint32_t lod, int32_t ux,
+                                                          int32_t uy, int32_t uz) const {
+        UnitQueueStatus out;
+        if (lod >= SVO_MAX_LODS || !inUnitGrid(lod, ux, uy, uz)) return out;
+
+        const uint32_t span = coarseGroupSpan(lod);
+        const int32_t  cx = ux * static_cast<int32_t>(span);
+        const int32_t  cy = uy * static_cast<int32_t>(span);
+        const int32_t  cz = uz * static_cast<int32_t>(span);
+        if (!inGrid(cx, cy, cz)) return out;
+
+        const PageKey key = makePageKey(cx, cy, cz, lod);
+
+        out.valid         = true;
+        out.measuredEmpty = m_emptyPairs.count(key) != 0;
+
+        for (const NeededChunk& chunk : m_needed) {
+            if (chunk.key != key) continue;
+            out.needed     = true;
+            out.guaranteed = chunk.guaranteed;
+            out.distSq     = chunk.distSq;
+            break;
+        }
+
+        for (const AdditionCandidate& candidate : m_frame.additions()) {
+            if (candidate.key == key) { out.adding = true; break; }
+        }
+
+        for (const EvictionCandidate& candidate : m_frame.evictions()) {
+            if (candidate.key == key) { out.evicting = true; break; }
+        }
+
+        for (const BatchChunk& chunk : m_batch) {
+            if (chunk.key == key) { out.batching = true; break; }
+        }
+
+        const auto journalled = m_journal.find(key);
+        if (journalled != m_journal.end()) {
+            out.journalKnown = true;
+            out.journal      = journalled->second;
+        }
+
+        return out;
+    }
+
+    bool VirtualGeometryManager::probeUnit(uint32_t lod, int32_t ux, int32_t uy, int32_t uz,
+                                           UnitDensityProbe& out) {
+        out = UnitDensityProbe{};
+
+        if (!m_cuda || !m_svo || lod >= SVO_MAX_LODS) return false;
+        if (!inUnitGrid(lod, ux, uy, uz)) return false;
+
+        out.lod = lod;
+        out.ux = ux; out.uy = uy; out.uz = uz;
+        out.unitIdx = unitIndex(lod, ux, uy, uz);
+        out.coarse  = coarseAt(lod);
+
+        const SvoWorldConfig config = m_svo->getWorldConfig();
+        const float baseVoxel = config.getVoxelSizeX();
+
+        out.voxelStep  = coarseWorldStep(baseVoxel, lod);
+        out.spanMetres = out.voxelStep * static_cast<float>(kCoarsePageDim);
+        out.bandMetres = kDensityBandVoxels * out.voxelStep;
+
+        out.originWorld[0] = coarsePageWorldOrigin(config.worldMin.x, ux, baseVoxel, lod);
+        out.originWorld[1] = coarsePageWorldOrigin(config.worldMin.y, uy, baseVoxel, lod);
+        out.originWorld[2] = coarsePageWorldOrigin(config.worldMin.z, uz, baseVoxel, lod);
+
+        const uint32_t span = coarseGroupSpan(lod);
+        out.anchorCx = ux * static_cast<int32_t>(span);
+        out.anchorCy = uy * static_cast<int32_t>(span);
+        out.anchorCz = uz * static_cast<int32_t>(span);
+
+        const auto stateNow = [&]() -> uint32_t {
+            if (out.coarse) return m_svo->coarsePageState(lod, out.unitIdx);
+
+            const uint32_t* table = m_svo->getHostPageTable();
+            if (!table) return SVO_PAGE_EMPTY;
+            return table[macroIndex(out.anchorCx, out.anchorCy, out.anchorCz)];
+        };
+
+        out.pageStateBefore = stateNow();
+        out.pageState       = out.pageStateBefore;
+        out.residentBefore  = svoPageIsResident(out.pageStateBefore);
+
+        // FORCED, not opportunistic. A probe that reported "no density" because the arena
+        // was busy would answer a question nobody asked.
+        uint32_t page = UINT32_MAX;
+        if (out.coarse) {
+            if (m_coarsePager) m_coarsePager->makeResident(lod, out.unitIdx, page, m_stream);
+        } else if (m_pager) {
+            m_pager->makeResident(out.anchorCx, out.anchorCy, out.anchorCz, page, m_stream,
+                                  DensityPager::ResidencyMode::Forced,
+                                  DensityPager::ResidencyPurpose::Requested);
+        }
+        CUDA_CHECK(cuStreamSynchronize(m_stream));
+
+        out.pageState     = stateNow();
+        out.residentAfter = svoPageIsResident(out.pageState);
+        out.pageIndex     = out.residentAfter ? out.pageState : page;
+
+        refreshSampling();
+        const SvoManager::LodSampling& s = m_sampling[lod];
+
+        std::vector<uint8_t> density;
+        if (out.residentAfter && s.pool != 0 && s.dim == kCoarsePageDim) {
+            density.resize(kCoarsePageBytes);
+            const CUdeviceptr src = s.pool
+                                  + static_cast<size_t>(out.pageIndex) * kCoarsePageBytes;
+            out.pageRead = (cuMemcpyDtoH(density.data(), src, kCoarsePageBytes) == CUDA_SUCCESS);
+        }
+
+        if (out.pageRead) {
+            const uint32_t dim = kCoarsePageDim;
+            const auto at = [&](uint32_t lx, uint32_t ly, uint32_t lz) -> uint8_t {
+                return density[(size_t)ly * dim * dim + (size_t)lz * dim + lx];
+            };
+
+            out.samples = kCoarsePageBytes;
+
+            uint64_t total = 0;
+            for (uint32_t ly = 0; ly < dim; ++ly) {
+                for (uint32_t lz = 0; lz < dim; ++lz) {
+                    for (uint32_t lx = 0; lx < dim; ++lx) {
+                        const uint8_t d = at(lx, ly, lz);
+                        total += d;
+
+                        if (d < out.minDensity) out.minDensity = d;
+                        if (d > out.maxDensity) {
+                            out.maxDensity = d;
+                            out.maxAt[0] = (int32_t)lx;
+                            out.maxAt[1] = (int32_t)ly;
+                            out.maxAt[2] = (int32_t)lz;
+                        }
+
+                        if (d > kDensityIsovalue) {
+                            ++out.aboveIso;
+
+                            const int32_t at[3] = { (int32_t)lx, (int32_t)ly, (int32_t)lz };
+                            for (int axis = 0; axis < 3; ++axis) {
+                                if (out.occupiedMin[axis] < 0 || at[axis] < out.occupiedMin[axis]) {
+                                    out.occupiedMin[axis] = at[axis];
+                                }
+                                if (at[axis] > out.occupiedMax[axis]) out.occupiedMax[axis] = at[axis];
+                            }
+                        }
+                        if (d == kDensityIsovalue) ++out.atIso;
+                        if (d == 0)                ++out.saturatedEmpty;
+                        if (d == 255)              ++out.saturatedSolid;
+                    }
+                }
+            }
+            out.meanDensity = static_cast<double>(total) / static_cast<double>(out.samples);
+
+            // The band is what makes this a distance rather than a number: everything
+            // further than `band` from the surface quantises to 0, so a page of zeroes is
+            // "empty by at least a band", and anything above that says exactly how close
+            // the nearest surface came to the nearest SAMPLE POINT.
+            out.nearestSurfaceMetres =
+                (out.maxDensity > kDensityIsovalue)
+                    ? 0.0f
+                    : (static_cast<float>(kDensityIsovalue) - static_cast<float>(out.maxDensity))
+                      / static_cast<float>(kDensityIsovalue) * out.bandMetres;
+
+            // Interior only: every edge and cell here is decided by this page alone, so a
+            // zero is a statement about the density and not about a missing neighbour.
+            for (uint32_t ly = 0; ly < dim; ++ly) {
+                for (uint32_t lz = 0; lz < dim; ++lz) {
+                    for (uint32_t lx = 0; lx < dim; ++lx) {
+                        const bool inA = at(lx, ly, lz) > kDensityIsovalue;
+
+                        if (lx + 1 < dim) {
+                            ++out.interiorEdges;
+                            if (inA != (at(lx + 1, ly, lz) > kDensityIsovalue)) ++out.crossingEdges;
+                        }
+                        if (ly + 1 < dim) {
+                            ++out.interiorEdges;
+                            if (inA != (at(lx, ly + 1, lz) > kDensityIsovalue)) ++out.crossingEdges;
+                        }
+                        if (lz + 1 < dim) {
+                            ++out.interiorEdges;
+                            if (inA != (at(lx, ly, lz + 1) > kDensityIsovalue)) ++out.crossingEdges;
+                        }
+                    }
+                }
+            }
+
+            for (uint32_t ly = 0; ly + 1 < dim; ++ly) {
+                for (uint32_t lz = 0; lz + 1 < dim; ++lz) {
+                    for (uint32_t lx = 0; lx + 1 < dim; ++lx) {
+                        ++out.interiorCells;
+
+                        uint32_t inside = 0;
+                        for (uint32_t c = 0; c < 8; ++c) {
+                            const uint32_t cx = lx + (c & 1u);
+                            const uint32_t cy = ly + ((c >> 1) & 1u);
+                            const uint32_t cz = lz + ((c >> 2) & 1u);
+                            if (at(cx, cy, cz) > kDensityIsovalue) ++inside;
+                        }
+                        if (inside != 0 && inside != 8) ++out.crossingCells;
+                    }
+                }
+            }
+        }
+
+        // The engine's own answer, from the kernel the bake uses, on its own buffers so a
+        // probe fired mid-frame cannot corrupt a batch in flight.
+        if (s.pool != 0 && s.pageTable != 0 && s.dim != 0) {
+            CUdeviceptr dRequest = 0, dCells = 0, dVertices = 0;
+            if (cuMemAlloc(&dRequest, sizeof(McChunkRequest)) == CUDA_SUCCESS &&
+                cuMemAlloc(&dCells, sizeof(uint32_t)) == CUDA_SUCCESS &&
+                cuMemAlloc(&dVertices, sizeof(uint32_t)) == CUDA_SUCCESS) {
+
+                const McChunkRequest request = {
+                    static_cast<uint16_t>(ux), static_cast<uint16_t>(uy),
+                    static_cast<uint16_t>(uz), static_cast<uint16_t>(lod)
+                };
+
+                CUDA_CHECK(cuMemcpyHtoDAsync(dRequest, &request, sizeof(request), m_stream));
+                CUDA_CHECK(cuMemsetD32Async(dCells, 0, 1, m_stream));
+                CUDA_CHECK(cuMemsetD32Async(dVertices, 0, 1, m_stream));
+
+                const uint32_t block = (s.dim < 16) ? s.dim : 16;
+                m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
+                    1, 1, 1,  block, block, 1,  m_stream,
+                    dRequest, 0u, 1u,
+                    s.pageTable, s.pool,
+                    s.gridX, s.gridY, s.gridZ, static_cast<int>(s.dim),
+                    dCells, dVertices,
+                    s.parents, s.parentCount);
+
+                CUDA_CHECK(cuMemcpyDtoHAsync(&out.kernelCells, dCells, sizeof(uint32_t), m_stream));
+                CUDA_CHECK(cuMemcpyDtoHAsync(&out.kernelVertices, dVertices, sizeof(uint32_t), m_stream));
+                CUDA_CHECK(cuStreamSynchronize(m_stream));
+                out.kernelRan = true;
+            }
+
+            if (dRequest)  cuMemFree(dRequest);
+            if (dCells)    cuMemFree(dCells);
+            if (dVertices) cuMemFree(dVertices);
+        }
+
+        out.valid = true;
+        return true;
     }
 
     void VirtualGeometryManager::flipTables() {

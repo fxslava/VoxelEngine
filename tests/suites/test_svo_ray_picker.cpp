@@ -535,3 +535,202 @@ TEST(SvoRayPickerTest, ChangingCascadeKeepsTheSameWorldPosition) {
     EXPECT_GE(coarse.y + to.worldSize, fine.y + from.worldSize - 1e-3f);
     EXPECT_GE(coarse.z + to.worldSize, fine.z + from.worldSize - 1e-3f);
 }
+
+// ---------------------------------------------------------------------------------------
+// LOD-aware Tool B. The DDA marches a CASCADE'S UNIT GRID, not the chunk grid with a
+// coarser label on it: at L a cell is 2^L chunks wide, and every coordinate, index and box
+// the ray reports has to be that grid's -- and has to be the same box the 3D cursor names
+// for the same unit, or the two tools disagree about where they are looking.
+// ---------------------------------------------------------------------------------------
+
+TEST(SvoRayPickerTest, TheUnitGridAtL0IsTheChunkGridExactly) {
+    const SvoWorldConfig config = editorWorld();
+
+    const ChunkGridSpace chunks = chunkGridSpaceOf(config);
+    const ChunkGridSpace cells  = compute::svo::unitGridSpaceOf(config, 0).asCellSpace();
+
+    EXPECT_EQ(cells.gridX, chunks.gridX);
+    EXPECT_EQ(cells.gridY, chunks.gridY);
+    EXPECT_EQ(cells.gridZ, chunks.gridZ);
+    EXPECT_FLOAT_EQ(cells.chunkWorldSize, chunks.chunkWorldSize);
+
+    // And so the march is bit-identical: an L0 trace is the old trace, not a new one that
+    // happens to agree.
+    const PickRay ray = rayOf(-900.0f, 40.0f, -900.0f, 0.6f, 0.05f, 0.8f);
+
+    std::vector<RayChunkHit> viaChunks, viaUnits;
+    const uint32_t a = marchChunks(chunks, ray, 1.0e9f, 4096, viaChunks);
+    const uint32_t b = marchChunks(cells,  ray, 1.0e9f, 4096, viaUnits);
+
+    EXPECT_EQ(a, b);
+    ASSERT_EQ(viaChunks.size(), viaUnits.size());
+    for (size_t i = 0; i < viaChunks.size(); ++i) {
+        EXPECT_EQ(viaUnits[i].cx, viaChunks[i].cx);
+        EXPECT_EQ(viaUnits[i].cy, viaChunks[i].cy);
+        EXPECT_EQ(viaUnits[i].cz, viaChunks[i].cz);
+        EXPECT_EQ(viaUnits[i].macroIdx, viaChunks[i].macroIdx);
+        EXPECT_FLOAT_EQ(viaUnits[i].tEnter, viaChunks[i].tEnter);
+    }
+}
+
+TEST(SvoRayPickerTest, AMarchedCellIsExactlyTheCursorsUnitBox) {
+    const SvoWorldConfig config = editorWorld();
+
+    for (uint32_t lod = 0; lod <= 4; ++lod) {
+        const compute::svo::UnitGridSpace units = compute::svo::unitGridSpaceOf(config, lod);
+        const ChunkGridSpace cells = units.asCellSpace();
+
+        const PickRay ray = rayOf(-900.0f, 60.0f, -880.0f, 0.7f, 0.12f, 0.7f);
+
+        std::vector<RayChunkHit> hits;
+        marchChunks(cells, ray, 1.0e9f, 4096, hits);
+        ASSERT_FALSE(hits.empty()) << "L" << lod;
+
+        for (const RayChunkHit& hit : hits) {
+            ASSERT_TRUE(units.contains(hit.cx, hit.cy, hit.cz)) << "L" << lod;
+
+            // THE ALIGNMENT CLAIM, asserted rather than left in a comment: the cell the ray
+            // reports is the unit the cursor addresses, by index and by box.
+            EXPECT_EQ(hit.macroIdx, units.unitIndex(hit.cx, hit.cy, hit.cz)) << "L" << lod;
+
+            const DirectX::XMFLOAT3 cursorBox = units.unitMin(hit.cx, hit.cy, hit.cz);
+            EXPECT_FLOAT_EQ(hit.aabbMin.x, cursorBox.x) << "L" << lod;
+            EXPECT_FLOAT_EQ(hit.aabbMin.y, cursorBox.y) << "L" << lod;
+            EXPECT_FLOAT_EQ(hit.aabbMin.z, cursorBox.z) << "L" << lod;
+
+            EXPECT_NEAR(hit.aabbMax.x - hit.aabbMin.x, units.worldSize, 1e-3f) << "L" << lod;
+            EXPECT_NEAR(hit.aabbMax.y - hit.aabbMin.y, units.worldSize, 1e-3f) << "L" << lod;
+            EXPECT_NEAR(hit.aabbMax.z - hit.aabbMin.z, units.worldSize, 1e-3f) << "L" << lod;
+        }
+    }
+}
+
+TEST(SvoRayPickerTest, TheStepSizeScalesWithTheCascade) {
+    const SvoWorldConfig config = editorWorld();
+
+    // Straight down +X so the step between cells is exactly the cell width -- a diagonal
+    // ray's steps are shorter than a cell and would prove nothing about the pitch.
+    const PickRay ray = rayOf(-900.0f, 40.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+    for (uint32_t lod = 0; lod <= 4; ++lod) {
+        const compute::svo::UnitGridSpace units = compute::svo::unitGridSpaceOf(config, lod);
+
+        std::vector<RayChunkHit> hits;
+        marchChunks(units.asCellSpace(), ray, 1.0e9f, 4096, hits);
+        ASSERT_GE(hits.size(), 3u) << "L" << lod;
+
+        EXPECT_EQ(units.spanChunks, 1u << lod) << "L" << lod;
+
+        // The FIRST step is short and has to be: the ray starts inside a cell rather than
+        // on its face, so it only crosses the remainder of that one.
+        EXPECT_GT(hits[1].tEnter - hits[0].tEnter, 0.0f) << "L" << lod;
+        EXPECT_LE(hits[1].tEnter - hits[0].tEnter, units.worldSize + 1e-2f) << "L" << lod;
+
+        // Every step after it is exactly one cell of THIS cascade -- which is the whole
+        // claim: the pitch scales with 2^L rather than the labels doing so.
+        for (size_t i = 2; i < hits.size(); ++i) {
+            EXPECT_EQ(hits[i].cx, hits[i - 1].cx + 1) << "L" << lod;
+            EXPECT_NEAR(hits[i].tEnter - hits[i - 1].tEnter, units.worldSize, 1e-2f)
+                << "L" << lod << " step " << i;
+        }
+    }
+}
+
+TEST(SvoRayPickerTest, ACoarseTraceCoversEveryChunkTheFineTraceCrossed) {
+    const SvoWorldConfig config = editorWorld();
+
+    const PickRay ray = rayOf(-900.0f, 55.0f, -700.0f, 0.62f, 0.09f, 0.78f);
+
+    std::vector<RayChunkHit> fine;
+    marchChunks(chunkGridSpaceOf(config), ray, 1.0e9f, 8192, fine);
+    ASSERT_FALSE(fine.empty());
+
+    const uint32_t lod = 2;
+    const compute::svo::UnitGridSpace units = compute::svo::unitGridSpaceOf(config, lod);
+
+    std::vector<RayChunkHit> coarse;
+    marchChunks(units.asCellSpace(), ray, 1.0e9f, 8192, coarse);
+    ASSERT_FALSE(coarse.empty());
+
+    // Coarser means FEWER cells for the same ray, never more.
+    EXPECT_LT(coarse.size(), fine.size());
+
+    std::set<uint32_t> coarseUnits;
+    for (const RayChunkHit& hit : coarse) coarseUnits.insert(hit.macroIdx);
+
+    // Nothing is lost by tracing coarsely: every chunk the fine ray crossed lies in a unit
+    // the coarse ray reported. A coarse trace that skipped volumes would be a tool that
+    // hides the stall it was built to find.
+    for (const RayChunkHit& hit : fine) {
+        const compute::svo::GroupRef group =
+            compute::svo::coarseGroupOf(hit.cx, hit.cy, hit.cz, lod,
+                                        config.gridX, config.gridY, config.gridZ);
+        ASSERT_TRUE(group.valid);
+        EXPECT_EQ(coarseUnits.count(group.index), 1u)
+            << "chunk (" << hit.cx << "," << hit.cy << "," << hit.cz << ") fell outside the "
+            << "coarse trace, in unit " << group.index;
+    }
+}
+
+TEST(SvoRayPickerTest, ACoarseMarchStillVisitsEachCellOnceAndInOrder) {
+    const SvoWorldConfig config = editorWorld();
+
+    const PickRay ray = rayOf(-900.0f, 70.0f, -650.0f, 0.55f, 0.14f, 0.82f);
+
+    for (uint32_t lod = 1; lod <= 4; ++lod) {
+        const compute::svo::UnitGridSpace units = compute::svo::unitGridSpaceOf(config, lod);
+
+        std::vector<RayChunkHit> hits;
+        marchChunks(units.asCellSpace(), ray, 1.0e9f, 8192, hits);
+        ASSERT_FALSE(hits.empty()) << "L" << lod;
+
+        std::set<uint32_t> seen;
+        float previous = -1.0f;
+
+        for (const RayChunkHit& hit : hits) {
+            EXPECT_GE(hit.tEnter, previous) << "L" << lod << ": hits out of order";
+            previous = hit.tEnter;
+
+            EXPECT_GT(hit.tExit, hit.tEnter) << "L" << lod << ": zero-length span";
+            EXPECT_TRUE(seen.insert(hit.macroIdx).second)
+                << "L" << lod << ": unit " << hit.macroIdx << " visited twice";
+        }
+    }
+}
+
+TEST(SvoRayPickerTest, TheAnchorOfAMarchedUnitIsTheChunkTheGroupIsFiledUnder) {
+    const SvoWorldConfig config = editorWorld();
+
+    for (uint32_t lod = 1; lod <= 3; ++lod) {
+        const compute::svo::UnitGridSpace units = compute::svo::unitGridSpaceOf(config, lod);
+
+        const PickRay ray = rayOf(-900.0f, 45.0f, -900.0f, 0.65f, 0.08f, 0.75f);
+
+        std::vector<RayChunkHit> hits;
+        marchChunks(units.asCellSpace(), ray, 1.0e9f, 4096, hits);
+        ASSERT_FALSE(hits.empty()) << "L" << lod;
+
+        for (const RayChunkHit& hit : hits) {
+            const int32_t anchorCx = units.anchorAxis(hit.cx);
+            const int32_t anchorCy = units.anchorAxis(hit.cy);
+            const int32_t anchorCz = units.anchorAxis(hit.cz);
+
+            // The anchor is a real chunk, and it maps back to the very unit that was
+            // marched. This is the round trip every per-chunk oracle in the table depends
+            // on: ask at the anchor, get an answer about this unit.
+            ASSERT_TRUE(units.chunks.contains(anchorCx, anchorCy, anchorCz)) << "L" << lod;
+
+            const compute::svo::GroupRef group =
+                compute::svo::coarseGroupOf(anchorCx, anchorCy, anchorCz, lod,
+                                            config.gridX, config.gridY, config.gridZ);
+            ASSERT_TRUE(group.valid) << "L" << lod;
+            EXPECT_EQ(group.index, hit.macroIdx) << "L" << lod;
+
+            const DirectX::XMFLOAT3 anchorMin =
+                units.chunks.chunkMin(anchorCx, anchorCy, anchorCz);
+            EXPECT_FLOAT_EQ(anchorMin.x, hit.aabbMin.x) << "L" << lod;
+            EXPECT_FLOAT_EQ(anchorMin.y, hit.aabbMin.y) << "L" << lod;
+            EXPECT_FLOAT_EQ(anchorMin.z, hit.aabbMin.z) << "L" << lod;
+        }
+    }
+}

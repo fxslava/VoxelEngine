@@ -128,7 +128,18 @@ namespace compute::svo {
     // answers" -- AST-empty, meshed-empty and missing -- and collapsing any two of them
     // into one column is how a hole becomes invisible.
     struct RayPickChunkReport {
+        // The cell the ray crossed, at the cascade the ray was marched on. At L0 that is a
+        // chunk; at L it is a UNIT 2^L chunks wide, and hit.cx/cy/cz are unit coordinates
+        // with hit.macroIdx the unit index -- the same address the 3D cursor uses.
         RayChunkHit hit;
+
+        // Which cascade's grid was marched, and the chunk the crossed unit is filed under.
+        // Every per-chunk oracle below is asked at this anchor, because that is where a
+        // group's geometry and its record actually live.
+        uint32_t lod        = 0;
+        uint32_t spanChunks = 1;
+        int32_t  anchorCx = 0, anchorCy = 0, anchorCz = 0;
+        uint32_t anchorMacroIdx = 0;
 
         // The oracle the vista actually culls with: does the CSG tree's overall world box
         // overlap this chunk. It is a HULL test over the whole tree, so a true here means
@@ -217,6 +228,30 @@ namespace compute::svo {
                                    y * static_cast<int32_t>(spanChunks),
                                    z * static_cast<int32_t>(spanChunks));
         }
+
+        // The unit grid stated as a CELL grid, so the DDA can march this cascade with no
+        // knowledge of cascades at all: a unit at L is just a cell 2^L chunks wide.
+        //
+        // The two index formulas are the same expression, so the marched cell index IS
+        // unitIndex() and the marched cell box IS unitMin() -- which is what makes a ray
+        // at L2 and the 3D cursor at L2 agree by construction rather than by arithmetic
+        // repeated in two places.
+        ChunkGridSpace asCellSpace() const {
+            ChunkGridSpace cells;
+            cells.worldMin       = chunks.worldMin;
+            cells.voxelSize      = chunks.voxelSize;
+            cells.chunkWorldSize = worldSize;
+            cells.gridX = gx;
+            cells.gridY = gy;
+            cells.gridZ = gz;
+            return cells;
+        }
+
+        // The chunk a unit is filed under: its low corner, which is the address every
+        // per-chunk oracle in the engine is keyed by.
+        int32_t anchorAxis(int32_t unitAxis) const {
+            return unitAxis * static_cast<int32_t>(spanChunks);
+        }
     };
 
     UnitGridSpace unitGridSpaceOf(const SvoWorldConfig& config, uint32_t lod);
@@ -247,6 +282,38 @@ namespace compute::svo {
         bool     groupResolvedRun = false;
         uint32_t groupVertices    = 0;
 
+        // EVERY cascade over this same volume, each asked at ITS OWN anchor -- which is the
+        // only place that cascade's run is filed. A bitmask could say a run exists; only
+        // the vertex count says what is actually there, and "L2 has 3156 and L1 has none"
+        // is the shape of every detail stall this engine produces.
+        bool     cascadeStored[SVO_MAX_LODS]   = {};
+        bool     cascadeResolved[SVO_MAX_LODS] = {};
+        uint32_t cascadeVertices[SVO_MAX_LODS] = {};
+        bool     cascadeDensity[SVO_MAX_LODS]  = {};
+        bool     cascadeEmpty[SVO_MAX_LODS]    = {};
+        uint32_t cascadeUnitIdx[SVO_MAX_LODS]  = {};
+
+        // What the bake queues think of this unit RIGHT NOW. A unit with no run that
+        // nothing has queued is stalled; the same unit with an addition pending is merely
+        // late, and the two look identical in a bitmask.
+        bool queueNeeded     = false;
+        bool queueAdding     = false;
+        bool queueEvicting   = false;
+        bool queueBatching   = false;
+        bool queueGuaranteed = false;
+
+        // Only populated with --trace-holes; the journal is not kept otherwise.
+        bool     journalKnown     = false;
+        uint32_t journalBatched   = 0;
+        uint32_t journalPublished = 0;
+        uint32_t journalEmpty     = 0;
+        uint32_t journalEvicted   = 0;
+        uint32_t journalDemoted   = 0;
+        uint32_t journalWithheld  = 0;
+        uint32_t journalAllocFail = 0;
+        uint32_t journalRefused   = 0;
+        uint32_t journalVertices  = 0;
+
         bool     anchorRecordFound = false;
         uint8_t  anchorState  = 0;
         uint16_t storedMask   = 0;
@@ -266,6 +333,13 @@ namespace compute::svo {
 
     struct RayPickResult {
         PickRay ray;
+
+        // The cascade whose grid was marched. The step size, every reported coordinate and
+        // every reported box are this cascade's, so a result carries the cascade with it
+        // rather than leaving a reader to infer it from the box sizes.
+        uint32_t lod        = 0;
+        uint32_t spanChunks = 1;
+        float    cellMetres = 0.0f;
 
         bool  hitWorld = false;
         float tNear    = 0.0f;

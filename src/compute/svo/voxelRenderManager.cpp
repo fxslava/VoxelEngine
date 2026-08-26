@@ -497,6 +497,11 @@ namespace compute::render {
         for (const ReleasedRun& dropped : m_budgetReleased) {
             m_pingPong.releaseRun(dropped.macroIdx, dropped.lod, dropped.run.storageTag);
             if (dropped.lod < svo::SVO_MAX_LODS) ++m_budgetDropsByLod[dropped.lod];
+
+            // The governor takes runs the coordinator never agreed to give up, so it has to
+            // say so: otherwise the bake journal shows a run published and then simply
+            // absent, with `evicted 0`, and the only remover in the engine leaves no mark.
+            m_geometry.noteDemotion(dropped.macroIdx, dropped.lod);
         }
         if (!m_budgetReleased.empty()) m_pingPong.publishTable(stream);
     }
@@ -1142,6 +1147,59 @@ namespace compute::render {
             }
         }
 
+        // EVERY cascade over this volume, each asked at ITS OWN anchor. A coarser cascade
+        // is filed under a different chunk, so reading them all off this unit's record --
+        // which the storedMask above does -- answers for the wrong addresses and makes a
+        // cascade that holds geometry look empty.
+        for (uint32_t level = 0; level < svo::SVO_MAX_LODS; ++level) {
+            const svo::GroupRef group =
+                svo::coarseGroupOf(out.anchorCx, out.anchorCy, out.anchorCz, level,
+                                   space.chunks.gridX, space.chunks.gridY, space.chunks.gridZ);
+            if (!group.valid) continue;
+
+            out.cascadeUnitIdx[level] = group.index;
+            out.cascadeEmpty[level]   = vista.isMeshedEmpty(level, group.index);
+            out.cascadeDensity[level] =
+                svo::svoPageIsResident(m_svo->coarsePageState(level, group.index));
+
+            const uint32_t anchorMacro = vista.anchorMacroOf(level, group.index);
+            const ResolutionRecord* levelRecord = m_resolution.find(anchorMacro);
+            if (!levelRecord) continue;
+
+            const MeshRun stored = levelRecord->lod[level];
+            if (!stored.valid()) continue;
+            out.cascadeStored[level] = true;
+
+            const MeshRun resolved = m_resolution.resolveRun(stored);
+            if (!resolved.valid()) continue;
+            out.cascadeResolved[level] = true;
+            out.cascadeVertices[level] = resolved.vertexCount;
+        }
+
+        // And what the queues are doing about it, which is what separates "late" from
+        // "stalled" when a cascade the bands want holds nothing.
+        const svo::UnitQueueStatus queue = m_geometry.queueStatusOf(lod, gx, gy, gz);
+        if (queue.valid) {
+            out.queueNeeded     = queue.needed;
+            out.queueAdding     = queue.adding;
+            out.queueEvicting   = queue.evicting;
+            out.queueBatching   = queue.batching;
+            out.queueGuaranteed = queue.guaranteed;
+
+            out.journalKnown = queue.journalKnown;
+            if (queue.journalKnown) {
+                out.journalBatched   = queue.journal.batched;
+                out.journalPublished = queue.journal.published;
+                out.journalEmpty     = queue.journal.measuredEmpty;
+                out.journalEvicted   = queue.journal.evicted;
+                out.journalDemoted   = queue.journal.demoted;
+                out.journalWithheld  = queue.journal.withheld;
+                out.journalAllocFail = queue.journal.allocFailed;
+                out.journalRefused   = queue.journal.residencyRefused;
+                out.journalVertices  = queue.journal.lastVertices;
+            }
+        }
+
         // Distance and the band's answer at the unit's CENTRE, in the voxel units the
         // cascade bands are expressed in.
         if (m_bandsKnown) {
@@ -1194,10 +1252,244 @@ namespace compute::render {
                  report.distanceMetres,
                  report.desiredLod < svo::SVO_MAX_LODS ? std::to_string(report.desiredLod)
                                                        : std::string("?"));
+
+        logUnitCaches(report);
+    }
+
+    bool VoxelRenderManager::probeUnit(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
+                                       svo::UnitDensityProbe& out) {
+        return m_geometry.probeUnit(lod, gx, gy, gz, out);
+    }
+
+    void VoxelRenderManager::logUnitProbe(const svo::UnitDensityProbe& probe) const {
+        if (!probe.valid) {
+            LOG_INFO("[UnitProbe] Out of the unit grid at that cascade.");
+            return;
+        }
+
+        LOG_INFO("[UnitProbe] L{} unit ({},{},{}) idx {} anchor ({},{},{}) | origin "
+                 "{:.2f},{:.2f},{:.2f} | step {:.4f} m, span {:.2f} m, band {:.4f} m",
+                 probe.lod, probe.ux, probe.uy, probe.uz, probe.unitIdx,
+                 probe.anchorCx, probe.anchorCy, probe.anchorCz,
+                 probe.originWorld[0], probe.originWorld[1], probe.originWorld[2],
+                 probe.voxelStep, probe.spanMetres, probe.bandMetres);
+
+        LOG_INFO("[UnitProbe]   page {} -> {} (state 0x{:08x} before forcing, 0x{:08x} "
+                 "after, index {}), density read {}",
+                 probe.residentBefore ? "resident" : "MISSING",
+                 probe.residentAfter ? "resident" : "STILL MISSING",
+                 probe.pageStateBefore,
+                 probe.pageState,
+                 probe.pageIndex == UINT32_MAX ? std::string("none")
+                                               : std::to_string(probe.pageIndex),
+                 probe.pageRead ? "yes" : "NO");
+
+        if (probe.pageRead) {
+            LOG_INFO("[UnitProbe]   {} samples: min {}, max {}, mean {:.2f} | above iso {} "
+                     "| at iso {} | saturated empty {} solid {}",
+                     probe.samples, probe.minDensity, probe.maxDensity, probe.meanDensity,
+                     probe.aboveIso, probe.atIso, probe.saturatedEmpty, probe.saturatedSolid);
+
+            if (probe.aboveIso == 0) {
+                LOG_INFO("[UnitProbe]   NO SAMPLE IS INSIDE MATTER. The largest is {} at "
+                         "local ({},{},{}), which is {:.3f} m OUTSIDE the surface -- "
+                         "{:.2f} of one sample step. The isosurface does not reach a grid "
+                         "point of this cascade.",
+                         probe.maxDensity, probe.maxAt[0], probe.maxAt[1], probe.maxAt[2],
+                         probe.nearestSurfaceMetres,
+                         probe.voxelStep > 0.0f ? probe.nearestSurfaceMetres / probe.voxelStep
+                                                : 0.0f);
+            }
+
+            if (probe.aboveIso > 0) {
+                LOG_INFO("[UnitProbe]   matter occupies samples ({},{},{})..({},{},{}) of 32^3, "
+                         "which is {:.2f},{:.2f},{:.2f} -> {:.2f},{:.2f},{:.2f} in world metres",
+                         probe.occupiedMin[0], probe.occupiedMin[1], probe.occupiedMin[2],
+                         probe.occupiedMax[0], probe.occupiedMax[1], probe.occupiedMax[2],
+                         probe.originWorld[0] + probe.occupiedMin[0] * probe.voxelStep,
+                         probe.originWorld[1] + probe.occupiedMin[1] * probe.voxelStep,
+                         probe.originWorld[2] + probe.occupiedMin[2] * probe.voxelStep,
+                         probe.originWorld[0] + probe.occupiedMax[0] * probe.voxelStep,
+                         probe.originWorld[1] + probe.occupiedMax[1] * probe.voxelStep,
+                         probe.originWorld[2] + probe.occupiedMax[2] * probe.voxelStep);
+            }
+
+            LOG_INFO("[UnitProbe]   isosurface crossings: {} of {} interior edges, {} of {} "
+                     "interior cells",
+                     probe.crossingEdges, probe.interiorEdges,
+                     probe.crossingCells, probe.interiorCells);
+        }
+
+        if (probe.kernelRan) {
+            LOG_INFO("[UnitProbe]   mc_estimate_chunk_cost_kernel: {} active cells, {} "
+                     "vertices{}",
+                     probe.kernelCells, probe.kernelVertices,
+                     probe.kernelVertices == 0
+                         ? "  <-- the mesher outputs nothing for this unit"
+                         : "");
+        } else {
+            LOG_WARN("[UnitProbe]   the estimate kernel did not run; no sampling for L{}",
+                     probe.lod);
+        }
+    }
+
+    void VoxelRenderManager::probeUnitCascades(uint32_t lod, int32_t gx, int32_t gy,
+                                               int32_t gz, uint32_t finestLod) {
+        svo::UnitDensityProbe probe;
+        if (!probeUnit(lod, gx, gy, gz, probe)) {
+            LOG_INFO("[UnitProbe] L{} unit ({},{},{}) is outside the unit grid.",
+                     lod, gx, gy, gz);
+            return;
+        }
+        logUnitProbe(probe);
+
+        if (lod <= finestLod) return;
+
+        LOG_INFO("[UnitProbe] --- the same {:.2f} m box, one cascade at a time ---",
+                 probe.spanMetres);
+
+        for (uint32_t finer = lod; finer-- > finestLod; ) {
+            const uint32_t ratio = 1u << (lod - finer);
+
+            // `read` is counted apart from `resident` deliberately: a page the arena
+            // refused holds no samples, and folding it in with the empty ones would let
+            // "not read" masquerade as "nothing here" -- which is the exact confusion this
+            // probe exists to end.
+            uint32_t units = 0, resident = 0, read = 0, withMatter = 0, withCrossing = 0;
+            uint32_t vertices = 0, cells = 0;
+            uint8_t  bestDensity = 0;
+            float    nearest = 0.0f;
+            bool     nearestKnown = false;
+
+            svo::UnitDensityProbe first;
+            bool haveFirst = false;
+
+            for (uint32_t dz = 0; dz < ratio; ++dz) {
+                for (uint32_t dy = 0; dy < ratio; ++dy) {
+                    for (uint32_t dx = 0; dx < ratio; ++dx) {
+                        svo::UnitDensityProbe sub;
+                        if (!probeUnit(finer,
+                                       gx * static_cast<int32_t>(ratio) + static_cast<int32_t>(dx),
+                                       gy * static_cast<int32_t>(ratio) + static_cast<int32_t>(dy),
+                                       gz * static_cast<int32_t>(ratio) + static_cast<int32_t>(dz),
+                                       sub)) {
+                            continue;
+                        }
+
+                        ++units;
+                        if (sub.residentAfter) ++resident;
+                        if (sub.pageRead)      ++read;
+                        if (sub.aboveIso > 0)  ++withMatter;
+                        if (sub.crossingCells > 0) ++withCrossing;
+                        vertices += sub.kernelVertices;
+                        cells    += sub.kernelCells;
+
+                        if (sub.pageRead && sub.maxDensity > bestDensity) {
+                            bestDensity = sub.maxDensity;
+                        }
+                        if (sub.pageRead && (!nearestKnown ||
+                                             sub.nearestSurfaceMetres < nearest)) {
+                            nearest = sub.nearestSurfaceMetres;
+                            nearestKnown = true;
+                        }
+
+                        if (!haveFirst) { first = sub; haveFirst = true; }
+                    }
+                }
+            }
+
+            LOG_INFO("[UnitProbe] L{}: {} unit(s) of {:.3f} m step cover the box | {} "
+                     "resident, {} read | {} with any sample inside matter | {} with a "
+                     "crossing cell | {} cells, {} vertices | nearest surface {:.3f} m "
+                     "(max density {}){}",
+                     finer, units, haveFirst ? first.voxelStep : 0.0f, resident, read,
+                     withMatter, withCrossing, cells, vertices,
+                     nearestKnown ? nearest : 0.0f, bestDensity,
+                     read < units ? "  <-- INCOMPLETE: unread pages prove nothing" : "");
+        }
+    }
+
+    void VoxelRenderManager::logUnitCaches(const svo::SvoUnitReport& report) const {
+        if (!report.valid) return;
+
+        // Every cascade over this volume on one line: what the geometry cache holds, what
+        // the density cache holds, and what the mesher already measured. A stall is a
+        // cascade the bands want that is blank while a coarser one is full, and that shape
+        // is invisible in a stored-mask hex dump.
+        std::string line;
+        for (uint32_t level = 0; level < svo::SVO_MAX_LODS; ++level) {
+            if (!report.cascadeStored[level] && !report.cascadeDensity[level]
+                && !report.cascadeEmpty[level]) {
+                continue;
+            }
+
+            if (!line.empty()) line += "  ";
+            line += "L" + std::to_string(level) + ":";
+
+            if (report.cascadeResolved[level]) {
+                line += std::to_string(report.cascadeVertices[level]) + " verts";
+            } else if (report.cascadeStored[level]) {
+                line += "stored but UNRESOLVED";
+            } else if (report.cascadeEmpty[level]) {
+                line += "measured empty";
+            } else {
+                line += "no run";
+            }
+
+            if (report.cascadeDensity[level]) line += " +density";
+        }
+
+        LOG_INFO("[UnitPick]   geometry cache by cascade: {}",
+                 line.empty() ? std::string("nothing at any cascade") : line);
+
+        LOG_INFO("[UnitPick]   queues: needed {} | addition {} | eviction {} | meshing {} | "
+                 "guaranteed {}",
+                 report.queueNeeded ? "YES" : "no",
+                 report.queueAdding ? "YES" : "no",
+                 report.queueEvicting ? "YES" : "no",
+                 report.queueBatching ? "YES" : "no",
+                 report.queueGuaranteed ? "yes" : "no");
+
+        if (report.journalKnown) {
+            LOG_INFO("[UnitPick]   bake journal: batched {} | published {} | measuredEmpty {} | "
+                     "evicted {} | DEMOTED {} | withheld {} | allocFail {} | "
+                     "residencyRefused {} | last {} verts",
+                     report.journalBatched, report.journalPublished, report.journalEmpty,
+                     report.journalEvicted, report.journalDemoted, report.journalWithheld,
+                     report.journalAllocFail, report.journalRefused, report.journalVertices);
+
+            // Published, still gone, and no eviction: the budget governor is the only other
+            // remover in the engine, and it takes runs the coordinator never agreed to.
+            if (report.journalPublished > 0 && report.journalEvicted == 0
+                && report.journalDemoted > 0 && !report.cascadeResolved[report.lod]) {
+                LOG_WARN("[UnitPick]   this run was published {} time(s) and taken by the "
+                         "BUDGET GOVERNOR {} time(s), never evicted. The governor's ring for "
+                         "this cascade and the camera bands disagree about this volume.",
+                         report.journalPublished, report.journalDemoted);
+            }
+        }
+
+        // THE STALL TEST, stated rather than left to be inferred from three other lines.
+        const bool wantedHere = report.desiredLod == report.lod;
+        if (wantedHere && !report.cascadeResolved[report.lod] && !report.meshedEmpty
+            && !report.queueNeeded && !report.queueAdding && !report.queueBatching) {
+            uint32_t coarser = svo::SVO_MAX_LODS;
+            for (uint32_t level = report.lod + 1; level < svo::SVO_MAX_LODS; ++level) {
+                if (report.cascadeResolved[level]) { coarser = level; break; }
+            }
+
+            LOG_WARN("[UnitPick]   STALLED: the bands want L{} here, this cascade holds no run, "
+                     "the mesher never measured it empty, and NOTHING has queued it. {}",
+                     report.lod,
+                     coarser < svo::SVO_MAX_LODS
+                         ? ("L" + std::to_string(coarser) + " covers the volume instead, so the "
+                            "screen shows coarse geometry and nothing ever asks for finer.")
+                         : std::string("No cascade covers this volume at all."));
+        }
     }
 
     void VoxelRenderManager::describeRay(const svo::PickRay& ray, uint32_t maxChunks,
-                                         svo::RayPickResult& out) const {
+                                         svo::RayPickResult& out, uint32_t lod) const {
         out = svo::RayPickResult{};
         out.ray = ray;
 
@@ -1206,15 +1498,28 @@ namespace compute::render {
         const svo::SvoWorldConfig config = m_svo->getWorldConfig();
         const svo::ChunkGridSpace space  = svo::chunkGridSpaceOf(config);
 
+        // The grid the ray is marched on. At L0 this is the chunk grid verbatim; at L it
+        // is the UNIT grid of that cascade, whose cells are 2^L chunks wide -- the same
+        // address space the 3D cursor steps through, so a ray at L2 and a cursor at L2
+        // name the same box by construction.
+        const uint32_t marchLod =
+            (lod < svo::SVO_MAX_LODS) ? lod : (svo::SVO_MAX_LODS - 1u);
+        const svo::UnitGridSpace  units = svo::unitGridSpaceOf(config, marchLod);
+        const svo::ChunkGridSpace cells = units.asCellSpace();
+
+        out.lod        = marchLod;
+        out.spanChunks = units.spanChunks;
+        out.cellMetres = units.worldSize;
+
         float tNear = 0.0f, tFar = 0.0f;
-        if (!svo::clipRayToGrid(space, ray, tNear, tFar)) return;
+        if (!svo::clipRayToGrid(cells, ray, tNear, tFar)) return;
 
         out.hitWorld = true;
         out.tNear = tNear;
         out.tFar  = tFar;
 
         std::vector<svo::RayChunkHit> hits;
-        out.chunksCrossed = svo::marchChunks(space, ray, 1.0e9f, maxChunks, hits);
+        out.chunksCrossed = svo::marchChunks(cells, ray, 1.0e9f, maxChunks, hits);
 
         const render::VistaRenderManager& vista = m_geometry.vistaRenderView();
 
@@ -1223,24 +1528,40 @@ namespace compute::render {
         out.chunks.reserve(hits.size());
         for (const svo::RayChunkHit& hit : hits) {
             svo::RayPickChunkReport report;
-            report.hit = hit;
+            report.hit        = hit;
+            report.lod        = marchLod;
+            report.spanChunks = units.spanChunks;
 
-            const DirectX::XMFLOAT3 lo = space.chunkMin(hit.cx, hit.cy, hit.cz);
+            // Every per-chunk oracle is keyed by the chunk grid, so a marched unit is
+            // asked about at the chunk it is filed under. At L0 the anchor IS the cell.
+            report.anchorCx = units.anchorAxis(hit.cx);
+            report.anchorCy = units.anchorAxis(hit.cy);
+            report.anchorCz = units.anchorAxis(hit.cz);
+
+            const bool anchorInGrid =
+                space.contains(report.anchorCx, report.anchorCy, report.anchorCz);
+            report.anchorMacroIdx =
+                anchorInGrid ? space.macroIndex(report.anchorCx, report.anchorCy, report.anchorCz)
+                             : 0u;
+
+            // The marched cell's own box -- a unit box at L, a chunk box at L0. This is
+            // what the AST is asked about, so the answer is about the volume the row names.
             svo::WorldBounds box;
-            box.min = lo;
-            box.max = DirectX::XMFLOAT3(lo.x + chunkSpan, lo.y + chunkSpan, lo.z + chunkSpan);
+            box.min = hit.aabbMin;
+            box.max = hit.aabbMax;
 
             report.csgPrimitives = m_geometry.astPrimitivesIn(box);
 
-            // The chunk's distance in VOXELS, which is the unit the cascade bands are in.
+            // The cell's distance in VOXELS, which is the unit the cascade bands are in.
+            // Measured at the marched cell's centre, so a coarse ray reports the band for
+            // the volume it actually crossed rather than for one chunk inside it.
             float desiredLod = static_cast<float>(svo::SVO_MAX_LODS);
             if (m_bandsKnown) {
-                const float centreVoxX = (static_cast<float>(hit.cx) + 0.5f)
+                const float cellVoxels = static_cast<float>(units.spanChunks)
                                        * static_cast<float>(svo::SVO_PAGE_DIM);
-                const float centreVoxY = (static_cast<float>(hit.cy) + 0.5f)
-                                       * static_cast<float>(svo::SVO_PAGE_DIM);
-                const float centreVoxZ = (static_cast<float>(hit.cz) + 0.5f)
-                                       * static_cast<float>(svo::SVO_PAGE_DIM);
+                const float centreVoxX = (static_cast<float>(hit.cx) + 0.5f) * cellVoxels;
+                const float centreVoxY = (static_cast<float>(hit.cy) + 0.5f) * cellVoxels;
+                const float centreVoxZ = (static_cast<float>(hit.cz) + 0.5f) * cellVoxels;
 
                 const float dx = centreVoxX - m_lastCamVox[0];
                 const float dy = centreVoxY - m_lastCamVox[1];
@@ -1256,28 +1577,30 @@ namespace compute::render {
             }
             report.desiredLod = static_cast<uint32_t>(desiredLod);
 
-            const ResolutionRecord* record = m_resolution.find(hit.macroIdx);
+            const ResolutionRecord* record =
+                anchorInGrid ? m_resolution.find(report.anchorMacroIdx) : nullptr;
             if (record) {
                 report.recordFound  = true;
                 report.state        = static_cast<uint8_t>(record->state);
                 report.fallbackMask = record->fallbackMask;
             }
 
-            for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-                svo::RayPickChunkReport::Cascade& cascade = report.cascade[lod];
+            for (uint32_t level = 0; level < svo::SVO_MAX_LODS; ++level) {
+                svo::RayPickChunkReport::Cascade& cascade = report.cascade[level];
 
-                const svo::GroupRef group = svo::coarseGroupOf(hit.cx, hit.cy, hit.cz, lod,
+                const svo::GroupRef group = svo::coarseGroupOf(report.anchorCx, report.anchorCy,
+                                                               report.anchorCz, level,
                                                                space.gridX, space.gridY,
                                                                space.gridZ);
                 if (!group.valid) continue;
                 cascade.unitIdx = group.index;
 
                 {
-                    const uint32_t span = svo::coarseGroupSpan(lod);
+                    const uint32_t span = svo::coarseGroupSpan(level);
                     cascade.unitSpanChunks = span;
 
                     const svo::GroupAnchor box =
-                        svo::coarseGroupAnchor(group.index, lod,
+                        svo::coarseGroupAnchor(group.index, level,
                                                space.gridX, space.gridY, space.gridZ);
                     if (box.valid) {
                         cascade.unitAabbMin = space.chunkMin(box.cx, box.cy, box.cz);
@@ -1289,27 +1612,27 @@ namespace compute::render {
                     }
                 }
 
-                cascade.vistaOccupied = vista.isOccupied(lod, group.index);
-                cascade.meshedEmpty   = vista.isMeshedEmpty(lod, group.index);
+                cascade.vistaOccupied = vista.isOccupied(level, group.index);
+                cascade.meshedEmpty   = vista.isMeshedEmpty(level, group.index);
                 cascade.densityResident =
-                    svo::svoPageIsResident(m_svo->coarsePageState(lod, group.index));
+                    svo::svoPageIsResident(m_svo->coarsePageState(level, group.index));
 
-                if (record && record->lod[lod].valid()) {
-                    report.storedMask |= static_cast<uint16_t>(1u << lod);
-                    if (m_resolution.resolveRun(record->lod[lod]).valid()) {
-                        report.resolvedMask |= static_cast<uint16_t>(1u << lod);
+                if (record && record->lod[level].valid()) {
+                    report.storedMask |= static_cast<uint16_t>(1u << level);
+                    if (m_resolution.resolveRun(record->lod[level]).valid()) {
+                        report.resolvedMask |= static_cast<uint16_t>(1u << level);
                     }
                 }
 
                 // The group's geometry, at the anchor the vista files it under. This is
                 // the answer to "can the volume containing this chunk be drawn at this
                 // cascade"; the chunk's own record above is only the answer for the anchor.
-                cascade.anchorMacro = vista.anchorMacroOf(lod, group.index);
+                cascade.anchorMacro = vista.anchorMacroOf(level, group.index);
 
                 const ResolutionRecord* anchor = m_resolution.find(cascade.anchorMacro);
                 if (!anchor) continue;
 
-                const MeshRun stored = anchor->lod[lod];
+                const MeshRun stored = anchor->lod[level];
                 if (!stored.valid()) continue;
                 cascade.groupStoredRun = true;
 
@@ -1319,7 +1642,7 @@ namespace compute::render {
                 cascade.groupResolvedRun = true;
                 cascade.groupVertices    = resolved.vertexCount;
 
-                if (report.finestLod == svo::SVO_MAX_LODS) report.finestLod = lod;
+                if (report.finestLod == svo::SVO_MAX_LODS) report.finestLod = level;
             }
 
             report.astHull = false;
@@ -1354,10 +1677,12 @@ namespace compute::render {
         }
 
         LOG_INFO("[RayPick] origin ({:.2f}, {:.2f}, {:.2f}) dir ({:.4f}, {:.4f}, {:.4f}) | "
-                 "world box entered at t={:.2f} m, left at t={:.2f} m | {} chunk(s) crossed, "
-                 "{} listed | AST probe {}",
+                 "marched at L{}: cells of {} chunk(s) = {:.2f} m | world box entered at "
+                 "t={:.2f} m, left at t={:.2f} m | {} cell(s) crossed, {} listed | "
+                 "AST probe {}",
                  result.ray.origin.x, result.ray.origin.y, result.ray.origin.z,
                  result.ray.direction.x, result.ray.direction.y, result.ray.direction.z,
+                 result.lod, result.spanChunks, result.cellMetres,
                  result.tNear, result.tFar, result.chunksCrossed, result.chunks.size(),
                  m_geometry.hasAstProbe() ? "bound" : "ABSENT (csgPrims will read 0)");
 
@@ -1375,11 +1700,14 @@ namespace compute::render {
             cascades = cascades.empty() ? std::string(" (no cascade holds anything)")
                                         : (" " + cascades);
 
-            LOG_INFO("[RayPick]   t={:7.2f}m chunk ({},{},{}) macro {} | csgPrims {} | "
+            LOG_INFO("[RayPick]   t={:7.2f}m L{} cell ({},{},{}) idx {} anchor ({},{},{}) | "
+                     "csgPrims {} | "
                      "desired L{} finest {} | ownRecord {} state {} stored 0x{:03x} "
                      "resolved 0x{:03x} |{}",
-                     report.hit.tEnter, report.hit.cx, report.hit.cy, report.hit.cz,
-                     report.hit.macroIdx, report.csgPrimitives,
+                     report.hit.tEnter, report.lod,
+                     report.hit.cx, report.hit.cy, report.hit.cz, report.hit.macroIdx,
+                     report.anchorCx, report.anchorCy, report.anchorCz,
+                     report.csgPrimitives,
                      report.desiredLod,
                      report.finestLod < svo::SVO_MAX_LODS ? std::to_string(report.finestLod)
                                                           : std::string("NONE"),
@@ -1398,9 +1726,10 @@ namespace compute::render {
                 return;
             }
             const svo::RayPickChunkReport& report = result.chunks[static_cast<size_t>(index)];
-            LOG_INFO("[RayPick] {}: chunk ({},{},{}) macro {} at t={:.2f} m.",
-                     what, report.hit.cx, report.hit.cy, report.hit.cz,
-                     report.hit.macroIdx, report.hit.tEnter);
+            LOG_INFO("[RayPick] {}: L{} cell ({},{},{}) idx {} anchor ({},{},{}) at t={:.2f} m.",
+                     what, report.lod, report.hit.cx, report.hit.cy, report.hit.cz,
+                     report.hit.macroIdx,
+                     report.anchorCx, report.anchorCy, report.anchorCz, report.hit.tEnter);
         };
 
         describe(result.firstWithMatter,   "First chunk with CSG matter");

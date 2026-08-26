@@ -12,8 +12,14 @@ namespace editor {
         float tEnter = 0.0f;
         float tExit  = 0.0f;
 
+        // The marched cell: a chunk at L0, a unit of 2^L chunks at L. macroIdx is that
+        // grid's own index, and the anchor is the chunk the cell is filed under -- which
+        // is the address every per-chunk oracle in the table was asked at.
         int32_t  cx = 0, cy = 0, cz = 0;
         uint32_t macroIdx = 0;
+
+        int32_t  anchorCx = 0, anchorCy = 0, anchorCz = 0;
+        uint32_t anchorMacroIdx = 0;
 
         float aabbMin[3] = { 0.0f, 0.0f, 0.0f };
         float aabbMax[3] = { 0.0f, 0.0f, 0.0f };
@@ -67,6 +73,13 @@ namespace editor {
         std::vector<std::string> tileMap;
 
         // --- Tool B, the ray ---
+        // The cascade Tool B was marched on, and how big one of its cells is. A row's
+        // coordinates mean nothing without it: (18,1,15) is a chunk at L0 and a 62.5 m
+        // unit at L2.
+        uint32_t rayLod        = 0;
+        uint32_t raySpanChunks = 1;
+        float    rayCellMetres = 0.0f;
+
         bool  rayHitWorld = false;
         float rayOrigin[3] = { 0.0f, 0.0f, 0.0f };
         float rayDir[3]    = { 0.0f, 0.0f, 0.0f };
@@ -114,6 +127,34 @@ namespace editor {
         bool     groupResolved = false;
         uint32_t groupVertices = 0;
 
+        // Every cascade over this volume, asked at its own anchor. "L2: 1250 verts |
+        // L1: missing" is the shape of a detail stall, and no bitmask can show it.
+        static constexpr uint32_t kCascades = 11;
+        bool     cascadeStored[kCascades]   = {};
+        bool     cascadeResolved[kCascades] = {};
+        uint32_t cascadeVertices[kCascades] = {};
+        bool     cascadeDensity[kCascades]  = {};
+        bool     cascadeEmpty[kCascades]    = {};
+        uint32_t cascadeUnitIdx[kCascades]  = {};
+
+        // What the bake queues are doing about it right now.
+        bool queueNeeded     = false;
+        bool queueAdding     = false;
+        bool queueEvicting   = false;
+        bool queueBatching   = false;
+        bool queueGuaranteed = false;
+
+        bool     journalKnown     = false;
+        uint32_t journalBatched   = 0;
+        uint32_t journalPublished = 0;
+        uint32_t journalEmpty     = 0;
+        uint32_t journalEvicted   = 0;
+        uint32_t journalDemoted   = 0;
+        uint32_t journalWithheld  = 0;
+        uint32_t journalAllocFail = 0;
+        uint32_t journalRefused   = 0;
+        uint32_t journalVertices  = 0;
+
         bool     anchorRecordFound = false;
         uint16_t storedMask   = 0;
         uint16_t resolvedMask = 0;
@@ -127,7 +168,7 @@ namespace editor {
     // What the panel asks the shell to do with the cursor. Same push-status/pull-request
     // shape the viewport uses -- the panel never touches a cache or a camera.
     struct PickerRequest {
-        enum class Kind : uint8_t { None = 0, SetLod, Move, SetCoord, Clear };
+        enum class Kind : uint8_t { None = 0, SetLod, Move, SetCoord, Clear, SetRayLod };
 
         Kind     kind = Kind::None;
         uint32_t lod  = 0;
@@ -148,18 +189,28 @@ namespace editor {
 
         bool hasResult() const { return result.valid; }
 
+        // Whether the wireframe is depth-tested against the scene. Pulled by the shell and
+        // handed to the renderer, the same way the grid's own settings travel -- the panel
+        // owns the preference and knows nothing about a pipeline state.
+        bool cursorDepthTest() const { return depthTestCursor; }
+
     private:
         void drawHeader();
         void drawToolA();
         void drawToolB();
         void drawSeams();
         void drawCursor();
+        void drawCursorCaches();
 
         PickReadout       result;
         PickCursorReadout cursor;
         PickerRequest     request;
 
         bool showTileMap = true;
+
+        // On by default: an always-on-top wireframe is a Necker cube -- the eye cannot tell
+        // which face is nearer, so the box stops reading as a position in the world.
+        bool depthTestCursor = true;
         bool onlyInteresting = true;
     };
 }

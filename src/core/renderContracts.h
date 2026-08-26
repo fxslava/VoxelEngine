@@ -202,6 +202,20 @@ namespace renderer {
         float opacity;
     };
 
+    // The 3D SVO cursor as the GPU draws it. One world AABB, stroked as twelve
+    // screen-space-thick edges -- the wireframe is real geometry now, so it can be
+    // depth-tested against the scene instead of being painted over it.
+    struct alignas(256) CursorBoxData {
+        DirectX::XMMATRIX viewProj;
+
+        DirectX::XMFLOAT4 boxMin;
+        DirectX::XMFLOAT4 boxMax;
+        DirectX::XMFLOAT4 color;
+
+        // x = half stroke width in pixels, y/z = viewport size, w = unused.
+        DirectX::XMFLOAT4 params;
+    };
+
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -224,6 +238,44 @@ namespace renderer {
         float height    = 0.0f;
         float opacity   = 1.0f;
     };
+
+    // What the editor asks for; CursorBoxData is what the shader reads. Separate for the
+    // same reason the grid keeps the two apart: this one is UI state, live-edited, and
+    // holds no matrices.
+    struct CursorBoxSettings {
+        bool enabled = false;
+
+        // ZERO-SIZED WHEN DISABLED, deliberately. A stale box is worse than no box.
+        DirectX::XMFLOAT3 boxMin{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 boxMax{ 0.0f, 0.0f, 0.0f };
+
+        DirectX::XMFLOAT4 color{ 1.0f, 1.0f, 1.0f, 1.0f };
+
+        float thickness = 2.0f;
+
+        // The Necker-cube switch. Depth-tested, the scene hides the far edges and the box
+        // reads as a box sitting IN the world; without it the wireframe is painted over
+        // everything and the eye cannot tell near from far.
+        bool depthTest = true;
+    };
+
+    inline CursorBoxData makeCursorBoxData(const CursorBoxSettings& settings,
+                                           const DirectX::XMMATRIX& view,
+                                           const DirectX::XMMATRIX& projection,
+                                           uint32_t width, uint32_t height) {
+        CursorBoxData data = {};
+        data.viewProj = DirectX::XMMatrixTranspose(DirectX::XMMatrixMultiply(view, projection));
+
+        data.boxMin = DirectX::XMFLOAT4(settings.boxMin.x, settings.boxMin.y, settings.boxMin.z, 0.0f);
+        data.boxMax = DirectX::XMFLOAT4(settings.boxMax.x, settings.boxMax.y, settings.boxMax.z, 0.0f);
+        data.color  = settings.color;
+
+        data.params = DirectX::XMFLOAT4(settings.thickness * 0.5f,
+                                        static_cast<float>(width),
+                                        static_cast<float>(height),
+                                        0.0f);
+        return data;
+    }
 
     inline void extractPerspectivePlanes(const DirectX::XMMATRIX& projection,
                                          float& nearZ, float& farZ) {

@@ -206,11 +206,13 @@ namespace editor {
         };
         const ImU32 colour = kTints[cursorBox.tint < 4 ? cursorBox.tint : 0];
 
-        debug::drawWireBox(imageTopLeft, imageSize,
-                           XMMatrixMultiply(view, projection),
-                           XMFLOAT3(cursorBox.min[0], cursorBox.min[1], cursorBox.min[2]),
-                           XMFLOAT3(cursorBox.max[0], cursorBox.max[1], cursorBox.max[2]),
-                           colour, 2.0f, cursorBox.label.c_str());
+        // Only the label. The wireframe is drawn by CursorBoxPass, inside the image, where
+        // the depth buffer can hide the edges the scene is standing in front of.
+        debug::drawBoxLabel(imageTopLeft, imageSize,
+                            XMMatrixMultiply(view, projection),
+                            XMFLOAT3(cursorBox.min[0], cursorBox.min[1], cursorBox.min[2]),
+                            XMFLOAT3(cursorBox.max[0], cursorBox.max[1], cursorBox.max[2]),
+                            colour, cursorBox.label.c_str());
     }
 
     void ViewportPanel::drawPickMarker() {

@@ -1233,3 +1233,134 @@ TEST(CsgTreeSubtreeSignature, ALayerThatIsGoneSignsAsAbsent) {
     EXPECT_EQ(tree.subtreeSignature(layer + 0x9999), 0u)
         << "a uuid that is not in the tree signed as though it were present";
 }
+
+// ---------------------------------------------------------------------------------------
+// A CUTTER IS NOT EVIDENCE OF MATTER.
+//
+// operatorSolidBounds already knows this -- a Subtract's solid bounds are operand A's
+// alone -- but the AST probe walks the LEAF primitives, and a leaf carries no memory of
+// how the tree composes it. That is how a subtract sphere's AABB came to report "1 shape
+// reaches here" over empty air 27 m past the last rock, and how a unit of nothing came to
+// cost a bake to disprove. addsMatter() is the leaf-level form of the same rule.
+// ---------------------------------------------------------------------------------------
+
+TEST(CsgTreeTest, TheSubtrahendOfASubtractAddsNoMatter) {
+    TreeFixture world;
+
+    const uint64_t rock   = world.addSphere(100.0f, XMFLOAT3(0.0f, 0.0f, 0.0f));
+    const uint64_t cutter = world.addSphere(35.0f, XMFLOAT3(111.0f, 9.0f, 0.0f));
+    const uint64_t op     = world.addOperator(VoxelBlendMode::SmoothSubtract, 2.0f);
+
+    world.setSlot(op, 0, rock);
+    world.setSlot(op, 1, cutter);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    EXPECT_TRUE(tree.addsMatter(rock));
+    EXPECT_FALSE(tree.addsMatter(cutter));
+
+    // The cutter's own bounds still reach where they reach -- the point is that reaching
+    // is not the same as filling, and only the composition knows the difference.
+    EXPECT_FALSE(tree.solidBounds(cutter).isEmpty());
+}
+
+TEST(CsgTreeTest, APlainSubtractHidesItsSubtrahendToo) {
+    TreeFixture world;
+
+    const uint64_t base   = world.addSphere(50.0f, XMFLOAT3(0.0f, 0.0f, 0.0f));
+    const uint64_t cutter = world.addBox(XMFLOAT3(10.0f, 10.0f, 10.0f));
+    const uint64_t op     = world.addOperator(VoxelBlendMode::Subtract);
+
+    world.setSlot(op, 0, base);
+    world.setSlot(op, 1, cutter);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    EXPECT_TRUE(tree.addsMatter(base));
+    EXPECT_FALSE(tree.addsMatter(cutter));
+}
+
+TEST(CsgTreeTest, BothOperandsOfAUnionAddMatter) {
+    TreeFixture world;
+
+    const uint64_t a  = world.addSphere(20.0f, XMFLOAT3(0.0f, 0.0f, 0.0f));
+    const uint64_t b  = world.addSphere(20.0f, XMFLOAT3(30.0f, 0.0f, 0.0f));
+    const uint64_t op = world.addOperator(VoxelBlendMode::SmoothUnion, 4.0f);
+
+    world.setSlot(op, 0, a);
+    world.setSlot(op, 1, b);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    EXPECT_TRUE(tree.addsMatter(a));
+    EXPECT_TRUE(tree.addsMatter(b));
+}
+
+TEST(CsgTreeTest, ACutterStaysACutterHoweverDeeplyItIsNested) {
+    TreeFixture world;
+
+    // (rock - (a + b)): the two spheres are inside a union, and that union is what gets
+    // subtracted. A walk that only looked at the immediate parent would call them additive.
+    const uint64_t rock = world.addSphere(100.0f, XMFLOAT3(0.0f, 0.0f, 0.0f));
+    const uint64_t a    = world.addSphere(20.0f, XMFLOAT3(90.0f, 0.0f, 0.0f));
+    const uint64_t b    = world.addSphere(20.0f, XMFLOAT3(110.0f, 0.0f, 0.0f));
+
+    const uint64_t inner = world.addOperator(VoxelBlendMode::Union);
+    world.setSlot(inner, 0, a);
+    world.setSlot(inner, 1, b);
+
+    const uint64_t outer = world.addOperator(VoxelBlendMode::Subtract);
+    world.setSlot(outer, 0, rock);
+    world.setSlot(outer, 1, inner);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    EXPECT_TRUE(tree.addsMatter(rock));
+    EXPECT_FALSE(tree.addsMatter(a));
+    EXPECT_FALSE(tree.addsMatter(b));
+    EXPECT_FALSE(tree.addsMatter(inner));
+}
+
+TEST(CsgTreeTest, AnUnparentedPrimitiveStillAddsMatter) {
+    TreeFixture world;
+
+    // An orphan is a root, and a root is composited. Answering "nothing consumes it, so it
+    // contributes nothing" here would make the probe blind to exactly the leftover shape
+    // that is hardest to notice.
+    const uint64_t lonely = world.addSphere(12.0f, XMFLOAT3(400.0f, 0.0f, 0.0f));
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    EXPECT_TRUE(tree.addsMatter(lonely));
+}
+
+TEST(CsgTreeTest, AProceduralLayerThatSubtractsCannotAddMatter) {
+    TreeFixture world;
+
+    const uint64_t shape = world.addSphere(30.0f, XMFLOAT3(0.0f, 0.0f, 0.0f));
+    world.addLayer(VoxelBlendMode::Subtract, shape);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    // The shape is solid; the LAYER removes. What a shape does to the world is decided by
+    // how it joins it, not by the shape.
+    EXPECT_FALSE(tree.addsMatter(shape));
+}
+
+TEST(CsgTreeTest, AnUnknownIdIsTreatedAsAdditive) {
+    TreeFixture world;
+    world.addSphere(10.0f, XMFLOAT3(0.0f, 0.0f, 0.0f));
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    // Conservative on purpose: a probe that answered "no matter" for an id it did not
+    // recognise would under-report, and under-reporting matter is how a hole gets missed.
+    EXPECT_TRUE(tree.addsMatter(0x1234567890abcdefull));
+}

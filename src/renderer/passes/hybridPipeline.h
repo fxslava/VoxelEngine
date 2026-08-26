@@ -6,6 +6,7 @@
 #include "renderer/passes/indirectVoxelPass.h"
 #include "renderer/passes/pageIdFeedbackPass.h"
 #include "renderer/passes/gridPass.h"
+#include "renderer/passes/cursorBoxPass.h"
 
 namespace renderer {
     class HybridPipeline : public iRenderPipeline {
@@ -26,6 +27,7 @@ namespace renderer {
             passes.push_back(std::make_unique<DebugViewPass>(vManager));
 
             passes.push_back(std::make_unique<GridPass>());
+            passes.push_back(std::make_unique<CursorBoxPass>());
             passes.push_back(std::make_unique<TransparentPass>());
             passes.push_back(std::make_unique<TAAPass>());
 

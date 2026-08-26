@@ -402,6 +402,11 @@ add_test(NAME CacheReplay COMMAND CudaAlgoTests --gtest_filter=CacheReplayTest*)
 # ground-truth half of the two-tool cross-check, so it is asserted without a renderer --
 # a picker that agreed with the renderer because it asked the renderer proves nothing.
 add_test(NAME SvoRayPicker COMMAND CudaAlgoTests --gtest_filter=SvoRayPickerTest*)
+# Device-free: the density quantisation. The fixture is DensityBandTest. A density byte is
+# a signed distance folded into a band, which is the only thing that can tell a mesher that
+# failed from a cascade whose samples the surface passes between -- every [UnitProbe]
+# reading is fiction if this drifts from src/kernels/density_csg.cuh.
+add_test(NAME DensityBand COMMAND CudaAlgoTests --gtest_filter=DensityBandTest*)
 # Device-free: the Camera Properties panel's JSON. The fixture is CameraStateTest -- the
 # schema is what makes a traced vantage reproducible by hand, so a silent change to it is
 # a change to every camera state anyone has written down.

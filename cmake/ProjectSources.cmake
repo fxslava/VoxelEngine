@@ -412,6 +412,7 @@ set(SOURCE_RENDERER_PASSES
     src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
     src/renderer/passes/pageIdFeedbackPass.h src/renderer/passes/pageIdFeedbackPass.cpp
     src/renderer/passes/gridPass.h src/renderer/passes/gridPass.cpp
+    src/renderer/passes/cursorBoxPass.h src/renderer/passes/cursorBoxPass.cpp
     src/renderer/passes/debugViewPass.h src/renderer/passes/debugViewPass.cpp
 )
 
@@ -516,6 +517,10 @@ set(TEST_SUITES
     # INDEPENDENT answer, so the DDA is asserted on its own terms -- contiguity, order,
     # no repeats, and the X-uniform grid pitch on the Y axis.
     tests/suites/test_svo_ray_picker.cpp
+    # Device-free: what a density BYTE means. The quantisation is the only thing that
+    # separates "the mesher failed" from "the surface is not in this box", so the band,
+    # the isovalue and the strictly-greater test the mesher applies are pinned here.
+    tests/suites/test_density_band.cpp
     # Device-free: the camera state's JSON round trip. A text format a person hand-edits,
     # so what is asserted is that a partial paste moves only what it names and that no
     # document can put a NaN or a singular frustum into the view matrix.
@@ -713,6 +718,7 @@ set(HLSL_SHADER_SOURCES
     src/shaders/voxel_shell.hlsl
     src/shaders/voxel_tile.hlsl
     src/shaders/grid.hlsl
+    src/shaders/cursor_box.hlsl
     src/shaders/editor_mesh.hlsl
     src/shaders/debug_view.hlsl
     src/shaders/pageid_feedback.hlsl

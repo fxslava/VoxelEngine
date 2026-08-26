@@ -370,16 +370,30 @@ namespace compute {
                 // is one box around the WHOLE tree, so it answers "inside the authored
                 // region". This answers "how many shapes actually reach here", which is what
                 // the ray picker needs to tell an empty chunk from a chunk inside the hull.
+                //
+                // A CUTTER IS NOT EVIDENCE OF MATTER. Counting every primitive whose solid
+                // bounds reach the box counted the subtrahend of a Subtract too, so a box
+                // of empty air 27 m past the last rock read "1 shape reaches here" because
+                // a subtract sphere's AABB happened to cover it. Nothing can be removed
+                // from air: with no additive shape here, the removers are silent.
                 geometry->setAstProbe([rocks](const svo::WorldBounds& box) {
-                    uint32_t count = 0;
+                    uint32_t additive = 0;
+                    uint32_t reaching = 0;
+
                     const svo::CsgTree& tree = rocks->csgTree();
                     for (const svo::CsgNode& node : tree.nodes()) {
                         if (!node.isPrimitive) continue;
                         const svo::WorldBounds solid = tree.solidBounds(node.uuid);
                         if (solid.isEmpty()) continue;
-                        if (svo::boundsOverlap(solid, box)) ++count;
+                        if (!svo::boundsOverlap(solid, box)) continue;
+
+                        ++reaching;
+                        if (tree.addsMatter(node.uuid)) ++additive;
                     }
-                    return count;
+
+                    // Once something additive is here the cutters matter again -- they are
+                    // what carves it -- so they are counted alongside it.
+                    return (additive == 0) ? 0u : reaching;
                 });
             }
         }

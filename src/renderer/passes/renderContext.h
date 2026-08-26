@@ -40,6 +40,8 @@ namespace renderer {
 
         GridSettings grid;
 
+        CursorBoxSettings cursor;
+
         ViewportRenderMode viewMode = ViewportRenderMode::Lit;
 
         template<typename T>

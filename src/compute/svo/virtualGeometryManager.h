@@ -44,10 +44,107 @@ namespace compute::svo {
         uint32_t published        = 0;
         uint32_t measuredEmpty    = 0;
 
+        // Runs the BUDGET GOVERNOR took, which is not an eviction and never went through
+        // the coordinator. Counted apart from `evicted` because the two have different
+        // causes and only one of them is visible in the eviction queue: a unit that is
+        // published over and over with `evicted 0` is being demoted, and without this
+        // counter that shows up as a run vanishing with nothing to blame.
+        uint32_t demoted          = 0;
+
         uint32_t lastCells    = 0;
         uint32_t lastVertices = 0;
 
         bool plugged = false;
+    };
+
+    // One unit fed to the mesher on its own, with the density the mesher reads dumped
+    // beside the answer it gave.
+    //
+    // THE POINT IS THE ARITHMETIC, not the vertex count. Density is a quantised BAND
+    // around the surface -- densityQuantise() maps a signed distance d to
+    // 127 - (d/band)*127, clamped -- so a page whose largest sample is under 127 has no
+    // matter in it AND says how far away the surface got: (127 - max)/127 * band metres.
+    // That distinguishes "the mesher is broken" from "the surface passes between two
+    // samples of this cascade", which no vertex count can.
+    struct UnitDensityProbe {
+        bool valid = false;
+
+        uint32_t lod     = 0;
+        int32_t  ux = 0, uy = 0, uz = 0;
+        uint32_t unitIdx = 0;
+        int32_t  anchorCx = 0, anchorCy = 0, anchorCz = 0;
+
+        float originWorld[3] = { 0.0f, 0.0f, 0.0f };
+        float voxelStep  = 0.0f;
+        float spanMetres = 0.0f;
+        float bandMetres = 0.0f;
+
+        bool     coarse         = false;
+        bool     residentBefore = false;
+        bool     residentAfter  = false;
+
+        // What the page table held BEFORE the probe forced anything. Under a replay this
+        // is the cache the recorded flight left behind, which is the state a bug has to be
+        // reproduced in; pageState below is what forcing residency turned it into.
+        uint32_t pageStateBefore = 0;
+        uint32_t pageState = 0;
+        uint32_t pageIndex = UINT32_MAX;
+        bool     pageRead  = false;
+
+        uint32_t samples = 0;
+        uint8_t  minDensity = 255;
+        uint8_t  maxDensity = 0;
+        double   meanDensity = 0.0;
+
+        // The mesher's own test is `d > 127`, so 127 exactly counts as outside.
+        uint32_t aboveIso       = 0;
+        uint32_t atIso          = 0;
+        uint32_t saturatedEmpty = 0;
+        uint32_t saturatedSolid = 0;
+
+        int32_t maxAt[3] = { -1, -1, -1 };
+
+        // Bounding box of the samples that ARE inside matter, in page-local sample
+        // indices. Where in the page the rock is, without a picture -- which is what says
+        // how much clear space sits between a full page and an empty neighbour. All -1
+        // when nothing is above the isovalue.
+        int32_t occupiedMin[3] = { -1, -1, -1 };
+        int32_t occupiedMax[3] = { -1, -1, -1 };
+
+        // (127 - maxDensity) / 127 * band. Zero once anything is above the isovalue.
+        float nearestSurfaceMetres = 0.0f;
+
+        // Answered on the page's own interior lattice, where no neighbour is involved.
+        uint32_t interiorEdges    = 0;
+        uint32_t crossingEdges    = 0;
+        uint32_t interiorCells    = 0;
+        uint32_t crossingCells    = 0;
+
+        // The engine's answer for the same unit, from the same kernel the bake runs --
+        // which also reads the +1 plane out of the three neighbouring pages.
+        bool     kernelRan      = false;
+        uint32_t kernelCells    = 0;
+        uint32_t kernelVertices = 0;
+    };
+
+    // What the queues think of one (unit, cascade) at this instant. "No run" and "no run
+    // AND nobody has asked for one" are different defects: the first is latency, the
+    // second is a stall, and a stored-mask bitmask shows them as the same zero.
+    struct UnitQueueStatus {
+        bool valid = false;
+
+        bool needed     = false;
+        bool adding     = false;
+        bool evicting   = false;
+        bool batching   = false;
+        bool guaranteed = false;
+
+        bool measuredEmpty = false;
+
+        float distSq = 0.0f;
+
+        bool             journalKnown = false;
+        BakeJournalEntry journal;
     };
 
     struct VirtualGeometryStats {
@@ -63,6 +160,9 @@ namespace compute::svo {
 
         uint64_t chunksBaked   = 0;
         uint64_t chunksEvicted = 0;
+
+        // Runs the budget governor took. Not evictions: nothing asked for the slot.
+        uint64_t chunksDemoted = 0;
         uint64_t chunksEmpty   = 0;
         uint64_t allocFailures = 0;
         uint64_t haloChunks    = 0;
@@ -218,6 +318,23 @@ namespace compute::svo {
         // queues, and what Phase 4 actually did with each chunk it batched. Only populated
         // while `traceHoles` is on, because the batch outcomes are accumulated there.
         void fillTrace(GeometryTraceFrame& out) const;
+
+        // Hands ONE unit to the mesher, in isolation, and reads its density back.
+        //
+        // Forces the page resident first, on the geometry stream, so the answer is about
+        // the CSG rather than about what the streamer happened to have paged in. Debug
+        // only: it allocates, launches and synchronises inline.
+        bool probeUnit(uint32_t lod, int32_t ux, int32_t uy, int32_t uz,
+                       UnitDensityProbe& out);
+
+        // Read-only, cheap, and keyed the way everything else is: the unit's anchor chunk
+        // plus its cascade.
+        UnitQueueStatus queueStatusOf(uint32_t lod, int32_t ux, int32_t uy, int32_t uz) const;
+
+        // Told by the render side when the budget governor takes a run. The governor lives
+        // outside this class and keeps no history of its own, so without being told, a
+        // demotion is indistinguishable here from a run that was never baked.
+        void noteDemotion(uint32_t macroIdx, uint32_t lod);
 
         const VirtualGeometryStats& stats() const { return m_stats; }
 

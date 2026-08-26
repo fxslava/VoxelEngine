@@ -94,6 +94,26 @@ namespace {
                 options.cursorWalk = static_cast<uint32_t>(_wtoi(argv[++i]));
             } else if (wcscmp(argv[i], L"--cursor-lod") == 0 && i + 1 < argc) {
                 options.cursorLod = static_cast<uint32_t>(_wtoi(argv[++i]));
+            } else if (wcscmp(argv[i], L"--pick-lod") == 0 && i + 1 < argc) {
+                options.rayLod = static_cast<uint32_t>(_wtoi(argv[++i]));
+            } else if (wcscmp(argv[i], L"--probe-unit") == 0 && i + 4 < argc) {
+                options.probeRequested = true;
+                options.probeIsChunk   = false;
+                options.probeLod = static_cast<uint32_t>(_wtoi(argv[++i]));
+                options.probeX   = static_cast<int32_t>(_wtoi(argv[++i]));
+                options.probeY   = static_cast<int32_t>(_wtoi(argv[++i]));
+                options.probeZ   = static_cast<int32_t>(_wtoi(argv[++i]));
+            } else if (wcscmp(argv[i], L"--probe-chunk") == 0 && i + 4 < argc) {
+                options.probeRequested = true;
+                options.probeIsChunk   = true;
+                options.probeLod = static_cast<uint32_t>(_wtoi(argv[++i]));
+                options.probeX   = static_cast<int32_t>(_wtoi(argv[++i]));
+                options.probeY   = static_cast<int32_t>(_wtoi(argv[++i]));
+                options.probeZ   = static_cast<int32_t>(_wtoi(argv[++i]));
+            } else if (wcscmp(argv[i], L"--probe-after") == 0 && i + 1 < argc) {
+                options.probeAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--probe-finest") == 0 && i + 1 < argc) {
+                options.probeFinestLod = static_cast<uint32_t>(_wtoi(argv[++i]));
             } else if (wcscmp(argv[i], L"--pick-settle") == 0 && i + 1 < argc) {
                 options.pickSettleFrames = static_cast<uint64_t>(_wtoi64(argv[++i]));
             } else if (wcscmp(argv[i], L"--headless-size") == 0 && i + 2 < argc) {

@@ -67,6 +67,7 @@ namespace editor {
         }
 
         void setGridSettings(const renderer::GridSettings& settings) { gridSettings = settings; }
+        void setCursorBox(const renderer::CursorBoxSettings& settings) { cursorBox = settings; }
         const renderer::GridSettings& getGridSettings() const { return gridSettings; }
 
         void setViewMode(renderer::ViewportRenderMode mode) { viewMode = mode; }
@@ -118,6 +119,7 @@ namespace editor {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> thumbnailPso;
 
         renderer::GridSettings gridSettings;
+        renderer::CursorBoxSettings cursorBox;
         renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Lit;
         DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX projMatrix = DirectX::XMMatrixIdentity();

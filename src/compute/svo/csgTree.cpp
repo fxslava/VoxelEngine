@@ -692,6 +692,58 @@ WorldBounds CsgTree::solidBounds(uint64_t uuid) const {
     return (index == kNoIndex) ? WorldBounds{} : m_solid[index];
 }
 
+bool CsgTree::addsMatter(uint64_t uuid) const {
+    if (uuid == 0) return true;
+
+    const auto removesItsSecondOperand = [](core::VoxelBlendMode op) {
+        return op == core::VoxelBlendMode::Subtract
+            || op == core::VoxelBlendMode::SmoothSubtract;
+    };
+
+    // Walk consumers. The bound is the node count: every step moves strictly up a
+    // finite DAG, and a cycle in an authored tree must not hang a diagnostic.
+    uint64_t current = uuid;
+    for (size_t guard = 0; guard <= m_nodes.size(); ++guard) {
+        if (indexOf(current) == kNoIndex) return true;
+
+        uint64_t consumer = 0;
+        bool     asSubtrahend = false;
+
+        for (const CsgNode& node : m_nodes) {
+            if (node.isOperator) {
+                if (node.operandB == current) {
+                    consumer     = node.uuid;
+                    asSubtrahend = removesItsSecondOperand(node.op);
+                    break;
+                }
+                if (node.operandA == current) { consumer = node.uuid; break; }
+                continue;
+            }
+
+            // A layer passes its content through unchanged; how the LAYER joins the stack
+            // is then the layer's own question, asked on the next turn of this walk.
+            if (node.layerContent == current) { consumer = node.uuid; break; }
+        }
+
+        if (asSubtrahend) return false;
+
+        // Nothing consumes it: an unparented node is still composited, so it is a root
+        // and it adds. Its own op still decides how it joins the stack.
+        if (consumer == 0) break;
+
+        current = consumer;
+    }
+
+    const CsgNode* node = find(current);
+    if (!node) return true;
+
+    // A procedural layer carries the op it joins the stack with. A layer that subtracts
+    // cannot add matter either, however solid the shapes inside it are.
+    if (node->isProceduralLayer && removesItsSecondOperand(node->op)) return false;
+
+    return true;
+}
+
 WorldBounds CsgTree::influenceBounds(uint64_t uuid) const {
     const uint32_t index = indexOf(uuid);
     return (index == kNoIndex) ? WorldBounds{} : m_influence[index];

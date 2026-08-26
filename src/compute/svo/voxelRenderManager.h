@@ -161,8 +161,11 @@ namespace compute::render {
         // Tool B. Marches a world ray through the macro chunk grid and asks every oracle
         // in the engine about each chunk it crosses, separately. It reads state and
         // changes none, so it is safe to call from a paused replay.
+        // `lod` selects the GRID the ray is marched on, not a filter over the answers: at
+        // L the DDA steps 2^L chunks per cell, and every coordinate, anchor and box in the
+        // result is that cascade's. L0 marches the chunk grid exactly as before.
         void describeRay(const svo::PickRay& ray, uint32_t maxChunks,
-                         svo::RayPickResult& out) const;
+                         svo::RayPickResult& out, uint32_t lod = 0) const;
 
         // Prints a describeRay result as [RayPick] lines, the same shape as [HoleAudit].
         void logRayPick(const svo::RayPickResult& result, uint32_t maxLines) const;
@@ -174,6 +177,29 @@ namespace compute::render {
                           svo::SvoUnitReport& out) const;
 
         void logUnitPick(const svo::SvoUnitReport& report) const;
+
+        // The cache half of the cursor readout: what every cascade over this volume holds,
+        // what the queues are doing about it, and whether the two together add up to a
+        // stall. Split out so the Picker panel and the log say the same thing.
+        void logUnitCaches(const svo::SvoUnitReport& report) const;
+
+        // The other half of the cursor's question. describeUnit asks the bookkeeping what
+        // it REMEMBERS about a unit; this hands the unit back to the mesher and reads the
+        // density out, which is the only way to tell a mesher that failed from a cascade
+        // whose samples the surface passes between.
+        //
+        // Not const, and not free: it forces residency and synchronises.
+        bool probeUnit(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
+                       svo::UnitDensityProbe& out);
+
+        void logUnitProbe(const svo::UnitDensityProbe& probe) const;
+
+        // The same probe over every cascade from `lod` down to 0, covering exactly the same
+        // world box: at L the box is one unit, at L-1 it is eight, at 0 it is 8^L chunks.
+        // A cascade that finds the surface where a coarser one found nothing IS the
+        // decimation answer, measured rather than argued.
+        void probeUnitCascades(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
+                               uint32_t finestLod = 0);
 
         // Tool A. The PageID feedback pass hands its per-tile grid over here each frame
         // once the readback lands; without it the dedup keeps only the unique list, which

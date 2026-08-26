@@ -109,11 +109,12 @@ namespace editor::debug {
         }
     }
 
-    void drawWireBox(const ImVec2& imageTopLeft, const ImVec2& imageSize,
-                     const DirectX::XMMATRIX& viewProjection,
-                     const DirectX::XMFLOAT3& boxMin, const DirectX::XMFLOAT3& boxMax,
-                     ImU32 colour, float thickness, const char* label) {
+    void drawBoxLabel(const ImVec2& imageTopLeft, const ImVec2& imageSize,
+                      const DirectX::XMMATRIX& viewProjection,
+                      const DirectX::XMFLOAT3& boxMin, const DirectX::XMFLOAT3& boxMax,
+                      ImU32 colour, const char* label) {
         if (imageSize.x <= 0.0f || imageSize.y <= 0.0f) return;
+        if (!label || *label == 0) return;
 
         DirectX::XMVECTOR corners[8];
         for (int i = 0; i < 8; ++i) {
@@ -130,8 +131,9 @@ namespace editor::debug {
             {0,4},{1,5},{2,6},{3,7},
         };
 
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-
+        // The nearest point of the box that is actually on screen. Walking the edges
+        // rather than the corners is what keeps the label attached when the only visible
+        // part of the box is the middle of an edge crossing the near plane.
         ImVec2 nearestOnScreen(0.0f, 0.0f);
         float  nearestW = 0.0f;
         bool   anyVisible = false;
@@ -141,12 +143,8 @@ namespace editor::debug {
             DirectX::XMVECTOR b = corners[edge[1]];
             if (!clipToNear(a, b)) continue;
 
-            ImVec2 pa, pb;
+            ImVec2 pa;
             if (!projectToScreen(a, imageTopLeft, imageSize, pa)) continue;
-            if (!projectToScreen(b, imageTopLeft, imageSize, pb)) continue;
-
-            drawList->AddLine(pa, pb, IM_COL32(0, 0, 0, 190), thickness + 2.0f);
-            drawList->AddLine(pa, pb, colour, thickness);
 
             const float w = DirectX::XMVectorGetW(a);
             if (!anyVisible || w < nearestW) {
@@ -156,7 +154,9 @@ namespace editor::debug {
             }
         }
 
-        if (!anyVisible || !label || label[0] == '\0') return;
+        if (!anyVisible) return;
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
 
         const ImVec2 textSize = ImGui::CalcTextSize(label);
         const ImVec2 boxTopLeft(nearestOnScreen.x + 10.0f, nearestOnScreen.y - textSize.y - 6.0f);

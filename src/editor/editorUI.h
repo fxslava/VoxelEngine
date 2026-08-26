@@ -62,6 +62,43 @@ namespace editor {
 
         void setPickCursor(const PickCursorReadout& readout) { pickerPanel.setCursor(readout); }
 
+        bool pickCursorDepthTest() const { return pickerPanel.cursorDepthTest(); }
+
+        // ---- the spatial <-> memory link -------------------------------------------------
+        //
+        // Two halves of one idea, kept apart the way every other panel here is: the shell
+        // PUSHES where the 3D cursor is, and PULLS what a memory panel was asked to select.
+        // No panel holds a cursor, a cache or an engine pointer.
+
+        // Where the cursor is, in the address the caches are keyed by: the unit's anchor
+        // chunk plus its cascade.
+        struct CursorCacheLink {
+            bool     active = false;
+            uint32_t lod = 0;
+            int32_t  anchorCx = 0, anchorCy = 0, anchorCz = 0;
+            uint32_t anchorMacro = 0xFFFFFFFFu;
+        };
+
+        void setCursorCacheLink(const CursorCacheLink& link) { cursorLink = link; }
+        const CursorCacheLink& cursorCacheLink() const { return cursorLink; }
+
+        // A block someone clicked in the Treemap or the Density Cache, for the shell to
+        // turn into a cursor move. Carries a CHUNK, because that is what a cache block
+        // knows about itself; the shell converts it to a unit at that cascade.
+        struct CacheSelectionRequest {
+            bool     wanted = false;
+            uint32_t lod = 0;
+            int32_t  cx = 0, cy = 0, cz = 0;
+            const char* source = "";
+        };
+
+        bool consumeCacheSelection(CacheSelectionRequest& out) {
+            if (!cacheSelection.wanted) return false;
+            out = cacheSelection;
+            cacheSelection = CacheSelectionRequest{};
+            return true;
+        }
+
         bool consumePickerRequest(PickerRequest& outRequest) {
             return pickerPanel.consumeRequest(outRequest);
         }
@@ -256,6 +293,9 @@ namespace editor {
         };
 
         CacheTreemap cacheTreemap;
+
+        CursorCacheLink       cursorLink;
+        CacheSelectionRequest cacheSelection;
 
         struct DensityCacheView {
             enum class Colour : int {

@@ -1,52 +1,7 @@
 {
   "entities": [
     {
-      "name": "Sphere",
-      "transform": {
-        "position": [
-          111.08135223388672,
-          9.0,
-          0.0
-        ],
-        "rotation": [
-          -0.0,
-          0.0,
-          -0.0
-        ],
-        "scale": [
-          1.0,
-          1.0,
-          1.0
-        ]
-      },
-      "uuid": "68ccb0028688256e",
-      "voxelNode": {
-        "enabled": true,
-        "expanded": true
-      },
-      "voxelPrimitive": {
-        "kind": 0
-      },
-      "voxelSphere": {
-        "blendMode": 0,
-        "blendRadius": 0.0,
-        "centreOffset": [
-          0.0,
-          0.0,
-          0.0
-        ],
-        "layerOrder": 0,
-        "radius": 35.275001525878906
-      }
-    },
-    {
-      "name": "Layer: Smooth Subtract",
-      "proceduralLayer": {
-        "blendMode": 0,
-        "blendRadius": 0.0,
-        "content": "7bcc84a1f9c25eff",
-        "layerOrder": 0
-      },
+      "name": "Smooth Subtract",
       "transform": {
         "position": [
           0.0,
@@ -64,10 +19,16 @@
           1.0
         ]
       },
-      "uuid": "7bf5bcbc570dbae7",
+      "uuid": "7bcc84a1f9c25eff",
       "voxelNode": {
         "enabled": true,
         "expanded": true
+      },
+      "voxelOperator": {
+        "blendRadius": 2.0,
+        "op": 4,
+        "operandA": "f862bb91fe3cb040",
+        "operandB": "68ccb0028688256e"
       }
     },
     {
@@ -110,10 +71,16 @@
       }
     },
     {
-      "name": "Smooth Subtract",
+      "name": "Layer: Smooth Subtract",
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "7bcc84a1f9c25eff",
+        "layerOrder": 0
+      },
       "transform": {
         "position": [
-          0.0,
+          -0.07342529296875,
           0.0,
           0.0
         ],
@@ -128,16 +95,49 @@
           1.0
         ]
       },
-      "uuid": "7bcc84a1f9c25eff",
+      "uuid": "7bf5bcbc570dbae7",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": true
+      }
+    },
+    {
+      "name": "Sphere",
+      "transform": {
+        "position": [
+          111.08135223388672,
+          23.24219512939453,
+          0.0
+        ],
+        "rotation": [
+          -0.0,
+          0.0,
+          -0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "68ccb0028688256e",
       "voxelNode": {
         "enabled": true,
         "expanded": true
       },
-      "voxelOperator": {
-        "blendRadius": 2.0,
-        "op": 4,
-        "operandA": "f862bb91fe3cb040",
-        "operandB": "68ccb0028688256e"
+      "voxelPrimitive": {
+        "kind": 0
+      },
+      "voxelSphere": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "centreOffset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "layerOrder": 0,
+        "radius": 35.275001525878906
       }
     }
   ],

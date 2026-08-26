@@ -1240,10 +1240,10 @@ namespace editor {
                         if (!taken.empty()) taken += " ";
                         taken += "L" + std::to_string(lod) + ":" + std::to_string(drops[lod]);
                     }
-                    LOG_INFO("[Editor] Budget governor took: [{}] ({} demotions, {} evictions, "
-                             "{} of them visible)",
+                    LOG_INFO("[Editor] Capacity sweep took: [{}] ({} evictions, {} of them "
+                             "visible). Distance demotes nothing -- a nonzero count here is "
+                             "the mesh pool being full.",
                              taken.empty() ? "none" : taken,
-                             renderManager->geometryBudgetPlan().demotions,
                              renderManager->geometryBudgetPlan().evictions,
                              renderManager->geometryBudgetPlan().visibleEvictions);
                 }

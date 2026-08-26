@@ -647,6 +647,30 @@ namespace editor {
         renderManager->buildPageIdNeighbourhood(pagePick, 12, out.tileMap,
                                                 out.tilesCovered, out.tilesTotal);
 
+        // The same neighbourhood, typed, for the isometric view. Built from one snapshot
+        // with the ASCII map above so the two can never describe different tiles.
+        std::vector<compute::render::VoxelRenderManager::PageIdTileCell> cells;
+        uint32_t tileRadius = 0;
+        renderManager->buildPageIdTileGrid(pagePick, 12, cells, tileRadius);
+
+        out.tileRadius = tileRadius;
+        out.tileCells.reserve(cells.size());
+        for (const auto& cell : cells) {
+            IsoTileCell row;
+            row.dx       = cell.dx;
+            row.dy       = cell.dy;
+            row.inGrid   = cell.inGrid;
+            row.geometry = cell.geometry;
+            row.lod      = cell.lod;
+            row.picked   = cell.picked;
+            out.tileCells.push_back(row);
+        }
+
+        // Bumped per pick, which is what tells the panel's projected geometry it is stale.
+        // A counter rather than a hash of the tiles: two picks CAN see identical tiles --
+        // clicking the same pixel twice -- and that is still a new pick.
+        out.serial = ++pickSerial;
+
         line("");
         line("TOOL A (rasterized PageID)");
         line("  " + out.pageLine);
@@ -829,28 +853,110 @@ namespace editor {
         svoCursor.lod = runOptions.cursorLod < compute::svo::SVO_MAX_LODS
                       ? runOptions.cursorLod : 0u;
 
-        // Drop the 3D cursor on what was clicked. The rasterizer's own answer wins when it
-        // saw a surface -- that IS the chunk drawn at this pixel -- and the ray's first
-        // interesting hit stands in when it saw sky, because the camera's own cell is
-        // never what anyone meant to select.
-        if (pagePick.isGeometry) {
-            setSvoCursorFromChunk(pagePick.cx, pagePick.cy, pagePick.cz);
-        } else if (result.firstWithGeometry >= 0) {
+        // ASK THE G-BUFFER WHERE THIS PIXEL IS, then derive the unit from the answer.
+        //
+        // The rasterizer already wrote the exact world point behind this pixel; a copy of
+        // that one texel is a better answer than anything a march can reconstruct, and it
+        // costs the same whatever the camera is looking at. The reply lands in a frame or
+        // three -- resolveWorldPosProbe() places the cursor when it does.
+        pendingCursor = PendingCursorPick{};
+        pendingCursor.waiting = true;
+        pendingCursor.id      = ++nextProbeId;
+
+        // WHAT TO DO IF THE PROBE SAYS SKY. Captured from the march this pick already ran,
+        // because by the time the answer lands the ray is gone. The camera's own cell is
+        // never what anyone meant to select, so the ray's first interesting hit stands in
+        // and a pick that found nothing at all leaves the cursor where it was.
+        if (result.firstWithGeometry >= 0) {
             const PickChunkRow& row = out.chunks[static_cast<size_t>(result.firstWithGeometry)];
-            setSvoCursorFromChunk(row.cx, row.cy, row.cz);
+            pendingCursor.haveFallback = true;
+            pendingCursor.cx = row.cx; pendingCursor.cy = row.cy; pendingCursor.cz = row.cz;
         } else if (result.firstWithMatter >= 0) {
             const PickChunkRow& row = out.chunks[static_cast<size_t>(result.firstWithMatter)];
-            setSvoCursorFromChunk(row.cx, row.cy, row.cz);
+            pendingCursor.haveFallback = true;
+            pendingCursor.cx = row.cx; pendingCursor.cy = row.cy; pendingCursor.cz = row.cz;
         } else if (!out.chunks.empty()) {
-            setSvoCursorFromChunk(out.chunks.front().cx, out.chunks.front().cy,
-                                  out.chunks.front().cz);
+            pendingCursor.haveFallback = true;
+            pendingCursor.cx = out.chunks.front().cx;
+            pendingCursor.cy = out.chunks.front().cy;
+            pendingCursor.cz = out.chunks.front().cz;
+        }
+
+        renderer::WorldPosProbeRequest probe;
+        probe.active = true;
+        probe.pixelX = out.pixelX;
+        probe.pixelY = out.pixelY;
+        probe.id     = pendingCursor.id;
+        renderer.setWorldPosProbe(probe);
+
+        LOG_INFO("[Pick] probe {} asked for the world position at pixel ({}, {}); the cursor "
+                 "lands when the readback does.", probe.id, probe.pixelX, probe.pixelY);
+
+        LOG_INFO("[Pick] ==== end ====");
+    }
+
+    void EditorApp::setSvoCursorFromWorld(const DirectX::XMFLOAT3& world) {
+        compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
+        if (!renderManager) return;
+
+        int32_t gx = 0, gy = 0, gz = 0;
+        if (!renderManager->unitAtWorld(world, svoCursor.lod, gx, gy, gz)) {
+            LOG_WARN("[Pick] the world point ({:.3f}, {:.3f}, {:.3f}) is outside the chunk "
+                     "grid; the cursor was left where it was.", world.x, world.y, world.z);
+            return;
+        }
+
+        svoCursor.gx = gx;
+        svoCursor.gy = gy;
+        svoCursor.gz = gz;
+        svoCursor.active = true;
+        refreshSvoCursor();
+    }
+
+    void EditorApp::resolveWorldPosProbe() {
+        if (!pendingCursor.waiting) return;
+
+        compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
+        if (!renderManager) return;
+
+        const renderer::WorldPosProbeResult& probe = renderManager->worldPosProbe();
+
+        // Matched by id, not merely by validity. The manager keeps the LATEST answer, so
+        // without this an older probe's reply would satisfy a newer click and the cursor
+        // would land on the previous pixel.
+        if (!probe.valid || probe.id != pendingCursor.id) return;
+
+        pendingCursor.waiting = false;
+
+        if (probe.isGeometry) {
+            setSvoCursorFromWorld(probe.world);
+
+            LOG_INFO("[Pick] probe {} came back at ({:.3f}, {:.3f}, {:.3f}) -- the exact "
+                     "surface behind pixel ({}, {}). The cursor is on L{} unit ({},{},{}), "
+                     "derived, not marched.",
+                     probe.id, probe.world.x, probe.world.y, probe.world.z,
+                     probe.pixelX, probe.pixelY,
+                     svoCursor.lod, svoCursor.gx, svoCursor.gy, svoCursor.gz);
+        } else if (pendingCursor.haveFallback) {
+            // SKY IS A REAL ANSWER, not a failure: nothing was drawn at this pixel. That
+            // is exactly the case a hole presents, so the ray's own finding stands in
+            // rather than the cursor refusing to move.
+            setSvoCursorFromChunk(pendingCursor.cx, pendingCursor.cy, pendingCursor.cz);
+
+            LOG_INFO("[Pick] probe {} says pixel ({}, {}) is SKY -- nothing was rasterized "
+                     "there. Fell back to the ray's first interesting chunk ({},{},{}); if "
+                     "the ray found matter, that gap IS the hole.",
+                     probe.id, probe.pixelX, probe.pixelY,
+                     pendingCursor.cx, pendingCursor.cy, pendingCursor.cz);
+        } else {
+            LOG_INFO("[Pick] probe {} says pixel ({}, {}) is SKY and the ray crossed nothing "
+                     "worth naming; the cursor was left where it was.",
+                     probe.id, probe.pixelX, probe.pixelY);
         }
 
         for (uint32_t step = 0; step < runOptions.cursorWalk; ++step) {
             moveSvoCursor(1, 0, 0);
         }
-
-        LOG_INFO("[Pick] ==== end ====");
     }
 
     void EditorApp::setSvoCursorFromChunk(int32_t cx, int32_t cy, int32_t cz) {
@@ -993,7 +1099,7 @@ namespace editor {
         readout.journalPublished = report.journalPublished;
         readout.journalEmpty     = report.journalEmpty;
         readout.journalEvicted   = report.journalEvicted;
-        readout.journalDemoted   = report.journalDemoted;
+        readout.journalBudgetEvicted = report.journalBudgetEvicted;
         readout.journalWithheld  = report.journalWithheld;
         readout.journalAllocFail = report.journalAllocFail;
         readout.journalRefused   = report.journalRefused;
@@ -1172,6 +1278,11 @@ namespace editor {
     }
 
     void EditorApp::routePickerRequests() {
+        // Before the panel's own requests: a probe that landed this frame is answering a
+        // click from an earlier one, and letting a fresh keypress move the cursor first
+        // would have the reply immediately drag it back.
+        resolveWorldPosProbe();
+
         routeCacheSelection();
 
         PickerRequest request;

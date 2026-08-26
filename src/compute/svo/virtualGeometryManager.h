@@ -44,12 +44,14 @@ namespace compute::svo {
         uint32_t published        = 0;
         uint32_t measuredEmpty    = 0;
 
-        // Runs the BUDGET GOVERNOR took, which is not an eviction and never went through
-        // the coordinator. Counted apart from `evicted` because the two have different
-        // causes and only one of them is visible in the eviction queue: a unit that is
-        // published over and over with `evicted 0` is being demoted, and without this
-        // counter that shows up as a run vanishing with nothing to blame.
-        uint32_t demoted          = 0;
+        // Runs the CAPACITY SWEEP took, which never went through the coordinator. Counted
+        // apart from `evicted` because the two have different causes and only one of them
+        // is visible in the eviction queue: a unit that is published over and over with
+        // `evicted 0` is being swept out of a full pool, and without this counter that
+        // shows up as a run vanishing with nothing to blame. It can no longer mean "the
+        // camera moved" -- distance deletes nothing now, so a nonzero count here is real
+        // memory pressure and nothing else.
+        uint32_t budgetEvicted    = 0;
 
         uint32_t lastCells    = 0;
         uint32_t lastVertices = 0;
@@ -161,8 +163,9 @@ namespace compute::svo {
         uint64_t chunksBaked   = 0;
         uint64_t chunksEvicted = 0;
 
-        // Runs the budget governor took. Not evictions: nothing asked for the slot.
-        uint64_t chunksDemoted = 0;
+        // Runs the capacity sweep took. Not coordinator evictions: nothing asked for the
+        // slot, the pool was simply full.
+        uint64_t chunksBudgetEvicted = 0;
         uint64_t chunksEmpty   = 0;
         uint64_t allocFailures = 0;
         uint64_t haloChunks    = 0;
@@ -331,10 +334,10 @@ namespace compute::svo {
         // plus its cascade.
         UnitQueueStatus queueStatusOf(uint32_t lod, int32_t ux, int32_t uy, int32_t uz) const;
 
-        // Told by the render side when the budget governor takes a run. The governor lives
-        // outside this class and keeps no history of its own, so without being told, a
-        // demotion is indistinguishable here from a run that was never baked.
-        void noteDemotion(uint32_t macroIdx, uint32_t lod);
+        // Told by the render side when the capacity sweep takes a run. The sweep lives
+        // outside this class and keeps no history of its own, so without being told, a run
+        // swept out of a full pool is indistinguishable here from one that was never baked.
+        void noteBudgetEviction(uint32_t macroIdx, uint32_t lod);
 
         const VirtualGeometryStats& stats() const { return m_stats; }
 

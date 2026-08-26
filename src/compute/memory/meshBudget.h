@@ -6,39 +6,35 @@
 #include <vector>
 
 namespace compute::memory {
-    struct MeshBudgetRings {
-        float lodMaxDistance[svo::SVO_MAX_LODS] = {};
-
+    // CAPACITY, AND NOTHING ELSE. There used to be a ring table here -- one outer distance
+    // per cascade, copied from the engine's own bands -- and a pass that dropped any run
+    // whose unit had fallen outside its cascade's ring. That was the treadmill: a chunk the
+    // bands still wanted at L1 was published, demoted, re-requested and re-baked while the
+    // pool it lived in was nowhere near full. The bands decide what is REQUESTED; only
+    // running out of room decides what is DELETED, and this struct is the whole of that
+    // decision.
+    struct MeshBudgetCeiling {
+        // Zero means unlimited, which is what a caller with no pool yet reports.
         uint64_t budgetVertices = 0;
     };
-
-    // Built from the ENGINE'S OWN BANDS, all eleven of them. It used to take two
-    // distances and synthesise the rest by doubling, which agrees with the real bands only
-    // as long as the config happens to double -- a second way for the governor and the
-    // traversal to disagree about the same volume.
-    MeshBudgetRings makeCascadeRings(const float* lodMaxDist, uint64_t budgetVertices);
 
     struct MeshBudgetCandidate {
         uint32_t macroIdx = 0;
 
-        // Ordering only: which records are swept first when the pool is over budget.
+        // Tiebreak only, and only once the pool is genuinely over its ceiling. Nothing is
+        // released on account of this number alone.
         float distance = 0.0f;
 
-        // THE DISTANCE THE BANDS WOULD MEASURE, per cascade: from the camera to the centre
-        // of the UNIT this record holds a run for at that cascade. A unit at L spans 2^L
-        // chunks, so its centre is 2^L * 16 voxels past its anchor -- and a governor that
-        // measured every cascade from the anchor chunk centre (the L0 answer) judged a
-        // coarse unit by a point up to hundreds of voxels off its middle.
-        //
-        // Left at zero, every cascade reads as maximally close and nothing is demoted,
-        // which is the safe direction for a caller that has not filled it in.
-        float lodDistance[svo::SVO_MAX_LODS] = {};
+        // WHEN THIS RECORD LAST CONTRIBUTED TO A DRAWN FRAME, in MeshResolution's own draw
+        // epochs. This is the LRU key: the coldest records are swept first. Left at zero, a
+        // record reads as never drawn and is swept before anything that has been -- the
+        // safe direction for a caller that has not filled it in, because a record that has
+        // never been drawn is the one nobody is looking at.
+        uint64_t lastUsedTick = 0;
 
         uint32_t lodVertices[svo::SVO_MAX_LODS] = {};
 
         bool visible = false;
-
-        uint16_t drawableMask = static_cast<uint16_t>((1u << svo::SVO_MAX_LODS) - 1u);
     };
 
     struct MeshBudgetDrop {
@@ -56,7 +52,6 @@ namespace compute::memory {
 
         uint64_t verticesAfter = 0;
 
-        uint32_t demotions = 0;
         uint32_t evictions = 0;
 
         uint32_t invisibleEvictions = 0;
@@ -65,13 +60,11 @@ namespace compute::memory {
         bool withinBudget = true;
     };
 
+    // Releases nothing at all while the pool is inside its ceiling, whatever the camera is
+    // doing. Over the ceiling, it sweeps coldest-first and finest-cascade-first until the
+    // ceiling is met, reaching into the visible set at a cascade only once the invisible
+    // population at that cascade is exhausted.
     MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates,
-                                  const MeshBudgetRings& rings);
-
-    // The finest cascade a volume at this distance may keep. planMeshBudget no longer
-    // calls it -- it asks each cascade about its OWN distance, which is the same rule
-    // stated per cascade -- but the two must keep agreeing, and this is where that rule is
-    // written down and asserted.
-    uint32_t finestPermittedLod(float distance, const MeshBudgetRings& rings);
+                                  const MeshBudgetCeiling& ceiling);
 
 }

@@ -1,6 +1,11 @@
 #include "editor/panels/pickerPanel.h"
 
+#include "core/pageIdFeedback.h"
+
 #include <imgui.h>
+
+#include <algorithm>
+#include <cmath>
 
 namespace editor {
     namespace {
@@ -52,6 +57,8 @@ namespace editor {
 
         ImGui::SameLine();
         ImGui::Checkbox("Only chunks with something in them", &onlyInteresting);
+        ImGui::SameLine();
+        ImGui::Checkbox("Tile cubes", &showTileIso);
         ImGui::SameLine();
         ImGui::Checkbox("Tile map", &showTileMap);
 
@@ -128,9 +135,34 @@ namespace editor {
                               / static_cast<double>(result.tilesTotal));
         }
 
+        if (showTileIso && !result.tileCells.empty()) {
+            ImGui::SeparatorText("Tiles around the pick");
+
+            ImGui::TextDisabled("Each cube is one 8x8 px tile. HEIGHT IS THE CASCADE, and "
+                                "taller is finer -- so a step in this surface is a cascade "
+                                "change, which at AABB level is the only place a crack can "
+                                "be. Flat outlines are sky: the rasterizer drew nothing "
+                                "there.");
+
+            int radius = static_cast<int>(isoParams.radius);
+            ImGui::SetNextItemWidth(120.0f);
+            if (ImGui::SliderInt("radius##iso", &radius, 1, 12, "%d tiles")) {
+                isoParams.radius = static_cast<int32_t>(radius);
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120.0f);
+            ImGui::SliderFloat("size##iso", &isoParams.scale, 6.0f, 34.0f, "%.0f px");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120.0f);
+            ImGui::SliderFloat("lift##iso", &isoParams.height, 0.0f, 22.0f, "%.0f px");
+
+            drawTileIsometric();
+            drawTileLegend();
+        }
+
         if (!showTileMap || result.tileMap.empty()) return;
 
-        ImGui::SeparatorText("Tiles around the pick");
+        ImGui::SeparatorText("Tiles around the pick (text)");
         ImGui::TextDisabled("'.' = sky, digit = cascade, X = the picked tile");
 
         if (ImGui::BeginChild("##tileMap", ImVec2(-1.0f, 260.0f),
@@ -141,6 +173,138 @@ namespace editor {
             }
         }
         ImGui::EndChild();
+    }
+
+    void PickerPanel::rebuildIsoCache() {
+        iso = buildIsoLayout(result.tileCells, isoParams);
+
+        isoSerial    = result.serial;
+        isoBuiltWith = isoParams;
+        isoBuilt     = true;
+    }
+
+    void PickerPanel::drawTileIsometric() {
+        const bool stale = !isoBuilt
+                        || isoSerial != result.serial
+                        || isoBuiltWith.scale  != isoParams.scale
+                        || isoBuiltWith.height != isoParams.height
+                        || isoBuiltWith.radius != isoParams.radius
+                        || isoBuiltWith.inset  != isoParams.inset;
+
+        // THE WHOLE POINT OF THE CACHE. On a frame where nothing changed this is skipped
+        // and the loop below is a copy into ImGui's vertex buffer.
+        if (stale) rebuildIsoCache();
+
+        if (iso.faces.empty()) {
+            ImGui::TextDisabled("No tiles in range to draw.");
+            return;
+        }
+
+        const float width  = iso.maxX - iso.minX;
+        const float height = iso.maxY - iso.minY;
+
+        const ImVec2 canvasSize(-1.0f, std::min(420.0f, std::max(180.0f, height + 32.0f)));
+
+        if (ImGui::BeginChild("##tileIso", canvasSize, ImGuiChildFlags_Border,
+                              ImGuiWindowFlags_HorizontalScrollbar)) {
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            const float  avail  = ImGui::GetContentRegionAvail().x;
+
+            // Centred on the canvas, from the extent measured at build time. The cached
+            // points are panel-local, so this is the only place screen space enters.
+            const float offsetX = origin.x + std::max(8.0f, (avail - width) * 0.5f) - iso.minX;
+            const float offsetY = origin.y + 12.0f - iso.minY;
+
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+
+            const ImU32 pickedEdge = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            const ImU32 solidEdge  = ImGui::GetColorU32(ImVec4(0.05f, 0.05f, 0.07f, 0.85f));
+
+            // A VOID CELL IS WIREFRAME ONLY, and dim: it has to be legible as a hole in
+            // the surface without competing with the cascades for attention.
+            const ImU32 voidEdge   = ImGui::GetColorU32(ImVec4(0.45f, 0.48f, 0.55f, 0.5f));
+
+            for (const IsoFace& face : iso.faces) {
+                const ImVec2 p0(face.x[0] + offsetX, face.y[0] + offsetY);
+                const ImVec2 p1(face.x[1] + offsetX, face.y[1] + offsetY);
+                const ImVec2 p2(face.x[2] + offsetX, face.y[2] + offsetY);
+                const ImVec2 p3(face.x[3] + offsetX, face.y[3] + offsetY);
+
+                if (face.filled) {
+                    float rgb[3] = { 1.0f, 1.0f, 1.0f };
+
+                    // The engine's own ramp, not a palette of this panel's invention. Every
+                    // other LOD-coloured surface indexes this, so a cube here and a tile in
+                    // the Page LODs viewport are the same colour for the same cascade by
+                    // construction.
+                    core::pageIdCascadeColour(face.lod, iso.maxLod, rgb);
+
+                    const float alpha = face.picked ? 0.95f : 0.55f;
+                    draw->AddQuadFilled(p0, p1, p2, p3,
+                                        ImGui::GetColorU32(ImVec4(rgb[0] * face.shade,
+                                                                  rgb[1] * face.shade,
+                                                                  rgb[2] * face.shade,
+                                                                  alpha)));
+                }
+
+                const ImU32 edge = face.picked ? pickedEdge
+                                               : (face.filled ? solidEdge : voidEdge);
+
+                draw->AddQuad(p0, p1, p2, p3, edge, face.filled ? 1.0f : 1.2f);
+            }
+
+            // Reserve the space we painted into, or the child clips to nothing and the
+            // scrollbar never appears.
+            ImGui::Dummy(ImVec2(width + 16.0f, height + 24.0f));
+        }
+        ImGui::EndChild();
+    }
+
+    void PickerPanel::drawTileLegend() {
+        // Only the cascades this pick actually contains. A legend naming eleven when the
+        // view shows two is a legend nobody reads, and the ramp is stretched over the live
+        // set anyway -- so a fixed list would print the wrong swatches as well.
+        bool present[PickCursorReadout::kCascades] = {};
+        bool anySky = false;
+
+        const int32_t limit = isoParams.radius < 0 ? 0 : isoParams.radius;
+        for (const IsoTileCell& cell : result.tileCells) {
+            if (cell.dx < -limit || cell.dx > limit) continue;
+            if (cell.dy < -limit || cell.dy > limit) continue;
+            if (!cell.inGrid) continue;
+
+            if (!cell.geometry) { anySky = true; continue; }
+            if (cell.lod < PickCursorReadout::kCascades) present[cell.lod] = true;
+        }
+
+        ImGui::Text("%u cube(s) with a surface, %u sky.", iso.cubesDrawn, iso.cubesEmpty);
+
+        const float square = ImGui::GetTextLineHeight();
+        bool first = true;
+
+        for (uint32_t lod = 0; lod < PickCursorReadout::kCascades; ++lod) {
+            if (!present[lod]) continue;
+
+            if (!first) ImGui::SameLine();
+            first = false;
+
+            float rgb[3] = { 1.0f, 1.0f, 1.0f };
+            core::pageIdCascadeColour(lod, iso.maxLod, rgb);
+
+            ImGui::ColorButton(("##legend" + std::to_string(lod)).c_str(),
+                               ImVec4(rgb[0], rgb[1], rgb[2], 1.0f),
+                               ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                               ImVec2(square, square));
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::Text("L%u  %s", lod, lod == iso.maxLod ? "(tallest)" : "");
+        }
+
+        if (anySky) {
+            if (!first) ImGui::SameLine();
+            ImGui::TextDisabled("   [flat outline] = sky");
+        }
+
+        if (first && !anySky) ImGui::TextDisabled("Nothing in range to label.");
     }
 
     void PickerPanel::drawToolB() {
@@ -546,14 +710,17 @@ namespace editor {
             ImGui::Text("bake journal: batched %u, published %u, measured empty %u, evicted %u",
                         cursor.journalBatched, cursor.journalPublished,
                         cursor.journalEmpty, cursor.journalEvicted);
-            if (cursor.journalDemoted > 0) {
-                ImGui::TextColored(kWarn, "              DEMOTED %u by the budget governor",
-                                   cursor.journalDemoted);
+            if (cursor.journalBudgetEvicted > 0) {
+                ImGui::TextColored(kWarn, "              SWEPT %u by the capacity sweep",
+                                   cursor.journalBudgetEvicted);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Not an eviction: nothing asked for the slot. The\n"
-                                      "governor drops every cascade finer than its own ring\n"
-                                      "allows at this distance, and its ring and the camera\n"
-                                      "bands measure the same volume from different points.");
+                    ImGui::SetTooltip("Not a coordinator eviction: nothing asked for the\n"
+                                      "slot -- the mesh pool was over its ceiling and this\n"
+                                      "was among the least recently DRAWN records.\n\n"
+                                      "Distance cannot cause this. Moving away from a volume\n"
+                                      "no longer deletes it; only running out of room does,\n"
+                                      "so a count here means the pool is too small for what\n"
+                                      "the bands are asking for.");
                 }
             }
             ImGui::Text("              withheld %u, alloc failed %u, residency refused %u, "
@@ -563,7 +730,7 @@ namespace editor {
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Published far above evicted, with no run here now, means\n"
                                   "something removed it OUTSIDE the eviction path -- the\n"
-                                  "budget governor demotes runs and keeps no journal.");
+                                  "capacity sweep takes runs and keeps no journal.");
             }
         } else {
             ImGui::TextDisabled("No bake journal (run with --trace-holes to keep one).");

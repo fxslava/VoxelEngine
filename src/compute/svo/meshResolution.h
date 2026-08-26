@@ -45,6 +45,13 @@ namespace compute::render {
         uint64_t       generation = 0;
         uint32_t       cx = 0, cy = 0, cz = 0;
 
+        // The LRU key, in MeshResolution draw epochs. Stamped by the draw walk on every
+        // record that contributed to the frame -- the one it drew a run from, and the
+        // members a group run stood in for, which are on screen just as much. Mutable
+        // because the walk reads records through const references and "this was drawn" is
+        // an observation about the walk, not a change to the geometry.
+        mutable uint64_t lastUsedTick = 0;
+
         bool hasGeometry() const {
             for (const auto& run : lod) if (run.valid()) return true;
             return false;
@@ -197,10 +204,14 @@ namespace compute::render {
 
         uint32_t drawnVertices(uint32_t lod) const { return m_drawnVertices[lod]; }
 
+        // Capacity only. The camera position that used to decide which cascades a record
+        // was ALLOWED to keep now only orders the sweep once the ceiling is already
+        // breached -- see compute::memory::planMeshBudget.
         memory::MeshBudgetPlan enforceBudget(float camVoxX, float camVoxY, float camVoxZ,
-                                             const memory::MeshBudgetRings& rings,
-                                             std::vector<ReleasedRun>& released,
-                                             const CoarseDrawGrid& coarseGrid = {});
+                                             const memory::MeshBudgetCeiling& ceiling,
+                                             std::vector<ReleasedRun>& released);
+
+        uint64_t drawEpoch() const { return m_drawEpoch; }
 
     private:
         enum class DrawLabel : uint8_t { Procedural = 0, Layer = 1, Fallback = 2 };
@@ -219,9 +230,6 @@ namespace compute::render {
         DrawLabel labelFor(const ResolutionRecord& record, uint32_t lod,
                            const CoarseDrawGrid& grid) const;
 
-        uint16_t drawableMaskFor(const ResolutionRecord& record,
-                                 const CoarseDrawGrid& grid) const;
-
         const ResolutionRecord* findGroupAnchorRecord(uint32_t groupIndex, uint32_t lod,
                                                       const CoarseDrawGrid& grid) const;
 
@@ -232,6 +240,10 @@ namespace compute::render {
         const IMeshRunSource* m_runSource = nullptr;
 
         std::unordered_map<uint32_t, ResolutionRecord> m_records;
+
+        // One epoch per buildDrawLists call. Starts at 1 so that a record which has never
+        // been drawn keeps lastUsedTick == 0 and sorts ahead of everything that has.
+        uint64_t m_drawEpoch = 0;
 
         std::unordered_map<uint32_t, uint64_t> m_emptyChunks;
 

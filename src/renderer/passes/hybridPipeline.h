@@ -5,6 +5,7 @@
 #include "renderer/passes/standardPasses.h"
 #include "renderer/passes/indirectVoxelPass.h"
 #include "renderer/passes/pageIdFeedbackPass.h"
+#include "renderer/passes/worldPosProbePass.h"
 #include "renderer/passes/gridPass.h"
 #include "renderer/passes/cursorBoxPass.h"
 
@@ -21,6 +22,11 @@ namespace renderer {
             passes.push_back(std::make_unique<IndirectVoxelPass>(vManager));
 
             passes.push_back(std::make_unique<PageIdFeedbackPass>(vManager));
+
+            // After the geometry pass has written GBuffer_WorldPos and before anything
+            // aliases it. It reads one texel and only when asked, so its cost on a frame
+            // nobody clicked on is a branch.
+            passes.push_back(std::make_unique<WorldPosProbePass>(vManager));
 
             passes.push_back(std::make_unique<LightingPass>());
 

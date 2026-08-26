@@ -259,6 +259,43 @@ namespace renderer {
         bool depthTest = true;
     };
 
+    // ONE TEXEL OF GBuffer_WorldPos, on request.
+    //
+    // The rasterizer already wrote the exact world point behind every pixel; asking for it
+    // back is a copy, not a search. That is what makes cursor placement O(1) -- no DDA, no
+    // AABB tests, no dependence on which cascades happen to be resident -- and it is exact
+    // to the surface rather than to a chunk boundary.
+    //
+    // The answer arrives LATER. A texture-to-buffer copy has to be fenced before the CPU
+    // may map it, so a probe fired this frame lands once its ring slot comes back around.
+    // Callers match the answer to the question with `id`, which is why this carries one:
+    // two clicks in quick succession are otherwise indistinguishable, and the stale one
+    // would win.
+    struct WorldPosProbeRequest {
+        bool active = false;
+
+        uint32_t pixelX = 0;
+        uint32_t pixelY = 0;
+
+        // Zero is "no probe has ever been asked for", so a result stamped 0 is never
+        // matched against a real request.
+        uint64_t id = 0;
+    };
+
+    struct WorldPosProbeResult {
+        bool valid = false;
+
+        uint64_t id = 0;
+
+        uint32_t pixelX = 0, pixelY = 0;
+
+        DirectX::XMFLOAT3 world{ 0.0f, 0.0f, 0.0f };
+
+        // The alpha the G-buffer carried: false means the rasterizer saw SKY at this pixel
+        // and `world` is the clear value, not a position. See core::kWorldPosNoGeometry.
+        bool isGeometry = false;
+    };
+
     inline CursorBoxData makeCursorBoxData(const CursorBoxSettings& settings,
                                            const DirectX::XMMATRIX& view,
                                            const DirectX::XMMATRIX& projection,

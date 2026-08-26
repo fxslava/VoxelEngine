@@ -477,7 +477,7 @@ namespace compute::svo {
         // unit the screen wanted and the cache did not hold; asking for it here is what
         // turns a counted hole into one that closes. It used to be Mode A only, which tied
         // wanting a unit to how its absence is drawn -- so in seamless mode a run the
-        // budget governor demoted was reported as a hole every frame and never re-baked.
+        // budget sweep took was reported as a hole every frame and never re-baked.
         m_stats.plugChunks = 0;
         for (const render::VistaPlugRequest& plug : m_vistaRender.plugs()) {
             if (plug.key == kInvalidPageKey) continue;
@@ -754,17 +754,17 @@ namespace compute::svo {
         if (!m_batch.empty()) m_stats.schedulingLod = m_batch.front().lod;
     }
 
-    void VirtualGeometryManager::noteDemotion(uint32_t macroIdx, uint32_t lod) {
+    void VirtualGeometryManager::noteBudgetEviction(uint32_t macroIdx, uint32_t lod) {
         if (lod >= SVO_MAX_LODS) return;
 
-        ++m_stats.chunksDemoted;
+        ++m_stats.chunksBudgetEvicted;
 
         uint32_t cx = 0, cy = 0, cz = 0;
         chunkOf(macroIdx, cx, cy, cz);
         if (!inGrid((int32_t)cx, (int32_t)cy, (int32_t)cz)) return;
 
         noteJournal(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),
-                    [](BakeJournalEntry& e) { ++e.demoted; });
+                    [](BakeJournalEntry& e) { ++e.budgetEvicted; });
     }
 
     UnitQueueStatus VirtualGeometryManager::queueStatusOf(uint32_t lod, int32_t ux,

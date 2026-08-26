@@ -40,15 +40,6 @@ namespace {
         resolution.publish(pending, released);
     }
 
-    MeshResolution::CoarseDrawGrid coarseGrid() {
-        MeshResolution::CoarseDrawGrid grid;
-        grid.gridX = kGridX; grid.gridY = kGridY; grid.gridZ = kGridZ;
-        grid.coarse[0] = false;
-        grid.coarse[1] = true;
-        grid.coarse[2] = true;
-        return grid;
-    }
-
     struct Held {
         uint64_t byLod[SVO_MAX_LODS] = {0};
         uint32_t chunksByLod[SVO_MAX_LODS] = {0};
@@ -88,13 +79,13 @@ namespace {
         }
     }
 
-    compute::memory::MeshBudgetRings ceilingOnly(uint64_t budgetVertices) {
-        compute::memory::MeshBudgetRings rings;
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            rings.lodMaxDistance[lod] = 1.0e9f;
-        }
-        rings.budgetVertices = budgetVertices;
-        return rings;
+    // There is no other kind. The rings this used to have to neutralise -- one outer
+    // distance per cascade, set to 1e9 so the demotion pass would not fire and hide what
+    // these tests are about -- do not exist any more.
+    compute::memory::MeshBudgetCeiling ceilingOnly(uint64_t budgetVertices) {
+        compute::memory::MeshBudgetCeiling ceiling;
+        ceiling.budgetVertices = budgetVertices;
+        return ceiling;
     }
 
 }
@@ -112,7 +103,7 @@ TEST(MeshEvictionGovernorTest, CoverageSurvivesAnyPressureThatDetailCanAbsorb) {
     ASSERT_LT(ceiling, before.total());
 
     std::vector<ReleasedRun> released;
-    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released, coarseGrid());
+    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released);
 
     const Held after = heldBy(resolution);
 
@@ -133,7 +124,7 @@ TEST(MeshEvictionGovernorTest, NoCoarseRunIsTakenWhileAnyDetailRemains) {
     const uint64_t ceiling = before.byLod[2] / 2;
 
     std::vector<ReleasedRun> released;
-    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released, coarseGrid());
+    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released);
 
     uint32_t lod0Remaining = before.chunksByLod[0];
     for (const ReleasedRun& run : released) {
@@ -157,7 +148,7 @@ TEST(MeshEvictionGovernorTest, TheCoarsestCascadeIsTheLastThingSurrendered) {
     const uint64_t ceiling = before.byLod[2] / 2;
 
     std::vector<ReleasedRun> released;
-    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released, coarseGrid());
+    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released);
 
     uint32_t lod1Remaining = before.chunksByLod[1];
     for (const ReleasedRun& run : released) {
@@ -183,7 +174,7 @@ TEST(MeshEvictionGovernorTest, FarFieldDetailIsSurrenderedBeforeNearFieldDetail)
     const uint64_t ceiling = before.byLod[1] + before.byLod[2] + (before.byLod[0] / 2);
 
     std::vector<ReleasedRun> released;
-    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released, coarseGrid());
+    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released);
     ASSERT_FALSE(released.empty());
 
     const auto distanceOf = [](uint32_t macroIdx) {
@@ -232,7 +223,7 @@ TEST(MeshEvictionGovernorTest, VisibleDetailIsSurrenderedBeforeInvisibleCoverage
     ASSERT_LT(ceiling, before.total());
 
     std::vector<ReleasedRun> released;
-    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released, coarseGrid());
+    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released);
 
     const Held after = heldBy(resolution);
 
@@ -266,7 +257,7 @@ TEST(MeshEvictionGovernorTest, WithinACascadeTheInvisibleChunksGoFirst) {
     const uint64_t ceiling = before.total() - (kLod0Vertices * 8);
 
     std::vector<ReleasedRun> released;
-    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released, coarseGrid());
+    resolution.enforceBudget(0.0f, 0.0f, 0.0f, ceilingOnly(ceiling), released);
     ASSERT_FALSE(released.empty());
 
     for (const ReleasedRun& run : released) {

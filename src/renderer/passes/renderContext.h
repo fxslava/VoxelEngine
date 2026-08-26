@@ -42,6 +42,11 @@ namespace renderer {
 
         CursorBoxSettings cursor;
 
+        // What the editor wants one texel of GBuffer_WorldPos for. Inactive on almost every
+        // frame -- it is set by a click, served once, and the pass matches answers back to
+        // it by id.
+        WorldPosProbeRequest worldPosProbe;
+
         ViewportRenderMode viewMode = ViewportRenderMode::Lit;
 
         template<typename T>

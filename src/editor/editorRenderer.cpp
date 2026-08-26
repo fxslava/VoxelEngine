@@ -265,6 +265,7 @@ namespace editor {
         ctx.currentRtv        = sceneTarget.getRtv().cpuHandle;
         ctx.grid              = gridSettings;
         ctx.cursor            = cursorBox;
+        ctx.worldPosProbe     = worldPosProbe;
         ctx.viewMode          = viewMode;
 
         activePipeline->addToGraph(frameGraph, ctx);

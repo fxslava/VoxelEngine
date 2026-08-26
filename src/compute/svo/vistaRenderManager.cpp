@@ -200,7 +200,7 @@ namespace compute::render {
         // ASK FOR IT IN EVERY MODE. This used to return here unless the mode was
         // MaxDetailWithFallback, which tied the request to the way the gap is DRAWN: in
         // seamless mode a missing unit was counted as a hole and never asked for, so a run
-        // the governor demoted could never come back on its own. Measured on
+        // the budget sweep took could never come back on its own. Measured on
         // geometry_20260825_235813.trace: 2 HOLE(s) and 0 plug(s), frame after frame, with
         // L1 (32,2,28) holding 8079 vertices' worth of geometry that nothing requested.
         requestPlug(lod, unitIdx, sourceLod);

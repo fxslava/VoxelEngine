@@ -32,6 +32,11 @@ namespace compute::render {
         record.generation = pending.generation;
         record.state      = ChunkMeshState::Resident;
 
+        // As warm as anything drawn this frame. A record published at zero would be the
+        // coldest thing in the pool until the next draw walk, so a bake landing into a full
+        // cache would be swept before it was ever drawn -- publish, evict, re-request.
+        record.lastUsedTick = m_drawEpoch;
+
         if (!record.hasGeometry()) {
             m_records.erase(pending.macroIdx);
             m_emptyChunks[pending.macroIdx] = pending.generation;
@@ -97,28 +102,10 @@ namespace compute::render {
         return total;
     }
 
-    uint16_t MeshResolution::drawableMaskFor(const ResolutionRecord& record,
-                                             const CoarseDrawGrid& grid) const {
-        uint16_t mask = 0;
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            if (!grid.coarse[lod]) { mask |= static_cast<uint16_t>(1u << lod); continue; }
-
-            const svo::GroupRef ref = svo::coarseGroupOf((int32_t)record.cx, (int32_t)record.cy,
-                                                         (int32_t)record.cz, lod,
-                                                         grid.gridX, grid.gridY, grid.gridZ);
-            if (!ref.valid) continue;
-
-            if (findGroupAnchorRecord(ref.index, lod, grid) == &record) {
-                mask |= static_cast<uint16_t>(1u << lod);
-            }
-        }
-        return mask;
-    }
-
-    memory::MeshBudgetPlan MeshResolution::enforceBudget(float camVoxX, float camVoxY, float camVoxZ,
-                                                         const memory::MeshBudgetRings& rings,
-                                                         std::vector<ReleasedRun>& released,
-                                                         const CoarseDrawGrid& coarseGrid) {
+    memory::MeshBudgetPlan MeshResolution::enforceBudget(float camVoxX, float camVoxY,
+                                                         float camVoxZ,
+                                                         const memory::MeshBudgetCeiling& ceiling,
+                                                         std::vector<ReleasedRun>& released) {
         std::vector<memory::MeshBudgetCandidate> candidates;
         candidates.reserve(m_records.size());
 
@@ -126,42 +113,28 @@ namespace compute::render {
             if (record.state == ChunkMeshState::Baking) continue;
 
             memory::MeshBudgetCandidate candidate;
-            candidate.macroIdx = macroIdx;
-            candidate.visible  = m_visibleChunks.count(macroIdx) != 0;
-
-            // ONE DISTANCE PER CASCADE, each to the centre of the unit that cascade's run
-            // actually covers. A record is filed at its anchor CHUNK, but a run at cascade
-            // L covers the unit anchored there -- 2^L chunks across -- so its middle is
-            // 2^L * 16 voxels past the anchor on every axis. Measuring them all from the
-            // anchor chunk centre is the L0 answer given to eleven questions, and it is
-            // what let the governor and VistaRenderManager::desiredLodFor disagree about
-            // the same volume.
-            const float anchorVoxX = record.cx * 32.0f;
-            const float anchorVoxY = record.cy * 32.0f;
-            const float anchorVoxZ = record.cz * 32.0f;
+            candidate.macroIdx     = macroIdx;
+            candidate.visible      = m_visibleChunks.count(macroIdx) != 0;
+            candidate.lastUsedTick = record.lastUsedTick;
 
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 candidate.lodVertices[lod] = record.lod[lod].valid()
                                            ? record.lod[lod].vertexCount : 0u;
-
-                const float half = static_cast<float>(svo::coarseGroupSpan(lod)) * 16.0f;
-
-                const float dx = anchorVoxX + half - camVoxX;
-                const float dy = anchorVoxY + half - camVoxY;
-                const float dz = anchorVoxZ + half - camVoxZ;
-                candidate.lodDistance[lod] = std::sqrt(dx * dx + dy * dy + dz * dz);
             }
 
-            // The sweep's ordering key. L0's unit centre is the anchor chunk's own centre,
-            // so this is the number the governor always sorted by.
-            candidate.distance = candidate.lodDistance[0];
-
-            candidate.drawableMask = drawableMaskFor(record, coarseGrid);
+            // ONE distance, to the anchor chunk's own centre, and it is a tiebreak inside
+            // the same draw epoch -- nothing more. The eleven per-cascade distances that
+            // used to be measured here existed only to answer "is this cascade past its
+            // ring", and there are no rings any more.
+            const float dx = record.cx * 32.0f + 16.0f - camVoxX;
+            const float dy = record.cy * 32.0f + 16.0f - camVoxY;
+            const float dz = record.cz * 32.0f + 16.0f - camVoxZ;
+            candidate.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
 
             candidates.push_back(candidate);
         }
 
-        const memory::MeshBudgetPlan plan = memory::planMeshBudget(candidates, rings);
+        const memory::MeshBudgetPlan plan = memory::planMeshBudget(candidates, ceiling);
 
         for (const memory::MeshBudgetDrop& drop : plan.drops) {
             const auto it = m_records.find(drop.macroIdx);
@@ -255,6 +228,11 @@ namespace compute::render {
                                         const float* lodMinDist, const float* lodMaxDist,
                                         float blendVoxels,
                                         const CoarseDrawGrid& coarseGrid) {
+        // One epoch per built frame. Every record this walk actually leans on is stamped
+        // with it, and that stamp is the whole of what the budget sweep means by "recently
+        // used" -- there is no other clock and no distance ring behind it.
+        ++m_drawEpoch;
+
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
         for (auto& list : m_fadeOut) list.clear();
@@ -329,6 +307,7 @@ namespace compute::render {
                 }
 
                 noteResolution(record, chosen, desired);
+                record.lastUsedTick = m_drawEpoch;
             } else {
                 (void)noteHole(record, desired);
             }
@@ -429,6 +408,14 @@ namespace compute::render {
                     pushLabelled(lod, groupRun, labelFor(*anchor, lod, grid));
                     noteResolution(*anchor, lod, entry.desired);
                 }
+
+                // The anchor drew, and every MEMBER the group run stood in for is on the
+                // screen just as much -- a member left unstamped would read as untouched
+                // for as long as its group holds together, and be swept first the moment
+                // the pool filled up.
+                anchor->lastUsedTick       = m_drawEpoch;
+                entry.record->lastUsedTick = m_drawEpoch;
+
                 covered = true;
                 break;
             }
@@ -452,6 +439,7 @@ namespace compute::render {
             if (ownRun.valid()) {
                 pushLabelled(chosen, ownRun, labelFor(*entry.record, chosen, grid));
                 noteResolution(*entry.record, chosen, entry.desired);
+                entry.record->lastUsedTick = m_drawEpoch;
             } else if (DrawHole* hole = noteHole(*entry.record, entry.desired)) {
                 hole->finestMesh = entry.finestMesh;
 

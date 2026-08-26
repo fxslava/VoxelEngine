@@ -474,37 +474,30 @@ namespace compute::render {
 
     void VoxelRenderManager::enforceGeometryBudget(CUstream stream) {
         if (!m_cacheEnabled || !m_pingPong.isReady()) return;
-        if (!m_bandsKnown) return;
 
-        const uint64_t ceiling =
+        // CAPACITY IS THE WHOLE INPUT. This used to hand the planner the engine's band
+        // table as well, and the planner used it to delete any run whose unit had fallen
+        // behind its cascade's ring -- the treadmill. The bands still decide what is
+        // REQUESTED, upstream of here; what is DELETED is now decided by this one number
+        // and the pool's own occupancy. The `m_bandsKnown` gate went with the bands: the
+        // pool can overflow before the first band table arrives, and refusing to sweep
+        // until it does was a hole waiting for a config.
+        memory::MeshBudgetCeiling ceiling;
+        ceiling.budgetVertices =
             (static_cast<uint64_t>(m_pingPong.capacityVertices()) * kBudgetHeadroomPercent) / 100u;
-
-        // The whole band table, not two of it. m_lastLodMaxDist is what the traversal's
-        // desiredLodFor compares against, so handing the governor the same array is what
-        // makes "which cascade belongs here" a single answer.
-        const memory::MeshBudgetRings rings =
-            memory::makeCascadeRings(m_lastLodMaxDist, ceiling);
-
-        MeshResolution::CoarseDrawGrid coarseGrid;
-        coarseGrid.gridX = m_svo->getGridX();
-        coarseGrid.gridY = m_svo->getGridY();
-        coarseGrid.gridZ = m_svo->getGridZ();
-        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
-            coarseGrid.coarse[lod] = m_svo->samplingFor(lod).coarse;
-        }
 
         m_budgetReleased.clear();
         m_lastBudgetPlan = m_resolution.enforceBudget(
-            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], rings, m_budgetReleased, coarseGrid);
+            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], ceiling, m_budgetReleased);
 
         for (const ReleasedRun& dropped : m_budgetReleased) {
             m_pingPong.releaseRun(dropped.macroIdx, dropped.lod, dropped.run.storageTag);
             if (dropped.lod < svo::SVO_MAX_LODS) ++m_budgetDropsByLod[dropped.lod];
 
-            // The governor takes runs the coordinator never agreed to give up, so it has to
+            // The sweep takes runs the coordinator never agreed to give up, so it has to
             // say so: otherwise the bake journal shows a run published and then simply
             // absent, with `evicted 0`, and the only remover in the engine leaves no mark.
-            m_geometry.noteDemotion(dropped.macroIdx, dropped.lod);
+            m_geometry.noteBudgetEviction(dropped.macroIdx, dropped.lod);
         }
         if (!m_budgetReleased.empty()) m_pingPong.publishTable(stream);
     }
@@ -1061,6 +1054,51 @@ namespace compute::render {
         }
     }
 
+    void VoxelRenderManager::buildPageIdTileGrid(const PageIdPick& pick,
+                                                 uint32_t radiusTiles,
+                                                 std::vector<PageIdTileCell>& outCells,
+                                                 uint32_t& outRadius) const {
+        outCells.clear();
+        outRadius = radiusTiles;
+
+        if (!pick.available || m_pageIdTiles.empty()) return;
+
+        const int32_t cx = static_cast<int32_t>(pick.tileX);
+        const int32_t cy = static_cast<int32_t>(pick.tileY);
+        const int32_t r  = static_cast<int32_t>(radiusTiles);
+
+        // SQUARE, unlike the ASCII map. That one doubles its X span to undo the aspect of
+        // a character cell; a drawn grid has square cells already, and stretching it would
+        // put the pick off-centre.
+        outCells.reserve(static_cast<size_t>(2 * r + 1) * static_cast<size_t>(2 * r + 1));
+
+        for (int32_t y = cy - r; y <= cy + r; ++y) {
+            for (int32_t x = cx - r; x <= cx + r; ++x) {
+                PageIdTileCell cell;
+                cell.dx     = x - cx;
+                cell.dy     = y - cy;
+                cell.picked = (x == cx && y == cy);
+
+                // EMITTED EVEN WHEN OUT OF GRID. A view that silently skipped these would
+                // shift the remaining cells into the gap, and the pick would stop being
+                // where the drawing says it is.
+                cell.inGrid = x >= 0 && y >= 0
+                           && static_cast<uint32_t>(x) < m_pageIdTilesX
+                           && static_cast<uint32_t>(y) < m_pageIdTilesY;
+
+                if (cell.inGrid) {
+                    const uint32_t value =
+                        m_pageIdTiles[static_cast<size_t>(y) * m_pageIdTilesX + x];
+
+                    cell.geometry = core::pageIdIsValid(value);
+                    if (cell.geometry) cell.lod = core::pageIdLod(value);
+                }
+
+                outCells.push_back(cell);
+            }
+        }
+    }
+
     void VoxelRenderManager::logPageIdPick(const PageIdPick& pick) const {
         LOG_INFO("[PagePick] {}", describePageIdPick(pick));
     }
@@ -1195,7 +1233,7 @@ namespace compute::render {
                 out.journalPublished = queue.journal.published;
                 out.journalEmpty     = queue.journal.measuredEmpty;
                 out.journalEvicted   = queue.journal.evicted;
-                out.journalDemoted   = queue.journal.demoted;
+                out.journalBudgetEvicted = queue.journal.budgetEvicted;
                 out.journalWithheld  = queue.journal.withheld;
                 out.journalAllocFail = queue.journal.allocFailed;
                 out.journalRefused   = queue.journal.residencyRefused;
@@ -1455,20 +1493,22 @@ namespace compute::render {
 
         if (report.journalKnown) {
             LOG_INFO("[UnitPick]   bake journal: batched {} | published {} | measuredEmpty {} | "
-                     "evicted {} | DEMOTED {} | withheld {} | allocFail {} | "
+                     "evicted {} | CAPACITY-SWEPT {} | withheld {} | allocFail {} | "
                      "residencyRefused {} | last {} verts",
                      report.journalBatched, report.journalPublished, report.journalEmpty,
-                     report.journalEvicted, report.journalDemoted, report.journalWithheld,
+                     report.journalEvicted, report.journalBudgetEvicted, report.journalWithheld,
                      report.journalAllocFail, report.journalRefused, report.journalVertices);
 
-            // Published, still gone, and no eviction: the budget governor is the only other
-            // remover in the engine, and it takes runs the coordinator never agreed to.
+            // Published, still gone, and no coordinator eviction: the capacity sweep is the
+            // only other remover in the engine, and it takes runs the coordinator never
+            // agreed to. Since distance stopped deleting anything this can only mean the
+            // pool is too small for what the bands are asking for.
             if (report.journalPublished > 0 && report.journalEvicted == 0
-                && report.journalDemoted > 0 && !report.cascadeResolved[report.lod]) {
-                LOG_WARN("[UnitPick]   this run was published {} time(s) and taken by the "
-                         "BUDGET GOVERNOR {} time(s), never evicted. The governor's ring for "
-                         "this cascade and the camera bands disagree about this volume.",
-                         report.journalPublished, report.journalDemoted);
+                && report.journalBudgetEvicted > 0 && !report.cascadeResolved[report.lod]) {
+                LOG_WARN("[UnitPick]   this run was published {} time(s) and swept out of a "
+                         "full mesh pool {} time(s), never evicted. Nothing about the camera "
+                         "can cause that -- the pool cannot hold what the bands want.",
+                         report.journalPublished, report.journalBudgetEvicted);
             }
         }
 
@@ -1489,6 +1529,33 @@ namespace compute::render {
                             "screen shows coarse geometry and nothing ever asks for finer.")
                          : std::string("No cascade covers this volume at all."));
         }
+    }
+
+    bool VoxelRenderManager::unitAtWorld(const DirectX::XMFLOAT3& world, uint32_t lod,
+                                         int32_t& gx, int32_t& gy, int32_t& gz) const {
+        gx = gy = gz = 0;
+        if (!m_svo) return false;
+
+        const svo::SvoWorldConfig config = m_svo->getWorldConfig();
+        const svo::ChunkGridSpace space  = svo::chunkGridSpaceOf(config);
+
+        int32_t cx = 0, cy = 0, cz = 0;
+        space.chunkAt(world, cx, cy, cz);
+
+        // Rejected on the CHUNK grid, not the unit grid. A point half a chunk outside the
+        // world still floors into a unit that exists at a coarse cascade, and accepting it
+        // would put the cursor on a box holding nothing that was ever clicked.
+        if (!space.contains(cx, cy, cz)) return false;
+
+        const uint32_t marchLod = (lod < svo::SVO_MAX_LODS) ? lod : (svo::SVO_MAX_LODS - 1u);
+        const int32_t  span     = 1 << marchLod;
+
+        // Both operands are non-negative here -- contains() has just said so -- so the
+        // division is the shift it looks like, with none of truncation's asymmetry.
+        gx = cx / span;
+        gy = cy / span;
+        gz = cz / span;
+        return true;
     }
 
     void VoxelRenderManager::describeRay(const svo::PickRay& ray, uint32_t maxChunks,

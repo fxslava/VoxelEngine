@@ -411,6 +411,7 @@ set(SOURCE_RENDERER_PASSES
     src/renderer/passes/standardPasses.h src/renderer/passes/standardPasses.cpp
     src/renderer/passes/indirectVoxelPass.h src/renderer/passes/indirectVoxelPass.cpp
     src/renderer/passes/pageIdFeedbackPass.h src/renderer/passes/pageIdFeedbackPass.cpp
+    src/renderer/passes/worldPosProbePass.h src/renderer/passes/worldPosProbePass.cpp
     src/renderer/passes/gridPass.h src/renderer/passes/gridPass.cpp
     src/renderer/passes/cursorBoxPass.h src/renderer/passes/cursorBoxPass.cpp
     src/renderer/passes/debugViewPass.h src/renderer/passes/debugViewPass.cpp
@@ -517,6 +518,7 @@ set(TEST_SUITES
     # INDEPENDENT answer, so the DDA is asserted on its own terms -- contiguity, order,
     # no repeats, and the X-uniform grid pitch on the Y axis.
     tests/suites/test_svo_ray_picker.cpp
+    tests/suites/test_iso_tile_layout.cpp
     # Device-free: what a density BYTE means. The quantisation is the only thing that
     # separates "the mesher failed" from "the surface is not in this box", so the band,
     # the isovalue and the strictly-greater test the mesher applies are pinned here.
@@ -656,6 +658,11 @@ set(TEST_EDITOR_SOURCES
     # panel: everything above it is a picture, and area proportionality is the
     # one claim that picture makes which a machine can check.
     src/editor/treemapLayout.cpp
+    # The isometric tile view's projection, split off the picker panel for the
+    # same reason: the picture cannot be checked without a window, but the claims
+    # it makes -- a cascade is a height, cubes are spaced, near faces paint last --
+    # are arithmetic, and they are asserted directly.
+    src/editor/panels/isoTileLayout.cpp
     # The voxel-layer reconcile's decision. Device-free, registry-free, and the
     # thing that decides whether a freshly voxelized layer is kept or collected
     # -- shift 24 lost a whole pass to it being fed a claim list built from the

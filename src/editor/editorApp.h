@@ -191,6 +191,41 @@ namespace editor {
 
         bool pickFired = false;
 
+        // Identifies a pick to the panel's cached drawing. See PickReadout::serial.
+        uint64_t pickSerial = 0;
+
+        // THE PICK THAT IS STILL IN FLIGHT.
+        //
+        // Placement reads one texel of GBuffer_WorldPos, and a texture-to-buffer copy has
+        // to be fenced before the CPU may map it -- so the answer arrives a frame or three
+        // after the click. Tool A and Tool B still report instantly; only the cursor waits.
+        //
+        // The fallback is captured NOW rather than when the answer lands, because it comes
+        // out of the ray march this pick already did. Re-deriving it later would mean
+        // marching a second time to learn something we were told the first time.
+        struct PendingCursorPick {
+            bool     waiting = false;
+            uint64_t id      = 0;
+
+            bool    haveFallback = false;
+            int32_t cx = 0, cy = 0, cz = 0;
+        };
+        PendingCursorPick pendingCursor;
+
+        // Monotonic, never reused, and zero means "nothing has ever been asked": the probe
+        // pass matches answers to questions with it, so two clicks in the same handful of
+        // frames cannot be confused for one another.
+        uint64_t nextProbeId = 0;
+
+        // Places the cursor on the unit containing an exact world point -- the O(1) path.
+        // No march, no AABB test: the point came off the G-buffer, so the unit is three
+        // divides away.
+        void setSvoCursorFromWorld(const DirectX::XMFLOAT3& world);
+
+        // Checks whether the in-flight probe has landed and places the cursor if it has.
+        // Called once per frame; does nothing at all when nothing is pending.
+        void resolveWorldPosProbe();
+
         // The 3D cursor. It addresses a UNIT of one cascade, not a chunk: a unit at L
         // spans 2^L chunks per axis, so stepping the chunk grid at a coarse cascade would
         // move the box a fraction of its own size.

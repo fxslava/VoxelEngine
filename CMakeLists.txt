@@ -464,6 +464,11 @@ add_test(NAME EditorCameraRay COMMAND CudaAlgoTests --gtest_filter=EditorCameraR
 # Device-free: the squarified layout behind the Geometry Cache profiler. The
 # picture is not testable; the claim it makes -- area IS the VRAM share -- is.
 add_test(NAME TreemapLayout COMMAND CudaAlgoTests --gtest_filter=TreemapLayout*)
+# Device-free, and split off the picker panel for the same reason as the treemap:
+# the isometric tile view is a picture, but the claims it makes -- a cascade is a
+# height, finer stands taller, cubes are spaced, near faces paint last -- are
+# arithmetic. The fixture is IsoTileLayoutTest.
+add_test(NAME IsoTileLayout COMMAND CudaAlgoTests --gtest_filter=IsoTileLayoutTest*)
 # Device-free: whether a freshly voxelized layer is kept or collected. Shift 24
 # lost a whole migration to the completion callback being handed the BAKED uuid
 # through a parameter named `sourceUuid`, after which nothing in the scene

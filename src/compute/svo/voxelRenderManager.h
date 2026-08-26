@@ -260,7 +260,51 @@ namespace compute::render {
                                       std::vector<std::string>& outRows,
                                       uint32_t& outCovered, uint32_t& outTotal) const;
 
+        // The same neighbourhood as a GRID OF FACTS rather than a row of characters.
+        //
+        // The ASCII map collapses a tile to one glyph, which is all a log line can carry.
+        // A drawn view wants the cascade as a NUMBER -- it is the height axis -- and it
+        // wants to tell "outside the tile grid" from "sky", which '.' and ' ' can only
+        // hint at. Both readouts come off the same snapshot so they cannot disagree.
+        struct PageIdTileCell {
+            // Offset from the picked tile, so the consumer needs no absolute geometry.
+            int32_t dx = 0, dy = 0;
+
+            bool inGrid   = false;
+            bool geometry = false;
+
+            // Meaningless unless `geometry`; a sky tile carries no cascade at all.
+            uint32_t lod = 0;
+
+            bool picked = false;
+        };
+
+        void buildPageIdTileGrid(const PageIdPick& pick, uint32_t radiusTiles,
+                                 std::vector<PageIdTileCell>& outCells,
+                                 uint32_t& outRadius) const;
+
         bool hasPageIdSnapshot() const { return !m_pageIdTiles.empty(); }
+
+        // --- O(1) cursor placement: the exact world point behind one pixel ---
+        //
+        // The probe pass hands the texel over here the frame its copy lands. It is kept as
+        // the LATEST ANSWER rather than a queue: a click supersedes the one before it, and
+        // an editor asking "where did I click" wants the most recent answer or none.
+        void submitWorldPosProbe(const renderer::WorldPosProbeResult& result) {
+            m_worldPosProbe = result;
+        }
+
+        const renderer::WorldPosProbeResult& worldPosProbe() const { return m_worldPosProbe; }
+
+        // The chunk containing a world point, at cascade `lod`, derived rather than
+        // searched: three subtracts, three divides and three floors. `lod` picks the GRID
+        // the answer is expressed on -- a unit at L spans 2^L chunks -- because that is the
+        // cell the cursor draws and the caches are keyed by.
+        //
+        // False when the point falls outside the chunk grid, which is a real answer for a
+        // click on sky or on geometry beyond the world box.
+        bool unitAtWorld(const DirectX::XMFLOAT3& world, uint32_t lod,
+                         int32_t& gx, int32_t& gy, int32_t& gz) const;
 
         bool hasCachedMesh() const;
 
@@ -371,6 +415,8 @@ namespace compute::render {
                                  float camVoxX, float camVoxY, float camVoxZ,
                                  const VoxelRenderExtractionConfig& config,
                                  const MeshResolution::CoarseDrawGrid& coarseGrid);
+
+        renderer::WorldPosProbeResult m_worldPosProbe;
 
         std::vector<uint32_t> m_pageIdTiles;
         uint32_t m_pageIdTilesX = 0, m_pageIdTilesY = 0, m_pageIdTileSize = 0;

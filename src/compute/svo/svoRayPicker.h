@@ -3,6 +3,7 @@
 #include "compute/svo/svoManager.h"
 
 #include <DirectXMath.h>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -101,6 +102,28 @@ namespace compute::svo {
             return DirectX::XMFLOAT3(worldMin.x + chunkWorldSize * static_cast<float>(cx),
                                      worldMin.y + chunkWorldSize * static_cast<float>(cy),
                                      worldMin.z + chunkWorldSize * static_cast<float>(cz));
+        }
+
+        // The exact inverse of chunkMin, in constant time. A world point that came off the
+        // GBuffer is already the answer a march was approximating, so the chunk it lies in
+        // is one subtract, one divide and one floor per axis -- no traversal, no cache
+        // lookup, and no dependence on what happens to be resident.
+        //
+        // FLOOR, NOT TRUNCATE. A cast to int32_t rounds toward zero, so every point in
+        // (-chunkWorldSize, 0) would land in chunk 0 alongside the whole first positive
+        // chunk, making cell 0 twice as tall as every other one. Positions below worldMin
+        // are outside the grid and must stay negative for contains() to reject them.
+        void chunkAt(const DirectX::XMFLOAT3& world,
+                     int32_t& cx, int32_t& cy, int32_t& cz) const {
+            const auto axis = [this](float value, float minimum) {
+                if (chunkWorldSize <= 0.0f) return static_cast<int32_t>(0);
+                return static_cast<int32_t>(
+                    std::floor((value - minimum) / chunkWorldSize));
+            };
+
+            cx = axis(world.x, worldMin.x);
+            cy = axis(world.y, worldMin.y);
+            cz = axis(world.z, worldMin.z);
         }
     };
 
@@ -308,7 +331,7 @@ namespace compute::svo {
         uint32_t journalPublished = 0;
         uint32_t journalEmpty     = 0;
         uint32_t journalEvicted   = 0;
-        uint32_t journalDemoted   = 0;
+        uint32_t journalBudgetEvicted = 0;
         uint32_t journalWithheld  = 0;
         uint32_t journalAllocFail = 0;
         uint32_t journalRefused   = 0;

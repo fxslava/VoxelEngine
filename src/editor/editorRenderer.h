@@ -68,6 +68,11 @@ namespace editor {
 
         void setGridSettings(const renderer::GridSettings& settings) { gridSettings = settings; }
         void setCursorBox(const renderer::CursorBoxSettings& settings) { cursorBox = settings; }
+
+        // Asks the probe pass for one texel of GBuffer_WorldPos. Stays set until replaced:
+        // the pass serves each id exactly once and ignores it thereafter, so leaving the
+        // last request in place costs nothing and keeps this a plain setter.
+        void setWorldPosProbe(const renderer::WorldPosProbeRequest& probe) { worldPosProbe = probe; }
         const renderer::GridSettings& getGridSettings() const { return gridSettings; }
 
         void setViewMode(renderer::ViewportRenderMode mode) { viewMode = mode; }
@@ -120,6 +125,7 @@ namespace editor {
 
         renderer::GridSettings gridSettings;
         renderer::CursorBoxSettings cursorBox;
+        renderer::WorldPosProbeRequest worldPosProbe;
         renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Lit;
         DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();
         DirectX::XMMATRIX projMatrix = DirectX::XMMatrixIdentity();

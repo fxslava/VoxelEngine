@@ -1,5 +1,7 @@
 #pragma once
 
+#include "editor/panels/isoTileLayout.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -71,6 +73,14 @@ namespace editor {
         std::string pageLine;
         uint32_t tilesCovered = 0, tilesTotal = 0;
         std::vector<std::string> tileMap;
+
+        // The same neighbourhood the ASCII map shows, typed, for the isometric view.
+        std::vector<IsoTileCell> tileCells;
+        uint32_t tileRadius = 0;
+
+        // Bumped on every pick. The isometric view rebuilds its projected geometry when
+        // this changes and not otherwise -- see PickerPanel::IsoCache.
+        uint64_t serial = 0;
 
         // --- Tool B, the ray ---
         // The cascade Tool B was marched on, and how big one of its cells is. A row's
@@ -149,7 +159,7 @@ namespace editor {
         uint32_t journalPublished = 0;
         uint32_t journalEmpty     = 0;
         uint32_t journalEvicted   = 0;
-        uint32_t journalDemoted   = 0;
+        uint32_t journalBudgetEvicted = 0;
         uint32_t journalWithheld  = 0;
         uint32_t journalAllocFail = 0;
         uint32_t journalRefused   = 0;
@@ -197,6 +207,8 @@ namespace editor {
     private:
         void drawHeader();
         void drawToolA();
+        void drawTileIsometric();
+        void drawTileLegend();
         void drawToolB();
         void drawSeams();
         void drawCursor();
@@ -207,6 +219,30 @@ namespace editor {
         PickerRequest     request;
 
         bool showTileMap = true;
+        bool showTileIso  = true;
+
+        // THE PROJECTED GEOMETRY, BUILT ONCE PER PICK.
+        //
+        // Projecting a few hundred cubes is a few thousand multiplies -- nothing next to a
+        // frame, but it is the same answer every frame, and ImGui would recompute it on
+        // each one because an immediate-mode panel has no memory of its own. This gives it
+        // one: the layout is built when its inputs change, and a frame that changes
+        // nothing only re-emits it at a new origin.
+        IsoLayout iso;
+
+        // What `iso` was built from. Any of these changing invalidates it; nothing else
+        // can, because nothing else is an input to the projection.
+        uint64_t        isoSerial = 0;
+        IsoLayoutParams isoBuiltWith;
+        bool            isoBuilt = false;
+
+        void rebuildIsoCache();
+
+        // How big one tile's cube is and how far a cascade lifts it, plus how much of the
+        // neighbourhood to draw. Live here rather than as constants because they are the
+        // sliders that make the view readable at different radii, and changing any of them
+        // has to invalidate the cache.
+        IsoLayoutParams isoParams;
 
         // On by default: an always-on-top wireframe is a Necker cube -- the eye cannot tell
         // which face is nearer, so the box stops reading as a position in the world.

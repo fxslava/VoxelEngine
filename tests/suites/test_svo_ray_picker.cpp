@@ -734,3 +734,164 @@ TEST(SvoRayPickerTest, TheAnchorOfAMarchedUnitIsTheChunkTheGroupIsFiledUnder) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// O(1) placement: the world point -> chunk inverse.
+//
+// This is what replaced marching the ray to find what was clicked. The march is still
+// there and still tested above, because it answers a different question -- what the ray
+// CROSSES -- but the cursor now lands by arithmetic on a point the G-buffer handed over,
+// and these pin the arithmetic.
+// ---------------------------------------------------------------------------
+
+// The inverse has to be exact, not merely close: chunkMin is what the renderer places
+// geometry with, so any disagreement puts the cursor box on a different volume than the
+// one it names.
+TEST(SvoRayPickerTest, ChunkAtInvertsChunkMinForEveryChunk) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+
+    for (int32_t cy = 0; cy < static_cast<int32_t>(space.gridY); ++cy) {
+        for (int32_t cz = 0; cz < static_cast<int32_t>(space.gridZ); cz += 7) {
+            for (int32_t cx = 0; cx < static_cast<int32_t>(space.gridX); cx += 7) {
+                const DirectX::XMFLOAT3 corner = space.chunkMin(cx, cy, cz);
+
+                // The centre, not the corner: a corner sits exactly on a boundary and
+                // rounding could put it either side. The centre has no such excuse.
+                const DirectX::XMFLOAT3 centre(corner.x + space.chunkWorldSize * 0.5f,
+                                               corner.y + space.chunkWorldSize * 0.5f,
+                                               corner.z + space.chunkWorldSize * 0.5f);
+
+                int32_t gx = 0, gy = 0, gz = 0;
+                space.chunkAt(centre, gx, gy, gz);
+
+                EXPECT_EQ(cx, gx) << "at chunk (" << cx << "," << cy << "," << cz << ")";
+                EXPECT_EQ(cy, gy) << "at chunk (" << cx << "," << cy << "," << cz << ")";
+                EXPECT_EQ(cz, gz) << "at chunk (" << cx << "," << cy << "," << cz << ")";
+            }
+        }
+    }
+}
+
+// A boundary belongs to the chunk it OPENS, which is what makes the cells a partition
+// rather than an overlapping set. Getting this wrong is invisible until a click lands
+// exactly on an edge and the cursor appears one cell off.
+TEST(SvoRayPickerTest, ChunkAtPutsABoundaryInTheChunkItOpens) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+
+    const DirectX::XMFLOAT3 corner = space.chunkMin(4, 3, 5);
+
+    int32_t gx = 0, gy = 0, gz = 0;
+    space.chunkAt(corner, gx, gy, gz);
+    EXPECT_EQ(4, gx);
+    EXPECT_EQ(3, gy);
+    EXPECT_EQ(5, gz);
+
+    // A hair below the same plane is the chunk before it, on every axis independently.
+    const DirectX::XMFLOAT3 under(corner.x - 0.001f, corner.y - 0.001f, corner.z - 0.001f);
+    space.chunkAt(under, gx, gy, gz);
+    EXPECT_EQ(3, gx);
+    EXPECT_EQ(2, gy);
+    EXPECT_EQ(4, gz);
+}
+
+// THE FLOOR-VERSUS-TRUNCATE TRAP, which is the one bug in this function that a casual
+// test would miss entirely. A cast to int32_t rounds toward zero, so everything in
+// (-chunkWorldSize, 0) collapses into chunk 0 alongside the whole first real chunk --
+// and contains() then ACCEPTS a point that is outside the world.
+TEST(SvoRayPickerTest, ChunkAtFloorsBelowTheWorldRatherThanTruncating) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+
+    // Half a chunk below worldMin on each axis.
+    const DirectX::XMFLOAT3 below(space.worldMin.x - space.chunkWorldSize * 0.5f,
+                                  space.worldMin.y - space.chunkWorldSize * 0.5f,
+                                  space.worldMin.z - space.chunkWorldSize * 0.5f);
+
+    int32_t gx = 0, gy = 0, gz = 0;
+    space.chunkAt(below, gx, gy, gz);
+
+    EXPECT_EQ(-1, gx) << "truncation would report 0 and the point would pass contains()";
+    EXPECT_EQ(-1, gy);
+    EXPECT_EQ(-1, gz);
+
+    EXPECT_FALSE(space.contains(gx, gy, gz))
+        << "a point outside the world must be rejectable by the same test every other "
+           "consumer uses";
+}
+
+// A point past the far edge is outside too, and for the same reason has to stay outside.
+TEST(SvoRayPickerTest, ChunkAtRejectsPastTheCoveredMaximum) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+    const DirectX::XMFLOAT3 covered = space.worldMaxCovered();
+
+    int32_t gx = 0, gy = 0, gz = 0;
+    space.chunkAt(DirectX::XMFLOAT3(covered.x + 1.0f, covered.y + 1.0f, covered.z + 1.0f),
+                  gx, gy, gz);
+
+    EXPECT_FALSE(space.contains(gx, gy, gz));
+
+    // And the last covered chunk is still IN, so the rejection above is the edge and not
+    // an off-by-one that quietly loses the final row.
+    const DirectX::XMFLOAT3 inside(covered.x - 0.5f, covered.y - 0.5f, covered.z - 0.5f);
+    space.chunkAt(inside, gx, gy, gz);
+
+    EXPECT_TRUE(space.contains(gx, gy, gz));
+    EXPECT_EQ(static_cast<int32_t>(space.gridX) - 1, gx);
+    EXPECT_EQ(static_cast<int32_t>(space.gridY) - 1, gy);
+    EXPECT_EQ(static_cast<int32_t>(space.gridZ) - 1, gz);
+}
+
+// The Y axis again, because it is the axis with the trap: this world's authored box does
+// not divide evenly, so a chunkAt that used getVoxelSizeY() would drift by up to a whole
+// row without ever failing an in-range check.
+TEST(SvoRayPickerTest, ChunkAtStepsYByTheUniformPitch) {
+    const SvoWorldConfig   config = editorWorld();
+    const ChunkGridSpace   space  = chunkGridSpaceOf(config);
+
+    ASSERT_NE(config.getVoxelSizeY(), config.getVoxelSizeX());
+
+    const float wrongPitch = config.getVoxelSizeY() * 32.0f;
+
+    // High enough up the column that the two pitches disagree by more than a chunk.
+    const int32_t targetRow = static_cast<int32_t>(space.gridY) - 2;
+    const float   y = space.worldMin.y + space.chunkWorldSize * (static_cast<float>(targetRow) + 0.5f);
+
+    int32_t gx = 0, gy = 0, gz = 0;
+    space.chunkAt(DirectX::XMFLOAT3(0.0f, y, 0.0f), gx, gy, gz);
+
+    EXPECT_EQ(targetRow, gy);
+
+    const int32_t wrongRow =
+        static_cast<int32_t>(std::floor((y - space.worldMin.y) / wrongPitch));
+    EXPECT_NE(wrongRow, gy)
+        << "the Y pitch trap is no longer reachable in this world; pick a taller one or "
+           "this test proves nothing";
+}
+
+// The cursor addresses a UNIT, not a chunk, and a unit at L spans 2^L chunks. This is the
+// shift EditorApp::setSvoCursorFromWorld applies on top of chunkAt, asserted here where
+// it needs no device -- a unit index that disagreed with the chunk it contains would put
+// the box on the wrong volume at every coarse cascade.
+TEST(SvoRayPickerTest, EveryChunkInAUnitMapsToThatUnit) {
+    const ChunkGridSpace space = chunkGridSpaceOf(editorWorld());
+
+    for (uint32_t lod = 0; lod < 5; ++lod) {
+        const int32_t span = 1 << lod;
+
+        for (int32_t cx = 0; cx < span && cx < static_cast<int32_t>(space.gridX); ++cx) {
+            for (int32_t cz = 0; cz < span && cz < static_cast<int32_t>(space.gridZ); ++cz) {
+                // Chunk (cx, 0, cz) is inside unit (0,0,0) at this cascade, whatever cx
+                // and cz are, because the unit's span covers them all.
+                const DirectX::XMFLOAT3 corner = space.chunkMin(cx, 0, cz);
+                const DirectX::XMFLOAT3 centre(corner.x + space.chunkWorldSize * 0.5f,
+                                               corner.y + space.chunkWorldSize * 0.5f,
+                                               corner.z + space.chunkWorldSize * 0.5f);
+
+                int32_t gx = 0, gy = 0, gz = 0;
+                space.chunkAt(centre, gx, gy, gz);
+
+                EXPECT_EQ(0, gx / span) << "L" << lod << " chunk x=" << cx;
+                EXPECT_EQ(0, gz / span) << "L" << lod << " chunk z=" << cz;
+            }
+        }
+    }
+}

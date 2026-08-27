@@ -119,6 +119,26 @@ float3 DebugHue(float h)
     return saturate(abs(frac(h + k) * 6.0f - 3.0f) - 1.0f);
 }
 
+// THE SAME ELEVEN COLOURS AS core::kPageIdCascadeColour, and as kCascadeColour in
+// debug_view.hlsl. HLSL cannot include the header, so the literals are mirrored -- hot is
+// fine, cold is coarse, and value alternates between neighbours so adjacent cascades differ
+// on two axes. Do not put a digit in a trailing comment on any of these rows: the test that
+// pins this table against the header parses every float out of the array body.
+static const float3 kShellCascadeColour[11] =
+{
+    float3(1.00f, 0.00f, 0.00f),
+    float3(0.68f, 0.27f, 0.00f),
+    float3(1.00f, 0.80f, 0.00f),
+    float3(0.54f, 0.68f, 0.00f),
+    float3(0.40f, 1.00f, 0.00f),
+    float3(0.00f, 0.68f, 0.00f),
+    float3(0.00f, 1.00f, 0.40f),
+    float3(0.00f, 0.68f, 0.54f),
+    float3(0.00f, 0.80f, 1.00f),
+    float3(0.00f, 0.27f, 0.68f),
+    float3(0.00f, 0.00f, 1.00f)
+};
+
 float3 VoxelDebugColour(uint packed)
 {
     const uint mode = packed & 0xFu;
@@ -132,7 +152,10 @@ float3 VoxelDebugColour(uint packed)
 
     if (mode == kVoxelDebugModeCascade)
     {
-        return DebugHue(lerp(1.0f / 3.0f, 5.0f / 6.0f, t));
+        // The shared ramp, not a private one. This mode is read side by side with the
+        // viewport legend, the Page LODs view and the cache treemaps, and a second
+        // gradient here means the same cascade is two different colours on one screen.
+        return kShellCascadeColour[min(cascade, 10u)];
     }
 
     if (drawClass == kVoxelDebugClassFallback)

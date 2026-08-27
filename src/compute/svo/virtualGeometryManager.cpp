@@ -43,6 +43,8 @@ namespace compute::svo {
         const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
 
         CUDA_CHECK(cuEventCreate(&m_estimateDone, CU_EVENT_DISABLE_TIMING));
+        CUDA_CHECK(cuEventCreate(&m_meshBegin, CU_EVENT_DEFAULT));
+        CUDA_CHECK(cuEventCreate(&m_meshEnd,   CU_EVENT_DEFAULT));
         CUDA_CHECK(cuEventCreate(&m_frameDone,    CU_EVENT_DISABLE_TIMING));
 
         if (!meshEnabled()) return;
@@ -87,6 +89,8 @@ namespace compute::svo {
             if (*p) { cuMemFree(*p); *p = 0; }
         }
         if (m_estimateDone) { cuEventDestroy(m_estimateDone); m_estimateDone = nullptr; }
+        if (m_meshBegin)    { cuEventDestroy(m_meshBegin);    m_meshBegin = nullptr; }
+        if (m_meshEnd)      { cuEventDestroy(m_meshEnd);      m_meshEnd   = nullptr; }
         if (m_frameDone)    { cuEventDestroy(m_frameDone);    m_frameDone    = nullptr; }
     }
 
@@ -1092,6 +1096,27 @@ namespace compute::svo {
             if (!chunk.pending.valid()) ++m_stats.allocFailures;
         }
 
+        // ONE CHUNK AT A TIME, and every step of it shares one buffer with every other
+        // chunk: m_dCellList holds the cells, and MeshBuilder's count/offset arrays hold
+        // the scan. That sharing is what serialises this loop -- chunk i+1's extract
+        // cannot begin before chunk i's generate has read the list -- and it is the thing
+        // an indirect dispatch over the whole batch would have to undo first.
+        // Read the PREVIOUS batch's pair before re-recording: the one about to be recorded
+        // cannot have landed, and querying it here would only ever miss.
+        if (m_meshBegin && m_meshEnd && cuEventQuery(m_meshEnd) == CUDA_SUCCESS) {
+            float ms = 0.0f;
+            if (cuEventElapsedTime(&ms, m_meshBegin, m_meshEnd) == CUDA_SUCCESS) {
+                const uint64_t micros = static_cast<uint64_t>(ms * 1000.0f);
+                m_stats.meshGpuMicros = micros;
+                m_stats.meshGpuMicrosPeak = std::max(m_stats.meshGpuMicrosPeak, micros);
+                m_stats.meshGpuMicrosTotal += micros;
+            }
+        }
+        if (m_meshBegin) CUDA_CHECK(cuEventRecord(m_meshBegin, m_stream));
+
+        const auto issueStart = std::chrono::steady_clock::now();
+        uint64_t launches = 0;
+
         for (uint32_t i = 0; i < entries; ++i) {
             BatchChunk& chunk = m_batch[i];
             if (chunk.cells == 0) continue;
@@ -1118,7 +1143,22 @@ namespace compute::svo {
 
             m_mesher.generateMeshAsync(m_dCellList, chunk.cells,
                                        writeAddress, writeCapacity, s, m_stream);
+
+            // memset + extract, then count + scan + generate inside generateMeshAsync.
+            // The scan is CUB and is at least one launch of its own, so this is a floor.
+            launches += 5;
+            ++m_stats.meshedChunks;
         }
+
+        if (m_meshEnd) CUDA_CHECK(cuEventRecord(m_meshEnd, m_stream));
+
+        const uint64_t issueMicros = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - issueStart).count());
+
+        m_stats.meshLaunches    += launches;
+        m_stats.meshIssueMicros += issueMicros;
+        m_stats.meshIssuePeakMicros = std::max(m_stats.meshIssuePeakMicros, issueMicros);
 
         ++m_stats.meshingDispatches;
 

@@ -34,6 +34,13 @@ namespace editor {
 
         uint64_t voxelizeAfterFrame = 120;
 
+        // Save the scene unattended, once nothing is baking. A voxelized layer's `.voxel`
+        // sidecar is written by the post-SAVE hook, so a `--voxelize-layer` run that never
+        // saves produces a layer that exists only in memory -- there was no way to
+        // re-bake a scene's sidecar without a mouse.
+        std::string saveScenePath;
+        uint64_t    saveAfterFrame = 0;
+
         renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Count;
 
         bool headless = false;

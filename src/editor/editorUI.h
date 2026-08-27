@@ -185,6 +185,10 @@ namespace editor {
 
         void drawFallbackDebugControls();
 
+        // The LOD isolation filter: which cascades reach the screen. Display only -- see
+        // the note on VoxelRenderManager::setDrawLodMask.
+        void drawLodIsolationControls();
+
         void drawBitstreamCache();
 
         void newScene();
@@ -318,20 +322,28 @@ namespace editor {
         DensityCacheView densityCache;
 
         struct BitstreamCacheView {
+            // "Distance" was a colour mode here and it answered a question this panel is
+            // not about: L2 is a compressed tier keyed by cascade and sector, and how far
+            // a sector is from the camera says nothing about whether it is worth its
+            // bytes. Residency is what the panel exists to show -- the same chunk can be
+            // compressed here and unpacked in the density cache, or compressed here and
+            // nowhere else, and those are different amounts of memory for the same data.
             enum class Colour : int {
-                Distance = 0,
+                Residency = 0,
                 Layer,
                 Size,
                 Count
             };
 
-            Colour colour = Colour::Distance;
+            Colour colour = Colour::Residency;
 
             bool frozen = false;
 
             core::BitstreamCacheView snapshot;
 
-            std::vector<uint32_t>    order;
+            std::vector<double>      cascadeWeights;
+            std::vector<TreemapRect> cascadeRects;
+
             std::vector<double>      weights;
             std::vector<TreemapRect> rects;
         };

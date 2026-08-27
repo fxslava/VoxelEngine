@@ -175,6 +175,26 @@ namespace compute::svo {
         uint64_t meshingDispatches = 0;
         uint64_t updateTicks       = 0;
 
+        // What one batch actually costs to ISSUE, which is the thing a batched dispatch
+        // would replace. The mesh loop is per chunk: an args memset, a one-block cell
+        // extract, then count / scan / generate inside the mesher -- so `meshLaunches`
+        // grows with the batch, not with the work in it, and `meshIssueMicros` is the CPU
+        // time spent doing nothing but naming those launches.
+        uint64_t meshLaunches      = 0;
+        uint64_t meshIssueMicros   = 0;
+        uint64_t meshIssuePeakMicros = 0;
+
+        // GPU time the mesh loop itself took, sampled one batch late. This is the number a
+        // batched dispatch is really aimed at: the extract runs ONE BLOCK per chunk, so a
+        // batch of n chunks occupies n blocks spread over n serialised launches instead of
+        // n blocks at once.
+        uint64_t meshGpuMicros      = 0;
+        uint64_t meshGpuMicrosPeak  = 0;
+        uint64_t meshGpuMicrosTotal = 0;
+
+        // Chunks the mesh loop actually launched for, i.e. those with cells to march.
+        uint64_t meshedChunks      = 0;
+
         uint64_t updateCpuMicros     = 0;
         uint64_t updateCpuMicrosPeak = 0;
         uint64_t estimateWaitMicros  = 0;
@@ -508,6 +528,12 @@ namespace compute::svo {
 
         CUstream m_stream = nullptr;
         CUevent  m_estimateDone = nullptr;
+
+        // Around the per-chunk mesh loop, so the audit has the GPU side of it and not just
+        // the CPU cost of naming the launches. Read one batch late, the way the compaction
+        // timing is: the pair this batch records has certainly not landed yet.
+        CUevent  m_meshBegin = nullptr;
+        CUevent  m_meshEnd   = nullptr;
         CUevent  m_frameDone    = nullptr;
 
         CUdeviceptr m_dRequests = 0;

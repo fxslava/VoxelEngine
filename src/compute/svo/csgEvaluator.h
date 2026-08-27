@@ -34,6 +34,17 @@ namespace compute::svo {
             uint32_t launches     = 0;
             uint32_t overflowed   = 0;
             uint32_t programBytes = 0;
+
+            // Chunks whose one-program compile overflowed and were filled by splitting the
+            // query box instead of being skipped, and how many pieces that took. Nonzero
+            // here is the far field being drawn rather than deleted.
+            uint32_t subdivided   = 0;
+            uint32_t pieces       = 0;
+
+            // Pieces that still overflowed at a single voxel, so their density is a
+            // truncated CSG. Should be zero; if it is not, the leaf budget is too small
+            // for the primitive density of the scene and the far field is approximate.
+            uint32_t truncated    = 0;
         };
 
         struct CsgFillTarget {
@@ -56,9 +67,19 @@ namespace compute::svo {
 
         const DispatchStats& lastStats() const { return m_lastStats; }
 
+        // How many split pieces one overflowing chunk may cost before the splitter gives
+        // up and truncates. 64 is two full halvings on every axis, which takes a coarse
+        // page's query box down to an eighth of its width per axis.
+        static constexpr uint32_t kMaxPiecesPerChunk = 64;
+
     private:
         bool ensureChunkCapacity(uint32_t count);
         bool ensureProgramCapacity(uint32_t bytes);
+
+        // The slow path for one chunk whose query box will not fit a single program.
+        void evaluateSubdivided(const RockChunkParams& params, const ChunkRef& ref,
+                                float bandMetres, CUstream stream,
+                                const CsgFillTarget& target, DispatchStats& stats);
 
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
@@ -70,6 +91,17 @@ namespace compute::svo {
         std::unordered_map<uint32_t, uint32_t> m_programByHash;
 
         std::unordered_map<uint32_t, std::vector<RockChunkParams>> m_groups;
+
+        std::vector<CsgProgramPiece> m_pieces;
+
+        std::vector<size_t> m_overflowChunks;
+
+        // The subdivided path launches one chunk and one program at a time. Both live in
+        // their own fixed-size buffers rather than sharing the batched path's: those are
+        // grown by free-and-reallocate, and the batched launches are already queued on the
+        // stream by the time a split runs.
+        CUdeviceptr m_dPieceChunk   = 0;
+        CUdeviceptr m_dPieceProgram = 0;
 
         CUdeviceptr m_dChunkList = 0;
         uint32_t    m_chunkCapacity = 0;

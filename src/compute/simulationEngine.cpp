@@ -9,6 +9,7 @@
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/tieredBitstreamStore.h"
 #include "compute/svo/coarsePager.h"
+#include "compute/svo/sectorStreamQueue.h"
 #include "compute/svo/csgBounds.h"
 #include "compute/svo/voxelLayer.h"
 #include "core/debugVariable.h"
@@ -200,8 +201,10 @@ namespace compute {
             if (m_rockSystem) {
                 m_rockSystem->setDensityPager(m_densityPager.get());
 
-                m_voxelLayers = std::make_unique<svo::VoxelLayerRegistry>();
-                m_compositor  = std::make_unique<svo::DensityCompositor>();
+                m_voxelLayers  = std::make_unique<svo::VoxelLayerRegistry>();
+                m_sectorStream = std::make_unique<svo::SectorStreamQueue>();
+                m_sectorStream->setRegistry(m_voxelLayers.get());
+                m_compositor   = std::make_unique<svo::DensityCompositor>();
 
                 if (m_compositor->initialize(m_cuda, m_svoManager.get(),
                                              m_rockSystem.get(), m_voxelLayers.get())) {
@@ -239,6 +242,7 @@ namespace compute {
                 m_streamer->setDensityPager(m_densityPager.get());
 
                 m_streamer->setLayerRegistry(m_voxelLayers.get());
+                m_streamer->setStreamQueue(m_sectorStream.get());
             }
 
             LOG_INFO("SimulationEngine: density paging ON -- {} arena slots ({:.1f} MiB of LOD0), "
@@ -267,6 +271,13 @@ namespace compute {
                 }
 
                 m_coarsePager->setLayerRegistry(m_voxelLayers.get());
+
+                // The pull half of the streaming pipeline. The coarse pager is the one
+                // thing that KNOWS a cascade is missing bytes, because it is the thing
+                // that was about to composite them -- so that is where the demand ticket
+                // is filed, and the queue tells it back when the sector lands.
+                m_coarsePager->setStreamQueue(m_sectorStream.get());
+                if (m_sectorStream) m_sectorStream->setCoarsePager(m_coarsePager.get());
 
                 m_densityPager->setCoarseKeyed(true);
 
@@ -507,6 +518,9 @@ namespace compute {
         if (m_compositor) { m_compositor->destroy(); m_compositor.reset(); }
 
         if (m_voxelRenderer) m_voxelRenderer->setVoxelLayers(nullptr);
+        if (m_coarsePager)   m_coarsePager->setStreamQueue(nullptr);
+        if (m_streamer)      m_streamer->setStreamQueue(nullptr);
+        m_sectorStream.reset();
         m_voxelLayers.reset();
 
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }

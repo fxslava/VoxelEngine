@@ -226,7 +226,15 @@ extern "C" __global__ void csg_eval_chunk_kernel(
     float voxelSize,
     float bandMetres,
     CUtexObject canvasHeight,
-    float worldSpanX, float worldSpanZ)
+    float worldSpanX, float worldSpanZ,
+
+    // Page-local voxel box, inclusive, that this launch owns. A whole page passes
+    // (0,0,0)..(lodDim-1). Anything narrower is one piece of a query that did not fit the
+    // leaf budget in one program: the host halves the box until it does, and each piece
+    // writes only its own voxels so the pieces partition the page instead of overwriting
+    // one another.
+    uint32_t subMinX, uint32_t subMinY, uint32_t subMinZ,
+    uint32_t subMaxX, uint32_t subMaxY, uint32_t subMaxZ)
 {
     const uint32_t chunkIdx = blockIdx.x;
     if (chunkIdx >= chunkCount) return;
@@ -257,6 +265,7 @@ extern "C" __global__ void csg_eval_chunk_kernel(
     const uint32_t lx = threadIdx.x;
     const uint32_t lz = threadIdx.y;
     if (lx >= lodDim || lz >= lodDim) return;
+    if (lx < subMinX || lx > subMaxX || lz < subMinZ || lz > subMaxZ) return;
 
     const uint32_t pageVoxels = lodDim * lodDim * lodDim;
     uint8_t* chunkBase = pool + (size_t)s_chunk.pageIndex * pageVoxels;
@@ -276,7 +285,9 @@ extern "C" __global__ void csg_eval_chunk_kernel(
     canvas.worldSpanX = worldSpanX;
     canvas.worldSpanZ = worldSpanZ;
 
-    for (uint32_t ly = 0u; ly < lodDim; ++ly) {
+    const uint32_t lyEnd = (subMaxY + 1u < lodDim) ? (subMaxY + 1u) : lodDim;
+
+    for (uint32_t ly = subMinY; ly < lyEnd; ++ly) {
         const uint32_t gy = (uint32_t)s_chunk.cy * lodDim + ly;
         const float wy = worldMinY + (float)gy * voxelSize;
 

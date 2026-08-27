@@ -52,6 +52,14 @@ namespace compute::svo {
 
         uint64_t emptyPages = 0;
 
+        // Pages whose query box would not fit one CSG program and were filled by splitting
+        // it instead. These used to be counted as empty and dropped.
+        uint64_t overflowPages = 0;
+
+        // Split pieces that were still over the leaf budget at a single voxel: density
+        // that is approximate rather than absent. Should be zero.
+        uint64_t truncatedPieces = 0;
+
         uint64_t sectorsEncoded = 0;
 
         uint64_t encodeFailures = 0;

@@ -14,6 +14,7 @@
 #include "compute/svo/terrainCanvas.h"
 #include "compute/svo/terrainFootprint.h"
 #include "compute/svo/voxelRenderManager.h"
+#include "compute/cuda/voxelCodec.h"
 #include "compute/streaming/voxelPacket.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelStreamer.h"
@@ -30,11 +31,14 @@
 #include "core/pageIdFeedback.h"
 #include "core/renderContracts.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
+#include <vector>
 
 using namespace DirectX;
 
@@ -365,25 +369,40 @@ namespace editor {
             ctx->cmdDumpDebugDiagnostics = [this]() { return dumpDebugDiagnostics(); };
             ctx->queryBitstreamCache = [this](core::BitstreamCacheView& out) {
                 out.layers.clear();
-                out.sectors.clear();
-                out.available = false;
-                out.loadRadius = 0.0f;
+                out.cascades.clear();
+                out.chunks.clear();
+                out.available      = false;
+                out.totalBytes     = 0;
+                out.totalChunks    = 0;
+                out.totalResident  = 0;
 
                 compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
                 compute::svo::SvoManager* svo = simEngine.getSvoManager();
                 if (!layers || !svo || layers->empty()) return;
 
                 out.available = true;
-                if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
-                    out.loadRadius = streamer->stats().activeLoadRadius;
-                }
 
-                const compute::svo::SvoWorldConfig config = svo->getWorldConfig();
-                const float sx = config.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
-                const float sy = config.getVoxelSizeY() * compute::svo::SVO_PAGE_DIM;
-                const float sz = config.getVoxelSizeZ() * compute::svo::SVO_PAGE_DIM;
+                // "Resident" means unpacked into the density cache, which is a different
+                // question at LOD0 (a chunk of the global page table) from the cascades
+                // above (a coarse group). Both are answered from the page tables rather
+                // than from L2 itself -- the whole point of the colour is that the two
+                // tiers can disagree.
+                const uint32_t* fineTable = svo->getHostPageTable();
+                const size_t fineCells = (size_t)svo->getGridX() * svo->getGridY()
+                                                                * svo->getGridZ();
+
+                const auto isUnpacked = [&](uint32_t lod, uint32_t unitIdx) {
+                    if (lod == 0) {
+                        if (!fineTable || unitIdx >= fineCells) return false;
+                        return compute::svo::svoPageIsResident(fineTable[unitIdx]);
+                    }
+                    if (!svo->coarseCascadeReady(lod)) return false;
+                    return compute::svo::svoPageIsResident(svo->coarsePageState(lod, unitIdx));
+                };
 
                 uint32_t layerIndex = 0;
+                std::vector<core::BitstreamCacheChunk> scratch;
+
                 for (const auto& owned : layers->layers()) {
                     compute::svo::VoxelLayer* layer = owned.get();
                     if (!layer || !layer->isReady()) continue;
@@ -418,37 +437,126 @@ namespace editor {
                     for (const uint32_t key : keys) {
                         const uint32_t lod = compute::svo::sectorKeyLod(key);
                         const uint32_t idx = compute::svo::sectorKeyIndex(key);
+                        if (lod >= compute::svo::SVO_MAX_LODS) continue;
 
-                        const compute::svo::SectorSpace* space = layer->space().isValid()
-                            ? &layer->space() : nullptr;
-                        if (!space || lod != 0) continue;
+                        const compute::svo::SectorSpace* space = layer->cascades().cascade(lod);
+                        if (!space || !space->isValid()) continue;
 
-                        core::BitstreamCacheSector cell;
-                        cell.layer       = layerIndex;
-                        cell.lod         = lod;
-                        cell.sectorIndex = idx;
-                        cell.bytes       = static_cast<uint32_t>(layer->pool().bytesOf(key));
-                        cell.chunks      = static_cast<uint32_t>(
-                            compute::streaming::popcount64(layer->store().occupancyOf(lod, idx)));
-
-                        uint32_t ox = 0, oy = 0, oz = 0;
-                        if (space->sectorOrigin(idx, ox, oy, oz)) {
-                            cell.ox = ox; cell.oy = oy; cell.oz = oz;
-
-                            const float cxm = config.worldMin.x + (ox + 2.0f) * sx;
-                            const float cym = config.worldMin.y + (oy + 2.0f) * sy;
-                            const float czm = config.worldMin.z + (oz + 2.0f) * sz;
-
-                            const float dx = cxm - lastEye.x;
-                            const float dy = cym - lastEye.y;
-                            const float dz = czm - lastEye.z;
-                            cell.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        const std::vector<uint8_t>* container =
+                            layer->store().getSector(lod, idx);
+                        if (!container || container->size() < sizeof(compute::VoxelBitstreamHeader)) {
+                            continue;
                         }
 
-                        out.sectors.push_back(cell);
+                        // Per-chunk compressed size, straight out of the container's table
+                        // of contents. The TOC is ordered by data offset, so a chunk's size
+                        // is the gap to the next entry and the last one runs to the end --
+                        // which is the real number, not a sector total shared out evenly.
+                        const uint8_t* base = container->data();
+                        const auto* header =
+                            reinterpret_cast<const compute::VoxelBitstreamHeader*>(base);
+
+                        const uint32_t entries = header->chunkCount;
+                        const size_t tocBytes = (size_t)entries * compute::kVoxelTOCEntrySize;
+                        if (entries == 0
+                            || entries > compute::kVoxelMaxChunksPerContainer
+                            || sizeof(compute::VoxelBitstreamHeader) + tocBytes > container->size()) {
+                            continue;
+                        }
+
+                        const auto* toc = reinterpret_cast<const compute::VoxelChunkTOCEntry*>(
+                            base + sizeof(compute::VoxelBitstreamHeader));
+
+                        const uint64_t occupancy = layer->store().occupancyOf(lod, idx);
+                        const uint32_t total = static_cast<uint32_t>(container->size());
+
+                        uint32_t entry = 0;
+                        for (uint32_t slot = 0; slot < compute::svo::kPagesPerSector; ++slot) {
+                            if ((occupancy & (1ull << slot)) == 0) continue;
+                            if (entry >= entries) break;
+
+                            const uint32_t unitIdx = space->pageAt(idx, slot);
+                            if (unitIdx == UINT32_MAX) { ++entry; continue; }
+
+                            const uint32_t start = toc[entry].dataOffset;
+                            const uint32_t end   = (entry + 1 < entries)
+                                                 ? toc[entry + 1].dataOffset : total;
+
+                            core::BitstreamCacheChunk cell;
+                            cell.layer       = layerIndex;
+                            cell.lod         = lod;
+                            cell.sectorIndex = idx;
+                            cell.unitIdx     = unitIdx;
+                            cell.ux          = toc[entry].chunkX;
+                            cell.uy          = toc[entry].chunkY;
+                            cell.uz          = toc[entry].chunkZ;
+                            cell.bytes       = (end > start && end <= total) ? (end - start) : 0u;
+                            cell.resident    = isUnpacked(lod, unitIdx);
+
+                            scratch.push_back(cell);
+                            ++entry;
+                        }
                     }
 
                     ++layerIndex;
+                }
+
+                // Grouped strictly by cascade, and by nothing else. The chunks of one
+                // cascade end up contiguous so the treemap can nest them inside that
+                // cascade's own rectangle.
+                std::stable_sort(scratch.begin(), scratch.end(),
+                                 [](const core::BitstreamCacheChunk& a,
+                                    const core::BitstreamCacheChunk& b) {
+                                     if (a.lod != b.lod) return a.lod < b.lod;
+                                     return a.bytes > b.bytes;
+                                 });
+
+                // A cold LOD0 can hold tens of thousands of chunks and every one of them
+                // would be a rectangle under a pixel. The biggest are kept -- they are the
+                // ones the view is about -- and what falls off the end is counted rather
+                // than dropped silently.
+                constexpr uint32_t kMaxChunksPerCascade = 2048;
+
+                out.chunks.reserve(scratch.size());
+
+                size_t i = 0;
+                while (i < scratch.size()) {
+                    const uint32_t lod = scratch[i].lod;
+
+                    size_t end = i;
+                    while (end < scratch.size() && scratch[end].lod == lod) ++end;
+
+                    core::BitstreamCacheCascade cascade;
+                    cascade.lod   = lod;
+                    cascade.first = static_cast<uint32_t>(out.chunks.size());
+
+                    std::unordered_set<uint32_t> sectors;
+
+                    for (size_t k = i; k < end; ++k) {
+                        const core::BitstreamCacheChunk& cell = scratch[k];
+
+                        sectors.insert(cell.sectorIndex);
+                        ++cascade.chunks;
+                        cascade.bytes += cell.bytes;
+                        if (cell.resident) ++cascade.resident;
+
+                        if (cascade.count < kMaxChunksPerCascade) {
+                            out.chunks.push_back(cell);
+                            ++cascade.count;
+                        } else {
+                            ++cascade.elidedChunks;
+                            cascade.elidedBytes += cell.bytes;
+                        }
+                    }
+
+                    cascade.sectors = static_cast<uint32_t>(sectors.size());
+
+                    out.totalBytes    += cascade.bytes;
+                    out.totalChunks   += cascade.chunks;
+                    out.totalResident += cascade.resident;
+
+                    out.cascades.push_back(cascade);
+                    i = end;
                 }
             };
             ctx->queryGeometryCacheBlocks = [this](std::vector<core::GeometryCacheBlock>& out) {
@@ -557,6 +665,18 @@ namespace editor {
                 ctx->cmdSetVoxelMeshDebugMode = [self](uint32_t mode) {
                     if (compute::render::VoxelRenderManager* rm = self->simEngine.getVoxelRenderer()) {
                         rm->setMeshDebugMode(mode);
+                    }
+                };
+
+                ctx->queryVoxelDrawLodMask = [self]() -> uint32_t {
+                    compute::render::VoxelRenderManager* rm = self->simEngine.getVoxelRenderer();
+                    return rm ? rm->drawLodMask()
+                              : (1u << compute::svo::SVO_MAX_LODS) - 1u;
+                };
+
+                ctx->cmdSetVoxelDrawLodMask = [self](uint32_t mask) {
+                    if (compute::render::VoxelRenderManager* rm = self->simEngine.getVoxelRenderer()) {
+                        rm->setDrawLodMask(mask);
                     }
                 };
 
@@ -1278,6 +1398,26 @@ namespace editor {
                          geo.phase3CpuMicros, geo.phase4CpuMicros, geo.estimateWaitMicros,
                          dispatchPerTick, geo.updateTicks);
 
+                if (geo.meshedChunks > 0) {
+                    LOG_INFO("[Editor] Mesh dispatch: {} chunk(s) meshed over {} batch(es) = "
+                             "{} kernel launch(es), {:.1f} per chunk | issuing them cost "
+                             "{} us total, {} us worst batch ({:.1f} us per chunk). The loop "
+                             "is per chunk and every chunk shares one cell list, so this "
+                             "scales with the BATCH and not with the geometry in it.",
+                             geo.meshedChunks, geo.meshingDispatches, geo.meshLaunches,
+                             (double)geo.meshLaunches / (double)geo.meshedChunks,
+                             geo.meshIssueMicros, geo.meshIssuePeakMicros,
+                             (double)geo.meshIssueMicros / (double)geo.meshedChunks);
+
+                    LOG_INFO("[Editor] Mesh dispatch GPU: {} us last batch, {} us peak, "
+                             "{} us total ({:.1f} us per chunk). The cell extract is ONE "
+                             "BLOCK per chunk, so a batch occupies one block at a time over "
+                             "n serialised launches -- this is the number a DispatchIndirect "
+                             "over the whole batch would be aimed at.",
+                             geo.meshGpuMicros, geo.meshGpuMicrosPeak, geo.meshGpuMicrosTotal,
+                             (double)geo.meshGpuMicrosTotal / (double)geo.meshedChunks);
+                }
+
                 const double residencyCollapse = geo.residencyAcquires
                     ? (double)geo.residencyRequests / (double)geo.residencyAcquires : 0.0;
                 LOG_INFO("[Editor] Geometry residency: {} acquires for {} requests -- {:.2f}x "
@@ -1405,6 +1545,34 @@ namespace editor {
                              ss.sectorsRequested, ss.sectorsFaulted, ss.sectorsAlreadyResident);
                 }
 
+                if (const compute::svo::SectorStreamQueue* q = simEngine.getSectorStream()) {
+                    const compute::svo::SectorStreamStats& qs = q->stats();
+
+                    std::string served;
+                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                        if (qs.servedByLod[lod] == 0) continue;
+                        if (!served.empty()) served += ' ';
+                        served += "L" + std::to_string(lod) + ":"
+                                + std::to_string(qs.servedByLod[lod]);
+                    }
+                    if (served.empty()) served = "none";
+
+                    LOG_INFO("[Editor] Sector stream: {} demand / {} prefetch asked | "
+                             "{} already in L2, {} coalesced, {} never baked, {} promoted | "
+                             "{} read [{}] ({} inline for the render path, {} deferred), "
+                             "{} failed, {} coarse refills | queue {} demand + {} prefetch",
+                             qs.demandRequested, qs.prefetchRequested,
+                             qs.alreadyResident, qs.coalesced, qs.absent, qs.promoted,
+                             qs.served, served, qs.demandServedInline, qs.demandDeferred,
+                             qs.failed, qs.refills, qs.queuedDemand, qs.queuedPrefetch);
+
+                    if (qs.queuedDemand > 0) {
+                        LOG_INFO("[Editor] {} demand ticket(s) still waiting -- something on "
+                                 "screen is drawing coarser than it asked for until they land. "
+                                 "The knob is maxDemandReadsPerTick.", qs.queuedDemand);
+                    }
+                }
+
                 if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
                     {
                         const compute::render::VistaRenderStats& vr = rm->vistaRenderStats();
@@ -1493,12 +1661,13 @@ namespace editor {
                     LOG_INFO("[Editor] Coarse L{}: {} pages resident of {} groups it can address "
                              "({} chunks each), under no ceiling of its own | "
                              "fills {} refills {} hits {} evictions {} full {} | decoded {} "
-                             "blends {}",
+                             "blends {} | split {} into {} piece(s), {} truncated",
                              lod, coarse->residentPages(lod), groups,
                              compute::svo::coarseGroupChunks(lod),
                              cs.fills[lod], cs.refills[lod], cs.hits[lod],
                              cs.evictions[lod], cs.arenaFull[lod],
-                             cs.decodes[lod], cs.layerBlends[lod]);
+                             cs.decodes[lod], cs.layerBlends[lod],
+                             cs.subdivided[lod], cs.pieces[lod], cs.truncated[lod]);
                 }
             }
         }

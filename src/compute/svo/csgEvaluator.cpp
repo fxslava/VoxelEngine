@@ -21,10 +21,20 @@ void CsgEvaluator::destroy() {
         CUDA_CHECK(cuMemFree(m_dPrograms));
         m_dPrograms = 0;
     }
+    if (m_dPieceChunk) {
+        CUDA_CHECK(cuMemFree(m_dPieceChunk));
+        m_dPieceChunk = 0;
+    }
+    if (m_dPieceProgram) {
+        CUDA_CHECK(cuMemFree(m_dPieceProgram));
+        m_dPieceProgram = 0;
+    }
 
     m_chunkCapacity   = 0;
     m_programCapacity = 0;
 
+    m_pieces.clear();
+    m_overflowChunks.clear();
     m_programBlob.clear();
     m_programByHash.clear();
     m_groups.clear();
@@ -123,6 +133,7 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
     m_programBlob.clear();
     m_programByHash.clear();
     m_groups.clear();
+    m_overflowChunks.clear();
 
     stats.chunks = static_cast<uint32_t>(chunkParams.size());
 
@@ -135,7 +146,16 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
 
         const CsgProgramBuild build = compileCsgProgram(m_tree, query, target.onlyLayerUuid);
 
-        if (build.overflowed) ++stats.overflowed;
+        // An overflow is NOT an empty box -- it is a box too full to describe in one
+        // program. It sets isBaseOnly because there is nothing runnable to hand the
+        // kernel, so it has to be caught before the base-only skip below, or the far
+        // field is filed as air. Deferred to the subdivided path after the batch.
+        if (build.overflowed) {
+            ++stats.overflowed;
+            m_overflowChunks.push_back(i);
+            continue;
+        }
+
         if (build.isEmpty)    ++stats.emptyChunks;
 
         if (build.isBaseOnly) {
@@ -163,7 +183,15 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
         m_groups[offset].push_back(chunkParams[i]);
     }
 
+    const auto runSubdivided = [&]() {
+        for (const size_t index : m_overflowChunks) {
+            evaluateSubdivided(chunkParams[index], chunks[index], bandMetres, stream,
+                               target, stats);
+        }
+    };
+
     if (m_groups.empty()) {
+        runSubdivided();
         m_lastStats = stats;
         return stats;
     }
@@ -203,14 +231,105 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
             config.worldMin.x, config.worldMin.y, config.worldMin.z,
             fillStep,
             bandMetres,
-            canvasHeight, worldSpanX, worldSpanZ
+            canvasHeight, worldSpanX, worldSpanZ,
+            0u, 0u, 0u, fillDim - 1u, fillDim - 1u, fillDim - 1u
         );
 
         ++stats.launches;
     }
 
+    runSubdivided();
+
     m_lastStats = stats;
     return stats;
+}
+
+void CsgEvaluator::evaluateSubdivided(const RockChunkParams& params, const ChunkRef& ref,
+                                      float bandMetres, CUstream stream,
+                                      const CsgFillTarget& target, DispatchStats& stats) {
+    const SvoWorldConfig config = m_svo->getWorldConfig();
+
+    const CUdeviceptr fillPool = target.pool    ? target.pool    : m_svo->getVoxelPool(0);
+    const uint32_t    fillDim  = target.pageDim ? target.pageDim : SVO_PAGE_DIM;
+    const float       fillStep = target.voxelStep > 0.0f ? target.voxelStep
+                                                         : config.getVoxelSizeX();
+    if (!fillPool || fillDim == 0) return;
+
+    CsgPageQuery page;
+    page.voxelStep = fillStep;
+    page.dim       = fillDim;
+    page.originWorld[0] = config.worldMin.x + (float)ref.cx * fillDim * fillStep;
+    page.originWorld[1] = config.worldMin.y + (float)ref.cy * fillDim * fillStep;
+    page.originWorld[2] = config.worldMin.z + (float)ref.cz * fillDim * fillStep;
+
+    const uint32_t pieces = compileCsgPageProgram(m_tree, page, target.onlyLayerUuid,
+                                                  kMaxPiecesPerChunk, m_pieces);
+    if (pieces == 0) {
+        ++stats.skipped;
+        return;
+    }
+
+    if (!m_dPieceChunk
+        && cuMemAlloc(&m_dPieceChunk, sizeof(RockChunkParams)) != CUDA_SUCCESS) {
+        LOG_ERROR("[CsgEvaluator] Could not take the one-chunk buffer the subdivided fill "
+                  "needs; chunk ({},{},{}) at lod {} stays air.",
+                  ref.cx, ref.cy, ref.cz, target.lod);
+        m_dPieceChunk = 0;
+        return;
+    }
+
+    if (!m_dPieceProgram
+        && cuMemAlloc(&m_dPieceProgram, sizeof(CsgProgram)) != CUDA_SUCCESS) {
+        LOG_ERROR("[CsgEvaluator] Could not take the {}-byte program buffer the subdivided "
+                  "fill needs; chunk ({},{},{}) at lod {} stays air.",
+                  sizeof(CsgProgram), ref.cx, ref.cy, ref.cz, target.lod);
+        m_dPieceProgram = 0;
+        return;
+    }
+
+    CUDA_CHECK(cuMemcpyHtoDAsync(m_dPieceChunk, &params, sizeof(params), stream));
+
+    CUtexObject canvasHeight = 0;
+    if (const TerrainCanvas* canvas = m_svo->getTerrainCanvas()) {
+        if (canvas->isReady()) canvasHeight = canvas->heightTexture();
+    }
+
+    const float worldSpanX = config.worldMax.x - config.worldMin.x;
+    const float worldSpanZ = config.worldMax.z - config.worldMin.z;
+
+    ++stats.subdivided;
+
+    for (const CsgProgramPiece& piece : m_pieces) {
+        if (piece.truncated) ++stats.truncated;
+
+        const uint32_t sharedBytes = piece.program.header.programBytes;
+
+        // A piece the splitter could not fit carries no program. Launching it would hand
+        // the kernel an unwritten header, whose programBytes is whatever the buffer held
+        // -- and the kernel sizes its shared-memory copy from that number.
+        if (sharedBytes == 0 || piece.program.header.opCount == 0) continue;
+
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_dPieceProgram, &piece.program, sharedBytes, stream));
+
+        m_cuda->launchKernel("shaders/csg_eval.ptx|csg_eval_chunk_kernel",
+            1, 1, 1,
+            fillDim, fillDim, 1,
+            stream,
+            compute::DynamicSharedMem(sharedBytes),
+            m_dPieceChunk, 1u,
+            m_dPieceProgram,
+            fillPool, fillDim,
+            config.worldMin.x, config.worldMin.y, config.worldMin.z,
+            fillStep,
+            bandMetres,
+            canvasHeight, worldSpanX, worldSpanZ,
+            piece.min[0], piece.min[1], piece.min[2],
+            piece.max[0], piece.max[1], piece.max[2]
+        );
+
+        ++stats.launches;
+        ++stats.pieces;
+    }
 }
 
 }

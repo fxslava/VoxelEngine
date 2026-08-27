@@ -427,7 +427,11 @@ add_test(NAME CsgBounds COMMAND CudaAlgoTests --gtest_filter=Csg*Bounds*:CsgAffi
 add_test(NAME CsgTree COMMAND CudaAlgoTests --gtest_filter=CsgTransform*:CsgTree*:CsgDirty*)
 # Device-free: the per-chunk prune, the simplification lattice and the bytecode.
 # The lattice matrix is the test matrix -- see the file header.
-add_test(NAME CsgCompiler COMMAND CudaAlgoTests --gtest_filter=CsgCompiler*)
+add_test(NAME CsgCompiler COMMAND CudaAlgoTests --gtest_filter=CsgCompiler*:CsgLayerStack*)
+# Device-free: the query-box split. An overflow is not an empty box, and the pieces have
+# to partition the page and each carry everything its own box touches -- otherwise the far
+# field is drawn from a program that has quietly forgotten most of the world.
+add_test(NAME CsgPageSplit COMMAND CudaAlgoTests --gtest_filter=CsgPageSplit*)
 # Device-free: the deletion set. Deleting one entity out of an expression leaves
 # its operands behind as roots, and a root is composited -- so the "phantom"
 # blends with live geometry instead of merely persisting. See the file header.
@@ -524,7 +528,8 @@ add_test(NAME PageIdFeedback COMMAND CudaAlgoTests --gtest_filter=PageIdFeedback
 # Device-free: the debug views over that same buffer. Registered separately
 # because the fixture is a different one -- PageIdFeedbackTest* would not match
 # it, and a suite no add_test() names runs nowhere (§0.5.5).
-add_test(NAME PageIdVisualiser COMMAND CudaAlgoTests --gtest_filter=PageIdVisualiserTest*)
+add_test(NAME PageIdVisualiser COMMAND CudaAlgoTests
+         --gtest_filter=PageIdVisualiserTest*:VoxelShellCascadeRamp*)
 # Device-free: which group of chunks a coarse 32^3 page covers, and where its
 # anchor is. The first landed piece of the uniform-page migration, and nothing
 # in the engine calls it yet -- these tests are what make it safe to point the

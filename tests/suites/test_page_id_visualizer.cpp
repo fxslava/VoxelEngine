@@ -14,9 +14,8 @@
 #include <vector>
 
 namespace {
-    std::string readDebugViewShader() {
-        for (const char* candidate : { "shaders/debug_view.hlsl",
-                                       "../shaders/debug_view.hlsl" }) {
+    std::string readShaderBeside(const char* relative, const char* fallback) {
+        for (const char* candidate : { relative, fallback }) {
             std::ifstream file(candidate);
             if (!file.is_open()) continue;
 
@@ -25,6 +24,14 @@ namespace {
             return buffer.str();
         }
         return {};
+    }
+
+    std::string readDebugViewShader() {
+        return readShaderBeside("shaders/debug_view.hlsl", "../shaders/debug_view.hlsl");
+    }
+
+    std::string readShellShader() {
+        return readShaderBeside("shaders/voxel_shell.hlsl", "../shaders/voxel_shell.hlsl");
     }
 
     std::vector<float> parseShaderPalette(const std::string& source, const char* name) {
@@ -250,5 +257,37 @@ TEST_F(PageIdVisualiserTest, EveryModeHasALabelForTheSelector) {
     for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
         ASSERT_NE(renderer::kViewportRenderModeNames[i], nullptr) << "mode " << i;
         EXPECT_GT(std::string(renderer::kViewportRenderModeNames[i]).size(), 0u) << "mode " << i;
+    }
+}
+
+// The voxel surface's own copy of the ramp. It is a THIRD transcription of the same eleven
+// colours -- header, debug_view.hlsl, voxel_shell.hlsl -- because HLSL cannot include the
+// header and the two shaders do not include each other. Until this was pinned, the
+// viewport's cascade tint ran its own gradient, so the same LOD was one colour in the
+// picture and a different one in the legend beside it.
+TEST(VoxelShellCascadeRamp, TheSurfaceTintIsTheSameRampAsTheLegend) {
+    const std::string shell = readShellShader();
+
+    ASSERT_FALSE(shell.empty())
+        << "shaders/voxel_shell.hlsl was not found next to the test binary. "
+           "setup_runtime_environment() deploys it; if that changed, this test needs the "
+           "new path rather than to be removed.";
+
+    const std::vector<float> palette = parseShaderPalette(shell, "kShellCascadeColour");
+
+    ASSERT_EQ(palette.size(), core::kPageIdPaletteCascades * 3u)
+        << "kShellCascadeColour in voxel_shell.hlsl does not hold "
+        << core::kPageIdPaletteCascades << " rows of 3. Watch for a digit in a trailing "
+           "comment on one of the rows -- the parser pulls every float out of the array "
+           "body and cannot tell one from a colour.";
+
+    for (uint32_t lod = 0; lod < core::kPageIdPaletteCascades; ++lod) {
+        for (uint32_t channel = 0; channel < 3; ++channel) {
+            EXPECT_FLOAT_EQ(palette[lod * 3u + channel],
+                            core::kPageIdCascadeColour[lod][channel])
+                << "LOD" << lod << " channel " << channel
+                << ": the viewport tints this cascade a different colour from the one the "
+                   "legend, the Page LODs view and the treemaps use for it";
+        }
     }
 }

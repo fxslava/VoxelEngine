@@ -131,7 +131,16 @@ namespace compute::svo {
 
             const CsgProgramBuild probe = compileCsgProgram(*request.tree, query,
                                                             request.layerUuid);
-            if (probe.isBaseOnly) {
+
+            // Overflow FIRST. A coarse cascade's query box captures 2^lod times as many
+            // primitives as a chunk's, so on a scene with a field of them the probe stops
+            // fitting one program somewhere around LOD4 -- and it reports that as
+            // isBaseOnly. Skipping on that wrote a .voxel with LOD0-LOD3 complete, 9 of
+            // 64 pages at LOD4 and nothing above, which is the whole far field missing
+            // from the bake. The page is kept; CsgEvaluator splits the box to fill it.
+            if (probe.overflowed) ++out.stats.overflowPages;
+
+            if (probe.isBaseOnly && !probe.overflowed) {
                 ++out.stats.emptyPages;
                 continue;
             }
@@ -157,7 +166,9 @@ namespace compute::svo {
 
         if (m_params.empty()) return true;
 
-        m_csg.evaluateInto(m_params, m_refs, bandMetres, m_stream, target);
+        const CsgEvaluator::DispatchStats dispatch =
+            m_csg.evaluateInto(m_params, m_refs, bandMetres, m_stream, target);
+        out.stats.truncatedPieces += dispatch.truncated;
 
         if (!m_encoder.begin(encode, m_stream)) {
             LOG_ERROR("[OfflineVoxelizer] LOD{} sector {} would not start encoding; {} page(s) of "
@@ -328,12 +339,20 @@ namespace compute::svo {
         out.ok = ok && out.stats.encodeFailures == 0 && out.stats.sinkRejections == 0;
 
         LOG_INFO("[OfflineVoxelizer] Layer {:016x} voxelized {}: {} sectors, {} pages [{}], {} "
-                 "empty pages skipped, {:.2f} MiB. {}",
+                 "empty pages skipped, {} split for overflow, {:.2f} MiB. {}",
                  request.layerUuid, toString(storage), out.stats.sectorsEncoded,
                  out.stats.totalWritten(),
                  formatPerCascade(out.stats.written), out.stats.emptyPages,
+                 out.stats.overflowPages,
                  out.stats.bytes / (1024.0 * 1024.0),
                  out.ok ? "Complete." : "INCOMPLETE -- the layer must be discarded.");
+
+        if (out.stats.truncatedPieces > 0) {
+            LOG_WARN("[OfflineVoxelizer] {} split piece(s) were still over the leaf budget at a "
+                     "single voxel, so their density is a TRUNCATED CSG rather than the real "
+                     "one. The bake is complete but approximate there; kCsgMaxLeaves is the "
+                     "knob.", out.stats.truncatedPieces);
+        }
 
         return out.ok;
     }

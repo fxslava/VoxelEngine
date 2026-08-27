@@ -247,6 +247,12 @@ namespace renderer {
                 const bool drawSmoothMesh = voxelManager->isSmoothMeshEnabled();
 
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+                    // Isolation filter. Skipped at the DRAW, not upstream: everything this
+                    // cascade needs is still requested, resident and meshed, so what is
+                    // left on screen is that cascade's real coverage rather than a
+                    // different world with fewer cascades in it.
+                    if (!voxelManager->drawsLod(lod)) continue;
+
                     if (drawSmoothMesh && !cachedMesh && !voxelManager->hasSmoothMesh(lod)) continue;
 
                     DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod);

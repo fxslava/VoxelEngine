@@ -9,6 +9,7 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
+#include "compute/svo/sectorStreamQueue.h"
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
@@ -35,6 +36,21 @@ namespace compute::svo {
         uint64_t refills[SVO_MAX_LODS]    = { 0 };
 
         uint64_t layerBlends[SVO_MAX_LODS] = { 0 };
+
+        // Groups whose CSG would not fit one program and were filled by splitting the
+        // query box, and the pieces that took. A coarse cascade's box captures 2^lod times
+        // as many primitives as a chunk's, so this is where a large scene lands -- and
+        // before the split existed, every one of these was filed as empty air.
+        uint64_t subdivided[SVO_MAX_LODS]  = { 0 };
+        uint64_t pieces[SVO_MAX_LODS]      = { 0 };
+
+        // Pieces still over budget at a single voxel: approximate density, not missing.
+        uint64_t truncated[SVO_MAX_LODS]   = { 0 };
+
+        // Fills that wanted a layer sector L2 did not hold, so a demand ticket was filed
+        // and the page was left for the next tick. A count that climbs and never converts
+        // into layerBlends is a stream queue nobody is servicing.
+        uint64_t sectorWaits[SVO_MAX_LODS] = { 0 };
     };
 
     enum class CoarseResidency : uint8_t {
@@ -74,6 +90,13 @@ namespace compute::svo {
 
         void invalidateFills();
 
+        // Mark ONE group's fill stale, so the next makeResident redoes it. This is how a
+        // sector that lands after the page over it was already filled gets into the world:
+        // the page holds the air it was filled with while the bytes were still on disk, and
+        // its fill generation says that air is current. Returns false when the group is not
+        // resident, which needs no invalidation -- it will be filled correctly next time.
+        bool invalidateGroupFill(uint32_t lod, uint32_t groupIndex);
+
         uint64_t fillGeneration() const { return m_fillGeneration; }
 
         void setSectorStore(SectorBitstreamStore* store, const CascadeSectorSpace* space) {
@@ -82,6 +105,11 @@ namespace compute::svo {
         }
 
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
+
+        // Where a missing layer sector is asked for. Without one the pager falls back to
+        // reading it inline, which is a blocking file read taken in the middle of a
+        // geometry frame -- correct, unbudgeted, and impossible to prioritise.
+        void setStreamQueue(SectorStreamQueue* queue) { m_stream = queue; }
 
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
         GlobalPageManager* pageManager() const { return m_pages; }
@@ -107,10 +135,17 @@ namespace compute::svo {
 
         bool decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
 
+        // `outWaiting` is set when a covering layer's sector was not in L2 and the demand
+        // read could not be taken this tick. The caller must then NOT stamp the page as a
+        // completed fill: a page of air stamped current is one the mesher measures as
+        // empty, and a unit measured empty is one the traversal covers by drawing nothing
+        // and never asks about again -- so the layer would never arrive.
         uint32_t blendLayersInto(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex,
-                                 CUstream stream);
+                                 CUstream stream, bool& outWaiting);
 
         VoxelLayerRegistry* m_layers = nullptr;
+
+        SectorStreamQueue*  m_stream = nullptr;
 
         CUdeviceptr m_dLayerScratch = 0;
 

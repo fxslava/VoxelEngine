@@ -800,3 +800,199 @@ TEST(CsgLayerStack, ALayerInAnOperatorSlotContributesItsContent) {
     EXPECT_FALSE(containsOp(build, CSG_OP_SUBTRACT))
         << "the layer's own blend mode is a stack join, not an operator inside the tree";
 }
+
+// --------------------------------------------------------------------------------------
+// Page splitting.
+//
+// A query box that will not fit one program used to be reported as `isBaseOnly`, and every
+// caller read that as "this box is empty". A coarse cascade's box is 2^lod times as wide as
+// a chunk's, so it captures 2^lod times as many primitives: on a field of them the far
+// field overflowed, was filed as air, and LOD4 upward vanished from the world. These are
+// the laws that make a split a correct substitute for the one program.
+// --------------------------------------------------------------------------------------
+namespace {
+    struct SphereField {
+        uint64_t              root = 0;
+        std::vector<uint64_t> spheres;
+    };
+
+    // Overlapping spheres unioned into a balanced tree: the shape that overflows a coarse
+    // box while every one of its chunks still compiles in one program.
+    SphereField sphereField(TreeFixture& world, int32_t perAxis, float spacing, float radius) {
+        SphereField field;
+
+        for (int32_t x = 0; x < perAxis; ++x) {
+            for (int32_t z = 0; z < perAxis; ++z) {
+                field.spheres.push_back(world.addSphere(radius,
+                    { (float)x * spacing, 0.0f, (float)z * spacing }));
+            }
+        }
+
+        std::vector<uint64_t> level = field.spheres;
+        while (level.size() > 1) {
+            std::vector<uint64_t> next;
+            for (size_t i = 0; i < level.size(); i += 2) {
+                if (i + 1 >= level.size()) { next.push_back(level[i]); continue; }
+                const uint64_t op = world.addOperator(VoxelBlendMode::Union);
+                world.setSlot(op, 0, level[i]);
+                world.setSlot(op, 1, level[i + 1]);
+                next.push_back(op);
+            }
+            level = next;
+        }
+
+        field.root = level.front();
+        return field;
+    }
+
+    CsgPageQuery pageOver(float originX, float originZ, float step, uint32_t dim) {
+        CsgPageQuery page;
+        page.originWorld[0] = originX;
+        page.originWorld[1] = -0.5f * step * (float)dim;
+        page.originWorld[2] = originZ;
+        page.voxelStep = step;
+        page.dim       = dim;
+        return page;
+    }
+}
+
+TEST(CsgPageSplit, AnOverflowingPageIsSplitRatherThanDropped) {
+    TreeFixture world;
+    sphereField(world, 8, 30.0f, 40.0f);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    const CsgPageQuery page = pageOver(0.0f, 0.0f, 8.0f, 32u);
+
+    // The undivided box is exactly the thing that used to be thrown away.
+    const CsgProgramBuild whole =
+        compileCsgProgram(tree, boxAt({ 128.0f, 0.0f, 128.0f }, 136.0f));
+    ASSERT_TRUE(whole.overflowed) << "the fixture must actually overflow, or this proves nothing";
+    ASSERT_TRUE(whole.isBaseOnly) << "overflow still reports base-only -- that is why it was "
+                                     "read as empty";
+
+    std::vector<CsgProgramPiece> pieces;
+    const uint32_t count = compileCsgPageProgram(tree, page, 0, 64u, pieces);
+
+    EXPECT_GT(count, 1u) << "a box too full for one program must come back as several";
+    EXPECT_EQ(count, pieces.size());
+
+    for (const CsgProgramPiece& piece : pieces) {
+        EXPECT_LE(piece.program.header.leafCount, kCsgMaxLeaves);
+        EXPECT_LE(piece.program.header.opCount, kCsgMaxOps);
+        EXPECT_LE(piece.program.header.maxStackDepth, kCsgMaxStack);
+        EXPECT_GT(piece.program.header.opCount, 0u) << "an emitted piece must be runnable";
+        EXPECT_FALSE(piece.truncated) << "this fixture is well within the split's reach";
+    }
+}
+
+TEST(CsgPageSplit, ThePiecesNeverWriteTheSameVoxelTwice) {
+    TreeFixture world;
+    sphereField(world, 8, 30.0f, 40.0f);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    constexpr uint32_t kDim = 32u;
+    const CsgPageQuery page = pageOver(0.0f, 0.0f, 8.0f, kDim);
+
+    std::vector<CsgProgramPiece> pieces;
+    ASSERT_GT(compileCsgPageProgram(tree, page, 0, 64u, pieces), 1u);
+
+    // Two pieces over one voxel would each know a different subset of the tree, and
+    // whichever launched last would win -- the page would depend on launch order.
+    std::vector<uint32_t> writes((size_t)kDim * kDim * kDim, 0u);
+
+    for (const CsgProgramPiece& piece : pieces) {
+        for (uint32_t axis = 0; axis < 3; ++axis) {
+            ASSERT_LT(piece.max[axis], kDim);
+            ASSERT_LE(piece.min[axis], piece.max[axis]);
+        }
+
+        for (uint32_t y = piece.min[1]; y <= piece.max[1]; ++y) {
+            for (uint32_t z = piece.min[2]; z <= piece.max[2]; ++z) {
+                for (uint32_t x = piece.min[0]; x <= piece.max[0]; ++x) {
+                    ++writes[(size_t)y * kDim * kDim + (size_t)z * kDim + x];
+                }
+            }
+        }
+    }
+
+    // A piece whose own box is genuinely base-only is dropped, so a voxel may be written
+    // zero times -- that is air, and the page is cleared before the fill. Twice is the
+    // failure.
+    for (const uint32_t n : writes) EXPECT_LE(n, 1u);
+}
+
+TEST(CsgPageSplit, EveryPieceCarriesThePrimitivesItsOwnBoxTouches) {
+    TreeFixture world;
+    const SphereField field = sphereField(world, 8, 30.0f, 40.0f);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    constexpr uint32_t kDim  = 32u;
+    constexpr float    kStep = 8.0f;
+    const CsgPageQuery page  = pageOver(0.0f, 0.0f, kStep, kDim);
+
+    std::vector<CsgProgramPiece> pieces;
+    ASSERT_GT(compileCsgPageProgram(tree, page, 0, 64u, pieces), 1u);
+
+    // The property that makes a split a substitute for the whole: the piece that owns a
+    // voxel knows about every primitive whose influence reaches it. Checked against the
+    // tree, not against the undivided program -- the undivided program is the thing that
+    // does not exist here.
+    uint32_t checked = 0;
+
+    for (const CsgProgramPiece& piece : pieces) {
+        const float wx = page.originWorld[0] + (float)piece.min[0] * kStep;
+        const float wy = page.originWorld[1] + (float)piece.min[1] * kStep;
+        const float wz = page.originWorld[2] + (float)piece.min[2] * kStep;
+
+        uint32_t reaching = 0;
+        for (const uint64_t uuid : field.spheres) {
+            const WorldBounds influence = tree.influenceBounds(uuid);
+            if (influence.isEmpty()) continue;
+            if (wx < influence.min.x || wx > influence.max.x) continue;
+            if (wy < influence.min.y || wy > influence.max.y) continue;
+            if (wz < influence.min.z || wz > influence.max.z) continue;
+            ++reaching;
+        }
+
+        EXPECT_GE(piece.program.header.leafCount, reaching)
+            << "a piece dropped a primitive that reaches its own corner voxel";
+        ++checked;
+    }
+
+    EXPECT_GT(checked, 0u);
+}
+
+TEST(CsgPageSplit, APageNothingReachesProducesNoPieces) {
+    TreeFixture world;
+    world.addSphere(4.0f, kHere);
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    std::vector<CsgProgramPiece> pieces;
+    EXPECT_EQ(compileCsgPageProgram(tree, pageOver(10000.0f, 10000.0f, 8.0f, 32u), 0, 64u, pieces),
+              0u);
+    EXPECT_TRUE(pieces.empty());
+}
+
+TEST(CsgPageSplit, APageThatFitsComesBackWhole) {
+    TreeFixture world;
+    world.addSphere(60.0f, { 128.0f, 0.0f, 128.0f });
+
+    CsgTree tree;
+    world.rebuild(tree);
+
+    std::vector<CsgProgramPiece> pieces;
+    ASSERT_EQ(compileCsgPageProgram(tree, pageOver(0.0f, 0.0f, 8.0f, 32u), 0, 64u, pieces), 1u);
+
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        EXPECT_EQ(pieces[0].min[axis], 0u);
+        EXPECT_EQ(pieces[0].max[axis], 31u);
+    }
+}

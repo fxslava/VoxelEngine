@@ -296,7 +296,11 @@ namespace {
             if (compiled == kNoNode) {
                 m_build.isBaseOnly = true;
 
-                m_build.isEmpty = true;
+                // An overflow can drop every leaf on the way down and arrive here with
+                // nothing compiled. Without this the build would claim the box is empty
+                // when the truth is that too much of the tree reaches it.
+                m_build.overflowed = m_overflow;
+                m_build.isEmpty    = !m_overflow;
                 return m_build;
             }
             accumulator = compiled;
@@ -342,7 +346,9 @@ namespace {
 
         if (!touched || accumulator == kNoNode) {
             m_build.isBaseOnly = true;
-            m_build.isEmpty    = m_tree.layerStack().empty() && m_tree.nodeCount() == 0;
+            m_build.overflowed = m_overflow;
+            m_build.isEmpty    = !m_overflow
+                              && m_tree.layerStack().empty() && m_tree.nodeCount() == 0;
             return m_build;
         }
 
@@ -391,6 +397,101 @@ CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQ
                                   uint64_t onlyLayerUuid) {
     Compiler compiler(tree, chunkQuery, onlyLayerUuid);
     return compiler.run();
+}
+
+namespace {
+    // The world box of a page-local voxel range [lo, hi] inclusive, inflated by one step
+    // on every side. The inflation is not decoration: it is the same margin
+    // csgChunkQueryBounds and csgCoarseQueryBounds already add, so a whole-page range
+    // reproduces those two byte for byte and a split changes nothing about the box the
+    // undivided page would have asked about.
+    WorldBounds subBoxBounds(const CsgPageQuery& page,
+                             const uint32_t (&lo)[3], const uint32_t (&hi)[3]) {
+        const float step = page.voxelStep;
+
+        WorldBounds box;
+        box.min = { page.originWorld[0] + (float)lo[0] * step - step,
+                    page.originWorld[1] + (float)lo[1] * step - step,
+                    page.originWorld[2] + (float)lo[2] * step - step };
+        box.max = { page.originWorld[0] + (float)(hi[0] + 1u) * step + step,
+                    page.originWorld[1] + (float)(hi[1] + 1u) * step + step,
+                    page.originWorld[2] + (float)(hi[2] + 1u) * step + step };
+        return box;
+    }
+
+    struct PieceSplitter {
+        const CsgTree&                tree;
+        const CsgPageQuery&           page;
+        uint64_t                      onlyLayer;
+        uint32_t                      maxPieces;
+        std::vector<CsgProgramPiece>& out;
+
+        void split(const uint32_t (&lo)[3], const uint32_t (&hi)[3]) {
+            if (out.size() >= maxPieces) return;
+
+            const CsgProgramBuild build =
+                compileCsgProgram(tree, subBoxBounds(page, lo, hi), onlyLayer);
+
+            if (!build.overflowed) {
+                if (build.isBaseOnly) return;
+
+                CsgProgramPiece& piece = out.emplace_back();
+                piece.program = build.program;
+                for (uint32_t a = 0; a < 3; ++a) { piece.min[a] = lo[a]; piece.max[a] = hi[a]; }
+                return;
+            }
+
+            // Halve the longest axis rather than octree-splitting: one axis at a time
+            // converges just as surely and costs half a compile per level, and a page that
+            // is thin on one axis never pays for a subdivision it does not need.
+            uint32_t axis  = 0;
+            uint32_t width = hi[0] - lo[0];
+            for (uint32_t a = 1; a < 3; ++a) {
+                if (hi[a] - lo[a] > width) { width = hi[a] - lo[a]; axis = a; }
+            }
+
+            if (width == 0) {
+                // A single voxel that still overflows: more than kCsgMaxLeaves primitives
+                // reach one sample of this cascade, and there is nothing left to divide.
+                // The piece is recorded so the count reaches a log, and it carries no
+                // program -- an overflowed build is wiped, and handing the kernel a zeroed
+                // header makes it read a garbage length and walk off the end of its shared
+                // memory. The caller skips a piece with no ops.
+                CsgProgramPiece& piece = out.emplace_back();
+                piece.truncated = true;
+                for (uint32_t a = 0; a < 3; ++a) { piece.min[a] = lo[a]; piece.max[a] = hi[a]; }
+                return;
+            }
+
+            const uint32_t mid = lo[axis] + width / 2u;
+
+            uint32_t aLo[3] = { lo[0], lo[1], lo[2] };
+            uint32_t aHi[3] = { hi[0], hi[1], hi[2] };
+            aHi[axis] = mid;
+
+            uint32_t bLo[3] = { lo[0], lo[1], lo[2] };
+            uint32_t bHi[3] = { hi[0], hi[1], hi[2] };
+            bLo[axis] = mid + 1u;
+
+            split(aLo, aHi);
+            split(bLo, bHi);
+        }
+    };
+}
+
+uint32_t compileCsgPageProgram(const CsgTree& tree, const CsgPageQuery& page,
+                               uint64_t onlyLayerUuid, uint32_t maxPieces,
+                               std::vector<CsgProgramPiece>& out) {
+    out.clear();
+    if (page.dim == 0 || !(page.voxelStep > 0.0f) || maxPieces == 0) return 0;
+
+    const uint32_t lo[3] = { 0u, 0u, 0u };
+    const uint32_t hi[3] = { page.dim - 1u, page.dim - 1u, page.dim - 1u };
+
+    PieceSplitter splitter{ tree, page, onlyLayerUuid, maxPieces, out };
+    splitter.split(lo, hi);
+
+    return static_cast<uint32_t>(out.size());
 }
 
 WorldBounds csgChunkQueryBounds(const SvoWorldConfig& config,

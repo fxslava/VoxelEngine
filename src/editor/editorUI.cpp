@@ -730,7 +730,16 @@ namespace editor {
         core::GlobalVoxelSettings streaming = live;
         bool streamingEdited = false;
 
-        streamingEdited |= ImGui::Checkbox("Stream by distance", &streaming.streamingEnabled);
+        streamingEdited |= ImGui::Checkbox("Radial prefetch", &streaming.streamingEnabled);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "The PUSH half of streaming: a sphere around the camera, queued at low\n"
+                "priority so a camera that spins finds its geometry already read.\n\n"
+                "Turning it off does NOT turn streaming off. Anything the renderer\n"
+                "actually asks for is pulled on demand at high priority regardless of\n"
+                "this switch and regardless of the radius -- which is the fix for a world\n"
+                "bigger than the radius having no way to reach its own far field.");
+        }
 
         ImGui::BeginDisabled(!streaming.streamingEnabled);
         streamingEdited |= ImGui::SliderFloat("Radius", &streaming.streamingRadius,
@@ -1047,23 +1056,37 @@ namespace editor {
         ImGui::SameLine();
         if (ImGui::Button("Density Cache"))          showDensityCache = true;
 
+        drawLodIsolationControls();
+
         drawFallbackDebugControls();
 
         ImGui::End();
     }
 
-    void EditorUI::drawFallbackDebugControls() {
-        if (!context || !context->queryVoxelFallback) return;
+    void EditorUI::drawLodIsolationControls() {
+        if (!context || !context->queryVoxelDrawLodMask || !context->cmdSetVoxelDrawLodMask) {
+            return;
+        }
 
-        const core::EngineContext::VoxelFallbackMetrics m = context->queryVoxelFallback();
-        if (!m.available) return;
+        constexpr uint32_t kCascades = compute::svo::SVO_MAX_LODS;
+        constexpr uint32_t kAll      = (1u << kCascades) - 1u;
 
-        ImGui::SeparatorText("Fallback (rule 4)");
+        const uint32_t mask = context->queryVoxelDrawLodMask() & kAll;
 
+        ImGui::SeparatorText(mask == kAll ? "LOD isolation" : "LOD isolation -- ACTIVE");
+
+        if (mask != kAll) {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                               "The viewport is not showing every cascade.");
+        }
+
+        // The colouring mode lives here rather than beside the fallback counters: those
+        // are gated on the fallback metrics being available, and "colour the world by the
+        // cascade drawn" is the first thing anyone reaches for when a seam looks wrong.
         if (context->queryVoxelMeshDebugMode && context->cmdSetVoxelMeshDebugMode) {
             int mode = static_cast<int>(context->queryVoxelMeshDebugMode());
             ImGui::SetNextItemWidth(140.0f);
-            if (ImGui::Combo("##voxelMeshDebug", &mode,
+            if (ImGui::Combo("Colour by", &mode,
                              renderer::kVoxelMeshDebugModeNames,
                              IM_ARRAYSIZE(renderer::kVoxelMeshDebugModeNames))) {
                 context->cmdSetVoxelMeshDebugMode(static_cast<uint32_t>(mode));
@@ -1076,12 +1099,100 @@ namespace editor {
                     "  Cache class   green  drawn at the cascade the bands asked for\n"
                     "                blue   a baked layer's region, drawn exactly\n"
                     "                yellow->red  a FALLBACK, redder the coarser it is\n"
-                    "  Cascade       hue by the cascade drawn, ignoring why\n\n"
+                    "  Cascade       the shared LOD ramp below -- hot fine, cold coarse --\n"
+                    "                by the cascade actually drawn, ignoring why\n\n"
                     "Costs two extra ExecuteIndirects per cascade while on, and nothing\n"
                     "at all while off: the draw lists are already grouped by these classes.");
             }
-            ImGui::SameLine();
         }
+
+        // Min/max first: isolating a BAND is what an overlap question usually is, and the
+        // two ends of it are the two cascades whose seam is in dispute.
+        int lo = static_cast<int>(kCascades), hi = -1;
+        for (uint32_t lod = 0; lod < kCascades; ++lod) {
+            if ((mask & (1u << lod)) == 0) continue;
+            lo = std::min(lo, static_cast<int>(lod));
+            hi = std::max(hi, static_cast<int>(lod));
+        }
+        if (hi < 0) { lo = 0; hi = 0; }
+
+        int range[2] = { lo, hi };
+        ImGui::SetNextItemWidth(220.0f);
+        if (ImGui::DragInt2("Band (min/max)", range, 0.1f, 0, static_cast<int>(kCascades) - 1,
+                            "L%d", ImGuiSliderFlags_AlwaysClamp)) {
+            if (range[1] < range[0]) std::swap(range[0], range[1]);
+
+            uint32_t band = 0;
+            for (int lod = range[0]; lod <= range[1]; ++lod) band |= (1u << lod);
+            context->cmdSetVoxelDrawLodMask(band);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Draw only cascades in this band.\n\n"
+                "Nothing upstream changes: every cascade is still requested, still\n"
+                "resident and still meshed, so what is left on screen is that cascade's\n"
+                "REAL coverage -- its extent, its seams, and where it overlaps the one\n"
+                "below. A filter that also stopped the requests would show you a\n"
+                "different world instead of a slice of this one.");
+        }
+
+        // ...and the per-cascade toggles for everything a band cannot say, in the same
+        // colours the legend, the Page LODs view and the treemaps use.
+        const uint32_t cascades = liveCascades();
+
+        for (uint32_t lod = 0; lod < kCascades; ++lod) {
+            if (lod != 0) ImGui::SameLine(0.0f, 3.0f);
+
+            const bool on = (mask & (1u << lod)) != 0;
+
+            float rgb[3] = { 0.5f, 0.5f, 0.5f };
+            core::pageIdCascadeColour(lod, cascades, rgb);
+
+            const ImVec4 tint = on ? ImVec4(rgb[0], rgb[1], rgb[2], 1.0f)
+                                   : ImVec4(rgb[0] * 0.22f, rgb[1] * 0.22f, rgb[2] * 0.22f, 1.0f);
+
+            ImGui::PushID(static_cast<int>(lod));
+            ImGui::PushStyleColor(ImGuiCol_Button, tint);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                  ImVec4(rgb[0], rgb[1], rgb[2], on ? 0.85f : 0.55f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                                  on ? ImVec4(0.05f, 0.05f, 0.05f, 1.0f)
+                                     : ImVec4(0.75f, 0.75f, 0.75f, 1.0f));
+
+            char label[8];
+            snprintf(label, sizeof(label), "%u", lod);
+
+            if (ImGui::Button(label, ImVec2(24.0f, 0.0f))) {
+                // Ctrl-click solos. Isolating one cascade is the common case and doing it
+                // by unticking ten boxes is ten chances to leave one on.
+                context->cmdSetVoxelDrawLodMask(ImGui::GetIO().KeyCtrl ? (1u << lod)
+                                                                       : (mask ^ (1u << lod)));
+            }
+
+            ImGui::PopStyleColor(4);
+            ImGui::PopID();
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("LOD%u -- %s\nClick to toggle, Ctrl+click to solo.",
+                                  lod, on ? "drawn" : "hidden");
+            }
+        }
+
+        if (ImGui::SmallButton("All")) context->cmdSetVoxelDrawLodMask(kAll);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("None")) context->cmdSetVoxelDrawLodMask(0u);
+        ImGui::SameLine();
+        ImGui::TextDisabled("mask 0x%03X", mask);
+    }
+
+    void EditorUI::drawFallbackDebugControls() {
+        if (!context || !context->queryVoxelFallback) return;
+
+        const core::EngineContext::VoxelFallbackMetrics m = context->queryVoxelFallback();
+        if (!m.available) return;
+
+        ImGui::SeparatorText("Fallback (rule 4)");
 
         ImGui::Text("%u exact | %u coarser | %u plugged", m.exactUnits, m.coarserUnits, m.plugUnits);
         if (ImGui::IsItemHovered()) {
@@ -1921,11 +2032,12 @@ namespace editor {
             }
         }
 
-        static const char* kColourNames[] = { "Distance", "Layer", "Size" };
+        static const char* kColourNames[] = { "Residency", "Layer", "Size" };
         static_assert(IM_ARRAYSIZE(kColourNames) == static_cast<int>(BitstreamCacheView::Colour::Count),
                       "colour mode names out of step with the enum");
 
-        ImGui::SeparatorText("Resident sectors");
+        ImGui::SeparatorText("Resident sectors, by cascade");
+
         int colourIdx = static_cast<int>(bv.colour);
         ImGui::SetNextItemWidth(140.0f);
         if (ImGui::Combo("##l2Colour", &colourIdx, kColourNames, IM_ARRAYSIZE(kColourNames))) {
@@ -1934,10 +2046,34 @@ namespace editor {
         ImGui::SameLine();
         ImGui::Checkbox("Freeze", &bv.frozen);
 
-        if (bv.colour == BitstreamCacheView::Colour::Distance) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("| green = at the camera, red = past the %.0f m load radius",
-                                snap.loadRadius);
+        ImGui::SameLine();
+        if (bv.colour == BitstreamCacheView::Colour::Residency) {
+            ImGui::TextDisabled("| green = RESIDENT (also unpacked in the density cache), "
+                                "blue = PACKED (compressed here and nowhere else)");
+        } else if (bv.colour == BitstreamCacheView::Colour::Size) {
+            ImGui::TextDisabled("| brighter = more compressed bytes");
+        } else {
+            ImGui::TextDisabled("| one hue per layer");
+        }
+
+        {
+            char totalBytes[32];
+            formatBytes(snap.totalBytes, totalBytes, sizeof(totalBytes));
+            ImGui::Text("%u chunk(s) over %u cascade(s), %s compressed | %u also unpacked (%.0f%%)",
+                        snap.totalChunks, (uint32_t)snap.cascades.size(), totalBytes,
+                        snap.totalResident,
+                        snap.totalChunks
+                            ? 100.0 * (double)snap.totalResident / (double)snap.totalChunks
+                            : 0.0);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Every rectangle is one CHUNK, sized by its own compressed bytes read\n"
+                    "out of its container's table of contents -- not by a sector total\n"
+                    "shared out evenly, and not by anything to do with distance.\n\n"
+                    "The outer boxes are cascades. A cascade whose box is large is one\n"
+                    "spending most of L2's bytes, which at a coarse cascade means the bake\n"
+                    "wrote a lot there and at LOD0 is simply what a fine cascade costs.");
+            }
         }
 
         const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -1952,105 +2088,181 @@ namespace editor {
         const bool canvasHovered = ImGui::IsItemHovered();
         const ImVec2 mouse = ImGui::GetIO().MousePos;
 
-        if (snap.sectors.empty()) {
+        if (snap.chunks.empty()) {
             draw->AddText(ImVec2(origin.x + 8.0f, origin.y + 8.0f),
                           ImGui::GetColorU32(kTextDim),
-                          "No sectors resident. Fly towards the layer.");
+                          "No containers resident. Fly towards the layer.");
             draw->AddRect(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
                           ImGui::GetColorU32(kBorder));
             ImGui::End();
             return;
         }
 
-        bv.order.resize(snap.sectors.size());
-        for (uint32_t i = 0; i < bv.order.size(); ++i) bv.order[i] = i;
-        std::sort(bv.order.begin(), bv.order.end(), [&](uint32_t a, uint32_t b) {
-            return snap.sectors[a].bytes > snap.sectors[b].bytes;
-        });
-
-        bv.weights.resize(bv.order.size());
-        for (size_t i = 0; i < bv.order.size(); ++i) {
-            bv.weights[i] = (double)std::max(1u, snap.sectors[bv.order[i]].bytes);
+        // Outer level: one box per cascade, weighted by that cascade's compressed bytes.
+        bv.cascadeWeights.resize(snap.cascades.size());
+        for (size_t i = 0; i < snap.cascades.size(); ++i) {
+            bv.cascadeWeights[i] = (double)std::max<uint64_t>(1, snap.cascades[i].bytes);
         }
 
         const TreemapRect bounds{ origin.x, origin.y, origin.x + avail.x, origin.y + avail.y };
-        squarifiedTreemap(bv.weights, bounds, bv.rects);
+        squarifiedTreemap(bv.cascadeWeights, bounds, bv.cascadeRects);
 
-        float scale = snap.loadRadius;
-        if (!(scale > 1.0f)) {
-            for (const core::BitstreamCacheSector& c : snap.sectors) {
-                scale = std::max(scale, c.distance);
+        const uint32_t cascadeCount = liveCascades();
+
+        uint32_t hoveredCascade = UINT32_MAX;
+        uint32_t hoveredChunk   = UINT32_MAX;
+        TreemapRect hoveredRect{};
+
+        uint32_t tooSmall = 0;
+
+        for (size_t c = 0; c < snap.cascades.size(); ++c) {
+            const core::BitstreamCacheCascade& cascade = snap.cascades[c];
+            const TreemapRect& box = bv.cascadeRects[c];
+            if (box.width() < 2.0f || box.height() < 2.0f) continue;
+
+            float lodRgb[3] = { 0.5f, 0.5f, 0.5f };
+            core::pageIdCascadeColour(cascade.lod, cascadeCount, lodRgb);
+
+            draw->AddRectFilled(ImVec2(box.x0, box.y0), ImVec2(box.x1, box.y1),
+                                ImGui::GetColorU32(ImVec4(lodRgb[0] * 0.18f, lodRgb[1] * 0.18f,
+                                                          lodRgb[2] * 0.18f, 1.0f)));
+
+            // Inner level: this cascade's own chunks, inside its own box. Inset so the
+            // cascade's border stays readable when its chunks fill it edge to edge.
+            const TreemapRect inner{ box.x0 + 2.0f, box.y0 + 16.0f,
+                                     std::max(box.x0 + 3.0f, box.x1 - 2.0f),
+                                     std::max(box.y0 + 17.0f, box.y1 - 2.0f) };
+
+            if (cascade.count > 0 && inner.width() > 4.0f && inner.height() > 4.0f) {
+                bv.weights.resize(cascade.count);
+                for (uint32_t k = 0; k < cascade.count; ++k) {
+                    bv.weights[k] =
+                        (double)std::max(1u, snap.chunks[cascade.first + k].bytes);
+                }
+
+                squarifiedTreemap(bv.weights, inner, bv.rects);
+
+                for (uint32_t k = 0; k < cascade.count; ++k) {
+                    const core::BitstreamCacheChunk& cell = snap.chunks[cascade.first + k];
+                    const TreemapRect& r = bv.rects[k];
+
+                    if (r.width() < 1.0f || r.height() < 1.0f) { ++tooSmall; continue; }
+
+                    ImU32 fill = 0;
+                    switch (bv.colour) {
+                        case BitstreamCacheView::Colour::Residency:
+                            fill = cell.resident
+                                 ? hsvColour(0.33f, 0.65f, 0.90f, 1.0f)
+                                 : hsvColour(0.58f, 0.55f, 0.55f, 1.0f);
+                            break;
+
+                        case BitstreamCacheView::Colour::Layer:
+                            fill = hsvColour(std::fmod(0.13f + 0.37f * (float)cell.layer, 1.0f),
+                                             0.65f, 0.85f, 1.0f);
+                            break;
+
+                        case BitstreamCacheView::Colour::Size: {
+                            const float t = std::min(1.0f, (float)cell.bytes / (8.0f * 1024.0f));
+                            fill = hsvColour(0.58f, 0.25f + 0.55f * t, 0.45f + 0.45f * t, 1.0f);
+                            break;
+                        }
+
+                        case BitstreamCacheView::Colour::Count:
+                            break;
+                    }
+
+                    draw->AddRectFilled(ImVec2(r.x0, r.y0),
+                                        ImVec2(std::max(r.x0, r.x1 - 1.0f),
+                                               std::max(r.y0, r.y1 - 1.0f)),
+                                        fill);
+
+                    if (canvasHovered && r.contains(mouse.x, mouse.y)) {
+                        hoveredChunk   = cascade.first + k;
+                        hoveredCascade = (uint32_t)c;
+                        hoveredRect    = r;
+                    }
+                }
             }
-            scale = std::max(scale, 1.0f);
-        }
 
-        uint32_t hovered = UINT32_MAX;
+            draw->AddRect(ImVec2(box.x0, box.y0), ImVec2(box.x1, box.y1),
+                          ImGui::GetColorU32(ImVec4(lodRgb[0], lodRgb[1], lodRgb[2], 0.85f)));
 
-        for (size_t i = 0; i < bv.order.size(); ++i) {
-            const core::BitstreamCacheSector& c = snap.sectors[bv.order[i]];
-            const TreemapRect& r = bv.rects[i];
-            if (r.width() < 1.0f || r.height() < 1.0f) continue;
+            char label[96];
+            char cascadeBytes[32];
+            formatBytes(cascade.bytes, cascadeBytes, sizeof(cascadeBytes));
+            snprintf(label, sizeof(label), "L%u  %s  %u chunk(s)",
+                     cascade.lod, cascadeBytes, cascade.chunks);
 
-            float h = 0.33f, sat = 0.60f, v = 0.80f;
-            switch (bv.colour) {
-                case BitstreamCacheView::Colour::Distance: {
-                    const float t = std::min(1.0f, c.distance / scale);
-                    h   = 0.33f * (1.0f - t);
-                    sat = 0.70f;
-                    v   = 0.85f;
-                    break;
-                }
-                case BitstreamCacheView::Colour::Layer: {
-                    h   = std::fmod(0.13f + 0.37f * (float)c.layer, 1.0f);
-                    sat = 0.65f;
-                    v   = 0.85f;
-                    break;
-                }
-                case BitstreamCacheView::Colour::Size: {
-                    const float t = std::min(1.0f, (float)c.bytes / (126.0f * 1024.0f));
-                    h   = 0.58f;
-                    sat = 0.25f + 0.55f * t;
-                    v   = 0.45f + 0.45f * t;
-                    break;
-                }
-                case BitstreamCacheView::Colour::Count:
-                    break;
+            draw->AddText(ImVec2(box.x0 + 4.0f, box.y0 + 2.0f),
+                          ImGui::GetColorU32(ImVec4(lodRgb[0], lodRgb[1], lodRgb[2], 1.0f)),
+                          label);
+
+            if (canvasHovered && hoveredChunk == UINT32_MAX && box.contains(mouse.x, mouse.y)) {
+                hoveredCascade = (uint32_t)c;
             }
-
-            const ImVec2 p0(r.x0, r.y0);
-            const ImVec2 p1(std::max(r.x0, r.x1 - 1.0f), std::max(r.y0, r.y1 - 1.0f));
-            draw->AddRectFilled(p0, p1, hsvColour(h, sat, v, 1.0f));
-
-            if (canvasHovered && r.contains(mouse.x, mouse.y)) hovered = (uint32_t)i;
         }
 
         draw->AddRect(origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
                       ImGui::GetColorU32(kBorder));
 
-        if (hovered != UINT32_MAX) {
-            const core::BitstreamCacheSector& c = snap.sectors[bv.order[hovered]];
-            const TreemapRect& r = bv.rects[hovered];
-            draw->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1 - 1.0f, r.y1 - 1.0f),
+        if (tooSmall > 0) {
+            char note[96];
+            snprintf(note, sizeof(note), "%u chunk(s) below a pixel (bytes still counted)",
+                     tooSmall);
+            draw->AddText(ImVec2(origin.x + 5.0f, origin.y + avail.y - ImGui::GetTextLineHeight() - 4.0f),
+                          ImGui::GetColorU32(withAlpha(kText, 0.75f)), note);
+        }
+
+        if (hoveredChunk != UINT32_MAX) {
+            const core::BitstreamCacheChunk& cell = snap.chunks[hoveredChunk];
+
+            draw->AddRect(ImVec2(hoveredRect.x0, hoveredRect.y0),
+                          ImVec2(hoveredRect.x1 - 1.0f, hoveredRect.y1 - 1.0f),
                           ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
 
             char bytes[32];
-            formatBytes(c.bytes, bytes, sizeof(bytes));
+            formatBytes(cell.bytes, bytes, sizeof(bytes));
 
             ImGui::BeginTooltip();
-            ImGui::Text("Sector %u of LOD%u", c.sectorIndex, c.lod);
-            if (c.layer < snap.layers.size()) {
-                ImGui::TextDisabled("%s", snap.layers[c.layer].name.c_str());
+            ImGui::Text("LOD%u unit (%u, %u, %u)", cell.lod, cell.ux, cell.uy, cell.uz);
+            if (cell.layer < snap.layers.size()) {
+                ImGui::TextDisabled("%s", snap.layers[cell.layer].name.c_str());
             }
             ImGui::Separator();
-            ImGui::Text("Chunks (%u, %u, %u) .. (%u, %u, %u)",
-                        c.ox, c.oy, c.oz, c.ox + 3, c.oy + 3, c.oz + 3);
-            ImGui::Text("%u of 64 slot(s) stored", c.chunks);
-            ImGui::Text("%s -- %.0f B per chunk", bytes,
-                        c.chunks ? (double)c.bytes / (double)c.chunks : 0.0);
+            if (cell.resident) {
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f), "RESIDENT");
+                ImGui::TextDisabled("Compressed here AND unpacked in the density cache,\n"
+                                    "so it is costing both.");
+            } else {
+                ImGui::TextColored(ImVec4(0.45f, 0.65f, 0.95f, 1.0f), "PACKED");
+                ImGui::TextDisabled("Compressed here and not unpacked. Paging it in costs a\n"
+                                    "decode, not a read -- the bytes are already in RAM.");
+            }
             ImGui::Separator();
-            ImGui::Text("%.0f m from the camera", c.distance);
-            if (snap.loadRadius > 1.0f && c.distance > snap.loadRadius) {
-                ImGui::TextDisabled("Past the load radius -- held until the budget wants it.");
+            ImGui::Text("%s compressed", bytes);
+            ImGui::Text("Sector %u, index %u in its cascade", cell.sectorIndex, cell.unitIdx);
+            ImGui::EndTooltip();
+        } else if (hoveredCascade != UINT32_MAX) {
+            const core::BitstreamCacheCascade& cascade = snap.cascades[hoveredCascade];
+
+            char bytes[32];
+            formatBytes(cascade.bytes, bytes, sizeof(bytes));
+
+            ImGui::BeginTooltip();
+            ImGui::Text("Cascade LOD%u", cascade.lod);
+            ImGui::Separator();
+            ImGui::Text("%u sector(s), %u chunk(s), %s", cascade.sectors, cascade.chunks, bytes);
+            ImGui::Text("%u resident, %u packed only",
+                        cascade.resident, cascade.chunks - cascade.resident);
+            ImGui::Text("%.0f B per chunk on average",
+                        cascade.chunks ? (double)cascade.bytes / (double)cascade.chunks : 0.0);
+            if (cascade.elidedChunks > 0) {
+                char elided[32];
+                formatBytes(cascade.elidedBytes, elided, sizeof(elided));
+                ImGui::Separator();
+                ImGui::TextDisabled("%u smaller chunk(s) not drawn (%s). The view keeps the\n"
+                                    "biggest of each cascade; the totals above are complete.",
+                                    cascade.elidedChunks, elided);
             }
             ImGui::EndTooltip();
         }

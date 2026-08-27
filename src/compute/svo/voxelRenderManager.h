@@ -130,6 +130,17 @@ namespace compute::render {
         void setMeshDebugMode(uint32_t mode) { m_meshDebugMode = mode; }
         uint32_t meshDebugMode() const { return m_meshDebugMode; }
 
+        // Which cascades reach the SCREEN. A pure display filter: the vista still asks for
+        // every cascade, the cache still holds them and the mesher still bakes them, so
+        // masking one off shows exactly what that cascade covers -- its extent, its seams
+        // and its overlap with the ones around it -- without changing what is resident and
+        // therefore without changing the thing being inspected.
+        void setDrawLodMask(uint32_t mask) { m_drawLodMask = mask; }
+        uint32_t drawLodMask() const { return m_drawLodMask; }
+        bool drawsLod(uint32_t lod) const {
+            return lod < svo::SVO_MAX_LODS && (m_drawLodMask & (1u << lod)) != 0;
+        }
+
         void setVoxelLayers(const svo::VoxelLayerRegistry* layers) { m_voxelLayers = layers; }
 
         const MeshResolution::DrawResolution& drawResolution() const {
@@ -477,6 +488,8 @@ namespace compute::render {
         const svo::VoxelLayerRegistry* m_voxelLayers = nullptr;
 
         uint32_t m_meshDebugMode = 0;
+
+        uint32_t m_drawLodMask = (1u << svo::SVO_MAX_LODS) - 1u;
         PageFeedbackBands m_pageFeedbackBands;
 
         std::vector<uint32_t> m_newDensityScratch;

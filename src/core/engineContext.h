@@ -216,26 +216,59 @@ namespace core {
         uint64_t unpackDecodes = 0;
     };
 
-    struct BitstreamCacheSector {
-        uint32_t layer = 0;
-        uint32_t lod = 0;
+    // One chunk of one container, with the two facts the L2 view is about: what it costs
+    // compressed, and whether it is ALSO unpacked in the density cache right now.
+    //
+    // `bytes` is read out of the container's own table of contents -- the distance between
+    // this chunk's data offset and the next one's -- so it is the real compressed size of
+    // this chunk and not a sector total divided by a count.
+    struct BitstreamCacheChunk {
+        uint32_t layer       = 0;
+        uint32_t lod         = 0;
         uint32_t sectorIndex = 0;
 
-        uint32_t chunks = 0;
-        uint32_t bytes  = 0;
+        // Page index within this cascade's own grid: a macro index at LOD0, a coarse group
+        // index above it.
+        uint32_t unitIdx = 0;
+        uint32_t ux = 0, uy = 0, uz = 0;
 
-        uint32_t ox = 0, oy = 0, oz = 0;
+        uint32_t bytes = 0;
 
-        float distance = 0.0f;
+        // Unpacked into the density cache. The compressed copy exists either way -- this
+        // says whether anything is currently paying VRAM for the decoded one.
+        bool resident = false;
+    };
+
+    // A cascade's share of L2. The chunks below are contiguous in the view's chunk vector,
+    // which is what lets the treemap nest one cascade's chunks inside its own rectangle
+    // without a second pass over everything.
+    struct BitstreamCacheCascade {
+        uint32_t lod      = 0;
+        uint32_t sectors  = 0;
+        uint32_t chunks   = 0;
+        uint32_t resident = 0;
+        uint64_t bytes    = 0;
+
+        uint32_t first = 0;
+        uint32_t count = 0;
+
+        // Chunks this cascade holds beyond the view's cap, and what they weigh. Counted so
+        // a capped view can say what it is not drawing rather than quietly under-reporting
+        // the cascade.
+        uint32_t elidedChunks = 0;
+        uint64_t elidedBytes  = 0;
     };
 
     struct BitstreamCacheView {
         bool available = false;
 
-        float loadRadius = 0.0f;
+        std::vector<BitstreamCacheLayer>   layers;
+        std::vector<BitstreamCacheCascade> cascades;
+        std::vector<BitstreamCacheChunk>   chunks;
 
-        std::vector<BitstreamCacheLayer>  layers;
-        std::vector<BitstreamCacheSector> sectors;
+        uint64_t totalBytes    = 0;
+        uint32_t totalChunks   = 0;
+        uint32_t totalResident = 0;
     };
 
     // What one SVO level holds. There is deliberately NO capacity field: every level draws
@@ -433,6 +466,12 @@ namespace core {
 
         std::function<uint32_t()> queryVoxelMeshDebugMode;
         std::function<void(uint32_t)> cmdSetVoxelMeshDebugMode;
+
+        // Which cascades are drawn. A display mask only: masking one off changes nothing
+        // about what is requested, resident or meshed, which is what makes isolating a
+        // cascade a way to LOOK at it rather than a way to change it.
+        std::function<uint32_t()> queryVoxelDrawLodMask;
+        std::function<void(uint32_t)> cmdSetVoxelDrawLodMask;
 
         struct VoxelFallbackMetrics {
             bool available = false;

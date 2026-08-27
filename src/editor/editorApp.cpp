@@ -1504,6 +1504,10 @@ namespace editor {
 
         uint64_t bootFrames = 0;
 
+        // Latched the first frame a bake is actually in flight, so --save-scene can tell
+        // "the bake has not started" from "the bake has finished".
+        bool sawVoxelizeStart = false;
+
         while (mainWindow.processMessages()) {
             context.executeCommands();
 
@@ -1665,6 +1669,43 @@ namespace editor {
             simTimeline = sync.drawSignal;
 
             ++frameCount;
+
+            // Saving is what writes a voxelized layer's `.voxel` beside the scene, so this
+            // waits for the bake rather than for a frame number: an unattended
+            // --voxelize-layer run that saved too early would write a scene naming a
+            // sidecar that does not exist yet.
+            if (voxelWorld.voxelizeRunning()) sawVoxelizeStart = true;
+
+            // "Not running" is not "finished" when a bake has been asked for and has not
+            // begun yet -- the request is armed a frame or two before the task starts, and
+            // saving in that window writes a scene with no baked layer in it at all.
+            const bool bakePending = runOptions.voxelizeOnStartup && !sawVoxelizeStart;
+
+            if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame
+                && !bakePending && !voxelWorld.voxelizeRunning()) {
+
+                const std::string path = runOptions.saveScenePath;
+                runOptions.saveScenePath.clear();
+
+                if (scene.saveToFile(path)) {
+                    LOG_INFO("[Editor] --save-scene: wrote '{}' at frame {}. Any voxelized "
+                             "layer's .voxel went beside it in the post-save hook.",
+                             path, frameCount);
+                } else {
+                    LOG_ERROR("[Editor] --save-scene: could not write '{}'.", path);
+                }
+
+                // With no frame limit, the save IS the errand: a bake takes as many frames
+                // as it takes, so there is no number the caller could have passed instead,
+                // and leaving the editor running afterwards means the run only ends when
+                // something outside it gives up.
+                if (runOptions.exitAfterFrame == 0) {
+                    LOG_INFO("[Editor] --save-scene with no --exit-after-frame: shutting down "
+                             "now that the scene is on disk.");
+                    break;
+                }
+            }
+
             if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame) {
                 if (runOptions.dumpDiagnosticsOnExit && context.cmdDumpDebugDiagnostics) {
                     context.cmdDumpDebugDiagnostics();

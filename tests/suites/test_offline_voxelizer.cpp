@@ -1251,3 +1251,66 @@ TEST_F(OfflineVoxelizerTest, TheRawEstimateIsTheDenseSizeAndNotTheCodecs) {
         << "the raw estimate is under one dense byte per voxel, so the dialog would understate "
            "an uncompressed bake";
 }
+
+// A coarse cascade's query box is 2^lod times as wide as a chunk's, so it captures 2^lod
+// times as many primitives. Past about LOD4 on a field of them the compile stopped fitting
+// kCsgMaxLeaves -- and an overflow reports itself as `isBaseOnly`, which the bake read as
+// "this page is empty" and skipped. The measured result on a 128-chunk world of 841 unioned
+// spheres was a .voxel complete at LOD0-LOD3, holding 9 of 64 pages at LOD4, and empty
+// above: the entire far field absent from the bake, with nothing in the log to say so.
+TEST_F(OfflineVoxelizerTest, ACascadeTooFullForOneProgramIsSplitRatherThanSkipped) {
+    bringUp();
+
+    BakeScene scene;
+
+    // A lattice dense enough that the whole-world box at the coarse cascades overflows
+    // while every individual chunk still compiles in one program.
+    std::vector<uint64_t> level;
+    for (uint32_t x = 0; x < 4; ++x) {
+        for (uint32_t y = 0; y < 4; ++y) {
+            for (uint32_t z = 0; z < 4; ++z) {
+                level.push_back(scene.addSphere(8.0f, { 16.0f + x * 32.0f,
+                                                        16.0f + y * 32.0f,
+                                                        16.0f + z * 32.0f }));
+            }
+        }
+    }
+    ASSERT_GT(level.size(), kCsgMaxLeaves);
+
+    while (level.size() > 1) {
+        std::vector<uint64_t> next;
+        for (size_t i = 0; i < level.size(); i += 2) {
+            if (i + 1 >= level.size()) { next.push_back(level[i]); continue; }
+            next.push_back(scene.addOperator(core::VoxelBlendMode::Union, 0.0f,
+                                             level[i], level[i + 1]));
+        }
+        level = next;
+    }
+
+    const uint64_t layer = scene.addLayer(level.front());
+    const CsgTree tree = scene.build(band());
+
+    // The premise: the coarsest box really is too full for one program.
+    const CsgProgramBuild whole = compileCsgProgram(
+        tree, csgCoarseQueryBounds(world(), 0, 0, 0, 2), layer);
+    ASSERT_TRUE(whole.overflowed) << "the fixture does not overflow, so it proves nothing";
+
+    // Three cascades is as deep as this 4x4x4 world goes before a coarse page spans many
+    // times the whole world and every primitive in it lands inside one voxel -- a shape no
+    // spatial split can separate, and not the case under test.
+    test_utils::SectorCollector baked;
+    OfflineVoxelizeResult result;
+    ASSERT_TRUE(voxelizer.voxelizeLayer(requestFor(tree, layer, baked, 3), result));
+
+    EXPECT_GT(result.stats.overflowPages, 0u)
+        << "the bake did not notice it was over budget anywhere";
+
+    EXPECT_EQ(result.stats.truncatedPieces, 0u)
+        << "the split ran out of subdivisions before it fit, so this density is approximate";
+
+    for (uint32_t lod = 0; lod < 3; ++lod) {
+        EXPECT_GT(result.stats.written[lod], 0u)
+            << "LOD" << lod << " wrote nothing. A cascade absent from the .voxel is a cascade "
+               "that comes back as air, and the ones above it with it";
+    }
+}

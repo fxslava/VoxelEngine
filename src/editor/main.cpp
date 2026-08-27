@@ -62,6 +62,10 @@ namespace {
                 }
             } else if (wcscmp(argv[i], L"--voxelize-after") == 0 && i + 1 < argc) {
                 options.voxelizeAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--save-scene") == 0 && i + 1 < argc) {
+                options.saveScenePath = narrow(argv[++i]);
+            } else if (wcscmp(argv[i], L"--save-after") == 0 && i + 1 < argc) {
+                options.saveAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
             } else if (wcscmp(argv[i], L"--headless") == 0) {
                 options.headless = true;
             } else if (wcscmp(argv[i], L"--dump-diagnostics") == 0) {

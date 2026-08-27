@@ -131,6 +131,22 @@ namespace compute::svo {
         ++m_fillGeneration;
     }
 
+    bool CoarsePager::invalidateGroupFill(uint32_t lod, uint32_t groupIndex) {
+        if (!m_pages || !handles(lod)) return false;
+
+        const PageKey key = keyOfGroup(lod, groupIndex);
+        if (key == kInvalidPageKey || !m_pages->isResident(key)) return false;
+
+        const uint32_t page = m_pages->pageOf(key);
+        if (page == memory::kInvalidPage || page >= m_pageFillGen.size()) return false;
+
+        // Zero is never a live generation -- m_fillGeneration starts at 1 -- so this makes
+        // the next makeResident take the refill branch without disturbing any other page.
+        if (m_pageFillGen[page] == 0ull) return false;
+        m_pageFillGen[page] = 0ull;
+        return true;
+    }
+
     void CoarsePager::resetResidency() {
         if (!m_pages) return;
 
@@ -238,9 +254,13 @@ namespace compute::svo {
                 m_pageFillGen[page] = kVoxelizedFillGen;
                 ++m_stats.decodes[lod];
             } else {
+                bool waiting = false;
                 fillGroup(lod, groupIndex, page, stream);
-                blendLayersInto(lod, groupIndex, page, stream);
-                m_pageFillGen[page] = m_fillGeneration;
+                blendLayersInto(lod, groupIndex, page, stream, waiting);
+
+                // Zero is never a live generation, so an incomplete fill is redone next
+                // time rather than being taken for the finished article.
+                m_pageFillGen[page] = waiting ? 0ull : m_fillGeneration;
             }
             ++m_stats.refills[lod];
 
@@ -256,10 +276,11 @@ namespace compute::svo {
             m_pageFillGen[page] = kVoxelizedFillGen;
             ++m_stats.decodes[lod];
         } else {
+            bool waiting = false;
             fillGroup(lod, groupIndex, page, stream);
-            blendLayersInto(lod, groupIndex, page, stream);
+            blendLayersInto(lod, groupIndex, page, stream, waiting);
 
-            m_pageFillGen[page] = m_fillGeneration;
+            m_pageFillGen[page] = waiting ? 0ull : m_fillGeneration;
         }
 
         m_svo->setCoarsePageIndex(lod, groupIndex, page);
@@ -281,7 +302,9 @@ namespace compute::svo {
     }
 
     uint32_t CoarsePager::blendLayersInto(uint32_t lod, uint32_t groupIndex,
-                                          uint32_t pageIndex, CUstream stream) {
+                                          uint32_t pageIndex, CUstream stream,
+                                          bool& outWaiting) {
+        outWaiting = false;
         if (!m_layers || m_layers->empty() || !m_decoder.isReady()) return 0;
         if (!m_dLayerScratch) return 0;
 
@@ -319,9 +342,27 @@ namespace compute::svo {
             const uint32_t sector = space->sectorOf(groupIndex);
             if (sector == kInvalidSector) continue;
 
-            if (!layer->store().hasSector(lod, sector) &&
-                !layer->ensureSectorResident(lod, sector)) {
-                continue;
+            if (!layer->store().hasSector(lod, sector)) {
+                // Ask the queue rather than reading straight off the file. It answers
+                // synchronously while the tick's demand allowance holds -- so the common
+                // case is the read that used to happen here, now counted and prioritised
+                // against the radial prefetch -- and past the allowance it queues the read
+                // and says no, which is a wait rather than a stall.
+                const bool ready = m_stream
+                                 ? m_stream->requestDemand(layer->uuid(), lod, sector)
+                                 : layer->ensureSectorResident(lod, sector);
+
+                if (!ready) {
+                    // Only a sector that EXISTS and could not be read this tick is a wait.
+                    // One the bake never wrote is simply not there -- marking the page
+                    // incomplete for that would refill the same air on every request for
+                    // as long as the group stays resident.
+                    if (layer->sectorAvailable(lod, sector)) {
+                        ++m_stats.sectorWaits[lod];
+                        outWaiting = true;
+                    }
+                    continue;
+                }
             }
 
             if (!layer->store().hasPage(lod, groupIndex)) continue;
@@ -385,7 +426,12 @@ namespace compute::svo {
 
         const float bandMetres = kDensityBandVoxels * fill.voxelStep;
 
-        m_csg.evaluateInto(m_fillParams, m_fillRefs, bandMetres, stream, target);
+        const CsgEvaluator::DispatchStats stats =
+            m_csg.evaluateInto(m_fillParams, m_fillRefs, bandMetres, stream, target);
+
+        m_stats.subdivided[lod] += stats.subdivided;
+        m_stats.pieces[lod]     += stats.pieces;
+        m_stats.truncated[lod]  += stats.truncated;
         return true;
     }
 

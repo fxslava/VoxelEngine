@@ -340,6 +340,10 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/terrainCanvas.h src/compute/svo/terrainCanvas.cpp
     src/compute/svo/rockModifierSystem.h src/compute/svo/rockModifierSystem.cpp
     src/compute/svo/voxelStreamer.h src/compute/svo/voxelStreamer.cpp
+    # The one path off disk for a layer's compressed sector: a priority queue the render
+    # path pulls on and the radial sweep pushes into. It replaced a distance test that
+    # gated the whole tier, at LOD0 only.
+    src/compute/svo/sectorStreamQueue.h src/compute/svo/sectorStreamQueue.cpp
 )
 
 set(SOURCE_COMPUTE_CUDA

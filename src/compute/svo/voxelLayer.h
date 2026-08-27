@@ -173,6 +173,16 @@ namespace compute::svo {
 
         bool ensureSectorResident(uint32_t lod, uint32_t sectorIndex);
 
+        // Does this sector exist at all -- held in L2 now, or in the file waiting to be
+        // read? A sector that exists in neither must never be queued for streaming: it
+        // would be re-asked every tick forever, and each refusal would read as an I/O
+        // failure rather than as "the bake never wrote anything here".
+        bool sectorAvailable(uint32_t lod, uint32_t sectorIndex) const {
+            if (sectorIndex == kInvalidSector) return false;
+            if (m_store.hasSector(lod, sectorIndex)) return true;
+            return m_file.isOpen() && m_file.occupancyOf(lod, sectorIndex) != 0;
+        }
+
         uint32_t sectorOfChunk(uint32_t macroIdx) const {
             return m_space.isValid() ? m_space.sectorOf(macroIdx) : kInvalidSector;
         }

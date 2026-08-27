@@ -308,6 +308,7 @@ namespace compute::svo {
         VoxelLayer* raw = layer.get();
         m_layers.push_back(std::move(layer));
         sortByOrder();
+        ++m_generation;
         return raw;
     }
 
@@ -318,6 +319,7 @@ namespace compute::svo {
                                      });
         if (it == m_layers.end()) return false;
         m_layers.erase(it);
+        ++m_generation;
         return true;
     }
 

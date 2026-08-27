@@ -382,12 +382,48 @@ namespace compute {
                 // and this oracle used to answer "air" for all of it -- every root culled
                 // empty, nothing drawn, the geometry gone the instant the bake published. A
                 // baked layer is world; its footprint has to be asked about too.
-                geometry->setVistaOccupancy([rocks, layers, svo](const svo::WorldBounds& box) {
-                    svo::WorldBounds baked;
-                    if (layers && !layers->empty() && svo) {
-                        baked = layers->worldBounds(svo->getWorldConfig());
+                if (!m_csgIndex) m_csgIndex = std::make_unique<svo::CsgSpatialIndex>();
+                svo::CsgSpatialIndex* index = m_csgIndex.get();
+
+                // Rebuilt lazily, and the check is two integer compares -- which is what
+                // lets it sit at the head of a query the traversal makes thousands of times
+                // a frame. The old oracle recomputed CsgTree::worldBounds(), a union over
+                // every node in the tree, on EVERY one of those calls: 1,681 bounds x ~4,000
+                // queries = 6.9 M unions and 72 ms a frame, to answer one AABB test.
+                const auto refresh = [rocks, layers, svo, index]() {
+                    const uint64_t treeVersion = rocks->csgTree().version();
+                    const uint64_t layerGen    = layers ? layers->generation() : 0u;
+                    if (index->isCurrentFor(treeVersion, layerGen)) return;
+
+                    // A BAKED LAYER IS WORLD. Voxelizing destroys the primitives it baked,
+                    // so a scene that has been fully baked has an EMPTY tree -- indexing the
+                    // AST alone would answer "air" for all of it.
+                    std::vector<svo::WorldBounds> footprints;
+                    svo::SvoWorldConfig config{};
+                    if (svo) {
+                        config = svo->getWorldConfig();
+                        if (layers) {
+                            footprints.reserve(layers->size());
+                            for (const auto& layer : layers->layers()) {
+                                if (layer) footprints.push_back(layer->worldBounds(config));
+                            }
+                        }
                     }
-                    return svo::worldMayHoldGeometry(rocks->csgTree().worldBounds(), baked, box);
+
+                    index->build(rocks->csgTree(), config, footprints, layerGen);
+                };
+
+                // The vista's own sweep walks unit COORDINATES, so it asks in world boxes.
+                geometry->setVistaOccupancy([index, refresh](const svo::WorldBounds& box) {
+                    refresh();
+                    return index->mayHoldGeometry(box);
+                });
+
+                // The render traversal already holds a cascade and a unit index, which is
+                // the index's own key -- so it asks in that address and pays no conversion.
+                geometry->setVistaUnitOccupancy([index, refresh](uint32_t lod, uint32_t unitIdx) {
+                    refresh();
+                    return index->mayHoldGeometry(lod, unitIdx);
                 });
 
                 // Diagnostics only, and deliberately a different question: the oracle above

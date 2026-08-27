@@ -268,6 +268,11 @@ namespace compute::svo {
         bool empty() const { return m_layers.empty(); }
         size_t size() const { return m_layers.size(); }
 
+        // Bumped by every add() and remove(). A bake changes what the world holds without
+        // touching the CSG tree -- voxelizing DESTROYS the primitives it baked -- so a
+        // cache keyed on CsgTree::version() alone goes stale exactly when a layer lands.
+        uint64_t generation() const { return m_generation; }
+
         bool anyCovers(int32_t cx, int32_t cy, int32_t cz) const;
 
         WorldBounds worldBounds(const SvoWorldConfig& config) const;
@@ -278,6 +283,8 @@ namespace compute::svo {
         void sortByOrder();
 
         std::vector<std::unique_ptr<VoxelLayer>> m_layers;
+
+        uint64_t m_generation = 0;
     };
 
 }

@@ -330,6 +330,15 @@ namespace compute::svo {
 
         void setVistaOccupancy(VistaManager::OccupancyFn fn);
 
+        // The render traversal's occupancy, in the address IT holds -- a cascade and a unit
+        // index -- rather than as a world box.
+        //
+        // setVistaOccupancy() adapts the box form for it by rebuilding the unit's bounds on
+        // every call, which is fine for a hull test and wasteful for an index whose key IS
+        // the unit. Installing this replaces that adapter. The vista keeps the box form:
+        // its own sweep walks unit COORDINATES it has not turned into indices yet.
+        void setVistaUnitOccupancy(render::VistaRenderManager::UnitOccupancyFn fn);
+
         // Debug isolation. With feedback off the vista is the only thing driving the
         // cache, which is what makes the shells' rotation invariance and their empty-space
         // culling visible rather than merely asserted.

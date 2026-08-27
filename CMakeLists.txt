@@ -445,6 +445,9 @@ add_test(NAME CsgTree COMMAND CudaAlgoTests --gtest_filter=CsgTransform*:CsgTree
 # Device-free: the per-chunk prune, the simplification lattice and the bytecode.
 # The lattice matrix is the test matrix -- see the file header.
 add_test(NAME CsgCompiler COMMAND CudaAlgoTests --gtest_filter=CsgCompiler*:CsgLayerStack*)
+# Both fixtures in one entry: the index and the primitive contract it is built over are
+# one change and a filter that named only the first would leave the second dark.
+add_test(NAME CsgSpatialIndex COMMAND CudaAlgoTests --gtest_filter=CsgSpatialIndexTest*:ProceduralPrimitiveTest*)
 # Device-free: the query-box split. An overflow is not an empty box, and the pieces have
 # to partition the page and each carry everything its own box touches -- otherwise the far
 # field is drawn from a program that has quietly forgotten most of the world.

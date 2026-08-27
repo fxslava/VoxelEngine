@@ -338,6 +338,15 @@ set(SOURCE_COMPUTE_SVO
     # src/kernels/csg_eval.cu in review.
     src/compute/svo/csgContracts.h
     src/compute/svo/csgCompiler.h src/compute/svo/csgCompiler.cpp
+    # The host-side shape contract: bounds, an SDF, and -- the new half -- a primitive's
+    # ability to bound its own field over a box in closed form. A sphere can; a rock
+    # cannot, and says so. NOT the evaluator: the field that reaches a voxel is
+    # csg_eval.cu's, and this is a second description of the same shapes for culling.
+    src/compute/svo/proceduralPrimitive.h src/compute/svo/proceduralPrimitive.cpp
+    # ...and the index built over them, partitioned by the SVO's own cascade units rather
+    # than by a free-floating BVH. Replaces a per-query union over the whole tree; see the
+    # header for why conservatism, not speed, is the property that had to be preserved.
+    src/compute/svo/csgSpatialIndex.h src/compute/svo/csgSpatialIndex.cpp
     # Compile -> dedupe -> one launch per distinct program. The replacement for
     # the old N-launch stamping loop.
     src/compute/svo/csgEvaluator.h src/compute/svo/csgEvaluator.cpp
@@ -557,6 +566,11 @@ set(TEST_SUITES
     tests/suites/test_csg_bounds.cpp
     tests/suites/test_csg_tree.cpp
     tests/suites/test_csg_compiler.cpp
+    # Device-free: the SVO-aligned occupancy index and the primitive contract under it.
+    # What is asserted is CONSERVATISM, not speed -- the traversal takes a false "empty"
+    # as permission to stop descending and never asks again, so every claim here is of the
+    # form "wherever it says nothing is, prove nothing is".
+    tests/suites/test_csg_spatial_index.cpp
     # Device-free: what "Delete" takes with it. An orphaned operand is a ROOT,
     # and a root is composited -- which is the whole of the phantom bug.
     tests/suites/test_csg_deletion.cpp

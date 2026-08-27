@@ -464,6 +464,11 @@ namespace compute::svo {
         });
     }
 
+    void VirtualGeometryManager::setVistaUnitOccupancy(
+            render::VistaRenderManager::UnitOccupancyFn fn) {
+        m_vistaRender.setOccupancy(std::move(fn));
+    }
+
     void VirtualGeometryManager::buildVistaRenderList(float camVoxX, float camVoxY, float camVoxZ,
                                                       const float* lodMinDist,
                                                       const float* lodMaxDist) {

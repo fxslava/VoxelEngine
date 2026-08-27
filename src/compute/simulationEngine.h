@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/cudaManager.h"
+#include "compute/svo/csgSpatialIndex.h"
 #include "compute/graph/simGraph.h"
 #include "core/engineConfig.h"
 #include "scene/sceneComponents.h"
@@ -73,6 +74,11 @@ namespace compute {
         std::unique_ptr<svo::DensityPager>          m_densityPager;
 
         std::unique_ptr<svo::VoxelLayerRegistry>    m_voxelLayers;
+
+        // The SVO-aligned occupancy index the vista culls against. Rebuilt lazily when the
+        // CSG tree's version or the layer registry's generation moves -- see
+        // csgSpatialIndex.h for why both halves are needed.
+        std::unique_ptr<svo::CsgSpatialIndex>       m_csgIndex;
         std::unique_ptr<svo::SectorStreamQueue>     m_sectorStream;
         std::unique_ptr<svo::DensityCompositor>     m_compositor;
         std::unique_ptr<svo::VoxelGenerationSource> m_generation;
@@ -153,6 +159,8 @@ namespace compute {
         svo::DensityCompositor*     getCompositor()    const { return m_compositor.get(); }
         svo::VoxelGenerationSource* getGenerationSource() const { return m_generation.get(); }
         svo::VoxelLayerRegistry*    getVoxelLayers()   const { return m_voxelLayers.get(); }
+
+        const svo::CsgSpatialIndex* getCsgIndex()      const { return m_csgIndex.get(); }
         svo::SectorStreamQueue*     getSectorStream()  const { return m_sectorStream.get(); }
         svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }
 

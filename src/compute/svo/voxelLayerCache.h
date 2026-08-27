@@ -3,6 +3,7 @@
 #include "compute/cuda/cudaGpuProfiler.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/densityArena.h"
+#include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
 #include "compute/svo/sectorSpace.h"
@@ -34,6 +35,13 @@ namespace compute::svo {
         // Past 32 the acquire keeps getting cheaper but the FRAME does not -- 0.2 ms for
         // another 64 MiB -- because something else has become the bound.
         uint32_t slotCount = kPagesPerSector * 32;   // 32 sectors, 64 MiB
+
+        // VRAM held for COMPRESSED containers, which is a different currency: a decoded
+        // sector is 2 MiB of pages, the container it came from is ~700 KiB. 64 MiB is
+        // roughly 90 sectors, comfortably past the 32 the unpack cache above can hold
+        // decoded -- so a container is still resident whenever any of its pages might be
+        // wanted again, which is the only window in which keeping it pays.
+        size_t gpuBitstreamCacheBytes = 64ull * 1024 * 1024;
     };
 
     struct VoxelLayerCacheStats {
@@ -45,6 +53,13 @@ namespace compute::svo {
         uint64_t refusals = 0;
 
         uint64_t sectorFaults = 0;
+
+        // What the container never had to cross the bus for, and what the GPU was told not
+        // to bother decoding.
+        uint64_t bitstreamHits = 0;
+        uint64_t bitstreamUploads = 0;
+        uint64_t bitstreamUploadedBytes = 0;
+        uint64_t chunksSkipped = 0;
     };
 
     class VoxelLayerCache {
@@ -75,9 +90,15 @@ namespace compute::svo {
         void invalidate();
 
         const DensityArena& arena() const { return m_arena; }
-        const VoxelLayerCacheStats& stats() const { return m_stats; }
 
-        size_t vramBytes() const { return (size_t)m_slotPages.size() * SVO_PAGE_VOXELS; }
+        // Filled in from the decoder's own counters at read time, so the two cannot drift.
+        VoxelLayerCacheStats stats() const;
+
+        const GpuBitstreamCache& bitstreams() const { return m_bitstreams; }
+
+        size_t vramBytes() const {
+            return (size_t)m_slotPages.size() * SVO_PAGE_VOXELS + m_bitstreams.capacityBytes();
+        }
 
     private:
         CUdeviceptr faultInSector(uint32_t macroIdx, uint32_t slot, CUstream stream);
@@ -132,6 +153,11 @@ namespace compute::svo {
         DensityArena m_arena;
         SectorDecoder m_decoder;
 
+        // Compressed containers, resident in VRAM. The decoder pulls its input from here,
+        // so a sector faulted twice is uploaded once -- and so a DirectStorage read has
+        // somewhere to land that no consumer has to be told about.
+        GpuBitstreamCache m_bitstreams;
+
         CUdeviceptr m_pool = 0;
 
         std::vector<uint32_t> m_slotPages;
@@ -139,7 +165,6 @@ namespace compute::svo {
         std::vector<uint32_t> m_faultSlots;
         std::vector<uint32_t> m_faultPages;
         std::vector<uint32_t> m_faultMacros;
-        std::vector<uint8_t>  m_faultContainer;
     };
 
 }

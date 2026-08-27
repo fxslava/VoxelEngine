@@ -214,6 +214,14 @@ namespace core {
 
         uint64_t unpackHits    = 0;
         uint64_t unpackDecodes = 0;
+
+        // The VRAM bitstream cache one tier in from the unpack cache: compressed containers
+        // that never had to cross the bus again, and chunks the decoder was told to skip
+        // rather than the CPU cutting them out of the container first.
+        uint64_t bitstreamHits          = 0;
+        uint64_t bitstreamUploads       = 0;
+        uint64_t bitstreamUploadedBytes = 0;
+        uint64_t chunksSkipped          = 0;
     };
 
     // One chunk of one container, with the two facts the L2 view is about: what it costs

@@ -521,6 +521,13 @@ add_test(NAME OfflineVoxelizer COMMAND CudaAlgoTests --gtest_filter=OfflineVoxel
 # under "Isolated voxelization" in ARCHITECTURE_ROADMAP.md.
 add_test(NAME VoxelizerCompression COMMAND CudaAlgoTests
          --gtest_filter=VoxelizerCompressionTest*)
+# BOTH fixtures. GpuBitstreamCacheTest is the VRAM ring's eviction algebra;
+# SectorDecodeMaskTest is the GPU skip mask against real encoder output. They fail
+# for different reasons -- "the ring retired the wrong entry" against "the kernel
+# ranked the mask wrongly" -- and a filter naming only one would leave the other
+# dark. See [[test-filters-can-hide-suites]] in the handoff.
+add_test(NAME GpuBitstreamCache COMMAND CudaAlgoTests
+         --gtest_filter=GpuBitstreamCacheTest*:SectorDecodeMaskTest*)
 # BOTH fixtures, and the pair is not optional. SvoAncestorTest is the device-free
 # algebra; SvoLayerTopologyTest is the stamp and the conservative ancestor closure
 # over it. A filter naming only the second would leave rule 3's arithmetic dark --

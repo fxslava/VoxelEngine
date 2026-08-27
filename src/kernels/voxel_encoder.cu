@@ -910,11 +910,17 @@ __device__ void volume_flood_phase_b(
     __syncthreads();
 }
 
+// `chunk_mask` is the whole of DECISION 2: the container is a SECTOR, the caller usually
+// wants a subset of it, and the CPU used to rewrite the container to delete the rest. That
+// rewrite cannot survive a DirectStorage read landing the bytes straight in VRAM -- nothing
+// on the host ever touches them. So the skip happens here instead: a cleared bit means the
+// chunk is neither decompressed nor written, and no page nobody asked for is polluted.
 extern "C" __global__ void mega_cellular_decoder_kernel_256(
     const uint8_t* in_bitstream,
     uint8_t* out_densities,
     unsigned int expectedChunkCount,
-    const unsigned int* page_indices)
+    const unsigned int* page_indices,
+    unsigned long long chunk_mask)
 {
     unsigned int chunkIdx = blockIdx.x;
     int tid = threadIdx.x;
@@ -947,6 +953,11 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     const uint32_t* header = (const uint32_t*)in_bitstream;
     uint32_t chunkCount = header[0];
     if (chunkIdx >= chunkCount || chunkIdx >= expectedChunkCount) return;
+
+    // Re-asserted rather than assumed: chunkCount comes out of the bitstream, and the
+    // shift below is undefined past bit 63.
+    if (chunkIdx >= compute::kVoxelMaxChunksPerContainer) return;
+    if (((chunk_mask >> chunkIdx) & 1ull) == 0ull) return;
 
     const uint32_t* toc = (const uint32_t*)(in_bitstream + compute::kVoxelBitstreamHeaderSize + chunkIdx * 20);
     uint32_t data_offset_bytes = toc[3];
@@ -983,7 +994,12 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
 
     int active_wave = 1;
 
-    const unsigned int destPage = page_indices ? page_indices[chunkIdx] : chunkIdx;
+    // page_indices is dense over the bits the mask KEPT, not over the container's TOC:
+    // entry i belongs to the i-th surviving chunk. Indexing it by chunkIdx would read past
+    // the end of the caller's array the moment a mask skipped anything below it.
+    const unsigned int keptRank =
+        (unsigned int)__popcll(chunk_mask & ((1ull << chunkIdx) - 1ull));
+    const unsigned int destPage = page_indices ? page_indices[keptRank] : chunkIdx;
     const size_t chunk_base_1d = (size_t)destPage * 32768;
 
     while (active_wave > 0)

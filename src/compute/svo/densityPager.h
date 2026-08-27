@@ -249,7 +249,6 @@ namespace compute::svo {
         std::vector<uint32_t> m_faultSlots;
         std::vector<uint32_t> m_faultPages;
         std::vector<uint32_t> m_faultMacros;
-        std::vector<uint8_t>  m_faultContainer;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
 

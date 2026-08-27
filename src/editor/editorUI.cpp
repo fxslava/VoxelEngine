@@ -2018,6 +2018,23 @@ namespace editor {
                                 (unsigned long long)L.poolEvictions,
                                 (unsigned long long)L.unpackHits,
                                 (unsigned long long)L.unpackDecodes);
+
+            ImGui::TextDisabled("VRAM bitstreams %llu hit / %llu upload (%.1f MiB) | %llu chunk(s) skipped on GPU",
+                                (unsigned long long)L.bitstreamHits,
+                                (unsigned long long)L.bitstreamUploads,
+                                L.bitstreamUploadedBytes / (1024.0 * 1024.0),
+                                (unsigned long long)L.chunksSkipped);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "The compressed container's own cache, in VRAM, one tier in from the\n"
+                    "unpack cache above. A hit is a sector decoded again without the\n"
+                    "container crossing the bus a second time.\n\n"
+                    "Skipped chunks are the CPU container rewrite that used to happen\n"
+                    "instead: the decoder is handed the WHOLE sector and a mask, and the\n"
+                    "chunks nobody asked for are never decompressed or written. Uploads\n"
+                    "climbing with hits flat means the ring is smaller than the working\n"
+                    "set of sectors.");
+            }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(
                     "Faults are reads off disk into L2; evictions are sectors the budget\n"

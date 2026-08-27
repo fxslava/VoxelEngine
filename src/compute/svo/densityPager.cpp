@@ -327,33 +327,42 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     if (m_faultSlots.empty() || (taken & (1ull << wantedSlot)) == 0) return false;
 
     const std::vector<uint8_t>* held = m_sectorStore->getSector(0, sectorIndex);
-    if (!held) return false;
+    if (!held || held->empty()) return false;
 
-    const uint8_t* container = held->data();
-    size_t containerBytes = held->size();
+    // TOC INDEX, NOT SECTOR SLOT. The container packs its chunks densely in slot order, so
+    // the chunk for slot s sits at TOC index popcount(occupancy below s). One pass builds
+    // the mask against the container's OWN occupancy -- the header these bytes carry is
+    // what the TOC is laid out against, and the store's index of it is not.
+    //
+    // This replaces a rewrite of the container on the CPU, one parse-and-rebuild of the
+    // whole sector per unwanted sibling. The decoder skips those chunks itself now, which
+    // is the only form of the operation that survives the bytes arriving straight in VRAM.
+    const uint64_t containerOccupancy =
+        compute::streaming::containerOccupancy(held->data(), held->size());
+    if (containerOccupancy == 0) return false;
 
-    if (taken != occupancy) {
-        m_faultContainer.assign(container, container + containerBytes);
-        for (uint32_t s = 0; s < kPagesPerSector; ++s) {
-            if ((occupancy & (1ull << s)) == 0) continue;
-            if ((taken & (1ull << s)) != 0) continue;
-
-            std::vector<uint8_t> trimmed;
-            if (compute::streaming::removeChunk(m_faultContainer.data(), m_faultContainer.size(),
-                                                s, trimmed)
-                != compute::streaming::ContainerStatus::Ok) {
-                return false;
-            }
-            m_faultContainer.swap(trimmed);
-        }
-        container = m_faultContainer.data();
-        containerBytes = m_faultContainer.size();
-        ++m_stats.sectorPartials;
+    uint64_t chunkMask = 0;
+    uint32_t tocIndex = 0;
+    for (uint32_t s = 0; s < kPagesPerSector; ++s) {
+        if ((containerOccupancy & (1ull << s)) == 0) continue;
+        if (taken & (1ull << s)) chunkMask |= (1ull << tocIndex);
+        ++tocIndex;
     }
 
+    if (taken != containerOccupancy) ++m_stats.sectorPartials;
+
     const uint32_t count = static_cast<uint32_t>(m_faultPages.size());
-    if (!m_decoder.decode(container, containerBytes, m_svo->getVoxelPool(0),
-                          m_faultPages.data(), count, stream)) {
+
+    SectorDecodeRequest request;
+    request.hostContainer   = held->data();
+    request.bytes           = held->size();
+    request.chunkMask       = chunkMask;
+    request.poolBase        = m_svo->getVoxelPool(0);
+    request.pageIndices     = m_faultPages.data();
+    request.count           = count;
+    request.containerChunks = tocIndex;
+
+    if (!m_decoder.decode(request, stream)) {
         return false;
     }
 

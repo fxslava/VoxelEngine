@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 
 namespace compute::svo {
     namespace {
@@ -277,20 +278,126 @@ namespace compute::svo {
             return false;
         }
 
-        CUDA_CHECK(cuMemAlloc(&m_dPageIndices,
-                              static_cast<size_t>(kPagesPerSector) * sizeof(uint32_t)));
+        // PAGE-LOCKED, AND THAT IS THE POINT. cuMemcpyHtoDAsync out of an ordinary
+        // std::vector is not async at all: the driver has to copy the bytes into a pinned
+        // bounce buffer of its own before it can queue the DMA, and the host blocks while
+        // that happens. Measured on voxelized_rebake.scene, that block was 2.7 ms per
+        // sector against a 0.008 ms launch and a 0.40 ms decode -- 98% of the dispatch.
+        m_stagingCapacity = kStagingRingBytes;
+
+        CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_stagingBase),
+                                  m_stagingCapacity));
+        CUDA_CHECK(cuMemAlloc(&m_dPageIndices, kStagingEvents * kPageIndexBytes));
+
+        if (!m_stagingBase || !m_dPageIndices) {
+            LOG_ERROR("[SectorDecoder] Could not page-lock {:.1f} MiB of staging; every upload "
+                      "would fall back to a blocking pageable copy.",
+                      m_stagingCapacity / (1024.0 * 1024.0));
+            return false;
+        }
+
+        for (uint32_t i = 0; i < kStagingEvents; ++i) {
+            CUDA_CHECK(cuEventCreate(&m_stagingEvents[i], CU_EVENT_DISABLE_TIMING));
+            m_stagingFree.push_back(i);
+        }
+
+        m_stagingWritten = 0;
+
+        // Worth a line because it is per-DECODER and there are several -- one per voxel
+        // layer plus the density, coarse and brush pagers -- so the page-locked footprint
+        // is a multiple of this, not this.
+        LOG_INFO("[SectorDecoder] Ready: {:.1f} MiB pinned staging ring, {} outstanding "
+                 "region(s).",
+                 m_stagingCapacity / (1024.0 * 1024.0), kStagingEvents);
         return true;
     }
 
     void SectorDecoder::destroy() {
         if (m_cuda && m_cuda->isAvailable()) CUDA_CHECK(cuCtxSynchronize());
 
-        if (m_dContainer)   { cuMemFree(m_dContainer);   m_dContainer = 0; }
-        if (m_dPageIndices) { cuMemFree(m_dPageIndices); m_dPageIndices = 0; }
+        if (m_dContainer) { cuMemFree(m_dContainer); m_dContainer = 0; }
         m_containerCapacity = 0;
 
+        for (CUevent& event : m_stagingEvents) {
+            if (event) { cuEventDestroy(event); event = nullptr; }
+        }
+        if (m_dPageIndices) { cuMemFree(m_dPageIndices);      m_dPageIndices = 0; }
+        if (m_stagingBase)  { cuMemFreeHost(m_stagingBase);   m_stagingBase = nullptr; }
+
+        m_stagingLive.clear();
+        m_stagingFree.clear();
+        m_stagingWritten = 0;
+        m_stagingCapacity = 0;
+
+        m_cache = nullptr;
         m_decoder.destroy();
         m_cuda = nullptr;
+    }
+
+    bool SectorDecoder::retireStaging(bool blocking) {
+        if (m_stagingLive.empty()) return false;
+
+        const StagingRegion& oldest = m_stagingLive.front();
+        CUevent done = m_stagingEvents[oldest.event];
+
+        if (cuEventQuery(done) == CUDA_ERROR_NOT_READY) {
+            if (!blocking) return false;
+
+            // The host has run further ahead of the stream than the ring is deep. Waiting
+            // here is correct but it is also the symptom worth watching: a rising
+            // stagingWaits means the ring is too small for the queue, not that the copies
+            // are slow.
+            PROFILE_CPU("codec: staging wait");
+            CUDA_CHECK(cuEventSynchronize(done));
+            ++m_stagingWaits;
+        }
+
+        m_stagingFree.push_back(oldest.event);
+        m_stagingLive.pop_front();
+        return true;
+    }
+
+    SectorDecoder::StagingClaim SectorDecoder::claimStaging(size_t bytes) {
+        StagingClaim claim;
+        if (!m_stagingBase || m_stagingCapacity == 0) return claim;
+
+        const size_t need = (bytes + 255ull) & ~255ull;
+        if (need > m_stagingCapacity) return claim;
+
+        // Free what has already drained, without ever blocking: the common case is that
+        // everything queued a frame ago is long since done.
+        while (retireStaging(false)) {}
+
+        size_t offset = static_cast<size_t>(m_stagingWritten % m_stagingCapacity);
+        if (offset + need > m_stagingCapacity) {
+            // Pad to the end rather than splitting the container -- one copy reads it as one
+            // contiguous block. The padding is counted so liveness stays exact.
+            m_stagingWritten += (m_stagingCapacity - offset);
+            offset = 0;
+        }
+
+        // Only now block, and only for as long as the ring actually needs: for a region the
+        // new one would overwrite, or for an event to name it with.
+        while (!m_stagingLive.empty()
+               && ((m_stagingWritten + need) - m_stagingLive.front().writtenAt
+                       > m_stagingCapacity
+                   || m_stagingFree.empty())) {
+            if (!retireStaging(true)) break;
+        }
+
+        if (m_stagingFree.empty()) return claim;
+
+        const uint32_t event = m_stagingFree.front();
+        m_stagingFree.pop_front();
+
+        m_stagingLive.push_back(StagingRegion{ m_stagingWritten, event });
+        m_stagingWritten += need;
+
+        claim.host         = m_stagingBase + offset;
+        claim.dPageIndices = m_dPageIndices + static_cast<size_t>(event) * kPageIndexBytes;
+        claim.done         = m_stagingEvents[event];
+        claim.valid        = true;
+        return claim;
     }
 
     bool SectorDecoder::clearDestinations(CUdeviceptr poolBase, const uint32_t* pageIndices,
@@ -320,49 +427,187 @@ namespace compute::svo {
     bool SectorDecoder::decode(const uint8_t* container, size_t bytes,
                                CUdeviceptr poolBase, const uint32_t* pageIndices,
                                uint32_t count, CUstream stream) {
-        if (!m_cuda || !container || bytes == 0 || !pageIndices) return false;
-        if (count == 0 || count > kPagesPerSector) return false;
-        if (poolBase == 0) return false;
+        SectorDecodeRequest request;
+        request.hostContainer = container;
+        request.bytes         = bytes;
+        request.poolBase      = poolBase;
+        request.pageIndices   = pageIndices;
+        request.count         = count;
+
+        // Every chunk. The mask is clamped to the container's own chunk count inside
+        // decode(), so a caller naming more destinations than the container holds keeps
+        // exactly the behaviour it had before the mask existed.
+        request.chunkMask     = ~0ull;
+
+        return decode(request, stream);
+    }
+
+    bool SectorDecoder::decode(const SectorDecodeRequest& request, CUstream stream) {
+        if (!m_cuda) return false;
+        if (request.bytes == 0 || !request.pageIndices) return false;
+        if (request.count == 0 || request.count > kPagesPerSector) return false;
+        if (request.poolBase == 0) return false;
+
+        const bool fromHost = request.hostContainer != nullptr;
+        if (fromHost == (request.deviceContainer != 0)) {
+            LOG_ERROR("[SectorDecoder] A decode named {} source(s) of bytes; it takes exactly "
+                      "one, a host pointer or a device one.", fromHost ? 2 : 0);
+            return false;
+        }
+
+        uint32_t containerChunks = request.containerChunks;
+        if (containerChunks == 0) {
+            if (!fromHost) {
+                LOG_ERROR("[SectorDecoder] A container already in VRAM has to be told how many "
+                          "chunks it holds. Reading its header back would need a sync, which "
+                          "is the whole of what this path exists to avoid.");
+                return false;
+            }
+            if (request.bytes < sizeof(VoxelBitstreamHeader)) return false;
+            containerChunks =
+                reinterpret_cast<const VoxelBitstreamHeader*>(request.hostContainer)->chunkCount;
+        }
+
+        if (containerChunks == 0 || containerChunks > kPagesPerSector) {
+            LOG_ERROR("[SectorDecoder] A container claims {} chunk(s) and a sector holds at "
+                      "most {}.", containerChunks, kPagesPerSector);
+            return false;
+        }
+
+        const uint64_t inRange =
+            (containerChunks >= 64) ? ~0ull : ((1ull << containerChunks) - 1ull);
+        const uint64_t mask = request.chunkMask & inRange;
+
+        const uint32_t kept = static_cast<uint32_t>(compute::streaming::popcount64(mask));
+        if (kept == 0) return false;
+
+        // pageIndices is indexed by the RANK of a kept bit, so more kept chunks than
+        // destinations would have the kernel read past the end of the caller's array and
+        // scatter pages wherever it landed. FEWER is allowed and is not an error: the
+        // surplus destinations stay cleared, which is what an over-long destination list
+        // got before the mask existed.
+        if (kept > request.count) {
+            LOG_ERROR("[SectorDecoder] A mask keeps {} chunk(s) against {} destination page(s); "
+                      "refusing rather than reading past the caller's array.",
+                      kept, request.count);
+            return false;
+        }
 
         {
             PROFILE_CPU("codec: clear destinations");
-            if (!clearDestinations(poolBase, pageIndices, count, stream)) return false;
+            if (!clearDestinations(request.poolBase, request.pageIndices, request.count,
+                                   stream)) {
+                return false;
+            }
         }
 
-        if (compute::streaming::containerFormat(container, bytes) == compute::VOXEL_FORMAT_RAW) {
-            return decodeRaw(container, bytes, poolBase, pageIndices, count, stream);
+        if (fromHost
+            && compute::streaming::containerFormat(request.hostContainer, request.bytes)
+                   == compute::VOXEL_FORMAT_RAW) {
+            return decodeRaw(request.hostContainer, request.bytes, mask,
+                             request.poolBase, request.pageIndices, request.count, stream);
         }
 
-        if (m_containerCapacity < bytes) {
-            PROFILE_CPU("codec: grow staging");
-            if (m_dContainer) cuMemFree(m_dContainer);
-            CUDA_CHECK(cuMemAlloc(&m_dContainer, bytes));
-            m_containerCapacity = bytes;
+        // ASK THE CACHE BEFORE CLAIMING ANY STAGING. A hit needs room for the page indices
+        // and nothing else -- reserving a whole container's worth first would let 71% of
+        // decodes, the ones that upload nothing, still consume the ring at the rate of the
+        // ones that do.
+        CUdeviceptr dContainer = request.deviceContainer;
+
+        const bool cacheable = dContainer == 0
+                            && request.cacheKey != 0
+                            && m_cache != nullptr
+                            && m_cache->isReady();
+
+        if (cacheable) {
+            size_t   cachedBytes  = 0;
+            uint32_t cachedChunks = 0;
+            const CUdeviceptr resident = m_cache->find(request.cacheKey, cachedBytes,
+                                                       cachedChunks);
+
+            if (resident != 0 && cachedBytes != request.bytes) {
+                // The store rewrote this sector under a name the cache already knew --
+                // splicing a bake into it does exactly that. What is in VRAM is then not
+                // what the caller is holding, so it is not an answer to this decode.
+                m_cache->invalidate(request.cacheKey);
+            } else if (resident != 0) {
+                dContainer = resident;
+                ++m_cacheHits;
+            }
         }
 
-        {
-            // THE DIRECTSTORAGE CANDIDATE. `container` is PAGEABLE host memory -- it came
-            // out of a std::vector in the sector store -- so this is not really async: the
-            // driver has to stage it through a pinned bounce buffer before the copy can be
-            // queued, and the host blocks while that happens. The bytes came off disk, went
-            // into CPU RAM, and are now going to VRAM; only the last hop is visible here.
+        const bool uploading = dContainer == 0;
+
+        // The page indices are uint32 and follow the container, so the split has to be
+        // aligned -- a container of odd length would otherwise hand them a misaligned
+        // pointer.
+        const size_t pageOffset = uploading ? ((request.bytes + 255ull) & ~255ull) : 0u;
+        const size_t stagingNeed = pageOffset + kPageIndexBytes;
+
+        const StagingClaim slot = claimStaging(stagingNeed);
+        if (!slot.valid) {
+            LOG_ERROR("[SectorDecoder] Could not stage {} byte(s) in a {} byte pinned ring; "
+                      "refusing rather than uploading from pageable memory, which is the "
+                      "stall this path exists to remove.", stagingNeed, m_stagingCapacity);
+            return false;
+        }
+
+        if (uploading) {
             PROFILE_CPU("codec: upload container");
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dContainer, container, bytes, stream));
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dPageIndices, pageIndices,
-                                         static_cast<size_t>(count) * sizeof(uint32_t), stream));
+            std::memcpy(slot.host, request.hostContainer, request.bytes);
+
+            if (cacheable) {
+                dContainer = m_cache->upload(request.cacheKey, slot.host, request.bytes,
+                                             containerChunks, stream);
+            }
+
+            if (dContainer == 0) {
+                // No cache, or the cache refused. The decoder's own transfer buffer, still
+                // fed out of pinned memory: this path is what the GpuBitstreamCache
+                // replaces, not a second implementation of it.
+                if (m_containerCapacity < request.bytes) {
+                    PROFILE_CPU("codec: grow staging");
+                    if (m_dContainer) cuMemFree(m_dContainer);
+                    CUDA_CHECK(cuMemAlloc(&m_dContainer, request.bytes));
+                    m_containerCapacity = request.bytes;
+                }
+
+                CUDA_CHECK(cuMemcpyHtoDAsync(m_dContainer, slot.host, request.bytes, stream));
+                dContainer = m_dContainer;
+            }
+
+            ++m_uploads;
+            m_uploadedBytes += request.bytes;
         }
+
+        // The page indices sit after the container in the same region, so the one event
+        // recorded below covers both copies.
+        uint32_t* pinnedPages = reinterpret_cast<uint32_t*>(slot.host + pageOffset);
+
+        std::memcpy(pinnedPages, request.pageIndices,
+                    static_cast<size_t>(kept) * sizeof(uint32_t));
+        CUDA_CHECK(cuMemcpyHtoDAsync(slot.dPageIndices, pinnedPages,
+                                     static_cast<size_t>(kept) * sizeof(uint32_t), stream));
 
         {
             PROFILE_CPU("codec: launch");
-            m_decoder.decodeBatchAsync(m_dContainer, poolBase, count, m_dPageIndices, stream);
+            m_decoder.decodeBatchAsync(dContainer, request.poolBase, containerChunks,
+                                       slot.dPageIndices, stream, mask);
         }
 
+        CUDA_CHECK(cuEventRecord(slot.done, stream));
+
+        // The cache is told which stream read the region so a later upload recycling it
+        // can fence against that stream rather than race it.
+        if (cacheable && m_cache) m_cache->noteRead(request.cacheKey, stream);
+
         ++m_decodes;
-        m_chunksDecoded += count;
+        m_chunksDecoded += kept;
+        m_chunksSkipped += (containerChunks - kept);
         return true;
     }
 
-    bool SectorDecoder::decodeRaw(const uint8_t* container, size_t bytes,
+    bool SectorDecoder::decodeRaw(const uint8_t* container, size_t bytes, uint64_t chunkMask,
                                   CUdeviceptr poolBase, const uint32_t* pageIndices,
                                   uint32_t count, CUstream stream) {
         std::vector<compute::streaming::ContainerChunkView> views;
@@ -375,13 +620,18 @@ namespace compute::svo {
             return false;
         }
 
-        if (views.size() != count) {
-            LOG_ERROR("[SectorDecoder] A raw container holds {} chunk(s) against {} destination "
-                      "page(s); refusing rather than pairing them off.", views.size(), count);
-            return false;
-        }
+        // Raw pages are memcpy'd rather than decoded, so the mask is honoured here instead
+        // of in the kernel -- but it means the same thing and is indexed the same way.
+        uint32_t written = 0;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(views.size()); ++i) {
+            if (((chunkMask >> i) & 1ull) == 0ull) continue;
 
-        for (uint32_t i = 0; i < count; ++i) {
+            if (written >= count) {
+                LOG_ERROR("[SectorDecoder] A raw container's mask keeps more chunks than the "
+                          "{} destination page(s) named.", count);
+                return false;
+            }
+
             if (views[i].bytes != SVO_PAGE_VOXELS) {
                 LOG_ERROR("[SectorDecoder] Raw chunk {} (slot {}) is {} bytes and a page is {}.",
                           i, views[i].slot, views[i].bytes, SVO_PAGE_VOXELS);
@@ -389,9 +639,12 @@ namespace compute::svo {
             }
 
             CUDA_CHECK(cuMemcpyHtoDAsync(
-                poolBase + static_cast<size_t>(pageIndices[i]) * SVO_PAGE_VOXELS,
+                poolBase + static_cast<size_t>(pageIndices[written]) * SVO_PAGE_VOXELS,
                 views[i].data, SVO_PAGE_VOXELS, stream));
+            ++written;
         }
+
+        if (written == 0) return false;
 
         if (m_rawDecodes == 0) {
             LOG_WARN("[SectorDecoder] Serving pages from RAW containers -- the decoder kernel "
@@ -400,7 +653,8 @@ namespace compute::svo {
 
         ++m_decodes;
         ++m_rawDecodes;
-        m_chunksDecoded += count;
+        m_chunksDecoded += written;
+        m_chunksSkipped += static_cast<uint32_t>(views.size()) - written;
         return true;
     }
 

@@ -430,6 +430,10 @@ namespace editor {
                     row.poolEvictions   = ss.poolEvictions;
                     row.unpackHits      = cs.hits;
                     row.unpackDecodes   = cs.decodes;
+                    row.bitstreamHits          = cs.bitstreamHits;
+                    row.bitstreamUploads       = cs.bitstreamUploads;
+                    row.bitstreamUploadedBytes = cs.bitstreamUploadedBytes;
+                    row.chunksSkipped          = cs.chunksSkipped;
                     out.layers.push_back(std::move(row));
 
                     std::vector<uint32_t> keys;
@@ -1660,6 +1664,35 @@ namespace editor {
                              s.heldBytes / (1024.0 * 1024.0),
                              s.pooledBytes / (1024.0 * 1024.0),
                              l2->config().budgetBytes / (1024.0 * 1024.0));
+
+                    if (compute::svo::VoxelLayerRegistry* reg = simEngine.getVoxelLayers()) {
+                        for (const auto& owned : reg->layers()) {
+                            const compute::svo::VoxelLayer* layer = owned.get();
+                            if (!layer || !layer->isReady()) continue;
+
+                            const compute::svo::VoxelLayerCacheStats lc = layer->cache().stats();
+                            const uint64_t looks = lc.bitstreamHits + lc.bitstreamUploads;
+                            if (looks == 0) continue;
+
+                            const compute::svo::GpuBitstreamCacheStats bs =
+                                layer->cache().bitstreams().snapshot();
+
+                            LOG_INFO("[Editor] GPU bitstreams '{}': {} hit / {} uploaded "
+                                     "({:.0f}% resident), {:.1f} MiB across the bus | ring "
+                                     "{} entries, {:.1f} of {:.0f} MiB, {} evicted, {} wrap(s) "
+                                     "| {} chunk(s) skipped on the GPU rather than trimmed on "
+                                     "the CPU",
+                                     layer->desc().name, lc.bitstreamHits, lc.bitstreamUploads,
+                                     100.0 * (double)lc.bitstreamHits / (double)looks,
+                                     lc.bitstreamUploadedBytes / (1024.0 * 1024.0),
+                                     bs.liveEntries,
+                                     bs.liveBytes / (1024.0 * 1024.0),
+                                     layer->cache().bitstreams().capacityBytes()
+                                         / (1024.0 * 1024.0),
+                                     bs.evictions, bs.wraps,
+                                     lc.chunksSkipped);
+                        }
+                    }
 
                     if (s.warmEvictions || s.budgetOverruns || s.oversizeRejects) {
                         LOG_INFO("[Editor] L2 pressure: {} warm entries dropped | {} budget "

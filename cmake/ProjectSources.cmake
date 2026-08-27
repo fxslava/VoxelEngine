@@ -258,6 +258,12 @@ set(SOURCE_COMPUTE_SVO
     # one container scattered back into 64 pages. The encoder is single-flight
     # (design.md R4) and shared; the decoder is per-caller, deliberately.
     src/compute/svo/sectorCodec.h src/compute/svo/sectorCodec.cpp
+    # ...and where the COMPRESSED container lives between the disk and that decode: a VRAM
+    # ring the decoder reads its input from, so a sector faulted twice uploads once. It is
+    # also the landing pad a DirectStorage read needs -- once bytes arrive by DMA there is
+    # no host copy for anyone to rewrite, which is why the container trim moved onto the GPU
+    # as a skip mask at the same time.
+    src/compute/svo/gpuBitstreamCache.h src/compute/svo/gpuBitstreamCache.cpp
     # The "Voxelize Procedural Layer" pass: a CURSOR over a layer's footprint at
     # every cascade, a few chunks a tick, that writes CSG density and declares it
     # irreproducible. It compresses NOTHING itself -- ordinary arena pressure and
@@ -610,6 +616,13 @@ set(TEST_SUITES
     # answers. Both bakes run through VoxelizeTask rather than the synchronous
     # core, because the path that ships is the background one.
     tests/suites/test_voxelizer_compression.cpp
+    # Needs CUDA: the VRAM bitstream ring, and the GPU skip mask that replaced the
+    # CPU container trim. The mask half is only reachable HERE -- on every scene
+    # measured, a sector fault takes all of its siblings, so `taken == occupancy`
+    # and the engine's own fixtures never build a mask that skips anything. It
+    # decodes a real baked sector twice, whole and then masked, and asserts both
+    # that the kept chunks land by RANK and that no unnamed page is written at all.
+    tests/suites/test_gpu_bitstream_cache.cpp
     # The cold-load fixed point, and the two walks of the cascade chain that
     # rules 3 and 4 make in opposite directions. The ancestor algebra half needs
     # no device; the stamp half does, because the thing under test is a REAL

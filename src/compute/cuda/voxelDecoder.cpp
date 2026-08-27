@@ -25,10 +25,13 @@ void VoxelDecoder::decodeBatchAsync(
     CUdeviceptr d_outDensities,
     uint32_t expectedChunkCount,
     CUdeviceptr d_pageIndices,
-    CUstream stream)
+    CUstream stream,
+    uint64_t chunkMask)
 {
     if (!m_cuda || expectedChunkCount == 0) return;
 
+    // The grid is the CONTAINER's chunk count, not the number of destinations: a block is
+    // a TOC entry, and the ones the mask drops exit in a few instructions.
     m_cuda->launchKernel(
         compute::KernelID("shaders/voxel_encoder.ptx|mega_cellular_decoder_kernel_256"),
         expectedChunkCount, 1, 1,
@@ -37,7 +40,8 @@ void VoxelDecoder::decodeBatchAsync(
         d_bitstream,
         d_outDensities,
         expectedChunkCount,
-        d_pageIndices
+        d_pageIndices,
+        chunkMask
     );
 }
 

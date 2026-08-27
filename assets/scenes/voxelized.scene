@@ -1,0 +1,43 @@
+{
+  "entities": [
+    {
+      "name": "Procedural Landscape Layer (Voxelized)",
+      "uuid": "8858e30c6cac9cf4",
+      "voxelLayer": {
+        "bandMetres": 0.0,
+        "contentGeneration": 0,
+        "lodMask": 7,
+        "source": 1
+      }
+    }
+  ],
+  "format": "dx12engine.scene",
+  "name": "voxelized",
+  "version": 1,
+  "voxelWorld": {
+    "gridX": 128,
+    "gridY": 20,
+    "gridZ": 128,
+    "heightmapHeight": 4097,
+    "heightmapUri": "",
+    "heightmapWidth": 4097,
+    "lod0MaxDistance": 256.0,
+    "lod1MaxDistance": 512.0,
+    "meshCacheBudgetMB": 1024,
+    "renderMode": 1,
+    "streamingEnabled": true,
+    "streamingEvictMargin": 128.0,
+    "streamingRadius": 512.0,
+    "terrainHeight": 300.0,
+    "worldMax": [
+      1000.0,
+      250.0,
+      1000.0
+    ],
+    "worldMin": [
+      -1000.0,
+      -50.0,
+      -1000.0
+    ]
+  }
+}

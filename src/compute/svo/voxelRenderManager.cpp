@@ -1,6 +1,7 @@
 ﻿#include "voxelRenderManager.h"
 #include "core/debugVariable.h"
 #include "core/logger.h"
+#include "core/profiler.h"
 #include <cstddef>
 #include <vector>
 #include <cmath>
@@ -1910,6 +1911,8 @@ namespace compute::render {
     }
 
     void VoxelRenderManager::extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config) {
+        PROFILE_CPU("VoxelRenderManager::extractRenderData");
+
         uint32_t gridX = m_svo->getGridX(), gridY = m_svo->getGridY(), gridZ = m_svo->getGridZ();
         if (gridX == 0 || gridY == 0 || gridZ == 0) return;
 
@@ -1946,17 +1949,26 @@ namespace compute::render {
                 coarseGrid.coarse[lod] = m_svo->samplingFor(lod).coarse;
             }
 
-            m_resolution.buildDrawLists(camVoxX, camVoxY, camVoxZ,
-                                       config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
-                                       coarseGrid);
+            {
+                PROFILE_CPU("Resolution::buildDrawLists");
+                m_resolution.buildDrawLists(camVoxX, camVoxY, camVoxZ,
+                                           config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
+                                           coarseGrid);
+            }
 
             // The vista's list is built AFTER the record walk, not instead of it. The
             // record walk still feeds the budget governor and the draw-resolution
             // counters; only the draw COMMANDS come from the vista.
-            m_geometry.buildVistaRenderList(camVoxX, camVoxY, camVoxZ,
-                                            config.lodMinDist, config.lodMaxDist);
+            {
+                PROFILE_CPU("buildVistaRenderList");
+                m_geometry.buildVistaRenderList(camVoxX, camVoxY, camVoxZ,
+                                                config.lodMinDist, config.lodMaxDist);
+            }
 
-            recordGeometryTrace(camera, camVoxX, camVoxY, camVoxZ, config, coarseGrid);
+            {
+                PROFILE_CPU("recordGeometryTrace");
+                recordGeometryTrace(camera, camVoxX, camVoxY, camVoxZ, config, coarseGrid);
+            }
 
             m_lastCamVox[0] = camVoxX;
             m_lastCamVox[1] = camVoxY;
@@ -1966,7 +1978,10 @@ namespace compute::render {
             }
             m_bandsKnown = true;
 
-            buildCachedMeshCommands(stream);
+            {
+                PROFILE_CPU("buildCachedMeshCommands");
+                buildCachedMeshCommands(stream);
+            }
 
             const float toWorld = worldConfig.getVoxelSizeX();
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
@@ -1998,6 +2013,7 @@ namespace compute::render {
                 m_smoothMeshes[lod] = {};
             }
         } else {
+            PROFILE_CPU("extractSmoothMesh");
             extractSmoothMesh(camVoxX, camVoxY, camVoxZ, config, stream);
         }
 

@@ -30,6 +30,11 @@ set(SOURCE_ROOT
 set(SOURCE_CORE
     src/core/logger.h src/core/logger.cpp
     src/core/window.h src/core/window.cpp
+    # The frame profiler's STORE: lanes, a 120-frame ring and the RAII CPU scope.
+    # Device-free, so it lives here and the two GPU halves (CUDA events in
+    # engine_compute, D3D12 timestamps in engine_rhi) push their results back into
+    # it rather than each keeping a ring of its own.
+    src/core/profiler.h src/core/profiler.cpp
     src/core/engineContext.h
     src/core/debugVariable.h src/core/debugRegistry.h src/core/debugRegistry.cpp
     # Settings with the lifetime of the INSTALLATION rather than of the scene:
@@ -108,6 +113,11 @@ set(ENGINE_PHYSICS_SOURCES
 # ============================================================================
 set(SOURCE_RHI_DEVICE
     src/rhi/device/displayManager.h src/rhi/device/displayManager.cpp
+    # The GPU Graphics lane: a timestamp query heap per in-flight frame, resolved
+    # into a readback buffer and mapped only once the queue's fence has passed it.
+    # Correlated to the CPU clock through GetClockCalibration, which is what puts
+    # the GPU bars underneath the CPU scopes that submitted them.
+    src/rhi/device/gpuTimestampProfiler.h src/rhi/device/gpuTimestampProfiler.cpp
     src/rhi/device/graphicsDevice.h src/rhi/device/graphicsDevice.cpp
     src/rhi/device/d3d12CommandQueue.h src/rhi/device/d3d12CommandQueue.cpp
     src/rhi/device/d3d12CommandList.h src/rhi/device/d3d12CommandList.cpp
@@ -347,6 +357,10 @@ set(SOURCE_COMPUTE_SVO
 )
 
 set(SOURCE_COMPUTE_CUDA
+    # The GPU Compute lane: CUDA event pairs measured against a per-frame origin
+    # event and harvested with cuEventQuery only -- nothing in it can make the frame
+    # loop wait on the device.
+    src/compute/cuda/cudaGpuProfiler.h src/compute/cuda/cudaGpuProfiler.cpp
     src/compute/cuda/cudaScratchAllocator.h
     src/compute/cuda/cudaAlgorithm.h
     src/compute/cuda/pyramidBuilder.h src/compute/cuda/pyramidBuilder.cpp
@@ -598,6 +612,12 @@ set(TEST_SUITES
     # Device-free: the settings file the cache's pool sizes are read from, and
     # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
     tests/suites/test_engine_config.cpp
+    # Device-free: the frame profiler's ring, its depth bookkeeping and what it does
+    # with a GPU result that comes back after its frame has been recycled. The picture
+    # needs a window and the two GPU halves need a device, but everything they rest on
+    # is decidable here -- and a wrong answer in any of it does not look wrong, it looks
+    # like a finding about the engine.
+    tests/suites/test_profiler.cpp
     # Device-free: the progress struct every async pass publishes into. Its whole
     # job is to be read by the render thread while a worker writes it, so the
     # suite runs a reader against a writer and asserts the reader never sees a

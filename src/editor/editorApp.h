@@ -45,6 +45,11 @@ namespace editor {
 
         bool headless = false;
 
+        // Opens the Performance Profiler panel at startup. Its real purpose is unattended:
+        // the timeline is ImDrawList from end to end and cannot be checked without a
+        // window, so this is what lets a headless run at least DRAW it every frame.
+        bool showProfiler = false;
+
         // Pin the headless camera to one pose instead of flying the route. The route's
         // furthest waypoint is (0,240,-800), which never asks for a cascade above L4, so
         // this is the only way an unattended run reaches the far field where the coarse
@@ -58,6 +63,11 @@ namespace editor {
         uint32_t headlessHeight = 1080;
 
         bool dumpDiagnosticsOnExit = false;
+
+        // Writes core::Profiler's whole ring, aggregated by (lane, depth, scope), to this
+        // path on the way out. The panel is the interactive face of the same data; this is
+        // the one a headless run can leave behind.
+        std::string profileDumpPath;
 
         // The render list always builds the draw commands. This only picks its mode:
         // Mode B (hold the group) over Mode A (plug the gaps).
@@ -175,6 +185,8 @@ namespace editor {
         void drawBakeOverlay();
 
         LoadingOverlayState buildLoadingState() const;
+
+        void dumpProfileReport();
 
         void routeInput();
         void setCursorConfined(bool enabled);

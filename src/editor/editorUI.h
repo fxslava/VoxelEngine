@@ -6,6 +6,7 @@
 #include "editor/panels/assetBrowser.h"
 #include "editor/panels/cameraPanel.h"
 #include "editor/panels/pickerPanel.h"
+#include "editor/panels/profilerPanel.h"
 #include "editor/panels/sceneHierarchy.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/treemapLayout.h"
@@ -145,6 +146,8 @@ namespace editor {
 
         EditorShortcuts& shortcuts() { return keyboard; }
 
+        void openProfiler() { showProfiler = true; }
+
     private:
         void applyTheme();
         void drawDockHost();
@@ -216,6 +219,7 @@ namespace editor {
         AssetBrowser   assetBrowser;
         CameraPanel    cameraPanel;
         PickerPanel    pickerPanel;
+        ProfilerPanel  profilerPanel;
         SceneHierarchy sceneHierarchy;
         ViewportPanel  viewportPanel;
 
@@ -237,6 +241,8 @@ namespace editor {
         bool showWorldSettings   = true;
         bool showCameraPanel     = true;
         bool showPickerPanel     = false;
+
+        bool showProfiler        = false;
 
         bool showStreamingMetrics = false;
 

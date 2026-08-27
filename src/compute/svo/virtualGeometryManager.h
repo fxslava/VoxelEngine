@@ -1,5 +1,6 @@
 #pragma once
 
+#include "compute/cuda/cudaGpuProfiler.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/coarsePager.h"
@@ -563,6 +564,11 @@ namespace compute::svo {
 
         CUstream m_stream = nullptr;
         CUevent  m_estimateDone = nullptr;
+
+        // The GPU Compute lane's zones, on THIS stream. It lives here rather than beside
+        // the frame loop because the geometry stream is the one the mesher runs on, and a
+        // zone has to open and close on the stream whose work it is measuring.
+        CudaGpuProfiler m_gpuProfiler;
 
         // Around the per-chunk mesh loop, so the audit has the GPU side of it and not just
         // the CPU cost of naming the launches. Read one batch late, the way the compaction

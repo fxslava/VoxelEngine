@@ -100,6 +100,14 @@ namespace compute::render {
         uint32_t emittedAtLod[svo::SVO_MAX_LODS] = {};
 
         uint64_t drawnVertices = 0;
+
+        // What the occupancy oracle cost this build, aggregated rather than sampled. The
+        // traversal asks it once per visited unit and again per child of every held-coarse
+        // node, so it is called thousands of times a frame -- far too often for one
+        // profiler scope each, and far too expensive to leave unmeasured. Counted here so
+        // the heartbeat can say whether a slow build is the WALK or the ORACLE.
+        uint32_t occupancyCalls  = 0;
+        uint64_t occupancyMicros = 0;
     };
 
     struct VistaRenderConfig {
@@ -237,6 +245,11 @@ namespace compute::render {
         std::vector<MeshDrawItem> m_draw[svo::SVO_MAX_LODS];
 
         VistaRenderStats m_stats;
+
+        // occupied() is const and is the hot path, so the accumulation lives here and is
+        // copied into m_stats at the end of build().
+        mutable uint32_t m_occupancyCalls = 0;
+        mutable uint64_t m_occupancyNanos = 0;
 
         // (lod << 32) | unitIdx -> resolvable. One build's worth; the recursion revisits
         // the same subtree once per sibling without it.

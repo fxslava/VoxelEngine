@@ -3,6 +3,7 @@
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/svo/mcContracts.h"
 #include "core/logger.h"
+#include "core/profiler.h"
 #include "core/pageIdFeedback.h"
 
 #include <algorithm>
@@ -208,6 +209,15 @@ namespace compute::svo {
 
         allocateBatchBuffers();
 
+        // 32 zones is comfortably more than one tick opens: the four phases, the estimate,
+        // the compaction, the publish and one per mesh wave. A batch that overflows a
+        // whole wave's worth of zones loses the tail of the lane, not the frame.
+        m_gpuProfiler.initialize(32, 4);
+
+        // The compaction's kernels run on THIS stream, so its zone shares this block --
+        // but it has to be opened from inside compactAndSwap to be tight. See its comment.
+        m_ping->setGpuProfiler(&m_gpuProfiler);
+
         m_cuda->warmupCache({
             "shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
             "shaders/render.ptx|extract_mc_cells_lod_kernel",
@@ -233,6 +243,8 @@ namespace compute::svo {
         if (!m_cuda) return;
 
         if (m_stream) cuStreamSynchronize(m_stream);
+        if (m_ping) m_ping->setGpuProfiler(nullptr);
+        m_gpuProfiler.destroy();
         freeBatchBuffers();
 
         if (m_stream) { cuStreamDestroy(m_stream); m_stream = nullptr; }
@@ -1075,6 +1087,11 @@ namespace compute::svo {
             };
         }
 
+        // Opened HERE and not at the top of the function: `requests` is built on the host,
+        // and a zone that spans that build would report the vector as device time. See the
+        // rule at the head of cudaGpuProfiler.h.
+        PROFILE_GPU_CUDA(&m_gpuProfiler, "MC Estimate", m_stream);
+
         CUDA_CHECK(cuMemcpyHtoDAsync(m_dRequests, requests.data(),
                                      entries * sizeof(McChunkRequest), m_stream));
         CUDA_CHECK(cuMemsetD32Async(m_dCells,    0, entries, m_stream));
@@ -1142,10 +1159,17 @@ namespace compute::svo {
         const uint32_t totalCells =
             m_batchChunks.back().cellBase + m_batchChunks.back().cellCapacity;
 
+
         // chunkCount+1 entries so the owner search has an upper bound to stop against.
         m_cellBase.clear();
         for (const McBatchChunk& c : m_batchChunks) m_cellBase.push_back(c.cellBase);
         m_cellBase.push_back(totalCells);
+
+        // ONE zone per wave, with the extract and the mesher quartet nested inside it.
+        // This is the picture the maxChunksPerWave cliff has to be read off: a wave that
+        // costs 80 ms shows here as one bar, and the two children say which half of it.
+        // Opened after m_cellBase is built, for the reason in cudaGpuProfiler.h.
+        PROFILE_GPU_CUDA(&m_gpuProfiler, "MC Wave", m_stream);
 
         CUDA_CHECK(cuMemcpyHtoDAsync(m_dBatchChunks, m_batchChunks.data(),
                                      (size_t)chunkCount * sizeof(McBatchChunk), m_stream));
@@ -1155,13 +1179,20 @@ namespace compute::svo {
 
         // 16x16 whatever the cascade's dim: the extract strides its own loops, so a block
         // wider than the chunk idles the surplus threads rather than reading out of bounds.
-        m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_batched_kernel",
-            chunkCount, 1, 1,  16, 16, 1,  m_stream,
-            m_dBatchChunks, chunkCount, m_dLodSampling, m_dCellList, m_dCellCounts);
+        {
+            PROFILE_GPU_CUDA(&m_gpuProfiler, "Extract cells", m_stream);
+            m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_batched_kernel",
+                chunkCount, 1, 1,  16, 16, 1,  m_stream,
+                m_dBatchChunks, chunkCount, m_dLodSampling, m_dCellList, m_dCellCounts);
+        }
 
-        const uint64_t meshLaunches = m_mesher.generateBatchAsync(
-            m_dCellList, totalCells, m_dCellBase, m_dCellCounts,
-            m_dBatchChunks, chunkCount, m_dLodSampling, m_stream);
+        uint64_t meshLaunches = 0;
+        {
+            PROFILE_GPU_CUDA(&m_gpuProfiler, "Count + scan + generate", m_stream);
+            meshLaunches = m_mesher.generateBatchAsync(
+                m_dCellList, totalCells, m_dCellBase, m_dCellCounts,
+                m_dBatchChunks, chunkCount, m_dLodSampling, m_stream);
+        }
 
         // memset + extract here; the count, the scan and the generate are the mesher's count.
         m_stats.meshLaunches += 2 + meshLaunches;
@@ -1174,8 +1205,18 @@ namespace compute::svo {
     void VirtualGeometryManager::meshOperations(const std::vector<GeometryOperation>&) {
         if (m_batch.empty()) return;
 
-        dispatchEstimate();
-        waitForEstimate();
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Dispatch estimate");
+            dispatchEstimate();
+        }
+
+        // The one place the frame loop DOES wait on the device. It is measured as a CPU
+        // scope rather than hidden, because "the estimate has not landed" and "the estimate
+        // is slow" are different findings and the bar is the only thing that separates them.
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Wait: estimate");
+            waitForEstimate();
+        }
 
         const uint32_t entries = static_cast<uint32_t>(m_batch.size());
 
@@ -1214,58 +1255,63 @@ namespace compute::svo {
 
         const auto issueStart = std::chrono::steady_clock::now();
 
-        uploadLodSampling();
-
-        m_batchChunks.clear();
-        uint32_t placed = 0;
-
         uint32_t batchChunks = 0, batchCells = 0;
+        {
+            // The CPU cost of NAMING the launches, which is a different number from what the
+            // launches then cost the device -- the two sit one above the other in the panel.
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Issue mesh waves");
 
-        for (uint32_t i = 0; i < entries; ++i) {
-            BatchChunk& chunk = m_batch[i];
-            if (chunk.cells == 0) continue;
+            uploadLodSampling();
 
-            const CUdeviceptr writeAddress  = chunk.pending.writeAddress;
-            const uint32_t    writeCapacity = chunk.pending.vertexCount;
+            m_batchChunks.clear();
+            uint32_t placed = 0;
 
-            // The store refused this chunk a block. Leaving it out of the tables entirely is
-            // the safety valve: it takes no slice, so the bases of everything after it are
-            // unchanged and the generate has nothing to write past.
-            if (writeAddress == 0 || writeCapacity == 0) continue;
+            for (uint32_t i = 0; i < entries; ++i) {
+                BatchChunk& chunk = m_batch[i];
+                if (chunk.cells == 0) continue;
 
-            const SvoManager::LodSampling& s = m_sampling[chunk.lod];
-            if (!s.pageTable || !s.pool || s.dim == 0) continue;
+                const CUdeviceptr writeAddress  = chunk.pending.writeAddress;
+                const uint32_t    writeCapacity = chunk.pending.vertexCount;
 
-            const bool arenaFull = placed + chunk.cells > m_cellArenaCells;
-            const bool waveFull   = m_config.maxChunksPerWave != 0
-                                 && m_batchChunks.size() >= m_config.maxChunksPerWave;
+                // The store refused this chunk a block. Leaving it out of the tables entirely is
+                // the safety valve: it takes no slice, so the bases of everything after it are
+                // unchanged and the generate has nothing to write past.
+                if (writeAddress == 0 || writeCapacity == 0) continue;
 
-            if (arenaFull || waveFull) {
-                flushMeshWave();
-                placed = 0;
+                const SvoManager::LodSampling& s = m_sampling[chunk.lod];
+                if (!s.pageTable || !s.pool || s.dim == 0) continue;
+
+                const bool arenaFull = placed + chunk.cells > m_cellArenaCells;
+                const bool waveFull   = m_config.maxChunksPerWave != 0
+                                     && m_batchChunks.size() >= m_config.maxChunksPerWave;
+
+                if (arenaFull || waveFull) {
+                    flushMeshWave();
+                    placed = 0;
+                }
+
+                if (!unitDensityReadable(chunk)) chunk.plugged = true;
+
+                McBatchChunk entry;
+                entry.writeVertices = writeAddress;
+                entry.writeCapacity = writeCapacity;
+                entry.cellBase      = placed;
+                entry.cellCapacity  = chunk.cells;
+                entry.cx  = static_cast<uint16_t>(chunk.ux);
+                entry.cy  = static_cast<uint16_t>(chunk.uy);
+                entry.cz  = static_cast<uint16_t>(chunk.uz);
+                entry.lod = static_cast<uint16_t>(chunk.lod);
+
+                m_batchChunks.push_back(entry);
+                placed += chunk.cells;
+
+                ++batchChunks;
+                batchCells += chunk.cells;
+                ++m_stats.meshedChunks;
             }
 
-            if (!unitDensityReadable(chunk)) chunk.plugged = true;
-
-            McBatchChunk entry;
-            entry.writeVertices = writeAddress;
-            entry.writeCapacity = writeCapacity;
-            entry.cellBase      = placed;
-            entry.cellCapacity  = chunk.cells;
-            entry.cx  = static_cast<uint16_t>(chunk.ux);
-            entry.cy  = static_cast<uint16_t>(chunk.uy);
-            entry.cz  = static_cast<uint16_t>(chunk.uz);
-            entry.lod = static_cast<uint16_t>(chunk.lod);
-
-            m_batchChunks.push_back(entry);
-            placed += chunk.cells;
-
-            ++batchChunks;
-            batchCells += chunk.cells;
-            ++m_stats.meshedChunks;
+            flushMeshWave();
         }
-
-        flushMeshWave();
 
         m_prevBatchChunks = batchChunks;
         m_prevBatchCells  = batchCells;
@@ -1291,9 +1337,17 @@ namespace compute::svo {
 
         // Every frame, with no threshold. The surviving geometry is compacted into the
         // buffer this batch just meshed into the head of, and the pair swaps.
+        //
+        // The GPU zone for this is INSIDE compactAndSwap, tight around its kernels: wrapped
+        // from out here it would span the sort and the host-mirror rebuild as well. On
+        // CraterLandscape it is the single largest thing on the GPU Compute lane at ~71 ms
+        // a run, which is the same figure the cache's own event pair reports.
         m_ping->compactAndSwap(m_stream);
 
-        publishBatch();
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Publish batch");
+            publishBatch();
+        }
 
         m_ping->publishTable(m_stream);
     }
@@ -1392,6 +1446,14 @@ namespace compute::svo {
     void VirtualGeometryManager::update() {
         if (!isReady()) return;
 
+        PROFILE_CPU_LANE(core::ProfileLane::MainThread, "VirtualGeometry::update");
+
+        // Harvest whatever the device finished since the last tick BEFORE opening this
+        // tick's block: collect() only ever queries, so a zone that has not landed is
+        // simply left for next frame.
+        m_gpuProfiler.collect();
+        m_gpuProfiler.beginFrame(core::Profiler::get().currentFrame(), m_stream);
+
         // Cleared by the frame: the trace is a frame-level record of what Phase 4 did.
         m_batchOutcome.clear();
 
@@ -1402,28 +1464,40 @@ namespace compute::svo {
         m_ping->beginFrame();
 
         const auto phase1Start = std::chrono::steady_clock::now();
-        buildNeeded();
-        m_frame.phase1(m_needed, *this);
-        buildDensityNeeded();
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 1: build queues");
+            buildNeeded();
+            m_frame.phase1(m_needed, *this);
+            buildDensityNeeded();
+        }
         m_stats.phase1CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - phase1Start).count());
 
         const auto phase2Start = std::chrono::steady_clock::now();
-        collectFreeSlots();
-        m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch);
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 2: zip the batch");
+            collectFreeSlots();
+            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch);
+        }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - phase2Start).count());
 
         const auto phase3Start = std::chrono::steady_clock::now();
-        m_frame.phase3(*this);
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 3: residency");
+            m_frame.phase3(*this);
+        }
         m_stats.phase3CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - phase3Start).count());
 
         const auto phase4Start = std::chrono::steady_clock::now();
-        m_frame.phase4(*this);
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: mesh");
+            m_frame.phase4(*this);
+        }
         m_stats.phase4CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - phase4Start).count());
@@ -1439,6 +1513,10 @@ namespace compute::svo {
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - tickStart).count());
         m_stats.updateCpuMicrosPeak = std::max(m_stats.updateCpuMicrosPeak, m_stats.updateCpuMicros);
+
+        // Closes the block. Everything recorded on the stream between beginFrame() and
+        // here belongs to this frame's row of the GPU Compute lane.
+        m_gpuProfiler.endFrame();
     }
 
     void VirtualGeometryManager::fillTrace(GeometryTraceFrame& out) const {

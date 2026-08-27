@@ -5,6 +5,7 @@
 #include "core/frameSync.h"
 #include "compute/svo/voxelRenderManager.h"
 #include "core/logger.h"
+#include "core/profiler.h"
 #include "scene/sceneSerializer.h"
 
 #include <imgui.h>
@@ -178,6 +179,11 @@ namespace editor {
                      rayLod, 1u << rayLod);
         }
 
+        if (runOptions.showProfiler) {
+            editorUI.openProfiler();
+            LOG_INFO("[Editor] Performance Profiler open at startup (--profiler).");
+        }
+
         if (runOptions.viewMode != renderer::ViewportRenderMode::Count) {
             editorUI.viewportControls().setRenderMode(runOptions.viewMode);
             LOG_INFO("[Editor] Viewport mode: {} (--view-mode).",
@@ -190,6 +196,10 @@ namespace editor {
     }
 
     bool EditorApp::initialize() {
+        // Names this thread for the profiler's Y axis. Everything else defaults to the
+        // Worker lane, which is what a bake or the boot task lands on.
+        core::Profiler::get().setThreadLane(core::ProfileLane::MainThread);
+
         if (!initializeCritical()) return false;
 
         queueBootSteps();
@@ -1494,6 +1504,21 @@ namespace editor {
         ClipCursor(&clientRect);
     }
 
+    void EditorApp::dumpProfileReport() {
+        if (runOptions.profileDumpPath.empty()) return;
+
+        // Taken before the ring can turn over any further, and only once: the path is
+        // cleared so a second exit path cannot overwrite the first one's report.
+        const std::string path = runOptions.profileDumpPath;
+        runOptions.profileDumpPath.clear();
+
+        if (core::Profiler::get().writeReport(path)) {
+            LOG_INFO("[Editor] --profile-dump: wrote '{}'.", path);
+        } else {
+            LOG_ERROR("[Editor] --profile-dump: could not write '{}'.", path);
+        }
+    }
+
     void EditorApp::run() {
         uint64_t frameCount = 0;
 
@@ -1509,14 +1534,26 @@ namespace editor {
         bool sawVoxelizeStart = false;
 
         while (mainWindow.processMessages()) {
-            context.executeCommands();
+            // Opens the frame's slot in the ring. Everything below is measured against
+            // this instant, and the GPU halves name this frame index when their results
+            // come back two or three frames from now.
+            core::Profiler::get().beginFrame(frameCount);
+
+            {
+                PROFILE_CPU("Command queue");
+                context.executeCommands();
+            }
 
             if (mainWindow.getIsMinimized() || mainWindow.getIsResizing()) {
+                core::Profiler::get().endFrame();
                 Sleep(10);
                 continue;
             }
 
-            renderer.updateAssets();
+            {
+                PROFILE_CPU("Assets::update");
+                renderer.updateAssets();
+            }
 
             if (bootBusy()) {
                 tickBoot();
@@ -1540,57 +1577,87 @@ namespace editor {
                     bootTask.join();
                     bootStage = BootStage::Finalizing;
                 }
+                core::Profiler::get().endFrame();
                 continue;
             }
 
-            scene.resolveAssets();
+            {
+                PROFILE_CPU("Scene::resolveAssets");
+                scene.resolveAssets();
+            }
 
             if (playPending && !scene.hasPendingAssets()) {
                 playPending = false;
                 enterPlayMode();
             }
 
-            renderer.beginFrame();
+            {
+                PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
+                renderer.beginFrame();
+            }
 
             editorUI.setSceneTexture(renderer.getSceneTextureId());
 
-            editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix());
+            {
+                PROFILE_CPU("Editor UI (build)");
+                editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix());
+            }
 
 #ifdef ENGINE_EDITOR
-            processAssetRequests();
+            {
+                PROFILE_CPU("Editor actions");
+                processAssetRequests();
 
-            processSculptInput();
+                processSculptInput();
 
-            processEditorActions();
+                processEditorActions();
+            }
 #endif
 
-            updatePlayMode(ImGui::GetIO().DeltaTime);
+            {
+                PROFILE_CPU("Play mode + camera");
+                updatePlayMode(ImGui::GetIO().DeltaTime);
 
-            updateCamera(frameCount);
-            routeInput();
+                updateCamera(frameCount);
+                routeInput();
+            }
 
             if (voxelWorld.isAvailable()) {
                 voxelWorld.applyWorldSettings(
                     core::SceneSerializer::voxelSettingsOf(scene.registry()));
             }
 
-            voxelizeService.update(frameCount);
+            {
+                PROFILE_CPU("Voxelize service");
+                voxelizeService.update(frameCount);
+            }
 
             drawBakeOverlay();
 
-            voxelWorld.update(scene.registry());
+            {
+                PROFILE_CPU("VoxelWorld::update");
+                voxelWorld.update(scene.registry());
+            }
 
             core::FrameSyncValues sync = core::frameSyncFor(simTimeline);
 
-            const bool simSignalled =
-                voxelWorld.extractForCamera(camera.getPosition(), camera.getPivot(),
-                                            camera.getFovY(),
-                                            renderer.hasSceneTarget() && renderer.getSceneHeight() > 0
-                                                ? static_cast<float>(renderer.getSceneWidth())
-                                                  / static_cast<float>(renderer.getSceneHeight())
-                                                : 16.0f / 9.0f,
-                                            camera.getNearPlane(), camera.getFarPlane(),
-                                            sync.simWait, sync.simSignal);
+            bool simSignalled = false;
+            {
+                // The whole voxel tick: streaming, density paging, the four-phase geometry
+                // frame and the render extraction. The GPU Compute lane below it is the
+                // device half of the same work.
+                PROFILE_CPU("VoxelWorld::extractForCamera");
+
+                simSignalled =
+                    voxelWorld.extractForCamera(camera.getPosition(), camera.getPivot(),
+                                                camera.getFovY(),
+                                                renderer.hasSceneTarget() && renderer.getSceneHeight() > 0
+                                                    ? static_cast<float>(renderer.getSceneWidth())
+                                                      / static_cast<float>(renderer.getSceneHeight())
+                                                    : 16.0f / 9.0f,
+                                                camera.getNearPlane(), camera.getFarPlane(),
+                                                sync.simWait, sync.simSignal);
+            }
 
             if (!simSignalled) sync = core::withoutSimulation(sync);
 
@@ -1660,7 +1727,10 @@ namespace editor {
                 renderer.resizeSceneTarget(viewportWidth, viewportHeight);
             }
 
-            inputManager.update();
+            {
+                PROFILE_CPU("Input::update");
+                inputManager.update();
+            }
 
             if (editorUI.wantsExit()) {
                 PostQuitMessage(0);
@@ -1710,9 +1780,15 @@ namespace editor {
                 if (runOptions.dumpDiagnosticsOnExit && context.cmdDumpDebugDiagnostics) {
                     context.cmdDumpDebugDiagnostics();
                 }
+                dumpProfileReport();
                 LOG_INFO("[Editor] Frame limit reached ({}) â€” shutting down.", frameCount);
                 break;
             }
+
+            // Closes the ring slot and stamps the frame's wall time. A frame that broke out
+            // above stays open, which costs nothing: nothing reads it, and the process is on
+            // its way down.
+            core::Profiler::get().endFrame();
         }
     }
 }

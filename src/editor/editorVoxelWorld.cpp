@@ -24,6 +24,7 @@
 #include "core/debugVariable.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
+#include "core/profiler.h"
 #include "scene/sceneSerializer.h"
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
@@ -1197,14 +1198,19 @@ namespace editor {
         // is no orientation to hand it: its prefetch is a sphere, so a camera that spins
         // lands on chunks that were already queued.
         if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
+            PROFILE_CPU("VoxelStreamer::update");
             streamer->update(eye);
         }
 
         if (waterfallReady) {
+            PROFILE_CPU("Waterfall::update");
             waterfall.update(compute::streaming::Float3{ eye.x, eye.y, eye.z });
         }
 
-        simEngine.tickDensityPaging();
+        {
+            PROFILE_CPU("Density paging");
+            simEngine.tickDensityPaging();
+        }
 
         CUstream mainStream    = cuda.getMainStream();
         CUstream extractStream = cuda.getAsyncStream();
@@ -1225,14 +1231,20 @@ namespace editor {
 
         if (geometry) geometry->setViewerPosition(eye.x, eye.y, eye.z);
 
-        renderManager->updateGeometryCache();
+        {
+            PROFILE_CPU("updateGeometryCache");
+            renderManager->updateGeometryCache();
+        }
 
         // ...and the other direction. Everything after this point -- the draw list, the
         // indirect arguments, and the fence the queue waits on -- describes the layout the
         // compaction just produced, so it has to be ordered behind it.
         if (geometry) geometry->fenceInto(extractStream);
 
-        renderManager->extractRenderData(camera, extractStream);
+        {
+            PROFILE_CPU("extractRenderData");
+            renderManager->extractRenderData(camera, extractStream);
+        }
 
         if ((extractCount++ % 120u) == 0u) {
             {
@@ -1594,13 +1606,18 @@ namespace editor {
 
                         LOG_INFO("[Editor] Render list ({}): {} root(s), {} visited -> {} drawn "
                                  "[{}] | {} descent(s), {} held coarse, {} depth-capped | "
-                                 "{} plug(s), {} HOLE(s) | {} culled empty, {} meshed empty",
+                                 "{} plug(s), {} HOLE(s) | {} culled empty, {} meshed empty | "
+                                 "occupancy oracle {} call(s), {} us ({:.2f} us each)",
                                  rm->vistaRenderMode()
                                      == compute::render::VistaRenderMode::SeamlessResidency
                                      ? "seamless" : "max detail",
                                  vr.roots, vr.visited, vr.emitted, perCascade,
                                  vr.descents, vr.heldCoarse, vr.depthCapped,
-                                 vr.plugs, vr.holes, vr.culledEmpty, vr.meshedEmpty);
+                                 vr.plugs, vr.holes, vr.culledEmpty, vr.meshedEmpty,
+                                 vr.occupancyCalls, vr.occupancyMicros,
+                                 vr.occupancyCalls
+                                     ? (double)vr.occupancyMicros / (double)vr.occupancyCalls
+                                     : 0.0);
 
                         if (compute::svo::VirtualGeometryManager* geo = rm->geometry()) {
                             if (geo->config().traceHoles) geo->auditHoles();

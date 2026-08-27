@@ -1,4 +1,5 @@
 #include "compute/svo/meshResolution.h"
+#include "core/profiler.h"
 
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/voxelLayer.h"
@@ -253,7 +254,10 @@ namespace compute::render {
         if (coarseGrid.any()) {
             buildCoarseDrawLists(camVoxX, camVoxY, camVoxZ, lodMinDist, lodMaxDist, coarseGrid);
 
-            sealSolidRuns();
+            {
+                PROFILE_CPU("sealSolidRuns");
+                sealSolidRuns();
+            }
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 m_drawSolid[lod]   = static_cast<uint32_t>(m_drawLists[lod].size());
                 m_drawFadeOut[lod] = 0;
@@ -328,11 +332,15 @@ namespace compute::render {
     void MeshResolution::buildCoarseDrawLists(float camVoxX, float camVoxY, float camVoxZ,
                                               const float* lodMinDist, const float* lodMaxDist,
                                               const CoarseDrawGrid& grid) {
+        PROFILE_CPU("buildCoarseDrawLists");
+
         m_drawEntries.clear();
         m_drawEntries.reserve(m_records.size());
         for (auto& map : m_groupSplit)     map.clear();
         for (auto& map : m_groupEmitted)    map.clear();
 
+        {
+        PROFILE_CPU("coarse: entries");
         for (const auto& [macroIdx, record] : m_records) {
             DrawEntry entry;
             entry.macroIdx = macroIdx;
@@ -368,9 +376,12 @@ namespace compute::render {
 
             m_drawEntries.push_back(entry);
         }
+        }
 
         // A record with nothing drawable is still a MEMBER: it cannot be covered by
         // splitting, so it is exactly the case that must hold its group coarse.
+        {
+        PROFILE_CPU("coarse: split census");
         for (const DrawEntry& entry : m_drawEntries) {
             if (entry.desired >= svo::SVO_MAX_LODS) continue;
 
@@ -384,7 +395,9 @@ namespace compute::render {
                 if (entry.desired    < lod)  split.wantsFiner = 1u;
             }
         }
+        }
 
+        PROFILE_CPU("coarse: emit");
         for (const DrawEntry& entry : m_drawEntries) {
             if (entry.desired >= svo::SVO_MAX_LODS) continue;
 

@@ -478,24 +478,33 @@ bool PingPongMeshCache::compactAndSwap(CUstream stream) {
     CUDA_CHECK(cuMemcpyHtoDAsync(m_dCounts,   m_hostCounts.data(),   bytes, stream));
     CUDA_CHECK(cuMemcpyHtoDAsync(m_dHandles,  m_hostHandles.data(),  bytes, stream));
 
-    if (m_compactBegin) CUDA_CHECK(cuEventRecord(m_compactBegin, stream));
-
-    algo::exclusiveScan(m_cuda, stream, m_dCounts, m_dDstFirst, n, m_dScanTemp);
-
     const uint32_t passive = m_active ^ 1u;
 
     static_assert(kVertexStride % sizeof(uint32_t) == 0,
                   "the compaction kernel copies whole words");
     constexpr uint32_t kWordsPerVertex = kVertexStride / sizeof(uint32_t);
 
-    m_cuda->launchKernel("shaders/compact.ptx|compact_mesh_blocks_kernel",
-        n, 1, 1,  256, 1, 1,  stream,
-        m_dBuffer[passive], m_dBuffer[m_active],
-        m_dSrcFirst, m_dDstFirst, m_dCounts, n, kWordsPerVertex);
+    if (m_compactBegin) CUDA_CHECK(cuEventRecord(m_compactBegin, stream));
 
-    m_cuda->launchKernel("shaders/compact.ptx|write_mesh_slices_kernel",
-        (n + 255u) / 256u, 1, 1,  256, 1, 1,  stream,
-        m_dTable, m_dHandles, m_dDstFirst, m_dCounts, n);
+    {
+        // Exactly the span of the event pair around it, and deliberately NOT the whole
+        // call: everything above is host work -- the live scan, the sort and three vectors.
+        // See the rule at the head of cudaGpuProfiler.h. Placing it here did not change the
+        // number (~71 ms/run on CraterLandscape, which is what m_compactBegin/m_compactEnd
+        // have always reported); it is what makes the number defensible.
+        PROFILE_GPU_CUDA(m_gpuProfiler, "Compact blocks", stream);
+
+        algo::exclusiveScan(m_cuda, stream, m_dCounts, m_dDstFirst, n, m_dScanTemp);
+
+        m_cuda->launchKernel("shaders/compact.ptx|compact_mesh_blocks_kernel",
+            n, 1, 1,  256, 1, 1,  stream,
+            m_dBuffer[passive], m_dBuffer[m_active],
+            m_dSrcFirst, m_dDstFirst, m_dCounts, n, kWordsPerVertex);
+
+        m_cuda->launchKernel("shaders/compact.ptx|write_mesh_slices_kernel",
+            (n + 255u) / 256u, 1, 1,  256, 1, 1,  stream,
+            m_dTable, m_dHandles, m_dDstFirst, m_dCounts, n);
+    }
 
     if (m_compactEnd) CUDA_CHECK(cuEventRecord(m_compactEnd, stream));
 

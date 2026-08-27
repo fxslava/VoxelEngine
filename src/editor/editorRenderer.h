@@ -6,6 +6,7 @@
 #include "editor/editorAssetSource.h"
 #include "editor/thumbnailCache.h"
 #include "rhi/device/d3d12CommandList.h"
+#include "rhi/device/gpuTimestampProfiler.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/memory/dynamicBufferManager.h"
 #include "renderer/graph/renderGraph.h"
@@ -102,6 +103,11 @@ namespace editor {
         rhi::gpuTexture sceneTarget;
 
         rhi::d3d12CommandList frameList;
+
+        // The GPU Graphics lane. Owned here because this is what opens and closes the
+        // frame's one command list -- a zone has to be recorded into a list that is open,
+        // and resolved before it is closed.
+        rhi::GpuTimestampProfiler gpuProfiler;
 
         EditorAssetSource assetSource;
         rhi::PipelineManager pipelineManager;

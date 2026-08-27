@@ -1,6 +1,7 @@
 #pragma once
 #include "renderer/graph/rgBuilder.h"
 #include "rhi/device/d3d12CommandList.h"
+#include "rhi/device/gpuTimestampProfiler.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/resources/gpuTexture.h"
 #include "rhi/memory/renderTargetManager.h"
@@ -39,6 +40,7 @@ namespace renderer {
     class renderGraph {
     private:
         renderTargetManager* rtManager = nullptr;
+        rhi::GpuTimestampProfiler* gpuProfiler = nullptr;
 
         std::vector<std::unique_ptr<rgPassBase>> passes;
 
@@ -112,6 +114,11 @@ namespace renderer {
         renderGraph();
 
         void initialize(renderTargetManager* manager);
+
+        // Optional. When set, execute() opens a GPU zone per pass -- the same name the
+        // PIX marker already carries, so the timeline and a capture agree about what a
+        // pass is called. Null (the default) costs nothing at all.
+        void setGpuProfiler(rhi::GpuTimestampProfiler* profiler) { gpuProfiler = profiler; }
 
         template<typename PassData, typename SetupLambda, typename ExecuteLambda>
         void addPass(const std::string& name, SetupLambda setupFn, ExecuteLambda executeFn) {

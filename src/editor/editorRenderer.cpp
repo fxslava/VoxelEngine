@@ -84,6 +84,12 @@ namespace editor {
                              device.getMainQueue(), &rtvHeap, device.getRegistry());
         frameGraph.initialize(&rtManager);
 
+        // 48 zones covers every pass of the hybrid pipeline several times over, plus the
+        // three the frame itself opens. The graph is handed the profiler rather than
+        // reaching for a global, so a graph built without one simply records nothing.
+        gpuProfiler.initialize(device.getNativeDevice(), device.getMainQueue(), 48, frameCount);
+        frameGraph.setGpuProfiler(&gpuProfiler);
+
         DX_CHECK(staging.initialize(&device, &pipelineManager, 64ull * 1024 * 1024) ? S_OK : E_FAIL);
 
         assets.initialize(&device, &staging, 0);
@@ -284,7 +290,16 @@ namespace editor {
         if (waitValue   > 0) waitSimValue   = waitValue;
         if (signalValue > 0) signalSimValue = signalValue;
 
-        ImGui::Render();
+        PROFILE_CPU_LANE(core::ProfileLane::Render, "EditorRenderer::render");
+
+        // Harvest the blocks whose fences have passed before opening this frame's. Nothing
+        // in here waits: a block that is not ready is simply skipped and retried.
+        gpuProfiler.collect();
+
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::Render, "ImGui::Render");
+            ImGui::Render();
+        }
 
         const uint32_t frameIndex = device.getFrameIndex();
         if (frameIndex >= backBuffers.size()) return false;
@@ -296,19 +311,38 @@ namespace editor {
         ID3D12DescriptorHeap* heaps[] = { device.getRegistry()->getHeap() };
         nativeList->SetDescriptorHeaps(1, heaps);
 
-        thumbnails.render(frameList, frameIndex);
+        gpuProfiler.beginFrame(core::Profiler::get().currentFrame(), nativeList);
 
-        renderScene(registry);
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::Render, "Thumbnails");
+            PROFILE_GPU_D3D12(&gpuProfiler, "Thumbnails", nativeList);
+            thumbnails.render(frameList, frameIndex);
+        }
 
-        rhi::gpuTexture& backBuffer = backBuffers[frameIndex];
-        frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        frameList.clearRenderTarget(backBuffer.getRtv(), kUiClearColor);
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::Render, "Scene graph");
+            PROFILE_GPU_D3D12(&gpuProfiler, "Scene", nativeList);
+            renderScene(registry);
+        }
 
-        D3D12_CPU_DESCRIPTOR_HANDLE rtv = backBuffer.getRtv().cpuHandle;
-        nativeList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), nativeList);
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::Render, "Editor UI");
+            PROFILE_GPU_D3D12(&gpuProfiler, "Editor UI", nativeList);
 
-        frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_PRESENT);
+            rhi::gpuTexture& backBuffer = backBuffers[frameIndex];
+            frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            frameList.clearRenderTarget(backBuffer.getRtv(), kUiClearColor);
+
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = backBuffer.getRtv().cpuHandle;
+            nativeList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), nativeList);
+
+            frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_PRESENT);
+        }
+
+        // Before close(), because ResolveQueryData is a command like any other.
+        gpuProfiler.endFrame(nativeList);
+
         frameList.close();
 
         if (waitSimValue > 0) {
@@ -317,15 +351,24 @@ namespace editor {
 
         device.getMainQueue()->executeCommandList(&frameList);
 
+        // Takes the fence value the readback is guarded by. Without this the block is
+        // resolved on the device and never collected.
+        gpuProfiler.markSubmitted();
+
         if (signalSimValue > 0) {
             device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue);
         }
 
         rtManager.endFrame();
 
-        if (!device.present()) {
-            deviceLost = true;
-            return false;
+        {
+            // present() flushes the queue, so this bar is the frame's real wait on the
+            // GPU -- not the swap chain's own latency.
+            PROFILE_CPU_LANE(core::ProfileLane::Render, "Present + flush");
+            if (!device.present()) {
+                deviceLost = true;
+                return false;
+            }
         }
         return true;
     }
@@ -385,6 +428,9 @@ namespace editor {
 
     void EditorRenderer::destroy() {
         device.flush();
+
+        frameGraph.setGpuProfiler(nullptr);
+        gpuProfiler.destroy();
 
         thumbnails.destroy();
 

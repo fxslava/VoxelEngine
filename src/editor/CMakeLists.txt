@@ -85,6 +85,11 @@ set(EDITOR_SOURCES
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
 
+    # The Gantt timeline over core::Profiler's ring. Owns nothing: it copies one
+    # frame out per draw and renders the copy, which is what makes Pause mean
+    # "hold this frame still" rather than "stop the engine".
+    panels/profilerPanel.h   panels/profilerPanel.cpp
+
     # Diagnostic overlays drawn over the viewport image. Separate from the panel
     # so retiring a debug view takes its overlay with it rather than leaving a
     # dead branch in the editing surface.

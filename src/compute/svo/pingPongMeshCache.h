@@ -1,5 +1,6 @@
 #pragma once
 
+#include "compute/cuda/cudaGpuProfiler.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/meshResolution.h"
 #include "compute/svo/svoManager.h"
@@ -114,6 +115,11 @@ namespace compute::render {
 
         bool compactAndSwap(CUstream stream);
 
+        // The GPU Compute lane, for the compaction's own kernels. Handed in rather than
+        // reached for: the profiler belongs to the geometry manager, which owns the stream
+        // these run on. Null (the default) records nothing.
+        void setGpuProfiler(CudaGpuProfiler* profiler) { m_gpuProfiler = profiler; }
+
         // Reads the pair of events the last compaction recorded, if they have landed.
         // Never blocks: a frame whose compaction is still in flight keeps the previous
         // sample rather than stalling Phase 4 to measure itself.
@@ -219,6 +225,8 @@ namespace compute::render {
         CUdeviceptr m_dHandles  = 0;
         CUdeviceptr m_dScanTemp = 0;
         uint32_t    m_scanCapacity = 0;
+
+        CudaGpuProfiler* m_gpuProfiler = nullptr;
 
         CUevent m_compactBegin = nullptr;
         CUevent m_compactEnd   = nullptr;

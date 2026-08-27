@@ -1,4 +1,6 @@
 #include "compute/svo/vistaRenderManager.h"
+#include <chrono>
+#include "core/profiler.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +33,8 @@ namespace compute::render {
         for (auto& list : m_draw) list.clear();
         m_resolvable.clear();
         m_stats = VistaRenderStats{};
+        m_occupancyCalls = 0;
+        m_occupancyNanos = 0;
     }
 
     uint32_t VistaRenderManager::anchorMacroOf(uint32_t lod, uint32_t unitIdx) const {
@@ -47,7 +51,14 @@ namespace compute::render {
         // No oracle is the conservative answer, not the cheap one: without one, every unit
         // is assumed to hold something and the traversal never stops early.
         if (!m_occupied) return true;
-        return m_occupied(lod, unitIdx);
+
+        const auto began = std::chrono::steady_clock::now();
+        const bool answer = m_occupied(lod, unitIdx);
+        m_occupancyNanos += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - began).count());
+        ++m_occupancyCalls;
+        return answer;
     }
 
     bool VistaRenderManager::meshedEmpty(uint32_t lod, uint32_t unitIdx) const {
@@ -304,6 +315,8 @@ namespace compute::render {
 
     void VistaRenderManager::build(const std::vector<svo::NeededChunk>& vistaNeeded,
                                    const MeshResolution& cache, const View& view) {
+        PROFILE_CPU("VistaRender::build");
+
         clear();
         if (!isReady()) return;
 
@@ -334,6 +347,9 @@ namespace compute::render {
         for (const VistaNode& root : m_list) {
             visit(root.lod, root.unitIdx, m_config.maxDescentDepth, cache, view);
         }
+
+        m_stats.occupancyCalls  = m_occupancyCalls;
+        m_stats.occupancyMicros = m_occupancyNanos / 1000u;
     }
 
 }

@@ -251,7 +251,14 @@ namespace renderer {
             }
 
             cmdList->beginEvent(100, 100, 200, record.passPtr->name.c_str());
-            record.passPtr->execute(context, *cmdList);
+            {
+                // One timestamp pair per pass. The zone brackets the pass's own commands
+                // and not its barriers, which are issued above and belong to whoever
+                // caused the transition rather than to the pass that has to wait for it.
+                PROFILE_GPU_D3D12(gpuProfiler, record.passPtr->name.c_str(),
+                                  cmdList->getGraphicsCommandList());
+                record.passPtr->execute(context, *cmdList);
+            }
             cmdList->endEvent();
         }
     }

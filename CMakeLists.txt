@@ -98,6 +98,19 @@ function(engine_target_defaults TARGET_NAME)
             $<$<AND:$<CONFIG:Retail>,$<COMPILE_LANGUAGE:CXX>>:/O2 /GL /Gw /GS->)
         target_compile_definitions(${TARGET_NAME} PUBLIC $<$<CONFIG:Retail>:NDEBUG RETAIL_BUILD>)
     endif()
+
+    # ------------------------------------------------------------------------
+    # ENGINE_PROFILING -- the frame profiler's scopes, compiled in or compiled out.
+    #
+    # Applied HERE rather than on each target, and PUBLIC, because src/core/profiler.h
+    # is a shared header whose macros expand differently either way: one engine target
+    # compiled with it and another without would be two definitions of the same
+    # ProfileScope, which is an ODR violation waiting for a link.
+    #
+    # Off in Retail: what is left is the runtime shape, where nothing is instrumented
+    # and core::Profiler's ring is never written to.
+    # ------------------------------------------------------------------------
+    target_compile_definitions(${TARGET_NAME} PUBLIC $<$<NOT:$<CONFIG:Retail>>:ENGINE_PROFILING>)
 endfunction()
 
 # ===========================================================================
@@ -411,6 +424,10 @@ add_test(NAME DensityBand COMMAND CudaAlgoTests --gtest_filter=DensityBandTest*)
 # schema is what makes a traced vantage reproducible by hand, so a silent change to it is
 # a change to every camera state anyone has written down.
 add_test(NAME CameraState COMMAND CudaAlgoTests --gtest_filter=CameraStateTest*)
+# Device-free: the frame profiler's store. The fixture is ProfilerTest -- check this
+# filter against tests/suites/test_profiler.cpp, because a filter that misses its fixture
+# leaves the suite dark under ctest rather than failing (0.5.5).
+add_test(NAME Profiler COMMAND CudaAlgoTests --gtest_filter=ProfilerTest*)
 add_test(NAME MeshCacheSizing COMMAND CudaAlgoTests --gtest_filter=MeshCacheSizing*)
 # Needs CUDA and D3D12: promotion, invalidation and compaction of the ping-pong
 # geometry pool, asserted against the device's own indirection table rather than

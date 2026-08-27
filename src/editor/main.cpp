@@ -68,6 +68,10 @@ namespace {
                 options.saveAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
             } else if (wcscmp(argv[i], L"--headless") == 0) {
                 options.headless = true;
+            } else if (wcscmp(argv[i], L"--profiler") == 0) {
+                options.showProfiler = true;
+            } else if (wcscmp(argv[i], L"--profile-dump") == 0 && i + 1 < argc) {
+                options.profileDumpPath = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--dump-diagnostics") == 0) {
                 options.dumpDiagnosticsOnExit = true;
             } else if (wcscmp(argv[i], L"--raw-codec") == 0) {

@@ -260,6 +260,7 @@ namespace editor {
         if (showBitstreamCache)   drawBitstreamCache();
         if (showCameraPanel)      cameraPanel.draw(&showCameraPanel);
         if (showPickerPanel)      pickerPanel.draw(&showPickerPanel);
+        if (showProfiler)         profilerPanel.draw(&showProfiler);
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
         routeShortcuts();
@@ -394,6 +395,7 @@ namespace editor {
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
         ImGui::DockBuilderDockWindow("Content Browser", bottom);
         ImGui::DockBuilderDockWindow("Console", bottom);
+        ImGui::DockBuilderDockWindow("Performance Profiler", bottom);
 
         ImGui::DockBuilderFinish(dockspaceId);
     }
@@ -450,6 +452,8 @@ namespace editor {
             ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);
 
             ImGui::MenuItem("Bitstream Cache (L2)", nullptr, &showBitstreamCache);
+            ImGui::Separator();
+            ImGui::MenuItem("Performance Profiler", nullptr, &showProfiler);
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();

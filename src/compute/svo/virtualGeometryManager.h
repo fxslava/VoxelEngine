@@ -27,6 +27,21 @@ namespace compute::svo {
 
         uint32_t maxCellsPerChunk = 32768;
 
+        // Cells the shared arena can hold at once, and so the largest concatenation one
+        // extract/count/scan/generate quartet can cover. A batch that wants more is meshed
+        // in successive waves rather than growing the allocation; it must be at least
+        // maxCellsPerChunk or the largest single chunk could never be placed.
+        uint32_t maxBatchCells = 2u * 1024u * 1024u;
+
+        // Chunks one wave may cover; 0 means no cap. Purely empirical, and NOT monotonic --
+        // measured on CraterLandscape (900 frames, total GPU / worst batch):
+        //   uncapped 195 ms / 83 ms, 64 -> 114 / 80, 32 -> 38 / 2.0, 16 -> 128 / 80.
+        // 32 reproduced across three runs and the others across two, so the dip is real, but
+        // its mechanism is not established -- a wider or narrower wave costing 3x more than
+        // this one wants a profiler, not another guess. Treat the value as tuned for one card
+        // and re-measure before trusting it on another.
+        uint32_t maxChunksPerWave = 32;
+
         uint32_t lodMask = (1u << SVO_MAX_LODS) - 1u;
 
         // Records what happened to every chunk that entered a batch, so a hole can be asked
@@ -175,22 +190,33 @@ namespace compute::svo {
         uint64_t meshingDispatches = 0;
         uint64_t updateTicks       = 0;
 
-        // What one batch actually costs to ISSUE, which is the thing a batched dispatch
-        // would replace. The mesh loop is per chunk: an args memset, a one-block cell
-        // extract, then count / scan / generate inside the mesher -- so `meshLaunches`
-        // grows with the batch, not with the work in it, and `meshIssueMicros` is the CPU
-        // time spent doing nothing but naming those launches.
+        // What one batch actually costs to ISSUE. A wave is a counts memset, one cell
+        // extract over every chunk, then one count / scan / generate over the concatenation
+        // of their cells -- so `meshLaunches` grows with the number of WAVES, and the
+        // scan's own recursion is counted rather than assumed.
         uint64_t meshLaunches      = 0;
+
+        // Quartets actually issued, and the largest concatenation one of them covered. A
+        // batch splits into several waves when it outgrows either maxChunksPerWave or the
+        // shared arena, so waves >= dispatches always and the gap is what the caps cost.
+        uint64_t meshWaves         = 0;
+        uint64_t meshWaveCells     = 0;
         uint64_t meshIssueMicros   = 0;
         uint64_t meshIssuePeakMicros = 0;
 
-        // GPU time the mesh loop itself took, sampled one batch late. This is the number a
-        // batched dispatch is really aimed at: the extract runs ONE BLOCK per chunk, so a
-        // batch of n chunks occupies n blocks spread over n serialised launches instead of
-        // n blocks at once.
+        // GPU time the mesh pass itself took, sampled one batch late. The extract gives the
+        // device one block per chunk in a single launch and the count/scan/generate span the
+        // whole concatenated cell list, so this measures occupancy over the batch rather
+        // than the sum of n chunks meshed one at a time.
         uint64_t meshGpuMicros      = 0;
         uint64_t meshGpuMicrosPeak  = 0;
         uint64_t meshGpuMicrosTotal = 0;
+
+        // What the worst batch was actually made of. Without these the peak is a number with
+        // no shape, and a batch that is slow because it is BIG cannot be told from one that
+        // is slow because every chunk in it is expensive.
+        uint64_t meshGpuPeakChunks  = 0;
+        uint64_t meshGpuPeakCells   = 0;
 
         // Chunks the mesh loop actually launched for, i.e. those with cells to march.
         uint64_t meshedChunks      = 0;
@@ -403,6 +429,15 @@ namespace compute::svo {
 
         void waitForEstimate();
 
+        // Meshes everything currently packed into the cell arena and empties it. Called once
+        // per batch in the common case, and again per wave whenever a batch's estimates do
+        // not all fit at once.
+        void flushMeshWave();
+
+        uint32_t cellArenaCells() const;
+
+        void uploadLodSampling();
+
         void publishBatch();
 
         void evictOne(const GeometryOperation& op);
@@ -539,8 +574,25 @@ namespace compute::svo {
         CUdeviceptr m_dRequests = 0;
         CUdeviceptr m_dCells    = 0;
         CUdeviceptr m_dVertices = 0;
-        CUdeviceptr m_dCellArgs = 0;
         CUdeviceptr m_dCellList = 0;
+
+        // The batched mesh pass's tables. `m_dCellCounts` is the only one the GPU writes:
+        // the extract reports how much of each slice it actually filled, and the count and
+        // generate read it back to know where each slice ends.
+        CUdeviceptr m_dBatchChunks = 0;
+        CUdeviceptr m_dCellBase    = 0;
+        CUdeviceptr m_dCellCounts  = 0;
+        CUdeviceptr m_dLodSampling = 0;
+
+        uint32_t m_cellArenaCells = 0;
+
+        std::vector<McBatchChunk> m_batchChunks;
+        std::vector<uint32_t>     m_cellBase;
+
+        // The batch the GPU timing about to be read belongs to. The pair is sampled one
+        // batch late, so its composition has to be carried forward to be attributed.
+        uint32_t m_prevBatchChunks = 0;
+        uint32_t m_prevBatchCells  = 0;
 
         std::vector<uint32_t> m_hostCells;
         std::vector<uint32_t> m_hostVertices;

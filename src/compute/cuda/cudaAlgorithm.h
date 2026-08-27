@@ -18,6 +18,19 @@ namespace compute::algo {
         return total;
     }
 
+    // How many kernels exclusiveScan will actually issue. The scan is the one step of the
+    // mesh pipeline whose launch count is not obvious from the call site, so anything
+    // reporting launches has to ask rather than assume.
+    inline uint64_t exclusiveScanLaunchCount(uint32_t count) {
+        if (count == 0) return 0;
+
+        constexpr uint32_t BLOCK_SIZE = 1024;
+        const uint32_t numBlocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        if (numBlocks <= 1) return 1;
+
+        return 2 + exclusiveScanLaunchCount(numBlocks);
+    }
+
     inline void exclusiveScanRecursive(
         CudaManager* cuda,
         CUstream stream,

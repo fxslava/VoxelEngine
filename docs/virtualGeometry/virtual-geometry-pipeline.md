@@ -351,6 +351,12 @@ gx = ux·32 + lx      (ux = the unit's coordinate in *that cascade's* grid)
 
 then samples the cube corners `gx…gx+1`, `gy…gy+1`, `gz…gz+1`. So:
 
+> The production path is now `extract_mc_cells_batched_kernel`, which does exactly the above
+> per block for every chunk in a wave, taking its cascade from a device-side sampling table
+> rather than from kernel arguments. `extract_mc_cells_lod_kernel` is retained as the
+> single-chunk form, and `MesherBatchTest` uses it as the oracle the batched pass is checked
+> against. Nothing in this section's geometry differs between the two.
+
 * every cell of the page is visited — the meshed volume is the full 32³ page box;
 * the last cell (`lx = 31`) reaches voxel `32`, i.e. the **first voxel of the next page**, which is
   what makes a page's far face close against its neighbour instead of leaving a gap.

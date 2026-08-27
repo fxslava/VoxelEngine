@@ -13,7 +13,9 @@ struct RawMeshResult {
 
 class MeshBuilder {
 public:
-    bool initialize(CudaManager* cuda, uint32_t maxMcCells);
+    // `maxBatchCells` sizes the count/scan arrays for generateBatchAsync; leaving it at 0
+    // gives a builder that can only do the per-chunk path.
+    bool initialize(CudaManager* cuda, uint32_t maxMcCells, uint32_t maxBatchCells = 0);
     void destroy();
 
     RawMeshResult generateMesh(
@@ -39,9 +41,23 @@ public:
         const svo::SvoManager::LodSampling& sampling, CUstream stream
     );
 
+    // One count, one scan and one generate over the concatenation of every chunk's cells.
+    // Each chunk writes into its own block at its own capacity, named by the McBatchChunk
+    // table, so nothing here is shared between chunks except the scratch it reads.
+    // Returns the number of launches issued, which is what the mesh stats count.
+    uint64_t generateBatchAsync(
+        CUdeviceptr cells, uint32_t totalCells,
+        CUdeviceptr cellBase, CUdeviceptr cellCounts,
+        CUdeviceptr chunks, uint32_t chunkCount,
+        CUdeviceptr samplings, CUstream stream
+    );
+
+    uint32_t batchCellCapacity() const { return m_maxBatchCells; }
+
 private:
     CudaManager* m_cuda = nullptr;
     uint32_t m_maxMcCells = 0;
+    uint32_t m_maxBatchCells = 0;
 
     CUdeviceptr m_dVertexCounts   = 0;
     CUdeviceptr m_dVertexOffsets  = 0;

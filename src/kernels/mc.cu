@@ -26,6 +26,27 @@ struct alignas(8) McChunkRequest {
 static_assert(sizeof(McChunkRequest) == 8,
     "McChunkRequest layout mismatch - must match compute/svo/mcContracts.h");
 
+struct alignas(8) McLodSampling {
+    const uint32_t* pageTable;
+    const uint8_t*  pool;
+    const SvoParentCascade* parents;
+    uint32_t gridX, gridY, gridZ;
+    uint32_t dim;
+    uint32_t parentCount;
+};
+static_assert(sizeof(McLodSampling) == 48,
+    "McLodSampling layout mismatch - must match compute/svo/mcContracts.h");
+
+struct alignas(8) McBatchChunk {
+    unsigned long long writeVertices;
+    uint32_t writeCapacity;
+    uint32_t cellBase;
+    uint32_t cellCapacity;
+    uint16_t cx, cy, cz, lod;
+};
+static_assert(sizeof(McBatchChunk) == 32,
+    "McBatchChunk layout mismatch - must match compute/svo/mcContracts.h");
+
 __constant__ int edgeTable[256] = {
     0x000,0x109,0x203,0x30a,0x406,0x50f,0x605,0x70c,
     0x80c,0x905,0xa0f,0xb06,0xc0a,0xd03,0xe09,0xf00,
@@ -400,10 +421,10 @@ extern "C" __global__ void mc_shell_count_kernel(
     out_vertexCounts[idx] = mcVertexCount(cubeIndex);
 }
 
-extern "C" __global__ void mc_shell_generate_kernel(
-    const ShellInstance* __restrict__ instances,
-    uint32_t instanceCount,
-    const uint32_t* __restrict__ vertexOffsets,
+// The whole of one cell's marching-cubes output. Shared verbatim by the per-chunk generate
+// and the batched one so the two cannot produce different geometry for the same cell.
+__device__ __forceinline__ void mcEmitCell(
+    ShellInstance shell, uint32_t baseVertIdx,
     const uint32_t* __restrict__ pageTable,
     const uint8_t* __restrict__ lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
@@ -412,12 +433,6 @@ extern "C" __global__ void mc_shell_generate_kernel(
     uint32_t maxOutVertices,
     const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
 {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= instanceCount) return;
-
-    uint32_t baseVertIdx = vertexOffsets[idx];
-
-    ShellInstance shell = instances[idx];
     int gx = shell.x;
     int gy = shell.y;
     int gz = shell.z;
@@ -527,6 +542,102 @@ extern "C" __global__ void mc_shell_generate_kernel(
         }
         localOffset += 3;
     }
+}
+
+extern "C" __global__ void mc_shell_generate_kernel(
+    const ShellInstance* __restrict__ instances,
+    uint32_t instanceCount,
+    const uint32_t* __restrict__ vertexOffsets,
+    const uint32_t* __restrict__ pageTable,
+    const uint8_t* __restrict__ lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    McVertex* __restrict__ out_vertices,
+    uint32_t* __restrict__ out_indices,
+    uint32_t maxOutVertices,
+    const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= instanceCount) return;
+
+    mcEmitCell(instances[idx], vertexOffsets[idx],
+               pageTable, lodPool, gridX, gridY, gridZ, lodDim,
+               out_vertices, out_indices, maxOutVertices, parents, parentCount);
+}
+
+// Which chunk owns arena slot `idx`. `cellBase` is ascending with chunkCount+1 entries, so
+// the owner is the last entry not past the slot; chunks with an empty slice are skipped by
+// construction because no slot ever falls inside one.
+__device__ __forceinline__ uint32_t mcOwnerOf(
+    const uint32_t* __restrict__ cellBase, uint32_t chunkCount, uint32_t idx)
+{
+    uint32_t lo = 0, hi = chunkCount;
+    while (lo + 1u < hi) {
+        const uint32_t mid = (lo + hi) >> 1;
+        if (cellBase[mid] <= idx) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+extern "C" __global__ void mc_batch_count_kernel(
+    const ShellInstance* __restrict__ cells,
+    const uint32_t* __restrict__ cellBase,
+    const uint32_t* __restrict__ cellCounts,
+    const McBatchChunk* __restrict__ chunks,
+    const McLodSampling* __restrict__ samplings,
+    uint32_t chunkCount, uint32_t totalCells,
+    uint32_t* __restrict__ out_vertexCounts)
+{
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= totalCells) return;
+
+    const uint32_t owner = mcOwnerOf(cellBase, chunkCount, idx);
+    const McBatchChunk c = chunks[owner];
+
+    // A slice is sized by the ESTIMATE and filled by the extract, and the two are a host
+    // round-trip apart. Slots the extract did not reach still hold the last batch's cells,
+    // so they must count zero rather than be meshed a second time somewhere else.
+    if (idx - c.cellBase >= cellCounts[owner]) { out_vertexCounts[idx] = 0u; return; }
+
+    const McLodSampling s = samplings[c.lod];
+    const ShellInstance shell = cells[idx];
+
+    out_vertexCounts[idx] = mcVertexCount(
+        mcCubeIndex(shell.x, shell.y, shell.z, s.pageTable, s.pool,
+                    s.gridX, s.gridY, s.gridZ, (int)s.dim, s.parents, s.parentCount));
+}
+
+extern "C" __global__ void mc_batch_generate_kernel(
+    const ShellInstance* __restrict__ cells,
+    const uint32_t* __restrict__ vertexOffsets,
+    const uint32_t* __restrict__ cellBase,
+    const uint32_t* __restrict__ cellCounts,
+    const McBatchChunk* __restrict__ chunks,
+    const McLodSampling* __restrict__ samplings,
+    uint32_t chunkCount, uint32_t totalCells)
+{
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= totalCells) return;
+
+    const uint32_t owner = mcOwnerOf(cellBase, chunkCount, idx);
+    const McBatchChunk c = chunks[owner];
+
+    if (idx - c.cellBase >= cellCounts[owner]) return;
+
+    // The store can refuse a chunk a block. Refused chunks are kept out of the arena
+    // entirely, so this is the belt to that braces -- writing here would be writing to null.
+    if (c.writeVertices == 0ull || c.writeCapacity == 0u) return;
+
+    // The scan is one exclusive pass over the whole concatenation, but each chunk writes
+    // from the head of its OWN block. Subtracting the offset of the slice's first cell turns
+    // the global running total back into an offset within this chunk's block.
+    const uint32_t baseVertIdx = vertexOffsets[idx] - vertexOffsets[c.cellBase];
+
+    const McLodSampling s = samplings[c.lod];
+
+    mcEmitCell(cells[idx], baseVertIdx,
+               s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, (int)s.dim,
+               (McVertex*)c.writeVertices, nullptr, c.writeCapacity,
+               s.parents, s.parentCount);
 }
 
 extern "C" __global__ void mc_count_active_cells_kernel(

@@ -12,8 +12,6 @@
 
 namespace compute::svo {
     namespace {
-        constexpr uint32_t kCellArgsWords = 4;
-
         constexpr uint32_t kSeedVerticesPerMesh = 4096;
 
         constexpr uint32_t kFreeSlotHeadroomPercent = 90;
@@ -39,6 +37,12 @@ namespace compute::svo {
         resizeBatchBuffers();
     }
 
+    uint32_t VirtualGeometryManager::cellArenaCells() const {
+        // A chunk is placed whole or not at all, so an arena that cannot hold the largest
+        // single chunk would deadlock the wave loop rather than merely run small.
+        return std::max(m_config.maxBatchCells, m_config.maxCellsPerChunk);
+    }
+
     void VirtualGeometryManager::allocateBatchBuffers() {
         const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
 
@@ -52,8 +56,15 @@ namespace compute::svo {
         CUDA_CHECK(cuMemAlloc(&m_dRequests, (size_t)entries * sizeof(McChunkRequest)));
         CUDA_CHECK(cuMemAlloc(&m_dCells,    (size_t)entries * sizeof(uint32_t)));
         CUDA_CHECK(cuMemAlloc(&m_dVertices, (size_t)entries * sizeof(uint32_t)));
-        CUDA_CHECK(cuMemAlloc(&m_dCellArgs, (size_t)entries * kCellArgsWords * sizeof(uint32_t)));
-        CUDA_CHECK(cuMemAlloc(&m_dCellList, (size_t)m_config.maxCellsPerChunk * sizeof(uint64_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dCellList, (size_t)m_cellArenaCells * sizeof(uint64_t)));
+
+        CUDA_CHECK(cuMemAlloc(&m_dBatchChunks, (size_t)entries * sizeof(McBatchChunk)));
+        CUDA_CHECK(cuMemAlloc(&m_dCellBase,    (size_t)(entries + 1) * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dCellCounts,  (size_t)entries * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dLodSampling, (size_t)SVO_MAX_LODS * sizeof(McLodSampling)));
+
+        m_batchChunks.reserve(entries);
+        m_cellBase.reserve(entries + 1);
 
         m_hostCells.assign(entries, 0u);
         m_hostVertices.assign(entries, 0u);
@@ -63,29 +74,51 @@ namespace compute::svo {
         if (!meshEnabled() || !m_dRequests) return;
 
         const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
-        if (m_hostCells.size() == entries) return;
+        const uint32_t arena   = cellArenaCells();
+
+        if (m_hostCells.size() == entries && arena == m_cellArenaCells) return;
 
         // The stream may still be reading the arrays this is about to free.
         if (m_stream) cuStreamSynchronize(m_stream);
 
-        for (CUdeviceptr* p : { &m_dRequests, &m_dCells, &m_dVertices, &m_dCellArgs }) {
+        // The mesher's scan arrays are sized by the arena, so a changed arena is a changed
+        // mesher -- resizing one without the other would scan past the counts array.
+        if (arena != m_cellArenaCells) {
+            if (m_dCellList) { cuMemFree(m_dCellList); m_dCellList = 0; }
+            CUDA_CHECK(cuMemAlloc(&m_dCellList, (size_t)arena * sizeof(uint64_t)));
+
+            m_mesher.destroy();
+            if (!m_mesher.initialize(m_cuda, m_config.maxCellsPerChunk, arena)) {
+                LOG_ERROR("[VirtualGeometry] MeshBuilder could not be resized to {} cells.", arena);
+            }
+            m_cellArenaCells = arena;
+        }
+
+        for (CUdeviceptr* p : { &m_dRequests, &m_dCells, &m_dVertices,
+                                &m_dBatchChunks, &m_dCellBase, &m_dCellCounts }) {
             if (*p) { cuMemFree(*p); *p = 0; }
         }
 
         CUDA_CHECK(cuMemAlloc(&m_dRequests, (size_t)entries * sizeof(McChunkRequest)));
         CUDA_CHECK(cuMemAlloc(&m_dCells,    (size_t)entries * sizeof(uint32_t)));
         CUDA_CHECK(cuMemAlloc(&m_dVertices, (size_t)entries * sizeof(uint32_t)));
-        CUDA_CHECK(cuMemAlloc(&m_dCellArgs, (size_t)entries * kCellArgsWords * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dBatchChunks, (size_t)entries * sizeof(McBatchChunk)));
+        CUDA_CHECK(cuMemAlloc(&m_dCellBase,    (size_t)(entries + 1) * sizeof(uint32_t)));
+        CUDA_CHECK(cuMemAlloc(&m_dCellCounts,  (size_t)entries * sizeof(uint32_t)));
+
+        m_batchChunks.reserve(entries);
+        m_cellBase.reserve(entries + 1);
 
         m_hostCells.assign(entries, 0u);
         m_hostVertices.assign(entries, 0u);
 
-        LOG_INFO("[VirtualGeometry] Batch arrays resized to {} chunk-LOD pairs per batch.",
-                 entries);
+        LOG_INFO("[VirtualGeometry] Batch arrays resized to {} chunk-LOD pairs per batch, "
+                 "{} cells of shared mesh arena.", entries, m_cellArenaCells);
     }
 
     void VirtualGeometryManager::freeBatchBuffers() {
-        for (CUdeviceptr* p : { &m_dRequests, &m_dCells, &m_dVertices, &m_dCellArgs, &m_dCellList }) {
+        for (CUdeviceptr* p : { &m_dRequests, &m_dCells, &m_dVertices, &m_dCellList,
+                                &m_dBatchChunks, &m_dCellBase, &m_dCellCounts, &m_dLodSampling }) {
             if (*p) { cuMemFree(*p); *p = 0; }
         }
         if (m_estimateDone) { cuEventDestroy(m_estimateDone); m_estimateDone = nullptr; }
@@ -159,7 +192,9 @@ namespace compute::svo {
             return false;
         }
 
-        if (!m_mesher.initialize(cuda, m_config.maxCellsPerChunk)) {
+        m_cellArenaCells = cellArenaCells();
+
+        if (!m_mesher.initialize(cuda, m_config.maxCellsPerChunk, m_cellArenaCells)) {
             LOG_ERROR("[VirtualGeometry] MeshBuilder init failed");
             return false;
         }
@@ -176,13 +211,18 @@ namespace compute::svo {
         m_cuda->warmupCache({
             "shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
             "shaders/render.ptx|extract_mc_cells_lod_kernel",
+            "shaders/render.ptx|extract_mc_cells_batched_kernel",
             "shaders/mc.ptx|mc_shell_count_kernel",
-            "shaders/mc.ptx|mc_shell_generate_kernel"
+            "shaders/mc.ptx|mc_shell_generate_kernel",
+            "shaders/mc.ptx|mc_batch_count_kernel",
+            "shaders/mc.ptx|mc_batch_generate_kernel"
         });
 
         LOG_INFO("[VirtualGeometry] Ready: one batch of up to {} chunk-LOD pairs per frame, "
-                 "{} vertices per buffer, LOD mask wanted 0x{:X}, live 0x{:X}",
+                 "{} vertices per buffer, {} cells of shared mesh arena ({} MiB), "
+                 "LOD mask wanted 0x{:X}, live 0x{:X}",
                  m_config.maxChunksPerBatch, m_ping->capacityVertices(),
+                 m_cellArenaCells, ((size_t)m_cellArenaCells * sizeof(uint64_t)) >> 20,
                  m_config.lodMask, m_liveLodMask);
 
         warnIfArenaCannotFeedTheBatch();
@@ -1077,6 +1117,60 @@ namespace compute::svo {
                 std::chrono::steady_clock::now() - start).count());
     }
 
+    void VirtualGeometryManager::uploadLodSampling() {
+        McLodSampling table[SVO_MAX_LODS] = {};
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            const SvoManager::LodSampling& s = m_sampling[lod];
+            table[lod].pageTable   = s.pageTable;
+            table[lod].pool        = s.pool;
+            table[lod].parents     = s.parents;
+            table[lod].gridX       = s.gridX;
+            table[lod].gridY       = s.gridY;
+            table[lod].gridZ       = s.gridZ;
+            table[lod].dim         = s.dim;
+            table[lod].parentCount = s.parentCount;
+        }
+
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_dLodSampling, table, sizeof(table), m_stream));
+    }
+
+    void VirtualGeometryManager::flushMeshWave() {
+        if (m_batchChunks.empty()) return;
+
+        const uint32_t chunkCount = static_cast<uint32_t>(m_batchChunks.size());
+        const uint32_t totalCells =
+            m_batchChunks.back().cellBase + m_batchChunks.back().cellCapacity;
+
+        // chunkCount+1 entries so the owner search has an upper bound to stop against.
+        m_cellBase.clear();
+        for (const McBatchChunk& c : m_batchChunks) m_cellBase.push_back(c.cellBase);
+        m_cellBase.push_back(totalCells);
+
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_dBatchChunks, m_batchChunks.data(),
+                                     (size_t)chunkCount * sizeof(McBatchChunk), m_stream));
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_dCellBase, m_cellBase.data(),
+                                     m_cellBase.size() * sizeof(uint32_t), m_stream));
+        CUDA_CHECK(cuMemsetD32Async(m_dCellCounts, 0, chunkCount, m_stream));
+
+        // 16x16 whatever the cascade's dim: the extract strides its own loops, so a block
+        // wider than the chunk idles the surplus threads rather than reading out of bounds.
+        m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_batched_kernel",
+            chunkCount, 1, 1,  16, 16, 1,  m_stream,
+            m_dBatchChunks, chunkCount, m_dLodSampling, m_dCellList, m_dCellCounts);
+
+        const uint64_t meshLaunches = m_mesher.generateBatchAsync(
+            m_dCellList, totalCells, m_dCellBase, m_dCellCounts,
+            m_dBatchChunks, chunkCount, m_dLodSampling, m_stream);
+
+        // memset + extract here; the count, the scan and the generate are the mesher's count.
+        m_stats.meshLaunches += 2 + meshLaunches;
+        m_stats.meshWaveCells = std::max(m_stats.meshWaveCells, (uint64_t)totalCells);
+        ++m_stats.meshWaves;
+
+        m_batchChunks.clear();
+    }
+
     void VirtualGeometryManager::meshOperations(const std::vector<GeometryOperation>&) {
         if (m_batch.empty()) return;
 
@@ -1096,11 +1190,11 @@ namespace compute::svo {
             if (!chunk.pending.valid()) ++m_stats.allocFailures;
         }
 
-        // ONE CHUNK AT A TIME, and every step of it shares one buffer with every other
-        // chunk: m_dCellList holds the cells, and MeshBuilder's count/offset arrays hold
-        // the scan. That sharing is what serialises this loop -- chunk i+1's extract
-        // cannot begin before chunk i's generate has read the list -- and it is the thing
-        // an indirect dispatch over the whole batch would have to undo first.
+        // ONE extract, ONE count, ONE scan and ONE generate for the whole batch. Every chunk
+        // owns a half-open slice of the shared cell arena sized by the estimate that has just
+        // come back, so no two chunks touch the same memory and nothing in here serialises on
+        // anything but the arena's capacity -- which is what a wave is: the point at which the
+        // slices stop fitting and the quartet has to run again.
         // Read the PREVIOUS batch's pair before re-recording: the one about to be recorded
         // cannot have landed, and querying it here would only ever miss.
         if (m_meshBegin && m_meshEnd && cuEventQuery(m_meshEnd) == CUDA_SUCCESS) {
@@ -1108,14 +1202,24 @@ namespace compute::svo {
             if (cuEventElapsedTime(&ms, m_meshBegin, m_meshEnd) == CUDA_SUCCESS) {
                 const uint64_t micros = static_cast<uint64_t>(ms * 1000.0f);
                 m_stats.meshGpuMicros = micros;
-                m_stats.meshGpuMicrosPeak = std::max(m_stats.meshGpuMicrosPeak, micros);
+                if (micros > m_stats.meshGpuMicrosPeak) {
+                    m_stats.meshGpuMicrosPeak = micros;
+                    m_stats.meshGpuPeakChunks = m_prevBatchChunks;
+                    m_stats.meshGpuPeakCells  = m_prevBatchCells;
+                }
                 m_stats.meshGpuMicrosTotal += micros;
             }
         }
         if (m_meshBegin) CUDA_CHECK(cuEventRecord(m_meshBegin, m_stream));
 
         const auto issueStart = std::chrono::steady_clock::now();
-        uint64_t launches = 0;
+
+        uploadLodSampling();
+
+        m_batchChunks.clear();
+        uint32_t placed = 0;
+
+        uint32_t batchChunks = 0, batchCells = 0;
 
         for (uint32_t i = 0; i < entries; ++i) {
             BatchChunk& chunk = m_batch[i];
@@ -1123,32 +1227,48 @@ namespace compute::svo {
 
             const CUdeviceptr writeAddress  = chunk.pending.writeAddress;
             const uint32_t    writeCapacity = chunk.pending.vertexCount;
+
+            // The store refused this chunk a block. Leaving it out of the tables entirely is
+            // the safety valve: it takes no slice, so the bases of everything after it are
+            // unchanged and the generate has nothing to write past.
             if (writeAddress == 0 || writeCapacity == 0) continue;
 
             const SvoManager::LodSampling& s = m_sampling[chunk.lod];
-            const uint32_t block = (s.dim < 16) ? s.dim : 16;
+            if (!s.pageTable || !s.pool || s.dim == 0) continue;
 
-            const CUdeviceptr args = m_dCellArgs + (size_t)i * kCellArgsWords * sizeof(uint32_t);
-            CUDA_CHECK(cuMemsetD32Async(args, 0, kCellArgsWords, m_stream));
+            const bool arenaFull = placed + chunk.cells > m_cellArenaCells;
+            const bool waveFull   = m_config.maxChunksPerWave != 0
+                                 && m_batchChunks.size() >= m_config.maxChunksPerWave;
+
+            if (arenaFull || waveFull) {
+                flushMeshWave();
+                placed = 0;
+            }
 
             if (!unitDensityReadable(chunk)) chunk.plugged = true;
 
-            m_cuda->launchKernel("shaders/render.ptx|extract_mc_cells_lod_kernel",
-                1, 1, 1,  block, block, 1,  m_stream,
-                s.pageTable, s.pool,
-                s.gridX, s.gridY, s.gridZ, static_cast<int>(s.dim),
-                m_dRequests, i, 1u,
-                args, m_dCellList, m_config.maxCellsPerChunk,
-                s.parents, s.parentCount);
+            McBatchChunk entry;
+            entry.writeVertices = writeAddress;
+            entry.writeCapacity = writeCapacity;
+            entry.cellBase      = placed;
+            entry.cellCapacity  = chunk.cells;
+            entry.cx  = static_cast<uint16_t>(chunk.ux);
+            entry.cy  = static_cast<uint16_t>(chunk.uy);
+            entry.cz  = static_cast<uint16_t>(chunk.uz);
+            entry.lod = static_cast<uint16_t>(chunk.lod);
 
-            m_mesher.generateMeshAsync(m_dCellList, chunk.cells,
-                                       writeAddress, writeCapacity, s, m_stream);
+            m_batchChunks.push_back(entry);
+            placed += chunk.cells;
 
-            // memset + extract, then count + scan + generate inside generateMeshAsync.
-            // The scan is CUB and is at least one launch of its own, so this is a floor.
-            launches += 5;
+            ++batchChunks;
+            batchCells += chunk.cells;
             ++m_stats.meshedChunks;
         }
+
+        flushMeshWave();
+
+        m_prevBatchChunks = batchChunks;
+        m_prevBatchCells  = batchCells;
 
         if (m_meshEnd) CUDA_CHECK(cuEventRecord(m_meshEnd, m_stream));
 
@@ -1156,7 +1276,6 @@ namespace compute::svo {
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - issueStart).count());
 
-        m_stats.meshLaunches    += launches;
         m_stats.meshIssueMicros += issueMicros;
         m_stats.meshIssuePeakMicros = std::max(m_stats.meshIssuePeakMicros, issueMicros);
 

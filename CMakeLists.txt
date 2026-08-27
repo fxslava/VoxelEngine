@@ -509,6 +509,11 @@ add_test(NAME SvoLayerTopology COMMAND CudaAlgoTests
          --gtest_filter=SvoLayerTopologyTest*:SvoAncestorTest*)
 
 add_test(NAME MesherPlug COMMAND CudaAlgoTests --gtest_filter=MesherPlugTest*)
+# Needs CUDA: the batched mesh pass against the per-chunk one as an oracle. The per-chunk
+# kernels are still compiled, so "same bytes" is checkable directly -- which is the only
+# thing standing between a wrong offset in the batch tables and geometry that looks
+# plausible but belongs to the wrong chunk.
+add_test(NAME MesherBatch COMMAND CudaAlgoTests --gtest_filter=MesherBatchTest*)
 # Device-free: the engine config file. Small suite, but it is the only thing
 # standing between a hand-edited "meshPoolMB: 0" and a cache that can never
 # allocate -- a failure whose symptom is silence, not an error.

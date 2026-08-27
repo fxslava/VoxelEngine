@@ -6,19 +6,29 @@
 static constexpr size_t kVertexSize = 60u;
 
 namespace compute::svo {
-bool MeshBuilder::initialize(CudaManager* cuda, uint32_t maxMcCells) {
+bool MeshBuilder::initialize(CudaManager* cuda, uint32_t maxMcCells, uint32_t maxBatchCells) {
     m_cuda = cuda;
     m_maxMcCells = maxMcCells;
+    m_maxBatchCells = maxBatchCells;
 
     m_cuda->warmupCache({
         "shaders/mc.ptx|mc_shell_count_kernel",
         "shaders/mc.ptx|mc_shell_generate_kernel",
-        "shaders/mc.ptx|mc_count_active_cells_kernel"
+        "shaders/mc.ptx|mc_count_active_cells_kernel",
+        "shaders/mc.ptx|mc_batch_count_kernel",
+        "shaders/mc.ptx|mc_batch_generate_kernel"
     });
 
-    CUDA_CHECK(cuMemAlloc(&m_dVertexCounts,   maxMcCells * sizeof(uint32_t)));
-    CUDA_CHECK(cuMemAlloc(&m_dVertexOffsets,  maxMcCells * sizeof(uint32_t)));
-    CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, 2 * 1024 * 1024));
+    // The scan arrays are indexed by CELL, and the batched pass concatenates every chunk's
+    // cells into one array -- so they are sized by the arena, not by the largest chunk.
+    const uint32_t scanCells = std::max(maxMcCells, maxBatchCells);
+
+    const size_t tempBytes = std::max<size_t>(
+        2 * 1024 * 1024, compute::algo::exclusiveScanTempBytes(scanCells));
+
+    CUDA_CHECK(cuMemAlloc(&m_dVertexCounts,   (size_t)scanCells * sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAlloc(&m_dVertexOffsets,  (size_t)scanCells * sizeof(uint32_t)));
+    CUDA_CHECK(cuMemAlloc(&m_dCubTempStorage, tempBytes));
     CUDA_CHECK(cuMemAlloc(&m_dEstimateCounts, 2 * sizeof(uint32_t)));
 
     return true;
@@ -109,6 +119,47 @@ void MeshBuilder::generateMeshAsync(
         outVertices, noIndices, maxOutVertices,
         sampling.parents, sampling.parentCount
     );
+}
+
+uint64_t MeshBuilder::generateBatchAsync(
+    CUdeviceptr cells, uint32_t totalCells,
+    CUdeviceptr cellBase, CUdeviceptr cellCounts,
+    CUdeviceptr chunks, uint32_t chunkCount,
+    CUdeviceptr samplings, CUstream stream)
+{
+    if (totalCells == 0 || chunkCount == 0) return 0;
+    if (!cells || !cellBase || !cellCounts || !chunks || !samplings) return 0;
+
+    // The caller packs the arena and must not hand over more than it was sized for; scanning
+    // past m_dVertexCounts would corrupt whatever allocation follows it.
+    if (totalCells > m_maxBatchCells) {
+        LOG_WARN("[MeshBuilder] A batch of {} cells does not fit the {}-cell arena; skipped.",
+                 totalCells, m_maxBatchCells);
+        return 0;
+    }
+
+    constexpr uint32_t kBlockSize = 256;
+    const uint32_t gridDimX = (totalCells + kBlockSize - 1) / kBlockSize;
+
+    m_cuda->launchKernel(
+        "shaders/mc.ptx|mc_batch_count_kernel",
+        gridDimX, 1, 1,  kBlockSize, 1, 1,  stream,
+        cells, cellBase, cellCounts, chunks, samplings,
+        chunkCount, totalCells,
+        m_dVertexCounts
+    );
+
+    compute::algo::exclusiveScan(m_cuda, stream, m_dVertexCounts, m_dVertexOffsets,
+                                 totalCells, m_dCubTempStorage);
+
+    m_cuda->launchKernel(
+        "shaders/mc.ptx|mc_batch_generate_kernel",
+        gridDimX, 1, 1,  kBlockSize, 1, 1,  stream,
+        cells, m_dVertexOffsets, cellBase, cellCounts, chunks, samplings,
+        chunkCount, totalCells
+    );
+
+    return 2 + compute::algo::exclusiveScanLaunchCount(totalCells);
 }
 
 RawMeshResult MeshBuilder::generateMesh(

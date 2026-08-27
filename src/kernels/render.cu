@@ -33,6 +33,27 @@ static_assert(sizeof(ShellInstance) == 8,
 static_assert(alignof(ShellInstance) == 8,
     "ShellInstance alignment mismatch - must match src/renderer/renderContracts.h");
 
+struct alignas(8) McLodSampling {
+    const uint32_t* pageTable;
+    const uint8_t*  pool;
+    const SvoParentCascade* parents;
+    uint32_t gridX, gridY, gridZ;
+    uint32_t dim;
+    uint32_t parentCount;
+};
+static_assert(sizeof(McLodSampling) == 48,
+    "McLodSampling layout mismatch - must match compute/svo/mcContracts.h");
+
+struct alignas(8) McBatchChunk {
+    unsigned long long writeVertices;
+    uint32_t writeCapacity;
+    uint32_t cellBase;
+    uint32_t cellCapacity;
+    uint16_t cx, cy, cz, lod;
+};
+static_assert(sizeof(McBatchChunk) == 32,
+    "McBatchChunk layout mismatch - must match compute/svo/mcContracts.h");
+
 struct alignas(8) McChunkRequest {
     uint16_t cx, cy, cz;
     uint16_t lod;
@@ -338,6 +359,80 @@ extern "C" __global__ void extract_mc_cells_lod_kernel(
             }
         }
     }
+}
+
+// The batched twin of extract_mc_cells_lod_kernel: one block per chunk, every chunk in the
+// batch in ONE launch, and every cascade in it -- the sampling comes from a table indexed by
+// the chunk's own LOD rather than from kernel arguments. Each block appends into its own
+// half-open slice of the shared arena, so the blocks never contend beyond their own shared
+// counter and nothing serialises them.
+extern "C" __global__ void extract_mc_cells_batched_kernel(
+    const McBatchChunk* __restrict__ chunks, uint32_t chunkCount,
+    const McLodSampling* __restrict__ samplings,
+    ShellInstance* __restrict__ outCells,
+    uint32_t* __restrict__ outCellCounts)
+{
+    if (blockIdx.x >= chunkCount) return;
+
+    __shared__ uint32_t sCount;
+
+    const uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+    if (tid == 0) sCount = 0;
+    __syncthreads();
+
+    const McBatchChunk chunk = chunks[blockIdx.x];
+    const McLodSampling s    = samplings[chunk.lod];
+
+    const uint32_t cx = chunk.cx, cy = chunk.cy, cz = chunk.cz;
+    const int lodDim  = (int)s.dim;
+
+    const uint32_t pageState = s.pageTable[((size_t)cy * s.gridX * s.gridZ) + ((size_t)cz * s.gridX) + cx];
+
+    const bool isUniformChunk = svoPageIsSentinel(pageState)
+                             && !svoChunkHasPlug(cx, cy, cz, s.pageTable, s.gridX, s.gridY, s.gridZ,
+                                                 s.dim, s.parents, s.parentCount);
+
+    for (uint32_t lz = threadIdx.y; lz < (uint32_t)lodDim; lz += blockDim.y) {
+        for (uint32_t lx = threadIdx.x; lx < (uint32_t)lodDim; lx += blockDim.x) {
+            for (int ly = 0; ly < lodDim; ++ly) {
+                if (isUniformChunk && (lx != (uint32_t)lodDim - 1) && (ly != lodDim - 1) && (lz != (uint32_t)lodDim - 1)) {
+                    continue;
+                }
+
+                int gx = cx * lodDim + lx;
+                int gy = cy * lodDim + ly;
+                int gz = cz * lodDim + lz;
+
+                uint8_t d0 = getVoxelDensityPlugged(gx,   gy,   gz,   s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+                uint8_t d1 = getVoxelDensityPlugged(gx+1, gy,   gz,   s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+                uint8_t d2 = getVoxelDensityPlugged(gx+1, gy+1, gz,   s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+                uint8_t d3 = getVoxelDensityPlugged(gx,   gy+1, gz,   s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+                uint8_t d4 = getVoxelDensityPlugged(gx,   gy,   gz+1, s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+                uint8_t d5 = getVoxelDensityPlugged(gx+1, gy,   gz+1, s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+                uint8_t d6 = getVoxelDensityPlugged(gx+1, gy+1, gz+1, s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+                uint8_t d7 = getVoxelDensityPlugged(gx,   gy+1, gz+1, s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, lodDim, s.parents, s.parentCount);
+
+                bool hasSolid = (d0>127)||(d1>127)||(d2>127)||(d3>127)||(d4>127)||(d5>127)||(d6>127)||(d7>127);
+                bool hasEmpty = (d0<=127)||(d1<=127)||(d2<=127)||(d3<=127)||(d4<=127)||(d5<=127)||(d6<=127)||(d7<=127);
+
+                if (hasSolid && hasEmpty) {
+                    uint32_t slot = atomicAdd(&sCount, 1u);
+                    if (slot < chunk.cellCapacity) {
+                        outCells[chunk.cellBase + slot].x = (uint16_t)gx;
+                        outCells[chunk.cellBase + slot].y = (uint16_t)gy;
+                        outCells[chunk.cellBase + slot].z = (uint16_t)gz;
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+
+    // Clamped, because the count is what the count/scan/generate will read back as the
+    // slice's length -- a chunk that overflowed its estimate must report the slice, not
+    // the overflow, or the next chunk's cells get meshed as this one's.
+    if (tid == 0) outCellCounts[blockIdx.x] = min(sCount, chunk.cellCapacity);
 }
 
 extern "C" __global__ void mark_mc_cells_kernel(

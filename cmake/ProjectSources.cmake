@@ -594,6 +594,7 @@ set(TEST_SUITES
     # cannot have and is why that design was reverted. Also pins the depth bound,
     # whose absence shipped for one build as chunk-sized plates.
     tests/suites/test_mesher_plug.cpp
+    tests/suites/test_mesher_batch.cpp
     # Device-free: the settings file the cache's pool sizes are read from, and
     # in particular that a missing or hand-broken one cannot produce a 0 MB pool.
     tests/suites/test_engine_config.cpp

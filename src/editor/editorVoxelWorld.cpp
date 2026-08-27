@@ -1399,22 +1399,28 @@ namespace editor {
                          dispatchPerTick, geo.updateTicks);
 
                 if (geo.meshedChunks > 0) {
-                    LOG_INFO("[Editor] Mesh dispatch: {} chunk(s) meshed over {} batch(es) = "
-                             "{} kernel launch(es), {:.1f} per chunk | issuing them cost "
-                             "{} us total, {} us worst batch ({:.1f} us per chunk). The loop "
-                             "is per chunk and every chunk shares one cell list, so this "
-                             "scales with the BATCH and not with the geometry in it.",
-                             geo.meshedChunks, geo.meshingDispatches, geo.meshLaunches,
+                    LOG_INFO("[Editor] Mesh dispatch: {} chunk(s) meshed over {} batch(es) in "
+                             "{} wave(s) = {} kernel launch(es), {:.2f} per chunk | issuing "
+                             "them cost {} us total, {} us worst batch ({:.1f} us per chunk). "
+                             "A wave is one extract + one count + one scan + one generate over "
+                             "every chunk in it, so launches scale with the WAVE and a batch "
+                             "only needs a second one when its cells outgrow the arena "
+                             "(widest so far {} cells).",
+                             geo.meshedChunks, geo.meshingDispatches, geo.meshWaves,
+                             geo.meshLaunches,
                              (double)geo.meshLaunches / (double)geo.meshedChunks,
                              geo.meshIssueMicros, geo.meshIssuePeakMicros,
-                             (double)geo.meshIssueMicros / (double)geo.meshedChunks);
+                             (double)geo.meshIssueMicros / (double)geo.meshedChunks,
+                             geo.meshWaveCells);
 
-                    LOG_INFO("[Editor] Mesh dispatch GPU: {} us last batch, {} us peak, "
-                             "{} us total ({:.1f} us per chunk). The cell extract is ONE "
-                             "BLOCK per chunk, so a batch occupies one block at a time over "
-                             "n serialised launches -- this is the number a DispatchIndirect "
-                             "over the whole batch would be aimed at.",
-                             geo.meshGpuMicros, geo.meshGpuMicrosPeak, geo.meshGpuMicrosTotal,
+                    LOG_INFO("[Editor] Mesh dispatch GPU: {} us last batch, {} us peak over "
+                             "{} chunk(s) / {} cell(s), {} us total ({:.1f} us per chunk). The "
+                             "extract runs one block PER CHUNK in a single launch and the "
+                             "scan/generate run once over the concatenation, so this is "
+                             "occupancy across the whole batch rather than one chunk at a time.",
+                             geo.meshGpuMicros, geo.meshGpuMicrosPeak,
+                             geo.meshGpuPeakChunks, geo.meshGpuPeakCells,
+                             geo.meshGpuMicrosTotal,
                              (double)geo.meshGpuMicrosTotal / (double)geo.meshedChunks);
                 }
 

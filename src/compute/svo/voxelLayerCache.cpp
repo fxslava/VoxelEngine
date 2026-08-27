@@ -1,4 +1,5 @@
 #include "compute/svo/voxelLayerCache.h"
+#include "core/profiler.h"
 
 #include "compute/streaming/packetContainer.h"
 #include "core/logger.h"
@@ -178,6 +179,7 @@ namespace compute::svo {
         size_t containerBytes = held->size();
 
         if (taken != occupancy) {
+            PROFILE_CPU("decode: trim container");
             m_faultContainer.assign(container, container + containerBytes);
             for (uint32_t s = 0; s < kPagesPerSector; ++s) {
                 if ((occupancy & (1ull << s)) == 0) continue;
@@ -196,13 +198,19 @@ namespace compute::svo {
         }
 
         const uint32_t count = static_cast<uint32_t>(m_faultPages.size());
-        for (uint32_t i = 0; i < count; ++i) {
-            CUDA_CHECK(cuMemsetD8Async(pageAddress(m_faultPages[i]), 0, SVO_PAGE_VOXELS, stream));
-        }
 
-        if (!m_decoder.decode(container, containerBytes, m_pool,
-                              m_faultPages.data(), count, stream)) {
-            return 0;
+        // The destinations are NOT cleared here. SectorDecoder::decode() opens with
+        // clearDestinations() over the same pages, on both its compressed and its raw path,
+        // so doing it here as well issued 64 redundant memsets per fault.
+
+        {
+            PROFILE_CPU("decode: dispatch");
+            PROFILE_GPU_CUDA(m_gpuProfiler, "Sector decode", stream);
+
+            if (!m_decoder.decode(container, containerBytes, m_pool,
+                                  m_faultPages.data(), count, stream)) {
+                return 0;
+            }
         }
 
         ++m_stats.decodes;

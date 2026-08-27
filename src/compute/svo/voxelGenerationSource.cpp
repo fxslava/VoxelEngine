@@ -1,4 +1,5 @@
 #include "compute/svo/voxelGenerationSource.h"
+#include "core/profiler.h"
 
 #include "core/logger.h"
 
@@ -58,6 +59,7 @@ namespace compute::svo {
 
         bool csg = false;
         if (m_rocks && m_rocks->isReady()) {
+            PROFILE_CPU("gen: csg");
             csg = m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, false);
             if (csg) ++m_stats.csgEvaluations;
         }
@@ -71,6 +73,7 @@ namespace compute::svo {
             ref.macroIdx = static_cast<uint32_t>((size_t)cy * config.gridX * config.gridZ +
                                                  (size_t)cz * config.gridX + cx);
 
+            PROFILE_CPU("gen: blendChunk");
             blended = m_compositor->blendChunk(ref, pageIndex, stream);
             if (blended > 0) {
                 m_stats.layerBlends += blended;
@@ -79,6 +82,7 @@ namespace compute::svo {
         }
 
         if (m_compositor && m_compositor->isReady()) {
+            PROFILE_CPU("gen: mips");
             m_compositor->regenerateMipsFor(cx, cy, cz, pageIndex, stream);
         }
 

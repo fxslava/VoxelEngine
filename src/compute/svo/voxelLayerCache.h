@@ -1,5 +1,6 @@
 #pragma once
 
+#include "compute/cuda/cudaGpuProfiler.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/densityArena.h"
 #include "compute/svo/sectorBitstreamStore.h"
@@ -13,7 +14,26 @@
 
 namespace compute::svo {
     struct VoxelLayerCacheConfig {
-        uint32_t slotCount = 64;
+        // ⚠️ MUST BE SEVERAL WHOLE SECTORS, AND 64 WAS ONE.
+        //
+        // faultInSector() decodes an ENTIRE sector -- kPagesPerSector == 64 pages -- for a
+        // caller that asked for one of them, betting that the neighbours will be wanted
+        // soon. With 64 slots that bet could never pay: each fault filled the cache exactly
+        // and evicted the whole of the previous one, so 64 pages were decoded and ~1 used,
+        // over and over. Measured on voxelized_rebake.scene: 731 hits against 2110
+        // evictions, 4253 acquires at 0.638 ms each, 22.6 ms a frame -- which was the whole
+        // of Phase 3.
+        //
+        // Sized in SECTORS for that reason. A slot is SVO_PAGE_VOXELS (32 KiB), so this is
+        // sectors * 64 * 32 KiB of VRAM.
+        // 32 is the knee, measured on voxelized_rebake.scene (frame / acquire avg):
+        //   1 sector  2 MiB  49.5 ms / 0.638 ms   <- one sector's decode evicts the last
+        //   16        32     41.3   / 0.237
+        //   32        64     37.8   / 0.167
+        //   64       128     37.6   / 0.076
+        // Past 32 the acquire keeps getting cheaper but the FRAME does not -- 0.2 ms for
+        // another 64 MiB -- because something else has become the bound.
+        uint32_t slotCount = kPagesPerSector * 32;   // 32 sectors, 64 MiB
     };
 
     struct VoxelLayerCacheStats {
@@ -37,6 +57,11 @@ namespace compute::svo {
         bool isReady() const { return m_cuda != nullptr && m_pool != 0; }
 
         CUdeviceptr acquire(uint32_t macroIdx, CUstream stream);
+
+        // The GPU Compute lane, for the decode dispatch. Handed in rather than reached for,
+        // the same as PingPongMeshCache: the profiler belongs to the geometry manager, and
+        // the decode runs on whatever stream the compositor passes down.
+        void setGpuProfiler(CudaGpuProfiler* profiler) { m_gpuProfiler = profiler; }
 
         void setSectorFaultHandler(std::function<bool(uint32_t lod, uint32_t sectorIndex)> fn) {
             m_onSectorMiss = std::move(fn);
@@ -69,6 +94,8 @@ namespace compute::svo {
         VoxelLayerCacheStats  m_stats;
 
         std::function<bool(uint32_t, uint32_t)> m_onSectorMiss;
+
+        CudaGpuProfiler* m_gpuProfiler = nullptr;
 
         // The layer caches keep a round-robin of their own, permanently. They are
         // not the render cache: a layer slot holds decoded bitstream pages that

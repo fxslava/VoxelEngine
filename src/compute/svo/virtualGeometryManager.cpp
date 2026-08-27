@@ -746,8 +746,13 @@ namespace compute::svo {
         m_densityFilled.clear();
 
         if (m_pages && !m_densityNeeded.empty()) {
-            m_pages->planResidency(m_densityNeeded,
-                                   static_cast<uint32_t>(m_densityNeeded.size()), m_densityOps);
+            {
+                PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: planResidency");
+                m_pages->planResidency(m_densityNeeded,
+                                       static_cast<uint32_t>(m_densityNeeded.size()), m_densityOps);
+            }
+
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: resident census");
 
             // What matters is not how many the plan newly granted -- a page already held is
             // just as good -- but how many of the pages Phase 1 named are actually there for
@@ -772,6 +777,9 @@ namespace compute::svo {
         const auto withhold = [this](const GeometryOperation& op) {
             if (op.evicts()) ++m_stats.evictionsWithheld;
         };
+
+        {
+        PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: commit + fillResidency");
 
         for (const GeometryOperation& op : ops) {
             if (m_batch.size() >= capacity) { withhold(op); continue; }
@@ -801,11 +809,15 @@ namespace compute::svo {
             m_batch.push_back(chunk);
             m_committed.push_back(op);
         }
+        }
 
         // Unlink every committed victim BEFORE Phase 4 hands any of the additions a mesh
         // slot. The slot a victim gives up cannot be reissued while a record still names it.
-        for (const GeometryOperation& op : m_committed) {
-            if (op.evicts()) evictOne(op);
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: evict committed");
+            for (const GeometryOperation& op : m_committed) {
+                if (op.evicts()) evictOne(op);
+            }
         }
 
         std::stable_sort(m_batch.begin(), m_batch.end(),

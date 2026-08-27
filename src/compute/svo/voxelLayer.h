@@ -273,6 +273,11 @@ namespace compute::svo {
         // cache keyed on CsgTree::version() alone goes stale exactly when a layer lands.
         uint64_t generation() const { return m_generation; }
 
+        // Forwarded to every layer's unpack cache, and remembered so a layer added later
+        // gets it too. The decode dispatch is the one thing in here with a GPU cost worth
+        // its own lane.
+        void setGpuProfiler(CudaGpuProfiler* profiler);
+
         bool anyCovers(int32_t cx, int32_t cy, int32_t cz) const;
 
         WorldBounds worldBounds(const SvoWorldConfig& config) const;
@@ -285,6 +290,8 @@ namespace compute::svo {
         std::vector<std::unique_ptr<VoxelLayer>> m_layers;
 
         uint64_t m_generation = 0;
+
+        CudaGpuProfiler* m_gpuProfiler = nullptr;
     };
 
 }

@@ -426,6 +426,13 @@ namespace compute {
                     return index->mayHoldGeometry(lod, unitIdx);
                 });
 
+                // The layer caches decode on the geometry stream, so their zones belong on
+                // the same lane and in the same per-frame block as the mesher's. Wired HERE
+                // rather than beside the density pager: the renderer is built long after
+                // the pager, so up there geometry() is still null and this silently did
+                // nothing -- the GPU lane simply had no decode bar in it.
+                if (m_voxelLayers) m_voxelLayers->setGpuProfiler(geometry->gpuProfiler());
+
                 // Diagnostics only, and deliberately a different question: the oracle above
                 // is one box around the WHOLE tree, so it answers "inside the authored
                 // region". This answers "how many shapes actually reach here", which is what

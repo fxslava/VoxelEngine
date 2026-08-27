@@ -1,4 +1,5 @@
 #include "compute/svo/densityPager.h"
+#include "core/profiler.h"
 
 #include "compute/streaming/packetContainer.h"
 #include "core/logger.h"
@@ -165,6 +166,8 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
 
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
 
+    PROFILE_CPU("pager: makeResident");
+
     m_residencyPolicy.setDemandGrants(purpose != ResidencyPurpose::BoundarySample);
     AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
     m_residencyPolicy.setDemandGrants(true);
@@ -191,14 +194,20 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)outPageIndex * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemsetD8Async(page0, 0, SVO_PAGE_VOXELS, stream));
 
-    bool decoded = decodeInto(macroIdx, outPageIndex, stream);
+    bool decoded = false;
+    {
+        PROFILE_CPU("pager: decodeInto");
+        decoded = decodeInto(macroIdx, outPageIndex, stream);
+    }
 
     if (!decoded && m_sectorStore && m_sectorStore->hasPage(0, macroIdx)) {
+        PROFILE_CPU("pager: faultInSector");
         decoded = faultInSector(macroIdx, slot, outPageIndex, stream);
     }
 
     bool regenerated = false;
     if (!decoded && m_regenerate) {
+        PROFILE_CPU("pager: regenerate");
         regenerated = m_regenerate(cx, cy, cz, outPageIndex, stream);
         if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
 
@@ -220,7 +229,10 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         ++m_stats.deferredAnnouncements;
     }
 
-    m_svo->flushTableToGPU(stream);
+    {
+        PROFILE_CPU("pager: flushTable");
+        m_svo->flushTableToGPU(stream);
+    }
 
     if (decoded)     { ++m_stats.decodes;       return ResidencyStatus::Decoded; }
     if (regenerated) { ++m_stats.regenerations; return ResidencyStatus::Regenerated; }

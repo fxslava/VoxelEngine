@@ -339,6 +339,11 @@ namespace compute::svo {
         // its own sweep walks unit COORDINATES it has not turned into indices yet.
         void setVistaUnitOccupancy(render::VistaRenderManager::UnitOccupancyFn fn);
 
+        // The GPU Compute lane's block for this stream. Shared with anything else that
+        // submits here -- the mesh cache's compaction, and the layer caches' decodes -- so
+        // their zones land on one timeline rather than three.
+        CudaGpuProfiler* gpuProfiler() { return &m_gpuProfiler; }
+
         // Debug isolation. With feedback off the vista is the only thing driving the
         // cache, which is what makes the shells' rotation invariance and their empty-space
         // culling visible rather than merely asserted.

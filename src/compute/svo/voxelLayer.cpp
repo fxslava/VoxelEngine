@@ -306,6 +306,7 @@ namespace compute::svo {
         remove(layer->uuid());
 
         VoxelLayer* raw = layer.get();
+        raw->cache().setGpuProfiler(m_gpuProfiler);
         m_layers.push_back(std::move(layer));
         sortByOrder();
         ++m_generation;
@@ -350,6 +351,13 @@ namespace compute::svo {
             hull = hull.isEmpty() ? box : boundsHull(hull, box);
         }
         return hull;
+    }
+
+    void VoxelLayerRegistry::setGpuProfiler(CudaGpuProfiler* profiler) {
+        m_gpuProfiler = profiler;
+        for (const std::unique_ptr<VoxelLayer>& layer : m_layers) {
+            if (layer) layer->cache().setGpuProfiler(profiler);
+        }
     }
 
     size_t VoxelLayerRegistry::hostBytes() const {

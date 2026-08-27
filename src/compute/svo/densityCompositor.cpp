@@ -1,4 +1,5 @@
 #include "compute/svo/densityCompositor.h"
+#include "core/profiler.h"
 
 #include "core/logger.h"
 
@@ -112,7 +113,11 @@ namespace compute::svo {
             return false;
         }
 
-        const CUdeviceptr srcPage = layer.cache().acquire(macroIdx, stream);
+        CUdeviceptr srcPage = 0;
+        {
+            PROFILE_CPU("blend: cache acquire");
+            srcPage = layer.cache().acquire(macroIdx, stream);
+        }
         if (srcPage == 0) {
             ++m_stats.layerRefusals;
             return false;

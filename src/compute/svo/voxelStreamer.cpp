@@ -1,4 +1,5 @@
 #include "compute/svo/voxelStreamer.h"
+#include "core/profiler.h"
 
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/densityPager.h"
@@ -133,6 +134,7 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     // its coarse bytes at all, which is what "coarse LODs never arrive in large scenes"
     // looks like from the outside.
     if (m_streamQueue) {
+        PROFILE_CPU("stream: service queue");
         m_streamQueue->beginTick(m_config.maxDemandReadsPerTick);
 
         m_stats.readsThisTick  = m_streamQueue->service(m_config.maxSectorReadsPerTick);
@@ -142,7 +144,7 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
 
     if (!m_config.enabled) return;
 
-    drainRetired();
+    { PROFILE_CPU("stream: drainRetired"); drainRetired(); }
 
     const SvoWorldConfig config = m_svo->getWorldConfig();
     const float chunkSizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
@@ -173,6 +175,7 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     }
 
     if (crossedBoundary || ramped) {
+        PROFILE_CPU("stream: rebuildDesiredSet");
         m_lastCamCx = camCx;
         m_lastCamCy = camCy;
         m_lastCamCz = camCz;
@@ -181,7 +184,8 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
 
     uint32_t budget = m_config.maxChunkOpsPerTick;
 
-    const uint32_t evicted = evictChunks(budget);
+    uint32_t evicted = 0;
+    { PROFILE_CPU("stream: evictChunks"); evicted = evictChunks(budget); }
     budget -= std::min(budget, evicted);
 
     m_stats.deferredThisTick = 0;
@@ -203,11 +207,13 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         const uint32_t prefetchBudget = std::max(1u, budget / divisor);
 
         m_stats.prefetchRequested = static_cast<uint32_t>(m_loadQueue.size());
-        const uint32_t prefetchLoaded = loadChunksPaged(m_loadQueue, prefetchBudget);
+        uint32_t prefetchLoaded = 0;
+        { PROFILE_CPU("stream: load prefetch"); prefetchLoaded = loadChunksPaged(m_loadQueue, prefetchBudget); }
 
         const uint32_t prefetchSpent = std::min(prefetchBudget, prefetchLoaded);
-        rebuildVisibleQueue();
-        const uint32_t visibleLoaded = loadChunksPaged(m_visibleQueue, budget - prefetchSpent);
+        { PROFILE_CPU("stream: rebuildVisibleQueue"); rebuildVisibleQueue(); }
+        uint32_t visibleLoaded = 0;
+        { PROFILE_CPU("stream: load visible"); visibleLoaded = loadChunksPaged(m_visibleQueue, budget - prefetchSpent); }
 
         m_stats.visibleLoaded  = visibleLoaded;
         m_stats.prefetchLoaded = prefetchLoaded;
@@ -216,8 +222,8 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         // Push, not pull: guesses about where the camera could turn, filed at the priority
         // a guess deserves. The reads themselves happen at the top of the next tick, after
         // whatever the render path has asked for.
-        queuePrefetchL2(m_config.maxSectorReadsPerTick * kPagesPerSector);
-        queueCoarsePrefetch(camCx, camCy, camCz);
+        { PROFILE_CPU("stream: queuePrefetchL2"); queuePrefetchL2(m_config.maxSectorReadsPerTick * kPagesPerSector); }
+        { PROFILE_CPU("stream: queueCoarsePrefetch"); queueCoarsePrefetch(camCx, camCy, camCz); }
     }
 
     m_stats.residentChunks  = static_cast<uint32_t>(m_resident.size());

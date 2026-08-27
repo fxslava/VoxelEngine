@@ -1,4 +1,5 @@
 #include "compute/svo/sectorCodec.h"
+#include "core/profiler.h"
 
 #include "compute/streaming/packetContainer.h"
 #include "compute/streaming/voxelPacket.h"
@@ -323,23 +324,38 @@ namespace compute::svo {
         if (count == 0 || count > kPagesPerSector) return false;
         if (poolBase == 0) return false;
 
-        if (!clearDestinations(poolBase, pageIndices, count, stream)) return false;
+        {
+            PROFILE_CPU("codec: clear destinations");
+            if (!clearDestinations(poolBase, pageIndices, count, stream)) return false;
+        }
 
         if (compute::streaming::containerFormat(container, bytes) == compute::VOXEL_FORMAT_RAW) {
             return decodeRaw(container, bytes, poolBase, pageIndices, count, stream);
         }
 
         if (m_containerCapacity < bytes) {
+            PROFILE_CPU("codec: grow staging");
             if (m_dContainer) cuMemFree(m_dContainer);
             CUDA_CHECK(cuMemAlloc(&m_dContainer, bytes));
             m_containerCapacity = bytes;
         }
 
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dContainer, container, bytes, stream));
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dPageIndices, pageIndices,
-                                     static_cast<size_t>(count) * sizeof(uint32_t), stream));
+        {
+            // THE DIRECTSTORAGE CANDIDATE. `container` is PAGEABLE host memory -- it came
+            // out of a std::vector in the sector store -- so this is not really async: the
+            // driver has to stage it through a pinned bounce buffer before the copy can be
+            // queued, and the host blocks while that happens. The bytes came off disk, went
+            // into CPU RAM, and are now going to VRAM; only the last hop is visible here.
+            PROFILE_CPU("codec: upload container");
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dContainer, container, bytes, stream));
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dPageIndices, pageIndices,
+                                         static_cast<size_t>(count) * sizeof(uint32_t), stream));
+        }
 
-        m_decoder.decodeBatchAsync(m_dContainer, poolBase, count, m_dPageIndices, stream);
+        {
+            PROFILE_CPU("codec: launch");
+            m_decoder.decodeBatchAsync(m_dContainer, poolBase, count, m_dPageIndices, stream);
+        }
 
         ++m_decodes;
         m_chunksDecoded += count;

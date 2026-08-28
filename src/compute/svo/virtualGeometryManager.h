@@ -440,6 +440,10 @@ namespace compute::svo {
 
         void collectFreeSlots();
 
+        // Sizes the pinned block that carries one batch's requests up and its two counts
+        // back. Returns false if the host memory could not be page-locked.
+        bool resizePinnedBatch(uint32_t entries);
+
         void dispatchEstimate();
 
         void waitForEstimate();
@@ -614,8 +618,30 @@ namespace compute::svo {
         uint32_t m_prevBatchChunks = 0;
         uint32_t m_prevBatchCells  = 0;
 
-        std::vector<uint32_t> m_hostCells;
-        std::vector<uint32_t> m_hostVertices;
+        // ⚠️ PAGE-LOCKED, AND THIS IS THE WHOLE OF WHAT dispatchEstimate() COST.
+        //
+        // cuMemcpyDtoHAsync into an ordinary std::vector is not asynchronous at all: a
+        // PAGEABLE destination forces the driver to finish the copy before it returns,
+        // which means draining every operation already queued on the stream ahead of it.
+        // Measured on voxelized_rebake.scene, that drain was 23.81 ms of a 23.84 ms
+        // dispatchEstimate() -- while the kernel launches it was blamed on cost 0.007 ms
+        // for all of them together.
+        //
+        // One allocation, three views: the requests going up, and the two counts coming
+        // back. `m_batchCapacity` is what m_hostCells.size() used to answer.
+        uint8_t*        m_pinnedBatch    = nullptr;
+        McChunkRequest* m_hostRequests   = nullptr;
+        uint32_t*       m_hostCells      = nullptr;
+        uint32_t*       m_hostVertices   = nullptr;
+
+        // The sampling table rides in the same pinned block for the same reason. It used to
+        // be uploaded from a stack array, which was harmless where it sat -- after the wait,
+        // with the stream already drained -- and is not harmless now that the estimate reads
+        // the table and the upload happens with a full stream in front of it. A PAGEABLE
+        // source makes cuMemcpyHtoDAsync synchronise the stream before it even starts.
+        McLodSampling*  m_hostSampling   = nullptr;
+
+        uint32_t        m_batchCapacity  = 0;
 
         SvoManager::LodSampling m_sampling[SVO_MAX_LODS];
         uint32_t                m_liveLodMask = 0;

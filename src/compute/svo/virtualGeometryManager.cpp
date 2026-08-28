@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -34,7 +35,7 @@ namespace compute::svo {
 
         // The batch arrays are sized from maxChunksPerBatch, so a config that raises it
         // and does not resize them silently keeps the old cap -- applyOperations withholds
-        // every operation past m_hostCells.size() and the new budget buys nothing.
+        // every operation past m_batchCapacity and the new budget buys nothing.
         resizeBatchBuffers();
     }
 
@@ -67,8 +68,48 @@ namespace compute::svo {
         m_batchChunks.reserve(entries);
         m_cellBase.reserve(entries + 1);
 
-        m_hostCells.assign(entries, 0u);
-        m_hostVertices.assign(entries, 0u);
+        resizePinnedBatch(entries);
+    }
+
+    // One page-locked block for the whole batch handshake. Split rather than allocated
+    // three times so there is one thing to free and one capacity to check.
+    bool VirtualGeometryManager::resizePinnedBatch(uint32_t entries) {
+        if (m_batchCapacity == entries && m_pinnedBatch) return true;
+
+        if (m_pinnedBatch) {
+            cuMemFreeHost(m_pinnedBatch);
+            m_pinnedBatch = nullptr;
+        }
+        m_hostRequests = nullptr;
+        m_hostCells    = nullptr;
+        m_hostVertices = nullptr;
+        m_hostSampling = nullptr;
+        m_batchCapacity = 0;
+
+        const size_t requestBytes  = ((size_t)entries * sizeof(McChunkRequest) + 255ull) & ~255ull;
+        const size_t countBytes    = ((size_t)entries * sizeof(uint32_t) + 255ull) & ~255ull;
+        const size_t samplingBytes = (SVO_MAX_LODS * sizeof(McLodSampling) + 255ull) & ~255ull;
+
+        if (cuMemAllocHost(reinterpret_cast<void**>(&m_pinnedBatch),
+                           requestBytes + 2 * countBytes + samplingBytes) != CUDA_SUCCESS) {
+            LOG_ERROR("[VirtualGeometry] Could not page-lock {:.2f} MiB for the batch "
+                      "handshake; the estimate readback would fall back to a pageable copy, "
+                      "which drains the whole stream every batch.",
+                      (requestBytes + 2 * countBytes + samplingBytes) / (1024.0 * 1024.0));
+            m_pinnedBatch = nullptr;
+            return false;
+        }
+
+        m_hostRequests = reinterpret_cast<McChunkRequest*>(m_pinnedBatch);
+        m_hostCells    = reinterpret_cast<uint32_t*>(m_pinnedBatch + requestBytes);
+        m_hostVertices = reinterpret_cast<uint32_t*>(m_pinnedBatch + requestBytes + countBytes);
+        m_hostSampling = reinterpret_cast<McLodSampling*>(
+            m_pinnedBatch + requestBytes + 2 * countBytes);
+        m_batchCapacity = entries;
+
+        std::memset(m_hostCells,    0, countBytes);
+        std::memset(m_hostVertices, 0, countBytes);
+        return true;
     }
 
     void VirtualGeometryManager::resizeBatchBuffers() {
@@ -77,7 +118,7 @@ namespace compute::svo {
         const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
         const uint32_t arena   = cellArenaCells();
 
-        if (m_hostCells.size() == entries && arena == m_cellArenaCells) return;
+        if (m_batchCapacity == entries && arena == m_cellArenaCells) return;
 
         // The stream may still be reading the arrays this is about to free.
         if (m_stream) cuStreamSynchronize(m_stream);
@@ -110,8 +151,7 @@ namespace compute::svo {
         m_batchChunks.reserve(entries);
         m_cellBase.reserve(entries + 1);
 
-        m_hostCells.assign(entries, 0u);
-        m_hostVertices.assign(entries, 0u);
+        resizePinnedBatch(entries);
 
         LOG_INFO("[VirtualGeometry] Batch arrays resized to {} chunk-LOD pairs per batch, "
                  "{} cells of shared mesh arena.", entries, m_cellArenaCells);
@@ -126,6 +166,13 @@ namespace compute::svo {
         if (m_meshBegin)    { cuEventDestroy(m_meshBegin);    m_meshBegin = nullptr; }
         if (m_meshEnd)      { cuEventDestroy(m_meshEnd);      m_meshEnd   = nullptr; }
         if (m_frameDone)    { cuEventDestroy(m_frameDone);    m_frameDone    = nullptr; }
+
+        if (m_pinnedBatch) { cuMemFreeHost(m_pinnedBatch); m_pinnedBatch = nullptr; }
+        m_hostRequests  = nullptr;
+        m_hostCells     = nullptr;
+        m_hostVertices  = nullptr;
+        m_hostSampling  = nullptr;
+        m_batchCapacity = 0;
     }
 
     void VirtualGeometryManager::fenceInto(CUstream consumer) {
@@ -772,7 +819,7 @@ namespace compute::svo {
         m_committed.reserve(ops.size());
         m_batch.reserve(ops.size());
 
-        const size_t capacity = m_hostCells.size();
+        const size_t capacity = m_batchCapacity;
 
         const auto withhold = [this](const GeometryOperation& op) {
             if (op.evicts()) ++m_stats.evictionsWithheld;
@@ -1095,50 +1142,81 @@ namespace compute::svo {
         const uint32_t entries = static_cast<uint32_t>(m_batch.size());
         if (entries == 0) return;
 
-        std::vector<McChunkRequest> requests(entries);
-        for (uint32_t i = 0; i < entries; ++i) {
-            const BatchChunk& chunk = m_batch[i];
-            requests[i] = {
-                static_cast<uint16_t>(chunk.ux), static_cast<uint16_t>(chunk.uy),
-                static_cast<uint16_t>(chunk.uz), static_cast<uint16_t>(chunk.lod)
-            };
+        if (!m_hostRequests || entries > m_batchCapacity) return;
+
+        // ⚠️ BEFORE THE LAUNCH, NOT BEFORE THE MESH. This used to sit in "Issue mesh waves",
+        // which runs AFTER the estimate -- fine while only the mesh quartet read the table,
+        // and a silent corruption the moment the estimate started reading it too: it would
+        // have sized the arena against whatever the table held last. m_sampling does not
+        // change between here and the mesh (refreshSampling runs on config and setup, not
+        // per frame), so one upload a batch still serves both.
+        uploadLodSampling();
+
+        {
+            // Straight into the pinned block. The vector this replaced was pageable, so the
+            // upload out of it went through the driver's bounce buffer as well.
+            PROFILE_CPU("est: build requests");
+            for (uint32_t i = 0; i < entries; ++i) {
+                const BatchChunk& chunk = m_batch[i];
+                m_hostRequests[i] = {
+                    static_cast<uint16_t>(chunk.ux), static_cast<uint16_t>(chunk.uy),
+                    static_cast<uint16_t>(chunk.uz), static_cast<uint16_t>(chunk.lod)
+                };
+            }
         }
 
-        // Opened HERE and not at the top of the function: `requests` is built on the host,
-        // and a zone that spans that build would report the vector as device time. See the
-        // rule at the head of cudaGpuProfiler.h.
+        // Opened HERE and not at the top of the function: the request array is filled on
+        // the host above, and a zone spanning that fill would report it as device time.
+        // See the rule at the head of cudaGpuProfiler.h.
         PROFILE_GPU_CUDA(&m_gpuProfiler, "MC Estimate", m_stream);
 
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dRequests, requests.data(),
-                                     entries * sizeof(McChunkRequest), m_stream));
-        CUDA_CHECK(cuMemsetD32Async(m_dCells,    0, entries, m_stream));
-        CUDA_CHECK(cuMemsetD32Async(m_dVertices, 0, entries, m_stream));
-
-        uint32_t runStart = 0;
-        while (runStart < entries) {
-            const uint32_t lod = m_batch[runStart].lod;
-            uint32_t runEnd = runStart;
-            while (runEnd < entries && m_batch[runEnd].lod == lod) ++runEnd;
-
-            const SvoManager::LodSampling& s = m_sampling[lod];
-            const uint32_t block = (s.dim < 16) ? s.dim : 16;
-
-            m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_chunk_cost_kernel",
-                runEnd - runStart, 1, 1,  block, block, 1,  m_stream,
-                m_dRequests, runStart, runEnd - runStart,
-                s.pageTable, s.pool,
-                s.gridX, s.gridY, s.gridZ, static_cast<int>(s.dim),
-                m_dCells, m_dVertices,
-                s.parents, s.parentCount);
-
-            runStart = runEnd;
+        {
+            PROFILE_CPU("est: upload requests");
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dRequests, m_hostRequests,
+                                         entries * sizeof(McChunkRequest), m_stream));
+            CUDA_CHECK(cuMemsetD32Async(m_dCells,    0, entries, m_stream));
+            CUDA_CHECK(cuMemsetD32Async(m_dVertices, 0, entries, m_stream));
         }
 
-        CUDA_CHECK(cuMemcpyDtoHAsync(m_hostCells.data(),    m_dCells,
-                                     entries * sizeof(uint32_t), m_stream));
-        CUDA_CHECK(cuMemcpyDtoHAsync(m_hostVertices.data(), m_dVertices,
-                                     entries * sizeof(uint32_t), m_stream));
-        CUDA_CHECK(cuEventRecord(m_estimateDone, m_stream));
+        {
+            // ONE LAUNCH FOR THE WAVE, the same paradigm as the mesh quartet: the cascade's
+            // pageTable, pool, grid and dim come out of the sampling table rather than being
+            // kernel arguments, so a batch spanning several cascades no longer has to be cut
+            // into one launch per contiguous LOD run.
+            //
+            // ⚠️ THIS IS NOT WHERE THE TIME WAS. Measured on voxelized_rebake.scene before
+            // the change, the per-run loop issued its launches in 0.007 ms per batch -- all
+            // of them together. What cost 23.81 ms was the readback below, into a PAGEABLE
+            // std::vector, which forced the driver to drain the whole stream before it
+            // returned. Collapsing the launches is worth about six microseconds; it is done
+            // because one launch is simpler than a run loop, not because it is fast.
+            PROFILE_CPU("est: launches");
+
+            // Fixed across every cascade in the batch, which the per-run version could not
+            // do. 16x16 is what LOD0 already used (its dim is 32, clamped to 16); a coarser
+            // cascade's spare threads stride past the end of its dim and add zero.
+            constexpr uint32_t kEstimateBlock = 16;
+
+            // mc.cu carries its own copy of this bound (kMcMaxLodSamplings) because the
+            // batched kernel indexes the sampling table on the DEVICE. If the two ever
+            // disagree the kernel silently drops the cascades past its own limit.
+            static_assert(SVO_MAX_LODS == 11,
+                          "kMcMaxLodSamplings in src/kernels/mc.cu must match SVO_MAX_LODS");
+
+            m_cuda->launchKernel("shaders/mc.ptx|mc_estimate_batched_kernel",
+                entries, 1, 1,  kEstimateBlock, kEstimateBlock, 1,  m_stream,
+                m_dRequests, m_dLodSampling, entries,
+                m_dCells, m_dVertices);
+        }
+
+        {
+            PROFILE_CPU("est: readback");
+            CUDA_CHECK(cuMemcpyDtoHAsync(m_hostCells,    m_dCells,
+                                         entries * sizeof(uint32_t), m_stream));
+            CUDA_CHECK(cuMemcpyDtoHAsync(m_hostVertices, m_dVertices,
+                                         entries * sizeof(uint32_t), m_stream));
+            CUDA_CHECK(cuEventRecord(m_estimateDone, m_stream));
+        }
     }
 
     void VirtualGeometryManager::waitForEstimate() {
@@ -1152,21 +1230,25 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::uploadLodSampling() {
-        McLodSampling table[SVO_MAX_LODS] = {};
+        if (!m_hostSampling) return;
 
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
             const SvoManager::LodSampling& s = m_sampling[lod];
-            table[lod].pageTable   = s.pageTable;
-            table[lod].pool        = s.pool;
-            table[lod].parents     = s.parents;
-            table[lod].gridX       = s.gridX;
-            table[lod].gridY       = s.gridY;
-            table[lod].gridZ       = s.gridZ;
-            table[lod].dim         = s.dim;
-            table[lod].parentCount = s.parentCount;
+            m_hostSampling[lod].pageTable   = s.pageTable;
+            m_hostSampling[lod].pool        = s.pool;
+            m_hostSampling[lod].parents     = s.parents;
+            m_hostSampling[lod].gridX       = s.gridX;
+            m_hostSampling[lod].gridY       = s.gridY;
+            m_hostSampling[lod].gridZ       = s.gridZ;
+            m_hostSampling[lod].dim         = s.dim;
+            m_hostSampling[lod].parentCount = s.parentCount;
         }
 
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dLodSampling, table, sizeof(table), m_stream));
+        // Out of the pinned block, not off the stack. This runs with a full stream in front
+        // of it now, and a pageable source would make the copy synchronise that stream
+        // before it started -- which is the stall this whole pass exists to remove.
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_dLodSampling, m_hostSampling,
+                                     SVO_MAX_LODS * sizeof(McLodSampling), m_stream));
     }
 
     void VirtualGeometryManager::flushMeshWave() {
@@ -1221,6 +1303,15 @@ namespace compute::svo {
 
     void VirtualGeometryManager::meshOperations(const std::vector<GeometryOperation>&) {
         if (m_batch.empty()) return;
+
+        // These were std::vectors until the estimate readback was page-locked, and a vector
+        // is always addressable. A failed cuMemAllocHost leaves them null, and the loop
+        // below indexes them unconditionally -- so refuse the whole wave rather than fault
+        // in it. Nothing meshes this frame; resizePinnedBatch has already said why.
+        if (!m_hostRequests || !m_hostCells || !m_hostVertices) {
+            m_batch.clear();
+            return;
+        }
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Dispatch estimate");
@@ -1278,7 +1369,8 @@ namespace compute::svo {
             // launches then cost the device -- the two sit one above the other in the panel.
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Issue mesh waves");
 
-            uploadLodSampling();
+            // The sampling table is uploaded by dispatchEstimate() now, which runs first and
+            // reads it as well.
 
             m_batchChunks.clear();
             uint32_t placed = 0;

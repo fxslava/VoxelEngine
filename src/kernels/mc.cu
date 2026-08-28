@@ -26,6 +26,10 @@ struct alignas(8) McChunkRequest {
 static_assert(sizeof(McChunkRequest) == 8,
     "McChunkRequest layout mismatch - must match compute/svo/mcContracts.h");
 
+// Mirrors SvoManager::SVO_MAX_LODS. The batched estimate indexes the sampling table by a
+// lod carried in a request, so the kernel needs the bound as a constant of its own.
+static constexpr uint32_t kMcMaxLodSamplings = 11;
+
 struct alignas(8) McLodSampling {
     const uint32_t* pageTable;
     const uint8_t*  pool;
@@ -673,28 +677,18 @@ extern "C" __global__ void mc_count_active_cells_kernel(
     }
 }
 
-extern "C" __global__ void mc_estimate_chunk_cost_kernel(
-    const McChunkRequest* __restrict__ requests,
-    uint32_t requestOffset, uint32_t requestCount,
+// The body both estimate kernels run. Factored so the per-run and the batched entry
+// points cannot drift: they differ only in where the sampling state comes from and which
+// slot the answer lands in, and a chunk's estimate has to be the same number either way or
+// the mesh arena is sized against one thing and filled by another.
+__device__ __forceinline__ void mcEstimateChunkBody(
+    uint32_t cx, uint32_t cy, uint32_t cz,
     const uint32_t* __restrict__ pageTable,
     const uint8_t* __restrict__ lodPool,
     uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
-    uint32_t* __restrict__ out_activeCells,
-    uint32_t* __restrict__ out_vertices,
-    const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
+    const SvoParentCascade* __restrict__ parents, uint32_t parentCount,
+    uint32_t& outActiveCells, uint32_t& outVertices)
 {
-    __shared__ uint32_t sActiveCells;
-    __shared__ uint32_t sVertices;
-
-    const uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
-    if (tid == 0) { sActiveCells = 0; sVertices = 0; }
-    __syncthreads();
-
-    if (blockIdx.x >= requestCount) return;
-
-    const McChunkRequest req = requests[requestOffset + blockIdx.x];
-    const uint32_t cx = req.cx, cy = req.cy, cz = req.cz;
-
     const uint32_t pageState = pageTable[(size_t)cy * gridX * gridZ + (size_t)cz * gridX + cx];
 
     const bool isUniformChunk = svoPageIsSentinel(pageState)
@@ -704,6 +698,8 @@ extern "C" __global__ void mc_estimate_chunk_cost_kernel(
     uint32_t activeCells = 0;
     uint32_t vertexCount = 0;
 
+    // Strided by blockDim, so the block may be ANY shape -- which is what lets the batched
+    // launch use one block size across cascades whose lodDim differ.
     for (uint32_t lz = threadIdx.y; lz < (uint32_t)lodDim; lz += blockDim.y) {
         for (uint32_t lx = threadIdx.x; lx < (uint32_t)lodDim; lx += blockDim.x) {
             for (uint32_t ly = 0; ly < (uint32_t)lodDim; ++ly) {
@@ -730,6 +726,37 @@ extern "C" __global__ void mc_estimate_chunk_cost_kernel(
         }
     }
 
+    outActiveCells = activeCells;
+    outVertices    = vertexCount;
+}
+
+extern "C" __global__ void mc_estimate_chunk_cost_kernel(
+    const McChunkRequest* __restrict__ requests,
+    uint32_t requestOffset, uint32_t requestCount,
+    const uint32_t* __restrict__ pageTable,
+    const uint8_t* __restrict__ lodPool,
+    uint32_t gridX, uint32_t gridY, uint32_t gridZ, int lodDim,
+    uint32_t* __restrict__ out_activeCells,
+    uint32_t* __restrict__ out_vertices,
+    const SvoParentCascade* __restrict__ parents, uint32_t parentCount)
+{
+    __shared__ uint32_t sActiveCells;
+    __shared__ uint32_t sVertices;
+
+    const uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+    if (tid == 0) { sActiveCells = 0; sVertices = 0; }
+    __syncthreads();
+
+    if (blockIdx.x >= requestCount) return;
+
+    const McChunkRequest req = requests[requestOffset + blockIdx.x];
+
+    uint32_t activeCells = 0, vertexCount = 0;
+    mcEstimateChunkBody(req.cx, req.cy, req.cz,
+                        pageTable, lodPool, gridX, gridY, gridZ, lodDim,
+                        parents, parentCount,
+                        activeCells, vertexCount);
+
     mcWarpReduceAdd2(activeCells, vertexCount);
 
     if ((tid & 31u) == 0u) {
@@ -741,5 +768,59 @@ extern "C" __global__ void mc_estimate_chunk_cost_kernel(
     if (tid == 0) {
         out_activeCells[requestOffset + blockIdx.x] = sActiveCells;
         out_vertices[requestOffset + blockIdx.x]    = sVertices;
+    }
+}
+
+// ONE LAUNCH FOR THE WHOLE WAVE. The per-run kernel above takes its cascade's pageTable,
+// pool, grid and dim as arguments, which is what forced the host into one launch per
+// contiguous LOD run; this one reads them out of the sampling table the mesh quartet
+// already uploads, indexed by the request's own lod. Same paradigm as
+// mc_batch_count_kernel and mc_batch_generate_kernel, and the same table.
+//
+// The block shape is fixed by the caller across every cascade in the batch. That is safe
+// because the body strides by blockDim rather than assuming it equals lodDim; threads past
+// a coarse cascade's dim simply contribute zero to the reduction.
+extern "C" __global__ void mc_estimate_batched_kernel(
+    const McChunkRequest* __restrict__ requests,
+    const McLodSampling* __restrict__ samplings,
+    uint32_t requestCount,
+    uint32_t* __restrict__ out_activeCells,
+    uint32_t* __restrict__ out_vertices)
+{
+    __shared__ uint32_t sActiveCells;
+    __shared__ uint32_t sVertices;
+
+    const uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+    if (tid == 0) { sActiveCells = 0; sVertices = 0; }
+    __syncthreads();
+
+    if (blockIdx.x >= requestCount) return;
+
+    const McChunkRequest req = requests[blockIdx.x];
+
+    // The per-run kernel had the HOST index the sampling state and pass it in; this one
+    // indexes a device table by a lod that came off the request, so the bound has to be
+    // re-asserted here or a malformed request reads past the table.
+    if (req.lod >= kMcMaxLodSamplings) return;
+
+    const McLodSampling s = samplings[req.lod];
+
+    uint32_t activeCells = 0, vertexCount = 0;
+    mcEstimateChunkBody(req.cx, req.cy, req.cz,
+                        s.pageTable, s.pool, s.gridX, s.gridY, s.gridZ, (int)s.dim,
+                        s.parents, s.parentCount,
+                        activeCells, vertexCount);
+
+    mcWarpReduceAdd2(activeCells, vertexCount);
+
+    if ((tid & 31u) == 0u) {
+        atomicAdd(&sActiveCells, activeCells);
+        atomicAdd(&sVertices, vertexCount);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        out_activeCells[blockIdx.x] = sActiveCells;
+        out_vertices[blockIdx.x]    = sVertices;
     }
 }

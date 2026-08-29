@@ -57,8 +57,12 @@ namespace compute::svo {
         }
         m_evaluating = true;
 
+        // A baked scene has no primitives and no placements, so the stamp would write
+        // nothing. The page arrives zeroed from DensityPager, which is exactly what an
+        // empty CSG stack would have left, so the layer blend below is unaffected --
+        // and skipping keeps layerOnlyChunks meaningful instead of always zero.
         bool csg = false;
-        if (m_rocks && m_rocks->isReady()) {
+        if (m_rocks && m_rocks->isReady() && m_rocks->hasGenerativeWork()) {
             PROFILE_CPU("gen: csg");
             csg = m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, false);
             if (csg) ++m_stats.csgEvaluations;

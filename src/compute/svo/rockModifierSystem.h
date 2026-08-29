@@ -110,6 +110,14 @@ namespace compute::svo {
 
         const CsgTree& csgTree() const { return m_csg.tree(); }
 
+        // Is there anything on the live procedural side to stamp at all? A fully baked
+        // scene has an empty tree and no placements, and regenerateChunk() then costs a
+        // pageable H2D copy per chunk to stamp nothing -- and a pageable copy synchronises
+        // the stream it is issued on.
+        bool hasGenerativeWork() const {
+            return m_csg.hasWork() || !m_placements.empty();
+        }
+
         uint32_t applyCsgEdits(CUstream stream);
 
         void markDensityDirty(const WorldBounds& region) { m_csg.tree().markRegionDirty(region); }

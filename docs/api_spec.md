@@ -1,5 +1,28 @@
 # DX12 Engine API Specification
 
+> ## ⚠️ FROZEN at v0.10.0 (April 2026). Do not read §1–§11 as current.
+>
+> The changelog below is a genuine historical record and is kept for that. **The API reference
+> sections after it are not maintained** and describe an engine roughly a third of the size of
+> the present one — the whole of `src/compute/svo/` (CSG, paging, the codec, virtual geometry,
+> the vista) and the whole of `src/editor/` post-date it and appear nowhere here.
+>
+> **Read [`docs/architecture/`](architecture/README.md) instead.** In particular
+> [`07-module-map.md`](architecture/07-module-map.md) is the "where do I look for what" table
+> this document used to be.
+>
+> **Known-wrong specifics, verified at `d04448a`** — these are the ones most likely to be acted on:
+>
+> | §10 / §11 says | the code |
+> |---|---|
+> | the `HybridPipeline` runs **6 passes** | it runs **12**. Missing here: `IndirectVoxelPass`, `PageIdFeedbackPass`, `WorldPosProbePass`, `DebugViewPass`, `GridPass`, `CursorBoxPass` |
+> | `renderer::vertex` is a **48-byte** contract of four fields | it has **five** — `tangent` was added — so it is **60 bytes**. That number is also `PingPongMeshCache::kVertexStride` and the stride the shell shader's input layout declares, and getting it wrong misreads every mesh buffer in the engine |
+> | `SimulationEngine::update(entt::registry&, float dt)`, with *"DX12 fence sync and ECS iteration currently stubbed"* | `update(registry, dt, waitValue, signalValue)`. Neither is stubbed: the fence handshake is the frame's ordering primitive (see [`05-execution-and-sync.md`](architecture/05-execution-and-sync.md)) |
+> | `ParticleSoA` | `ParticleSlice` |
+> | `CollisionNode` — *Planned* | implemented (`src/kernels/collision.cu`) |
+> | `ForcesNode` — *Planned* | does not exist; `KinematicsNode` took that role |
+> | `dx12Renderer` is the application renderer | it still exists, but the editor runs `editor::EditorRenderer` — offscreen scene target plus an ImGui-only swap chain — and **`EditorApp` is the real composition root** |
+
 **Current Version:** `v0.10.0`
 **Date:** April 2026
 

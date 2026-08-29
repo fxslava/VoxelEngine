@@ -1,11 +1,17 @@
 # Virtual Geometry and Procedural Geometry — Architecture Reference
 
-**Audited revision:** `develop` @ `f7de4f6`
+**Audited revision:** `develop` @ `d04448a`
+**Previously audited at:** `f7de4f6`. §4.1, §4.2 and §10 were rewritten at the re-audit —
+the static per-cascade page partition they described has been deleted from the engine.
 **Scope:** the indirection, residency, caching and invalidation model behind the density
 (voxel) pipeline and the geometry (mesh) pipeline.
 **Method:** every claim below was read out of the source at the revision named above. Where the
 existing design documents (`docs/virtualVoxelPaging/design.md`, `docs/packetStreaming/design.md`)
 disagree with the code, the code wins and the difference is called out in §8.
+
+> **Re-stamping rule.** This header names the revision every claim below was read at. A
+> `docs:` commit that edits this file without re-reading it must not move that hash — a
+> stale audit that *looks* current is worse than one that admits its age.
 
 ---
 
@@ -131,11 +137,19 @@ struct MeshSlice { uint32_t firstVertex, vertexCount; };  // 8 B, stride written
 `generation` stamp.
 
 > **Note on the draw path.** The GPU indirection table is published every time the layout moves,
-> but **the current draw path does not read it**. `VoxelRenderManager` walks
-> `MeshResolution::drawList(lod)` on the CPU and uploads `D3D12_DRAW_ARGUMENTS` into
-> `m_dMeshCmds[frameSlot][lod]`, which `IndirectVoxelPass` fires with `ExecuteIndirect`
+> but **the current draw path does not read it**. `VoxelRenderManager` walks a draw list on the
+> CPU and uploads `D3D12_DRAW_ARGUMENTS` into `m_dMeshCmds[frameSlot][lod]`, which
+> `IndirectVoxelPass` fires with `ExecuteIndirect`
 > ([indirectVoxelPass.cpp:329](../../src/renderer/passes/indirectVoxelPass.cpp:329)). The table is
 > therefore *staged* for a future GPU-driven cull, not load-bearing today.
+>
+> **Whose list, though** — corrected at the `d04448a` re-audit. The commands are built from
+> `VistaRenderManager::drawList(lod)`, the vista's own top-down traversal, not from
+> `MeshResolution`'s record walk (`VoxelRenderManager::activeDrawList`,
+> [voxelRenderManager.cpp:687](../../src/compute/svo/voxelRenderManager.cpp:687)).
+> `MeshResolution::buildDrawLists` still runs every frame, but only to feed the budget governor
+> and the draw-resolution counters. What is drawn is a function of the vista, which is what makes
+> overlap unrepresentable rather than merely unlikely.
 
 ### 2.5 Storage indirection — sector keys
 
@@ -203,7 +217,14 @@ pipeline is sparse-voxel-octree.
 
 ## 4. Question 3 — Are the density and geometry caches truly unified pools?
 
-### 4.1 Density VRAM — one buffer, one page size, **statically partitioned**
+### 4.1 Density VRAM — one buffer, one page size, **one ledger, no partition**
+
+> **Rewritten at the `d04448a` re-audit.** This section previously described a static
+> per-cascade page partition with eleven cascade-local LRUs. That is gone: commit
+> `57f21fe` ("one ledger over the whole density pool, nothing reserved") deleted the
+> reserves, and the reservations that briefly replaced them became ceilings and then were
+> deleted too. `m_lod0Reserve`, `m_coarseReserve` and `CoarsePagerConfig::pagesPerCascade`
+> no longer exist anywhere in `src/`.
 
 `UnifiedPagePool` ([unifiedPagePool.h](../../src/compute/memory/unifiedPagePool.h)) is a single
 `cuMemAlloc` of `pageCount × 32 KiB`, handed out through a free ring, with a one-byte
@@ -211,23 +232,31 @@ pipeline is sparse-voxel-octree.
 table stores indices into this one allocation, and `getCoarsePool(lod)` returns the *same base
 pointer* for every cascade — the cascade separation is in the index, not the buffer.
 
-So the buffer is genuinely unified. **The allocation policy is not dynamic**:
+The allocation policy is dynamic, and there is exactly one of it:
 
-* `SvoManager::initialize()` claims `maxPages` for LOD0 up front into `m_lod0Reserve`
-  ([svoManager.cpp:41](../../src/compute/svo/svoManager.cpp:41)).
-* `initializeCoarseCascade(lod, n)` claims `n` pages up front into `m_coarseReserve[lod]`
-  ([svoManager.cpp:470](../../src/compute/svo/svoManager.cpp:470)), sized by
-  `CoarsePagerConfig::pagesPerCascade`, default `{0, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 8}`.
-* Those reserves are held for the process lifetime. If cascade 1 is thrashing and cascade 7 is
-  idle, **no page moves between them**. A cascade that cannot get its full reserve is disabled
-  outright rather than run short.
-* Residency is also per-cascade: `DensityPager` owns one `DensityArena` for LOD0;
-  `CoarsePager` owns `DensityArena m_arena[SVO_MAX_LODS]`, each sized to its own reserve, each with
-  its own LRU, pin set and eviction counters.
+* **One ledger.** `CascadeBudgetCoordinator` owns the `PageKey -> page` map over all eleven
+  cascades. `GlobalPageManager` is a thin facade over it plus one `CascadePageOwner` per
+  cascade; it adds no second ledger and no second ranking.
+* **Every cascade registers.** `DensityPager` registers cascade 0
+  ([densityPager.cpp:82](../../src/compute/svo/densityPager.cpp:82)); `CoarsePager` registers
+  1..N ([coarsePager.cpp:71](../../src/compute/svo/coarsePager.cpp:71)). The coordinator is
+  built with `maxLod = SVO_MAX_LODS`
+  ([simulationEngine.cpp:141](../../src/compute/simulationEngine.cpp:141)).
+* **`CoarsePager` allocates nothing.** `makeResident()` reads `m_pages->pageOf(key)` and
+  returns `ArenaFull` if the shared ledger has no page for it
+  ([coarsePager.cpp:236](../../src/compute/svo/coarsePager.cpp:236)). All allocation happens
+  upstream, in Phase 3's `GlobalPageManager::planResidency()`. The coarse pager is a *filler*,
+  not an allocator.
+* **There are exactly two `DensityArena`s in the engine**, and neither is per-cascade:
+  `DensityPager::m_arena` (the LOD0 slot table, 1:1 with pool pages) and
+  `VoxelLayerCache::m_arena` (a round-robin over decoded layer pages, deliberately outside the
+  ledger because nothing else can name its slots).
+* **A thrashing near cascade takes pages from an idle far one**, because they are drawn from
+  the same free ring. What orders the contest is not a partition but the queue sort:
+  coarse-first on addition, fine-first on eviction, with a resident-children veto.
 
-**Verdict:** one physical pool with a uniform page size and cross-cascade addressing — but a
-*static* per-cascade partition with per-cascade LRU on top. "Unified allocation" in the physical
-sense, not in the "any cascade may grow into any other's memory at runtime" sense.
+**Verdict:** one physical pool, one uniform page size, one ledger, one ranking. Unified in
+both senses — physical *and* "any cascade may grow into any other's memory at runtime".
 
 Two exceptions worth knowing: the legacy mip pools `m_lodPools[1..2]` are separate `cuMemAlloc`s
 outside the unified pool, and are dead whenever coarse cascades are up.
@@ -239,9 +268,12 @@ default 1024 MiB, shared by **every cascade with no reservation whatsoever**:
 
 * `appendMesh(macroIdx, lod, count)` bump-allocates from one scratch head; `promoteScratch()`
   copies scratch into the active pool at one head. There is no per-LOD budget or free list.
-* Invalidations mark blocks dead; when `deadFraction ≥ 0.35` (or the head would overflow),
-  `compactAndSwap()` relocates **all** live blocks — of every cascade, interleaved — into the
-  other buffer and rewrites the table.
+* Invalidations mark blocks dead; `compactAndSwap()` relocates **all** live blocks — of every
+  cascade, interleaved — into the other buffer and rewrites the table. **There is no dead-fraction
+  threshold.** It runs unconditionally, every frame, and the buffers swap even when there was
+  nothing to move ([pingPongMeshCache.cpp:437](../../src/compute/svo/pingPongMeshCache.cpp:437)).
+  The stated reason is that a conditional compaction is a scheduling variable you have to reason
+  about on every frame it does *not* run. `deadFraction()` survives as a statistic only.
 * Relocation is legal precisely because a run's vertices are stored in **cascade-local voxel
   units** and the world transform is applied per-LOD at draw time, and because the index buffer was
   dropped (`out_indices[i] = i` was redundant). A block is therefore freely relocatable by a flat
@@ -250,9 +282,17 @@ default 1024 MiB, shared by **every cascade with no reservation whatsoever**:
   are diagnostics only; they do not gate allocation.
 
 Pressure is applied by a *policy* layer instead of a partition: `MeshResolution::enforceBudget()`
-runs `planMeshBudget()` over distance-sorted candidates and drops the runs that exceed
-`MeshBudgetRings::budgetVertices`, demoting to a coarser LOD before evicting a chunk outright
-([meshBudget.h](../../src/compute/memory/meshBudget.h)).
+runs `planMeshBudget()` and drops the runs that exceed `MeshBudgetCeiling::budgetVertices`
+([meshBudget.h:16](../../src/compute/memory/meshBudget.h:16)).
+
+> **Capacity is the only input.** The ceiling is 85% of the pool's vertex capacity and nothing
+> else ([voxelRenderManager.cpp:476](../../src/compute/svo/voxelRenderManager.cpp:476)). This
+> section previously said the planner was handed the engine's distance bands and deleted any run
+> whose unit had fallen behind its cascade's ring — that was the treadmill, and commit `2cf8536`
+> removed it. Distance now only *orders* the sweep once the ceiling is already breached; it
+> demotes nothing on its own, and a nonzero sweep count is real memory pressure rather than a
+> camera that moved. The `m_bandsKnown` gate went with the bands: the pool can overflow before the
+> first band table arrives.
 
 `MeshBlockAllocator` — the size-classed segregated-free-list allocator with 45 classes — is **not**
 used by this cache. It backs `VramPacketManager` in the packet-streaming subsystem only.
@@ -629,10 +669,14 @@ At `f7de4f6` the following are **done** but still listed otherwise:
 * **5b — codec in.** Listed "not started"; `SectorEncoder`/`SectorDecoder` are wired through
   `DensityPager`, `CoarsePager` and `OfflineVoxelizer`, with a `RAW` format alongside `CA`.
 
-`docs/packetStreaming/design.md` §7's statement that the packet tiers are "not yet consumed by the
-density path" **still holds**: `compute::streaming` is wired into the editor
-(`editorVoxelWorld::waterfall`) and moves payloads, but the density pipeline's compressed tier is
-`BitstreamArena` + `SectorBitstreamStore`, not the packet waterfall.
+`docs/packetStreaming/design.md` §7 has since been rewritten; at `f7de4f6` its "not yet consumed
+by the density path" **held**, and at `d04448a` the picture is more specific:
+`WaterfallBitstreamStore` **is** installed as the `TieredBitstreamStore`'s durable tier
+([editorVoxelWorld.cpp:914](../../src/editor/editorVoxelWorld.cpp:914)), so the seam is wired —
+but nothing calls `put` on it outside the test suite, so no density flows through it either way.
+The density pipeline's live compressed tier is still `BitstreamArena` + `SectorBitstreamStore`.
+§7's three *decoder* blockers are all gone: the decode takes page indices and a chunk mask, and
+takes its stream as an argument.
 
 Neither document describes the coarse cascade stack (§3, §5) or the group draw resolution (§7.1);
 those postdate both.
@@ -641,14 +685,20 @@ those postdate both.
 
 ## 10. Known open items
 
-1. **No cross-fade with coarse cascades on** (§7.2). The shipping path pops at cascade
-   transitions; the dither machinery only runs on the non-coarse path.
+1. **No cross-fade with coarse cascades on** (§7.2) — and this is now a **decision, not a gap.**
+   `extractRenderData` sets `blend.solidCount = blend.proceduralCount = drawList(lod).size()` and
+   leaves `fadeOutCount` / `fadeInCount` at zero, so the two fade groups draw nothing
+   ([voxelRenderManager.cpp:1996](../../src/compute/svo/voxelRenderManager.cpp:1996)). The
+   top-down list is a *partition*: a unit is drawn at one cascade or at none, because
+   cross-fading two cascades over one volume is exactly the overlap the traversal exists to make
+   impossible. The dither machinery survives on the non-coarse path only.
 2. **No geometric seam repair between cascades** (§7.3). Cracks at group boundaries are possible
    and stable rather than shimmering.
-3. **Static per-cascade page partition** (§4.1). The unified pool cannot rebalance between a
-   thrashing near cascade and an idle far one at runtime.
+3. ~~**Static per-cascade page partition** (§4.1).~~ — **resolved at `57f21fe`.** One ledger over
+   the whole pool, nothing reserved; a thrashing near cascade and an idle far one draw from the
+   same free ring. See the rewritten §4.1.
 4. **The GPU mesh indirection table is published but unread** (§2.4). Draw args are still built on
-   the CPU each frame.
+   the CPU each frame. *(Still open at `d04448a`.)*
 5. **`fallbackMask` runs are boxes of coarser content** (§6.3b). Correct extent, approximate
    field — visible as a resolution discontinuity inside an otherwise fine region until the real
    page arrives.

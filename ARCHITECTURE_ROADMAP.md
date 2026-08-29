@@ -351,7 +351,7 @@ to supersampling that node alone.
 | Component | Guarantee |
 |---|---|
 | `UnifiedPagePool` | One contiguous region of uniform 32 KiB pages behind every cascade. Zero external fragmentation by construction. |
-| `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger, and passive: it applies the operations it is handed and searches for nothing. Refuses an orphan. Wired for LOD0. |
+| `CascadeBudgetCoordinator` | Sole owner of the `PageKey -> page` ledger, and passive: it applies the operations it is handed and searches for nothing. Refuses an orphan. **Wired for all eleven cascades** — built with `maxLod = SVO_MAX_LODS`, `DensityPager` registers cascade 0 and `CoarsePager` registers the rest. |
 | Density victim selection | `GlobalPageManager::planResidency()` is the only place a density victim is chosen, over the geometry frame's own sorted queues in `virtualGeometryFrame.{h,cpp}`. There are **no per-cascade ceilings**: `zipDensity` takes a victim when the pool has no free page and for no other reason, exactly as the geometry zip does. |
 | Double-buffered page tables | The fine table and the eleven coarse tables have two device buffers each. Writes land on the back; Phase 3 flips. 1.43 MiB more VRAM on the editor world. |
 | `PingPongMeshCache` | The engine's only geometry store. Two linear buffers plus a frame scratch, compaction instead of a free list, handles stable across compaction, zero CUDA allocations at runtime. |
@@ -362,11 +362,16 @@ to supersampling that node alone.
 | Geometry budget governor | Runs every tick, ahead of the bake's reservations. The mesh pool no longer refuses allocations under load. Gated on a non-empty visible set: an empty PageID readback means *no information*, never *nothing is visible*. |
 | Deterministic unattended runs | `--headless` (implied by `--exit-after-frame`) follows a fixed three-waypoint camera route and pins the scene target to 1920x1080, so the dock layout cannot starve `PageIdFeedback` of tiles and stray input cannot move the eye. Two runs of one build see the same chunks at the same frames. |
 
-**Three of these guarantees are being superseded rather than extended.**
-`CascadeBudgetCoordinator`'s transactional ancestor chain, `PingPongMeshCache`'s
-threshold-driven compaction and the single-tick bake's estimate/mesh split are all replaced by
-the four-phase pipeline. They are recorded here as what the code guarantees today, not as what it
-guarantees after the migration.
+**Two of these guarantees have since been superseded rather than extended.**
+`CascadeBudgetCoordinator`'s transactional ancestor chain and the single-tick bake's
+estimate/mesh split are both replaced by the four-phase pipeline. They are recorded here as what
+the code guarantees today, not as what it guarantees after the migration.
+
+`PingPongMeshCache`'s threshold-driven compaction was the third, and that supersession has
+**landed**: `compactAndSwap()` runs unconditionally every frame, with no dead-fraction threshold
+and no deferred swap, and the buffers swap even when there was nothing to move. A conditional
+compaction is a scheduling variable that has to be reasoned about on every frame it does not run;
+a scan over a few thousand blocks is not.
 
 **A record may not store an offset.** `compactAndSwap()` relocates every live block, so a
 `firstVertex` captured at publish time is wrong the moment a compaction runs. A record stores
@@ -375,10 +380,18 @@ the handle; `IMeshRunSource::resolveRun()` resolves it at list-build time.
 **Release order is part of the contract.** A segregated free list handed its blocks back in a
 different order hands different offsets out afterwards.
 
-**A pager that owns its ledger spans only the cascade it registers.** `DensityPager`'s private
-`GlobalPageManager` is built with `maxLod = 1`, so a LOD0 page is a root there and implies no
-ancestor chain to fund. `CoarsePager` and every `VoxelLayerCache` keep the built-in LRU; the
-layer caches keep it permanently.
+**A pager that owns its ledger spans only the cascade it registers — and in the wired engine none
+of them does.** `SimulationEngine` builds one `GlobalPageManager` at `maxLod = SVO_MAX_LODS` and
+injects it into both pagers before either initialises, so every cascade shares one ledger and one
+ranking. `DensityPager::m_ownedPages` — a private manager at `maxLod = 1`, where a LOD0 page is a
+root and implies no ancestor chain to fund — survives only as the fallback for a pager constructed
+without an injected manager, which is the shape the unit tests use.
+
+`CoarsePager` keeps **no** LRU of its own: it holds no `DensityArena` at all and allocates
+nothing, reading `pageOf(key)` and reporting `ArenaFull` when the shared ledger has no page for
+it. The only built-in LRU left is `VoxelLayerCache`'s round-robin, and that one is permanent —
+a layer slot holds decoded pages nothing outside the class can name, so there is no global ledger
+to plan it against.
 
 **`MeshBlockAllocator` does not die with the geometry path.** `VramPacketManager` reuses it for
 64-byte packet granules, and it keeps its suite.
@@ -1067,13 +1080,20 @@ factor 0.5. 32,768 resident pages costs 768 KiB.
   table has no empty descendant cells to broadcast into, and inserting an entry per covered
   descendant is catastrophic — one LOD6 page covers 262,144 LOD0 chunks.
 
-### 2. Migrate the coarse cascades
+### 2. Migrate the coarse cascades — **landed**
 
-Makes the pyramid and the cascade-major order load-bearing: `requestPage()` becomes a real
-chain operation across eleven levels rather than a single-level grant.
+The pyramid and the cascade-major order are load-bearing now. Residency planning is a real
+chain operation across eleven levels rather than a single-level grant:
+`GlobalPageManager::planResidency()` runs `expandNeededAncestors(m_needed, maxLod())` before it
+builds either queue, so asking for a fine page funds every ancestor of it, and a guarantee
+propagates *upward* — an ancestor of a guaranteed chunk is what the puller reads while the chunk
+itself is still baking.
 
-**Cost:** ~14.3% ancestor overhead on the page budget for a dense resident subtree (the series
-`1 + 1/8 + 1/64 + ... = 8/7`), plus a permanently resident root set.
+`CoarsePager` registers every cascade it handles with the shared ledger and allocates nothing of
+its own; it is a filler over pages the plan already granted.
+
+**Cost, as designed:** ~14.3% ancestor overhead on the page budget for a dense resident subtree
+(the series `1 + 1/8 + 1/64 + ... = 8/7`), plus a permanently resident root set.
 
 ### 3. Filtered coarse density
 

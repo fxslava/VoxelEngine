@@ -7,9 +7,17 @@
 See [§3.6](#36-sequencing) for what has landed.
 
 > **Correction (post-implementation).** The fully-solid figure originally given as 65 558 B omitted the
-> 16-byte stream header. The measured value is **65 574 B**, now asserted by
+> stream header. With the 16-byte header of the day the measured value was **65 574 B**, exercised by
 > `VolumetricTopology.SolidChunkIsAllInteriorExceptItsFaces`. The ratio (0.50×) and every conclusion drawn
 > from it are unchanged. The shell-only target is correspondingly 11 578 B rather than ≈11 560 B.
+>
+> **Second correction (`d04448a` audit).** `VoxelBitstreamHeader` is now **24 bytes**, not 16 —
+> `occupancyLo` / `occupancyHi` were added so a container can say which of its 64 slots it holds
+> (`static_assert(sizeof(VoxelBitstreamHeader) == 24)`). Every figure in this document that
+> includes the header is therefore 8 bytes low; the solid-chunk figure is **65 582 B**. The ratios
+> move in the fourth decimal place and no conclusion changes.
+> `tests/suites/test_volumetric_prep.cpp:494` still prints `65574` as its hardcoded baseline —
+> a display constant, not an assertion, and the one place the old number is still emitted.
 
 ---
 

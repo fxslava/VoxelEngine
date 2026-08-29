@@ -1,6 +1,11 @@
-# Technical Specification: Render Graph (v1.1)
-**Date:** April 2026
+# Technical Specification: Render Graph (v1.2)
+**Date:** April 2026 · **re-verified** against `develop` @ `d04448a`
 **Status:** Production — Smart Linear Barrier List
+
+> **v1.2 changes.** `readIndirect` and `setShaderResourceState` were missing from §3.2 and §4;
+> `compile()`'s return value and its allocation-failure path were undocumented; the GPU timestamp
+> integration in §3.3 is new; and four references to a `tech_debt.md` that does not exist now
+> point at §7.
 
 ---
 
@@ -9,7 +14,7 @@
 The Render Graph provides declarative GPU pass submission with automatic `D3D12_RESOURCE_BARRIER` generation. It decouples resource dependency declaration (Setup phase) from GPU command recording (Execute phase), and manages transient VRAM allocation through the `renderTargetManager` pool.
 
 **What it is:** A smart linear barrier list with resource pooling.
-**What it is not:** A true DAG with topological sort, pass culling, or VRAM lifetime aliasing. These are tracked in `tech_debt.md`.
+**What it is not:** A true DAG with topological sort, pass culling, or VRAM lifetime aliasing. These are listed in §7.
 
 ---
 
@@ -44,7 +49,7 @@ Resources fall into two categories:
 Each call to `addPass<PassData>(name, setupFn, executeFn)` produces a `PassRecord` that stores:
 
 - Pointer to the typed `rgPass<PassData>` object containing the execute lambda.
-- Dependency lists populated during setup: `reads`, `writesRtv`, `readsDepth`, `writesDepth`, `writesCopyDst`, `readsCopySrc`, `presents`, `readsCompute`, `writesCompute`.
+- Dependency lists populated during setup: `reads`, `writesRtv`, `readsDepth`, `writesDepth`, `writesCopyDst`, `readsCopySrc`, `presents`, `shaderResourceOuts`, `readsCompute`, `writesCompute`, `readsIndirect`.
 - `autoBarriers`: the `D3D12_RESOURCE_BARRIER` array computed by `compile()`.
 
 ---
@@ -72,11 +77,25 @@ graph.addPass<MyData>("GeometryPass",
 );
 ```
 
-### 3.2 Compile Phase (`renderGraph::compile()`)
+### 3.2 Compile Phase (`[[nodiscard]] bool renderGraph::compile()`)
 
-Executed once per frame before `execute()`. Steps:
+Executed once per frame before `execute()`. **It returns `bool`, and the caller must honour it** —
+`false` means this frame has no valid resource set and `execute()` must not be called:
+
+```cpp
+if (frameGraph.compile()) frameGraph.execute(&frameList);
+frameGraph.clear();
+```
+
+Steps:
 
 1. **Resource Allocation:** For each non-imported virtual resource with no physical backing, calls `renderTargetManager::acquire(textureDesc)` or `acquireBuffer(bufferDesc)`.
+
+   **On failure it retries once**, after `rtManager->flushRetired(/*waitForGpu=*/true)` has
+   reclaimed every retired transient. If the second attempt also fails, `compile()` logs the
+   resource by name and returns `false` — **dropping the frame rather than recording passes
+   against a resource that does not exist.** An imported resource that arrives with a null
+   pointer is refused the same way.
 
 2. **Barrier Generation:** For each `PassRecord`, iterates dependency lists in declaration order and emits the minimal transition to bring the resource into the required state:
 
@@ -89,12 +108,19 @@ Executed once per frame before `execute()`. Steps:
 | `readCopySrc` | `COPY_SOURCE` |
 | `writeCopyDest` | `COPY_DEST` |
 | `setPresentState` | `PRESENT` |
+| `setShaderResourceState` | `PIXEL_SHADER_RESOURCE` |
 | `readCompute` | `NON_PIXEL_SHADER_RESOURCE` |
 | `writeCompute` | `UNORDERED_ACCESS` |
+| `readIndirect` | `INDIRECT_ARGUMENT` |
+
+`readIndirect` is what every `ExecuteIndirect` argument buffer declares — `IndirectVoxelPass`
+imports the tile args and the eleven per-cascade command buffers through it. `setShaderResourceState`
+declares a resource a pass *leaves* readable rather than one it reads, which is how a pass that
+writes a UAV hands it to the next pass's SRV without that pass having to re-declare it.
 
 A `UAV` barrier (not a transition) is generated when a resource transitions from `UNORDERED_ACCESS` to `UNORDERED_ACCESS` — this flushes L2 cache between dependent Compute passes.
 
-**Important limitation:** All barriers use `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`. Per-mip and per-slice tracking is not implemented (see tech_debt.md §1).
+**Important limitation:** All barriers use `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`. Per-mip and per-slice tracking is not implemented (§7).
 
 3. **State is persistent:** `VirtualResource::currentState` carries over between passes within the same frame. Each transition updates both the virtual record and the physical resource via `gpuResource::setState()`.
 
@@ -104,9 +130,16 @@ Iterates `passRecords` in submission order:
 
 1. Injects `autoBarriers` via `ResourceBarrier()`.
 2. For each `writesRtv` entry: clears the RTV if `shouldClear = true`, collects CPU handles.
-3. For `writesDepth`: clears DSV to `1.0f / 0`.
+3. For each `writesDepth` entry: clears the DSV to `1.0f / 0` if `shouldClear = true`, binds it.
 4. Calls `OMSetRenderTargets` if any RTV or DSV is declared.
-5. Calls `cmdList.beginEvent` (PIX marker), then `passPtr->execute(context, cmdList)`.
+5. Calls `cmdList.beginEvent` (PIX marker), opens a **GPU timestamp zone**, then
+   `passPtr->execute(context, cmdList)`.
+
+**GPU timing.** `setGpuProfiler(rhi::GpuTimestampProfiler*)` is optional; null (the default)
+records nothing. When set, `execute()` opens one zone per pass carrying the same name the PIX
+marker does, so a capture and the profiler timeline agree about what a pass is called. The zone
+brackets the pass's **own commands and not its barriers** — those are issued above it and belong
+to whoever caused the transition, not to the pass that has to wait for it.
 
 ### 3.4 Clear Phase (`renderGraph::clear()`)
 
@@ -123,20 +156,22 @@ rgResourceHandle createBuffer(name, bufferDesc)             // transient buffer
 rgResourceHandle createPersistentTexture(name, textureDesc) // cross-frame texture
 rgResourceHandle importResource(name, gpuResource*, initialState)
 
-// Resource lookup (O(N) linear scan — see tech_debt.md §5)
+// Resource lookup (O(N) linear scan — see §7)
 rgResourceHandle getTexture(name)
 rgResourceHandle getBuffer(name)
 
 // Dependency declaration (call from setup lambda only)
 void read(handle)                           // SRV read in pixel shader
 void writeRenderTarget(handle, clear=true)  // RTV write, optional clear
-void writeDepthStencil(handle)              // DSV write + clear
+void writeDepthStencil(handle, clear=true)  // DSV write, optional clear
 void readDepthStencil(handle)               // DSV read-only bind
 void writeCopyDest(handle)                  // COPY_DEST
 void readCopySrc(handle)                    // COPY_SOURCE
 void setPresentState(handle)                // transition to PRESENT
+void setShaderResourceState(handle)         // leave readable as PIXEL_SHADER_RESOURCE
 void readCompute(handle)                    // NON_PIXEL_SHADER_RESOURCE
 void writeCompute(handle)                   // UNORDERED_ACCESS (UAV)
+void readIndirect(handle)                   // INDIRECT_ARGUMENT (ExecuteIndirect args)
 ```
 
 ---
@@ -175,7 +210,7 @@ uint32_t                    getUavIndex(handle)   // bindless heap index
 
 ---
 
-## 7. Known Limitations (refer to tech_debt.md for full details)
+## 7. Known Limitations
 
 - **No topological sort or pass culling.** Passes execute in submission order regardless of whether their outputs are consumed.
 - **No per-mip / per-slice state tracking.** `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` is always used. Mipmap generation passes must manage their own barriers externally.

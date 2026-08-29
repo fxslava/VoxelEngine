@@ -1,7 +1,12 @@
 # AST CSG — Technical Design Document
 
-**Status:** **revision 2**, partially implemented. Steps 1, 2, 8 and 9 of §7/§12.2 have landed
-on `develop`; everything from the compiler (§3) onward is still design only.
+**Status:** **revision 2**, largely implemented. The two tables below say what has landed;
+the second one is the compiler-and-downward half, which **is** on `develop` and runs every frame.
+
+> **Corrected at the `d04448a` audit.** This line previously read "everything from the compiler
+> (§3) onward is still design only", which contradicted the very table under it. The compiler,
+> the ISA, the interpreter and the evaluator all landed with revision 2 —
+> `compileCsgProgram`, `csgContracts.h`, `csg_eval.cu` and `CsgEvaluator` are on the frame path.
 
 | Landed | Where |
 |---|---|
@@ -19,17 +24,31 @@ on `develop`; everything from the compiler (§3) onward is still design only.
 | Compile → dedupe → one launch per distinct program (§3.6, §5.1) | [csgEvaluator.h](../../src/compute/svo/csgEvaluator.h) / `.cpp` |
 | Migration of legacy flat scenes on load (§1.6) | [sceneSerializer.cpp](../../src/scene/sceneSerializer.cpp) |
 
-**Not implemented:** the Freeze pipeline (§10), `CSG_OP_PUSH_LAYER` (§11.5), and a true
-`CSG_OP_PUSH_CANVAS`.
+**Not implemented:** `CSG_OP_PUSH_LAYER` (§11.5) — the opcode is reserved
+(`csgContracts.h:19`) but nothing emits it and nothing interprets it.
 
-**Two knowing departures from this document, both recorded in the code:**
+**Landed since this was written (`d04448a` audit):**
 
-1. **`CSG_OP_PUSH_BASE` instead of `CSG_OP_PUSH_CANVAS`.** The base of the expression is the
-   density already in the page — what the canvas seeding pass wrote — dequantised once, rather
-   than the heightfield sampled directly. §0.1's property still holds (nothing *above* the base
-   reads a byte, so the tree is composed entirely in float), and it is what lets the interpreter
-   land without also rewriting the canvas path. `Subtract(Sphere, Canvas)` stays inexpressible
-   until the real canvas leaf exists; the opcode is reserved for it.
+* **The Freeze pipeline (§10)** shipped as the *voxelize* path: `OfflineVoxelizer` +
+  `VoxelizeTask` on a worker thread, driven from the outliner's "Voxelize Procedural Layer", and
+  the resulting entity carries `core::VoxelLayerSource::Frozen`. See
+  [`docs/architecture/02-generation-and-codec.md`](../architecture/02-generation-and-codec.md).
+* **`CSG_OP_PUSH_CANVAS` is real.** The compiler emits it (`csgCompiler.cpp:197`) and the
+  interpreter evaluates it (`csg_eval.cu:173`, `:203`). It is unreachable in practice for a
+  different reason: `TerrainCanvas` is disabled engine-wide, because a heightfield has no
+  CPU-side bound and a world holding one cannot be culled against its AST exactly.
+* **`compileCsgPageProgram`** — the query-box subdivision that halves an overflowing box until
+  every piece fits, rather than reporting it as empty. This is load-bearing and post-dates §3:
+  a coarse cascade's box is `2^lod` times wider than a chunk's and overflows first, and reading
+  overflow as "base-only" deleted the far field of every dense scene. See `csgCompiler.h:53-79`.
+
+**Knowing departures from this document, recorded in the code:**
+
+1. ~~**`CSG_OP_PUSH_BASE` instead of `CSG_OP_PUSH_CANVAS`.**~~ — **retired.** The opcode is now
+   `CSG_OP_PUSH_BASE_RETIRED` (`csgContracts.h:11`), kept only so the numbering does not shift.
+   The base-of-the-expression device this described is gone: the global arena is composited
+   *output*, a `VoxelLayer` owns its own bitstreams, and `DensityCompositor` blends them — which
+   is what removed the need for the tree to start from whatever bytes the page already held.
 
 2. **Migration makes each modifier a ROOT, not a chain of synthesised operators.** Roots already
    fold left-to-right onto the base, each joined by its own operator (§11.3), so carrying the old

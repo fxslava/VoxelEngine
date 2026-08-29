@@ -1,5 +1,28 @@
 ﻿# 📄 Technical Design Document (TDD): CUDA-DX12 Simulation Engine
 
+> ## ⚠️ HISTORICAL — April 2026. Scope has narrowed to one subsystem.
+>
+> When this was written the engine *was* the Lagrangian particle graph described below. It is
+> now one small subsystem of it: `src/compute/` is ~38 kLOC, and `src/compute/svo/` — the CSG,
+> paging, codec, meshing and vista stack — is nearly all of it. §5 lists "Sparse Voxel Octree
+> (SVO)" as a *planned extension*; it is the engine.
+>
+> **For the current architecture, read [`docs/architecture/`](../../docs/architecture/README.md).**
+> What is still true here is the `SimGraph` / `iSimNode` / CUDA Graphs design in §3.2 and §3.3,
+> which the particle path still uses unchanged.
+>
+> **Corrections, verified at `d04448a`:**
+>
+> | this document | the code |
+> |---|---|
+> | `graph/nodes/emitterNode.h`, `forcesNode.h`, `collisionNode.h` | nine PascalCase nodes: `Emitter`, `Collision`, `Compaction`, `Erosion`, `ErosionEmitter`, `Extraction`, `Kinematics`, `MarchingCubes`, `ThermalErosion`. **There is no `ForcesNode`** — `KinematicsNode` took that role |
+> | `src/scene/components/simComponents.h` | `src/scene/simComponents.h` |
+> | `ParticleSoA` | `ParticleSlice` (`contracts/simContracts.h`) |
+> | `LagrangianSimulationComponent` owns DX12 buffers and `CUexternalMemory` | it is three fields — `{ graphId, SimDataBundle, isGraphBaked }`. Particle memory comes from `CudaParticlePool`, a bump allocator inside `SimulationEngine` |
+> | `simEngine.update(registry, dt)` | `update(registry, dt, waitValue, signalValue)` — the fence values are part of the call |
+> | §5: "Heightmap Interop" planned | heightmaps are **purged engine-wide**; `SvoManager::initGlobalCanvas` refuses unconditionally, because a heightfield has no CPU-side bound and a world holding one cannot be culled against its AST exactly |
+> | §4: `core::Engine::run()` is the frame loop | it still exists, but **`EditorApp` is the real composition root** — `core::Engine` never drives the geometry cache |
+
 ## 1. Обзор архитектуры (Overview)
 Система представляет собой высокопроизводительный графовый движок симуляции частиц (Lagrangian GPU Particles), построенный на базе **CUDA Graphs** и интегрированный с **DirectX 12** через механизм Zero-Copy памяти (NT Handles). 
 

@@ -1,7 +1,33 @@
 # Virtual Voxel Paging — Technical Design Document
 
-**Status:** Phase 1 and Phase 2 implemented and unit-tested; draw-path rewiring and the
-codec (Phase 3) still to come — see §5 for exactly where the line falls
+> ## ⚠️ HISTORICAL — superseded
+>
+> **This document describes an architecture the engine no longer has.** It is the ancestor of
+> the current pipeline and is kept for its reasoning and its measurements, not as a description
+> of the code. For what runs today, read
+> [`docs/architecture/04-virtual-geometry.md`](../architecture/04-virtual-geometry.md) and
+> [`docs/virtualGeometry/virtual-geometry-pipeline.md`](../virtualGeometry/virtual-geometry-pipeline.md).
+>
+> **What is still worth reading here:** §1's per-chunk Marching Cubes vertex distribution — it is
+> still the derivation of the mesh pool's size classes — and §3's storage-hierarchy reasoning.
+>
+> **Name and shape changes since `6a6c1db`:**
+>
+> | this document | the engine today |
+> |---|---|
+> | `VoxelMeshCache` | `PingPongMeshCache` — two buffers plus a scratch, compaction instead of a free list |
+> | `VoxelBakePipeline` + a job queue | `VirtualGeometryManager`, four phases, **no queue** (`0d82243` "the job queue is gone") |
+> | `MeshBudgetRings::budgetVertices` | `MeshBudgetCeiling::budgetVertices`, and capacity is its only input |
+> | threshold-driven compaction | unconditional, every frame |
+> | `MeshBlockAllocator` backs the mesh cache | it backs `VramPacketManager` only — §5 already said so |
+> | `voxelRenderManager.cpp:809` = `extractSmoothMesh` | line 2262 |
+> | `rockModifierSystem.cpp:697` = `cuStreamSynchronize` | line 692 |
+>
+> §5's status table was already corrected once, in
+> [`virtual-geometry-pipeline.md`](../virtualGeometry/virtual-geometry-pipeline.md) §9.
+
+**Original status (at `6a6c1db`):** Phase 1 and Phase 2 implemented and unit-tested; draw-path
+rewiring and the codec (Phase 3) still to come — see §5 for exactly where the line falls
 **Scope:** move the voxel surface pipeline from *re-mesh-everything-every-frame* to
 *bake-on-edit, cache the geometry, page the density through the WaveCA codec*
 **Audited revision:** `develop` @ `6a6c1db`

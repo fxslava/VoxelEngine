@@ -1,13 +1,29 @@
 # Global Page Residency — Refactor Proposal
 
-**Status:** structure for review. No source changed yet.
-**Audited revision:** `develop` @ `f7de4f6`
+**Status: IMPLEMENTED.** Landed across `57f21fe`..`d04448a`. Kept as the reasoning behind the
+shape, not as a plan. The §1 conflict, the §4 facade sketch and the ancestor-chain cost model are
+all still worth reading; the "not done" column of §0 is history.
+**Written against:** `develop` @ `f7de4f6`
+**Verified implemented at:** `develop` @ `d04448a`
 **Brief:** kill the static per-cascade partition and the cascade-local `DensityArena` LRUs;
 promote allocation and eviction to one global mechanism with a PTE-invalidation callback.
 
+**What shipped, against the four brief items:**
+
+| Brief | Then | Now |
+|---|---|---|
+| 1. Remove cascade-local LRUs | ten in `CoarsePager::m_arena[SVO_MAX_LODS]` | **done** — `CoarsePager` holds no `DensityArena` at all. The two left are `DensityPager`'s LOD0 slot table and `VoxelLayerCache`'s round-robin, and the second is permanent by design |
+| 2. Global allocator across all LODs | ledger keyed over eleven cascades but built with `maxLod = 1` | **done** — `budget.maxLod = SVO_MAX_LODS` ([simulationEngine.cpp:141](../../src/compute/simulationEngine.cpp:141)); both pagers register |
+| 3. Global priority over local LRU | a hard cascade-major order, not a score | **unchanged, deliberately.** §1's conclusion held: coarse-first allocation and fine-first eviction are a law, and a score that could reorder across cascades would trade a guaranteed baseline for a broken pyramid |
+| 4. PTE invalidation callback | socket existed, body empty | **done** — `CoordinatorResidency::onPageRevoked` releases the arena slot and counts a stray revoke ([coordinatorResidency.cpp:114](../../src/compute/svo/coordinatorResidency.cpp:114)) |
+
+The recommendation in §0 was followed: no second ledger was authored. `GlobalPageManager` is the
+thin facade §4 sketched — a `CascadeBudgetCoordinator` plus one `CascadePageOwner` per cascade —
+so the call sites read the way the brief described while exactly one ranking exists.
+
 ---
 
-## 0. Finding: three of the four requested pieces already exist
+## 0. Finding: three of the four requested pieces already exist *(as of `f7de4f6`)*
 
 `CascadeBudgetCoordinator` ([cascadeBudgetCoordinator.h](../../src/compute/svo/cascadeBudgetCoordinator.h))
 **is** the global page manager described in the brief. It is listed under **Completed** in

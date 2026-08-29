@@ -1,6 +1,8 @@
 # The Waterfall — Tiered Packet Streaming
 
-**Status:** implemented and unit-tested; not yet consumed by the density path — see §7
+**Status:** implemented and unit-tested. The codec seam it was waiting on has since been built,
+but **no density flows through these tiers in production** — see §7, rewritten at `d04448a`.
+**Written against:** `develop` @ `6a6c1db`. **§0 and §7 re-verified at:** `d04448a`.
 **Scope:** move compressed voxel geometry between disk, system memory and VRAM as the
 editor camera moves, without ever blocking the editor thread
 **Namespace:** `compute::streaming`, `src/compute/streaming/`
@@ -18,10 +20,15 @@ The unit of streaming is **not** the macro-chunk. It is a fixed 4×4×4 cube of 
 
 The reason is the codec. `VoxelEncoder` classifies, seeds, runs the CA and packs over a
 *contiguous run of chunks* — one thread block per chunk, one scan across the batch, one
-container with a 16-byte header and a 20-byte TOC entry per chunk
+container with a **24-byte** header and a 20-byte TOC entry per chunk
 ([voxelCodec.h](../../src/compute/cuda/voxelCodec.h)). Encoding one chunk at a time is legal
-and close to the worst thing you can do with it: 36 bytes of container overhead per chunk, one
-launch of one block, and a device-to-host copy per chunk. The paging document predicted this
+and close to the worst thing you can do with it: **44 bytes** of container overhead per chunk, one
+launch of one block, and a device-to-host copy per chunk.
+
+> The header was 16 bytes when this was written. `VoxelBitstreamHeader` grew to 24 when the
+> occupancy word was added to it (`occupancyLo` / `occupancyHi`), which is what lets a container
+> say *which* of its 64 slots it actually holds. `sizeof(VoxelBitstreamHeader) == 24` is
+> `static_assert`ed. The paging document predicted this
 in §3.3.5 and recommended synthesising batch containers; grouping the chunks permanently is the
 same conclusion taken one step further.
 
@@ -307,16 +314,37 @@ never filled up would let a coordinator that ignored back-pressure pass.
 
 ## 7. What this does not do yet
 
-**It does not decode.** The tiers move opaque payloads and nothing consumes them. Wiring the
-codec in is step 5b of the paging document and needs three things that suite does not yet have:
+> **Rewritten at `d04448a`.** The three decoder blockers below were all cleared, and the seam is
+> wired — so the sentence this section used to lead with ("it does not decode") is no longer why
+> nothing flows through these tiers.
 
-1. `mega_cellular_decoder_kernel_256` writes to `chunkIdx * 32768` with no page indirection.
-2. `VoxelDecoder::decodeBatchAsync` uses a fixed `m_stream`.
-3. The X↔Z transpose between the codec's voxel order and the pool's is self-consistent for a
-   round trip but is a trap for anything reading bitstream coordinates as world coordinates.
+**The codec is wired. Nothing writes to the tiers.**
 
-Until then `VoxelStreamer` remains what fills the page pool, and this subsystem runs alongside
-it — which is why bringing it up cannot break the density path.
+The three things this section listed as missing are done:
+
+| was blocking | now |
+|---|---|
+| `mega_cellular_decoder_kernel_256` writes to `chunkIdx * 32768` with no page indirection | `SectorDecoder`/`VoxelDecoder::decodeBatchAsync` take `d_pageIndices` **and** a `chunkMask`; a chunk the mask clears is neither decompressed nor written, and the kernel ranks its own bit to find its destination page |
+| `VoxelDecoder::decodeBatchAsync` uses a fixed `m_stream` | it takes `CUstream stream = nullptr` and honours the caller's |
+| the X↔Z transpose is a trap for anything reading bitstream coordinates as world coordinates | **unchanged — still a trap.** Self-consistent for a round trip, wrong for anything that interprets the coordinates |
+
+`WaterfallBitstreamStore` is installed as the durable tier of the `TieredBitstreamStore` the
+`DensityPager` reads ([editorVoxelWorld.cpp:914](../../src/editor/editorVoxelWorld.cpp:914)), so
+the seam exists and a fetch would find its way here.
+
+**What is missing is the writer.** The only production path that would `put` density into the
+durable tier is `DensityPager::writeDurableChunk()` / `encodeSectorNow()`, and **neither has a
+caller outside `tests/`**. Sculpted density survives eviction today only because an edit *is* a
+CSG node, so regeneration reproduces it — the `AutonomousBrushManager` that would own a
+non-CSG-representable brush stroke exists as a header with no `.cpp` and no users.
+
+So `VoxelStreamer` is not "what fills the page pool" either, which this section used to say:
+Phase 3 of the geometry frame fills it. `VoxelStreamer` is a radial prefetch and the servicer of
+the sector ticket queue.
+
+**The live compressed tier for density is `BitstreamArena` + `SectorBitstreamStore`**, not this
+hierarchy. Whether that makes the packet path a future durable tier or dead weight is an open
+architectural question, not a status.
 
 **Open questions.**
 

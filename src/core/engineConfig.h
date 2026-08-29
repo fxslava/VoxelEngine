@@ -56,6 +56,32 @@ namespace core {
     inline constexpr uint32_t kBakeInFlightMax = 64;
 
 
+    // HOW BIG THE TOROIDAL WINDOW IS -- not whether there is one.
+    //
+    // The spatial clipmap is the engine's only streaming path. There was a
+    // `spatialStreaming` switch here while the two paths ran side by side; it is gone, and
+    // with it the second path. What is left is sizing, which is a measurement question and
+    // still an open one -- see docs/architecture/10-open-questions.md Q5.
+    struct VoxelStreamingSettings {
+        // Chunks per axis in each cascade's window; rounded down to a multiple of 4. VRAM
+        // is cascades * dim^3 * 32 KiB, so 8 over eleven cascades is 176 MiB.
+        uint32_t pageCubeDim = 8;
+
+        uint32_t bitstreamCacheMB = 128;
+
+        uint32_t ioThreads = 2;
+
+        bool operator==(const VoxelStreamingSettings& other) const {
+            return pageCubeDim      == other.pageCubeDim
+                && bitstreamCacheMB == other.bitstreamCacheMB
+                && ioThreads        == other.ioThreads;
+        }
+        bool operator!=(const VoxelStreamingSettings& other) const { return !(*this == other); }
+    };
+
+    inline constexpr uint32_t kStreamCubeMinDim = 4;
+    inline constexpr uint32_t kStreamCubeMaxDim = 32;
+
     struct VoxelStorageSettings {
         bool enableCompression = true;
 
@@ -83,6 +109,8 @@ namespace core {
         VoxelMemoryBudget voxelMemory;
 
         VoxelStorageSettings voxelStorage;
+
+        VoxelStreamingSettings voxelStreaming;
 
         EditorTraceSettings editorTrace;
 

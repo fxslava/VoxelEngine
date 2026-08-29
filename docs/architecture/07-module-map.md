@@ -6,8 +6,10 @@
 |---|---|
 | how does a frame run? | `src/editor/editorApp.cpp:1522` (`run`), `src/editor/editorVoxelWorld.cpp:1184` (`extractForCamera`) |
 | what gets meshed this frame? | `src/compute/svo/virtualGeometryManager.cpp:534` (`buildNeeded`), `:1555` (`update`) |
-| how is a density page filled? | `src/compute/svo/densityPager.cpp:159` (`makeResident`) |
-| how is a coarse cascade filled? | `src/compute/svo/coarsePager.cpp` (`makeResident` / `fillGroup` / `blendLayersInto`) |
+| how is a density page filled? | `src/compute/svo/densityPager.cpp` — `makeResidentStreamed` (the window), then `makeResidentComposed` (LOD0 only) |
+| how is a coarse cascade filled? | `src/compute/svo/coarsePager.cpp` (`makeResident`) — a cube lookup and a copy, nothing else |
+| what decides which sectors are read? | `src/compute/streaming/streamingManager.cpp` (`sweepDirtyZones`) |
+| how is a cache addressed spatially? | `src/compute/streaming/toroidalTable.h` (`slotOf` / `find` / `setOrigin`) |
 | what is drawn, and in what order? | `src/compute/svo/vistaRenderManager.cpp`, `src/compute/svo/meshResolution.cpp` |
 | where do CSG programs come from? | `src/compute/svo/csgCompiler.cpp`, `src/compute/svo/csgEvaluator.cpp` |
 | how does a layer get baked? | `src/compute/svo/offlineVoxelizer.cpp`, `src/compute/svo/voxelizeTask.cpp` |
@@ -27,8 +29,8 @@
 | `GlobalPageManager` | front door over the ledger: `planResidency`, pins, eviction veto chain |
 | `CoordinatorResidency` | adapts the ledger to `DensityArena`'s slot-choice interface; the veto and pin sink |
 | `DensityArena` | slot table: `macroIdx -> slot`, pins, LRU ticks, refault window |
-| `DensityPager` | LOD0 residency: decode, sector fault-in, regenerate, mip rebuild, page-table stamp |
-| `CoarsePager` | cascade 1..10 residency: CSG fill (with subdivision), layer blend, sector decode |
+| `DensityPager` | LOD0 residency: the toroidal window first, then the composer (durable edit, banked sector, CSG + layer blend, mip rebuild) outside a baked footprint |
+| `CoarsePager` | cascade 1..10 residency: one lookup in the cascade's toroidal cube and one 32 KiB copy. Its CSG fill and layer blend are dormant code with no callers |
 | `VoxelGenerationSource` | the `Regenerator`: CSG + layer composite into one page |
 | `DensityCompositor` | blends baked layers into a composited page; owns the layer pin scope |
 | `CsgTree` / `CsgCompiler` / `CsgEvaluator` | scene → flat tree → per-box program → GPU fill |
@@ -37,12 +39,12 @@
 | `OfflineVoxelizer` / `VoxelizeTask` | the bake, on private scratch, on a worker |
 | `VoxelLayer` / `VoxelLayerRegistry` / `VoxelLayerFile` / `VoxelLayerCache` | a baked layer: sectors, `.voxel` sidecar, unpack cache |
 | `SectorEncoder` / `SectorDecoder` | container in/out, with pinned staging and masked decode |
-| `GpuBitstreamCache` | compressed containers resident in VRAM, as a byte ring |
+| `GpuBitstreamCache` | compressed containers resident in VRAM, as a byte ring; addressed by key *and* by 11 toroidal sector cubes over double-buffered indirection |
 | `BitstreamArena` | host L2: size-classed blocks, LRU over `Warm` only |
 | `TieredBitstreamStore` | warm-then-durable dispatch behind `IBitstreamStore` |
 | `SectorBitstreamStore` / `CascadeSectorSpace` / `SectorSpace` | sector addressing and per-cascade sector storage |
-| `SectorStreamQueue` | the one path off disk for a layer sector; demand inline, prefetch queued |
-| `VoxelStreamer` | radial prefetch + ticket-queue service |
+| `VoxelStreamer` | **dormant**: radial prefetch, not driven from the frame path; `fenceAgainst` is still live |
+| `ToroidalPageCache` | 11 nested toroidal cubes of decoded 32 KiB pages; the O(1) read `makeResident` takes |
 | `VirtualGeometryManager` | the four-phase frame; owns the mesher, the vista and the geometry stream |
 | `VirtualGeometryFrame` | the pure-data half: queues, sorting, matching. Device-free and unit-tested |
 | `VistaManager` | the cubic clipmap: what is *guaranteed* to be resident |
@@ -58,6 +60,16 @@
 `VramPacketManager`, `WaterfallStreamerSystem`, `WaterfallBitstreamStore`,
 `VoxelPacket`, `PacketContainer`, `PacketDecodePlan` — the second hierarchy, for
 sculpted density. See [03](03-streaming-and-residency.md).
+
+| class | responsibility |
+|---|---|
+| `ToroidalTable` | the addressing primitive: `cell mod dim`, an occupant key per slot, origin shift and dirty-zone enumeration. Header-only, device-free, unit-tested |
+| `StreamingManager` | **the sole injector on the spatial path**: owns disk I/O, bitstream upload, decode, background compaction, and its own non-blocking CUDA stream. Both pagers read the window it fills |
+| `StreamingManager::LayerSectorStore` | an `IPacketStore` over the `.voxel` sidecars, so `PacketIoThreadPool` drives them — this is [10](10-open-questions.md) Q3 option (a), landed |
+
+`ToroidalTable` and `StreamingManager` live in `streaming/` while the caches they drive
+(`ToroidalPageCache`, `GpuBitstreamCache`) live in `svo/`. That is the seam Q3 asked for:
+the transport is shared with the packet hierarchy, the density representation is not.
 
 ### `engine_renderer`
 

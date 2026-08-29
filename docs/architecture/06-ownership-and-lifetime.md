@@ -39,7 +39,7 @@ graph TD
     SE --> CP[CoarsePager]
     SE --> VLR[VoxelLayerRegistry]
     SE --> CSI[CsgSpatialIndex]
-    SE --> SSQ[SectorStreamQueue]
+    SE --> SM[StreamingManager]
     SE --> DC[DensityCompositor]
     SE --> VGS[VoxelGenerationSource]
     SE --> WARM[BitstreamArena L2]

@@ -3,6 +3,11 @@
 Ordered by severity within each class. Every entry says what was read, what follows from
 it, and what is *not* established.
 
+⚠️ **The toroidal spatial clipmap is the only streaming path.** The feature flag is gone
+and `SectorStreamQueue` is deleted — see [03](03-streaming-and-residency.md). Entries in
+section **R** are closed by that change and are kept for their measurements; entries in
+section **D** name what was deliberately *not* deleted and why.
+
 ---
 
 ## C — Correctness and concurrency
@@ -38,6 +43,30 @@ streamer's fault-in path rarely runs concurrently with a mesh wave.
 **Note:** `VoxelStreamer` also quarantines retired page indices for
 `pageReuseDelayTicks = 4` ticks. That is a heuristic delay, not a fence, and it is the
 only thing standing between a retired page and a mesh wave still reading it.
+
+**This specific hazard is closed, and a new one was closed with it.**
+`VoxelStreamer::update` is not called from the frame path at all any more — `extractForCamera`
+drives `SimulationEngine::tickStreaming` and nothing else — so nothing faults pages or
+stamps placements on the streamer stream during a frame. `StreamingManager` has its own
+stream and it is
+`CU_STREAM_NON_BLOCKING`, which puts it in neither half of the handshake by exactly the
+same construction, so the ordering is taken explicitly on **every** stream that reads a
+page out of the cube:
+
+- `SimulationEngine::tickStreaming` fences into main and async immediately after
+  `update()`;
+- `extractForCamera` calls `SimulationEngine::fenceStreamingInto(geometry->stream())`
+  alongside its `waitOnSyncFence` block, because the geometry stream belongs to
+  `VirtualGeometryManager` and the engine cannot reach it.
+
+Each is one `cuEventRecord` plus one `cuStreamWaitEvent`, no host wait. Without them,
+Phase 3's `cuMemcpyDtoDAsync` out of the cube reads the clear the decode issued and the
+chunk meshes as air — the same intermittent, debugger-proof symptom described above.
+`[confirmed]` — `StreamingManager::fenceInto`, `src/editor/editorVoxelWorld.cpp`.
+
+**Not established [unknown]:** whether three fence points are the complete set. Any future
+consumer that reads `ToroidalPageCache::poolBase()` on a fourth stream must take one too,
+and nothing in the type system enforces that.
 
 ### C2. `writeDurableChunk` / `encodeSectorNow` have no production callers
 
@@ -103,11 +132,40 @@ them. A shutdown while a decode is in flight writes into a destroyed `AssetManag
 queue. **[inference]** — mitigated in practice because shutdown normally happens long
 after loading, and `device.flush()` precedes it, but nothing enforces it.
 
+### C8. `PacketIoThreadPool` validated every read as a packet blob — **[fixed]**
+
+**[confirmed, and it was found by running it]** — `runRequest` unconditionally called
+`decodePacketBlob` on every completed read and dropped anything without a
+`PacketBlobHeader` magic. A `.voxel` sector container carries a `VoxelBitstreamHeader`
+instead, so routing sector reads through the pool ([10](10-open-questions.md) Q3 option
+(a)) made **every read fail** — 91 submitted, 91 failed, a world that came up, ran stably
+at vsync and drew nothing at all.
+
+The give-away was in the log and read as something else entirely:
+`Packet 1 on disk is damaged (BadMagic)`, once per sector, which is indistinguishable from
+a corrupt cache directory. A format mismatch was reporting itself as file corruption.
+
+**Fixed** by `PacketIoThreadPool::setBlobFormat(BlobFormat::Raw)` — per *pool*, not per
+request, because a pool serves one hierarchy and `StreamingManager` owns its own instance.
+The waterfall's pool keeps `BlobFormat::Packet` and its validation is untouched.
+`[confirmed]` — `src/compute/streaming/packetIoThread.cpp`.
+
+**Worth keeping as a lesson:** the two hierarchies share a transport now, and the transport
+had an unstated assumption about its payload. Anything else routed through this pool has to
+declare its format, and the failure mode if it does not is silent, total, and mislabelled.
+
 ### C7. `GpuBitstreamCache::retirePassed` blocks the host
 
 **[confirmed]** — `cuEventSynchronize(m_fence)` before re-recording, on every cross-stream
-retirement (`gpuBitstreamCache.cpp:82`). Counted as `crossStreamFences`. A single shared
-`m_fence` event means every cross-stream retirement in a frame serialises through it.
+retirement. Counted as `crossStreamFences`. A single shared `m_fence` event means every
+cross-stream retirement in a frame serialises through it. **Unchanged by the spatial
+path**, and the spatial path adds a caller: a compaction relocation records `lastRead =
+stream` on the record it creates, so a later cross-stream overwrite of a relocated region
+fences against the copy that produced it.
+
+**[inference]** — the *rate* should fall on the spatial path rather than rise, because
+containers are now uploaded from exactly one place on exactly one stream, where before two
+pagers uploaded from two. Not measured.
 
 ---
 
@@ -190,12 +248,13 @@ reproduced, mechanism unknown. Tuned for one card. See [10](10-open-questions.md
 
 ### P5. Neither the density pager nor the coarse pager uses `GpuBitstreamCache`
 
-**[confirmed]** — only `VoxelLayerCache::initialize` calls
-`m_decoder.setBitstreamCache(&m_bitstreams)` (`voxelLayerCache.cpp:45`).
-`DensityPager::m_decoder` and `CoarsePager::m_decoder` therefore re-upload every container
-through their own pinned staging ring on every fault. **[inference]** — this is exactly the
-upload the cache was built to delete, and it is the largest remaining transfer on the
-density path.
+**[resolved, and this entry is stale]** — closed at `7465c35`. Both pagers take an injected
+ring (`DensityPager::setBitstreamCache`, `CoarsePager::setBitstreamCache`, wired in
+`SimulationEngine::initializeSvo`), and 98% of pager container reads hit VRAM. The store is
+what invalidates the ring, because it is the one authority on when the bytes change.
+
+On the spatial path the question does not arise: `StreamingManager` owns the only ring and
+is the only thing that uploads to it.
 
 ### P6. Every edit command synchronises the whole stream
 
@@ -213,19 +272,222 @@ repo that is not from a paired run should be treated as unreliable.
 
 ---
 
+## R — Closed by the spatial streaming path
+
+These are the entries the toroidal rewrite was aimed at, and it is now the only path. Each
+says what the cost *was* and what deletes it. Where a number is quoted it is from a paired
+A/B taken while both paths still existed; that comparison is no longer reproducible from
+this tree.
+
+### R1. CPU inline I/O on the tick thread — **[resolved]**
+
+**What it was.** `SectorStreamQueue::requestDemand` took a **blocking file read inside a
+geometry frame**, on the tick thread, because the caller was a `CoarsePager` fill about to
+stamp a page of air over density sitting on disk. It was correct and unbudgetable:
+`maxDemandReadsPerTick = 64` capped the burst, not the latency, and past the allowance the
+page was filled without its layer for at least a tick (`sectorWaits`, `demandDeferred`).
+`VoxelLayer::ensureSectorResident` behind it seeks a single shared `FILE*`.
+
+**What deletes it.** `SectorStreamQueue` is **deleted from the tree**. `StreamingManager`
+reads through `PacketIoThreadPool` on its own worker threads, from per-worker file handles,
+against an index that is immutable after `open()`. The *reason* for the inline read is gone
+as well as the read: a fill can no longer stamp air over pending bytes, because a fill is
+no longer what discovers a miss — the window is filled ahead of the pager, and a pager that
+finds nothing returns `Missing` and takes no page.
+
+⚠️ **One inline read survives, unreached.** `CoarsePager::blendLayersInto` still calls
+`VoxelLayer::ensureSectorResident`, which seeks a shared `FILE*` on the calling thread.
+Nothing calls `blendLayersInto` — see D — but the line is there, and the queue that used to
+budget it is not.
+
+**[confirmed]** — `StreamingManager::LayerSectorStore`, `StreamingManager::sweepDirtyZones`;
+`makeResidentStreamed` reaches neither `m_stream->requestDemand` nor
+`layer->ensureSectorResident` (grep).
+
+⚠️ **This is a robustness and worst-case-latency change, not a throughput one, and it
+must not be sold as the latter.** [12](12-sector-io-migration.md) measured inline sector
+reads at **0.21 per frame with zero deferrals** on the profiled route — on a settled
+camera the inline read barely fires, and deleting it wins approximately nothing. What it
+removes is the *tail*: a cold window, a teleport, or a scene larger than the layer cache,
+where the read count is bounded only by what the frame happened to ask for.
+
+**[measured 2026-08-29]** — paired A/B, one binary, back to back, `voxelized.scene`
+(2.9 GB sidecar), `--exit-after-frame 400`, at the two heartbeats the run emits:
+
+(“removed path” is the pre-cleanup fault path; it no longer exists in this tree.)
+
+| | removed path | streaming |
+|---|---|---|
+| frame, settled camera | 20.01 ms | 20.00 ms |
+| frame, **after the camera moved** | **49.33 ms** | **20.00 ms** |
+| drawn, settled | 659 `[L0:184 L1:156 L2:160 L3:146 L4:13]` | 1077 `[L0:617 L1:282 L2:144 L3:34]` |
+| drawn, after the move | 681 | 446 |
+| HOLES | 0 | 0 |
+| plugs | 0 | 0 |
+
+Read carefully, because three of those rows are not what they look like:
+
+- **The settled row is not a measurement.** The frame is vsync-locked at 20 ms on this
+  scene — see [[baked-scene-frame-baseline]] — so the two paths are equal there because the
+  ceiling is, not because the work is.
+- **The 49.33 ms is the whole result.** That is the removed path's cascade of inline
+  demand reads, CSG fills and mip builds arriving in one frame after the camera crossed
+  into cold territory; the spatial path stays at the vsync floor through the same
+  transition. Exactly the tail this entry predicted, and the only row where the two paths
+  are doing different amounts of work per frame.
+- **The `drawn` counts are not comparable and the spatial path is not "better" at 1077.**
+  The two paths reach different LOD distributions: an 8^3-chunk LOD0 window fully resident
+  descends to L0 near the camera, where the removed path was still drawing L3/L4 there.
+  And at 446 the streaming path is showing *less* detail than the removed path's 681 while
+  its reads are in flight — with 0 holes, because the traversal covers with a coarser
+  ancestor. That is the designed trade: latency in place of a stall.
+
+Streaming counters at the same moment: **91 submitted / 91 completed / 0 failed**, 82
+decoded from disk, 9 completions stale (the camera moved past them mid-flight), 0 refused,
+0 staging deferrals.
+
+**[unknown]** — everything under load this scene does not produce: a window that cannot
+keep up, a compaction pass firing, `decodesFromVram` on a camera that turns back. `n = 1`
+per path, one scene, one card.
+
+### R2. `fillResidency` did heavy synchronous work per neighbour — **[resolved]**
+
+**What it was.** Phase 3 called `makeResident` eleven times per chunk, and each call could
+reach: a `memset` of the page, a `TieredBitstreamStore` walk (warm arena, then the durable
+waterfall tier), a whole-sector fault decoding up to 64 pages, a `CsgEvaluator` dispatch
+with a program compile behind it, a `DensityCompositor` layer blend, two
+`generate_brick_mip_kernel` launches, and a page-table flush — all inline, all on the
+geometry stream, all inside the frame.
+
+**What deletes it.** `makeResidentStreamed` is a lookup and a copy:
+
+```
+find(lod, ux,uy,uz)   3 modulos, 1 load, 1 compare
+  miss  -> ResidencyStatus::Missing, no arena slot taken, no work scheduled
+  hit   -> arena acquire + one 32 KiB cuMemcpyDtoDAsync + setPageIndexForChunk
+```
+
+The mip build goes with it: the bake writes all eleven cascades, so the pyramid over a
+chunk is *streamed* rather than rebuilt from the fine page on every fault. That is two
+kernel launches per chunk deleted, and nothing in the current pipeline reads
+`getVoxelPool(1)` / `(2)` — only the mip kernel and the voxelizer ever wrote them.
+
+**[confirmed]** — `DensityPager::makeResidentStreamed`,
+`CoarsePager::makeResidentStreamed`; grep for `getVoxelPool(1)` reaches only
+`rockModifierSystem.cpp` and `voxelizer.cpp`.
+
+**[measured 2026-08-29]** — a 400-frame run of `voxelized.scene` on the spatial path draws
+1077 chunks with **0 HOLES and 0 plugs**, so neither the missing mip chain nor the missing
+CSG fill is visible as a gap. `DensityPagerStats::decodes` and `regenerations` stay at 0,
+which is the assertion that nothing fell through to the fault path.
+
+**[unknown]** — whether the mip chain's absence shows up in a *shaded* frame rather than in
+the render list. The run was headless and nobody has looked at the image.
+
+### R3. Ring eviction could drop a container the camera still wants — **[resolved]**
+
+**What it was.** `GpuBitstreamCache` reclaims strictly by position: an entry dies when the
+write cursor has advanced a full capacity past it. With variable-length containers that
+means live, in-window sectors are dropped to reclaim dead bytes lying between them, and
+the only remedy was a bigger ring.
+
+**What deletes it.** Background compaction on the streaming stream evacuates the entries
+the cursor is about to lap, into fresh regions ahead of it, writing new offsets into the
+**back** indirection table and flipping a single index when the copies land. Readers are
+never blocked and never see a half-moved table. The safety argument is arithmetic: an entry
+is rescued only from the band `(capacity - 2*budget, capacity - budget]`, and a pass
+allocates at most one budget, so its sources provably survive to the flip; ordinary uploads
+that eat the margin **abandon** the pass instead of corrupting it.
+
+**[confirmed]** — `GpuBitstreamCache::beginCompaction` / `pollCompaction`, tested by
+`SpatialBitstreamTest.CompactionRelocatesAnAgeingEntryAndTheFlipIsWhatPublishesIt`.
+
+**[unknown]** — whether compaction ever fires under a realistic camera, and at what copy
+cost. `compactions`, `relocatedBytes` and `compactionsAborted` exist to answer that and
+have never been read.
+
+### R4. Temporal eviction replaced by spatial residency — **[resolved]**
+
+**What it was.** Two caches with two policies: `VoxelLayerCache`'s round-robin over a
+`DensityArena`, and the bitstream ring's position-based reclaim, both tuned by measurement
+(the 32-sector knee, the 128 MiB ring) and both able to evict something the camera was
+looking at.
+
+**What deletes it.** In the toroidal cubes there is no policy to tune. A page leaves
+because the camera left, and for no other reason; the hit rate is a function of window
+size and camera speed, and both are legible. Lookup is O(1) with no map and no list.
+
+⚠️ **Only for what the cubes actually replaced**, which is narrower than it sounds. Two
+temporal mechanisms are untouched and are not debt:
+
+- `VoxelLayerCache`'s round-robin is still how `DensityCompositor::blendLayer` acquires a
+  *specific layer's* decoded page for the LOD0 composite. The cube holds baked output; the
+  compositor needs a named layer's input. Different questions.
+- `DensityArena` governs residency in `UnifiedPagePool` — the working set the mesher reads.
+  The cube is the **source**, the pool is the **destination**; pages still leave the pool
+  under capacity pressure exactly as before.
+
+**[unknown]** — the right `pageCubeDim`. 8 is 176 MiB over eleven cascades and is a guess,
+not a knee. It is `engineConfig.voxelStreaming.pageCubeDim` precisely so it can be swept.
+
+### R5. What the streaming path does *not* do
+
+Stated here rather than left to be discovered:
+
+- **Multi-layer blend is gone from the far field.** `CoarsePager::blendLayersInto`
+  composited every layer covering a group, with `VoxelBlendMode` and a blend radius.
+  `StreamingManager::resolveSector` takes the **first** layer that has the sector and
+  decodes it alone. A scene with one baked layer is unaffected; two overlapping baked
+  layers will show only one at cascades 1..10. LOD0 still composites properly, through
+  `DensityCompositor`. **[confirmed]** — `StreamingManager::resolveSector`.
+- ⚠️ **An unbaked world has no far field at all.** Every coarse group returns `Missing`
+  because nothing has written a `.voxel` for the window to read, and `CoarsePager`'s CSG
+  fill is dormant. LOD0 still draws from CSG. Baking is no longer an optimisation; it is
+  how cascades 1..10 get content. **[confirmed]** — `CoarsePager::makeResident`.
+- **Runtime edits reach LOD0 only.** `decodeInto` (per-chunk durable) and `faultInSector`
+  (banked sectors) are on the LOD0 composer path and are always allowed, so an edit shows
+  up at chunk resolution. Nothing propagates it into the coarse cubes short of a re-bake,
+  so an edit is invisible in the far field until the layer is baked again. **[confirmed]**
+  by reading the branch.
+
+---
+
 ## D — Technical debt / dead and vestigial code
 
 | item | evidence | status |
 |---|---|---|
-| `AutonomousBrushManager` | header only, no `.cpp`, no users | designed, unimplemented |
-| `writeDurableChunk` / `encodeSectorNow` | test-only callers | unreachable at runtime |
+| `AutonomousBrushManager` | header only, no `.cpp`, no users | **designed, unimplemented, deliberately preserved** — see below |
+| `writeDurableChunk` / `encodeSectorNow` | test-only callers | **unreachable at runtime, deliberately preserved** — see below |
 | `Voxelizer::voxelizeHeightmap` | unconditional `return` before the `std::thread` | dead by design (heightmaps purged) |
 | `TerrainCanvas` | `SvoManager::initGlobalCanvas` returns `false` unconditionally with a warning (`svoManager.cpp:813-825`) | dormant by design — a heightfield has no CPU-side bound, so a world holding one cannot be culled exactly |
 | `DensityPager::ResidencyMode::Forced` | one production caller, in `probeUnit` (debug) | effectively removed from the frame path |
+| `VoxelLayerCache` (per-layer round-robin) | `DensityCompositor::blendLayer` acquires through it | **live** — LOD0 composite, not debt |
+| `CoarsePager::fillGroup` / `blendLayersInto` / `decodeGroup` / `m_csg` | no callers; `makeResident` is a lookup and a copy | **dormant, preserved** — the only coarse-cascade CSG the engine has |
+| `VoxelStreamer` | `update()` not called from the frame path | **dormant, preserved** — `fenceAgainst` is live, `VoxelStreamerTest` covers the ramp |
 | `SVO_LEGACY_LODS = 3` mip chain, `m_smoothMeshes`, tile/cube path | still allocated and driven when `hasCachedMesh()` is false | parallel legacy representation |
 | `core::Engine` / `DX12App` | never drives the geometry cache | second, divergent composition root |
 | `repomix-output.xml` (6.4 MB) at repo root | — | build artefact checked in |
 | `docs/dumps/voxel_engine.xml`, `docs/voxelEncoder/voxelEncoder.rar` | — | binary/dump artefacts in docs |
+
+### ⚠️ What the streaming cleanup deliberately did NOT delete
+
+The cleanup that removed `SectorStreamQueue` and the feature flag was scoped to *legacy
+synchronous I/O*. Everything below was left standing on purpose, and a future tidy-up that
+"finishes the job" by deleting it would be removing foundation, not debt:
+
+| kept | why |
+|---|---|
+| `autonomousBrushManager.h` | the designed owner of continuous sculpting. Still header-only, still no users. It is the intended fix for P6 (every edit command synchronises the whole stream) |
+| `writeDurableChunk` / `encodeSectorNow` | the only way density is banked back out of a page. Test-only callers today; they are the write half the ABM needs, and `faultInSector` is already their reader |
+| `CsgTree` / `CsgCompiler` / `CsgEvaluator` / `VoxelGenerationSource` / `DensityCompositor` | LOD0 procedural generation and layer composition. Live, not dormant — see the LOD0 composer contract in [03](03-streaming-and-residency.md) |
+| `CoarsePager`'s CSG fill and layer blend | dormant, but the only implementation of coarse-cascade CSG. An unbaked world's far field has no other conceivable source |
+| `VoxelStreamer` | dormant on the frame path; keeps a live `fenceAgainst` and a tested desired-set/priming implementation |
+| `VoxelLayerCache` | live: the LOD0 composite acquires through it |
+
+The two halves of that list differ. `CsgEvaluator` and `VoxelLayerCache` are **live** and
+run every frame a chunk falls outside a baked footprint. The ABM, the durable-write pair
+and `CoarsePager`'s fill are **dormant**: they compile, they are not called, and they are
+kept because deleting them would delete the design.
 
 **Divergences from `ARCHITECTURE_ROADMAP.md` worth flagging explicitly:**
 
@@ -235,4 +497,9 @@ repo that is not from a paired run should be treated as unreliable.
 - Rule 3 (infinite world) is not met by the page tables. See S1.
 - Rule 8 (no heavy task in the render loop) holds for voxelization and I/O, but the
   per-frame unconditional compaction (P2) and the estimate wait (P3) are both work whose
-  cost scales with how much was asked for.
+  cost scales with how much was asked for. The inline demand read (R1) was a third; it is
+  gone, and P2/P3 remain untouched.
+- Rule 3 (infinite world) is *closer* on the spatial path but not met. The toroidal cubes
+  are sized by the window and not by the world — a genuine instance of "no structure may be
+  sized by the world" — but `SvoManager`'s flat page tables and the dense `macroIndex` are
+  untouched, and they are what actually bounds it. See S1.

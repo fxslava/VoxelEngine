@@ -10,7 +10,7 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
-#include "compute/svo/sectorStreamQueue.h"
+#include "compute/svo/voxelLayerCache.h"
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
@@ -53,6 +53,12 @@ namespace compute::svo {
         // and the page was left for the next tick. A count that climbs and never converts
         // into layerBlends is a stream queue nobody is servicing.
         uint64_t sectorWaits[SVO_MAX_LODS] = { 0 };
+
+        // The streamed path: a copy out of the toroidal cube, and a hole. In a streamed
+        // world every other counter here should be flat -- `fills` and `subdivided`
+        // climbing means the CSG evaluator is still being asked for the far field.
+        uint64_t streamHits[SVO_MAX_LODS]   = { 0 };
+        uint64_t streamMisses[SVO_MAX_LODS] = { 0 };
     };
 
     enum class CoarseResidency : uint8_t {
@@ -61,6 +67,10 @@ namespace compute::svo {
         Refilled,
         ArenaFull,
         Invalid,
+
+        // The window covers this group and nothing has filled it yet. A HOLE for Phase 3 to
+        // cover with a coarser ancestor -- never empty space, and never a refusal.
+        Missing,
     };
 
     const char* toString(CoarseResidency status);
@@ -106,6 +116,15 @@ namespace compute::svo {
             m_sectorSpace = (store && space) ? space : nullptr;
         }
 
+        // WHERE A COARSE GROUP'S DENSITY COMES FROM. The only place, now.
+        //
+        // makeResident() copies one page out of this cascade's toroidal cube or reports a
+        // hole. It does not evaluate CSG, does not decode a container, and does not read a
+        // file: the bake writes all eleven cascades, so a coarse page is streamed exactly
+        // like a fine one. Without a cache attached, every coarse group is Missing.
+        void setToroidalCache(ToroidalPageCache* cache) { m_toroidal = cache; }
+        ToroidalPageCache* toroidalCache() const { return m_toroidal; }
+
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
 
         // WHERE THE COMPRESSED CONTAINERS LIVE IN VRAM. The same ring the density pager
@@ -120,11 +139,6 @@ namespace compute::svo {
         GpuBitstreamCache* bitstreamCache() const { return m_bitstreams; }
 
         const SectorDecoder& decoder() const { return m_decoder; }
-
-        // Where a missing layer sector is asked for. Without one the pager falls back to
-        // reading it inline, which is a blocking file read taken in the middle of a
-        // geometry frame -- correct, unbudgeted, and impossible to prioritise.
-        void setStreamQueue(SectorStreamQueue* queue) { m_stream = queue; }
 
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
         GlobalPageManager* pageManager() const { return m_pages; }
@@ -146,6 +160,17 @@ namespace compute::svo {
     private:
         PageKey keyOfGroup(uint32_t lod, uint32_t groupIndex) const;
 
+        // ⚠️ DORMANT, AND KEPT ON PURPOSE. fillGroup / decodeGroup / blendLayersInto /
+        // sliceOf are the pre-streaming coarse fill: CSG evaluation with box subdivision,
+        // a masked sector decode, and a multi-layer blend with `VoxelBlendMode`. Nothing
+        // calls them -- makeResident() is a lookup and a copy -- and they are not deleted
+        // because they are the only implementation of coarse-cascade CSG the engine has,
+        // and the far field of an UNBAKED world has no other source.
+        //
+        // If you reach for them: `blendLayersInto` reads a layer sector through
+        // `ensureSectorResident`, which is a blocking file read on the tick thread. That is
+        // the bottleneck this shift removed, and it is why they are dormant rather than
+        // wired behind a flag.
         bool fillGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
 
         bool decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
@@ -188,8 +213,6 @@ namespace compute::svo {
 
         VoxelLayerRegistry* m_layers = nullptr;
 
-        SectorStreamQueue*  m_stream = nullptr;
-
         CUdeviceptr m_dLayerScratch = 0;
 
         CudaManager* m_cuda = nullptr;
@@ -201,6 +224,8 @@ namespace compute::svo {
         SectorDecoder m_decoder;
 
         GpuBitstreamCache* m_bitstreams = nullptr;
+
+        ToroidalPageCache* m_toroidal = nullptr;
 
         CsgEvaluator m_csg;
 

@@ -368,7 +368,6 @@ set(SOURCE_COMPUTE_SVO
     # The one path off disk for a layer's compressed sector: a priority queue the render
     # path pulls on and the radial sweep pushes into. It replaced a distance test that
     # gated the whole tier, at LOD0 only.
-    src/compute/svo/sectorStreamQueue.h src/compute/svo/sectorStreamQueue.cpp
 )
 
 set(SOURCE_COMPUTE_CUDA
@@ -409,6 +408,8 @@ set(SOURCE_COMPUTE_STREAMING
     src/compute/streaming/packetContainer.h    src/compute/streaming/packetContainer.cpp
     src/compute/streaming/packetStore.h        src/compute/streaming/packetStore.cpp
     src/compute/streaming/packetIoThread.h     src/compute/streaming/packetIoThread.cpp
+    src/compute/streaming/toroidalTable.h
+    src/compute/streaming/streamingManager.h   src/compute/streaming/streamingManager.cpp
     src/compute/streaming/ramStagingCache.h    src/compute/streaming/ramStagingCache.cpp
     # DensityPager's IBitstreamStore, over the RAM tier. Sits above the cache
     # and below the coordinator, and is device-free because the splice it drives
@@ -623,6 +624,7 @@ set(TEST_SUITES
     # decodes a real baked sector twice, whole and then masked, and asserts both
     # that the kept chunks land by RANK and that no unnamed page is written at all.
     tests/suites/test_gpu_bitstream_cache.cpp
+    tests/suites/test_toroidal_streaming.cpp
     # The cold-load fixed point, and the two walks of the cascade chain that
     # rules 3 and 4 make in opposite directions. The ancestor algebra half needs
     # no device; the stamp half does, because the thing under test is a REAL

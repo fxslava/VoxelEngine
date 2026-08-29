@@ -16,9 +16,14 @@ graph LR
         PROG[CsgProgram<br/>csgCompiler.cpp]
         EVAL[CsgEvaluator<br/>csg_eval.cu]
         LAYER[(VoxelLayer<br/>baked .voxel sectors)]
+        SM[StreamingManager<br/>own stream, own I/O threads]
+        CUBE[ToroidalPageCache<br/>11 nested clipmap cubes]
         POOL[UnifiedPagePool<br/>32 KiB pages in VRAM]
         TREE --> PROG --> EVAL --> POOL
-        LAYER -->|SectorDecoder| POOL
+        LAYER -->|PacketIoThreadPool| SM
+        SM -->|SectorDecoder| CUBE
+        CUBE -->|makeResident: 32 KiB VRAM copy| POOL
+        EVAL -.->|LOD0 only, outside a baked footprint| POOL
     end
 
     subgraph Geometry
@@ -42,6 +47,15 @@ graph LR
 The dotted edges are the point. **The pipeline is a loop, not a line**: what the
 rasterizer saw last frame is what gets density and geometry this frame.
 
+⚠️ **`StreamingManager` is the sole injector of baked density.** It is the only thing that
+reads a file, uploads a container or launches a decode; `makeResident` is a passive reader
+of the cube it fills. There is no feature flag and no second driver.
+
+The dotted `EVAL` edge is the one exception and it is **LOD0 only**: a bake cannot contain a
+live CSG tree or an edit made since the bake, so `DensityPager` keeps its composer for
+chunks *outside* every baked layer footprint. Cascades 1..10 have no such fallback — see
+[03](03-streaming-and-residency.md).
+
 ## Stage 1 — Scene to CSG tree
 
 `CsgTree::rebuild(registry, context)` walks the entt registry and produces a flat
@@ -54,8 +68,19 @@ own scratch:
 | owner | purpose | stream |
 |---|---|---|
 | `RockModifierSystem::m_csg` | live edits, LOD0 regeneration | caller's (main) |
-| `CoarsePager::m_csg` | coarse cascade fill | geometry |
+| `CoarsePager::m_csg` | coarse cascade fill — **dormant, no callers** | geometry |
 | `OfflineVoxelizer::m_csg` | the bake | its own, on a worker |
+
+⚠️ `CoarsePager::m_csg` is **never dispatched**. `makeResident` is a lookup and a copy;
+`fillGroup` has no callers. The evaluator is still constructed and still owns its scratch,
+and the fill code is preserved deliberately — it is the only coarse-cascade CSG the engine
+has, and an unbaked world's far field has no other source. `CoarsePagerStats::fills` or
+`subdivided` above 0 means something revived it. Measured on `voxelized.scene`:
+`Coarse L1: fills 0 ... blends 0`.
+
+`RockModifierSystem::m_csg` and `OfflineVoxelizer::m_csg` are live and unaffected, and
+`DensityPager` reaches the first of them through `VoxelGenerationSource` on the LOD0
+composer path.
 
 `[confirmed]` — grep for `CsgEvaluator m_csg`. This is deliberate: **`CsgEvaluator`
 holds one scratch buffer and is safe for exactly one stream** (`ARCHITECTURE_ROADMAP.md`
@@ -91,12 +116,58 @@ sequenceDiagram
     DP->>VG: setPageIndexForChunk then flushTableToGPU(stream)
 ```
 
-`[confirmed]` — `DensityPager::makeResident`, `src/compute/svo/densityPager.cpp:159-241`.
+`[confirmed]` — `DensityPager::makeResident`, `src/compute/svo/densityPager.cpp`.
 
 The order matters and is the residency contract: **decoded bytes beat regeneration**,
 and regeneration only happens when there is a `Regenerator` installed
 (`allowsDiscard()`). A pager without one treats every write as user data that must not
 be dropped.
+
+### Stage 2 — the pager reads, it does not fetch
+
+```mermaid
+sequenceDiagram
+    participant SM as StreamingManager (own thread-pool + stream)
+    participant CUBE as ToroidalPageCache
+    participant VG as VirtualGeometryManager (Phase 3)
+    participant DP as DensityPager
+    participant AR as DensityArena / UnifiedPagePool
+
+    Note over SM,CUBE: ahead of the frame, asynchronously
+    SM->>SM: shiftWindows - origin per cascade follows the camera
+    SM->>SM: sweep dirty zone, submitRead on the I/O pool
+    SM->>CUBE: drainCompletions, bindSector, decode on the streaming stream
+
+    Note over VG,AR: inside the frame
+    VG->>DP: makeResident(cx,cy,cz, stream, NonBlocking, BoundarySample)
+    DP->>CUBE: find(0,cx,cy,cz) - three modulos and a compare
+    alt miss
+        DP-->>VG: ResidencyStatus::Missing - a hole, no slot taken
+    else hit
+        DP->>AR: acquire(macroIdx) gives slot, or Full
+        DP->>AR: cuMemcpyDtoDAsync 32 KiB, cube slot to pool page
+        DP->>VG: setPageIndexForChunk then flushTableToGPU(stream)
+    end
+```
+
+`[confirmed]` — `DensityPager::makeResidentStreamed`,
+`StreamingManager::update`.
+
+The two halves never meet on the tick thread's critical path. Everything above the
+`Note over VG,AR` line is asynchronous and budgeted; everything below it is O(1) and
+allocation-free. `StreamingManager` is the **sole injector** of baked density: nothing
+else opens a `.voxel` file, uploads a container, or launches `SectorDecoder`.
+
+The `miss` branch is not quite the whole story at LOD0: a miss **outside** every baked
+layer's footprint falls through to the composer sequence in the previous diagram, because
+there is no window to wait for there. Inside a footprint it is a hole. `[confirmed]` —
+`DensityPager::makeResident`, `SimulationEngine::bringUpStreaming`.
+
+**A `Missing` is not a refusal.** `fillResidency` treats `ArenaFull` and `Invalid` as
+refusals and lets the batch proceed on a `Missing`, so the traversal covers the hole by
+drawing a coarser ancestor. Treating it as a refusal would stall the whole batch on the
+slowest disk read in it, which is the blocking behaviour the rewrite exists to delete.
+`[confirmed]` — `src/compute/svo/virtualGeometryManager.cpp`.
 
 ## Stage 3 — Density to mesh
 

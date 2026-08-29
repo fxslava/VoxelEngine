@@ -32,6 +32,20 @@ Three shapes are available:
 **Settles it:** whether the streamer's fault-in path is meant to survive the four-phase
 migration at all. That is a design decision, not a measurement.
 
+> **PARTLY ANSWERED 2026-08-29.** On the spatial path (option 3, essentially):
+> `VoxelStreamer::update` is not called at all, and `StreamingManager` is an injector that
+> files no residency — Phase 3 does all of it. Its own stream is `CU_STREAM_NON_BLOCKING`,
+> so it lands in the same "neither half of the handshake" position, and the ordering is
+> taken explicitly at three points (main and async from `tickStreaming`, geometry from
+> `extractForCamera`). See [09](09-risks-and-debt.md) C1.
+>
+> **ANSWERED for the streamer's fault-in path**: it does not survive. `VoxelStreamer` is
+> no longer driven from the frame, and `SectorStreamQueue` is deleted.
+>
+> **What is not closed:** nothing in the type system stops a fourth consumer reading
+> `ToroidalPageCache::poolBase()` on an unfenced stream. The three fence points are a
+> convention, not an invariant.
+
 ## Q3. Does the packet waterfall have a future, or is it superseded?
 
 Two full storage hierarchies exist. The sector hierarchy carries baked layers and is
@@ -58,6 +72,54 @@ is, (b). If not, (c) removes ~2 kLOC and one whole mental model.
 > measured **0.21 per frame with zero deferrals** on the profiled route — so the migration
 > is a robustness and worst-case-latency change, not a throughput one, and it must not be
 > justified as the latter.
+>
+> **(a) IS NOW LANDED AND IS THE ONLY PATH, in a different shape than `IBlobSource`.**
+> `StreamingManager::LayerSectorStore` implements the existing `IPacketStore` over the
+> `.voxel` sidecars, so sector reads go through `PacketIoThreadPool` unchanged — no new
+> interface, and the pool's in-flight dedup does the request coalescing that
+> `SectorStreamQueue` had its own map for — and that class is now **deleted**. The
+> 0.21-reads-per-frame caveat stands: see [09](09-risks-and-debt.md) R1 for what that does
+> and does not buy.
+>
+> (b) is untouched and still open: the ABM is preserved as dormant foundation, along with
+> `writeDurableChunk` / `encodeSectorNow`, the write half it needs.
+
+## Q5. Is the toroidal window the right size, and is a window the right shape?
+
+`engineConfig.voxelStreaming.pageCubeDim` defaults to 8 chunks per axis per cascade:
+11 x 8^3 x 32 KiB = 176 MiB of decoded density, plus a 128 MiB compressed ring. **That is a
+guess, not a knee** — unlike the 32-sector `VoxelLayerCache` figure it replaces, which was
+measured (49.5 ms → 37.8 ms across a sweep).
+
+Three sub-questions, and they do not have the same answer:
+
+1. **What dimension?** A sweep of 4 / 8 / 12 / 16 against frame time and
+   `StreamingManagerStats::completionsStale` would settle it. Larger windows hide read
+   latency and cost VRAM cubically.
+2. **The same dimension at every cascade?** The clipmap assumption is that they are equal,
+   which spends as much VRAM on cascade 10 (covering 8192 chunks) as on cascade 0. The far
+   field is where holes were historically visible ([[grouped-cascade-veto-has-no-fallback]]),
+   so this may be right — but it has not been argued, only assumed.
+3. **A cube at all?** The vista is a *cubic* clipmap already
+   ([[vista-cubic-clipmap]]) and the two now describe overlapping volumes with two
+   independent sizing stories. If the window and the vista disagree about what is
+   guaranteed, the disagreement shows up as a hole.
+
+**Settles it:** a paired A/B sweep on a baked scene with the flag on, reading
+`streamHits / (streamHits + streamMisses)`, `completionsStale` and `dirtySectors`
+alongside frame time.
+
+> **PARTLY SAMPLED 2026-08-29, AND NOW LOAD-BEARING.** One paired run on `voxelized.scene`
+> at dim 8 — see [09](09-risks-and-debt.md) R1. It says the shape works (0 holes, 91/91
+> reads, the removed path's 49 ms camera-move spike gone) and says nothing at all about
+> sizing: at dim 8 the window never failed to keep up on this scene, so the sweep has no
+> upper end yet. Sub-questions 2 and 3 are untouched.
+>
+> This matters more now than it did: with the flag gone there is no fallback, so a window
+> too small for a scene is a scene that renders coarse and never catches up rather than one
+> that stalls and then looks right. `1279 window hit / 21402 miss (5.6% resident)` on
+> `voxelized.scene` is the clipmap working as designed — an 8^3 LOD0 window over a
+> 128x20x128 grid — but nobody has established what share *should* be resident.
 
 ## Q4. What is the plan for an actually unbounded world?
 

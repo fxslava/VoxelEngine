@@ -4,7 +4,178 @@
 #include "compute/streaming/packetContainer.h"
 #include "core/logger.h"
 
+#include <algorithm>
+
 namespace compute::svo {
+    using compute::streaming::kInvalidToroidalSlot;
+    using compute::streaming::ToroidalTable;
+
+    // Snap DOWN to a sector boundary, negatives included. A C++ integer division truncates
+    // toward zero, so -1/4 is 0 and the window would sit one sector too high on the low
+    // side of the world -- which is precisely where a camera that walks off the origin goes.
+    static int32_t floorToSector(int32_t v) {
+        const int32_t e = (int32_t)kSectorEdge;
+        return (v >= 0 ? (v / e) : -(((-v) + e - 1) / e)) * e;
+    }
+
+    bool ToroidalPageCache::initialize(CudaManager* cuda,
+                                       const ToroidalPageCacheConfig& config) {
+        if (!cuda || !cuda->isAvailable()) return false;
+
+        m_config   = config;
+        m_cascades = std::min<uint32_t>(config.cascades, SVO_MAX_LODS);
+
+        uint32_t dim = config.pageCubeDim;
+        if (dim < kSectorEdge) dim = kSectorEdge;
+        dim -= (dim % kSectorEdge);           // a sector must land in an aligned block
+        m_config.pageCubeDim = dim;
+
+        m_slotsPerCascade = dim * dim * dim;
+        if (m_cascades == 0 || m_slotsPerCascade == 0) return false;
+
+        const size_t bytes = (size_t)m_cascades * m_slotsPerCascade * SVO_PAGE_VOXELS;
+        if (cuMemAlloc(&m_pool, bytes) != CUDA_SUCCESS) {
+            LOG_ERROR("[ToroidalPageCache] Could not take {:.1f} MiB for {} cascade cube(s) of "
+                      "{}^3 pages; nothing can be streamed and every cascade reads as a hole.",
+                      bytes / (1024.0 * 1024.0), m_cascades, dim);
+            m_pool = 0;
+            return false;
+        }
+
+        const uint32_t sectorDim = dim / kSectorEdge;
+
+        m_cube.resize(m_cascades);
+        m_sectorCube.resize(m_cascades);
+        for (uint32_t lod = 0; lod < m_cascades; ++lod) {
+            m_cube[lod].initialize(dim, dim, dim);
+            m_sectorCube[lod].initialize(sectorDim, sectorDim, sectorDim);
+        }
+
+        m_cuda  = cuda;
+        m_stats = ToroidalPageCacheStats{};
+
+        LOG_INFO("[ToroidalPageCache] Ready: {} cascade(s) of {}^3 chunks ({}^3 sectors), "
+                 "{:.1f} MiB of decoded density. Addressing is spatial -- there is no LRU "
+                 "here and a page leaves only because the camera did.",
+                 m_cascades, dim, sectorDim, bytes / (1024.0 * 1024.0));
+        return true;
+    }
+
+    void ToroidalPageCache::destroy() {
+        if (m_cuda && m_cuda->isAvailable()) CUDA_CHECK(cuCtxSynchronize());
+
+        if (m_pool) { cuMemFree(m_pool); m_pool = 0; }
+
+        m_cube.clear();
+        m_sectorCube.clear();
+        m_cascades = 0;
+        m_slotsPerCascade = 0;
+        m_cuda = nullptr;
+    }
+
+    CUdeviceptr ToroidalPageCache::find(uint32_t lod, int32_t cx, int32_t cy,
+                                        int32_t cz) const {
+        if (!isReady() || lod >= m_cascades) return 0;
+
+        const uint32_t slot = m_cube[lod].find(cx, cy, cz);
+        if (slot == kInvalidToroidalSlot) { ++m_stats.misses; return 0; }
+
+        ++m_stats.hits;
+        return m_pool + (size_t)pageIndexOf(lod, slot) * SVO_PAGE_VOXELS;
+    }
+
+    bool ToroidalPageCache::holds(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const {
+        return lod < m_cascades && m_cube[lod].holds(cx, cy, cz);
+    }
+
+    uint32_t ToroidalPageCache::setOrigin(uint32_t lod, int32_t ox, int32_t oy, int32_t oz) {
+        if (lod >= m_cascades) return 0;
+
+        const int32_t sx = floorToSector(ox);
+        const int32_t sy = floorToSector(oy);
+        const int32_t sz = floorToSector(oz);
+
+        const uint32_t dropped = m_cube[lod].setOrigin(sx, sy, sz);
+
+        // The sector cube moves WITH it, in sector coordinates. Two tables over one window
+        // can only disagree if they are shifted apart, so they are shifted together here
+        // and nowhere else.
+        m_sectorCube[lod].setOrigin(sx / (int32_t)kSectorEdge,
+                                    sy / (int32_t)kSectorEdge,
+                                    sz / (int32_t)kSectorEdge);
+
+        if (dropped > 0) m_stats.windowDrops += dropped;
+        ++m_stats.originShifts;
+        return dropped;
+    }
+
+    bool ToroidalPageCache::claimSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz,
+                                        uint64_t occupancy,
+                                        std::vector<uint32_t>& outPageIndices) {
+        outPageIndices.clear();
+        if (!isReady() || lod >= m_cascades || occupancy == 0) return false;
+        if (!m_sectorCube[lod].covers(sx, sy, sz)) return false;
+
+        const int32_t e = (int32_t)kSectorEdge;
+        const int32_t bx = sx * e, by = sy * e, bz = sz * e;
+
+        // ASCENDING SLOT ORDER, AND THAT IS A CONTRACT. The container packs its chunks
+        // densely in slot order and the decode kernel ranks its own kept bit to find its
+        // destination, so entry i here must be the i-th SET bit of the occupancy. Filling
+        // this in any other order silently lands every chunk in the wrong page.
+        for (uint32_t slotBit = 0; slotBit < kPagesPerSector; ++slotBit) {
+            if ((occupancy & (1ull << slotBit)) == 0) continue;
+
+            // The sector own 4x4x4 layout, matching SectorSpace::pageAt: x fastest, then
+            // z, then y.
+            const int32_t lx = (int32_t)(slotBit % kSectorEdge);
+            const int32_t lz = (int32_t)((slotBit / kSectorEdge) % kSectorEdge);
+            const int32_t ly = (int32_t)(slotBit / (kSectorEdge * kSectorEdge));
+
+            const uint32_t slot = m_cube[lod].bind(bx + lx, by + ly, bz + lz);
+            if (slot == kInvalidToroidalSlot) {
+                // The window cannot half-cover a sector -- the origin is sector-snapped --
+                // so this is unreachable unless the two cubes have been shifted apart.
+                releaseSector(lod, sx, sy, sz, occupancy);
+                outPageIndices.clear();
+                return false;
+            }
+
+            outPageIndices.push_back(pageIndexOf(lod, slot));
+        }
+
+        m_sectorCube[lod].bind(sx, sy, sz);
+        return !outPageIndices.empty();
+    }
+
+    void ToroidalPageCache::releaseSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz,
+                                          uint64_t occupancy) {
+        if (lod >= m_cascades) return;
+
+        const int32_t e = (int32_t)kSectorEdge;
+        for (uint32_t slotBit = 0; slotBit < kPagesPerSector; ++slotBit) {
+            if ((occupancy & (1ull << slotBit)) == 0) continue;
+
+            const int32_t lx = (int32_t)(slotBit % kSectorEdge);
+            const int32_t lz = (int32_t)((slotBit / kSectorEdge) % kSectorEdge);
+            const int32_t ly = (int32_t)(slotBit / (kSectorEdge * kSectorEdge));
+
+            m_cube[lod].unbind(sx * e + lx, sy * e + ly, sz * e + lz);
+        }
+        m_sectorCube[lod].unbind(sx, sy, sz);
+    }
+
+    void ToroidalPageCache::markSectorAbsent(uint32_t lod, int32_t sx, int32_t sy,
+                                             int32_t sz) {
+        if (lod >= m_cascades) return;
+        m_sectorCube[lod].bind(sx, sy, sz);
+    }
+
+    void ToroidalPageCache::invalidate() {
+        for (ToroidalTable& t : m_cube)       t.clear();
+        for (ToroidalTable& t : m_sectorCube) t.clear();
+    }
+
     bool VoxelLayerCache::initialize(CudaManager* cuda, SectorBitstreamStore* store,
                                      const SectorSpace* space,
                                      const VoxelLayerCacheConfig& config) {

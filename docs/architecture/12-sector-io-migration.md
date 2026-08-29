@@ -1,5 +1,12 @@
 # 12 — Sector I/O: measured baseline, and the migration onto the packet workers
 
+> ⚠️ **SUPERSEDED IN PART, 2026-08-29.** Part 2's proposal has landed, in a different shape:
+> sector reads go through `PacketIoThreadPool` via `StreamingManager::LayerSectorStore`
+> (an `IPacketStore` over the `.voxel` sidecars) rather than behind a new `IBlobSource`,
+> and `SectorStreamQueue` — which Part 2 planned to change — is **deleted**. Part 1's
+> measurements stand and are the reason the 0.21-reads-per-frame caveat is repeated in
+> [09](09-risks-and-debt.md) R1. Read Part 2 as design history, not as a plan.
+
 This document answers [10](10-open-questions.md) **Q3** and is the first in this pack whose
 runtime numbers were **re-measured rather than quoted**. Everywhere else the pack reproduces
 figures from source comments with their attribution; here every number comes from a profiler

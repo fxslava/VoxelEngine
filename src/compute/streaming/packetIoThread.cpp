@@ -212,6 +212,16 @@ namespace compute::streaming {
                 return;
             }
 
+            // RAW: the bytes ARE the payload. There is no packet header to validate and
+            // no coord or occupancy to recover -- a sector container carries its own header
+            // and the caller reads it there. Validating it as a packet blob rejects every
+            // read with BadMagic, which is indistinguishable in the log from a corrupt file.
+            if (m_format == BlobFormat::Raw) {
+                out.payload = std::move(blob);
+                out.ok = true;
+                return;
+            }
+
             PacketBlobHeader header{};
             size_t payloadOffset = 0;
             out.status = decodePacketBlob(blob.data(), blob.size(), header, payloadOffset);

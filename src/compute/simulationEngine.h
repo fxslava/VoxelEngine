@@ -20,12 +20,12 @@ namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuil
                                class DensityPager; class IBitstreamStore;
                                class BitstreamArena; class TieredBitstreamStore;
                                class CoarsePager; class GlobalPageManager;
-                               class SectorStreamQueue;
                                class SectorBitstreamStore; class CascadeSectorSpace;
                                class GpuBitstreamCache;
                                class DensityCompositor; class VoxelLayerRegistry;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
+namespace compute::streaming { class StreamingManager; }
 namespace core               { struct VoxelRockComponent; struct VoxelSphereComponent;
                                struct VoxelCaveComponent;
                                struct VoxelHeightmapComponent; class transform; }
@@ -80,7 +80,6 @@ namespace compute {
         // CSG tree's version or the layer registry's generation moves -- see
         // csgSpatialIndex.h for why both halves are needed.
         std::unique_ptr<svo::CsgSpatialIndex>       m_csgIndex;
-        std::unique_ptr<svo::SectorStreamQueue>     m_sectorStream;
         std::unique_ptr<svo::DensityCompositor>     m_compositor;
         std::unique_ptr<svo::VoxelGenerationSource> m_generation;
 
@@ -101,6 +100,11 @@ namespace compute {
         std::unique_ptr<svo::GpuBitstreamCache>     m_sectorBitstreams;
 
         std::unique_ptr<svo::CoarsePager>           m_coarsePager;
+
+        // THE STREAMER. It owns the disk, the upload, the decode and its own CUDA stream;
+        // both pagers read its toroidal window. There is no second path any more -- null
+        // here means bring-up failed, and a world with no window is a world of holes.
+        std::unique_ptr<streaming::StreamingManager> m_streaming;
 
     public:
         SimulationEngine();
@@ -170,7 +174,6 @@ namespace compute {
         svo::VoxelLayerRegistry*    getVoxelLayers()   const { return m_voxelLayers.get(); }
 
         const svo::CsgSpatialIndex* getCsgIndex()      const { return m_csgIndex.get(); }
-        svo::SectorStreamQueue*     getSectorStream()  const { return m_sectorStream.get(); }
         svo::CoarsePager*           getCoarsePager()   const { return m_coarsePager.get(); }
 
         svo::SectorBitstreamStore*  getSectorStore()   const { return m_sectorStore.get(); }
@@ -181,6 +184,29 @@ namespace compute {
         // The VRAM half of L2, shared by both pagers. Null when the ring would not come up,
         // which leaves the decoder on its own transfer buffer.
         svo::GpuBitstreamCache* getSectorBitstreams() const { return m_sectorBitstreams.get(); }
+
+        streaming::StreamingManager* getStreamingManager() const { return m_streaming.get(); }
+
+        // One tick of the streamer, driven from extractForCamera. Never blocks.
+        void tickStreaming(const DirectX::XMFLOAT3& cameraWorldPos);
+
+        // Bring the streamer up and hand both pagers its window. Call after initializeSvo().
+        //
+        // ⚠️ A FALSE RETURN IS NOT A DEGRADATION ANY MORE. There is no fault path to fall
+        // back to: every coarse cascade and every baked LOD0 chunk reads this window, so a
+        // world without one draws its live CSG and nothing else.
+        bool bringUpStreaming(const core::VoxelStreamingSettings& settings);
+
+        void shutdownStreaming();
+
+        // ORDER `stream` BEHIND EVERY DECODE THE STREAMER HAS QUEUED. One event record and
+        // one wait, no host synchronisation. Any stream that will read a page out of the
+        // toroidal cube this frame must take this, or it reads the clear that preceded the
+        // decode -- the streaming stream is non-blocking and is therefore in NEITHER half
+        // of the frame handshake by construction. tickStreaming() already covers main and
+        // async; the geometry stream belongs to VirtualGeometryManager, so its owner takes
+        // it explicitly.
+        void fenceStreamingInto(CUstream stream);
 
         bool setDensityBitstreamStore(svo::IBitstreamStore* store);
 

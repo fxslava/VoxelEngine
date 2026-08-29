@@ -63,7 +63,7 @@ sequenceDiagram
     P3->>GPM: planResidency(densityNeeded)
     P3->>P3: resident census (how many are actually there)
     loop each operation, in queue order
-        P3->>DP: fillResidency(chunk) - 11 neighbours, NonBlocking
+        P3->>DP: fillResidency(chunk) - 11 neighbours, NonBlocking<br/>(spatial: a cube lookup and a 32 KiB copy, or Missing)
         alt refused
             P3->>P3: withhold - evictionsWithheld++, operation dropped
         else granted
@@ -85,6 +85,38 @@ on it. A victim surrendered for an addition that then refuses is a net loss of r
 and under sustained pressure the same pair comes back every frame and loses another one —
 a live-lock, not a stall. Every reason an addition can fail is checked *before* anything
 is unlinked. `[confirmed]` — the comment and code at `:812-830`.
+
+#### `fillResidency` on the spatial path
+
+Same call, same signature, a different cost class. Both pagers are **passive readers of
+the toroidal window** and `fillResidency`'s eleven neighbours cost eleven cube lookups —
+three modulos and a compare each — plus one 32 KiB `cuMemcpyDtoDAsync` per hit. Nothing it
+can reach opens a file, walks `TieredBitstreamStore`, dispatches `CsgEvaluator`, faults a
+64-page sector, or launches `generate_brick_mip_kernel`. `StreamingManager` did all of
+that, ahead of the frame, on its own stream and its own I/O threads.
+
+⚠️ **`Missing` is a third answer and it is not a refusal.**
+
+| answer | `refused` | what Phase 3 does |
+|---|---|---|
+| `AlreadyResident` / `Decoded` / `Filled` | no | commit the operation |
+| `ArenaFull` / `Invalid` | **yes** | withhold: `evictionsWithheld++`, drop the operation |
+| `Missing` | no | commit; the chunk is a **hole** the traversal covers with a coarser ancestor |
+
+Treating `Missing` as a refusal would stall the whole batch on the slowest disk read in
+it — which is precisely the blocking behaviour the spatial path exists to delete — and
+would also re-arm the live-lock above, because the same pair would come back every frame
+for as long as the read was outstanding. `[confirmed]` —
+`VirtualGeometryManager::fillResidency`, `src/compute/svo/virtualGeometryManager.cpp`.
+
+A `Missing` also takes **no page**: `makeResidentStreamed` returns before touching the
+arena. Acquiring a slot for a chunk with no bytes behind it would evict something that is
+resident in order to hold air. `[confirmed]` — `src/compute/svo/densityPager.cpp`.
+
+⚠️ At LOD0 a window miss is only `Missing` **inside a baked layer's footprint**. Outside
+one there is no window to wait for, so the composer runs and the answer is
+`Decoded` / `Regenerated` / `Cleared` as it always was. Cascades 1..10 have no such
+fallback: a miss there is always a hole.
 
 `releaseRun` refuses to touch a handle that has already moved on: it compares both the
 storage tag **and** the key the tag was handed out for. A recycled handle previously let

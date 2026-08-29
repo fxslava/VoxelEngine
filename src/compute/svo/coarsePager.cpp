@@ -13,6 +13,7 @@ namespace compute::svo {
         case CoarseResidency::Refilled:        return "Refilled";
         case CoarseResidency::ArenaFull:       return "ArenaFull";
         case CoarseResidency::Invalid:         return "Invalid";
+        case CoarseResidency::Missing:         return "Missing";
         }
         return "?";
     }
@@ -106,6 +107,7 @@ namespace compute::svo {
         m_csg.destroy();
         m_decoder.destroy();
         m_bitstreams = nullptr;
+        m_toroidal = nullptr;
         m_layerTags.clear();
         m_sectorStore = nullptr;
         m_layers = nullptr;
@@ -230,6 +232,33 @@ namespace compute::svo {
                            * m_svo->getCoarseGridZ(lod);
         if (groupIndex >= cells) return CoarseResidency::Invalid;
 
+        // NO WINDOW, NO FAR FIELD. There is no CSG fallback here any more -- see the
+        // dormancy note on fillGroup in the header for why the code for one still exists.
+        if (!m_toroidal || !m_toroidal->isReady()) {
+            ++m_stats.streamMisses[lod];
+            return CoarseResidency::Missing;
+        }
+
+        const GroupAnchor anchor = coarseGroupAnchor(groupIndex, lod,
+                                                     m_svo->getGridX(), m_svo->getGridY(),
+                                                     m_svo->getGridZ());
+        if (!anchor.valid) return CoarseResidency::Invalid;
+
+        // THE CUBE IS INDEXED IN GROUP UNITS, not in chunks. The anchor is the group's
+        // corner CHUNK, so dividing by the span is what turns it back into the coordinate
+        // the cascade's own window is addressed by -- and mixing the two would read cascade
+        // 7's window at cascade 0's scale, which lands 128 groups away from the truth.
+        const int32_t span = (int32_t)coarseGroupSpan(lod);
+        const int32_t gx = anchor.cx / span;
+        const int32_t gy = anchor.cy / span;
+        const int32_t gz = anchor.cz / span;
+
+        const CUdeviceptr source = m_toroidal->find(lod, gx, gy, gz);
+        if (source == 0) {
+            ++m_stats.streamMisses[lod];
+            return CoarseResidency::Missing;
+        }
+
         const PageKey key = keyOfGroup(lod, groupIndex);
         if (key == kInvalidPageKey) return CoarseResidency::Invalid;
 
@@ -240,53 +269,31 @@ namespace compute::svo {
             ++m_stats.arenaFull[lod];
             return CoarseResidency::ArenaFull;
         }
-
         if (page >= m_pageFillGen.size()) return CoarseResidency::Invalid;
+
         outPageIndex = page;
 
-        if (wasResident) {
-            if (m_pageFillGen[page] == m_fillGeneration) {
-                ++m_stats.hits[lod];
-                return CoarseResidency::AlreadyResident;
-            }
-
-            m_svo->clearCoarsePage(lod, page, stream);
-
-            if (decodeGroup(lod, groupIndex, page, stream)) {
-                m_pageFillGen[page] = kVoxelizedFillGen;
-                ++m_stats.decodes[lod];
-            } else {
-                bool waiting = false;
-                fillGroup(lod, groupIndex, page, stream);
-                blendLayersInto(lod, groupIndex, page, stream, waiting);
-
-                // Zero is never a live generation, so an incomplete fill is redone next
-                // time rather than being taken for the finished article.
-                m_pageFillGen[page] = waiting ? 0ull : m_fillGeneration;
-            }
-            ++m_stats.refills[lod];
-
-            m_svo->setCoarsePageIndex(lod, groupIndex, page);
-            m_svo->flushCoarseTableToGPU(lod, stream);
-
-            return CoarseResidency::Refilled;
+        // Nothing to redo. A group's content changes only when the window refills the cell
+        // under it, and that is a different page in the cube rather than a new generation
+        // of this one -- so a resident page whose fill is current is simply current.
+        if (wasResident && m_pageFillGen[page] == kVoxelizedFillGen) {
+            ++m_stats.hits[lod];
+            return CoarseResidency::AlreadyResident;
         }
 
-        m_svo->clearCoarsePage(lod, page, stream);
+        // ONE PAGE COPIED, NO CLEAR FIRST. clearCoarsePage() existed because a CSG fill
+        // writes only where it finds matter; a copy writes all 32 KiB.
+        CUDA_CHECK(cuMemcpyDtoDAsync(m_svo->getCoarsePool(lod)
+                                         + (size_t)page * kCoarsePageBytes,
+                                     source, kCoarsePageBytes, stream));
 
-        if (decodeGroup(lod, groupIndex, page, stream)) {
-            m_pageFillGen[page] = kVoxelizedFillGen;
-            ++m_stats.decodes[lod];
-        } else {
-            bool waiting = false;
-            fillGroup(lod, groupIndex, page, stream);
-            blendLayersInto(lod, groupIndex, page, stream, waiting);
-
-            m_pageFillGen[page] = waiting ? 0ull : m_fillGeneration;
-        }
+        m_pageFillGen[page] = kVoxelizedFillGen;
 
         m_svo->setCoarsePageIndex(lod, groupIndex, page);
         m_svo->flushCoarseTableToGPU(lod, stream);
+
+        ++m_stats.streamHits[lod];
+        if (wasResident) { ++m_stats.refills[lod]; return CoarseResidency::Refilled; }
 
         ++m_stats.fills[lod];
         return CoarseResidency::Filled;
@@ -411,14 +418,11 @@ namespace compute::svo {
             if (sector == kInvalidSector) continue;
 
             if (!layer->store().hasSector(lod, sector)) {
-                // Ask the queue rather than reading straight off the file. It answers
-                // synchronously while the tick's demand allowance holds -- so the common
-                // case is the read that used to happen here, now counted and prioritised
-                // against the radial prefetch -- and past the allowance it queues the read
-                // and says no, which is a wait rather than a stall.
-                const bool ready = m_stream
-                                 ? m_stream->requestDemand(layer->uuid(), lod, sector)
-                                 : layer->ensureSectorResident(lod, sector);
+                // ⚠️ A BLOCKING FILE READ ON THE TICK THREAD. This is the bottleneck the
+                // toroidal window replaced, and it is reachable only from this dormant
+                // path -- SectorStreamQueue, which used to budget and prioritise it, is
+                // gone. Anything that revives coarse CSG fill has to answer for this line.
+                const bool ready = layer->ensureSectorResident(lod, sector);
 
                 if (!ready) {
                     // Only a sector that EXISTS and could not be read this tick is a wait.

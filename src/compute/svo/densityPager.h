@@ -11,6 +11,7 @@
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
+#include "compute/svo/voxelLayerCache.h"
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
@@ -41,6 +42,12 @@ namespace compute::svo {
         Regenerated,
         ArenaFull,
         Invalid,
+
+        // THE STREAMED ANSWER FOR "NOT HERE YET", and it is not a failure. The toroidal
+        // window covers this chunk but nothing has filled it: the read is in flight, or the
+        // bake wrote nothing there. Phase 3 must treat it as a HOLE and draw the coarser
+        // ancestor -- never as empty space, and never as a reason to refuse the batch.
+        Missing,
     };
 
     const char* toString(ResidencyStatus status);
@@ -72,6 +79,19 @@ namespace compute::svo {
         uint64_t boundarySampleFaults = 0;
 
         uint64_t deferredAnnouncements = 0;
+
+        // The streamed path. `streamHits` is a 32 KiB VRAM-to-VRAM copy out of the toroidal
+        // cube; `streamMisses` is a hole reported to Phase 3. Neither touches the disk, the
+        // CSG evaluator or the mip kernel -- if `decodes` and `regenerations` are climbing
+        // in a streamed world, something is still falling through to the legacy path.
+        uint64_t streamHits   = 0;
+        uint64_t streamMisses = 0;
+
+        // Misses the composer answered rather than reporting as holes: an edit, a banked
+        // sector, or live CSG outside every baked footprint. In a fully baked world this
+        // should be 0 -- a number that climbs there means the window is being second-
+        // guessed, and the per-frame CSG cost is back.
+        uint64_t composerFallbacks = 0;
     };
 
     struct DensityInvalidation {
@@ -206,6 +226,34 @@ namespace compute::svo {
         GlobalPageManager* pageManager() const { return m_pages; }
 
 
+        // WHERE BAKED DENSITY LIVES. Read FIRST, and on a hit nothing else runs: no file
+        // read, no CSG evaluation, no mip build, no sector fault.
+        //
+        // ⚠️ Unlike CoarsePager, this is not the only source at LOD0. A bake cannot contain
+        // two things -- a live CSG tree, and an edit made since the bake -- so the composer
+        // chain below survives as the fallback. What decides between them is
+        // setBakedCoverage(), NOT the presence of a cache.
+        void setToroidalCache(ToroidalPageCache* cache) { m_toroidal = cache; }
+        ToroidalPageCache* toroidalCache() const { return m_toroidal; }
+
+        bool streamed() const { return m_toroidal != nullptr && m_toroidal->isReady(); }
+
+        // IS THIS CHUNK INSIDE A BAKED LAYER'S FOOTPRINT?
+        //
+        // The one question that keeps the composer from undoing the shift. Inside a baked
+        // footprint the window is AUTHORITATIVE: a miss there means the read has not landed
+        // yet, and the answer is a hole the traversal covers with a coarser ancestor.
+        // Rebuilding the chunk from CSG instead would be correct and would also reinstate
+        // the per-frame regeneration cost the toroidal window exists to delete -- measured
+        // at a 49 ms camera-move spike before the shift.
+        //
+        // Outside a baked footprint there is no window to wait for and the composer is the
+        // only source, so it runs. Unset, every miss falls through to the composer, which
+        // is the right default for a world with no layers at all.
+        void setBakedCoverage(std::function<bool(int32_t, int32_t, int32_t)> fn) {
+            m_bakedCoverage = std::move(fn);
+        }
+
         void setCoarseKeyed(bool coarseKeyed) { m_coarseKeyed = coarseKeyed; }
         bool coarseKeyed() const { return m_coarseKeyed; }
 
@@ -227,6 +275,25 @@ namespace compute::svo {
         uint32_t slotOfChunk(uint32_t macroIdx) const {
             return m_sectorSpace ? m_sectorSpace->slotFor(0, macroIdx) : 0u;
         }
+
+        // The O(1) half of makeResident(): the window lookup and the copy. Returns Missing
+        // when the window does not hold the chunk, and never does any work to change that.
+        ResidencyStatus makeResidentStreamed(int32_t cx, int32_t cy, int32_t cz,
+                                             uint32_t macroIdx, uint32_t& outPageIndex,
+                                             CUstream stream, ResidencyPurpose purpose);
+
+        // The composer half: durable edit, then banked sector, then CSG + layer blend, and
+        // a cleared page if none of them has anything. Reached only when the window cannot
+        // answer AND is not authoritative here.
+        //
+        // ⚠️ IT ALWAYS TAKES A SLOT, and that is the contract rather than an oversight.
+        // `Cleared` -- a zeroed page nobody filled -- is how an edit gets somewhere to be
+        // written, so a pager with no regenerator and no bitstream must still hand one
+        // back. Gating that on "is there anything to put in it" makes an empty chunk
+        // unwritable; DensityPagerTest asserts the whole set of allowed answers here.
+        ResidencyStatus makeResidentComposed(int32_t cx, int32_t cy, int32_t cz,
+                                             uint32_t macroIdx, uint32_t& outPageIndex,
+                                             CUstream stream, ResidencyPurpose purpose);
 
         bool decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
 
@@ -266,6 +333,10 @@ namespace compute::svo {
         const CascadeSectorSpace* m_sectorSpace = nullptr;
 
         GpuBitstreamCache* m_bitstreams = nullptr;
+
+        ToroidalPageCache* m_toroidal = nullptr;
+
+        std::function<bool(int32_t, int32_t, int32_t)> m_bakedCoverage;
 
         std::vector<uint8_t> m_slotOwesAnnounce;
 

@@ -127,21 +127,6 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
 
     ++m_tick;
 
-    // THE TIER IS NOT THE RADIUS. Servicing the ticket queue happens before, and
-    // independently of, m_config.enabled: that flag turns the radial PREFETCH off, and it
-    // used to return from here, which stopped every read off disk including the ones the
-    // render path was blocked on. A world larger than `loadRadius` then had no way to get
-    // its coarse bytes at all, which is what "coarse LODs never arrive in large scenes"
-    // looks like from the outside.
-    if (m_streamQueue) {
-        PROFILE_CPU("stream: service queue");
-        m_streamQueue->beginTick(m_config.maxDemandReadsPerTick);
-
-        m_stats.readsThisTick  = m_streamQueue->service(m_config.maxSectorReadsPerTick);
-        m_stats.queuedDemand   = m_streamQueue->stats().queuedDemand;
-        m_stats.queuedPrefetch = m_streamQueue->stats().queuedPrefetch;
-    }
-
     if (!m_config.enabled) return;
 
     { PROFILE_CPU("stream: drainRetired"); drainRetired(); }
@@ -189,9 +174,6 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     budget -= std::min(budget, evicted);
 
     m_stats.deferredThisTick = 0;
-    m_stats.sectorsRequested = 0;
-    m_stats.sectorsFaulted = 0;
-    m_stats.sectorsAlreadyResident = 0;
 
     uint32_t loaded = 0;
     if (!m_pager) {
@@ -219,11 +201,6 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         m_stats.prefetchLoaded = prefetchLoaded;
         loaded = prefetchLoaded + visibleLoaded;
 
-        // Push, not pull: guesses about where the camera could turn, filed at the priority
-        // a guess deserves. The reads themselves happen at the top of the next tick, after
-        // whatever the render path has asked for.
-        { PROFILE_CPU("stream: queuePrefetchL2"); queuePrefetchL2(m_config.maxSectorReadsPerTick * kPagesPerSector); }
-        { PROFILE_CPU("stream: queueCoarsePrefetch"); queueCoarsePrefetch(camCx, camCy, camCz); }
     }
 
     m_stats.residentChunks  = static_cast<uint32_t>(m_resident.size());
@@ -528,94 +505,6 @@ uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t b
     m_modifiers->stampPlacementsInto(m_dChunkList, m_tickParams, m_tickChunks, m_stream);
 
     return residentNow;
-}
-
-uint32_t VoxelStreamer::queuePrefetchL2(uint32_t maxScan) {
-    if (m_loadQueue.empty()) return 0;
-
-    if (!m_layers || m_layers->empty() || !m_streamQueue) {
-        const uint32_t retired = static_cast<uint32_t>(m_loadQueue.size());
-        m_loadQueue.clear();
-        return retired;
-    }
-
-    const uint32_t take = std::min<uint32_t>(maxScan, static_cast<uint32_t>(m_loadQueue.size()));
-
-    uint32_t served = 0;
-
-    for (uint32_t i = 0; i < take; ++i) {
-        const ChunkRef& ref = m_loadQueue[i];
-
-        for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
-            VoxelLayer* layer = owned.get();
-            if (!layer || !layer->covers(ref.cx, ref.cy, ref.cz)) continue;
-
-            const uint32_t sector = layer->sectorOfChunk(ref.macroIdx);
-            if (sector == kInvalidSector) continue;
-
-            ++m_stats.sectorsRequested;
-
-            if (m_streamQueue->requestPrefetch(layer->uuid(), 0, sector)) {
-                ++m_stats.sectorsAlreadyResident;
-            } else {
-                ++m_stats.sectorsFaulted;
-            }
-        }
-
-        ++served;
-    }
-
-    m_loadQueue.erase(m_loadQueue.begin(), m_loadQueue.begin() + served);
-    return served;
-}
-
-void VoxelStreamer::queueCoarsePrefetch(int32_t camCx, int32_t camCy, int32_t camCz) {
-    if (!m_streamQueue || !m_layers || m_layers->empty()) return;
-
-    const uint32_t gridX = m_svo->getGridX();
-    const uint32_t gridY = m_svo->getGridY();
-    const uint32_t gridZ = m_svo->getGridZ();
-    if (gridX == 0 || gridY == 0 || gridZ == 0) return;
-
-    // A coarse sector covers 4x4x4 GROUPS, and a group at cascade `lod` is 2^lod chunks
-    // per axis -- so the camera's group and its 26 neighbours land in a handful of sectors
-    // at the fine cascades and in exactly one from about LOD5 up. The queue coalesces the
-    // duplicates, so asking about all 27 costs a lookup each and files almost nothing.
-    for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
-        VoxelLayer* layer = owned.get();
-        if (!layer || !layer->isReady()) continue;
-
-        const uint32_t cascades = layer->cascadeMask();
-
-        for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
-            if ((cascades & (1u << lod)) == 0) continue;
-
-            const SectorSpace* space = layer->cascades().cascade(lod);
-            if (!space || !space->isValid()) continue;
-
-            const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
-
-            for (int32_t dz = -1; dz <= 1; ++dz) {
-                for (int32_t dy = -1; dy <= 1; ++dy) {
-                    for (int32_t dx = -1; dx <= 1; ++dx) {
-                        const GroupRef group = coarseGroupOf(camCx + dx * span,
-                                                             camCy + dy * span,
-                                                             camCz + dz * span,
-                                                             lod, gridX, gridY, gridZ);
-                        if (!group.valid) continue;
-
-                        const uint32_t sector = space->sectorOf(group.index);
-                        if (sector == kInvalidSector) continue;
-
-                        ++m_stats.sectorsRequested;
-                        if (m_streamQueue->requestPrefetch(layer->uuid(), lod, sector)) {
-                            ++m_stats.sectorsAlreadyResident;
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 void VoxelStreamer::rebuildVisibleQueue() {

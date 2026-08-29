@@ -1,18 +1,34 @@
 #pragma once
 
 #include "compute/cudaManager.h"
+#include "compute/streaming/toroidalTable.h"
+#include "compute/svo/svoManager.h"
 
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
+#include <vector>
 
 namespace compute::svo {
     struct GpuBitstreamCacheConfig {
         // A sector container of 64 encoded chunks measures ~700 KiB, so this holds on the
-        // order of 180 of them. Sized against the layer unpack cache it feeds rather than
-        // against the whole layer: a container is only worth keeping while the pages it
-        // decodes into are still wanted, and that horizon is the unpack cache's.
+        // order of 180 of them. Sized against the toroidal window it indexes rather than
+        // against the whole world: a container is only worth keeping while the window still
+        // covers the sector it decodes into, and that horizon is the window's.
         size_t bytes = 128ull * 1024 * 1024;
+
+        // THE TOROIDAL WINDOW, IN SECTORS, PER CASCADE. A cell here is one 4x4x4 sector, so
+        // 4 means each cascade keeps a 4^3 = 64-sector cube around the camera -- 16^3
+        // chunks at that cascade's scale. Every cascade uses the same dimensions and covers
+        // twice the world extent of the one below it, which is the whole of the clipmap.
+        uint32_t sectorCubeDim = 4;
+
+        uint32_t cascades = SVO_MAX_LODS;
+
+        // What one compaction pass may relocate. Also the safety margin: an entry is only
+        // evacuated while at least this many bytes of ring still stand between it and the
+        // write cursor, so a pass can never lap the very regions it is copying out of.
+        size_t compactionBudgetBytes = 4ull * 1024 * 1024;
     };
 
     // ONE RING, MANY STORES. A SectorBitstreamStore names its containers with
@@ -46,6 +62,22 @@ namespace compute::svo {
 
         uint32_t liveEntries = 0;
         size_t   liveBytes = 0;
+
+        // The spatial half. `spatialHits` and `spatialMisses` count findSector(), which is
+        // the O(1) lookup the pagers take; `windowDrops` counts sectors the camera shifted
+        // out of the window, which is the only eviction this half has.
+        uint64_t spatialHits   = 0;
+        uint64_t spatialMisses = 0;
+        uint64_t windowDrops   = 0;
+
+        // Compaction. `compactionsAborted` is the number that had to give up because
+        // ordinary uploads ate the pass's safety margin -- a few is normal under a fast
+        // camera, a run of them means the budget is too small for the upload rate.
+        uint64_t compactions        = 0;
+        uint64_t compactionsAborted = 0;
+        uint64_t relocatedEntries   = 0;
+        uint64_t relocatedBytes     = 0;
+        uint64_t tableFlips         = 0;
     };
 
     // COMPRESSED SECTOR CONTAINERS, RESIDENT IN VRAM.
@@ -60,7 +92,25 @@ namespace compute::svo {
     // a few KiB and a full one to ~700 KiB -- so fixed slots would waste most of the heap on
     // the common case. Allocation bumps a monotonic byte counter; an entry is dead exactly
     // when the counter has advanced a full capacity past it, which is the whole of the
-    // eviction policy and needs no LRU bookkeeping.
+    // storage reclaim policy and needs no LRU bookkeeping.
+    //
+    // TWO WAYS IN, ONE POOL. The ring is addressed two ways at once:
+    //
+    //   * by KEY -- find/upload/invalidate, what SectorDecoder uses. A flat hash, no
+    //     geography, and the path an edit or a re-bake takes.
+    //   * SPATIALLY -- findSector/bindSector, 11 nested toroidal sector cubes, one per
+    //     cascade. Three modulos and a compare, no hash at all, and the path the streaming
+    //     window takes. Moving the camera moves an ORIGIN; nothing is copied and nothing
+    //     is rehashed.
+    //
+    // WHY THE SPATIAL INDIRECTION IS DOUBLE-BUFFERED. Containers are variable-length, so
+    // the ring fragments: the write cursor laps regions that are still inside the window
+    // and would otherwise drop live sectors to reclaim dead bytes between them. Compaction
+    // evacuates those regions ahead of the cursor on the streaming stream. It cannot edit
+    // the table the SectorDecoder and the pagers are reading, so it builds the new offsets
+    // into the BACK table and flips a single index when its copies have landed. A reader
+    // therefore sees one consistent set of offsets or the other, never a half-moved one,
+    // and never waits.
     class GpuBitstreamCache {
     public:
         bool initialize(CudaManager* cuda, const GpuBitstreamCacheConfig& config = {});
@@ -93,6 +143,56 @@ namespace compute::svo {
         // so they cannot drift from the ring itself.
         GpuBitstreamCacheStats snapshot() const;
 
+        // ---- the spatial half -------------------------------------------------------
+
+        bool spatialReady() const { return isReady() && m_cascades > 0; }
+
+        uint32_t cascades() const { return m_cascades; }
+        uint32_t sectorCubeDim() const { return m_config.sectorCubeDim; }
+
+        const compute::streaming::ToroidalTable* cube(uint32_t lod) const {
+            return lod < m_cascades ? &m_cube[lod] : nullptr;
+        }
+
+        // MOVE THE WINDOW. Every sector that falls out is unbound from the indirection --
+        // its ring bytes are left to the cursor, because reclaiming them early would buy
+        // nothing a bump allocator does not already do. Returns how many were dropped.
+        uint32_t setSectorOrigin(uint32_t lod, int32_t ox, int32_t oy, int32_t oz);
+
+        // THE O(1) SPATIAL LOOKUP. No hash, no lock, no stream work.
+        CUdeviceptr findSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz,
+                               size_t& outBytes, uint32_t& outChunks) const;
+
+        bool holdsSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz) const;
+
+        // Upload a container and file it BOTH ways: under `key` for the decoder, and at
+        // (lod, sector cell) for the window. Returns the device address, or 0.
+        CUdeviceptr bindSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz,
+                               uint64_t key, const void* src, size_t bytes, uint32_t chunks,
+                               CUstream stream);
+
+        // Every cell the window covers with nothing behind it: the streaming work list.
+        // `fn` is called as fn(int32_t sx, int32_t sy, int32_t sz).
+        template <class OnHole>
+        uint32_t forEachSectorHole(uint32_t lod, OnHole&& fn) const {
+            if (lod >= m_cascades) return 0;
+            return m_cube[lod].forEachHole(
+                [&](uint32_t, int32_t sx, int32_t sy, int32_t sz) { fn(sx, sy, sz); });
+        }
+
+        // ---- background compaction --------------------------------------------------
+
+        // Queue one pass on `stream`. Relocates the live entries the cursor is about to
+        // lap, into fresh regions ahead of it, writing the new offsets to the BACK table.
+        // Returns false when there is nothing to do or a pass is already in flight.
+        bool beginCompaction(CUstream stream);
+
+        // Has the queued pass landed? Flips the indirection when it has. Never blocks --
+        // this is a cuEventQuery, not a synchronize.
+        bool pollCompaction();
+
+        bool compactionInFlight() const { return m_compaction.inFlight; }
+
     private:
         struct Record {
             uint64_t key = 0;
@@ -101,11 +201,47 @@ namespace compute::svo {
             size_t   bytes = 0;
             uint32_t chunks = 0;
             CUstream lastRead = nullptr;
+
+            // Set when this region is also filed spatially, so retirement can take the
+            // toroidal binding down with the bytes it describes. kInvalidCascade means
+            // key-only -- an edit's durable chunk, say, which has no place in the window.
+            uint32_t lod = UINT32_MAX;
+            uint64_t cell = 0;        // toroidalCellKey, or 0
+        };
+
+        // One entry of the spatial indirection. The offset is what compaction rewrites;
+        // `writtenAt` is what lets retirement tell a relocated entry from the stale record
+        // it was copied out of.
+        struct SectorEntry {
+            uint64_t writtenAt = 0;
+            size_t   offset = 0;
+            size_t   bytes = 0;
+            uint32_t chunks = 0;
+            bool     valid = false;
         };
 
         // Retires every region the write cursor has now passed, fencing first against any
         // stream that read one from somewhere other than `writer`.
         void retirePassed(CUstream writer);
+
+        // Bump the cursor by `need` aligned bytes, padding rather than splitting at the
+        // wrap. Returns the offset, or SIZE_MAX when the request cannot fit at all.
+        size_t allocate(size_t need, uint64_t& outWrittenAt);
+
+        uint32_t entryIndexOf(uint32_t lod, uint32_t slot) const {
+            return lod * m_slotsPerCascade + slot;
+        }
+
+        SectorEntry* frontEntry(uint32_t lod, uint32_t slot) {
+            return &m_indirect[m_front][entryIndexOf(lod, slot)];
+        }
+        const SectorEntry* frontEntry(uint32_t lod, uint32_t slot) const {
+            return &m_indirect[m_front][entryIndexOf(lod, slot)];
+        }
+
+        void writeBothTables(uint32_t lod, uint32_t slot, const SectorEntry& entry);
+
+        void abortCompaction();
 
         static size_t align(size_t bytes) { return (bytes + 255ull) & ~255ull; }
 
@@ -129,11 +265,36 @@ namespace compute::svo {
         std::deque<Record> m_order;
         std::unordered_map<uint64_t, Record*> m_index;
 
+        GpuBitstreamCacheConfig m_config;
+
+        uint32_t m_cascades = 0;
+        uint32_t m_slotsPerCascade = 0;
+
+        std::vector<compute::streaming::ToroidalTable> m_cube;
+
+        // [0] and [1]; m_front says which one readers are on. Both hold the same entries
+        // except while a compaction pass is in flight, when the back holds the relocated
+        // offsets and the front still holds the ones every reader is using.
+        std::vector<SectorEntry> m_indirect[2];
+        uint32_t m_front = 0;
+
+        struct CompactionPass {
+            bool     inFlight = false;
+            CUevent  done = nullptr;
+            uint64_t startedAtWritten = 0;
+            size_t   budget = 0;
+            uint32_t entries = 0;
+            size_t   bytes = 0;
+        };
+        CompactionPass m_compaction;
+
         // One scratch event is enough: it only ever fences a cross-stream eviction, and it
         // is waited on before being recorded again.
         CUevent m_fence = nullptr;
 
-        GpuBitstreamCacheStats m_stats;
+        // Mutable so findSector() can stay const for the pagers: a lookup counter is not
+        // part of the cache's observable state to them.
+        mutable GpuBitstreamCacheStats m_stats;
     };
 
 }

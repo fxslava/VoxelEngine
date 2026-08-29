@@ -197,6 +197,11 @@ namespace compute::svo {
 
         const std::string& filePath() const { return m_file.path(); }
 
+        // Read-only, for the streamer. It wants the sector INDEX -- offsets and occupancies
+        // -- so it can issue its own parallel reads; it deliberately does not go through
+        // ensureSectorResident(), which is the inline path this replaces.
+        const VoxelLayerFile& file() const { return m_file; }
+
         void authoredGrid(uint32_t& x, uint32_t& y, uint32_t& z) const {
             x = m_grid[0]; y = m_grid[1]; z = m_grid[2];
         }

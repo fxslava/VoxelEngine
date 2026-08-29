@@ -10,11 +10,11 @@
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/tieredBitstreamStore.h"
 #include "compute/svo/coarsePager.h"
-#include "compute/svo/sectorStreamQueue.h"
 #include "compute/svo/csgBounds.h"
 #include "compute/svo/voxelLayer.h"
 #include "core/debugVariable.h"
 #include "core/engineConfig.h"
+#include "compute/streaming/streamingManager.h"
 #include "core/logger.h"
 #include "scene/components.h"
 
@@ -237,8 +237,6 @@ namespace compute {
                 m_rockSystem->setDensityPager(m_densityPager.get());
 
                 m_voxelLayers  = std::make_unique<svo::VoxelLayerRegistry>();
-                m_sectorStream = std::make_unique<svo::SectorStreamQueue>();
-                m_sectorStream->setRegistry(m_voxelLayers.get());
                 m_compositor   = std::make_unique<svo::DensityCompositor>();
 
                 if (m_compositor->initialize(m_cuda, m_svoManager.get(),
@@ -275,9 +273,7 @@ namespace compute {
 
             if (m_streamer) {
                 m_streamer->setDensityPager(m_densityPager.get());
-
                 m_streamer->setLayerRegistry(m_voxelLayers.get());
-                m_streamer->setStreamQueue(m_sectorStream.get());
             }
 
             LOG_INFO("SimulationEngine: density paging ON -- {} arena slots ({:.1f} MiB of LOD0), "
@@ -312,13 +308,6 @@ namespace compute {
 
                 m_coarsePager->setLayerRegistry(m_voxelLayers.get());
 
-                // The pull half of the streaming pipeline. The coarse pager is the one
-                // thing that KNOWS a cascade is missing bytes, because it is the thing
-                // that was about to composite them -- so that is where the demand ticket
-                // is filed, and the queue tells it back when the sector lands.
-                m_coarsePager->setStreamQueue(m_sectorStream.get());
-                if (m_sectorStream) m_sectorStream->setCoarsePager(m_coarsePager.get());
-
                 m_densityPager->setCoarseKeyed(true);
 
                 size_t coarseBytes = 0;
@@ -347,6 +336,97 @@ namespace compute {
         m_voxelRenderer = std::make_unique<render::VoxelRenderManager>();
 
         return true;
+    }
+
+    bool SimulationEngine::bringUpStreaming(const core::VoxelStreamingSettings& settings) {
+        if (!m_cuda || !m_cuda->isAvailable()) return false;
+
+        if (!m_voxelLayers) {
+            LOG_WARN("SimulationEngine: there is no layer registry, so there is nothing on "
+                     "disk to stream. The coarse cascades will be empty and LOD0 will show "
+                     "only what the CSG tree and the edit stores can produce.");
+            return false;
+        }
+
+        streaming::StreamingManagerConfig config;
+        config.cascades       = std::min<uint32_t>(svo::SVO_MAX_LODS, svo::SVO_MAX_LODS);
+        config.pageCubeDim    = settings.pageCubeDim;
+        config.bitstreamBytes = (size_t)settings.bitstreamCacheMB * 1024 * 1024;
+        config.ioThreads      = settings.ioThreads;
+
+        auto manager = std::make_unique<streaming::StreamingManager>();
+        if (!manager->initialize(m_cuda, m_voxelLayers.get(), config)) {
+            LOG_ERROR("SimulationEngine: the streamer would not come up. There is no fault "
+                      "path to fall back to any more: every coarse cascade reads this "
+                      "window, so the far field will be empty for this session.");
+            return false;
+        }
+
+        m_streaming = std::move(manager);
+
+        // BOTH PAGERS. The coarse cascades read it exclusively; LOD0 reads it FIRST and
+        // keeps its composer behind it, for the two things a bake cannot contain -- a live
+        // CSG tree, and an edit made since the bake.
+        if (m_densityPager) m_densityPager->setToroidalCache(&m_streaming->pages());
+        if (m_coarsePager)  m_coarsePager->setToroidalCache(&m_streaming->pages());
+
+        // WHERE THE WINDOW IS AUTHORITATIVE. Inside a baked layer's footprint the streamer
+        // owns the answer, so a LOD0 miss there must wait for the read rather than rebuild
+        // the chunk from CSG -- that rebuild is the whole of the cost this shift deleted.
+        // Outside it there is no window to wait for, and the composer is the only source.
+        if (m_densityPager) {
+            svo::VoxelLayerRegistry* layers = m_voxelLayers.get();
+            m_densityPager->setBakedCoverage(
+                [layers](int32_t cx, int32_t cy, int32_t cz) {
+                    return layers->anyCovers(cx, cy, cz);
+                });
+        }
+
+        LOG_INFO("SimulationEngine: streaming ON -- {:.1f} MiB of toroidal window over {} "
+                 "cascade(s). Coarse cascades are streamed and nothing else; LOD0 reads the "
+                 "window first and falls back to its composer only outside a baked footprint.",
+                 m_streaming->vramBytes() / (1024.0 * 1024.0), svo::SVO_MAX_LODS);
+        return true;
+    }
+
+    void SimulationEngine::shutdownStreaming() {
+        // THE PAGERS FIRST. They hold a pointer into the manager's page cache, and one of
+        // them reading it after the VRAM behind it is freed is a fault with no stack.
+        if (m_densityPager) {
+            m_densityPager->setToroidalCache(nullptr);
+            m_densityPager->setBakedCoverage(nullptr);
+        }
+        if (m_coarsePager)  m_coarsePager->setToroidalCache(nullptr);
+
+        if (m_streaming) { m_streaming->destroy(); m_streaming.reset(); }
+    }
+
+    void SimulationEngine::tickStreaming(const DirectX::XMFLOAT3& cameraWorldPos) {
+        if (!m_streaming || !m_svoManager) return;
+
+        const svo::SvoWorldConfig config = m_svoManager->getWorldConfig();
+
+        // X-UNIFORM. getVoxelSizeY is not the grid pitch -- using it puts the window a whole
+        // chunk row away from the camera on the Y axis, which reads as the world streaming
+        // in above or below where it is being looked at.
+        const float chunkSize = config.getVoxelSizeX() * svo::SVO_PAGE_DIM;
+        if (!(chunkSize > 0.0f)) return;
+
+        const int32_t cx = (int32_t)std::floor((cameraWorldPos.x - config.worldMin.x) / chunkSize);
+        const int32_t cy = (int32_t)std::floor((cameraWorldPos.y - config.worldMin.y) / chunkSize);
+        const int32_t cz = (int32_t)std::floor((cameraWorldPos.z - config.worldMin.z) / chunkSize);
+
+        m_streaming->setCameraChunk(cx, cy, cz);
+        m_streaming->update();
+
+        // THE DECODES ARE QUEUED; NOW SAY SO. Everything below runs on main or async and
+        // may copy a page out of the cube this frame.
+        m_streaming->fenceInto(m_cuda->getMainStream());
+        m_streaming->fenceInto(m_cuda->getAsyncStream());
+    }
+
+    void SimulationEngine::fenceStreamingInto(CUstream stream) {
+        if (m_streaming && stream) m_streaming->fenceInto(stream);
     }
 
     void SimulationEngine::tickDensityPaging() {
@@ -601,15 +681,14 @@ namespace compute {
         if (m_compositor) { m_compositor->destroy(); m_compositor.reset(); }
 
         if (m_voxelRenderer) m_voxelRenderer->setVoxelLayers(nullptr);
-        if (m_coarsePager)   m_coarsePager->setStreamQueue(nullptr);
-        if (m_streamer)      m_streamer->setStreamQueue(nullptr);
-        m_sectorStream.reset();
         m_voxelLayers.reset();
 
         if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
 
         if (m_streamer)      { m_streamer->destroy();      m_streamer.reset(); }
         if (m_rockSystem)    { m_rockSystem->destroy();    m_rockSystem.reset(); }
+
+        shutdownStreaming();
 
         if (m_coarsePager)   { m_coarsePager->destroy();   m_coarsePager.reset(); }
         if (m_densityPager)  { m_densityPager->destroy();  m_densityPager.reset(); }
@@ -668,6 +747,11 @@ namespace compute {
 
     void SimulationEngine::orderEditAfterStreaming(CUstream stream) {
         if (m_streamer) m_streamer->fenceAgainst(stream);
+
+        // AND THE SPATIAL STREAMER'S OWN STREAM. It is non-blocking and therefore in
+        // neither half of the frame handshake by construction; a consumer that reads a page
+        // the streamer decoded has to be told, or it reads the clear that preceded it.
+        if (m_streaming) m_streaming->fenceInto(stream);
     }
 
     bool SimulationEngine::applyRockModifier(uint64_t key,

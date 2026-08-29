@@ -3,7 +3,6 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/rockModifier.h"
-#include "compute/svo/sectorStreamQueue.h"
 #include "compute/svo/svoManager.h"
 
 #include <DirectXMath.h>
@@ -33,15 +32,6 @@ namespace compute::svo {
         // the AST and the durable layers say is non-empty -- so a camera that spins finds
         // its geometry already queued.
         uint32_t prefetchBudgetDivisor = 4;
-
-        // Queued (low-priority) sector reads a tick may drain.
-        uint32_t maxSectorReadsPerTick = 8;
-
-        // Reads the render path may take INLINE in a tick, when a fill discovers a layer
-        // sector it needs is not in L2. Deliberately much larger than the prefetch budget:
-        // a demand read is something on screen, and deferring one costs a cascade of
-        // detail rather than a moment of latency. It is a ceiling on a burst, not a rate.
-        uint32_t maxDemandReadsPerTick = 64;
 
         float evictRadius = 640.0f;
 
@@ -73,17 +63,6 @@ namespace compute::svo {
 
         uint32_t desiredChunksCapped = 0;
 
-        uint32_t sectorsRequested = 0;
-        uint32_t sectorsFaulted   = 0;
-
-        uint32_t sectorsAlreadyResident = 0;
-
-        // What the shared ticket queue did this tick, mirrored here so one heartbeat line
-        // can show the pull and the push together.
-        uint32_t queuedDemand   = 0;
-        uint32_t queuedPrefetch = 0;
-        uint32_t readsThisTick  = 0;
-
         uint32_t prefetchRequested = 0;
         uint32_t prefetchLoaded    = 0;
 
@@ -91,6 +70,17 @@ namespace compute::svo {
         uint32_t visibleLoaded    = 0;
     };
 
+    // ⚠️ DORMANT ON THE FRAME PATH, AND DELIBERATELY KEPT.
+    //
+    // The radial pull -- rebuild a sphere of wanted chunks, fault them in, stamp CSG
+    // placements -- is not driven by `extractForCamera` any more; `StreamingManager`'s
+    // toroidal window decides residency now. What is still live here is `fenceAgainst`,
+    // and what is still TESTED here (`VoxelStreamerTest`) is the priming ramp and the
+    // desired-set arithmetic, which is the shape any future push-side prefetch would reuse.
+    //
+    // Its ticket-queue half is gone with `SectorStreamQueue`. What remains is the radial
+    // set and the paging, with no way to ask for a sector off disk -- by design: there is
+    // exactly one thing that reads a file now.
     class VoxelStreamer {
     public:
         bool initialize(CudaManager* cuda, SvoManager* svo, RockModifierSystem* modifiers);
@@ -104,13 +94,6 @@ namespace compute::svo {
 
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
         VoxelLayerRegistry* layerRegistry() const { return m_layers; }
-
-        // The one path off disk for a layer sector. The streamer SERVICES it -- it is not
-        // the only thing that fills it, and deliberately so: the render path files demand
-        // tickets from wherever it discovers a miss, and the radial sweep below only adds
-        // low-priority guesses.
-        void setStreamQueue(SectorStreamQueue* queue) { m_streamQueue = queue; }
-        SectorStreamQueue* streamQueue() const { return m_streamQueue; }
 
         void update(const DirectX::XMFLOAT3& cameraWorldPos);
 
@@ -129,13 +112,6 @@ namespace compute::svo {
 
         uint32_t loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t budget);
 
-        // File low-priority tickets for the radial chunk set at LOD0, and for the cascades
-        // above around the camera. Guesses, all of them -- they take whatever read budget
-        // the demand queue leaves.
-        uint32_t queuePrefetchL2(uint32_t maxScan);
-
-        void queueCoarsePrefetch(int32_t camCx, int32_t camCy, int32_t camCz);
-
         void rebuildVisibleQueue();
 
         uint32_t evictChunks(uint32_t budget);
@@ -153,8 +129,6 @@ namespace compute::svo {
         DensityPager*       m_pager     = nullptr;
 
         VoxelLayerRegistry* m_layers    = nullptr;
-
-        SectorStreamQueue*  m_streamQueue = nullptr;
 
         VoxelStreamingConfig m_config;
         VoxelStreamingStats  m_stats;

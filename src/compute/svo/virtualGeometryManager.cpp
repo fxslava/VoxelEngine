@@ -734,6 +734,11 @@ namespace compute::svo {
             uint32_t page = UINT32_MAX;
             bool refused = false;
 
+            // MISSING IS NOT A REFUSAL. A streamed pager answers with the window it has:
+            // the cell is covered but the bytes have not landed, and the batch proceeds
+            // with a hole that the traversal covers by drawing a coarser ancestor. Treating
+            // it as a refusal would stall the whole batch on the slowest disk read in it,
+            // which is the blocking behaviour the streaming rewrite exists to delete.
             if (coarse) {
                 const CoarseResidency st = m_coarsePager->makeResident(lod, unitIdx, page, m_stream);
                 refused = (st == CoarseResidency::ArenaFull || st == CoarseResidency::Invalid);

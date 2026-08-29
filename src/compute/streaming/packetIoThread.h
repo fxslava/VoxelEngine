@@ -17,6 +17,18 @@
 namespace compute::streaming {
     enum class IoOp : uint8_t { Read, Write };
 
+    // WHAT A READ BLOB IS SUPPOSED TO LOOK LIKE.
+    //
+    // `Packet` is the waterfall's: a PacketBlobHeader with a magic, a coord and an
+    // occupancy, validated on the worker so a damaged file is caught before its bytes reach
+    // a decoder. `Raw` is the sector path's: a VoxelBitstream container read straight out of
+    // a `.voxel` sidecar, which carries its own header and would fail the packet check for
+    // the simple reason that it is not a packet.
+    //
+    // Per POOL, not per request, because a pool serves one hierarchy. StreamingManager owns
+    // its own instance; the waterfall owns another and is untouched by this.
+    enum class BlobFormat : uint8_t { Packet = 0, Raw };
+
     const char* toString(IoOp op);
 
     constexpr uint64_t kNoTicket = 0;
@@ -64,6 +76,11 @@ namespace compute::streaming {
 
         bool start(IPacketStore* store, uint32_t threadCount = 2);
 
+        // Must be set before start(), or between stop() and the next start(): a worker
+        // reads it without a lock.
+        void setBlobFormat(BlobFormat format) { m_format = format; }
+        BlobFormat blobFormat() const { return m_format; }
+
         void stop();
 
         bool isRunning() const { return m_running.load(); }
@@ -100,6 +117,7 @@ namespace compute::streaming {
         void runRequest(Request& request, IoCompletion& out);
 
         IPacketStore* m_store = nullptr;
+        BlobFormat    m_format = BlobFormat::Packet;
 
         std::vector<std::thread> m_workers;
         std::atomic<bool> m_running{ false };

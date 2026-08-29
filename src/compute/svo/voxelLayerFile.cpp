@@ -370,6 +370,20 @@ namespace compute::svo {
         return at == SIZE_MAX ? 0ull : m_entries[at].occupancy;
     }
 
+    bool VoxelLayerFile::locate(uint32_t lod, uint32_t sectorIndex,
+                                uint64_t& outOffset, uint32_t& outBytes,
+                                uint64_t& outOccupancy) const {
+        outOffset = 0; outBytes = 0; outOccupancy = 0;
+
+        const size_t at = findEntry(lod, sectorIndex);
+        if (at == SIZE_MAX) return false;
+
+        outOffset    = m_entries[at].offset;
+        outBytes     = m_entries[at].bytes;
+        outOccupancy = m_entries[at].occupancy;
+        return outBytes != 0;
+    }
+
     bool VoxelLayerFile::readSector(uint32_t lod, uint32_t sectorIndex,
                                     std::vector<uint8_t>& out) const {
         out.clear();

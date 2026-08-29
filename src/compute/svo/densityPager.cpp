@@ -32,6 +32,7 @@ const char* toString(ResidencyStatus status) {
         case ResidencyStatus::Regenerated:     return "Regenerated";
         case ResidencyStatus::ArenaFull:       return "ArenaFull";
         case ResidencyStatus::Invalid:         return "Invalid";
+        case ResidencyStatus::Missing:         return "Missing";
     }
     return "?";
 }
@@ -159,14 +160,43 @@ void DensityPager::macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int
 ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
                                            uint32_t& outPageIndex, CUstream stream,
                                            ResidencyMode mode, ResidencyPurpose purpose) {
+    // Forced is a debug affordance (probeUnit) that predates the window and never meant
+    // anything to the composer either; it is kept in the signature so probeUnit still
+    // reads as intent.
+    (void)mode;
+
     outPageIndex = UINT32_MAX;
     if (!m_cuda || !inGrid(cx, cy, cz)) return ResidencyStatus::Invalid;
 
     const uint32_t macroIdx = macroIndex(cx, cy, cz);
 
-    uint32_t slot = 0, evictedMacro = UINT32_MAX;
-
     PROFILE_CPU("pager: makeResident");
+
+    // THE WINDOW FIRST, AND ON A HIT NOTHING ELSE RUNS. It answers Missing rather than
+    // falling through when the chunk is inside a baked footprint -- there the read is in
+    // flight and a hole is the honest answer; rebuilding from CSG would be correct and
+    // would put the cost this shift deleted straight back into the frame.
+    if (streamed()) {
+        const ResidencyStatus st =
+            makeResidentStreamed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
+        if (st != ResidencyStatus::Missing) return st;
+
+        // Inside a baked footprint the window owns the answer. Outside it -- a live CSG
+        // tree, a scene never baked -- there is no window to wait for.
+        if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) return ResidencyStatus::Missing;
+    }
+
+    return makeResidentComposed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
+}
+
+// THE COMPOSER. Preserved deliberately: a bake cannot contain a live CSG tree or an edit
+// made after it, and this is the only path that can produce either. It is LOD0 only --
+// CoarsePager has no equivalent any more, by design.
+ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32_t cz,
+                                                   uint32_t macroIdx, uint32_t& outPageIndex,
+                                                   CUstream stream,
+                                                   ResidencyPurpose purpose) {
+    uint32_t slot = 0, evictedMacro = UINT32_MAX;
 
     m_residencyPolicy.setDemandGrants(purpose != ResidencyPurpose::BoundarySample);
     AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
@@ -234,10 +264,83 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         m_svo->flushTableToGPU(stream);
     }
 
+    if (decoded || regenerated) ++m_stats.composerFallbacks;
+
     if (decoded)     { ++m_stats.decodes;       return ResidencyStatus::Decoded; }
     if (regenerated) { ++m_stats.regenerations; return ResidencyStatus::Regenerated; }
     ++m_stats.clears;
     return ResidencyStatus::Cleared;
+}
+
+ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32_t cz,
+                                                   uint32_t macroIdx,
+                                                   uint32_t& outPageIndex, CUstream stream,
+                                                   ResidencyPurpose purpose) {
+    // ALREADY IN THE ARENA. The page holds a copy the streamer handed over; the window
+    // dropping the source does not make that copy wrong, it makes it the last thing that
+    // was true there, and the ledger's own eviction is what retires it.
+    if (m_arena.isResident(macroIdx)) {
+        uint32_t slot = 0, evicted = UINT32_MAX;
+        const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evicted);
+        if (acquired == AcquireStatus::Full) {
+            ++m_stats.arenaFull;
+            return ResidencyStatus::ArenaFull;
+        }
+
+        outPageIndex = slot;
+
+        if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
+            m_slotOwesAnnounce[slot] = 0;
+            m_svo->announceChunkMeshable(cx, cy, cz);
+            ++m_stats.deferredAnnouncements;
+        }
+        return ResidencyStatus::AlreadyResident;
+    }
+
+    // THE LOOKUP. Three modulos and a compare, and a miss costs exactly that -- no arena
+    // slot is taken, no page is cleared, and no work is scheduled to change the answer.
+    // The streamer is already sweeping for this cell; asking twice would not make the disk
+    // faster, and taking a page for it would evict something that IS resident to hold air.
+    const CUdeviceptr source = m_toroidal->find(0, cx, cy, cz);
+    if (source == 0) {
+        ++m_stats.streamMisses;
+        return ResidencyStatus::Missing;
+    }
+
+    uint32_t slot = 0, evictedMacro = UINT32_MAX;
+
+    m_residencyPolicy.setDemandGrants(purpose != ResidencyPurpose::BoundarySample);
+    const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+    m_residencyPolicy.setDemandGrants(true);
+
+    if (acquired == AcquireStatus::Full) {
+        ++m_stats.arenaFull;
+        return ResidencyStatus::ArenaFull;
+    }
+
+    outPageIndex = slot;
+    (void)evictedMacro;
+    syncEvictionStats();
+
+    // ONE 32 KiB VRAM-TO-VRAM COPY, AND THAT IS THE WHOLE FILL. No memset first: the copy
+    // covers the page exactly, and clearing it beforehand was 32 KiB of write bandwidth
+    // spent on bytes that were about to be overwritten.
+    const CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
+    CUDA_CHECK(cuMemcpyDtoDAsync(page0, source, SVO_PAGE_VOXELS, stream));
+
+    // NO MIP BUILD. The bake writes every cascade, so the pyramid over this chunk arrives
+    // from disk as coarse pages rather than being rebuilt from the fine one on arrival --
+    // two generate_brick_mip_kernel launches per chunk, deleted.
+
+    const bool announceNow = purpose == ResidencyPurpose::Requested;
+    m_slotOwesAnnounce[slot] = announceNow ? 0u : 1u;
+    if (!announceNow) ++m_stats.boundarySampleFaults;
+
+    m_svo->setPageIndexForChunk(cx, cy, cz, slot, announceNow);
+    m_svo->flushTableToGPU(stream);
+
+    ++m_stats.streamHits;
+    return ResidencyStatus::Decoded;
 }
 
 void DensityPager::setRegenerator(Regenerator regenerator) {

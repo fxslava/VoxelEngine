@@ -37,6 +37,15 @@ namespace core {
 
         voxelMemory.coarseCascades =
             std::min(voxelMemory.coarseCascades, VoxelMemoryBudget::kCascades);
+
+        voxelStreaming.pageCubeDim =
+            std::clamp(voxelStreaming.pageCubeDim, kStreamCubeMinDim, kStreamCubeMaxDim);
+        voxelStreaming.pageCubeDim -= (voxelStreaming.pageCubeDim % 4u);
+
+        voxelStreaming.bitstreamCacheMB =
+            std::clamp(voxelStreaming.bitstreamCacheMB, kVoxelPoolMinMB, kVoxelPoolMaxMB);
+
+        voxelStreaming.ioThreads = std::clamp(voxelStreaming.ioThreads, 1u, 8u);
     }
 
     bool EngineConfig::load(const std::string& path) {
@@ -73,6 +82,16 @@ namespace core {
                 readBool(*storage, "enableCompression", voxelStorage.enableCompression);
         }
 
+        const auto streaming = root.find("voxelStreaming");
+        if (streaming != root.end() && streaming->is_object()) {
+            voxelStreaming.pageCubeDim =
+                readUint(*streaming, "pageCubeDim", voxelStreaming.pageCubeDim);
+            voxelStreaming.bitstreamCacheMB =
+                readUint(*streaming, "bitstreamCacheMB", voxelStreaming.bitstreamCacheMB);
+            voxelStreaming.ioThreads =
+                readUint(*streaming, "ioThreads", voxelStreaming.ioThreads);
+        }
+
         const auto trace = root.find("editorTrace");
         if (trace != root.end() && trace->is_object()) {
             editorTrace.recordOnStartup =
@@ -107,6 +126,12 @@ namespace core {
 
         root["voxelStorage"] = {
             { "enableCompression", clamped.voxelStorage.enableCompression },
+        };
+
+        root["voxelStreaming"] = {
+            { "pageCubeDim",      clamped.voxelStreaming.pageCubeDim      },
+            { "bitstreamCacheMB", clamped.voxelStreaming.bitstreamCacheMB },
+            { "ioThreads",        clamped.voxelStreaming.ioThreads        },
         };
 
         root["editorTrace"] = {

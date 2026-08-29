@@ -15,6 +15,7 @@
 #include "compute/svo/terrainFootprint.h"
 #include "compute/svo/voxelRenderManager.h"
 #include "compute/cuda/voxelCodec.h"
+#include "compute/streaming/streamingManager.h"
 #include "compute/streaming/voxelPacket.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelStreamer.h"
@@ -179,6 +180,14 @@ namespace editor {
         }
 
         available = true;
+
+        // THE STREAMER. It has to come up AFTER the SVO because it hands its window to
+        // pagers that do not exist until then. Not fatal, but not a degradation either:
+        // without it the coarse cascades have no source at all.
+        if (!simEngine.bringUpStreaming(engineConfig.voxelStreaming)) {
+            LOG_WARN("[Editor] The toroidal streamer did not come up. Baked layers cannot "
+                     "be read this session; only live CSG and edits will draw.");
+        }
 
         if (ctx) {
             ctx->cuda       = &cuda;
@@ -1201,9 +1210,11 @@ namespace editor {
         // The streamer takes a position and nothing else, the same as the vista. There
         // is no orientation to hand it: its prefetch is a sphere, so a camera that spins
         // lands on chunks that were already queued.
-        if (compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
-            PROFILE_CPU("VoxelStreamer::update");
-            streamer->update(eye);
+        {
+            // The one driver. VoxelStreamer's radial pull is not called from the frame path
+            // any more -- see the dormancy note on its declaration.
+            PROFILE_CPU("StreamingManager::update");
+            simEngine.tickStreaming(eye);
         }
 
         if (waterfallReady) {
@@ -1231,6 +1242,16 @@ namespace editor {
             if (geometry && geometry->stream()) {
                 simEngine.waitOnSyncFence(waitValue, geometry->stream());
             }
+        }
+
+        // AND THE STREAMING STREAM, WHICH IS IN NEITHER HALF OF THAT HANDSHAKE. It is
+        // created non-blocking on purpose -- a disk-fed decode must not serialise against
+        // the frame -- so the only thing ordering Phase 3's page copies behind the decodes
+        // that filled the cube is this explicit fence. Without it the copy reads the clear
+        // the decode issued and the chunk meshes as air, intermittently and never under a
+        // debugger. tickStreaming() above has already covered main and extract.
+        if (geometry && geometry->stream()) {
+            simEngine.fenceStreamingInto(geometry->stream());
         }
 
         if (geometry) geometry->setViewerPosition(eye.x, eye.y, eye.z);
@@ -1557,42 +1578,42 @@ namespace editor {
                          "arena hits {} misses {}",
                          requestTotal, requestSplit, arena.visibleHits, arena.visibleMisses);
 
-                if (const compute::svo::VoxelStreamer* streamer = simEngine.getStreamer()) {
-                    const compute::svo::VoxelStreamingStats& ss = streamer->stats();
-                    LOG_INFO("[Editor] Screen-space L1: {} requested / {} loaded this tick | "
-                             "radial prefetch {} queued / {} loaded | "
-                             "L2 sectors {} asked, {} read, {} already held",
-                             ss.visibleRequested, ss.visibleLoaded,
-                             ss.prefetchRequested, ss.prefetchLoaded,
-                             ss.sectorsRequested, ss.sectorsFaulted, ss.sectorsAlreadyResident);
-                }
 
-                if (const compute::svo::SectorStreamQueue* q = simEngine.getSectorStream()) {
-                    const compute::svo::SectorStreamStats& qs = q->stats();
+                if (const compute::streaming::StreamingManager* sm =
+                        simEngine.getStreamingManager()) {
+                    const compute::streaming::StreamingManagerStats st = sm->stats();
 
-                    std::string served;
-                    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
-                        if (qs.servedByLod[lod] == 0) continue;
-                        if (!served.empty()) served += ' ';
-                        served += "L" + std::to_string(lod) + ":"
-                                + std::to_string(qs.servedByLod[lod]);
+                    LOG_INFO("[Editor] Streaming window: camera chunk [{},{},{}] | "
+                             "{} dirty sector(s), {} read(s) in flight, {} pending decode(s) "
+                             "| {} submitted / {} completed / {} failed / {} absent | "
+                             "decoded {} from disk + {} from VRAM, {} refused | "
+                             "{} stale, {} staging deferral(s)",
+                             st.cameraChunk[0], st.cameraChunk[1], st.cameraChunk[2],
+                             st.dirtySectors, st.readsInFlight, st.pendingDecodes,
+                             st.readsSubmitted, st.readsCompleted, st.readsFailed,
+                             st.sectorsAbsent,
+                             st.decodesFromDisk, st.decodesFromVram, st.decodesRefused,
+                             st.completionsStale, st.stagingDeferrals);
+
+                    if (st.stagingDeferrals > 0) {
+                        LOG_INFO("[Editor] {} completion(s) were held over because the pinned "
+                                 "staging ring was full. Never dropped, but the window is "
+                                 "filling slower than the disk is answering -- the knob is "
+                                 "StreamingManagerConfig::stagingBytes.", st.stagingDeferrals);
                     }
-                    if (served.empty()) served = "none";
 
-                    LOG_INFO("[Editor] Sector stream: {} demand / {} prefetch asked | "
-                             "{} already in L2, {} coalesced, {} never baked, {} promoted | "
-                             "{} read [{}] ({} inline for the render path, {} deferred), "
-                             "{} failed, {} coarse refills | queue {} demand + {} prefetch",
-                             qs.demandRequested, qs.prefetchRequested,
-                             qs.alreadyResident, qs.coalesced, qs.absent, qs.promoted,
-                             qs.served, served, qs.demandServedInline, qs.demandDeferred,
-                             qs.failed, qs.refills, qs.queuedDemand, qs.queuedPrefetch);
-
-                    if (qs.queuedDemand > 0) {
-                        LOG_INFO("[Editor] {} demand ticket(s) still waiting -- something on "
-                                 "screen is drawing coarser than it asked for until they land. "
-                                 "The knob is maxDemandReadsPerTick.", qs.queuedDemand);
-                    }
+                    const compute::svo::GpuBitstreamCacheStats bs = sm->bitstreams().snapshot();
+                    LOG_INFO("[Editor] Streaming ring: {} spatial hit / {} miss | {} entries, "
+                             "{:.1f} of {:.1f} MiB, {} window drop(s), {} wrap(s) | "
+                             "compaction {} landed / {} abandoned, {} entr(y/ies) and "
+                             "{:.1f} MiB relocated over {} flip(s)",
+                             bs.spatialHits, bs.spatialMisses, bs.liveEntries,
+                             bs.liveBytes / (1024.0 * 1024.0),
+                             sm->bitstreams().capacityBytes() / (1024.0 * 1024.0),
+                             bs.windowDrops, bs.wraps,
+                             bs.compactions, bs.compactionsAborted,
+                             bs.relocatedEntries,
+                             bs.relocatedBytes / (1024.0 * 1024.0), bs.tableFlips);
                 }
 
                 if (compute::render::VoxelRenderManager* rm = simEngine.getVoxelRenderer()) {
@@ -1643,6 +1664,23 @@ namespace editor {
                              "over {} encodes",
                              pagerStats.decodes, pagerStats.regenerations, decodedShare,
                              pagerStats.discards, perEncode, pagerStats.sectorEncodes);
+
+                    // WHERE LOD0 ACTUALLY GOT ITS DENSITY. `window` should carry a baked
+                    // scene almost entirely; `composer` is the deliberate LOD0 fallback --
+                    // an edit, or live CSG outside every baked footprint. A composer number
+                    // that tracks the window's misses inside a baked scene means
+                    // setBakedCoverage() is not answering, and the per-frame CSG cost the
+                    // toroidal window deleted is back.
+                    {
+                        const uint64_t looked = pagerStats.streamHits + pagerStats.streamMisses;
+                        const double hitShare = looked
+                            ? 100.0 * (double)pagerStats.streamHits / (double)looked : 0.0;
+
+                        LOG_INFO("[Editor] LOD0 source: {} window hit / {} miss ({:.1f}% "
+                                 "resident) | {} answered by the composer instead",
+                                 pagerStats.streamHits, pagerStats.streamMisses, hitShare,
+                                 pagerStats.composerFallbacks);
+                    }
 
                     if (pagerStats.sectorFaultIns) {
                         LOG_INFO("[Editor] L2 prefetch: {} sector fault-ins unpacked {} chunks "

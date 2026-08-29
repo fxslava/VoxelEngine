@@ -528,6 +528,14 @@ add_test(NAME VoxelizerCompression COMMAND CudaAlgoTests
 # dark. See [[test-filters-can-hide-suites]] in the handoff.
 add_test(NAME GpuBitstreamCache COMMAND CudaAlgoTests
          --gtest_filter=GpuBitstreamCacheTest*:SectorDecodeMaskTest*)
+# ALL THREE FIXTURES. ToroidalTableTest is the device-free addressing algebra;
+# ToroidalPageCacheTest is the uncompressed cube's slot bookkeeping; SpatialBitstreamTest
+# is the compressed cube and the double-buffered indirection over the ring. They fail for
+# three unrelated reasons -- "the modulo is wrong", "a sector's chunks landed in the wrong
+# pages", "the flip published early" -- and a filter naming fewer would leave the others
+# dark. See [[test-filters-can-hide-suites]] in the handoff.
+add_test(NAME ToroidalStreaming COMMAND CudaAlgoTests
+         --gtest_filter=ToroidalTableTest*:ToroidalPageCacheTest*:SpatialBitstreamTest*)
 # BOTH fixtures, and the pair is not optional. SvoAncestorTest is the device-free
 # algebra; SvoLayerTopologyTest is the stamp and the conservative ancestor closure
 # over it. A filter naming only the second would leave rule 3's arithmetic dark --

@@ -78,6 +78,12 @@ namespace compute::svo {
 
         bool readSector(uint32_t lod, uint32_t sectorIndex, std::vector<uint8_t>& out) const;
 
+        // Where a sector LIVES, without reading it. Pure: it touches nothing but the index
+        // parsed at open(), so any number of I/O threads may ask at once -- which
+        // readSector() cannot offer, because it seeks a single shared FILE handle.
+        bool locate(uint32_t lod, uint32_t sectorIndex,
+                    uint64_t& outOffset, uint32_t& outBytes, uint64_t& outOccupancy) const;
+
     private:
         size_t findEntry(uint32_t lod, uint32_t sectorIndex) const;
 

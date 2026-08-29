@@ -1,5 +1,7 @@
 #include "compute/svo/coarsePager.h"
 
+#include "compute/streaming/packetContainer.h"
+#include "compute/streaming/voxelPacket.h"
 #include "compute/svo/voxelLayer.h"
 #include "core/logger.h"
 
@@ -103,8 +105,8 @@ namespace compute::svo {
         m_pages = nullptr;
         m_csg.destroy();
         m_decoder.destroy();
-        m_decodeScratch.clear();
-        m_decodeScratch.shrink_to_fit();
+        m_bitstreams = nullptr;
+        m_layerTags.clear();
         m_sectorStore = nullptr;
         m_layers = nullptr;
         if (m_dLayerScratch) { cuMemFree(m_dLayerScratch); m_dLayerScratch = 0; }
@@ -290,15 +292,81 @@ namespace compute::svo {
         return CoarseResidency::Filled;
     }
 
+    CoarsePager::ContainerSlice CoarsePager::sliceOf(const SectorBitstreamStore& store,
+                                                     const CascadeSectorSpace& space,
+                                                     uint32_t lod, uint32_t groupIndex,
+                                                     uint32_t& outSectorIndex) {
+        ContainerSlice out;
+        outSectorIndex = kInvalidSector;
+
+        const SectorSpace* cascade = space.cascade(lod);
+        if (!cascade || !cascade->isValid()) return out;
+
+        const uint32_t sectorIndex = cascade->sectorOf(groupIndex);
+        const uint32_t slot        = cascade->slotOf(groupIndex);
+        if (sectorIndex == kInvalidSector || slot >= kPagesPerSector) return out;
+
+        const std::vector<uint8_t>* held = store.getSector(lod, sectorIndex);
+        if (!held || held->empty()) return out;
+
+        // THE CONTAINER'S OWN OCCUPANCY, not the store's index of it. The TOC is laid out
+        // against the header these bytes carry; if the two ever disagreed, the chunk would
+        // land in the wrong page rather than merely being missing.
+        const uint64_t occupancy =
+            compute::streaming::containerOccupancy(held->data(), held->size());
+        if ((occupancy & (1ull << slot)) == 0) return out;
+
+        // TOC INDEX, NOT SECTOR SLOT. The container packs its chunks densely in slot order,
+        // so the chunk for slot s sits at TOC index popcount(occupancy below s). The kernel
+        // ranks its own kept bit to find its destination, and with one bit kept that rank
+        // is 0 -- which is why a single-entry pageIndices array is the whole request.
+        const uint64_t below = (slot == 0) ? 0ull : (occupancy & ((1ull << slot) - 1ull));
+
+        out.bytes           = held->data();
+        out.byteCount       = held->size();
+        out.chunkMask       = 1ull << compute::streaming::popcount64(below);
+        out.containerChunks = compute::streaming::popcount64(occupancy);
+        out.valid           = true;
+
+        outSectorIndex = sectorIndex;
+        return out;
+    }
+
     bool CoarsePager::decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex,
                                   CUstream stream) {
-        if (!m_sectorStore || !m_decoder.isReady()) return false;
+        if (!m_sectorStore || !m_sectorSpace || !m_decoder.isReady()) return false;
         if (!m_sectorStore->hasPage(lod, groupIndex)) return false;
 
-        if (!m_sectorStore->extractPage(lod, groupIndex, m_decodeScratch)) return false;
+        uint32_t sectorIndex = kInvalidSector;
+        const ContainerSlice slice =
+            sliceOf(*m_sectorStore, *m_sectorSpace, lod, groupIndex, sectorIndex);
+        if (!slice.valid) return false;
 
-        return m_decoder.decode(m_decodeScratch.data(), m_decodeScratch.size(),
-                                m_svo->getCoarsePool(lod), &pageIndex, 1, stream);
+        SectorDecodeRequest request;
+        request.hostContainer   = slice.bytes;
+        request.bytes           = slice.byteCount;
+        // Names the sector in VRAM, so the next group faulted out of the same container
+        // uploads nothing at all. The host pointer stays: it is the source for the first
+        // upload, and it is what routes a RAW-format container down decodeRaw().
+        request.cacheKey        = makeBitstreamCacheKey(kEngineSectorStoreTag,
+                                                        makeSectorKey(lod, sectorIndex));
+        request.chunkMask       = slice.chunkMask;
+        request.poolBase        = m_svo->getCoarsePool(lod);
+        request.pageIndices     = &pageIndex;
+        request.count           = 1;
+        request.containerChunks = slice.containerChunks;
+
+        return m_decoder.decode(request, stream);
+    }
+
+    uint32_t CoarsePager::layerStoreTag(uint64_t uuid) {
+        const auto it = m_layerTags.find(uuid);
+        if (it != m_layerTags.end()) return it->second;
+
+        // 0 is the engine's own sector store, so layers start at 1.
+        const uint32_t tag = static_cast<uint32_t>(m_layerTags.size()) + 1u;
+        m_layerTags.emplace(uuid, tag);
+        return tag;
     }
 
     uint32_t CoarsePager::blendLayersInto(uint32_t lod, uint32_t groupIndex,
@@ -366,13 +434,31 @@ namespace compute::svo {
             }
 
             if (!layer->store().hasPage(lod, groupIndex)) continue;
-            if (!layer->store().extractPage(lod, groupIndex, m_decodeScratch)) continue;
 
+            uint32_t packedIn = kInvalidSector;
+            const ContainerSlice slice =
+                sliceOf(layer->store(), layer->cascades(), lod, groupIndex, packedIn);
+            if (!slice.valid) continue;
+
+            // ONE PAGE OF SCRATCH, so the destination index is always 0 and the mask keeps
+            // exactly the one chunk this group needs -- the other 63 in the container are
+            // skipped on the GPU rather than lifted out on the CPU.
             uint32_t scratchPage = 0;
-            if (!m_decoder.decode(m_decodeScratch.data(), m_decodeScratch.size(),
-                                  m_dLayerScratch, &scratchPage, 1, stream)) {
-                continue;
-            }
+
+            SectorDecodeRequest request;
+            request.hostContainer   = slice.bytes;
+            request.bytes           = slice.byteCount;
+            // A layer's sector keys are the same numbers as the engine store's, so the tag
+            // in the high half is what stops one store answering the other's lookup.
+            request.cacheKey        = makeBitstreamCacheKey(layerStoreTag(layer->uuid()),
+                                                            makeSectorKey(lod, packedIn));
+            request.chunkMask       = slice.chunkMask;
+            request.poolBase        = m_dLayerScratch;
+            request.pageIndices     = &scratchPage;
+            request.count           = 1;
+            request.containerChunks = slice.containerChunks;
+
+            if (!m_decoder.decode(request, stream)) continue;
 
             const VoxelLayerDesc& desc = layer->desc();
 

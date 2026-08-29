@@ -1665,6 +1665,41 @@ namespace editor {
                              s.pooledBytes / (1024.0 * 1024.0),
                              l2->config().budgetBytes / (1024.0 * 1024.0));
 
+                    if (compute::svo::GpuBitstreamCache* ring = simEngine.getSectorBitstreams()) {
+                        const compute::svo::GpuBitstreamCacheStats bs = ring->snapshot();
+
+                        uint64_t hits = 0, uploads = 0, bytes = 0, skipped = 0;
+                        if (compute::svo::DensityPager* dp = simEngine.getDensityPager()) {
+                            hits    += dp->decoder().cacheHits();
+                            uploads += dp->decoder().uploads();
+                            bytes   += dp->decoder().uploadedBytes();
+                            skipped += dp->decoder().chunksSkipped();
+                        }
+                        if (compute::svo::CoarsePager* cp = simEngine.getCoarsePager()) {
+                            hits    += cp->decoder().cacheHits();
+                            uploads += cp->decoder().uploads();
+                            bytes   += cp->decoder().uploadedBytes();
+                            skipped += cp->decoder().chunksSkipped();
+                        }
+
+                        const uint64_t looks = hits + uploads;
+                        if (looks) {
+                            // crossStreamFences is the one to watch. The density pager is
+                            // driven from BOTH the geometry frame and the voxel streamer's
+                            // own tick, so a ring small enough to lap itself between the two
+                            // pays a CPU-side event sync per recycled region.
+                            LOG_INFO("[Editor] GPU bitstreams (pagers): {} hit / {} uploaded "
+                                     "({:.0f}% resident), {:.1f} MiB across the bus | ring {} "
+                                     "entries, {:.1f} of {:.0f} MiB, {} evicted, {} wrap(s), "
+                                     "{} cross-stream fence(s) | {} chunk(s) skipped on the GPU",
+                                     hits, uploads, 100.0 * (double)hits / (double)looks,
+                                     bytes / (1024.0 * 1024.0),
+                                     bs.liveEntries, bs.liveBytes / (1024.0 * 1024.0),
+                                     ring->capacityBytes() / (1024.0 * 1024.0),
+                                     bs.evictions, bs.wraps, bs.crossStreamFences, skipped);
+                        }
+                    }
+
                     if (compute::svo::VoxelLayerRegistry* reg = simEngine.getVoxelLayers()) {
                         for (const auto& owned : reg->layers()) {
                             const compute::svo::VoxelLayer* layer = owned.get();

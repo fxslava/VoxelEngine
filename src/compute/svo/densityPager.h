@@ -7,6 +7,7 @@
 #include "compute/svo/cascadePageOwner.h"
 #include "compute/svo/densityArena.h"
 #include "compute/svo/coordinatorResidency.h"
+#include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
@@ -165,6 +166,29 @@ namespace compute::svo {
 
         SectorBitstreamStore* sectorStore() const { return m_sectorStore; }
 
+        // WHERE THE COMPRESSED CONTAINERS LIVE IN VRAM. Injected rather than owned: this
+        // pager reads the same SectorBitstreamStore the coarse pager does, and a container
+        // is named by makeSectorKey(lod, sector), so one ring over both cascades has one
+        // budget to tune and one place to invalidate. Optional -- without it the decoder
+        // falls back to its own transfer buffer and re-uploads a sector on every fault,
+        // which is slower and not wrong.
+        //
+        // The stream is not named here on purpose. SectorDecoder uploads on whatever stream
+        // it is decoding on, so the copy is ordered ahead of the kernel that reads it by
+        // construction; the cross-stream case -- this pager is driven from the geometry
+        // frame AND from the voxel streamer's own tick -- is what the cache's `lastRead`
+        // tombstones fence, and it shows up as GpuBitstreamCacheStats::crossStreamFences.
+        void setBitstreamCache(GpuBitstreamCache* cache) {
+            m_bitstreams = cache;
+            m_decoder.setBitstreamCache(cache);
+        }
+        GpuBitstreamCache* bitstreamCache() const { return m_bitstreams; }
+
+        // The decoder's own counters are the honest source for hits/uploads/chunks skipped,
+        // so they are read through rather than mirrored into DensityPagerStats where the
+        // two could drift.
+        const SectorDecoder& decoder() const { return m_decoder; }
+
         bool encodeSectorNow(const SectorEncodeRequest& request, CUstream stream,
                              SectorBitstreamStore* destination = nullptr);
 
@@ -240,6 +264,8 @@ namespace compute::svo {
 
         SectorBitstreamStore* m_sectorStore = nullptr;
         const CascadeSectorSpace* m_sectorSpace = nullptr;
+
+        GpuBitstreamCache* m_bitstreams = nullptr;
 
         std::vector<uint8_t> m_slotOwesAnnounce;
 

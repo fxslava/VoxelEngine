@@ -2,6 +2,7 @@
 
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityPager.h"
+#include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/tieredBitstreamStore.h"
 
 #include <algorithm>
@@ -815,3 +816,183 @@ TEST_F(ForcedEvictionTest, LiveCsgDensityNeverEntersTheSave) {
     EXPECT_EQ(l2.stats().entries, 0u);
 }
 
+
+// ===========================================================================
+// RISK P5: the pagers used to bypass GpuBitstreamCache entirely.
+//
+// SectorDecoder has read its input from a VRAM-resident container since the ring was
+// written, and VoxelLayerCache wired it up -- but DensityPager and CoarsePager never did.
+// Every fault therefore re-uploaded a whole container through the decoder's pinned staging
+// ring, and a sector faulted one page at a time paid that once per page.
+//
+// The two things worth asserting are opposites: the second fault must upload NOTHING, and
+// a container whose bytes have changed must upload AGAIN.
+// ===========================================================================
+class PagerBitstreamCacheTest : public ForcedEvictionTest {
+protected:
+    GpuBitstreamCache ring;
+
+    void attachRing(size_t bytes = 4ull * 1024 * 1024) {
+        GpuBitstreamCacheConfig cfg;
+        cfg.bytes = bytes;
+        ASSERT_TRUE(ring.initialize(cuda, cfg));
+
+        pager.setBitstreamCache(&ring);
+        ASSERT_EQ(pager.decoder().bitstreamCache(), &ring)
+            << "the pager took the pointer and did not pass it to the decoder, which is the "
+               "only object that reads it";
+
+        // The engine wires exactly this. Without it the ring's only defence against a
+        // re-bake is a byte-length compare.
+        GpuBitstreamCache* r = &ring;
+        sectors.setBytesChangedCallback([r](uint32_t key) {
+            r->invalidate(makeBitstreamCacheKey(kEngineSectorStoreTag, key));
+        });
+    }
+
+    uint64_t cacheKeyOfSector(uint32_t sectorIndex) const {
+        return makeBitstreamCacheKey(kEngineSectorStoreTag, makeSectorKey(0, sectorIndex));
+    }
+
+    bool ringHolds(uint32_t sectorIndex) const {
+        size_t   bytes = 0;
+        uint32_t chunks = 0;
+        return ring.find(cacheKeyOfSector(sectorIndex), bytes, chunks) != 0;
+    }
+
+    // Faults the y=1 and y=2 planes, which is more chunks than the arena has slots, so
+    // everything banked at y=0 is pushed out.
+    void evictTheBankedRow() {
+        for (int32_t y = 1; y <= 2; ++y) {
+            for (int32_t x = 0; x < 4; ++x) {
+                uint32_t page = UINT32_MAX;
+                ASSERT_NE(fault(x, y, 0, page), ResidencyStatus::ArenaFull);
+            }
+        }
+        for (int32_t x = 0; x < 4; ++x) {
+            ASSERT_FALSE(pager.arena().isResident(macroOf(x, 0, 0)))
+                << "chunk (" << x << ",0,0) is still resident; the pressure this rests on "
+                   "was absent and the faults below would not be faults";
+        }
+    }
+
+    void TearDown() override {
+        // Detach BEFORE the ring goes, and let destroy() synchronise the context: a decode
+        // still queued against these bytes would otherwise read freed VRAM.
+        pager.setBitstreamCache(nullptr);
+        sectors.setBytesChangedCallback(nullptr);
+        ring.destroy();
+        ForcedEvictionTest::TearDown();
+    }
+};
+
+TEST_F(PagerBitstreamCacheTest, ASectorFaultedTwiceCrossesTheBusOnce) {
+    // One page of prefetch, so each fault decodes exactly ONE chunk out of the shared
+    // container -- which is the shape that used to re-upload the whole thing every time.
+    bringUp(8, 8u * 256u * 1024u, 1);
+    attachRing();
+
+    std::vector<std::vector<uint8_t>> originals;
+    std::vector<std::array<int32_t, 3>> banked;
+    for (int32_t x = 0; x < 4; ++x) {
+        uint32_t page = UINT32_MAX;
+        ASSERT_NE(fault(x, 0, 0, page), ResidencyStatus::ArenaFull);
+        banked.push_back({ x, 0, 0 });
+        originals.push_back(readPage(page));
+    }
+    bankVoxelizedSector(banked);
+    ASSERT_EQ(pager.stats().sectorEncodes, 1u) << "these four chunks are not one container";
+
+    evictTheBankedRow();
+    poison();
+
+    EXPECT_FALSE(ringHolds(0)) << "nothing has been faulted yet";
+
+    const uint64_t uploadsBefore = pager.decoder().uploads();
+    const uint64_t hitsBefore    = pager.decoder().cacheHits();
+
+    uint32_t first = UINT32_MAX;
+    ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Decoded);
+
+    EXPECT_EQ(pager.decoder().uploads(), uploadsBefore + 1u)
+        << "the first fault has to put the container in VRAM somehow";
+    EXPECT_EQ(pager.decoder().cacheHits(), hitsBefore)
+        << "it cannot have hit a ring it had not written to yet";
+    EXPECT_TRUE(ringHolds(0))
+        << "the upload did not land in the ring, so it went through the decoder's own "
+           "transfer buffer -- P5 is still open";
+
+    expectVoxelsMatch(originals[0], readPage(first), "chunk 0, decoded from a cold ring");
+
+    // ---- and now the sibling, out of the SAME container -------------------
+    uint32_t second = UINT32_MAX;
+    ASSERT_EQ(fault(1, 0, 0, second), ResidencyStatus::Decoded);
+
+    EXPECT_EQ(pager.decoder().uploads(), uploadsBefore + 1u)
+        << "the second fault re-uploaded a container already sitting in VRAM. This is the "
+           "whole of P5: the decoder has read from a CUdeviceptr since the ring was written "
+           "and the pager never gave it one";
+    EXPECT_EQ(pager.decoder().cacheHits(), hitsBefore + 1u);
+
+    // A HIT IS NOT A HOLE. The cheap failure mode here is a decode that skips the upload
+    // and then reads the wrong offset, which costs nothing and produces air.
+    expectVoxelsMatch(originals[1], readPage(second), "chunk 1, decoded from a ring hit");
+    EXPECT_NE(readPage(second), poisonBytes())
+        << "the page holds the fixture's poison, so this came back through the CSG path";
+
+    const GpuBitstreamCacheStats stats = ring.snapshot();
+    EXPECT_EQ(stats.uploads, 1u);
+    EXPECT_EQ(stats.liveEntries, 1u);
+    EXPECT_EQ(stats.refusals, 0u);
+
+    std::cout << "[  P5      ] two faults into one sector: " << pager.decoder().uploads()
+              << " upload(s), " << pager.decoder().cacheHits() << " hit(s), "
+              << stats.uploadedBytes << " B across the bus\n";
+}
+
+TEST_F(PagerBitstreamCacheTest, ReBankingASectorInvalidatesWhatVramIsHolding) {
+    bringUp(8, 8u * 256u * 1024u, 1);
+    attachRing();
+
+    std::vector<std::array<int32_t, 3>> banked;
+    for (int32_t x = 0; x < 4; ++x) {
+        uint32_t page = UINT32_MAX;
+        ASSERT_NE(fault(x, 0, 0, page), ResidencyStatus::ArenaFull);
+        banked.push_back({ x, 0, 0 });
+    }
+    bankVoxelizedSector(banked);
+
+    evictTheBankedRow();
+
+    uint32_t first = UINT32_MAX;
+    ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Decoded);
+    ASSERT_TRUE(ringHolds(0));
+    const uint64_t uploadsAfterFirst = pager.decoder().uploads();
+
+    // ---- rewrite chunk 0 and re-bank the sector under the same key --------
+    const std::vector<uint8_t> rewritten = patternedChunk(77);
+    ASSERT_EQ(cuMemcpyHtoDAsync(svo.getVoxelPool(0) + size_t(first) * SVO_PAGE_VOXELS,
+                                rewritten.data(), rewritten.size(), stream), CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+    bankVoxelizedSector({ { 0, 0, 0 } });
+
+    EXPECT_FALSE(ringHolds(0))
+        << "the store rewrote sector 0 and the ring is still answering for it. The decoder's "
+           "own guard is a byte-length compare, and a re-bake that happens to compress to "
+           "the same length walks straight through it -- the result is last week's terrain "
+           "decoded out of VRAM with nothing logged";
+
+    // ---- and the next fault goes and gets the new bytes -------------------
+    evictTheBankedRow();
+    poison();
+
+    uint32_t back = UINT32_MAX;
+    ASSERT_EQ(fault(0, 0, 0, back), ResidencyStatus::Decoded);
+
+    EXPECT_GT(pager.decoder().uploads(), uploadsAfterFirst)
+        << "an invalidated key must cost a fresh upload, not a silent miss";
+
+    expectVoxelsMatch(rewritten, readPage(back),
+                      "chunk 0 after the sector was re-banked over itself");
+}

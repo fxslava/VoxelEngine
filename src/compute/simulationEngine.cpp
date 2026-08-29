@@ -6,6 +6,7 @@
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/globalPageManager.h"
+#include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/tieredBitstreamStore.h"
 #include "compute/svo/coarsePager.h"
@@ -193,6 +194,40 @@ namespace compute {
                 m_sectorStore = std::make_unique<svo::SectorBitstreamStore>();
                 if (m_sectorStore->initialize(m_densityWarmCache.get(), m_sectorSpace.get())) {
                     m_densityPager->setSectorStore(m_sectorStore.get(), m_sectorSpace.get());
+
+                    // THE VRAM HALF OF L2. Without it every fault re-uploads its whole
+                    // container through the decoder's pinned ring, which for a sector
+                    // faulted by 64 successive pages is 64 copies of the same ~700 KiB.
+                    //
+                    // Sized against the DENSITY ARENA it feeds, not against the store: a
+                    // container is worth keeping only while some page it decodes into is
+                    // still wanted, and that horizon is the arena's. 128 MiB is roughly 180
+                    // sectors, comfortably past the 2048-slot (32 sector) default arena.
+                    //
+                    // Not fatal. A cache that will not come up leaves the decoder on its own
+                    // transfer buffer, which is slower and still correct.
+                    svo::GpuBitstreamCacheConfig bitstreams;
+                    bitstreams.bytes = 128ull * 1024 * 1024;
+
+                    auto cache = std::make_unique<svo::GpuBitstreamCache>();
+                    if (cache->initialize(m_cuda, bitstreams)) {
+                        m_sectorBitstreams = std::move(cache);
+                        m_densityPager->setBitstreamCache(m_sectorBitstreams.get());
+
+                        // THE STORE IS THE ONE AUTHORITY ON WHEN THESE BYTES CHANGE, so the
+                        // invalidation hangs off it rather than off either pager: a re-bake
+                        // reaches the store through OfflineVoxelizer, an edit through
+                        // encodeSectorNow, a trim through erasePage, and none of those runs
+                        // inside a pager. The decoder's own guard is a byte-length compare,
+                        // which a re-bake that happens to compress to the same length walks
+                        // straight through -- and the result would be last week's terrain
+                        // decoded out of VRAM with nothing logged.
+                        svo::GpuBitstreamCache* ring = m_sectorBitstreams.get();
+                        m_sectorStore->setBytesChangedCallback([ring](uint32_t key) {
+                            ring->invalidate(
+                                svo::makeBitstreamCacheKey(svo::kEngineSectorStoreTag, key));
+                        });
+                    }
                 } else {
                     m_sectorStore.reset();
                 }
@@ -269,6 +304,11 @@ namespace compute {
                 if (m_sectorStore && m_sectorSpace) {
                     m_coarsePager->setSectorStore(m_sectorStore.get(), m_sectorSpace.get());
                 }
+
+                // The SAME ring the density pager reads. makeSectorKey() carries the
+                // cascade, so LOD0's containers and a coarse cascade's share the budget
+                // without sharing an entry -- and a sector both want crosses the bus once.
+                m_coarsePager->setBitstreamCache(m_sectorBitstreams.get());
 
                 m_coarsePager->setLayerRegistry(m_voxelLayers.get());
 
@@ -573,6 +613,10 @@ namespace compute {
 
         if (m_coarsePager)   { m_coarsePager->destroy();   m_coarsePager.reset(); }
         if (m_densityPager)  { m_densityPager->destroy();  m_densityPager.reset(); }
+
+        // After both pagers: their decoders hold the pointer and synchronise on the way
+        // down, so nothing is left reading the ring when it is freed.
+        if (m_sectorBitstreams) { m_sectorBitstreams->destroy();   m_sectorBitstreams.reset(); }
 
         if (m_sectorStore)      { m_sectorStore->shutdown();      m_sectorStore.reset(); }
         if (m_densityStore)     { m_densityStore->shutdown();     m_densityStore.reset(); }

@@ -15,6 +15,24 @@ namespace compute::svo {
         size_t bytes = 128ull * 1024 * 1024;
     };
 
+    // ONE RING, MANY STORES. A SectorBitstreamStore names its containers with
+    // makeSectorKey(lod, sector), which already carries the cascade -- so that number is
+    // unique within one store and says nothing at all about which store it came from. The
+    // engine's sector store and every layer's hold the same numbers, so the high half of a
+    // cache key is what keeps one from answering the other's lookup. It has to be
+    // INJECTIVE rather than a hash: two stores folded onto one tag would serve each other's
+    // density, which reads as terrain teleporting rather than as a decode that failed.
+    //
+    // 0 is reserved and means "do not cache" -- SectorDecoder reads it that way -- so an
+    // invalid sector key must not be allowed to become a valid cache key.
+    inline constexpr uint32_t kEngineSectorStoreTag = 0;
+
+    inline constexpr uint64_t makeBitstreamCacheKey(uint32_t storeTag, uint32_t sectorKey) {
+        return sectorKey == 0
+             ? 0ull
+             : ((static_cast<uint64_t>(storeTag) << 32) | static_cast<uint64_t>(sectorKey));
+    }
+
     struct GpuBitstreamCacheStats {
         uint64_t hits = 0;
         uint64_t misses = 0;

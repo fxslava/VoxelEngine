@@ -5,6 +5,7 @@
 #include "compute/svo/csgEvaluator.h"
 #include "compute/svo/densityArena.h"
 #include "compute/svo/globalPageManager.h"
+#include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sectorBitstreamStore.h"
@@ -13,6 +14,7 @@
 #include "compute/svo/svoManager.h"
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace compute::svo {
@@ -106,6 +108,19 @@ namespace compute::svo {
 
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
 
+        // WHERE THE COMPRESSED CONTAINERS LIVE IN VRAM. The same ring the density pager
+        // reads: both pull from one SectorBitstreamStore, and makeSectorKey() puts the
+        // cascade in the key, so LOD0's containers and a coarse cascade's cannot answer
+        // each other's lookups. Optional -- without it the decoder re-uploads on every
+        // fill, which is the behaviour this replaces.
+        void setBitstreamCache(GpuBitstreamCache* cache) {
+            m_bitstreams = cache;
+            m_decoder.setBitstreamCache(cache);
+        }
+        GpuBitstreamCache* bitstreamCache() const { return m_bitstreams; }
+
+        const SectorDecoder& decoder() const { return m_decoder; }
+
         // Where a missing layer sector is asked for. Without one the pager falls back to
         // reading it inline, which is a blocking file read taken in the middle of a
         // geometry frame -- correct, unbudgeted, and impossible to prioritise.
@@ -135,6 +150,34 @@ namespace compute::svo {
 
         bool decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
 
+        // One decode's worth of "which chunk, out of which container, into which page",
+        // resolved against the container's OWN header rather than a store's index of it.
+        struct ContainerSlice {
+            const uint8_t* bytes = nullptr;
+            size_t   byteCount = 0;
+            uint64_t chunkMask = 0;       // exactly one bit, at the wanted chunk's TOC index
+            uint32_t containerChunks = 0;
+            bool     valid = false;
+        };
+
+        // Locates `groupIndex`'s chunk inside the whole sector container it is packed in.
+        // This is what replaced SectorBitstreamStore::extractPage(): that lifted the chunk
+        // out on the CPU, which is a full parse-and-rebuild of a ~700 KiB container per
+        // fill, and it is the one form of the operation that CANNOT survive the bytes
+        // arriving by DMA straight into VRAM -- there is no host copy left to rewrite.
+        static ContainerSlice sliceOf(const SectorBitstreamStore& store,
+                                      const CascadeSectorSpace& space,
+                                      uint32_t lod, uint32_t groupIndex,
+                                      uint32_t& outSectorIndex);
+
+        // A layer's sector keys are the same numbers as the engine store's, so sharing one
+        // ring needs a discriminator in the high half of the cache key. Dense, assigned on
+        // first sight and never recycled within a session, because a HASH of the uuid could
+        // fold two layers onto one tag and they would then serve each other's density.
+        uint32_t layerStoreTag(uint64_t uuid);
+
+        std::unordered_map<uint64_t, uint32_t> m_layerTags;
+
         // `outWaiting` is set when a covering layer's sector was not in L2 and the demand
         // read could not be taken this tick. The caller must then NOT stamp the page as a
         // completed fill: a page of air stamped current is one the mesher measures as
@@ -157,7 +200,7 @@ namespace compute::svo {
 
         SectorDecoder m_decoder;
 
-        std::vector<uint8_t> m_decodeScratch;
+        GpuBitstreamCache* m_bitstreams = nullptr;
 
         CsgEvaluator m_csg;
 

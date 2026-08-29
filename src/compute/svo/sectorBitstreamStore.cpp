@@ -32,6 +32,7 @@ namespace compute::svo {
     }
 
     void SectorBitstreamStore::shutdown() {
+        m_onBytesChanged = nullptr;
         m_sectors.clear();
         m_counters = SectorStoreStats{};
         m_storage = VoxelStorageMode::Inherit;
@@ -116,6 +117,11 @@ namespace compute::svo {
 
         ++m_counters.sectorPuts;
         m_counters.chunksStored += static_cast<uint32_t>(compute::streaming::popcount64(incoming));
+
+        // Unconditionally, not only when `exists`. The postcondition a reader needs is
+        // "the bytes under this key may differ from the ones you took away", and a key
+        // that was erased and re-put satisfies it just as a merge does.
+        if (m_onBytesChanged) m_onBytesChanged(key);
         return true;
     }
 
@@ -207,6 +213,8 @@ namespace compute::svo {
 
         m_sectors.erase(it);
         ++m_counters.poolEvictions;
+
+        if (m_onBytesChanged) m_onBytesChanged(key);
     }
 
     uint64_t SectorBitstreamStore::occupancyOf(uint32_t lod, uint32_t sectorIndex) const {
@@ -292,6 +300,8 @@ namespace compute::svo {
 
         --m_counters.pages[lod];
         ++m_counters.pageErases;
+
+        if (m_onBytesChanged) m_onBytesChanged(key);
         return true;
     }
 
@@ -301,6 +311,7 @@ namespace compute::svo {
         for (const auto& [key, entry] : m_sectors) {
             (void)entry;
             m_pool->erase(key);
+            if (m_onBytesChanged) m_onBytesChanged(key);
         }
 
         m_sectors.clear();

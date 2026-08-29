@@ -22,6 +22,7 @@ namespace compute::svo       { class SvoManager; class Voxelizer; class MeshBuil
                                class CoarsePager; class GlobalPageManager;
                                class SectorStreamQueue;
                                class SectorBitstreamStore; class CascadeSectorSpace;
+                               class GpuBitstreamCache;
                                class DensityCompositor; class VoxelLayerRegistry;
                                struct VoxelStreamingConfig; }
 namespace compute::render    { class VoxelRenderManager; }
@@ -90,6 +91,14 @@ namespace compute {
 
         std::unique_ptr<svo::CascadeSectorSpace>    m_sectorSpace;
         std::unique_ptr<svo::SectorBitstreamStore>  m_sectorStore;
+
+        // ONE RING OF COMPRESSED CONTAINERS IN VRAM, over the one sector store both pagers
+        // read. It is owned here rather than by either pager for the same reason the store
+        // is: LOD0 and the coarse cascades are two views of the same bytes, and a container
+        // is worth keeping for as long as ANY cascade might fault out of it. Two private
+        // rings would be two budgets to tune and would double-upload every sector a coarse
+        // fill and a LOD0 fault both wanted.
+        std::unique_ptr<svo::GpuBitstreamCache>     m_sectorBitstreams;
 
         std::unique_ptr<svo::CoarsePager>           m_coarsePager;
 
@@ -168,6 +177,10 @@ namespace compute {
         const svo::CascadeSectorSpace* getSectorSpace() const { return m_sectorSpace.get(); }
 
         svo::BitstreamArena* getDensityWarmCache() const { return m_densityWarmCache.get(); }
+
+        // The VRAM half of L2, shared by both pagers. Null when the ring would not come up,
+        // which leaves the decoder on its own transfer buffer.
+        svo::GpuBitstreamCache* getSectorBitstreams() const { return m_sectorBitstreams.get(); }
 
         bool setDensityBitstreamStore(svo::IBitstreamStore* store);
 

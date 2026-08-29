@@ -252,6 +252,13 @@ void DensityPager::setRegenerator(Regenerator regenerator) {
 }
 
 bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream) {
+    // UNCACHED ON PURPOSE. This is the per-chunk durable tier, and it is the one store in
+    // the engine that is rewritten IN PLACE: writeDurableChunk() re-encodes an edited
+    // chunk under the same macroIdx, and an edit that happens to compress to the same
+    // length would be indistinguishable in VRAM from the bytes it replaced. It is also the
+    // cold path -- only edited chunks are here, at ~11 KiB each against a sector's ~700 KiB
+    // -- so naming it would buy a few hundred KiB of bus traffic and cost the only tier
+    // where staleness is reachable.
     const std::vector<uint8_t>* blob = m_store ? m_store->get(macroIdx) : nullptr;
     if (!blob || blob->empty()) return false;
 
@@ -356,6 +363,16 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     SectorDecodeRequest request;
     request.hostContainer   = held->data();
     request.bytes           = held->size();
+    // NAMES THE SECTOR IN VRAM, and this is the whole of the change: the decoder does the
+    // upload itself, out of its own pinned ring, so the second fault into this sector
+    // crosses the bus with nothing but its page indices. The host pointer stays -- it is
+    // the source for the FIRST upload, and it is also what routes a RAW-format container
+    // down decodeRaw(), which has no cache and needs none.
+    //
+    // The key carries the store as well as the sector: one ring is shared with the coarse
+    // pager, whose containers are named by the same makeSectorKey() numbers at LOD >= 1.
+    request.cacheKey        = makeBitstreamCacheKey(kEngineSectorStoreTag,
+                                                    makeSectorKey(0, sectorIndex));
     request.chunkMask       = chunkMask;
     request.poolBase        = m_svo->getVoxelPool(0);
     request.pageIndices     = m_faultPages.data();

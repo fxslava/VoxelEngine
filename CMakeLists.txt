@@ -626,7 +626,7 @@ add_test(NAME DensityPager COMMAND CudaAlgoTests
 # tier which is allowed to forget it. Nothing reports that; the chunk just comes
 # back as procedural terrain.
 #
-# ⚠️ ALL THREE FIXTURES NAMED, per §0.5.5.
+# (See the BitstreamL2 registration below for the fourth fixture, added with P5.)
 # Needs CUDA. THE COMPOSITING PIPELINE: a VoxelLayer owns its own bitstreams and
 # its own unpack cache, and the global density arena is composited OUTPUT rather
 # than a store. The fixture passes nullptr for RockModifierSystem deliberately --
@@ -642,8 +642,15 @@ add_test(NAME Compositor COMMAND CudaAlgoTests --gtest_filter=CompositorTest*)
 # Compositor above so that "persistence is red" and "compositing is red" are
 # distinguishable from the ctest summary alone.
 add_test(NAME VoxelLayerIo COMMAND CudaAlgoTests --gtest_filter=VoxelLayerIoTest*)
+# PagerBitstreamCacheTest closes risk P5: DensityPager and CoarsePager decoded through
+# SectorDecoder without ever handing it a GpuBitstreamCache, so every fault re-uploaded a
+# whole container that was already sitting in VRAM. It asserts both polarities -- a second
+# fault into one sector uploads nothing, and a sector re-banked over itself uploads again --
+# because a cache that never invalidates and a cache that never hits both look like "green".
+#
+# ⚠️ FOUR FIXTURES NAMED, per §0.5.5. A filter that misses one makes it dark under ctest.
 add_test(NAME BitstreamL2 COMMAND CudaAlgoTests
-         --gtest_filter=BitstreamArenaTest*:TieredBitstreamStoreTest*:ForcedEvictionTest*)
+         --gtest_filter=BitstreamArenaTest*:TieredBitstreamStoreTest*:ForcedEvictionTest*:PagerBitstreamCacheTest*)
 # Device-free: the 4x4x4 addressing every cascade's sectors are keyed by, and the
 # store's schema over the pool. Its failure mode is the silent one -- a key or a
 # slot that is plausibly wrong pairs one chunk's bytes with another chunk's page

@@ -4,6 +4,7 @@
 #include "compute/svo/sectorSpace.h"
 
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -70,6 +71,19 @@ namespace compute::svo {
 
         bool erasePage(uint32_t lod, uint32_t pageIndex);
 
+        // Fired whenever the BYTES under `key` stop being what an earlier reader copied
+        // away: a merge over a sector that already existed, a page lifted out of one, a
+        // pool eviction, a clear. Nothing in this class needs it -- it exists because the
+        // GPU bitstream cache holds exactly such a copy, in VRAM, keyed by this same
+        // number, and its only other defence is a byte-length comparison that a re-bake
+        // compressing to the same length walks straight through.
+        //
+        // Same shape as BitstreamArena::setEvictionCallback: the owner wires it up and the
+        // store never learns what is on the other end.
+        void setBytesChangedCallback(std::function<void(uint32_t)> callback) {
+            m_onBytesChanged = std::move(callback);
+        }
+
         void notePoolEvicted(uint32_t key);
 
         void reclassify(BitstreamClass cls);
@@ -90,6 +104,8 @@ namespace compute::svo {
         VoxelStorageMode m_storage = VoxelStorageMode::Inherit;
 
         bool m_storageDeclared = false;
+
+        std::function<void(uint32_t)> m_onBytesChanged;
 
         BitstreamArena* m_pool = nullptr;
         const CascadeSectorSpace* m_space = nullptr;

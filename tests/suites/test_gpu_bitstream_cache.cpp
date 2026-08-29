@@ -366,6 +366,100 @@ TEST_F(SectorDecodeMaskTest, AMaskedDecodeWritesTheKeptChunksAndLeavesEveryOther
            "container trim used to do on the CPU";
 }
 
+// WHAT THE TWO PAGERS DO NOW INSTEAD OF extractPage().
+//
+// DensityPager and CoarsePager both used to lift ONE chunk out of a container on the CPU --
+// a full parse-and-rebuild of ~700 KiB per fault -- and hand the one-chunk result to the
+// decoder. They now hand over the WHOLE container with a single-bit mask, which is the
+// only form of the operation that survives the bytes arriving by DMA straight into VRAM:
+// there is then no host copy left to rewrite, and no host pointer to rewrite it with.
+//
+// The two routes have to agree byte for byte. If the TOC index the mask is built from ever
+// drifted from the slot extractChunk() indexes by, the chunk would land in the wrong page
+// rather than merely being missing -- terrain in the wrong place, and nothing logged.
+TEST_F(SectorDecodeMaskTest, OneChunkLiftedByAMaskIsTheSameBytesTheCpuUsedToRebuild) {
+    bringUp();
+
+    CsgTree tree;
+    {
+        entt::registry registry;
+        const entt::entity entity = registry.create();
+        registry.emplace<core::UUIDComponent>(entity, core::UUIDComponent{ 0x3004 });
+        registry.emplace<core::NameComponent>(entity, core::NameComponent{ "sphere" });
+        registry.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
+        registry.emplace<core::transform>(entity, core::transform{});
+        registry.get<core::transform>(entity).position = { 128.0f, 128.0f, 128.0f };
+
+        registry.emplace<core::VoxelPrimitiveComponent>(
+            entity, core::VoxelPrimitiveComponent{ core::VoxelPrimitiveKind::Sphere });
+
+        core::VoxelSphereComponent sphere;
+        sphere.radius = 90.0f;
+        registry.emplace<core::VoxelSphereComponent>(entity, sphere);
+
+        CsgTreeContext context;
+        context.bandMetres = band();
+        tree.rebuild(registry, context);
+
+        ASSERT_TRUE(bake(registry.get<core::UUIDComponent>(entity).value, tree));
+    }
+
+    const test_utils::CollectedSector* sector = fullestSector();
+    ASSERT_NE(sector, nullptr);
+
+    const uint32_t chunks = popcount64(sector->occupancy);
+    ASSERT_GE(chunks, 4u) << "a one-chunk container cannot tell a TOC index from a slot";
+
+    uint32_t compared = 0;
+
+    for (uint32_t slot = 0; slot < kPagesPerSector; ++slot) {
+        if ((sector->occupancy & (1ull << slot)) == 0) continue;
+
+        // ---- the old route: rebuild a one-chunk container on the CPU ------
+        std::vector<uint8_t> lifted;
+        ASSERT_EQ(compute::streaming::extractChunk(sector->container.data(),
+                                                   sector->container.size(), slot, lifted),
+                  compute::streaming::ContainerStatus::Ok)
+            << "slot " << slot;
+
+        uint32_t destination = 0;
+
+        poisonPool();
+        ASSERT_TRUE(decoder.decode(lifted.data(), lifted.size(), dPool, &destination, 1,
+                                   stream));
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+        const std::vector<uint8_t> viaCpu = page(0);
+
+        // ---- the new route: the whole container, one bit of mask ----------
+        // TOC INDEX, NOT SECTOR SLOT: the container packs its chunks densely in slot order,
+        // so the chunk for slot s sits at popcount(occupancy below s). This is the line
+        // CoarsePager::sliceOf() and VoxelLayerCache both compute.
+        const uint64_t below = (slot == 0) ? 0ull
+                                           : (sector->occupancy & ((1ull << slot) - 1ull));
+
+        SectorDecodeRequest request;
+        request.hostContainer   = sector->container.data();
+        request.bytes           = sector->container.size();
+        request.chunkMask       = 1ull << popcount64(below);
+        request.poolBase        = dPool;
+        request.pageIndices     = &destination;
+        request.count           = 1;
+        request.containerChunks = chunks;
+
+        poisonPool();
+        ASSERT_TRUE(decoder.decode(request, stream)) << "slot " << slot;
+        ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+
+        EXPECT_EQ(page(0), viaCpu)
+            << "slot " << slot << " (TOC index " << popcount64(below) << " of " << chunks
+            << ") decoded differently through the mask than through the container the CPU "
+               "used to rebuild for it";
+        ++compared;
+    }
+
+    EXPECT_EQ(compared, chunks) << "the loop skipped chunks the container actually holds";
+}
+
 // THE DIRECTSTORAGE SHAPE, stood up by hand: bytes that are already in VRAM and that no
 // host pointer describes. Today nothing in the engine reaches decode() this way -- the
 // GpuBitstreamCache puts the container there and the decoder reads it from the cache -- but

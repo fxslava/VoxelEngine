@@ -154,6 +154,210 @@ void compare(const Lane& a,const Lane& b) {
                 std::tie(y.fills,y.evictions,y.requests,y.temperatureUpdates,y.refreshes),"Counter mismatch");
     }
 }
+// Two complete strokes. Both exceed the 16 MiB decoded store and 1536
+// production slots. The masked voxel payload also exceeds the 220796928
+// byte DX12 mirror. No scratch or expected value array scales with the grid.
+constexpr int nx=72,nz=60;
+constexpr uint64_t count=nx*nz;
+constexpr uint64_t stride=33*33*33*4;
+static_assert(count>Residency::Slots && count*4096>(16<<20) && count*65536>stride*Residency::Slots);
+
+void gpuEviction(ID3D12Device* device,const entt::registry& scene,VoxelDataProvider& edits) {
+    auto check=[](HRESULT hr){ require(SUCCEEDED(hr),"DX12 pressure command failure"); };
+    auto buffer=[&](bool readback) {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width=stride*(readback?1:Residency::Slots);
+        d.Height=d.DepthOrArraySize=d.MipLevels=d.SampleDesc.Count=1;
+        d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(!readback) d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type=readback?D3D12_HEAP_TYPE_READBACK:D3D12_HEAP_TYPE_DEFAULT;
+        ComPtr<ID3D12Resource> r;
+        check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
+            readback?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&r)));
+        return r;
+    };
+    auto pool=buffer(false),result=buffer(true);
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    check(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue)));
+    check(device->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&allocator)));
+    check(device->CreateCommandList(0,desc.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list)));
+    check(list->Close());
+    check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
+    dxcompute::Density source;
+    source.initialize(device,scene);
+    source.setProvider(&edits);
+    Residency ledger;
+    VirtualGeometryFrame frame;
+    auto& store=edits.terrain();
+    auto first=makePageKey(0,0,0,0);
+    uint64_t beforeReturn=0;
+    unsigned firstSlot=0;
+    bool recycled=false;
+    for(unsigned i=0;i<=320;++i) {
+        // Camera route with disjoint positive fine halos, then a teleport
+        // back. Only ordinary ranked additions can write the GPU mirror.
+        if(i==320) {
+            require(!ledger.isResident(first) && recycled,"Original physical page never recycled");
+            beforeReturn=store.stats().reads;
+        }
+        int x=i==320?0:2*(i%32),z=i==320?0:2*(i/32);
+        auto key=makePageKey(x,0,z,0);
+        std::vector<NeededChunk> needed{{key,0,true}};
+        expandNeededAncestors(needed,SVO_MAX_LODS);
+        ledger.plan(frame,needed,24);
+        ledger.apply(frame.batch(),i+1);
+        std::vector<dxcompute::Page> pages;
+        for(auto& op:frame.batch()) {
+            auto k=op.addKey;
+            if(i && i<320 && op.slot==firstSlot) recycled=true;
+            pages.push_back({pageKeyX(k),pageKeyY(k),pageKeyZ(k),pageKeyLod(k),op.slot,0});
+            uint64_t revision=0;
+            auto deadline=Clock::now()+std::chrono::seconds(10);
+            while(!source.stage(pages.back(),revision)) {
+                require(Clock::now()<deadline,"Terrain camera staging stalled");
+                std::this_thread::yield();
+            }
+            require(revision==3,"Missing latest ancestor revision");
+            ledger.stage(k,revision,true,true);
+        }
+        check(allocator->Reset());
+        check(list->Reset(allocator.Get(),nullptr));
+        source.record(list.Get(),pages,0,pool.Get());
+        ledger.flip();
+        ledger.markVisible(key,i+1);
+        auto slot=ledger.pages().at(key).slot;
+        if(!i) firstSlot=slot;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition={pool.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1,&b);
+        list->CopyBufferRegion(result.Get(),0,pool.Get(),slot*stride,stride);
+        check(list->Close());
+        ID3D12CommandList* commands[]={list.Get()};
+        queue->ExecuteCommandLists(1,commands);
+        check(queue->Signal(fence.Get(),i+1));
+        check(fence->SetEventOnCompletion(i+1,nullptr));
+        check(device->GetDeviceRemovedReason());
+        void* mapped;
+        check(result->Map(0,nullptr,&mapped));
+        auto* values=static_cast<uint32_t*>(mapped);
+        for(unsigned j=0;j<33*33*32;++j) {
+            const int y=int(j/1089);
+            const auto expected=unsigned(std::clamp(127.5+(12-y)*63.5,0.,255.));
+            require(values[j]==expected,"Composed GPU stroke or shared halo mismatch");
+        }
+        const D3D12_RANGE noWrites{};
+        result->Unmap(0,&noWrites);
+    }
+    const auto stats=store.stats();
+    require(stats.peakBytes<=16u<<20 && stats.evictions && stats.reads>beforeReturn &&
+            ledger.counters(0).evictions && !stats.errors,"No dirty-store reload following camera eviction");
+    std::printf("Camera mirror %llu B, L0 evictions %llu, RAM peak %llu, evictions %llu, "
+                "queue peak %llu, disk reloads on return %llu, checked %u GPU values\n",
+                stride*Residency::Slots,ledger.counters(0).evictions,stats.peakBytes,stats.evictions,
+                stats.peakQueue,stats.reads-beforeReturn,321*33*33*32);
+}
+
+void largeStrokes(ID3D12Device* device,const fs::path& dir) {
+    entt::registry scene;
+    core::GlobalVoxelSettings w;
+    w.worldMin={0,0,0}; w.worldMax={nx*32.f,32,nz*32.f};
+    w.gridX=nx; w.gridY=1; w.gridZ=nz;
+    core::SceneSerializer::setVoxelSettings(scene,w);
+    const auto work=dir/"large",saved=dir/"saved";
+    VoxelDataProvider edits;
+    auto open=[&](const fs::path& path) {
+        require(edits.open(path) && edits.bindGrid({nx,1,nz,0,0,0,1}),"Open large-stroke session");
+    };
+    open(work);
+    auto& store=edits.terrain();
+    TerrainImport options;
+    options.x=options.z=0;
+    options.extentX=nx*32.f-1;
+    options.extentZ=nz*32.f-1;
+    TerrainProgress p;
+    require(importTerrain(store,options,p,[](float,float,float& h){h=16;return true;}),"Large plane");
+    uint64_t parents=0;
+    for(int span=2;span<=1024;span*=2)
+        parents+=((nx+span-1)/span)*((nz+span-1)/span);
+    TerrainDab d;
+    d.center={nx*16.f,16,nz*16.f};
+    d.square=true;
+    d.radius=1200;
+    d.strength=2;
+    d.hardness=1;
+    const auto start=Clock::now();
+    uint64_t prefix;
+    {
+        auto kernel=makeTerrainDispatch(device);
+        require(bool(kernel) && sculptHeight(store,{1,0,{d},kernel},p),"Large DX12 raise");
+        require(p.finePages==count && p.ancestors==parents && store.generation()==2,"Height deduplication");
+        prefix=store.stats().diskBytes;
+        std::printf("Raise %llu fine %llu ancestors scratch %llu B in %.2f ms\n",count,parents,p.scratchPeak,
+                    std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+        auto sample=dxcompute::captureSampler(device,scene,&edits);
+        d.tool=TerrainTool::Flatten;
+        d.reference=12;
+        d.strength=1;
+        auto t=Clock::now();
+        require(sculptVoxel(store,{2,1,{d},kernel},sample,p),"Large DX12 flatten");
+        require(p.finePages==count && p.ancestors==parents && store.generation()==3,"Voxel deduplication");
+        std::printf("Flatten %llu fine %llu ancestors scratch %llu B in %.2f ms, journal %llu B\n",
+                    count,parents,p.scratchPeak,std::chrono::duration<double,std::milli>(Clock::now()-t).count(),
+                    store.stats().diskBytes);
+    }
+    require(store.stats().ramBytes==0 && store.saveTo(saved,3),"Eager decode or failed large snapshot");
+    // Prevent another snapshot replacing any part of the only good one.
+    require(fs::create_directory(saved/"terrain.vta.saving") && !store.saveTo(saved,3),"Blocked save accepted");
+    require(edits.close(),"Close after snapshot");
+    // Simulate process loss in the final marker. No partial fine or coarse
+    // brick can survive, and the previous 4320-page raise must be intact.
+    auto journal=work/"terrain.vta";
+    fs::resize_file(journal,fs::file_size(journal)-1);
+    open(work);
+    require(store.generation()==2 && store.stats().diskBytes==prefix && fs::file_size(journal)==prefix &&
+            store.stats().pages==count+parents,"Torn stroke was partially published");
+    HANDLE deny=CreateFileW(journal.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    require(deny!=INVALID_HANDLE_VALUE,"Cannot arrange journal denial");
+    bool refused=!store.begin() && !store.undo();
+    CloseHandle(deny);
+    require(refused && store.generation()==2 && store.stats().diskBytes==prefix,"Failed write changed generation");
+    require(edits.close(),"Close recovered session");
+    open(saved);
+    require(store.generation()==3 && store.stats().pages==2*(count+parents),"Snapshot generation");
+    gpuEviction(device,scene,edits);
+    require(store.undo() && store.stats().pages==count+parents,"One undo did not remove the whole voxel stroke");
+    TerrainPage page;
+    auto verifyHeight=[&](float expected) {
+        for(unsigned l=0;l<SVO_MAX_LODS;++l) {
+            require(store.lookup(1,TerrainKind::Height,{l,(nx-1)>>l,0,(nz-1)>>l},page)==VoxelRead::Ready,
+                    "Missing height ancestor");
+            float h;
+            std::memcpy(&h,page.bytes.data(),4);
+            require(h==expected,"Height undo or filtering mismatch");
+        }
+    };
+    verifyHeight(18);
+    require(store.undo(),"Large height undo");
+    verifyHeight(16);
+    require(edits.close(),"Close before redo");
+    open(saved);
+    require(store.redo(),"Height redo lost on restart");
+    verifyHeight(18);
+    require(store.redo() && store.stats().pages==2*(count+parents),"Voxel redo lost on restart");
+    auto sample=dxcompute::captureSampler(device,scene,&edits);
+    TerrainHit h{};
+    require(raycastTerrain(store.grid(),sample,{16,30,16},{0,-1,0},32,h)==TerrainRay::Hit &&
+            std::abs(h.point.y-12)<.02f,"Restored stroke ray mismatch");
+    std::puts("Large strokes recovered through denied writes, torn commit, undo/restart/redo and GPU ray");
+}
 void paired(ID3D12Device* device,const fs::path& dir) {
     entt::registry scene;
     core::GlobalVoxelSettings w;
@@ -268,6 +472,7 @@ int main() try {
     ComPtr<ID3D12Device> device;
     require(SUCCEEDED(D3D12CreateDevice(nullptr,D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device))),"D3D12 device unavailable");
     paired(device.Get(),fixture.dir);
+    largeStrokes(device.Get(),fixture.dir);
     ComPtr<ID3D12InfoQueue> info;
     require(SUCCEEDED(device.As(&info)),"No D3D12 debug queue");
     for(UINT64 i=0;i<info->GetNumStoredMessages();++i) {

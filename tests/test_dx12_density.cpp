@@ -44,9 +44,22 @@ namespace {
                 raw.fill(static_cast<uint8_t>(190+h));
                 writer.add({h&1,h>>2,(h>>1)&1,0,0,0}, raw.data());
             }
-            raw.fill(42);
-            writer.add({0,0,0,1,0,0}, raw.data());
+            for (unsigned lod = 1; lod < SVO_MAX_LODS; ++lod) {
+                raw.fill(static_cast<uint8_t>(41 + lod));
+                writer.add({0,0,0,lod,0,0}, raw.data());
+            }
             writer.finish();
+
+            RawLayer layer(directory / "hybrid.layers/1000000000000002.voxel", grid,
+                           0x1000000000000002ull);
+            if (!layer.occupied({0,0,0,0,0,0}))
+                throw std::runtime_error("Missed finer surface");
+            for (unsigned lod = 1; lod < SVO_MAX_LODS; ++lod) {
+                const Page p{0,0,0,lod,0,0};
+                const auto* stored = layer.data(p, 0);
+                if (!stored || stored[0] != 41 + lod || layer.occupied(p))
+                    throw std::runtime_error("RAW cascade indexing or occupancy mismatch");
+            }
         }
 
         ~Fixture() {

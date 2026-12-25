@@ -10,8 +10,8 @@ namespace dxcompute {
     public:
         void initialize(ID3D12Device* device, const std::filesystem::path& scene);
 
-        // The frame owner has fenced reuse of the upload slot, and transitions
-        // density from UAV to the mesher's SRV after this pass.
+        // The caller fences reuse of the upload slot, then orders this UAV
+        // before the mesher reads it on the compute queue.
         void record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
                     unsigned frameIndex, ID3D12Resource* density);
 

@@ -26,8 +26,8 @@ namespace dxcompute {
             std::array<uint8_t, 8> result{};
             for (unsigned h = 0; h != 8; ++h) {
                 unsigned signs = 0;
-                for (unsigned y = 0; y != ((h & 4) ? 1 : 32) && signs != 3; ++y)
-                    for (unsigned z = 0; z != ((h & 2) ? 1 : 32) && signs != 3; ++z) {
+                for (unsigned y = 0; y != ((h & 4) ? 1u : 32u) && signs != 3; ++y)
+                    for (unsigned z = 0; z != ((h & 2) ? 1u : 32u) && signs != 3; ++z) {
                         auto row = data + y * 1024 + z * 32;
                         if (h & 1) signs |= 1u << (row[0] >> 7);
                         else {

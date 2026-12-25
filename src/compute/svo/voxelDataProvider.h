@@ -16,6 +16,11 @@ namespace compute::svo {
         }
     };
 
+    struct VoxelEditGrid {
+        uint32_t x = 0, y = 0, z = 0;
+        float originX = 0, originY = 0, originZ = 0, pitch = 0;
+    };
+
     enum class VoxelRead { Ready, Missing, Pending, Failed };
 
     struct VoxelEdit {
@@ -52,6 +57,9 @@ namespace compute::svo {
         bool openSnapshot(const std::filesystem::path& sourceDirectory,
                           const std::filesystem::path& freshDirectory, size_t ramChunks = 256,
                           size_t queueDepth = 64, size_t maxKeys = 1024 * 1024);
+        // Call before authoring. A legacy journal adopts its scene coordinates once.
+        // Changes to a populated tagged grid require explicit resampling elsewhere.
+        bool bindGrid(const VoxelEditGrid& grid);
         bool flush();
         bool saveTo(const std::filesystem::path& directory, uint64_t expectedRevision = UINT64_MAX);
         void markSaved(uint64_t revision);

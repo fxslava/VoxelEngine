@@ -40,6 +40,8 @@ namespace editor {
 
     void EditorScene::initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary) {
         if (!editsOf(world)) world.ctx().insert_or_assign(openEdits());
+        if (!bindEditGrid(editsOf(world), core::SceneSerializer::voxelSettingsOf(world)))
+            message = "Cannot initialize the edit journal for this grid.";
         assets = assetManager;
         materials = materialLibrary;
     }
@@ -462,6 +464,8 @@ namespace editor {
         world.ctx().insert_or_assign(openEdits());
 
         core::SceneSerializer::setVoxelSettings(world, core::GlobalVoxelSettings{});
+        if (!bindEditGrid(editsOf(world), core::SceneSerializer::voxelSettingsOf(world)))
+            message = "Cannot initialize the edit journal for this grid.";
 
         selected = entt::null;
         scenePath.clear();
@@ -738,6 +742,8 @@ namespace editor {
         if (!edits || (document.contains("voxelSnapshot")
                     && edits->generation() != document.at("voxelSnapshot").at("revision").get<uint64_t>()))
             return {path, "Failed to verify the voxel edit journal.", nullptr};
+        if (!bindEditGrid(edits, core::SceneSerializer::voxelSettingsOf(*candidate)))
+            return {path, "Stored voxel edits have incompatible dimensions, origin or pitch.", nullptr};
         candidate->ctx().insert_or_assign(std::move(edits));
         if (layers && !layers(*candidate, directory))
             return {path, "Failed to open a voxel layer.", nullptr};
@@ -783,6 +789,10 @@ namespace editor {
             if (!message.empty()) return;
 #endif
             const auto edits = editsOf(world);
+            if (edits && !bindEditGrid(edits, core::SceneSerializer::voxelSettingsOf(world))) {
+                message = "The edited grid dimensions, origin or pitch changed. Save cancelled.";
+                return;
+            }
             fileSerial = editSerial;
             fileGeneration = edits ? edits->generation() : 0;
             auto names = layerNames(world);

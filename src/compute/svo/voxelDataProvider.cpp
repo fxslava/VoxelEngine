@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,27 @@ namespace compute::svo {
         constexpr auto journalName = "edits.vxd";
         constexpr uint32_t magic = 0x31445856; // VXD1, little endian
         constexpr uint64_t footer = 0x3174696d6d6f4356ull;
+
+        // A VXD2 preamble binds all following VXD1 transactions to a single grid.
+        constexpr uint32_t gridMagic = 0x32445856;
+        struct GridHeader {
+            uint32_t format;
+            VoxelEditGrid grid;
+            uint64_t checksum;
+        };
+        static_assert(sizeof(VoxelEditGrid) == 28 && sizeof(GridHeader) == 40);
+
+        bool validGrid(const VoxelEditGrid& grid) {
+            return grid.x && grid.y && grid.z && grid.pitch > 0 && std::isfinite(grid.pitch)
+                && std::isfinite(grid.originX) && std::isfinite(grid.originY) && std::isfinite(grid.originZ);
+        }
+
+        uint64_t gridChecksum(const VoxelEditGrid& grid) {
+            uint64_t hash = gridMagic;
+            const auto* bytes = reinterpret_cast<const unsigned char*>(&grid);
+            for (size_t i = 0; i < sizeof(grid); ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+            return hash;
+        }
 
         struct KeyHash {
             size_t operator()(const VoxelChunkKey& k) const {
@@ -109,13 +131,24 @@ namespace compute::svo {
         }
 
         bool scan(const fs::path& path, size_t maxKeys, Index& index,
-                  uint64_t& version, uint64_t& end, bool strict = false) {
+                  uint64_t& version, uint64_t& end, bool strict = false, VoxelEditGrid* restored = nullptr) {
             std::error_code ec;
             if (!fs::exists(path, ec)) return !ec && openFile(path, true) != nullptr;
             const uint64_t size = fs::file_size(path, ec);
             if (ec) return false;
             auto in = openFile(path, false);
             if (!in) return false;
+            if (size >= sizeof(uint32_t)) {
+                uint32_t format;
+                if (!get(in.get(), format) || !seek(in.get(), 0)) return false;
+                if (format == gridMagic) {
+                    GridHeader header;
+                    if (!get(in.get(), header) || !validGrid(header.grid)
+                        || gridChecksum(header.grid) != header.checksum) return false;
+                    if (restored) *restored = header.grid;
+                    end = sizeof(header);
+                }
+            }
             while (end < size) {
                 if (size - end < sizeof(Transaction)) break;
                 Transaction t;
@@ -161,7 +194,7 @@ namespace compute::svo {
             std::vector<Change> changes;
         };
 
-        bool append(const fs::path& path, uint64_t end, Job& job) {
+        bool append(const fs::path& path, uint64_t end, Job& job, const VoxelEditGrid& grid) {
             std::error_code ec;
             // An interrupted previous attempt may have left an uncommitted suffix.
             const uint64_t size = fs::file_size(path, ec);
@@ -169,6 +202,10 @@ namespace compute::svo {
             if (size > end) fs::resize_file(path, end, ec);
             if (ec) return false;
             auto out = openFile(path, true);
+            if (!end && grid.x) {
+                if (!out || !put(out.get(), GridHeader{gridMagic, grid, gridChecksum(grid)})) return false;
+                end += sizeof(GridHeader);
+            }
             const uint64_t rev = job.changes.front().location.revision;
             if (!out || !put(out.get(), Transaction{magic, uint32_t(job.changes.size()), rev}))
                 return false;
@@ -187,7 +224,7 @@ namespace compute::svo {
         // page in flight regardless of scene size and never replace a good save on error.
         template<class Cache>
         bool snapshot(const fs::path& source, const fs::path& target, const Index& index,
-                      const Cache& cache, bool drained) {
+                      const Cache& cache, bool drained, const VoxelEditGrid& grid) {
             std::error_code ec;
             if (source == target || (fs::equivalent(source, target, ec) && !ec)) return drained;
             fs::create_directories(target.parent_path(), ec);
@@ -199,6 +236,8 @@ namespace compute::svo {
             auto in = openFile(source, false);
             auto out = openFile(tmp, true);
             if (!out) return false;
+            if (!index.empty() && grid.x && !put(out.get(), GridHeader{gridMagic, grid, gridChecksum(grid)}))
+                return false;
             Page page;
             for (const auto& pair : index) {
                 const auto& loc = pair.second;
@@ -240,6 +279,7 @@ namespace compute::svo {
         static inline std::mutex recoveryMutex;
         static inline std::vector<std::unique_ptr<Impl>> recoveries;
         bool active = false, barrier = false, writeError = false;
+        VoxelEditGrid grid;
         VoxelProviderStats stats;
 
         uint64_t revision(VoxelChunkKey key) const {
@@ -348,7 +388,7 @@ namespace compute::svo {
             std::error_code ec;
             bool ok = false;
             try {
-                ok = snapshot(path, tmp, index, cache, true)
+                ok = snapshot(path, tmp, index, cache, true, grid)
                   && scan(tmp, keyLimit, replacement, latest, position, true)
                   && replacement.size() == index.size() && latest == version;
                 if (ok) {
@@ -382,7 +422,7 @@ namespace compute::svo {
                 const auto start = Clock::now();
                 bool ok;
                 if (job.writing) {
-                    ok = append(path, end, job);
+                    ok = append(path, end, job, grid);
                 } else {
                     auto& c = job.changes.front();
                     c.page = std::make_shared<Page>();
@@ -497,7 +537,7 @@ namespace compute::svo {
             auto folder = directory / ("unsaved-" + std::to_string(Clock::now().time_since_epoch().count()));
             std::error_code ec;
             if (fs::create_directories(folder, ec)
-                && snapshot(data.path, folder / journalName, data.index, data.cache, false)) {
+                && snapshot(data.path, folder / journalName, data.index, data.cache, false, data.grid)) {
                 it = Impl::recoveries.erase(it);
                 ++count;
             } else ++it;
@@ -516,9 +556,11 @@ namespace compute::svo {
         Index index;
         uint64_t rev = 0, end = 0;
         const auto path = directory / journalName;
-        if (!scan(path, maxKeys, index, rev, end)) return false;
+        VoxelEditGrid grid;
+        if (!scan(path, maxKeys, index, rev, end, false, &grid)) return false;
         std::lock_guard lock(m->mutex);
         m->index = std::move(index);
+        m->grid = grid;
         m->version = rev;
         m->end = end;
         m->tick = 0;
@@ -551,6 +593,22 @@ namespace compute::svo {
         return true;
     }
 
+    bool VoxelDataProvider::bindGrid(const VoxelEditGrid& grid) {
+        if (!validGrid(grid)) return false;
+        std::lock_guard lock(m->mutex);
+        if (!m->active) return false;
+        const auto& prior = m->grid;
+        if (prior.x && (m->version || m->end))
+            return prior.x == grid.x && prior.y == grid.y && prior.z == grid.z
+                && prior.originX == grid.originX && prior.originY == grid.originY
+                && prior.originZ == grid.originZ && prior.pitch == grid.pitch;
+        // A VXD1 clone acquires the only known grid from the accompanying scene.
+        // Leave the original untouched and emit a tagged header on snapshot/compaction.
+        if (m->barrier || !m->jobs.empty()) return false;
+        m->grid = grid;
+        return true;
+    }
+
     bool VoxelDataProvider::flush() {
         std::lock_guard lifecycle(m->lifecycle);
         std::unique_lock lock(m->mutex);
@@ -570,7 +628,7 @@ namespace compute::svo {
         lock.unlock();
         bool ok = false;
         try {
-            ok = snapshot(m->path, directory / journalName, m->index, m->cache, drained);
+            ok = snapshot(m->path, directory / journalName, m->index, m->cache, drained, m->grid);
         } catch (...) {
             // Always release the admission barrier, including exceptional I/O failures.
         }

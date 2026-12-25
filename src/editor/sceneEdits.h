@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/svo/voxelDataProvider.h"
+#include "scene/sceneComponents.h"
 #include "scene/uuid.h"
 #include <entt/entt.hpp>
 #include <fstream>
@@ -7,6 +8,14 @@
 
 namespace editor {
     using SceneEdits = std::shared_ptr<compute::svo::VoxelDataProvider>;
+
+    inline bool bindEditGrid(const SceneEdits& edits, const core::GlobalVoxelSettings& settings) {
+        const auto& origin = settings.worldMin;
+        return edits && settings.gridX && edits->bindGrid({
+            settings.gridX, settings.gridY, settings.gridZ, origin.x, origin.y, origin.z,
+            (settings.worldMax.x - origin.x) / (32.0f * settings.gridX)
+        });
+    }
 
     inline std::filesystem::path layerRoot(const std::filesystem::path& scene) {
         return scene.parent_path() / (scene.stem().wstring() + L".layers");

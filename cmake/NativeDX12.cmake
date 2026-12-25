@@ -39,6 +39,7 @@ target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
 add_library(voxel_dx12_density STATIC
     src/dxcompute/terrainSampler.cpp
+    src/compute/svo/terrainDispatch.cpp
     src/dxcompute/authoring.cpp
     src/dxcompute/offlineBake.cpp
     src/compute/streaming/portableVoxelDecoder.cpp
@@ -94,6 +95,7 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 # Host contracts shared with CUDA. These tests run without any CUDA installation.
 add_executable(NativeVoxelTests
     tests/suites/test_terrain_contract.cpp
+    tests/suites/test_terrain_height.cpp
     tests/suites/test_terrain_voxel.cpp
     tests/suites/test_terrain_import.cpp
     tests/suites/test_terrain_store.cpp
@@ -133,6 +135,8 @@ set_target_properties(MeshGpuTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_t
 add_custom_target(deploy_gpu_test_shaders
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_gpu_test_dir}/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/src/shaders/terrainHeight.hlsl"
+        "${CMAKE_SOURCE_DIR}/src/shaders/terrainBrush.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeDensity.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeMesh.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/mcCases.hlsli"
@@ -153,3 +157,10 @@ add_custom_target(VoxelTests)
 add_dependencies(VoxelTests NativeVoxelTests MeshGpuTests NativeDensityTest)
 add_custom_target(VoxelRelease)
 add_dependencies(VoxelRelease VoxelTests EditorApp)
+
+add_executable(NativeTerrainIsolation tests/suites/test_terrain_isolation.cpp)
+target_link_libraries(NativeTerrainIsolation PRIVATE voxel_dx12_density)
+set_target_properties(NativeTerrainIsolation PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_test_dir}")
+add_dependencies(NativeTerrainIsolation deploy_gpu_test_shaders)
+add_test(NAME NativeTerrainIsolation COMMAND NativeTerrainIsolation)
+add_dependencies(VoxelTests NativeTerrainIsolation)

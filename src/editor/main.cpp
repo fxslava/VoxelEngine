@@ -328,13 +328,13 @@ int editor::runNativeEditor(Microsoft::WRL::ComPtr<ID3D12InfoQueue>* debugQueue)
     if (!options.headlessWidth || !options.headlessHeight ||
         options.headlessWidth > 8192 || options.headlessHeight > 8192)
         throw std::invalid_argument("Invalid viewport");
-    if (!options.captureDir.empty()) std::filesystem::create_directories(options.captureDir);
 #else
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();
 #endif
+    if (!options.captureDir.empty()) std::filesystem::create_directories(options.captureDir);
     if (options.headless) {
         LOG_INFO("[Editor] Headless: fixed camera route, scene target pinned to {}x{}, "
                  "exiting after {} frame(s).",

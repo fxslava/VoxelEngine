@@ -278,4 +278,44 @@ bool importTerrain(TerrainStore& store,const TerrainImport& o,TerrainProgress& p
     progress.message="Published";
     return true;
 }
+
+bool projectTerrain(TerrainStore& store, const TerrainImport& options, TerrainProgress& progress,
+                    const TerrainSampler& sample) {
+    if (!sample) return false;
+    const auto g=store.grid();
+    int lastX=-1,lastZ=-1;
+    Tile heights{};
+    std::array<uint8_t,1024> above{};
+    std::array<uint8_t,32768> brick{};
+    // The importer walks one tile at a time. A column here is only private scratch
+    // for an explicit projection. Each output tile keeps its own spatial support.
+    auto project=[&](float x,float z,float& h) {
+        const int ix=int(std::lround((x-g.originX)/g.pitch));
+        const int iz=int(std::lround((z-g.originZ)/g.pitch));
+        if (ix<0 || iz<0 || unsigned(ix)>=g.x*32 || unsigned(iz)>=g.z*32) return false;
+        if(ix/32!=lastX || iz/32!=lastZ) {
+            lastX=ix/32; lastZ=iz/32;
+            heights.fill(TerrainHole);
+            above.fill(0);
+            unsigned missing=1024;
+            for(int y=int(g.y)-1;y>=0 && missing;--y) {
+                if(progress.cancel || !sample({0,lastX,y,lastZ},brick.data())) return false;
+                for(int j=31;j>=0;--j) for(int i=0;i<1024;++i) {
+                    if(heights[i]!=TerrainHole) continue;
+                    int d=brick[i+j*1024];
+                    if(d>=128) {
+                        heights[i]=g.originY+(32*y+j+(d-127.5f)/(d-above[i]))*g.pitch;
+                        --missing;
+                    }
+                    above[i]=uint8_t(d);
+                }
+            }
+        }
+        h=heights[ix%32+32*(iz%32)];
+        return true;
+    };
+    bool ok=importTerrain(store,options,progress,project);
+    progress.scratchPeak+=sizeof(heights)+sizeof(above)+sizeof(brick);
+    return ok;
+}
 } // namespace compute::svo

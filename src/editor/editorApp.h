@@ -8,7 +8,7 @@
 #include "editor/editorRenderer.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
-#include "editor/terrainPanel.h"
+#include "editor/terrainScript.h"
 #include "editor/bootTask.h"
 #include "editor/startupSplash.h"
 #include "editor/panels/loadingOverlay.h"
@@ -368,6 +368,8 @@ namespace editor {
 
         EditorScene scene;
         TerrainPanel terrainPanel;
+        TerrainScript terrainScript;
+        compute::svo::TerrainDispatch brushDispatch;
         compute::svo::TerrainSampler terrainSampler();
 
         EditorUndo undoHistory;

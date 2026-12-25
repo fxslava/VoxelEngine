@@ -175,6 +175,7 @@ struct TerrainPanel::Impl {
     std::shared_ptr<TerrainProgress> progress;
     std::weak_ptr<VoxelDataProvider> source;
     TerrainSampler sampler;
+    TerrainDispatch dispatch;
     uint64_t edit=0, generation=0;
     bool writing=false, recording=false, released=false, active=false, voxel=false;
     int history=0, preset=1;
@@ -233,7 +234,7 @@ struct TerrainPanel::Impl {
         });
         writing=true;
     }
-    void importUI(const SceneEdits& current) {
+    void importUI(const SceneEdits& current,const Factory& factory) {
         auto& o=options;
         ImGui::SetNextItemWidth(-80);
         ImGui::InputText("##file",path,sizeof(path));
@@ -282,6 +283,22 @@ struct TerrainPanel::Impl {
                 p.message=summary;
                 return true;
             });
+        }
+        ImGui::EndDisabled();
+        ImGui::TextWrapped("Top projection keeps only the highest surface of the composed scene. Caves and overhangs are lost in this copy.");
+        ImGui::BeginDisabled(!replace || !o.layer || o.extentX<=0 || o.extentZ<=0);
+        if(ImGui::Button("Project top to height layer")) {
+            try {
+                auto src=factory();
+                if(src) {
+                    replace=false;
+                    layers[0]=o.layer;
+                    voxel=false;
+                    publish(current,[in=o,src](TerrainStore& store,TerrainProgress& p){
+                        return projectTerrain(store,in,p,src);
+                    });
+                } else status="Private GPU sampler unavailable";
+            } catch(const std::exception& e){status=e.what();}
         }
         ImGui::EndDisabled();
     }
@@ -386,9 +403,9 @@ struct TerrainPanel::Impl {
         if(released && !task.valid()) {
             released=false;
             if(!sampler || rays.empty()) return;
-            publish(current,[sample=sampler,inputRays=std::move(rays),b=brush,step=brush.radius*spacing,
+            publish(current,[sample=sampler,kernel=dispatch,inputRays=std::move(rays),b=brush,step=brush.radius*spacing,
                              vol=voxel,id=layers[voxel],order=orders[voxel]](TerrainStore& store,TerrainProgress& p){
-                Path path{store.grid(),sample,p,{id,order,{}},b,step};
+                Path path{store.grid(),sample,p,{id,order,{},kernel},b,step};
                 if(path.apply(store,vol,inputRays)) return true;
                 if(p.message.empty()) p.message="No continuous hit or editable target. Check layer ID, zoom in or switch modes.";
                 return false;
@@ -451,7 +468,7 @@ struct TerrainPanel::Impl {
                 if(ImGui::BeginTabItem("Brushes")) { brushes(); ImGui::EndTabItem(); }
                 if(ImGui::BeginTabItem("Gaea import")) {
                     ImGui::BeginDisabled(task.valid() || !gridReady);
-                    importUI(current);
+                    importUI(current,factory);
                     ImGui::EndDisabled();
                     ImGui::EndTabItem();
                 }
@@ -484,11 +501,13 @@ void TerrainPanel::shutdown() {
     state->cancel();
     if(state->task.valid()) state->task.wait();
     state->sampler={};
+    state->dispatch={};
 }
 void TerrainPanel::requestHistory(bool redo) {
     if(!busy()) state->history=redo?1:-1;
 }
-void TerrainPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,Factory factory) {
+void TerrainPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,Factory factory,TerrainDispatch dispatch) {
+    state->dispatch=std::move(dispatch);
     state->draw(scene,camera,viewport,factory);
 }
 }

@@ -70,7 +70,9 @@ namespace editor {
         setCursorConfined(false);
 
         bootTask.join();
+        terrainScript.shutdown();
         terrainPanel.shutdown();
+        brushDispatch={};
         scene.finishFileTask();
 #ifndef VOXEL_DX12_ONLY
         physicsRuntime.shutdown();
@@ -132,7 +134,7 @@ namespace editor {
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
-        scene.setPrepareEditsHook([this] { return !terrainPanel.busy() && voxelWorld.snapshotReady(); });
+        scene.setPrepareEditsHook([this] { return !terrainPanel.busy() && !terrainScript.busy() && voxelWorld.snapshotReady(); });
 
 #ifndef VOXEL_DX12_ONLY
         // Legacy terrain deltas round-trip in the registry. Current sculpt
@@ -500,7 +502,7 @@ namespace editor {
             viewport.setSculptMode(true);
             runOptions.showSculpt = false;
         }
-        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); });
+        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch);
     }
 
     void EditorApp::processEditorActions() {
@@ -1703,7 +1705,24 @@ namespace editor {
 #ifndef VOXEL_DX12_ONLY
                 processAssetRequests();
 #endif
-                processSculptInput();
+                if (!brushDispatch) {
+#ifdef VOXEL_DX12_ONLY
+                    brushDispatch=compute::svo::makeTerrainDispatch(nativeDevice());
+#else
+                    brushDispatch=compute::svo::makeTerrainDispatch(voxelWorld.cudaManager());
+#endif
+                }
+                if (runOptions.terrainScript.empty()) processSculptInput();
+                else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
+                    try {
+                        if (terrainScript.tick(runOptions.terrainScript,scene,[this] { return terrainSampler(); },brushDispatch))
+                            runOptions.terrainScript.clear();
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("[TerrainScript] {}", e.what());
+                        bootStage=BootStage::Failed;
+                        break;
+                    }
+                }
 
                 processEditorActions();
             }
@@ -1914,7 +1933,7 @@ namespace editor {
                 bootStage = BootStage::Failed;
                 break;
             }
-            if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame &&
+            if (runOptions.terrainScript.empty() && !runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame &&
                 !waitingForBake && !terrainPanel.busy() && voxelWorld.snapshotReady() &&
                 !voxelWorld.voxelizeRunning() && !scene.fileBusy() && !saving) {
                 scene.beginSave(runOptions.saveScenePath);
@@ -1933,7 +1952,7 @@ namespace editor {
             }
 
             if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame &&
-                !saving && !waitingForBake && runOptions.saveScenePath.empty()) {
+                !saving && !waitingForBake && runOptions.saveScenePath.empty() && runOptions.terrainScript.empty()) {
                 if (runOptions.dumpDiagnosticsOnExit && context.cmdDumpDebugDiagnostics) {
                     context.cmdDumpDebugDiagnostics();
                 }

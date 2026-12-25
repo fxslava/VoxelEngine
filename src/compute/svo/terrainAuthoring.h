@@ -56,6 +56,8 @@ struct TerrainStroke {
     TerrainDispatch dispatch;
 };
 using TerrainSampler = std::function<bool(VoxelChunkKey, uint8_t*)>; // worker, 32^3 final XZY from private GPU
+// Explicitly lossy top-surface projection, never selected implicitly.
+bool projectTerrain(TerrainStore&, const TerrainImport&, TerrainProgress&, const TerrainSampler&);
 struct TerrainHit { TerrainPoint point, normal; float distance=0; };
 enum class TerrainRay { Hit, Miss, Pending };
 TerrainRay raycastTerrain(const VoxelEditGrid&, const TerrainSampler&, TerrainPoint origin,

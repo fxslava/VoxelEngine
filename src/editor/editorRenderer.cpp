@@ -349,9 +349,11 @@ namespace editor {
 
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
-        renderer::FrameCapture capture;
-        if (!capturePath.empty())
+        renderer::FrameCapture capture, uiCapture;
+        if (!capturePath.empty()) {
             capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
+        }
 
         frameList.close();
 
@@ -372,6 +374,7 @@ namespace editor {
         rtManager.endFrame();
         if (!capturePath.empty()) {
             capture.save(device, capturePath);
+            uiCapture.save(device, capturePath + ".ui.png");
             capturePath.clear();
         }
 

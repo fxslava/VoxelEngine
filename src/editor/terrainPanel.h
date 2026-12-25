@@ -12,7 +12,7 @@ namespace editor {
         using Factory = std::function<compute::svo::TerrainSampler()>;
         TerrainPanel();
         ~TerrainPanel();
-        void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory);
+        void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch);
         bool busy() const;
         void shutdown();
         void requestHistory(bool redo);

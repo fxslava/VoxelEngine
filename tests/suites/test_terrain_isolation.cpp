@@ -164,6 +164,8 @@ void paired(ID3D12Device* device,const fs::path& dir) {
     require(edits.open(dir/"work",12,11) && edits.bindGrid({16384,1,1,0,0,0,1}),"Open paired provider");
     auto& store=edits.terrain();
     auto sample=dxcompute::captureSampler(device,scene,&edits);
+    auto kernel=makeTerrainDispatch(device);
+    require(bool(kernel),"Missing native brush");
     dxcompute::Density source;
     source.initialize(device,scene);
     source.setProvider(&edits);
@@ -200,11 +202,11 @@ void paired(ID3D12Device* device,const fs::path& dir) {
         switch(i%5) {
         case 0: require(importTerrain(store,raw,p),"Offscreen R32"); break;
         case 1: require(importTerrain(store,projected,p,plane),"Offscreen projection"); break;
-        case 2: require(sculptHeight(store,{1,0,{d}},p),"Offscreen height"); break;
+        case 2: require(sculptHeight(store,{1,0,{d},kernel},p),"Offscreen height"); break;
         case 3:
             d.center={112,16,16};
             d.tool=(ops[3]&1)?TerrainTool::Subtract:TerrainTool::Add;
-            require(sculptVoxel(store,{3,10,{d}},sample,p),"Offscreen voxel");
+            require(sculptVoxel(store,{3,10,{d},kernel},sample,p),"Offscreen voxel");
             break;
         default: {
             core::AsyncProgress progress;

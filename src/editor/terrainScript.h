@@ -1,0 +1,19 @@
+#pragma once
+#include "editor/terrainPanel.h"
+#include <future>
+#include <filesystem>
+namespace editor {
+    class TerrainScript {
+        struct Commands;
+        std::shared_ptr<Commands> commands;
+        std::future<bool> job;
+        std::shared_ptr<compute::svo::TerrainProgress> progress;
+        uint64_t before=0;
+        size_t index=0;
+    public:
+        bool busy() const { return job.valid(); }
+        void shutdown();
+        // One asynchronous command at a time. Return true after the last completion.
+        bool tick(const std::string&, EditorScene&, TerrainPanel::Factory, compute::svo::TerrainDispatch);
+    };
+}

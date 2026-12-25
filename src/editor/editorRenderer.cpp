@@ -1,3 +1,4 @@
+#include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
 #include "renderer/frameCapture.h"
 
@@ -388,11 +389,13 @@ namespace editor {
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Present");
+            compute::svo::tracePage("presentBegin");
             if (!device.present()) {
                 deviceLost = true;
                 return false;
             }
         }
+        compute::svo::tracePage("present");
         return true;
     }
 

@@ -1,3 +1,4 @@
+#include "compute/svo/wave41Trace.h"
 #include "rhi/device/d3d12CommandQueue.h"
 #include <stdexcept>
 
@@ -49,8 +50,10 @@ namespace rhi {
 
     void d3d12CommandQueue::waitForFence(uint64_t fenceValue) {
         if (!isFenceComplete(fenceValue)) {
+            const auto start = compute::svo::wave41Tracing() ? compute::svo::wave41Micros() : 0;
             fence->SetEventOnCompletion(fenceValue, fenceEvent);
             WaitForSingleObject(fenceEvent, INFINITE);
+            if (start) compute::svo::tracePage("fenceWait", {}, 0, compute::svo::wave41Micros()-start);
         }
     }
 

@@ -1,9 +1,11 @@
 #include "dxcompute/density.h"
 #include "compute/svo/rockContracts.h"
 #include "core/logger.h"
+#include "scene/sceneSerializer.h"
 
 #include <d3d12sdklayers.h>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -100,22 +102,34 @@ namespace {
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
         auto pool = buffer(device, false);
         auto result = buffer(device, true);
-        density.record(list.Get(), {{0,0,0,0,1,1}, {0,0,0,1,0,0}}, 0, pool.Get());
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = {pool.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE};
-        list->ResourceBarrier(1, &barrier);
-        list->CopyResource(result.Get(), pool.Get());
-        check(list->Close());
-        ID3D12CommandList* commands[] = {list.Get()};
-        queue->ExecuteCommandLists(1, commands);
-        check(queue->Signal(fence.Get(), 1));
-        check(fence->SetEventOnCompletion(1, nullptr));
-        check(device->GetDeviceRemovedReason());
-        void* mapped;
-        check(result->Map(0, nullptr, &mapped));
-        const auto* samples = static_cast<const uint32_t*>(mapped);
+        UINT64 signal = 0;
+        std::vector<uint32_t> samples(2 * volume);
+        auto readPages = [&](Density& source, const std::vector<Page>& pages) {
+            if (signal) {
+                check(allocator->Reset());
+                check(list->Reset(allocator.Get(), nullptr));
+            }
+            source.record(list.Get(), pages, 0, pool.Get());
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {pool.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE};
+            list->ResourceBarrier(1, &barrier);
+            list->CopyResource(result.Get(), pool.Get());
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->ResourceBarrier(1, &barrier);
+            check(list->Close());
+            ID3D12CommandList* commands[] = {list.Get()};
+            queue->ExecuteCommandLists(1, commands);
+            check(queue->Signal(fence.Get(), ++signal));
+            check(fence->SetEventOnCompletion(signal, nullptr));
+            check(device->GetDeviceRemovedReason());
+            void* mapped;
+            check(result->Map(0, nullptr, &mapped));
+            std::memcpy(samples.data(), mapped, bytes);
+            result->Unmap(0, nullptr);
+        };
+        readPages(density, {{0,0,0,0,1,1}, {0,0,0,1,0,0}});
         auto expect = [&](unsigned slot, int x, int y, int z, unsigned expected) {
             unsigned actual = samples[slot*volume + x + z*33 + y*33*33];
             if (actual != expected) {
@@ -133,8 +147,74 @@ namespace {
         expect(0,4,4,4,densityFromDistance(-5*scale,4));
         for (int h = 1; h != 8; ++h)
             expect(1, (h&1)?32:0, (h&4)?32:0, (h&2)?32:0, 190+h);
-        result->Unmap(0, nullptr);
         std::puts("DX12 hybrid density: 14/14 samples passed (CSG, RAW, both LODs, all seven halo regions)");
+
+        // Start empty, then edit the exact ECS types consumed by the editor.
+        entt::registry scene;
+        core::GlobalVoxelSettings settings;
+        settings.worldMin = {0,0,0};
+        settings.worldMax = {128,39,48};
+        settings.gridX = 4;
+        settings.gridY = settings.gridZ = 1;
+        core::SceneSerializer::setVoxelSettings(scene, settings);
+        Density live;
+        live.initialize(device, scene);
+        auto node = [&](uint64_t id) {
+            auto e = scene.create();
+            scene.emplace<core::UUIDComponent>(e, core::UUIDComponent{id});
+            scene.emplace<core::VoxelNodeComponent>(e);
+            return e;
+        };
+        auto sphere = [&](uint64_t id, float x) {
+            auto e = node(id);
+            scene.emplace<core::transform>(e).position = {x,16,16};
+            scene.emplace<core::VoxelPrimitiveComponent>(e);
+            scene.emplace<core::VoxelSphereComponent>(e).radius = 6;
+            return e;
+        };
+        sphere(1,28);
+        const auto right = sphere(2,36);
+        auto& join = scene.emplace<core::VoxelOperatorComponent>(node(3));
+        join.operandA = 1;
+        join.operandB = 2;
+        join.blendRadius = 4;
+        const std::vector<Page> pair{{0,0,0,0,0,0}, {1,0,0,0,1,0}};
+
+        // Both spheres reach exactly two metres into the common face.
+        const float reach = 2 * scale;
+        const float h = 1 - reach / 2;
+        const float distances[] = {-reach, reach, -reach, -reach - 1, reach + h*h};
+        for (unsigned mode = 0; mode != 5; ++mode) {
+            join.op = static_cast<core::VoxelBlendMode>(mode);
+            if (live.refresh(scene).isEmpty() || !live.refresh(scene).isEmpty())
+                throw std::runtime_error("Missed edit or invalidation on an idle frame");
+            readPages(live, pair);
+            expect(0,32,16,16,densityFromDistance(distances[mode],2));
+            expect(0,24,16,16,mode == 2 ? 0 : densityFromDistance(-reach,2));
+            for (int y = 0; y != 33; ++y)
+                for (int z = 0; z != 33; ++z)
+                    expect(1,0,y,z,samples[32 + z*33 + y*33*33]);
+        }
+
+        join.op = core::VoxelBlendMode::Union;
+        scene.get<core::transform>(right).position.x = 110;
+        const auto dirty = live.refresh(scene);
+        if (dirty.min.x > 36 || dirty.max.x < 110 || live.occupied({2,0,0,0,0,0}) ||
+            !live.occupied({3,0,0,0,0,0}) || !live.occupied({1,0,0,1,0,0}))
+            throw std::runtime_error("Incorrect CSG dirty region or sparse cascade occupancy");
+        readPages(live, {{1,0,0,0,0,0}, {3,0,0,0,1,0}});
+        expect(0,4,16,16,0);
+        expect(1,14,16,16,255);
+        readPages(live, {{0,0,0,1,0,0}, {1,0,0,1,1,0}});
+        // LOD1 quadrature points are a metre from the centre. A single
+        // point sample would return the distance at -6, never -5.
+        expect(0,14,8,8,densityFromDistance(-5*scale,4));
+        expect(1,23,8,8,densityFromDistance(-5*scale,4));
+        scene.clear();
+        if (live.refresh(scene).isEmpty() || !live.bounds().isEmpty())
+            throw std::runtime_error("Deleting the final live source left stale density");
+        std::puts("DX12 procedural GPU density passed (five CSG modes, 5445 face comparisons, "
+                  "movement, sparse occupancy, filtered LOD1, deletion)");
     }
 }
 

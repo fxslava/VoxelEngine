@@ -490,8 +490,8 @@ namespace editor {
                 ImGui::TextUnformatted("Use + Add for a new layer or click an empty operator slot.");
                 ImGui::TextUnformatted("Change the layer blend in Details to add or subtract a shape.");
                 ImGui::Separator();
-                ImGui::TextDisabled("This backend accepts procedural CSG scenes only.");
-                ImGui::TextDisabled("Play, asset placement, voxelization, picking,");
+                ImGui::TextDisabled("Right-click a root procedural layer to voxelize it.");
+                ImGui::TextDisabled("Play, asset placement, picking,");
                 ImGui::TextDisabled("trace replay and PageID feedback are unavailable.");
             } else {
                 ImGui::MenuItem("Documentation", nullptr, false, false);
@@ -3122,6 +3122,9 @@ void EditorUI::drawVoxelizeConfirm() {
     ImGui::Spacing();
 
     ImGui::Text("Pages to migrate:  %llu", (unsigned long long)voxelizePrompt.pages);
+#ifdef VOXEL_DX12_ONLY
+    ImGui::Text("Uncompressed density: %.1f MiB", voxelizePrompt.bytes / (1024.0 * 1024.0));
+#else
     ImGui::Text("Estimated L2 RAM:  %.1f MiB",
                 voxelizePrompt.bytes / (1024.0 * 1024.0));
 
@@ -3131,6 +3134,7 @@ void EditorUI::drawVoxelizeConfirm() {
                           "(air compresses to about 113 bytes); one over solid rock "
                           "somewhat more. The engine cannot know until it has encoded it.");
     }
+#endif
 
     ImGui::Spacing();
     ImGui::Separator();

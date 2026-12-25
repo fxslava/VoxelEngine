@@ -190,7 +190,10 @@ namespace {
                 throw std::runtime_error("Missed edit or invalidation on an idle frame");
             readPages(live, pair);
             expect(0,32,16,16,densityFromDistance(distances[mode],2));
-            expect(0,24,16,16,mode == 2 ? 0 : densityFromDistance(-reach,2));
+            // x=24 lies exactly on B's expanded smooth influence bound.
+            // A is -2*scale and -B is -6*scale; smooth max adds h²*k/4.
+            const float left = mode == 4 ? -reach + h*h : -reach;
+            expect(0,24,16,16,mode == 2 ? 0 : densityFromDistance(left,2));
             for (int y = 0; y != 33; ++y)
                 for (int z = 0; z != 33; ++z)
                     expect(1,0,y,z,samples[32 + z*33 + y*33*33]);

@@ -18,141 +18,58 @@ namespace compute::streaming {
     using compute::svo::VoxelLayer;
     using compute::svo::VoxelLayerRegistry;
 
-    namespace {
-        // The window's placement rule lives in coarsePageSpace.h beside the vista's, so
-        // that the SIZE relating them can be stated once -- see cascadeWindowOrigin() for
-        // why the placement itself deliberately shares nothing with the box.
-
-        uint64_t packSectorRef(uint64_t layerUuid, uint32_t lod, uint32_t sectorIndex) {
-            return (layerUuid * 1099511628211ull)
-                 ^ (uint64_t(compute::svo::makeSectorKey(lod, sectorIndex)) << 1)
-                 ^ (layerUuid >> 17);
-        }
-    }
-
-    // ---- LayerSectorStore -----------------------------------------------------------
 
     void StreamingManager::LayerSectorStore::reset() {
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        for (auto& entry : m_handles) {
-            for (std::FILE* handle : entry.second) {
-                if (handle) std::fclose(handle);
-            }
-        }
-        m_handles.clear();
-        m_ids.clear();
+        std::lock_guard lock(m_mutex);
         m_refs.clear();
     }
 
-    uint32_t StreamingManager::LayerSectorStore::idFor(const SectorRef& ref) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        const uint64_t packed = packSectorRef(ref.layerUuid, ref.lod, ref.sectorIndex);
-
-        const auto it = m_ids.find(packed);
-        if (it != m_ids.end()) {
-            // A hash could fold two sectors onto one id, and the pool dedups by id -- so
-            // one would answer the other's read. Confirm against the stored ref rather than
-            // trusting the mix.
-            const SectorRef& held = m_refs[it->second];
-            if (held.layerUuid == ref.layerUuid && held.lod == ref.lod
-                && held.sectorIndex == ref.sectorIndex) {
-                return it->second;
-            }
-        }
-
-        const uint32_t id = static_cast<uint32_t>(m_refs.size());
-        m_refs.push_back(ref);
-        m_ids[packed] = id;
+    uint32_t StreamingManager::LayerSectorStore::retain(const SectorRef& ref) {
+        std::lock_guard lock(m_mutex);
+        while (m_nextId == kInvalidPacketIndex || m_refs.count(m_nextId)) ++m_nextId;
+        const uint32_t id = m_nextId++;
+        m_refs.emplace(id, ref);
         return id;
     }
 
-    bool StreamingManager::LayerSectorStore::resolve(uint32_t packetIndex,
-                                                     SectorRef& out) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (packetIndex >= m_refs.size()) return false;
-        out = m_refs[packetIndex];
+    bool StreamingManager::LayerSectorStore::take(uint32_t packetIndex, SectorRef& out) {
+        std::lock_guard lock(m_mutex);
+        auto it = m_refs.find(packetIndex);
+        if (it == m_refs.end()) return false;
+        out = std::move(it->second);
+        m_refs.erase(it);
         return true;
     }
 
-    std::FILE* StreamingManager::LayerSectorStore::checkout(const std::string& path) {
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            auto& pool = m_handles[path];
-            if (!pool.empty()) {
-                std::FILE* handle = pool.back();
-                pool.pop_back();
-                return handle;
-            }
-        }
-
-        // OUTSIDE THE LOCK. Opening a file is a syscall, and holding the map's lock across
-        // it would serialise every worker on the one thing this class exists to parallelise.
-        std::FILE* opened = nullptr;
-        if (fopen_s(&opened, path.c_str(), "rb") != 0) return nullptr;
-        return opened;
-    }
-
-    void StreamingManager::LayerSectorStore::checkin(const std::string& path,
-                                                     std::FILE* handle) {
-        if (!handle) return;
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_handles[path].push_back(handle);
-    }
-
     bool StreamingManager::LayerSectorStore::exists(uint32_t packetIndex) {
-        SectorRef ref;
-        if (!resolve(packetIndex, ref) || !m_layers) return false;
-
-        const VoxelLayer* layer = m_layers->find(ref.layerUuid);
-        if (!layer || !layer->isFileBacked()) return false;
-
-        uint64_t offset = 0, occupancy = 0;
-        uint32_t bytes = 0;
-        return layer->file().locate(ref.lod, ref.sectorIndex, offset, bytes, occupancy);
+        std::lock_guard lock(m_mutex);
+        return m_refs.count(packetIndex) != 0;
     }
 
     bool StreamingManager::LayerSectorStore::read(uint32_t packetIndex,
                                                   std::vector<uint8_t>& outBlob) {
         outBlob.clear();
-
         SectorRef ref;
-        if (!resolve(packetIndex, ref) || !m_layers) return false;
-
-        // ⚠️ THE REGISTRY IS READ FROM AN I/O THREAD HERE. What is safe about it is that a
-        // layer's FILE and its index are immutable between open() and close(), and the tick
-        // does not close one while reads are outstanding -- invalidate() stops the pool
-        // first. Nothing else about VoxelLayer may be touched from this thread.
-        const VoxelLayer* layer = m_layers->find(ref.layerUuid);
-        if (!layer || !layer->isFileBacked()) return false;
-
-        uint64_t offset = 0, occupancy = 0;
-        uint32_t bytes = 0;
-        if (!layer->file().locate(ref.lod, ref.sectorIndex, offset, bytes, occupancy)) {
-            return false;
+        {
+            std::lock_guard lock(m_mutex);
+            auto it = m_refs.find(packetIndex);
+            if (it == m_refs.end()) return false;
+            ref = it->second;
         }
 
-        const std::string& path = layer->filePath();
-
-        std::FILE* handle = checkout(path);
-        if (!handle) return false;
-
+        // A path may be replaced between publications. Retaining a FILE by path
+        // could return an earlier file even for an entirely new ticket.
+        std::FILE* handle = nullptr;
+        if (fopen_s(&handle, ref.path.c_str(), "rb") != 0 || !handle) return false;
         bool ok = false;
-        if (_fseeki64(handle, static_cast<long long>(offset), SEEK_SET) == 0) {
-            outBlob.resize(bytes);
+        if (_fseeki64(handle, static_cast<long long>(ref.offset), SEEK_SET) == 0) {
+            outBlob.resize(ref.bytes);
             ok = std::fread(outBlob.data(), 1, outBlob.size(), handle) == outBlob.size();
         }
-
-        checkin(path, handle);
-
+        std::fclose(handle);
         if (!ok) { outBlob.clear(); return false; }
-
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_bytesRead += bytes;
-            ++m_readCount;
-        }
+        m_bytesRead += ref.bytes;
+        ++m_readCount;
         return true;
     }
 
@@ -242,7 +159,7 @@ namespace compute::streaming {
         m_staging.capacity = config.stagingBytes;
         m_staging.written  = 0;
 
-        m_store.attach(layers);
+        m_seenGeneration = layers ? layers->generation() : 0;
 
         // RAW BLOBS. A `.voxel` sector is a VoxelBitstream container with its own header;
         // the pool's default packet validation rejects every one of them as BadMagic, which
@@ -273,6 +190,7 @@ namespace compute::streaming {
             occupancySlots += (size_t)sectorDim * sectorDim * sectorDim;
         }
         m_occupancy.assign(occupancySlots, 0ull);
+        m_sources.assign(occupancySlots, Source{});
 
         LOG_INFO("[StreamingManager] Ready: {} cascade(s), windows up to {}^3 units centred "
                  "on the camera, holding a half-extent of {} plus the mesher's halo, "
@@ -290,6 +208,7 @@ namespace compute::streaming {
         // after the tables were torn down would leave a completion arriving for a cube that
         // no longer exists.
         m_io.stop();
+        m_io.drainCompletions(m_completions);
         m_store.reset();
 
         if (m_cuda && m_cuda->isAvailable() && m_stream) {
@@ -322,6 +241,7 @@ namespace compute::streaming {
         m_layerTags.clear();
         m_occupancyCube.clear();
         m_occupancy.clear();
+        m_sources.clear();
         m_occupancyBase.clear();
         m_dirty.clear();
         m_layers = nullptr;
@@ -338,7 +258,9 @@ namespace compute::streaming {
     }
 
     void StreamingManager::invalidate() {
+        ++m_epoch;
         m_pages.invalidate();
+        std::fill(m_sources.begin(), m_sources.end(), Source{});
         m_bitstreams.clear();
 
         // The payloads go with the cube they were destined for, so the keys must go too --
@@ -402,6 +324,7 @@ namespace compute::streaming {
                 sx, sy, sz,
                 [&](uint32_t slot, uint64_t, int32_t, int32_t, int32_t) {
                     m_occupancy[base + slot] = 0ull;
+                    m_sources[base + slot] = {};
                 });
         }
 
@@ -414,7 +337,10 @@ namespace compute::streaming {
         const uint32_t slot = m_occupancyCube[ref.lod].bind(ref.sx, ref.sy, ref.sz);
         if (slot == kInvalidToroidalSlot) return;
 
-        m_occupancy[m_occupancyBase[ref.lod] + slot] = occupancy;
+        const uint32_t at = m_occupancyBase[ref.lod] + slot;
+        m_occupancy[at] = occupancy;
+        m_sources[at] = {ref.publication, compute::svo::makeBitstreamCacheKey(
+            layerStoreTag(ref.layerUuid), compute::svo::makeSectorKey(ref.lod, ref.sectorIndex))};
     }
 
     uint64_t StreamingManager::recallOccupancy(uint32_t lod, int32_t sx, int32_t sy,
@@ -705,6 +631,41 @@ namespace compute::streaming {
 
     // ---- the tick -------------------------------------------------------------------
 
+
+    bool StreamingManager::currentSource(const SectorRef& ref) const {
+        SectorRef current;
+        uint32_t bytes = 0;
+        uint64_t occupancy = 0;
+        return resolveSector(ref.lod, ref.sx, ref.sy, ref.sz, current, bytes, occupancy)
+            && current.publication == ref.publication;
+    }
+
+    // Reconcile answered cells only inside the current camera window. An added or
+    // replaced layer cannot schedule invisible reads or drop unrelated answers.
+    void StreamingManager::refreshLayerSources() {
+        if (!m_layers || m_seenGeneration == m_layers->generation()) return;
+        m_seenGeneration = m_layers->generation();
+        for (uint32_t lod = 0; lod < m_cascades; ++lod) {
+            const auto* sectors = m_pages.sectorCube(lod);
+            if (!sectors) continue;
+            sectors->forEachOccupied([&](uint32_t, int32_t x, int32_t y, int32_t z) {
+                SectorRef ref;
+                uint32_t bytes = 0;
+                uint64_t occupancy = 0;
+                const bool present = resolveSector(lod, x, y, z, ref, bytes, occupancy);
+                const auto slot = m_occupancyCube[lod].slotOf(x, y, z);
+                const auto at = m_occupancyBase[lod] + slot;
+                auto& source = m_sources[at];
+                if (source.publication == (present ? ref.publication : 0)) return;
+                if (source.bitstreamKey) m_bitstreams.invalidate(source.bitstreamKey);
+                m_pages.releaseSector(lod, x, y, z, m_occupancy[at]);
+                m_occupancyCube[lod].unbind(x, y, z);
+                source = {};
+                m_occupancy[at] = 0;
+            });
+        }
+    }
+
     void StreamingManager::drainCompletions() {
         m_completions.clear();
         m_io.drainCompletions(m_completions);
@@ -713,14 +674,15 @@ namespace compute::streaming {
             if (m_inFlight > 0) --m_inFlight;
 
             SectorRef ref;
-            if (!m_store.resolve(completion.packetIndex, ref)) continue;
+            if (!m_store.take(completion.packetIndex, ref)) continue;
+            if (completion.generation != m_epoch) { ++m_stats.completionsStale; continue; }
+            m_awaitingDecode[ref.lod].erase(toroidalCellKey(ref.sx, ref.sy, ref.sz));
+            if (!currentSource(ref)) { ++m_stats.completionsStale; continue; }
 
             if (!completion.ok || completion.payload.empty()) {
                 ++m_stats.readsFailed;
 
-                // Marked answered even on failure. A read that cannot succeed re-proposed
-                // every tick is a queue that never drains and a log that never stops.
-                m_pages.markSectorAbsent(ref.lod, ref.sx, ref.sy, ref.sz);
+                // A failed read is not proof of empty space.
                 continue;
             }
 
@@ -762,7 +724,7 @@ namespace compute::streaming {
             PendingDecode& next = m_pending.front();
 
             const compute::streaming::ToroidalTable* cube = m_pages.cube(next.ref.lod);
-            if (!cube || !cube->covers(next.ref.sx * (int32_t)kSectorEdge,
+            if (!currentSource(next.ref) || !cube || !cube->covers(next.ref.sx * (int32_t)kSectorEdge,
                                        next.ref.sy * (int32_t)kSectorEdge,
                                        next.ref.sz * (int32_t)kSectorEdge)) {
                 ++m_stats.completionsStale;
@@ -817,6 +779,10 @@ namespace compute::streaming {
             if (layer->isFileBacked()
                 && layer->file().locate(lod, sectorIndex, offset, bytes, occupancy)) {
                 out = SectorRef{ layer->uuid(), lod, sectorIndex, sx, sy, sz };
+                out.publication = layer->publication();
+                out.path = layer->filePath();
+                out.offset = offset;
+                out.bytes = bytes;
                 outBytes = bytes;
                 outOccupancy = occupancy;
                 return true;
@@ -827,6 +793,7 @@ namespace compute::streaming {
             // service -- otherwise everything just voxelized would read as holes.
             if (layer->store().hasSector(lod, sectorIndex)) {
                 out = SectorRef{ layer->uuid(), lod, sectorIndex, sx, sy, sz };
+                out.publication = layer->publication();
                 outBytes = 0;
                 outOccupancy = 0;
                 return true;
@@ -903,7 +870,7 @@ namespace compute::streaming {
         for (const uint64_t key : m_additionKeys) {
             const DirtyCell& cell = m_dirty[streamKeyPayload(key)];
             if (submitted >= m_config.maxSubmitsPerTick) break;
-            if (m_inFlight >= m_config.maxReadsInFlight) break;
+            if (m_inFlight + m_pending.size() >= m_config.maxReadsInFlight) break;
 
             // ALREADY IN VRAM? The camera turning back on itself finds the compressed bytes
             // still in the ring even though the decoded pages were shifted out. No disk, no
@@ -938,7 +905,9 @@ namespace compute::streaming {
                 const std::vector<uint8_t>* held =
                     layer->store().getSector(ref.lod, ref.sectorIndex);
                 if (held && !held->empty()) {
+                    m_awaitingDecode[ref.lod].insert(toroidalCellKey(ref.sx, ref.sy, ref.sz));
                     m_pending.push_back({ ref, *held });
+                    ++submitted;
                 } else {
                     m_pages.markSectorAbsent(cell.lod, cell.sx, cell.sy, cell.sz);
                     ++m_stats.sectorsAbsent;
@@ -946,11 +915,13 @@ namespace compute::streaming {
                 continue;
             }
 
-            const uint32_t id = m_store.idFor(ref);
-            if (m_io.isInFlight(id)) continue;
 
-            if (m_io.submitRead(id, 0) == kNoTicket) continue;
-
+            const uint32_t id = m_store.retain(ref);
+            if (m_io.submitRead(id, m_epoch) == kNoTicket) {
+                m_store.take(id, ref);
+                continue;
+            }
+            m_awaitingDecode[ref.lod].insert(toroidalCellKey(ref.sx, ref.sy, ref.sz));
             ++m_inFlight;
             ++submitted;
             ++m_stats.readsSubmitted;
@@ -974,6 +945,7 @@ namespace compute::streaming {
         PROFILE_CPU("streaming: update");
 
         shiftWindows();
+        refreshLayerSources();
         drainCompletions();
         serviceDecodes();
         sweepDirtyZones();

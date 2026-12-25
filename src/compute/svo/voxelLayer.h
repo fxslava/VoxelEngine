@@ -156,6 +156,7 @@ namespace compute::svo {
         VoxelLayerDesc& desc() { return m_desc; }
 
         uint64_t uuid() const { return m_desc.uuid; }
+        uint64_t publication() const { return m_publication; }
 
         VoxelStorageMode storageMode() const { return m_store.storageMode(); }
 
@@ -267,6 +268,8 @@ namespace compute::svo {
 
         CudaManager* m_cuda = nullptr;
 
+        friend class VoxelLayerRegistry;
+        uint64_t m_publication = 0;
         VoxelLayerDesc m_desc;
 
         uint32_t m_grid[3] = { 0, 0, 0 };

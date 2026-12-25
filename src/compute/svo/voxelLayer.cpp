@@ -376,7 +376,7 @@ namespace compute::svo {
         raw->cache().setGpuProfiler(m_gpuProfiler);
         m_layers.push_back(std::move(layer));
         sortByOrder();
-        ++m_generation;
+        raw->m_publication = ++m_generation;
         return raw;
     }
 

@@ -2,7 +2,7 @@
 
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sectorSpace.h"
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 
 #include <cstdint>
 

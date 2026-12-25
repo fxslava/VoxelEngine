@@ -1,6 +1,6 @@
 #pragma once
 
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 
 #include <cstddef>
 #include <cstdint>

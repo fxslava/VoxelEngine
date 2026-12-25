@@ -199,6 +199,19 @@ namespace compute::svo {
         return true;
     }
 
+    bool VoxelLayer::adoptBake(const std::string& path) {
+        if (!isReady() || publication() || m_file.isOpen() || m_pool.totalBytes()) return false;
+        if (!m_file.open(path)) return false;
+        const auto& h = m_file.header();
+        if (h.uuid != uuid() || h.gridX != m_grid[0] || h.gridY != m_grid[1]
+            || h.gridZ != m_grid[2] || h.storage != storageMode()) {
+            m_file.close();
+            return false;
+        }
+        m_ownedBake = path;
+        return true;
+    }
+
     bool VoxelLayer::saveTo(const std::string& path) {
         if (!isReady()) return false;
 
@@ -332,6 +345,11 @@ namespace compute::svo {
         m_store.shutdown();
         m_pool.shutdown();
         m_file.close();
+        if (!m_ownedBake.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(m_ownedBake, ec);
+            m_ownedBake.clear();
+        }
         m_faultBytes.clear();
         m_faultBytes.shrink_to_fit();
         m_grid[0] = m_grid[1] = m_grid[2] = 0;

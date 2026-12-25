@@ -148,6 +148,9 @@ namespace compute::svo {
 
         bool saveTo(const std::string& path);
 
+        // Only on a private, initialized target before registry publication.
+        bool adoptBake(const std::string& path);
+
         void destroy();
 
         bool isReady() const { return m_cuda != nullptr; }
@@ -275,6 +278,7 @@ namespace compute::svo {
         uint32_t m_grid[3] = { 0, 0, 0 };
 
         VoxelLayerFile m_file;
+        std::string m_ownedBake;
         class LayerReads;
         std::unique_ptr<LayerReads> m_reads;
 

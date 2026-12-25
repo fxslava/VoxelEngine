@@ -6,7 +6,9 @@
 #include "core/logger.h"
 
 #include <algorithm>
-#include <set>
+#include <chrono>
+#include <filesystem>
+#include <io.h>
 
 namespace compute::svo {
     namespace {
@@ -14,6 +16,107 @@ namespace compute::svo {
 
 
         constexpr size_t kScratchBytes = size_t(kPagesPerSector) * SVO_PAGE_VOXELS;
+
+        // Enumerate the exact sector rectangle once in y,z,x order. Building a set
+        // of sectors by walking every page cost memory proportional to the entire bake.
+        struct SectorRange {
+            uint32_t x, y, z, nx, ny, nz;
+            explicit SectorRange(const PageBox& box)
+                : x(box.minX / kSectorEdge), y(box.minY / kSectorEdge), z(box.minZ / kSectorEdge),
+                  nx(box.maxX / kSectorEdge - x + 1), ny(box.maxY / kSectorEdge - y + 1),
+                  nz(box.maxZ / kSectorEdge - z + 1) {}
+
+            uint32_t count() const { return nx * ny * nz; }
+            uint32_t at(uint32_t n, SectorGrid grid) const {
+                return (y + n / (nx * nz)) * grid.x * grid.z
+                     + (z + n / nx % nz) * grid.x + x + n % nx;
+            }
+        };
+
+        // A private sidecar is invisible until the worker has synced, closed and
+        // indexed it. The scene owner publishes the prepared layer on success.
+        class BakeFile {
+        public:
+            ~BakeFile() {
+                if (file) std::fclose(file);
+                if (!path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove(path, ec);
+                }
+            }
+
+            bool begin(VoxelLayer& layer, const VoxelizeFootprint& footprint,
+                       VoxelStorageMode storage) {
+                if (!layer.isReady() || layer.publication() || layer.isFileBacked()
+                    || layer.storageMode() != storage) return false;
+                const auto& d = layer.desc();
+                header.uuid = d.uuid;
+                header.name = d.name;
+                header.blend = d.blend;
+                header.blendRadius = d.blendRadius;
+                header.order = d.order;
+                header.minCx = d.minCx; header.minCy = d.minCy; header.minCz = d.minCz;
+                header.maxCx = d.maxCx; header.maxCy = d.maxCy; header.maxCz = d.maxCz;
+                layer.authoredGrid(header.gridX, header.gridY, header.gridZ);
+                header.storage = storage;
+
+                uint64_t count = 0;
+                for (const auto& box : footprint.box) {
+                    if (!box.empty) count += SectorRange(box).count();
+                }
+                constexpr uint64_t maxSectors = 1024 * 1024; // 32 MiB of directory metadata
+                if (count > maxSectors) {
+                    LOG_ERROR("[OfflineVoxelizer] {} sectors exceed the {} sector directory cap.",
+                              count, maxSectors);
+                    return false;
+                }
+                reserved = count * VoxelLayerFile::directoryEntryBytes;
+                offset = VoxelLayerFile::encodeHeader(header, 0).size() + reserved;
+                std::error_code ec;
+                auto tmp = std::filesystem::temp_directory_path(ec);
+                if (ec) return false;
+                const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+                tmp /= "voxel-bake-" + std::to_string(d.uuid) + "-" + std::to_string(stamp)
+                     + ".voxel";
+                const auto name = tmp.string();
+                if (fopen_s(&file, name.c_str(), "wbx") != 0 || !file) return false;
+                path = name;
+                return _fseeki64(file, static_cast<int64_t>(offset), SEEK_SET) == 0;
+            }
+
+            bool append(const VoxelizedSectorView& sector) {
+                if (!file || !sector.container || !sector.bytes || sector.bytes > UINT32_MAX
+                    || !sector.occupancy || directory.size() >= reserved) return false;
+                if (std::fwrite(sector.container, 1, sector.bytes, file) != sector.bytes) return false;
+                VoxelLayerFile::appendEntry(directory, {sector.lod, sector.sectorIndex,
+                    sector.occupancy, offset, static_cast<uint32_t>(sector.bytes)});
+                offset += sector.bytes;
+                return true;
+            }
+
+            bool finish(VoxelLayer& layer) {
+                if (!file || directory.empty()) return false;
+                auto count = uint32_t(directory.size() / VoxelLayerFile::directoryEntryBytes);
+                const auto head = VoxelLayerFile::encodeHeader(header, count);
+                if (_fseeki64(file, 0, SEEK_SET) != 0
+                    || std::fwrite(head.data(), 1, head.size(), file) != head.size()
+                    || std::fwrite(directory.data(), 1, directory.size(), file) != directory.size()
+                    || std::fflush(file) != 0 || _commit(_fileno(file)) != 0) return false;
+                const int status = std::fclose(file);
+                file = nullptr;
+                std::vector<uint8_t>().swap(directory);
+                if (status != 0 || !layer.adoptBake(path)) return false;
+                path.clear();
+                return true;
+            }
+
+        private:
+            VoxelLayerFileHeader header;
+            std::FILE* file = nullptr;
+            std::string path;
+            uint64_t offset = 0, reserved = 0;
+            std::vector<uint8_t> directory;
+        };
     }
 
     bool OfflineVoxelizer::initialize(CudaManager* cuda, SvoManager* svo) {
@@ -222,11 +325,13 @@ namespace compute::svo {
         return out.empty() ? std::string("none") : out;
     }
 
-    bool OfflineVoxelizer::voxelizeLayer(const OfflineVoxelizeRequest& request, OfflineVoxelizeResult& out,
+    bool OfflineVoxelizer::voxelizeLayer(const OfflineVoxelizeRequest& input, OfflineVoxelizeResult& out,
                                      VoxelizeControl* control) {
         out = OfflineVoxelizeResult{};
+        auto request = input;
+        if (request.fileLayer && request.sink) return false;
 
-        if (!isReady() || !request.tree || !request.sink) {
+        if (!isReady() || !request.tree || (!request.sink && !request.fileLayer)) {
             LOG_ERROR("[OfflineVoxelizer] Refusing: {}.",
                       !request.tree  ? "no CSG tree was handed over"
                       : !request.sink ? "no sector sink was handed over, so every encoded sector "
@@ -251,6 +356,12 @@ namespace compute::svo {
 
         const VoxelStorageMode storage = resolveStorage(request.storage);
         out.storage = storage;
+
+        BakeFile bake;
+        if (request.fileLayer) {
+            if (!bake.begin(*request.fileLayer, out.footprint, storage)) return false;
+            request.sink = [&bake](const VoxelizedSectorView& view) { return bake.append(view); };
+        }
 
         m_csg.adoptTree(*request.tree);
 
@@ -292,23 +403,11 @@ namespace compute::svo {
                                          + std::to_string(lod) + ")");
             }
 
-            std::set<uint32_t> sectors;
-            for (uint32_t y = box.minY; y <= box.maxY; ++y) {
-                for (uint32_t z = box.minZ; z <= box.maxZ; ++z) {
-                    for (uint32_t x = box.minX; x <= box.maxX; ++x) {
-                        const uint32_t page = pageIndexIn(*cascade, x, y, z);
-                        if (page == UINT32_MAX) continue;
 
-                        const uint32_t sector = cascade->sectorOf(page);
-                        if (sector != kInvalidSector) sectors.insert(sector);
-                    }
-                }
-            }
-
-            uint32_t done = 0;
-            bool     rejected = false;
-
-            for (const uint32_t sector : sectors) {
+            const SectorRange sectors(box);
+            bool rejected = false;
+            for (uint32_t done = 0; done < sectors.count(); ++done) {
+                const auto sector = sectors.at(done, cascade->sectorGrid());
                 if (control && control->cancel.load(std::memory_order_relaxed)) {
                     LOG_INFO("[OfflineVoxelizer] Voxelize of layer {:016x} cancelled at LOD{}.",
                              request.layerUuid, lod);
@@ -319,11 +418,10 @@ namespace compute::svo {
                     ok = false;
                 }
 
-                ++done;
 
-                if (progress && !sectors.empty()) {
-                    progress->setPhaseFraction(static_cast<float>(done)
-                                               / static_cast<float>(sectors.size()));
+                if (progress) {
+                    progress->setPhaseFraction(static_cast<float>(done + 1)
+                                               / static_cast<float>(sectors.count()));
                 }
 
                 if (rejected) {
@@ -336,7 +434,9 @@ namespace compute::svo {
             }
         }
 
-        out.ok = ok && out.stats.encodeFailures == 0 && out.stats.sinkRejections == 0;
+        out.ok = ok && out.stats.encodeFailures == 0 && out.stats.sinkRejections == 0
+              && (!control || !control->cancel.load(std::memory_order_relaxed));
+        if (out.ok && request.fileLayer) out.ok = bake.finish(*request.fileLayer);
 
         LOG_INFO("[OfflineVoxelizer] Layer {:016x} voxelized {}: {} sectors, {} pages [{}], {} "
                  "empty pages skipped, {} split for overflow, {:.2f} MiB. {}",

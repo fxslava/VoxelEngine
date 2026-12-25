@@ -27,6 +27,9 @@ namespace compute::svo {
         core::AsyncProgress* progress = nullptr;
 
         uint32_t reservedPhases = 0;
+
+        // Exclusive, unpublished target. Caller owns it through poll/cancelAndJoin.
+        VoxelLayer* fileLayer = nullptr;
     };
 
     class VoxelizeTask {

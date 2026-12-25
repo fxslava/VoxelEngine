@@ -29,6 +29,8 @@ namespace compute::svo {
 
     using SectorSink = std::function<bool(const VoxelizedSectorView&)>;
 
+    class VoxelLayer;
+
     struct OfflineVoxelizeRequest {
         const CsgTree* tree = nullptr;
 
@@ -45,6 +47,9 @@ namespace compute::svo {
         BitstreamClass cls = BitstreamClass::Voxelized;
 
         VoxelStorageMode storage = VoxelStorageMode::Inherit;
+
+        // Optional file-backed sink. Mutually exclusive with sink.
+        VoxelLayer* fileLayer = nullptr;
     };
 
     struct OfflineVoxelizeStats {

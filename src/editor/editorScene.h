@@ -169,7 +169,8 @@ namespace editor {
             std::string error;
             std::unique_ptr<entt::registry> loaded;
         };
-        static FileResult readProcedural(const std::string& path, const LoadLayers& layers);
+        static FileResult readProcedural(const std::string& path, const LoadLayers& layers,
+                                         const std::atomic<bool>& cancel);
         bool acceptResult(FileResult result);
         CaptureLayers captureLayers;
         LoadLayers loadLayers;

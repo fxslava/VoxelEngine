@@ -221,9 +221,7 @@ namespace editor {
     }
 
     void EditorUI::render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection) {
-#ifdef VOXEL_DX12_ONLY
         if (scene && scene->pollFileTask() && undo) undo->clear();
-#endif
 #ifdef ENGINE_EDITOR
 
         ImGuizmo::BeginFrame();
@@ -529,6 +527,7 @@ namespace editor {
 
 #ifdef VOXEL_DX12_ONLY
             ImGui::TextUnformatted("DX12 Compute   /   Procedural CSG");
+#endif
             if (scene && scene->fileBusy()) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("Working on scene file...");
@@ -539,7 +538,7 @@ namespace editor {
                 ImGui::TextColored(ImVec4(1.0f, 0.69f, 0.32f, 1.0f), "%s", scene->diagnostic().c_str());
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", scene->diagnostic().c_str());
             }
-#elif defined(ENGINE_EDITOR)
+#if defined(ENGINE_EDITOR) && !defined(VOXEL_DX12_ONLY)
             const bool playing = (currentMode == EditorMode::Play);
             const char* label = playing ? "Stop" : "Play";
 
@@ -569,8 +568,7 @@ namespace editor {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(0.90f, 0.62f, 0.25f, 1.0f), "SIMULATING");
             }
-#else
-
+#elif !defined(VOXEL_DX12_ONLY)
             ImGui::TextColored(ImVec4(0.90f, 0.62f, 0.25f, 1.0f), "RUNTIME");
 #endif
         }
@@ -588,9 +586,7 @@ namespace editor {
 
     void EditorUI::newScene() {
         if (!scene) return;
-#ifdef VOXEL_DX12_ONLY
         if (scene->fileBusy()) return;
-#endif
 
         if (currentMode == EditorMode::Play) {
             LOG_WARN("[Editor] Stop the simulation before starting a new scene.");
@@ -606,9 +602,7 @@ namespace editor {
 
     void EditorUI::openScene() {
         if (!scene) return;
-#ifdef VOXEL_DX12_ONLY
         if (scene->fileBusy()) return;
-#endif
 
         if (currentMode == EditorMode::Play) {
             LOG_WARN("[Editor] Stop the simulation before opening a scene.");
@@ -622,18 +616,12 @@ namespace editor {
 
         if (path.empty()) return;
 
-#ifdef VOXEL_DX12_ONLY
         scene->beginOpen(path);
-#else
-        if (scene->loadFromFile(path) && undo) undo->clear();
-#endif
     }
 
     void EditorUI::saveScene(bool forceDialog) {
         if (!scene) return;
-#ifdef VOXEL_DX12_ONLY
         if (scene->fileBusy()) return;
-#endif
 
         if (currentMode == EditorMode::Play) {
             LOG_WARN("[Editor] Stop the simulation before saving â€” Play mode moves objects, "
@@ -652,11 +640,7 @@ namespace editor {
         }
 
         if (path.empty()) return;
-#ifdef VOXEL_DX12_ONLY
         scene->beginSave(path);
-#else
-        scene->saveToFile(path);
-#endif
     }
 
     void EditorUI::drawStatusBar() {

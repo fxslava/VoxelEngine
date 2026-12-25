@@ -9,6 +9,9 @@
 #include <chrono>
 #include <filesystem>
 #include <thread>
+#include <future>
+#include <fstream>
+#include <windows.h>
 
 namespace {
     class ProceduralEditor : public testing::Test {
@@ -18,11 +21,11 @@ namespace {
             / (core::uuidToString(core::makeUUID()) + ".scene")).string();
 
         void TearDown() override {
+
+            scene.finishFileTask();
             std::error_code ec;
             std::filesystem::remove(path, ec);
-            const auto directory = editor::editDirectory(path);
-            std::filesystem::remove(directory / "edits.vxd", ec);
-            std::filesystem::remove(directory, ec);
+            std::filesystem::remove_all(editor::layerRoot(path), ec);
         }
 
         bool drainFileTask() {
@@ -124,6 +127,119 @@ namespace {
         EXPECT_EQ(scene.displayName(box), "Keep");
         EXPECT_TRUE(scene.currentPath().empty());
         EXPECT_TRUE(scene.isDirty());
+    }
+
+    TEST_F(ProceduralEditor, FailedLayerWriteAndBlockedJsonRenamePreservePriorGeneration) {
+        scene.initialize(nullptr, nullptr);
+        auto edits = editor::editsOf(scene.registry());
+        ASSERT_TRUE(edits);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        bytes.fill(33);
+        ASSERT_TRUE(edits->commit({}, bytes.data()));
+        ASSERT_TRUE(scene.saveToFile(path)) << scene.diagnostic();
+        const auto first = editor::editDirectory(path);
+        ASSERT_TRUE(std::filesystem::exists(first / "edits.vxd"));
+        bytes.fill(74);
+        ASSERT_TRUE(edits->commit({}, bytes.data()));
+        scene.markDirty();
+        scene.setLayerSaveHook([](const entt::registry&) {
+            return [](const auto& directory) {
+                std::ofstream(directory / "partial.voxel") << "incomplete";
+                return false;
+            };
+        });
+        EXPECT_FALSE(scene.saveToFile(path));
+        EXPECT_TRUE(scene.isDirty());
+        EXPECT_TRUE(edits->hasUnsavedChanges());
+        EXPECT_EQ(editor::editDirectory(path), first);
+        scene.setLayerSaveHook({});
+        HANDLE held = CreateFileW(std::filesystem::path(path).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        ASSERT_NE(held, INVALID_HANDLE_VALUE);
+        EXPECT_FALSE(scene.saveToFile(path));
+        CloseHandle(held);
+        EXPECT_EQ(editor::editDirectory(path), first);
+        size_t snapshots = 0;
+        for ([[maybe_unused]] const auto& file : std::filesystem::directory_iterator(first.parent_path()))
+            ++snapshots;
+        EXPECT_EQ(snapshots, 1u);
+        auto original = editor::openEdits(path);
+        ASSERT_TRUE(original);
+        ASSERT_EQ(original->readBlocking({}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 33);
+        ASSERT_TRUE(scene.saveToFile(path)) << scene.diagnostic();
+        EXPECT_NE(editor::editDirectory(path), first);
+        EXPECT_FALSE(edits->hasUnsavedChanges());
+    }
+
+    TEST_F(ProceduralEditor, CancelledSaveAfterStagingDoesNotPublish) {
+        scene.initialize(nullptr, nullptr);
+        auto edits = editor::editsOf(scene.registry());
+        ASSERT_TRUE(edits);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        ASSERT_TRUE(edits->commit({}, bytes.data()));
+        ASSERT_TRUE(scene.saveToFile(path));
+        const auto first = editor::editDirectory(path);
+        std::promise<void> started, resume;
+        auto future = resume.get_future().share();
+        scene.setLayerSaveHook([&](const entt::registry&) {
+            return [&, future](const auto&) {
+                started.set_value();
+                future.wait();
+                return true;
+            };
+        });
+        scene.markDirty();
+        scene.beginSave(path);
+        EXPECT_EQ(started.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        scene.cancelFileTask();
+        resume.set_value();
+        EXPECT_FALSE(drainFileTask());
+        EXPECT_TRUE(scene.isDirty());
+        EXPECT_EQ(editor::editDirectory(path), first);
+        EXPECT_FALSE(scene.diagnostic().empty());
+    }
+
+    TEST_F(ProceduralEditor, MissingJournalOrStaleOpenRetainsCurrentRegistryAndSelection) {
+        scene.initialize(nullptr, nullptr);
+        auto edits = editor::editsOf(scene.registry());
+        ASSERT_TRUE(edits);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        ASSERT_TRUE(edits->commit({}, bytes.data()));
+        ASSERT_TRUE(scene.saveToFile(path));
+        const auto keep = scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box, "Keep", {});
+        scene.select(keep);
+        scene.beginOpen(path);
+        ASSERT_TRUE(edits->commit({}, bytes.data())); // content changed without an entity mutation
+        EXPECT_FALSE(drainFileTask());
+        EXPECT_EQ(scene.selection(), keep);
+        EXPECT_EQ(editor::editsOf(scene.registry()), edits);
+        ASSERT_TRUE(std::filesystem::remove(editor::editDirectory(path) / "edits.vxd"));
+        EXPECT_FALSE(scene.loadFromFile(path));
+        EXPECT_EQ(scene.selection(), keep);
+        EXPECT_EQ(scene.displayName(keep), "Keep");
+        EXPECT_TRUE(scene.isDirty());
+        EXPECT_FALSE(scene.diagnostic().empty());
+    }
+
+    TEST_F(ProceduralEditor, UnpublishedDirectoryAndLegacyDataCannotOverrideManifest) {
+        scene.initialize(nullptr, nullptr);
+        auto edits = editor::editsOf(scene.registry());
+        ASSERT_TRUE(edits);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        bytes.fill(17);
+        ASSERT_TRUE(edits->commit({}, bytes.data()));
+        ASSERT_TRUE(scene.saveToFile(path));
+        const auto first = editor::editDirectory(path);
+        bytes.fill(225);
+        ASSERT_TRUE(edits->commit({}, bytes.data()));
+        ASSERT_TRUE(edits->saveTo(first.parent_path() / "deadbeef12345678"));
+        ASSERT_TRUE(edits->saveTo(first.parent_path()));
+        ASSERT_TRUE(scene.loadFromFile(path)) << scene.diagnostic();
+        const auto loaded = editor::editsOf(scene.registry());
+        ASSERT_TRUE(loaded);
+        ASSERT_EQ(loaded->readBlocking({}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 17);
     }
 
     TEST_F(ProceduralEditor, CreationAndDuplicationRespectShaderCapacity) {

@@ -77,7 +77,7 @@ namespace compute::svo {
     void SectorEncoder::destroy() {
         if (m_cuda && m_cuda->isAvailable()) {
             if (m_stage != Stage::Idle) drain();
-            CUDA_CHECK(cuCtxSynchronize());
+            if (m_event) CUDA_CHECK(cuEventSynchronize(m_event));
         }
 
         if (m_event) { cuEventDestroy(m_event); m_event = nullptr; }
@@ -96,6 +96,10 @@ namespace compute::svo {
     bool SectorEncoder::begin(const SectorEncodeRequest& request, CUstream stream) {
         if (!m_cuda) return false;
         if (m_stage != Stage::Idle) return false;
+        if (!stream) stream = m_cuda->getMainStream();
+        if (!stream || !m_event) return false;
+        // A cancelled or failed gather may still own the encoder's input.
+        CUDA_CHECK(cuStreamWaitEvent(stream, m_event, 0));
 
         const uint32_t count = static_cast<uint32_t>(request.pageIndices.size());
         if (count == 0 || count > kPagesPerSector) return false;
@@ -133,6 +137,7 @@ namespace compute::svo {
         }
 
         if (!m_encoder.encodeVolumetric(m_dGather, count, stream, request.occupancy)) {
+            CUDA_CHECK(cuEventRecord(m_event, stream));
             LOG_ERROR("[SectorEncoder] encodeVolumetric refused sector {} of LOD{} ({} pages).",
                       request.sectorIndex, request.lod, count);
             ++m_failures;
@@ -218,7 +223,7 @@ namespace compute::svo {
         while (m_stage != Stage::Idle) {
             result = poll();
             if (result == Poll::Completed || result == Poll::Failed) return result;
-            cuStreamSynchronize(m_stream ? m_stream : m_cuda->getMainStream());
+            if (cuEventSynchronize(m_event) != CUDA_SUCCESS) return Poll::Failed;
         }
         return result;
     }
@@ -283,6 +288,7 @@ namespace compute::svo {
         // bounce buffer of its own before it can queue the DMA, and the host blocks while
         // that happens. Measured on voxelized_rebake.scene, that block was 2.7 ms per
         // sector against a 0.008 ms launch and a 0.40 ms decode -- 98% of the dispatch.
+        if (cuEventCreate(&m_containerDone, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) return false;
         m_stagingCapacity = kStagingRingBytes;
 
         CUDA_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&m_stagingBase),
@@ -312,8 +318,26 @@ namespace compute::svo {
         return true;
     }
 
+    bool SectorDecoder::reserveTransfer(size_t bytes) {
+        if (bytes <= m_containerCapacity) return true;
+        if (!m_cuda || bytes > m_stagingCapacity - kPageIndexBytes) return false;
+        CUdeviceptr next = 0;
+        if (cuMemAlloc(&next, bytes) != CUDA_SUCCESS) return false;
+        if (m_dContainer) {
+            CUDA_CHECK(cuEventSynchronize(m_containerDone));
+            CUDA_CHECK(cuMemFree(m_dContainer));
+        }
+        m_dContainer = next;
+        m_containerCapacity = bytes;
+        return true;
+    }
+
     void SectorDecoder::destroy() {
-        if (m_cuda && m_cuda->isAvailable()) CUDA_CHECK(cuCtxSynchronize());
+        // Every transfer and consumer, including raw copies, owns a staging event.
+        // Retiring those events is sufficient even when other GPU queues are busy.
+        if (m_cuda && m_cuda->isAvailable()) while (retireStaging(true)) {}
+        if (m_containerDone) { cuEventDestroy(m_containerDone); m_containerDone = nullptr; }
+        m_containerStream = nullptr;
 
         if (m_dContainer) { cuMemFree(m_dContainer); m_dContainer = 0; }
         m_containerCapacity = 0;
@@ -444,7 +468,8 @@ namespace compute::svo {
 
     bool SectorDecoder::decode(const SectorDecodeRequest& request, CUstream stream) {
         if (!m_cuda) return false;
-        if (request.bytes == 0 || !request.pageIndices) return false;
+        if (!stream) stream = m_cuda->getMainStream();
+        if (!stream || request.bytes == 0 || !request.pageIndices) return false;
         if (request.count == 0 || request.count > kPagesPerSector) return false;
         if (request.poolBase == 0) return false;
 
@@ -565,11 +590,13 @@ namespace compute::svo {
                 // No cache, or the cache refused. The decoder's own transfer buffer, still
                 // fed out of pinned memory: this path is what the GpuBitstreamCache
                 // replaces, not a second implementation of it.
+                // Reusing the decoder's one scratch container across queues needs an
+                // ordering edge even when their pinned input regions are disjoint.
+                if (m_containerStream && m_containerStream != stream)
+                    CUDA_CHECK(cuStreamWaitEvent(stream, m_containerDone, 0));
                 if (m_containerCapacity < request.bytes) {
                     PROFILE_CPU("codec: grow staging");
-                    if (m_dContainer) cuMemFree(m_dContainer);
-                    CUDA_CHECK(cuMemAlloc(&m_dContainer, request.bytes));
-                    m_containerCapacity = request.bytes;
+                    if (!reserveTransfer(request.bytes)) return false;
                 }
 
                 CUDA_CHECK(cuMemcpyHtoDAsync(m_dContainer, slot.host, request.bytes, stream));
@@ -595,6 +622,10 @@ namespace compute::svo {
                                        slot.dPageIndices, stream, mask);
         }
 
+        if (dContainer == m_dContainer) {
+            CUDA_CHECK(cuEventRecord(m_containerDone, stream));
+            m_containerStream = stream;
+        }
         CUDA_CHECK(cuEventRecord(slot.done, stream));
 
         // The cache is told which stream read the region so a later upload recycling it
@@ -638,9 +669,14 @@ namespace compute::svo {
                 return false;
             }
 
-            CUDA_CHECK(cuMemcpyHtoDAsync(
+            const auto slot = claimStaging(SVO_PAGE_VOXELS);
+            if (!slot.valid) return false;
+            std::memcpy(slot.host, views[i].data, SVO_PAGE_VOXELS);
+            const auto copied = cuMemcpyHtoDAsync(
                 poolBase + static_cast<size_t>(pageIndices[written]) * SVO_PAGE_VOXELS,
-                views[i].data, SVO_PAGE_VOXELS, stream));
+                slot.host, SVO_PAGE_VOXELS, stream);
+            if (cuEventRecord(slot.done, stream) != CUDA_SUCCESS || copied != CUDA_SUCCESS)
+                return false;
             ++written;
         }
 

@@ -136,6 +136,12 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr; }
 
+        // Reserve once before accepting authoring jobs. The compressed scratch and
+        // staging ring remain fixed throughout that session.
+        bool reserveTransfer(size_t bytes);
+        size_t transferBytes() const { return m_containerCapacity + kStagingEvents * kPageIndexBytes; }
+        size_t pinnedBytes() const { return m_stagingCapacity; }
+
         // Where compressed containers live in VRAM. Optional: without one the decoder keeps
         // its own transfer buffer and re-uploads every time.
         void setBitstreamCache(GpuBitstreamCache* cache) { m_cache = cache; }
@@ -231,6 +237,8 @@ namespace compute::svo {
         // The fallback when there is no cache, and the target of an uncached decode.
         CUdeviceptr m_dContainer = 0;
         size_t      m_containerCapacity = 0;
+        CUevent     m_containerDone = nullptr;
+        CUstream    m_containerStream = nullptr;
 
         uint8_t*    m_stagingBase = nullptr;
         size_t      m_stagingCapacity = 0;

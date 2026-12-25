@@ -1,0 +1,479 @@
+[
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 39,
+    "max": 43
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "raise",
+        "center": [
+          -12,
+          529,
+          0
+        ],
+        "radius": 6,
+        "strength": 5
+      },
+      {
+        "tool": "raise",
+        "center": [
+          -8,
+          529,
+          0
+        ],
+        "radius": 6,
+        "strength": 5
+      },
+      {
+        "tool": "raise",
+        "center": [
+          -4,
+          529,
+          0
+        ],
+        "radius": 6,
+        "strength": 5
+      },
+      {
+        "tool": "raise",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 6,
+        "strength": 5
+      },
+      {
+        "tool": "raise",
+        "center": [
+          4,
+          529,
+          0
+        ],
+        "radius": 6,
+        "strength": 5
+      },
+      {
+        "tool": "raise",
+        "center": [
+          8,
+          529,
+          0
+        ],
+        "radius": 6,
+        "strength": 5
+      },
+      {
+        "tool": "raise",
+        "center": [
+          12,
+          529,
+          0
+        ],
+        "radius": 6,
+        "strength": 5
+      }
+    ]
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 30,
+    "max": 39
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "subtract",
+        "center": [
+          -40,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -38,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -36,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -34,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -32,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -30,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -28,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -26,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -24,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -22,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -20,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -18,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -16,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -14,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -12,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -10,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -8,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -6,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -4,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          -2,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          0,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          2,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          4,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          6,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          8,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      },
+      {
+        "tool": "subtract",
+        "center": [
+          10,
+          512,
+          0
+        ],
+        "radius": 4.3,
+        "strength": 1,
+        "hardness": 1
+      }
+    ]
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      512,
+      0
+    ],
+    "direction": [
+      0,
+      1,
+      0
+    ],
+    "min": 3.7,
+    "max": 5
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "redo"
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      512,
+      0
+    ],
+    "direction": [
+      0,
+      1,
+      0
+    ],
+    "min": 3.7,
+    "max": 5
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "smooth",
+        "center": [
+          0,
+          535,
+          0
+        ],
+        "radius": 9,
+        "strength": 0.9
+      }
+    ]
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      512,
+      0
+    ],
+    "direction": [
+      0,
+      1,
+      0
+    ],
+    "min": 3.7,
+    "max": 5
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 30,
+    "max": 39
+  }
+]

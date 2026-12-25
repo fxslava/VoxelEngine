@@ -58,7 +58,7 @@ uint64_t pair64(uint32_t low, uint32_t high) { return low | (uint64_t(high) << 3
 // A page carries a payload checksum. The final marker binds the entire operation sequence.
 using Header = std::array<uint32_t, 24>;
 enum Code : uint32_t { Put=1, Remove, Commit, Undo, Redo };
-Header header(Code code, uint64_t seq, VoxelEditGrid g, const TerrainDesc& d, uint64_t digest) {
+Header header(Code code, uint64_t seq, VoxelEditGrid g, const TerrainDesc& d, uint64_t digest, bool complete=false) {
     Header h{0x31415456, code, uint32_t(seq), uint32_t(seq>>32),
         uint32_t(d.layer), uint32_t(d.layer>>32), d.key.lod, uint32_t(d.key.x), uint32_t(d.key.y),
         uint32_t(d.key.z), uint32_t(d.lastY), uint32_t(d.order), uint32_t(d.kind), uint32_t(d.op),
@@ -67,13 +67,14 @@ Header header(Code code, uint64_t seq, VoxelEditGrid g, const TerrainDesc& d, ui
         h[4]=g.x; h[5]=g.y; h[6]=g.z; h[7]=bits(g.originX); h[8]=bits(g.originY);
         h[9]=bits(g.originZ); h[10]=bits(g.pitch);
     }
+    h[19]=uint32_t(complete); // absent in early VTA1 files, conservative by default
     const auto sum = hashBytes(h.data(),22*4);
     h[22]=uint32_t(sum); h[23]=uint32_t(sum>>32);
     return h;
 }
 TerrainDesc decode(const Header& h) {
     return {pair64(h[4],h[5]), {h[6],int32_t(h[7]),int32_t(h[8]),int32_t(h[9])},
-        int32_t(h[10]),int32_t(h[11]),TerrainKind(h[12]),TerrainOp(h[13]),real(h[14]),real(h[15]),real(h[16])};
+        int32_t(h[10]),int32_t(h[11]),TerrainKind(h[12]),TerrainOp(h[13]),real(h[14]),real(h[15]),real(h[16]),h[19]!=1};
 }
 bool valid(const TerrainDesc& d) {
     return d.layer && d.key.lod<11 && d.lastY>=d.key.y &&
@@ -82,7 +83,7 @@ bool valid(const TerrainDesc& d) {
         std::isfinite(d.maximum) && d.minimum<=d.maximum;
 }
 size_t payload(TerrainKind k) { return k==TerrainKind::Height ? 4096 : 65536; }
-struct Location { TerrainDesc d; uint64_t offset=0, sum=0; };
+struct Location { TerrainDesc d; uint64_t offset=0, sum=0; bool complete=false; };
 bool matches(const TerrainDesc& d, uint64_t layer, TerrainKind k, VoxelChunkKey q) {
     return d.layer==layer && d.kind==k && (k==TerrainKind::Height || q.y==d.key.y);
 }
@@ -226,7 +227,7 @@ struct TerrainStore::Impl {
             if(op<=Remove) {
                 auto d=decode(h);
                 if(!valid(d)) return false;
-                Location l{d, op==Put ? pos : 0,sum};
+                Location l{d, op==Put ? pos : 0,sum,h[19]==1};
                 if(op==Put) {
                     if(size-pos<payload(d.kind)) break;
                     TerrainPage scratch;
@@ -380,6 +381,31 @@ bool TerrainStore::occupied(VoxelChunkKey q) const {
         for(auto& l:e->pages) if(covers(l.d,q.y)) return true;
     return false;
 }
+bool TerrainStore::mayCross(VoxelChunkKey q) const {
+    std::lock_guard lock(m->mutex);
+    if(!m->live || q.lod>=11) return false;
+    const auto& g=m->grid;
+    const double pitch=std::ldexp(double(g.pitch),int(q.lod));
+    const double low=g.originY+q.y*32.*pitch;
+    const double high=low+32.*pitch;
+    bool any=false, solid=true;
+    for(int h=0;h<4;++h) {
+        const auto* e=m->live->get({q.lod,q.x+(h&1),q.y,q.z+(h>>1)});
+        bool filled=false;
+        if(e) for(const auto& l:e->pages) {
+            const auto& d=l.d;
+            if(!covers(d,q.y) && !covers(d,q.y+1)) continue;
+            any=true;
+            // Do not infer air from a missing halo or cull mixed stacks.
+            if(!l.complete || d.kind!=TerrainKind::Height || d.op!=TerrainOp::Union ||
+               low<=d.bottom || high+2*pitch>=d.minimum || !covers(d,q.y) || !covers(d,q.y+1))
+                return true;
+            filled=true;
+        }
+        solid &= filled;
+    }
+    return any && !solid;
+}
 TerrainStats TerrainStore::stats() const {
     std::lock_guard lock(m->mutex);
     auto c=m->counts;
@@ -496,16 +522,20 @@ struct TerrainStore::Transaction::State {
         if(failed) return false;
         failed=true;
         if(!valid(d) || (data && data->size()!=payload(d.kind))) return false;
-        if(data && d.kind==TerrainKind::Height) {
+        bool complete=data && d.kind==TerrainKind::Height;
+        if(complete) {
             for(size_t i=0;i<data->size();i+=4) {
                 float value;
                 std::memcpy(&value,data->data()+i,4);
                 if(!std::isfinite(value)) return false;
+                if(value==TerrainHole || value<d.minimum || value>d.maximum) complete=false;
             }
         }
+        complete=complete && !d.partial;
         auto sum=data ? hashBytes(data->data(),data->size()) : 0;
-        Header h=header(data ? Put : Remove,owner.seq+1,owner.grid,d,sum);
-        Location l{d,data ? pos+sizeof(h) : 0,sum};
+        Header h=header(data ? Put : Remove,owner.seq+1,owner.grid,d,sum,complete);
+        Location l{d,data ? pos+sizeof(h) : 0,sum,complete};
+        l.d.partial=!complete;
         if(!apply(*next,delta,l,owner.seq+1) || !seek(file.get(),pos) ||
            std::fwrite(&h,sizeof(h),1,file.get())!=1 ||
            (data && std::fwrite(data->data(),1,data->size(),file.get())!=data->size())) return false;

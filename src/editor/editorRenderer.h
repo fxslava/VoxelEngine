@@ -32,6 +32,7 @@ namespace editor {
         void destroy() override;
 
         void beginFrame() override;
+        void replayMouse(ImVec2 point, bool down) { replayPoint=point; replayDown=down; replay=true; }
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
 
         bool renderLoadingFrame();
@@ -149,5 +150,7 @@ namespace editor {
         bool imguiInitialized = false;
         bool deviceLost = false;
         std::string capturePath;
+        ImVec2 replayPoint{};
+        bool replay=false, replayDown=false;
     };
 }

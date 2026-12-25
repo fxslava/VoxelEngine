@@ -78,8 +78,14 @@ function Invoke-Wave31Route {
     $err = Join-Path $folder "$Name.err"
     $captures = Join-Path $folder $Name
     $argsText = "--backend dx12 --scene ""$Scene"" --debug-layer --headless-size 960 540 --exit-after-frame $Frames --capture-dir ""$captures"" $Options"
+    $started = Get-Date
     $process = Start-Process -FilePath $exe -ArgumentList $argsText -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput $log -RedirectStandardError $err
     if ($process.ExitCode -ne 0) { throw "$Name failed. Inspect $log and $err." }
+    # GUI subsystem builds may emit only the engine log. Require this run's file.
+    if (!(Get-Item -LiteralPath $log).Length -and (Test-Path logs/engine.log) -and
+        (Get-Item logs/engine.log).LastWriteTime -ge $started) {
+        Copy-Item -LiteralPath logs/engine.log -Destination $log
+    }
     $lines = Get-Content -LiteralPath $log
     if ($lines -match 'broken chains [1-9]|overflow [1-9]|uncovered [1-9]|ERROR|failed to') {
         throw "$Name has a coverage, storage or GPU error. Inspect $log."

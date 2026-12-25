@@ -245,6 +245,14 @@ namespace editor {
     void EditorRenderer::beginFrame() {
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
+        if (replay) {
+            // Deterministic validation input stays inside this editor instance.
+            auto& io=ImGui::GetIO();
+            io.ClearEventsQueue();
+            io.AddMousePosEvent(replayPoint.x,replayPoint.y);
+            io.AddMouseButtonEvent(0,replayDown);
+            replay=false;
+        }
         ImGui::NewFrame();
     }
 

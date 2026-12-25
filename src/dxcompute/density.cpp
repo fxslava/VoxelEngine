@@ -196,9 +196,10 @@ namespace dxcompute {
         if (p.lod >= SVO_MAX_LODS) return false;
         // Revisions include tombstones. Only active contributors can
         // nominate a cell when Vista asks about its camera coverage.
-        if (edits_) for (int h = 0; h < 8; ++h) {
-            const auto key = haloKey(p,h);
-            if (edits_->contains(key) || edits_->terrain().occupied(key)) return true;
+        if (edits_) {
+            if (edits_->terrain().mayCross(haloKey(p,0))) return true;
+            for (int h = 0; h < 8; ++h)
+                if (edits_->contains(haloKey(p,h))) return true;
         }
         const auto query = csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod);
         if (boundsOverlap(live_, query)) {

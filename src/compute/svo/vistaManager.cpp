@@ -73,10 +73,7 @@ namespace compute::svo {
         if (!provider) return false;
         if (provider->contains({lod,x,y,z})) return true;
         const auto& terrain = provider->terrain();
-        if (!terrain.generation()) return false;
-        for (int h = 0; h < 8; ++h)
-            if (terrain.occupied({lod,x+(h&1),y+((h>>2)&1),z+((h>>1)&1)})) return true;
-        return false;
+        return terrain.mayCross({lod,x,y,z});
     }
 
     void VistaManager::setProvider(const VoxelDataProvider* provider) {

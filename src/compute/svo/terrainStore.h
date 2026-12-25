@@ -18,6 +18,7 @@ struct TerrainDesc {
     TerrainKind kind = TerrainKind::Height;
     TerrainOp op = TerrainOp::Union;
     float bottom = 0, minimum = 0, maximum = 0; // world Y. bottom is support, never an internal clip
+    bool partial = false; // a child has holes even if this filtered page has no missing samples
 };
 // 1024 float32 world heights in XZ order, TerrainHole is outside support.
 // Voxel = 32768 density bytes XZY, then 32768 mask bytes (0 absent, 255 present).
@@ -39,6 +40,8 @@ public:
     uint64_t generation() const;
     uint64_t revision(VoxelChunkKey) const; // local, includes removal
     bool occupied(VoxelChunkKey) const;
+    // Includes positive sample owners, excludes only proven uniform interiors.
+    bool mayCross(VoxelChunkKey) const;
     VoxelRead read(VoxelChunkKey, TerrainStack& out, bool wait=false) const;
     // Blocking, only on authoring worker. Height ignores y in lookup.
     VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const;

@@ -52,10 +52,11 @@ bool boxFilter(Tx& tx, const VoxelEditGrid& grid, uint64_t layer, VoxelChunkKey 
     for (int z=0; z<2; ++z) for (int x=0; x<2; ++x) {
         VoxelChunkKey k{key.lod-1,2*key.x+x,0,2*key.z+z};
         auto read=tx.lookup(layer,TerrainKind::Height,k,child);
-        if (read==VoxelRead::Missing) continue;
+        if (read==VoxelRead::Missing) { d.partial=true; continue; }
         if (read!=VoxelRead::Ready || child.bytes.size()!=sizeof(src)) return false;
         if (hi!=-FLT_MAX && (child.desc.op!=d.op || child.desc.order!=d.order ||
                             child.desc.bottom!=d.bottom)) return false;
+        d.partial |= child.desc.partial;
         d.order=child.desc.order;
         d.bottom=child.desc.bottom;
         d.op=child.desc.op;

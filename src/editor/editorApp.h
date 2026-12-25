@@ -37,6 +37,7 @@ namespace editor {
         std::string captureDir;
         std::string terrainScript;
         bool showSculpt = false;
+        bool exerciseSculpt = false;
 
         std::string startupScene;
         std::string switchScene;

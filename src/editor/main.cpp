@@ -153,6 +153,10 @@ namespace {
                 options.noSplash = true;
                 continue;
             }
+            if (wcscmp(argv[i], L"--exercise-sculpt") == 0) {
+                options.exerciseSculpt = options.showSculpt = true;
+                continue;
+            }
             if (wcscmp(argv[i], L"--show-sculpt") == 0) { options.showSculpt = true; continue; }
             if (wcscmp(argv[i], L"--terrain-script") == 0 && i+1 < argc) {
                 options.terrainScript = std::filesystem::absolute(argv[++i]).string();

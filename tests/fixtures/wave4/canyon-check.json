@@ -1,0 +1,48 @@
+[
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      512,
+      0
+    ],
+    "direction": [
+      0,
+      1,
+      0
+    ],
+    "min": 3.7,
+    "max": 5
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 30,
+    "max": 39
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      850,
+      0
+    ],
+    "direction": [
+      0,
+      1,
+      0
+    ],
+    "min": 0,
+    "max": 0,
+    "miss": true
+  }
+]

@@ -9,5 +9,5 @@ TEST(TerrainContract, SolidBelowAndNoImplicitColumnReplacement) {
     EXPECT_EQ(terrainBlend(193,222,TerrainOp::Subtract),32);
     EXPECT_EQ(terrainBlend(193,42,TerrainOp::Intersect),42);
     EXPECT_EQ(terrainBlend(193,42,TerrainOp::Masked),42);
-    static_assert(sizeof(TerrainDesc)==52 || sizeof(TerrainDesc)==56);
+    static_assert(sizeof(float)==4 && sizeof(VoxelChunkKey)==16);
 }

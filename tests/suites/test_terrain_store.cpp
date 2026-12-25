@@ -40,6 +40,25 @@ protected:
         return status;
     }
 };
+TEST_F(TerrainStoreTest, UniformInteriorRequiresFourCompleteHeightOwners) {
+    auto tx=store.begin();
+    for(int z=-8;z<=-7;++z) for(int x=-2;x<=-1;++x) {
+        auto p=tile(1,x,0,8,-180);
+        p.desc.key.z=z;
+        ASSERT_TRUE(tx->put(p));
+    }
+    ASSERT_TRUE(tx->commit());
+    EXPECT_FALSE(store.mayCross({0,-2,3,-8}));
+    EXPECT_TRUE(store.mayCross({0,-2,7,-8}));
+    EXPECT_TRUE(store.mayCross({0,-1,3,-8}));
+    auto p=tile(1,-2,0,8,-180);
+    std::memcpy(p.bytes.data(),&TerrainHole,4);
+    tx=store.begin();
+    ASSERT_TRUE(tx->put(p));
+    ASSERT_TRUE(tx->commit());
+    EXPECT_TRUE(store.mayCross({0,-2,3,-8}));
+    EXPECT_EQ(store.stats().reads,0);
+}
 TEST_F(TerrainStoreTest, SpansRemovalUndoAndDurableMixedStack) {
     auto low=tile(1,-2,-3,-1,21), high=tile(2,-2,1,2,100);
     TerrainPage brick{{3,{0,-2,-1,-8},-1,102,TerrainKind::Voxel,TerrainOp::Masked},

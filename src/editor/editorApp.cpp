@@ -1688,6 +1688,15 @@ namespace editor {
 #endif
 
             {
+                if (runOptions.exerciseSculpt && frameCount>=35 && frameCount<=85) {
+                    const auto& viewport=editorUI.viewportControls();
+                    auto o=viewport.imageOrigin(), s=viewport.imageExtent();
+                    const float t=std::clamp((float(frameCount)-55.f)/12.f,0.f,1.f);
+                    const ImVec2 point{o.x+s.x*(.47f+t*.06f),o.y+s.y*.5f};
+                    const bool down=frameCount>=55 && frameCount<68;
+                    renderer.replayMouse(point,down);
+                    LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,down);
+                }
                 PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
                 renderer.beginFrame();
             }
@@ -1883,7 +1892,7 @@ namespace editor {
 #endif
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
-                (frame == 45 || frame == 85 || frame == 125 || frame == 210 ||
+                (frame == 45 || (runOptions.exerciseSculpt && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
                  frame == 300 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());

@@ -5,6 +5,8 @@
 #include "dxcompute/renderPacket.h"
 #include "dxcompute/residency.h"
 #include "rhi/device/graphicsDevice.h"
+#include <deque>
+#include <memory>
 
 namespace core {
     struct DensityArenaMetrics;
@@ -14,6 +16,8 @@ namespace core {
 namespace dxcompute {
     struct GeometryStats {
         uint64_t frame = 0, gpuFrame = 0;
+        unsigned requestedBudgetMB = 0, effectiveBudgetMB = 0, capacity = 0;
+        HRESULT allocationResult = S_OK;
         unsigned requested = 0, resident = 0, admitted = 0, fallback = 0, uncovered = 0;
         std::array<unsigned, compute::svo::SVO_MAX_LODS> visible{};
         // Most recently completed diagnostics. Never force a readback for UI.
@@ -29,14 +33,21 @@ namespace dxcompute {
         using Ops = std::vector<compute::svo::GeometryOperation>;
         static constexpr unsigned Slots = Residency::Slots, Batch = 24, Refresh = 8, Frames = 2;
         struct Frame {
-            rhi::gpuBuffer vertices, commands;
+            rhi::gpuBuffer commands;
             uint64_t fence = 0;
+        };
+        struct RetiredMesh {
+            std::unique_ptr<rhi::gpuBuffer[]> vertices;
+            uint64_t lastUse;
         };
         rhi::graphicsDevice* device_ = nullptr;
         Frame frames_[Frames];
+        std::unique_ptr<rhi::gpuBuffer[]> vertices_;
+        std::deque<RetiredMesh> retired_;
+        unsigned allocatedBudgetMB_ = 0;
         rhi::gpuBuffer pool_;
         unsigned front_ = 0, capacity_ = 0;
-        uint64_t tick_ = 0;
+        uint64_t tick_ = 0, firstFrame_ = 1;
         compute::svo::VistaManager vista_;
         compute::svo::VirtualGeometryFrame plan_;
         Residency residency_;
@@ -53,6 +64,10 @@ namespace dxcompute {
         std::unordered_set<Key> visible_;
         std::vector<Page> batch_, survivors_;
         void initializeResources(rhi::graphicsDevice&);
+        HRESULT tryAllocateMesh(unsigned budgetMB);
+        void configureMesh();
+        void collectRetired();
+        void invalidateMesh();
         void applyOperations(const Ops&) override;
         void flipTables() override;
         void meshOperations(const Ops&) override;
@@ -65,6 +80,7 @@ namespace dxcompute {
             edits_ = provider;
             source_.setProvider(provider);
             generation_ = 0;
+            invalidateMesh();
             residency_.invalidate(packet.world, {}, true);
             vista_.invalidate();
         }

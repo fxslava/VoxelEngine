@@ -17,6 +17,10 @@ class Mesh {
 public:
     void initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices);
 
+    // Recorded into root constants. The first dispatch after a resize must
+    // rebuild all live handles, with no survivors from the old vertex pool.
+    void setCapacity(unsigned vertices) { capacity_ = vertices; }
+
     // Ordered on one compute queue. The caller fences each upload frame before reuse,
     // supplies unique live slots and owns density, vertex and indirect transitions.
     // prevVertices is a non-pixel SRV. Others are UAVs. Slots are mesh handles.

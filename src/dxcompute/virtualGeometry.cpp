@@ -35,23 +35,104 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     device_ = &dev;
     packet.world = source_.config();
     if (!vista_.initialize(packet.world)) throw std::runtime_error("Invalid vista");
-    static_assert(sizeof(renderer::vertex) == 60);
-    capacity_ = unsigned((uint64_t(source_.settings().meshCacheBudgetMB) << 20) /
-                         (Frames * sizeof(renderer::vertex)));
-    if (!capacity_ || capacity_ > UINT_MAX / sizeof(renderer::vertex))
-        throw std::runtime_error("Mesh pool outside DX12 vertex view limits");
     if (!queue_.initialize(gpu, D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
         !list_.initialize(gpu, D3D12_COMMAND_LIST_TYPE_COMPUTE, Frames))
         throw std::runtime_error("Cannot initialize geometry queue");
     DX_CHECK(gpu->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_)));
     allocate(dev, pool_, Slots * 33ull * 33 * 33 * 4, "Density with positive halo");
-    for (auto& f : frames_) {
-        allocate(dev, f.vertices, capacity_ * sizeof(renderer::vertex), "Compacted MC vertices");
+    for (auto& f : frames_)
         allocate(dev, f.commands, Slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
-    }
+    configureMesh();
     mesh_.initialize(gpu, Slots, Batch + Refresh, capacity_);
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
-             Slots, pool_.getSize(), capacity_, Frames * frames_[0].vertices.getSize());
+             Slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
+}
+
+void VirtualGeometryManager::collectRetired() {
+    // Both queues publish the same monotonic tick, respectively after the
+    // last survivor copy and after the last indirect draw using this pair.
+    while (!retired_.empty()) {
+        const auto last = retired_.front().lastUse;
+        if (ready_->GetCompletedValue() < last || device_->getSimFence()->GetCompletedValue() < last)
+            break;
+        retired_.pop_front();
+    }
+}
+
+HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
+    static_assert(sizeof(renderer::vertex) == 60);
+    const uint64_t count = (uint64_t(budgetMB) << 20) / (Frames * sizeof(renderer::vertex));
+    if (!count || count > UINT_MAX / sizeof(renderer::vertex))
+        throw std::runtime_error("Mesh pool outside DX12 vertex view limits");
+    if (budgetMB == allocatedBudgetMB_) return S_OK;
+
+    // The full replacement must fit alongside the in-flight pair. Refresh
+    // D3D12MA's DXGI snapshot here, never in the steady-state frame loop.
+    collectRetired();
+    auto* allocator = device_->getAllocator();
+    allocator->SetCurrentFrameIndex(static_cast<UINT>(tick_));
+    D3D12MA::Budget local{};
+    allocator->GetBudget(&local, nullptr);
+    const uint64_t bytes = count * sizeof(renderer::vertex);
+    constexpr uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const auto needed = Frames * ((bytes + alignment - 1) & ~(alignment - 1));
+    const auto freeBytes = local.BudgetBytes - std::min(local.UsageBytes, local.BudgetBytes);
+    if (local.BudgetBytes && needed > freeBytes) {
+        LOG_WARN("DX12 mesh allocation needs {} bytes, {} bytes available", needed, freeBytes);
+        return E_OUTOFMEMORY;
+    }
+    auto candidate = std::make_unique<rhi::gpuBuffer[]>(Frames);
+    for (unsigned i = 0; i < Frames; ++i) {
+        HRESULT result = S_OK;
+        if (!candidate[i].create(allocator, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, false, &result))
+            return result;
+        candidate[i].setName("Compacted MC vertices");
+    }
+    if (vertices_) {
+        auto& old = retired_.emplace_back();
+        old.lastUse = tick_;
+        old.vertices = std::move(vertices_);
+    }
+    vertices_ = std::move(candidate);
+    allocatedBudgetMB_ = budgetMB;
+    return S_OK;
+}
+
+void VirtualGeometryManager::configureMesh() {
+    const auto requested = source_.settings().meshCacheBudgetMB;
+    auto attempt = requested;
+    stats_.allocationResult = S_OK;
+    for (;;) {
+        const HRESULT result = tryAllocateMesh(attempt);
+        if (SUCCEEDED(result)) break;
+        DX_CHECK(device_->getNativeDevice()->GetDeviceRemovedReason());
+        if (result != E_OUTOFMEMORY) DX_CHECK(result);
+        LOG_WARN("DX12 mesh allocation failed for {} MiB (HRESULT {:#010x})", attempt, uint32_t(result));
+        stats_.allocationResult = result;
+        if (vertices_) break; // The original pair is still intact.
+        if (attempt <= core::kMeshCacheBudgetMinMB)
+            throw std::runtime_error("Out of GPU memory for minimum DX12 mesh pool");
+        attempt = std::max(core::kMeshCacheBudgetMinMB, attempt / 2);
+    }
+    // If even shrinking failed, enforce the smaller requested limit in both
+    // the shader and the vertex view until the next successful allocation.
+    stats_.requestedBudgetMB = requested;
+    stats_.effectiveBudgetMB = std::min(requested, allocatedBudgetMB_);
+    capacity_ = unsigned((uint64_t(stats_.effectiveBudgetMB) << 20) / (Frames * sizeof(renderer::vertex)));
+    stats_.capacity = capacity_;
+    mesh_.setCapacity(capacity_);
+    LOG_INFO("DX12 mesh | tick {} requested {} MiB effective {} MiB allocated {} MiB | {} vertices per buffer",
+             tick_ + 1, requested, stats_.effectiveBudgetMB, allocatedBudgetMB_, capacity_);
+}
+
+void VirtualGeometryManager::invalidateMesh() {
+    firstFrame_ = tick_ + 1;
+    stats_.gpuFrame = 0;
+    stats_.gpu = {};
+    packet.commands = nullptr;
+    packet.view = {};
+    packet.ranges.clear();
 }
 
 void VirtualGeometryManager::refresh(const entt::registry& registry) {
@@ -63,14 +144,18 @@ void VirtualGeometryManager::refresh(const entt::registry& registry) {
     };
     const bool reset = a.gridX != b.gridX || a.gridY != b.gridY || a.gridZ != b.gridZ ||
                        !equal(a.worldMin, b.worldMin) || !equal(a.worldMax, b.worldMax);
-    if (!reset && dirty.isEmpty()) return;
+    const bool retry = FAILED(stats_.allocationResult) && (reset || (tick_ && firstFrame_ > tick_));
+    const bool reconfigure = retry || stats_.requestedBudgetMB != source_.settings().meshCacheBudgetMB;
+    if (!reset && !reconfigure && dirty.isEmpty()) return;
     if (reset) {
-        // Keep the boot-time buffer budget and monotonically increasing
-        // fences. No GPU teardown or pool reallocation when opening a world.
         if (!vista_.initialize(b)) throw std::runtime_error("Invalid editor vista");
         packet.world = b;
     }
-    residency_.invalidate(b, dirty, reset);
+    if (reconfigure) configureMesh();
+    // Start the new mesh generation with an empty ledger. No survivor can
+    // reference a slice of the old pair. Queue and frame fences keep running.
+    if (reset || reconfigure) invalidateMesh();
+    residency_.invalidate(b, dirty, reset || reconfigure);
     vista_.invalidate(); // also re-test occupied pages while the camera is still
 }
 
@@ -121,6 +206,7 @@ void VirtualGeometryManager::densitySlots(std::vector<core::DensityArenaSlot>& o
 }
 
 uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye) {
+    collectRetired();
     ++tick_;
     unsigned write = 1 - front_;
     auto& next = frames_[write];
@@ -272,11 +358,12 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     // buffer is promoted for concurrent SRV and IA reads on the two queues.
     f.commands.setState(D3D12_RESOURCE_STATE_COMMON);
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    list_.transitionBarrier(&f.vertices,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto& vertices = vertices_[front_];
+    list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     source_.record(cmd, batch_, front_, pool_.getNative());
-    mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),f.vertices.getNative(),
-                 f.commands.getNative(),frames_[1-front_].vertices.getNative());
-    list_.transitionBarrier(&f.vertices,D3D12_RESOURCE_STATE_COMMON);
+    mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
+                 f.commands.getNative(),vertices_[1-front_].getNative());
+    list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_COMMON);
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_COMMON);
     DX_CHECK(cmd->Close());
 
@@ -288,7 +375,7 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     DX_CHECK(device_->getMainQueue()->getNativeQueue()->Wait(ready_.Get(), tick_));
 
     packet.commands = &f.commands;
-    packet.view = {f.vertices.getGpuAddress(), UINT(f.vertices.getSize()), sizeof(renderer::vertex)};
+    packet.view = {vertices.getGpuAddress(), UINT(capacity_ * sizeof(renderer::vertex)), sizeof(renderer::vertex)};
     packet.ranges.clear();
     unsigned i = 0;
     for (auto* pages : {&batch_, &survivors_}) {
@@ -303,6 +390,7 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
 
 void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     auto s = mesh_.stats(index);
+    if (frame < firstFrame_) return;
     stats_.gpuFrame = frame;
     stats_.gpu = s;
     if (frame == 1 || frame % 30 == 0 || s.overflowPages || frame == tick_)
@@ -314,6 +402,7 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
 
 void VirtualGeometryManager::finish() {
     device_->flush();
+    collectRetired();
     if (tick_ >= Frames) inspect(1-front_, tick_-1);
     if (tick_) inspect(front_,tick_);
 }

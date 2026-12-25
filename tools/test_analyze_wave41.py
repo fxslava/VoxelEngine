@@ -13,7 +13,7 @@ class Audit(unittest.TestCase):
             (folder/"engine.log").write_text("""
 [Adaptive] DX12 1 enabled true density 4/8 mesh 0/24 terrainRAM 16 pending 0 staged 2/8 floor 0 bias 0.125 target 2.5 splits 1 held 0 limited 0 rejectedPx 0.0
 [SculptGesture] mode=height event=press time_us=37
-[SculptPreview] mode=height revision=2 generation=2 dabs=2 input_us=37 published_us=40 latest_us=39 queue_us=0 pick_us=1 stage_us=1 dispatch_us=1 filter_us=0 preview_us=1 sample_wait_us=0 dispatch_wait_us=0
+[SculptPreview] mode=height revision=2 generation=2 dabs=2 input_us=37 published_us=40 latest_us=39 queue_us=0 pick_us=1 stage_us=1 dispatch_us=1 filter_us=0 preview_us=1 sample_wait_us=0 dispatch_wait_us=0 center_key=2,3,7
 [SculptGesture] mode=height event=release time_us=65
 [SculptCommit] mode=height generation=3 dabs=2 updates=1 commit_us=2
 """)
@@ -33,20 +33,27 @@ class Audit(unittest.TestCase):
 41,draw,0,2,3,7,7,2
 42,refresh,0,2,3,7,7,2
 43,publish,0,2,3,7,7,2
+43,refresh,0,2,3,8,2,2
+44,publish,0,2,3,8,2,2
 44,draw,0,2,3,8,2,2
 45,coverage,0,0,0,0,4,0
 50,present,0,0,0,0,0,0
-52,draw,0,2,3,7,7,2
+50,refresh,1,1,1,3,6,2
+51,publish,1,1,1,3,6,2
+52,draw,1,1,1,3,6,2
 53,draw,0,2,3,8,2,1
 54,refresh,0,2,3,8,2,3
 55,publish,0,2,3,8,3,3
 60,present,0,0,0,0,0,0
 """)
             r = analyze(folder,folder/"results")
-            self.assertEqual(r["sculpt"]["stages_us"]["input_to_present"]["p95"],23)
+            self.assertEqual(r["sculpt"]["stages_us"]["input_to_present"]["p95"],13)
             self.assertEqual(r["sculpt"]["before_release_updates"],1)
+            self.assertEqual(r["sculpt"]["center_before_release_updates"],1)
+            self.assertEqual(r["sculpt"]["stages_us"]["input_to_center_present"]["p95"],23)
+            self.assertEqual(r["sculpt"]["fine_before_release_updates"],1)
             self.assertEqual(r["sculpt"]["dabs"],2)
-            self.assertEqual((r["refine"],r["coarsen"],r["bidirectional_regions"]),(1,1,1))
+            self.assertEqual((r["refine"],r["coarsen"],r["bidirectional_regions"]),(1,2,1))
             self.assertEqual(r["pages"]["reloads"],1)
             self.assertEqual(r["waits_us"]["fenceWait"]["total"],1)
             self.assertEqual(r["pressure"]["density_fraction"]["max"],.5)

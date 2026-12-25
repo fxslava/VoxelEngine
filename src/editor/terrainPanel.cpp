@@ -9,6 +9,7 @@
 #include "core/logger.h"
 #include <imgui_internal.h>
 #include <chrono>
+#include <cmath>
 #include <future>
 #include <condition_variable>
 #include <mutex>
@@ -235,13 +236,21 @@ namespace {
                 fine+=p.finePages;
                 ancestors+=p.ancestors;
                 const auto& t=terrainTiming;
+                // Record the fine spatial cell under the last dab. A revision
+                // alone would also match halo pages far outside the stroke.
+                const auto& center=path.stroke.dabs.back().center;
+                const auto cell=[pitch=32.*path.grid.pitch](double world,double origin) {
+                    return static_cast<int64_t>(std::floor((world-origin)/pitch));
+                };
                 LOG_INFO("[SculptPreview] mode={} revision={} generation={} dabs={} input_us={} published_us={} "
                          "latest_us={} rays={} queue_us={} pick_us={} stage_us={} dispatch_us={} filter_us={} "
-                         "preview_us={} sample_wait_us={} dispatch_wait_us={} samples={} dispatches={} fine={} ancestors={}",
+                         "preview_us={} sample_wait_us={} dispatch_wait_us={} samples={} dispatches={} fine={} ancestors={} "
+                         "center_key={},{},{}",
                          mode,revision,source->contentGeneration(),path.stroke.dabs.size(),batch.front().inputUs,published,
                          batch.back().inputUs,batch.size(),started-batch.front().inputUs,picked-started,staged-picked,
                          micros(t.dispatch),micros(t.filter),published-staged,micros(t.sampleWait),micros(t.dispatchWait),
-                         t.samples,t.dispatches,p.finePages,p.ancestors);
+                         t.samples,t.dispatches,p.finePages,p.ancestors,
+                         cell(center.x,path.grid.originX),cell(center.y,path.grid.originY),cell(center.z,path.grid.originZ));
             }
             if(!updates || p.cancel) { p.message="No samples changed."; return false; }
             const auto start=nowUs();

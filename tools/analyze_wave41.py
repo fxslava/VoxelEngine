@@ -158,7 +158,7 @@ def transitions(finer, other, counts, direction):
     return total
 
 
-def sculpt(log, previews, matches, published, hits, fine_hits, counts, out):
+def sculpt(log, previews, matches, published, hits, fine_hits, center_hits, counts, out):
     gestures = records(log, "SculptGesture")
     commits = records(log, "SculptCommit")
     ends = [int(g["time_us"]) for g in gestures if g["event"] in ("release","cancel")]
@@ -168,7 +168,7 @@ def sculpt(log, previews, matches, published, hits, fine_hits, counts, out):
         v, start = int(entry["revision"]), int(entry["input_us"])
         stamp = previews.get(v)
         update = dict(revision=v, mode=entry["mode"], dabs=int(entry["dabs"]),
-                      input_us=start, preview_us=stamp, submissions=matches[v],
+                      center_key=entry.get("center_key"), input_us=start, preview_us=stamp, submissions=matches[v],
                       publications=published[v], status="unobserved")
         for key in ("queue","pick","stage","dispatch","filter","preview","sample_wait","dispatch_wait"):
             stages[key].append(int(entry[key+"_us"]))
@@ -180,6 +180,18 @@ def sculpt(log, previews, matches, published, hits, fine_hits, counts, out):
                 update.update(status="matched", key=str(key), submit_us=submit,
                               accept_us=accept, draw_us=draw, present_us=present, frame=frame,
                               before_release=present<last if last is not None else None)
+                if v in center_hits:
+                    issue, accepted, selected, shown, center_key, center_frame = center_hits[v]
+                    update.update(center_frame=center_frame, center_page=str(center_key),
+                                  center_before_release=shown<last if last is not None else None)
+                    for k, dt in (("input_to_center_present",shown-start),
+                                  ("latest_input_to_center_present",shown-int(entry["latest_us"])),
+                                  ("preview_to_center_submit",issue-stamp),
+                                  ("center_submit_to_accept",accepted-issue),
+                                  ("center_accept_to_draw",selected-accepted),
+                                  ("center_draw_to_present",shown-selected)):
+                        stages[k].append(dt)
+                        update[k+"_us"] = dt
                 if v in fine_hits:
                     _, _, _, fine_present, fine_key, fine_frame = fine_hits[v]
                     update.update(fine_frame=fine_frame, fine_key=str(fine_key),
@@ -203,6 +215,9 @@ def sculpt(log, previews, matches, published, hits, fine_hits, counts, out):
                 gestures=[g["event"] for g in gestures], withdrawals=counts["withdraw"],
                 submitted_for_preview_revisions=preview_submissions,
                 preview_refreshes_per_dab=round(preview_submissions/dabs,4) if dabs else None,
+                center_samples=sum(bool(u["center_key"]) for u in updates),
+                matched_center_updates=len(stages.get("input_to_center_present",[])),
+                center_before_release_updates=sum(u.get("center_before_release") is True for u in updates),
                 fine_before_release_updates=sum(u.get("fine_before_release") is True for u in updates),
                 all_refresh_submissions_per_dab=round(counts["refresh"]/dabs,4) if dabs else None,
                 matched_updates=sum(u["status"]=="matched" for u in updates),
@@ -217,7 +232,9 @@ def analyze(folder, out):
     previous, selected = set(), set()
     regions = defaultdict(Counter)
     preview, inflight, ready, hits = {}, {}, {}, {}
-    pending, fine_hits = [], {}
+    pending, fine_hits, center_hits = [], {}, {}
+    centers = {int(r["revision"]): tuple(map(int,r["center_key"].split(",")))
+               for r in records(log,"SculptPreview") if "center_key" in r}
     matches, published = Counter(), Counter()
     frames, coverage_trace = [], []
     waits, unique = defaultdict(list), defaultdict(set)
@@ -270,8 +287,8 @@ def analyze(folder, out):
                 if v < last_revisions.get(key,0):
                     reversals += 1
                 last_revisions[key] = v
-                if (v in preview and (v not in hits or (not key[0] and v not in fine_hits))
-                        and key in ready and ready[key][0]==v):
+                want = v not in hits or (not key[0] and v not in fine_hits) or (v in centers and v not in center_hits)
+                if v in preview and want and key in ready and ready[key][0]==v:
                     _, submit, accept = ready[key]
                     if preview[v] <= submit <= accept <= t:
                         pending.append((v,submit,accept,t,key))
@@ -287,6 +304,8 @@ def analyze(folder, out):
             elif event == "present":
                 for rev, submit, accept, draw, k in pending:
                     hits.setdefault(rev,(submit,accept,draw,t,k,frame))
+                    if rev in centers and tuple(c >> k[0] for c in centers[rev]) == k[1:]:
+                        center_hits.setdefault(rev,(submit,accept,draw,t,k,frame))
                     if not k[0]:
                         fine_hits.setdefault(rev,(submit,accept,draw,t,k,frame))
                 pending.clear()
@@ -337,7 +356,7 @@ def analyze(folder, out):
                 matched_refresh_slot_checks=checked, matched_slot_changes=changed if checked else None,
                 slot_change_alarms=counts["slotChange"] if counts["refresh"] else None,
                 repeated_refresh_in_present_interval=repeated if counts["refresh"] else None,
-                sculpt=sculpt(log,preview,matches,published,hits,fine_hits,counts,out),
+                sculpt=sculpt(log,preview,matches,published,hits,fine_hits,center_hits,counts,out),
                 logged_errors=log.count("[error]"),
                 reached_frame_limit="Frame limit reached" in log)
 

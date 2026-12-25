@@ -147,7 +147,7 @@ namespace editor {
             m.vertexBytes = sizeof(renderer::vertex);
             m.poolVertices = geometry->packet.view.SizeInBytes / sizeof(renderer::vertex);
             m.liveVertices = m.reservedVertices = s.gpu.emittedVertices;
-            m.liveBlocks = s.gpu.activePages;
+            m.liveBlocks = s.gpu.activePages - s.gpu.deferredPages;
             m.cachedChunks = s.resident;
             m.compactions = s.frame;
             m.requestedChunks = s.requested;

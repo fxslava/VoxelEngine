@@ -1786,8 +1786,8 @@ namespace editor {
                 renderer.setSimFenceValues(0, signal);
 
                 const auto& mesh = voxelWorld.geometryStats();
-                if (!runOptions.headless && (FAILED(mesh.allocationResult) || mesh.minimumLod ||
-                                              mesh.gpu.deferredPages || mesh.gpu.uncoveredPages)) {
+                const bool reducedDetail = mesh.minimumLod || mesh.gpu.minimumLod;
+                if (!runOptions.headless && (FAILED(mesh.allocationResult) || reducedDetail)) {
                     const auto* viewport = ImGui::GetMainViewport();
                     ImGui::SetNextWindowPos({viewport->WorkPos.x + viewport->WorkSize.x * .5f,
                                              viewport->WorkPos.y + 32.f}, ImGuiCond_Always, {.5f, 0.f});
@@ -1800,7 +1800,7 @@ namespace editor {
                                         mesh.requestedBudgetMB, mesh.effectiveBudgetMB);
                         if (mesh.gpu.uncoveredPages)
                             ImGui::TextUnformatted("Scene preview unavailable. Save your work and free GPU memory.");
-                        else if (mesh.minimumLod || mesh.gpu.deferredPages)
+                        else if (reducedDetail)
                             ImGui::TextUnformatted("Showing coarser geometry. You can still edit and save.");
                     }
                     ImGui::End();

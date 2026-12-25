@@ -438,7 +438,7 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     auto s = mesh_.stats(index);
     const auto& f = frames_[index];
     const bool invalid = s.overflowPages || s.visibleVertices > s.emittedVertices ||
-        s.emittedVertices > f.capacity || s.visiblePages > s.activePages ||
+        s.emittedVertices > f.capacity || s.visiblePages > s.activePages || s.deferredPages > s.activePages ||
         (!s.minimumLod && (s.requiredVertices != s.emittedVertices || s.deferredPages));
     if (invalid || s.minimumLod || (FAILED(f.allocationResult) && frame == firstFrame_)) {
         LOG_WARN("DX12 mesh pressure | scene '{}' GPU {} eye ({}, {}, {}) | requested {} MiB effective {} MiB "
@@ -454,7 +454,7 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     if (frame < firstFrame_) return;
     stats_.gpuFrame = frame;
     stats_.gpu = s;
-    if (frame == 1 || frame % 30 == 0 || s.overflowPages || frame == tick_)
+    if (frame == firstFrame_ || frame % 30 == 0 || frame == tick_)
         LOG_INFO("GPU {} | pages {} vertices {} drawn {} in {} draws overflow {} density[0] {} hash {:08x}",
                  frame,s.activePages,s.emittedVertices,s.visibleVertices,s.visiblePages,s.overflowPages,
                  s.slot0Center,s.densityHash);

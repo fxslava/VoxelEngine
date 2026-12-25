@@ -220,7 +220,7 @@ namespace dxcompute {
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[2].Constants.Num32BitValues = 3;
+        params[2].Constants.Num32BitValues = 4;
         D3D12_ROOT_SIGNATURE_DESC desc{};
         desc.NumParameters = 3;
         desc.pParameters = params;
@@ -233,7 +233,9 @@ namespace dxcompute {
         const auto length = GetModuleFileNameW(nullptr, exe, 32768);
         if (!length || length >= 32768) throw std::runtime_error("Cannot locate density shader");
         const auto shader = std::filesystem::path(exe).parent_path() / "shaders" / "computeDensity.hlsl";
-        const D3D_SHADER_MACRO flags[] = {{"LIVE_CSG", editable || !live_.isEmpty() ? "1" : "0"}, {}};
+        const D3D_SHADER_MACRO flags[] = {
+            {"LIVE_CSG", editable || !live_.isEmpty() ? "1" : "0"},
+            {"FILTER_CSG", editable ? "1" : "0"}, {}};
         hr = D3DCompileFromFile(shader.c_str(), flags, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                 "Generate", "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS, 0, &blob, &errors);
         check(hr, "Compile density shader", errors.Get());
@@ -307,7 +309,8 @@ namespace dxcompute {
         list->SetPipelineState(pipeline_.Get());
         list->SetComputeRootShaderResourceView(0, upload->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(1, density->GetGPUVirtualAddress());
-        list->SetComputeRoot32BitConstants(2, 3, &config_.worldMin, 0);
+        const float grid[] = {config_.worldMin.x, config_.worldMin.y, config_.worldMin.z, config_.getVoxelSizeX()};
+        list->SetComputeRoot32BitConstants(2, 4, grid, 0);
         list->Dispatch((33*33*33 + 127) / 128, static_cast<unsigned>(batch.size()), 1);
     }
 }

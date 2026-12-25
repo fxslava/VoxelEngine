@@ -1,6 +1,10 @@
 #include "editor/editorScene.h"
 
 #include "compute/svo/csgTree.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/density.h"
+#include <chrono>
+#endif
 
 #include "assets/assetManager.h"
 #include "assets/gltfMaterialImport.h"
@@ -24,7 +28,7 @@ namespace editor {
 
     EditorScene::~EditorScene() = default;
 
-    void EditorScene::refreshCsgTree() {
+    void EditorScene::refreshCsgTree() const {
         const auto settings = core::SceneSerializer::voxelSettingsOf(world);
         csgTreeState->rebuild(world, compute::svo::csgContextFromSettings(settings));
     }
@@ -47,7 +51,7 @@ namespace editor {
         tf.previousMatrix = tf.currentMatrix;
         world.emplace<core::transform>(entity, tf);
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
@@ -60,7 +64,7 @@ namespace editor {
 
         world.emplace<core::VoxelRockComponent>(entity, rock);
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
@@ -70,7 +74,7 @@ namespace editor {
 
         world.emplace<core::VoxelSphereComponent>(entity, core::VoxelSphereComponent{});
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
@@ -80,13 +84,16 @@ namespace editor {
 
         world.emplace<core::VoxelCaveComponent>(entity, core::VoxelCaveComponent{});
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
     entt::entity EditorScene::instantiateCsgOperator(core::VoxelBlendMode op,
                                                      const std::string& displayName,
                                                      const XMFLOAT3& position) {
+#ifdef VOXEL_DX12_ONLY
+        if (!canAddNodes(1, false)) return entt::null;
+#endif
         const entt::entity entity = createEmpty(displayName, position);
 
         world.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
@@ -98,13 +105,16 @@ namespace editor {
 
         world.emplace<core::VoxelOperatorComponent>(entity, combiner);
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
     entt::entity EditorScene::instantiateProceduralLayer(core::VoxelBlendMode blend,
                                                          const std::string& displayName,
                                                          uint64_t content) {
+#ifdef VOXEL_DX12_ONLY
+        if (!canAddNodes(1, false)) return entt::null;
+#endif
         const entt::entity entity = createEmpty(displayName, { 0.0f, 0.0f, 0.0f });
 
         world.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
@@ -117,7 +127,7 @@ namespace editor {
 
         world.emplace<core::ProceduralLayerComponent>(entity, layer);
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
@@ -136,6 +146,9 @@ namespace editor {
     entt::entity EditorScene::instantiateCsgPrimitive(core::VoxelPrimitiveKind kind,
                                                       const std::string& displayName,
                                                       const XMFLOAT3& position) {
+#ifdef VOXEL_DX12_ONLY
+        if (!canAddNodes(1, true)) return entt::null;
+#endif
         const entt::entity entity = createEmpty(displayName, position);
 
         world.emplace<core::VoxelNodeComponent>(entity, core::VoxelNodeComponent{});
@@ -170,7 +183,7 @@ namespace editor {
             break;
         }
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
@@ -197,7 +210,7 @@ namespace editor {
         layer.source = core::VoxelLayerSource::Canvas;
         world.emplace<core::VoxelLayerComponent>(entity, layer);
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
@@ -233,12 +246,19 @@ namespace editor {
             materials->requestTextures(world.get<core::MaterialAssetComponent>(entity));
         }
 
-        dirty = true;
+        markDirty();
         return entity;
     }
 
     entt::entity EditorScene::duplicate(entt::entity source) {
         if (!world.valid(source)) return entt::null;
+#ifdef VOXEL_DX12_ONLY
+        if (world.all_of<core::VoxelNodeComponent>(source)
+            && !canAddNodes(1, world.all_of<core::VoxelPrimitiveComponent>(source))) {
+            message = "Cannot duplicate. The DX12 CSG program is full.";
+            return entt::null;
+        }
+#endif
 
         const entt::entity copy = world.create();
 
@@ -309,7 +329,7 @@ namespace editor {
             world.emplace<core::VoxelCapsuleComponent>(copy, *capsule);
         }
 
-        dirty = true;
+        markDirty();
         return copy;
     }
 
@@ -320,7 +340,7 @@ namespace editor {
             selected = entt::null;
         }
         world.destroy(entity);
-        dirty = true;
+        markDirty();
     }
 
     EditorScene::CsgDeletion EditorScene::planCsgDeletion(entt::entity root) const {
@@ -422,10 +442,12 @@ namespace editor {
         if (auto* layer = world.try_get<core::ProceduralLayerComponent>(holder)) {
             if (names(layer->content)) layer->content = 0;
         }
-        dirty = true;
+        markDirty();
     }
 
     void EditorScene::clear() {
+        ++editSerial;
+        message.clear();
         world.clear();
 
         core::SceneSerializer::setVoxelSettings(world, core::GlobalVoxelSettings{});
@@ -561,11 +583,99 @@ namespace editor {
         return true;
     }
 
+#ifdef VOXEL_DX12_ONLY
+    bool EditorScene::canAddNodes(unsigned count, bool primitive) const {
+        return world.view<const core::VoxelNodeComponent>().size() + count <= dxcompute::Density::MaxNodes
+            && (!primitive || world.view<const core::VoxelPrimitiveComponent>().size() < dxcompute::Density::MaxPrimitives);
+    }
+
+    EditorScene::FileResult EditorScene::readProcedural(const std::string& path) {
+        auto candidate = std::make_unique<entt::registry>();
+        std::string reason;
+        try {
+            if (!core::SceneSerializer::loadFromFile(*candidate, path)) {
+                reason = "Cannot read the scene file.";
+            } else {
+                reason = dxcompute::Density::unsupportedReason(*candidate);
+            }
+        } catch (const std::exception& e) {
+            reason = e.what();
+        }
+        if (!reason.empty()) {
+            LOG_ERROR("[Editor] Cannot open '{}'. {}", path, reason);
+            return {path, reason, nullptr};
+        }
+        return {path, {}, std::move(candidate)};
+    }
+
+    void EditorScene::beginOpen(const std::string& path) {
+        if (fileBusy()) return;
+        message.clear();
+        fileSerial = editSerial;
+        fileTask = std::async(std::launch::async, readProcedural, path);
+    }
+
+    void EditorScene::beginSave(const std::string& path) {
+        if (fileBusy()) return;
+        message = dxcompute::Density::unsupportedReason(world);
+        if (!message.empty()) return;
+        fileSerial = editSerial;
+        auto json = core::SceneSerializer::toJson(world, std::filesystem::path(path).stem().string());
+        fileTask = std::async(std::launch::async, [path, json = std::move(json)] {
+            FileResult result{path, {}, nullptr};
+            if (!core::SceneSerializer::writeJsonFile(path, json)) {
+                result.error = "Could not save " + path;
+            }
+            return result;
+        });
+    }
+
+    bool EditorScene::pollFileTask() {
+        using namespace std::chrono_literals;
+        if (!fileBusy() || fileTask.wait_for(0ms) != std::future_status::ready) return false;
+        try {
+            FileResult result = fileTask.get();
+            if (!result.error.empty()) {
+                message = std::move(result.error);
+            } else if (result.loaded) {
+                if (fileSerial != editSerial) {
+                    message = "Open cancelled because the current scene changed during loading.";
+                    return false;
+                }
+                world = std::move(*result.loaded);
+                finishLoad(result.path);
+                return true;
+            } else {
+                scenePath = result.path;
+                if (fileSerial == editSerial) dirty = false;
+            }
+        } catch (const std::exception& e) {
+            message = e.what();
+        }
+        return false;
+    }
+#endif
+
     bool EditorScene::loadFromFile(const std::string& path) {
+#ifdef VOXEL_DX12_ONLY
+        auto result = readProcedural(path);
+        if (!result.loaded) {
+            message = std::move(result.error);
+            return false;
+        }
+        world = std::move(*result.loaded);
+#else
         if (!core::SceneSerializer::loadFromFile(world, path)) {
             return false;
         }
+#endif
+        finishLoad(path);
+        return true;
+    }
 
+    void EditorScene::finishLoad(const std::string& path) {
+        ++editSerial;
+        message.clear();
         selected = entt::null;
 
         requestReferencedAssets();
@@ -574,7 +684,6 @@ namespace editor {
         dirty = false;
 
         if (postLoad) postLoad(world, path);
-        return true;
     }
 
     void EditorScene::captureSnapshot() {
@@ -600,6 +709,18 @@ namespace editor {
 
     bool EditorScene::boundingSphere(entt::entity entity, XMFLOAT3& outCenter, float& outRadius) const {
         if (!world.valid(entity)) return false;
+
+        // A CSG transform is relative to its parent. Frame the resolved subtree,
+        // including a cutter's own shape when the selected node is subtractive.
+        if (world.all_of<core::VoxelNodeComponent>(entity)) {
+            refreshCsgTree();
+            const auto bounds = csgTree().solidBounds(uuidOf(entity));
+            if (!bounds.isEmpty()) {
+                XMStoreFloat3(&outCenter, XMVectorLerp(XMLoadFloat3(&bounds.min), XMLoadFloat3(&bounds.max), 0.5f));
+                outRadius = (std::max)(0.5f, 0.5f * compute::svo::boundsDiagonal(bounds));
+                return true;
+            }
+        }
 
         const auto* tf = world.try_get<core::transform>(entity);
         if (!tf) return false;

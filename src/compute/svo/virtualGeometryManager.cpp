@@ -48,6 +48,7 @@ namespace compute::svo {
     void VirtualGeometryManager::allocateBatchBuffers() {
         const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
 
+        CUDA_CHECK(cuEventCreate(&m_residencyCopied, CU_EVENT_DISABLE_TIMING));
         CUDA_CHECK(cuEventCreate(&m_estimateDone, CU_EVENT_DISABLE_TIMING));
         CUDA_CHECK(cuEventCreate(&m_meshBegin, CU_EVENT_DEFAULT));
         CUDA_CHECK(cuEventCreate(&m_meshEnd,   CU_EVENT_DEFAULT));
@@ -122,6 +123,9 @@ namespace compute::svo {
 
         // The stream may still be reading the arrays this is about to free.
         if (m_stream) cuStreamSynchronize(m_stream);
+        m_estimateInFlight = false;
+        m_batch.clear();
+        m_committed.clear();
 
         // The mesher's scan arrays are sized by the arena, so a changed arena is a changed
         // mesher -- resizing one without the other would scan past the counts array.
@@ -162,6 +166,7 @@ namespace compute::svo {
                                 &m_dBatchChunks, &m_dCellBase, &m_dCellCounts, &m_dLodSampling }) {
             if (*p) { cuMemFree(*p); *p = 0; }
         }
+        if (m_residencyCopied) { cuEventDestroy(m_residencyCopied); m_residencyCopied = nullptr; }
         if (m_estimateDone) { cuEventDestroy(m_estimateDone); m_estimateDone = nullptr; }
         if (m_meshBegin)    { cuEventDestroy(m_meshBegin);    m_meshBegin = nullptr; }
         if (m_meshEnd)      { cuEventDestroy(m_meshEnd);      m_meshEnd   = nullptr; }
@@ -335,6 +340,7 @@ namespace compute::svo {
         m_vistaRender.clear();
         m_hasViewer = false;
         m_needed.clear();
+        m_estimateInFlight = false;
         m_batch.clear();
         m_committed.clear();
         m_densityPending.clear();
@@ -931,7 +937,11 @@ namespace compute::svo {
     void VirtualGeometryManager::dispatchResidencyBatch() {
         const uint32_t pairs = static_cast<uint32_t>(m_residencyGrants.size());
 
-        if (pairs > 0 && m_kCopyPagesBatched && ensureResidencyBatchCapacity(pairs)) {
+        // A withheld mesh can still have issued copies, so even a frame with
+        // no estimate may own the pinned array. Fall back to ordered DtoD if busy.
+        if (pairs > 0 && m_kCopyPagesBatched && m_residencyCopied
+            && cuEventQuery(m_residencyCopied) == CUDA_SUCCESS
+            && ensureResidencyBatchCapacity(pairs)) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: residency dispatch");
 
             // ONE ARRAY FOR EVERY CASCADE. A page is 32 KiB whatever cascade it belongs to
@@ -953,6 +963,7 @@ namespace compute::svo {
                                  256, 1, 1,
                                  m_stream,
                                  m_dResidencyPairs, pairs, pageBytes);
+            CUDA_CHECK(cuEventRecord(m_residencyCopied, m_stream));
 
             m_stats.residencyPagesCopied += pairs;
             ++m_stats.residencyDispatches;
@@ -1096,6 +1107,7 @@ namespace compute::svo {
             if (lod >= SVO_MAX_LODS || !inGrid(cx, cy, cz)) { withhold(op); continue; }
 
             BatchChunk chunk;
+            chunk.match    = op;
             chunk.key      = op.addKey;
             chunk.lod      = lod;
             chunk.cx       = (uint32_t)cx;
@@ -1153,15 +1165,8 @@ namespace compute::svo {
             m_committed.resize(keep);
         }
 
-        // Unlink every committed victim BEFORE Phase 4 hands any of the additions a mesh
-        // slot. The slot a victim gives up cannot be reissued while a record still names it.
-        {
-            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: evict committed");
-            for (const GeometryOperation& op : m_committed) {
-                if (op.evicts()) evictOne(op);
-            }
-        }
-
+        // Geometry victims remain drawable until the estimate is ready and the
+        // next camera sample confirms the match. Density already has its own plan.
         std::stable_sort(m_batch.begin(), m_batch.end(),
                          [](const BatchChunk& a, const BatchChunk& b) { return a.lod > b.lod; });
 
@@ -1512,16 +1517,6 @@ namespace compute::svo {
         }
     }
 
-    void VirtualGeometryManager::waitForEstimate() {
-        if (m_batch.empty()) return;
-
-        const auto start = std::chrono::steady_clock::now();
-        CUDA_CHECK(cuEventSynchronize(m_estimateDone));
-        m_stats.estimateWaitMicros = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - start).count());
-    }
-
     void VirtualGeometryManager::uploadLodSampling() {
         if (!m_hostSampling) return;
 
@@ -1611,26 +1606,40 @@ namespace compute::svo {
             dispatchEstimate();
         }
 
-        // The one place the frame loop DOES wait on the device. It is measured as a CPU
-        // scope rather than hidden, because "the estimate has not landed" and "the estimate
-        // is slow" are different findings and the bar is the only thing that separates them.
-        {
-            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Wait: estimate");
-            waitForEstimate();
-        }
+        // This batch retains the sampling table and its pinned request/count
+        // storage until a later update observes the event. No new residency
+        // writes or page-table flips may overtake the continuation.
+        m_estimateInFlight = true;
+    }
 
-        const uint32_t entries = static_cast<uint32_t>(m_batch.size());
-
-        for (uint32_t i = 0; i < entries; ++i) {
+    void VirtualGeometryManager::finishEstimate() {
+        // Consume counts by original index before compacting the surviving
+        // entries. A moving camera may have dropped the addition or regained
+        // its intended victim. A provider commit can supersede individual halos.
+        size_t keep = 0;
+        for (size_t i = 0; i < m_batch.size(); ++i) {
             BatchChunk& chunk = m_batch[i];
+            if (!estimateStillWanted(chunk.match, m_neededSeen,
+                                     chunk.generation, generationOf(chunk.macroIdx),
+                                     chunk.contentRevision, contentRevision(chunk.key))) {
+                if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
+                ++m_stats.estimateDiscardedChunks;
+                continue;
+            }
+
             chunk.cells    = std::min(m_hostCells[i], m_config.maxCellsPerChunk);
             chunk.vertices = m_hostVertices[i];
-
-            if (chunk.vertices == 0) continue;
-
-            chunk.pending = m_ping->appendMesh(chunk.macroIdx, chunk.lod, chunk.vertices);
-            if (!chunk.pending.valid()) ++m_stats.allocFailures;
+            if (chunk.vertices) {
+                if (chunk.match.evicts()) evictOne(chunk.match);
+                chunk.pending = m_ping->appendMesh(chunk.macroIdx, chunk.lod, chunk.vertices);
+                if (!chunk.pending.valid()) ++m_stats.allocFailures;
+            }
+            if (keep != i) m_batch[keep] = chunk;
+            ++keep;
         }
+        m_batch.resize(keep);
+        if (!keep) return;
+        const uint32_t entries = static_cast<uint32_t>(keep);
 
         // ONE extract, ONE count, ONE scan and ONE generate for the whole batch. Every chunk
         // owns a half-open slice of the shared cell arena sized by the estimate that has just
@@ -1865,7 +1874,31 @@ namespace compute::svo {
 
         const auto tickStart = std::chrono::steady_clock::now();
 
+        uint64_t continuationMicros = 0;
+        if (m_estimateInFlight) {
+            const CUresult state = cuEventQuery(m_estimateDone);
+            if (state != CUDA_SUCCESS) {
+                if (state != CUDA_ERROR_NOT_READY) CUDA_CHECK(state);
+                // One bounded batch in flight. Preserve the previous front and
+                // avoid writing either the pinned block or sampled pages.
+                ++m_stats.estimateDeferredFrames;
+                m_stats.updateCpuMicros = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - tickStart).count());
+                m_gpuProfiler.endFrame();
+                return;
+            }
+        }
         m_ping->beginFrame();
+        if (m_estimateInFlight) {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: finish estimate");
+            m_estimateInFlight = false;
+            buildNeeded();
+            finishEstimate();
+            continuationMicros = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - tickStart).count());
+        }
 
         const auto phase1Start = std::chrono::steady_clock::now();
         {
@@ -1902,7 +1935,7 @@ namespace compute::svo {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: mesh");
             m_frame.phase4(*this);
         }
-        m_stats.phase4CpuMicros = static_cast<uint64_t>(
+        m_stats.phase4CpuMicros = continuationMicros + static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - phase4Start).count());
 
@@ -2098,7 +2131,9 @@ namespace compute::svo {
 
         for (uint32_t guard = 0; guard < 4096; ++guard) {
             update();
-            if (m_stats.matched == 0) break;
+            // Explicit tools/tests drain only. Normal updates never wait.
+            if (m_estimateInFlight) CUDA_CHECK(cuEventSynchronize(m_estimateDone));
+            else if (m_stats.matched == 0) break;
         }
 
         cuStreamSynchronize(m_stream);

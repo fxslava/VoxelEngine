@@ -222,7 +222,9 @@ namespace compute::svo {
 
         uint64_t updateCpuMicros     = 0;
         uint64_t updateCpuMicrosPeak = 0;
-        uint64_t estimateWaitMicros  = 0;
+        uint64_t estimateWaitMicros  = 0; // retained for telemetry compatibility
+        uint64_t estimateDeferredFrames = 0;
+        uint64_t estimateDiscardedChunks = 0;
 
         uint64_t phase1CpuMicros = 0;
         uint64_t phase2CpuMicros = 0;
@@ -453,6 +455,7 @@ namespace compute::svo {
             uint64_t generation = 0;
             uint64_t contentRevision = 0;
 
+            GeometryOperation match;
             render::PendingMesh pending;
         };
 
@@ -470,7 +473,7 @@ namespace compute::svo {
 
         void dispatchEstimate();
 
-        void waitForEstimate();
+        void finishEstimate();
 
         // Meshes everything currently packed into the cell arena and empties it. Called once
         // per batch in the common case, and again per wave whenever a batch's estimates do
@@ -651,7 +654,9 @@ namespace compute::svo {
         std::unordered_set<PageKey> m_neededSeen;
 
         CUstream m_stream = nullptr;
+        CUevent  m_residencyCopied = nullptr;
         CUevent  m_estimateDone = nullptr;
+        bool     m_estimateInFlight = false;
 
         // The GPU Compute lane's zones, on THIS stream. It lives here rather than beside
         // the frame loop because the geometry stream is the one the mesher runs on, and a

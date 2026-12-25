@@ -522,3 +522,21 @@ TEST(RenderStagingTest, RepeatedSaturationDoesNotConsumeTheTailOrReuseLiveBytes)
     EXPECT_EQ(start, 128u);
     EXPECT_EQ(cursor, 192u);
 }
+
+TEST(GeometryEstimateTest, LateCountsCannotReplaceAVisibleVictimOrPublishAnObsoleteHalo) {
+    using namespace compute::svo;
+    const auto a = makePageKey(1, 0, 0, 1);
+    const auto b = makePageKey(2, 0, 0, 1);
+    const auto other = makePageKey(3, 0, 0, 1);
+    const GeometryOperation op{42, b, a};
+    EXPECT_TRUE(estimateStillWanted(op, {a, other}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {b}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {a, b}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {a}, 7, 8, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {a}, 7, 7, 11, 12));
+
+    GeometryOperation refresh;
+    refresh.addKey = a;
+    EXPECT_TRUE(estimateStillWanted(refresh, {a, b}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(refresh, {}, 7, 7, 11, 11));
+}

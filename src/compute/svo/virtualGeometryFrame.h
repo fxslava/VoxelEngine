@@ -49,6 +49,17 @@ namespace compute::svo {
         bool evicts() const { return evictKey != kInvalidPageKey; }
     };
 
+    // An estimate can cross a camera move or edit. Recheck both sides of
+    // the match before committing a victim, a run or an empty memo.
+    inline bool estimateStillWanted(const GeometryOperation& operation,
+                                    const std::unordered_set<PageKey>& needed,
+                                    uint64_t generation, uint64_t currentGeneration,
+                                    uint64_t revision, uint64_t currentRevision) {
+        return generation == currentGeneration && revision == currentRevision
+            && needed.count(operation.addKey) != 0
+            && (!operation.evicts() || needed.count(operation.evictKey) == 0);
+    }
+
     class IGeometryLedger {
     public:
         virtual ~IGeometryLedger() = default;
